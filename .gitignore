@@ -8,6 +8,7 @@ playwright-report/
 scripts/__pycache__/
 .freebuff
 graphify-out
+floorplan
 
 # Tauri updater signing material must never enter the repository.
 myapp.key
