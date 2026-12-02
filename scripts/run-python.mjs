@@ -14,6 +14,8 @@
  *   node scripts/run-python.mjs scripts/stage-dev-runtime.py [args...]
  */
 import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
 
 const [script, ...args] = process.argv.slice(2);
 
@@ -26,6 +28,34 @@ const candidates =
   process.platform === "win32"
     ? [["py", ["-3"]], ["python", []], ["python3", []]]
     : [["python3", []], ["python", []]];
+
+// A scheduled task or service does not inherit the interactive user's PATH, so
+// a perfectly good Windows Python install can be invisible here. Probe the
+// standard install locations before giving up.
+function windowsFallbacks() {
+  if (process.platform !== "win32") {
+    return [];
+  }
+  const roots = [
+    process.env.LOCALAPPDATA,
+    process.env.ProgramFiles,
+    process.env["ProgramFiles(x86)"],
+  ].filter(Boolean);
+  const found = [];
+  for (const root of roots) {
+    for (const name of ["Python314", "Python313", "Python312", "Python311"]) {
+      found.push(path.join(root, "Programs", "Python", name, "python.exe"));
+      found.push(path.join(root, name, "python.exe"));
+    }
+  }
+  return found.filter((candidate) => {
+    try {
+      return fs.statSync(candidate).isFile();
+    } catch {
+      return false;
+    }
+  });
+}
 
 function works(command, prefix) {
   const probe = spawnSync(command, [...prefix, "--version"], {
@@ -50,6 +80,16 @@ for (const [command, prefix] of candidates) {
   if (version) {
     chosen = { command, prefix, version };
     break;
+  }
+}
+
+if (!chosen) {
+  for (const absolute of windowsFallbacks()) {
+    const version = works(absolute, []);
+    if (version) {
+      chosen = { command: absolute, prefix: [], version };
+      break;
+    }
   }
 }
 
