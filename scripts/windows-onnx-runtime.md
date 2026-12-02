@@ -1,9 +1,20 @@
 # Windows ONNX runtime
 
 Windows builds require the x64 ONNX Runtime 1.18.1 DLL at
-`src-tauri/onnxruntime/onnxruntime.dll`. Extract it from Microsoft's
-`onnxruntime-win-x64-1.18.1.zip` release archive. Release CI downloads and
-stages it automatically, together with the x64 release DLLs from Visual Studio's
+`src-tauri/onnxruntime/onnxruntime.dll`. Source it from Microsoft's NuGet
+package `Microsoft.ML.OnnxRuntime` 1.18.1: the file
+`runtimes/win-x64/native/onnxruntime.dll` inside
+`https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.18.1/microsoft.ml.onnxruntime.1.18.1.nupkg`
+(a `.nupkg` is a zip). That package also carries the `onnxruntime.lib` import
+library the Windows link step needs.
+
+Do not use the older
+`github.com/microsoft/onnxruntime/releases/download/v1.18.1/onnxruntime-win-x64-1.18.1.zip`
+asset; it now returns 404, which silently broke Windows release builds before
+compilation started.
+
+Release CI downloads and stages the DLL automatically, together with the x64
+release DLLs from Visual Studio's
 `VC/Redist/MSVC/<version>/x64/Microsoft.VC*.CRT` directory (newest versioned
 redist first, newest `VC143/VC144/VC145` CRT inside it). For local Windows
 builds, copy those redistributable DLLs into the same `src-tauri/onnxruntime`

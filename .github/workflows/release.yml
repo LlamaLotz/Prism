@@ -140,18 +140,25 @@ jobs:
         if: matrix.platform == 'windows-latest'
         shell: pwsh
         run: |
-          $archive = Join-Path $env:RUNNER_TEMP 'onnxruntime-win-x64-1.18.1.zip'
+          # The old GitHub release asset (onnxruntime-win-x64-1.18.1.zip) now
+          # returns 404, which broke this job before any build started. The
+          # official NuGet package ships the same 1.18.1 binaries for win-x64
+          # (DLL + import library), so source them from there instead.
+          $package = Join-Path $env:RUNNER_TEMP 'microsoft.ml.onnxruntime.1.18.1.nupkg'
           $destination = Join-Path $env:RUNNER_TEMP 'onnxruntime-win-x64-1.18.1'
           Invoke-WebRequest `
-            -Uri 'https://github.com/microsoft/onnxruntime/releases/download/v1.18.1/onnxruntime-win-x64-1.18.1.zip' `
-            -OutFile $archive
+            -Uri 'https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.18.1/microsoft.ml.onnxruntime.1.18.1.nupkg' `
+            -OutFile $package
+          # A .nupkg is a zip; Expand-Archive needs the .zip extension.
+          $archive = Join-Path $env:RUNNER_TEMP 'microsoft.ml.onnxruntime.1.18.1.zip'
+          Copy-Item $package $archive -Force
           Expand-Archive -Path $archive -DestinationPath $destination -Force
-          $importLibrary = Get-ChildItem -Path $destination -File -Recurse -Filter onnxruntime.lib | Select-Object -First 1
+          $libDirectory = Join-Path $destination 'runtimes/win-x64/native'
+          $importLibrary = Get-ChildItem -Path $libDirectory -File -Filter onnxruntime.lib -ErrorAction SilentlyContinue | Select-Object -First 1
           if (-not $importLibrary) {
             Get-ChildItem -Path $destination -Recurse | Select-Object -ExpandProperty FullName
             throw 'ONNX Runtime import library was not found'
           }
-          $libDirectory = $importLibrary.DirectoryName
           $runtime = Join-Path $libDirectory 'onnxruntime.dll'
           New-Item -ItemType Directory -Force src-tauri/onnxruntime | Out-Null
           Copy-Item $runtime src-tauri/onnxruntime/onnxruntime.dll -Force
