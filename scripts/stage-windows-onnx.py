@@ -51,19 +51,27 @@ def find_x64_crt(install: pathlib.Path) -> pathlib.Path:
     root = install / "VC" / "Redist" / "MSVC"
     if not root.is_dir():
         raise SystemExit(f"Missing VC redist directory: {root}")
+
+    def is_crt(directory: pathlib.Path) -> bool:
+        # Sibling folders such as Microsoft.VC143.OpenMP match a loose
+        # "Microsoft.VC*" prefix but do not contain the C runtime DLLs.
+        name = directory.name
+        return (
+            directory.is_dir()
+            and name.startswith("Microsoft.VC")
+            and name.endswith(".CRT")
+        )
+
     # Prefer the newest redist generation, and the desktop CRT over onecore.
-    generations = sorted(
-        (p for p in root.iterdir() if p.is_dir()),
-        reverse=True,
-    )
+    generations = sorted((p for p in root.iterdir() if p.is_dir()), reverse=True)
     for generation in generations:
         direct = generation / "x64"
         if direct.is_dir():
             for candidate in sorted(direct.iterdir(), reverse=True):
-                if candidate.is_dir() and candidate.name.startswith("Microsoft.VC"):
+                if is_crt(candidate):
                     return candidate
     for candidate in root.rglob("Microsoft.VC*.CRT"):
-        if candidate.is_dir() and r"\x64" in str(candidate) and "onecore" not in str(candidate).lower():
+        if is_crt(candidate) and r"\x64" in str(candidate) and "onecore" not in str(candidate).lower():
             return candidate
     raise SystemExit(f"No x64 release CRT found under {root}")
 
