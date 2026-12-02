@@ -55,10 +55,66 @@ fn main() {
     println!("cargo:rerun-if-changed={}", source.parent().unwrap().display());
     println!("cargo:rerun-if-changed=../scripts/verify-onnxruntime.py");
     assert!(source.is_file(), "Stage ONNX Runtime 1.18.1 at src-tauri/onnxruntime/onnxruntime.dll before building Windows");
-    let status = std::process::Command::new("python")
-      .arg(manifest.join("../scripts/verify-onnxruntime.py")).arg(&source)
-      .status().expect("Python is required to validate the Windows ONNX Runtime");
-    assert!(status.success(), "Bundled ONNX Runtime validation failed");
+    // A Scheduled Task or CI service does not inherit the interactive user's
+    // PATH, so a bare `python` lookup fails even with Python installed. Try the
+    // usual launchers, then the standard install locations.
+    let mut candidates: Vec<std::path::PathBuf> = vec![
+      std::path::PathBuf::from("python"),
+      std::path::PathBuf::from("py"),
+      std::path::PathBuf::from("python3"),
+    ];
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+      for version in ["Python314", "Python313", "Python312", "Python311"] {
+        candidates.push(
+          std::path::PathBuf::from(&local)
+            .join("Programs")
+            .join("Python")
+            .join(version)
+            .join("python.exe"),
+        );
+      }
+    }
+    if let Ok(program_files) = std::env::var("ProgramFiles") {
+      for version in ["Python314", "Python313", "Python312", "Python311"] {
+        candidates.push(
+          std::path::PathBuf::from(&program_files)
+            .join(version)
+            .join("python.exe"),
+        );
+      }
+    }
+    let script = manifest.join("../scripts/verify-onnxruntime.py");
+    let mut ran = false;
+    let mut last_error = String::from("no Python candidate found");
+    for candidate in &candidates {
+      let mut command = std::process::Command::new(candidate);
+      // `py` needs -3 to select Python 3.
+      if candidate.file_name().and_then(|name| name.to_str()) == Some("py") {
+        command.arg("-3");
+      }
+      let output = match command.arg(&script).arg(&source).output() {
+        Ok(output) => output,
+        Err(error) => {
+          last_error = format!("{}: {error}", candidate.display());
+          continue;
+        }
+      };
+      // A launcher that exists but cannot run Python 3 also fails here.
+      if !output.status.success() {
+        last_error = format!(
+          "{}: {}",
+          candidate.display(),
+          String::from_utf8_lossy(&output.stderr).trim()
+        );
+        continue;
+      }
+      ran = true;
+      break;
+    }
+    assert!(
+      ran,
+      "Python is required to validate the Windows ONNX Runtime; tried python, py, python3 and the standard install paths. Last error: {last_error}"
+    );
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     let destination = out.ancestors().nth(3).expect("Cargo profile directory").join("onnxruntime");
     std::fs::create_dir_all(&destination).expect("Create ONNX runtime directory");
