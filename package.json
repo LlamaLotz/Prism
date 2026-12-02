@@ -4,7 +4,7 @@
   "type": "module",
   "description": "",
   "scripts": {
-    "dev": "python3 scripts/stage-dev-runtime.py && tauri dev --features ingest-rust",
+    "dev": "node scripts/dev.mjs",
     "tauri": "tauri",
     "web": "vite",
     "build": "tauri build",
@@ -12,8 +12,8 @@
     "build-frontend": "tsc && vite build",
     "preview": "vite preview",
     "icons": "tauri icon public/logo.png",
-    "build-ingest": "python3 scripts/build-ingest-runtime.py",
-    "stage-dev-runtime": "python3 scripts/stage-dev-runtime.py",
+    "build-ingest": "node scripts/run-python.mjs scripts/build-ingest-runtime.py",
+    "stage-dev-runtime": "node scripts/run-python.mjs scripts/stage-dev-runtime.py",
     "test-ingest": "cargo test --locked --manifest-path src-tauri/src/ingest/Cargo.toml"
   },
   "keywords": [],

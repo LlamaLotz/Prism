@@ -39,7 +39,13 @@ export default defineConfig({
     emptyOutDir: true,
   },
   server: {
-    port: 5173,
+    // PRISM_DEV_PORT lets a machine that already serves something on 5173
+    // (the Nexus dashboard does) move Prism without editing this file.
+    // scripts/dev.mjs sets it and passes the matching devUrl to Tauri.
+    port: Number(process.env.PRISM_DEV_PORT ?? 5173),
+    // Pin the loopback family. Without this, Vite may listen on ::1 only while
+    // Tauri waits on 127.0.0.1 (or vice versa), and the shell never loads.
+    host: process.env.PRISM_DEV_HOST ?? "127.0.0.1",
     strictPort: true,
     watch: {
       usePolling: true,
