@@ -32,7 +32,10 @@
     "createUpdaterArtifacts": true,
     "targets": ["app", "nsis", "msi", "dmg"],
     "resources": [
-      "../Extractor Final"
+      "../Extractor Final",
+      "resources/models",
+      "resources/bin",
+      "resources/licenses"
     ],
     "windows": {
       "nsis": {
