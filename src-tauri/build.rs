@@ -1,3 +1,21 @@
+/// Locate the Cargo profile directory (e.g. `target/release`) from `OUT_DIR`.
+///
+/// Cargo used to emit `target/<profile>/build/<crate>-<hash>/out`, so three
+/// ancestors landed on the profile dir. Cargo 1.100 changed the layout to
+/// `target/<profile>/build/<crate>/<hash>/out`, which makes that arithmetic
+/// resolve to `target/<profile>/build` and silently stages runtime files into
+/// the wrong directory. Walk up to the nearest `build` directory instead, which
+/// works for both layouts and for custom `CARGO_TARGET_DIR` values.
+fn profile_dir() -> std::path::PathBuf {
+  let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
+  out
+    .ancestors()
+    .find(|dir| dir.file_name().is_some_and(|name| name == "build"))
+    .and_then(|build| build.parent())
+    .map(|profile| profile.to_path_buf())
+    .unwrap_or_else(|| panic!("Could not locate the Cargo profile directory from {}", out.display()))
+}
+
 fn main() {
   // ort links against ONNX Runtime using @rpath. Tauri places bundled
   // dynamic libraries in Contents/Frameworks, so make that directory part
@@ -17,32 +35,24 @@ fn main() {
     let manifest = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("Cargo manifest dir"));
     let source = manifest.join("onnxruntime/libonnxruntime.dylib");
     if source.is_file() {
-      // OUT_DIR is target/<profile>/build/<crate>-<hash>/out — three levels
-      // up is the profile dir holding the final binary.
-      if let Some(profile_dir) = std::env::var_os("OUT_DIR")
-        .map(std::path::PathBuf::from)
-        .as_deref()
-        .and_then(|p| p.ancestors().nth(3))
-      {
-        let dest = profile_dir.join("libonnxruntime.dylib");
-        let stale = match std::fs::symlink_metadata(&dest) {
-          Err(_) => true, // missing
-          Ok(meta) => {
-            if meta.file_type().is_symlink() && std::fs::read(&dest).is_err() {
-              true // broken symlink (e.g. into a cleaned /tmp)
-            } else {
-              // Replace when sizes differ; a valid identical copy is left alone.
-              std::fs::metadata(&source).map(|m| m.len()).ok()
-                != std::fs::metadata(&dest).map(|m| m.len()).ok()
-            }
+      let dest = profile_dir().join("libonnxruntime.dylib");
+      let stale = match std::fs::symlink_metadata(&dest) {
+        Err(_) => true, // missing
+        Ok(meta) => {
+          if meta.file_type().is_symlink() && std::fs::read(&dest).is_err() {
+            true // broken symlink (e.g. into a cleaned /tmp)
+          } else {
+            // Replace when sizes differ; a valid identical copy is left alone.
+            std::fs::metadata(&source).map(|m| m.len()).ok()
+              != std::fs::metadata(&dest).map(|m| m.len()).ok()
           }
-        };
-        if stale {
-          let _ = std::fs::remove_file(&dest);
-          match std::fs::copy(&source, &dest) {
-            Ok(_) => println!("cargo:warning=staged libonnxruntime.dylib next to the debug binary"),
-            Err(e) => println!("cargo:warning=could not stage libonnxruntime.dylib for dev: {e}"),
-          }
+        }
+      };
+      if stale {
+        let _ = std::fs::remove_file(&dest);
+        match std::fs::copy(&source, &dest) {
+          Ok(_) => println!("cargo:warning=staged libonnxruntime.dylib next to the debug binary"),
+          Err(e) => println!("cargo:warning=could not stage libonnxruntime.dylib for dev: {e}"),
         }
       }
     }
@@ -115,16 +125,25 @@ fn main() {
       ran,
       "Python is required to validate the Windows ONNX Runtime; tried python, py, python3 and the standard install paths. Last error: {last_error}"
     );
-    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-    let destination = out.ancestors().nth(3).expect("Cargo profile directory").join("onnxruntime");
+    let destination = profile_dir().join("onnxruntime");
     std::fs::create_dir_all(&destination).expect("Create ONNX runtime directory");
+    let mut staged = 0usize;
     for entry in std::fs::read_dir(source.parent().unwrap()).expect("Read runtime bundle") {
       let path = entry.expect("Read runtime file").path();
       if path.extension().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("dll")) {
         println!("cargo:rerun-if-changed={}", path.display());
         std::fs::copy(&path, destination.join(path.file_name().unwrap())).expect("Stage runtime dependency");
+        staged += 1;
       }
     }
+    // A silent miss here means the packaged app cannot load embeddings at
+    // runtime, so fail the build instead of shipping a broken bundle.
+    assert!(staged > 0, "Staged no Windows runtime DLLs into {}", destination.display());
+    assert!(
+      destination.join("onnxruntime.dll").is_file(),
+      "onnxruntime.dll did not land in {}",
+      destination.display()
+    );
   }
 
   tauri_build::build()

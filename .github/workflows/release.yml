@@ -246,10 +246,15 @@ jobs:
           python scripts/verify-onnxruntime.py src-tauri/target/release/onnxruntime/onnxruntime.dll
           if ($LASTEXITCODE -ne 0) { throw 'Staged runtime validation failed' }
           # A conflicting runtime on PATH and in ORT_DYLIB_PATH must be ignored.
-          $archive = Join-Path $env:RUNNER_TEMP 'onnx-old.zip'
+          # v1.17.1 no longer has a GitHub release asset either, so use NuGet.
+          $oldPackage = Join-Path $env:RUNNER_TEMP 'microsoft.ml.onnxruntime.1.17.1.nupkg'
+          $oldArchive = Join-Path $env:RUNNER_TEMP 'microsoft.ml.onnxruntime.1.17.1.zip'
           $old = Join-Path $env:RUNNER_TEMP 'onnx-old'
-          Invoke-WebRequest -Uri 'https://github.com/microsoft/onnxruntime/releases/download/v1.17.1/onnxruntime-win-x64-1.17.1.zip' -OutFile $archive
-          Expand-Archive $archive $old -Force
+          Invoke-WebRequest `
+            -Uri 'https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.17.1/microsoft.ml.onnxruntime.1.17.1.nupkg' `
+            -OutFile $oldPackage
+          Copy-Item $oldPackage $oldArchive -Force
+          Expand-Archive $oldArchive $old -Force
           $oldDll = Get-ChildItem $old -Recurse -Filter onnxruntime.dll | Select-Object -First 1
           if (-not $oldDll) { throw 'Conflict fixture missing' }
           $env:PATH = "$($oldDll.DirectoryName);$env:PATH"
