@@ -11,7 +11,7 @@ import {
   MIN_LIQUID_GLASS_OPACITY,
   MIN_LIQUID_GLASS_PANEL_OPACITY,
 } from './defaultSettings';
-import { migrateLegacyGoogleModel } from './services/settingsMigration';
+import { migrateGlassEngine, migrateLegacyGoogleModel } from './services/settingsMigration';
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { APP_PAGES, type AppPage } from './types';
 import { Sidebar } from './components/Sidebar';
@@ -755,8 +755,10 @@ export default function App() {
       // Migrate both the global config and saved generation profiles once.
       const googleMigration = migrateLegacyGoogleModel(merged);
       merged = googleMigration.settings;
+      const glassEngineMigration = migrateGlassEngine(merged);
+      merged = glassEngineMigration.settings;
 
-      if (hadLegacyDefault || hadUnsafeGlassOpacity || hadGlassStyle || hadLegacyAiPrefill || googleMigration.changed) {
+      if (hadLegacyDefault || hadUnsafeGlassOpacity || hadGlassStyle || hadLegacyAiPrefill || googleMigration.changed || glassEngineMigration.changed) {
         tauriAPI.saveRuntimeConfig(merged).catch((e) => {
           console.error('Failed to persist appearance migration:', e);
           appLogger.error('Failed to persist appearance migration', e);
@@ -1550,6 +1552,13 @@ export default function App() {
     setScrollRequest(null);
     setActiveNote(note);
     navigateWorkspace('editor', true);
+    // At narrow widths the AI panel auto-expands and fills the workspace. Opening
+    // a note should reveal it, not leave a 24px editor strip behind the chat.
+    if (windowWidth < 1000 && showAICoPilot) {
+      animatePanels();
+      setPanelOverrides(null);
+      setShowAICoPilot(false);
+    }
     appLogger.info(`Note opened: ${note.title}`);
   };
 
@@ -1644,7 +1653,7 @@ export default function App() {
   useEffect(()=>{sharedStudy.setContext(settings.vaultPath,activeNote?.relativePath??null,selectedFolder);},[settings.vaultPath,activeNote?.relativePath,selectedFolder]);
   useEffect(()=>{const refresh=()=>{void handleAgentVaultChanged();};window.addEventListener('agent-vault-changed',refresh);return()=>window.removeEventListener('agent-vault-changed',refresh);},[settings.vaultPath]);
   return (
-    <DocumentImports folders={folders} vaultPath={settings.vaultPath} key={settings.vaultPath} request={documentReviewRequest?.vault === settings.vaultPath ? documentReviewRequest : null} onPublished={() => { void fetchNotes(); void handleAgentVaultChanged(); }}>
+    <DocumentImports folders={folders} vaultPath={settings.vaultPath} key={settings.vaultPath} request={documentReviewRequest?.vault === settings.vaultPath ? documentReviewRequest : null} onPublished={() => { void handleAgentVaultChanged(); }} onRequestHandled={() => setDocumentReviewRequest(null)}>
     <RuntimeActivity>
     <ModelServiceRecovery key={settings.vaultPath} />
       {/* Background environment layer (behind the app, viewport-level) */}
@@ -1666,6 +1675,9 @@ export default function App() {
           <TitleBar
             appIcon={settings.appearance.appIcon}
             themeMode={settings.appearance.themeMode}
+            themeStyle={settings.appearance.themeStyle}
+            glassEngine={settings.appearance.glassEngine}
+            backgroundEnvironment={settings.appearance.backgroundEnvironment}
             layout={layout}
             onLayoutChange={navigateWorkspace}
             showAI={showAICoPilot && layout !== 'notebook'}
@@ -1730,6 +1742,7 @@ export default function App() {
             statusText={settings.appearance.sidebarStatusText}
             appIcon={settings.appearance.appIcon}
             themeMode={settings.appearance.themeMode}
+            themeStyle={settings.appearance.themeStyle}
           />
           </MaterialSurface>
         </div>
@@ -1856,7 +1869,6 @@ export default function App() {
           setDocumentReviewRequest({ id, ts: Date.now(), vault: settings.vaultPath })
         }
         onPublished={() => {
-          void fetchNotes();
           void handleAgentVaultChanged();
         }}
       />
