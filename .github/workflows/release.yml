@@ -200,22 +200,24 @@ jobs:
         if: matrix.platform == 'macos-latest'
         shell: bash
         run: |
+          # The GitHub release assets for v1.18.1 (onnxruntime-osx-*.tgz) now
+          # return 404, the same way the Windows zip did. Source both arches from
+          # Microsoft's NuGet package, which ships runtimes/osx-{x64,arm64}.
           work="$RUNNER_TEMP/onnxruntime-macos"
           mkdir -p "$work" src-tauri/onnxruntime
-          for arch in arm64 x86_64; do
-            curl --fail --location --retry 3 \
-              "https://github.com/microsoft/onnxruntime/releases/download/v1.18.1/onnxruntime-osx-$arch-1.18.1.tgz" \
-              --output "$work/$arch.tgz"
+          curl --fail --location --retry 3 \
+            "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.18.1/microsoft.ml.onnxruntime.1.18.1.nupkg" \
+            --output "$work/onnx.nupkg"
+          # A .nupkg is a zip. Extract each arch into its own directory.
+          for arch in arm64 x64; do
             mkdir -p "$work/$arch"
-            tar -xzf "$work/$arch.tgz" -C "$work/$arch"
+            unzip -o -j "$work/onnx.nupkg" "runtimes/osx-$arch/native/libonnxruntime.dylib" -d "$work/$arch"
           done
 
-          # Select only lib/: the archive also contains a same-named dSYM
-          # payload, which is debug information and cannot be dlopen'ed.
-          arm_lib="$work/arm64/onnxruntime-osx-arm64-1.18.1/lib/libonnxruntime.1.18.1.dylib"
-          x64_lib="$work/x86_64/onnxruntime-osx-x86_64-1.18.1/lib/libonnxruntime.1.18.1.dylib"
+          arm_lib="$work/arm64/libonnxruntime.dylib"
+          x64_lib="$work/x64/libonnxruntime.dylib"
           if [ ! -f "$arm_lib" ] || [ ! -f "$x64_lib" ]; then
-            echo 'ONNX Runtime dylib not found in the downloaded macOS packages' >&2
+            echo 'ONNX Runtime dylib not found in the downloaded NuGet package' >&2
             exit 1
           fi
 

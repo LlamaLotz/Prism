@@ -94,6 +94,24 @@ if (stage.error || stage.status !== 0) {
   process.exit(stage.status ?? 1);
 }
 
+// `src-tauri/onnxruntime/` is gitignored, so a clean checkout has no dylib and
+// the app builds fine but panics on first inference with dlopen("no such file").
+// Stage it here so `npm run dev` works from a fresh clone.
+if (process.platform === "darwin") {
+  const dylib = path.join(root, "src-tauri", "onnxruntime", "libonnxruntime.dylib");
+  if (!fs.existsSync(dylib)) {
+    const onnx = spawnSync(
+      process.execPath,
+      [path.join(root, "scripts", "run-python.mjs"), path.join(root, "scripts", "stage-macos-onnx.py")],
+      { stdio: "inherit", cwd: root, env, windowsHide: true },
+    );
+    if (onnx.error || onnx.status !== 0) {
+      console.error("Could not stage libonnxruntime.dylib; Prism will fail at runtime.");
+      process.exit(onnx.status ?? 1);
+    }
+  }
+}
+
 // Tauri's --config accepts inline JSON, but Windows strips the inner quotes
 // when the argument crosses a shell, producing "key must be a string".
 // A temporary file sidesteps argument quoting entirely.
