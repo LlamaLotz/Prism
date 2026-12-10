@@ -205,7 +205,8 @@ html .study-workspace .notebook-cover__caption small {
   flex-direction: column;
   gap: 3px;
   padding: 36px 56px 16px 16px;
-  background: linear-gradient(to top, rgba(0, 0, 0, 0.82), rgba(0, 0, 0, 0.34) 55%, transparent);
+  background-color: #0b0d12;
+  background-image: linear-gradient(to top, rgba(0, 0, 0, 0.82), rgba(0, 0, 0, 0.34) 55%, transparent);
   color: #ffffff;
   pointer-events: none;
 }
