@@ -17,7 +17,7 @@ type Point = { x: number; y: number };
 interface PositionedNode {
   state: TraceNodeState;
   parentGraphId: string | null;
-  kind: 'block' | 'external';
+  kind: 'block' | 'external' | 'fallback';
   x: number;
   y: number;
   radius: number;
@@ -74,6 +74,7 @@ export function RetrievalTraceOverlay({
   overlayNodes,
   overlayEdges,
   projectTraceNode,
+  projectGraphIds,
 }: {
   mode: '2d' | '3d';
   /** When supplied, only these external/block nodes are drawn. */
@@ -82,6 +83,8 @@ export function RetrievalTraceOverlay({
   overlayEdges?: TraceEdgeState[];
   /** Screen-space projection for a real graph node id. */
   projectTraceNode?: (id: string) => Point | null;
+  /** Real graph ids needed to anchor temporary/external edges. */
+  projectGraphIds?: string[];
 }) {
   const trace = useTrace();
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -92,8 +95,9 @@ export function RetrievalTraceOverlay({
     for (const node of overlayNodes ?? []) {
       if (node.parentGraphId) ids.add(node.parentGraphId);
     }
+    for (const id of projectGraphIds ?? []) ids.add(id);
     return [...ids].sort();
-  }, [overlayNodes]);
+  }, [overlayNodes, projectGraphIds]);
   const parentKey = parentIds.join('|');
 
   // The graph projector returns canvas pixels. Convert into the overlay's
@@ -335,6 +339,7 @@ export function RetrievalTraceOverlay({
                   state.pruned ? 'is-pruned' : '',
                   state.pending ? 'is-pending' : '',
                   node.kind === 'block' ? 'is-block' : '',
+                  node.kind === 'fallback' ? 'is-fallback' : '',
                 ].filter(Boolean).join(' ')}
                 transform={`translate(${point.px} ${point.py}) scale(${point.scale})`}
               >

@@ -2,7 +2,7 @@ import { FolderPicker } from './FolderPicker';
 import React, { useEffect, useId, useRef, useState } from 'react';
 import { X, File, FolderOpen, Play, AlertCircle, Trash2 } from 'lucide-react';
 import { tauriAPI } from '../types';
-import { useDialog } from './DialogProvider';
+import './runtime.css';
 
 export type IngestRequest =
   | { type: 'url'; value: string; method: 'yt-dlp' | 'whisper' }
@@ -42,7 +42,6 @@ export const IngestModal: React.FC<IngestModalProps> = ({
   const [includeSubfolders, setIncludeSubfolders] = useState(true);
   const [ytMethod, setYtMethod] = useState<'yt-dlp' | 'whisper'>('yt-dlp');
   const [ocrMode, setOcrMode] = useState<'A' | 'O' | 'N'>('A');
-  const { alert } = useDialog();
 
   const [folder,setFolder]=useState(initialFolder);
   useEffect(()=>{if(isOpen)setFolder(initialFolder);},[isOpen,initialFolder]);
@@ -75,7 +74,10 @@ export const IngestModal: React.FC<IngestModalProps> = ({
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     if (!dialog.open) dialog.showModal();
     const focusTimer = window.setTimeout(() => {
-      if (ingestType === 'url') urlInputRef.current?.focus();
+      const target = ingestType === 'url'
+        ? urlInputRef.current
+        : document.getElementById(`${titleId}-tab-files`);
+      target?.focus();
     }, 30);
     return () => {
       window.clearTimeout(focusTimer);
@@ -107,21 +109,20 @@ export const IngestModal: React.FC<IngestModalProps> = ({
     }
   };
 
+  const trimmedUrl = urlValue.trim();
+  const validUrl = /^https?:\/\//i.test(trimmedUrl);
+  const selectionCount = selectedFiles.length + selectedFolders.length;
+  const ready = ingestType === 'url' ? validUrl : selectionCount > 0;
+  const destination = folder || 'Vault root';
+  const selectionSummary = ingestType === 'url'
+    ? 'Web link'
+    : `${selectedFiles.length} file${selectedFiles.length === 1 ? '' : 's'} · ${selectedFolders.length} folder${selectedFolders.length === 1 ? '' : 's'}`;
+
   const handleStartIngest = async () => {
+    if (!ready) return;
     if (ingestType === 'url') {
-      const trimmed = urlValue.trim();
-      if (!trimmed) {
-        await alert('Please enter a valid URL.', { title: 'Missing URL' });
-        return;
-      }
-      onIngest({ type: 'url', value: trimmed, method: ytMethod }, folder);
+      onIngest({ type: 'url', value: trimmedUrl, method: ytMethod }, folder);
     } else {
-      if (selectedFiles.length === 0 && selectedFolders.length === 0) {
-        await alert('Please select at least one file or folder to ingest.', {
-          title: 'Nothing selected',
-        });
-        return;
-      }
       onIngest(
         {
           type: 'files',
@@ -159,16 +160,16 @@ export const IngestModal: React.FC<IngestModalProps> = ({
         Import content from a web link, multiple local files, or a folder and its supported
         subfolder files.
       </p>
-      <div className="dialog-panel ingest-modal w-full max-w-xl bg-neutral-900 border border-neutral-800 rounded-xl shadow-2xl flex flex-col">
+      <div className="dialog-panel ingest-modal w-full max-w-2xl max-h-[calc(100dvh-2rem)] bg-[var(--color-base)] border border-[var(--color-border)] rounded-xl shadow-2xl flex flex-col">
         {/* Header */}
-        <div className="flex items-center justify-between px-6 py-4 border-b border-neutral-800">
-          <h2 id={titleId} className="text-base font-bold text-neutral-100 flex items-center gap-2">
-            <Play className="w-4.5 h-4.5 text-brand-400 fill-current" /> Import content
+        <div className="flex items-center justify-between gap-3 px-6 py-4 border-b border-[var(--color-border)] shrink-0">
+          <h2 id={titleId} className="text-[15px] font-bold text-[var(--color-text-hi)] flex items-center gap-2">
+            <Play className="w-4.5 h-4.5 text-[var(--ingest-active)] fill-current" /> Import content
           </h2>
           <button
             type="button"
             onClick={requestClose}
-            className="text-neutral-400 hover:text-neutral-200 hover:bg-neutral-800 p-1.5 rounded-lg transition-colors"
+            className="text-[var(--color-text-muted)] hover:text-[var(--color-text-hi)] hover:bg-[var(--color-surface)] p-1.5 rounded-lg transition-colors"
             aria-label="Close import dialog"
           >
             <X className="w-5 h-5" />
@@ -176,52 +177,65 @@ export const IngestModal: React.FC<IngestModalProps> = ({
         </div>
 
         {/* Content */}
-        <div className="p-6 space-y-5">
+        <div className="ingest-modal-body flex-1 min-h-0 overflow-y-auto overscroll-contain p-6 space-y-5">
           {/* Tab Selection */}
-          <div className="flex bg-neutral-950 border border-neutral-800/80 rounded-lg p-1 shrink-0">
+          <div role="tablist" aria-label="Import source" className="flex bg-[var(--color-surface)] border border-[var(--color-border)] rounded-lg p-1 shrink-0" onKeyDown={(event) => { if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return; event.preventDefault(); const next = ingestType === 'url' ? 'files' : 'url'; setIngestType(next); requestAnimationFrame(() => document.getElementById(`${titleId}-tab-${next}`)?.focus()); }}>
             <button
+              type="button"
+              role="tab"
+              id={`${titleId}-tab-url`}
+              aria-selected={ingestType === 'url'}
+              aria-controls={`${titleId}-panel-url`}
+              tabIndex={ingestType === 'url' ? 0 : -1}
               onClick={() => setIngestType('url')}
-              className={`flex-1 flex items-center justify-center gap-1.5 py-2 text-xs font-semibold rounded-md transition-all ${
+              className={`ingest-choice flex-1 min-w-0 flex items-center justify-center gap-1.5 py-2 text-xs font-semibold rounded-md transition-all ${
                 ingestType === 'url'
-                  ? 'bg-neutral-800 text-brand-400 shadow-sm'
-                  : 'text-neutral-400 hover:text-neutral-200'
+                  ? 'bg-[var(--color-surface)] text-[var(--ingest-active)] shadow-sm'
+                  : 'text-[var(--color-text-muted)] hover:text-[var(--color-text-hi)]'
               }`}
             >
               <Play className="w-4 h-4 text-rose-500 fill-current" /> YouTube / Web Link
             </button>
             <button
+              type="button"
+              role="tab"
+              id={`${titleId}-tab-files`}
+              aria-selected={ingestType === 'files'}
+              aria-controls={`${titleId}-panel-files`}
+              tabIndex={ingestType === 'files' ? 0 : -1}
               onClick={() => setIngestType('files')}
-              className={`flex-1 flex items-center justify-center gap-1.5 py-2 text-xs font-semibold rounded-md transition-all ${
+              className={`ingest-choice flex-1 min-w-0 flex items-center justify-center gap-1.5 py-2 text-xs font-semibold rounded-md transition-all ${
                 ingestType === 'files'
-                  ? 'bg-neutral-800 text-brand-400 shadow-sm'
-                  : 'text-neutral-400 hover:text-neutral-200'
+                  ? 'bg-[var(--color-surface)] text-[var(--ingest-active)] shadow-sm'
+                  : 'text-[var(--color-text-muted)] hover:text-[var(--color-text-hi)]'
               }`}
             >
               <File className="w-4 h-4 text-emerald-400" /> Files / Folder
             </button>
           </div>
 
-          {ingestType === 'url' ? (
-            <div className="space-y-3">
-              <div className="flex items-center justify-between">
-                <label className="text-xs font-medium text-neutral-400">YouTube URL</label>
-                <div className="flex bg-neutral-950 border border-neutral-800 rounded-lg p-1 gap-1">
+          <div id={`${titleId}-panel-url`} role="tabpanel" aria-labelledby={`${titleId}-tab-url`} hidden={ingestType !== 'url'} className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <label htmlFor={`${titleId}-url`} className="text-xs font-medium text-[var(--color-text-muted)]">YouTube URL</label>
+                <div role="group" aria-label="Transcript source" className="flex bg-[var(--color-surface)] border border-[var(--color-border)] rounded-lg p-1 gap-1">
                   <button
                     onClick={() => setYtMethod('yt-dlp')}
-                    className={`px-2 py-1 text-xs font-bold rounded transition-all ${
+                    aria-pressed={ytMethod === 'yt-dlp'}
+                    className={`ingest-choice px-2 py-1 text-xs font-bold rounded transition-all ${
                       ytMethod === 'yt-dlp'
-                        ? 'bg-neutral-800 text-brand-400'
-                        : 'text-neutral-500 hover:text-neutral-300'
+                        ? 'bg-[var(--color-surface)] text-[var(--ingest-active)]'
+                        : 'text-[var(--color-text-muted)] hover:text-[var(--color-text-hi)]'
                     }`}
                   >
                     Captions
                   </button>
                   <button
                     onClick={() => setYtMethod('whisper')}
-                    className={`px-2 py-1 text-xs font-bold rounded transition-all ${
+                    aria-pressed={ytMethod === 'whisper'}
+                    className={`ingest-choice px-2 py-1 text-xs font-bold rounded transition-all ${
                       ytMethod === 'whisper'
-                        ? 'bg-neutral-800 text-brand-400'
-                        : 'text-neutral-500 hover:text-neutral-300'
+                        ? 'bg-[var(--color-surface)] text-[var(--ingest-active)]'
+                        : 'text-[var(--color-text-muted)] hover:text-[var(--color-text-hi)]'
                     }`}
                   >
                     Whisper
@@ -230,22 +244,25 @@ export const IngestModal: React.FC<IngestModalProps> = ({
               </div>
               <input
                 ref={urlInputRef}
+                id={`${titleId}-url`}
                 type="text"
                 aria-label="YouTube URL"
                 value={urlValue}
                 onChange={(e) => setUrlValue(e.target.value)}
                 placeholder="https://www.youtube.com/watch?v=..."
-                className="w-full bg-neutral-950 border border-neutral-800 focus:border-brand-500 rounded-lg px-3 py-2 text-xs text-neutral-200 focus:outline-none"
+                className="w-full bg-[var(--color-surface)] border border-[var(--color-border)] focus:border-brand-500 rounded-lg px-3 py-2 text-xs text-[var(--color-text-hi)] focus:outline-none"
               />
-            </div>
-          ) : (
-            <div className="space-y-4">
+              {trimmedUrl && !validUrl && <p role="alert" className="text-xs text-rose-400">Enter a full http(s) URL.</p>}
+              {!trimmedUrl && <p className="text-xs text-[var(--color-text-muted)]">Paste a link to enable the review step.</p>}
+          </div>
+
+          <div id={`${titleId}-panel-files`} role="tabpanel" aria-labelledby={`${titleId}-tab-files`} hidden={ingestType !== 'files'} className="space-y-4">
               <div>
-                <div className="flex items-center justify-between gap-3">
-                  <label className="text-xs font-medium text-slate-400">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="text-xs font-medium text-slate-400">
                     Local files and folders
-                  </label>
-                  <div className="flex gap-2">
+                  </div>
+                  <div className="flex flex-wrap gap-2">
                     <button
                       type="button"
                       onClick={() => void handleBrowseFiles()}
@@ -275,7 +292,7 @@ export const IngestModal: React.FC<IngestModalProps> = ({
                       key={`folder:${path}`}
                       className="flex items-center gap-2 px-3 py-2 text-xs"
                     >
-                      <FolderOpen className="w-3.5 h-3.5 text-brand-400 shrink-0" />
+                      <FolderOpen className="w-3.5 h-3.5 text-[var(--ingest-active)] shrink-0" />
                       <span className="min-w-0 flex-1 truncate text-slate-200" title={path}>
                         {fileName(path)}
                         <span className="text-slate-500"> — folder</span>
@@ -330,9 +347,9 @@ export const IngestModal: React.FC<IngestModalProps> = ({
               )}
 
               {/* OCR Mode Selection */}
-              <div className="flex items-center justify-between pt-1">
-                <label className="text-xs font-medium text-neutral-400">OCR Parsing Mode</label>
-                <div className="flex bg-neutral-950 border border-neutral-800 rounded-lg p-1 gap-1">
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                <span id={`${titleId}-ocr-label`} className="text-xs font-medium text-[var(--color-text-muted)]">OCR Parsing Mode</span>
+                <div role="group" aria-labelledby={`${titleId}-ocr-label`} className="flex bg-[var(--color-surface)] border border-[var(--color-border)] rounded-lg p-1 gap-1">
                   {[
                     { label: 'Adaptive', value: 'A' },
                     { label: 'On', value: 'O' },
@@ -341,10 +358,11 @@ export const IngestModal: React.FC<IngestModalProps> = ({
                     <button
                       key={mode.value}
                       onClick={() => setOcrMode(mode.value as 'A' | 'O' | 'N')}
-                      className={`px-2 py-1 text-xs font-bold rounded transition-all ${
+                      aria-pressed={ocrMode === mode.value}
+                      className={`ingest-choice px-2 py-1 text-xs font-bold rounded transition-all ${
                         ocrMode === mode.value
-                          ? 'bg-neutral-800 text-brand-400'
-                          : 'text-neutral-500 hover:text-neutral-300'
+                          ? 'bg-[var(--color-surface)] text-[var(--ingest-active)]'
+                          : 'text-[var(--color-text-muted)] hover:text-[var(--color-text-hi)]'
                       }`}
                     >
                       {mode.label}
@@ -352,19 +370,18 @@ export const IngestModal: React.FC<IngestModalProps> = ({
                   ))}
                 </div>
               </div>
-            </div>
-          )}
+          </div>
 
           <FolderPicker folders={folders} value={folder} onChange={setFolder}/>
-          <div className="p-3 bg-neutral-950/50 border border-neutral-800 rounded-xl flex gap-2.5">
-            <AlertCircle className="w-4 h-4 text-brand-400 shrink-0 mt-0.5" />
-            <div className="text-xs text-neutral-400 leading-relaxed">
-              <span className="font-semibold text-neutral-300 block mb-0.5">
+          <div className="p-3 bg-[var(--color-surface)] border border-[var(--color-border)] rounded-xl flex gap-2.5">
+            <AlertCircle className="w-4 h-4 text-[var(--ingest-active)] shrink-0 mt-0.5" />
+            <div className="text-[11px] text-[var(--color-text-muted)] leading-relaxed">
+              <span className="font-semibold text-[var(--color-text-hi)] block mb-0.5 text-[11px]">
                 REVIEW BEFORE PUBLISHING
               </span>
               Every file is extracted into its own reviewable import. No notes are written
               until you confirm them. Intermediate metadata stays in the isolated{' '}
-              <code className="bg-neutral-900 text-brand-300 px-1 py-0.2 rounded font-mono">
+              <code className="bg-[var(--color-panel)] text-brand-300 px-1 py-0.2 rounded font-mono">
                 raw_service_files
               </code>{' '}
               directory.
@@ -373,21 +390,25 @@ export const IngestModal: React.FC<IngestModalProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="ingest-modal-footer px-6 py-4 border-t border-neutral-800 bg-neutral-950/30 flex justify-end gap-3 shrink-0">
+        <div className="ingest-modal-footer px-6 py-4 border-t border-[var(--color-border)] bg-[var(--color-surface)]/30 flex flex-wrap items-center justify-between gap-3 shrink-0">
+          <p className="min-w-0 flex-1 text-xs text-[var(--color-text-muted)] truncate" title={`${selectionSummary} → ${destination}`}>{selectionSummary} <span className="text-[var(--color-text-muted)]">→</span> {destination}</p>
+          <div className="flex flex-wrap justify-end gap-3">
           <button
             type="button"
             onClick={requestClose}
-            className="px-4 py-2 text-xs font-semibold text-neutral-400 hover:text-neutral-200 hover:bg-neutral-800 rounded-lg transition-colors"
+            className="px-4 py-2 text-xs font-semibold text-[var(--color-text-body)] hover:text-[var(--color-text-hi)] hover:bg-[var(--color-surface)] rounded-lg transition-colors"
           >
             Cancel
           </button>
           <button
             type="button"
             onClick={handleStartIngest}
-            className="px-4 py-2 bg-gradient-to-r from-brand-500 to-brand-600 hover:from-brand-400 hover:to-brand-500 text-white text-xs font-bold rounded-lg flex items-center gap-1.5 shadow-md shadow-brand-500/10 hover:shadow-brand-500/20 transition-all border border-brand-400/20"
+            disabled={!ready}
+            className="px-4 py-2 bg-gradient-to-r from-brand-500 to-brand-600 hover:from-brand-400 hover:to-brand-500 text-[color:var(--color-brand-600-contrast)] text-xs font-bold rounded-lg flex items-center gap-1.5 shadow-md shadow-brand-500/10 hover:shadow-brand-500/20 transition-all border border-brand-400/20 disabled:opacity-45 disabled:cursor-not-allowed"
           >
-            <Play className="w-3.5 h-3.5 fill-current" /> Start Ingestion
+            <Play className="w-3.5 h-3.5 fill-current" /> Review import
           </button>
+          </div>
         </div>
       </div>
     </dialog>

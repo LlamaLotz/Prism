@@ -427,6 +427,7 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
               overlayNodes={traceGlow?.overlayNodes ?? []}
               overlayEdges={traceGlow?.overlayEdges ?? []}
               projectTraceNode={projectTraceNode}
+              projectGraphIds={traceGlow?.projectGraphIds ?? []}
             />
           ) : null}
         />
@@ -456,6 +457,7 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
               overlayNodes={traceGlow?.overlayNodes ?? []}
               overlayEdges={traceGlow?.overlayEdges ?? []}
               projectTraceNode={projectTraceNode}
+              projectGraphIds={traceGlow?.projectGraphIds ?? []}
             />
           ) : null}
         />

@@ -101,12 +101,12 @@ const Field: React.FC<{ label: string; hint?: string; children: React.ReactNode 
   children,
 }) => (
   <div className="py-3.5 border-b border-slate-800/60 last:border-b-0">
-    <div className="settings-field-row flex items-center justify-between gap-6">
+    <div className="settings-field-row flex items-center justify-between gap-4">
       <div className="min-w-0">
         <div className="text-[13px] font-medium text-slate-300">{label}</div>
         {hint && <div className="text-xs text-slate-500 mt-0.5 leading-relaxed">{hint}</div>}
       </div>
-      <div className="shrink-0">{children}</div>
+      <div className="shrink-0 min-w-0 max-w-full">{children}</div>
     </div>
   </div>
 );
@@ -303,7 +303,7 @@ const AccentPicker: React.FC<{ value: string; onChange: (hex: string) => void }>
         <>
           {/* Click-away backdrop */}
           <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
-          <div className="gloss-dropdown-surface absolute left-0 bottom-full mb-2 z-50 w-72 p-3 space-y-3">
+          <div className="settings-palette-popover gloss-dropdown-surface absolute right-0 bottom-full mb-2 z-50 w-72 max-w-[calc(100vw-2rem)] p-3 space-y-3">
             {/* Format tabs */}
             <div className="flex items-center justify-between">
               <span className="text-xs uppercase text-slate-500 font-semibold">Format</span>
@@ -566,10 +566,12 @@ const NumberField: React.FC<{
   max?: number;
   step?: number;
   suffix?: string;
-}> = ({ value, onChange, min, max, step = 1, suffix }) => (
+  label?: string;
+}> = ({ value, onChange, min, max, step = 1, suffix, label }) => (
   <div className="flex items-center gap-1.5">
     <input
       type="number"
+      aria-label={label}
       value={Number.isFinite(value) ? value : 0}
       min={min}
       max={max}
@@ -618,7 +620,7 @@ const RangeField: React.FC<{
   return (
     <div className={`flex items-center gap-3 ${disabled ? 'opacity-50' : ''}`}>
       {themeStyle === 'gloss' ? (
-        <div className="settings-wake-slider w-48 min-w-0">
+        <div className="settings-wake-slider w-full max-w-48 min-w-0">
           <WakeSlider
             value={value}
             min={min}
@@ -749,9 +751,11 @@ const TextField: React.FC<{
   maxLength?: number;
   disabled?: boolean;
   className?: string;
-}> = ({ value, onChange, placeholder, type = 'text', mono, maxLength, disabled, className }) => (
+  ariaLabel?: string;
+}> = ({ value, onChange, placeholder, type = 'text', mono, maxLength, disabled, className, ariaLabel }) => (
   <input
     type={type}
+    aria-label={ariaLabel}
     value={value}
     onChange={(e) => onChange(e.target.value)}
     placeholder={placeholder}
@@ -1077,14 +1081,14 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             <X className="w-4 h-4" />
           </button>
         </div>
-        <nav className="flex-1 overflow-y-auto py-3 px-3 space-y-1">
+        <nav aria-label="Settings sections" className="flex-1 overflow-y-auto py-3 px-3 space-y-1">
           {SECTIONS.map((s) => (
             <button
               key={s.id}
               type="button"
               aria-current={section === s.id ? 'true' : undefined}
               onClick={() => setSection(s.id)}
-              className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-[13px] font-medium transition-colors text-left relative ${
+              className={`settings-section-nav-item w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-[13px] font-medium transition-colors text-left relative ${
                 section === s.id
                   ? 'bg-brand-500/10 text-slate-100 border border-brand-500/20'
                   : 'text-slate-300 hover:text-slate-200 hover:bg-slate-900 border border-transparent'
@@ -1101,8 +1105,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       </aside>
 
       {/* Main content */}
-      <div className="flex-1 flex flex-col min-w-0">
-        <div className="flex-1 overflow-y-auto">
+      <div className="flex-1 flex flex-col min-w-0 min-h-0">
+        <div className="flex-1 min-h-0 overflow-y-auto">
           <div className="max-w-3xl mx-auto px-8 py-8">
             {/* ------------------------- General ------------------------- */}
             {section === 'general' && (
@@ -1113,7 +1117,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
                 <div className="rounded-xl border border-slate-800 bg-slate-900/40 p-5">
                   <div className="space-y-1.5 mb-4">
-                    <label className="text-sm font-medium text-slate-300 flex items-center gap-2">
+                    <label htmlFor="settings-vault-path" className="text-sm font-medium text-slate-300 flex items-center gap-2">
                       <FolderOpen className="w-4 h-4 text-brand-400" /> Note Vault Folder
                     </label>
                     <div className="text-xs text-slate-500">
@@ -1123,7 +1127,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   </div>
                   <div className="flex gap-2">
                     <input
+                      id="settings-vault-path"
                       type="text"
+                      aria-label="Note vault folder"
                       value={draft.vaultPath}
                       onChange={(e) => patch('vaultPath', e.target.value)}
                       placeholder="/path/to/your/notes"
@@ -1205,7 +1211,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             )}
 
             {/* --------------------------- AI ---------------------------- */}
-            {section === 'ai' && <AIRoutingSettings draft={draft} setDraft={setDraft} />}
             {section === 'ai' && (
               <div>
                 <SectionTitle hint="Configure AI provider and model for the AI assistant sidebar panel.">
@@ -1271,6 +1276,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                         placeholder={field.placeholder}
                         mono
                         disabled={!aiProvider}
+                        ariaLabel={field.label}
                       />
                       {field.hint && (
                         <p className="text-xs text-slate-500 leading-relaxed">{field.hint}</p>
@@ -1288,6 +1294,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                         placeholder={aiProvider.keyPlaceholder}
                         mono
                         disabled={!aiProvider}
+                        ariaLabel={`${aiProvider.name} API key`}
                       />
                       {draft.omniRoute.apiKey.trim() &&
                         !isValidKeyForProvider(aiProvider, draft.omniRoute.apiKey) && (
@@ -1315,6 +1322,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                               patchNested('omniRoute', { ...draft.omniRoute, baseUrl: v })
                             }
                             placeholder={aiProvider.baseUrl}
+                            ariaLabel="API base URL"
                           />
                           <p className="text-xs text-slate-500 leading-relaxed">
                             Defaults to <code className="font-mono">{aiProvider.baseUrl}</code> —
@@ -1339,6 +1347,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                           }
                           placeholder="https://..."
                           disabled
+                          ariaLabel="API base URL"
                         />
                       )}
                     </div>
@@ -1350,6 +1359,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                         placeholder="gpt-4o"
                         mono
                         disabled={!aiProvider}
+                        ariaLabel="Model"
                       />
                       <p className="text-xs text-amber-500/90 leading-relaxed">
                         Model name must be 100% accurate — it is sent to the provider exactly as
@@ -1399,11 +1409,15 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                         }
                         rows={3}
                         disabled={!aiProvider}
+                        aria-label="User profile"
                         placeholder="e.g. I'm a PhD researcher in quantum computing who likes concise, technical answers."
-                        className="w-72 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-brand-500 resize-y disabled:opacity-50 disabled:cursor-not-allowed"
+                        className="w-full max-w-72 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-brand-500 resize-y disabled:opacity-50 disabled:cursor-not-allowed"
                       />
                     </Field>
                   </div>
+                </div>
+                <div className="mt-6">
+                  <AIRoutingSettings draft={draft} setDraft={setDraft} />
                 </div>
               </div>
             )}
@@ -1417,7 +1431,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 <div className="rounded-xl border border-slate-800 bg-slate-900/40 p-5">
                   {/* ---- Style Archetype Selector ---- */}
                   <div className="py-3.5 border-b border-slate-800/60">
-                    <div className="flex items-start justify-between gap-6">
+                    <div className="flex items-start justify-between gap-4">
                       <div className="min-w-0">
                         <div className="text-[13px] font-medium text-slate-300">Style Archetype</div>
                         <div className="text-xs text-slate-500 mt-0.5 leading-relaxed">
@@ -1448,17 +1462,17 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                                   themeStyle: opt.value,
                                 })
                               }
-                              className={`flex items-center gap-3 px-4 py-2.5 border-2 transition-all text-left ${
+                              className={`settings-archetype-option flex w-full max-w-[420px] items-start gap-3 px-4 py-2.5 border-2 transition-colors text-left ${
                                 active
                                   ? 'border-brand-500 bg-brand-500/10'
-                                  : 'border-slate-800 hover:border-slate-600 bg-transparent'
+                                  : 'border-[var(--color-border)] bg-[var(--color-panel)] hover:border-brand-400/60'
                               }`}
                             >
                               <div>
-                                <div className="text-[13px] font-medium text-slate-200">
+                                <div className="text-[13px] font-medium text-[var(--color-text-hi)]">
                                   {opt.label}
                                 </div>
-                                <div className="text-xs text-slate-500">{opt.sub}</div>
+                                <div className="text-xs text-[var(--color-text-muted)]">{opt.sub}</div>
                               </div>
                             </button>
                           );
@@ -1470,7 +1484,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   {/* ---- Glass Engine (Liquid Gloss only) ---- */}
                   {draft.appearance.themeStyle === 'gloss' && (
                     <div className="py-3.5 border-b border-slate-800/60">
-                      <div className="flex items-center justify-between gap-6">
+                      <div className="flex items-center justify-between gap-4">
                         <div className="min-w-0">
                           <div className="text-[13px] font-medium text-slate-300">Glass engine</div>
                           <div className="text-xs text-slate-500 mt-0.5 leading-relaxed">
@@ -1499,7 +1513,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
                   {/* ---- Color Scheme Selector ---- */}
                   <div className="py-3.5 border-b border-slate-800/60">
-                    <div className="flex items-center justify-between gap-6">
+                    <div className="flex items-center justify-between gap-4">
                       <div className="min-w-0">
                         <div className="text-[13px] font-medium text-slate-300">Color Scheme</div>
                         <div className="text-xs text-slate-500 mt-0.5 leading-relaxed">
@@ -1634,6 +1648,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   </Field>
                   <Field label="LinkHub default height">
                     <NumberField
+                      label="LinkHub default height"
                       value={draft.appearance.linkHubDefaultHeight}
                       onChange={(v) =>
                         patchNested('appearance', {
@@ -1751,7 +1766,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                           <div className="text-xs uppercase font-semibold tracking-wider text-slate-500 mb-1.5">
                             {group.label}
                           </div>
-                          <div className="grid grid-cols-4 gap-2">
+                          <div className="grid grid-cols-3 gap-2 sm:grid-cols-4">
                             {group.icons.map((opt) => {
                               const isActive = draft.appearance.appIcon === opt.id;
                               return (
@@ -1819,7 +1834,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       }
                       placeholder="e.g. Keep building · {date}"
                       maxLength={39}
-                      className="w-[340px]"
+                      className="w-full max-w-[340px]"
+                      ariaLabel="Sidebar status text"
                     />
                   </Field>
                 </div>
@@ -1835,6 +1851,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 <div className="rounded-xl border border-slate-800 bg-slate-900/40 p-5">
                   <Field label="Autosave debounce" hint="Pause after the last keystroke before a save is triggered.">
                     <NumberField
+                      label="Autosave debounce"
                       value={draft.editor.autosaveDebounceMs}
                       onChange={(v) => patchNested('editor', { ...draft.editor, autosaveDebounceMs: v })}
                       min={100}
@@ -1845,6 +1862,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   </Field>
                   <Field label="Full-render line threshold" hint="Notes above this many lines use windowed preview rendering.">
                     <NumberField
+                      label="Full-render line threshold"
                       value={draft.editor.fullRenderLineThreshold}
                       onChange={(v) =>
                         patchNested('editor', { ...draft.editor, fullRenderLineThreshold: v })
@@ -1857,6 +1875,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   </Field>
                   <Field label="Find-in-note debounce" hint="Delay between typing in the find box and rescanning the document.">
                     <NumberField
+                      label="Find-in-note debounce"
                       value={draft.editor.findDebounceMs}
                       onChange={(v) => patchNested('editor', { ...draft.editor, findDebounceMs: v })}
                       min={100}
@@ -1904,6 +1923,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   </Field>
                   <Field label="Embedding debounce" hint="Pause after a save before the note is re-embedded (debounced + coalesced).">
                     <NumberField
+                      label="Embedding debounce"
                       value={draft.linking.embedDebounceMs}
                       onChange={(v) => patchNested('linking', { ...draft.linking, embedDebounceMs: v })}
                       min={0}
@@ -1927,6 +1947,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     hint="ONNX intra-op thread cap (fastembed). Higher uses more CPU per inference; applied on next launch."
                   >
                     <NumberField
+                      label="Embedding threads"
                       value={draft.linking.embeddingThreads}
                       onChange={(v) =>
                         patchNested('linking', { ...draft.linking, embeddingThreads: v })
@@ -1938,6 +1959,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   </Field>
                   <Field label="Embedding batch size" hint="Notes embedded per inference pass during backfill.">
                     <NumberField
+                      label="Embedding batch size"
                       value={draft.linking.embeddingBatchSize}
                       onChange={(v) =>
                         patchNested('linking', { ...draft.linking, embeddingBatchSize: v })
@@ -1989,6 +2011,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     hint="Delete version-history rows older than this many days (0 = keep everything)."
                   >
                     <NumberField
+                      label="Version history retention"
                       value={draft.system.versionRetentionDays}
                       onChange={(v) => patchNested('system', { ...draft.system, versionRetentionDays: v })}
                       min={0}
@@ -2042,7 +2065,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       )}
 
                       {updateStatus.state === 'error' && (
-                        <div className="max-w-[260px] text-right text-xs leading-relaxed text-rose-400 break-words whitespace-pre-wrap">
+                        <div className="max-w-full text-right text-xs leading-relaxed text-rose-400 break-words whitespace-pre-wrap sm:max-w-[260px]">
                           {updateStatus.message}
                         </div>
                       )}
@@ -2056,7 +2079,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                           >
                             <RotateCw className="w-3.5 h-3.5" /> Install and restart
                           </button>
-                          <div className="max-w-[260px] text-right text-xs leading-relaxed text-slate-500 whitespace-pre-wrap">
+                          <div className="max-w-full text-right text-xs leading-relaxed text-slate-500 whitespace-pre-wrap sm:max-w-[260px]">
                             {updateNotes(updateStatus.update)}
                           </div>
                         </div>
@@ -2093,12 +2116,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
         {saveError && <div role="alert" className="shrink-0 px-8 py-3 text-sm text-amber-300 bg-slate-950">{saveError}</div>}
         {/* Footer */}
-        <div className="shrink-0 px-8 py-4 border-t border-slate-900 bg-slate-950/60 flex items-center justify-between">
-          <div className="text-xs text-slate-600 flex items-center gap-1.5">
+        <div className="settings-savebar shrink-0 px-8 py-4 border-t border-slate-900 bg-slate-950/60 flex items-center justify-between">
+          <div className="settings-savebar-hint text-xs text-slate-600 flex items-center gap-1.5">
             <RotateCw className="w-3 h-3" />
             Some changes (embedding threads) apply on the next launch.
           </div>
-          <div className="flex gap-2 items-center">
+          <div className="settings-savebar-actions flex gap-2 items-center">
             <button
               onClick={requestClose}
               className="gloss-text-button px-4 py-2 text-sm font-medium text-slate-300 hover:text-slate-100 hover:bg-slate-800 rounded-lg transition-colors"
@@ -2107,14 +2130,14 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             </button>
             <button
               onClick={handleApplyAndClose}
-              className="gloss-text-button px-3 py-2 text-xs font-medium text-slate-300 hover:text-[var(--color-text-hi)] hover:bg-slate-800 border border-slate-800 rounded-lg transition-colors"
+              className="gloss-text-button whitespace-nowrap px-3 py-2 text-xs font-medium text-slate-300 hover:text-[var(--color-text-hi)] hover:bg-slate-800 border border-slate-800 rounded-lg transition-colors"
               title="Apply changes and close settings"
             >
               Apply & Close
             </button>
             <button
               onClick={handleSave}
-              className={`gloss-text-button px-4 py-2 bg-gradient-to-r from-brand-500 to-brand-600 hover:from-brand-400 hover:to-brand-500 text-[color:var(--color-brand-600-contrast)] text-sm font-medium rounded-lg flex items-center gap-1.5 shadow-md shadow-brand-500/10 hover:shadow-brand-500/20 transition-all border border-brand-400/20 ${
+              className={`gloss-text-button whitespace-nowrap px-4 py-2 bg-gradient-to-r from-brand-500 to-brand-600 hover:from-brand-400 hover:to-brand-500 text-[color:var(--color-brand-600-contrast)] text-sm font-medium rounded-lg flex items-center gap-1.5 shadow-md shadow-brand-500/10 hover:shadow-brand-500/20 transition-all border border-brand-400/20 ${
                 justSaved ? 'from-emerald-500 to-emerald-600 hover:from-emerald-400 hover:to-emerald-500' : ''
               }`}
             >
@@ -2185,7 +2208,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             aria-labelledby="settings-unsaved-title"
             aria-describedby="settings-unsaved-message"
             data-closing={unsavedClosing}
-            className="settings-unsaved-dialog w-80 border rounded-xl p-5 shadow-2xl"
+            className="settings-unsaved-dialog w-80 max-w-[calc(100vw-2rem)] border rounded-xl p-5 shadow-2xl"
           >
             <h3 id="settings-unsaved-title" className="settings-unsaved-title text-sm font-semibold mb-1.5">Unsaved changes</h3>
             <p id="settings-unsaved-message" className="settings-unsaved-message text-xs leading-relaxed mb-4">

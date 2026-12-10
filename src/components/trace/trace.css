@@ -530,38 +530,6 @@
 }
 
 /* Compact trace in the AI sidebar --------------------------------------- */
-.trace-compact-trigger {
-  display: flex;
-  flex: none;
-  align-items: center;
-  gap: 7px;
-  width: calc(100% - 20px);
-  min-height: 30px;
-  margin: 8px 10px 2px;
-  padding: 0 9px;
-  border: 1px dashed color-mix(in srgb, var(--nb-border, var(--color-border)) 78%, transparent);
-  border-radius: var(--nb-radius-sm, 6px);
-  background: transparent;
-  color: var(--nb-secondary, var(--color-text-muted));
-  font-family: inherit;
-  font-size: 11px;
-  font-weight: 500;
-  text-align: left;
-}
-
-.trace-compact-trigger:hover {
-  color: var(--nb-text, var(--color-text-hi));
-  border-color: var(--nb-focus, var(--color-brand-400));
-}
-
-.trace-compact-trigger__hint {
-  margin-left: auto;
-  font-family: var(--font-mono);
-  font-size: 8.5px;
-  letter-spacing: 0.06em;
-  opacity: 0.6;
-}
-
 .trace-compact {
   flex: none;
   margin: 8px 10px 4px;
@@ -799,4 +767,56 @@
   stroke-width: 1.2;
   stroke-dasharray: 2 3;
   opacity: 0.7;
+}
+
+.trace-node.is-fallback .trace-node__dot {
+  stroke-dasharray: 2 3;
+  opacity: 0.9;
+}
+
+.trace-node.is-fallback .trace-node__label {
+  opacity: 0.8;
+}
+
+/* Real-node score emphasis ------------------------------------------------ */
+.trace-node-halo {
+  stroke: var(--color-brand-400);
+  stroke-width: 1;
+  opacity: 0.45;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: trace-node-halo-pulse 2.6s ease-out infinite;
+}
+
+.trace-node-halo.is-selected {
+  stroke: var(--color-brand-500);
+  stroke-width: 1.6;
+  opacity: 0.7;
+  animation-duration: 1.9s;
+}
+
+.trace-node-halo.is-pending {
+  stroke: #fbbf24;
+}
+
+.links line.trace-selected-path {
+  animation: trace-link-breathe 2.8s ease-in-out infinite;
+}
+
+@keyframes trace-node-halo-pulse {
+  0% { opacity: 0.5; transform: scale(0.94); }
+  70% { opacity: 0; transform: scale(1.32); }
+  100% { opacity: 0; transform: scale(1.32); }
+}
+
+@keyframes trace-link-breathe {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.72; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .trace-node-halo,
+  .links line.trace-selected-path {
+    animation: none;
+  }
 }
