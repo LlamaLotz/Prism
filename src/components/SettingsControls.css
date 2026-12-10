@@ -108,3 +108,59 @@
 .settings-page-overlay .settings-field-row:has(.settings-jelly-radio) > :last-child {
   max-width: 100%;
 }
+
+/* ---- Page composition ------------------------------------------------ */
+
+.settings-page-overlay button.settings-archetype-option {
+  border-radius: 10px !important;
+  text-align: left;
+}
+
+.theme-industrial .settings-page-overlay button.settings-archetype-option {
+  border-radius: 0 !important;
+}
+
+.settings-savebar {
+  gap: 16px;
+}
+
+.settings-savebar-actions {
+  flex: none;
+}
+
+.settings-savebar-actions > button {
+  flex: none;
+  white-space: nowrap;
+}
+
+@media (max-width: 1100px) {
+  .settings-savebar {
+    justify-content: flex-end;
+  }
+  .settings-savebar-hint {
+    display: none;
+  }
+}
+
+/* Settings cards and rows must survive both modes. The historical slate
+   utilities invert in light Gloss, which made cards and hairlines disappear. */
+.settings-page-overlay [class~='bg-slate-900/40'] {
+  background: color-mix(in srgb, var(--color-panel) 82%, transparent);
+}
+
+.settings-page-overlay [class~='border-slate-800'],
+.settings-page-overlay [class~='border-slate-900'] {
+  border-color: var(--color-border) !important;
+}
+
+.settings-page-overlay .settings-section-nav-item {
+  border-radius: 8px !important;
+}
+
+.theme-industrial .settings-page-overlay .settings-section-nav-item {
+  border-radius: 0 !important;
+}
+
+.settings-page-overlay nav {
+  border-color: var(--color-border) !important;
+}
