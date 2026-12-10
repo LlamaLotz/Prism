@@ -79,7 +79,9 @@ gitignored build inputs with the main checkout instead of duplicating them:
 | `src-tauri/src/ingest/target` | `../Prism/src-tauri/src/ingest/target` |
 
 Because all three are gitignored, the links keep the test worktree clean, so
-the `require_clean` guards still work. If `package-lock.json` on `test` differs
+the `require_clean` guards still work. The Cargo target patterns deliberately
+have no trailing slash (`/target`, not `/target/`) so a symlink to the
+directory is ignored too. If `package-lock.json` on `test` differs
 from `main` (a lane changed dependencies), `dev-setup` runs `npm ci` in the
 test worktree instead of linking, and stamps the installed lock hash.
 

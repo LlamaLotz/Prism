@@ -20,7 +20,7 @@ myapp.key.pub
 .vite/
 
 # Native ingestion build and downloaded runtime payloads.
-src-tauri/src/ingest/target/
+src-tauri/src/ingest/target
 src-tauri/ingest-runtime/
 
 # Windows Mark-of-the-Web alternate data stream artifacts.
