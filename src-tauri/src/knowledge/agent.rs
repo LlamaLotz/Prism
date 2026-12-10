@@ -11,7 +11,7 @@
 
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -820,6 +820,17 @@ fn search_vault_blocking(
     Ok(serde_json::json!({ "items": page_items, "degraded": degraded, "nextOffset": next }))
 }
 
+fn trace_note_meta(conn: &rusqlite::Connection, vault: &str, id: &str) -> Option<(String, String)> {
+    conn.query_row(
+        "SELECT path, title FROM knowledge_notes WHERE id=?1 AND vault_id=?2 AND deleted=0",
+        params![id, vault],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
 fn get_related_blocking(
     app: tauri::AppHandle,
     note_ref: String,
@@ -892,11 +903,21 @@ fn get_related_blocking(
     } else {
         super::search::relations(&conn, &scope.vault_id, &q)?
     };
-    let items: Vec<_> = relations.into_iter().map(|r| serde_json::json!({
-        "source": r.source, "target": r.target, "relationType": r.relation_type,
-        "sourceBlock": r.source_block, "targetBlock": r.target_block, "targetAnchor": r.target_anchor,
-        "timestamp": r.timestamp, "confidence": r.confidence, "origin": r.origin
-    })).collect();
+    let items: Vec<_> = relations.into_iter().map(|r| {
+        let source_meta = trace_note_meta(&conn, &scope.vault_id, &r.source);
+        let target_meta = trace_note_meta(&conn, &scope.vault_id, &r.target);
+        serde_json::json!({
+            "source": r.source,
+            "sourcePath": source_meta.as_ref().map(|m| m.0.clone()),
+            "sourceTitle": source_meta.as_ref().map(|m| m.1.clone()),
+            "target": r.target,
+            "targetPath": target_meta.as_ref().map(|m| m.0.clone()),
+            "targetTitle": target_meta.as_ref().map(|m| m.1.clone()),
+            "relationType": r.relation_type,
+            "sourceBlock": r.source_block, "targetBlock": r.target_block, "targetAnchor": r.target_anchor,
+            "timestamp": r.timestamp, "confidence": r.confidence, "origin": r.origin
+        })
+    }).collect();
     Ok(serde_json::json!(items))
 }
 
@@ -1547,30 +1568,57 @@ fn emit_tool_related_event(
     result: &serde_json::Value,
 ) {
     let items = result.as_array().cloned().unwrap_or_default();
-    let edges: Vec<TraceEdge> = items
-        .iter()
-        .take(trace::MAX_TRACE_NODES)
-        .filter_map(|item| {
-            let source = item.get("source")?.as_str()?;
-            let target = item.get("target")?.as_str()?;
-            let kind = item
-                .get("relationType")
+    let mut nodes: Vec<TraceNode> = Vec::new();
+    let mut edges: Vec<TraceEdge> = Vec::new();
+    let mut seen = HashSet::new();
+    for item in items.iter().take(trace::MAX_TRACE_NODES) {
+        let Some(source) = item.get("sourcePath").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(target) = item.get("targetPath").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let raw_kind = item
+            .get("relationType")
+            .and_then(|v| v.as_str())
+            .unwrap_or("related");
+        let kind = match raw_kind {
+            "semantic" => "semantic",
+            "tag" => "tag",
+            "folder" => "folder",
+            _ => "explicit",
+        };
+        let score = item
+            .get("confidence")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32);
+        edges.push(trace::edge(source, target, kind, score));
+        for (id, title_key) in [(source, "sourceTitle"), (target, "targetTitle")] {
+            if nodes.len() >= trace::MAX_TRACE_NODES {
+                break;
+            }
+            if !seen.insert(id.to_string()) {
+                continue;
+            }
+            let title = item
+                .get(title_key)
                 .and_then(|v| v.as_str())
-                .unwrap_or("related");
-            let score = item
-                .get("confidence")
-                .and_then(|v| v.as_f64())
-                .map(|v| v as f32);
-            Some(trace::edge(source, target, kind, score))
-        })
-        .collect();
+                .unwrap_or_else(|| {
+                    Path::new(id)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(id)
+                });
+            nodes.push(trace::note_node(id, title, None, kind));
+        }
+    }
     let counts = BTreeMap::from([("tool".to_string(), items.len())]);
     trace::emit_step(
         trace,
         "tool_related",
         "note",
         anchor.clone(),
-        vec![],
+        nodes,
         edges,
         None,
         Some(counts),
