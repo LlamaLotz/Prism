@@ -1070,6 +1070,43 @@ def sanitize_filename(name: str) -> str:
     return name
 
 
+def sanitize_web_markdown(content: str) -> str:
+    """Mirror Rust web link hygiene for Crawl4AI Markdown.
+
+    Crawl4AI can preserve Wikipedia-style citation anchors as
+    ``[[label]](url)``. Obsidian would read those as broken wikilinks, so
+    rewrite them to plain citation text (``[label]``) or an ordinary Markdown
+    link (``[label](url)``). URLs using scripting/data schemes are rejected
+    and reduced to citation text. Ordinary Markdown links are left untouched.
+    """
+    if not content:
+        return content
+
+    unsafe_schemes = ("javascript:", "data:", "vbscript:")
+
+    def _is_unsafe_url(url: str) -> bool:
+        # Ignore whitespace/control characters so ``java\nscript:`` cannot
+        # slip past the scheme check.
+        normalized = re.sub(r"[\s\x00-\x1f]+", "", url).lower()
+        return normalized.startswith(unsafe_schemes)
+
+    def _replace_citation(match: "re.Match[str]") -> str:
+        label = re.sub(r"[\[\]]", "", match.group(1)).strip()
+        url = match.group(2).strip()
+        if "|" in label:
+            label = label.split("|", 1)[1].strip()
+        citation = f"[{label}]" if label else "[citation]"
+        if not url or _is_unsafe_url(url):
+            return citation
+        return f"{citation}({url})"
+
+    return re.sub(
+        r"\[\[([^\[\]\n]*?)\]\]\(((?:[^()\s]|\([^()\s]*\))+)\)",
+        _replace_citation,
+        content,
+    )
+
+
 def clean_vtt_text(vtt_text: str) -> str:
     """Cleans VTT/SRT/TTML caption files by removing timestamps, tags, and metadata."""
     if not vtt_text:
@@ -1208,6 +1245,10 @@ def process_web_url(url: str, item_raw_folder: Path, main_extractions_folder: Pa
 
         if not content or not content.strip():
             raise ValueError("Crawl4AI returned empty content.")
+
+        # Sanitize once so both the raw copy and the final note are free of
+        # wikilink-style citation anchors and unsafe URL schemes.
+        content = sanitize_web_markdown(content)
 
         raw_out_file = item_raw_folder / "crawl4ai_raw.md"
         safe_write_file(raw_out_file, f"# Raw Web Crawl: {url}\n\n{content}")
