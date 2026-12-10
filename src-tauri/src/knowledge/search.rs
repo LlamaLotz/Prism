@@ -243,6 +243,42 @@ pub async fn search_knowledge(
         } else {
             fuse(lex, sem)
         };
+        {
+            let nodes: Vec<TraceNode> = items
+                .iter()
+                .take(trace::MAX_TRACE_NODES)
+                .map(|h| {
+                    let reason = if h.semantic.is_some() {
+                        "semantic"
+                    } else {
+                        "lexical"
+                    };
+                    trace::note_node(
+                        &h.path,
+                        &h.title,
+                        h.semantic.or(Some(h.score as f32)),
+                        reason,
+                    )
+                })
+                .collect();
+            let counts = BTreeMap::from([
+                ("candidates".to_string(), items.len()),
+                ("ranked".to_string(), nodes.len()),
+            ]);
+            trace::emit_step(
+                &mut trace,
+                "rank",
+                "note",
+                query_anchor.clone(),
+                nodes,
+                vec![],
+                None,
+                Some(counts),
+                Some("Ranking evidence"),
+                false,
+                None,
+            );
+        }
         let start = query.offset.min(1000);
         let limit = if query.limit == 0 {
             50
