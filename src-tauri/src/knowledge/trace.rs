@@ -312,5 +312,43 @@ mod tests {
         assert_eq!(node.id, "/v/book.md#p42-abc");
         assert_eq!(node.parent_id.as_deref(), Some("/v/book.md"));
         assert_eq!(node.kind, "block");
+        let value = serde_json::to_value(&node).unwrap();
+        assert_eq!(value["notePath"], "/v/book.md");
+        assert_eq!(value["blockId"], "p42-abc");
+        assert_eq!(value["parentId"], "/v/book.md");
+        assert_eq!(value["headingPath"][0], "Chapter 3");
+    }
+
+    #[test]
+    fn event_serializes_contract_camel_case_and_null_anchor() {
+        let mut trace = Some(TraceRecorder::new("trace-json", None));
+        emit_step(
+            &mut trace,
+            "query",
+            "note",
+            None,
+            vec![note_node("/v/a.md", "A", None, "query")],
+            vec![edge("/v/a.md", "/v/b.md", "semantic", Some(0.8))],
+            None,
+            Some(BTreeMap::from([("lexical".to_string(), 1)])),
+            Some("Reading context"),
+            false,
+            None,
+        );
+        let recorder = trace.expect("trace enabled");
+        let value = serde_json::to_value(&recorder.events()[0]).unwrap();
+        assert_eq!(value["version"], 1);
+        assert_eq!(value["traceId"], "trace-json");
+        assert_eq!(value["seq"], 0);
+        assert_eq!(value["phase"], "query");
+        assert_eq!(value["level"], "note");
+        assert_eq!(value["queryAnchor"], serde_json::Value::Null);
+        assert_eq!(value["nodes"][0]["kind"], "note");
+        assert_eq!(value["nodes"][0]["id"], "/v/a.md");
+        assert_eq!(value["edges"][0]["kind"], "semantic");
+        let score = value["edges"][0]["score"].as_f64().expect("edge score");
+        assert!((score - 0.8).abs() < 1e-6, "edge score {score}");
+        assert_eq!(value["counts"]["lexical"], 1);
+        assert_eq!(value["done"], false);
     }
 }
