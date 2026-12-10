@@ -140,3 +140,46 @@ test.describe('retrieval trace live integration', () => {
     expect(errors).toEqual([]);
   });
 });
+
+test('weights real 2D node radius by trace score', async ({ page }) => {
+  test.setTimeout(90000);
+  const errors = await boot(page, '?theme=industrial&mode=dark&view=graph');
+
+  const start = async (score: number) => {
+    await page.evaluate(async (value) => {
+      const { traceRuntime } = await import('/src/services/traceRuntime.ts');
+      const id = traceRuntime.begin('chat');
+      const base = { version: 1 as const, traceId: id, level: 'note' as const, queryAnchor: '/vault/Loose.md' };
+      traceRuntime.ingest({
+        ...base, seq: 0, phase: 'query', atMs: 0, done: false,
+        nodes: [{ id: `query:${id}`, kind: 'query', title: 'Score test' }],
+      });
+      traceRuntime.ingest({
+        ...base, seq: 1, phase: 'semantic', atMs: 300, done: true,
+        nodes: [{ id: '/vault/Loose.md', kind: 'note', title: 'Loose', notePath: '/vault/Loose.md', score: value, reason: 'semantic' }],
+        summary: 'Matching meaning',
+      });
+    }, score);
+    await expect(page.locator('.graph-container g.trace-visited').filter({ hasText: 'Loose' }).first()).toBeVisible({ timeout: 5000 });
+    await expect(page.locator('.trace-node-halo').first()).toBeVisible();
+  };
+
+  const radius = async () => Number(await page
+    .locator('.graph-container g.trace-visited')
+    .filter({ hasText: 'Loose' })
+    .first()
+    .locator('circle.node-circle')
+    .getAttribute('r'));
+
+  await start(0.95);
+  const high = await radius();
+
+  await page.evaluate(async () => {
+    const { traceRuntime } = await import('/src/services/traceRuntime.ts');
+    traceRuntime.clear();
+  });
+  await start(0.1);
+  await expect.poll(radius, { timeout: 5000 }).toBeLessThan(high);
+
+  expect(errors).toEqual([]);
+});

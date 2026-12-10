@@ -559,7 +559,32 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
 
   const projectTraceNode = useCallback((id: string) => {
     const graph = graphRef.current;
-    if (!graph || typeof graph.graph2ScreenCoords !== 'function') return null;
+    if (!graph) return null;
+
+    // Prefer the rendered mesh so a block satellite follows the actual parent
+    // mark through camera orbit and layout motion, not a stale data position.
+    const mesh = nodeMeshesRef.current.get(id);
+    if (mesh) {
+      try {
+        const camera = graph.camera?.();
+        const renderer = graph.renderer?.();
+        if (camera && renderer) {
+          const size = renderer.getSize(new THREE.Vector2());
+          if (!size.x || !size.y) throw new Error('renderer not sized');
+          const world = new THREE.Vector3();
+          mesh.getWorldPosition(world);
+          world.project(camera);
+          return {
+            x: (world.x + 1) / 2 * size.x,
+            y: (-world.y + 1) / 2 * size.y,
+          };
+        }
+      } catch {
+        // Fall through to the data-position projection.
+      }
+    }
+
+    if (typeof graph.graph2ScreenCoords !== 'function') return null;
     const data = typeof graph.graphData === 'function' ? graph.graphData() : stableData;
     const node = (data?.nodes ?? stableData.nodes).find((candidate: any) => String(candidate.id) === id);
     if (!node || !Number.isFinite(node.x) || !Number.isFinite(node.y)) return null;
@@ -593,13 +618,28 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
         if (label) { label.material.opacity = 1; label.material.transparent = false; }
         continue;
       }
-      const scale = state.selected ? base * 1.35 : state.visited ? base * 1.12 : state.pruned ? base * 0.88 : base;
+      const score = Math.max(0, Math.min(1, state.score ?? 0));
+      const scale = state.pruned
+        ? base * (0.88 - score * 0.05)
+        : state.selected
+          ? base * (1.25 + score * 0.25)
+          : state.visited
+            ? base * (1.02 + score * 0.22)
+            : base;
       mesh.scale.set(scale, scale, scale);
       material.opacity = state.pruned ? 0.18 : 1;
       material.transparent = state.pruned;
       const emissive = state.pending ? '#fbbf24' : state.selected || state.visited ? configuredNodeColor : '#000000';
       material.emissive?.set(emissive);
-      material.emissiveIntensity = state.pruned ? 0 : state.selected ? 0.65 : state.visited ? 0.3 : state.pending ? 0.5 : 0;
+      material.emissiveIntensity = state.pruned
+        ? 0
+        : state.selected
+          ? 0.4 + score * 0.4
+          : state.visited
+            ? 0.1 + score * 0.32
+            : state.pending
+              ? 0.4 + score * 0.2
+              : 0;
       if (label) {
         label.material.opacity = state.pruned ? 0.2 : 1;
         label.material.transparent = state.pruned;

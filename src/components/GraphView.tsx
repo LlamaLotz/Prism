@@ -50,6 +50,9 @@ const TOPIC_COLOR = '#2dd4bf';
 const TOPIC_HOVER = '#5eead4';
 const TOPIC_LINK_COLOR = 'rgba(45, 212, 191, 0.4)';
 
+const nodeBaseRadius = (node: any): number =>
+  Math.max(7, Math.min(20, (node.linksCount || 1) * 1.8 + 6));
+
 /** Re-derives the node palette from a user-picked base color. */
 export function setGraphPalette(nodeColor: string): void {
   const base = /^#[0-9a-f]{6}$/i.test(nodeColor) ? nodeColor.toLowerCase() : '#38BDF8';
@@ -914,6 +917,39 @@ export const GraphView: React.FC<GraphViewProps> = ({
         .classed('trace-selected', (d: any) => !!traceGlow?.nodes.get(d.id)?.selected)
         .classed('trace-pruned', (d: any) => !!traceGlow?.nodes.get(d.id)?.pruned)
         .classed('trace-pending', (d: any) => !!traceGlow?.nodes.get(d.id)?.pending);
+
+      // Score changes the real mark's weight, not a second mark: a high-scored
+      // visited note grows and gets a stronger halo; pruned notes shrink.
+      nodeSel.each(function (this: SVGGElement, d: any) {
+        const group = d3.select(this);
+        const state = traceGlow?.nodes.get(d.id);
+        const score = Math.max(0, Math.min(1, state?.score ?? 0));
+        const base = nodeBaseRadius(d);
+        const radius = !state
+          ? base
+          : state.pruned
+            ? base * (0.9 - score * 0.05)
+            : state.selected
+              ? base * (1.26 + score * 0.22)
+              : base * (1.03 + score * 0.2);
+        group.select('circle.node-circle').attr('r', radius);
+        let halo = group.select<SVGCircleElement>('circle.trace-node-halo');
+        if (state && !state.pruned) {
+          if (halo.empty()) {
+            halo = group
+              .insert('circle', 'circle.node-circle')
+              .attr('class', 'trace-node-halo')
+              .attr('fill', 'none')
+              .attr('pointer-events', 'none') as any;
+          }
+          halo
+            .attr('r', radius + 4 + score * 6)
+            .classed('is-selected', state.selected)
+            .classed('is-pending', state.pending);
+        } else {
+          halo.remove();
+        }
+      });
     }
     const linkSel = linkSelectionRef.current;
     if (linkSel) {
