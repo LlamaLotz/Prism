@@ -251,7 +251,9 @@
 
 .prism-toolbar-item.is-pressed {
   background: var(--color-brand-500);
-  color: var(--color-brand-contrast);
+  /* Accent ink is set at runtime; keep a dark fallback for harnesses and the
+     first paint so the label never inherits a low-contrast theme color. */
+  color: var(--color-brand-contrast, #0f172a);
 }
 
 .prism-progress {

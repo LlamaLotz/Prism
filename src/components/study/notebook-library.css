@@ -52,18 +52,20 @@
   display: flex;
   gap: 6px;
 }
-html .study-workspace .notebook-library__controls > div > button {
+/* The shared toolbar wraps its buttons in .prism-toolbar-group; target the
+   item class so the notebook palette still owns these controls. */
+html .study-workspace .notebook-library__controls button.prism-toolbar-item {
   color: var(--nb-text);
   background: var(--nb-card);
   border: 1px solid var(--nb-border);
   border-radius: var(--nb-radius-sm) !important;
 }
-html .study-workspace .notebook-library__controls > div > button:hover {
+html .study-workspace .notebook-library__controls button.prism-toolbar-item:hover {
   border-color: var(--nb-focus);
 }
 /* Pressed = selected segment. The tint and border carry the state; the label
    keeps full contrast (never dimmed or re-coloured to dark ink). */
-html .study-workspace .notebook-library__controls > div > button[aria-pressed='true'] {
+html .study-workspace .notebook-library__controls button.prism-toolbar-item[aria-pressed='true'] {
   background: var(--nb-selection) !important;
   border-color: var(--nb-focus) !important;
   color: var(--nb-text) !important;
