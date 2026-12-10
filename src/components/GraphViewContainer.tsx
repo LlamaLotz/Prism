@@ -29,6 +29,8 @@ interface GraphViewContainerProps {
   onSelectTopic?:(tag:string)=>void;
   activeNote: NoteFile | null;
   onSelectNoteByTitle: (title: string) => void;
+  /** Close the graph pane when the workspace is split. */
+  onClose?: () => void;
   backgroundPattern: 'grid' | 'mesh' | 'solid';
   defaultGraphMode: '2d' | '3d';
   persistNodePositions: boolean;
@@ -127,6 +129,7 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
   graphData, notes=[], folders=[], onSelectFolder, onSelectTopic,
   activeNote,
   onSelectNoteByTitle,
+  onClose,
   backgroundPattern = 'grid',
   defaultGraphMode = '2d',
   persistNodePositions = true,
@@ -410,6 +413,7 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
           activeNote={activeNote}
           onSelectNoteByTitle={select}
           toolbarExtra={toggle}
+          onClose={onClose}
           backgroundPattern={backgroundPattern}
           persistNodePositions={persistNodePositions}
           themeMode={themeMode}
@@ -437,6 +441,7 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
           activeNote={activeNote}
           onSelectNoteByTitle={select}
           toolbarExtra={toggle}
+          onClose={onClose}
           backgroundPattern={backgroundPattern}
           autoRotateOnLoad={autoRotateOnLoad}
           autoRotateSpeed={autoRotateSpeed}

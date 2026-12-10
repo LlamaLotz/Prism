@@ -3,7 +3,7 @@ import ForceGraph3D from 'react-force-graph-3d';
 import * as THREE from 'three';
 import { GraphNode, GraphLink, NoteFile } from '../types';
 import { focusColor, type GraphFocus } from '../services/graphFocus';
-import { Network, Home, Orbit } from 'lucide-react';
+import { Network, Home, Orbit, X } from 'lucide-react';
 import { mixHex, hexToRgba } from '../utils/accentColor';
 import { usePrefersReducedMotion } from '../utils/usePrefersReducedMotion';
 import type { TraceGlow } from '../services/traceGlow';
@@ -13,6 +13,8 @@ interface GraphView3DProps {
   activeNote: NoteFile | null;
   onSelectNoteByTitle: (title: string) => void;
   toolbarExtra?: React.ReactNode;
+  /** Close the graph pane when the workspace is split. */
+  onClose?: () => void;
   backgroundPattern?: 'grid' | 'mesh' | 'solid';
   autoRotateOnLoad?: boolean;
   autoRotateSpeed?: number;
@@ -86,6 +88,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   activeNote,
   onSelectNoteByTitle,
   toolbarExtra,
+  onClose,
   backgroundPattern = 'grid',
   autoRotateOnLoad = false,
   autoRotateSpeed = 0.67,
@@ -986,6 +989,12 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
             className="graph-icon-btn p-1.5 rounded-md bg-slate-900/60 border border-slate-800/80 text-slate-400 hover:text-brand-400 hover:border-brand-500/50 transition-colors flex items-center gap-1">
             <Home className="w-3.5 h-3.5" />
           </button>
+          {onClose && (
+            <button type="button" onClick={onClose} title="Close graph pane" aria-label="Close graph pane"
+              className="graph-icon-btn graph-pane-close p-1.5 rounded-md bg-slate-900/60 border border-slate-800/80 text-slate-400 hover:text-brand-400 hover:border-brand-500/50 transition-colors flex items-center gap-1">
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
       </div>
       <div ref={containerRef} className="graph-canvas flex-1 overflow-hidden relative bg-[var(--color-base)]" title="Drag to rotate • Scroll to zoom • Right-drag to pan" onPointerLeave={handlePointerLeave}>

@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef } from 'react';
 import * as d3 from 'd3';
 import { NoteFile, GraphNode, GraphLink } from '../types';
 import { focusColor, type GraphFocus } from '../services/graphFocus';
-import { Network, Home, RotateCw } from 'lucide-react';
+import { Network, Home, RotateCw, X } from 'lucide-react';
 import { mixHex, hexToRgba } from '../utils/accentColor';
 import { usePrefersReducedMotion } from '../utils/usePrefersReducedMotion';
 import type { TraceGlow } from '../services/traceGlow';
@@ -70,6 +70,8 @@ interface GraphViewProps {
   onSelectNoteByTitle: (title: string) => void;
   /** Extra toolbar controls injected by the container (2D/3D mode toggle). */
   toolbarExtra?: React.ReactNode;
+  /** Close the graph pane when the workspace is split. */
+  onClose?: () => void;
   /** Appearance setting: grid / mesh / solid backdrop behind the graph. */
   backgroundPattern?: 'grid' | 'mesh' | 'solid';
   /** Linking setting: whether dragged node positions are persisted. */
@@ -99,6 +101,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
   activeNote,
   onSelectNoteByTitle,
   toolbarExtra,
+  onClose,
   backgroundPattern = 'grid',
   persistNodePositions = true,
   themeMode = 'dark',
@@ -993,6 +996,17 @@ export const GraphView: React.FC<GraphViewProps> = ({
           >
             <RotateCw className="w-3.5 h-3.5" />
           </button>
+          {onClose && (
+            <button
+              type="button"
+              onClick={onClose}
+              title="Close graph pane"
+              aria-label="Close graph pane"
+              className="graph-icon-btn graph-pane-close p-1.5 rounded-md bg-slate-900/80 border border-slate-800/80 text-slate-400 hover:text-brand-400 hover:border-brand-500/50 transition-colors flex items-center gap-1"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
       </div>
 
