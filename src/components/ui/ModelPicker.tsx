@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { PrismButton, PrismGlass } from '../glisse';
 import './ModelPicker.css';
 import './notebook-tokens.css';
 
@@ -42,8 +43,9 @@ export function ModelPicker({ options, value, onChange, label = 'Chat model', pl
   const [active, setActive] = useState(0);
   const [rect, setRect] = useState<{ left: number; right: number; top: number; bottom: number } | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
-  const triggerRef = useRef<HTMLButtonElement>(null);
+  const triggerRef = useRef<HTMLSpanElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const triggerButton = () => triggerRef.current?.querySelector<HTMLButtonElement>('button') ?? null;
   const typeahead = useRef({ text: '', at: 0 });
   const id = useId();
   const selected = options.find((o) => o.value === value);
@@ -58,7 +60,7 @@ export function ModelPicker({ options, value, onChange, label = 'Chat model', pl
 
   const close = useCallback((refocus: boolean) => {
     setOpen(false);
-    if (refocus) triggerRef.current?.focus({ preventScroll: true });
+    if (refocus) triggerButton()?.focus({ preventScroll: true });
   }, []);
 
   const openMenu = useCallback((fromKeyboard: boolean) => {
@@ -86,7 +88,7 @@ export function ModelPicker({ options, value, onChange, label = 'Chat model', pl
       const trigger = triggerRef.current;
       // Only scrolling an ancestor can move the trigger away from its portal.
       // Other panels and the menu itself have independent scroll positions.
-      if (trigger && target instanceof Node && target.contains(trigger)) close(false);
+      if (trigger && target instanceof Node && (target.contains(trigger) || trigger.contains(target))) close(false);
     };
     document.addEventListener('pointerdown', onDown, true);
     document.addEventListener('keydown', onKey, true);
@@ -156,6 +158,7 @@ export function ModelPicker({ options, value, onChange, label = 'Chat model', pl
       }}
       data-below={below ? '' : undefined}
     >
+      <PrismGlass className="model-picker__menu-surface" variant="regular">
       {options.map((option, index) => (
         <div
           key={option.value || '(default)'}
@@ -175,29 +178,30 @@ export function ModelPicker({ options, value, onChange, label = 'Chat model', pl
           {option.tag ? <span className="model-picker__tag">{option.tag}</span> : null}
         </div>
       ))}
+      </PrismGlass>
     </div>,
     document.body,
   ) : null;
 
   return (
     <div ref={rootRef} className={`model-picker${className ? ` ${className}` : ''}`}>
-      <button
-        disabled={disabled||pending}
-        ref={triggerRef}
-        type="button"
-        role="combobox"
-        aria-haspopup="listbox"
-        aria-expanded={open}
-        aria-controls={open ? `${id}-list` : undefined}
-        aria-label={label}
-        className="model-picker__trigger"
-        data-unavailable={value && !selected ? '' : undefined}
-        onClick={() => (open ? close(false) : openMenu(false))}
-        onKeyDown={onTriggerKeyDown}
-      >
-        <span className="model-picker__current">{pending ? 'Saving…' : selected?.label ?? (value ? unavailableLabel : placeholder)}</span>
-        <span className="model-picker__chevron" aria-hidden="true" />
-      </button>
+      <span ref={triggerRef} style={{ display: 'inline-flex' }} data-unavailable={value && !selected ? '' : undefined}>
+        <PrismButton
+          disabled={disabled||pending}
+          type="button"
+          role="combobox"
+          aria-haspopup="listbox"
+          aria-expanded={open}
+          aria-controls={open ? `${id}-list` : undefined}
+          aria-label={label}
+          className="model-picker__trigger"
+          onClick={() => (open ? close(false) : openMenu(false))}
+          onKeyDown={onTriggerKeyDown}
+        >
+          <span className="model-picker__current">{pending ? 'Saving…' : selected?.label ?? (value ? unavailableLabel : placeholder)}</span>
+          <span className="model-picker__chevron" aria-hidden="true" />
+        </PrismButton>
+      </span>
       {menu}
       {error&&<span className="model-picker__error" role="alert">{error}</span>}
     </div>

@@ -5,6 +5,7 @@ import { ChevronDown, ChevronUp, History } from 'lucide-react';
 import { knowledge, type AgentPending, type AgentOperation } from '../../services/knowledge';
 import { traceRuntime } from '../../services/traceRuntime';
 import { StarGlow } from '../ui/StarGlow';
+import { PrismButton } from '../glisse';
 /**
  * Collapsible "Agent history" dropdown shared by the notebook chat and the AI
  * sidebar. Collapsed by default and opened only by the user. New pending
@@ -39,16 +40,16 @@ export function AgentReview({onMessage,onVaultChanged}:{onMessage:(text:string)=
  const counts=pending.length?`${pending.length} pending approval${pending.length===1?'':'s'}`:actionable.length?`${actionable.length} to review`:'Nothing to review';
  return <div className="agent-history" data-open={open?'true':undefined}>
   {glowing&&<div key={glowKey} className="agent-history-glow" aria-hidden="true"><StarGlow/></div>}
-  <button type="button" className="agent-history-toggle" aria-expanded={open} onClick={()=>setOpen(value=>!value)}>
+  <PrismButton type="button" className="agent-history-toggle" aria-expanded={open} onClick={()=>setOpen(value=>!value)}>
    <History size={14}/><span>Agent history</span><span className="agent-history-counts">{counts}</span>
    {open?<ChevronDown size={14}/>:<ChevronUp size={14}/>}
-  </button>
+  </PrismButton>
   {open&&<div className="study-agent-review agent-review agent-history-body" role="region" aria-label="Agent history panel">
    {error&&<p role="alert">{error}</p>}
    {!!pending.length&&<h3>Pending approval</h3>}
-   {pending.map(p=><article key={p.id}><strong>{p.tool.replaceAll('_',' ')}</strong><small>{p.notePath}</small><pre>{p.preview||'(no preview)'}</pre><div className="study-toolbar"><button className="runtime-button" disabled={busy} onClick={()=>void run(async()=>{try{await resolveAgentApproval(p.id,true);}catch(e){if(String(e).includes('CONFLICT:')){setStale(p);setPending(rows=>rows.filter(r=>r.id!==p.id));}throw e;}onVaultChanged?.();await onMessage(`Approved \`${p.tool}\`.`);})}>Approve</button><button className="runtime-button" disabled={busy} onClick={()=>void run(async()=>{await resolveAgentApproval(p.id,false);await onMessage(`Denied \`${p.tool}\`.`);})}>Deny</button></div></article>)}
-   {stale&&<article role="alert"><p>The source changed. Generate and review a fresh preview.</p><button className="runtime-button" disabled={busy} onClick={()=>void run(async()=>{await knowledge.agentCall(stale.tool,stale.input,{traceId:traceRuntime.currentId()});setStale(null);})}>Generate fresh preview</button></article>}
-   <div className="agent-operation-list" aria-label="Agent operation history">{actionable.map(o=><article key={o.id}><small>{o.tool.replaceAll('_',' ')} · {o.notePath}</small>{o.undoAvailable?<button className="runtime-button" disabled={busy} onClick={()=>void run(async()=>{const result=await knowledge.agentUndoOperation(o.id);onVaultChanged?.();await onMessage(`Undid operation on ${result.relativePath}.`);})}>Undo operation</button>:<><p role="alert">Recovery required: {o.error}</p><button className="runtime-button" disabled={busy} onClick={()=>void run(async()=>{await knowledge.agentRecheckOperation(o.id);onVaultChanged?.();})}>Recheck recovery</button></>}</article>)}</div>
+   {pending.map(p=><article key={p.id}><strong>{p.tool.replaceAll('_',' ')}</strong><small>{p.notePath}</small><pre>{p.preview||'(no preview)'}</pre><div className="study-toolbar"><PrismButton className="runtime-button" disabled={busy} onClick={()=>void run(async()=>{try{await resolveAgentApproval(p.id,true);}catch(e){if(String(e).includes('CONFLICT:')){setStale(p);setPending(rows=>rows.filter(r=>r.id!==p.id));}throw e;}onVaultChanged?.();await onMessage(`Approved \`${p.tool}\`.`);})}>Approve</PrismButton><PrismButton className="runtime-button" disabled={busy} onClick={()=>void run(async()=>{await resolveAgentApproval(p.id,false);await onMessage(`Denied \`${p.tool}\`.`);})}>Deny</PrismButton></div></article>)}
+   {stale&&<article role="alert"><p>The source changed. Generate and review a fresh preview.</p><PrismButton className="runtime-button" disabled={busy} onClick={()=>void run(async()=>{await knowledge.agentCall(stale.tool,stale.input,{traceId:traceRuntime.currentId()});setStale(null);})}>Generate fresh preview</PrismButton></article>}
+   <div className="agent-operation-list" aria-label="Agent operation history">{actionable.map(o=><article key={o.id}><small>{o.tool.replaceAll('_',' ')} · {o.notePath}</small>{o.undoAvailable?<PrismButton className="runtime-button" disabled={busy} onClick={()=>void run(async()=>{const result=await knowledge.agentUndoOperation(o.id);onVaultChanged?.();await onMessage(`Undid operation on ${result.relativePath}.`);})}>Undo operation</PrismButton>:<><p role="alert">Recovery required: {o.error}</p><PrismButton className="runtime-button" disabled={busy} onClick={()=>void run(async()=>{await knowledge.agentRecheckOperation(o.id);onVaultChanged?.();})}>Recheck recovery</PrismButton></>}</article>)}</div>
    {!pending.length&&!stale&&!actionable.length&&!error&&<p className="study-muted">No agent operations yet. Tool results and approvals will collect here.</p>}
   </div>}
  </div>;

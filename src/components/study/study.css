@@ -1126,3 +1126,73 @@ html .study-generation-dialog {
 @media (prefers-reduced-motion: reduce) {
   .study-task-row .status-mark__ring { animation: none !important; }
 }
+
+/* --- Glisse adapter sizing ------------------------------------------------ */
+.study-workspace [data-glisse-control] .lg-button,
+.study-assistant [data-glisse-control] .lg-button {
+  height: 32px;
+  min-height: 28px;
+  max-width: 100%;
+  font: inherit;
+  font-size: 12px;
+}
+.study-toolbar [data-glisse-control] .lg-button,
+.study-player-controls [data-glisse-control] .lg-button,
+.study-panel-actions [data-glisse-control] .lg-button {
+  height: 28px;
+  min-height: 0;
+  font-size: inherit;
+}
+.study-player-controls [data-glisse-control] .lg-button { flex-shrink: 1; }
+.study-workspace .study-panel-rail[data-glisse-control] .lg-button {
+  display: flex;
+  flex-direction: column;
+  height: auto;
+  min-height: 0;
+  padding: 0;
+  color: inherit;
+  background: transparent;
+  font-size: inherit;
+}
+.prompt-bar [data-glisse-control] .lg-button { height: 30px; min-height: 0; }
+html .agent-history-toggle .lg-button {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: flex-start !important;
+  gap: 8px !important;
+  width: 100%;
+  min-height: 0;
+  margin: 0;
+  padding: 8px 10px !important;
+  font: inherit !important;
+  font-size: 12px !important;
+  color: var(--nb-text) !important;
+  text-align: left !important;
+  background: transparent !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+}
+html .agent-history-toggle .lg-button:hover { background: var(--nb-selection) !important; }
+.study-menu-body [data-glisse-control] .lg-button,
+.ai-search-menu [data-glisse-control] .lg-button {
+  width: 100%;
+  height: 30px;
+  min-height: 0;
+  justify-content: flex-start;
+  font-size: 12px;
+}
+.model-picker > span > [data-glisse-control] .lg-button,
+.model-picker [data-glisse-control] .lg-button {
+  height: 28px;
+  min-height: 28px;
+  max-width: 190px;
+  font: inherit;
+  font-size: 12px;
+}
+.model-picker__menu [data-glisse-control] .lg-button {
+  width: 100%;
+  max-width: none;
+  justify-content: flex-start;
+}
+

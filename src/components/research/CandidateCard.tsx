@@ -1,4 +1,5 @@
 import type { ResearchCandidate } from '../../types';
+import { PrismButton } from '../glisse';
 
 /** Map the backend's 0..1 score to the percentage chip, tolerating 0..100. */
 export function relevancePercent(score: number): number {
@@ -38,9 +39,9 @@ export function CandidateCard({ candidate, selected, onSelect, onPreview }: {
     {candidate.snippet && <p className="research-snippet">{candidate.snippet}</p>}
     {candidate.why && <p className="research-why">Why: {candidate.why}</p>}
     <div className="research-candidate__actions">
-      <button type="button" onClick={() => onPreview(candidate.key)} aria-label={`Preview ${candidate.title}`}>
+      <PrismButton type="button" onClick={() => onPreview(candidate.key)} aria-label={`Preview ${candidate.title}`}>
         Preview
-      </button>
+      </PrismButton>
     </div>
   </article>;
 }
