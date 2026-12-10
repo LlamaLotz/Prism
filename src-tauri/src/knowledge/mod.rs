@@ -11,6 +11,7 @@ pub mod research;
 pub mod retrieval;
 pub mod schema;
 pub mod search;
+pub mod trace;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::{
@@ -54,7 +55,7 @@ pub fn activate(app: &tauri::AppHandle, root: &Path) -> Result<Scope, String> {
         generation: uuid::Uuid::new_v4().to_string(),
     };
     operations::recover(&conn, &scope)?;
-    documents::recover_batches(&conn,&scope)?;
+    documents::recover_batches(&conn, &scope)?;
     *active = Some(scope.clone());
     drop(active);
     *state.embeddings.lock().unwrap() = None;
