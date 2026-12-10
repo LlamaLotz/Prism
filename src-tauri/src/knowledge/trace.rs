@@ -4,8 +4,9 @@
 //! text is included in an event, only IDs, titles, headings and scores.
 
 use serde::Serialize;
-use std::collections::BTreeMap;
-use std::time::Instant;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
 pub const TRACE_EVENT: &str = "retrieval-trace";
@@ -67,11 +68,42 @@ pub struct RetrievalTraceEvent {
     pub error: Option<String>,
 }
 
+struct TraceCursor {
+    next: u64,
+    touched: Instant,
+}
+
+static TRACE_CURSORS: OnceLock<Mutex<HashMap<String, TraceCursor>>> = OnceLock::new();
+
+fn trace_cursors() -> &'static Mutex<HashMap<String, TraceCursor>> {
+    TRACE_CURSORS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// `seq` is monotonic per traceId across every command that shares the trace
+/// (plan_retrieval + multiple agent_call_tool calls). A per-recorder counter
+/// would restart at 0 for each tool call and the frontend would drop events.
+fn next_trace_seq(id: &str) -> u64 {
+    let mut cursors = trace_cursors().lock().unwrap();
+    let now = Instant::now();
+    if cursors.len() > 256 {
+        cursors.retain(|_, cursor| now.duration_since(cursor.touched) < Duration::from_secs(600));
+    }
+    let cursor = cursors
+        .entry(id.to_string())
+        .or_insert_with(|| TraceCursor {
+            next: 0,
+            touched: now,
+        });
+    let seq = cursor.next;
+    cursor.next += 1;
+    cursor.touched = now;
+    seq
+}
+
 pub struct TraceRecorder {
     id: String,
     app: Option<AppHandle>,
     started: Instant,
-    seq: u64,
     events: Vec<RetrievalTraceEvent>,
 }
 
@@ -81,7 +113,6 @@ impl TraceRecorder {
             id: id.into(),
             app,
             started: Instant::now(),
-            seq: 0,
             events: Vec::new(),
         }
     }
@@ -103,7 +134,7 @@ impl TraceRecorder {
         let event = RetrievalTraceEvent {
             version: TRACE_VERSION,
             trace_id: self.id.clone(),
-            seq: self.seq,
+            seq: next_trace_seq(&self.id),
             phase: phase.into(),
             at_ms: self.started.elapsed().as_millis() as u64,
             level: level.into(),
@@ -116,7 +147,6 @@ impl TraceRecorder {
             done,
             error,
         };
-        self.seq += 1;
         if let Some(app) = &self.app {
             let _ = app.emit(TRACE_EVENT, &event);
         }
@@ -297,6 +327,39 @@ mod tests {
         assert_eq!(events[1].seq, 1);
         assert!(events[1].done);
         assert_eq!(events[0].version, 1);
+    }
+
+    #[test]
+    fn sequence_is_shared_across_recorders_for_the_same_trace() {
+        let id = format!("shared-seq-{}", std::process::id());
+        let mut first = TraceRecorder::new(&id, None);
+        first.emit(
+            "query",
+            "note",
+            None,
+            vec![],
+            vec![],
+            None,
+            None,
+            None,
+            false,
+            None,
+        );
+        let mut second = TraceRecorder::new(&id, None);
+        second.emit(
+            "tool_read",
+            "block",
+            None,
+            vec![],
+            vec![],
+            None,
+            None,
+            None,
+            false,
+            None,
+        );
+        let first_seq = first.events()[0].seq;
+        assert_eq!(second.events()[0].seq, first_seq + 1);
     }
 
     #[test]
