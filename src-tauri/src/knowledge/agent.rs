@@ -751,9 +751,9 @@ fn search_vault_blocks(
     let hits = engine.search_blocks(conn, &q.text, 200)?;
     let mut items = Vec::new();
     for hit in hits {
-        let mapped: Option<(String, String, String, String, Option<i64>)> = conn
+        let mapped: Option<(String, String, String, String, Option<i64>, Option<String>)> = conn
             .query_row(
-                "SELECT kb.id,n.path,n.title,kb.heading_path,kb.source_page
+                "SELECT kb.id,n.path,n.title,kb.heading_path,kb.source_page,kb.anchor
                  FROM knowledge_chunk_blocks m
                  JOIN knowledge_blocks kb ON kb.id=m.block_id
                  JOIN knowledge_notes n ON n.id=kb.note_id
@@ -761,17 +761,31 @@ fn search_vault_blocks(
                    AND n.deleted=0 AND kb.deleted=0
                  ORDER BY kb.ordinal LIMIT 1",
                 params![hit.note_id, hit.block_id, scope.vault_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
             )
             .optional()
             .map_err(|e| e.to_string())?;
         // `block_embeddings.block_id` is the chunk id, not the knowledge-block
         // id. `knowledge_chunk_blocks` is the bridge; when it is missing (old
         // index), still return the paragraph text with a note citation.
-        let (knowledge_block_id, path, title, heading_path, page) = match mapped {
-            Some((block_id, path, title, heading_path, page)) => {
-                (Some(block_id), path, title, Some(heading_path), page)
-            }
+        let (knowledge_block_id, path, title, heading_path, page, anchor) = match mapped {
+            Some((block_id, path, title, heading_path, page, anchor)) => (
+                Some(block_id),
+                path,
+                title,
+                Some(heading_path),
+                page,
+                anchor,
+            ),
             None => {
                 let fallback: Option<(String, String)> = conn
                     .query_row(
@@ -784,7 +798,7 @@ fn search_vault_blocks(
                 let Some((path, title)) = fallback else {
                     continue;
                 };
-                (None, path, title, None, None)
+                (None, path, title, None, None, None)
             }
         };
         if let Some(folder) = q.folder.as_ref() {
@@ -817,6 +831,7 @@ fn search_vault_blocks(
             "noteId": hit.note_id,
             "blockId": knowledge_block_id,
             "chunkId": hit.block_id,
+            "anchor": anchor,
             "path": path,
             "relativePath": vault_relative(scope, &path),
             "title": title,
