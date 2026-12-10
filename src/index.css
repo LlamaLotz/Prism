@@ -1923,13 +1923,14 @@ html .gloss-dropdown-surface {
    The Notebook, AI sidebar and legacy notebook style their own pressed state
    on neutral or translucent surfaces, where dark ink would be unreadable, so
    they opt out here and own both fill and ink. The titlebar toggles (Notes
-   view / AI assistant) do the same. */
+   view / AI assistant) do the same, as does the ingest modal, which owns its
+   selected fill and --ingest-active ink. */
 tab-active,
 .tab-active,
-button[aria-pressed="true"]:not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .ai-sidebar *, .prompt-bar *, .notebook-page *, .prism-navigation-menu *, .liquid-gloss-header *, .seg-control *, .settings-page-overlay *, .titlebar *, .toolbar *, .runtime-button *)),
-button[aria-selected="true"]:not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .ai-sidebar *, .prompt-bar *, .notebook-page *, .prism-navigation-menu *, .liquid-gloss-header *, .seg-control *, .settings-page-overlay *, .titlebar *, .toolbar *, .runtime-button *)),
-button[role="tab"][data-state="active"]:not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .ai-sidebar *, .prompt-bar *, .notebook-page *, .prism-navigation-menu *, .liquid-gloss-header *, .seg-control *, .settings-page-overlay *, .titlebar *, .toolbar *, .runtime-button *)),
-button[role="tab"][aria-selected="true"]:not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .ai-sidebar *, .prompt-bar *, .notebook-page *, .prism-navigation-menu *, .liquid-gloss-header *, .seg-control *, .settings-page-overlay *, .titlebar *, .toolbar *, .runtime-button *)) {
+button[aria-pressed="true"]:not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .ai-sidebar *, .prompt-bar *, .notebook-page *, .prism-navigation-menu *, .liquid-gloss-header *, .seg-control *, .settings-page-overlay *, .ingest-modal *, .titlebar *, .toolbar *, .runtime-button *)),
+button[aria-selected="true"]:not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .ai-sidebar *, .prompt-bar *, .notebook-page *, .prism-navigation-menu *, .liquid-gloss-header *, .seg-control *, .settings-page-overlay *, .ingest-modal *, .titlebar *, .toolbar *, .runtime-button *)),
+button[role="tab"][data-state="active"]:not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .ai-sidebar *, .prompt-bar *, .notebook-page *, .prism-navigation-menu *, .liquid-gloss-header *, .seg-control *, .settings-page-overlay *, .ingest-modal *, .titlebar *, .toolbar *, .runtime-button *)),
+button[role="tab"][aria-selected="true"]:not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .ai-sidebar *, .prompt-bar *, .notebook-page *, .prism-navigation-menu *, .liquid-gloss-header *, .seg-control *, .settings-page-overlay *, .ingest-modal *, .titlebar *, .toolbar *, .runtime-button *)) {
   color: var(--color-brand-contrast, #0F172A) !important;
   font-weight: 600 !important;
 }
