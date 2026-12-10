@@ -750,16 +750,41 @@ fn search_vault_blocks(
     let hits = engine.search_blocks(conn, &q.text, 200)?;
     let mut items = Vec::new();
     for hit in hits {
-        let meta: Option<(String, String, String, Option<i64>)> = conn
+        let mapped: Option<(String, String, String, String, Option<i64>)> = conn
             .query_row(
-                "SELECT n.path,n.title,b.heading_path,b.source_page FROM knowledge_blocks b JOIN knowledge_notes n ON n.id=b.note_id WHERE b.note_id=?1 AND b.id=?2 AND n.vault_id=?3 AND n.deleted=0 AND b.deleted=0",
+                "SELECT kb.id,n.path,n.title,kb.heading_path,kb.source_page
+                 FROM knowledge_chunk_blocks m
+                 JOIN knowledge_blocks kb ON kb.id=m.block_id
+                 JOIN knowledge_notes n ON n.id=kb.note_id
+                 WHERE (n.path=?1 OR n.id=?1) AND m.chunk_id=?2 AND n.vault_id=?3
+                   AND n.deleted=0 AND kb.deleted=0
+                 ORDER BY kb.ordinal LIMIT 1",
                 params![hit.note_id, hit.block_id, scope.vault_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()
             .map_err(|e| e.to_string())?;
-        let Some((path, title, heading_path, page)) = meta else {
-            continue;
+        // `block_embeddings.block_id` is the chunk id, not the knowledge-block
+        // id. `knowledge_chunk_blocks` is the bridge; when it is missing (old
+        // index), still return the paragraph text with a note citation.
+        let (knowledge_block_id, path, title, heading_path, page) = match mapped {
+            Some((block_id, path, title, heading_path, page)) => {
+                (Some(block_id), path, title, Some(heading_path), page)
+            }
+            None => {
+                let fallback: Option<(String, String)> = conn
+                    .query_row(
+                        "SELECT path,title FROM knowledge_notes WHERE (path=?1 OR id=?1) AND vault_id=?2 AND deleted=0",
+                        params![hit.note_id, scope.vault_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+                let Some((path, title)) = fallback else {
+                    continue;
+                };
+                (None, path, title, None, None)
+            }
         };
         if let Some(folder) = q.folder.as_ref() {
             let prefix = format!("{}/", folder.trim_end_matches('/'));
@@ -781,15 +806,21 @@ fn search_vault_blocks(
                 continue;
             }
         }
-        let heading_value: serde_json::Value =
-            serde_json::from_str(&heading_path).unwrap_or_else(|_| serde_json::json!([]));
+        let heading_value: serde_json::Value = heading_path
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_else(|| serde_json::json!([]));
+        let total_chars = hit.text.chars().count();
+        let text: String = hit.text.chars().take(800).collect();
         items.push(serde_json::json!({
             "noteId": hit.note_id,
-            "blockId": hit.block_id,
+            "blockId": knowledge_block_id,
+            "chunkId": hit.block_id,
             "path": path,
             "relativePath": vault_relative(scope, &path),
             "title": title,
-            "text": hit.text,
+            "text": text,
+            "truncated": total_chars > 800,
             "kind": "paragraph",
             "headingPath": heading_value,
             "page": page,
@@ -799,7 +830,7 @@ fn search_vault_blocks(
         }));
     }
     let start = q.offset.min(1000);
-    let limit = if q.limit == 0 { 50 } else { q.limit.min(100) };
+    let limit = if q.limit == 0 { 20 } else { q.limit.min(50) };
     let total = items.len();
     let next = (total > start + limit).then_some(start + limit);
     let page_items: Vec<_> = items.into_iter().skip(start).take(limit).collect();
