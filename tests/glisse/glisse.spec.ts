@@ -65,8 +65,9 @@ test.describe('glisse theme adapter', () => {
   }
 
   test('filled and destructive Glisse buttons use brand contrast and stay isolated', async ({ page }) => {
-    await openHarness(page, 'gloss', 'dark');
-    const result = await page.evaluate(() => {
+    for (const mode of ['dark', 'light'] as const) {
+      await openHarness(page, 'gloss', mode);
+      const result = await page.evaluate(() => {
       const canvas = document.createElement('canvas');
       canvas.width = canvas.height = 1;
       const ctx = canvas.getContext('2d')!;
@@ -122,6 +123,7 @@ test.describe('glisse theme adapter', () => {
       expect(button.transitionProperty).toBe('background-color');
       expect(button.radius).toBeGreaterThan(10);
       expect(button.radius).toBeLessThan(100);
+    }
     }
   });
 
