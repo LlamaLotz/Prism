@@ -112,7 +112,7 @@ test.describe('retrieval trace live integration', () => {
         nodes: [{ id: `query:${id}`, kind: 'query', title: 'Read this paragraph' }],
       });
       traceRuntime.ingest({
-        ...base, seq: 1, phase: 'tool_read', atMs: 400, done: true,
+        ...base, seq: 1, phase: 'tool_search', atMs: 400, done: true,
         nodes: [
           { id: '/vault/Loose.md', kind: 'note', title: 'Loose', notePath: '/vault/Loose.md', reason: 'read' },
           {
