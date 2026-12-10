@@ -82,6 +82,8 @@ interface GraphViewProps {
   onClearFocus?: () => void;
   /** Focus chip rendered above the canvas by the container. */
   focusOverlay?: React.ReactNode;
+  /** Retrieval-trace layer rendered above the canvas by the container. */
+  traceOverlay?: React.ReactNode;
 }
 
 export const GraphView: React.FC<GraphViewProps> = ({
@@ -98,6 +100,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
   onHoverFocus,
   onClearFocus,
   focusOverlay,
+  traceOverlay,
 }) => {
   const svgRef = useRef<SVGSVGElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -898,6 +901,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
       <div ref={containerRef} className="graph-canvas flex-1 overflow-hidden relative w-full h-full" title="Drag to arrange • Scroll to zoom">
         <svg ref={svgRef} className="w-full h-full block" />
         {focusOverlay}
+        {traceOverlay}
 
         {/* Legend */}
         <div className="absolute bottom-4 left-4 bg-slate-900/90 border border-slate-800/80 px-3.5 py-2.5 rounded-xl shadow-lg text-xs space-y-1.5 backdrop-blur-md z-10">

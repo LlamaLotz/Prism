@@ -4,9 +4,11 @@ import { buildGraphFocus, focusColor, type GraphFocus } from '../services/graphF
 import { linkerService } from '../services/linkerService';
 import { listen } from '@tauri-apps/api/event';
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
-import { Box, ChevronDown, Layers, Square, X } from 'lucide-react';
+import { Box, ChevronDown, Layers, Route, Square, X } from 'lucide-react';
 import { GraphView, setGraphPalette as setPalette2D } from './GraphView';
 import { GraphView3D, setGraphPalette as setPalette3D } from './GraphView3D';
+import { RetrievalTraceOverlay } from './trace/RetrievalTraceOverlay';
+import { useTrace } from './trace/TraceProvider';
 import { GraphNode, GraphLink, NoteFile } from '../types';
 
 const GRAPH_MODE_KEY = 'prism_graph_mode';
@@ -143,6 +145,7 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
   // entirely — the graph would paint in default orange before useEffect fired.
   setPalette2D(nodeColor);
   setPalette3D(nodeColor);
+  const trace = useTrace();
   // Open in the configured default mode; a user who explicitly picked a mode
   // before (key stored) keeps their choice.
   const [graphMode, setGraphMode] = useState<'2d' | '3d'>(
@@ -342,6 +345,20 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
 
   const toggle = (
     <div className="graph-switcher">
+      {trace.available && (
+        <button
+          type="button"
+          className="graph-trace-trigger"
+          data-trace-trigger="graph"
+          aria-pressed={trace.active}
+          aria-label={trace.active ? 'Replay the retrieval trace' : 'Trace how Prism retrieves evidence'}
+          title={trace.active ? 'Replay the retrieval trace' : 'Trace how Prism retrieves evidence'}
+          onClick={() => (trace.active ? trace.replay() : trace.startDemo())}
+        >
+          <Route size={14} aria-hidden="true" />
+          <span className="graph-trace-trigger__label">{trace.active ? 'Replay' : 'Trace'}</span>
+        </button>
+      )}
       <GraphShowMenu
         showFolders={showFolders}
         showTopics={showTopics}
@@ -390,6 +407,7 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
           onHoverFocus={handleHoverFocus}
           onClearFocus={clearFocus}
           focusOverlay={focusChip}
+          traceOverlay={trace.active ? <RetrievalTraceOverlay mode="2d" /> : null}
         />
       ) : (
         <GraphView3D
@@ -409,6 +427,7 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
           onHoverFocus={handleHoverFocus}
           onClearFocus={clearFocus}
           focusOverlay={focusChip}
+          traceOverlay={trace.active ? <RetrievalTraceOverlay mode="3d" /> : null}
         />
       )}
       {/* Persistent live region: hover previews stay silent, while pinning or

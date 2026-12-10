@@ -1,0 +1,707 @@
+/* Retrieval trace overlay
+   Rendered inside the graph canvas; pointer events pass through to the graph
+   except for the HUD card. Geometry is supplied by RetrievalTraceOverlay. */
+
+.trace-layer {
+  position: absolute;
+  inset: 0;
+  z-index: auto;
+  overflow: hidden;
+  pointer-events: none;
+  color: var(--color-text-hi);
+  background: color-mix(in srgb, var(--color-base) 26%, transparent);
+  --trace-accent: var(--color-brand-400);
+  --trace-accent-strong: var(--color-brand-500);
+  --trace-pending: #fbbf24;
+}
+
+/* A size container lets the HUD step around the graph legend in narrow panes
+   without relying on the viewport width (the split pane is much narrower). */
+.graph-canvas {
+  container-type: inline-size;
+}
+
+.mode-light .trace-layer {
+  background: color-mix(in srgb, var(--color-base) 18%, transparent);
+}
+
+.graph-trace-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--color-surface) 82%, transparent);
+  color: var(--color-text-body);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition:
+    color 120ms var(--ease-standard, ease-out),
+    border-color 120ms var(--ease-standard, ease-out),
+    background-color 120ms var(--ease-standard, ease-out);
+}
+
+.graph-trace-trigger:hover {
+  color: var(--color-text-hi);
+  border-color: color-mix(in srgb, var(--color-brand-400) 48%, var(--color-border));
+  background: var(--color-surface-hover);
+}
+
+.graph-trace-trigger[aria-pressed="true"] {
+  color: var(--color-brand-400);
+  border-color: color-mix(in srgb, var(--color-brand-400) 52%, var(--color-border));
+  background: color-mix(in srgb, var(--color-brand-500) 12%, var(--color-surface));
+}
+
+.theme-gloss .graph-trace-trigger {
+  border-radius: 999px;
+  padding-inline: 0;
+}
+
+.theme-industrial .graph-trace-trigger {
+  border-radius: 0;
+}
+
+.graph-trace-trigger__label {
+  display: none;
+}
+
+.trace-layer--3d {
+  background:
+    linear-gradient(180deg, transparent 0%, color-mix(in srgb, var(--color-base) 8%, transparent) 100%);
+}
+
+.trace-layer__svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+.trace-layer__plane ellipse {
+  fill: none;
+  stroke: color-mix(in srgb, var(--color-text-muted) 24%, transparent);
+  stroke-width: 0.7;
+  stroke-dasharray: 2 7;
+  opacity: 0.55;
+}
+
+/* Edges ------------------------------------------------------------------ */
+.trace-edge {
+  fill: none;
+  stroke: color-mix(in srgb, var(--color-text-muted) 55%, transparent);
+  stroke-width: 1;
+  stroke-linecap: round;
+  opacity: 0.45;
+  animation: trace-line-in 220ms var(--ease-standard, ease-out) both;
+}
+
+.trace-edge--lexical {
+  stroke: color-mix(in srgb, var(--color-text-muted) 70%, transparent);
+  stroke-dasharray: 1 4;
+}
+
+.trace-edge--semantic {
+  stroke: var(--trace-accent);
+  stroke-dasharray: 2 5;
+  opacity: 0.52;
+}
+
+.trace-edge--explicit,
+.trace-edge--backlink {
+  stroke: color-mix(in srgb, var(--trace-accent) 55%, var(--color-text-muted));
+  opacity: 0.62;
+}
+
+.trace-edge--tag,
+.trace-edge--folder,
+.trace-edge--contains {
+  stroke: color-mix(in srgb, var(--color-text-muted) 70%, transparent);
+  opacity: 0.35;
+}
+
+.trace-edge--pending-link,
+.trace-edge.is-pending {
+  stroke: var(--trace-pending);
+  stroke-width: 1.5;
+  stroke-dasharray: 6 5;
+  opacity: 0.9;
+}
+
+.trace-edge.is-selected {
+  stroke: var(--trace-accent-strong);
+  stroke-width: 2.6;
+  stroke-dasharray: none;
+  opacity: 1;
+}
+
+/* Halos and nodes -------------------------------------------------------- */
+.trace-halo {
+  fill: none;
+  stroke: color-mix(in srgb, var(--trace-accent) 55%, transparent);
+  stroke-width: 1;
+  opacity: 0.55;
+}
+
+.trace-halo.is-selected {
+  stroke: var(--trace-accent-strong);
+  stroke-width: 1.4;
+  opacity: 0.9;
+}
+
+.trace-halo.is-pending {
+  stroke: var(--trace-pending);
+  stroke-dasharray: 3 4;
+  opacity: 0.8;
+}
+
+.trace-node {
+  transition: opacity 180ms var(--ease-standard, ease-out);
+}
+
+.trace-node__halo {
+  fill: color-mix(in srgb, var(--color-base) 55%, transparent);
+}
+
+.trace-node__dot {
+  fill: color-mix(in srgb, var(--trace-accent) 34%, var(--color-panel));
+  stroke: color-mix(in srgb, var(--trace-accent) 70%, transparent);
+  stroke-width: 1;
+}
+
+.trace-node.is-selected .trace-node__dot {
+  fill: var(--trace-accent-strong);
+  stroke: color-mix(in srgb, var(--color-text-hi) 80%, transparent);
+  stroke-width: 1.4;
+}
+
+.trace-node.is-visited .trace-node__dot {
+  fill: color-mix(in srgb, var(--trace-accent) 48%, transparent);
+}
+
+.trace-node.is-pruned {
+  opacity: 0.38;
+}
+
+.trace-node.is-pruned .trace-node__dot {
+  fill: color-mix(in srgb, var(--color-text-muted) 45%, transparent);
+  stroke: color-mix(in srgb, var(--color-text-muted) 55%, transparent);
+}
+
+.trace-node.is-pending .trace-node__dot {
+  fill: color-mix(in srgb, var(--trace-pending) 26%, var(--color-panel));
+  stroke: var(--trace-pending);
+}
+
+.trace-node__pending-ring {
+  fill: none;
+  stroke: var(--trace-pending);
+  stroke-width: 1;
+  stroke-dasharray: 3 4;
+  opacity: 0.9;
+}
+
+.trace-node__label {
+  fill: var(--color-text-body);
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.005em;
+  paint-order: stroke;
+  stroke: var(--color-base);
+  stroke-width: 3.4px;
+  stroke-opacity: 0.9;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
+
+.trace-node.is-selected .trace-node__label {
+  fill: var(--color-text-hi);
+  font-weight: 600;
+}
+
+.trace-node.is-pruned .trace-node__label {
+  opacity: 0.55;
+}
+
+/* Query beacon ----------------------------------------------------------- */
+.trace-beacon__pulse {
+  fill: none;
+  stroke: var(--trace-accent);
+  stroke-width: 1;
+  opacity: 0.3;
+  transform-origin: center;
+  animation: trace-beacon-pulse 2.8s ease-out infinite;
+}
+
+.trace-beacon__ring {
+  fill: color-mix(in srgb, var(--trace-accent) 10%, transparent);
+  stroke: color-mix(in srgb, var(--trace-accent) 70%, transparent);
+  stroke-width: 1.2;
+}
+
+.trace-beacon__core {
+  fill: var(--trace-accent-strong);
+  stroke: color-mix(in srgb, var(--color-text-hi) 85%, transparent);
+  stroke-width: 1.4;
+}
+
+.trace-beacon__spark {
+  fill: var(--color-text-hi);
+  opacity: 0.9;
+}
+
+.trace-beacon__label {
+  fill: var(--color-text-muted);
+  font-family: var(--font-mono);
+  font-size: 8px;
+  letter-spacing: 0.14em;
+}
+
+.trace-beacon__title {
+  fill: var(--color-text-hi);
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+  font-weight: 600;
+  paint-order: stroke;
+  stroke: var(--color-base);
+  stroke-width: 3px;
+  stroke-opacity: 0.9;
+}
+
+/* HUD -------------------------------------------------------------------- */
+.trace-hud {
+  position: absolute;
+  top: auto;
+  right: 16px;
+  bottom: 16px;
+  left: auto;
+  width: min(300px, calc(100% - 32px));
+  padding: 9px 10px 8px;
+  border: 1px solid var(--hairline, var(--color-border));
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--color-panel) 92%, transparent);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    0 14px 34px rgba(0, 0, 0, 0.26);
+  backdrop-filter: blur(14px) saturate(130%);
+  -webkit-backdrop-filter: blur(14px) saturate(130%);
+  pointer-events: auto;
+  z-index: 20;
+}
+
+.theme-gloss .trace-hud {
+  border-radius: 18px;
+  background: color-mix(in srgb, var(--color-panel) 82%, transparent);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    0 18px 42px rgba(0, 0, 0, 0.32);
+}
+
+.theme-industrial .trace-hud {
+  border-radius: 0;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.trace-hud__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.trace-hud__eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--color-text-muted);
+}
+
+.trace-hud__phase {
+  margin-left: auto;
+  max-width: 46%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--trace-accent);
+}
+
+.trace-hud__icon-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  flex: none;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--color-text-muted);
+}
+
+.trace-hud__icon-button:hover {
+  border-color: var(--hairline, var(--color-border));
+  color: var(--color-text-hi);
+  background: var(--color-surface-hover);
+}
+
+.trace-hud__summary {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 18px;
+  margin: 5px 0 6px;
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--color-text-hi);
+}
+
+.trace-hud__done {
+  flex: none;
+  color: var(--color-brand-400);
+}
+
+.trace-hud__progress {
+  height: 2px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--color-text-muted) 20%, transparent);
+}
+
+.trace-hud__progress span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--trace-accent-strong);
+  transition: width 180ms var(--ease-standard, ease-out);
+}
+
+.trace-hud__steps {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 3px;
+  margin-top: 5px;
+}
+
+.trace-hud__step {
+  height: 2px;
+  border-radius: 1px;
+  background: color-mix(in srgb, var(--color-text-muted) 18%, transparent);
+}
+
+.trace-hud__step.is-done {
+  background: color-mix(in srgb, var(--trace-accent) 55%, transparent);
+}
+
+.trace-hud__step.is-current {
+  background: var(--trace-accent-strong);
+}
+
+.trace-hud__meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px 9px;
+  margin-top: 6px;
+  font-size: 9px;
+  color: var(--color-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.trace-hud__count b,
+.trace-hud__selected b {
+  color: var(--color-text-body);
+  font-weight: 600;
+}
+
+.trace-hud__selected {
+  margin-left: auto;
+}
+
+.trace-hud__actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 7px;
+  padding-top: 6px;
+  border-top: 1px solid color-mix(in srgb, var(--color-text-muted) 16%, transparent);
+}
+
+.trace-hud__button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--hairline, var(--color-border));
+  border-radius: 5px;
+  background: var(--color-surface);
+  color: var(--color-text-body);
+  font-family: inherit;
+  font-size: 10px;
+  font-weight: 500;
+}
+
+.trace-hud__button:hover {
+  background: var(--color-surface-hover);
+  color: var(--color-text-hi);
+}
+
+.trace-hud__button--quiet {
+  border-color: transparent;
+  background: transparent;
+  color: var(--color-text-muted);
+}
+
+.theme-gloss .trace-hud__button {
+  border-radius: 999px;
+  padding-inline: 11px;
+}
+
+.theme-industrial .trace-hud__button {
+  border-radius: 0;
+}
+
+@keyframes trace-line-in {
+  from { opacity: 0; }
+}
+
+@keyframes trace-beacon-pulse {
+  0% {
+    opacity: 0.32;
+    transform: scale(0.82);
+  }
+  70% {
+    opacity: 0;
+    transform: scale(1.18);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.18);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .trace-edge,
+  .trace-node,
+  .trace-hud__progress span {
+    animation: none;
+    transition: none;
+  }
+  .trace-beacon__pulse {
+    animation: none;
+    opacity: 0.28;
+  }
+}
+
+@container (max-width: 560px) {
+  .trace-hud {
+    bottom: 160px;
+  }
+}
+
+@media (max-width: 720px) {
+  .trace-hud {
+    right: 8px;
+    bottom: 8px;
+    left: 8px;
+    width: auto;
+  }
+  .trace-hud__meta {
+    gap: 3px 8px;
+  }
+  .trace-hud__selected {
+    margin-left: 0;
+  }
+}
+
+/* Compact trace in the AI sidebar --------------------------------------- */
+.trace-compact-trigger {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 7px;
+  width: calc(100% - 20px);
+  min-height: 30px;
+  margin: 8px 10px 2px;
+  padding: 0 9px;
+  border: 1px dashed color-mix(in srgb, var(--nb-border, var(--color-border)) 78%, transparent);
+  border-radius: var(--nb-radius-sm, 6px);
+  background: transparent;
+  color: var(--nb-secondary, var(--color-text-muted));
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  text-align: left;
+}
+
+.trace-compact-trigger:hover {
+  color: var(--nb-text, var(--color-text-hi));
+  border-color: var(--nb-focus, var(--color-brand-400));
+}
+
+.trace-compact-trigger__hint {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  letter-spacing: 0.06em;
+  opacity: 0.6;
+}
+
+.trace-compact {
+  flex: none;
+  margin: 8px 10px 4px;
+  padding: 9px 10px 8px;
+  border: 1px solid var(--nb-border, var(--color-border));
+  border-radius: var(--nb-radius-sm, 6px);
+  background: color-mix(in srgb, var(--nb-card, var(--color-surface)) 88%, transparent);
+  color: var(--nb-text, var(--color-text-hi));
+}
+
+.theme-gloss .trace-compact {
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--nb-card, var(--color-surface)) 66%, transparent);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1);
+}
+
+.trace-compact__head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.trace-compact__title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.015em;
+  color: var(--nb-secondary, var(--color-text-muted));
+}
+
+.trace-compact__phase {
+  margin-left: auto;
+  max-width: 48%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 9.5px;
+  font-weight: 600;
+  color: var(--nb-focus, var(--color-brand-400));
+}
+
+.trace-compact__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  flex: none;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--nb-secondary, var(--color-text-muted));
+}
+
+.trace-compact__icon:hover {
+  border-color: var(--nb-border, var(--color-border));
+  color: var(--nb-text, var(--color-text-hi));
+}
+
+.trace-compact__summary {
+  min-height: 16px;
+  margin: 5px 0 6px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--nb-text, var(--color-text-hi));
+}
+
+.trace-compact__progress {
+  height: 2px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--nb-secondary, var(--color-text-muted)) 18%, transparent);
+}
+
+.trace-compact__progress span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--nb-focus, var(--color-brand-400));
+  transition: width 180ms var(--ease-standard, ease-out);
+}
+
+.trace-compact__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 9px;
+  margin-top: 6px;
+  font-size: 9px;
+  color: var(--nb-secondary, var(--color-text-muted));
+  font-variant-numeric: tabular-nums;
+}
+
+.trace-compact__meta b {
+  color: var(--nb-text, var(--color-text-hi));
+  font-weight: 600;
+}
+
+.trace-compact__actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 7px;
+}
+
+.trace-compact__button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 23px;
+  padding: 0 8px;
+  border: 1px solid var(--nb-border, var(--color-border));
+  border-radius: 5px;
+  background: transparent;
+  color: var(--nb-secondary, var(--color-text-muted));
+  font-family: inherit;
+  font-size: 9.5px;
+  font-weight: 500;
+}
+
+.trace-compact__button:hover {
+  color: var(--nb-text, var(--color-text-hi));
+  background: var(--nb-selection, var(--color-surface-hover));
+}
+
+.trace-compact__button--view {
+  margin-left: auto;
+  border-color: color-mix(in srgb, var(--nb-focus, var(--color-brand-400)) 42%, var(--nb-border, var(--color-border)));
+  color: var(--nb-focus, var(--color-brand-400));
+}
+
+.theme-gloss .trace-compact__button {
+  border-radius: 999px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .trace-compact__progress span {
+    transition: none;
+  }
+}

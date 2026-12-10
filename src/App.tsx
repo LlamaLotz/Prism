@@ -6,6 +6,7 @@ import { StudyWorkspace } from './components/study/StudyWorkspace';
 import { AssistantWorkspace } from './components/study/AssistantWorkspace';
 import { sharedStudy, study } from './services/study';
 import { ModelServiceRecovery } from './components/ModelServiceRecovery';
+import { TraceProvider } from './components/trace/TraceProvider';
 import {
   DEFAULT_SETTINGS,
   MIN_LIQUID_GLASS_OPACITY,
@@ -1663,6 +1664,7 @@ export default function App() {
           className={`prism-bg-environment prism-bg-${settings.appearance.backgroundEnvironment === 'solar-system' ? 'solar' : settings.appearance.backgroundEnvironment}`}
         />
       )}
+    <TraceProvider notes={notes} activeNote={activeNote} onAutoOpen={(target) => navigateWorkspace(target)}>
     <div className="liquid-gloss-app flex flex-col h-screen w-screen bg-base text-slate-100 font-sans overflow-hidden">
       {/* Everything except the splash is gated until the splash is fully gone
           (splashVisible false): the heavy UI (graph force simulation, editor,
@@ -1836,7 +1838,13 @@ export default function App() {
           <MaterialSurface className="h-full ai-panel sidebar-content">
           <AssistantWorkspace expanded={expandedAI} autoExpanded={windowWidth < 1000} onExpand={toggleAIExpansion} onCollapse={closeAI} config={settings.omniRoute} modelPicker={chatModelPicker} onVaultChanged={handleAgentVaultChanged} key={settings.vaultPath} vaultPath={settings.vaultPath} openRequest={copilotOpenRequest}
             onConsumed={() => setCopilotOpenRequest(null)}
-            onOpenSettings={() => openSettings('ai')} />
+            onOpenSettings={() => openSettings('ai')}
+            onViewTraceInGraph={() => {
+              navigateWorkspace(activeNote ? 'split' : 'graph');
+              requestAnimationFrame(() => requestAnimationFrame(() => {
+                document.querySelector<HTMLElement>('[data-workspace-pane="graph"]')?.focus();
+              }));
+            }} />
         </MaterialSurface>
         </div>
         </div>
@@ -1958,6 +1966,7 @@ export default function App() {
         />
       )}
     </div>
+    </TraceProvider>
     </RuntimeActivity>
     </DocumentImports>
   );

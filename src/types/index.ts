@@ -79,6 +79,99 @@ export interface GraphLink {
   target: string;
 }
 
+// ---------------------------------------------------------------------------
+// retrieval-trace — mirrors docs/IPC_CONTRACT.md § Events / retrieval-trace.
+// The event channel is telemetry: command responses stay authoritative, and
+// the UI must tolerate duplicate or out-of-order events.
+// ---------------------------------------------------------------------------
+
+export type RetrievalTracePhase =
+  | 'query'
+  | 'lexical'
+  | 'semantic'
+  | 'graph'
+  | 'tool_search'
+  | 'tool_related'
+  | 'tool_read'
+  | 'rank'
+  | 'select'
+  | 'done'
+  | 'error';
+
+export type RetrievalTraceLevel = 'note' | 'block';
+
+export type RetrievalTraceNodeKind = 'note' | 'block' | 'query' | 'external';
+
+export type RetrievalTraceReason =
+  | 'lexical'
+  | 'semantic'
+  | 'explicit'
+  | 'backlink'
+  | 'tag'
+  | 'folder'
+  | 'read'
+  | 'selected'
+  | 'pruned';
+
+export type RetrievalTraceEdgeKind =
+  | 'lexical'
+  | 'semantic'
+  | 'explicit'
+  | 'backlink'
+  | 'tag'
+  | 'folder'
+  | 'read'
+  | 'contains'
+  | 'pending-link';
+
+export interface RetrievalTraceNode {
+  /** Note path, `${notePath}#${blockId}`, `query:${traceId}`, or an external id. */
+  id: string;
+  kind: RetrievalTraceNodeKind;
+  /** Human label for the graph. Never contains note body text. */
+  title: string;
+  notePath?: string;
+  blockId?: string;
+  parentId?: string;
+  page?: number;
+  headingPath?: string[];
+  score?: number;
+  reason?: RetrievalTraceReason;
+}
+
+export interface RetrievalTraceEdge {
+  source: string;
+  target: string;
+  kind: RetrievalTraceEdgeKind;
+  score?: number;
+}
+
+export interface RetrievalTraceCounts {
+  lexical?: number;
+  semantic?: number;
+  graph?: number;
+  pruned?: number;
+  tool?: number;
+  [key: string]: number | undefined;
+}
+
+export interface RetrievalTraceEvent {
+  version: 1;
+  traceId: string;
+  seq: number;
+  phase: RetrievalTracePhase;
+  atMs: number;
+  level: RetrievalTraceLevel;
+  queryAnchor: string | null;
+  nodes?: RetrievalTraceNode[];
+  edges?: RetrievalTraceEdge[];
+  selected?: string[];
+  counts?: RetrievalTraceCounts;
+  summary?: string | null;
+  done?: boolean;
+  error?: string | null;
+}
+
 export interface WebSearchResult {
   title: string;
   url: string;

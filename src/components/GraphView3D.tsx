@@ -27,6 +27,8 @@ interface GraphView3DProps {
   onClearFocus?: () => void;
   /** Focus chip rendered above the canvas by the container. */
   focusOverlay?: React.ReactNode;
+  /** Retrieval-trace layer rendered above the canvas by the container. */
+  traceOverlay?: React.ReactNode;
 }
 
 interface TooltipState {
@@ -91,6 +93,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   onHoverFocus,
   onClearFocus,
   focusOverlay,
+  traceOverlay,
 }) => {
   const graphRef = useRef<any>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -872,6 +875,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
           cooldownTime={prefersReducedMotion && !dragging ? 0 : 1200}
         />
         {focusOverlay}
+        {traceOverlay}
         {tooltip && (
           <div className="absolute z-10 pointer-events-none bg-slate-900/95 border border-slate-700/80 rounded-lg px-3 py-2 shadow-2xl backdrop-blur-sm"
             style={{ left: tooltip.x + 14, top: tooltip.y - 8, transform: 'translateY(-100%)' }}>
