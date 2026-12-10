@@ -11,11 +11,12 @@
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use tauri::Manager;
 
 use super::search::{fuse, lexical, SearchHit, SearchQuery};
+use super::trace::{self, TraceEdge, TraceNode, TraceRecorder};
 
 // ---------------------------------------------------------------------------
 // Request / Response types (camelCase wire)
@@ -31,6 +32,9 @@ pub struct RetrievalRequest {
     // for future graph/projection parity). Clamped server-side.
     pub offset: usize,
     pub limit: usize,
+    /// Client-generated retrieval-trace ID. When present, the command emits
+    /// `retrieval-trace` events and returns the collected events in `trace`.
+    pub trace_id: Option<String>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -84,6 +88,8 @@ pub struct RetrievalPlan {
     pub citations: Vec<Citation>,
     pub context_citations: Vec<Citation>,
     pub context_text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace: Option<Vec<trace::RetrievalTraceEvent>>,
 }
 
 /// Truncates by Unicode scalar values, including the marker in the limit.
@@ -344,6 +350,35 @@ fn build_plan_blocking(
         None => (None, None, None),
     };
 
+    let trace_id = req.trace_id.clone();
+    let mut trace = trace_id
+        .clone()
+        .map(|id| TraceRecorder::new(id, Some(app.clone())));
+    let query_anchor = active_path
+        .clone()
+        .or_else(|| trace_id.as_ref().map(|id| format!("query:{id}")));
+    {
+        let mut nodes = Vec::new();
+        if let (Some(path), Some(title)) = (&active_path, &active_title) {
+            nodes.push(trace::note_node(path, title, None, "query"));
+        } else if let (Some(id), Some(q)) = (&trace_id, Some(query.as_str())) {
+            nodes.push(trace::query_node(id, q));
+        }
+        trace::emit_step(
+            &mut trace,
+            "query",
+            "note",
+            query_anchor.clone(),
+            nodes,
+            vec![],
+            None,
+            None,
+            Some("Reading context"),
+            false,
+            None,
+        );
+    }
+
     // 1. Lexical hits (bounded to 1000, same window as search_knowledge)
     let lex_hits: Vec<SearchHit> = if query.is_empty() {
         vec![]
@@ -355,6 +390,37 @@ fn build_plan_blocking(
         };
         lexical(&conn, &scope.vault_id, &q).unwrap_or_default()
     };
+    {
+        let nodes: Vec<TraceNode> = lex_hits
+            .iter()
+            .take(trace::MAX_TRACE_NODES)
+            .map(|h| trace::note_node(&h.path, &h.title, h.lexical.map(|v| v as f32), "lexical"))
+            .collect();
+        let edges: Vec<TraceEdge> = lex_hits
+            .iter()
+            .take(trace::MAX_TRACE_NODES)
+            .filter(|h| query_anchor.as_deref() != Some(h.path.as_str()))
+            .filter_map(|h| {
+                query_anchor.as_ref().map(|anchor| {
+                    trace::edge(anchor, &h.path, "lexical", h.lexical.map(|v| v as f32))
+                })
+            })
+            .collect();
+        let counts = BTreeMap::from([("lexical".to_string(), lex_hits.len())]);
+        trace::emit_step(
+            &mut trace,
+            "lexical",
+            "note",
+            query_anchor.clone(),
+            nodes,
+            edges,
+            None,
+            Some(counts),
+            Some("Scanning notes"),
+            false,
+            None,
+        );
+    }
 
     // 2. Semantic hits for query (offline-safe)
     let mut sem_hits: Vec<SearchHit> = vec![];
@@ -398,6 +464,37 @@ fn build_plan_blocking(
         } else if !lex_hits.is_empty() || !query.is_empty() {
             degraded = Some("Local embeddings are not loaded; showing lexical results".into());
         }
+    }
+    {
+        let nodes: Vec<TraceNode> = sem_hits
+            .iter()
+            .take(trace::MAX_TRACE_NODES)
+            .map(|h| trace::note_node(&h.path, &h.title, h.semantic, "semantic"))
+            .collect();
+        let edges: Vec<TraceEdge> = sem_hits
+            .iter()
+            .take(trace::MAX_TRACE_NODES)
+            .filter(|h| query_anchor.as_deref() != Some(h.path.as_str()))
+            .filter_map(|h| {
+                query_anchor
+                    .as_ref()
+                    .map(|anchor| trace::edge(anchor, &h.path, "semantic", h.semantic))
+            })
+            .collect();
+        let counts = BTreeMap::from([("semantic".to_string(), sem_hits.len())]);
+        trace::emit_step(
+            &mut trace,
+            "semantic",
+            "note",
+            query_anchor.clone(),
+            nodes,
+            edges,
+            None,
+            Some(counts),
+            Some("Matching meaning"),
+            false,
+            None,
+        );
     }
 
     // Fused RRF base scores
@@ -517,9 +614,79 @@ fn build_plan_blocking(
             }
         }
     }
+    {
+        let mut priority: Vec<(String, &str, Option<f32>)> = Vec::new();
+        for id in &explicit_set {
+            priority.push((id.clone(), "explicit", None));
+        }
+        for id in &backlink_set {
+            priority.push((id.clone(), "backlink", None));
+        }
+        for (id, score) in &sem_neighbors {
+            priority.push((id.clone(), "semantic", Some(*score)));
+        }
+        for id in &tag_neighbors {
+            priority.push((id.clone(), "tag", None));
+        }
+        let mut seen = HashSet::new();
+        let mut nodes: Vec<TraceNode> = Vec::new();
+        let mut edges: Vec<TraceEdge> = Vec::new();
+        for (id, kind, score) in priority {
+            if Some(&id) == active_id.as_ref()
+                || !seen.insert(id.clone())
+                || nodes.len() >= trace::MAX_TRACE_NODES
+            {
+                continue;
+            }
+            let meta: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT path, title FROM knowledge_notes WHERE id=?1 AND vault_id=?2 AND deleted=0",
+                    params![id, scope.vault_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .unwrap_or(None);
+            let Some((path, title)) = meta else { continue };
+            nodes.push(trace::note_node(&path, &title, score, kind));
+            if let Some(anchor) = query_anchor.as_ref() {
+                edges.push(trace::edge(anchor, &path, kind, score));
+            }
+        }
+        let mut counts = BTreeMap::new();
+        counts.insert("explicit".to_string(), explicit_set.len());
+        counts.insert("backlink".to_string(), backlink_set.len());
+        counts.insert("semantic".to_string(), sem_neighbors.len());
+        counts.insert("tag".to_string(), tag_neighbors.len());
+        trace::emit_step(
+            &mut trace,
+            "graph",
+            "note",
+            query_anchor.clone(),
+            nodes,
+            edges,
+            None,
+            Some(counts),
+            Some("Following connections"),
+            false,
+            None,
+        );
+    }
 
     // If no query and no active, no candidates -> empty plan
     if union_ids.is_empty() && active.is_none() {
+        trace::emit_step(
+            &mut trace,
+            "done",
+            "note",
+            query_anchor.clone(),
+            vec![],
+            vec![],
+            None,
+            None,
+            Some("No candidates"),
+            true,
+            None,
+        );
         return Ok(RetrievalPlan {
             query: req.query.clone(),
             active_note_id: active_id.clone(),
@@ -529,6 +696,7 @@ fn build_plan_blocking(
             citations: vec![],
             context_citations: vec![],
             context_text: String::new(),
+            trace: trace.as_ref().map(|t| t.events().to_vec()),
         });
     }
 
@@ -618,6 +786,57 @@ fn build_plan_blocking(
         b.1.total_cmp(&a.1)
             .then_with(|| candidates[a.0].note_id.cmp(&candidates[b.0].note_id))
     });
+
+    {
+        let mut nodes = Vec::new();
+        let ranked_limit = 12;
+        for (rank, (idx, score)) in scored.iter().take(trace::MAX_TRACE_NODES).enumerate() {
+            let c = &candidates[*idx];
+            let reason = if rank >= ranked_limit {
+                "pruned"
+            } else if c.explicit {
+                "explicit"
+            } else if c.backlink {
+                "backlink"
+            } else if c.semantic.is_some() {
+                "semantic"
+            } else if c.lexical.is_some() {
+                "lexical"
+            } else {
+                "tag"
+            };
+            nodes.push(trace::note_node(
+                &c.path,
+                &c.title,
+                Some(*score as f32),
+                reason,
+            ));
+        }
+        let counts = BTreeMap::from([
+            ("candidates".to_string(), candidates.len()),
+            ("ranked".to_string(), scored.len().min(ranked_limit)),
+            (
+                "pruned".to_string(),
+                scored
+                    .len()
+                    .saturating_sub(ranked_limit)
+                    .min(trace::MAX_TRACE_NODES.saturating_sub(ranked_limit)),
+            ),
+        ]);
+        trace::emit_step(
+            &mut trace,
+            "rank",
+            "note",
+            query_anchor.clone(),
+            nodes,
+            vec![],
+            None,
+            Some(counts),
+            Some("Ranking evidence"),
+            false,
+            None,
+        );
+    }
 
     // Fetch block details for top candidates (up to MAX_BLOCKS_IN_PLAN after budget)
     let mut blocks: Vec<RetrievedBlock> = Vec::new();
@@ -768,6 +987,59 @@ fn build_plan_blocking(
         })
         .collect();
 
+    {
+        let mut nodes = Vec::new();
+        let mut selected = Vec::new();
+        for b in paged_blocks.iter().take(trace::MAX_TRACE_NODES) {
+            let score = b.scores.semantic.or(Some(b.scores.final_score as f32));
+            let node = match b.block_id.as_ref() {
+                Some(block_id) => trace::block_node(
+                    &b.path,
+                    block_id,
+                    &b.title,
+                    trace::heading_strings(&b.heading_path),
+                    score,
+                    "selected",
+                ),
+                None => trace::note_node(&b.path, &b.title, score, "selected"),
+            };
+            selected.push(node.id.clone());
+            nodes.push(node);
+        }
+        let level = if nodes.iter().any(|n| n.kind == "block") {
+            "block"
+        } else {
+            "note"
+        };
+        let counts = BTreeMap::from([("selected".to_string(), paged_blocks.len())]);
+        trace::emit_step(
+            &mut trace,
+            "select",
+            level,
+            query_anchor.clone(),
+            nodes,
+            vec![],
+            Some(selected),
+            Some(counts),
+            Some("Found passages"),
+            false,
+            None,
+        );
+        trace::emit_step(
+            &mut trace,
+            "done",
+            level,
+            query_anchor.clone(),
+            vec![],
+            vec![],
+            None,
+            None,
+            Some("Trace complete"),
+            true,
+            None,
+        );
+    }
+
     Ok(RetrievalPlan {
         query,
         active_note_id: active_id,
@@ -777,6 +1049,7 @@ fn build_plan_blocking(
         citations: paged_citations,
         context_citations,
         context_text,
+        trace: trace.as_ref().map(|t| t.events().to_vec()),
     })
 }
 

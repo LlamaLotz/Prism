@@ -1,7 +1,9 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use tauri::Manager;
+
+use super::trace::{self, TraceEdge, TraceNode, TraceRecorder};
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -12,6 +14,9 @@ pub struct SearchQuery {
     pub tag: Option<String>,
     pub offset: usize,
     pub limit: usize,
+    /// Client-generated retrieval-trace ID. When present, `search_knowledge`
+    /// emits `retrieval-trace` events for this search.
+    pub trace_id: Option<String>,
 }
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -107,7 +112,60 @@ pub async fn search_knowledge(
         if !["", "lexical", "semantic", "hybrid"].contains(&query.mode.as_str()) {
             return Err("Unsupported search mode".into());
         }
+        let trace_id = query.trace_id.clone();
+        let mut trace = trace_id
+            .clone()
+            .map(|id| TraceRecorder::new(id, Some(app.clone())));
+        let query_anchor = trace_id.as_ref().map(|id| format!("query:{id}"));
+        trace::emit_step(
+            &mut trace,
+            "query",
+            "note",
+            query_anchor.clone(),
+            vec![trace::query_node(
+                trace_id.as_deref().unwrap_or("search"),
+                &query.text,
+            )],
+            vec![],
+            None,
+            None,
+            Some("Reading query"),
+            false,
+            None,
+        );
         let lex = lexical(&c, &scope.vault_id, &query)?;
+        {
+            let nodes: Vec<TraceNode> = lex
+                .iter()
+                .take(trace::MAX_TRACE_NODES)
+                .map(|h| {
+                    trace::note_node(&h.path, &h.title, h.lexical.map(|v| v as f32), "lexical")
+                })
+                .collect();
+            let edges: Vec<TraceEdge> = lex
+                .iter()
+                .take(trace::MAX_TRACE_NODES)
+                .filter_map(|h| {
+                    query_anchor.as_ref().map(|anchor| {
+                        trace::edge(anchor, &h.path, "lexical", h.lexical.map(|v| v as f32))
+                    })
+                })
+                .collect();
+            let counts = BTreeMap::from([("lexical".to_string(), lex.len())]);
+            trace::emit_step(
+                &mut trace,
+                "lexical",
+                "note",
+                query_anchor.clone(),
+                nodes,
+                edges,
+                None,
+                Some(counts),
+                Some("Scanning notes"),
+                false,
+                None,
+            );
+        }
         let mut sem = vec![];
         let mut degraded = None;
         if query.mode == "semantic" || query.mode == "hybrid" {
@@ -150,11 +208,88 @@ pub async fn search_knowledge(
                 degraded = Some("Local embeddings are not loaded; showing lexical results".into());
             }
         }
+        {
+            let nodes: Vec<TraceNode> = sem
+                .iter()
+                .take(trace::MAX_TRACE_NODES)
+                .map(|h| trace::note_node(&h.path, &h.title, h.semantic, "semantic"))
+                .collect();
+            let edges: Vec<TraceEdge> = sem
+                .iter()
+                .take(trace::MAX_TRACE_NODES)
+                .filter_map(|h| {
+                    query_anchor
+                        .as_ref()
+                        .map(|anchor| trace::edge(anchor, &h.path, "semantic", h.semantic))
+                })
+                .collect();
+            let counts = BTreeMap::from([("semantic".to_string(), sem.len())]);
+            trace::emit_step(
+                &mut trace,
+                "semantic",
+                "note",
+                query_anchor.clone(),
+                nodes,
+                edges,
+                None,
+                Some(counts),
+                Some("Matching meaning"),
+                false,
+                None,
+            );
+        }
         let items = if query.mode == "semantic" && degraded.is_none() {
             fuse(vec![], sem)
         } else {
             fuse(lex, sem)
         };
+        {
+            let ranked_limit = 12;
+            let nodes: Vec<TraceNode> = items
+                .iter()
+                .take(trace::MAX_TRACE_NODES)
+                .enumerate()
+                .map(|(rank, h)| {
+                    let reason = if rank >= ranked_limit {
+                        "pruned"
+                    } else if h.semantic.is_some() {
+                        "semantic"
+                    } else {
+                        "lexical"
+                    };
+                    trace::note_node(
+                        &h.path,
+                        &h.title,
+                        h.semantic.or(Some(h.score as f32)),
+                        reason,
+                    )
+                })
+                .collect();
+            let counts = BTreeMap::from([
+                ("candidates".to_string(), items.len()),
+                ("ranked".to_string(), items.len().min(ranked_limit)),
+                (
+                    "pruned".to_string(),
+                    items
+                        .len()
+                        .saturating_sub(ranked_limit)
+                        .min(trace::MAX_TRACE_NODES.saturating_sub(ranked_limit)),
+                ),
+            ]);
+            trace::emit_step(
+                &mut trace,
+                "rank",
+                "note",
+                query_anchor.clone(),
+                nodes,
+                vec![],
+                None,
+                Some(counts),
+                Some("Ranking evidence"),
+                false,
+                None,
+            );
+        }
         let start = query.offset.min(1000);
         let limit = if query.limit == 0 {
             50
@@ -162,8 +297,56 @@ pub async fn search_knowledge(
             query.limit.min(100)
         };
         let next = (items.len() > start + limit).then_some(start + limit);
+        let page_items: Vec<SearchHit> = items.into_iter().skip(start).take(limit).collect();
+        {
+            let mut nodes = Vec::new();
+            let mut selected = Vec::new();
+            for h in page_items.iter().take(trace::MAX_TRACE_NODES) {
+                let score = h.semantic.or(Some(h.score as f32));
+                let node = match h.block_id.as_ref() {
+                    Some(block_id) => {
+                        trace::block_node(&h.path, block_id, &h.title, vec![], score, "selected")
+                    }
+                    None => trace::note_node(&h.path, &h.title, score, "selected"),
+                };
+                selected.push(node.id.clone());
+                nodes.push(node);
+            }
+            let level = if nodes.iter().any(|n| n.kind == "block") {
+                "block"
+            } else {
+                "note"
+            };
+            let counts = BTreeMap::from([("selected".to_string(), page_items.len())]);
+            trace::emit_step(
+                &mut trace,
+                "select",
+                level,
+                query_anchor.clone(),
+                nodes,
+                vec![],
+                Some(selected),
+                Some(counts),
+                Some("Found results"),
+                false,
+                None,
+            );
+            trace::emit_step(
+                &mut trace,
+                "done",
+                level,
+                query_anchor.clone(),
+                vec![],
+                vec![],
+                None,
+                None,
+                Some("Trace complete"),
+                true,
+                None,
+            );
+        }
         Ok(SearchPage {
-            items: items.into_iter().skip(start).take(limit).collect(),
+            items: page_items,
             degraded,
             next_offset: next,
         })

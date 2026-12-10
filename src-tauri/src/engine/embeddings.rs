@@ -593,6 +593,61 @@ impl EmbeddingEngine {
             .unwrap()
             .search(&vector, limit.min(1000), ""))
     }
+
+    /// Semantic query -> indexed blocks. This is the paragraph-level companion
+    /// to `search_text` (which is note-level). It scans the in-memory block
+    /// vectors; a block HNSW can replace the scan when the block count grows.
+    pub fn search_blocks(
+        &self,
+        conn: &Connection,
+        text: &str,
+        limit: usize,
+    ) -> Result<Vec<BlockEmbedding>, String> {
+        if text.trim().is_empty() || limit == 0 {
+            return Ok(vec![]);
+        }
+        let lease = self.inference.lock().unwrap();
+        *self.last_used.lock().unwrap() = std::time::Instant::now();
+        let vector = self
+            .model
+            .embed(vec![text.to_string()], None)
+            .map_err(|e| e.to_string())?
+            .pop()
+            .ok_or_else(|| "Embedding model returned no output.".to_string())?;
+        drop(lease);
+        let mut scored: Vec<(String, String, f32)> = self
+            .blocks
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|b| {
+                (
+                    b.note_id.clone(),
+                    b.block_id.clone(),
+                    cosine_similarity(&vector, &b.vector),
+                )
+            })
+            .collect();
+        scored.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+        scored.truncate(limit.min(1000));
+        let pairs: Vec<(String, String)> = scored
+            .iter()
+            .map(|(note_id, block_id, _)| (note_id.clone(), block_id.clone()))
+            .collect();
+        let texts = crate::db::get_block_texts(conn, &pairs)?;
+        Ok(scored
+            .into_iter()
+            .map(|(note_id, block_id, score)| BlockEmbedding {
+                text: texts
+                    .get(&(note_id.clone(), block_id.clone()))
+                    .cloned()
+                    .unwrap_or_default(),
+                note_id,
+                block_id,
+                score,
+            })
+            .collect())
+    }
     fn yield_to_foreground(&self) -> Result<(), String> {
         while self
             .foreground_waiters
