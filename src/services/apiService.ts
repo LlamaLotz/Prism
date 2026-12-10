@@ -2,6 +2,7 @@ import { requestServiceRecovery } from './modelRecovery';
 import { invoke } from '@tauri-apps/api/core';
 import { OmniRouteConfig } from '../types';
 import { getSystemMessages, MAX_NOTE_CONTEXT_CHARS } from './systemMessages';
+import { traceRuntime } from './traceRuntime';
 import type { RetrievalPlan } from './knowledge';
 function truncateForPrompt(content: string): string {
   return content.length <= MAX_NOTE_CONTEXT_CHARS ? content : `${content.slice(0, MAX_NOTE_CONTEXT_CHARS)}\n...[note truncated]`;
@@ -38,6 +39,7 @@ export async function sendChatMessageWithRetrieval(
   onPhase?: (phase: 'Reading context…' | 'Generating…') => void,
   providerId?:string,
   progress?: ModelProgress,
+  traceId?: string | null,
 ): Promise<{ text: string; retrieval: RetrievalPlan | null }> {
   const userQuery = [...messages].reverse().find((m) => m.role === 'user')?.content ?? '';
   let retrieval: RetrievalPlan | null = null;
@@ -50,8 +52,10 @@ export async function sendChatMessageWithRetrieval(
           query: userQuery,
           activeNoteId: activeNote?.path ?? null,
           budgetChars: 12_000,
+          traceId: traceId ?? null,
         },
       });
+      if (retrieval?.trace?.length) traceRuntime.ingestAll(retrieval.trace, { replay: true });
       if (retrieval?.contextText) {
         const sysIdx = messages.findIndex((m) => m.role === 'system');
         const contextBlock = `\n\n--- Vault context (cite sources as [[path]] or [[path#^anchor]]) ---\n${retrieval.contextText}`;
@@ -66,6 +70,7 @@ export async function sendChatMessageWithRetrieval(
       }
     } catch {
       // retrieval is best-effort — fall back to plain prompt
+      if (traceId) traceRuntime.clear();
     }
   }
   onPhase?.('Generating…');
