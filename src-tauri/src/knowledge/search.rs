@@ -1,6 +1,6 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use tauri::Manager;
 
 use super::trace::{self, TraceEdge, TraceNode, TraceRecorder};
@@ -584,6 +584,21 @@ pub fn graph(c: &Connection, vault: &str) -> Result<crate::db::GraphPayload, Str
         })
         .collect();
     let mut stmt=c.prepare("SELECT e.source,e.target_ref FROM knowledge_edges e JOIN knowledge_notes n ON n.id=e.source WHERE n.vault_id=?1 AND n.deleted=0 ORDER BY e.source,e.target_ref").map_err(|e|e.to_string())?;
+    let mut resolved = HashSet::new();
+    {
+        let mut stmt = c.prepare(
+            "SELECT path FROM knowledge_notes WHERE vault_id=?1 AND deleted=0
+             UNION SELECT title FROM knowledge_notes WHERE vault_id=?1 AND deleted=0
+             UNION SELECT a.alias FROM aliases a JOIN knowledge_notes n ON n.path=a.note_id
+                   WHERE n.vault_id=?1 AND n.deleted=0",
+        ).map_err(|e| e.to_string())?;
+        for row in stmt
+            .query_map([vault], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+        {
+            resolved.insert(row.map_err(|e| e.to_string())?.to_lowercase());
+        }
+    }
     let mut seen = std::collections::HashSet::new();
     let mut links = vec![];
     for row in stmt
@@ -593,6 +608,9 @@ pub fn graph(c: &Connection, vault: &str) -> Result<crate::db::GraphPayload, Str
         .map_err(|e| e.to_string())?
     {
         let (id, target) = row.map_err(|e| e.to_string())?;
+        if citation_target(&target) && !resolved.contains(&target.to_lowercase()) {
+            continue;
+        }
         if let Some(source) = titles.get(&id) {
             if seen.insert((source.clone(), target.clone())) {
                 links.push(crate::db::GraphLinkMeta {
@@ -603,6 +621,15 @@ pub fn graph(c: &Connection, vault: &str) -> Result<crate::db::GraphPayload, Str
         }
     }
     Ok(crate::db::GraphPayload { nodes, links })
+}
+fn citation_target(target: &str) -> bool {
+    let lower = target.trim().to_ascii_lowercase();
+    let body = lower
+        .strip_prefix("note")
+        .or_else(|| lower.strip_prefix("nb"))
+        .unwrap_or(&lower)
+        .trim();
+    !body.is_empty() && body.chars().all(|c| c.is_ascii_digit())
 }
 pub fn backlinks(
     c: &Connection,
@@ -683,6 +710,44 @@ mod integration_tests {
         assert_eq!(incoming.len(), 1);
         assert_eq!(incoming[0].source_path, "/a/one.md");
         assert_eq!(graph(&c, &a).unwrap().links.len(), 1);
+    }
+    #[test]
+    fn graph_skips_unresolved_citation_edges_but_keeps_real_links() {
+        let (c, a, _) = fixture();
+        super::super::sync(&c, &a, "/a/source.md", "[[Future Note]]").unwrap();
+        let source_block: String = c
+            .query_row(
+                "SELECT b.id FROM knowledge_blocks b JOIN knowledge_notes n ON n.id=b.note_id WHERE n.path='/a/source.md' AND b.deleted=0 LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let source_id: String = c
+            .query_row(
+                "SELECT id FROM knowledge_notes WHERE path='/a/source.md' AND deleted=0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        for target in ["1", "Note 1", "nb 1", "Future Note"] {
+            c.execute(
+                "INSERT OR IGNORE INTO knowledge_edges(source,source_block,target_ref,target_anchor,start_line) VALUES (?1,?2,?3,NULL,1)",
+                params![source_id, source_block, target],
+            )
+            .unwrap();
+        }
+        let projected = graph(&c, &a).unwrap();
+        assert_eq!(projected.links.len(), 1);
+        assert_eq!(projected.links[0].target, "Future Note");
+        assert!(projected
+            .nodes
+            .iter()
+            .all(|n| !matches!(n.id.as_str(), "1" | "Note 1" | "nb 1")));
+
+        // A real note with a citation-shaped title resolves, so its edge stays.
+        super::super::sync(&c, &a, "/a/Note 1.md", "Target").unwrap();
+        let projected = graph(&c, &a).unwrap();
+        assert!(projected.links.iter().any(|link| link.target == "Note 1"));
     }
     #[test]
     #[ignore = "100k-block load fixture; run explicitly"]
