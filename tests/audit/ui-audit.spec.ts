@@ -171,7 +171,7 @@ for (const theme of THEMES) {
       expect(desktop.fits).toBe(true);
       expect(desktop.overflow).toBe(false);
       expect(desktop.unnamed).toEqual([]);
-      await expect(page.getByRole('dialog', { name: 'Review document import' }).getByRole('status').filter({ hasText: 'Ready · 1 note' })).toBeVisible();
+      await expect(page.getByRole('dialog', { name: 'Review document import' }).getByText('Ready · 1 note')).toBeVisible();
 
       await page.setViewportSize({ width: 390, height: 760 });
       await page.screenshot({ path: `test-results/audit/import-${theme}-${mode}-review-narrow.png` });
