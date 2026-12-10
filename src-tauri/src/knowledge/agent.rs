@@ -705,7 +705,7 @@ fn read_block_blocking(
     let scope = super::current(&app)?;
     let conn = crate::db::init_db(&app)?;
     let (bid, note_id, note_path) = resolve_block(&conn, &scope.vault_id, &block_id)?;
-    let mut stmt = conn.prepare("SELECT text, kind, heading_path, anchor, hash, ordinal, start_line, end_line FROM knowledge_blocks WHERE id=?1 AND deleted=0").map_err(|e| e.to_string())?;
+    let mut stmt = conn.prepare("SELECT text, kind, heading_path, anchor, hash, ordinal, start_line, end_line, source_page FROM knowledge_blocks WHERE id=?1 AND deleted=0").map_err(|e| e.to_string())?;
     let row = stmt.query_row([&bid], |r| {
         Ok(serde_json::json!({
             "id": bid.clone(),
@@ -720,6 +720,7 @@ fn read_block_blocking(
             "ordinal": r.get::<_, i64>(5)?,
             "startLine": r.get::<_, i64>(6)?,
             "endLine": r.get::<_, i64>(7)?,
+            "page": r.get::<_, Option<i64>>(8)?,
         }))
     }).map_err(|e| e.to_string())?;
     Ok(row)
@@ -1788,7 +1789,10 @@ fn emit_tool_read_event(
             .get("headingPath")
             .map(trace::heading_strings)
             .unwrap_or_default();
-        trace::block_node(note_path, block_id, note_path, heading_path, None, "read")
+        let mut node =
+            trace::block_node(note_path, block_id, note_path, heading_path, None, "read");
+        node.page = result.get("page").and_then(|v| v.as_i64());
+        node
     } else {
         let path = result.get("path").and_then(|v| v.as_str()).unwrap_or("");
         let title = result.get("title").and_then(|v| v.as_str()).unwrap_or(path);
