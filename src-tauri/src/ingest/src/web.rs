@@ -69,7 +69,111 @@ fn fragment_to_markdown(content: &str) -> String {
         }
     }
     flatten_nested_tables(&mut fragment);
-    collapse_table_padding(html2md::parse_html(&fragment.html()).trim()).into()
+    let markdown = collapse_table_padding(html2md::parse_html(&fragment.html()).trim());
+    sanitize_markdown_links(&markdown)
+}
+/// html2md renders `<a href="#cite_note-1">[1]</a>` as `[[1]](#cite_note-1)`.
+/// Left alone that looks exactly like a wiki-link and creates phantom graph
+/// nodes, so citation-shaped links become ordinary Markdown. Script-capable
+/// destinations are dropped, keeping only their safe link text. Real
+/// `[[wiki links]]` are preserved byte-for-byte.
+pub fn sanitize_markdown_links(markdown: &str) -> String {
+    let mut out = String::with_capacity(markdown.len());
+    let mut cursor = 0;
+    while let Some(offset) = markdown[cursor..].find('[') {
+        let start = cursor + offset;
+        out.push_str(&markdown[cursor..start]);
+        let citation = markdown[start..].starts_with("[[");
+        let Some(end) = matching_bracket(markdown, start) else {
+            out.push_str(&markdown[start..]);
+            return out;
+        };
+        let after = end + 1;
+        if after < markdown.len() && markdown.as_bytes()[after] == b'(' {
+            if let Some(close) = matching_paren(markdown, after) {
+                let label = if citation {
+                    &markdown[start + 2..end - 1]
+                } else {
+                    &markdown[start + 1..end]
+                };
+                let destination = &markdown[after + 1..close];
+                if unsafe_markdown_target(destination) {
+                    out.push('[');
+                    out.push_str(label);
+                    out.push(']');
+                } else if citation {
+                    out.push('[');
+                    out.push_str(label);
+                    out.push_str("](");
+                    out.push_str(destination);
+                    out.push(')');
+                } else {
+                    out.push_str(&markdown[start..=close]);
+                }
+                cursor = close + 1;
+                continue;
+            }
+        }
+        out.push_str(&markdown[start..after]);
+        cursor = after;
+    }
+    out.push_str(&markdown[cursor..]);
+    out
+}
+fn matching_bracket(text: &str, start: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut escaped = false;
+    for (offset, ch) in text[start..].char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '[' => depth += 1,
+            ']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(start + offset);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+fn matching_paren(text: &str, start: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut escaped = false;
+    for (offset, ch) in text[start..].char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(start + offset);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+fn unsafe_markdown_target(destination: &str) -> bool {
+    let target = destination
+        .trim()
+        .trim_start_matches('<')
+        .trim_matches(|c| c == '"' || c == '\'')
+        .trim();
+    let lower = target.to_ascii_lowercase();
+    ["javascript:", "data:", "vbscript:"]
+        .iter()
+        .any(|scheme| lower.starts_with(scheme))
 }
 /// html2md pads every cell to its column's max width, so one giant cell
 /// makes every row kilobytes wide. Collapse padding on table rows only;

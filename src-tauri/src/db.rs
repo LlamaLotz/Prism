@@ -895,35 +895,18 @@ pub fn get_backlinks_for_note(
 /// (aliases and `#block` refs stripped), deduplicated. Used to keep the
 /// content-free graph in sync during indexing.
 pub fn extract_applied_links(content: &str) -> Vec<String> {
-    let re = match regex::Regex::new(r"\[\[([^\[\]]+)\]\]") {
-        Ok(r) => r,
-        Err(_) => return Vec::new(),
-    };
     let mut out: Vec<String> = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for cap in re.captures_iter(content) {
-        let raw = cap[1].trim();
-        if raw.is_empty() {
-            continue;
-        }
-        let target = raw
-            .split('|')
-            .next()
-            .unwrap_or("")
-            .split('#')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_string();
+    for link in crate::knowledge::blocks::wiki_links(content) {
+        let target = link.target.trim();
         if target.is_empty() {
             continue;
         }
         // Note titles are matched case-insensitively, so dedup that way too.
-        let key = target.to_lowercase();
-        if !seen.insert(key) {
+        if !seen.insert(target.to_lowercase()) {
             continue;
         }
-        out.push(target);
+        out.push(target.to_string());
     }
     out
 }
@@ -1698,6 +1681,15 @@ mod tests {
         assert_eq!(
             links,
             vec!["Alpha".to_string(), "Beta".to_string(), "Gamma".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_extract_applied_links_skips_citations() {
+        let content = "Fact.[[1]](https://x#cite_note-1) and [[Note 1]](https://x#cite_note-2) plus [[Real Note]] and [[https://example.test]].";
+        assert_eq!(
+            extract_applied_links(content),
+            vec!["Real Note".to_string()]
         );
     }
 
