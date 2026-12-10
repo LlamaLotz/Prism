@@ -9,6 +9,7 @@ import { IngestionProvider } from './services/ingestionStore';
 import { ChatLibraryProvider } from './services/chatLibrary';
 import { DialogProvider } from './components/DialogProvider';
 import './index.css';
+import { GlisseTheme, SquircleFilter } from './components/glisse';
 import './linker-test';
 
 // Register the ldrs loading animations (web components) used by the splash
@@ -20,18 +21,21 @@ const isReviewWindow = getCurrentWebviewWindow().label === 'review-window';
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <ErrorBoundary fallbackTitle="Application Error">
-      {isReviewWindow ? (
-        <ReviewWindow />
-      ) : (
-        <IngestionProvider>
-          <ChatLibraryProvider>
-            <DialogProvider>
-              <App />
-            </DialogProvider>
-          </ChatLibraryProvider>
-        </IngestionProvider>
-      )}
-    </ErrorBoundary>
+    <GlisseTheme>
+      <SquircleFilter />
+      <ErrorBoundary fallbackTitle="Application Error">
+        {isReviewWindow ? (
+          <ReviewWindow />
+        ) : (
+          <IngestionProvider>
+            <ChatLibraryProvider>
+              <DialogProvider>
+                <App />
+              </DialogProvider>
+            </ChatLibraryProvider>
+          </IngestionProvider>
+        )}
+      </ErrorBoundary>
+    </GlisseTheme>
   </StrictMode>
 );

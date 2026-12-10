@@ -1,0 +1,308 @@
+/* Glisse adapter layer. Prism keeps ownership of the application shell; this
+   stylesheet only fills the gaps around glisse's own component CSS. */
+
+.glisse-theme-root {
+  display: contents;
+}
+
+/* The provider prints one hidden filter definition at the app root. */
+.glisse-squircle-defs {
+  position: absolute;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+/* Filled and destructive buttons carry their own fill. Their ink must follow
+   the selected accent's computed contrast token, not glisse's white default. */
+[data-glisse-control] .lg-button[data-variant="filled"],
+[data-glisse-control] .lg-button[data-destructive] {
+  color: var(--color-brand-contrast) !important;
+}
+
+[data-glisse-control] .lg-button[data-variant="filled"] > svg,
+[data-glisse-control] .lg-button[data-destructive] > svg {
+  color: var(--color-brand-contrast);
+}
+
+/* Large Prism surfaces: native squircle when the engine has it, otherwise a
+   background-only filter layer. `data-glisse-backdrop` is only set while gloss
+   is active, so industrial/glass never see either path. */
+[data-glisse-backdrop] [data-glisse-surface] {
+  corner-shape: var(--lg-corner-shape, squircle);
+}
+
+[data-glisse-backdrop] [data-glisse-surface] > .glisse-squircle-bg {
+  display: none;
+}
+
+@supports not (corner-shape: squircle) {
+  [data-glisse-backdrop] [data-glisse-surface] {
+    position: relative;
+    isolation: isolate;
+    background-color: transparent !important;
+  }
+
+  [data-glisse-backdrop] [data-glisse-surface] > .glisse-squircle-bg {
+    display: block;
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: inherit;
+    background: var(--lg-glass, var(--color-panel));
+    filter: url(#glisse-squircle);
+    pointer-events: none;
+  }
+}
+
+/* The adapter roots stay layout-neutral; the control inside owns its size. */
+.glisse-control-root {
+  display: contents;
+}
+
+/* Native fallbacks share the current Prism vocabulary. They are only rendered
+   outside gloss, so Prism's global button/input rules continue to own them. */
+.prism-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+.prism-button--filled {
+  background: var(--color-brand-500);
+  color: var(--color-brand-contrast);
+  border-color: var(--color-brand-600);
+}
+
+.prism-button--destructive {
+  background: var(--status-error, #ef4444);
+  color: var(--color-brand-contrast);
+  border-color: var(--status-error, #ef4444);
+}
+
+.prism-button-busy {
+  width: 12px;
+  height: 12px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 9999px;
+  animation: glisse-spin 700ms linear infinite;
+}
+
+.prism-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 44px;
+  min-width: 44px;
+  height: 24px;
+  min-height: 24px;
+  padding: 2px;
+  border-radius: 9999px;
+}
+
+.prism-switch .switch-thumb {
+  width: 18px;
+  height: 18px;
+  transform: translateX(0);
+  transition: transform 160ms ease;
+}
+
+.prism-switch[aria-checked="true"] .switch-thumb {
+  transform: translateX(20px);
+}
+
+.prism-segmented {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.prism-segmented .seg-control-item.is-active {
+  background: var(--color-brand-500);
+  color: var(--color-brand-contrast);
+}
+
+.prism-select,
+.prism-input,
+.prism-search-field {
+  min-height: 32px;
+}
+
+.prism-slider {
+  width: 100%;
+}
+
+.prism-radio-group {
+  display: flex;
+  gap: 10px;
+}
+
+.prism-radio-group--vertical {
+  flex-direction: column;
+}
+
+.prism-radio {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.prism-stepper {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.prism-stepper-value {
+  min-width: 2ch;
+  text-align: center;
+}
+
+.prism-menu {
+  position: relative;
+  display: inline-block;
+}
+
+.prism-menu-list {
+  position: absolute;
+  z-index: 100;
+  top: calc(100% + 4px);
+  right: 0;
+  min-width: 180px;
+  padding: 4px;
+  border: 1px solid var(--color-border);
+  border-radius: 12px;
+  background: var(--color-panel);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+}
+
+.prism-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  background: transparent;
+  color: var(--color-text-body);
+  text-align: left;
+}
+
+.prism-menu-item.is-destructive {
+  color: var(--status-error, #ef4444);
+}
+
+.prism-menu-separator {
+  height: 1px;
+  margin: 4px;
+  background: var(--color-border);
+}
+
+.prism-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  background: rgba(0, 0, 0, 0.55);
+}
+
+.prism-modal-panel {
+  width: min(520px, 100%);
+  max-height: calc(100vh - 32px);
+  overflow: auto;
+  padding: 18px;
+  border: 1px solid var(--color-border);
+  border-radius: 16px;
+  background: var(--color-panel);
+  color: var(--color-text-body);
+}
+
+.prism-modal-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.prism-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.prism-toolbar-group {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.prism-toolbar-spacer {
+  flex: 1;
+}
+
+.prism-toolbar-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.prism-toolbar-item.is-pressed {
+  background: var(--color-brand-500);
+  color: var(--color-brand-contrast);
+}
+
+.prism-progress {
+  position: relative;
+  width: 100%;
+  height: 6px;
+  overflow: hidden;
+  border-radius: 9999px;
+  background: var(--color-surface);
+}
+
+.prism-progress > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--color-brand-500);
+  transition: width 180ms ease;
+}
+
+.prism-spinner {
+  display: inline-block;
+  border: 2px solid var(--color-text-muted);
+  border-right-color: transparent;
+  border-radius: 9999px;
+  animation: glisse-spin 700ms linear infinite;
+}
+
+.prism-spinner--sm {
+  width: 14px;
+  height: 14px;
+}
+
+.prism-spinner--md {
+  width: 18px;
+  height: 18px;
+}
+
+.prism-spinner--lg {
+  width: 26px;
+  height: 26px;
+}
+
+@keyframes glisse-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .prism-button-busy,
+  .prism-spinner {
+    animation-duration: 1600ms;
+  }
+}
