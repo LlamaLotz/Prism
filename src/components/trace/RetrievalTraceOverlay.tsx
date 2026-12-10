@@ -1,17 +1,23 @@
-import { useMemo } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, RotateCcw, Route, SkipForward, X } from 'lucide-react';
 import { useTrace } from './TraceProvider';
 import { TRACE_PHASES } from '../../services/retrievalTrace';
-import type { TraceNodeState } from '../../services/retrievalTrace';
+import type { TraceEdgeState, TraceNodeState } from '../../services/retrievalTrace';
+import type { TraceOverlayNode } from '../../services/traceGlow';
 import './trace.css';
 
 const WIDTH = 1000;
 const HEIGHT = 620;
 const QUERY = { x: 500, y: 98 };
 const CENTER = { x: 500, y: 350 };
+const RADIUS = 200;
+
+type Point = { x: number; y: number };
 
 interface PositionedNode {
   state: TraceNodeState;
+  parentGraphId: string | null;
+  kind: 'block' | 'external';
   x: number;
   y: number;
   radius: number;
@@ -31,40 +37,129 @@ function unit(hash: number, salt: number): number {
   return ((Math.imul(hash, 1664525) + Math.imul(salt, 1013904223)) >>> 0) / 4294967296;
 }
 
-function truncate(value: string, max = 28): string {
+function truncate(value: string, max = 30): string {
   return value.length > max ? `${value.slice(0, max - 1)}…` : value;
 }
 
 function nodeRadius(state: TraceNodeState): number {
-  if (state.selected) return 10.5;
-  if (state.pruned) return 4.2;
+  if (state.selected) return 9;
+  if (state.pruned) return 3.6;
+  if (state.node.kind === 'block') return 4.4;
   const score = state.node.score ?? 0.5;
-  return 6 + Math.max(0, Math.min(1, score)) * 4.2;
+  return 5 + Math.max(0, Math.min(1, score)) * 3.6;
+}
+
+function blockLabel(state: TraceNodeState): string {
+  const heading = state.node.headingPath?.at(-1);
+  const page = Number.isFinite(state.node.page) ? `p.${state.node.page}` : null;
+  if (heading && page) return `¶ ${heading} · ${page}`;
+  if (heading) return `¶ ${heading}`;
+  if (page) return `¶ ${page}`;
+  const title = state.node.title.replace(/^.*#/, '');
+  return `¶ ${title}`;
+}
+
+function isBlock(state: TraceNodeState): boolean {
+  return state.node.kind === 'block' || state.node.id.includes('#');
 }
 
 /**
  * The trace is drawn as a separate layer so it can sit over either graph
  * renderer without changing the underlying force simulation or Three.js scene.
- * Its geometry is deterministic: nodes keep their position as events arrive,
- * which lets the path read as a growing retrieval route rather than a
- * re-shuffling cloud.
+ * Real note/path glow now belongs to the graph; this layer only carries the
+ * query beacon, block satellites and temporary/external edges.
  */
-export function RetrievalTraceOverlay({ mode }: { mode: '2d' | '3d' }) {
+export function RetrievalTraceOverlay({
+  mode,
+  overlayNodes,
+  overlayEdges,
+  projectTraceNode,
+}: {
+  mode: '2d' | '3d';
+  /** When supplied, only these external/block nodes are drawn. */
+  overlayNodes?: TraceOverlayNode[];
+  /** When supplied, only these temporary/pending edges are drawn. */
+  overlayEdges?: TraceEdgeState[];
+  /** Screen-space projection for a real graph node id. */
+  projectTraceNode?: (id: string) => Point | null;
+}) {
   const trace = useTrace();
+  const svgRef = useRef<SVGSVGElement | null>(null);
+  const [parents, setParents] = useState<Record<string, Point>>({});
+
+  const parentIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const node of overlayNodes ?? []) {
+      if (node.parentGraphId) ids.add(node.parentGraphId);
+    }
+    return [...ids].sort();
+  }, [overlayNodes]);
+  const parentKey = parentIds.join('|');
+
+  // The graph projector returns canvas pixels. Convert into the overlay's
+  // 1000x620 viewBox using the same xMidYMid slice rule the SVG paints with.
+  const toViewBox = useCallback((point: Point): Point => {
+    const rect = svgRef.current?.getBoundingClientRect();
+    if (!rect || !rect.width || !rect.height) return point;
+    const scale = Math.max(rect.width / WIDTH, rect.height / HEIGHT);
+    const offsetX = (rect.width - WIDTH * scale) / 2;
+    const offsetY = (rect.height - HEIGHT * scale) / 2;
+    return { x: (point.x - offsetX) / scale, y: (point.y - offsetY) / scale };
+  }, []);
+
+  useEffect(() => {
+    if (!projectTraceNode || !parentIds.length) {
+      setParents({});
+      return;
+    }
+    let frame = 0;
+    let last = 0;
+    const tick = (now: number) => {
+      if (now - last > 32) {
+        last = now;
+        const next: Record<string, Point> = {};
+        for (const id of parentIds) {
+          const point = projectTraceNode(id);
+          if (point) {
+            const local = toViewBox(point);
+            next[id] = { x: Math.round(local.x), y: Math.round(local.y) };
+          }
+        }
+        setParents((previous) => {
+          const keys = Object.keys(next);
+          if (keys.length === Object.keys(previous).length) {
+            let same = true;
+            for (const key of keys) {
+              if (!previous[key] || previous[key].x !== next[key].x || previous[key].y !== next[key].y) {
+                same = false;
+                break;
+              }
+            }
+            if (same) return previous;
+          }
+          return next;
+        });
+      }
+      frame = requestAnimationFrame(tick);
+    };
+    frame = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(frame);
+  }, [projectTraceNode, parentKey, parentIds, toViewBox]);
 
   const layout = useMemo(() => {
+    const source: TraceOverlayNode[] = overlayNodes ?? [...trace.nodes.values()].map((state) => ({
+      state,
+      parentGraphId: null,
+      kind: isBlock(state) ? 'block' : 'external',
+    }));
     const queryNode = [...trace.nodes.values()].find((node) => node.node.kind === 'query');
-    const selected = [...trace.nodes.values()]
-      .filter((node) => node.selected && node.node.kind !== 'query')
-      .sort((a, b) => (b.node.score ?? 0) - (a.node.score ?? 0));
-    const rest = [...trace.nodes.values()].filter(
-      (node) => node.node.kind !== 'query' && !node.selected,
-    );
-
     const positions = new Map<string, PositionedNode>();
+
     if (queryNode) {
       positions.set(queryNode.node.id, {
         state: queryNode,
+        parentGraphId: null,
+        kind: 'external',
         x: QUERY.x,
         y: QUERY.y,
         radius: 13,
@@ -72,46 +167,55 @@ export function RetrievalTraceOverlay({ mode }: { mode: '2d' | '3d' }) {
       });
     }
 
-    selected.forEach((node, index) => {
-      const t = (index + 1) / (selected.length + 1);
-      const x = 500 + Math.sin(t * Math.PI * 2.2) * 128;
-      const y = 158 + t * 348;
-      positions.set(node.node.id, {
-        state: node,
-        x,
-        y,
-        radius: nodeRadius(node),
-        depth: 0.32 + t * 0.5,
-      });
-    });
+    const byParent = new Map<string, TraceOverlayNode[]>();
+    for (const node of source) {
+      if (node.parentGraphId) {
+        const group = byParent.get(node.parentGraphId) ?? [];
+        group.push(node);
+        byParent.set(node.parentGraphId, group);
+      }
+    }
 
-    rest.forEach((node, index) => {
-      const hash = hashId(node.node.id);
-      const pruned = node.pruned;
-      const pending = node.pending;
-      const angle = unit(hash, 3) * Math.PI * 2 + index * 0.23;
-      const radius = pruned
-        ? 286 + unit(hash, 7) * 62
-        : pending
-          ? 128 + unit(hash, 9) * 48
-          : 152 + unit(hash, 5) * 108;
-      const x = CENTER.x + Math.cos(angle) * radius * 1.26;
-      const y = CENTER.y + Math.sin(angle) * radius * 0.68;
-      positions.set(node.node.id, {
-        state: node,
-        x,
-        y,
-        radius: nodeRadius(node),
-        depth: 0.18 + unit(hash, 11) * 0.62,
+    for (const node of source) {
+      const state = node.state;
+      if (state.node.kind === 'query') continue;
+      const hash = hashId(state.node.id);
+      const parent = node.parentGraphId ? parents[node.parentGraphId] : null;
+      if (parent) {
+        const siblings = byParent.get(node.parentGraphId!) ?? [node];
+        const index = siblings.findIndex((candidate) => candidate.state.node.id === state.node.id);
+        const angle = -Math.PI * 0.75 + (index / Math.max(1, siblings.length)) * Math.PI * 1.5;
+        const distance = 46 + (index % 3) * 12;
+        positions.set(state.node.id, {
+          state,
+          parentGraphId: node.parentGraphId,
+          kind: node.kind,
+          x: parent.x + Math.cos(angle) * distance,
+          y: parent.y + Math.sin(angle) * distance * 0.8,
+          radius: nodeRadius(state),
+          depth: 0.3,
+        });
+        continue;
+      }
+      const angle = unit(hash, 3) * Math.PI * 2;
+      const radius = 120 + unit(hash, 7) * 90;
+      positions.set(state.node.id, {
+        state,
+        parentGraphId: node.parentGraphId,
+        kind: node.kind,
+        x: CENTER.x + Math.cos(angle) * radius * 1.2,
+        y: CENTER.y + Math.sin(angle) * radius * 0.66,
+        radius: nodeRadius(state),
+        depth: 0.18 + unit(hash, 11) * 0.55,
       });
-    });
+    }
 
-    return [...positions.values()];
-  }, [trace.nodes]);
+    return { positions, queryNode };
+  }, [overlayNodes, parents, trace.nodes]);
 
   const projected = useMemo(() => {
     const map = new Map<string, PositionedNode & { px: number; py: number; scale: number }>();
-    for (const node of layout) {
+    for (const node of layout.positions.values()) {
       if (mode === '2d') {
         map.set(node.state.node.id, { ...node, px: node.x, py: node.y, scale: 1 });
       } else {
@@ -127,7 +231,15 @@ export function RetrievalTraceOverlay({ mode }: { mode: '2d' | '3d' }) {
     return map;
   }, [layout, mode]);
 
-  const queryPosition = projected.get([...trace.nodes.keys()].find((id) => id.startsWith('query:')) ?? '');
+  const queryId = layout.queryNode?.node.id;
+  const queryPosition = queryId ? projected.get(queryId) : null;
+
+  const edgePoint = (id: string) => {
+    const point = projected.get(id);
+    if (point) return { px: point.px, py: point.py, scale: point.scale };
+    const parent = parents[id];
+    return parent ? { px: parent.x, py: parent.y, scale: 1 } : null;
+  };
 
   const clearAndRestore = () => {
     // TraceProvider returns focus to the control that started the trace.
@@ -135,8 +247,9 @@ export function RetrievalTraceOverlay({ mode }: { mode: '2d' | '3d' }) {
   };
 
   return (
-    <div className={`trace-layer trace-layer--${mode}`} data-trace-layer={mode} aria-hidden={false}>
+    <div className={`trace-layer trace-layer--${mode}`} data-trace-layer={mode}>
       <svg
+        ref={svgRef}
         className="trace-layer__svg"
         viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
         preserveAspectRatio="xMidYMid slice"
@@ -152,9 +265,9 @@ export function RetrievalTraceOverlay({ mode }: { mode: '2d' | '3d' }) {
         )}
 
         <g className="trace-edges">
-          {trace.edges.map((edge) => {
-            const source = projected.get(edge.source);
-            const target = projected.get(edge.target);
+          {(overlayEdges ?? trace.edges).map((edge) => {
+            const source = edgePoint(edge.source);
+            const target = edgePoint(edge.target);
             if (!source || !target) return null;
             const pending = edge.kind === 'pending-link';
             return (
@@ -173,11 +286,27 @@ export function RetrievalTraceOverlay({ mode }: { mode: '2d' | '3d' }) {
               />
             );
           })}
+          {(overlayNodes ?? []).map((node) => {
+            if (node.kind !== 'block' || !node.parentGraphId) return null;
+            const parent = parents[node.parentGraphId];
+            const child = projected.get(node.state.node.id);
+            if (!parent || !child) return null;
+            return (
+              <line
+                key={`block-link-${node.state.node.id}`}
+                className="trace-edge trace-edge--contains trace-block-link"
+                x1={parent.x}
+                y1={parent.y}
+                x2={child.px}
+                y2={child.py}
+              />
+            );
+          })}
         </g>
 
         <g className="trace-halos">
-          {layout.map((node) => {
-            if (node.state.pruned || node.state.node.kind === 'query') return null;
+          {[...layout.positions.values()].map((node) => {
+            if (node.state.node.kind === 'query') return null;
             const point = projected.get(node.state.node.id);
             if (!point) return null;
             return (
@@ -186,14 +315,14 @@ export function RetrievalTraceOverlay({ mode }: { mode: '2d' | '3d' }) {
                 className={`trace-halo ${node.state.selected ? 'is-selected' : ''} ${node.state.pending ? 'is-pending' : ''}`}
                 cx={point.px}
                 cy={point.py}
-                r={(node.radius + 8) * point.scale}
+                r={(node.radius + 7) * point.scale}
               />
             );
           })}
         </g>
 
         <g className="trace-nodes">
-          {layout.map((node) => {
+          {[...layout.positions.values()].map((node) => {
             const point = projected.get(node.state.node.id);
             if (!point || node.state.node.kind === 'query') return null;
             const { state } = node;
@@ -202,22 +331,18 @@ export function RetrievalTraceOverlay({ mode }: { mode: '2d' | '3d' }) {
                 key={state.node.id}
                 className={[
                   'trace-node',
-                  state.selected ? 'is-selected' : '',
+                  state.selected ? 'is-selected' : 'is-visited',
                   state.pruned ? 'is-pruned' : '',
                   state.pending ? 'is-pending' : '',
-                  state.selected ? '' : 'is-visited',
+                  node.kind === 'block' ? 'is-block' : '',
                 ].filter(Boolean).join(' ')}
                 transform={`translate(${point.px} ${point.py}) scale(${point.scale})`}
               >
-                <circle className="trace-node__halo" r={node.radius + 3.5} />
+                <circle className="trace-node__halo" r={node.radius + 3} />
                 <circle className="trace-node__dot" r={node.radius} />
-                {state.pending && <circle className="trace-node__pending-ring" r={node.radius + 6} />}
-                <text
-                  className="trace-node__label"
-                  y={node.radius + 13}
-                  textAnchor="middle"
-                >
-                  {truncate(state.node.title)}
+                {state.pending && <circle className="trace-node__pending-ring" r={node.radius + 5} />}
+                <text className="trace-node__label" y={node.radius + 12} textAnchor="middle">
+                  {node.kind === 'block' ? truncate(blockLabel(state), 36) : truncate(state.node.title)}
                 </text>
               </g>
             );

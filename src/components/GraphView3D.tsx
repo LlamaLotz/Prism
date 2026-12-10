@@ -6,6 +6,7 @@ import { focusColor, type GraphFocus } from '../services/graphFocus';
 import { Network, Home, Orbit } from 'lucide-react';
 import { mixHex, hexToRgba } from '../utils/accentColor';
 import { usePrefersReducedMotion } from '../utils/usePrefersReducedMotion';
+import type { TraceGlow } from '../services/traceGlow';
 
 interface GraphView3DProps {
   graphData: { nodes: GraphNode[]; links: GraphLink[] };
@@ -29,6 +30,10 @@ interface GraphView3DProps {
   focusOverlay?: React.ReactNode;
   /** Retrieval-trace layer rendered above the canvas by the container. */
   traceOverlay?: React.ReactNode;
+  /** Trace glow applied to the real graph nodes and links. */
+  traceGlow?: TraceGlow | null;
+  /** Receives a screen-space projector for trace block satellites. */
+  traceProjectorRef?: React.MutableRefObject<((id: string) => { x: number; y: number } | null) | null>;
 }
 
 interface TooltipState {
@@ -94,6 +99,8 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   onClearFocus,
   focusOverlay,
   traceOverlay,
+  traceGlow,
+  traceProjectorRef,
 }) => {
   const graphRef = useRef<any>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -112,6 +119,8 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   const labelCacheRef = useRef<Map<string, THREE.Sprite>>(new Map());
   const nodeGroupsRef = useRef<Set<THREE.Group>>(new Set());
   const focusRafRef = useRef<number | null>(null);
+  const traceGlowRef = useRef<TraceGlow | null>(traceGlow ?? null);
+  traceGlowRef.current = traceGlow ?? null;
   // Force tuning saved at drag start so it can be restored on drag end.
   const dragTuningRef = useRef<{
     link: any;
@@ -465,6 +474,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     const r = nodeRadius(node.linksCount ?? 0);
     mesh.scale.set(r, r, r); mesh.userData.baseScale = r;
     mesh.userData.title = node.title ?? node.id;
+    mesh.userData.traceId = node.id;
     mesh.userData.exists = !!node.exists;mesh.userData.kind=node.kind;
     nodeMeshesRef.current.set(node.id, mesh);
 
@@ -531,6 +541,70 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       return;
     }
     copyMaterial(current, base);
+    const trace = traceGlowRef.current?.nodes.get(String(mesh.userData.traceId ?? ''));
+    const next = mesh.material as any;
+    if (trace) {
+      next.opacity = trace.pruned ? 0.18 : 1;
+      next.transparent = trace.pruned;
+      const emissive = trace.pending ? '#fbbf24' : trace.selected || trace.visited ? configuredNodeColor : '#000000';
+      next.emissive?.set(emissive);
+      next.emissiveIntensity = trace.pruned ? 0 : trace.selected ? 0.55 : trace.visited ? 0.28 : trace.pending ? 0.42 : 0;
+    } else {
+      next.opacity = 1;
+      next.transparent = false;
+      next.emissive?.set('#000000');
+      next.emissiveIntensity = 0;
+    }
+  };
+
+  const projectTraceNode = useCallback((id: string) => {
+    const graph = graphRef.current;
+    if (!graph || typeof graph.graph2ScreenCoords !== 'function') return null;
+    const data = typeof graph.graphData === 'function' ? graph.graphData() : stableData;
+    const node = (data?.nodes ?? stableData.nodes).find((candidate: any) => String(candidate.id) === id);
+    if (!node || !Number.isFinite(node.x) || !Number.isFinite(node.y)) return null;
+    const screen = graph.graph2ScreenCoords(node.x, node.y, node.z);
+    if (!Number.isFinite(screen?.x) || !Number.isFinite(screen?.y)) return null;
+    return { x: screen.x, y: screen.y };
+  }, [stableData]);
+
+  useEffect(() => {
+    if (!traceProjectorRef) return;
+    traceProjectorRef.current = projectTraceNode;
+    return () => {
+      if (traceProjectorRef.current === projectTraceNode) traceProjectorRef.current = null;
+    };
+  }, [projectTraceNode, traceProjectorRef]);
+
+  const applyTraceGlow = () => {
+    const glow = traceGlowRef.current;
+    for (const [id, mesh] of nodeMeshesRef.current) {
+      applyNodeColor(mesh);
+      const state = glow?.nodes.get(id);
+      const material = mesh.material as any;
+      const label = nodeSpritesRef.current.get(id);
+      const base = mesh.userData.baseScale as number;
+      if (!state) {
+        material.opacity = 1;
+        material.transparent = false;
+        material.emissive?.set('#000000');
+        material.emissiveIntensity = 0;
+        mesh.scale.set(base, base, base);
+        if (label) { label.material.opacity = 1; label.material.transparent = false; }
+        continue;
+      }
+      const scale = state.selected ? base * 1.35 : state.visited ? base * 1.12 : state.pruned ? base * 0.88 : base;
+      mesh.scale.set(scale, scale, scale);
+      material.opacity = state.pruned ? 0.18 : 1;
+      material.transparent = state.pruned;
+      const emissive = state.pending ? '#fbbf24' : state.selected || state.visited ? configuredNodeColor : '#000000';
+      material.emissive?.set(emissive);
+      material.emissiveIntensity = state.pruned ? 0 : state.selected ? 0.65 : state.visited ? 0.3 : state.pending ? 0.5 : 0;
+      if (label) {
+        label.material.opacity = state.pruned ? 0.2 : 1;
+        label.material.transparent = state.pruned;
+      }
+    }
   };
 
   const applyHover = (node: any | null) => {
@@ -597,14 +671,30 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     hoverFocusRef.current?.(null);
   }, []);
 
+  const traceLink = useCallback((link?: any) => {
+    if (!link) return undefined;
+    const endpoint = (value: any) => String(value && typeof value === 'object' ? value.id ?? value.title ?? '' : value ?? '')
+      .toLowerCase().replace(/\\/g, '/').replace(/\.md$/, '').trim();
+    const key = [endpoint(link.source), endpoint(link.target)].sort().join('|');
+    return traceGlow?.links.get(key);
+  }, [traceGlow]);
   const linkColor = useCallback(
-    (link?: any) => link?.kind === 'topic'
-      ? TOPIC_LINK_COLOR
-      : isGlassTheme
-        ? (isDarkMode ? 'rgba(255, 255, 255, 0.25)' : 'rgba(0, 0, 0, 0.20)')
-        : (isDarkMode ? LINK_COLOR_DARK : 'rgba(30, 41, 59, 0.15)'),
-    [isGlassTheme, isDarkMode]
+    (link?: any) => {
+      const state = traceLink(link);
+      if (state?.selectedPath) return configuredNodeColor;
+      if (state?.pending) return '#fbbf24';
+      return link?.kind === 'topic'
+        ? TOPIC_LINK_COLOR
+        : isGlassTheme
+          ? (isDarkMode ? 'rgba(255, 255, 255, 0.25)' : 'rgba(0, 0, 0, 0.20)')
+          : (isDarkMode ? LINK_COLOR_DARK : 'rgba(30, 41, 59, 0.15)');
+    },
+    [configuredNodeColor, isDarkMode, isGlassTheme, traceLink]
   );
+  const linkWidth = useCallback((link?: any) => {
+    const state = traceLink(link);
+    return state?.selectedPath ? 2.6 : state?.pending ? 1.8 : 0.8;
+  }, [traceLink]);
   const particleColor = useCallback(() => hexToRgba(configuredNodeColor, 0.8), [configuredNodeColor]);
 
   const handleNodeClick = useCallback((node: any) => {
@@ -756,6 +846,12 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     focusRafRef.current = requestAnimationFrame(tick);
   }, [focus]);
 
+  // Trace glow is applied after focus so the retrieval path wins over the
+  // transient folder/topic spotlight.
+  useEffect(() => {
+    applyTraceGlow();
+  }, [traceGlow, configuredNodeColor]);
+
   useEffect(() => {
     const g = graphRef.current, controls = g?.controls?.();
     if (!controls) return;
@@ -864,7 +960,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
                 : (isDarkMode ? '#0D0E12' : '#EDEDF0')
           }
           nodeThreeObject={nodeThreeObject} linkColor={linkColor}
-          linkWidth={0.8} linkDirectionalParticles={prefersReducedMotion ? 0 : 2} linkDirectionalParticleSpeed={0.005}
+          linkWidth={linkWidth} linkDirectionalParticles={prefersReducedMotion ? 0 : 2} linkDirectionalParticleSpeed={0.005}
           linkDirectionalParticleWidth={1.5} linkDirectionalParticleColor={particleColor}
           onNodeClick={handleNodeClick} onNodeHover={handleNodeHover}
           onNodeDrag={beginNodeDrag} onNodeDragEnd={endNodeDrag}

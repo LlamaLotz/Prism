@@ -1795,7 +1795,7 @@ export default function App() {
             graph={(layout === 'graph' || layout === 'split') && (
             <GraphViewContainer
               key={`${settings.appearance.themeStyle}|${settings.appearance.themeMode}`}
-              graphData={graphData} folders={folders} onSelectFolder={revealFolder}
+              graphData={graphData} notes={notes} folders={folders} onSelectFolder={revealFolder}
               activeNote={graphActiveNote}
               onSelectNoteByTitle={handleWikiLinkClick}
               backgroundPattern={settings.appearance.backgroundPattern}

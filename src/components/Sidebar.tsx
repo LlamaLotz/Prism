@@ -10,6 +10,7 @@ import { useIngestion } from '../services/ingestionStore';
 import { knowledge, type SearchPage } from '../services/knowledge';
 import { getAppIcon } from '../services/appIcon';
 import { VaultBranchedTree } from './VaultBranchedTree';
+import { traceRuntime } from '../services/traceRuntime';
 
 interface SidebarProps {
   notes: NoteFile[];
@@ -231,6 +232,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const [searchResult, setSearchResult] = useState<SearchPage | null>(null);
   const [searchError, setSearchError] = useState('');
   const searchRevision = useRef(0);
+  const searchTraceId = useRef<string | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
   useEffect(() => {
     let cancelled = false;
@@ -243,6 +245,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
     }, 180);
     return () => { cancelled = true; clearTimeout(timer); };
   }, [search, notes]);
+  const runTraceSearch = () => {
+    const text = search.trim();
+    if (!text) return;
+    const traceId = traceRuntime.begin('search');
+    searchTraceId.current = traceId;
+    void knowledge.search(text, 0, traceId)
+      .then(result => setSearchResult(result))
+      .catch(error => setSearchError(String(error)));
+  };
   const filteredNotes = useMemo(() => {
     if (!search.trim()) return notes;
     const byPath = new Map(notes.map(note => [note.path, note]));
@@ -627,6 +638,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             placeholder="Search notes..."
             value={search}
             onChange={(e) => setSearch(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); runTraceSearch(); } }}
             className="w-full bg-[var(--nb-card)] hover:bg-[var(--nb-card)] border border-border focus:border-[var(--nb-border)] text-xs rounded-lg pl-8 pr-2.5 py-1.5 text-[var(--nb-secondary)] focus:outline-none transition-colors"
           />
         </div>
@@ -713,7 +725,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             {filteredNotes.map((note) => renderNote(note, 0))}
             {searchResult?.nextOffset != null && <button disabled={loadingMore} className="w-full p-2 text-xs underline" onClick={() => {
               const text = search; const revision = searchRevision.current; setLoadingMore(true);
-              void knowledge.search(text, searchResult.nextOffset!).then(page => {
+              void knowledge.search(text, searchResult.nextOffset!, searchTraceId.current).then(page => {
                 if (revision === searchRevision.current) setSearchResult(previous => previous ? { ...page, items: [...previous.items, ...page.items] } : page);
               }).catch(e => {if (revision === searchRevision.current) setSearchError(String(e));}).finally(() => {if (revision === searchRevision.current) setLoadingMore(false);});
             }}>Load more results</button>}

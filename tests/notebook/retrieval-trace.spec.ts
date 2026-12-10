@@ -70,3 +70,73 @@ test.describe('retrieval trace', () => {
     expect(errors).toEqual([]);
   });
 });
+
+test.describe('retrieval trace live integration', () => {
+  test('paces live events instead of jumping to the newest payload', async ({ page }) => {
+    test.setTimeout(90000);
+    const errors = await boot(page, '?theme=industrial&mode=dark&view=graph');
+
+    await page.evaluate(async () => {
+      const { traceRuntime } = await import('/src/services/traceRuntime.ts');
+      const id = traceRuntime.begin('chat');
+      const base = { version: 1 as const, traceId: id, level: 'note' as const, queryAnchor: `query:${id}` };
+      traceRuntime.ingest({
+        ...base, seq: 0, phase: 'query', atMs: 0, done: false,
+        nodes: [{ id: `query:${id}`, kind: 'query', title: 'Live query' }],
+      });
+      traceRuntime.ingest({
+        ...base, seq: 1, phase: 'lexical', atMs: 900, done: false,
+        nodes: [{ id: '/vault/Loose.md', kind: 'note', title: 'Loose', notePath: '/vault/Loose.md', reason: 'lexical' }],
+      });
+    });
+
+    await expect(page.locator('[data-trace-layer]')).toBeVisible();
+    // Both events are already in the runtime buffer; the view must still show
+    // the first one until the paced queue advances.
+    await expect(page.locator('.trace-hud__phase')).toHaveText('Reading the request');
+    await expect.poll(() => page.locator('.trace-hud__phase').innerText(), { timeout: 3000 }).toBe('Scanning terms');
+
+    expect(errors).toEqual([]);
+  });
+
+  test('renders block nodes as satellites on their real parent note', async ({ page }) => {
+    test.setTimeout(90000);
+    const errors = await boot(page, '?theme=industrial&mode=dark&view=graph');
+
+    await page.evaluate(async () => {
+      const { traceRuntime } = await import('/src/services/traceRuntime.ts');
+      const id = traceRuntime.begin('agent');
+      const base = { version: 1 as const, traceId: id, level: 'note' as const, queryAnchor: '/vault/Loose.md' };
+      traceRuntime.ingest({
+        ...base, seq: 0, phase: 'query', atMs: 0, done: false,
+        nodes: [{ id: `query:${id}`, kind: 'query', title: 'Read this paragraph' }],
+      });
+      traceRuntime.ingest({
+        ...base, seq: 1, phase: 'tool_read', atMs: 400, done: true,
+        nodes: [
+          { id: '/vault/Loose.md', kind: 'note', title: 'Loose', notePath: '/vault/Loose.md', reason: 'read' },
+          {
+            id: '/vault/Loose.md#b1',
+            kind: 'block',
+            title: 'Loose',
+            notePath: '/vault/Loose.md',
+            parentId: '/vault/Loose.md',
+            blockId: 'b1',
+            headingPath: ['Loose', 'Intro'],
+            page: 3,
+            reason: 'read',
+          },
+        ],
+        edges: [{ source: '/vault/Loose.md', target: '/vault/Loose.md#b1', kind: 'contains' }],
+        summary: 'Reading a paragraph',
+      });
+    });
+
+    await expect(page.locator('.trace-node.is-block')).toBeVisible({ timeout: 5000 });
+    await expect(page.locator('.trace-node.is-block .trace-node__label')).toContainText(/Intro|p\.3/);
+    await expect(page.locator('.trace-block-link')).toHaveCount(1);
+    await expect(page.locator('.graph-container g.trace-visited').filter({ hasText: 'Loose' }).first()).toBeVisible();
+
+    expect(errors).toEqual([]);
+  });
+});

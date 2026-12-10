@@ -3,11 +3,12 @@ import { withTopics, type TopicGroup } from '../services/topicGraph';
 import { buildGraphFocus, focusColor, type GraphFocus } from '../services/graphFocus';
 import { linkerService } from '../services/linkerService';
 import { listen } from '@tauri-apps/api/event';
-import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Box, ChevronDown, Layers, Route, Square, X } from 'lucide-react';
 import { GraphView, setGraphPalette as setPalette2D } from './GraphView';
 import { GraphView3D, setGraphPalette as setPalette3D } from './GraphView3D';
 import { RetrievalTraceOverlay } from './trace/RetrievalTraceOverlay';
+import { buildTraceGlow } from '../services/traceGlow';
 import { useTrace } from './trace/TraceProvider';
 import { GraphNode, GraphLink, NoteFile } from '../types';
 
@@ -20,6 +21,8 @@ type ThemeMode = 'dark' | 'light';
 
 interface GraphViewContainerProps {
   graphData: { nodes: GraphNode[]; links: GraphLink[] };
+  /** Vault metadata used to resolve trace block paths to parent note titles. */
+  notes?: NoteFile[];
   folders?:string[];
   onSelectFolder?:(path:string)=>void;
   /** Optional hook for topic-node activation (FE-6 focus wiring). */
@@ -121,7 +124,7 @@ const GraphShowMenu: React.FC<{
  * self-contained.
  */
 export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
-  graphData, folders=[], onSelectFolder, onSelectTopic,
+  graphData, notes=[], folders=[], onSelectFolder, onSelectTopic,
   activeNote,
   onSelectNoteByTitle,
   backgroundPattern = 'grid',
@@ -146,6 +149,8 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
   setPalette2D(nodeColor);
   setPalette3D(nodeColor);
   const trace = useTrace();
+  const traceProjectorRef = useRef<((id: string) => { x: number; y: number } | null) | null>(null);
+  const projectTraceNode = useCallback((id: string) => traceProjectorRef.current?.(id) ?? null, []);
   // Open in the configured default mode; a user who explicitly picked a mode
   // before (key stored) keeps their choice.
   const [graphMode, setGraphMode] = useState<'2d' | '3d'>(
@@ -210,6 +215,13 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
     const base = showFolders ? withFolders(graphData, folders) : graphData;
     return showTopics ? withTopics(base, topicGroups) : base;
   }, [graphData, folders, showFolders, showTopics, topicGroups]);
+
+  // Map trace paths onto the real graph titles so the nodes and links
+  // themselves glow; the overlay is reserved for things the graph cannot own.
+  const traceGlow = useMemo(
+    () => (trace.active ? buildTraceGlow(trace, data, notes) : null),
+    [trace.active, trace.nodes, trace.edges, trace.selected, data, notes],
+  );
 
   // Focus is a graph-pane concern, not navigation: hovering a folder/topic hub
   // previews its connected set and clicking pins it. The state lives here so
@@ -407,7 +419,16 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
           onHoverFocus={handleHoverFocus}
           onClearFocus={clearFocus}
           focusOverlay={focusChip}
-          traceOverlay={trace.active ? <RetrievalTraceOverlay mode="2d" /> : null}
+          traceGlow={traceGlow}
+          traceProjectorRef={traceProjectorRef}
+          traceOverlay={trace.active ? (
+            <RetrievalTraceOverlay
+              mode="2d"
+              overlayNodes={traceGlow?.overlayNodes ?? []}
+              overlayEdges={traceGlow?.overlayEdges ?? []}
+              projectTraceNode={projectTraceNode}
+            />
+          ) : null}
         />
       ) : (
         <GraphView3D
@@ -427,7 +448,16 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
           onHoverFocus={handleHoverFocus}
           onClearFocus={clearFocus}
           focusOverlay={focusChip}
-          traceOverlay={trace.active ? <RetrievalTraceOverlay mode="3d" /> : null}
+          traceGlow={traceGlow}
+          traceProjectorRef={traceProjectorRef}
+          traceOverlay={trace.active ? (
+            <RetrievalTraceOverlay
+              mode="3d"
+              overlayNodes={traceGlow?.overlayNodes ?? []}
+              overlayEdges={traceGlow?.overlayEdges ?? []}
+              projectTraceNode={projectTraceNode}
+            />
+          ) : null}
         />
       )}
       {/* Persistent live region: hover previews stay silent, while pinning or

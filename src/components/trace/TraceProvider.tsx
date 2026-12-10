@@ -19,6 +19,7 @@ import {
   type TraceNodeState,
 } from '../../services/retrievalTrace';
 import { usePrefersReducedMotion } from '../../utils/usePrefersReducedMotion';
+import { traceRuntime } from '../../services/traceRuntime';
 
 export interface TraceContextValue {
   /** False when a component is rendered outside the app shell (test harness). */
@@ -112,10 +113,73 @@ export function TraceProvider({ children, notes, activeNote, onAutoOpen }: Trace
   const reducedRef = useRef(reducedMotion);
   const returnFocusRef = useRef<HTMLElement | null>(null);
   const returnFocusSelectorRef = useRef<string | null>(null);
+  const lastRuntimeTraceRef = useRef<string | null>(null);
+  const cursorRef = useRef(0);
+  const playingRef = useRef(false);
+  const activeRef = useRef(false);
+  const eventsRef = useRef<RetrievalTraceEvent[]>([]);
+  cursorRef.current = cursor;
+  playingRef.current = playing;
+  activeRef.current = active;
+  eventsRef.current = events;
   notesRef.current = notes;
   activeNoteRef.current = activeNote;
   onAutoOpenRef.current = onAutoOpen;
   reducedRef.current = reducedMotion;
+
+  // The services own the real traceId and the Tauri channel. Mirror their
+  // snapshot into React state; live events are already paced by the backend,
+  // so the UI reveals each one as it arrives. Replay is the only place the
+  // local cursor clock runs.
+  useEffect(() => {
+    const apply = () => {
+      const snapshot = traceRuntime.getSnapshot();
+      if (!snapshot.traceId) {
+        if (lastRuntimeTraceRef.current) {
+          lastRuntimeTraceRef.current = null;
+          setActive(false);
+          setPlaying(false);
+          setEvents([]);
+          setCursor(0);
+          setTraceId('');
+          cursorRef.current = 0;
+          playingRef.current = false;
+          activeRef.current = false;
+        }
+        return;
+      }
+      if (snapshot.traceId !== lastRuntimeTraceRef.current) {
+        lastRuntimeTraceRef.current = snapshot.traceId;
+        const last = Math.max(0, snapshot.events.length - 1);
+        setTraceId(snapshot.traceId);
+        setEvents(snapshot.events);
+        setCursor(reducedRef.current ? last : 0);
+        setActive(true);
+        setPlaying(!reducedRef.current);
+        cursorRef.current = reducedRef.current ? last : 0;
+        playingRef.current = !reducedRef.current;
+        activeRef.current = true;
+        onAutoOpenRef.current(activeNoteRef.current ? 'split' : 'graph');
+      } else {
+        setEvents(snapshot.events);
+        // Live events append; the paced queue advances one event at a time.
+        // If playback had reached the old end, a newly arrived event restarts
+        // it without moving the cursor past anything not yet shown.
+        const last = Math.max(0, snapshot.events.length - 1);
+        if (!reducedRef.current && cursorRef.current < last && !playingRef.current) {
+          setPlaying(true);
+          playingRef.current = true;
+        }
+      }
+    };
+    apply();
+    const unsubscribe = traceRuntime.subscribe(apply);
+    traceRuntime.attach();
+    return () => {
+      unsubscribe();
+      traceRuntime.detach();
+    };
+  }, []);
 
   const visibleEvents = useMemo(
     () => events.slice(0, Math.max(0, Math.min(cursor + 1, events.length))),
@@ -128,19 +192,28 @@ export function TraceProvider({ children, notes, activeNote, onAutoOpen }: Trace
   // does not leave the UI stalled.
   useEffect(() => {
     if (!active || !playing || reducedMotion) return;
-    if (cursor >= events.length - 1) {
+    const list = eventsRef.current;
+    if (cursor >= list.length - 1) {
       setPlaying(false);
+      playingRef.current = false;
       return;
     }
-    const current = events[cursor];
-    const next = events[cursor + 1];
+    const current = list[cursor];
+    const next = list[cursor + 1];
     const gap = (next?.atMs ?? 0) - (current?.atMs ?? 0);
     const delay = Math.max(260, Math.min(900, gap));
     const timer = window.setTimeout(() => {
-      setCursor((value) => Math.min(value + 1, events.length - 1));
+      setCursor((value) => {
+        const latest = eventsRef.current;
+        const next = Math.min(value + 1, latest.length - 1);
+        cursorRef.current = next;
+        return next;
+      });
     }, delay);
     return () => window.clearTimeout(timer);
-  }, [active, playing, reducedMotion, cursor, events]);
+    // `events` is intentionally read through a ref: appending a live event
+    // must not reset the timer for the event already being shown.
+  }, [active, playing, reducedMotion, cursor]);
 
   // Reduced motion is a static path: show the complete sequence as soon as it
   // is available instead of animating through it.
@@ -150,9 +223,12 @@ export function TraceProvider({ children, notes, activeNote, onAutoOpen }: Trace
       setCursor(events.length - 1);
     }
     setPlaying(false);
+    playingRef.current = false;
   }, [reducedMotion, active, events.length, cursor]);
 
   const startDemo = useCallback(() => {
+    traceRuntime.clear();
+    lastRuntimeTraceRef.current = null;
     const focused = document.activeElement;
     const trigger = focused instanceof HTMLElement
       ? focused.closest<HTMLElement>('[data-trace-trigger]')
@@ -170,6 +246,9 @@ export function TraceProvider({ children, notes, activeNote, onAutoOpen }: Trace
     setCursor(reducedRef.current ? Math.max(0, next.length - 1) : 0);
     setActive(true);
     setPlaying(!reducedRef.current);
+    cursorRef.current = reducedRef.current ? Math.max(0, next.length - 1) : 0;
+    playingRef.current = !reducedRef.current;
+    activeRef.current = true;
     onAutoOpenRef.current(activeNoteRef.current ? 'split' : 'graph');
   }, []);
 
@@ -177,19 +256,28 @@ export function TraceProvider({ children, notes, activeNote, onAutoOpen }: Trace
     if (!events.length) return;
     setCursor(events.length - 1);
     setPlaying(false);
+    cursorRef.current = events.length - 1;
+    playingRef.current = false;
   }, [events.length]);
 
   const replay = useCallback(() => {
-    if (!events.length) {
+    const canonical = traceRuntime.getReplayEvents();
+    const source = canonical.length ? canonical : events;
+    if (!source.length) {
       startDemo();
       return;
     }
-    setCursor(0);
+    setEvents(source);
+    setCursor(reducedRef.current ? Math.max(0, source.length - 1) : 0);
     setActive(true);
     setPlaying(!reducedRef.current);
-  }, [events.length, startDemo]);
+    cursorRef.current = reducedRef.current ? Math.max(0, source.length - 1) : 0;
+    playingRef.current = !reducedRef.current;
+    activeRef.current = true;
+  }, [events, startDemo]);
 
   const clear = useCallback(() => {
+    traceRuntime.clear();
     const target = returnFocusRef.current;
     const selector = returnFocusSelectorRef.current;
     returnFocusRef.current = null;
@@ -199,6 +287,9 @@ export function TraceProvider({ children, notes, activeNote, onAutoOpen }: Trace
     setEvents([]);
     setCursor(0);
     setTraceId('');
+    cursorRef.current = 0;
+    playingRef.current = false;
+    activeRef.current = false;
     // Return focus to the control that started the trace. The compact trigger
     // unmounts while the trace is active, so fall back to its stable data
     // attribute after the list has re-rendered.
