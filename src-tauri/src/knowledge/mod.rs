@@ -244,7 +244,6 @@ pub fn sync(
     tx.execute("DELETE FROM knowledge_edges WHERE source=?1 AND source_block IN (SELECT value FROM json_each(?2))",params![id,changed_json]).map_err(|e|e.to_string())?;
     tx.execute("DELETE FROM knowledge_chunk_blocks WHERE note_id=?1", [&id])
         .map_err(|e| e.to_string())?;
-    let wiki = regex::Regex::new(r"\[\[([^\[\]]+)\]\]").unwrap();
     for (i, b) in parsed.iter().enumerate() {
         let bid = matched[i]
             .map(|j| old[j].0.clone())
@@ -267,13 +266,13 @@ pub fn sync(
         let heading = serde_json::to_string(&b.heading_path).unwrap();
         tx.execute("INSERT INTO knowledge_blocks(id,note_id,anchor,text,kind,heading_path,hash,ordinal,start_line,end_line) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(id) DO UPDATE SET text=excluded.text,kind=excluded.kind,heading_path=excluded.heading_path,hash=excluded.hash,ordinal=excluded.ordinal,start_line=excluded.start_line,end_line=excluded.end_line,deleted=0,updated_at=unixepoch()",params![bid,id,b.anchor,b.text,b.kind,heading,bh,i as i64,b.start_line as i64,b.end_line as i64]).map_err(|e|e.to_string())?;
         if b.kind != "code" {
-            for capture in wiki.captures_iter(&b.text) {
-                let target = capture[1].split('|').next().unwrap_or("").trim();
-                let (target, anchor) = target
-                    .split_once("#^")
-                    .map(|(n, a)| (n, Some(a)))
-                    .unwrap_or((target, None));
-                tx.execute("INSERT OR IGNORE INTO knowledge_edges(source,source_block,target_ref,target_anchor,start_line) VALUES (?1,?2,?3,?4,?5)",params![id,bid,if target.is_empty(){title.as_ref()}else{target},anchor,b.start_line as i64]).map_err(|e|e.to_string())?;
+            for link in blocks::wiki_links(&b.text) {
+                let target = if link.target.is_empty() {
+                    title.as_ref()
+                } else {
+                    link.target.as_str()
+                };
+                tx.execute("INSERT OR IGNORE INTO knowledge_edges(source,source_block,target_ref,target_anchor,start_line) VALUES (?1,?2,?3,?4,?5)",params![id,bid,target,link.anchor,b.start_line as i64]).map_err(|e|e.to_string())?;
             }
         }
         tx.execute(
@@ -574,6 +573,28 @@ mod tests {
         let a = ids(&c);
         sync(&c, &v, "/vault/a.md", "Same\n\nOther").unwrap();
         assert!(ids(&c).iter().all(|b| !a.contains(b)));
+    }
+
+    #[test]
+    fn citation_links_do_not_create_knowledge_edges() {
+        let c = setup();
+        let v = vault(&c, Path::new("/vault")).unwrap();
+        sync(
+            &c,
+            &v,
+            "/vault/a.md",
+            "Fact.[[1]](https://x#cite_note-1) and [[Real Note]]",
+        )
+        .unwrap();
+        let mut stmt = c
+            .prepare("SELECT target_ref FROM knowledge_edges ORDER BY target_ref")
+            .unwrap();
+        let targets = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>();
+        assert_eq!(targets, vec!["Real Note"]);
     }
 }
 
