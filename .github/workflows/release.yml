@@ -61,7 +61,9 @@ jobs:
       fail-fast: false
       max-parallel: 1
       matrix:
-        platform: [macos-latest, windows-latest]
+        # GitHub's macOS arm64 capacity is unreliable in 2026; Intel macOS
+        # runners still produce the universal bundle.
+        platform: [macos-15-intel, windows-latest]
 
     runs-on: ${{ matrix.platform }}
     steps:
@@ -75,7 +77,7 @@ jobs:
       - name: Install Rust Stable
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+          targets: ${{ matrix.platform == 'macos-15-intel' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
 
       - name: Install Frontend Dependencies
         run: npm ci
@@ -197,7 +199,7 @@ jobs:
           "ORT_LIB_PROFILE=." | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Install ONNX Runtime for macOS
-        if: matrix.platform == 'macos-latest'
+        if: matrix.platform == 'macos-15-intel'
         shell: bash
         run: |
           # The GitHub release assets for v1.18.1 (onnxruntime-osx-*.tgz) now
@@ -277,10 +279,10 @@ jobs:
           releaseDraft: false
           prerelease: false
           retryAttempts: 3
-          args: ${{ matrix.platform == 'macos-latest' && '--target universal-apple-darwin -- --bin app' || '-- --bin app' }}
+          args: ${{ matrix.platform == 'macos-15-intel' && '--target universal-apple-darwin -- --bin app' || '-- --bin app' }}
 
       - name: Verify the bundled ONNX Runtime
-        if: matrix.platform == 'macos-latest'
+        if: matrix.platform == 'macos-15-intel'
         shell: bash
         run: |
           # `load-dynamic` resolves the dylib next to the executable at runtime,
