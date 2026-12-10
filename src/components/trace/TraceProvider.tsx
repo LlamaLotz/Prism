@@ -150,6 +150,11 @@ export function TraceProvider({ children, notes, activeNote, onAutoOpen }: Trace
       }
       if (snapshot.traceId !== lastRuntimeTraceRef.current) {
         lastRuntimeTraceRef.current = snapshot.traceId;
+        const focused = document.activeElement;
+        returnFocusRef.current = focused instanceof HTMLElement ? focused : null;
+        returnFocusSelectorRef.current = focused instanceof HTMLElement
+          ? focused.closest<HTMLElement>('[data-trace-trigger]')?.getAttribute('data-trace-trigger') ?? null
+          : null;
         const last = Math.max(0, snapshot.events.length - 1);
         setTraceId(snapshot.traceId);
         setEvents(snapshot.events);

@@ -530,38 +530,6 @@
 }
 
 /* Compact trace in the AI sidebar --------------------------------------- */
-.trace-compact-trigger {
-  display: flex;
-  flex: none;
-  align-items: center;
-  gap: 7px;
-  width: calc(100% - 20px);
-  min-height: 30px;
-  margin: 8px 10px 2px;
-  padding: 0 9px;
-  border: 1px dashed color-mix(in srgb, var(--nb-border, var(--color-border)) 78%, transparent);
-  border-radius: var(--nb-radius-sm, 6px);
-  background: transparent;
-  color: var(--nb-secondary, var(--color-text-muted));
-  font-family: inherit;
-  font-size: 11px;
-  font-weight: 500;
-  text-align: left;
-}
-
-.trace-compact-trigger:hover {
-  color: var(--nb-text, var(--color-text-hi));
-  border-color: var(--nb-focus, var(--color-brand-400));
-}
-
-.trace-compact-trigger__hint {
-  margin-left: auto;
-  font-family: var(--font-mono);
-  font-size: 8.5px;
-  letter-spacing: 0.06em;
-  opacity: 0.6;
-}
-
 .trace-compact {
   flex: none;
   margin: 8px 10px 4px;

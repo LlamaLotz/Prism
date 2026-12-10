@@ -17,7 +17,15 @@ test.describe('retrieval trace', () => {
 
     // A note is open, so starting the trace must auto-open Split, not Graph.
     await page.getByText('Loose', { exact: true }).first().click();
-    await page.getByRole('button', { name: /Trace retrieval/i }).click();
+    const composer = page.getByRole('textbox', { name: 'Message', exact: true });
+    await composer.focus();
+    await page.evaluate(async () => {
+      const { traceRuntime } = await import('/src/services/traceRuntime.ts');
+      const { buildMockTrace } = await import('/src/services/retrievalTrace.ts');
+      const id = traceRuntime.begin('chat');
+      const note = { path: '/vault/Loose.md', relativePath: 'Loose.md', name: 'Loose.md', title: 'Loose', updatedAt: 1 };
+      traceRuntime.ingestAll(buildMockTrace({ traceId: id, notes: [note], activeNote: note }), { replay: true });
+    });
     await expect(page.locator('.note-graph-workspace[data-split="true"]')).toBeVisible();
     await expect(page.locator('[data-trace-layer="2d"]')).toBeVisible();
     await expect(page.locator('.trace-hud')).toBeVisible();
@@ -32,7 +40,7 @@ test.describe('retrieval trace', () => {
 
     await page.locator('.trace-hud').getByRole('button', { name: 'Clear retrieval trace' }).click();
     await expect(page.locator('[data-trace-layer]')).toHaveCount(0);
-    await expect(page.locator('[data-trace-trigger="compact"]')).toBeFocused();
+    await expect(composer).toBeFocused();
 
     expect(errors).toEqual([]);
   });

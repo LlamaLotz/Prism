@@ -1,4 +1,3 @@
-import { useRef } from 'react';
 import { ExternalLink, RotateCcw, Route, SkipForward, X } from 'lucide-react';
 import { useTrace } from './TraceProvider';
 import './trace.css';
@@ -9,7 +8,6 @@ import './trace.css';
  */
 export function RetrievalTraceCompact({ onViewInGraph }: { onViewInGraph?: () => void }) {
   const trace = useTrace();
-  const triggerRef = useRef<HTMLButtonElement | null>(null);
   if (!trace.available) return null;
 
   const view = () => {
@@ -22,22 +20,7 @@ export function RetrievalTraceCompact({ onViewInGraph }: { onViewInGraph?: () =>
     trace.clear();
   };
 
-  if (!trace.active) {
-    return (
-      <button
-        ref={triggerRef}
-        type="button"
-        className="trace-compact-trigger"
-        data-trace-trigger="compact"
-        data-trace-compact-trigger
-        onClick={trace.startDemo}
-      >
-        <Route size={13} aria-hidden="true" />
-        <span>Trace retrieval</span>
-        <span className="trace-compact-trigger__hint">Demo</span>
-      </button>
-    );
-  }
+  if (!trace.active) return null;
 
   return (
     <section className="trace-compact" data-trace-compact aria-label="Retrieval trace">
