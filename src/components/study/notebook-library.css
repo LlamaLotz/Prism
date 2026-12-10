@@ -196,7 +196,38 @@ html .study-workspace .notebook-cover__caption small {
   height: 100%;
 }
 .notebook-covers--cards:not([data-industrial='true']) .notebook-cover__caption {
-  display: none;
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 36px 56px 16px 16px;
+  background-color: #0b0d12;
+  background-image: linear-gradient(to top, rgba(0, 0, 0, 0.82), rgba(0, 0, 0, 0.34) 55%, transparent);
+  color: #ffffff;
+  pointer-events: none;
+}
+
+.notebook-covers--cards:not([data-industrial='true']) .notebook-cover__caption strong {
+  color: #ffffff;
+  font-size: 13px;
+  line-height: 1.25;
+  -webkit-line-clamp: 2;
+}
+
+.notebook-covers--cards:not([data-industrial='true']) .notebook-cover__caption small {
+  color: rgba(255, 255, 255, 0.72);
+  font-size: 10.5px;
+}
+
+.notebook-covers--cards:not([data-industrial='true']) .notebook-cover__number {
+  top: 16px;
+  bottom: auto;
+  z-index: 3;
+  color: rgba(255, 255, 255, 0.72);
 }
 /* Depth cue without touching the coverflow transform (which positions the
    card) — the raised pane brightens and its edge warms to the focus colour. */
@@ -356,7 +387,11 @@ html .study-workspace .notebook-cover__open {
   padding: 0; border: 0; border-radius: 0; background: transparent; color: inherit;
   box-shadow: none; text-align: left;
 }
-html .study-workspace .notebook-cover__art { background: var(--color-brand-500); color: #101010; flex-shrink: 0; }
+html .study-workspace .notebook-cover__art {
+  background: linear-gradient(145deg, hsl(var(--cover-hue, 205) 30% 24%), hsl(calc(var(--cover-hue, 205) + 40) 34% 11%));
+  color: #ffffff;
+  flex-shrink: 0;
+}
 html .study-workspace .notebook-cover__art[data-cover='black'] { background: #151515; color: #fff; }
 html .study-workspace .notebook-cover__art[data-cover='grey'] { background: #5c6068; color: #fff; }
 html .study-workspace .notebook-cover__art[data-cover='image'] { background: #151515; }

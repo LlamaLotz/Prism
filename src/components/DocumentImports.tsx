@@ -38,7 +38,7 @@ export function DocumentImports({ children, onPublished, onRequestHandled, reque
     {note && <NoteSources key={note} path={note} close={() => setNote(null)} choose={id => { setNote(null); setBlock(id); }} />}
     {block && <SourceDetails key={block} blockId={block} close={() => setBlock(null)} review={id => { setBlock(null); setSelected(id); }} />}
     {undoNotice && <div className="runtime-local document-undo-notice" role="status" aria-live="polite">
-      <span>Imported {undoNotice.count} note(s)</span>
+      <span>Imported {undoNotice.count} {undoNotice.count === 1 ? 'note' : 'notes'}</span>
       <button type="button" className="runtime-button" disabled={undoBusy} onClick={async () => {
         setUndoBusy(true); setUndoError('');
         try { await knowledge.agentUndoOperation(undoNotice.operationId); setUndoNotice(null); onPublished(); }
@@ -124,8 +124,8 @@ export function ImportReview({folders=[], id, state, close, published, onImporte
   return <dialog {...modal} className="runtime-dialog runtime-surface document-dialog" aria-labelledby="document-review-title" aria-busy={importing || undefined}>
     <header className="runtime-heading"><h2 id="document-review-title">Review document import</h2><button className="runtime-button" disabled={busy} onClick={close} aria-label="Close import review">Close</button></header>
     <p>Extraction is staged. Notes are written only after you confirm this preview. Closing keeps the review in Jobs.</p>
-    {importing && <p role="status" aria-live="polite" className="runtime-local">Importing {preview?.total ?? 0} note(s) into the vault…</p>}
-    {imported && <p role="status" aria-live="polite" className="runtime-local">Imported {preview?.total ?? 0} note(s).</p>}
+    {importing && <p role="status" aria-live="polite" className="runtime-local">Importing {preview?.total ?? 0} {preview?.total === 1 ? 'note' : 'notes'} into the vault…</p>}
+    {imported && <p role="status" aria-live="polite" className="runtime-local">Imported {preview?.total ?? 0} {preview?.total === 1 ? 'note' : 'notes'}.</p>}
     {error && <p className="runtime-error" role="alert">{error}</p>}
     {state === 'recovery_required' && <div className="runtime-local"><p>Publication was interrupted. Recovery versions are retained. Rollback checks every file first and stops if its state is ambiguous or changed.</p><button className="runtime-button" disabled={busy} onClick={async () => { setWorking(true); try { await documents.recover(id); published(); close(); } catch(e) { setError(String(e)); } finally { setWorking(false); } }}>Roll back interrupted import</button></div>}
     {!preview && !error && <p role="status">Loading preview…</p>}
@@ -142,11 +142,18 @@ export function ImportReview({folders=[], id, state, close, published, onImporte
       {(dirty || stale || preview.needsRefresh) && <p role="status" className="runtime-error">Refresh the preview before confirming. Changes and restarts invalidate the previous approval.</p>}
       {preview.warnings.length > 0 && <details><summary>Extraction warnings ({preview.warnings.length})</summary><ul>{preview.warnings.map((w, i) => <li key={i}>{w}</li>)}</ul></details>}
       {preview.retained.length > 0 && <details><summary>Previously generated notes retained ({preview.retainedTotal ?? preview.retained.length})</summary><ul>{preview.retained.map(path => <li key={path}>{path}</li>)}</ul></details>}
-      <h3>Output outline · {preview.total} notes</h3>{preview.conflicts > 0 && <p className="runtime-error">{preview.conflicts} outputs have conflicts. Choose new destinations before confirming.</p>}
+      <h3>Output outline · {preview.total} {preview.total === 1 ? 'note' : 'notes'}</h3>{preview.conflicts > 0 && <p className="runtime-error">{preview.conflicts} outputs have conflicts. Choose new destinations before confirming.</p>}
       {preview.outputs.map((output, index) => <div key={`${preview.token}:${output.path}`}><OutputPreview output={output} id={id} index={preview.offset + index} />{output.key !== 'root' && <button className="runtime-button" disabled={busy || options.excludedOutputs.includes(output.key)} onClick={() => change({ excludedOutputs: [...options.excludedOutputs, output.key] })}>Exclude {output.name}</button>}</div>)}
       {preview.skipped?.map(([key, name]) => <p key={key}>{name} — excluded <button className="runtime-button" disabled={busy} onClick={() => change({ excludedOutputs: options.excludedOutputs.filter(value => value !== key) })}>Include again</button></p>)}
       {Math.max(preview.total, preview.retainedTotal ?? 0, preview.skippedTotal ?? 0) > 100 && <nav className="runtime-actions" aria-label="Output pages"><button className="runtime-button" disabled={busy || preview.offset === 0} onClick={() => void page(Math.max(0, preview.offset - 100))}>Previous outputs</button><span>{preview.offset + 1}–{Math.min(preview.offset + 100, Math.max(preview.total, preview.retainedTotal ?? 0, preview.skippedTotal ?? 0))} of {Math.max(preview.total, preview.retainedTotal ?? 0, preview.skippedTotal ?? 0)}</span><button className="runtime-button" disabled={busy || preview.offset + 100 >= Math.max(preview.total, preview.retainedTotal ?? 0, preview.skippedTotal ?? 0)} onClick={() => void page(preview.offset + 100)}>Next outputs</button></nav>}
-      <div className="runtime-actions"><button className="runtime-button" disabled={controlsDisabled} onClick={async () => { setWorking(true); try { await knowledge.cancel(id); close(); } catch (e) { setError(String(e)); } finally { setWorking(false); } }}>Cancel import</button><button className="runtime-button runtime-primary" disabled={busy || state !== 'review' || dirty || stale || preview.needsRefresh || (preview.conflicts > 0 || preview.outputs.some(o => o.conflict)) || preview.total === 0} onClick={() => void commit()}>Confirm import · {preview.total} notes</button></div>
+      <div className="runtime-actions document-dialog-actions"><span className="document-dialog-decision">{(() => {
+        const conflicts = preview.conflicts + preview.outputs.filter(output => output.conflict).length;
+        if (conflicts > 0) return `${conflicts} conflict${conflicts === 1 ? '' : 's'} to resolve`;
+        if (dirty || stale || preview.needsRefresh) return 'Refresh preview to continue';
+        if (preview.total === 0) return 'Nothing to import';
+        if (importing) return 'Importing…';
+        return `Ready · ${preview.total} ${preview.total === 1 ? 'note' : 'notes'}`;
+      })()}</span><button className="runtime-button" disabled={controlsDisabled} onClick={async () => { setWorking(true); try { await knowledge.cancel(id); close(); } catch (e) { setError(String(e)); } finally { setWorking(false); } }}>Cancel import</button><button className="runtime-button runtime-primary" disabled={busy || state !== 'review' || dirty || stale || preview.needsRefresh || (preview.conflicts > 0 || preview.outputs.some(o => o.conflict)) || preview.total === 0} onClick={() => void commit()}>Confirm import · {preview.total} {preview.total === 1 ? 'note' : 'notes'}</button></div>
     </>}
   </dialog>;
 }
@@ -158,13 +165,15 @@ function SourceDetails({ blockId, close, review }: { blockId: string; close: () 
   useEffect(() => { let alive = true; void documents.source(blockId).then(s => { if (alive) setSource(s); }).catch(e => { if (alive) setError(String(e)); }); return () => { alive = false; }; }, [blockId]);
   return <dialog {...modal} className="runtime-dialog runtime-surface document-dialog" aria-labelledby="document-source-title"><header className="runtime-heading"><h2 id="document-source-title">Document source</h2><button className="runtime-button" onClick={close}>Close</button></header>
     {error && <p role="alert" className="runtime-error">{error}</p>}
-    {source && <><dl className="runtime-details"><dt>Title</dt><dd>{source.title}</dd><dt>Original</dt><dd>{source.source}</dd><dt>Extractor</dt><dd>{source.extractor} · {source.extractorVersion}</dd><dt>Revision</dt><dd>{source.revision}</dd><dt>Location</dt><dd>{source.location ? Object.entries(source.location).filter(([, v]) => v != null).map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join('–') : v}`).join(' · ') : 'Not supplied by the extractor'}</dd></dl>
+    {source && <><dl className="runtime-details document-source-details"><dt>Title</dt><dd>{source.title}</dd><dt>Original</dt><dd>{source.source}</dd><dt>Extractor</dt><dd>{source.extractor} · {source.extractorVersion}</dd><dt>Revision</dt><dd>{source.revision}</dd><dt>Location</dt><dd>{source.location ? Object.entries(source.location).filter(([, v]) => v != null).map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join('–') : v}`).join(' · ') : 'Not supplied by the extractor'}</dd></dl>
       {source.modified && <p>This note block has changed since import. The excerpt below is the stored source version.</p>}
       <pre tabIndex={0}>{source.excerpt}</pre><p>{source.retained ? 'Retained original' : 'Original reference'} · {source.sourceStatus.replaceAll('_', ' ')}</p>
-      <div className="runtime-actions">{source.sourceStatus === 'web_snapshot' && <button className="runtime-button" disabled={busy} onClick={async () => { setBusy(true); try { const p = await documents.prepare('url', source.source, 'yt-dlp', source.revision); review(p.id); } catch(e) { setError(String(e)); } finally { setBusy(false); } }}>Reuse saved revision</button>}
-      <button className="runtime-button" disabled={busy || (!source.source.startsWith('http') && source.sourceStatus !== 'available')} onClick={async () => { setBusy(true); try { const p = await documents.prepare(source.sourceStatus === 'web_snapshot' ? 'url' : 'file', source.source); review(p.id); } catch(e) { setError(String(e)); } finally { setBusy(false); } }}>{source.sourceStatus === 'web_snapshot' ? 'Refresh source (privacy approval applies)' : 'Prepare reimport'}</button></div>
-      {/\.pdf$/i.test(source.source) && <button className="runtime-button" disabled={source.sourceStatus !== 'available'} onClick={() => { close(); openPdf({ blockId, page: source.location?.page }); }}>Open in Prism</button>}
-      <button className="runtime-button" disabled={source.sourceStatus !== 'available'} onClick={() => void documents.openSource(blockId).catch(e => setError(String(e)))}>Open original</button>
+      <div className="runtime-actions document-dialog-actions">
+        {source.sourceStatus === 'web_snapshot' && <button className="runtime-button" disabled={busy} onClick={async () => { setBusy(true); try { const p = await documents.prepare('url', source.source, 'yt-dlp', source.revision); review(p.id); } catch(e) { setError(String(e)); } finally { setBusy(false); } }}>Reuse saved revision</button>}
+        {/\.pdf$/i.test(source.source) && <button className="runtime-button runtime-primary" disabled={source.sourceStatus !== 'available'} onClick={() => { close(); openPdf({ blockId, page: source.location?.page }); }}>Open in Prism</button>}
+        <button className="runtime-button" disabled={source.sourceStatus !== 'available'} onClick={() => void documents.openSource(blockId).catch(e => setError(String(e)))}>Open original</button>
+        <button className="runtime-button" disabled={busy || (!source.source.startsWith('http') && source.sourceStatus !== 'available')} onClick={async () => { setBusy(true); try { const p = await documents.prepare(source.sourceStatus === 'web_snapshot' ? 'url' : 'file', source.source); review(p.id); } catch(e) { setError(String(e)); } finally { setBusy(false); } }}>{source.sourceStatus === 'web_snapshot' ? 'Refresh source (privacy approval applies)' : 'Prepare reimport'}</button>
+      </div>
     </>}
   </dialog>;
 }

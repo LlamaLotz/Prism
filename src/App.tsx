@@ -6,6 +6,7 @@ import { StudyWorkspace } from './components/study/StudyWorkspace';
 import { AssistantWorkspace } from './components/study/AssistantWorkspace';
 import { sharedStudy, study } from './services/study';
 import { ModelServiceRecovery } from './components/ModelServiceRecovery';
+import { TraceProvider } from './components/trace/TraceProvider';
 import {
   DEFAULT_SETTINGS,
   MIN_LIQUID_GLASS_OPACITY,
@@ -1085,7 +1086,7 @@ export default function App() {
     const label =
       request.type === 'url'
         ? `url (${request.value.slice(0, 120)})`
-        : `${request.files.length} file(s), ${request.folders.length} folder(s)`;
+        : `${request.files.length} file${request.files.length === 1 ? '' : 's'}, ${request.folders.length} folder${request.folders.length === 1 ? '' : 's'}`;
     appLogger.info(`Ingestion started: ${label}`);
     addLog({ level: 'info', message: 'Initializing ingestion pipeline...' });
     updateProgress({ status: 'ingesting', current: 0, total: 0, currentFileName: '' });
@@ -1119,16 +1120,16 @@ export default function App() {
         addLog({
           level: prepared.failures.length ? 'warn' : 'success',
           message:
-            `DONE: ${prepared.imports.length} import(s) ready for review.` +
+            `DONE: ${prepared.imports.length} ${prepared.imports.length === 1 ? 'import' : 'imports'} ready for review.` +
             (prepared.failures.length
-              ? `\n${prepared.failures.length} file(s) failed${failed ? `:\n${failed}` : '.'}`
+              ? `\n${prepared.failures.length} file${prepared.failures.length === 1 ? '' : 's'} failed${failed ? `:\n${failed}` : '.'}`
               : ''),
         });
         addLog({
           level: 'info',
           message: 'Open the batch review dialog to review each file or commit all clean imports.',
         });
-        appLogger.info(`Batch extraction ready for review: ${prepared.imports.length} import(s)`);
+        appLogger.info(`Batch extraction ready for review: ${prepared.imports.length} ${prepared.imports.length === 1 ? 'import' : 'imports'}`);
       }
       updateProgress({ status: 'completed' });
       setIsIngestModalOpen(false);
@@ -1663,6 +1664,7 @@ export default function App() {
           className={`prism-bg-environment prism-bg-${settings.appearance.backgroundEnvironment === 'solar-system' ? 'solar' : settings.appearance.backgroundEnvironment}`}
         />
       )}
+    <TraceProvider notes={notes} activeNote={activeNote} onAutoOpen={(target) => navigateWorkspace(target)}>
     <div className="liquid-gloss-app flex flex-col h-screen w-screen bg-base text-slate-100 font-sans overflow-hidden">
       {/* Everything except the splash is gated until the splash is fully gone
           (splashVisible false): the heavy UI (graph force simulation, editor,
@@ -1793,7 +1795,7 @@ export default function App() {
             graph={(layout === 'graph' || layout === 'split') && (
             <GraphViewContainer
               key={`${settings.appearance.themeStyle}|${settings.appearance.themeMode}`}
-              graphData={graphData} folders={folders} onSelectFolder={revealFolder}
+              graphData={graphData} notes={notes} folders={folders} onSelectFolder={revealFolder}
               activeNote={graphActiveNote}
               onSelectNoteByTitle={handleWikiLinkClick}
               backgroundPattern={settings.appearance.backgroundPattern}
@@ -1836,7 +1838,13 @@ export default function App() {
           <MaterialSurface className="h-full ai-panel sidebar-content">
           <AssistantWorkspace expanded={expandedAI} autoExpanded={windowWidth < 1000} onExpand={toggleAIExpansion} onCollapse={closeAI} config={settings.omniRoute} modelPicker={chatModelPicker} onVaultChanged={handleAgentVaultChanged} key={settings.vaultPath} vaultPath={settings.vaultPath} openRequest={copilotOpenRequest}
             onConsumed={() => setCopilotOpenRequest(null)}
-            onOpenSettings={() => openSettings('ai')} />
+            onOpenSettings={() => openSettings('ai')}
+            onViewTraceInGraph={() => {
+              navigateWorkspace(activeNote ? 'split' : 'graph');
+              requestAnimationFrame(() => requestAnimationFrame(() => {
+                document.querySelector<HTMLElement>('[data-workspace-pane="graph"]')?.focus();
+              }));
+            }} />
         </MaterialSurface>
         </div>
         </div>
@@ -1958,6 +1966,7 @@ export default function App() {
         />
       )}
     </div>
+    </TraceProvider>
     </RuntimeActivity>
     </DocumentImports>
   );

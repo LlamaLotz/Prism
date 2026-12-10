@@ -17,6 +17,7 @@ import { summarizeNote, suggestConnections, suggestMetadata, sendChatMessage, se
 import { CHAT_COLLAPSE_THRESHOLD } from '../services/knowledge';
 import { buildAgentSystemPrompt, buildChatSystemPrompt } from '../services/systemMessages';
 import { knowledge } from '../services/knowledge';
+import { traceRuntime } from '../services/traceRuntime';
 import type { AgentToolDefinition, ChatLibrarySession, Citation, RetrievedBlock } from '../services/knowledge';
 import { useChatLibrary } from '../services/chatLibrary';
 import { useDialog } from './DialogProvider';
@@ -483,7 +484,8 @@ export const AISidebar: React.FC<AISidebarProps> = ({
 
       // Retrieval-augmented: vault-aware context (active note + linked + backlinks + semantic + tags) is injected server-side.
       const activeForRetrieval = note ? { title: note.title, path: note.path, content: note.content } : null;
-      const { text: response, retrieval } = await sendChatMessageWithRetrieval(config, fullMessages, activeForRetrieval, 'CHAT', setPhase, modelPicker?.value);
+      const traceId = traceRuntime.begin('chat');
+      const { text: response, retrieval } = await sendChatMessageWithRetrieval(config, fullMessages, activeForRetrieval, 'CHAT', setPhase, modelPicker?.value, undefined, traceId);
       if(cancelledRequest.current||!mounted.current)return;
       setMessages((prev) => [...prev, { role: 'assistant', content: response, citations: retrieval?.contextCitations ?? retrieval?.citations ?? undefined, degraded: retrieval?.degraded ?? null, retrievedBlocks: retrieval?.blocks ?? undefined }]);
     } catch (err: any) {
@@ -515,10 +517,12 @@ export const AISidebar: React.FC<AISidebarProps> = ({
         { role: 'user', content: trimmed },
       ];
       let context: {citations: Citation[]; degraded: string | null} = {citations: [], degraded: null};
+      const traceId = traceRuntime.begin('agent');
       await runAgentTurn({
+        traceId,
         messages: work,
         complete: async messages => {
-          const { text, retrieval } = await sendChatMessageWithRetrieval(config, messages, activeForRetrieval, 'CHAT', setPhase, modelPicker?.value);
+          const { text, retrieval } = await sendChatMessageWithRetrieval(config, messages, activeForRetrieval, 'CHAT', setPhase, modelPicker?.value, undefined, traceId);
           context = mergeAgentContext(context, retrieval);
           return text;
         },
@@ -549,7 +553,8 @@ export const AISidebar: React.FC<AISidebarProps> = ({
       setMessages((prev) => [...prev, { role: 'user', content: trimmed }]);
       setInputValue(''); setIsLoading(true); setPhase('Using tool…');
       try {
-        const res = await knowledge.agentCall(asTool.tool, asTool.input, { webEnabled, readOnly: false });
+        const traceId = traceRuntime.begin('agent');
+        const res = await knowledge.agentCall(asTool.tool, asTool.input, { webEnabled, readOnly: false, traceId });
         if(cancelledRequest.current||!mounted.current)return true;
         if (res.requiresApproval && res.approvalId) {
           await postApprovalMessage(res.tool, res.preview);

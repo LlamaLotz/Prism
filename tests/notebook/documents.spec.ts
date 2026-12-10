@@ -11,7 +11,7 @@ for(const theme of ['industrial','gloss']) for(const mode of ['light','dark']) t
  await review(page,`theme=${theme}&mode=${mode}&retained&collapsed`);
  const dialog=page.getByRole('dialog',{name:'Review document import'});
  await expect(page.getByRole('button',{name:'Close import review'})).toBeFocused();
- await page.keyboard.press('Shift+Tab');await expect(page.getByRole('button',{name:'Confirm import · 1 notes'})).toBeFocused();
+ await page.keyboard.press('Shift+Tab');await expect(page.getByRole('button',{name:'Confirm import · 1 note'})).toBeFocused();
  await page.keyboard.press('Tab');await expect(page.getByRole('button',{name:'Close import review'})).toBeFocused();
  await expect(dialog).toContainText('Original excerpt 🦀');
  await page.screenshot({path:`test-results/documents-${theme}-${mode}.png`});
@@ -34,9 +34,9 @@ test('settings require refreshed preview and confirmation, with whole import und
  await expect(page.getByRole('heading',{name:'Output outline · 2 notes'})).toBeVisible();
  await page.getByRole('button',{name:/Confirm import/}).click();
  const dialog=page.getByRole('dialog',{name:'Review document import'});
- await expect(dialog.getByRole('status')).toContainText(/Imported 2 note\(s\)/);
+ await expect(dialog.getByRole('status')).toContainText(/Imported 2 notes/);
  await expect(dialog).not.toBeVisible({timeout:5000});
- const undo=page.getByRole('status').filter({hasText:/Imported 2 note\(s\)/});
+ const undo=page.getByRole('status').filter({hasText:/Imported 2 notes/});
  await expect(undo).toBeVisible();
  await undo.getByRole('button',{name:'Undo',exact:true}).click();
  await expect(undo).not.toBeVisible({timeout:5000});
@@ -85,7 +85,7 @@ test('importing indicator disables close and Escape until commit resolves',async
  await review(page,'slowcommit');
  const dialog=page.getByRole('dialog',{name:'Review document import'});
  await page.getByRole('button',{name:/Confirm import/}).click();
- await expect(dialog.getByRole('status')).toContainText(/Importing 1 note\(s\) into the vault/);
+ await expect(dialog.getByRole('status')).toContainText(/Importing 1 note into the vault/);
  await expect(dialog).toHaveAttribute('aria-busy','true');
  await expect(page.getByRole('button',{name:'Close import review'})).toBeDisabled();
  await expect(page.getByRole('button',{name:'Cancel import',exact:true})).toBeDisabled();
@@ -99,9 +99,9 @@ test('successful import shows confirmation and auto-closes',async({page})=>{
  await review(page);
  const dialog=page.getByRole('dialog',{name:'Review document import'});
  await page.getByRole('button',{name:/Confirm import/}).click();
- await expect(dialog.getByRole('status')).toContainText(/Imported 1 note\(s\)/);
+ await expect(dialog.getByRole('status')).toContainText(/Imported 1 note/);
  await expect(dialog).not.toBeVisible({timeout:5000});
- await expect(page.getByRole('status').filter({hasText:/Imported 1 note\(s\)/})).toBeVisible();
+ await expect(page.getByRole('status').filter({hasText:/Imported 1 note/})).toBeVisible();
 });
 
 test('import failure stays open for retry',async({page})=>{
@@ -119,7 +119,7 @@ test('batch success shows confirmation and auto-closes',async({page})=>{
  const dialog=page.getByRole('dialog',{name:'Review batch import'});
  await expect(dialog).toBeVisible();
  await page.getByRole('button',{name:'Commit all ready · 2',exact:true}).click();
- await expect(dialog.getByRole('status')).toContainText(/Imported 2 note\(s\)/);
+ await expect(dialog.getByRole('status')).toContainText(/Imported 2 notes/);
  await expect(dialog).not.toBeVisible({timeout:5000});
 });
 
@@ -128,7 +128,7 @@ test('batch partial failure stays open with results',async({page})=>{
  const dialog=page.getByRole('dialog',{name:'Review batch import'});
  await page.getByRole('button',{name:'Commit all ready · 2',exact:true}).click();
  await expect(dialog).toBeVisible();
- await expect(dialog.getByRole('status')).toContainText(/Committed 1 import\(s\)/);
+ await expect(dialog.getByRole('status')).toContainText(/Committed 1 import\b/);
  await expect(dialog).toContainText('Skipped.pdf');
  await expect(dialog).toContainText('Broken.pdf');
  await page.waitForTimeout(1200);

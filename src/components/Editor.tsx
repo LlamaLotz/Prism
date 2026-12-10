@@ -2826,7 +2826,7 @@ const sidecarPath = (notePath: string): string => {
           }
           if (trimmedLine.startsWith('#### ')) {
             return (
-              <h4 key={lineIdx} data-line={lineIdx} className={`text-base font-semibold text-slate-300 mt-3 mb-1.5${flashCls}`}>
+              <h4 key={lineIdx} data-line={lineIdx} className={`text-[16px] font-semibold text-slate-300 mt-3 mb-1.5${flashCls}`}>
                 {renderInlineElements(rawLine.substring(5), lineIdx + 1)}
                 {anchorNode}
               </h4>

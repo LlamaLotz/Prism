@@ -109,7 +109,7 @@ export const BatchImportReview: React.FC<BatchImportReviewProps> = ({
       </header>
 
       <p>
-        {batch.batchLabel} · {batch.imports.length} import(s)
+        {batch.batchLabel} · {batch.imports.length} {batch.imports.length === 1 ? 'import' : 'imports'}
         {batch.failures.length ? ` · ${batch.failures.length} failed` : ''}
         {batch.skipped.length ? ` · ${batch.skipped.length} skipped` : ''}
       </p>
@@ -126,7 +126,7 @@ export const BatchImportReview: React.FC<BatchImportReviewProps> = ({
         </p>
       )}
       {committed && result && result.failed.length === 0 && result.skipped.length === 0 && (
-        <p role="status" aria-live="polite" className="runtime-local">Imported {result.committed.length} note(s).</p>
+        <p role="status" aria-live="polite" className="runtime-local">Imported {result.committed.length} {result.committed.length === 1 ? 'note' : 'notes'}.</p>
       )}
       {error && <p className="runtime-error" role="alert">{error}</p>}
 
@@ -198,7 +198,7 @@ export const BatchImportReview: React.FC<BatchImportReviewProps> = ({
       {result && (result.skipped.length > 0 || result.failed.length > 0) && (
         <div className="runtime-local">
           <p role="status">
-            Committed {result.committed.length} import(s).
+            Committed {result.committed.length} {result.committed.length === 1 ? 'import' : 'imports'}.
             {result.skipped.length ? ` Skipped ${result.skipped.length}.` : ''}
             {result.failed.length ? ` Failed ${result.failed.length}.` : ''}
           </p>
@@ -230,7 +230,7 @@ export const BatchImportReview: React.FC<BatchImportReviewProps> = ({
         </p>
       )}
 
-      <div className="runtime-actions">
+      <div className="runtime-actions document-dialog-actions">
         <button className="runtime-button" disabled={committing} onClick={onClose}>
           Close
         </button>

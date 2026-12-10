@@ -77,28 +77,33 @@ export function AIRoutingSettings({ draft, setDraft }: {
       <button type="button" className="runtime-button" onClick={()=>update(current=>({routes:{...current.routes,CHAT:profile.id}}))} disabled={draft.models?.routes.CHAT===profile.id}>{draft.models?.routes.CHAT===profile.id?'Default for new chats':'Use for new chats'}</button>
       <button type="button" className="runtime-button" onClick={()=>update(current=>({providers:current.providers?.filter(p=>p.id!==profile.id),routes:Object.fromEntries(Object.entries(current.routes).filter(([,id])=>id!==profile.id))}))}>Remove profile</button>
     </fieldset>)}
-    <details>
-      <summary className="cursor-pointer">Advanced AI settings{Object.values(draft.models?.routes ?? {}).some(Boolean) && <span className="ml-2 text-xs">Custom routing active</span>}</summary>
-      <label>Unload idle embedding model after (seconds)
-        <input type="number" min={30} value={draft.models?.idleSeconds ?? 300} onChange={e => update(() => ({ idleSeconds: Math.max(30, Number(e.target.value) || 300) }))} />
-      </label>
+    <details className="runtime-advanced">
+      <summary>Advanced AI settings{Object.values(draft.models?.routes ?? {}).some(Boolean) && <span className="ml-2 text-xs">Custom routing active</span>}</summary>
+      <fieldset className="runtime-local">
+        <legend>Runtime</legend>
+        <label>Unload idle embedding model after (seconds)
+          <input type="number" min={30} value={draft.models?.idleSeconds ?? 300} onChange={e => update(() => ({ idleSeconds: Math.max(30, Number(e.target.value) || 300) }))} />
+        </label>
+      </fieldset>
 
       <div className="runtime-routes">
         <h3>Provider by feature</h3>
         <p>Each feature uses its selected saved provider, or inherits the current AI assistant provider.</p>
-        {Object.entries(FEATURES).map(([task, label]) => <label key={task}>{label}
-          <select aria-label={label} value={draft.models?.routes?.[task] ?? ''} onChange={e => {
-            const providerId = e.target.value;
-            update(current => {
-              const routes = { ...current.routes };
-              if (providerId) routes[task] = providerId; else delete routes[task];
-              return { routes };
-            });
-          }}>
-            <option value="">Inherit: {draft.omniRoute.provider || 'No provider'} · {draft.omniRoute.model || 'No model selected'}</option>
-            {draft.models?.providers?.map(provider => <option key={provider.id} value={provider.id}>{provider.name} · {provider.config.model}</option>)}
-          </select>
-        </label>)}
+        <div className="runtime-routes-grid">
+          {Object.entries(FEATURES).map(([task, label]) => <label key={task}>{label}
+            <select aria-label={label} value={draft.models?.routes?.[task] ?? ''} onChange={e => {
+              const providerId = e.target.value;
+              update(current => {
+                const routes = { ...current.routes };
+                if (providerId) routes[task] = providerId; else delete routes[task];
+                return { routes };
+              });
+            }}>
+              <option value="">Inherit: {draft.omniRoute.provider || 'No provider'} · {draft.omniRoute.model || 'No model selected'}</option>
+              {draft.models?.providers?.map(provider => <option key={provider.id} value={provider.id}>{provider.name} · {provider.config.model}</option>)}
+            </select>
+          </label>)}
+        </div>
       </div>
     </details>
     <div className="runtime-local">

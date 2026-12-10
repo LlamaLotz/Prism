@@ -1,10 +1,11 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useCallback, useEffect, useRef } from 'react';
 import * as d3 from 'd3';
 import { NoteFile, GraphNode, GraphLink } from '../types';
 import { focusColor, type GraphFocus } from '../services/graphFocus';
 import { Network, Home, RotateCw } from 'lucide-react';
 import { mixHex, hexToRgba } from '../utils/accentColor';
 import { usePrefersReducedMotion } from '../utils/usePrefersReducedMotion';
+import type { TraceGlow } from '../services/traceGlow';
 
 // Path normalization: link endpoints come from raw [[wiki-link]] text and
 // note paths (Windows `\` separators, `.md` suffixes, mixed casing) while D3
@@ -49,6 +50,9 @@ const TOPIC_COLOR = '#2dd4bf';
 const TOPIC_HOVER = '#5eead4';
 const TOPIC_LINK_COLOR = 'rgba(45, 212, 191, 0.4)';
 
+const nodeBaseRadius = (node: any): number =>
+  Math.max(7, Math.min(20, (node.linksCount || 1) * 1.8 + 6));
+
 /** Re-derives the node palette from a user-picked base color. */
 export function setGraphPalette(nodeColor: string): void {
   const base = /^#[0-9a-f]{6}$/i.test(nodeColor) ? nodeColor.toLowerCase() : '#38BDF8';
@@ -82,6 +86,12 @@ interface GraphViewProps {
   onClearFocus?: () => void;
   /** Focus chip rendered above the canvas by the container. */
   focusOverlay?: React.ReactNode;
+  /** Retrieval-trace layer rendered above the canvas by the container. */
+  traceOverlay?: React.ReactNode;
+  /** Trace glow applied to the real graph nodes and links. */
+  traceGlow?: TraceGlow | null;
+  /** Receives a screen-space projector for trace block satellites. */
+  traceProjectorRef?: React.MutableRefObject<((id: string) => { x: number; y: number } | null) | null>;
 }
 
 export const GraphView: React.FC<GraphViewProps> = ({
@@ -98,6 +108,9 @@ export const GraphView: React.FC<GraphViewProps> = ({
   onHoverFocus,
   onClearFocus,
   focusOverlay,
+  traceOverlay,
+  traceGlow,
+  traceProjectorRef,
 }) => {
   const svgRef = useRef<SVGSVGElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -397,6 +410,11 @@ export const GraphView: React.FC<GraphViewProps> = ({
       .enter()
       .append('line')
       .attr('data-link-kind', (d: any) => d.kind ?? 'link')
+      .attr('data-trace-link', (d: any) => {
+        const source = normalizeKey(typeof d.source === 'object' ? d.source.id : d.source);
+        const target = normalizeKey(typeof d.target === 'object' ? d.target.id : d.target);
+        return [source, target].sort().join('|');
+      })
       .attr('stroke', (d: any) => (d.kind === 'topic' ? TOPIC_LINK_COLOR : linkStroke))
       .attr('stroke-width', 1.5)
       .attr('stroke-dasharray', (d: any) => (d.targetExists === false ? '4,4' : 'none'));
@@ -863,6 +881,90 @@ export const GraphView: React.FC<GraphViewProps> = ({
   const hasFolders = graphData.nodes.some((node) => node.kind === 'folder');
   const hasTopics = graphData.nodes.some((node) => node.kind === 'topic');
 
+  const projectTraceNode = useCallback((id: string) => {
+    const svg = svgRef.current;
+    if (!svg) return null;
+    const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+      ? CSS.escape(id)
+      : id.replace(/"/g, '\\"');
+    const group = svg.querySelector<SVGGElement>(`g[data-node-id="${escaped}"]`);
+    const circle = group?.querySelector<SVGCircleElement>('circle.node-circle');
+    if (!group || !circle) return null;
+    const nodeRect = circle.getBoundingClientRect();
+    const svgRect = svg.getBoundingClientRect();
+    return {
+      x: nodeRect.left + nodeRect.width / 2 - svgRect.left,
+      y: nodeRect.top + nodeRect.height / 2 - svgRect.top,
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!traceProjectorRef) return;
+    traceProjectorRef.current = projectTraceNode;
+    return () => {
+      if (traceProjectorRef.current === projectTraceNode) traceProjectorRef.current = null;
+    };
+  }, [projectTraceNode, traceProjectorRef]);
+
+  // Trace glow lives on the real graph marks: visited halos, selected path,
+  // pruned dimming and pending links. The overlay only carries query/external
+  // artifacts the graph does not own.
+  useEffect(() => {
+    const nodeSel = nodeSelectionRef.current;
+    if (nodeSel) {
+      nodeSel
+        .classed('trace-visited', (d: any) => !!traceGlow?.nodes.get(d.id)?.visited)
+        .classed('trace-selected', (d: any) => !!traceGlow?.nodes.get(d.id)?.selected)
+        .classed('trace-pruned', (d: any) => !!traceGlow?.nodes.get(d.id)?.pruned)
+        .classed('trace-pending', (d: any) => !!traceGlow?.nodes.get(d.id)?.pending);
+
+      // Score changes the real mark's weight, not a second mark: a high-scored
+      // visited note grows and gets a stronger halo; pruned notes shrink.
+      nodeSel.each(function (this: SVGGElement, d: any) {
+        const group = d3.select(this);
+        const state = traceGlow?.nodes.get(d.id);
+        const score = Math.max(0, Math.min(1, state?.score ?? 0));
+        const base = nodeBaseRadius(d);
+        const radius = !state
+          ? base
+          : state.pruned
+            ? base * (0.9 - score * 0.05)
+            : state.selected
+              ? base * (1.26 + score * 0.22)
+              : base * (1.03 + score * 0.2);
+        group.select('circle.node-circle').attr('r', radius);
+        let halo = group.select<SVGCircleElement>('circle.trace-node-halo');
+        if (state && !state.pruned) {
+          if (halo.empty()) {
+            halo = group
+              .insert('circle', 'circle.node-circle')
+              .attr('class', 'trace-node-halo')
+              .attr('fill', 'none')
+              .attr('pointer-events', 'none') as any;
+          }
+          halo
+            .attr('r', radius + 4 + score * 6)
+            .classed('is-selected', state.selected)
+            .classed('is-pending', state.pending);
+        } else {
+          halo.remove();
+        }
+      });
+    }
+    const linkSel = linkSelectionRef.current;
+    if (linkSel) {
+      const keyOf = (d: any) => {
+        const source = normalizeKey(typeof d.source === 'object' ? d.source.id : d.source);
+        const target = normalizeKey(typeof d.target === 'object' ? d.target.id : d.target);
+        return [source, target].sort().join('|');
+      };
+      linkSel
+        .classed('trace-visited', (d: any) => !!traceGlow?.links.get(keyOf(d))?.visited)
+        .classed('trace-selected-path', (d: any) => !!traceGlow?.links.get(keyOf(d))?.selectedPath)
+        .classed('trace-pending-link', (d: any) => !!traceGlow?.links.get(keyOf(d))?.pending);
+    }
+  }, [traceGlow]);
+
   return (
     <div
       data-region="graph"
@@ -898,6 +1000,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
       <div ref={containerRef} className="graph-canvas flex-1 overflow-hidden relative w-full h-full" title="Drag to arrange • Scroll to zoom">
         <svg ref={svgRef} className="w-full h-full block" />
         {focusOverlay}
+        {traceOverlay}
 
         {/* Legend */}
         <div className="absolute bottom-4 left-4 bg-slate-900/90 border border-slate-800/80 px-3.5 py-2.5 rounded-xl shadow-lg text-xs space-y-1.5 backdrop-blur-md z-10">

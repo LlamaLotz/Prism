@@ -73,7 +73,7 @@ const HELPERS = `
     }
     return parts.join(' > ');
   };
-  const roots = () => Array.from(document.querySelectorAll('.settings-page-overlay, .liquid-gloss-header, .titlebar, .toolbar'));
+  const roots = () => Array.from(document.querySelectorAll('.settings-page-overlay, .ingest-modal, .liquid-gloss-header, .titlebar, .toolbar'));
 `;
 
 const AUDIT = `(() => {${HELPERS}
@@ -82,6 +82,8 @@ const AUDIT = `(() => {${HELPERS}
   for (const root of roots()) {
     for (const element of root.querySelectorAll('*')) {
       if (element.closest('[hidden], [aria-hidden="true"], [inert]')) continue;
+      // WCAG contrast does not apply to disabled controls.
+      if (element.matches(':disabled')) continue;
       // Button contrast is the contract under test; the settings page's
       // secondary helper copy is intentionally muted and outside this audit.
       const interactive = element.closest('button, a, [role="button"], [role="tab"], [role="switch"], [role="checkbox"], [role="radio"], [role="option"], [role="menuitem"], input, textarea, select');
@@ -138,6 +140,30 @@ test.describe('settings rendered contrast', () => {
       await page.waitForTimeout(600);
       const failures: Failure[] = await page.evaluate<Failure[]>(AUDIT);
       expect(report(`settings ${theme} ${mode} dark-accent`, failures)).toBe('');
+    });
+  }
+});
+
+
+test.describe('ingest rendered contrast', () => {
+  for (const theme of ['industrial', 'gloss']) for (const mode of ['light', 'dark']) {
+    test(`ingest ${theme} ${mode}`, async ({ page }) => {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.goto('/tests/ingest/harness.html');
+      await page.evaluate(({ theme, mode }) => {
+        document.documentElement.className = `theme-${theme} mode-${mode}`;
+      }, { theme, mode });
+      await page.getByPlaceholder('https://www.youtube.com/watch?v=...').fill('https://example.com/article');
+      await page.waitForTimeout(600);
+      const urlFailures: Failure[] = await page.evaluate<Failure[]>(AUDIT);
+      expect(report(`ingest url ${theme} ${mode}`, urlFailures)).toBe('');
+
+      await page.getByRole('tab', { name: 'Files / Folder' }).click();
+      await page.getByRole('button', { name: 'Add files' }).click();
+      await page.getByRole('button', { name: 'Off', exact: true }).click();
+      await page.waitForTimeout(200);
+      const fileFailures: Failure[] = await page.evaluate<Failure[]>(AUDIT);
+      expect(report(`ingest files ${theme} ${mode}`, fileFailures)).toBe('');
     });
   }
 });

@@ -108,3 +108,165 @@
 .settings-page-overlay .settings-field-row:has(.settings-jelly-radio) > :last-child {
   max-width: 100%;
 }
+
+/* ---- Page composition ------------------------------------------------ */
+
+.settings-page-overlay button.settings-archetype-option {
+  border-radius: 10px !important;
+  text-align: left;
+}
+
+.theme-industrial .settings-page-overlay button.settings-archetype-option {
+  border-radius: 0 !important;
+}
+
+.settings-savebar {
+  gap: 16px;
+}
+
+.settings-savebar-actions {
+  flex: none;
+}
+
+.settings-savebar-actions > button {
+  flex: none;
+  white-space: nowrap;
+}
+
+@media (max-width: 1100px) {
+  .settings-savebar {
+    justify-content: flex-end;
+  }
+  .settings-savebar-hint {
+    display: none;
+  }
+}
+
+/* Settings cards and rows must survive both modes. The historical slate
+   utilities invert in light Gloss, which made cards and hairlines disappear. */
+.settings-page-overlay [class~='bg-slate-900/40'] {
+  background: color-mix(in srgb, var(--color-panel) 82%, transparent);
+}
+
+.settings-page-overlay [class~='border-slate-800'],
+.settings-page-overlay [class~='border-slate-900'] {
+  border-color: var(--color-border) !important;
+}
+
+.settings-page-overlay .settings-section-nav-item {
+  border-radius: 8px !important;
+}
+
+.theme-industrial .settings-page-overlay .settings-section-nav-item {
+  border-radius: 0 !important;
+}
+
+.settings-page-overlay nav {
+  border-color: var(--color-border) !important;
+}
+
+/* Compact Settings below the desktop breakpoint: horizontal section tabs,
+   fluid content padding and a footer that never clips its actions. */
+@media (max-width: 940px) {
+  .settings-page-overlay {
+    flex-direction: column;
+  }
+
+  .settings-page-nav {
+    width: 100% !important;
+    flex: none !important;
+    flex-direction: column;
+    border-right: 0 !important;
+    border-bottom: 1px solid var(--color-border);
+  }
+
+  .settings-page-nav > div:first-child {
+    height: 46px;
+    min-height: 46px;
+  }
+
+  .settings-page-nav nav {
+    display: flex;
+    flex: none;
+    gap: 2px;
+    padding: 6px 8px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+  }
+
+  .settings-page-nav nav::-webkit-scrollbar {
+    display: none;
+  }
+
+  .settings-page-nav nav button {
+    width: auto;
+    flex: none;
+    gap: 6px;
+    padding: 6px 8px;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+
+  .settings-page-nav > div:last-child {
+    display: none;
+  }
+
+  .settings-page-overlay .max-w-3xl {
+    max-width: 100%;
+    padding: 20px 20px 24px;
+  }
+
+  .settings-page-overlay .settings-savebar {
+    flex-wrap: wrap;
+    padding: 12px 20px;
+    justify-content: flex-end;
+  }
+
+  .settings-savebar-actions {
+    width: 100%;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+
+  .settings-page-overlay .settings-field-row {
+    align-items: flex-start;
+    gap: 10px 16px;
+  }
+
+  .settings-page-overlay .settings-field-row > :last-child {
+    max-width: 100%;
+  }
+}
+
+@media (max-width: 560px) {
+  .settings-page-overlay .max-w-3xl {
+    padding-inline: 14px;
+  }
+
+  .settings-page-overlay .settings-savebar {
+    padding-inline: 14px;
+  }
+
+  .settings-savebar-actions > button {
+    flex: 1 1 auto;
+  }
+
+  /* Labels above their controls on the narrowest screens. Fixed-width
+     slider/picker controls previously squeezed the label into a sliver. */
+  .settings-page-overlay .settings-field-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .settings-page-overlay .settings-field-row > :last-child {
+    width: 100%;
+  }
+
+  /* The accent picker wraps onto a fresh row on narrow screens, so anchor
+     its popover to the left edge; right-anchoring would push it offscreen. */
+  .settings-palette-popover {
+    left: 0;
+    right: auto;
+  }
+}
