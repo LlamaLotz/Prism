@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { ArrowLeft, ArrowRight, BookOpen, Grid2X2, Layers, Plus, Search, MoreHorizontal, ImagePlus } from 'lucide-react';
 import type { Artifact, Collection } from '../../services/study';
+import { PrismButton, PrismGlass, PrismSearchField, PrismToolbar } from '../glisse';
 import './notebook-library.css';
 
 async function imageCover(file: File): Promise<string> {
@@ -78,7 +79,7 @@ export function NotebookLibrary({ vaultPath, notebooks, materials, onOpen, onCre
   const changeMode = (value: string) => { setMode(value); try { localStorage.setItem(key, value); } catch { /* in-memory preference still works */ } };
   return <section className="notebook-library" aria-label="Notebook library">
     <header className="notebook-library__header"><div><span className="study-eyebrow">YOUR KNOWLEDGE, CONNECTED</span><h1>Notebooks</h1><p className="study-muted">A place for your sources, conversations, and study materials.</p></div></header>
-    <div className="notebook-library__controls"><label className="notebook-search"><Search size={17}/><input aria-label="Search notebooks" placeholder="Search notebooks…" value={query} onChange={e => setQuery(e.target.value)}/></label><div aria-label="Library presentation"><button aria-pressed={mode === 'cards'} onClick={() => changeMode('cards')}><Layers size={16}/> Cards</button><button aria-pressed={mode === 'grid'} onClick={() => changeMode('grid')}><Grid2X2 size={16}/> Grid</button></div></div>
+    <div className="notebook-library__controls"><label className="notebook-search"><Search size={17}/><PrismSearchField aria-label="Search notebooks" placeholder="Search notebooks…" value={query} onValueChange={setQuery}/></label><PrismToolbar aria-label="Library presentation" items={[[{label:'Cards', icon:<Layers size={16}/>, pressed:mode === 'cards', onSelect:() => changeMode('cards')},{label:'Grid', icon:<Grid2X2 size={16}/>, pressed:mode === 'grid', onSelect:() => changeMode('grid')}]]}/></div>
     {!rows.length && (query ? <p className="study-muted">No matching notebooks. Try a different title.</p> : <div className="study-empty"><h2>Start your first notebook</h2><p className="study-muted">Collect your notes and turn them into study materials.</p></div>)}
       <div ref={track} className={`notebook-covers notebook-covers--${mode}`} data-industrial={industrial} role="group" aria-label="Notebook covers" tabIndex={mode === 'cards' ? 0 : -1}
         onKeyDown={e => { if (mode !== 'cards' || e.target !== e.currentTarget) return; if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') { e.preventDefault(); select(index + (e.key === 'ArrowRight' ? 1 : -1)); } if (e.key === 'Enter' && e.target === e.currentTarget) active ? onOpen(active.id) : onCreate(); }}
@@ -91,23 +92,25 @@ export function NotebookLibrary({ vaultPath, notebooks, materials, onOpen, onCre
           </button>
           <details className="study-menu notebook-cover__menu" onPointerDown={e => e.stopPropagation()} onClick={e => e.stopPropagation()} onToggle={e => { if (e.currentTarget.open) { setSelected(notebook.id); track.current?.querySelectorAll('details[open]').forEach(menu => { if (menu !== e.currentTarget) menu.removeAttribute('open'); }); } }}>
             <summary aria-label={`Options for ${notebook.title}`} tabIndex={mode === 'grid' || i === index ? 0 : -1}><MoreHorizontal size={20}/></summary>
-            <div className="study-menu-body" onClick={e => { if ((e.target as HTMLElement).closest('button')) e.currentTarget.parentElement?.removeAttribute('open'); }}>
-              <button disabled={busy} onClick={e => void menuAction(e.currentTarget, () => onRename(notebook))}>Rename</button>
-              <button disabled={busy} onClick={e => { returnFocus.current = e.currentTarget.closest('details')?.querySelector('summary') ?? null; setCoverFor(notebook); }}>Choose cover image</button>
-              <button disabled={busy} onClick={e => void menuAction(e.currentTarget, () => onDelete(notebook))}>Delete notebook</button>
+            <div className="study-menu-body" onClick={e => { if ((e.target as HTMLElement).closest('button')) (e.target as HTMLElement).closest('details')?.removeAttribute('open'); }}>
+              <PrismGlass className="study-menu-glass" style={{ display: 'flex', flexDirection: 'column' }}>
+              <PrismButton disabled={busy} onClick={e => void menuAction(e.currentTarget, () => onRename(notebook))}>Rename</PrismButton>
+              <PrismButton disabled={busy} onClick={e => { returnFocus.current = e.currentTarget.closest('details')?.querySelector('summary') ?? null; setCoverFor(notebook); }}>Choose cover image</PrismButton>
+              <PrismButton disabled={busy} onClick={e => void menuAction(e.currentTarget, () => onDelete(notebook))}>Delete notebook</PrismButton>
+              </PrismGlass>
             </div>
           </details>
         </article>; })}
         <button className="notebook-add-card" disabled={busy} data-selected={index === rows.length} style={{ '--cover-distance': addDistance, '--cover-depth': Math.abs(addDistance), '--add-gap': addDistance === 0 ? '0px' : undefined, '--add-tilt': addDistance === 0 ? '0deg' : undefined, '--add-depth': addDistance === 0 ? 0 : undefined, zIndex: rows.length + 2 } as CSSProperties} tabIndex={0} onClick={() => { if (drag.current?.moved) return; onCreate(); }}><Plus size={32}/><strong>Add notebook</strong><span>A new place for your ideas</span></button>
       </div>
-      {mode === 'cards' && <footer className="notebook-library__caption"><button aria-label="Previous notebook" disabled={index === 0} onClick={() => select(index - 1)}><ArrowLeft size={18}/></button><div><h2>{active?.title ?? 'Add notebook'}</h2><p className="study-muted">{active ? `${active.sourceIds.length} sources · ${materials.filter(a => a.collectionId === active.id).length} materials` : 'Collect sources and start something new.'}</p>{active && <button onClick={() => onOpen(active.id)}>Open notebook <ArrowRight size={15}/></button>}</div><button aria-label="Next notebook" disabled={index === rows.length} onClick={() => select(index + 1)}><ArrowRight size={18}/></button></footer>}
+      {mode === 'cards' && <footer className="notebook-library__caption"><PrismButton aria-label="Previous notebook" disabled={index === 0} onClick={() => select(index - 1)} icon={<ArrowLeft size={18}/>} /><div><h2>{active?.title ?? 'Add notebook'}</h2><p className="study-muted">{active ? `${active.sourceIds.length} sources · ${materials.filter(a => a.collectionId === active.id).length} materials` : 'Collect sources and start something new.'}</p>{active && <PrismButton onClick={() => onOpen(active.id)} icon={<ArrowRight size={15}/>}>Open notebook</PrismButton>}</div><PrismButton aria-label="Next notebook" disabled={index === rows.length} onClick={() => select(index + 1)} icon={<ArrowRight size={18}/>} /></footer>}
       <dialog ref={coverDialog} className="study-generation-dialog notebook-cover-dialog" aria-labelledby="notebook-cover-title" onCancel={e => { if (savingCover) e.preventDefault(); else setCoverFor(null); }}>
         <h2 id="notebook-cover-title">Notebook cover</h2><p className="study-muted">Choose a colour or an image for {coverFor?.title}.</p>
-        <div className="notebook-cover-choices">{['accent', 'black', 'grey'].map(value => <button key={value} disabled={savingCover} aria-pressed={(coverFor?.cover ?? 'accent') === value} data-cover={value} onClick={() => void saveCover(value)}>{value === 'accent' ? 'Accent colour' : value === 'black' ? 'Black' : 'Grey'}</button>)}</div>
+        <div className="notebook-cover-choices">{['accent', 'black', 'grey'].map(value => <PrismButton key={value} disabled={savingCover} aria-pressed={(coverFor?.cover ?? 'accent') === value} onClick={() => void saveCover(value)}>{value === 'accent' ? 'Accent colour' : value === 'black' ? 'Black' : 'Grey'}</PrismButton>)}</div>
         <label className="study-field"><span><ImagePlus size={16}/> Choose image</span><input type="file" aria-label="Cover image" accept="image/png,image/jpeg,image/webp" disabled={savingCover} onChange={e => { const file = e.target.files?.[0]; e.target.value = ''; if (file) void saveCover(file); }}/></label>
         <p className="study-muted">PNG, JPEG or WebP, up to 10 MB. Saved locally with this notebook.</p>
         {coverError && <p role="alert">{coverError}</p>}{savingCover && <p role="status">Saving cover…</p>}
-        <button disabled={savingCover} onClick={() => setCoverFor(null)}>Cancel</button>
+        <PrismButton disabled={savingCover} onClick={() => setCoverFor(null)}>Cancel</PrismButton>
       </dialog>
   </section>;
 }

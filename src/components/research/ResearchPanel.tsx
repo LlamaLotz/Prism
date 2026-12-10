@@ -4,6 +4,7 @@ import { knowledge, type CloudApproval } from '../../services/knowledge';
 import { researchRuntime, type ResearchPreview } from '../../services/researchRuntime';
 import type { ResearchCandidate, ResearchDepth } from '../../types';
 import { CandidateCard } from './CandidateCard';
+import { PrismButton, PrismGlass, PrismInput, PrismProgress, PrismSwitch } from '../glisse';
 import './research.css';
 
 export interface ResearchPanelProps {
@@ -93,7 +94,7 @@ export function ResearchPanel({
   const [preview, setPreview] = useState<ResearchPreview | null>(null);
   const [approvals, setApprovals] = useState<CloudApproval[]>([]);
   const previewDialog = useRef<HTMLDialogElement>(null);
-  const previewClose = useRef<HTMLButtonElement>(null);
+  const previewClose = useRef<HTMLSpanElement>(null);
   const stopRef = useRef<(() => void) | null>(null);
   const jobIdRef = useRef<string | null>(null);
   const runToken = useRef(0);
@@ -294,7 +295,7 @@ export function ResearchPanel({
     }
     const previous = document.activeElement as HTMLElement | null;
     if (dialog && !dialog.open) dialog.showModal();
-    const timer = window.setTimeout(() => previewClose.current?.focus(), 20);
+    const timer = window.setTimeout(() => previewClose.current?.querySelector<HTMLButtonElement>('button')?.focus(), 20);
     return () => {
       window.clearTimeout(timer);
       if (dialog?.isConnected && dialog.open) dialog.close();
@@ -345,41 +346,44 @@ export function ResearchPanel({
   return <section className="research-panel" aria-label="Research">
     <header className="research-panel__head">
       <h3>Research {depth === 'deep' ? '· Deep' : ''}</h3>
-      {onClose && <button type="button" className="research-panel__close" onClick={onClose} aria-label="Close research">Close</button>}
+      {onClose && <PrismButton type="button" className="research-panel__close" onClick={onClose} aria-label="Close research">Close</PrismButton>}
     </header>
 
     <label className="research-panel__field">Topic
-      <input
+      <PrismInput
+        aria-label="Topic"
         value={topic}
         disabled={running}
-        onChange={(event) => setTopic(event.target.value)}
+        onValueChange={setTopic}
         placeholder="What should Prism look for?"
       />
     </label>
 
     <div className="research-panel__options">
-      <label><input type="checkbox" checked={includeWeb} disabled={running} onChange={(event) => setIncludeWeb(event.target.checked)} /> Include web</label>
-      <label><input type="checkbox" checked={useSources} disabled={running} onChange={(event) => setUseSources(event.target.checked)} /> Use my sources</label>
+      <label><PrismSwitch aria-label="Include web" checked={includeWeb} disabled={running} onCheckedChange={setIncludeWeb} /> Include web</label>
+      <label><PrismSwitch aria-label="Use my sources" checked={useSources} disabled={running} onCheckedChange={setUseSources} /> Use my sources</label>
     </div>
 
     <div className="research-panel__actions">
       {running
-        ? <button type="button" onClick={() => void cancel()}>Cancel</button>
-        : <button type="button" onClick={() => void start()} disabled={!topic.trim() || !vaultPath}>Start research</button>}
+        ? <PrismButton type="button" onClick={() => void cancel()}>Cancel</PrismButton>
+        : <PrismButton type="button" onClick={() => void start()} disabled={!topic.trim() || !vaultPath}>Start research</PrismButton>}
     </div>
 
-    {(phase || running) && <p className="research-progress" role="status">
+    {(phase || running) && <div className="research-progress" role="status">
       <span>{phase ? phaseLabel(phase.phase) : 'Starting research…'}</span>
-      {phase && <progress value={progress} max={100} aria-label="Research progress">{progress}%</progress>}
+      {phase && <PrismProgress value={progress} max={100} aria-label="Research progress" />}
       {phase && <span>{progress}%</span>}
-    </p>}
+    </div>}
 
     {approvals.length > 0 && <div className="research-approval" role="status">
-      <p>Prism needs your approval to contact <strong>{approvals[0].destination}</strong>. Progress stays on hold until you decide.</p>
-      <div className="research-approval__actions">
-        <button type="button" onClick={() => void resolveApproval(approvals[0].id, true)}>Approve</button>
-        <button type="button" onClick={() => void resolveApproval(approvals[0].id, false)}>Deny</button>
-      </div>
+      <PrismGlass className="research-approval__glass" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+        <p>Prism needs your approval to contact <strong>{approvals[0].destination}</strong>. Progress stays on hold until you decide.</p>
+        <div className="research-approval__actions">
+          <PrismButton type="button" onClick={() => void resolveApproval(approvals[0].id, true)}>Approve</PrismButton>
+          <PrismButton type="button" onClick={() => void resolveApproval(approvals[0].id, false)}>Deny</PrismButton>
+        </div>
+      </PrismGlass>
     </div>}
     {deepUnavailable && <p className="research-notice" role="status">Deep Research is coming in a later update. Use Discover for now.</p>}
     {doneEmpty && <p className="research-notice" role="status">No new sources were found for this topic. Try a broader question.</p>}
@@ -404,12 +408,12 @@ export function ResearchPanel({
         </select>
       </label>}
       <div className="research-footer__actions">
-        <button type="button" onClick={() => void saveToNotebook()} disabled={!canSaveToNotebook}>
+        <PrismButton type="button" onClick={() => void saveToNotebook()} disabled={!canSaveToNotebook}>
           Save to notebook
-        </button>
-        <button type="button" onClick={() => void saveAsNotes()} disabled={!canSaveAsNotes}>
+        </PrismButton>
+        <PrismButton type="button" onClick={() => void saveAsNotes()} disabled={!canSaveAsNotes}>
           Save as notes
-        </button>
+        </PrismButton>
       </div>
       <p className="research-panel__hint">Sources can be saved to a notebook and/or as vault notes.</p>
     </footer>}
@@ -425,7 +429,7 @@ export function ResearchPanel({
       {preview && <>
         <header className="research-preview-dialog__head">
           <h3 id="research-preview-title">{preview.title}</h3>
-          <button ref={previewClose} type="button" onClick={() => setPreview(null)} aria-label="Close preview">Close</button>
+          <span ref={previewClose}><PrismButton type="button" onClick={() => setPreview(null)} aria-label="Close preview">Close</PrismButton></span>
         </header>
         <pre>{preview.text}</pre>
       </>}

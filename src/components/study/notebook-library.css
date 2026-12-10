@@ -506,3 +506,25 @@ html .study-workspace .notebook-add-card[data-selected='true'] { outline: 2px so
     height: 24px;
   }
 }
+
+/* --- Glisse adapter sizing ------------------------------------------------ */
+.notebook-library [data-glisse-control] .lg-button {
+  height: 30px;
+  min-height: 30px;
+  font: inherit;
+  font-size: 12px;
+}
+.notebook-library__controls [data-glisse-control] .lg-button,
+.notebook-library__caption [data-glisse-control] .lg-button {
+  height: 28px;
+  min-height: 0;
+}
+.notebook-cover__menu .study-menu-body [data-glisse-control] .lg-button {
+  width: 100%;
+  justify-content: flex-start;
+  font-size: 12px;
+}
+.notebook-cover-choices [data-glisse-control] .lg-button {
+  min-height: 34px;
+}
+
