@@ -244,11 +244,15 @@ pub async fn search_knowledge(
             fuse(lex, sem)
         };
         {
+            let ranked_limit = 12;
             let nodes: Vec<TraceNode> = items
                 .iter()
                 .take(trace::MAX_TRACE_NODES)
-                .map(|h| {
-                    let reason = if h.semantic.is_some() {
+                .enumerate()
+                .map(|(rank, h)| {
+                    let reason = if rank >= ranked_limit {
+                        "pruned"
+                    } else if h.semantic.is_some() {
                         "semantic"
                     } else {
                         "lexical"
@@ -263,7 +267,14 @@ pub async fn search_knowledge(
                 .collect();
             let counts = BTreeMap::from([
                 ("candidates".to_string(), items.len()),
-                ("ranked".to_string(), nodes.len()),
+                ("ranked".to_string(), items.len().min(ranked_limit)),
+                (
+                    "pruned".to_string(),
+                    items
+                        .len()
+                        .saturating_sub(ranked_limit)
+                        .min(trace::MAX_TRACE_NODES.saturating_sub(ranked_limit)),
+                ),
             ]);
             trace::emit_step(
                 &mut trace,

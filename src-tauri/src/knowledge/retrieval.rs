@@ -789,9 +789,12 @@ fn build_plan_blocking(
 
     {
         let mut nodes = Vec::new();
-        for (idx, score) in scored.iter().take(trace::MAX_TRACE_NODES) {
+        let ranked_limit = 12;
+        for (rank, (idx, score)) in scored.iter().take(trace::MAX_TRACE_NODES).enumerate() {
             let c = &candidates[*idx];
-            let reason = if c.explicit {
+            let reason = if rank >= ranked_limit {
+                "pruned"
+            } else if c.explicit {
                 "explicit"
             } else if c.backlink {
                 "backlink"
@@ -811,9 +814,13 @@ fn build_plan_blocking(
         }
         let counts = BTreeMap::from([
             ("candidates".to_string(), candidates.len()),
+            ("ranked".to_string(), scored.len().min(ranked_limit)),
             (
-                "ranked".to_string(),
-                scored.len().min(trace::MAX_TRACE_NODES),
+                "pruned".to_string(),
+                scored
+                    .len()
+                    .saturating_sub(ranked_limit)
+                    .min(trace::MAX_TRACE_NODES.saturating_sub(ranked_limit)),
             ),
         ]);
         trace::emit_step(
