@@ -14,6 +14,8 @@
 #   scripts/lanes.sh merge frontend [--verify=quick|full|none] [--no-push] [--yes]
 #   scripts/lanes.sh merge backend  [...]
 #   scripts/lanes.sh merge all      [...]
+#   scripts/lanes.sh test-merge [frontend|backend|all] [...]
+#   scripts/lanes.sh promote [...]
 #   scripts/lanes.sh sync [frontend|backend|all]
 #   scripts/lanes.sh contract [<sha>]
 #
@@ -30,6 +32,8 @@ set -euo pipefail
 
 FRONTEND_BRANCH="feature/agent-frontend"
 BACKEND_BRANCH="feature/agent-backend"
+TEST_BRANCH="test"
+TEST_WT=""
 
 DRY_RUN=false
 NO_PUSH=false
@@ -41,7 +45,7 @@ die() { printf 'error: %b\n' "$*" >&2; exit 1; }
 say() { printf '%s\n' "$*"; }
 
 usage() {
-  sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 run() {
@@ -117,6 +121,105 @@ verify_lane() {
   ( cd "$dir" && eval "$cmd" )
 }
 
+# Verify the merged result in the main worktree (it has node_modules/target).
+verify_merged() {
+  local cmd
+  case "$VERIFY" in
+    none) return 0 ;;
+    quick) cmd='npx tsc --noEmit && (cd src-tauri && cargo check)' ;;
+    full)  cmd='npx playwright test && (cd src-tauri && cargo test)' ;;
+    *) die "invalid --verify mode: $VERIFY (use quick, full, or none)" ;;
+  esac
+  if $DRY_RUN; then
+    printf '  [dry-run] (cd %s && %s)\n' "$MAIN_WT" "$cmd"
+    return 0
+  fi
+  ( cd "$MAIN_WT" && eval "$cmd" )
+}
+
+# Sibling worktree used for the test branch, e.g. ../Prism-test.
+test_worktree_path() {
+  printf '%s\n' "$(dirname "$REPO_ROOT")/$(basename "$REPO_ROOT")-$TEST_BRANCH"
+}
+
+# Ensure a worktree is checked out on the test branch; sets TEST_WT.
+prepare_test() {
+  local wt
+  wt=$(worktree_for_branch "$TEST_BRANCH")
+  if [[ -z $wt ]]; then
+    wt=$(test_worktree_path)
+    if [[ -e $wt ]]; then
+      die "$wt exists but is not the $TEST_BRANCH worktree; remove it or check out $TEST_BRANCH there"
+    fi
+    run git -C "$REPO_ROOT" fetch origin
+    say "Creating worktree for $TEST_BRANCH at $wt"
+    if git -C "$REPO_ROOT" show-ref --verify --quiet "refs/heads/$TEST_BRANCH"; then
+      run git -C "$REPO_ROOT" worktree add "$wt" "$TEST_BRANCH"
+    elif git -C "$REPO_ROOT" show-ref --verify --quiet "refs/remotes/origin/$TEST_BRANCH"; then
+      run git -C "$REPO_ROOT" worktree add --track -b "$TEST_BRANCH" "$wt" "origin/$TEST_BRANCH"
+    else
+      run git -C "$REPO_ROOT" worktree add -b "$TEST_BRANCH" "$wt" origin/main
+    fi
+    if $DRY_RUN; then
+      TEST_WT=$wt
+      return 0
+    fi
+    [[ -d $wt ]] || die "failed to create the $TEST_BRANCH worktree at $wt"
+  fi
+  require_clean "$wt"
+  TEST_WT=$wt
+}
+
+# Bring the test worktree up to date with origin/test.
+refresh_test() {
+  local wt=$1
+  if [[ ! -d $wt ]]; then
+    if $DRY_RUN; then
+      printf '  [dry-run] (cd %s && git fetch origin && git merge --ff-only origin/%s)\n' "$wt" "$TEST_BRANCH"
+      return 0
+    fi
+    die "test worktree not found: $wt"
+  fi
+  run git -C "$wt" fetch origin
+  if ! git -C "$wt" show-ref --verify --quiet "refs/remotes/origin/$TEST_BRANCH"; then
+    return 0
+  fi
+  if ! run git -C "$wt" merge --ff-only "origin/$TEST_BRANCH"; then
+    die "$TEST_BRANCH has diverged from origin/$TEST_BRANCH; reconcile it manually"
+  fi
+}
+
+# Keep the test branch based on the latest main before staging lane merges.
+update_test_from_main() {
+  local wt=$1 ref=$TEST_BRANCH
+  git -C "$REPO_ROOT" show-ref --verify --quiet "refs/heads/$TEST_BRANCH" \
+    || ref="origin/$TEST_BRANCH"
+  if git -C "$REPO_ROOT" merge-base --is-ancestor origin/main "$ref" 2>/dev/null; then
+    return 0
+  fi
+  if [[ ! -d $wt ]]; then
+    if $DRY_RUN; then
+      printf '  [dry-run] (cd %s && git merge --no-edit origin/main)\n' "$wt"
+      return 0
+    fi
+    die "test worktree not found: $wt"
+  fi
+  run git -C "$wt" merge --no-edit origin/main
+}
+
+# Shared contract rules for a lane branch.
+check_lane_rules() {
+  local lane=$1 branch=$2 wt=$3
+  # The frontend must never edit the contract.
+  if [[ $lane == frontend ]] && ! git -C "$wt" diff --quiet main...HEAD -- docs/IPC_CONTRACT.md; then
+    die "$branch changes docs/IPC_CONTRACT.md; only the backend lane may edit it"
+  fi
+  # A backend contract change must be promoted alone before backend code lands.
+  if [[ $lane == backend ]] && ! git -C "$wt" diff --quiet main...HEAD -- docs/IPC_CONTRACT.md; then
+    die "$branch changes docs/IPC_CONTRACT.md; promote it first with: scripts/lanes.sh contract"
+  fi
+}
+
 status_cmd() {
   local wt current dirty counts behind ahead
   say "repo: $REPO_ROOT"
@@ -148,6 +251,18 @@ status_cmd() {
     IFS=$'\t' read -r behind ahead <<< "$counts"
     say "$(printf '%-10s %-6s %s ahead / %s behind main   %s' "$lane" "$dirty" "$ahead" "$behind" "$wt")"
   done
+
+  local t_wt t_counts t_behind t_ahead
+  t_wt=$(worktree_for_branch "$TEST_BRANCH")
+  if [[ -z $t_wt ]]; then
+    say "$(printf '%-10s %-6s no worktree for %s' "$TEST_BRANCH" "-" "$TEST_BRANCH")"
+  else
+    dirty=clean
+    [[ -n "$(git -C "$t_wt" status --porcelain)" ]] && dirty=dirty
+    t_counts=$(git -C "$t_wt" rev-list --left-right --count "main...$TEST_BRANCH")
+    IFS=$'\t' read -r t_behind t_ahead <<< "$t_counts"
+    say "$(printf '%-10s %-6s %s ahead / %s behind main   %s' "$TEST_BRANCH" "$dirty" "$t_ahead" "$t_behind" "$t_wt")"
+  fi
 }
 
 merge_lane() {
@@ -164,15 +279,7 @@ merge_lane() {
     return 0
   fi
 
-  # The frontend must never edit the contract.
-  if [[ $lane == frontend ]] && ! git -C "$wt" diff --quiet main...HEAD -- docs/IPC_CONTRACT.md; then
-    die "$branch changes docs/IPC_CONTRACT.md; only the backend lane may edit it"
-  fi
-
-  # A backend contract change must be promoted alone before backend code lands.
-  if [[ $lane == backend ]] && ! git -C "$wt" diff --quiet main...HEAD -- docs/IPC_CONTRACT.md; then
-    die "$branch changes docs/IPC_CONTRACT.md; promote it first with: scripts/lanes.sh contract"
-  fi
+  check_lane_rules "$lane" "$branch" "$wt"
 
   action="Merge $branch into main"
   $NO_PUSH || action+=" and push"
@@ -192,6 +299,72 @@ merge_lane() {
   $NO_PUSH || run git -C "$MAIN_WT" push origin main
   say "Merged $branch."
   say "Before the next task on the other lane run: scripts/lanes.sh sync <lane>"
+}
+
+# Stage lane work on the test branch instead of main.
+test_merge_lane() {
+  local lane=$1 branch=$2 wt t action
+  if [[ $lane == frontend ]]; then branch=$FRONTEND_BRANCH; else branch=$BACKEND_BRANCH; fi
+  wt=$(worktree_for_branch "$branch")
+  [[ -n $wt ]] || die "no worktree found for $branch"
+  require_clean "$wt"
+  check_lane_rules "$lane" "$branch" "$wt"
+
+  action="Merge $branch into $TEST_BRANCH"
+  $NO_PUSH || action+=" and push"
+  confirm "$action?"
+  verify_lane "$lane" "$wt"
+
+  prepare_test
+  t=$TEST_WT
+  refresh_test "$t"
+  update_test_from_main "$t"
+
+  if ! run git -C "$t" merge --no-ff "$branch" -m "test-merge($lane): $branch"; then
+    if $KEEP_CONFLICTS; then
+      die "merge conflict; resolve it in $t"
+    fi
+    git -C "$t" merge --abort >/dev/null 2>&1 || true
+    die "merge conflict; aborted. Re-run with --keep-conflicts to resolve in place"
+  fi
+
+  $NO_PUSH || run git -C "$t" push origin "$TEST_BRANCH"
+  say "Merged $branch into $TEST_BRANCH."
+  say "Test it, then run: scripts/lanes.sh promote"
+}
+
+# Promote the test branch into main once it has been verified.
+promote_cmd() {
+  local t n ref=$TEST_BRANCH
+  prepare_main
+  prepare_test
+  t=$TEST_WT
+  refresh_test "$t"
+
+  git -C "$REPO_ROOT" show-ref --verify --quiet "refs/heads/$TEST_BRANCH" \
+    || ref="origin/$TEST_BRANCH"
+  n=$(git -C "$MAIN_WT" rev-list --count "main..$ref")
+  if (( n == 0 )); then
+    say "$TEST_BRANCH has no commits ahead of main; nothing to promote"
+    return 0
+  fi
+
+  confirm "Merge $TEST_BRANCH into main and push?"
+  if ! run git -C "$MAIN_WT" merge --no-ff "$TEST_BRANCH" -m "promote(test): merge $TEST_BRANCH into main"; then
+    if $KEEP_CONFLICTS; then
+      die "merge conflict; resolve it in $MAIN_WT"
+    fi
+    git -C "$MAIN_WT" merge --abort >/dev/null 2>&1 || true
+    die "merge conflict; aborted. Re-run with --keep-conflicts to resolve in place"
+  fi
+
+  if ! verify_merged; then
+    die "verification failed after merging $TEST_BRANCH into main; main was NOT pushed.\nFix forward or reset with: git -C $MAIN_WT reset --hard ORIG_HEAD"
+  fi
+
+  $NO_PUSH || run git -C "$MAIN_WT" push origin main
+  say "Promoted $TEST_BRANCH into main."
+  say "Before the next task on a lane run: scripts/lanes.sh sync all"
 }
 
 sync_lane() {
@@ -285,6 +458,20 @@ case "$COMMAND" in
         ;;
       *) die "usage: scripts/lanes.sh merge <frontend|backend|all>" ;;
     esac
+    ;;
+  test-merge|merge-test)
+    case "$TARGET" in
+      frontend|ui) test_merge_lane frontend "$FRONTEND_BRANCH" ;;
+      backend|api|rust) test_merge_lane backend "$BACKEND_BRANCH" ;;
+      all)
+        test_merge_lane frontend "$FRONTEND_BRANCH"
+        test_merge_lane backend "$BACKEND_BRANCH"
+        ;;
+      *) die "usage: scripts/lanes.sh test-merge <frontend|backend|all>" ;;
+    esac
+    ;;
+  promote)
+    promote_cmd
     ;;
   sync)
     case "${TARGET:-all}" in

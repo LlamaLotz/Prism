@@ -28,6 +28,8 @@ scripts/lanes.sh status
 scripts/lanes.sh merge frontend
 scripts/lanes.sh merge backend
 scripts/lanes.sh merge all
+scripts/lanes.sh test-merge frontend|backend|all
+scripts/lanes.sh promote
 scripts/lanes.sh sync
 scripts/lanes.sh contract [<sha>]
 ```
@@ -46,6 +48,33 @@ Flags:
 
 `merge` only touches the finished lane and `main`. It does **not** sync the
 other worktree, because that agent may still be running. Syncing is explicit.
+
+### Staging on the `test` branch
+
+`test-merge` stages one or both lanes on the `test` branch instead of `main`,
+so you can exercise the combined result before it reaches `main`:
+
+- It creates the `../Prism-test` worktree on demand (from `origin/test`, or
+  from `origin/main` if the branch does not exist yet).
+- It fast-forwards `test` to `origin/test` and keeps it based on the latest
+  `origin/main`.
+- It applies the same contract rules and `--verify` checks as `merge`, then
+  merges the lane with `--no-ff` and pushes `origin test`.
+
+`promote` takes the verified `test` branch into `main`: merge `--no-ff`,
+verify in the main checkout (which has `node_modules` and the Rust target
+dir), and push only if the checks pass. The `../Prism-test` worktree does not
+get its own `node_modules`; run the app from the main checkout after
+promoting, or run `npm install` there yourself.
+
+The full path:
+
+```sh
+scripts/lanes.sh test-merge frontend   # or: backend / all
+# run the app / extra tests against the merged test branch
+scripts/lanes.sh promote               # test -> main, verified and pushed
+scripts/lanes.sh sync                  # lanes catch up with main
+```
 
 ## Checklist
 
@@ -137,7 +166,7 @@ merge UI now.
 ## The loop
 
 ```
-sync -> launch agents -> wait for finish -> review -> merge -> sync
+sync -> launch agents -> wait for finish -> review -> test-merge -> verify on test -> promote -> sync
 ```
 
 Launch order does not matter, except for the contract: a contract change must
