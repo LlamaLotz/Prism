@@ -1,7 +1,7 @@
-import React from 'react';
-import { Link2, ScanSearch, FileSearch, X } from 'lucide-react';
+import { FileSearch, ScanSearch, X } from 'lucide-react';
+import type { EditorToolAction } from './editor/EditorToolbar';
 
-interface LinkerToolbarProps {
+export interface LinkerToolbarProps {
   pendingCount: number;
   isScanning: boolean;
   isReady: boolean;
@@ -10,50 +10,40 @@ interface LinkerToolbarProps {
   onToggleLinks: () => void;
 }
 
-export const LinkerToolbar: React.FC<LinkerToolbarProps> = ({
+/**
+ * Linker controls are menu actions, not a toolbar of their own. The editor
+ * places these entries inside its single Tools menu so scan/review stay
+ * reachable without adding another chrome row.
+ */
+export function linkerToolActions({
   pendingCount,
   isScanning,
   isReady,
   isPanelOpen,
   onScan,
   onToggleLinks,
-}) => {
-  return (
-    <div className="flex items-center gap-1.5">
-      <button
-        onClick={onScan}
-        disabled={isScanning || !isReady}
-        aria-pressed={false}
-        title={isReady ? 'Scan this note for unlinked mentions' : 'Select a vault first'}
-        className="editor-btn"
-      >
-        <ScanSearch className="w-3.5 h-3.5" />
-        {isScanning ? 'Scanning...' : 'Scan'}
-      </button>
+}: LinkerToolbarProps): EditorToolAction[] {
+  const actions: EditorToolAction[] = [
+    {
+      label: isScanning ? 'Scanning...' : 'Scan',
+      icon: <ScanSearch className="w-3.5 h-3.5" />,
+      onSelect: onScan,
+      disabled: isScanning || !isReady,
+      title: isReady ? 'Scan this note for unlinked mentions' : 'Select a vault first',
+      separatorBefore: true,
+    },
+  ];
 
-      {/* Review button doubles as the links-panel toggle. It only shows while
-          there is something to review — once every suggestion is approved or
-          dismissed it disappears. */}
-      {pendingCount > 0 && (
-        <button
-          onClick={onToggleLinks}
-          aria-pressed={isPanelOpen}
-          title={
-            isPanelOpen
-              ? `Close the links panel (${pendingCount} suggestion${pendingCount === 1 ? '' : 's'})`
-              : `Open the links panel (${pendingCount} suggestion${pendingCount === 1 ? '' : 's'})`
-          }
-          className="editor-btn"
-        >
-          {isPanelOpen ? <X className="w-3.5 h-3.5" /> : <FileSearch className="w-3.5 h-3.5" />}
-          {isPanelOpen ? 'Close Links' : 'Review'}
-          <span className="editor-badge">
-            {pendingCount}
-          </span>
-        </button>
-      )}
+  if (pendingCount > 0) {
+    actions.push({
+      label: isPanelOpen ? 'Close Links' : 'Review',
+      icon: isPanelOpen ? <X className="w-3.5 h-3.5" /> : <FileSearch className="w-3.5 h-3.5" />,
+      onSelect: onToggleLinks,
+      title: isPanelOpen
+        ? `Close the links panel (${pendingCount} suggestion${pendingCount === 1 ? '' : 's'})`
+        : `Open the links panel (${pendingCount} suggestion${pendingCount === 1 ? '' : 's'})`,
+    });
+  }
 
-      <Link2 className="w-3.5 h-3.5 text-slate-600" />
-    </div>
-  );
-};
+  return actions;
+}

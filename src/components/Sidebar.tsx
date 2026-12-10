@@ -11,6 +11,7 @@ import { knowledge, type SearchPage } from '../services/knowledge';
 import { getAppIcon } from '../services/appIcon';
 import { VaultBranchedTree } from './VaultBranchedTree';
 import { traceRuntime } from '../services/traceRuntime';
+import { PrismButton, PrismGlass, PrismInput, PrismSpinner } from './glisse';
 
 interface SidebarProps {
   notes: NoteFile[];
@@ -532,21 +533,23 @@ export const Sidebar: React.FC<SidebarProps> = ({
           )}
         </div>
         <div className="flex items-center gap-1 shrink-0">
-          <button
+          <PrismButton
             onClick={onCollapse}
+            size="sm"
             className="sidebar-toolbar-button text-[var(--nb-secondary)] hover:text-[var(--nb-secondary)] hover:bg-[var(--nb-card)] p-1.5 rounded-lg transition-colors border border-transparent hover:border-[var(--nb-border)]"
             title="Collapse sidebar"
-          >
-            <PanelLeftClose className="w-4 h-4" />
-          </button>
+            aria-label="Collapse sidebar"
+            icon={<PanelLeftClose className="w-4 h-4" />}
+          />
           <JobsButton />
-          <button
+          <PrismButton
             onClick={onOpenSettings}
+            size="sm"
             className="sidebar-toolbar-button text-[var(--nb-secondary)] hover:text-[var(--nb-secondary)] hover:bg-[var(--nb-card)] p-1.5 rounded-lg transition-colors border border-transparent hover:border-[var(--nb-border)] relative"
             title="Open Settings"
-          >
-            <Settings className="w-4 h-4" />
-          </button>
+            aria-label="Open Settings"
+            icon={<Settings className="w-4 h-4" />}
+          />
         </div>
       </div>
 
@@ -554,13 +557,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
       <div className="p-3 bg-[var(--nb-card)] border-b border-[var(--nb-border)] space-y-2">
         <div className="flex items-center justify-between">
           <span className="text-xs font-semibold text-[var(--nb-secondary)] uppercase tracking-wider"><span className="sidebar-secondary-label">Prism </span>Location</span>
-          <button 
+          <PrismButton 
             onClick={onSelectVault}
             aria-label="Change vault folder"
             className="sidebar-pill-button gloss-text-button text-xs font-semibold text-[var(--nb-focus)] hover:text-[var(--nb-focus)] transition-colors flex items-center gap-1"
+            icon={<FolderOpen className="w-3 h-3" />}
           >
-            <FolderOpen className="w-3 h-3" /> <span className="sidebar-secondary-label">Change</span>
-          </button>
+            <span className="sidebar-secondary-label">Change</span>
+          </PrismButton>
         </div>
 
         {vaultPath ? (
@@ -574,31 +578,38 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <span className="truncate">{vaultPath}</span>
           </div>
         ) : (
-          <button 
+          <PrismButton 
             onClick={onSelectVault}
-            aria-label="Change vault folder"
+            aria-label="Connect note folder"
             className="sidebar-pill-button gloss-text-button w-full text-left text-xs bg-brand-950/30 hover:bg-brand-950/50 border border-brand-900/50 text-[var(--nb-focus)] rounded px-3 py-2 flex items-center justify-center gap-1.5 transition-all font-medium"
+            style={{ width: '100%', justifyContent: 'center' }}
+            icon={<FolderOpen className="w-4 h-4" />}
           >
-            <FolderOpen className="w-4 h-4" /> Connect Note Folder
-          </button>
+            Connect Note Folder
+          </PrismButton>
         )}
 
         {/* Quick Sync / Ingestion controls */}
         {vaultPath && (
           <div className="flex gap-2 pt-1">
-            <button
+            <PrismButton
               onClick={onRefresh}
+              size="sm"
               className="sidebar-toolbar-button flex-1 bg-[var(--nb-card)] hover:bg-[var(--nb-card)] text-[var(--nb-secondary)] hover:text-[var(--nb-secondary)] border border-[var(--nb-border)] rounded p-1.5 flex items-center justify-center transition-colors"
+              style={{ flex: 1 }}
               title="Sync / Refresh Notes"
-            >
-              <RefreshCw className="w-4 h-4" />
-            </button>
-            <button
+              aria-label="Sync / Refresh Notes"
+              icon={<RefreshCw className="w-4 h-4" />}
+            />
+            <PrismButton
               onClick={toggleLogs}
+              size="sm"
               className="sidebar-toolbar-button flex-1 bg-[var(--nb-card)] hover:bg-[var(--nb-card)] text-[var(--nb-secondary)] hover:text-[var(--nb-focus)] border border-[var(--nb-border)] rounded p-1.5 flex items-center justify-center transition-colors relative"
+              style={{ flex: 1 }}
               title="Open / close ingestion logs"
+              aria-label="Open / close ingestion logs"
+              icon={<TerminalSquare className="w-4 h-4" />}
             >
-              <TerminalSquare className="w-4 h-4" />
               {/* Status dot mirrors the logs window's progress-bar color:
                   emerald = completed, rose = error, orange = ingesting, slate = idle */}
               <span
@@ -612,68 +623,77 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         : 'bg-[var(--nb-card)]'
                 }`}
               />
-            </button>
-            <button
+            </PrismButton>
+            <PrismButton
               onClick={onRunIngest}
               disabled={isIngesting}
+              size="sm"
               className="sidebar-toolbar-button flex-1 bg-surface hover:bg-surface-hover text-text-body disabled:bg-surface disabled:text-text-muted border border-border rounded p-1.5 flex items-center justify-center transition-colors"
+              style={{ flex: 1 }}
               title={isIngesting ? "Importing..." : "Import content"}
-            >
-              {isIngesting ? (
-                <RefreshCw className="w-4 h-4 animate-spin text-text-body" />
-              ) : (
-                <Play className="w-4 h-4 fill-current text-text-body" />
-              )}
-            </button>
+              aria-label={isIngesting ? "Importing content" : "Import content"}
+              icon={isIngesting ? <PrismSpinner size="sm" /> : <Play className="w-4 h-4 fill-current text-text-body" />}
+            />
           </div>
         )}
       </div>
 
       {/* Note Search & Creation */}
       <div className="p-3 flex gap-2 border-b border-[var(--nb-border)]">
-        <div className="relative flex-1 min-w-0">
-          <Search className="w-4 h-4 text-[var(--nb-secondary)] absolute left-2.5 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
+        <div
+          className="relative flex-1 min-w-0"
+          onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); runTraceSearch(); } }}
+        >
+          <Search className="w-4 h-4 text-[var(--nb-secondary)] absolute left-2.5 top-1/2 -translate-y-1/2 z-10" />
+          <PrismInput
+            aria-label="Search notes"
             placeholder="Search notes..."
             value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); runTraceSearch(); } }}
+            onValueChange={setSearch}
             className="w-full bg-[var(--nb-card)] hover:bg-[var(--nb-card)] border border-border focus:border-[var(--nb-border)] text-xs rounded-lg pl-8 pr-2.5 py-1.5 text-[var(--nb-secondary)] focus:outline-none transition-colors"
           />
         </div>
         {/* Single + button: dropdown between New Note and New Folder */}
         <div className="relative" ref={createMenuRef}>
-          <button
+          <PrismButton
             onClick={() => setCreateMenuOpen((o) => !o)}
             disabled={!vaultPath}
+            size="sm"
             className="bg-brand-500/10 hover:bg-brand-500/20 disabled:opacity-30 disabled:pointer-events-none text-[var(--nb-focus)] border border-brand-500/20 px-2 rounded-lg transition-all flex items-center justify-center h-full"
             title="Create"
-          >
-            <Plus className="w-4.5 h-4.5" />
-          </button>
+            aria-label="Create note or folder"
+            aria-expanded={createMenuOpen}
+            aria-haspopup="menu"
+            icon={<Plus className="w-4.5 h-4.5" />}
+          />
           {createMenuOpen && vaultPath && (
-            <div className="gloss-dropdown-surface absolute right-0 top-full mt-1 z-50 w-44 py-1">
-              <button
+            <div className="gloss-dropdown-surface absolute right-0 top-full mt-1 z-50 w-44 py-1" role="menu" aria-label="Create">
+              <PrismGlass className="gloss-dropdown-glass" style={{ display: 'flex', flexDirection: 'column' }}>
+              <PrismButton
+                role="menuitem"
                 onClick={() => {
                   setCreateMenuOpen(false);
                   onNewNote();
                 }}
                 className="w-full flex items-center gap-2.5 px-3 py-1.5 text-left text-xs font-medium text-[var(--nb-secondary)] hover:bg-brand-500/10 hover:text-[var(--nb-focus)] transition-colors"
+                style={{ width: '100%', justifyContent: 'flex-start' }}
+                icon={<FileText className="w-3.5 h-3.5 text-[var(--nb-secondary)]" />}
               >
-                <FileText className="w-3.5 h-3.5 text-[var(--nb-secondary)]" />
                 New Note
-              </button>
-              <button
+              </PrismButton>
+              <PrismButton
+                role="menuitem"
                 onClick={() => {
                   setCreateMenuOpen(false);
                   onNewFolder();
                 }}
                 className="w-full flex items-center gap-2.5 px-3 py-1.5 text-left text-xs font-medium text-[var(--nb-secondary)] hover:bg-brand-500/10 hover:text-[var(--nb-focus)] transition-colors"
+                style={{ width: '100%', justifyContent: 'flex-start' }}
+                icon={<FolderPlus className="w-3.5 h-3.5 text-[var(--nb-secondary)]" />}
               >
-                <FolderPlus className="w-3.5 h-3.5 text-[var(--nb-secondary)]" />
                 New Folder
-              </button>
+              </PrismButton>
+              </PrismGlass>
             </div>
           )}
         </div>

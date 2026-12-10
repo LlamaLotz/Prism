@@ -52,18 +52,20 @@
   display: flex;
   gap: 6px;
 }
-html .study-workspace .notebook-library__controls > div > button {
+/* The shared toolbar wraps its buttons in .prism-toolbar-group; target the
+   item class so the notebook palette still owns these controls. */
+html .study-workspace .notebook-library__controls button.prism-toolbar-item {
   color: var(--nb-text);
   background: var(--nb-card);
   border: 1px solid var(--nb-border);
   border-radius: var(--nb-radius-sm) !important;
 }
-html .study-workspace .notebook-library__controls > div > button:hover {
+html .study-workspace .notebook-library__controls button.prism-toolbar-item:hover {
   border-color: var(--nb-focus);
 }
 /* Pressed = selected segment. The tint and border carry the state; the label
    keeps full contrast (never dimmed or re-coloured to dark ink). */
-html .study-workspace .notebook-library__controls > div > button[aria-pressed='true'] {
+html .study-workspace .notebook-library__controls button.prism-toolbar-item[aria-pressed='true'] {
   background: var(--nb-selection) !important;
   border-color: var(--nb-focus) !important;
   color: var(--nb-text) !important;
@@ -506,3 +508,25 @@ html .study-workspace .notebook-add-card[data-selected='true'] { outline: 2px so
     height: 24px;
   }
 }
+
+/* --- Glisse adapter sizing ------------------------------------------------ */
+.notebook-library [data-glisse-control] .lg-button {
+  height: 30px;
+  min-height: 30px;
+  font: inherit;
+  font-size: 12px;
+}
+.notebook-library__controls [data-glisse-control] .lg-button,
+.notebook-library__caption [data-glisse-control] .lg-button {
+  height: 28px;
+  min-height: 0;
+}
+.notebook-cover__menu .study-menu-body [data-glisse-control] .lg-button {
+  width: 100%;
+  justify-content: flex-start;
+  font-size: 12px;
+}
+.notebook-cover-choices [data-glisse-control] .lg-button {
+  min-height: 34px;
+}
+

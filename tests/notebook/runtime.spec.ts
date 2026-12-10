@@ -127,20 +127,34 @@ test('feature routes preserve saved providers and explain execution boundaries',
  await page.getByText('Advanced AI settings',{exact:true}).click();
  await expect(page.getByRole('heading',{name:'Provider by feature'})).toBeVisible();
  await expect(page.getByText('Inherit: fixture · default-model').first()).toBeAttached();
- await page.getByLabel('Summarize',{exact:true}).selectOption('saved');
+ const summarize=page.getByLabel('Summarize',{exact:true});
+ if(await summarize.evaluate(el=>el.tagName==='SELECT')) await summarize.selectOption('saved');
+ else { await summarize.click(); await page.getByRole('option',{name:/Saved provider/}).click(); }
  await page.getByRole('button',{name:'Save settings'}).click();
  await page.reload();
  await expect(page.getByText('Custom routing active')).toBeVisible();
  await expect(page.getByLabel('External content processing')).toBeVisible();
  await expect(page.getByLabel('Summarize',{exact:true})).not.toBeVisible();
  await page.locator('summary').filter({hasText:'Advanced AI settings'}).click();
- await expect(page.getByLabel('Summarize',{exact:true})).toHaveValue('saved');
+ const summarizeValue=await page.getByLabel('Summarize',{exact:true}).evaluate(el=>el.tagName==='SELECT'?(el as HTMLSelectElement).value:(el.textContent??''));
+ expect(summarizeValue).toMatch(/saved|Saved provider/);
  const saved=await page.evaluate(()=>JSON.parse(localStorage.getItem('runtime-settings')!));
  expect(saved.models.providers[0].id).toBe('saved');
  expect(saved.models.providers[0].config.credentialRef).toBe('keychain-fixture');
  await expect(page.getByText('built-in local',{exact:false})).toBeVisible();
  await expect(page.getByText('uses the configured generation provider',{exact:false})).toBeVisible();
  await expect(page.getByText('A localhost provider may forward to cloud',{exact:false})).toBeVisible();
+});
+test('request timeout radios are inline and the seconds field stays compact',async({page})=>{
+ await page.goto('/tests/notebook/runtime-harness.html?noapproval&settings&collapsed');
+ const until=page.getByLabel('Until the AI request fails');
+ const radio=await until.boundingBox();
+ expect(radio?.width).toBe(16);expect(radio?.height).toBe(16);
+ const labelStyle=await until.locator('..').evaluate(el=>({display:getComputedStyle(el).display,align:getComputedStyle(el).alignItems}));
+ expect(labelStyle.display).toBe('flex');expect(labelStyle.align).toBe('flex-start');
+ const helper=page.locator('#request-timeout-deadline');
+ expect(await helper.evaluate(el=>parseFloat(getComputedStyle(el).marginLeft))).toBeGreaterThanOrEqual(20);
+ expect((await page.getByLabel('Custom timeout in seconds').boundingBox())?.width).toBeLessThanOrEqual(112);
 });
 test('request timeout mode and seconds survive a settings round trip',async({page})=>{
  await page.goto('/tests/notebook/runtime-harness.html?noapproval&settings&collapsed');

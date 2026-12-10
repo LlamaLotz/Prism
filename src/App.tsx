@@ -1765,7 +1765,7 @@ export default function App() {
           
           <NoteGraphWorkspace showEditor={layout === 'editor' || layout === 'split'} showGraph={layout === 'graph' || layout === 'split'}
             onClose={pane => { const remaining = pane === 'editor' ? 'graph' : 'editor'; setLayout(remaining); focusPane(remaining); }}
-            editor={(layout === 'editor' || layout === 'split') && (
+            editor={paneControls => (layout === 'editor' || layout === 'split') && (
             <ErrorBoundary fallbackTitle="Editor Component Crashed">
               <Editor
                 note={activeNote}
@@ -1773,6 +1773,7 @@ export default function App() {
                 vaultPath={settings.vaultPath}
                 settings={settings}
                 onSaveContent={handleSaveContent}
+                paneControls={paneControls}
                 onEditorModeChange={mode => {
                   void handleSaveSettings({ ...settings, editor: { ...settings.editor, defaultMode: mode } }).catch(e => {
                     if (e instanceof SettingsApplyError) {
@@ -1792,12 +1793,13 @@ export default function App() {
               />
             </ErrorBoundary>
             )}
-            graph={(layout === 'graph' || layout === 'split') && (
+            graph={paneControls => (layout === 'graph' || layout === 'split') && (
             <GraphViewContainer
               key={`${settings.appearance.themeStyle}|${settings.appearance.themeMode}`}
               graphData={graphData} notes={notes} folders={folders} onSelectFolder={revealFolder}
               activeNote={graphActiveNote}
               onSelectNoteByTitle={handleWikiLinkClick}
+              onClose={paneControls.split ? paneControls.close : undefined}
               backgroundPattern={settings.appearance.backgroundPattern}
               defaultGraphMode={settings.appearance.defaultGraphMode}
               persistNodePositions={settings.linking.persistNodePositions}

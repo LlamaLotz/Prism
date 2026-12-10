@@ -250,7 +250,7 @@ pre {
     font-family: var(--font-display);
   }
 
-  button, input, textarea, select {
+  button:not([data-glisse-control] *), input:not([data-glisse-control] *), textarea:not([data-glisse-control] *), select:not([data-glisse-control] *) {
     border: 1px solid var(--color-border);
     transition:
       color 140ms cubic-bezier(0.23, 1, 0.32, 1),
@@ -260,12 +260,12 @@ pre {
       transform 140ms cubic-bezier(0.23, 1, 0.32, 1),
       opacity 140ms cubic-bezier(0.23, 1, 0.32, 1);
   }
-  button:not(:disabled):not(.titlebar-menu):not(.titlebar-menu-dropdown):not(.titlebar-window-control):hover {
+  button:not(:disabled):not(.titlebar-menu):not(.titlebar-menu-dropdown):not(.titlebar-window-control):not([data-glisse-control] *):hover {
     border-color: var(--color-brand-500) !important;
     box-shadow: 0 0 10px color-mix(in srgb, var(--color-brand-500) 35%, transparent),
                 0 0 20px color-mix(in srgb, var(--color-brand-500) 15%, transparent),
                 inset 0 0 6px color-mix(in srgb, var(--color-brand-500) 12%, transparent);
-  }  input[type='range'] {
+  }  input[type='range']:not([data-glisse-control] *) {
     -webkit-appearance: none;
     appearance: none;
     height: 4px;
@@ -274,7 +274,7 @@ pre {
     cursor: pointer;
   }
 
-  input[type='range']::-webkit-slider-thumb {
+  input[type='range']:not([data-glisse-control] *)::-webkit-slider-thumb {
     -webkit-appearance: none;
     appearance: none;
     width: 16px;
@@ -286,7 +286,7 @@ pre {
     box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
     cursor: pointer;
   }
-  input[type='range']::-moz-range-thumb {
+  input[type='range']:not([data-glisse-control] *)::-moz-range-thumb {
     width: 16px;
     height: 16px;
     border-radius: 9999px;
@@ -295,7 +295,7 @@ pre {
     box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
     cursor: pointer;
   }
-  input[type='range']::-moz-range-track {
+  input[type='range']:not([data-glisse-control] *)::-moz-range-track {
     height: 4px;
     border-radius: 9999px;
     background: var(--color-slate-800);
@@ -317,19 +317,19 @@ pre {
     box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
   }
 
-  button:not(:disabled):not(.titlebar-window-control):hover {
+  button:not(:disabled):not(.titlebar-window-control):not([data-glisse-control] *):hover {
     border-color: var(--color-brand-500);
     box-shadow: 0 0 10px var(--color-hover-glow);
   }
-  input[type='range']:hover::-webkit-slider-thumb {
+  input[type='range']:not([data-glisse-control] *):hover::-webkit-slider-thumb {
     border-color: var(--color-brand-500);
     box-shadow: 0 0 10px var(--color-hover-glow);
   }
-  input[type='range']:hover::-moz-range-thumb {
+  input[type='range']:not([data-glisse-control] *):hover::-moz-range-thumb {
     border-color: var(--color-brand-500);
     box-shadow: 0 0 10px var(--color-hover-glow);
   }
-  button:not(:disabled):not(.titlebar-window-control):active {
+  button:not(:disabled):not(.titlebar-window-control):not([data-glisse-control] *):active {
     border-color: var(--color-brand-600);
     box-shadow: 0 0 6px var(--color-hover-glow-active);
   }
@@ -1199,10 +1199,10 @@ button.titlebar-menu-dropdown:hover {
 
 /* Gloss controls: icon actions stay compact; text actions get a stable
    capsule with enough horizontal breathing room for their labels. */
-.theme-gloss button:not(.titlebar-menu):not(.titlebar-menu-dropdown):not(.titlebar-window-control):not(.titlebar-action):not(.settings-archetype-option):not(.settings-section-nav-item):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *, .squish-switch-root *, .jelly-radio *, .wake-slider *)) {
+.theme-gloss button:not(.titlebar-menu):not(.titlebar-menu-dropdown):not(.titlebar-window-control):not(.titlebar-action):not(.settings-archetype-option):not(.settings-section-nav-item):not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *, .squish-switch-root *, .jelly-radio *, .wake-slider *)) {
   border-radius: var(--radius-button, 9999px) !important;
 }
-.theme-gloss button:not(.titlebar-menu):not(.titlebar-menu-dropdown):not(.titlebar-window-control):not(.titlebar-action):not(.settings-archetype-option):not(.settings-section-nav-item):has(span:not(.sr-only)):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *, .squish-switch-root *, .jelly-radio *, .wake-slider *)) {
+.theme-gloss button:not(.titlebar-menu):not(.titlebar-menu-dropdown):not(.titlebar-window-control):not(.titlebar-action):not(.settings-archetype-option):not(.settings-section-nav-item):not([data-glisse-control] *):has(span:not(.sr-only)):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *, .squish-switch-root *, .jelly-radio *, .wake-slider *)) {
   min-height: 32px;
   padding-inline: 16px;
   padding-block: 6px;
@@ -1542,11 +1542,11 @@ dialog.dialog-root::backdrop {
 }
 
 /* Gloss: hover / active / focus states */
-.theme-gloss button:not(:disabled):hover:not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *)) {
+.theme-gloss button:not(:disabled):not([data-glisse-control] *):hover:not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *)) {
   box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.8), 0 2px 12px var(--accent-glow);
   border-color: var(--accent-border);
 }
-.theme-gloss button:not(:disabled):active:not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *)) {
+.theme-gloss button:not(:disabled):not([data-glisse-control] *):active:not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *)) {
   box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.06);
 }
 /* Gloss: hairline separators */
@@ -1561,11 +1561,11 @@ dialog.dialog-root::backdrop {
 }
 
 /* Gloss: pill inputs */
-.theme-gloss input[type="text"]:not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *)),
-.theme-gloss input[type="search"]:not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *)),
-.theme-gloss input:not([type="range"]):not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="file"]):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *)),
-.theme-gloss textarea:not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *)),
-.theme-gloss select:not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *)) {
+.theme-gloss input[type="text"]:not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *)),
+.theme-gloss input[type="search"]:not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *)),
+.theme-gloss input:not([type="range"]):not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="file"]):not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *)),
+.theme-gloss textarea:not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *)),
+.theme-gloss select:not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *)) {
   border-radius: 9999px !important;
 }
 
@@ -1654,8 +1654,8 @@ html.theme-gloss {
 /* Gloss capsules: neutral frosted tracks and dynamic accent states.
    .linkhub-add is exempt — it's a filled accent primary action (editor.css)
    and must keep its accent fill + computed contrast ink in every theme. */
-.theme-gloss .liquid-gloss-surface button:not(.linkhub-add):not(.titlebar-menu):not(.titlebar-menu-dropdown):not(:where(.study-workspace *, .study-assistant *)),
-.theme-gloss button.rounded-full:not(.linkhub-add):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *)) {
+.theme-gloss .liquid-gloss-surface button:not(.linkhub-add):not(.titlebar-menu):not(.titlebar-menu-dropdown):not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *)),
+.theme-gloss button.rounded-full:not(.linkhub-add):not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *)) {
   background: rgba(255, 255, 255, 0.04);
   border-color: rgba(255, 255, 255, 0.12);
   box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.22);
@@ -1783,8 +1783,8 @@ html.theme-gloss {
    block at the end of this stylesheet. */
 
 /* Gloss: sliders and switch thumbs are circular glass controls */
-.theme-gloss input[type='range']::-webkit-slider-thumb:not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *)),
-.theme-gloss input[type='range']::-moz-range-thumb:not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *)) {
+.theme-gloss input[type='range']:not([data-glisse-control] *)::-webkit-slider-thumb:not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *)),
+.theme-gloss input[type='range']:not([data-glisse-control] *)::-moz-range-thumb:not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *)) {
   border-radius: 9999px;
   background: #ffffff;
   border-color: var(--accent-border);
@@ -1923,13 +1923,14 @@ html .gloss-dropdown-surface {
    The Notebook, AI sidebar and legacy notebook style their own pressed state
    on neutral or translucent surfaces, where dark ink would be unreadable, so
    they opt out here and own both fill and ink. The titlebar toggles (Notes
-   view / AI assistant) do the same. */
+   view / AI assistant) do the same, as does the ingest modal, which owns its
+   selected fill and --ingest-active ink. */
 tab-active,
 .tab-active,
-button[aria-pressed="true"]:not(:where(.study-workspace *, .study-assistant *, .ai-sidebar *, .prompt-bar *, .notebook-page *, .prism-navigation-menu *, .liquid-gloss-header *, .seg-control *, .settings-page-overlay *, .titlebar *, .toolbar *, .runtime-button *)),
-button[aria-selected="true"]:not(:where(.study-workspace *, .study-assistant *, .ai-sidebar *, .prompt-bar *, .notebook-page *, .prism-navigation-menu *, .liquid-gloss-header *, .seg-control *, .settings-page-overlay *, .titlebar *, .toolbar *, .runtime-button *)),
-button[role="tab"][data-state="active"]:not(:where(.study-workspace *, .study-assistant *, .ai-sidebar *, .prompt-bar *, .notebook-page *, .prism-navigation-menu *, .liquid-gloss-header *, .seg-control *, .settings-page-overlay *, .titlebar *, .toolbar *, .runtime-button *)),
-button[role="tab"][aria-selected="true"]:not(:where(.study-workspace *, .study-assistant *, .ai-sidebar *, .prompt-bar *, .notebook-page *, .prism-navigation-menu *, .liquid-gloss-header *, .seg-control *, .settings-page-overlay *, .titlebar *, .toolbar *, .runtime-button *)) {
+button[aria-pressed="true"]:not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .ai-sidebar *, .prompt-bar *, .notebook-page *, .prism-navigation-menu *, .liquid-gloss-header *, .seg-control *, .settings-page-overlay *, .ingest-modal *, .titlebar *, .toolbar *, .runtime-button *)),
+button[aria-selected="true"]:not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .ai-sidebar *, .prompt-bar *, .notebook-page *, .prism-navigation-menu *, .liquid-gloss-header *, .seg-control *, .settings-page-overlay *, .ingest-modal *, .titlebar *, .toolbar *, .runtime-button *)),
+button[role="tab"][data-state="active"]:not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .ai-sidebar *, .prompt-bar *, .notebook-page *, .prism-navigation-menu *, .liquid-gloss-header *, .seg-control *, .settings-page-overlay *, .ingest-modal *, .titlebar *, .toolbar *, .runtime-button *)),
+button[role="tab"][aria-selected="true"]:not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .ai-sidebar *, .prompt-bar *, .notebook-page *, .prism-navigation-menu *, .liquid-gloss-header *, .seg-control *, .settings-page-overlay *, .ingest-modal *, .titlebar *, .toolbar *, .runtime-button *)) {
   color: var(--color-brand-contrast, #0F172A) !important;
   font-weight: 600 !important;
 }
@@ -2277,7 +2278,7 @@ button[role="tab"][aria-selected="true"]:not(:where(.study-workspace *, .study-a
   border-color: var(--color-brand-600) !important;
   font-weight: 650;
 }
-button:focus-visible, [role="button"]:focus-visible { outline: 2px solid var(--color-text-hi); outline-offset: 2px; }
+button:not([data-glisse-control] *):focus-visible, [role="button"]:not([data-glisse-control] *):focus-visible { outline: 2px solid var(--color-text-hi); outline-offset: 2px; }
 .agent-mode-hint { padding: 6px 12px; color: var(--color-text-body); font-size: 12px; }
 
 /* Navigation is a popover surface, not a themed pill-button group. Portaled so
@@ -2403,4 +2404,39 @@ html.theme-industrial body .prism-navigation-item { border-radius: 0 !important;
        fallback motionless as well. */
     transition: none !important;
   }
+}
+
+/* -------------------------------------------------------------------------- */
+/* GLISSE / LIQUID GLOSS ADAPTER                                              */
+/* -------------------------------------------------------------------------- */
+/* The provider writes these same values inline; this block keeps standalone
+   Glisse controls usable during tests and in any surface mounted before the
+   provider effect runs. Glisse only owns its own subtree. */
+[data-glisse-theme] {
+  --lg-fill: var(--color-brand-500);
+  --lg-on: var(--color-brand-500);
+  --lg-foreground: var(--color-text-hi);
+  --lg-muted: var(--color-text-muted);
+  --lg-glass: var(--color-panel);
+  --lg-sidebar-glass: var(--color-panel);
+  --lg-glass-active: var(--color-surface-hover);
+  --lg-surface: var(--color-surface);
+  --lg-surface-edge: var(--color-border);
+  --lg-edge: var(--color-border);
+  --lg-selection: color-mix(in srgb, var(--color-brand-500) 24%, transparent);
+  --lg-tab-selection: var(--lg-selection);
+  --lg-ring: var(--color-brand-400);
+  --lg-destructive: var(--status-error, #ef4444);
+  --lg-field-glass: var(--color-surface);
+  --lg-field-glass-active: var(--color-surface-hover);
+  --lg-field-outline: var(--color-border);
+  --lg-field-shade: color-mix(in srgb, var(--color-text-hi) 12%, transparent);
+  --lg-placeholder: var(--color-text-muted);
+  --lg-input-clear: var(--color-text-muted);
+  --lg-corner-shape: squircle;
+  --lg-press-stretch: none;
+}
+
+[data-glisse-backdrop] {
+  isolation: isolate;
 }
