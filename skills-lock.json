@@ -1,0 +1,12 @@
+{
+  "skills": {
+    "motion-video-director": {
+      "commit": "5db5896235cb2894dab70a94e89d004dfc28d444",
+      "computedHash": "c02052990655c7ac4a9ef4775f831c2b294967fce7c3eccf833e768b24276f00",
+      "skillPath": "skills/motion-video-director/SKILL.md",
+      "source": "mattypark/Motion-graphics-skill",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

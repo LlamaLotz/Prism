@@ -11,6 +11,14 @@
 }
 
 @font-face {
+  font-family: 'JetBrains Mono';
+  src: url('./assets/fonts/JetBrainsMono-VariableFont.ttf') format('truetype');
+  font-weight: 100 800;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
   font-family: 'Fira Code';
   src: url('./assets/fonts/FiraCode-VariableFont.ttf') format('truetype');
   font-weight: 300 700;
@@ -98,7 +106,7 @@
   --font-sans: 'Inter', system-ui, -apple-system, sans-serif;
   --font-display: 'Inter', system-ui, sans-serif;
   --font-serif: 'Instrument Serif', Georgia, serif;
-  --font-mono: 'Fira Code', ui-monospace, SFMono-Regular, monospace;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
 
   /* Zero-radius across ALL themes — strict crystalline geometry */
   --radius-none: 0px !important;

@@ -171,7 +171,7 @@ const flashField = StateField.define<{ line: number; cls: string }>({
 const cmTheme = EditorView.theme({
   '&': { height: '100%', fontSize: '13px' },
   '.cm-scroller': {
-    fontFamily: "'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+    fontFamily: "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
     lineHeight: '1.65',
   },
   '.cm-content': { padding: '28px 24px' },

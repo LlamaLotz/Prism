@@ -9,6 +9,7 @@ scripts/__pycache__/
 .freebuff
 graphify-out
 floorplan
+video
 
 # Tauri updater signing material must never enter the repository.
 myapp.key
