@@ -86,6 +86,8 @@ interface GraphViewProps {
   pinnedFocusId?: string | null;
   onHoverFocus?: (id: string | null) => void;
   onClearFocus?: () => void;
+  /** Dismisses the retrieval trace on an empty-canvas click. */
+  onClearTrace?: () => void;
   /** Focus chip rendered above the canvas by the container. */
   focusOverlay?: React.ReactNode;
   /** Retrieval-trace layer rendered above the canvas by the container. */
@@ -110,6 +112,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
   pinnedFocusId = null,
   onHoverFocus,
   onClearFocus,
+  onClearTrace,
   focusOverlay,
   traceOverlay,
   traceGlow,
@@ -184,6 +187,8 @@ export const GraphView: React.FC<GraphViewProps> = ({
   hoverFocusRef.current = onHoverFocus;
   const clearFocusRef = useRef(onClearFocus);
   clearFocusRef.current = onClearFocus;
+  const clearTraceRef = useRef(onClearTrace);
+  clearTraceRef.current = onClearTrace;
   // After clicking a pinned hub off, ignore hover on that same hub until the
   // pointer leaves it — otherwise the preview would immediately re-appear.
   const suppressedHubRef = useRef<string | null>(null);
@@ -191,6 +196,8 @@ export const GraphView: React.FC<GraphViewProps> = ({
   // re-running the simulation.
   const nodeSelectionRef = useRef<any>(null);
   const linkSelectionRef = useRef<any>(null);
+  const traceFlowGroupRef = useRef<any>(null);
+  const traceFlowSelectionRef = useRef<any>(null);
 
   const getDimensions = () => {
     const w = containerRef.current?.clientWidth || 0;
@@ -374,6 +381,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
       const target = event.target as Element | null;
       if (target?.closest?.('g.nodes > g')) return;
       clearFocusRef.current?.();
+      clearTraceRef.current?.();
     });
 
     // 3. Force Physics Simulation: Strong repulsion + Collision to prevent clumping
@@ -422,6 +430,13 @@ export const GraphView: React.FC<GraphViewProps> = ({
       .attr('stroke-width', 1.5)
       .attr('stroke-dasharray', (d: any) => (d.targetExists === false ? '4,4' : 'none'));
     linkSelectionRef.current = linkElements;
+
+    // Duplicate trace links render above the real link but below the nodes.
+    // They are joined in the trace effect so only links present in the current
+    // trace exist in the DOM.
+    const traceFlowGroup = gContainer.append('g').attr('class', 'trace-flows');
+    traceFlowGroupRef.current = traceFlowGroup;
+    traceFlowSelectionRef.current = null;
 
     // 5. Draw Node Vertices
     const nodeElements = gContainer.append('g')
@@ -664,6 +679,12 @@ export const GraphView: React.FC<GraphViewProps> = ({
     const renderPositions = () => {
       linkElements
         .attr('x1', (d: any) => getCoord(d.source, 'x'))
+        .attr('y1', (d: any) => getCoord(d.source, 'y'))
+        .attr('x2', (d: any) => getCoord(d.target, 'x'))
+        .attr('y2', (d: any) => getCoord(d.target, 'y'));
+
+      traceFlowSelectionRef.current
+        ?.attr('x1', (d: any) => getCoord(d.source, 'x'))
         .attr('y1', (d: any) => getCoord(d.source, 'y'))
         .attr('x2', (d: any) => getCoord(d.target, 'x'))
         .attr('y2', (d: any) => getCoord(d.target, 'y'));
@@ -919,7 +940,8 @@ export const GraphView: React.FC<GraphViewProps> = ({
         .classed('trace-visited', (d: any) => !!traceGlow?.nodes.get(d.id)?.visited)
         .classed('trace-selected', (d: any) => !!traceGlow?.nodes.get(d.id)?.selected)
         .classed('trace-pruned', (d: any) => !!traceGlow?.nodes.get(d.id)?.pruned)
-        .classed('trace-pending', (d: any) => !!traceGlow?.nodes.get(d.id)?.pending);
+        .classed('trace-pending', (d: any) => !!traceGlow?.nodes.get(d.id)?.pending)
+        .classed('trace-dim', (d: any) => !!traceGlow && !traceGlow.nodes.has(d.id));
 
       // Score changes the real mark's weight, not a second mark: a high-scored
       // visited note grows and gets a stronger halo; pruned notes shrink.
@@ -954,19 +976,49 @@ export const GraphView: React.FC<GraphViewProps> = ({
         }
       });
     }
+
     const linkSel = linkSelectionRef.current;
+    const keyOf = (d: any) => {
+      const source = normalizeKey(typeof d.source === 'object' ? d.source.id : d.source);
+      const target = normalizeKey(typeof d.target === 'object' ? d.target.id : d.target);
+      return [source, target].sort().join('|');
+    };
     if (linkSel) {
-      const keyOf = (d: any) => {
-        const source = normalizeKey(typeof d.source === 'object' ? d.source.id : d.source);
-        const target = normalizeKey(typeof d.target === 'object' ? d.target.id : d.target);
-        return [source, target].sort().join('|');
-      };
       linkSel
         .classed('trace-visited', (d: any) => !!traceGlow?.links.get(keyOf(d))?.visited)
         .classed('trace-selected-path', (d: any) => !!traceGlow?.links.get(keyOf(d))?.selectedPath)
-        .classed('trace-pending-link', (d: any) => !!traceGlow?.links.get(keyOf(d))?.pending);
+        .classed('trace-pending-link', (d: any) => !!traceGlow?.links.get(keyOf(d))?.pending)
+        .classed('trace-dim', (d: any) => !!traceGlow && !traceGlow.links.has(keyOf(d)));
     }
-  }, [traceGlow]);
+
+    // Duplicate the real links that participate in the trace. Keeping these as
+    // a normal D3 data join means the animated dash can be a CSS property while
+    // positions still follow the force simulation tick.
+    const flowGroup = traceFlowGroupRef.current;
+    if (flowGroup) {
+      const allLinks = (linkSel?.data?.() ?? []) as any[];
+      const flowData = traceGlow ? allLinks.filter((d) => traceGlow.links.has(keyOf(d))) : [];
+      const flowSel = flowGroup
+        .selectAll('line.trace-flow')
+        .data(flowData, keyOf);
+      flowSel.exit().remove();
+      const entered = flowSel.enter().append('line').attr('class', 'trace-flow');
+      const merged = entered.merge(flowSel);
+      const coord = (value: any, axis: 'x' | 'y') =>
+        value && typeof value === 'object' && Number.isFinite(value[axis]) ? value[axis] : 0;
+      merged
+        .classed('is-selected', (d: any) => !!traceGlow?.links.get(keyOf(d))?.selectedPath)
+        .classed('is-pending', (d: any) => !!traceGlow?.links.get(keyOf(d))?.pending)
+        .classed('is-visited', (d: any) => !!traceGlow?.links.get(keyOf(d))?.visited)
+        .attr('x1', (d: any) => coord(d.source, 'x'))
+        .attr('y1', (d: any) => coord(d.source, 'y'))
+        .attr('x2', (d: any) => coord(d.target, 'x'))
+        .attr('y2', (d: any) => coord(d.target, 'y'));
+      traceFlowSelectionRef.current = merged;
+    } else {
+      traceFlowSelectionRef.current = null;
+    }
+  }, [traceGlow, graphData, activeNote]);
 
   return (
     <div

@@ -295,9 +295,9 @@ export function TraceProvider({ children, notes, activeNote, onAutoOpen }: Trace
     cursorRef.current = 0;
     playingRef.current = false;
     activeRef.current = false;
-    // Return focus to the control that started the trace. The compact trigger
-    // unmounts while the trace is active, so fall back to its stable data
-    // attribute after the list has re-rendered.
+    // Return focus to the control that started the trace. The graph trigger
+    // remains mounted for replay, but an AI-sidebar/composer origin may not, so
+    // fall back to its stable data attribute after the list has re-rendered.
     requestAnimationFrame(() => {
       requestAnimationFrame(() => {
         const next = target && document.contains(target)
@@ -309,6 +309,22 @@ export function TraceProvider({ children, notes, activeNote, onAutoOpen }: Trace
       });
     });
   }, []);
+
+  // Escape dismisses the visible animation without stealing an Escape that a
+  // dialog, menu, or editor already handled. New queries already clear the old
+  // trace through traceRuntime.begin() replacing the trace id.
+  useEffect(() => {
+    if (!active) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      const target = event.target as Element | null;
+      if (target?.closest?.('dialog, [role="dialog"], [role="menu"]')) return;
+      if (document.querySelector('dialog[open], [role="menu"]')) return;
+      clear();
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [active, clear]);
 
   const viewInGraph = useCallback(() => {
     onAutoOpenRef.current(activeNoteRef.current ? 'split' : 'graph');
