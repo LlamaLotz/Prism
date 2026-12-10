@@ -30,6 +30,7 @@ scripts/lanes.sh merge backend
 scripts/lanes.sh merge all
 scripts/lanes.sh test-merge frontend|backend|all
 scripts/lanes.sh promote
+scripts/lanes.sh dev-setup
 scripts/lanes.sh sync
 scripts/lanes.sh contract [<sha>]
 ```
@@ -63,9 +64,41 @@ so you can exercise the combined result before it reaches `main`:
 
 `promote` takes the verified `test` branch into `main`: merge `--no-ff`,
 verify in the main checkout (which has `node_modules` and the Rust target
-dir), and push only if the checks pass. The `../Prism-test` worktree does not
-get its own `node_modules`; run the app from the main checkout after
-promoting, or run `npm install` there yourself.
+dir), and push only if the checks pass.
+
+### Running the app from `../Prism-test`
+
+`test-merge` calls `dev-setup` after a successful merge, so the test worktree
+is runnable as soon as a lane is staged. `dev-setup` shares the heavy,
+gitignored build inputs with the main checkout instead of duplicating them:
+
+| Linked path | Source |
+| --- | --- |
+| `node_modules` | `../Prism/node_modules` |
+| `src-tauri/target` | `../Prism/src-tauri/target` |
+| `src-tauri/src/ingest/target` | `../Prism/src-tauri/src/ingest/target` |
+
+Because all three are gitignored, the links keep the test worktree clean, so
+the `require_clean` guards still work. If `package-lock.json` on `test` differs
+from `main` (a lane changed dependencies), `dev-setup` runs `npm ci` in the
+test worktree instead of linking, and stamps the installed lock hash.
+
+```sh
+scripts/lanes.sh test-merge frontend   # or: backend / all
+cd ../Prism-test && npm run dev        # Vite + Tauri dev against the test branch
+scripts/lanes.sh promote               # test -> main, verified and pushed
+scripts/lanes.sh sync                  # lanes catch up with main
+```
+
+Re-run `scripts/lanes.sh dev-setup` after dependency changes or if the links
+are removed. Do not run `npm install <pkg>` inside `../Prism-test` while
+`node_modules` is linked — it would modify the main checkout's dependencies;
+change dependencies in a lane instead.
+
+The `../Prism-test` worktree shares Cargo's target directory with `main`, so
+simultaneous builds serialize on Cargo's lock and branches with different Rust
+dependencies may cause rebuild churn. That is still much cheaper than a
+duplicate multi-gigabyte target directory.
 
 The full path:
 
