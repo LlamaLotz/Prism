@@ -23,6 +23,37 @@ def sanitize_filename(name: str) -> str:
     name = re.sub(r'\s+', ' ', name).strip()
     return name
 
+
+def sanitize_web_markdown(content: str) -> str:
+    """Mirror Rust web link hygiene for Crawl4AI Markdown."""
+    if not content:
+        return content
+
+    unsafe_schemes = ("javascript:", "data:", "vbscript:")
+
+    def _is_unsafe_url(url: str) -> bool:
+        # Ignore whitespace/control characters so ``java\nscript:`` cannot
+        # slip past the scheme check.
+        normalized = re.sub(r"[\s\x00-\x1f]+", "", url).lower()
+        return normalized.startswith(unsafe_schemes)
+
+    def _replace_citation(match: "re.Match[str]") -> str:
+        label = re.sub(r"[\[\]]", "", match.group(1)).strip()
+        url = match.group(2).strip()
+        if "|" in label:
+            label = label.split("|", 1)[1].strip()
+        citation = f"[{label}]" if label else "[citation]"
+        if not url or _is_unsafe_url(url):
+            return citation
+        return f"{citation}({url})"
+
+    return re.sub(
+        r"\[\[([^\[\]\n]*?)\]\]\(((?:[^()\s]|\([^()\s]*\))+)\)",
+        _replace_citation,
+        content,
+    )
+
+
 def clean_vtt_text(vtt_text: str) -> str:
     """Cleans VTT/SRT/TTML caption files by removing timestamps, tags, and metadata."""
     if not vtt_text:
@@ -118,3 +149,36 @@ This is a test.
 cleaned = clean_vtt_text(raw_vtt)
 print(f"  Raw VTT:\n{raw_vtt.strip()}\n")
 print(f"  Cleaned Output: '{cleaned}'")
+
+print("\nTesting sanitize_web_markdown...")
+wiki_citation = "Fact.[[1]](https://x#cite_note-1)"
+sanitized_citation = sanitize_web_markdown(wiki_citation)
+print(f"  Wikipedia citation: '{wiki_citation}' -> '{sanitized_citation}'")
+assert "[[" not in sanitized_citation
+assert sanitized_citation == "Fact.[1](https://x#cite_note-1)"
+
+normal_link = "See [Example](https://example.com/page) for details."
+assert sanitize_web_markdown(normal_link) == normal_link
+
+for unsafe_url in (
+    "javascript:alert(1)",
+    "data:text/html;base64,PHNjcmlwdD4=",
+    "vbscript:msgbox(1)",
+):
+    sanitized_unsafe = sanitize_web_markdown(f"Fact.[[2]]({unsafe_url})")
+    print(f"  Unsafe URL: '{unsafe_url}' -> '{sanitized_unsafe}'")
+    assert "[[" not in sanitized_unsafe
+    assert unsafe_url.split(":", 1)[0].lower() + ":" not in sanitized_unsafe.lower()
+
+print("Testing process_web_url sanitizes before writing notes...")
+_process_web_url = next(
+    node for node in _extractor_tree.body
+    if isinstance(node, ast.FunctionDef) and node.name == "process_web_url"
+)
+_process_web_url_source = ast.get_source_segment(_extractor_source, _process_web_url)
+assert _process_web_url_source is not None
+_sanitize_index = _process_web_url_source.index("sanitize_web_markdown(content)")
+assert _sanitize_index < _process_web_url_source.index("crawl4ai_raw.md")
+assert _sanitize_index < _process_web_url_source.index("master_out_file")
+
+print("\nAll checks passed.")
