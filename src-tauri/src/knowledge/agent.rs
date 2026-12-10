@@ -39,7 +39,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         ToolDefinition { name: "vault_overview".into(), description: "List vault folder and note metadata. Paginate with offset and limit; optionally filter by folder.".into(), requires_approval: false, category: "read".into() },
         ToolDefinition { name: "read_note".into(), description: "Read a note's full content and blocks by stable id or path".into(), requires_approval: false, category: "read".into() },
         ToolDefinition { name: "read_block".into(), description: "Read a single block by block id".into(), requires_approval: false, category: "read".into() },
-        ToolDefinition { name: "search_vault".into(), description: "Lexical/hybrid vault search (vault-scoped, no model download)".into(), requires_approval: false, category: "read".into() },
+        ToolDefinition { name: "search_vault".into(), description: "Vault search (vault-scoped, no model download): lexical/hybrid for notes, or mode:'blocks' to find specific paragraphs with blockId, headingPath, page and text".into(), requires_approval: false, category: "read".into() },
         ToolDefinition { name: "get_related_notes".into(), description: "Relations for a note: wiki, block, tag, folder, semantic (on-demand)".into(), requires_approval: false, category: "read".into() },
         ToolDefinition { name: "get_backlinks".into(), description: "Incoming links for a note".into(), requires_approval: false, category: "read".into() },
         // Writes — approval preview, version-snapshot, undo via history
@@ -725,6 +725,91 @@ fn read_block_blocking(
     Ok(row)
 }
 
+fn search_vault_blocks(
+    app: &tauri::AppHandle,
+    conn: &rusqlite::Connection,
+    scope: &super::Scope,
+    q: &super::search::SearchQuery,
+) -> Result<serde_json::Value, String> {
+    let state = app.state::<crate::AppState>();
+    let engine = state
+        .embeddings
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|r| r.as_ref().ok())
+        .cloned();
+    let Some(engine) = engine else {
+        return Ok(serde_json::json!({
+            "items": [],
+            "degraded": "Local embeddings are not loaded; block search unavailable",
+            "nextOffset": null
+        }));
+    };
+    let _lock = crate::embed_guard(&state);
+    let hits = engine.search_blocks(conn, &q.text, 200)?;
+    let mut items = Vec::new();
+    for hit in hits {
+        let meta: Option<(String, String, String, Option<i64>)> = conn
+            .query_row(
+                "SELECT n.path,n.title,b.heading_path,b.source_page FROM knowledge_blocks b JOIN knowledge_notes n ON n.id=b.note_id WHERE b.note_id=?1 AND b.id=?2 AND n.vault_id=?3 AND n.deleted=0 AND b.deleted=0",
+                params![hit.note_id, hit.block_id, scope.vault_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some((path, title, heading_path, page)) = meta else {
+            continue;
+        };
+        if let Some(folder) = q.folder.as_ref() {
+            let prefix = format!("{}/", folder.trim_end_matches('/'));
+            if !path.starts_with(&prefix) {
+                continue;
+            }
+        }
+        if let Some(tag) = q.tag.as_ref() {
+            let tagged = conn
+                .query_row(
+                    "SELECT 1 FROM tags WHERE note_id=?1 AND tag_name=?2",
+                    params![path, tag],
+                    |_| Ok(()),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
+                .is_some();
+            if !tagged {
+                continue;
+            }
+        }
+        let heading_value: serde_json::Value =
+            serde_json::from_str(&heading_path).unwrap_or_else(|_| serde_json::json!([]));
+        items.push(serde_json::json!({
+            "noteId": hit.note_id,
+            "blockId": hit.block_id,
+            "path": path,
+            "relativePath": vault_relative(scope, &path),
+            "title": title,
+            "text": hit.text,
+            "kind": "paragraph",
+            "headingPath": heading_value,
+            "page": page,
+            "lexical": null,
+            "semantic": hit.score,
+            "score": hit.score
+        }));
+    }
+    let start = q.offset.min(1000);
+    let limit = if q.limit == 0 { 50 } else { q.limit.min(100) };
+    let total = items.len();
+    let next = (total > start + limit).then_some(start + limit);
+    let page_items: Vec<_> = items.into_iter().skip(start).take(limit).collect();
+    Ok(serde_json::json!({
+        "items": page_items,
+        "degraded": null,
+        "nextOffset": next
+    }))
+}
+
 fn search_vault_blocking(
     app: tauri::AppHandle,
     input: serde_json::Value,
@@ -752,7 +837,7 @@ fn search_vault_blocking(
     let limit = input.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
     let scope = super::current(&app)?;
     let conn = crate::db::init_db(&app)?;
-    if !["", "lexical", "semantic", "hybrid"].contains(&mode.as_str()) {
+    if !["", "lexical", "semantic", "hybrid", "blocks"].contains(&mode.as_str()) {
         return Err("Unsupported search mode".into());
     }
     let q = super::search::SearchQuery {
@@ -764,6 +849,9 @@ fn search_vault_blocking(
         limit,
         trace_id: None,
     };
+    if mode == "blocks" {
+        return search_vault_blocks(&app, &conn, &scope, &q);
+    }
     let lex = super::search::lexical(&conn, &scope.vault_id, &q)?;
     let mut sem = vec![];
     let mut degraded = None;
@@ -1535,22 +1623,47 @@ fn emit_tool_search_event(
                 .and_then(|v| v.as_f64())
                 .or_else(|| item.get("lexical").and_then(|v| v.as_f64()))
                 .map(|v| v as f32);
-            Some(trace::note_node(path, title, score, "lexical"))
+            if let Some(block_id) = item.get("blockId").and_then(|v| v.as_str()) {
+                let heading = item
+                    .get("headingPath")
+                    .map(trace::heading_strings)
+                    .unwrap_or_default();
+                let mut node = trace::block_node(path, block_id, title, heading, score, "semantic");
+                node.page = item.get("page").and_then(|v| v.as_i64());
+                Some(node)
+            } else {
+                let reason = if item.get("semantic").is_some() {
+                    "semantic"
+                } else {
+                    "lexical"
+                };
+                Some(trace::note_node(path, title, score, reason))
+            }
         })
         .collect();
     let edges: Vec<TraceEdge> = nodes
         .iter()
         .filter_map(|node| {
+            let kind = if node.kind == "block" || node.reason.as_deref() == Some("semantic") {
+                "semantic"
+            } else {
+                "lexical"
+            };
             anchor
                 .as_ref()
-                .map(|source| trace::edge(source, &node.id, "lexical", node.score))
+                .map(|source| trace::edge(source, &node.id, kind, node.score))
         })
         .collect();
+    let level = if nodes.iter().any(|node| node.kind == "block") {
+        "block"
+    } else {
+        "note"
+    };
     let counts = BTreeMap::from([("tool".to_string(), items.len())]);
     trace::emit_step(
         trace,
         "tool_search",
-        "note",
+        level,
         anchor.clone(),
         nodes,
         edges,
@@ -2155,6 +2268,32 @@ mod tests {
         let (fm, body) = extract_frontmatter(old);
         assert!(fm.contains("title: Hi"));
         assert!(body.contains("First"));
+    }
+
+    #[test]
+    fn tool_search_trace_emits_block_nodes() {
+        let mut trace = Some(TraceRecorder::new("trace-blocks", None));
+        let result = serde_json::json!({
+            "items": [{
+                "path": "/vault/book.md",
+                "title": "Book",
+                "blockId": "p42-abc",
+                "headingPath": ["Chapter 3"],
+                "page": 42,
+                "semantic": 0.82
+            }],
+            "degraded": null,
+            "nextOffset": null
+        });
+        emit_tool_search_event(&mut trace, &Some("query:trace-blocks".into()), &result);
+        let recorder = trace.expect("trace enabled");
+        let event = &recorder.events()[0];
+        assert_eq!(event.phase, "tool_search");
+        assert_eq!(event.level, "block");
+        assert_eq!(event.nodes[0].kind, "block");
+        assert_eq!(event.nodes[0].id, "/vault/book.md#p42-abc");
+        assert_eq!(event.nodes[0].page, Some(42));
+        assert_eq!(event.edges[0].kind, "semantic");
     }
 
     #[test]
