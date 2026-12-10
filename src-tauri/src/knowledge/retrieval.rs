@@ -787,6 +787,50 @@ fn build_plan_blocking(
             .then_with(|| candidates[a.0].note_id.cmp(&candidates[b.0].note_id))
     });
 
+    {
+        let mut nodes = Vec::new();
+        for (idx, score) in scored.iter().take(trace::MAX_TRACE_NODES) {
+            let c = &candidates[*idx];
+            let reason = if c.explicit {
+                "explicit"
+            } else if c.backlink {
+                "backlink"
+            } else if c.semantic.is_some() {
+                "semantic"
+            } else if c.lexical.is_some() {
+                "lexical"
+            } else {
+                "tag"
+            };
+            nodes.push(trace::note_node(
+                &c.path,
+                &c.title,
+                Some(*score as f32),
+                reason,
+            ));
+        }
+        let counts = BTreeMap::from([
+            ("candidates".to_string(), candidates.len()),
+            (
+                "ranked".to_string(),
+                scored.len().min(trace::MAX_TRACE_NODES),
+            ),
+        ]);
+        trace::emit_step(
+            &mut trace,
+            "rank",
+            "note",
+            query_anchor.clone(),
+            nodes,
+            vec![],
+            None,
+            Some(counts),
+            Some("Ranking evidence"),
+            false,
+            None,
+        );
+    }
+
     // Fetch block details for top candidates (up to MAX_BLOCKS_IN_PLAN after budget)
     let mut blocks: Vec<RetrievedBlock> = Vec::new();
     for (idx, final_score) in scored {

@@ -53,7 +53,6 @@ pub struct RetrievalTraceEvent {
     pub phase: String,
     pub at_ms: u64,
     pub level: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub query_anchor: Option<String>,
     pub nodes: Vec<TraceNode>,
     pub edges: Vec<TraceEdge>,
