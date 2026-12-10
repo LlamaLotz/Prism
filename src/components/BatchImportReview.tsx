@@ -230,7 +230,7 @@ export const BatchImportReview: React.FC<BatchImportReviewProps> = ({
         </p>
       )}
 
-      <div className="runtime-actions">
+      <div className="runtime-actions document-dialog-actions">
         <button className="runtime-button" disabled={committing} onClick={onClose}>
           Close
         </button>
