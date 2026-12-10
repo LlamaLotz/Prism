@@ -48,6 +48,9 @@ async function auditSettings(page: Page, theme: string, mode: string) {
         .map((node) => `${node.tagName.toLowerCase()}:${node.getAttribute('type') ?? ''}`);
       const offscreen = Array.from(el.querySelectorAll<HTMLElement>('*'))
         .filter((node) => {
+          // Horizontal section tabs are deliberately scrollable on compact
+          // widths; offscreen tab buttons are reachable, not clipped content.
+          if (node.closest('.settings-page-nav nav')) return false;
           const rect = node.getBoundingClientRect();
           return rect.width > 1 && (rect.right > innerWidth + 1 || rect.left < -1);
         })
@@ -87,6 +90,37 @@ async function auditSettings(page: Page, theme: string, mode: string) {
     await page.screenshot({ path: `test-results/audit/settings-${theme}-${mode}-${section.id}-narrow.png` });
     await check(`${section.label} narrow`);
   }
+
+  await page.setViewportSize({ width: 720, height: 800 });
+  for (const section of SECTIONS) {
+    await page.locator('.settings-page-nav').getByRole('button', { name: section.label, exact: true }).click();
+    await page.waitForTimeout(120);
+    await page.screenshot({ path: `test-results/audit/settings-${theme}-${mode}-${section.id}-compact.png` });
+    await check(`${section.label} compact`);
+  }
+
+  // Expanded advanced routing is the longest AI block; verify it stays inside
+  // the viewport with every route select present.
+  await page.setViewportSize({ width: 390, height: 760 });
+  await page.locator('.settings-page-nav').getByRole('button', { name: 'AI assistant', exact: true }).click();
+  await page.locator('summary').filter({ hasText: 'Advanced AI settings' }).click();
+  await expect(page.getByRole('heading', { name: 'Provider by feature' })).toBeVisible();
+  await page.waitForTimeout(120);
+  await page.screenshot({ path: `test-results/audit/settings-${theme}-${mode}-ai-advanced-narrow.png` });
+  await check('AI advanced expanded narrow');
+
+  // The accent picker is a fixed-width popover anchored to a right-hand
+  // control; it must flip inwards rather than run off the viewport.
+  await page.locator('.settings-page-nav').getByRole('button', { name: 'Appearance', exact: true }).click();
+  await page.getByTitle('Custom color').first().click();
+  const popover = page.locator('.settings-palette-popover');
+  await expect(popover).toBeVisible();
+  await page.screenshot({ path: `test-results/audit/settings-${theme}-${mode}-palette-narrow.png` });
+  const popoverFits = await popover.evaluate((el) => {
+    const rect = el.getBoundingClientRect();
+    return rect.left >= -1 && rect.right <= innerWidth + 1 && rect.top >= -1 && rect.bottom <= innerHeight + 1;
+  });
+  expect(popoverFits, `${theme}/${mode} accent palette outside viewport`).toBe(true);
 }
 
 for (const theme of THEMES) {
@@ -137,6 +171,7 @@ for (const theme of THEMES) {
       expect(desktop.fits).toBe(true);
       expect(desktop.overflow).toBe(false);
       expect(desktop.unnamed).toEqual([]);
+      await expect(page.getByRole('dialog', { name: 'Review document import' }).getByRole('status').filter({ hasText: 'Ready · 1 note' })).toBeVisible();
 
       await page.setViewportSize({ width: 390, height: 760 });
       await page.screenshot({ path: `test-results/audit/import-${theme}-${mode}-review-narrow.png` });
@@ -222,6 +257,74 @@ for (const theme of THEMES) {
       await page.screenshot({ path: `test-results/audit/app-${theme}-${mode}-notebook-narrow.png` });
       const narrow = await appOverflow(page);
       expect(narrow.hOverflow).toBe(false);
+    });
+  }
+}
+
+for (const theme of THEMES) {
+  for (const mode of MODES) {
+    test(`ingest modal audit ${theme} ${mode}`, async ({ page }) => {
+      test.setTimeout(120000);
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.goto('/tests/ingest/harness.html');
+      await page.evaluate(({ theme, mode }) => {
+        document.documentElement.className = `theme-${theme} mode-${mode}`;
+      }, { theme, mode });
+      const dialog = page.getByRole('dialog', { name: 'Import content' });
+      await expect(dialog).toBeVisible();
+      await page.screenshot({ path: `test-results/audit/ingest-${theme}-${mode}-desktop.png` });
+
+      const geometry = await dialog.evaluate((el) => {
+        const panel = el.querySelector<HTMLElement>('.ingest-modal')!;
+        const rect = panel.getBoundingClientRect();
+        const body = el.querySelector<HTMLElement>('.ingest-modal-body');
+        const footer = el.querySelector<HTMLElement>('.ingest-modal-footer');
+        return {
+          fits: rect.left >= -1 && rect.right <= innerWidth + 1 && rect.top >= -1 && rect.bottom <= innerHeight + 1,
+          bodyScrolls: !!body && body.scrollHeight >= body.clientHeight,
+          footerVisible: !!footer && footer.getBoundingClientRect().bottom <= innerHeight + 1,
+          overflow: panel.scrollWidth > panel.clientWidth + 1,
+        };
+      });
+      expect(geometry.fits).toBe(true);
+      expect(geometry.footerVisible).toBe(true);
+
+      const tabs = page.getByRole('tablist', { name: 'Import source' });
+      const urlTab = tabs.getByRole('tab', { name: /YouTube/ });
+      const filesTab = tabs.getByRole('tab', { name: /Files/ });
+      await expect(urlTab).toHaveAttribute('aria-selected', 'true');
+      await urlTab.focus();
+      await page.keyboard.press('ArrowRight');
+      await expect(filesTab).toHaveAttribute('aria-selected', 'true');
+      await expect(filesTab).toBeFocused();
+      await urlTab.click();
+
+      await page.getByPlaceholder('https://www.youtube.com/watch?v=...').fill('not-a-url');
+      await expect(page.getByRole('alert')).toContainText('full http(s) URL');
+      await expect(page.getByRole('button', { name: 'Review import', exact: true })).toBeDisabled();
+      await page.getByPlaceholder('https://www.youtube.com/watch?v=...').fill('https://example.com/article');
+      await expect(page.getByRole('button', { name: 'Review import', exact: true })).toBeEnabled();
+
+      await filesTab.click();
+      await page.getByRole('button', { name: 'Add files' }).click();
+      await expect(page.getByText('1 file · 0 folders')).toBeVisible();
+
+      await page.setViewportSize({ width: 390, height: 760 });
+      await page.waitForTimeout(200);
+      await page.screenshot({ path: `test-results/audit/ingest-${theme}-${mode}-narrow.png` });
+      const narrow = await dialog.evaluate((el) => {
+        const panel = el.querySelector<HTMLElement>('.ingest-modal')!;
+        const rect = panel.getBoundingClientRect();
+        return {
+          fits: rect.left >= -1 && rect.right <= innerWidth + 1 && rect.top >= -1 && rect.bottom <= innerHeight + 1,
+          overflow: panel.scrollWidth > panel.clientWidth + 1,
+        };
+      });
+      expect(narrow.fits).toBe(true);
+      expect(narrow.overflow).toBe(false);
+
+      await page.getByRole('button', { name: 'Review import', exact: true }).click();
+      expect(await page.evaluate(() => (window as any).ingestFixture.calls)).toHaveLength(1);
     });
   }
 }

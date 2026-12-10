@@ -1086,7 +1086,7 @@ export default function App() {
     const label =
       request.type === 'url'
         ? `url (${request.value.slice(0, 120)})`
-        : `${request.files.length} file(s), ${request.folders.length} folder(s)`;
+        : `${request.files.length} file${request.files.length === 1 ? '' : 's'}, ${request.folders.length} folder${request.folders.length === 1 ? '' : 's'}`;
     appLogger.info(`Ingestion started: ${label}`);
     addLog({ level: 'info', message: 'Initializing ingestion pipeline...' });
     updateProgress({ status: 'ingesting', current: 0, total: 0, currentFileName: '' });
@@ -1120,16 +1120,16 @@ export default function App() {
         addLog({
           level: prepared.failures.length ? 'warn' : 'success',
           message:
-            `DONE: ${prepared.imports.length} import(s) ready for review.` +
+            `DONE: ${prepared.imports.length} ${prepared.imports.length === 1 ? 'import' : 'imports'} ready for review.` +
             (prepared.failures.length
-              ? `\n${prepared.failures.length} file(s) failed${failed ? `:\n${failed}` : '.'}`
+              ? `\n${prepared.failures.length} file${prepared.failures.length === 1 ? '' : 's'} failed${failed ? `:\n${failed}` : '.'}`
               : ''),
         });
         addLog({
           level: 'info',
           message: 'Open the batch review dialog to review each file or commit all clean imports.',
         });
-        appLogger.info(`Batch extraction ready for review: ${prepared.imports.length} import(s)`);
+        appLogger.info(`Batch extraction ready for review: ${prepared.imports.length} ${prepared.imports.length === 1 ? 'import' : 'imports'}`);
       }
       updateProgress({ status: 'completed' });
       setIsIngestModalOpen(false);

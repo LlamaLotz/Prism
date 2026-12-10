@@ -101,12 +101,12 @@ const Field: React.FC<{ label: string; hint?: string; children: React.ReactNode 
   children,
 }) => (
   <div className="py-3.5 border-b border-slate-800/60 last:border-b-0">
-    <div className="settings-field-row flex items-center justify-between gap-6">
+    <div className="settings-field-row flex items-center justify-between gap-4">
       <div className="min-w-0">
         <div className="text-[13px] font-medium text-slate-300">{label}</div>
         {hint && <div className="text-xs text-slate-500 mt-0.5 leading-relaxed">{hint}</div>}
       </div>
-      <div className="shrink-0">{children}</div>
+      <div className="shrink-0 min-w-0 max-w-full">{children}</div>
     </div>
   </div>
 );
@@ -303,7 +303,7 @@ const AccentPicker: React.FC<{ value: string; onChange: (hex: string) => void }>
         <>
           {/* Click-away backdrop */}
           <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
-          <div className="gloss-dropdown-surface absolute left-0 bottom-full mb-2 z-50 w-72 p-3 space-y-3">
+          <div className="settings-palette-popover gloss-dropdown-surface absolute right-0 bottom-full mb-2 z-50 w-72 max-w-[calc(100vw-2rem)] p-3 space-y-3">
             {/* Format tabs */}
             <div className="flex items-center justify-between">
               <span className="text-xs uppercase text-slate-500 font-semibold">Format</span>
@@ -620,7 +620,7 @@ const RangeField: React.FC<{
   return (
     <div className={`flex items-center gap-3 ${disabled ? 'opacity-50' : ''}`}>
       {themeStyle === 'gloss' ? (
-        <div className="settings-wake-slider w-48 min-w-0">
+        <div className="settings-wake-slider w-full max-w-48 min-w-0">
           <WakeSlider
             value={value}
             min={min}
@@ -1105,8 +1105,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       </aside>
 
       {/* Main content */}
-      <div className="flex-1 flex flex-col min-w-0">
-        <div className="flex-1 overflow-y-auto">
+      <div className="flex-1 flex flex-col min-w-0 min-h-0">
+        <div className="flex-1 min-h-0 overflow-y-auto">
           <div className="max-w-3xl mx-auto px-8 py-8">
             {/* ------------------------- General ------------------------- */}
             {section === 'general' && (
@@ -1411,7 +1411,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                         disabled={!aiProvider}
                         aria-label="User profile"
                         placeholder="e.g. I'm a PhD researcher in quantum computing who likes concise, technical answers."
-                        className="w-72 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-brand-500 resize-y disabled:opacity-50 disabled:cursor-not-allowed"
+                        className="w-full max-w-72 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-brand-500 resize-y disabled:opacity-50 disabled:cursor-not-allowed"
                       />
                     </Field>
                   </div>
@@ -1431,7 +1431,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 <div className="rounded-xl border border-slate-800 bg-slate-900/40 p-5">
                   {/* ---- Style Archetype Selector ---- */}
                   <div className="py-3.5 border-b border-slate-800/60">
-                    <div className="flex items-start justify-between gap-6">
+                    <div className="flex items-start justify-between gap-4">
                       <div className="min-w-0">
                         <div className="text-[13px] font-medium text-slate-300">Style Archetype</div>
                         <div className="text-xs text-slate-500 mt-0.5 leading-relaxed">
@@ -1484,7 +1484,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   {/* ---- Glass Engine (Liquid Gloss only) ---- */}
                   {draft.appearance.themeStyle === 'gloss' && (
                     <div className="py-3.5 border-b border-slate-800/60">
-                      <div className="flex items-center justify-between gap-6">
+                      <div className="flex items-center justify-between gap-4">
                         <div className="min-w-0">
                           <div className="text-[13px] font-medium text-slate-300">Glass engine</div>
                           <div className="text-xs text-slate-500 mt-0.5 leading-relaxed">
@@ -1513,7 +1513,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
                   {/* ---- Color Scheme Selector ---- */}
                   <div className="py-3.5 border-b border-slate-800/60">
-                    <div className="flex items-center justify-between gap-6">
+                    <div className="flex items-center justify-between gap-4">
                       <div className="min-w-0">
                         <div className="text-[13px] font-medium text-slate-300">Color Scheme</div>
                         <div className="text-xs text-slate-500 mt-0.5 leading-relaxed">
@@ -1766,7 +1766,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                           <div className="text-xs uppercase font-semibold tracking-wider text-slate-500 mb-1.5">
                             {group.label}
                           </div>
-                          <div className="grid grid-cols-4 gap-2">
+                          <div className="grid grid-cols-3 gap-2 sm:grid-cols-4">
                             {group.icons.map((opt) => {
                               const isActive = draft.appearance.appIcon === opt.id;
                               return (
@@ -1834,7 +1834,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       }
                       placeholder="e.g. Keep building · {date}"
                       maxLength={39}
-                      className="w-[340px]"
+                      className="w-full max-w-[340px]"
                       ariaLabel="Sidebar status text"
                     />
                   </Field>
@@ -2065,7 +2065,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       )}
 
                       {updateStatus.state === 'error' && (
-                        <div className="max-w-[260px] text-right text-xs leading-relaxed text-rose-400 break-words whitespace-pre-wrap">
+                        <div className="max-w-full text-right text-xs leading-relaxed text-rose-400 break-words whitespace-pre-wrap sm:max-w-[260px]">
                           {updateStatus.message}
                         </div>
                       )}
@@ -2079,7 +2079,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                           >
                             <RotateCw className="w-3.5 h-3.5" /> Install and restart
                           </button>
-                          <div className="max-w-[260px] text-right text-xs leading-relaxed text-slate-500 whitespace-pre-wrap">
+                          <div className="max-w-full text-right text-xs leading-relaxed text-slate-500 whitespace-pre-wrap sm:max-w-[260px]">
                             {updateNotes(updateStatus.update)}
                           </div>
                         </div>
@@ -2208,7 +2208,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             aria-labelledby="settings-unsaved-title"
             aria-describedby="settings-unsaved-message"
             data-closing={unsavedClosing}
-            className="settings-unsaved-dialog w-80 border rounded-xl p-5 shadow-2xl"
+            className="settings-unsaved-dialog w-80 max-w-[calc(100vw-2rem)] border rounded-xl p-5 shadow-2xl"
           >
             <h3 id="settings-unsaved-title" className="settings-unsaved-title text-sm font-semibold mb-1.5">Unsaved changes</h3>
             <p id="settings-unsaved-message" className="settings-unsaved-message text-xs leading-relaxed mb-4">
