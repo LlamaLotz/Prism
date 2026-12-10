@@ -16,6 +16,7 @@
 #   scripts/lanes.sh merge all      [...]
 #   scripts/lanes.sh test-merge [frontend|backend|all] [...]
 #   scripts/lanes.sh promote [...]
+#   scripts/lanes.sh dev-setup
 #   scripts/lanes.sh sync [frontend|backend|all]
 #   scripts/lanes.sh contract [<sha>]
 #
@@ -220,6 +221,74 @@ check_lane_rules() {
   fi
 }
 
+# Install dependencies inside the test worktree and stamp the lockfile hash.
+install_test_deps() {
+  local wt=$1 want=$2
+  if $DRY_RUN; then
+    printf '  [dry-run] (cd %s && npm ci)\n' "$wt"
+    return 0
+  fi
+  ( cd "$wt" && npm ci ) || return 1
+  printf '%s\n' "$want" > "$wt/node_modules/.prism-dev-lock"
+}
+
+# Share a gitignored directory from the main checkout into the test worktree.
+link_shared_dir() {
+  local name=$1 src=$2 dest=$3
+  [[ -d $src ]] || die "$name is missing in $MAIN_WT; run the app there once first"
+  if [[ -L $dest ]]; then
+    run ln -sfn "$src" "$dest" || return 1
+    say "linked $name -> $src"
+  elif [[ -e $dest ]]; then
+    say "$name already exists in $TEST_WT as a real directory; leaving it"
+  else
+    run mkdir -p "$(dirname "$dest")" || return 1
+    run ln -s "$src" "$dest" || return 1
+    say "linked $name -> $src"
+  fi
+}
+
+# Prepare the test worktree so `npm run dev` works there.
+setup_test_dev() {
+  local t want have
+  prepare_test
+  t=$TEST_WT
+
+  if [[ ! -d "$MAIN_WT/node_modules" ]]; then
+    die "main checkout has no node_modules; run npm install in $MAIN_WT first"
+  fi
+
+  want=$(git hash-object "$t/package-lock.json")
+  if [[ -L $t/node_modules ]]; then
+    if cmp -s "$t/package-lock.json" "$MAIN_WT/package-lock.json"; then
+      run ln -sfn "$MAIN_WT/node_modules" "$t/node_modules" || return 1
+      say "linked node_modules -> $MAIN_WT/node_modules"
+    else
+      say "package-lock.json differs from main; installing dependencies in $t"
+      run rm -f "$t/node_modules" || return 1
+      install_test_deps "$t" "$want" || return 1
+    fi
+  elif [[ -d $t/node_modules ]]; then
+    have=$(cat "$t/node_modules/.prism-dev-lock" 2>/dev/null || true)
+    if [[ $have != "$want" ]]; then
+      say "dependencies in $t are stale; running npm ci"
+      install_test_deps "$t" "$want" || return 1
+    else
+      say "node_modules already installed in $t"
+    fi
+  elif cmp -s "$t/package-lock.json" "$MAIN_WT/package-lock.json"; then
+    run ln -s "$MAIN_WT/node_modules" "$t/node_modules" || return 1
+    say "linked node_modules -> $MAIN_WT/node_modules"
+  else
+    install_test_deps "$t" "$want" || return 1
+  fi
+
+  link_shared_dir src-tauri/target "$MAIN_WT/src-tauri/target" "$t/src-tauri/target" || return 1
+  link_shared_dir src-tauri/src/ingest/target "$MAIN_WT/src-tauri/src/ingest/target" "$t/src-tauri/src/ingest/target" || return 1
+
+  say "Test worktree ready: cd $t && npm run dev"
+}
+
 status_cmd() {
   local wt current dirty counts behind ahead
   say "repo: $REPO_ROOT"
@@ -330,6 +399,9 @@ test_merge_lane() {
 
   $NO_PUSH || run git -C "$t" push origin "$TEST_BRANCH"
   say "Merged $branch into $TEST_BRANCH."
+  if ! setup_test_dev; then
+    say "warning: could not prepare $t for dev; run scripts/lanes.sh dev-setup"
+  fi
   say "Test it, then run: scripts/lanes.sh promote"
 }
 
@@ -472,6 +544,9 @@ case "$COMMAND" in
     ;;
   promote)
     promote_cmd
+    ;;
+  dev-setup|setup-dev)
+    setup_test_dev
     ;;
   sync)
     case "${TARGET:-all}" in
