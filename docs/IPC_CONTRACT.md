@@ -41,6 +41,77 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
 - `title`: optional note/import name when known (for example the planned output name or batch item name); may be `null`.
 - Emission failures must not roll back or fail an otherwise successful import. The frontend may receive duplicate or out-of-order telemetry; treat command success/failure as final.
 
+### retrieval-trace
+
+- Emitted by: `plan_retrieval`, `search_knowledge`, and `agent_call_tool` when the request carries a `traceId`.
+- Channel: `retrieval-trace`
+- Payload (`camelCase`):
+
+```json
+{
+  "version": 1,
+  "traceId": "client-generated-uuid",
+  "seq": 0,
+  "phase": "query",
+  "atMs": 0,
+  "level": "note",
+  "queryAnchor": "/vault/book/chapter-3.md",
+  "nodes": [
+    {
+      "id": "/vault/book/chapter-3.md",
+      "kind": "note",
+      "title": "Chapter 3",
+      "notePath": "/vault/book/chapter-3.md",
+      "page": 42,
+      "headingPath": ["Chapter 3", "3.2 Membranes"],
+      "score": 0.82,
+      "reason": "semantic"
+    }
+  ],
+  "edges": [
+    {
+      "source": "/vault/book/chapter-3.md",
+      "target": "/vault/notes/osmosis.md",
+      "kind": "semantic",
+      "score": 0.82
+    }
+  ],
+  "selected": ["/vault/book/chapter-3.md"],
+  "counts": { "lexical": 42, "semantic": 18, "graph": 7, "pruned": 31 },
+  "summary": "Matching meaning",
+  "done": false,
+  "error": null
+}
+```
+
+- `version`: payload schema version; currently `1`.
+- `traceId`: the client-generated ID echoed from the command request. Events without a `traceId` are never emitted.
+- `seq`: monotonic per-trace sequence, starting at `0`. The frontend may receive duplicate or out-of-order telemetry; filter by `traceId` and use `seq` for ordering. A new request cancels the previous trace.
+- `phase`: `query` | `lexical` | `semantic` | `graph` | `tool_search` | `tool_related` | `tool_read` | `rank` | `select` | `done` | `error`.
+- `atMs`: milliseconds since the trace started. Informational; the frontend may replay at its own pace.
+- `level`: `note` | `block` — the deepest granularity represented by this event.
+- `queryAnchor`: active note path, or the synthetic query node ID. `null` when neither is available.
+- `nodes`: at most 20 entries per event; `counts` carries the totals for the rest. Node IDs:
+  - note: the note path (the same ID used by the graph);
+  - block: `${notePath}#${blockId}`;
+  - query: `query:${traceId}`;
+  - external: the external URL or provider ID.
+- `node.kind`: `note` | `block` | `query` | `external`.
+- `node.title`: human label for the graph. Never include note text in events.
+- `node.notePath`, `node.blockId`, `node.parentId`: optional location fields. `parentId` points a block node at its parent note.
+- `node.page`, `node.headingPath`: optional source metadata. `headingPath` is an array of heading strings.
+- `node.score`: optional retrieval score.
+- `node.reason`: `lexical` | `semantic` | `explicit` | `backlink` | `tag` | `folder` | `read` | `selected` | `pruned`.
+- `edges[].source` / `edges[].target`: node IDs.
+- `edges[].kind`: `lexical` | `semantic` | `explicit` | `backlink` | `tag` | `folder` | `read` | `contains` | `pending-link`.
+- `selected`: node IDs that survived ranking. The frontend keeps their path lit.
+- `counts`: optional per-phase totals (`lexical`, `semantic`, `graph`, `pruned`, `tool`, etc.).
+- `summary`: optional human-readable phase label (for the HUD).
+- `done`: `true` on the final event. `error` carries a best-effort message on failure.
+- A `pending-link` edge represents an `add_wikilink` suggestion. A later event marks the target `selected` on approval or `pruned` on rejection.
+- Block nodes may be absent while only note-level retrieval is available; the frontend must handle note-only traces. When block indexing lands, the same event shape carries block nodes.
+- Emission is best-effort. The command response remains authoritative. Emission failures must not fail retrieval, search, or a tool call.
+
 ## Commands
 
 ### example_command
@@ -225,4 +296,171 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
   - `TIMEOUT: …`
   - `INVALID_OUTPUT: …` (model output failed structural validation)
   - `CONFLICT: …` (content changed or plan no longer valid)
+
+### plan_retrieval
+
+- Status: draft
+- Rust: `fn plan_retrieval(app: AppHandle, request: RetrievalRequest) -> Result<RetrievalPlan, String>`
+- Request:
+
+```json
+{
+  "query": "what causes osmosis?",
+  "activeNoteId": "/vault/notes/transport.md",
+  "budgetChars": 12000,
+  "offset": 0,
+  "limit": 20,
+  "traceId": "client-generated-uuid-or-null"
+}
+```
+
+- `query` and `activeNoteId` are both optional in practice, but at least one must be non-empty.
+- `budgetChars` clamps server-side; the default context budget is `12000`.
+- `offset` and `limit` are reserved for block pagination; the server clamps them.
+- `traceId` is optional. When present, the command emits `retrieval-trace` events with this ID and includes the collected events in `trace`.
+- Response:
+
+```json
+{
+  "query": "what causes osmosis?",
+  "activeNoteId": "/vault/notes/transport.md",
+  "activeNotePath": "/vault/notes/transport.md",
+  "degraded": null,
+  "blocks": [
+    {
+      "noteId": "/vault/notes/transport.md",
+      "path": "/vault/notes/transport.md",
+      "title": "Transport",
+      "blockId": "a1b2c3",
+      "anchor": "osmosis",
+      "text": "Osmosis is the movement of water…",
+      "kind": "paragraph",
+      "headingPath": ["Transport", "Osmosis"],
+      "snippet": "Osmosis is the movement of water…",
+      "scores": {
+        "lexical": 1.2,
+        "semantic": 0.81,
+        "rrf": 0.032,
+        "explicit": 0.0,
+        "graphProximity": 0.0,
+        "tagOverlap": 0.0,
+        "folderSibling": 0.0,
+        "finalScore": 0.72
+      },
+      "citation": "notes/transport.md#^osmosis"
+    }
+  ],
+  "citations": [
+    {
+      "noteId": "/vault/notes/transport.md",
+      "path": "/vault/notes/transport.md",
+      "title": "Transport",
+      "blockId": "a1b2c3",
+      "anchor": "osmosis",
+      "headingPath": ["Transport", "Osmosis"]
+    }
+  ],
+  "contextCitations": [],
+  "contextText": "## Source: notes/transport.md#^osmosis — Transport (Transport > Osmosis)\n…",
+  "trace": []
+}
+```
+
+- `degraded`: `string | null`; non-null when semantic inference is unavailable and lexical results are used.
+- `blocks[].kind`: `heading` | `paragraph` | `list` | `table` | `code` | `quote` | `media` | `text`.
+- `blocks[].headingPath`: array of heading strings.
+- `blocks[].scores` fields are non-negative numbers or `null` for signals that did not run.
+- `citation`: the canonical `relative/path.md#^anchor` string used in AI context.
+- `trace`: present only when the request supplied `traceId`; contains the same events emitted on `retrieval-trace`, in `seq` order. Omitted otherwise.
+- Errors: `Provide a query or active note`, plus storage/inference errors. `degraded` is used instead of failing when semantic inference is unavailable.
+
+### search_knowledge
+
+- Status: draft
+- Rust: `fn search_knowledge(app: AppHandle, query: SearchQuery) -> Result<SearchPage, String>`
+- Request:
+
+```json
+{
+  "text": "osmosis",
+  "mode": "hybrid",
+  "folder": null,
+  "tag": null,
+  "offset": 0,
+  "limit": 100,
+  "traceId": "client-generated-uuid-or-null"
+}
+```
+
+- `mode`: `""` | `lexical` | `semantic` | `hybrid`. An empty mode is treated as lexical by the existing callers; the UI sends `hybrid`.
+- `folder` and `tag` are optional filters; `null` means no filter.
+- `offset` and `limit` are clamped server-side (`limit` to `100`).
+- `traceId` is optional. When present, the command emits `retrieval-trace` events for lexical hits, semantic hits, ranking, and final selection.
+- Response:
+
+```json
+{
+  "items": [
+    {
+      "noteId": "/vault/notes/transport.md",
+      "blockId": "a1b2c3",
+      "path": "/vault/notes/transport.md",
+      "title": "Transport",
+      "snippet": "…Osmosis is the movement of water…",
+      "lexical": 1.2,
+      "semantic": null,
+      "score": 0.032
+    }
+  ],
+  "degraded": null,
+  "nextOffset": null
+}
+```
+
+- `blockId` may be `null` for semantic-only hits.
+- `lexical` and `semantic` are `number | null`.
+- `nextOffset` is `number | null`; `null` means the page is the last.
+- `degraded` is `string | null`; non-null when semantic inference is unavailable and lexical results are used.
+- Errors: `Unsupported search mode`, plus storage/inference errors.
+
+### agent_call_tool
+
+- Status: draft
+- Rust: `fn agent_call_tool(app: AppHandle, request: AgentToolRequest) -> Result<AgentToolResponse, String>`
+- Request:
+
+```json
+{
+  "tool": "search_vault",
+  "input": { "query": "osmosis", "limit": 20 },
+  "webEnabled": true,
+  "readOnly": false,
+  "traceId": "client-generated-uuid-or-null"
+}
+```
+
+- `input` is tool-specific; its schema is published by `agent_list_tools`.
+- `webEnabled` defaults to `true`; `readOnly` defaults to `false`.
+- `traceId` is optional. When present, read tools emit `retrieval-trace` events:
+  - `search_vault` → `tool_search`;
+  - `get_related_notes` → `tool_related`;
+  - `read_block` / `read_note` → `tool_read`;
+  - `add_wikilink` → a `pending-link` edge; approval or rejection emits a follow-up event that marks the target `selected` or `pruned`.
+- Response:
+
+```json
+{
+  "tool": "search_vault",
+  "requiresApproval": false,
+  "approvalId": null,
+  "preview": null,
+  "result": { "items": [], "degraded": null, "nextOffset": null },
+  "error": null
+}
+```
+
+- `requiresApproval`: `true` for write tools. `approvalId` identifies the pending edit; `preview` is the human-readable diff.
+- `result` is tool-specific (`null` for pending writes).
+- `error` is `string | null`; tool-level failures are returned here rather than as a command error when the tool bus can recover.
+- Errors: `READ_ONLY: write tools are disabled in this mode`, `WEB_DISABLED: web access is disabled for this turn`, unknown tool, and storage/permission errors.
 
