@@ -1,0 +1,194 @@
+name: Test branch build
+
+# Full desktop build for the integration branch. This mirrors the ONNX
+# staging in release.yml but never publishes: installers are uploaded as
+# workflow artifacts so a test build can be downloaded and exercised.
+#
+# Keep the ONNX setup steps in sync with release.yml.
+
+on:
+  push:
+    branches: [test]
+  workflow_dispatch:
+
+concurrency:
+  group: test-build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.platform }})
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            tauri_args: '--target universal-apple-darwin'
+          - platform: windows-latest
+            tauri_args: ''
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Rust Stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install Frontend Dependencies
+        run: npm ci
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install ONNX Runtime for Windows
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          # The old GitHub release asset (onnxruntime-win-x64-1.18.1.zip) now
+          # returns 404, which broke this job before any build started. The
+          # official NuGet package ships the same 1.18.1 binaries for win-x64
+          # (DLL + import library), so source them from there instead.
+          $package = Join-Path $env:RUNNER_TEMP 'microsoft.ml.onnxruntime.1.18.1.nupkg'
+          $destination = Join-Path $env:RUNNER_TEMP 'onnxruntime-win-x64-1.18.1'
+          Invoke-WebRequest `
+            -Uri 'https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.18.1/microsoft.ml.onnxruntime.1.18.1.nupkg' `
+            -OutFile $package
+          # A .nupkg is a zip; Expand-Archive needs the .zip extension.
+          $archive = Join-Path $env:RUNNER_TEMP 'microsoft.ml.onnxruntime.1.18.1.zip'
+          Copy-Item $package $archive -Force
+          Expand-Archive -Path $archive -DestinationPath $destination -Force
+          $libDirectory = Join-Path $destination 'runtimes/win-x64/native'
+          $importLibrary = Get-ChildItem -Path $libDirectory -File -Filter onnxruntime.lib -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $importLibrary) {
+            Get-ChildItem -Path $destination -Recurse | Select-Object -ExpandProperty FullName
+            throw 'ONNX Runtime import library was not found'
+          }
+          $runtime = Join-Path $libDirectory 'onnxruntime.dll'
+          New-Item -ItemType Directory -Force src-tauri/onnxruntime | Out-Null
+          Copy-Item $runtime src-tauri/onnxruntime/onnxruntime.dll -Force
+          # App-local release CRT files: no machine-wide prerequisite or UAC.
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'Visual C++ tools installation was not found' }
+          $redistRoot = Join-Path $vs 'VC\Redist\MSVC'
+          Write-Host "VC Redist versions under ${redistRoot}:"
+          Get-ChildItem $redistRoot -Directory | Select-Object -ExpandProperty Name | ForEach-Object { Write-Host "  $_" }
+          # Newer VS layouts include non-numeric entries (e.g. "v145") that [version] cannot parse,
+          # and the CRT folder is versioned by toolset (VC143/VC144/VC145). Tolerate both.
+          # Bare generations like "v145" need a minor component for [version] ("145" alone throws).
+          $crt = Get-ChildItem $redistRoot -Directory |
+            Where-Object { $_.Name -match '^v?\d' } |
+            Sort-Object { try { $n = $_.Name -replace '^v', ''; if ($n -notmatch '\.') { $n += '.0' }; [version]$n } catch { [version]'0.0' } } -Descending |
+            ForEach-Object { Get-ChildItem (Join-Path $_.FullName 'x64') -Directory -Filter 'Microsoft.VC*.CRT' -ErrorAction SilentlyContinue | Sort-Object Name -Descending } |
+            Where-Object { $_ -and (Test-Path $_.FullName) } |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $crt) {
+            # Fallback for reshuffled layouts (e.g. generation folder containing versioned children):
+            # pick the newest toolset CRT anywhere under the redist root.
+            Write-Host 'Direct x64 CRT lookup missed; falling back to recursive search.'
+            $crt = Get-ChildItem $redistRoot -Directory -Recurse -Filter 'Microsoft.VC*.CRT' -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match '\\x64\\' } |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1 -ExpandProperty FullName
+          }
+          if (-not $crt) { throw 'Redistributable x64 release CRT was not found' }
+          Copy-Item (Join-Path $crt '*.dll') src-tauri/onnxruntime/ -Force
+          python scripts/verify-onnxruntime.py src-tauri/onnxruntime/onnxruntime.dll
+          if ($LASTEXITCODE -ne 0) { throw 'Invalid Windows ONNX Runtime bundle' }
+          "ORT_LIB_LOCATION=$libDirectory" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          # The library directory itself contains the import library and DLL.
+          # A dot profile also enables ort-sys's copy-dylibs path for the DLL.
+          "ORT_LIB_PROFILE=." | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Install ONNX Runtime for macOS
+        if: matrix.platform == 'macos-latest'
+        shell: bash
+        run: |
+          # The GitHub release assets for v1.18.1 (onnxruntime-osx-*.tgz) now
+          # return 404, the same way the Windows zip did. Source both arches from
+          # Microsoft's NuGet package, which ships runtimes/osx-{x64,arm64}.
+          work="$RUNNER_TEMP/onnxruntime-macos"
+          mkdir -p "$work" src-tauri/onnxruntime
+          curl --fail --location --retry 3 \
+            "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.18.1/microsoft.ml.onnxruntime.1.18.1.nupkg" \
+            --output "$work/onnx.nupkg"
+          # A .nupkg is a zip. Extract each arch into its own directory.
+          for arch in arm64 x64; do
+            mkdir -p "$work/$arch"
+            unzip -o -j "$work/onnx.nupkg" "runtimes/osx-$arch/native/libonnxruntime.dylib" -d "$work/$arch"
+          done
+
+          arm_lib="$work/arm64/libonnxruntime.dylib"
+          x64_lib="$work/x64/libonnxruntime.dylib"
+          if [ ! -f "$arm_lib" ] || [ ! -f "$x64_lib" ]; then
+            echo 'ONNX Runtime dylib not found in the downloaded NuGet package' >&2
+            exit 1
+          fi
+
+          # Fatten the dylib with lipo ourselves rather than shipping Microsoft's
+          # prebuilt universal2 artifact: lipo's output is page aligned, while the
+          # prebuilt fat binary can fail codesign with "slice is not page aligned".
+          # tauri.macos.conf.json copies this file into Prism.app/Contents/MacOS,
+          # which is exactly where ort's `load-dynamic` lookup resolves
+          # `libonnxruntime.dylib` relative to the executable.
+          lipo -create "$arm_lib" "$x64_lib" -output src-tauri/onnxruntime/libonnxruntime.dylib
+          python scripts/verify-onnxruntime.py src-tauri/onnxruntime/libonnxruntime.dylib
+
+          # ort-sys only reaches its parcel.pyke.io download when neither
+          # pkg-config nor ORT_LIB_LOCATION is set, and the artifact it wants for
+          # aarch64-apple-darwin 404s. Pointing it at a local install keeps the
+          # build off that CDN; with load-dynamic enabled it does not link.
+          echo "ORT_LIB_LOCATION=$work/arm64" >> "$GITHUB_ENV"
+          echo 'ORT_LIB_PROFILE=lib' >> "$GITHUB_ENV"
+
+      # Test builds must not require the updater signing secrets, so turn the
+      # updater artifacts off for this build only.
+      - name: Disable updater signing for test builds
+        run: node -e 'require("fs").writeFileSync("test-build-config.json", JSON.stringify({bundle:{createUpdaterArtifacts:false}}, null, 2) + "\n")'
+
+      - name: Build desktop app
+        run: npx tauri build ${{ matrix.tauri_args }} --config test-build-config.json -- --bin app
+
+      - name: Verify the bundled ONNX Runtime
+        if: matrix.platform == 'macos-latest'
+        shell: bash
+        run: |
+          # `load-dynamic` resolves the dylib next to the executable at runtime,
+          # so a missing file here means the shipped app would panic the first
+          # time it touches embeddings instead of failing the build.
+          app="$(find src-tauri/target -maxdepth 8 -name 'Prism.app' -type d | head -1)"
+          if [ -z "$app" ]; then
+            echo 'Prism.app not found - cannot verify the ONNX Runtime bundle' >&2
+            exit 1
+          fi
+          python scripts/verify-onnxruntime.py "$app/Contents/MacOS/libonnxruntime.dylib" || {
+            echo "libonnxruntime.dylib missing from $app/Contents/MacOS" >&2
+            exit 1
+          }
+
+      - name: Upload test installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: prism-test-${{ matrix.platform }}
+          path: |
+            src-tauri/target/release/bundle/nsis/*.exe
+            src-tauri/target/release/bundle/msi/*.msi
+            src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
+          if-no-files-found: warn
+          retention-days: 7

@@ -111,6 +111,20 @@ scripts/lanes.sh promote               # test -> main, verified and pushed
 scripts/lanes.sh sync                  # lanes catch up with main
 ```
 
+## CI
+
+Two GitHub Actions entry points mirror the branch roles:
+
+- **Push to `test`** — `Test branch build`: full desktop build on
+  `macos-latest` (universal) and `windows-latest`, no publish. Installers are
+  uploaded as workflow artifacts for 7 days. A newer push cancels the
+  in-progress run.
+- **Push to `main`** — `Release Prism Desktop App`: tags the next patch
+  version, builds both platforms, and publishes the GitHub release.
+
+The test workflow duplicates the ONNX staging steps from `release.yml`; keep
+the two in sync when release setup changes.
+
 ## Checklist
 
 ### Pre-merge — always
