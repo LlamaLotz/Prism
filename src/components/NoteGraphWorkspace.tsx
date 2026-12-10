@@ -1,5 +1,4 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import { Columns2, Rows2, X } from 'lucide-react';
 import { ResizeHandle } from './ResizeHandle';
 import './note-graph-workspace.css';
 
@@ -20,8 +19,17 @@ export function readWorkspacePreferences(raw: string | null): Preferences {
   return defaults;
 }
 
+export interface WorkspacePaneControls {
+  split: boolean;
+  stacked: boolean;
+  toggleArrangement: () => void;
+  close: () => void;
+}
+
 export function NoteGraphWorkspace({ editor, graph, showEditor, showGraph, onClose }: {
-  editor: ReactNode; graph: ReactNode; showEditor: boolean; showGraph: boolean;
+  editor: (controls: WorkspacePaneControls) => ReactNode;
+  graph: (controls: WorkspacePaneControls) => ReactNode;
+  showEditor: boolean; showGraph: boolean;
   onClose: (pane: 'editor' | 'graph') => void;
 }) {
   const root = useRef<HTMLDivElement>(null);
@@ -52,23 +60,28 @@ export function NoteGraphWorkspace({ editor, graph, showEditor, showGraph, onClo
   };
   const resized = (value: number): Preferences => ({ ...preferences, ratios: { ...preferences.ratios, [preferences.arrangement]: available ? value / available : 0.5 } });
   const reset = () => save({ ...preferences, ratios: { ...preferences.ratios, [preferences.arrangement]: 0.5 } });
+  const toggleArrangement = () => save({ ...preferences, arrangement: stacked ? 'side-by-side' : 'stacked' });
+  const editorControls: WorkspacePaneControls = {
+    split,
+    stacked,
+    toggleArrangement,
+    close: () => onClose('editor'),
+  };
+  const graphControls: WorkspacePaneControls = {
+    ...editorControls,
+    close: () => onClose('graph'),
+  };
   return <div ref={root} className="note-graph-workspace" hidden={!showEditor && !showGraph}
     data-arrangement={preferences.arrangement} data-split={split || undefined} data-resizing={dragging || undefined}>
     <section key="editor" className="workspace-pane" data-workspace-pane="editor" aria-label="Note pane" tabIndex={-1} hidden={!showEditor}
       style={{ flex: split ? `0 0 ${first}px` : '1 1 0' }}>
-      {split && <div className="workspace-pane-controls">
-        <button type="button" aria-label={stacked ? 'Arrange side by side' : 'Stack note and graph'} title={stacked ? 'Arrange side by side' : 'Stack note and graph'}
-          onClick={() => save({ ...preferences, arrangement: stacked ? 'side-by-side' : 'stacked' })}>{stacked ? <Columns2 size={15}/> : <Rows2 size={15}/>}</button>
-        <button type="button" aria-label="Close note pane" title="Close note pane" onClick={() => onClose('editor')}><X size={15}/></button>
-      </div>}
-      <div className="workspace-pane-content">{editor}</div>
+      <div className="workspace-pane-content">{editor(editorControls)}</div>
     </section>
     {split && <ResizeHandle direction={stacked ? 'vertical' : 'horizontal'} label="Resize note and graph" value={first} min={minimum} max={available - minimum}
       onResize={() => {}} onValueChange={value => { if (value !== first && available > minimum * 2) setPreferences(resized(value)); }} onResizeStart={() => setDragging(true)}
       onResizeEnd={(value, changed) => { setDragging(false); if (changed && available > minimum * 2) save(resized(value)); }} onReset={reset} />}
     <section key="graph" className="workspace-pane" data-workspace-pane="graph" aria-label="Graph pane" tabIndex={-1} hidden={!showGraph} style={{ flex: '1 1 0' }}>
-      {split && <div className="workspace-pane-controls"><button type="button" aria-label="Close graph pane" title="Close graph pane" onClick={() => onClose('graph')}><X size={15}/></button></div>}
-      <div className="workspace-pane-content">{graph}</div>
+      <div className="workspace-pane-content">{graph(graphControls)}</div>
     </section>
   </div>;
 }
