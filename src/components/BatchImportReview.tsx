@@ -1,11 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { CheckCircle2, X, FolderOpen, File, AlertTriangle } from 'lucide-react';
+import { CheckCircle2, FolderOpen, File, AlertTriangle } from 'lucide-react';
 import { listen } from '@tauri-apps/api/event';
-import {
-  documents,
-  type BatchCommitResult,
-  type BatchPrepareResult,
-} from '../services/documents';
+import { documents, type BatchCommitResult, type BatchPrepareResult } from '../services/documents';
+import { PrismButton, PrismModal, useGlisseTheme } from './glisse';
 
 type BatchPhase = 'idle' | 'committing' | 'committed' | 'error';
 interface DocumentImportProgress {
@@ -31,7 +28,7 @@ export const BatchImportReview: React.FC<BatchImportReviewProps> = ({
   onPublished,
 }) => {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
-  const closeTimer = useRef<number | null>(null);
+  const gloss = useGlisseTheme().active;
   const [phase, setPhase] = useState<BatchPhase>('idle');
   const [progress, setProgress] = useState<DocumentImportProgress | null>(null);
   const [result, setResult] = useState<BatchCommitResult | null>(null);
@@ -48,10 +45,15 @@ export const BatchImportReview: React.FC<BatchImportReviewProps> = ({
     const dialog = dialogRef.current;
     if (dialog && !dialog.open) dialog.showModal();
     return () => {
-      if (closeTimer.current != null) window.clearTimeout(closeTimer.current);
       if (dialog?.isConnected && dialog.open) dialog.close();
     };
   }, [batch]);
+
+  useEffect(() => {
+    if (!batch || !gloss) return undefined;
+    const timer = window.setTimeout(() => document.getElementById('batch-review-cancel')?.focus(), 40);
+    return () => window.clearTimeout(timer);
+  }, [batch, gloss]);
 
   useEffect(() => {
     if (!batch || phase !== 'committing') return;
@@ -81,34 +83,15 @@ export const BatchImportReview: React.FC<BatchImportReviewProps> = ({
       if (outcome.committed.length > 0) onPublished();
       const fullSuccess = outcome.failed.length === 0 && outcome.skipped.length === 0 && outcome.committed.length === readyCount;
       setPhase('committed');
-      if (fullSuccess) {
-        closeTimer.current = window.setTimeout(() => onClose(), 900);
-      }
+      if (fullSuccess) onClose();
     } catch (err) {
       setError(String(err));
       setPhase('error');
     }
   };
 
-  return (
-    <dialog
-      ref={dialogRef}
-      className="runtime-dialog runtime-surface document-dialog batch-import-dialog"
-      aria-labelledby="batch-review-title"
-      aria-busy={committing || undefined}
-      onCancel={(event) => {
-        event.preventDefault();
-        if (!committing) onClose();
-      }}
-    >
-      <header className="runtime-heading">
-        <h2 id="batch-review-title">Review batch import</h2>
-        <button className="runtime-button" disabled={committing} onClick={onClose} aria-label="Close batch review">
-          Close
-        </button>
-      </header>
-
-      <p>
+  const body = <>
+      <p id="batch-review-description">
         {batch.batchLabel} · {batch.imports.length} {batch.imports.length === 1 ? 'import' : 'imports'}
         {batch.failures.length ? ` · ${batch.failures.length} failed` : ''}
         {batch.skipped.length ? ` · ${batch.skipped.length} skipped` : ''}
@@ -230,14 +213,44 @@ export const BatchImportReview: React.FC<BatchImportReviewProps> = ({
         </p>
       )}
 
-      <div className="runtime-actions document-dialog-actions">
-        <button className="runtime-button" disabled={committing} onClick={onClose}>
-          Close
-        </button>
-        <button className="runtime-button runtime-primary" disabled={!canCommitAll} onClick={() => void commitAll()}>
-          {committing ? 'Committing…' : `Commit all ready · ${ready}`}
-        </button>
-      </div>
+  </>;
+  const actions = <div className="runtime-actions document-dialog-actions">
+    {gloss
+      ? <PrismButton id="batch-review-cancel" disabled={committing} onClick={onClose}>Cancel</PrismButton>
+      : <button id="batch-review-cancel" data-autofocus className="runtime-button" disabled={committing} onClick={onClose}>Cancel</button>}
+    {gloss
+      ? <PrismButton variant="filled" disabled={!canCommitAll} onClick={() => void commitAll()}>{committing ? 'Committing…' : `Commit all ready · ${ready}`}</PrismButton>
+      : <button className="runtime-button runtime-primary" disabled={!canCommitAll} onClick={() => void commitAll()}>{committing ? 'Committing…' : `Commit all ready · ${ready}`}</button>}
+  </div>;
+  if (gloss) {
+    return <PrismModal
+      open
+      onOpenChange={open => { if (!open && !committing) onClose(); }}
+      dismissible={!committing}
+      title="Review batch import"
+      className="batch-import-dialog"
+      footer={actions}
+    >
+      {body}
+    </PrismModal>;
+  }
+  return (
+    <dialog
+      ref={dialogRef}
+      className="runtime-dialog runtime-surface document-dialog batch-import-dialog document-import-review"
+      aria-labelledby="batch-review-title"
+      aria-describedby="batch-review-description"
+      aria-busy={committing || undefined}
+      onCancel={(event) => {
+        event.preventDefault();
+        if (!committing) onClose();
+      }}
+    >
+      <header className="runtime-heading">
+        <h2 id="batch-review-title">Review batch import</h2>
+      </header>
+      {body}
+      {actions}
     </dialog>
   );
 };

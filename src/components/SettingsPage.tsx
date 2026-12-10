@@ -46,10 +46,25 @@ import {
 import { APP_ICON_GROUPS, getAppIcon } from '../services/appIcon';
 import { createErrorDetails } from '../utils/errors';
 import { useDialogFocus } from '../utils/useDialogFocus';
-import WakeSlider from './WakeSlider';
-import SquishSwitch from './SquishSwitch';
-import JellyRadio from './JellyRadio';
+import {
+  GlisseTheme,
+  PrismButton,
+  PrismInput,
+  PrismSegmented,
+  PrismSelect,
+  PrismSlider,
+  PrismSwitch,
+} from './glisse';
 import './SettingsControls.css';
+
+/** Gloss is active when the saved/draft archetype or the document says so. */
+const isGlossTheme = (themeStyle?: string) =>
+  themeStyle === 'gloss' ||
+  (typeof document !== 'undefined' && document.documentElement.classList.contains('theme-gloss'));
+
+const isLightMode = (themeMode?: string) =>
+  themeMode === 'light' ||
+  (typeof document !== 'undefined' && document.documentElement.classList.contains('mode-light'));
 
 interface SettingsPageProps {
   isOpen: boolean;
@@ -521,24 +536,13 @@ const Toggle: React.FC<{
   /** Accessible name — the visible Field label lives outside the control. */
   ariaLabel?: string;
 }> = ({ checked, onChange, disabled, themeStyle = 'industrial', ariaLabel }) => {
-  if (themeStyle === 'gloss') {
+  if (isGlossTheme(themeStyle)) {
     return (
-      <SquishSwitch
+      <PrismSwitch
         checked={checked}
-        onChange={onChange}
+        onCheckedChange={onChange}
         disabled={disabled}
-        ariaLabel={ariaLabel}
-        width={48}
-        height={28}
-        radius={14}
-        trackColor="var(--settings-switch-track, var(--color-slate-800))"
-        trackOnColor="var(--color-brand-500)"
-        thumbColor="#ffffff"
-        thumbOnColor="#ffffff"
-        speed={55}
-        stretch={28}
-        hoverScale={1.03}
-        colorDuration={300}
+        aria-label={ariaLabel ?? 'Toggle'}
       />
     );
   }
@@ -619,23 +623,17 @@ const RangeField: React.FC<{
 
   return (
     <div className={`flex items-center gap-3 ${disabled ? 'opacity-50' : ''}`}>
-      {themeStyle === 'gloss' ? (
-        <div className="settings-wake-slider w-full max-w-48 min-w-0">
-          <WakeSlider
+      {isGlossTheme(themeStyle) ? (
+        <div className="settings-slider-row w-full max-w-48 min-w-0">
+          <PrismSlider
             value={value}
             min={min}
             max={max}
             step={step}
-            onChange={onChange}
+            onValueChange={onChange}
             disabled={disabled}
-            ariaLabel={label}
-            formatValue={format}
-            bars={24}
-            height={40}
-            restHeight={9}
-            gap={3}
-            fillColor="var(--color-brand-500)"
-            trackColor="var(--range-track-bg)"
+            aria-label={label}
+            className="settings-slider"
           />
         </div>
       ) : (
@@ -693,28 +691,15 @@ const Segmented: React.FC<{
   /** Accessible name for the radio group. */
   ariaLabel?: string;
 }> = ({ options, value, onChange, themeStyle = 'industrial', ariaLabel }) => {
-  if (themeStyle === 'gloss') {
+  if (isGlossTheme(themeStyle)) {
     return (
-      <JellyRadio
+      <PrismSegmented
         items={options}
         value={value}
-        onChange={onChange}
-        ariaLabel={ariaLabel}
+        onValueChange={onChange}
         size="sm"
-        gap={6}
-        radius={14}
-        swell={0.16}
-        barge={4}
-        shrink={0.04}
-        jelly={1}
-        bounce={0.25}
-        stagger={18}
-        stiffness={580}
-        className="settings-jelly-radio"
-        chipColor="transparent"
-        activeColor="var(--color-brand-500)"
-        textColor="var(--color-slate-400)"
-        activeTextColor="var(--color-brand-contrast, #000000)"
+        aria-label={ariaLabel}
+        className="settings-segmented"
       />
     );
   }
@@ -722,7 +707,7 @@ const Segmented: React.FC<{
     <div
       role="group"
       aria-label={ariaLabel}
-      className="flex items-center bg-[var(--color-surface)] border border-[var(--color-border)] p-0.5"
+      className="settings-segmented flex items-center bg-[var(--color-surface)] border border-[var(--color-border)] p-0.5"
     >
       {options.map((o) => (
         <button
@@ -752,20 +737,137 @@ const TextField: React.FC<{
   disabled?: boolean;
   className?: string;
   ariaLabel?: string;
-}> = ({ value, onChange, placeholder, type = 'text', mono, maxLength, disabled, className, ariaLabel }) => (
-  <input
-    type={type}
-    aria-label={ariaLabel}
-    value={value}
-    onChange={(e) => onChange(e.target.value)}
-    placeholder={placeholder}
-    maxLength={maxLength}
-    disabled={disabled}
-    className={`bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-sm text-slate-200 focus:outline-none focus:border-brand-500 ${
-      mono ? 'font-mono' : ''
-    } ${disabled ? 'opacity-50 cursor-not-allowed' : ''} ${className ?? 'w-full'}`}
-  />
-);
+  themeStyle?: 'industrial' | 'glass' | 'gloss';
+}> = ({
+  value,
+  onChange,
+  placeholder,
+  type = 'text',
+  mono,
+  maxLength,
+  disabled,
+  className,
+  ariaLabel,
+  themeStyle,
+}) => {
+  if (isGlossTheme(themeStyle) && type === 'text') {
+    return (
+      <PrismInput
+        value={value}
+        onValueChange={(next) => onChange(maxLength ? next.slice(0, maxLength) : next)}
+        placeholder={placeholder}
+        disabled={disabled}
+        aria-label={ariaLabel}
+        className={className}
+      />
+    );
+  }
+  return (
+    <input
+      type={type}
+      aria-label={ariaLabel}
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      placeholder={placeholder}
+      maxLength={maxLength}
+      disabled={disabled}
+      className={`bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-sm text-slate-200 focus:outline-none focus:border-brand-500 ${
+        mono ? 'font-mono' : ''
+      } ${disabled ? 'opacity-50 cursor-not-allowed' : ''} ${className ?? 'w-full'}`}
+    />
+  );
+};
+
+const SelectField: React.FC<{
+  value: string;
+  onChange: (v: string) => void;
+  options: { value: string; label: string }[];
+  ariaLabel?: string;
+  disabled?: boolean;
+  className?: string;
+  themeStyle?: 'industrial' | 'glass' | 'gloss';
+}> = ({ value, onChange, options, ariaLabel, disabled, className, themeStyle }) => {
+  if (isGlossTheme(themeStyle)) {
+    return (
+      <PrismSelect
+        items={options}
+        value={value}
+        onValueChange={onChange}
+        disabled={disabled}
+        aria-label={ariaLabel}
+        className={className}
+      />
+    );
+  }
+  return (
+    <select
+      aria-label={ariaLabel}
+      value={value}
+      disabled={disabled}
+      onChange={(event) => onChange(event.currentTarget.value)}
+      className={
+        className ??
+        'bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-brand-500'
+      }
+    >
+      {options.map((option) => (
+        <option key={option.value} value={option.value}>
+          {option.label}
+        </option>
+      ))}
+    </select>
+  );
+};
+
+const ActionButton: React.FC<{
+  children: React.ReactNode;
+  onClick?: () => void;
+  disabled?: boolean;
+  title?: string;
+  type?: 'button' | 'submit';
+  variant?: 'glass' | 'filled' | 'destructive';
+  themeStyle?: 'industrial' | 'glass' | 'gloss';
+  className?: string;
+  ariaLabel?: string;
+}> = ({
+  children,
+  onClick,
+  disabled,
+  title,
+  type = 'button',
+  variant = 'glass',
+  themeStyle,
+  className = '',
+  ariaLabel,
+}) => {
+  if (isGlossTheme(themeStyle)) {
+    return (
+      <PrismButton
+        variant={variant}
+        onClick={onClick}
+        disabled={disabled}
+        title={title}
+        type={type}
+        aria-label={ariaLabel}
+        className={className}
+      >
+        {children}
+      </PrismButton>
+    );
+  }
+  return (
+    <button
+      type={type}
+      onClick={onClick}
+      disabled={disabled}
+      title={title}
+      aria-label={ariaLabel}
+      className={className}
+    >
+      {children}
+    </button>
+  );
+};
 
 /* ------------------------------------------------------------------ */
 /* Settings page                                                       */
@@ -1051,8 +1153,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     updateStatus.state === 'downloading' && updateStatus.total
       ? Math.min(100, Math.round((updateStatus.downloaded / updateStatus.total) * 100))
       : 0;
+  const glossActive = isGlossTheme(draft.appearance.themeStyle);
+  const glossTheme = isLightMode(draft.appearance.themeMode) ? 'light' : 'dark';
 
   return (
+    <GlisseTheme active={glossActive} theme={glossTheme}>
     <fieldset
       ref={overlayRef}
       disabled={isSaving}
@@ -1135,12 +1240,13 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       placeholder="/path/to/your/notes"
                       className="flex-1 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-sm text-slate-200 focus:outline-none focus:border-brand-500"
                     />
-                    <button
+                    <ActionButton
                       onClick={handleSelectFolder}
+                      themeStyle={draft.appearance.themeStyle}
                       className="gloss-text-button bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm font-medium px-4 py-2 rounded-lg flex items-center gap-1.5 transition-colors border border-slate-700"
                     >
                       <FolderOpen className="w-4 h-4" /> Browse
-                    </button>
+                    </ActionButton>
                   </div>
                 </div>
 
@@ -1149,9 +1255,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     <label className="text-sm font-medium text-slate-300 flex items-center gap-2">
                       <Terminal className="w-4 h-4 text-brand-400" /> Extractor Engine & Installer
                     </label>
-                    <button
+                    <ActionButton
                       onClick={runInstaller}
                       disabled={isInstallingEngine}
+                      variant="filled"
+                      themeStyle={draft.appearance.themeStyle}
                       className="gloss-text-button text-xs bg-brand-600 hover:bg-brand-500 disabled:opacity-50 text-[color:var(--color-brand-600-contrast)] font-semibold px-3 py-1.5 rounded-lg flex items-center gap-1.5 transition-colors border border-brand-400/20"
                     >
                       {isInstallingEngine ? (
@@ -1160,7 +1268,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                         <Wrench className="w-3.5 h-3.5" />
                       )}
                       {isInstallingEngine ? 'Installing Dependencies...' : 'Run Auto-Installer'}
-                    </button>
+                    </ActionButton>
                   </div>
                   <div className="text-xs text-slate-500 mb-3">
                     Prism uses a built-in Python extractor. Click{' '}
@@ -1171,14 +1279,16 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   </div>
                   <div className="flex items-center justify-between gap-4 mb-1.5">
                     <label className="text-xs font-medium text-slate-300">Ingestion engine</label>
-                    <select
+                    <SelectField
                       value={draft.ingestionEngine ?? 'python'}
-                      onChange={(e) => patch('ingestionEngine', e.target.value as AppSettings['ingestionEngine'])}
-                      className="bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-brand-500"
-                    >
-                      <option value="python">Python (stable)</option>
-                      <option value="rust">Rust (experimental)</option>
-                    </select>
+                      onChange={(value) => patch('ingestionEngine', value as AppSettings['ingestionEngine'])}
+                      options={[
+                        { value: 'python', label: 'Python (stable)' },
+                        { value: 'rust', label: 'Rust (experimental)' },
+                      ]}
+                      ariaLabel="Ingestion engine"
+                      themeStyle={draft.appearance.themeStyle}
+                    />
                   </div>
                   <div className="text-xs text-slate-500 mb-3 leading-relaxed">
                     {(draft.ingestionEngine ?? 'python') === 'python'
@@ -1219,10 +1329,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 <div className="rounded-xl border border-slate-800 bg-slate-900/40 p-5 space-y-4">
                   <div className="space-y-1.5">
                     <label className="text-xs font-medium text-slate-400">Provider</label>
-                    <select
+                    <SelectField
                       value={draft.omniRoute.provider}
-                      onChange={(e) => {
-                        const id = e.target.value;
+                      onChange={(id) => {
                         const next = getApiProvider(id);
                         // "None" just clears the provider; switching providers
                         // auto-fills the base URL and swaps the example model
@@ -1242,15 +1351,14 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                               : draft.omniRoute.model,
                         });
                       }}
-                      className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-sm text-slate-200 focus:outline-none focus:border-brand-500 cursor-pointer"
-                    >
-                      <option value="">None — select a provider</option>
-                      {API_PROVIDERS.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.name}
-                        </option>
-                      ))}
-                    </select>
+                      options={[
+                        { value: '', label: 'None — select a provider' },
+                        ...API_PROVIDERS.map((p) => ({ value: p.id, label: p.name })),
+                      ]}
+                      ariaLabel="Provider"
+                      themeStyle={draft.appearance.themeStyle}
+                      className="w-full"
+                    />
                     {aiProvider ? (
                       <p className="text-xs text-slate-500 leading-relaxed">{aiProvider.note}</p>
                     ) : (
@@ -1277,6 +1385,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                         mono
                         disabled={!aiProvider}
                         ariaLabel={field.label}
+                        themeStyle={draft.appearance.themeStyle}
                       />
                       {field.hint && (
                         <p className="text-xs text-slate-500 leading-relaxed">{field.hint}</p>
@@ -1295,6 +1404,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                         mono
                         disabled={!aiProvider}
                         ariaLabel={`${aiProvider.name} API key`}
+                        themeStyle={draft.appearance.themeStyle}
                       />
                       {draft.omniRoute.apiKey.trim() &&
                         !isValidKeyForProvider(aiProvider, draft.omniRoute.apiKey) && (
@@ -1323,6 +1433,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                             }
                             placeholder={aiProvider.baseUrl}
                             ariaLabel="API base URL"
+                            themeStyle={draft.appearance.themeStyle}
                           />
                           <p className="text-xs text-slate-500 leading-relaxed">
                             Defaults to <code className="font-mono">{aiProvider.baseUrl}</code> —
@@ -1348,6 +1459,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                           placeholder="https://..."
                           disabled
                           ariaLabel="API base URL"
+                          themeStyle={draft.appearance.themeStyle}
                         />
                       )}
                     </div>
@@ -1360,6 +1472,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                         mono
                         disabled={!aiProvider}
                         ariaLabel="Model"
+                        themeStyle={draft.appearance.themeStyle}
                       />
                       <p className="text-xs text-amber-500/90 leading-relaxed">
                         Model name must be 100% accurate — it is sent to the provider exactly as
@@ -1799,23 +1912,23 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                         </div>
                       ))}
                       <div className="flex items-center gap-2">
-                        <button
-                          type="button"
+                        <ActionButton
                           onClick={() => setShowIconPreview(true)}
+                          themeStyle={draft.appearance.themeStyle}
                           className="text-xs bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 px-3 py-1.5 rounded-lg transition-colors cursor-pointer"
                         >
                           Preview
-                        </button>
+                        </ActionButton>
                         {draft.appearance.appIcon && (
-                          <button
-                            type="button"
+                          <ActionButton
                             onClick={() =>
                               patchNested('appearance', { ...draft.appearance, appIcon: '' })
                             }
+                            themeStyle={draft.appearance.themeStyle}
                             className="text-xs text-slate-500 hover:text-rose-400 px-2 py-1.5 transition-colors cursor-pointer"
                           >
                             Reset to default
-                          </button>
+                          </ActionButton>
                         )}
                       </div>
                     </div>
@@ -1836,6 +1949,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       maxLength={39}
                       className="w-full max-w-[340px]"
                       ariaLabel="Sidebar status text"
+                      themeStyle={draft.appearance.themeStyle}
                     />
                   </Field>
                 </div>
@@ -2023,27 +2137,27 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     label="Refresh app"
                     hint="Restart the Prism window. Any unsaved changes are saved first, and settings that only apply on launch take effect."
                   >
-                    <button
-                      type="button"
+                    <ActionButton
                       onClick={handleRefreshApp}
+                      themeStyle={draft.appearance.themeStyle}
                       className="bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm font-medium px-4 py-2 rounded-lg flex items-center gap-1.5 transition-colors border border-slate-700 cursor-pointer"
                     >
                       <RotateCw className="w-4 h-4" /> Refresh App
-                    </button>
+                    </ActionButton>
                   </Field>
                   <Field
                     label="Check for updates"
                     hint="Check the update server for a newer version of Prism and install it right here."
                   >
                     <div className="flex flex-col items-end gap-2">
-                      <button
-                        type="button"
+                      <ActionButton
                         onClick={checkForUpdates}
                         disabled={
                           updateStatus.state === 'checking' ||
                           updateStatus.state === 'downloading' ||
                           updateStatus.state === 'installed'
                         }
+                        themeStyle={draft.appearance.themeStyle}
                         className="bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm font-medium px-4 py-2 rounded-lg flex items-center gap-1.5 transition-colors border border-slate-700 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                       >
                         {updateStatus.state === 'checking' ? (
@@ -2056,7 +2170,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                           : updateStatus.state === 'available'
                             ? 'Update available'
                             : 'Check for updates'}
-                      </button>
+                      </ActionButton>
 
                       {updateStatus.state === 'up-to-date' && (
                         <div className="flex items-center gap-1.5 text-xs text-emerald-400">
@@ -2072,13 +2186,14 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
                       {updateStatus.state === 'available' && (
                         <div className="flex flex-col items-end gap-2">
-                          <button
-                            type="button"
+                          <ActionButton
                             onClick={installUpdate}
+                            variant="filled"
+                            themeStyle={draft.appearance.themeStyle}
                             className="bg-brand-500 hover:bg-brand-400 text-[color:var(--color-brand-contrast)] text-xs font-semibold px-3 py-1.5 rounded-lg flex items-center gap-1.5 transition-colors cursor-pointer"
                           >
                             <RotateCw className="w-3.5 h-3.5" /> Install and restart
-                          </button>
+                          </ActionButton>
                           <div className="max-w-full text-right text-xs leading-relaxed text-slate-500 whitespace-pre-wrap sm:max-w-[260px]">
                             {updateNotes(updateStatus.update)}
                           </div>
@@ -2122,21 +2237,28 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             Some changes (embedding threads) apply on the next launch.
           </div>
           <div className="settings-savebar-actions flex gap-2 items-center">
-            <button
+            <ActionButton
               onClick={requestClose}
+              disabled={isSaving}
+              themeStyle={draft.appearance.themeStyle}
               className="gloss-text-button px-4 py-2 text-sm font-medium text-slate-300 hover:text-slate-100 hover:bg-slate-800 rounded-lg transition-colors"
             >
               Cancel
-            </button>
-            <button
+            </ActionButton>
+            <ActionButton
               onClick={handleApplyAndClose}
+              disabled={isSaving}
+              themeStyle={draft.appearance.themeStyle}
               className="gloss-text-button whitespace-nowrap px-3 py-2 text-xs font-medium text-slate-300 hover:text-[var(--color-text-hi)] hover:bg-slate-800 border border-slate-800 rounded-lg transition-colors"
               title="Apply changes and close settings"
             >
               Apply & Close
-            </button>
-            <button
+            </ActionButton>
+            <ActionButton
               onClick={handleSave}
+              disabled={isSaving}
+              variant="filled"
+              themeStyle={draft.appearance.themeStyle}
               className={`gloss-text-button whitespace-nowrap px-4 py-2 bg-gradient-to-r from-brand-500 to-brand-600 hover:from-brand-400 hover:to-brand-500 text-[color:var(--color-brand-600-contrast)] text-sm font-medium rounded-lg flex items-center gap-1.5 shadow-md shadow-brand-500/10 hover:shadow-brand-500/20 transition-all border border-brand-400/20 ${
                 justSaved ? 'from-emerald-500 to-emerald-600 hover:from-emerald-400 hover:to-emerald-500' : ''
               }`}
@@ -2152,7 +2274,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   <Save className="w-4 h-4" /> Save Changes
                 </>
               )}
-            </button>
+            </ActionButton>
           </div>
         </div>
       </div>
@@ -2246,5 +2368,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         </div>
       )}
     </fieldset>
+    </GlisseTheme>
   );
 };

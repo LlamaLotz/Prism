@@ -5,6 +5,29 @@ test('settings shows the app version', async ({ page }) => {
   await expect(page.getByText(/^Prism v\d+\.\d+\.\d+$/)).toBeVisible();
 });
 
+test('gloss settings use Glisse adapters without scrolling pill groups', async ({ page }) => {
+  await page.goto('/tests/settings/harness.html?theme=gloss&mode=dark');
+  const overlay = page.locator('.settings-page-overlay');
+  await overlay.getByRole('button', { name: 'AI assistant', exact: true }).click();
+  await expect(overlay.locator('[data-glisse-adapter="switch"]').first()).toBeVisible();
+  await expect(overlay.locator('[data-glisse-adapter="slider"]').first()).toBeVisible();
+  await overlay.getByRole('button', { name: 'Appearance', exact: true }).click();
+  await expect(overlay.locator('[data-glisse-adapter="segmented"]').first()).toBeVisible();
+  const scrolling = await overlay.locator('.settings-segmented').evaluateAll((groups) =>
+    groups.filter((group) => group.scrollWidth > group.clientWidth + 1).length,
+  );
+  expect(scrolling).toBe(0);
+});
+
+test('non-gloss settings keep the native Prism controls', async ({ page }) => {
+  for (const theme of ['industrial', 'glass']) {
+    await page.goto(`/tests/settings/harness.html?theme=${theme}&mode=dark`);
+    const overlay = page.locator('.settings-page-overlay');
+    await overlay.getByRole('button', { name: 'AI assistant', exact: true }).click();
+    await expect(overlay.locator('[data-glisse-control]')).toHaveCount(0);
+  }
+});
+
 for (const action of ['Save Changes', 'Apply & Close']) {
   test(`${action} awaits completion and prevents duplicate saves and closing`, async ({ page }) => {
     await page.goto('/tests/settings/harness.html');
