@@ -543,3 +543,14 @@ html .study-workspace .notebook-add-card[data-selected='true'] { outline: 2px so
   min-height: 34px;
 }
 
+
+/* Glisse owns the field ring. The inner native input must not draw a second
+   border/background from the study-workspace field skin. */
+html .study-workspace .notebook-library .notebook-search .lg-input input {
+  border: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  padding: 0 !important;
+  min-height: 0;
+  height: 100%;
+}

@@ -10,6 +10,7 @@ export function AIEnhancements({
   open: controlledOpen,
   onOpenChange,
   returnFocus,
+  initialAction,
 }: {
   path: string;
   content: string;
@@ -17,6 +18,8 @@ export function AIEnhancements({
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
   returnFocus?: HTMLElement | null;
+  /** Menu submenu action to run as soon as the dialog opens. */
+  initialAction?: { type: string; nonce: number } | null;
 }) {
   const [internalOpen, setInternalOpen] = useState(false);
   const open = controlledOpen ?? internalOpen;
@@ -78,6 +81,14 @@ export function AIEnhancements({
     } catch (error) { setError(String(error)); }
     finally { setBusy(false); }
   };
+  const lastMenuAction = useRef(0);
+  useEffect(() => {
+    if (!open || !initialAction || initialAction.nonce === lastMenuAction.current) return;
+    lastMenuAction.current = initialAction.nonce;
+    void generate(initialAction.type);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, initialAction?.nonce]);
+
   const close = () => {
     generation.current++; setOpen(false); setProposal(null);
     if (pending.current) void knowledge.agentApprove(pending.current, false).catch(() => {});

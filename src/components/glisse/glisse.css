@@ -366,3 +366,16 @@ html[data-gloss-effects="off"].theme-gloss
   -webkit-backdrop-filter: none !important;
   backdrop-filter: none !important;
 }
+
+/* Gradient sliders (color picker): the track paints the full spectrum and the
+   fill is disabled; the glass thumb still reports the current position. */
+.lg-slider.color-gradient-slider .lg-slider-track,
+.lg-slider.color-gradient-slider .lg-slider-magnified .lg-slider-track {
+  background: var(--prism-slider-track, var(--lg-rail)) !important;
+  height: 8px;
+  border-radius: 999px;
+}
+
+.lg-slider.color-gradient-slider .lg-slider-fill {
+  background: transparent !important;
+}

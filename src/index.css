@@ -1934,12 +1934,12 @@ html.theme-gloss {
 
 /* Floating menus share opaque backing and archetype geometry. */
 html .gloss-dropdown-surface {
-  background: var(--nb-overlay) !important;
-  color: var(--nb-text);
-  border: 1px solid var(--nb-border);
-  border-radius: var(--nb-radius-sm) !important;
+  background: var(--nb-overlay, var(--color-panel)) !important;
+  color: var(--nb-text, var(--color-text-hi));
+  border: 1px solid var(--nb-border, var(--color-border));
+  border-radius: var(--nb-radius-sm, 10px) !important;
   overflow: hidden;
-  box-shadow: var(--nb-shadow), var(--nb-edge);
+  box-shadow: var(--nb-shadow, 0 12px 32px rgba(0, 0, 0, 0.24)), var(--nb-edge, none);
 }
 .gloss-dropdown-surface > button,
 .gloss-dropdown-surface .titlebar-menu-dropdown {
@@ -2565,4 +2565,120 @@ html.theme-industrial body .prism-navigation-item { border-radius: 0 !important;
 
 [data-glisse-backdrop] {
   isolation: isolate;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Menu rows: one outer surface, flat rows                                   */
+/* ------------------------------------------------------------------------- */
+
+/* Prism's base button chrome draws a field border/background on every button.
+   Inside a menu that becomes a grid of boxes. Rows own only their ink and a
+   hover/selected wash; the menu card owns the border. */
+:where(
+  .sidebar-context-menu,
+  .prism-navigation-menu,
+  .ai-search-menu,
+  .titlebar-menu-popover,
+  .prism-menu-list
+) button {
+  border: 0 !important;
+  box-shadow: none !important;
+  background: transparent !important;
+  text-align: left;
+  justify-content: flex-start;
+  white-space: nowrap;
+}
+
+:where(
+  .sidebar-context-menu,
+  .prism-navigation-menu,
+  .ai-search-menu,
+  .titlebar-menu-popover,
+  .prism-menu-list
+) button:is(:hover, :focus-visible, [aria-checked="true"], [aria-selected="true"]) {
+  background: var(--nb-selection, var(--color-surface-hover)) !important;
+  color: var(--nb-text, var(--color-text-hi)) !important;
+  box-shadow: none !important;
+}
+
+:where(.sidebar-context-menu, .prism-navigation-menu) button:focus:not(:focus-visible) {
+  outline: none !important;
+}
+
+:where(.sidebar-context-menu, .prism-navigation-menu) button:focus-visible {
+  outline: 2px solid var(--nb-focus, var(--color-brand-400)) !important;
+  outline-offset: -2px;
+}
+
+html body .prism-navigation-menu .prism-navigation-item {
+  border-radius: 6px !important;
+}
+
+/* The AI search menu is a two-column row: label left, On/Off right. */
+html .prompt-bar__controls .ai-search-menu {
+  min-width: 232px;
+  max-width: min(280px, calc(100vw - 24px));
+}
+
+html .prompt-bar__controls .ai-search-menu button {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 16px !important;
+  width: 100% !important;
+  min-height: 30px;
+  padding: 7px 10px !important;
+  border-radius: 6px !important;
+  white-space: nowrap;
+}
+
+html .prompt-bar__controls .ai-search-menu .ai-search-menu__state {
+  margin-left: auto;
+  flex: none;
+}
+
+/* Titlebar and shared context rows stay flat on hover; no pill outline. */
+.titlebar-menu-popover .titlebar-menu-dropdown {
+  border-radius: 6px !important;
+}
+
+/* Native fallback for the gradient color sliders (industrial/glass). */
+input[type='range'].color-gradient-slider {
+  appearance: none;
+  height: 8px;
+  border-radius: 999px;
+  background-size: 100% 100%;
+}
+
+input[type='range'].color-gradient-slider::-webkit-slider-runnable-track {
+  height: 8px;
+  background: transparent;
+}
+
+input[type='range'].color-gradient-slider::-moz-range-track {
+  height: 8px;
+  background: transparent;
+}
+
+/* The AI search caret sits at the composer's right edge. Open its menu leftward
+   so the 232px card stays inside the viewport at every width. */
+html .prompt-bar__controls .ai-search-menu {
+  left: auto !important;
+  right: 0 !important;
+}
+
+/* Direct menu rows in any shared popover surface stay flat too. */
+html .gloss-dropdown-surface > button,
+html .gloss-dropdown-surface > [role="menuitem"] {
+  border: 0 !important;
+  border-radius: 6px !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  text-align: left;
+  justify-content: flex-start;
+}
+html .gloss-dropdown-surface > button:is(:hover, :focus-visible),
+html .gloss-dropdown-surface > [role="menuitem"]:is(:hover, :focus-visible) {
+  background: var(--nb-selection, var(--color-surface-hover)) !important;
+  box-shadow: none !important;
 }

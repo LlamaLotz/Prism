@@ -74,12 +74,12 @@ html .study-assistant :focus-visible {
   outline-offset: 2px;
 }
 
-html .study-workspace input:not([type='checkbox']):not([type='radio']),
-html .study-workspace select,
-html .study-workspace textarea,
-html .study-assistant input:not([type='checkbox']):not([type='radio']),
-html .study-assistant select,
-html .study-assistant textarea {
+html .study-workspace input:not([type='checkbox']):not([type='radio']):not([data-glisse-control] *),
+html .study-workspace select:not([data-glisse-control] *),
+html .study-workspace textarea:not([data-glisse-control] *),
+html .study-assistant input:not([type='checkbox']):not([type='radio']):not([data-glisse-control] *),
+html .study-assistant select:not([data-glisse-control] *),
+html .study-assistant textarea:not([data-glisse-control] *) {
   max-width: 100%;
   min-width: 0;
   padding: 8px 10px;
@@ -255,7 +255,7 @@ html .study-panel {
 .study-panel-rail { display: none !important; }
 .study-panel[data-collapsed='true'] > .study-panel-header,
 .study-panel[data-collapsed='true'] > .study-panel-content { display: none; }
-.study-panel[data-collapsed='true'] > .study-panel-rail {
+.study-panel[data-collapsed='true'] .study-panel-rail {
   display: flex !important;
   flex-direction: column;
   height: 100%;
@@ -1144,7 +1144,7 @@ html .study-generation-dialog {
   font-size: inherit;
 }
 .study-player-controls [data-glisse-control] .lg-button { flex-shrink: 1; }
-.study-workspace .study-panel-rail[data-glisse-control] .lg-button {
+.study-workspace .study-panel-rail.lg-button {
   display: flex;
   flex-direction: column;
   height: auto;

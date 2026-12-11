@@ -429,6 +429,9 @@ export interface PrismSliderProps
   min?: number;
   max?: number;
   step?: number;
+  /** Paint a full-width gradient track (e.g. hue/lightness) instead of the fill. */
+  trackBackground?: string;
+  gradient?: boolean;
 }
 
 export const PrismSlider = ({
@@ -441,6 +444,8 @@ export const PrismSlider = ({
   disabled,
   className = '',
   style,
+  trackBackground,
+  gradient = false,
   'aria-label': ariaLabel = 'Slider',
   ...rest
 }: PrismSliderProps) => {
@@ -465,7 +470,11 @@ export const PrismSlider = ({
           disabled={disabled}
           aria-label={ariaLabel}
           className={className}
-          style={style}
+          data-gradient={gradient ? '' : undefined}
+          style={{
+            ...style,
+            ...(trackBackground ? { '--prism-slider-track': trackBackground } : {}),
+          } as CSSProperties}
           {...glisseAttrs(rest)}
         />
       </div>
@@ -477,8 +486,8 @@ export const PrismSlider = ({
       {...rest}
       type="range"
       aria-label={ariaLabel}
-      className={`prism-slider ${className}`.trim()}
-      style={style}
+      className={`prism-slider ${gradient ? 'prism-slider--gradient' : ''} ${className}`.trim()}
+      style={{ ...style, ...(trackBackground ? { background: trackBackground } : {}) }}
       value={current}
       min={min}
       max={max}

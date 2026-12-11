@@ -185,22 +185,25 @@ test('editor Tools menu contains every editor action', async ({ page }) => {
   const tools = editorRegion.getByRole('button', { name: 'Tools', exact: true });
   await tools.click();
   const menu = editorRegion.getByRole('menu', { name: 'Tools' });
-  for (const name of [
-    'Format',
-    'Undo format',
-    'Split note',
-    'Undo split',
-    'Insert block',
-    'Find',
-    'Open PDF',
-    'Sources',
-    'AI tools',
-    'Note metadata',
-    'Time Machine',
-    'Insert attachment',
-    'Scan',
-  ]) {
-    await expect(menu.getByRole('button', { name, exact: true })).toBeVisible();
+  const groups: Record<string, string[]> = {
+    Format: ['Format note', 'Undo format'],
+    Split: ['Split note', 'Undo split'],
+    Insert: ['Insert block', 'Insert attachment'],
+    'Find & export': ['Find in note', 'Open PDF', 'Original sources'],
+    'AI tools': ['AI link suggestions', 'AI formatting', 'AI scan'],
+    Note: ['Note metadata', 'Time Machine'],
+    Links: ['Scan'],
+  };
+  for (const [group, children] of Object.entries(groups)) {
+    const trigger = menu.getByRole('button', { name: group, exact: true });
+    await expect(trigger).toBeVisible();
+    await trigger.click();
+    const submenu = menu.getByRole('menu', { name: group });
+    await expect(submenu).toBeVisible();
+    for (const name of children) {
+      await expect(submenu.getByRole('button', { name, exact: true })).toBeVisible();
+    }
+    await trigger.click();
   }
   await page.keyboard.press('Escape');
   await expect(menu).toHaveCount(0);

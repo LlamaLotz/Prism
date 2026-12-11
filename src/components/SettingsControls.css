@@ -295,3 +295,28 @@
     white-space: nowrap;
   }
 }
+
+/* Gloss segmented track: the generated rim PNG highlights every tab and reads
+   as a halo around unselected options. Keep one flat track and let only the
+   selected thumb carry the light. */
+.theme-gloss .settings-page-overlay .settings-segmented .lg-tab-bar-glass {
+  background-image: none !important;
+  background-color: color-mix(in srgb, var(--color-surface) 88%, transparent) !important;
+  box-shadow: inset 0 0 0 1px var(--color-border) !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+.theme-gloss .settings-page-overlay .settings-segmented .lg-tab-lens,
+.theme-gloss .settings-page-overlay .settings-segmented .lg-tab-tint {
+  background-image: none !important;
+  box-shadow: none !important;
+}
+
+.theme-gloss .settings-page-overlay .settings-segmented .lg-tab {
+  color: var(--color-text-muted) !important;
+}
+
+.theme-gloss .settings-page-overlay .settings-segmented .lg-tab[data-selected] {
+  color: var(--color-text-hi) !important;
+}

@@ -202,7 +202,7 @@ for (const viewport of [
       expect(geometry.noteIcon.bottom).toBeLessThanOrEqual(geometry.noteField.bottom);
     }
     if (geometry.trigger && geometry.send) {
-      expect(geometry.trigger.width).toBeLessThanOrEqual(105);
+      expect(geometry.trigger.width).toBeLessThanOrEqual(135);
       expect(geometry.trigger.height).toBeCloseTo(30, 0);
       expect(geometry.send.width).toBeGreaterThanOrEqual(29);
       expect(geometry.send.width).toBeLessThanOrEqual(33);
@@ -252,7 +252,7 @@ for (const viewport of [
     expect(geometry.trigger).not.toBeNull();
     expect(geometry.send).not.toBeNull();
     if (geometry.trigger && geometry.send) {
-      expect(geometry.trigger.width).toBeLessThanOrEqual(105);
+      expect(geometry.trigger.width).toBeLessThanOrEqual(135);
       expect(geometry.trigger.height).toBeCloseTo(30, 0);
       expect(geometry.send.width).toBeGreaterThanOrEqual(29);
       expect(geometry.send.width).toBeLessThanOrEqual(33);
