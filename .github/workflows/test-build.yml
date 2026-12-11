@@ -1,8 +1,9 @@
 name: Test branch build
 
-# Full desktop build for the integration branch. This mirrors the ONNX
-# staging in release.yml but never publishes: installers are uploaded as
-# workflow artifacts so a test build can be downloaded and exercised.
+# Full desktop build for the integration branch. Frontend validation and the
+# native ingestor contracts run first; only then are installers uploaded as
+# workflow artifacts (never published). This mirrors the ONNX staging in
+# release.yml.
 #
 # Keep the ONNX setup steps in sync with release.yml.
 
@@ -19,8 +20,17 @@ permissions:
   contents: read
 
 jobs:
+  # Do not spend macOS/Windows build minutes until the integration branch
+  # passes the same frontend and ingestor contracts used on pull requests.
+  validate:
+    name: Frontend validation
+    uses: ./.github/workflows/frontend.yml
+  ingest:
+    name: Native ingestor contracts
+    uses: ./.github/workflows/ingest.yml
   build:
     name: Build (${{ matrix.platform }})
+    needs: [validate, ingest]
     timeout-minutes: 90
     strategy:
       fail-fast: false
