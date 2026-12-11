@@ -121,6 +121,12 @@
   --lg-tab-height: 26px;
   flex: 0 0 auto;
 }
+.editor-actions .editor-mode-segmented .lg-tab-labels {
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  gap: 0;
+}
 .editor-actions .editor-mode-segmented :is(.lg-tab, .lg-tab-copy) {
   width: var(--lg-tab-width);
   min-width: var(--lg-tab-width);
@@ -328,6 +334,9 @@
   top: calc(100% + 6px);
   right: 0;
   z-index: 60;
+  max-height: min(70dvh, 480px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 /* Menu rows keep flat menu geometry even though they live inside the
    toolbar's generic button styling. */

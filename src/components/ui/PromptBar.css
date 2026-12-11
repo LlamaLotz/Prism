@@ -158,9 +158,15 @@ html .prompt-bar__controls .lg-button {
   max-width: 104px;
   min-width: 0;
 }
+.prompt-bar__controls .model-picker > span {
+  width: 100%;
+  min-width: 0;
+}
 .prompt-bar__controls .model-picker__trigger,
 .prompt-bar__controls .model-picker__trigger.lg-button {
-  max-width: 104px;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100% !important;
   height: 30px !important;
   min-height: 0 !important;
   padding: 0 6px;
@@ -168,6 +174,25 @@ html .prompt-bar__controls .lg-button {
   flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
+}
+
+/* The split web-search control renders through PrismButton wrappers in the
+   shared composer. Constrain the real buttons, not only direct children, and
+   keep a small gap so the caret never sits under the send tile. */
+html .prompt-bar__controls .ai-search-control {
+  gap: 2px;
+  flex: 0 0 auto;
+}
+html .prompt-bar__controls .ai-search-control .glisse-control-root:first-child button {
+  justify-content: center;
+  width: 30px;
+  min-width: 30px;
+  min-height: 30px;
+  padding-inline: 0;
+}
+html .prompt-bar__controls .ai-search-control .glisse-control-root:last-child button {
+  min-width: 24px;
+  padding: 6px 4px;
 }
 
 /* Pressed toggles (Agent ON/OFF, Web) sit on neutral panes, not on the accent,
@@ -248,7 +273,8 @@ html .prompt-bar__controls button:disabled {
     max-width: 92px;
   }
   .prompt-bar__controls .ai-search-caret {
-    display: none;
+    display: inline-flex;
+    flex: 0 0 auto;
   }
   .prompt-bar__controls button {
     min-height: 28px;
