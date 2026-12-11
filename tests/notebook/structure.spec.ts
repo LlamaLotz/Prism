@@ -29,9 +29,29 @@ async function openToolsMenu(editor: ReturnType<Page['locator']>) {
   await tools.click();
 }
 
+const TOOL_GROUPS: Record<string, { group: string; action?: string }> = {
+  Format: { group: 'Format', action: 'Format note' },
+  'Undo format': { group: 'Format', action: 'Undo format' },
+  'Split note': { group: 'Split', action: 'Split note' },
+  'Undo split': { group: 'Split', action: 'Undo split' },
+  'Insert block': { group: 'Insert', action: 'Insert block' },
+  'Insert attachment': { group: 'Insert', action: 'Insert attachment' },
+  Find: { group: 'Find & export', action: 'Find in note' },
+  'Open PDF': { group: 'Find & export', action: 'Open PDF' },
+  Sources: { group: 'Find & export', action: 'Original sources' },
+  'AI tools': { group: 'AI tools' },
+  'Note metadata': { group: 'Note', action: 'Note metadata' },
+  'Time Machine': { group: 'Note', action: 'Time Machine' },
+  Scan: { group: 'Links', action: 'Scan' },
+};
+
 async function openToolsAction(editor: ReturnType<Page['locator']>, name: string) {
   await openToolsMenu(editor);
-  await editor.getByRole('button', { name, exact: true }).click();
+  const target = TOOL_GROUPS[name] ?? { group: name };
+  await editor.getByRole('menu', { name: 'Tools' }).getByRole('button', { name: target.group, exact: true }).click();
+  if (target.action) {
+    await editor.getByRole('menu', { name: target.group }).getByRole('button', { name: target.action, exact: true }).click();
+  }
 }
 
 async function savedContent(page: Page) {
@@ -97,7 +117,13 @@ test('format preview reports a no-op and does not enable apply or undo', async (
   await expect(dialog).toHaveCount(0);
 
   await openToolsMenu(editor);
-  await expect(editor.getByRole('button', { name: 'Undo format' })).toBeDisabled();
+  await editor
+    .getByRole('menu', { name: 'Tools' })
+    .getByRole('button', { name: 'Format', exact: true })
+    .click();
+  await expect(
+    editor.getByRole('menu', { name: 'Format' }).getByRole('button', { name: 'Undo format', exact: true })
+  ).toBeDisabled();
 });
 
 test('split options expose real heading levels and counts; Topics is disabled without the model', async ({

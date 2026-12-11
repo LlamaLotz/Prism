@@ -980,7 +980,8 @@ for (const theme of ["industrial", "gloss"])
       }
       await expect(toolsSurface.getByText(/Move to folder/i)).toHaveCount(0);
       await page.screenshot({ path: `/tmp/prism-tools-${theme}-${mode}.png` });
-      await toolsSurface.getByText('Find', { exact: true }).click();
+      await toolsSurface.getByRole('button', { name: 'Find & export', exact: true }).click();
+      await page.getByRole('menu', { name: 'Find & export' }).getByRole('button', { name: 'Find in note', exact: true }).click();
       const find = editor.getByRole('search', { name: 'Find in note' });
       const query = find.getByRole('textbox', { name: 'Find in note' });
       await query.fill('evidence');
