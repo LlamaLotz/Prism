@@ -244,6 +244,7 @@ export function EditorToolbar({
                     aria-label="Tools"
                     items={menuItems}
                     align="end"
+                    className="editor-tools-menu"
                   />
                 </div>,
                 split && onToggleArrangement ? (
