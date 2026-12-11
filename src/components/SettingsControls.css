@@ -12,7 +12,7 @@
 /* ---- Glisse slider ---------------------------------------------------- */
 
 .settings-page-overlay .settings-slider-row,
-.settings-page-overlay .settings-slider-row .glisse-control-root {
+.settings-page-overlay .settings-slider-row > [data-glisse-control] {
   width: 100%;
   min-width: 0;
 }
@@ -29,31 +29,41 @@
 
 /* ---- Segmented / pill groups ----------------------------------------- */
 
-.settings-page-overlay .settings-segmented {
+/* The forwarded class lands on the real .lg-segmented. Its tabs are fixed
+   width, so the track never wraps, scrolls, or lets a thumb escape. */
+.theme-gloss .settings-page-overlay .settings-segmented {
+  display: inline-flex;
+  /* Glisse positions its thumb by dividing the track width by the tab
+     count. Keep the track exactly as wide as its fixed tabs so the selected
+     pill stays over the selected label, never a detached or clipped pill. */
+  width: min(100%, calc(var(--lg-tab-width) * var(--lg-tabs)));
   max-width: 100%;
-  flex-wrap: wrap;
+  min-width: 0;
+  flex-wrap: nowrap;
   align-items: center;
-  gap: 3px;
-  padding: 3px;
+  gap: 0;
+  padding: 0;
+  overflow: visible;
   border-radius: 12px;
 }
 
-.settings-page-overlay .settings-segmented button {
-  border-radius: 9px;
-}
-
-.settings-page-overlay .settings-segmented > * {
+.theme-gloss .settings-page-overlay .settings-segmented > * {
   min-width: 0;
 }
 
-/* Glisse renders the segmented control inside a layout-neutral adapter. */
-.settings-page-overlay .settings-segmented :is(.lg-tabs-list, [role='tablist'], [role='group']) {
-  max-width: 100%;
-  flex-wrap: wrap;
-  overflow: visible;
+.theme-gloss .settings-page-overlay .settings-segmented :is(.lg-tab, .lg-tab-copy, [role='tab']) {
+  flex: 0 0 var(--lg-tab-width);
+  min-width: var(--lg-tab-width);
+  white-space: nowrap;
+  border-radius: 9px;
 }
 
-.settings-page-overlay .settings-segmented :is(.lg-tab, [role='tab']) {
+.theme-gloss .settings-page-overlay .settings-segmented .lg-tab-text {
+  display: block;
+  white-space: nowrap;
+}
+
+.settings-page-overlay .settings-segmented > button {
   border-radius: 9px;
 }
 
@@ -229,5 +239,38 @@
   .settings-palette-popover {
     left: 0;
     right: auto;
+  }
+
+  .settings-page-overlay .settings-segmented :is(.lg-tab, .lg-tab-copy) {
+    font-size: 11px;
+  }
+
+  .settings-page-overlay .settings-segmented--5 {
+    --lg-tab-width: 72px !important;
+  }
+
+  .settings-page-overlay .settings-archetype-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .settings-page-overlay .settings-archetype-row > :last-child {
+    width: 100%;
+    flex: none;
+  }
+
+  .settings-page-overlay .settings-archetype-option {
+    max-width: 100% !important;
+  }
+}
+
+@media (max-width: 480px) {
+  .settings-page-overlay .settings-segmented--5 {
+    --lg-tab-width: 60px !important;
+  }
+
+  .settings-page-overlay .settings-segmented--5 :is(.lg-tab, .lg-tab-copy) {
+    font-size: 10px;
   }
 }

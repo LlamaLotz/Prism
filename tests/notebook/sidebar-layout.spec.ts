@@ -132,6 +132,136 @@ test('capture cancellation, rapid events, keyboard steps, and draft retention', 
   await expect(draft).toHaveValue('Keep this draft while panels move');
 });
 
+for (const viewport of [
+  { width: 1440, height: 960 },
+  { width: 900, height: 700 },
+  { width: 390, height: 760 },
+]) {
+  test(`gloss forwarded control geometry at ${viewport.width}x${viewport.height}`, async ({ page }) => {
+    test.setTimeout(90000);
+    await page.setViewportSize({ width: 1440, height: 960 });
+    await page.goto('/tests/notebook/app-harness.html?theme=gloss&mode=dark&view=editor');
+    await expect(page.locator('.sidebar-note-row').first()).toBeVisible({ timeout: 45000 });
+    await page.locator('.sidebar-note-row').first().click();
+    await expect(page.locator('.editor-toolbar')).toBeVisible({ timeout: 45000 });
+    await page.setViewportSize(viewport);
+
+    const geometry = await page.evaluate(() => {
+      type Box = { left: number; right: number; top: number; bottom: number; width: number; height: number };
+      const rect = (element: Element | null): Box | null => {
+        if (!element) return null;
+        const box = element.getBoundingClientRect();
+        if (!box.width || !box.height) return null;
+        return { left: box.left, right: box.right, top: box.top, bottom: box.bottom, width: box.width, height: box.height };
+      };
+      const boxes = (elements: Element[]) => elements.map(rect).filter((box): box is Box => box !== null);
+      const headerButtons = boxes(Array.from(document.querySelectorAll<HTMLElement>('.sidebar-header .sidebar-toolbar-button')));
+      const jobs = document.querySelector<HTMLElement>('.sidebar-header .runtime-trigger');
+      const badge = document.querySelector<HTMLElement>('.sidebar-header .runtime-count');
+      const noteIcon = document.querySelector<HTMLElement>('.sidebar-note-search__icon');
+      const noteField = document.querySelector<HTMLElement>('.sidebar-note-search .lg-input, .sidebar-note-search > input');
+      const noteInput = document.querySelector<HTMLElement>('.sidebar-note-search .lg-input input, .sidebar-note-search > input');
+      const trigger = document.querySelector<HTMLElement>('.prompt-bar__controls .model-picker__trigger');
+      const send = document.querySelector<HTMLElement>('.prompt-bar__controls .prompt-bar__send');
+      const mode = document.querySelector<HTMLElement>('.editor-mode-segmented');
+      const modeRect = rect(mode);
+      const modeTabs = boxes(Array.from(document.querySelectorAll<HTMLElement>('.editor-mode-segmented .lg-tab')));
+      const titleActions = boxes(Array.from(document.querySelectorAll<HTMLElement>('.liquid-gloss-header :is(.titlebar-action, .titlebar-toggle)')));
+      return {
+        headerButtons,
+        jobs: rect(jobs),
+        badge: rect(badge),
+        noteIcon: rect(noteIcon),
+        noteField: rect(noteField),
+        noteFieldPadding: noteField ? parseFloat(getComputedStyle(noteField).paddingLeft) : 0,
+        noteInput: rect(noteInput),
+        trigger: rect(trigger),
+        send: rect(send),
+        modeRect,
+        modeTabs,
+        titleActions,
+      };
+    });
+
+    for (const button of geometry.headerButtons) {
+      expect(button.width).toBeCloseTo(28, 0);
+      expect(button.height).toBeCloseTo(28, 0);
+    }
+    if (geometry.jobs) {
+      expect(geometry.jobs.width).toBeLessThanOrEqual(29);
+      expect(geometry.jobs.height).toBeLessThanOrEqual(29);
+    }
+    if (geometry.badge && geometry.jobs) {
+      expect(geometry.badge.top).toBeLessThanOrEqual(geometry.jobs.top + 1);
+      expect(geometry.badge.right).toBeGreaterThanOrEqual(geometry.jobs.right - 1);
+    }
+    if (geometry.noteIcon && geometry.noteField && geometry.noteInput) {
+      expect(geometry.noteFieldPadding).toBeGreaterThanOrEqual(30);
+      expect(geometry.noteIcon.right).toBeLessThanOrEqual(geometry.noteInput.left + geometry.noteFieldPadding + 1);
+      expect(geometry.noteIcon.top).toBeGreaterThanOrEqual(geometry.noteField.top);
+      expect(geometry.noteIcon.bottom).toBeLessThanOrEqual(geometry.noteField.bottom);
+    }
+    if (geometry.trigger && geometry.send) {
+      expect(geometry.trigger.width).toBeLessThanOrEqual(105);
+      expect(geometry.trigger.height).toBeCloseTo(30, 0);
+      expect(geometry.send.width).toBeGreaterThanOrEqual(29);
+      expect(geometry.send.width).toBeLessThanOrEqual(33);
+      expect(geometry.trigger.right).toBeLessThanOrEqual(geometry.send.left + 1);
+    }
+    if (geometry.modeRect) {
+      for (const tab of geometry.modeTabs) {
+        expect(tab.left).toBeGreaterThanOrEqual(geometry.modeRect.left - 1);
+        expect(tab.right).toBeLessThanOrEqual(geometry.modeRect.right + 1);
+        expect(tab.top).toBeGreaterThanOrEqual(geometry.modeRect.top - 1);
+        expect(tab.bottom).toBeLessThanOrEqual(geometry.modeRect.bottom + 1);
+      }
+    }
+    for (const action of geometry.titleActions) {
+      expect(action.height).toBeLessThanOrEqual(29);
+    }
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    await page.screenshot({ path: `output/playwright/gloss-controls-${viewport.width}.png` });
+  });
+}
+
+for (const viewport of [
+  { width: 1440, height: 960 },
+  { width: 900, height: 700 },
+  { width: 390, height: 760 },
+]) {
+  test(`gloss prompt controls stay separate at ${viewport.width}x${viewport.height}`, async ({ page }) => {
+    await page.setViewportSize(viewport);
+    await page.goto('/tests/notebook/study-harness.html?theme=gloss&mode=dark');
+    await page.getByRole('button', { name: 'Switch to assistant view' }).click();
+    await expect(page.locator('.prompt-bar')).toBeVisible({ timeout: 30000 });
+
+    const geometry = await page.evaluate(() => {
+      const box = (selector: string) => {
+        const element = document.querySelector<HTMLElement>(selector);
+        if (!element) return null;
+        const rect = element.getBoundingClientRect();
+        if (!rect.width || !rect.height) return null;
+        return { left: rect.left, right: rect.right, width: rect.width, height: rect.height };
+      };
+      return {
+        trigger: box('.prompt-bar__controls .model-picker__trigger'),
+        send: box('.prompt-bar__controls .prompt-bar__send'),
+      };
+    });
+
+    expect(geometry.trigger).not.toBeNull();
+    expect(geometry.send).not.toBeNull();
+    if (geometry.trigger && geometry.send) {
+      expect(geometry.trigger.width).toBeLessThanOrEqual(105);
+      expect(geometry.trigger.height).toBeCloseTo(30, 0);
+      expect(geometry.send.width).toBeGreaterThanOrEqual(29);
+      expect(geometry.send.width).toBeLessThanOrEqual(33);
+      expect(geometry.trigger.right).toBeLessThanOrEqual(geometry.send.left + 1);
+    }
+    await page.screenshot({ path: `output/playwright/assistant-prompt-${viewport.width}.png` });
+  });
+}
+
 for (const mode of ['light', 'dark']) {
   test(`gloss ${mode} text contrast against rendered pixels`, async ({ page }) => {
     test.setTimeout(90000);

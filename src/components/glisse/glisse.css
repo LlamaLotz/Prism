@@ -16,14 +16,20 @@
 
 /* Filled and destructive buttons carry their own fill. Their ink must follow
    the selected accent's computed contrast token, not glisse's white default. */
-[data-glisse-control] .lg-button[data-variant="filled"],
-[data-glisse-control] .lg-button[data-destructive] {
-  color: var(--color-brand-contrast) !important;
+[data-glisse-control] .lg-button[data-variant="filled"] {
+  color: var(--color-brand-contrast, #0f172a) !important;
 }
 
-[data-glisse-control] .lg-button[data-variant="filled"] > svg,
+[data-glisse-control] .lg-button[data-destructive] {
+  color: var(--color-brand-contrast, #fff) !important;
+}
+
+[data-glisse-control] .lg-button[data-variant="filled"] > svg {
+  color: var(--color-brand-contrast, #0f172a);
+}
+
 [data-glisse-control] .lg-button[data-destructive] > svg {
-  color: var(--color-brand-contrast);
+  color: var(--color-brand-contrast, #fff);
 }
 
 /* Large Prism surfaces: native squircle when the engine has it, otherwise a
@@ -56,9 +62,21 @@
   }
 }
 
-/* The adapter roots stay layout-neutral; the control inside owns its size. */
+/* The adapter roots stay layout-neutral; the control inside owns its size,
+   material and forwarded Prism class. */
 .glisse-control-root {
   display: contents;
+}
+
+/* Segmented controls consume glisse's own --lg-tab-width on the real
+   .lg-segmented. Consumers set the variable through a forwarded style; the
+   tabs stay fixed rather than flexing or being measured by a lens hack. */
+[data-glisse-control] .lg-segmented {
+  max-width: 100%;
+  min-width: 0;
+}
+[data-glisse-control] .lg-segmented .lg-tab {
+  flex: 0 0 var(--lg-tab-width);
 }
 
 /* Native fallbacks share the current Prism vocabulary. They are only rendered

@@ -38,6 +38,10 @@
   font-weight: 500;
   cursor: pointer;
 }
+.model-picker__trigger.lg-button {
+  min-width: 0;
+  overflow: hidden;
+}
 .model-picker__trigger:hover {
   background: var(--nb-selection, var(--color-surface-hover));
   border-color: var(--nb-border, var(--color-border));
