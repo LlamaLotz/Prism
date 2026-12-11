@@ -162,6 +162,17 @@
 .document-dialog summary { cursor: pointer; padding: 10px 0; font-weight: 600; }
 .document-dialog ul { padding-left: 20px; list-style: disc; }
 .document-dialog pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 300px; overflow: auto; background: var(--color-base); color: var(--color-text-hi); border: 1px solid var(--color-border); border-radius: 8px; padding: 14px; font-size: 12px; }
+/* Import previews are source-faithful: long lines scroll inside the preview
+   pane in every archetype instead of widening or wrapping the whole dialog. */
+.document-import-review .document-output pre {
+  min-width: 0;
+  max-width: 100%;
+  white-space: pre;
+  overflow-wrap: normal;
+  word-break: normal;
+  overflow-x: auto;
+  overflow-y: auto;
+}
 .document-dialog :is(summary,pre,input,select):focus-visible { outline: 2px solid var(--color-brand-500); outline-offset: 2px; }
 .document-options { margin: 20px 0; padding: 12px 18px; }
 .document-options legend { font-size: 13px; padding: 0 6px; }

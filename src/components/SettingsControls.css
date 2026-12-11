@@ -51,6 +51,17 @@
   min-width: 0;
 }
 
+/* Glisse's label wrapper carries its own 16px inset (with negative margins)
+   for the standalone component. Inside the settings track the fixed tabs
+   already define the width, so that inset makes the wrapper wider than the
+   track and forces a horizontal scroll. Neutralise it for this scoped use. */
+.theme-gloss .settings-page-overlay .settings-segmented .lg-tab-labels {
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  gap: 0;
+}
+
 .theme-gloss .settings-page-overlay .settings-segmented :is(.lg-tab, .lg-tab-copy, [role='tab']) {
   flex: 0 0 var(--lg-tab-width);
   min-width: var(--lg-tab-width);
@@ -267,10 +278,20 @@
 
 @media (max-width: 480px) {
   .settings-page-overlay .settings-segmented--5 {
-    --lg-tab-width: 60px !important;
+    --lg-tab-width: 62px !important;
   }
 
   .settings-page-overlay .settings-segmented--5 :is(.lg-tab, .lg-tab-copy) {
     font-size: 10px;
+  }
+
+  /* Industrial five-tab rows use content-sized buttons; tighten their padding
+     so the row stays inside the settings card instead of scrolling the last
+     tab out of view. */
+  .settings-page-overlay .settings-segmented > button {
+    padding-left: 6px;
+    padding-right: 6px;
+    font-size: 11px;
+    white-space: nowrap;
   }
 }
