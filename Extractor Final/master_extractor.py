@@ -46,11 +46,20 @@ os.environ.setdefault("MKL_NUM_THREADS", "1")
 
 PRISM_ENV_DIR = Path.home() / ".prism" / "env"
 MIN_SUPPORTED_PYTHON = (3, 10)
+# onnxruntime currently publishes no Python 3.15 wheels, which makes
+# faster-whisper uninstallable there. Keep the ceiling on a version the full
+# dependency stack can actually resolve, and let the installer provide 3.12.
+MAX_SUPPORTED_PYTHON = (3, 14)
+# Prefer the version Prism's installer and CI use, then newer and older
+# supported interpreters. This avoids silently selecting a bleeding-edge
+# Python that the native wheels do not cover yet.
+PREFERRED_PYTHON_MINORS = (12, 13, 14, 11, 10)
 
 
 def _is_supported_python_version(version_info):
     """Return whether a Python version can run the ingestion dependencies."""
-    return tuple(version_info[:2]) >= MIN_SUPPORTED_PYTHON
+    version = tuple(version_info[:2])
+    return MIN_SUPPORTED_PYTHON <= version <= MAX_SUPPORTED_PYTHON
 
 
 def _env_python_pip():
@@ -82,35 +91,90 @@ def _is_supported_python(python_bin):
     return version is not None and _is_supported_python_version(version)
 
 
+def _windows_launcher_pythons():
+    """Return interpreters registered with the Windows ``py`` launcher.
+
+    ``py -3`` selects the newest Python, which may be newer than the ingestion
+    stack supports. Ask for each supported minor explicitly instead.
+    """
+    if sys.platform != "win32":
+        return []
+    found = []
+    for minor in PREFERRED_PYTHON_MINORS:
+        try:
+            result = subprocess.run(
+                ["py", f"-3.{minor}", "-c", "import sys; print(sys.executable)"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            break
+        path = result.stdout.strip()
+        if result.returncode == 0 and path:
+            found.append(path)
+    return found
+
+
 def _python_candidates():
     """Return likely Python executable names and paths.
 
     macOS GUI apps do not inherit the shell's PATH, so names such as
     ``python3.12`` are not enough when Prism is launched from Finder or a
     packaged .app. Include the standard Homebrew and python.org locations.
+
+    Windows has two common per-user layouts: the classic
+    ``%LOCALAPPDATA%\\Programs\\Python\\Python3xx`` install and the newer
+    Python install manager's ``%LOCALAPPDATA%\\Python\\pythoncore-3.xx-*``
+    runtime directories. Check both, and never let an unversioned ``python``
+    on PATH outrank a supported interpreter.
     """
     candidates = []
     if _is_supported_python_version(sys.version_info):
         candidates.append(sys.executable)
-    if sys.platform == "darwin":
-        candidates.extend((
-            "/opt/homebrew/bin/python3",
-            "/opt/homebrew/opt/python/bin/python3",
-            "/usr/local/bin/python3",
-            "/usr/local/opt/python/bin/python3",
-        ))
-        for minor in (12, 11, 10, 13):
+
+    if sys.platform == "win32":
+        candidates.extend(_windows_launcher_pythons())
+        local_appdata = os.environ.get("LOCALAPPDATA")
+        program_files = os.environ.get("ProgramFiles")
+        for minor in PREFERRED_PYTHON_MINORS:
+            if local_appdata:
+                candidates.extend((
+                    str(Path(local_appdata) / "Python" / f"pythoncore-3.{minor}-64" / "python.exe"),
+                    str(Path(local_appdata) / "Python" / f"pythoncore-3.{minor}-32" / "python.exe"),
+                    str(Path(local_appdata) / "Programs" / "Python" / f"Python3{minor}" / "python.exe"),
+                ))
+            if program_files:
+                candidates.append(
+                    str(Path(program_files) / f"Python3{minor}" / "python.exe")
+                )
+        candidates.extend(("python.exe", "python3.exe"))
+    elif sys.platform == "darwin":
+        for minor in PREFERRED_PYTHON_MINORS:
             candidates.extend((
-                f"python3.{minor}",
                 f"/opt/homebrew/bin/python3.{minor}",
                 f"/opt/homebrew/opt/python@3.{minor}/bin/python3.{minor}",
                 f"/usr/local/bin/python3.{minor}",
                 f"/usr/local/opt/python@3.{minor}/bin/python3.{minor}",
                 f"/Library/Frameworks/Python.framework/Versions/3.{minor}/bin/python3.{minor}",
+                f"python3.{minor}",
             ))
-    elif sys.platform == "win32":
-        candidates.extend(("python.exe", "python3.exe"))
+        candidates.extend((
+            "/opt/homebrew/bin/python3",
+            "/opt/homebrew/opt/python/bin/python3",
+            "/usr/local/bin/python3",
+            "/usr/local/opt/python/bin/python3",
+            "python3",
+            "python",
+        ))
     else:
+        for minor in PREFERRED_PYTHON_MINORS:
+            candidates.extend((
+                f"python3.{minor}",
+                f"/usr/bin/python3.{minor}",
+                f"/usr/local/bin/python3.{minor}",
+            ))
         candidates.extend(("python3", "python"))
     return candidates
 
@@ -380,11 +444,12 @@ def _relaunch_inside_venv(python_bin):
 
 
 def bootstrap_isolated_environment():
-    """Ensure ~/.prism/env uses Python 3.10+ and run the extractor inside it.
+    """Ensure ~/.prism/env uses a supported Python and run inside it.
 
     Crawl4AI's current releases use the ``X | None`` annotation syntax, which
     Python 3.9 cannot evaluate. Recreate stale venvs created by older Prism
-    releases before importing any third-party package.
+    releases, or by Python versions newer than the dependency stack supports,
+    before importing any third-party package.
     """
     env_python, _env_pip = _env_python_pip()
     env_is_compatible = Path(env_python).exists() and _is_supported_python(env_python)
@@ -397,7 +462,8 @@ def bootstrap_isolated_environment():
             base_python = _find_compatible_base_python()
             if not base_python:
                 raise RuntimeError(
-                    "Prism could not find Python 3.10 or newer. "
+                    "Prism could not find a supported Python (3.10-3.14). "
+                    "Python 3.15 is not yet supported by the ingestion dependencies. "
                     "Install Python 3.12 with Homebrew (brew install python@3.12) "
                     "or from python.org, then try again."
                 )
@@ -410,6 +476,7 @@ def bootstrap_isolated_environment():
 
         target_version = _python_version_of(python_bin) or sys.version_info[:2]
         packages = required_packages(target_version)
+        print(f"[Prism Ingestion] Using Python {target_version[0]}.{target_version[1]} at {python_bin}")
         print("[Prism Ingestion] Installing/upgrading ingestion packages "
               "(first run can take several minutes)...")
         # Use `python -m pip` (not the pip shim) so installs work even if the
@@ -431,8 +498,9 @@ def bootstrap_isolated_environment():
         print(f"[Prism Ingestion ERROR] Failed to set up isolated environment: {e}")
         print(
             "Prism could not prepare its isolated Python environment. "
-            "Install Python 3.12 (on Windows: "
-            "winget install -e --id Python.Python.3.12) and try again.\n"
+            "Install a supported Python (3.12 recommended; 3.10-3.14 supported) "
+            "and try again. On Windows: "
+            "winget install -e --id Python.Python.3.12\n"
         )
         raise SystemExit(1) from e
 

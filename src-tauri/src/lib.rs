@@ -1215,33 +1215,76 @@ fn stop_ingestion_child(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+const MIN_SUPPORTED_PYTHON: (u32, u32) = (3, 10);
+// onnxruntime currently publishes no Python 3.15 wheels, so faster-whisper
+// cannot be installed there. Stop at the newest version the ingest stack can
+// resolve and let the platform installer provide Python 3.12 when needed.
+const MAX_SUPPORTED_PYTHON: (u32, u32) = (3, 14);
+// Prefer the version Prism's installer and CI use, then newer and older
+// supported interpreters.
+const PREFERRED_PYTHON_MINORS: [u32; 5] = [12, 13, 14, 11, 10];
+
+fn python_is_supported(version: (u32, u32)) -> bool {
+    version >= MIN_SUPPORTED_PYTHON && version <= MAX_SUPPORTED_PYTHON
+}
+
+#[cfg(target_os = "windows")]
 fn python_candidates() -> Vec<String> {
-    #[cfg(target_os = "windows")]
-    return vec![
-        "%LOCALAPPDATA%\\Programs\\Python\\Python313\\python.exe".to_string(),
-        "%ProgramFiles%\\Python313\\python.exe".to_string(),
-        "%LOCALAPPDATA%\\Programs\\Python\\Python312\\python.exe".to_string(),
-        "%ProgramFiles%\\Python312\\python.exe".to_string(),
-        "%LOCALAPPDATA%\\Programs\\Python\\Python311\\python.exe".to_string(),
-        "python".to_string(),
-        "py".to_string(),
-        "python3".to_string(),
-    ];
+    let mut candidates = Vec::new();
+    for minor in PREFERRED_PYTHON_MINORS {
+        candidates.push(format!(
+            "%LOCALAPPDATA%\\Python\\pythoncore-3.{minor}-64\\python.exe"
+        ));
+        candidates.push(format!(
+            "%LOCALAPPDATA%\\Python\\pythoncore-3.{minor}-32\\python.exe"
+        ));
+        candidates.push(format!(
+            "%LOCALAPPDATA%\\Programs\\Python\\Python3{minor}\\python.exe"
+        ));
+        candidates.push(format!("%ProgramFiles%\\Python3{minor}\\python.exe"));
+    }
+    candidates.extend(["python.exe".to_string(), "python3.exe".to_string()]);
+    candidates
+}
 
-    #[cfg(target_os = "macos")]
-    return vec![
-        "/opt/homebrew/bin/python3.12".to_string(),
-        "/opt/homebrew/opt/python@3.12/bin/python3.12".to_string(),
-        "/usr/local/bin/python3.12".to_string(),
-        "/usr/local/opt/python@3.12/bin/python3.12".to_string(),
-        "/Library/Frameworks/Python.framework/Versions/3.12/bin/python3.12".to_string(),
-        "python3.12".to_string(),
+#[cfg(target_os = "macos")]
+fn python_candidates() -> Vec<String> {
+    let mut candidates = Vec::new();
+    for minor in PREFERRED_PYTHON_MINORS {
+        candidates.extend([
+            format!("/opt/homebrew/bin/python3.{minor}"),
+            format!("/opt/homebrew/opt/python@3.{minor}/bin/python3.{minor}"),
+            format!("/usr/local/bin/python3.{minor}"),
+            format!("/usr/local/opt/python@3.{minor}/bin/python3.{minor}"),
+            format!(
+                "/Library/Frameworks/Python.framework/Versions/3.{minor}/bin/python3.{minor}"
+            ),
+            format!("python3.{minor}"),
+        ]);
+    }
+    candidates.extend([
+        "/opt/homebrew/bin/python3".to_string(),
+        "/opt/homebrew/opt/python/bin/python3".to_string(),
+        "/usr/local/bin/python3".to_string(),
+        "/usr/local/opt/python/bin/python3".to_string(),
         "python3".to_string(),
         "python".to_string(),
-    ];
+    ]);
+    candidates
+}
 
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    vec!["python3".to_string(), "python".to_string()]
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+fn python_candidates() -> Vec<String> {
+    let mut candidates = Vec::new();
+    for minor in PREFERRED_PYTHON_MINORS {
+        candidates.extend([
+            format!("python3.{minor}"),
+            format!("/usr/bin/python3.{minor}"),
+            format!("/usr/local/bin/python3.{minor}"),
+        ]);
+    }
+    candidates.extend(["python3".to_string(), "python".to_string()]);
+    candidates
 }
 
 fn expand_python_candidate(candidate: &str) -> String {
@@ -1257,17 +1300,10 @@ fn expand_python_candidate(candidate: &str) -> String {
 }
 
 fn python_version(command: &str) -> Option<(u32, u32)> {
-    let mut cmd = std::process::Command::new(command);
-    #[cfg(target_os = "windows")]
-    if command == "py" {
-        cmd.args(["-3", "--version"]);
-    } else {
-        cmd.arg("--version");
-    }
-    #[cfg(not(target_os = "windows"))]
-    cmd.arg("--version");
-
-    let output = cmd.output().ok()?;
+    let output = std::process::Command::new(command)
+        .arg("--version")
+        .output()
+        .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -1283,43 +1319,50 @@ fn python_version(command: &str) -> Option<(u32, u32)> {
     Some(version)
 }
 
+#[cfg(target_os = "windows")]
+fn py_launcher_python(minor: u32) -> Option<String> {
+    let output = std::process::Command::new("py")
+        .arg(format!("-3.{minor}"))
+        .args(["-c", "import sys; print(sys.executable)"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if path.is_empty() {
+        None
+    } else {
+        Some(path)
+    }
+}
+
 fn find_supported_python() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    for minor in PREFERRED_PYTHON_MINORS {
+        if let Some(path) = py_launcher_python(minor) {
+            if python_version(&path).is_some_and(python_is_supported) {
+                return Some(path);
+            }
+        }
+    }
+
     python_candidates().into_iter().find_map(|candidate| {
         let expanded = expand_python_candidate(&candidate);
         match python_version(&expanded) {
-            Some((major, minor)) if (major, minor) >= (3, 10) => Some(expanded),
+            Some(version) if python_is_supported(version) => Some(expanded),
             _ => None,
         }
     })
 }
 
 fn find_python() -> String {
-    #[cfg(target_os = "windows")]
-    if python_version("py").is_some_and(|(major, minor)| (major, minor) >= (3, 10)) {
-        if let Ok(output) = std::process::Command::new("py")
-            .args(["-3", "-c", "import sys; print(sys.executable)"])
-            .output()
-        {
-            let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !path.is_empty() {
-                return path;
-            }
-        }
-    }
-
-    find_supported_python()
-        .or_else(|| {
-            python_candidates().into_iter().find_map(|candidate| {
-                let expanded = expand_python_candidate(&candidate);
-                python_version(&expanded).map(|_| expanded)
-            })
-        })
-        .unwrap_or_else(|| {
-            #[cfg(target_os = "windows")]
-            return "py".to_string();
-            #[cfg(not(target_os = "windows"))]
-            return "python3".to_string();
-        })
+    find_supported_python().unwrap_or_else(|| {
+        #[cfg(target_os = "windows")]
+        return "py".to_string();
+        #[cfg(not(target_os = "windows"))]
+        return "python3".to_string();
+    })
 }
 
 // Interpreter for the isolated ingestion venv (~/.prism/env). The extractor
@@ -1340,7 +1383,7 @@ fn prism_env_python(app: &tauri::AppHandle) -> Option<PathBuf> {
     }
     let candidate = candidate.to_string_lossy().to_string();
     python_version(&candidate)
-        .is_some_and(|(major, minor)| (major, minor) >= (3, 10))
+        .is_some_and(python_is_supported)
         .then(|| PathBuf::from(candidate))
 }
 
@@ -1810,7 +1853,7 @@ fn extractor_env_status_inner(app: &tauri::AppHandle) -> ExtractorEnvStatus {
     if python.is_none() && find_supported_python().is_none() {
         return ExtractorEnvStatus {
             state: "needs_python".into(),
-            detail: "Python 3.10 or newer is required for document extraction.".into(),
+            detail: "Python 3.10-3.14 is required for document extraction (3.15 is not yet supported). Install Python 3.12 and retry.".into(),
             python: None,
         };
     }

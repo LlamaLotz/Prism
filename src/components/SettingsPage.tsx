@@ -1274,9 +1274,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   </div>
                   <div className="text-xs text-slate-500 mb-3">
                     Prism uses a built-in Python extractor. Click{' '}
-                    <strong className="text-slate-300">Run Auto-Installer</strong> to set up FFmpeg, Python
-                    3.12, and the isolated extractor environment. Prism also prepares the environment
-                    automatically on first launch. <code>{'{vault_path}'}</code> is replaced with the
+                    <strong className="text-slate-300">Run Auto-Installer</strong> to set up FFmpeg, a
+                    supported Python (3.12 recommended), and the isolated extractor environment. Prism
+                    also prepares the environment automatically on first launch. <code>{'{vault_path}'}</code> is replaced with the
                     vault path at runtime.
                   </div>
                   <div className="flex items-center justify-between gap-4 mb-1.5">
