@@ -33,24 +33,25 @@
 }
 
 /* Large Prism surfaces: native squircle when the engine has it, otherwise a
-   background-only filter layer. `data-glisse-backdrop` is only set while gloss
-   is active, so industrial/glass never see either path. */
-[data-glisse-backdrop] [data-glisse-surface] {
+   background-only filter layer. Scope to the Gloss theme, not the backdrop
+   marker, because Balanced/Off remove the live backdrop while keeping the
+   surface shape. */
+html.theme-gloss [data-glisse-surface] {
   corner-shape: var(--lg-corner-shape, squircle);
 }
 
-[data-glisse-backdrop] [data-glisse-surface] > .glisse-squircle-bg {
+html.theme-gloss [data-glisse-surface] > .glisse-squircle-bg {
   display: none;
 }
 
 @supports not (corner-shape: squircle) {
-  [data-glisse-backdrop] [data-glisse-surface] {
+  html.theme-gloss [data-glisse-surface] {
     position: relative;
     isolation: isolate;
     background-color: transparent !important;
   }
 
-  [data-glisse-backdrop] [data-glisse-surface] > .glisse-squircle-bg {
+  html.theme-gloss [data-glisse-surface] > .glisse-squircle-bg {
     display: block;
     position: absolute;
     inset: 0;
@@ -325,4 +326,43 @@
   .prism-spinner {
     animation-duration: 1600ms;
   }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Liquid Gloss optical budget                                                */
+/* ------------------------------------------------------------------------- */
+
+/* Balanced: keep the tint, rim and large-panel frost, but stop every button,
+   field and toolbar chip from owning its own composited backdrop. This is the
+   default because it removes the per-control lens/blur cost while preserving
+   the glass hierarchy. */
+html[data-gloss-effects="balanced"].theme-gloss
+  :is(
+    .lg-button,
+    .lg-input,
+    .lg-select,
+    .lg-stepper,
+    .lg-toolbar-group,
+    .lg-toolbar-item,
+    .lg-checkbox,
+    .lg-radio input,
+    .lg-switch-thumb,
+    .lg-slider-thumb,
+    .lg-ahead-thumb
+  ) {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+/* Off: static tint and rims only. Nothing samples the page behind it. */
+html[data-gloss-effects="off"].theme-gloss
+  :is(
+    .lg-glass,
+    .lg-switch-thumb,
+    .lg-slider-thumb,
+    .lg-ahead-thumb,
+    .lg-sidebar-panel.lg-glass::before
+  ) {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
 }

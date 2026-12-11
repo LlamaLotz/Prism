@@ -1627,6 +1627,38 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     </div>
                   )}
 
+                  {/* ---- Gloss Effects ---- */}
+                  {draft.appearance.themeStyle === 'gloss' && (
+                    <div className="py-3.5 border-b border-slate-800/60">
+                      <div className="settings-field-row flex items-center justify-between gap-4">
+                        <div className="min-w-0">
+                          <div className="text-[13px] font-medium text-slate-300">Gloss effects</div>
+                          <div className="text-xs text-slate-500 mt-0.5 leading-relaxed">
+                            Full keeps live refraction on every control. Balanced drops the per-control
+                            lenses and blur while keeping the tinted glass; Off removes decorative blur
+                            entirely for the lightest render.
+                          </div>
+                        </div>
+                        <Segmented
+                          themeStyle={draft.appearance.themeStyle}
+                          ariaLabel="Gloss effects"
+                          options={[
+                            { value: 'full', label: 'Full' },
+                            { value: 'balanced', label: 'Balanced' },
+                            { value: 'off', label: 'Off' },
+                          ]}
+                          value={draft.appearance.glossEffects ?? 'balanced'}
+                          onChange={(v) =>
+                            patchNested('appearance', {
+                              ...draft.appearance,
+                              glossEffects: v as 'full' | 'balanced' | 'off',
+                            })
+                          }
+                        />
+                      </div>
+                    </div>
+                  )}
+
                   {/* ---- Color Scheme Selector ---- */}
                   <div className="py-3.5 border-b border-slate-800/60">
                     <div className="settings-field-row flex items-center justify-between gap-4">

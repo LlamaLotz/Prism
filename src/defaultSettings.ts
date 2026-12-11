@@ -40,6 +40,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     sidebarStatusText: '{time}',
     liquidGlassOpacity: 0.93,
     glassEngine: 'stable',
+    glossEffects: 'balanced',
     backgroundEnvironment: 'none',
   },
   models: {
