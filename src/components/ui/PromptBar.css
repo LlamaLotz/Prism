@@ -155,7 +155,9 @@ html .prompt-bar__controls .lg-button {
   min-height: 30px;
 }
 .prompt-bar__controls .model-picker {
-  max-width: 104px;
+  /* Enough for “Default model” plus the caret at the desktop breakpoint;
+     the narrow media query below still tightens this to 92px. */
+  max-width: 118px;
   min-width: 0;
 }
 .prompt-bar__controls .model-picker > span {
