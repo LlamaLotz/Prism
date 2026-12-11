@@ -30,6 +30,7 @@ const themeStyle =
     ? requestedTheme
     : ('gloss' as const);
 const mode = query.get('mode') === 'light' ? 'light' : 'dark';
+const contract = query.has('contract');
 
 document.documentElement.className = `theme-${themeStyle} mode-${mode}`;
 applyAccentColor(query.get('accent') ?? '#38BDF8');
@@ -58,10 +59,11 @@ function Harness() {
           <PrismButton id="destructive-button" variant="destructive">
             Delete
           </PrismButton>
-          <PrismButton id="glass-button">Glass action</PrismButton>
-          <PrismSwitch aria-label="Gloss switch" defaultChecked />
+          <PrismButton id="glass-button" className="contract-button">Glass action</PrismButton>
+          <PrismSwitch aria-label="Gloss switch" defaultChecked className="contract-switch" />
           <PrismSegmented
             aria-label="Segment choice"
+            className="contract-segmented"
             items={[
               { value: 'alpha', label: 'Alpha' },
               { value: 'beta', label: 'Beta' },
@@ -70,6 +72,7 @@ function Harness() {
           />
           <PrismSelect
             aria-label="Select choice"
+            className="contract-select"
             items={[
               { value: 'one', label: 'One' },
               { value: 'two', label: 'Two' },
@@ -78,34 +81,37 @@ function Harness() {
           />
           <PrismRadioGroup
             aria-label="Radio choice"
+            className="contract-radio"
             items={[
               { value: 'a', label: 'A' },
               { value: 'b', label: 'B' },
             ]}
             defaultValue="a"
           />
-          <PrismSlider aria-label="Slider" defaultValue={40} />
-          <PrismStepper aria-label="Stepper" defaultValue={2} />
-          <PrismInput aria-label="Input" defaultValue="Text" />
-          <PrismSearchField aria-label="Search" />
+          <PrismSlider aria-label="Slider" defaultValue={40} className="contract-slider" />
+          <PrismStepper aria-label="Stepper" defaultValue={2} className="contract-stepper" />
+          <PrismInput aria-label="Input" defaultValue="Text" className="contract-input" />
+          <PrismSearchField aria-label="Search" className="contract-search" />
           <PrismMenu
             aria-label="Actions menu"
+            className="contract-menu"
             items={[
               { label: 'Rename', onSelect: () => undefined },
               'separator',
               { label: 'Delete', destructive: true, onSelect: () => undefined },
             ]}
           />
-          <PrismModal title="Modal title">
+          <PrismModal title="Modal title" className="contract-modal" defaultOpen={contract}>
             <p>Modal body</p>
           </PrismModal>
           <PrismToolbar
             aria-label="Toolbar"
+            className="contract-toolbar"
             items={[[{ label: 'Bold', pressed: true }], 'spacer']}
           />
-          <PrismProgress value={40} />
-          <PrismSpinner size="md" />
-          <PrismGlass className="harness-glass">Glass content</PrismGlass>
+          <PrismProgress value={40} className="contract-progress" />
+          <PrismSpinner size="md" className="contract-spinner" />
+          <PrismGlass className="harness-glass contract-glass">Glass content</PrismGlass>
         </section>
       </div>
     </GlisseTheme>

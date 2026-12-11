@@ -1232,6 +1232,29 @@ button.titlebar-menu-dropdown:hover {
 .theme-gloss .titlebar-window-control {
   border-radius: inherit !important;
 }
+/* The forwarded Prism classes land on .lg-button. Re-assert one compact
+   capsule per titlebar action so Glisse's base height/padding cannot stack a
+   second chrome or make adjacent controls touch. */
+.liquid-gloss-header .titlebar-action.lg-button {
+  width: 28px;
+  min-width: 28px;
+  height: 28px;
+  min-height: 28px;
+  padding: 6px;
+}
+.liquid-gloss-header .titlebar-toggle.lg-button {
+  height: 28px;
+  min-height: 28px;
+  padding: 4px 8px;
+  gap: 4px;
+}
+.liquid-gloss-header .titlebar-window-control.lg-button {
+  width: 44px;
+  min-width: 44px;
+  height: 100%;
+  min-height: 0;
+  padding: 0;
+}
 .theme-gloss .titlebar-window-control:hover,
 .theme-gloss .titlebar-action:hover {
   border: none !important;

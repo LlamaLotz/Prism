@@ -76,17 +76,30 @@ html .study-workspace .notebook-library .notebook-search {
   align-items: center;
   gap: 8px;
   flex: 1;
+  min-width: 0;
   max-width: 420px;
   color: var(--nb-secondary);
 }
-html .study-workspace .notebook-library .notebook-search input {
+/* The native fallback keeps its single bordered input. The Glisse field owns
+   its own icon and rim, so it only needs to fill the label slot. */
+html .study-workspace .notebook-library .notebook-search > input,
+html .study-workspace .notebook-library .notebook-search .prism-search-field {
   width: 100%;
   color: var(--nb-text);
   background: var(--nb-card);
   border: 1px solid var(--nb-border);
   border-radius: var(--nb-radius-sm) !important;
 }
-html .study-workspace .notebook-library .notebook-search input::placeholder {
+html .study-workspace .notebook-library .notebook-search > [data-glisse-control] {
+  flex: 1;
+  min-width: 0;
+}
+html .study-workspace .notebook-library .notebook-search .lg-input {
+  width: 100%;
+  max-width: none;
+}
+html .study-workspace .notebook-library .notebook-search > input::placeholder,
+html .study-workspace .notebook-library .notebook-search .prism-search-field::placeholder {
   color: var(--nb-secondary);
   opacity: 1;
 }

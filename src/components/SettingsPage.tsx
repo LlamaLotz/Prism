@@ -692,6 +692,8 @@ const Segmented: React.FC<{
   ariaLabel?: string;
 }> = ({ options, value, onChange, themeStyle = 'industrial', ariaLabel }) => {
   if (isGlossTheme(themeStyle)) {
+    const tabWidth =
+      options.length >= 5 ? '92px' : options.length === 2 ? '104px' : '76px';
     return (
       <PrismSegmented
         items={options}
@@ -699,7 +701,8 @@ const Segmented: React.FC<{
         onValueChange={onChange}
         size="sm"
         aria-label={ariaLabel}
-        className="settings-segmented"
+        className={`settings-segmented settings-segmented--${options.length}`}
+        style={{ '--lg-tab-width': tabWidth } as React.CSSProperties}
       />
     );
   }
@@ -1544,7 +1547,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 <div className="rounded-xl border border-slate-800 bg-slate-900/40 p-5">
                   {/* ---- Style Archetype Selector ---- */}
                   <div className="py-3.5 border-b border-slate-800/60">
-                    <div className="flex items-start justify-between gap-4">
+                    <div className="settings-archetype-row flex items-start justify-between gap-4">
                       <div className="min-w-0">
                         <div className="text-[13px] font-medium text-slate-300">Style Archetype</div>
                         <div className="text-xs text-slate-500 mt-0.5 leading-relaxed">
@@ -1597,7 +1600,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   {/* ---- Glass Engine (Liquid Gloss only) ---- */}
                   {draft.appearance.themeStyle === 'gloss' && (
                     <div className="py-3.5 border-b border-slate-800/60">
-                      <div className="flex items-center justify-between gap-4">
+                      <div className="settings-field-row flex items-center justify-between gap-4">
                         <div className="min-w-0">
                           <div className="text-[13px] font-medium text-slate-300">Glass engine</div>
                           <div className="text-xs text-slate-500 mt-0.5 leading-relaxed">
@@ -1626,7 +1629,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
                   {/* ---- Color Scheme Selector ---- */}
                   <div className="py-3.5 border-b border-slate-800/60">
-                    <div className="flex items-center justify-between gap-4">
+                    <div className="settings-field-row flex items-center justify-between gap-4">
                       <div className="min-w-0">
                         <div className="text-[13px] font-medium text-slate-300">Color Scheme</div>
                         <div className="text-xs text-slate-500 mt-0.5 leading-relaxed">

@@ -114,6 +114,29 @@
   padding: 4px 12px;
   border-radius: calc(var(--nb-radius-sm) * 0.75);
 }
+/* Gloss mode group: the forwarded class lands on .lg-segmented. Keep the
+   three fixed tabs compact and inside the toolbar control track. */
+.editor-actions .editor-mode-segmented {
+  --lg-tab-width: 48px;
+  --lg-tab-height: 26px;
+  flex: 0 0 auto;
+}
+.editor-actions .editor-mode-segmented :is(.lg-tab, .lg-tab-copy) {
+  width: var(--lg-tab-width);
+  min-width: var(--lg-tab-width);
+  height: var(--lg-tab-height);
+  min-height: var(--lg-tab-height);
+  padding: 0;
+  border: 0;
+  background: none;
+  font-size: 11px;
+  line-height: 1;
+  white-space: nowrap;
+}
+.editor-actions .editor-mode-segmented .lg-tab-text {
+  display: block;
+  white-space: nowrap;
+}
 /* Suppress the app-wide brand glow inside the note toolbar: hover/focus here
    are flat tints + focus ring only, per the minimal archetype. The global
    rule uses !important, so this override must match it. */
@@ -991,22 +1014,22 @@ html .pdf-reader .pdf-comment-dot { border-radius: 50% !important; }
 
 /* Keep control fill and ink together despite global theme button rules.
    The annotation excerpt heading is document content, not a control. */
-html body :is(.pdf-reader, .editor-mode-group, .linkhub-tabs) button:not(.pdf-annotation-heading) {
+html body :is(.pdf-reader, .editor-mode-group, .linkhub-tabs) button:not(.pdf-annotation-heading):not([data-glisse-control] *) {
   /* Switching ink and fill atomically avoids unreadable mid-transition colors. */
   transition-property: border-color, box-shadow, transform;
   color: var(--nb-text) !important;
   background: var(--nb-card) !important;
 }
-html body :is(.pdf-reader, .editor-mode-group, .linkhub-tabs) button:not(.pdf-annotation-heading):is([aria-pressed="true"], [aria-selected="true"]) {
+html body :is(.pdf-reader, .editor-mode-group, .linkhub-tabs) button:not(.pdf-annotation-heading):not([data-glisse-control] *):is([aria-pressed="true"], [aria-selected="true"]) {
   color: var(--nb-selected-ink) !important;
   background: var(--nb-selected-bg) !important;
   border-color: var(--nb-selected-border) !important;
 }
-html body :is(.pdf-reader, .editor-mode-group, .linkhub-tabs) button:not(.pdf-annotation-heading):hover:not(:disabled):not([aria-pressed="true"]):not([aria-selected="true"]) {
+html body :is(.pdf-reader, .editor-mode-group, .linkhub-tabs) button:not(.pdf-annotation-heading):not([data-glisse-control] *):hover:not(:disabled):not([aria-pressed="true"]):not([aria-selected="true"]) {
   background: var(--nb-hover-bg) !important;
   border-color: var(--nb-focus);
 }
-html body :is(.pdf-reader, .editor-mode-group, .linkhub-tabs) button:not(.pdf-annotation-heading):disabled {
+html body :is(.pdf-reader, .editor-mode-group, .linkhub-tabs) button:not(.pdf-annotation-heading):not([data-glisse-control] *):disabled {
   color: var(--nb-secondary) !important;
   opacity: .6;
   cursor: not-allowed;

@@ -7,6 +7,7 @@ import {
   type HTMLAttributes,
   type InputHTMLAttributes,
   type ReactNode,
+  type SelectHTMLAttributes,
 } from 'react';
 import {
   Button as GlisseButton,
@@ -30,13 +31,14 @@ import {
 } from 'glisse';
 import { useGlisseTheme } from './GlisseTheme';
 
-const controlRoot = (adapter: string, active: boolean, className = '') => ({
-  ...(active ? { 'data-glisse-control': '', 'data-glisse-adapter': adapter } : {}),
-  className: `glisse-control-root ${className}`.trim(),
+const controlRoot = (adapter: string) => ({
+  'data-glisse-control': '',
+  'data-glisse-adapter': adapter,
+  className: 'glisse-control-root',
 });
 
 const destructiveInk: CSSProperties = {
-  color: 'var(--color-brand-contrast)',
+  color: 'var(--color-brand-contrast, #0f172a)',
 };
 
 /** True only when the active Prism appearance is Liquid Gloss. */
@@ -60,13 +62,14 @@ export const PrismButton = ({
   tint,
   size,
   className = '',
+  style,
   children,
   ...rest
 }: PrismButtonProps) => {
   const active = useGloss();
   if (active) {
     return (
-      <div {...controlRoot('button', true, className)}>
+      <div {...controlRoot('button')}>
         <GlisseButton
           variant={variant === 'glass' ? 'glass' : 'filled'}
           destructive={variant === 'destructive'}
@@ -74,7 +77,8 @@ export const PrismButton = ({
           loading={loading}
           tint={tint}
           size={size}
-          style={variant === 'glass' ? undefined : destructiveInk}
+          className={className}
+          style={{ ...(variant === 'glass' ? undefined : destructiveInk), ...style }}
           {...rest}
         >
           {children}
@@ -88,6 +92,7 @@ export const PrismButton = ({
       {...(rest as ButtonHTMLAttributes<HTMLButtonElement>)}
       type={rest.type ?? 'button'}
       className={`prism-button prism-button--${variant} ${className}`.trim()}
+      style={style}
       disabled={rest.disabled}
     >
       {icon}
@@ -101,14 +106,11 @@ export const PrismButton = ({
 /* Switch                                                                     */
 /* ------------------------------------------------------------------------- */
 
-export interface PrismSwitchProps {
+export interface PrismSwitchProps
+  extends Omit<ButtonHTMLAttributes<HTMLButtonElement>, 'onChange' | 'role' | 'type' | 'value'> {
   checked?: boolean;
   defaultChecked?: boolean;
   onCheckedChange?: (checked: boolean) => void;
-  disabled?: boolean;
-  className?: string;
-  id?: string;
-  'aria-label'?: string;
 }
 
 export const PrismSwitch = ({
@@ -117,8 +119,10 @@ export const PrismSwitch = ({
   onCheckedChange,
   disabled,
   className = '',
+  style,
   id,
   'aria-label': ariaLabel = 'Toggle',
+  ...rest
 }: PrismSwitchProps) => {
   const active = useGloss();
   const [inner, setInner] = useState(defaultChecked);
@@ -130,7 +134,7 @@ export const PrismSwitch = ({
 
   if (active) {
     return (
-      <div {...controlRoot('switch', true, className)}>
+      <div {...controlRoot('switch')}>
         <GlisseSwitch
           id={id}
           checked={checked}
@@ -138,6 +142,9 @@ export const PrismSwitch = ({
           onCheckedChange={onCheckedChange}
           disabled={disabled}
           aria-label={ariaLabel}
+          className={className}
+          style={style}
+          {...rest}
         />
       </div>
     );
@@ -145,6 +152,7 @@ export const PrismSwitch = ({
 
   return (
     <button
+      {...rest}
       id={id}
       type="button"
       role="switch"
@@ -152,6 +160,7 @@ export const PrismSwitch = ({
       aria-label={ariaLabel}
       disabled={disabled}
       className={`switch-track prism-switch ${className}`.trim()}
+      style={style}
       onClick={() => set(!on)}
     >
       <span className="switch-thumb" aria-hidden="true" />
@@ -168,14 +177,13 @@ export interface PrismSegmentedItem {
   label: ReactNode;
 }
 
-export interface PrismSegmentedProps {
+export interface PrismSegmentedProps
+  extends Omit<HTMLAttributes<HTMLDivElement>, 'defaultValue' | 'onChange'> {
   items: PrismSegmentedItem[];
   value?: string | null;
   defaultValue?: string | null;
   onValueChange?: (value: string) => void;
   size?: 'sm' | 'md' | 'lg';
-  className?: string;
-  'aria-label'?: string;
 }
 
 export const PrismSegmented = ({
@@ -185,7 +193,9 @@ export const PrismSegmented = ({
   onValueChange,
   size,
   className = '',
+  style,
   'aria-label': ariaLabel = 'Options',
+  ...rest
 }: PrismSegmentedProps) => {
   const active = useGloss();
   const [inner, setInner] = useState(defaultValue ?? items[0]?.value ?? null);
@@ -197,7 +207,7 @@ export const PrismSegmented = ({
 
   if (active) {
     return (
-      <div {...controlRoot('segmented', true, className)}>
+      <div {...controlRoot('segmented')}>
         <GlisseSegmented
           items={items}
           value={value}
@@ -205,6 +215,9 @@ export const PrismSegmented = ({
           onValueChange={onValueChange}
           size={size}
           aria-label={ariaLabel}
+          className={className}
+          style={style}
+          {...rest}
         />
       </div>
     );
@@ -212,9 +225,11 @@ export const PrismSegmented = ({
 
   return (
     <div
+      {...rest}
       role="tablist"
       aria-label={ariaLabel}
       className={`seg-control prism-segmented ${className}`.trim()}
+      style={style}
     >
       {items.map((item) => (
         <button
@@ -242,15 +257,13 @@ export interface PrismSelectItem {
   disabled?: boolean;
 }
 
-export interface PrismSelectProps {
+export interface PrismSelectProps
+  extends Omit<SelectHTMLAttributes<HTMLSelectElement>, 'value' | 'defaultValue' | 'onChange' | 'multiple' | 'size'> {
   items: PrismSelectItem[];
   value?: string;
   defaultValue?: string;
   onValueChange?: (value: string) => void;
-  disabled?: boolean;
   size?: 'sm' | 'md' | 'lg';
-  className?: string;
-  'aria-label'?: string;
 }
 
 export const PrismSelect = ({
@@ -261,12 +274,14 @@ export const PrismSelect = ({
   disabled,
   size,
   className = '',
+  style,
   'aria-label': ariaLabel,
+  ...rest
 }: PrismSelectProps) => {
   const active = useGloss();
   if (active) {
     return (
-      <div {...controlRoot('select', true, className)}>
+      <div {...controlRoot('select')}>
         <GlisseSelect
           items={items}
           value={value}
@@ -275,6 +290,9 @@ export const PrismSelect = ({
           disabled={disabled}
           size={size}
           aria-label={ariaLabel}
+          className={className}
+          style={style}
+          {...rest}
         />
       </div>
     );
@@ -282,8 +300,10 @@ export const PrismSelect = ({
 
   return (
     <select
+      {...rest}
       aria-label={ariaLabel}
       className={`prism-select ${className}`.trim()}
+      style={style}
       value={value}
       defaultValue={defaultValue}
       disabled={disabled}
@@ -308,7 +328,8 @@ export interface PrismRadioItem {
   disabled?: boolean;
 }
 
-export interface PrismRadioGroupProps {
+export interface PrismRadioGroupProps
+  extends Omit<HTMLAttributes<HTMLDivElement>, 'defaultValue' | 'onChange'> {
   items: PrismRadioItem[];
   value?: string | null;
   defaultValue?: string | null;
@@ -316,8 +337,6 @@ export interface PrismRadioGroupProps {
   name?: string;
   disabled?: boolean;
   orientation?: 'vertical' | 'horizontal';
-  className?: string;
-  'aria-label'?: string;
 }
 
 export const PrismRadioGroup = ({
@@ -329,7 +348,9 @@ export const PrismRadioGroup = ({
   disabled,
   orientation = 'vertical',
   className = '',
+  style,
   'aria-label': ariaLabel = 'Options',
+  ...rest
 }: PrismRadioGroupProps) => {
   const active = useGloss();
   const [inner, setInner] = useState(defaultValue ?? null);
@@ -341,7 +362,7 @@ export const PrismRadioGroup = ({
 
   if (active) {
     return (
-      <div {...controlRoot('radio-group', true, className)}>
+      <div {...controlRoot('radio-group')}>
         <GlisseRadioGroup
           items={items}
           value={value}
@@ -351,6 +372,9 @@ export const PrismRadioGroup = ({
           disabled={disabled}
           orientation={orientation}
           aria-label={ariaLabel}
+          className={className}
+          style={style}
+          {...rest}
         />
       </div>
     );
@@ -358,9 +382,11 @@ export const PrismRadioGroup = ({
 
   return (
     <div
+      {...rest}
       role="radiogroup"
       aria-label={ariaLabel}
       className={`prism-radio-group prism-radio-group--${orientation} ${className}`.trim()}
+      style={style}
     >
       {items.map((item) => (
         <label key={item.value} className="prism-radio">
@@ -383,16 +409,14 @@ export const PrismRadioGroup = ({
 /* Slider                                                                     */
 /* ------------------------------------------------------------------------- */
 
-export interface PrismSliderProps {
+export interface PrismSliderProps
+  extends Omit<InputHTMLAttributes<HTMLInputElement>, 'type' | 'value' | 'defaultValue' | 'onChange' | 'min' | 'max' | 'step'> {
   value?: number;
   defaultValue?: number;
   onValueChange?: (value: number) => void;
   min?: number;
   max?: number;
   step?: number;
-  disabled?: boolean;
-  className?: string;
-  'aria-label'?: string;
 }
 
 export const PrismSlider = ({
@@ -404,7 +428,9 @@ export const PrismSlider = ({
   step = 1,
   disabled,
   className = '',
+  style,
   'aria-label': ariaLabel = 'Slider',
+  ...rest
 }: PrismSliderProps) => {
   const active = useGloss();
   const [inner, setInner] = useState(defaultValue);
@@ -416,7 +442,7 @@ export const PrismSlider = ({
 
   if (active) {
     return (
-      <div {...controlRoot('slider', true, className)}>
+      <div {...controlRoot('slider')}>
         <GlisseSlider
           value={value}
           defaultValue={defaultValue}
@@ -426,6 +452,9 @@ export const PrismSlider = ({
           step={step}
           disabled={disabled}
           aria-label={ariaLabel}
+          className={className}
+          style={style}
+          {...rest}
         />
       </div>
     );
@@ -433,9 +462,11 @@ export const PrismSlider = ({
 
   return (
     <input
+      {...rest}
       type="range"
       aria-label={ariaLabel}
       className={`prism-slider ${className}`.trim()}
+      style={style}
       value={current}
       min={min}
       max={max}
@@ -450,7 +481,8 @@ export const PrismSlider = ({
 /* Stepper                                                                    */
 /* ------------------------------------------------------------------------- */
 
-export interface PrismStepperProps {
+export interface PrismStepperProps
+  extends Omit<HTMLAttributes<HTMLDivElement>, 'defaultValue' | 'onChange'> {
   value?: number;
   defaultValue?: number;
   onValueChange?: (value: number) => void;
@@ -459,8 +491,6 @@ export interface PrismStepperProps {
   step?: number;
   disabled?: boolean;
   size?: 'sm' | 'md' | 'lg';
-  className?: string;
-  'aria-label'?: string;
 }
 
 export const PrismStepper = ({
@@ -473,7 +503,9 @@ export const PrismStepper = ({
   disabled,
   size,
   className = '',
+  style,
   'aria-label': ariaLabel = 'Value',
+  ...rest
 }: PrismStepperProps) => {
   const active = useGloss();
   const [inner, setInner] = useState(defaultValue);
@@ -486,7 +518,7 @@ export const PrismStepper = ({
 
   if (active) {
     return (
-      <div {...controlRoot('stepper', true, className)}>
+      <div {...controlRoot('stepper')}>
         <GlisseStepper
           value={value}
           defaultValue={defaultValue}
@@ -497,13 +529,22 @@ export const PrismStepper = ({
           disabled={disabled}
           size={size}
           aria-label={ariaLabel}
+          className={className}
+          style={style}
+          {...rest}
         />
       </div>
     );
   }
 
   return (
-    <div className={`prism-stepper ${className}`.trim()} role="group" aria-label={ariaLabel}>
+    <div
+      {...rest}
+      className={`prism-stepper ${className}`.trim()}
+      style={style}
+      role="group"
+      aria-label={ariaLabel}
+    >
       <button type="button" disabled={disabled || (min !== undefined && current <= min)} onClick={() => set(current - step)} aria-label="Decrease">
         −
       </button>
@@ -519,15 +560,12 @@ export const PrismStepper = ({
 /* Input / SearchField                                                        */
 /* ------------------------------------------------------------------------- */
 
-export interface PrismInputProps {
+export interface PrismInputProps
+  extends Omit<InputHTMLAttributes<HTMLInputElement>, 'value' | 'defaultValue' | 'onChange' | 'size' | 'type'> {
   value?: string;
   defaultValue?: string;
   onValueChange?: (value: string) => void;
-  placeholder?: string;
-  disabled?: boolean;
   size?: 'sm' | 'md' | 'lg';
-  className?: string;
-  'aria-label'?: string;
 }
 
 export const PrismInput = ({
@@ -538,12 +576,14 @@ export const PrismInput = ({
   disabled,
   size,
   className = '',
+  style,
   'aria-label': ariaLabel,
+  ...rest
 }: PrismInputProps) => {
   const active = useGloss();
   if (active) {
     return (
-      <div {...controlRoot('input', true, className)}>
+      <div {...controlRoot('input')}>
         <GlisseInput
           value={value}
           defaultValue={defaultValue}
@@ -552,6 +592,9 @@ export const PrismInput = ({
           disabled={disabled}
           size={size}
           aria-label={ariaLabel}
+          className={className}
+          style={style}
+          {...rest}
         />
       </div>
     );
@@ -559,9 +602,11 @@ export const PrismInput = ({
 
   return (
     <input
+      {...rest}
       type="text"
       aria-label={ariaLabel}
       className={`prism-input ${className}`.trim()}
+      style={style}
       value={value}
       defaultValue={defaultValue}
       placeholder={placeholder}
@@ -577,20 +622,31 @@ export interface PrismSearchFieldProps extends Omit<PrismInputProps, 'placeholde
 
 export const PrismSearchField = ({
   placeholder = 'Search',
+  className = '',
+  style,
+  value,
+  defaultValue,
+  onValueChange,
+  disabled,
+  size,
+  'aria-label': ariaLabel,
   ...rest
 }: PrismSearchFieldProps) => {
   const active = useGloss();
   if (active) {
     return (
-      <div {...controlRoot('search-field', true, rest.className)}>
+      <div {...controlRoot('search-field')}>
         <GlisseSearchField
-          value={rest.value}
-          defaultValue={rest.defaultValue}
-          onValueChange={rest.onValueChange}
+          value={value}
+          defaultValue={defaultValue}
+          onValueChange={onValueChange}
           placeholder={placeholder}
-          disabled={rest.disabled}
-          size={rest.size}
-          aria-label={rest['aria-label']}
+          disabled={disabled}
+          size={size}
+          aria-label={ariaLabel}
+          className={className}
+          style={style}
+          {...rest}
         />
       </div>
     );
@@ -598,14 +654,16 @@ export const PrismSearchField = ({
 
   return (
     <input
+      {...rest}
       type="search"
-      aria-label={rest['aria-label']}
-      className={`prism-search-field ${rest.className ?? ''}`.trim()}
-      value={rest.value}
-      defaultValue={rest.defaultValue}
+      aria-label={ariaLabel}
+      className={`prism-search-field ${className}`.trim()}
+      style={style}
+      value={value}
+      defaultValue={defaultValue}
       placeholder={placeholder}
-      disabled={rest.disabled}
-      onChange={(event) => rest.onValueChange?.(event.currentTarget.value)}
+      disabled={disabled}
+      onChange={(event) => onValueChange?.(event.currentTarget.value)}
     />
   );
 };
@@ -614,30 +672,43 @@ export const PrismSearchField = ({
 /* Menu                                                                       */
 /* ------------------------------------------------------------------------- */
 
-export interface PrismMenuProps {
+export interface PrismMenuProps extends Omit<HTMLAttributes<HTMLDivElement>, 'children'> {
   items: MenuEntry[];
   'aria-label': string;
   align?: 'start' | 'end';
-  className?: string;
 }
 
 const isSeparator = (entry: MenuEntry): entry is 'separator' => entry === 'separator';
 
-export const PrismMenu = ({ items, 'aria-label': ariaLabel, align = 'end', className = '' }: PrismMenuProps) => {
+export const PrismMenu = ({
+  items,
+  'aria-label': ariaLabel,
+  align = 'end',
+  className = '',
+  style,
+  ...rest
+}: PrismMenuProps) => {
   const active = useGloss();
   const [open, setOpen] = useState(false);
   const menuId = useId();
 
   if (active) {
     return (
-      <div {...controlRoot('menu', true, className)}>
-        <GlisseMenu items={items} aria-label={ariaLabel} align={align} />
+      <div {...controlRoot('menu')}>
+        <GlisseMenu
+          items={items}
+          aria-label={ariaLabel}
+          align={align}
+          className={className}
+          style={style}
+          {...rest}
+        />
       </div>
     );
   }
 
   return (
-    <div className={`prism-menu ${className}`.trim()}>
+    <div {...rest} className={`prism-menu ${className}`.trim()} style={style}>
       <button
         type="button"
         className="prism-menu-trigger"
@@ -681,14 +752,12 @@ export const PrismMenu = ({ items, 'aria-label': ariaLabel, align = 'end', class
 /* Modal                                                                      */
 /* ------------------------------------------------------------------------- */
 
-export interface PrismModalProps {
+export interface PrismModalProps extends Omit<HTMLAttributes<HTMLDialogElement>, 'title'> {
   open?: boolean;
   defaultOpen?: boolean;
   onOpenChange?: (open: boolean) => void;
   title?: ReactNode;
-  children?: ReactNode;
   footer?: ReactNode;
-  className?: string;
   dismissible?: boolean;
 }
 
@@ -700,7 +769,9 @@ export const PrismModal = ({
   children,
   footer,
   className = '',
+  style,
   dismissible = true,
+  ...rest
 }: PrismModalProps) => {
   const active = useGloss();
   const [inner, setInner] = useState(defaultOpen);
@@ -721,7 +792,7 @@ export const PrismModal = ({
 
   if (active) {
     return (
-      <div {...controlRoot('modal', true, className)}>
+      <div {...controlRoot('modal')}>
         <GlisseModal
           open={open}
           defaultOpen={defaultOpen}
@@ -729,6 +800,9 @@ export const PrismModal = ({
           title={title}
           footer={footer}
           dismissible={dismissible}
+          className={className}
+          style={style}
+          {...rest}
         >
           {children}
         </GlisseModal>
@@ -752,9 +826,8 @@ export const PrismModal = ({
 /* Toolbar                                                                    */
 /* ------------------------------------------------------------------------- */
 
-export interface PrismToolbarProps {
+export interface PrismToolbarProps extends Omit<HTMLAttributes<HTMLDivElement>, 'children'> {
   items: ToolbarEntry[];
-  className?: string;
   'aria-label'?: string;
 }
 
@@ -788,18 +861,36 @@ const toolbarButton = (item: Extract<ToolbarEntry, unknown[]>[number], index: nu
   );
 };
 
-export const PrismToolbar = ({ items, className = '', 'aria-label': ariaLabel = 'Toolbar' }: PrismToolbarProps) => {
+export const PrismToolbar = ({
+  items,
+  className = '',
+  style,
+  'aria-label': ariaLabel = 'Toolbar',
+  ...rest
+}: PrismToolbarProps) => {
   const active = useGloss();
   if (active) {
     return (
-      <div {...controlRoot('toolbar', true, className)}>
-        <GlisseToolbar items={items} aria-label={ariaLabel} />
+      <div {...controlRoot('toolbar')}>
+        <GlisseToolbar
+          items={items}
+          aria-label={ariaLabel}
+          className={className}
+          style={style}
+          {...rest}
+        />
       </div>
     );
   }
 
   return (
-    <div role="toolbar" aria-label={ariaLabel} className={`prism-toolbar ${className}`.trim()}>
+    <div
+      {...rest}
+      role="toolbar"
+      aria-label={ariaLabel}
+      className={`prism-toolbar ${className}`.trim()}
+      style={style}
+    >
       {items.map((entry, index) =>
         entry === 'spacer' ? (
           <span key={`spacer-${index}`} className="prism-toolbar-spacer" />
@@ -830,8 +921,8 @@ export const PrismProgress = ({ value, max = 100, className = '', ...rest }: Pri
   const active = useGloss();
   if (active) {
     return (
-      <div {...controlRoot('progress', true, className)}>
-        <GlisseProgress value={value} max={max} {...rest} />
+      <div {...controlRoot('progress')}>
+        <GlisseProgress value={value} max={max} className={className} {...rest} />
       </div>
     );
   }
@@ -850,22 +941,29 @@ export const PrismProgress = ({ value, max = 100, className = '', ...rest }: Pri
   );
 };
 
-export interface PrismSpinnerProps {
+export interface PrismSpinnerProps extends Omit<HTMLAttributes<HTMLSpanElement>, 'children'> {
   size?: 'sm' | 'md' | 'lg';
-  className?: string;
 }
 
-export const PrismSpinner = ({ size, className = '' }: PrismSpinnerProps) => {
+export const PrismSpinner = ({ size, className = '', style, ...rest }: PrismSpinnerProps) => {
   const active = useGloss();
   if (active) {
     return (
-      <div {...controlRoot('spinner', true, className)}>
-        <GlisseSpinner size={size} />
+      <div {...controlRoot('spinner')}>
+        <GlisseSpinner size={size} className={className} style={style} {...rest} />
       </div>
     );
   }
 
-  return <span className={`prism-spinner prism-spinner--${size ?? 'md'} ${className}`.trim()} role="status" aria-label="Loading" />;
+  return (
+    <span
+      {...rest}
+      className={`prism-spinner prism-spinner--${size ?? 'md'} ${className}`.trim()}
+      style={style}
+      role="status"
+      aria-label="Loading"
+    />
+  );
 };
 
 /* ------------------------------------------------------------------------- */
@@ -889,12 +987,13 @@ export const PrismGlass = ({
   const active = useGloss();
   if (active) {
     return (
-      <div {...controlRoot('glass', true, className)}>
+      <div {...controlRoot('glass')}>
         <GlisseGlass
           variant={variant}
           interactive={interactive}
           tint={tint}
           data-glisse-surface=""
+          className={className}
           {...rest}
         >
           {children}
