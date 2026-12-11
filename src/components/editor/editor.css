@@ -1238,8 +1238,8 @@ html body .pdf-reader .pdf-annotation-heading:active:not(:disabled) {
 /* Find doubles as the close control: while open it takes the user's accent so
    the open state is visible without a second close button in the result row.
    The extra state hooks keep the accent fill through the app-wide hover rule. */
-html body .pdf-reader .pdf-find-toggle[aria-expanded="true"],
-html body .pdf-reader .pdf-find-toggle[aria-expanded="true"]:hover:not(:disabled):not([aria-pressed="true"]):not([aria-selected="true"]) {
+html body .pdf-reader .pdf-header button.pdf-find-toggle[aria-expanded="true"],
+html body .pdf-reader .pdf-header button.pdf-find-toggle[aria-expanded="true"]:hover:not(:disabled):not([aria-pressed="true"]):not([aria-selected="true"]) {
   color: var(--nb-selected-ink) !important;
   background: var(--nb-selected-bg) !important;
   border-color: var(--nb-selected-border) !important;
@@ -2020,9 +2020,9 @@ html body .pdf-reader .pdf-save-group .pdf-save-button[data-state="failed"]:hove
   outline-offset: -2px;
 }
 
-@media (max-width: 700px) {
-  /* Narrow windows cannot fit a side flyout. Expand the submenu inline and
-     let the root Tools menu own the scroll instead. */
+@media (max-width: 900px) {
+  /* Narrow windows cannot fit a side flyout without crossing the sidebar.
+     Expand the submenu inline and let the root Tools menu own the scroll. */
   .editor-menu-tree { overflow-y: auto; }
   .editor-submenu {
     position: static;

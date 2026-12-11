@@ -112,6 +112,7 @@ export function NoteLink({
   const { targetTitle, blockId, alias } = parseWikiLinkTarget(raw);
   const note = resolveNote(context.notes, targetTitle, context.notePath);
   const [open, setOpen] = useState(false);
+  const [focusRequest, setFocusRequest] = useState(0);
   const suppressFocus = useRef(false);
   const dismiss = () => {
     clearTimeout(timer.current);
@@ -138,6 +139,12 @@ export function NoteLink({
     timer.current = setTimeout(() => setOpen(false), 180);
   };
   useEffect(() => () => clearTimeout(timer.current), []);
+  // Focus after the portal commits: a requestAnimationFrame can run before
+  // React has mounted the popup under load, leaving focus on the trigger.
+  useEffect(() => {
+    if (!focusRequest) return;
+    popup.current?.querySelector("button")?.focus();
+  }, [focusRequest]);
   const { text, error } = useExcerpt(
     note,
     context.activePath ?? context.notePath,
@@ -172,9 +179,7 @@ export function NoteLink({
         ) {
           e.preventDefault();
           show();
-          requestAnimationFrame(() =>
-            popup.current?.querySelector("button")?.focus(),
-          );
+          setFocusRequest((request) => request + 1);
         }
         if (e.key === "Escape") {
           e.preventDefault();
