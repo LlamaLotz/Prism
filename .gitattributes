@@ -1,0 +1,2 @@
+# Fixtures and shipped documents: never apply CRLF conversion.
+*.pdf binary

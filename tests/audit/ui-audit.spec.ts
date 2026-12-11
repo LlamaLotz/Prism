@@ -181,7 +181,10 @@ for (const theme of THEMES) {
 
       // Source details path.
       await page.setViewportSize({ width: 1440, height: 900 });
-      await page.getByRole('button', { name: 'Close import review' }).click();
+      // The compact review keeps the job open and uses Cancel import as its
+      // dismissal; the old header close control no longer exists.
+      await page.getByRole('button', { name: 'Cancel import', exact: true }).click();
+      await expect(page.getByRole('dialog', { name: 'Review document import' })).toHaveCount(0);
       await page.getByRole('button', { name: 'Sources', exact: true }).click();
       const sources = page.getByRole('dialog', { name: 'Original document sources' });
       await expect(sources).toBeVisible();

@@ -3,6 +3,12 @@ const url='/tests/notebook/study-harness.html?library';
 for(const theme of ['industrial','gloss'])for(const mode of ['light','dark'])test(`library geometry and contrast ${theme} ${mode}`,async({page})=>{
  await page.goto(`${url}&theme=${theme}&mode=${mode}`);
  await expect(page.getByRole('heading',{name:'Notebooks',exact:true})).toBeVisible();
+ if(theme==='gloss'){
+   await expect(page.locator('.notebook-search > svg')).toHaveCount(0);
+   await expect(page.locator('.notebook-search .lg-input')).toBeVisible();
+ }else{
+   await expect(page.locator('.notebook-search > svg')).toHaveCount(1);
+ }
  await page.screenshot({path:`output/playwright/library-${theme}-${mode}.png`});
  const covers=page.getByRole('group',{name:'Notebook covers'});await covers.focus();await covers.press('ArrowRight');
  await expect(page.locator('.notebook-library__caption h2')).toHaveText('Research notebook 1');
@@ -12,6 +18,22 @@ for(const theme of ['industrial','gloss'])for(const mode of ['light','dark'])tes
  await covers.press('Enter');await expect(page.getByRole('button',{name:'Back to notebooks'})).toBeVisible();await page.getByRole('button',{name:'Back to notebooks'}).click();await expect(page.locator('.notebook-library__caption h2')).toHaveText('Research notebook 1');
  await page.getByRole('button',{name:'Grid',exact:true}).click();await page.getByLabel('Search notebooks').fill('அறத்துப்பால்');await expect(page.locator('.notebook-cover:visible')).toHaveCount(1);await page.locator('.notebook-cover:visible').click();await expect(page.getByLabel('Collection',{exact:true})).toHaveValue('book2');
  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
+});
+for(const viewport of [{width:1440,height:960},{width:900,height:700},{width:390,height:760}])test(`library search has one icon and border at ${viewport.width}x${viewport.height}`,async({page})=>{
+ await page.setViewportSize(viewport);
+ await page.goto(`${url}&theme=gloss&mode=dark`);
+ await expect(page.getByRole('heading',{name:'Notebooks',exact:true})).toBeVisible();
+ await expect(page.locator('.notebook-search > svg')).toHaveCount(0);
+ const search=page.locator('.notebook-search .lg-input');
+ await expect(search).toBeVisible();
+ const geometry=await search.evaluate(el=>{const box=el.getBoundingClientRect();const input=el.querySelector('input')!.getBoundingClientRect();const style=getComputedStyle(el);return{width:box.width,inputWidth:input.width,borderTopWidth:style.borderTopWidth,boxShadow:style.boxShadow};});
+ expect(geometry.width).toBeGreaterThan(0);
+ expect(geometry.inputWidth).toBeGreaterThan(0);
+ expect(geometry.inputWidth).toBeLessThanOrEqual(geometry.width+1);
+ expect(geometry.borderTopWidth).toBe('0px');
+ expect(geometry.boxShadow).not.toBe('none');
+ expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
+ await page.screenshot({path:`output/playwright/library-search-${viewport.width}.png`});
 });
 test('navigation retains a flipped card, quiz answers, and unsaved edits',async({page})=>{
  await page.goto(url);await page.getByRole('button',{name:'Open notebook',exact:true}).click();await page.getByRole('button',{name:/Thirukkural Structure/}).click();await page.getByRole('button',{name:'Show answer',exact:true}).click();await page.getByRole('button',{name:'Tools',exact:true}).click();await page.getByRole('button',{name:/Learning check/}).click();await page.getByRole('radio').first().check();await page.getByRole('button',{name:'Back to notebooks'}).click();await page.getByRole('button',{name:'Open notebook',exact:true}).click();await expect(page.getByRole('radio').first()).toBeChecked();await page.getByRole('button',{name:'Tools',exact:true}).click();await page.getByRole('button',{name:/Thirukkural Structure/}).click();await expect(page.getByRole('group',{name:'Show question'})).toBeVisible();

@@ -3,9 +3,14 @@ import re
 from pathlib import Path
 
 # --- Functions being tested (copied from master_extractor.py) ---
+MIN_SUPPORTED_PYTHON = (3, 10)
+MAX_SUPPORTED_PYTHON = (3, 14)
+
+
 def _is_supported_python_version(version_info):
     """Return whether a Python version can run the ingestion dependencies."""
-    return tuple(version_info[:2]) >= (3, 10)
+    version = tuple(version_info[:2])
+    return MIN_SUPPORTED_PYTHON <= version <= MAX_SUPPORTED_PYTHON
 
 
 def _mac_python_paths():
@@ -123,6 +128,11 @@ print("Testing Python version compatibility...")
 assert _is_supported_python_version((3, 9)) is False
 assert _is_supported_python_version((3, 10)) is True
 assert _is_supported_python_version((3, 12)) is True
+assert _is_supported_python_version((3, 13)) is True
+assert _is_supported_python_version((3, 14)) is True
+assert _is_supported_python_version((3, 15)) is False
+assert "MAX_SUPPORTED_PYTHON = (3, 14)" in _extractor_source
+assert "pythoncore-3." in _extractor_source
 
 print("Testing macOS GUI Python paths...")
 assert "/opt/homebrew/bin/python3.12" in _mac_python_paths()

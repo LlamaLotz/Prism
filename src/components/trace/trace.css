@@ -9,7 +9,6 @@
   overflow: hidden;
   pointer-events: none;
   color: var(--color-text-hi);
-  background: color-mix(in srgb, var(--color-base) 26%, transparent);
   --trace-accent: var(--color-brand-400);
   --trace-accent-strong: var(--color-brand-500);
   --trace-pending: #fbbf24;
@@ -19,10 +18,6 @@
    without relying on the viewport width (the split pane is much narrower). */
 .graph-canvas {
   container-type: inline-size;
-}
-
-.mode-light .trace-layer {
-  background: color-mix(in srgb, var(--color-base) 18%, transparent);
 }
 
 .graph-trace-trigger {
@@ -73,8 +68,7 @@
 }
 
 .trace-layer--3d {
-  background:
-    linear-gradient(180deg, transparent 0%, color-mix(in srgb, var(--color-base) 8%, transparent) 100%);
+  background: none;
 }
 
 .trace-layer__svg {
@@ -818,5 +812,64 @@
   .trace-node-halo,
   .links line.trace-selected-path {
     animation: none;
+  }
+}
+
+/* Real-link trace flow ---------------------------------------------------
+   These lines are duplicates of the real graph links that are part of the
+   retrieval path. They sit above the static link and below the nodes, so the
+   traveling dash reads as energy moving through the existing connection. */
+.trace-flows {
+  pointer-events: none;
+}
+
+.trace-flow {
+  fill: none;
+  stroke: var(--color-brand-400);
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-dasharray: 7 9;
+  opacity: 0.92;
+  pointer-events: none;
+  animation: trace-flow-dash 900ms linear infinite;
+}
+
+.trace-flow.is-visited:not(.is-selected) {
+  stroke: color-mix(in srgb, var(--color-brand-400) 72%, var(--color-text-muted));
+}
+
+.trace-flow.is-selected {
+  stroke: var(--color-brand-500);
+  stroke-width: 2.8;
+}
+
+.trace-flow.is-pending {
+  stroke: var(--trace-pending);
+  stroke-width: 2.2;
+}
+
+/* Everything outside the trace recedes; trace marks keep full visibility. */
+.graph-container g[data-node-id].trace-dim {
+  opacity: 0.16 !important;
+}
+
+.links line.trace-dim {
+  opacity: 0.1 !important;
+}
+
+@keyframes trace-flow-dash {
+  to {
+    stroke-dashoffset: -32;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .trace-flow {
+    animation: none;
+    stroke-dasharray: none;
+  }
+  .graph-container g[data-node-id].trace-dim,
+  .links line.trace-dim {
+    transition: none;
   }
 }

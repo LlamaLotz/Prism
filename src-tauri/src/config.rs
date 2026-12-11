@@ -60,6 +60,10 @@ pub struct AppearanceConfig {
     pub sidebar_status_text: String,
     /// Opacity of Liquid Gloss glass surfaces.
     pub liquid_glass_opacity: f64,
+    /// Glass renderer for Liquid Gloss: stable CSS or the optical engine.
+    pub glass_engine: String,
+    /// Liquid Gloss optical budget: full, balanced, or off.
+    pub gloss_effects: String,
     /// Viewport-level background environment.
     pub background_environment: String,
 }
@@ -166,6 +170,8 @@ impl Default for AppearanceConfig {
             app_icon: String::new(),
             sidebar_status_text: "{time}".to_string(),
             liquid_glass_opacity: 0.93,
+            glass_engine: "stable".to_string(),
+            gloss_effects: "balanced".to_string(),
             background_environment: "none".to_string(),
         }
     }
@@ -481,6 +487,8 @@ mod tests {
         assert!(json.contains("\"appIcon\""));
         assert!(json.contains("\"sidebarStatusText\""));
         assert!(json.contains("\"liquidGlassOpacity\""));
+        assert!(json.contains("\"glassEngine\""));
+        assert!(json.contains("\"glossEffects\""));
         assert!(json.contains("\"backgroundEnvironment\""));
 
         let back: RuntimeConfig = serde_json::from_str(&json).unwrap();
@@ -488,6 +496,8 @@ mod tests {
         assert_eq!(back.appearance.default_graph_mode, "2d");
         assert_eq!(back.appearance.accent_color, "#38BDF8");
         assert_eq!(back.appearance.app_icon, "");
+        assert_eq!(back.appearance.glass_engine, "stable");
+        assert_eq!(back.appearance.gloss_effects, "balanced");
         assert!((back.linking.similarity_threshold - 0.70).abs() < 1e-6);
         assert_eq!(back.linking.embedding_threads, 1);
         assert_eq!(back.system.version_retention_days, 0);

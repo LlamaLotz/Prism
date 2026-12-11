@@ -1,8 +1,9 @@
-name: Test branch build
+name: Test branch dev release
 
-# Full desktop build for the integration branch. This mirrors the ONNX
-# staging in release.yml but never publishes: installers are uploaded as
-# workflow artifacts so a test build can be downloaded and exercised.
+# Full desktop build for the integration branch. Frontend validation and the
+# native ingestor contracts run first; installers are uploaded as artifacts
+# and published as a Dev prerelease tagged dev-v<version>.<run>.
+# This mirrors the ONNX staging in release.yml.
 #
 # Keep the ONNX setup steps in sync with release.yml.
 
@@ -19,8 +20,50 @@ permissions:
   contents: read
 
 jobs:
+  # Do not spend macOS/Windows build minutes until the integration branch
+  # passes the same frontend and ingestor contracts used on pull requests.
+  validate:
+    name: Frontend validation
+    uses: ./.github/workflows/frontend.yml
+  ingest:
+    name: Native ingestor contracts
+    uses: ./.github/workflows/ingest.yml
+  version:
+    name: Dev version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Compute next patch version
+        id: version
+        shell: python
+        run: |
+          import json
+          import os
+          import re
+          import subprocess
+
+          tags = subprocess.check_output(
+              ["git", "tag", "--list", "v*", "--sort=-version:refname"],
+              text=True,
+          ).splitlines()
+          latest = tags[0] if tags else f"v{json.loads(open('package.json').read())['version']}"
+          match = re.fullmatch(r"v([0-9]+)\.([0-9]+)\.([0-9]+)", latest)
+          if not match:
+              raise SystemExit(f"Latest tag '{latest}' is not a stable semantic version")
+
+          major, minor, patch = (int(value) for value in match.groups())
+          version = f"{major}.{minor}.{patch + 1}"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"version={version}\n")
+              output.write(f"tag=dev-v{version}.{os.environ['GITHUB_RUN_NUMBER']}\n")
   build:
     name: Build (${{ matrix.platform }})
+    needs: [validate, ingest, version]
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -54,6 +97,36 @@ jobs:
 
       - name: Install Frontend Dependencies
         run: npm ci
+
+      - name: Sync version across manifests
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          echo "Syncing all manifests to dev version: $VERSION"
+          CURRENT="$(node -p "require('./package.json').version")"
+          if [ "$CURRENT" != "$VERSION" ]; then
+            npm version "$VERSION" --no-git-tag-version
+          else
+            echo "package.json already at $VERSION — skipping npm version"
+          fi
+          node -e '
+            const fs = require("fs");
+            const v = process.env.VERSION;
+
+            const tauriPath = "src-tauri/tauri.conf.json";
+            const tauri = JSON.parse(fs.readFileSync(tauriPath, "utf8"));
+            tauri.version = v;
+            fs.writeFileSync(tauriPath, JSON.stringify(tauri, null, 2) + "\n");
+
+            const cargoPath = "src-tauri/Cargo.toml";
+            const cargo = fs.readFileSync(cargoPath, "utf8");
+            const next = cargo.replace(/^version = .*$/m, "version = \"" + v + "\"");
+            fs.writeFileSync(cargoPath, next);
+          '
+          node -p "require('./package.json').version"
+          node -p "JSON.parse(require('fs').readFileSync('src-tauri/tauri.conf.json','utf8')).version"
+          grep -E '^version =' src-tauri/Cargo.toml
 
       - uses: actions/setup-python@v5
         with:
@@ -195,3 +268,49 @@ jobs:
             src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
           if-no-files-found: warn
           retention-days: 7
+
+  publish:
+    name: Publish dev release
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download installers
+        uses: actions/download-artifact@v4
+        with:
+          pattern: prism-test-*
+          merge-multiple: true
+          path: dev-release
+
+      - name: Create Dev prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.version.outputs.tag }}
+          VERSION: ${{ needs.version.outputs.version }}
+        shell: bash
+        run: |
+          mapfile -t files < <(find dev-release -type f)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo 'No installers were produced; refusing to publish an empty release.' >&2
+            exit 1
+          fi
+          notes="Development build from commit \`$GITHUB_SHA\` on the \`test\` branch.
+
+          This is an unsigned development build; it is not a stable release.
+          Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          # A re-run keeps the same run number, so refresh the existing release
+          # instead of failing on a duplicate tag.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${files[@]}" --clobber
+            gh release edit "$TAG" \
+              --title "Prism Dev v$VERSION" \
+              --prerelease \
+              --notes "$notes"
+          else
+            gh release create "$TAG" "${files[@]}" \
+              --title "Prism Dev v$VERSION" \
+              --prerelease \
+              --notes "$notes"
+          fi

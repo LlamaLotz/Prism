@@ -1,0 +1,64 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Prism Glisse fixture</title>
+    <style>
+      html,
+      body,
+      #root {
+        min-height: 100%;
+      }
+      body {
+        margin: 0;
+        background: #0b0c10;
+      }
+      .harness-stage {
+        min-height: 100vh;
+        padding: 24px;
+        box-sizing: border-box;
+        display: grid;
+        gap: 18px;
+        align-content: start;
+      }
+      .harness-surface {
+        position: relative;
+        min-height: 150px;
+        padding: 22px;
+        box-sizing: border-box;
+        border-radius: 28px;
+        background: var(--color-panel);
+        color: var(--color-text-body);
+      }
+      .harness-surface h1 {
+        margin: 0 0 8px;
+        font-size: 20px;
+      }
+      .harness-neighbor {
+        min-height: 52px;
+        padding: 14px;
+        border-radius: 12px;
+        background: #202127;
+        color: #e4e4e7;
+      }
+      .harness-controls {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 12px;
+        padding: 16px;
+        border-radius: 18px;
+        background: rgba(255, 255, 255, 0.03);
+      }
+      .harness-glass {
+        padding: 12px;
+        min-width: 180px;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="./harness.tsx"></script>
+  </body>
+</html>

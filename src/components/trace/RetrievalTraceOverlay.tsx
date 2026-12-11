@@ -1,7 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, RotateCcw, Route, SkipForward, X } from 'lucide-react';
 import { useTrace } from './TraceProvider';
-import { TRACE_PHASES } from '../../services/retrievalTrace';
 import type { TraceEdgeState, TraceNodeState } from '../../services/retrievalTrace';
 import type { TraceOverlayNode } from '../../services/traceGlow';
 import './trace.css';
@@ -245,11 +243,6 @@ export function RetrievalTraceOverlay({
     return parent ? { px: parent.x, py: parent.y, scale: 1 } : null;
   };
 
-  const clearAndRestore = () => {
-    // TraceProvider returns focus to the control that started the trace.
-    trace.clear();
-  };
-
   return (
     <div className={`trace-layer trace-layer--${mode}`} data-trace-layer={mode}>
       <svg
@@ -363,78 +356,6 @@ export function RetrievalTraceOverlay({
           <text className="trace-beacon__title" y="-21" textAnchor="middle">{truncate(trace.queryTitle, 34)}</text>
         </g>
       </svg>
-
-      <div className="trace-hud" role="group" aria-label="Retrieval trace">
-        <div className="trace-hud__head">
-          <span className="trace-hud__eyebrow">
-            <Route size={13} aria-hidden="true" />
-            Retrieval trace
-          </span>
-          <span className="trace-hud__phase">{trace.phaseLabel}</span>
-          <button
-            type="button"
-            className="trace-hud__icon-button"
-            aria-label="Clear retrieval trace"
-            title="Clear trace"
-            onClick={clearAndRestore}
-          >
-            <X size={14} aria-hidden="true" />
-          </button>
-        </div>
-
-        <p className="trace-hud__summary">
-          {trace.error ? trace.error : trace.summary || 'Starting retrieval'}
-          {trace.done && !trace.error && <Check size={12} aria-hidden="true" className="trace-hud__done" />}
-        </p>
-
-        <div className="trace-hud__progress" aria-hidden="true">
-          <span style={{ width: `${Math.round(trace.progress * 100)}%` }} />
-        </div>
-
-        <div className="trace-hud__steps" aria-hidden="true">
-          {TRACE_PHASES.map((phase, index) => (
-            <span
-              key={phase}
-              className={[
-                'trace-hud__step',
-                index < trace.phaseIndex ? 'is-done' : '',
-                index === trace.phaseIndex ? 'is-current' : '',
-              ].filter(Boolean).join(' ')}
-            />
-          ))}
-        </div>
-
-        <div className="trace-hud__meta">
-          {(['lexical', 'semantic', 'graph', 'pruned'] as const).map((key) => {
-            const value = trace.counts[key];
-            if (value === undefined) return null;
-            return (
-              <span key={key} className="trace-hud__count">
-                <b>{value}</b> {key}
-              </span>
-            );
-          })}
-          <span className="trace-hud__selected">
-            <b>{trace.selected.size}</b> selected
-          </span>
-        </div>
-
-        <div className="trace-hud__actions">
-          {trace.playing && (
-            <button type="button" className="trace-hud__button" onClick={trace.skip}>
-              <SkipForward size={13} aria-hidden="true" />
-              Skip
-            </button>
-          )}
-          <button type="button" className="trace-hud__button" onClick={trace.replay}>
-            <RotateCcw size={13} aria-hidden="true" />
-            Replay
-          </button>
-          <button type="button" className="trace-hud__button trace-hud__button--quiet" onClick={clearAndRestore}>
-            Clear
-          </button>
-        </div>
-      </div>
     </div>
   );
 }

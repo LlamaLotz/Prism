@@ -955,28 +955,33 @@ for (const theme of ["industrial", "gloss"])
         }
       }
 
-      for (const menu of [".editor-format", ".editor-overflow"]) {
-        await editor.locator(`${menu} > summary`).click();
-        const surface = editor.locator(`${menu} > div`);
-        await expect(surface).toBeVisible();
-        const menuBounds = await surface.boundingBox();
-        const editorBounds = await editor.boundingBox();
-        expect(menuBounds!.x).toBeGreaterThanOrEqual(editorBounds!.x);
-        expect(menuBounds!.x + menuBounds!.width).toBeLessThanOrEqual(720);
-        expect(menuBounds!.y + menuBounds!.height).toBeLessThanOrEqual(900);
-        expect(await surface.evaluate(el => parseFloat(getComputedStyle(el).borderTopLeftRadius))).toBe(radius);
-        expect(await surface.evaluate(el => getComputedStyle(el).backgroundColor)).toMatch(/^rgb\(/);
-        await expect(surface.getByText(/Move to folder/i)).toHaveCount(0);
-        if (menu === ".editor-overflow") {
-          await page.screenshot({ path: `/tmp/prism-tools-${theme}-${mode}.png` });
-          await surface.getByRole("button", { name: "Tools", exact: true }).click();
-          expect(await surface.locator('.editor-menu').evaluate(el => parseFloat(getComputedStyle(el).borderTopLeftRadius))).toBe(radius);
-          await surface.getByRole("button", { name: "Tools", exact: true }).click();
-        }
-        await editor.locator(`${menu} > summary`).click();
-      }
       await editor.locator('.cm-content').fill('Evidence evidence EVIDENCE');
-      await editor.getByRole('button', { name: 'Find', exact: true }).click();
+      const toolsTrigger = editor.getByRole('button', { name: 'Tools', exact: true });
+      await toolsTrigger.click();
+      const toolsSurface = page.getByRole('menu', { name: 'Tools' });
+      await expect(toolsSurface).toBeVisible();
+      const menuBounds = await toolsSurface.boundingBox();
+      const editorBounds = await editor.boundingBox();
+      expect(menuBounds!.x).toBeGreaterThanOrEqual(editorBounds!.x);
+      expect(menuBounds!.x + menuBounds!.width).toBeLessThanOrEqual(720);
+      expect(menuBounds!.y + menuBounds!.height).toBeLessThanOrEqual(900);
+      const toolsRadius = await toolsSurface.evaluate(el => parseFloat(getComputedStyle(el).borderTopLeftRadius));
+      if (theme === 'industrial') expect(toolsRadius).toBe(0);
+      else expect(toolsRadius).toBeGreaterThan(8);
+      if (theme === 'industrial') {
+        expect(await toolsSurface.evaluate(el => getComputedStyle(el).backgroundColor)).toMatch(/^rgb\(/);
+      } else {
+        expect(await toolsSurface.evaluate(el =>
+          [el, ...el.querySelectorAll('*')].some(node => {
+            const bg = getComputedStyle(node).backgroundColor;
+            return bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent';
+          })
+        )).toBe(true);
+      }
+      await expect(toolsSurface.getByText(/Move to folder/i)).toHaveCount(0);
+      await page.screenshot({ path: `/tmp/prism-tools-${theme}-${mode}.png` });
+      await toolsSurface.getByRole('button', { name: 'Find & export', exact: true }).click();
+      await page.getByRole('menu', { name: 'Find & export' }).getByRole('button', { name: 'Find in note', exact: true }).click();
       const find = editor.getByRole('search', { name: 'Find in note' });
       const query = find.getByRole('textbox', { name: 'Find in note' });
       await query.fill('evidence');
@@ -1004,8 +1009,12 @@ for (const theme of ["industrial", "gloss"])
       await page.screenshot({ path: `/tmp/prism-find-${theme}-${mode}.png` });
       await query.press('Escape');
       await expect(find).toHaveCount(0);
-      await page.getByRole("button", { name: "Source", exact: true }).click();
-      await page.getByRole("button", { name: "Live", exact: true }).click();
+      const sourceMode = editor.getByRole('radio', { name: 'Source', exact: true })
+        .or(editor.getByRole('button', { name: 'Source', exact: true }));
+      const liveMode = editor.getByRole('radio', { name: 'Live', exact: true })
+        .or(editor.getByRole('button', { name: 'Live', exact: true }));
+      await sourceMode.click();
+      await liveMode.click();
       const reader = await openReader(page);
       expect(await reader.evaluate(el => getComputedStyle(el).backgroundColor)).toMatch(/^rgb\(/);
       // At narrow widths the header wraps, but the visible top row must stay

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Columns3, Maximize2, Minimize2, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
+import { PrismButton } from '../glisse';
 
 export type StudyPane = 'sources' | 'chat' | 'tools';
 const panes: StudyPane[] = ['sources', 'chat', 'tools'];
@@ -24,7 +25,7 @@ export function StudyPanels({ vaultPath, active, onActive, revealRevision, sourc
   const [expanded, setExpanded] = useState<StudyPane | null>(null);
   const [width, setWidth] = useState(0);
   const root = useRef<HTMLDivElement>(null);
-  const buttons = useRef<Partial<Record<StudyPane, HTMLButtonElement | null>>>({});
+  const buttons = useRef<Partial<Record<StudyPane, HTMLSpanElement | null>>>({});
   const narrow = width > 0 && width < 960;
   useEffect(() => {
     const observer = new ResizeObserver(entries => setWidth(entries[0].contentRect.width));
@@ -45,18 +46,18 @@ export function StudyPanels({ vaultPath, active, onActive, revealRevision, sourc
   };
   const content = { sources, chat, tools };
   return <div ref={root} className="study-layout" data-narrow={narrow}>
-    <nav className="study-area-tabs" aria-label="Notebook areas" hidden={!narrow}>{panes.map(p => <button key={p} aria-pressed={active === p} onClick={() => onActive(p)}>{labels[p]}</button>)}</nav>
-    <div className="study-panes" onKeyDown={event => { if (event.key === 'Escape' && expanded && !(event.target as HTMLElement).closest('dialog')) { const previous = expanded; setExpanded(null); buttons.current[previous]?.focus(); } }}>
+    <nav className="study-area-tabs" aria-label="Notebook areas" hidden={!narrow}>{panes.map(p => <PrismButton key={p} aria-pressed={active === p} onClick={() => onActive(p)}>{labels[p]}</PrismButton>)}</nav>
+    <div className="study-panes" onKeyDown={event => { if (event.key === 'Escape' && expanded && !(event.target as HTMLElement).closest('dialog')) { const previous = expanded; setExpanded(null); buttons.current[previous]?.querySelector<HTMLButtonElement>('button')?.focus(); } }}>
       {panes.map(p => {
         const collapsed = layout.collapsed.includes(p);
         const hidden = narrow ? active !== p : !!expanded && expanded !== p;
         const next = visible[visible.indexOf(p) + 1];
         return <div key={p} className="study-panel-group" hidden={hidden} style={{ flex: collapsed && !narrow && !expanded ? '0 0 44px' : `${layout.widths[panes.indexOf(p)]} 1 0`, minWidth: narrow || expanded || collapsed ? 0 : minimum[p] }}>
           <section className="study-panel" data-panel={p} data-collapsed={collapsed && !narrow && !expanded} aria-label={labels[p]}>
-            <button className="study-panel-rail" aria-label={`Expand ${labels[p]}`} onClick={() => { setLayout(l => ({ ...l, collapsed: l.collapsed.filter(v => v !== p) })); requestAnimationFrame(() => buttons.current[p]?.focus()); }}><PanelLeftOpen size={17}/><span>{labels[p]}</span></button>
+            <PrismButton className="study-panel-rail" aria-label={`Expand ${labels[p]}`} onClick={() => { setLayout(l => ({ ...l, collapsed: l.collapsed.filter(v => v !== p) })); requestAnimationFrame(() => buttons.current[p]?.querySelector<HTMLButtonElement>('button')?.focus()); }} icon={<PanelLeftOpen size={17}/>}><span>{labels[p]}</span></PrismButton>
             <header className="study-panel-header"><h2>{labels[p]}</h2><div className="study-panel-actions">
-              {!narrow && <><button ref={el => { buttons.current[p] = el; }} aria-label={`${expanded === p ? 'Restore' : 'Maximize'} ${labels[p]}`} title={`${expanded === p ? 'Restore' : 'Maximize'} ${labels[p]}`} onClick={() => setExpanded(v => v === p ? null : p)}>{expanded === p ? <Minimize2 size={16}/> : <Maximize2 size={16}/>}</button>
-              <button aria-label={`Collapse ${labels[p]}`} title={`Collapse ${labels[p]}`} disabled={visible.length === 1 || !!expanded} onClick={() => { setLayout(l => ({ ...l, collapsed: [...l.collapsed, p] })); requestAnimationFrame(() => root.current?.querySelector<HTMLButtonElement>(`[data-panel="${p}"] .study-panel-rail`)?.focus()); }}><PanelLeftClose size={16}/></button></>}
+              {!narrow && <><span ref={el => { buttons.current[p] = el; }}><PrismButton aria-label={`${expanded === p ? 'Restore' : 'Maximize'} ${labels[p]}`} title={`${expanded === p ? 'Restore' : 'Maximize'} ${labels[p]}`} onClick={() => setExpanded(v => v === p ? null : p)} icon={expanded === p ? <Minimize2 size={16}/> : <Maximize2 size={16}/>} /></span>
+              <PrismButton aria-label={`Collapse ${labels[p]}`} title={`Collapse ${labels[p]}`} disabled={visible.length === 1 || !!expanded} onClick={() => { setLayout(l => ({ ...l, collapsed: [...l.collapsed, p] })); requestAnimationFrame(() => root.current?.querySelector<HTMLButtonElement>(`[data-panel="${p}"] .study-panel-rail button, [data-panel="${p}"] button.study-panel-rail`)?.focus()); }} icon={<PanelLeftClose size={16}/>} /></>}
             </div></header>
             <div className="study-panel-content">{content[p]}</div>
           </section>
@@ -68,6 +69,6 @@ export function StudyPanels({ vaultPath, active, onActive, revealRevision, sourc
         </div>;
       })}
     </div>
-    {layout.collapsed.length > 0 && !narrow && <button className="study-reset-layout" onClick={() => { setExpanded(null); setLayout(defaults); }}><Columns3 size={13}/> Reset layout</button>}
+    {layout.collapsed.length > 0 && !narrow && <PrismButton className="study-reset-layout" onClick={() => { setExpanded(null); setLayout(defaults); }} icon={<Columns3 size={13}/>}>Reset layout</PrismButton>}
   </div>;
 }

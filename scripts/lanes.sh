@@ -35,6 +35,7 @@ FRONTEND_BRANCH="feature/agent-frontend"
 BACKEND_BRANCH="feature/agent-backend"
 TEST_BRANCH="test"
 TEST_WT=""
+NODE_LOCK_STAMP="node_modules/.prism-dev-lock"
 
 DRY_RUN=false
 NO_PUSH=false
@@ -122,6 +123,31 @@ verify_lane() {
   ( cd "$dir" && eval "$cmd" )
 }
 
+node_modules_current() {
+  local wt=$1 want have
+  [[ -f "$wt/package-lock.json" ]] || return 1
+  want=$(git -C "$wt" hash-object package-lock.json)
+  have=$(cat "$wt/$NODE_LOCK_STAMP" 2>/dev/null || true)
+  [[ -d "$wt/node_modules" && $have == "$want" ]]
+}
+
+# Lane merges can add dependencies without updating the main worktree's
+# install. Verifying with stale node_modules produces misleading errors such
+# as "Cannot find module 'glisse'" cascading into implicit-any failures.
+ensure_node_modules() {
+  local wt=$1 want
+  [[ -f "$wt/package-lock.json" ]] || return 0
+  node_modules_current "$wt" && return 0
+  want=$(git -C "$wt" hash-object package-lock.json)
+  if $DRY_RUN; then
+    printf '  [dry-run] (cd %s && npm ci)\n' "$wt"
+    return 0
+  fi
+  say "Frontend dependencies in $wt are stale; running npm ci"
+  ( cd "$wt" && npm ci ) || die "npm ci failed in $wt"
+  printf '%s\n' "$want" > "$wt/$NODE_LOCK_STAMP"
+}
+
 # Verify the merged result in the main worktree (it has node_modules/target).
 verify_merged() {
   local cmd
@@ -135,6 +161,7 @@ verify_merged() {
     printf '  [dry-run] (cd %s && %s)\n' "$MAIN_WT" "$cmd"
     return 0
   fi
+  ensure_node_modules "$MAIN_WT"
   ( cd "$MAIN_WT" && eval "$cmd" )
 }
 
@@ -229,7 +256,7 @@ install_test_deps() {
     return 0
   fi
   ( cd "$wt" && npm ci ) || return 1
-  printf '%s\n' "$want" > "$wt/node_modules/.prism-dev-lock"
+  printf '%s\n' "$want" > "$wt/$NODE_LOCK_STAMP"
 }
 
 # Share a gitignored directory from the main checkout into the test worktree.
@@ -260,23 +287,25 @@ setup_test_dev() {
 
   want=$(git hash-object "$t/package-lock.json")
   if [[ -L $t/node_modules ]]; then
-    if cmp -s "$t/package-lock.json" "$MAIN_WT/package-lock.json"; then
+    if cmp -s "$t/package-lock.json" "$MAIN_WT/package-lock.json" \
+      && node_modules_current "$MAIN_WT"; then
       run ln -sfn "$MAIN_WT/node_modules" "$t/node_modules" || return 1
       say "linked node_modules -> $MAIN_WT/node_modules"
     else
-      say "package-lock.json differs from main; installing dependencies in $t"
+      say "package-lock.json or main dependencies are stale; installing dependencies in $t"
       run rm -f "$t/node_modules" || return 1
       install_test_deps "$t" "$want" || return 1
     fi
   elif [[ -d $t/node_modules ]]; then
-    have=$(cat "$t/node_modules/.prism-dev-lock" 2>/dev/null || true)
+    have=$(cat "$t/$NODE_LOCK_STAMP" 2>/dev/null || true)
     if [[ $have != "$want" ]]; then
       say "dependencies in $t are stale; running npm ci"
       install_test_deps "$t" "$want" || return 1
     else
       say "node_modules already installed in $t"
     fi
-  elif cmp -s "$t/package-lock.json" "$MAIN_WT/package-lock.json"; then
+  elif cmp -s "$t/package-lock.json" "$MAIN_WT/package-lock.json" \
+    && node_modules_current "$MAIN_WT"; then
     run ln -s "$MAIN_WT/node_modules" "$t/node_modules" || return 1
     say "linked node_modules -> $MAIN_WT/node_modules"
   else

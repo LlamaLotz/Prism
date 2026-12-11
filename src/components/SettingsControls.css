@@ -1,6 +1,5 @@
-/* Liquid Gloss settings controls: WakeSlider, SquishSwitch and JellyRadio.
-   These sit inside the generic settings overlay, whose shared button rules
-   predate the motion controls. Keep the component chrome isolated here. */
+/* Liquid Gloss settings controls: Glisse adapters in gloss and the native
+   Prism controls elsewhere. Keep the component chrome isolated here. */
 
 .settings-page-overlay {
   --settings-switch-track: var(--color-slate-800);
@@ -10,102 +9,85 @@
   --settings-switch-track: #e2e8f0;
 }
 
-/* ---- WakeSlider ------------------------------------------------------- */
+/* ---- Glisse slider ---------------------------------------------------- */
 
-.settings-page-overlay .settings-wake-slider .wake-slider {
+.settings-page-overlay .settings-slider-row,
+.settings-page-overlay .settings-slider-row > [data-glisse-control] {
+  width: 100%;
+  min-width: 0;
+}
+
+.settings-page-overlay .settings-slider {
   width: 100%;
 }
 
-/* The RangeField wrapper already fades the whole row when disabled. */
-.settings-page-overlay .wake-slider[aria-disabled='true'] {
-  opacity: 1;
+/* ---- Glisse switch ---------------------------------------------------- */
+
+.settings-page-overlay [data-glisse-adapter='switch'] {
+  display: inline-flex;
 }
 
-.settings-page-overlay .wake-slider__handle {
-  min-height: 0 !important;
-  padding: 0 !important;
-  border: 0 !important;
-  border-radius: 12px !important;
-  background: transparent !important;
-  box-shadow: none !important;
-}
+/* ---- Segmented / pill groups ----------------------------------------- */
 
-.settings-page-overlay .wake-slider__handle:hover,
-.settings-page-overlay .wake-slider__handle:active {
-  border-color: transparent !important;
-  box-shadow: none !important;
-}
-
-/* ---- SquishSwitch ----------------------------------------------------- */
-
-.settings-page-overlay .squish-switch {
-  min-height: 0 !important;
-  padding: 0 !important;
-  border: 0 !important;
-  border-radius: 9999px;
-  background: transparent !important;
-  box-shadow: none !important;
-}
-
-.settings-page-overlay .squish-switch:hover,
-.settings-page-overlay .squish-switch:active {
-  border-color: transparent !important;
-  box-shadow: none !important;
-}
-
-.settings-page-overlay .squish-switch__track {
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-border) 55%, transparent);
-}
-
-.settings-page-overlay .squish-switch__thumb {
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3), 0 0 0 1px rgba(0, 0, 0, 0.05);
-}
-
-.mode-light .settings-page-overlay .squish-switch__thumb {
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2), 0 0 0 1px rgba(0, 0, 0, 0.08);
-}
-
-/* ---- JellyRadio ------------------------------------------------------- */
-
-.settings-page-overlay .settings-jelly-radio {
+/* The forwarded class lands on the real .lg-segmented. Its tabs are fixed
+   width, so the track never wraps, scrolls, or lets a thumb escape. */
+.theme-gloss .settings-page-overlay .settings-segmented {
+  display: inline-flex;
+  /* Glisse positions its thumb by dividing the track width by the tab
+     count. Keep the track exactly as wide as its fixed tabs so the selected
+     pill stays over the selected label, never a detached or clipped pill. */
+  width: min(100%, calc(var(--lg-tab-width) * var(--lg-tabs)));
   max-width: 100%;
-  overflow-x: auto;
-  overflow-y: hidden;
-  scrollbar-width: none;
-  background: var(--color-surface);
-  border: 1px solid var(--color-border);
-  border-radius: 9999px;
+  min-width: 0;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 0;
+  padding: 0;
+  overflow: visible;
+  border-radius: 12px;
 }
 
-.settings-page-overlay .settings-jelly-radio::-webkit-scrollbar {
-  display: none;
+.theme-gloss .settings-page-overlay .settings-segmented > * {
+  min-width: 0;
 }
 
-.settings-page-overlay .settings-jelly-radio .jelly-radio__chip {
-  min-height: 0 !important;
-  padding: 0 !important;
-  border: 0 !important;
-  border-radius: var(--jr-radius) !important;
-  background: transparent !important;
-  box-shadow: none !important;
-  /* Motion owns the chip transform; the shared button transition would lag it. */
-  transition: none;
+/* Glisse's label wrapper carries its own 16px inset (with negative margins)
+   for the standalone component. Inside the settings track the fixed tabs
+   already define the width, so that inset makes the wrapper wider than the
+   track and forces a horizontal scroll. Neutralise it for this scoped use. */
+.theme-gloss .settings-page-overlay .settings-segmented .lg-tab-labels {
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  gap: 0;
 }
 
-.settings-page-overlay .settings-jelly-radio .jelly-radio__chip:hover,
-.settings-page-overlay .settings-jelly-radio .jelly-radio__chip:active {
-  border-color: transparent !important;
-  box-shadow: none !important;
+.theme-gloss .settings-page-overlay .settings-segmented :is(.lg-tab, .lg-tab-copy, [role='tab']) {
+  flex: 0 0 var(--lg-tab-width);
+  min-width: var(--lg-tab-width);
+  white-space: nowrap;
+  border-radius: 9px;
 }
 
-/* Let the widest radio group wrap under its label instead of overflowing the
-   field row at narrower window sizes. */
-.settings-page-overlay .settings-field-row:has(.settings-jelly-radio) {
-  flex-wrap: wrap;
-  row-gap: 12px;
+.theme-gloss .settings-page-overlay .settings-segmented .lg-tab-text {
+  display: block;
+  white-space: nowrap;
 }
 
-.settings-page-overlay .settings-field-row:has(.settings-jelly-radio) > :last-child {
+.settings-page-overlay .settings-segmented > button {
+  border-radius: 9px;
+}
+
+/* Stack every segmented/pill field under its label so the group gets the full
+   row width and never scrolls or clips an active pill. */
+.settings-page-overlay .settings-field-row:has(.settings-segmented) {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+
+.settings-page-overlay .settings-field-row:has(.settings-segmented) > :last-child {
+  width: 100%;
   max-width: 100%;
 }
 
@@ -269,4 +251,72 @@
     left: 0;
     right: auto;
   }
+
+  .settings-page-overlay .settings-segmented :is(.lg-tab, .lg-tab-copy) {
+    font-size: 11px;
+  }
+
+  .settings-page-overlay .settings-segmented--5 {
+    --lg-tab-width: 72px !important;
+  }
+
+  .settings-page-overlay .settings-archetype-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .settings-page-overlay .settings-archetype-row > :last-child {
+    width: 100%;
+    flex: none;
+  }
+
+  .settings-page-overlay .settings-archetype-option {
+    max-width: 100% !important;
+  }
+}
+
+@media (max-width: 480px) {
+  .settings-page-overlay .settings-segmented--5 {
+    --lg-tab-width: 62px !important;
+  }
+
+  .settings-page-overlay .settings-segmented--5 :is(.lg-tab, .lg-tab-copy) {
+    font-size: 10px;
+  }
+
+  /* Industrial five-tab rows use content-sized buttons; tighten their padding
+     so the row stays inside the settings card instead of scrolling the last
+     tab out of view. */
+  .settings-page-overlay .settings-segmented > button {
+    padding-left: 6px;
+    padding-right: 6px;
+    font-size: 11px;
+    white-space: nowrap;
+  }
+}
+
+/* Gloss segmented track: the generated rim PNG highlights every tab and reads
+   as a halo around unselected options. Keep one flat track and let only the
+   selected thumb carry the light. */
+.theme-gloss .settings-page-overlay .settings-segmented .lg-tab-bar-glass {
+  background-image: none !important;
+  background-color: color-mix(in srgb, var(--color-surface) 88%, transparent) !important;
+  box-shadow: inset 0 0 0 1px var(--color-border) !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+.theme-gloss .settings-page-overlay .settings-segmented .lg-tab-lens,
+.theme-gloss .settings-page-overlay .settings-segmented .lg-tab-tint {
+  background-image: none !important;
+  box-shadow: none !important;
+}
+
+.theme-gloss .settings-page-overlay .settings-segmented .lg-tab {
+  color: var(--color-text-muted) !important;
+}
+
+.theme-gloss .settings-page-overlay .settings-segmented .lg-tab[data-selected] {
+  color: var(--color-text-hi) !important;
 }
