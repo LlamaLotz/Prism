@@ -178,7 +178,7 @@ for (const theme of ALL_THEMES) {
           return { left: box.left, right: box.right, top: box.top, bottom: box.bottom, width: box.width, height: box.height };
         };
         const input = root.querySelector<HTMLInputElement>('input');
-        const field = (root.querySelector<HTMLElement>('.lg-input, [data-glisse-control]') ?? input) as HTMLElement | null;
+        const field = (root.querySelector<HTMLElement>('.lg-input') ?? input) as HTMLElement | null;
         const icons = Array.from(root.querySelectorAll<SVGElement>('svg')).filter((svg) => {
           const box = svg.getBoundingClientRect();
           return box.width > 0 && box.height > 0;
@@ -200,6 +200,7 @@ for (const theme of ALL_THEMES) {
           inputPaddingLeft: field ? parseFloat(getComputedStyle(field).paddingLeft) : 0,
           inputHeight: input?.getBoundingClientRect().height ?? 0,
           borderedCount: bordered.length,
+          fieldShadow: field ? getComputedStyle(field).boxShadow : 'none',
         };
       });
       expect.soft(report.iconRects.length, `${label(theme)} ${viewport.width}: notebook search icon count`).toBe(1);
@@ -214,7 +215,14 @@ for (const theme of ALL_THEMES) {
           expect.soft(report.inputPaddingLeft >= icon.width + 4, `${label(theme)} ${viewport.width}: input has no icon inset`).toBe(true);
         }
       }
-      expect.soft(report.borderedCount, `${label(theme)} ${viewport.width}: notebook search border rings`).toBe(1);
+      if (theme.theme === 'gloss') {
+        // The Glisse field owns the single ring; the native input inside it
+        // must not draw a second border.
+        expect.soft(report.borderedCount, `${label(theme)} ${viewport.width}: notebook search has an inner border`).toBe(0);
+        expect.soft(report.fieldShadow, `${label(theme)} ${viewport.width}: notebook search field has no ring`).not.toBe('none');
+      } else {
+        expect.soft(report.borderedCount, `${label(theme)} ${viewport.width}: notebook search border rings`).toBe(1);
+      }
       await shot(page, viewport, theme, 'notebook-library-search');
     }
   });
@@ -428,7 +436,7 @@ for (const theme of ALL_THEMES) {
           };
           const icon = root.querySelector<HTMLElement>('.sidebar-note-search__icon');
           const input = root.querySelector<HTMLInputElement>('input');
-          const field = (root.querySelector<HTMLElement>('.lg-input, [data-glisse-control]') ?? input) as HTMLElement | null;
+          const field = (root.querySelector<HTMLElement>('.lg-input') ?? input) as HTMLElement | null;
           const rings = Array.from(root.querySelectorAll<HTMLElement>('*')).filter((element) => {
             const style = getComputedStyle(element);
             const box = element.getBoundingClientRect();

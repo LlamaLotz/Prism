@@ -1,8 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
-import { Columns2, Redo2, Rows2, Undo2, Wand2, X } from "lucide-react";
+import { ChevronRight, Columns2, Redo2, Rows2, Undo2, Wand2, X } from "lucide-react";
 import {
   PrismButton,
-  PrismMenu,
   PrismSegmented,
   PrismToolbar,
   useGlisseTheme,
@@ -12,12 +11,14 @@ export type EditorMode = "live" | "edit" | "preview";
 
 export interface EditorToolAction {
   label: string;
-  onSelect: () => void;
+  onSelect?: () => void;
   icon?: ReactNode;
   title?: string;
   disabled?: boolean;
   /** Draw a divider before this action. */
   separatorBefore?: boolean;
+  /** Actions in a nested flyout instead of running directly. */
+  children?: EditorToolAction[];
 }
 
 interface EditorToolbarProps {
@@ -52,20 +53,6 @@ const MODE_ITEMS = [
   },
 ] as const;
 
-const toMenuItems = (tools: EditorToolAction[]) =>
-  tools.flatMap((tool, index) => {
-    const item = {
-      label: tool.label,
-      icon: tool.icon,
-      onSelect: tool.onSelect,
-      disabled: tool.disabled,
-      title: tool.title,
-    };
-    return tool.separatorBefore && index > 0
-      ? (["separator", item] as const)
-      : ([item] as const);
-  });
-
 export function EditorToolbar({
   mode,
   change,
@@ -84,6 +71,7 @@ export function EditorToolbar({
 }: EditorToolbarProps) {
   const gloss = useGlisseTheme().active;
   const [toolsOpen, setToolsOpen] = useState(false);
+  const [openSubmenu, setOpenSubmenu] = useState<string | null>(null);
   const localToolsRef = useRef<HTMLDivElement | null>(null);
   const menuRootRef = toolsRef ?? localToolsRef;
   const triggerRef = useRef<HTMLButtonElement | null>(null);
@@ -91,11 +79,15 @@ export function EditorToolbar({
   useEffect(() => {
     if (!toolsOpen) return;
     const onPointerDown = (event: MouseEvent) => {
-      if (!menuRootRef.current?.contains(event.target as Node)) setToolsOpen(false);
+      if (!menuRootRef.current?.contains(event.target as Node)) {
+        setToolsOpen(false);
+        setOpenSubmenu(null);
+      }
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       setToolsOpen(false);
+      setOpenSubmenu(null);
       triggerRef.current?.focus();
     };
     document.addEventListener("mousedown", onPointerDown);
@@ -104,11 +96,10 @@ export function EditorToolbar({
       document.removeEventListener("mousedown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown);
     };
-  }, [menuRootRef, toolsOpen]);
+  }, [menuRootRef, toolsOpen, openSubmenu]);
 
   const arrangeLabel = stacked ? "Arrange side by side" : "Stack note and graph";
   const ArrangeIcon = stacked ? Columns2 : Rows2;
-  const menuItems = toMenuItems(tools);
 
   const undoButton = (
     <button
@@ -161,13 +152,67 @@ export function EditorToolbar({
     </button>
   ) : null;
 
+  const closeTools = () => {
+    setToolsOpen(false);
+    setOpenSubmenu(null);
+  };
+
+  const renderToolRows = (items: EditorToolAction[], depth = 0): ReactNode =>
+    items.map((tool, index) => {
+      const key = `${depth}:${tool.label}:${index}`;
+      const hasChildren = !!tool.children?.length;
+      const expanded = hasChildren && openSubmenu === key;
+      return (
+        <div className="editor-menu-group" key={key}>
+          {tool.separatorBefore && index > 0 && (
+            <div className="editor-menu-sep" role="separator" />
+          )}
+          <button
+            type="button"
+            disabled={tool.disabled}
+            title={tool.title}
+            className={`editor-menu-item${hasChildren ? " has-submenu" : ""}`}
+            aria-haspopup={hasChildren ? "menu" : undefined}
+            aria-expanded={hasChildren ? expanded : undefined}
+            onMouseEnter={() => {
+              if (hasChildren) setOpenSubmenu(key);
+            }}
+            onFocus={() => {
+              if (hasChildren) setOpenSubmenu(key);
+            }}
+            onClick={() => {
+              if (hasChildren) {
+                setOpenSubmenu(key);
+                return;
+              }
+              tool.onSelect?.();
+              closeTools();
+            }}
+          >
+            {tool.icon}
+            <span className="editor-menu-label">{tool.label}</span>
+            {hasChildren ? <ChevronRight className="editor-menu-chevron" aria-hidden="true" /> : null}
+          </button>
+          {expanded && (
+            <div className="editor-menu editor-submenu" role="menu" aria-label={tool.label}>
+              {renderToolRows(tool.children!, depth + 1)}
+            </div>
+          )}
+        </div>
+      );
+    });
+
   const customTools = (
     <div className="editor-tools" ref={menuRootRef}>
       <button
         ref={triggerRef}
         type="button"
-        onClick={() => setToolsOpen((open) => !open)}
+        onClick={() => {
+          setToolsOpen((open) => !open);
+          setOpenSubmenu(null);
+        }}
         title="Editing tools: Format, split, block operations, sources, find, AI and metadata"
+        aria-label="Tools"
         aria-haspopup="menu"
         aria-expanded={toolsOpen}
         className="editor-btn editor-tools-trigger"
@@ -175,27 +220,12 @@ export function EditorToolbar({
         <Wand2 className="w-3.5 h-3.5" /> Tools
       </button>
       {toolsOpen && (
-        <div className="editor-menu" role="menu" aria-label="Tools">
-          {tools.map((tool, index) => (
-            <div key={`${tool.label}-${index}`}>
-              {tool.separatorBefore && index > 0 && (
-                <div className="editor-menu-sep" role="separator" />
-              )}
-              <button
-                type="button"
-                disabled={tool.disabled}
-                title={tool.title}
-                className="editor-menu-item"
-                onClick={() => {
-                  tool.onSelect();
-                  setToolsOpen(false);
-                }}
-              >
-                {tool.icon}
-                {tool.label}
-              </button>
-            </div>
-          ))}
+        <div
+          className="editor-menu editor-menu-tree"
+          role="menu"
+          aria-label="Tools"
+        >
+          {renderToolRows(tools)}
         </div>
       )}
     </div>
@@ -239,13 +269,8 @@ export function EditorToolbar({
                   aria-label="Redo edit"
                   title="Redo edit: Re-apply the change you just undid. Shortcut: Ctrl/Cmd+Shift+Z"
                 />,
-                <div className="editor-tools" ref={menuRootRef} key="tools">
-                  <PrismMenu
-                    aria-label="Tools"
-                    items={menuItems}
-                    align="end"
-                    className="editor-tools-menu"
-                  />
+                <div className="editor-tools-host" key="tools">
+                  {customTools}
                 </div>,
                 split && onToggleArrangement ? (
                   <PrismButton

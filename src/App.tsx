@@ -1011,7 +1011,18 @@ export default function App() {
   // 3. Save Settings Handler — persists to Rust (~/.prism/settings.json) as
   // the source of truth, keeping localStorage as a lightweight cache.
   const handleSaveSettings = async (newSettings: AppSettings): Promise<AppSettings> => {
-    const { settings: saved, runtimeWarning } = await tauriAPI.saveRuntimeConfig(newSettings);
+    const { settings: rawSaved, runtimeWarning } = await tauriAPI.saveRuntimeConfig(newSettings);
+    // Older backends did not serialize the Gloss engine fields. Keep the
+    // in-memory value so switching Off/Optical does not silently snap back.
+    const rawAppearance = rawSaved.appearance as Partial<AppSettings['appearance']>;
+    const saved: AppSettings = {
+      ...rawSaved,
+      appearance: {
+        ...rawSaved.appearance,
+        glassEngine: rawAppearance.glassEngine ?? newSettings.appearance.glassEngine ?? 'stable',
+        glossEffects: rawAppearance.glossEffects ?? newSettings.appearance.glossEffects ?? 'balanced',
+      },
+    };
     setSettings(saved);
     // These are caches/overrides, not part of durable persistence.
     try {

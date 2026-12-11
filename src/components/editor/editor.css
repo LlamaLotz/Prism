@@ -1948,3 +1948,93 @@ html body .pdf-reader .pdf-save-group .pdf-save-button[data-state="failed"]:hove
   color: var(--nb-secondary);
   border-color: var(--nb-hairline);
 }
+
+/* ------------------------------------------------------------------------- */
+/* Nested Tools menu                                                          */
+/* ------------------------------------------------------------------------- */
+
+.editor-tools-host { display: contents; }
+.editor-menu-tree {
+  min-width: 224px;
+  max-width: min(280px, calc(100vw - 24px));
+  max-height: min(70dvh, 420px);
+  overflow: visible;
+  padding: 6px;
+}
+.editor-menu-group { position: relative; }
+.editor-menu-tree .editor-menu-item,
+.editor-submenu .editor-menu-item {
+  width: 100%;
+  justify-content: flex-start;
+  gap: 8px;
+  text-align: left;
+}
+.editor-menu-label { flex: 1 1 auto; min-width: 0; text-align: left; }
+.editor-menu-chevron {
+  width: 12px;
+  height: 12px;
+  margin-left: auto;
+  flex: none;
+  opacity: 0.65;
+}
+.editor-menu-item.has-submenu[aria-expanded="true"] {
+  background: var(--nb-selection) !important;
+  color: var(--nb-text) !important;
+}
+.editor-submenu {
+  top: -6px;
+  right: calc(100% + 6px);
+  min-width: 210px;
+  max-width: min(280px, calc(100vw - 24px));
+  max-height: none;
+  overflow: visible;
+  padding: 6px;
+  z-index: 80;
+}
+/* The toolbar's generic button chrome must not paint every menu row. */
+.editor-actions .editor-menu :is(.editor-menu-item) {
+  min-height: 30px;
+  padding: 6px 10px;
+  border: 0 !important;
+  border-radius: 6px !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  color: var(--nb-text) !important;
+  font-size: 12px;
+  font-weight: 500;
+}
+.editor-actions .editor-menu :is(.editor-menu-item:hover:not(:disabled), .editor-menu-item:focus-visible) {
+  background: var(--nb-selection) !important;
+  border: 0 !important;
+  box-shadow: none !important;
+  color: var(--nb-text) !important;
+  outline: none !important;
+}
+.editor-actions .editor-menu .editor-menu-item:disabled {
+  color: var(--nb-secondary) !important;
+  background: transparent !important;
+  cursor: default;
+}
+.editor-actions .editor-menu .editor-menu-item:focus-visible {
+  outline: 2px solid var(--nb-focus) !important;
+  outline-offset: -2px;
+}
+
+@media (max-width: 700px) {
+  /* Narrow windows cannot fit a side flyout. Expand the submenu inline and
+     let the root Tools menu own the scroll instead. */
+  .editor-menu-tree { overflow-y: auto; }
+  .editor-submenu {
+    position: static;
+    right: auto;
+    top: auto;
+    min-width: 0;
+    max-width: none;
+    max-height: none;
+    margin: 2px 0 4px 10px;
+    padding: 2px;
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+}

@@ -81,3 +81,45 @@ test('appearance exposes and saves the gloss effects mode', async ({ page }) => 
   const call = await page.evaluate(() => (window as any).settingsFixture.calls[0]);
   expect(call.appearance.glossEffects).toBe('off');
 });
+
+test('settings segmented track is flat and notebook search has one ring', async ({ page }) => {
+  await page.goto('/tests/settings/harness.html?theme=gloss&mode=light');
+  const overlay = page.locator('.settings-page-overlay');
+  await overlay.getByRole('button', { name: 'Appearance', exact: true }).click();
+  await overlay.getByRole('button', { name: /Liquid Gloss/ }).click();
+  await page.waitForTimeout(400);
+  const track = overlay.locator('[aria-label="Background environment"] .lg-tab-bar-glass');
+  await expect(track).toBeVisible();
+  expect(await track.evaluate((element) => getComputedStyle(element).backgroundImage)).toBe('none');
+
+  await page.goto('/tests/notebook/study-harness.html?theme=gloss&mode=light&library');
+  await expect(page.getByRole('heading', { name: 'Notebooks', exact: true })).toBeVisible();
+  const inner = page.locator('.notebook-search .lg-input input');
+  await expect(inner).toBeVisible();
+  const style = await inner.evaluate((element) => {
+    const computed = getComputedStyle(element);
+    return { border: computed.borderTopWidth, background: computed.backgroundColor };
+  });
+  expect(style.border).toBe('0px');
+  expect(style.background).toBe('rgba(0, 0, 0, 0)');
+});
+
+test('color picker uses gradient glass sliders', async ({ page }) => {
+  await page.goto('/tests/settings/harness.html?theme=gloss&mode=light');
+  const overlay = page.locator('.settings-page-overlay');
+  await overlay.getByRole('button', { name: 'Appearance', exact: true }).click();
+  await overlay.getByRole('button', { name: /Liquid Gloss/ }).click();
+  await page.locator('[title="Custom color"]').first().click();
+  const picker = page.locator('.settings-palette-popover');
+  await expect(picker).toBeVisible();
+  const hue = picker.locator('.lg-slider.color-gradient-slider');
+  await expect(hue).toBeVisible();
+  const hueTrack = hue.locator('.lg-slider-track').first();
+  expect(await hueTrack.evaluate((element) => getComputedStyle(element).backgroundImage)).toContain('linear-gradient');
+  expect(await hue.locator('.lg-slider-fill').first().evaluate((element) => getComputedStyle(element).backgroundColor)).toBe('rgba(0, 0, 0, 0)');
+
+  await picker.getByRole('button', { name: 'hsl', exact: true }).click();
+  const lightness = picker.locator('.lg-slider.color-gradient-slider');
+  await expect(lightness).toBeVisible();
+  expect(await lightness.locator('.lg-slider-track').first().evaluate((element) => getComputedStyle(element).backgroundImage)).toContain('linear-gradient');
+});

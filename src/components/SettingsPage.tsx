@@ -368,18 +368,16 @@ const AccentPicker: React.FC<{ value: string; onChange: (hex: string) => void }>
                     }}
                   />
                 </div>
-                <input
-                  type="range"
+                <PrismSlider
+                  value={hsv.h}
                   min={0}
                   max={360}
                   step={1}
-                  value={hsv.h}
-                  onChange={(e) => onChange(hsvToHex(Number(e.target.value), hsv.s, hsv.v))}
-                  className="hue-slider w-full cursor-pointer"
-                  style={{
-                    background:
-                      'linear-gradient(to right, #f00 0%, #ff0 17%, #0f0 33%, #0ff 50%, #00f 67%, #f0f 83%, #f00 100%)',
-                  }}
+                  onValueChange={(next) => onChange(hsvToHex(next, hsv.s, hsv.v))}
+                  aria-label="Hue"
+                  className="hue-slider color-gradient-slider"
+                  gradient
+                  trackBackground="linear-gradient(to right, #f00 0%, #ff0 17%, #0f0 33%, #0ff 50%, #00f 67%, #f0f 83%, #f00 100%)"
                 />
               </>
             )}
@@ -406,15 +404,16 @@ const AccentPicker: React.FC<{ value: string; onChange: (hex: string) => void }>
                 />
                 <div className="flex items-center gap-2">
                   <span className="text-xs uppercase text-slate-500 font-semibold w-8">L</span>
-                  <input
-                    type="range"
+                  <PrismSlider
+                    value={Math.round(hsl.l)}
                     min={0}
                     max={100}
                     step={1}
-                    value={Math.round(hsl.l)}
-                    onChange={(e) => onChange(hslToHex(hsl.h, hsl.s, Number(e.target.value)))}
-                    className="flex-1 accent-brand-500 cursor-pointer"
+                    onValueChange={(next) => onChange(hslToHex(hsl.h, hsl.s, next))}
                     aria-label="Lightness"
+                    className="color-gradient-slider flex-1"
+                    gradient
+                    trackBackground={`linear-gradient(to right, #000, hsl(${hsl.h} ${hsl.s}% 50%), #fff)`}
                   />
                   <span className="text-xs text-slate-400 font-mono tabular-nums w-8 text-right">
                     {Math.round(hsl.l)}%

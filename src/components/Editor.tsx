@@ -482,6 +482,7 @@ export const Editor: React.FC<EditorProps> = ({
   // delta, each reconstructed server-side).
   const [showHistory, setShowHistory] = useState(false);
   const [aiToolsOpen, setAiToolsOpen] = useState(false);
+  const [aiMenuAction, setAiMenuAction] = useState<{ type: 'LINK_SUGGEST' | 'FORMAT' | 'AI_SCAN'; nonce: number } | null>(null);
   const aiReturnFocusRef = useRef<HTMLElement | null>(null);
   const toolsRef = useRef<HTMLDivElement | null>(null);
 
@@ -3014,89 +3015,143 @@ const sidecarPath = (notePath: string): string => {
     });
   };
 
+  const openAiAction = (type: 'LINK_SUGGEST' | 'FORMAT' | 'AI_SCAN') => {
+    aiReturnFocusRef.current = toolsRef.current?.querySelector<HTMLElement>('button') ?? null;
+    setAiMenuAction({ type, nonce: Date.now() });
+    setAiToolsOpen(true);
+  };
+
   const editorTools: EditorToolAction[] = [
     {
       label: 'Format',
       icon: <Wand2 className="w-3.5 h-3.5" />,
-      onSelect: handleFormat,
+      children: [
+        {
+          label: 'Format note',
+          icon: <Wand2 className="w-3.5 h-3.5" />,
+          onSelect: handleFormat,
+        },
+        {
+          label: 'Undo format',
+          icon: <RotateCcw className="w-3.5 h-3.5" />,
+          onSelect: handleUndoFormat,
+          disabled: formatSnapshot === null,
+        },
+      ],
     },
     {
-      label: 'Undo format',
-      icon: <RotateCcw className="w-3.5 h-3.5" />,
-      onSelect: handleUndoFormat,
-      disabled: formatSnapshot === null,
-    },
-    {
-      label: isSplitting ? 'Splitting…' : 'Split note',
+      label: 'Split',
       icon: <Scissors className="w-3.5 h-3.5" />,
-      onSelect: () => void handleSplit(),
-      disabled: !content.trim() || isSplitting,
       separatorBefore: true,
+      children: [
+        {
+          label: isSplitting ? 'Splitting…' : 'Split note',
+          icon: <Scissors className="w-3.5 h-3.5" />,
+          onSelect: () => void handleSplit(),
+          disabled: !content.trim() || isSplitting,
+        },
+        {
+          label: 'Undo split',
+          icon: <RotateCcw className="w-3.5 h-3.5" />,
+          onSelect: () => void handleUndoSplit(),
+          disabled: splitSnapshot === null || isSplitting,
+        },
+      ],
     },
     {
-      label: 'Undo split',
-      icon: <RotateCcw className="w-3.5 h-3.5" />,
-      onSelect: () => void handleUndoSplit(),
-      disabled: splitSnapshot === null || isSplitting,
-    },
-    {
-      label: 'Insert block',
+      label: 'Insert',
       icon: <Anchor className="w-3.5 h-3.5" />,
-      onSelect: insertBlockAnchor,
       separatorBefore: true,
+      children: [
+        {
+          label: 'Insert block',
+          icon: <Anchor className="w-3.5 h-3.5" />,
+          onSelect: insertBlockAnchor,
+        },
+        {
+          label: 'Insert attachment',
+          icon: <Paperclip className="w-3.5 h-3.5" />,
+          onSelect: () => void insertAttachment(),
+        },
+      ],
     },
     {
-      label: 'Find',
+      label: 'Find & export',
       icon: <Search className="w-3.5 h-3.5" />,
-      onSelect: openFind,
-    },
-    {
-      label: 'Open PDF',
-      icon: <FileText className="w-3.5 h-3.5" />,
-      onSelect: () => openPdf(),
       separatorBefore: true,
-    },
-    {
-      label: 'Sources',
-      icon: <Link2 className="w-3.5 h-3.5" />,
-      title: 'Original document sources',
-      onSelect: () => documentImports.note(note.path),
+      children: [
+        {
+          label: 'Find in note',
+          icon: <Search className="w-3.5 h-3.5" />,
+          onSelect: openFind,
+        },
+        {
+          label: 'Open PDF',
+          icon: <FileText className="w-3.5 h-3.5" />,
+          onSelect: () => openPdf(),
+        },
+        {
+          label: 'Original sources',
+          icon: <Link2 className="w-3.5 h-3.5" />,
+          title: 'Original document sources',
+          onSelect: () => documentImports.note(note.path),
+        },
+      ],
     },
     {
       label: 'AI tools',
       icon: <Sparkles className="w-3.5 h-3.5" />,
-      onSelect: () => {
-        aiReturnFocusRef.current = toolsRef.current?.querySelector<HTMLElement>('button') ?? null;
-        setAiToolsOpen(true);
-      },
+      separatorBefore: true,
+      children: [
+        {
+          label: 'AI link suggestions',
+          icon: <Link2 className="w-3.5 h-3.5" />,
+          onSelect: () => openAiAction('LINK_SUGGEST'),
+        },
+        {
+          label: 'AI formatting',
+          icon: <Wand2 className="w-3.5 h-3.5" />,
+          onSelect: () => openAiAction('FORMAT'),
+        },
+        {
+          label: 'AI scan',
+          icon: <Sparkles className="w-3.5 h-3.5" />,
+          onSelect: () => openAiAction('AI_SCAN'),
+        },
+      ],
     },
     {
-      label: 'Note metadata',
+      label: 'Note',
       icon: <Info className="w-3.5 h-3.5" />,
-      title: 'Note metadata: View title, file path, modified time, line / word / character counts, links and keywords for this note.',
-      onSelect: () => setShowNoteMeta(true),
       separatorBefore: true,
+      children: [
+        {
+          label: 'Note metadata',
+          icon: <Info className="w-3.5 h-3.5" />,
+          title: 'Note metadata: View title, file path, modified time, line / word / character counts, links and keywords for this note.',
+          onSelect: () => setShowNoteMeta(true),
+        },
+        {
+          label: 'Time Machine',
+          icon: <HistoryIcon className="w-3.5 h-3.5" />,
+          title: 'Time Machine: Browse autosaved snapshots of this note and restore any older version.',
+          onSelect: openHistory,
+        },
+      ],
     },
     {
-      label: 'Time Machine',
-      icon: <HistoryIcon className="w-3.5 h-3.5" />,
-      title: 'Time Machine: Browse autosaved snapshots of this note and restore any older version.',
-      onSelect: openHistory,
-    },
-    {
-      label: 'Insert attachment',
-      icon: <Paperclip className="w-3.5 h-3.5" />,
-      onSelect: () => void insertAttachment(),
+      label: 'Links',
+      icon: <Link2 className="w-3.5 h-3.5" />,
       separatorBefore: true,
+      children: linkerToolActions({
+        pendingCount: visibleSuggestions.total,
+        isScanning,
+        isReady: isLinkerReady && dictionary.length > 0,
+        isPanelOpen: linkHubVisible,
+        onScan: () => void runScan(),
+        onToggleLinks: () => toggleLinkHub(!linkHubVisible),
+      }),
     },
-    ...linkerToolActions({
-      pendingCount: visibleSuggestions.total,
-      isScanning,
-      isReady: isLinkerReady && dictionary.length > 0,
-      isPanelOpen: linkHubVisible,
-      onScan: () => void runScan(),
-      onToggleLinks: () => toggleLinkHub(!linkHubVisible),
-    }),
   ];
 
   return (
@@ -3201,6 +3256,7 @@ const sidecarPath = (notePath: string): string => {
         open={aiToolsOpen}
         onOpenChange={setAiToolsOpen}
         returnFocus={aiReturnFocusRef.current}
+        initialAction={aiMenuAction}
         onChanged={async () => {
           const refreshed = await tauriAPI.readFile(note.path);
           updateContent(refreshed);
