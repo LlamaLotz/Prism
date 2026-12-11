@@ -364,3 +364,185 @@
   color: var(--color-text-muted);
   opacity: 1;
 }
+
+/* Ingestion log filters: dense flat segmented buttons, never global capsules.
+   The row may wrap at narrow panel widths so the first filter is never cut. */
+.ingestion-log-panel > div:has(> [role="group"][aria-label="Filter log entries"]) {
+  gap: 12px;
+  min-width: 0;
+  flex-wrap: wrap;
+  overflow: visible;
+}
+
+.ingestion-log-panel > div > [role="group"][aria-label="Filter log entries"] {
+  min-width: 0;
+  flex-wrap: wrap;
+  gap: 4px;
+  overflow: visible;
+}
+
+.ingestion-log-panel [role="group"][aria-label="Filter log entries"] button {
+  flex: 0 0 auto;
+  min-width: 0;
+  min-height: 24px;
+  padding: 3px 8px !important;
+  border: 1px solid transparent;
+  border-radius: 6px !important;
+  background: transparent;
+  box-shadow: none !important;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.ingestion-log-panel [role="group"][aria-label="Filter log entries"] button[aria-pressed="true"] {
+  border-color: color-mix(in srgb, var(--color-brand-500) 38%, transparent);
+  background: color-mix(in srgb, var(--color-brand-500) 16%, var(--color-surface)) !important;
+  color: var(--color-brand-400) !important;
+}
+
+.mode-light .ingestion-log-panel [role="group"][aria-label="Filter log entries"] button[aria-pressed="true"] {
+  color: var(--color-brand-800) !important;
+}
+
+.ingestion-log-panel [role="group"][aria-label="Filter log entries"] button[aria-pressed="false"]:hover {
+  border-color: transparent !important;
+  background: var(--color-surface-hover) !important;
+  box-shadow: none !important;
+}
+
+.ingestion-log-panel > div:has(> [role="group"][aria-label="Filter log entries"]) > span:last-child {
+  min-width: 0;
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+/* Gloss document import review: the Glisse dialog is the full-screen layer;
+   the card is the bounded document surface with an inner scroll body. */
+.theme-gloss .document-import-review {
+  box-sizing: border-box;
+  width: 100vw !important;
+  max-width: 100vw !important;
+  height: 100dvh !important;
+  max-height: 100dvh !important;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 0;
+  padding: 16px;
+  overflow: hidden;
+}
+
+.theme-gloss .document-import-review > * {
+  min-width: 0;
+}
+
+.theme-gloss .document-import-review .lg-dialog-card {
+  box-sizing: border-box;
+  width: min(900px, calc(100vw - 32px)) !important;
+  max-width: min(900px, calc(100vw - 32px)) !important;
+  max-height: min(860px, calc(100dvh - 32px)) !important;
+  margin: 0 !important;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.theme-gloss .document-import-review .lg-modal-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.theme-gloss .document-import-review .lg-modal-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.theme-gloss .document-import-review .lg-modal-footer {
+  box-sizing: border-box;
+  flex: 0 0 auto;
+  min-width: 0;
+  width: 100%;
+  padding: 0 20px 20px;
+}
+
+.theme-gloss .document-import-review .document-import-review-body {
+  min-width: 0;
+  min-height: 0;
+}
+
+.theme-gloss .document-import-review .document-import-review-footer {
+  position: static;
+  z-index: auto;
+  display: flex;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  margin: 0;
+  padding: 12px 0 0;
+  background: transparent;
+  border-top: 1px solid var(--color-border);
+  box-shadow: none;
+}
+
+.theme-gloss .document-import-review pre,
+.theme-gloss .document-import-review .document-output pre {
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: auto;
+  white-space: pre;
+  overflow-wrap: normal;
+  word-break: normal;
+}
+
+.theme-gloss .document-import-review details.document-advanced,
+.theme-gloss .document-import-review .document-import-review-body > .runtime-local,
+.theme-gloss .document-import-review .document-import-review-body > .runtime-error {
+  border-radius: 8px;
+  box-shadow: none;
+}
+
+.theme-gloss .document-import-review .document-options {
+  padding: 4px 0 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.theme-gloss .document-import-review .document-output {
+  margin: 8px 0;
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  background: transparent;
+}
+
+.theme-gloss .document-import-review .document-output > summary,
+.theme-gloss .document-import-review .document-output > p,
+.theme-gloss .document-import-review .document-output > pre,
+.theme-gloss .document-import-review .document-output > nav {
+  margin-inline: 12px;
+}
+
+/* The Jobs count rides above the visible button edge with no second ring. */
+.theme-gloss .runtime-trigger,
+.theme-gloss .runtime-trigger.lg-button {
+  overflow: visible !important;
+}
+
+.theme-gloss .runtime-count {
+  z-index: 2;
+  line-height: 1;
+  white-space: nowrap;
+  pointer-events: none;
+}
