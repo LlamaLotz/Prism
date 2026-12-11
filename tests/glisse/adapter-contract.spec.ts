@@ -29,9 +29,13 @@ test('Prism classes land on the real Glisse control, not the adapter root', asyn
     const result = await page.evaluate(({ adapter, contractClass }) => {
       const inner = document.querySelector<HTMLElement>(`.${contractClass}`);
       const root =
-        inner?.closest<HTMLElement>(`[data-glisse-adapter="${adapter}"]`) ??
-        document.querySelector<HTMLElement>(`[data-glisse-adapter="${adapter}"]`);
+        adapter === 'modal'
+          ? document.querySelector<HTMLElement>('.harness-controls [data-glisse-adapter="modal"]')
+          : inner?.closest<HTMLElement>(`[data-glisse-adapter="${adapter}"]`) ??
+            document.querySelector<HTMLElement>(`[data-glisse-adapter="${adapter}"]`);
       if (!root) return { missing: true } as const;
+      const modal = document.querySelector<HTMLElement>('.contract-modal');
+      const modalInner = modal?.querySelector<HTMLElement>('.modal-inner-control') ?? null;
       return {
         missing: false,
         rootHasClass: root.classList.contains(contractClass),
@@ -39,6 +43,13 @@ test('Prism classes land on the real Glisse control, not the adapter root', asyn
         innerClass: inner?.className ?? null,
         innerHasLgClass: !!inner && /(^|\s)lg-/.test(inner.className),
         innerInRoot: !!inner && root.contains(inner),
+        classCount: document.querySelectorAll(`.${contractClass}`).length,
+        reservedData: inner
+          ? ['data-state', 'data-theme', 'data-orientation'].filter((name) => inner.hasAttribute(name))
+          : [],
+        modalMarked: !!modal?.hasAttribute('data-glisse-control'),
+        modalAdapter: modal?.getAttribute('data-glisse-adapter') ?? null,
+        modalInnerScoped: !!modalInner && modalInner.closest('[data-glisse-control]') === modal,
       } as const;
     }, { adapter, contractClass });
 
@@ -48,8 +59,16 @@ test('Prism classes land on the real Glisse control, not the adapter root', asyn
     expect(result.rootDisplay, `${adapter} adapter root should stay layout-neutral`).toBe('contents');
     expect(result.innerClass, `${adapter} Prism class should land on a real Glisse control`).toContain(contractClass);
     expect(result.innerHasLgClass, `${adapter} target should be a .lg-* control`).toBe(true);
+    expect(result.classCount, `${adapter} Prism class should exist on exactly one control`).toBe(1);
+    if (adapter === 'input') {
+      expect(result.reservedData, 'caller data-* must not overwrite Glisse internals').toEqual([]);
+    }
     if (adapter !== 'modal') {
       expect(result.innerInRoot, `${adapter} control should live inside its adapter root`).toBe(true);
+    } else {
+      expect(result.modalMarked, 'portalled modal root must carry the isolation marker').toBe(true);
+      expect(result.modalAdapter, 'portalled modal root must carry the adapter marker').toBe('modal');
+      expect(result.modalInnerScoped, 'modal descendants must resolve their isolation ancestor').toBe(true);
     }
   }
 

@@ -90,7 +90,12 @@ function Harness() {
           />
           <PrismSlider aria-label="Slider" defaultValue={40} className="contract-slider" />
           <PrismStepper aria-label="Stepper" defaultValue={2} className="contract-stepper" />
-          <PrismInput aria-label="Input" defaultValue="Text" className="contract-input" />
+          <PrismInput
+            aria-label="Input"
+            defaultValue="Text"
+            className="contract-input"
+            {...({ 'data-state': 'caller', 'data-theme': 'light', 'data-orientation': 'vertical' } as Record<string, string>)}
+          />
           <PrismSearchField aria-label="Search" className="contract-search" />
           <PrismMenu
             aria-label="Actions menu"
@@ -103,6 +108,7 @@ function Harness() {
           />
           <PrismModal title="Modal title" className="contract-modal" defaultOpen={contract}>
             <p>Modal body</p>
+            <button type="button" className="modal-inner-control">Inner control</button>
           </PrismModal>
           <PrismToolbar
             aria-label="Toolbar"

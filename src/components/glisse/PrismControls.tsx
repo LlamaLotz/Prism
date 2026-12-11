@@ -37,6 +37,18 @@ const controlRoot = (adapter: string) => ({
   className: 'glisse-control-root',
 });
 
+/** Caller data attributes Glisse owns and must not receive from Prism. */
+const RESERVED_DATA_ATTRS = new Set(['data-state', 'data-theme', 'data-orientation']);
+
+/** Forward DOM attributes without letting callers clobber Glisse's own data props. */
+const glisseAttrs = <T extends object>(props: T): T => {
+  const next: Record<string, unknown> = { ...(props as Record<string, unknown>) };
+  for (const key of Object.keys(next)) {
+    if (key.startsWith('data-') && RESERVED_DATA_ATTRS.has(key)) delete next[key];
+  }
+  return next as T;
+};
+
 const destructiveInk: CSSProperties = {
   color: 'var(--color-brand-contrast, #0f172a)',
 };
@@ -78,8 +90,8 @@ export const PrismButton = ({
           tint={tint}
           size={size}
           className={className}
-          style={{ ...(variant === 'glass' ? undefined : destructiveInk), ...style }}
-          {...rest}
+          style={{ ...style, ...(variant === 'glass' ? undefined : destructiveInk) }}
+          {...glisseAttrs(rest)}
         >
           {children}
         </GlisseButton>
@@ -144,7 +156,7 @@ export const PrismSwitch = ({
           aria-label={ariaLabel}
           className={className}
           style={style}
-          {...rest}
+          {...glisseAttrs(rest)}
         />
       </div>
     );
@@ -217,7 +229,7 @@ export const PrismSegmented = ({
           aria-label={ariaLabel}
           className={className}
           style={style}
-          {...rest}
+          {...glisseAttrs(rest)}
         />
       </div>
     );
@@ -292,7 +304,7 @@ export const PrismSelect = ({
           aria-label={ariaLabel}
           className={className}
           style={style}
-          {...rest}
+          {...glisseAttrs(rest)}
         />
       </div>
     );
@@ -374,7 +386,7 @@ export const PrismRadioGroup = ({
           aria-label={ariaLabel}
           className={className}
           style={style}
-          {...rest}
+          {...glisseAttrs(rest)}
         />
       </div>
     );
@@ -454,7 +466,7 @@ export const PrismSlider = ({
           aria-label={ariaLabel}
           className={className}
           style={style}
-          {...rest}
+          {...glisseAttrs(rest)}
         />
       </div>
     );
@@ -531,7 +543,7 @@ export const PrismStepper = ({
           aria-label={ariaLabel}
           className={className}
           style={style}
-          {...rest}
+          {...glisseAttrs(rest)}
         />
       </div>
     );
@@ -594,7 +606,7 @@ export const PrismInput = ({
           aria-label={ariaLabel}
           className={className}
           style={style}
-          {...rest}
+          {...glisseAttrs(rest)}
         />
       </div>
     );
@@ -646,7 +658,7 @@ export const PrismSearchField = ({
           aria-label={ariaLabel}
           className={className}
           style={style}
-          {...rest}
+          {...glisseAttrs(rest)}
         />
       </div>
     );
@@ -701,7 +713,7 @@ export const PrismMenu = ({
           align={align}
           className={className}
           style={style}
-          {...rest}
+          {...glisseAttrs(rest)}
         />
       </div>
     );
@@ -802,7 +814,9 @@ export const PrismModal = ({
           dismissible={dismissible}
           className={className}
           style={style}
-          {...rest}
+          {...glisseAttrs(rest)}
+          data-glisse-control=""
+          data-glisse-adapter="modal"
         >
           {children}
         </GlisseModal>
@@ -877,7 +891,7 @@ export const PrismToolbar = ({
           aria-label={ariaLabel}
           className={className}
           style={style}
-          {...rest}
+          {...glisseAttrs(rest)}
         />
       </div>
     );
@@ -922,7 +936,7 @@ export const PrismProgress = ({ value, max = 100, className = '', ...rest }: Pri
   if (active) {
     return (
       <div {...controlRoot('progress')}>
-        <GlisseProgress value={value} max={max} className={className} {...rest} />
+        <GlisseProgress value={value} max={max} className={className} {...glisseAttrs(rest)} />
       </div>
     );
   }
@@ -950,7 +964,7 @@ export const PrismSpinner = ({ size, className = '', style, ...rest }: PrismSpin
   if (active) {
     return (
       <div {...controlRoot('spinner')}>
-        <GlisseSpinner size={size} className={className} style={style} {...rest} />
+        <GlisseSpinner size={size} className={className} style={style} {...glisseAttrs(rest)} />
       </div>
     );
   }
@@ -994,7 +1008,7 @@ export const PrismGlass = ({
           tint={tint}
           data-glisse-surface=""
           className={className}
-          {...rest}
+          {...glisseAttrs(rest)}
         >
           {children}
         </GlisseGlass>
