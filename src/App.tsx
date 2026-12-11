@@ -12,7 +12,7 @@ import {
   MIN_LIQUID_GLASS_OPACITY,
   MIN_LIQUID_GLASS_PANEL_OPACITY,
 } from './defaultSettings';
-import { migrateGlassEngine, migrateLegacyGoogleModel } from './services/settingsMigration';
+import { migrateGlossEffects, migrateGlassEngine, migrateLegacyGoogleModel } from './services/settingsMigration';
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { APP_PAGES, type AppPage } from './types';
 import { Sidebar } from './components/Sidebar';
@@ -146,6 +146,17 @@ export default function App() {
     const style = settings.appearance.themeStyle;
     const mode = settings.appearance.themeMode;
     root.classList.add(`theme-${style}`, `mode-${mode}`);
+
+    // Gloss optical budget. Full keeps Glisse's live per-control refraction;
+    // Balanced/Off flatten the lens and let CSS keep the tint and rim. Setting
+    // the attribute on <html> also covers portalled menus and dialogs.
+    const glossEffects = settings.appearance.glossEffects ?? 'balanced';
+    root.dataset.glossEffects = glossEffects;
+    if (style === 'gloss' && glossEffects !== 'full') {
+      root.setAttribute('data-glisse-refraction', 'off');
+    } else {
+      root.removeAttribute('data-glisse-refraction');
+    }
     // Liquid Gloss surface opacity (CSS variables consumed by gloss backgrounds).
     // Clamp here as well as at load time so a stale persisted value can never
     // push text contrast below the readable floor.
@@ -158,7 +169,7 @@ export default function App() {
       '--liquid-glass-panel-opacity',
       String(Math.max(MIN_LIQUID_GLASS_PANEL_OPACITY, glassOpacity)),
     );
-  }, [settings.appearance.themeStyle, settings.appearance.themeMode, settings.appearance.liquidGlassOpacity]);
+  }, [settings.appearance.themeStyle, settings.appearance.themeMode, settings.appearance.liquidGlassOpacity, settings.appearance.glossEffects]);
 
   useEffect(() => {setSelectedFolder('');setMoveTarget(null);setFolderReveal(null);return()=>sharedStudy.cancelAgents(settings.vaultPath);}, [settings.vaultPath]);
   const isRounded = settings.appearance.themeStyle === 'gloss';
@@ -758,8 +769,10 @@ export default function App() {
       merged = googleMigration.settings;
       const glassEngineMigration = migrateGlassEngine(merged);
       merged = glassEngineMigration.settings;
+      const glossEffectsMigration = migrateGlossEffects(merged);
+      merged = glossEffectsMigration.settings;
 
-      if (hadLegacyDefault || hadUnsafeGlassOpacity || hadGlassStyle || hadLegacyAiPrefill || googleMigration.changed || glassEngineMigration.changed) {
+      if (hadLegacyDefault || hadUnsafeGlassOpacity || hadGlassStyle || hadLegacyAiPrefill || googleMigration.changed || glassEngineMigration.changed || glossEffectsMigration.changed) {
         tauriAPI.saveRuntimeConfig(merged).catch((e) => {
           console.error('Failed to persist appearance migration:', e);
           appLogger.error('Failed to persist appearance migration', e);
@@ -998,7 +1011,18 @@ export default function App() {
   // 3. Save Settings Handler — persists to Rust (~/.prism/settings.json) as
   // the source of truth, keeping localStorage as a lightweight cache.
   const handleSaveSettings = async (newSettings: AppSettings): Promise<AppSettings> => {
-    const { settings: saved, runtimeWarning } = await tauriAPI.saveRuntimeConfig(newSettings);
+    const { settings: rawSaved, runtimeWarning } = await tauriAPI.saveRuntimeConfig(newSettings);
+    // Older backends did not serialize the Gloss engine fields. Keep the
+    // in-memory value so switching Off/Optical does not silently snap back.
+    const rawAppearance = rawSaved.appearance as Partial<AppSettings['appearance']>;
+    const saved: AppSettings = {
+      ...rawSaved,
+      appearance: {
+        ...rawSaved.appearance,
+        glassEngine: rawAppearance.glassEngine ?? newSettings.appearance.glassEngine ?? 'stable',
+        glossEffects: rawAppearance.glossEffects ?? newSettings.appearance.glossEffects ?? 'balanced',
+      },
+    };
     setSettings(saved);
     // These are caches/overrides, not part of durable persistence.
     try {
@@ -1765,7 +1789,7 @@ export default function App() {
           
           <NoteGraphWorkspace showEditor={layout === 'editor' || layout === 'split'} showGraph={layout === 'graph' || layout === 'split'}
             onClose={pane => { const remaining = pane === 'editor' ? 'graph' : 'editor'; setLayout(remaining); focusPane(remaining); }}
-            editor={(layout === 'editor' || layout === 'split') && (
+            editor={paneControls => (layout === 'editor' || layout === 'split') && (
             <ErrorBoundary fallbackTitle="Editor Component Crashed">
               <Editor
                 note={activeNote}
@@ -1773,6 +1797,7 @@ export default function App() {
                 vaultPath={settings.vaultPath}
                 settings={settings}
                 onSaveContent={handleSaveContent}
+                paneControls={paneControls}
                 onEditorModeChange={mode => {
                   void handleSaveSettings({ ...settings, editor: { ...settings.editor, defaultMode: mode } }).catch(e => {
                     if (e instanceof SettingsApplyError) {
@@ -1792,12 +1817,13 @@ export default function App() {
               />
             </ErrorBoundary>
             )}
-            graph={(layout === 'graph' || layout === 'split') && (
+            graph={paneControls => (layout === 'graph' || layout === 'split') && (
             <GraphViewContainer
               key={`${settings.appearance.themeStyle}|${settings.appearance.themeMode}`}
               graphData={graphData} notes={notes} folders={folders} onSelectFolder={revealFolder}
               activeNote={graphActiveNote}
               onSelectNoteByTitle={handleWikiLinkClick}
+              onClose={paneControls.split ? paneControls.close : undefined}
               backgroundPattern={settings.appearance.backgroundPattern}
               defaultGraphMode={settings.appearance.defaultGraphMode}
               persistNodePositions={settings.linking.persistNodePositions}

@@ -5,6 +5,7 @@ import { NoteFile, WikiLink } from '../types';
 import { LinkMention, BacklinkInfo, DeniedLink } from '../services/linkerService';
 import { SemanticMatch, BlockMatch } from '../services/semantic';
 import { ErrorDetails } from '../utils/errors';
+import { PrismButton, PrismInput } from './glisse';
 
 interface LinkHubProps {
   mentions: LinkMention[];
@@ -261,21 +262,27 @@ export const LinkHub: React.FC<LinkHubProps> = ({
   }) => (
     <div className="shrink-0 flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
       {onApprove && (
-        <button
+        <PrismButton
           onClick={onApprove}
+          size="sm"
           title="Approve: create the link"
+          aria-label="Approve suggestion"
           className={APPROVE_CLS}
+          icon={<Check className="w-3 h-3" />}
         >
-          <Check className="w-3 h-3" /> Approve
-        </button>
+          Approve
+        </PrismButton>
       )}
-      <button
+      <PrismButton
         onClick={onDeny}
+        size="sm"
         title="Deny: dismiss this suggestion"
+        aria-label="Deny suggestion"
         className={DENY_CLS}
+        icon={<X className="w-3 h-3" />}
       >
-        <X className="w-3 h-3" /> Deny
-      </button>
+        Deny
+      </PrismButton>
     </div>
   );
 
@@ -299,11 +306,7 @@ export const LinkHub: React.FC<LinkHubProps> = ({
               className="seg-button"
             >
               Active
-              <span
-                className="linkhub-count"
-              >
-                {total}
-              </span>
+              <span className="linkhub-count">{total}</span>
             </button>
             <button
               type="button"
@@ -317,11 +320,7 @@ export const LinkHub: React.FC<LinkHubProps> = ({
               className="seg-button"
             >
               Denied
-              <span
-                className="linkhub-count"
-              >
-                {deniedSuggestions.length}
-              </span>
+              <span className="linkhub-count">{deniedSuggestions.length}</span>
             </button>
             <button
               type="button"
@@ -335,31 +334,31 @@ export const LinkHub: React.FC<LinkHubProps> = ({
               className="seg-button"
             >
               Hidden
-              <span
-                className="linkhub-count"
-              >
-                {hiddenLinks.length}
-              </span>
+              <span className="linkhub-count">{hiddenLinks.length}</span>
             </button>
           </div>
         </div>
         <div className="linkhub-header-actions flex items-center gap-2 shrink-0">
           {isLoading && <span className="text-xs text-slate-500 italic whitespace-nowrap">Scanning…</span>}
-          <button
+          <PrismButton
             onClick={onCollapse}
+            size="sm"
             title="Collapse links panel"
+            aria-label="Collapse links panel"
             className="text-xs text-slate-600 hover:text-brand-400 transition-colors shrink-0"
-          >
-            <ChevronDown className="w-3.5 h-3.5" />
-          </button>
-          <button
+            icon={<ChevronDown className="w-3.5 h-3.5" />}
+          />
+          <PrismButton
             onClick={handleRefresh}
             disabled={isLoading}
+            size="sm"
             title="Refresh all link types"
+            aria-label="Refresh all link types"
             className="linkhub-refresh inline-flex items-center gap-1.5 px-4 py-1 text-xs text-slate-500 hover:text-brand-400 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
+            icon={<RefreshCw className={`w-3 h-3 ${isLoading ? 'animate-spin' : ''}`} />}
           >
-            <RefreshCw className={`w-3 h-3 ${isLoading ? 'animate-spin' : ''}`} /> Refresh
-          </button>
+            Refresh
+          </PrismButton>
         </div>
       </div>
 
@@ -376,12 +375,12 @@ export const LinkHub: React.FC<LinkHubProps> = ({
               Dismissed suggestions for this note. Restore to bring them back.
             </p>
             {deniedSuggestions.length > 0 && (
-              <button
+              <PrismButton
                 onClick={() => deniedSuggestions.forEach((d) => onRestore(d))}
                 className="text-xs text-violet-400 hover:text-violet-300 font-semibold shrink-0"
               >
                 Restore all
-              </button>
+              </PrismButton>
             )}
           </div>
           {deniedSuggestions.length === 0 ? (
@@ -408,13 +407,15 @@ export const LinkHub: React.FC<LinkHubProps> = ({
                         {kind}
                       </span>
                     </span>
-                    <button
+                    <PrismButton
                       onClick={() => onRestore(d)}
                       title="Restore this suggestion"
+                      aria-label={`Restore ${labelForEntry(d)}`}
                       className="flex items-center gap-1 px-2 py-1 text-xs font-bold rounded-md border transition-all bg-emerald-500/10 border-emerald-500/40 text-emerald-400 hover:bg-emerald-500/20"
+                      icon={<Eye className="w-3 h-3" />}
                     >
-                      <Eye className="w-3 h-3" /> Restore
-                    </button>
+                      Restore
+                    </PrismButton>
                   </div>
                 );
               })}
@@ -436,12 +437,12 @@ export const LinkHub: React.FC<LinkHubProps> = ({
               Applied links hidden from this list. Restore to show them again.
             </p>
             {hiddenLinks.length > 0 && (
-              <button
+              <PrismButton
                 onClick={() => hiddenLinks.forEach((d) => onRestore(d))}
                 className="text-xs text-sky-400 hover:text-sky-300 font-semibold shrink-0"
               >
                 Restore all
-              </button>
+              </PrismButton>
             )}
           </div>
           {hiddenLinks.length === 0 ? (
@@ -468,13 +469,15 @@ export const LinkHub: React.FC<LinkHubProps> = ({
                         {kind}
                       </span>
                     </span>
-                    <button
+                    <PrismButton
                       onClick={() => onRestore(d)}
                       title="Restore this link"
+                      aria-label={`Restore ${labelForEntry(d)}`}
                       className="flex items-center gap-1 px-2 py-1 text-xs font-bold rounded-md border transition-all bg-emerald-500/10 border-emerald-500/40 text-emerald-400 hover:bg-emerald-500/20"
+                      icon={<Eye className="w-3 h-3" />}
                     >
-                      <Eye className="w-3 h-3" /> Restore
-                    </button>
+                      Restore
+                    </PrismButton>
                   </div>
                 );
               })}
@@ -509,13 +512,14 @@ export const LinkHub: React.FC<LinkHubProps> = ({
                   className="keyword-pill inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border bg-amber-500/10 border-amber-500/30 text-amber-300 text-xs font-semibold overflow-hidden"
                 >
                   {kw}
-                  <button
+                  <PrismButton
                     onClick={() => onDeleteKeyword(kw)}
+                    size="sm"
                     title={`Delete keyword "${kw}" from the note`}
+                    aria-label={`Delete keyword ${kw}`}
                     className="p-0.5 rounded-full text-amber-400/60 hover:text-red-400 hover:bg-red-500/20 transition-colors"
-                  >
-                    <X className="w-3 h-3" />
-                  </button>
+                    icon={<X className="w-3 h-3" />}
+                  />
                 </span>
               ))}
             </div>
@@ -524,23 +528,27 @@ export const LinkHub: React.FC<LinkHubProps> = ({
               No keywords yet. Add one below to tag this note locally.
             </p>
           )}
-          <div className="linkhub-keyword-row flex items-center gap-1.5 mt-2">
-            <input
+          <div
+            className="linkhub-keyword-row flex items-center gap-1.5 mt-2"
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') submitKeyword();
+            }}
+          >
+            <PrismInput
+              aria-label="Add keyword"
               value={keywordInput}
-              onChange={(e) => setKeywordInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') submitKeyword();
-              }}
+              onValueChange={setKeywordInput}
               placeholder="Add keyword… (e.g. productivity)"
               className="linkhub-keyword-input flex-1 min-w-0 bg-slate-950/70 border border-slate-800 rounded-md px-2 py-1 text-xs text-slate-200 placeholder:text-slate-600 outline-none focus:border-amber-500/40 transition-colors"
             />
-            <button
+            <PrismButton
               onClick={submitKeyword}
               title="Add a hidden local keyword to this note"
               className="linkhub-add flex items-center gap-1 px-2.5 py-1 text-xs font-bold rounded-md border transition-all"
+              icon={<Check className="w-3 h-3" />}
             >
-              <Check className="w-3 h-3" /> Add
-            </button>
+              Add
+            </PrismButton>
           </div>
         </div>
 
@@ -589,26 +597,28 @@ export const LinkHub: React.FC<LinkHubProps> = ({
                         : 'Existing wiki link'}
                   </div>
                 </div>
-                <button
+                <PrismButton
                   onClick={(e) => {
                     e.stopPropagation();
                     onUnlinkLink(l);
                   }}
                   title="Unlink: remove the [[wikilink]] syntax, keep the text"
                   className="flex items-center gap-1 px-2 py-1 text-xs font-bold rounded-md border transition-all bg-slate-800/50 border-slate-700 text-slate-400 hover:bg-amber-500/10 hover:border-amber-500/40 hover:text-amber-400"
+                  icon={<Unlink className="w-3 h-3" />}
                 >
-                  <Unlink className="w-3 h-3" /> Unlink
-                </button>
-                <button
+                  Unlink
+                </PrismButton>
+                <PrismButton
                   onClick={(e) => {
                     e.stopPropagation();
                     onDeny('outbound', l.targetTitle);
                   }}
                   title="Hide this applied link"
                   className={DENY_CLS}
+                  icon={<X className="w-3 h-3" />}
                 >
-                  <X className="w-3 h-3" /> Hide
-                </button>
+                  Hide
+                </PrismButton>
               </div>
             ))}
 
@@ -713,27 +723,29 @@ export const LinkHub: React.FC<LinkHubProps> = ({
                   </div>
                 </div>
                 {mutual && (
-                  <button
+                  <PrismButton
                     onClick={(e) => {
                       e.stopPropagation();
                       onUnlinkLink(mutual);
                     }}
                     title="Unlink: remove the [[wikilink]] syntax, keep the text"
                     className="flex items-center gap-1 px-2 py-1 text-xs font-bold rounded-md border transition-all bg-slate-800/50 border-slate-700 text-slate-400 hover:bg-amber-500/10 hover:border-amber-500/40 hover:text-amber-400"
+                    icon={<Unlink className="w-3 h-3" />}
                   >
-                    <Unlink className="w-3 h-3" /> Unlink
-                  </button>
+                    Unlink
+                  </PrismButton>
                 )}
-                <button
+                <PrismButton
                   onClick={(e) => {
                     e.stopPropagation();
                     onDeny('backlink', b.source_path);
                   }}
                   title="Delete/hide this backlink"
                   className={DENY_CLS}
+                  icon={<X className="w-3 h-3" />}
                 >
-                  <X className="w-3 h-3" /> Delete
-                </button>
+                  Delete
+                </PrismButton>
               </div>
               );
             })}

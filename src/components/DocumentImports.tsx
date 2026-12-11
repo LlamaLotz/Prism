@@ -4,6 +4,14 @@ import { createContext, useContext, useEffect, useRef, useState, type ReactNode 
 import { listen } from '@tauri-apps/api/event';
 import { documents, type ImportOptions, type ImportSummary, type ImportPreview, type PreviewOutput, type DocumentSource } from '../services/documents';
 import { knowledge } from '../services/knowledge';
+import {
+  GlisseTheme,
+  PrismButton,
+  PrismInput,
+  PrismModal,
+  PrismSelect,
+  useGlisseTheme,
+} from './glisse';
 import './runtime.css';
 
 const Context = createContext({ imports: [] as ImportSummary[], review: (_id: string) => {}, source: (_blockId: string) => {}, note: (_path: string) => {} });
@@ -32,7 +40,7 @@ export function DocumentImports({ children, onPublished, onRequestHandled, reque
     return () => clearTimeout(timer);
   }, [undoNotice]);
   const finish = () => { setSelected(null); onRequestHandled?.(); };
-  return <Context.Provider value={{ imports, review: setSelected, source: setBlock, note: setNote }}>
+  return <GlisseTheme><Context.Provider value={{ imports, review: setSelected, source: setBlock, note: setNote }}>
     {children}
     {selected && <ImportReview folders={folders} vaultPath={vaultPath} key={selected} id={selected} state={imports.find(i => i.id === selected)?.state ?? 'review'} close={finish} published={() => { setImports(rows => rows.filter(i => i.id !== selected)); onPublished(); }} onImported={(op) => setUndoNotice(op)} />}
     {note && <NoteSources key={note} path={note} close={() => setNote(null)} choose={id => { setNote(null); setBlock(id); }} />}
@@ -47,7 +55,7 @@ export function DocumentImports({ children, onPublished, onRequestHandled, reque
       }}>Undo</button>
       {undoError && <span className="runtime-error" role="alert">{undoError}</span>}
     </div>}
-  </Context.Provider>;
+  </Context.Provider></GlisseTheme>;
 }
 
 function useModal(close: () => void) {
@@ -56,7 +64,9 @@ function useModal(close: () => void) {
   closeRef.current = close;
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
-    ref.current?.showModal(); ref.current?.querySelector<HTMLButtonElement>('button')?.focus();
+    ref.current?.showModal();
+    (ref.current?.querySelector<HTMLElement>('[data-autofocus]')
+      ?? ref.current?.querySelector<HTMLButtonElement>('button'))?.focus();
     return () => { if (ref.current?.open) ref.current.close(); previous?.focus(); };
   }, []);
   return { ref, onCancel: (e: React.SyntheticEvent) => { e.preventDefault(); closeRef.current(); }, onKeyDown: (e: React.KeyboardEvent<HTMLDialogElement>) => {
@@ -92,13 +102,26 @@ export function ImportReview({folders=[], id, state, close, published, onImporte
   const [phase, setPhase] = useState<ImportPhase>('idle');
   const [working, setWorking] = useState(false);
   const [dirty, setDirty] = useState(false), [stale, setStale] = useState(false);
+  const gloss = useGlisseTheme().active;
+  const previousFocus = useRef<HTMLElement | null>(
+    typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null,
+  );
   const importing = phase === 'importing';
   const imported = phase === 'imported';
   const busy = importing || working;
-  const timer = useRef<number | null>(null);
+  const descriptionId = 'document-review-description';
   const modal = useModal(() => { if (!busy) close(); });
   useEffect(() => { let alive = true; void documents.preview(id).then(p => { if (alive) { setPreview(p); setOptions(p.options); } }).catch(e => { if (alive) setError(String(e)); }); return () => { alive = false; }; }, [id]);
-  useEffect(() => () => { if (timer.current != null) window.clearTimeout(timer.current); }, []);
+  useEffect(() => {
+    if (!gloss) return undefined;
+    const timer = window.setTimeout(() => document.getElementById('document-review-cancel')?.focus(), 40);
+    return () => {
+      window.clearTimeout(timer);
+      if (previousFocus.current?.isConnected) previousFocus.current.focus();
+    };
+  }, [gloss]);
   const change = (values: Partial<ImportOptions>) => { setOptions(o => o && ({ ...o, ...values })); setDirty(true); };
   const refresh = async () => { if (!options) return; setWorking(true); setError(''); try { await documents.update(id, options); const p = await documents.preview(id); setPreview(p); setOptions(p.options); setDirty(false); setStale(false); if (phase === 'error') setPhase('idle'); } catch (e) { setError(String(e)); } finally { setWorking(false); } };
   const commit = async () => {
@@ -111,7 +134,8 @@ export function ImportReview({folders=[], id, state, close, published, onImporte
       if (vaultPath) window.dispatchEvent(new CustomEvent('study-import-published', {detail:{paths:result.paths,vault:vaultPath}}));
       published();
       setPhase('imported');
-      timer.current = window.setTimeout(() => { onImported({ operationId: result.operationId, count: result.paths.length }); close(); }, 900);
+      onImported({ operationId: result.operationId, count: result.paths.length });
+      close();
     } catch (e) {
       const message = String(e);
       setError(message);
@@ -119,26 +143,70 @@ export function ImportReview({folders=[], id, state, close, published, onImporte
       setPhase('error');
     }
   };
+  const cancel = () => {
+    if (busy) return;
+    void knowledge.cancel(id).catch(() => {});
+    close();
+  };
   const page = async (offset: number) => { setWorking(true); try { setPreview(await documents.preview(id, offset)); setError(''); } catch (e) { setError(String(e)); } finally { setWorking(false); } };
   const controlsDisabled = busy || state !== 'review' || imported;
-  return <dialog {...modal} className="runtime-dialog runtime-surface document-dialog" aria-labelledby="document-review-title" aria-busy={importing || undefined}>
-    <header className="runtime-heading"><h2 id="document-review-title">Review document import</h2><button className="runtime-button" disabled={busy} onClick={close} aria-label="Close import review">Close</button></header>
-    <p>Extraction is staged. Notes are written only after you confirm this preview. Closing keeps the review in Jobs.</p>
+  const conflicts = preview ? preview.conflicts + preview.outputs.filter(output => output.conflict).length : 0;
+  const decision = (() => {
+    if (!preview || !options) return 'Loading preview…';
+    if (conflicts > 0) return `${conflicts} conflict${conflicts === 1 ? '' : 's'} to resolve`;
+    if (dirty || stale || preview.needsRefresh) return 'Refresh preview to continue';
+    if (preview.total === 0) return 'Nothing to import';
+    if (importing) return 'Importing…';
+    return `Ready · ${preview.total} ${preview.total === 1 ? 'note' : 'notes'}`;
+  })();
+  const actions = <div className="runtime-actions document-dialog-actions document-import-review-footer">
+    <span className="document-dialog-decision">{decision}</span>
+    {gloss
+      ? <PrismButton id="document-review-cancel" disabled={busy} onClick={cancel}>Cancel import</PrismButton>
+      : <button id="document-review-cancel" data-autofocus className="runtime-button" disabled={busy} onClick={cancel}>Cancel import</button>}
+    {gloss
+      ? <PrismButton variant="filled" disabled={!preview || busy || state !== 'review' || dirty || stale || !!preview?.needsRefresh || conflicts > 0 || preview.total === 0} onClick={() => void commit()}>Confirm import · {preview?.total ?? 0} {preview?.total === 1 ? 'note' : 'notes'}</PrismButton>
+      : <button className="runtime-button runtime-primary" disabled={!preview || busy || state !== 'review' || dirty || stale || !!preview?.needsRefresh || conflicts > 0 || preview.total === 0} onClick={() => void commit()}>Confirm import · {preview?.total ?? 0} {preview?.total === 1 ? 'note' : 'notes'}</button>}
+  </div>;
+  const body = <div className="document-import-review-body">
+    <p id={descriptionId}>Extraction is staged. Notes are written only after you confirm this preview. Closing keeps the review in Jobs.</p>
     {importing && <p role="status" aria-live="polite" className="runtime-local">Importing {preview?.total ?? 0} {preview?.total === 1 ? 'note' : 'notes'} into the vault…</p>}
     {imported && <p role="status" aria-live="polite" className="runtime-local">Imported {preview?.total ?? 0} {preview?.total === 1 ? 'note' : 'notes'}.</p>}
     {error && <p className="runtime-error" role="alert">{error}</p>}
     {state === 'recovery_required' && <div className="runtime-local"><p>Publication was interrupted. Recovery versions are retained. Rollback checks every file first and stops if its state is ambiguous or changed.</p><button className="runtime-button" disabled={busy} onClick={async () => { setWorking(true); try { await documents.recover(id); published(); close(); } catch(e) { setError(String(e)); } finally { setWorking(false); } }}>Roll back interrupted import</button></div>}
     {!preview && !error && <p role="status">Loading preview…</p>}
     {preview && options && !imported && <>
-      <fieldset className="runtime-settings document-options" disabled={controlsDisabled}><legend>Output settings</legend>
-        <label>Note name<input value={options.name} onChange={e => change({ name: e.target.value })} /></label>
-        <FolderPicker folders={folders} value={options.folder} onChange={folder=>change({folder,requireExistingFolder:folders.includes(folder)})} allowCreate={!options.requireExistingFolder}/>
-        <label>Split document<select value={options.splitLevel ?? ''} onChange={e => change({ splitLevel: e.target.value ? Number(e.target.value) : null })}><option value="">One note per source</option>{[2, 1, 3, 4, 5, 6].map(level => <option value={level} key={level}>Heading {level} (H{level})</option>)}</select></label>
-        <label className="document-checkbox"><input type="checkbox" checked={options.keepSource} onChange={e => change({ keepSource: e.target.checked })} />Keep source in vault (immutable local copy)</label>
-        <label className="document-checkbox"><input type="checkbox" checked={options.separateCopy} onChange={e => change({ separateCopy: e.target.checked })} />Import a separate copy with new filenames</label>
-        <p>Splitting keeps introductory content and section links in a parent note. Edited, moved, deleted, or replaced generated notes cannot be overwritten. Choose a new name or folder for a separate copy.</p>
-        <button className="runtime-button" disabled={busy} onClick={() => void refresh()}>Refresh preview</button>
-      </fieldset>
+      <details className="document-advanced">
+        <summary>Advanced import settings</summary>
+        <fieldset className="runtime-settings document-options" disabled={controlsDisabled}><legend>Output settings</legend>
+          <label>Note name
+            {gloss
+              ? <PrismInput aria-label="Note name" value={options.name} onValueChange={name => change({ name })} disabled={controlsDisabled}/>
+              : <input value={options.name} onChange={e => change({ name: e.target.value })} disabled={controlsDisabled}/>}
+          </label>
+          <FolderPicker folders={folders} value={options.folder} onChange={folder=>change({folder,requireExistingFolder:folders.includes(folder)})} allowCreate={!options.requireExistingFolder}/>
+          <label>Split document
+            {gloss
+              ? <PrismSelect
+                  aria-label="Split document"
+                  value={options.splitLevel == null ? '' : String(options.splitLevel)}
+                  disabled={controlsDisabled}
+                  items={[
+                    { value: '', label: 'One note per source' },
+                    ...[2, 1, 3, 4, 5, 6].map(level => ({ value: String(level), label: `Heading ${level} (H${level})` })),
+                  ]}
+                  onValueChange={value => change({ splitLevel: value ? Number(value) : null })}
+                />
+              : <select value={options.splitLevel ?? ''} disabled={controlsDisabled} onChange={e => change({ splitLevel: e.target.value ? Number(e.target.value) : null })}><option value="">One note per source</option>{[2, 1, 3, 4, 5, 6].map(level => <option value={level} key={level}>Heading {level} (H{level})</option>)}</select>}
+          </label>
+          <label className="document-checkbox"><input type="checkbox" checked={options.keepSource} onChange={e => change({ keepSource: e.target.checked })} />Keep source in vault (immutable local copy)</label>
+          <label className="document-checkbox"><input type="checkbox" checked={options.separateCopy} onChange={e => change({ separateCopy: e.target.checked })} />Import a separate copy with new filenames</label>
+          <p>Splitting keeps introductory content and section links in a parent note. Edited, moved, deleted, or replaced generated notes cannot be overwritten. Choose a new name or folder for a separate copy.</p>
+          {gloss
+            ? <PrismButton disabled={busy} onClick={() => void refresh()}>Refresh preview</PrismButton>
+            : <button className="runtime-button" disabled={busy} onClick={() => void refresh()}>Refresh preview</button>}
+        </fieldset>
+      </details>
       {(dirty || stale || preview.needsRefresh) && <p role="status" className="runtime-error">Refresh the preview before confirming. Changes and restarts invalidate the previous approval.</p>}
       {preview.warnings.length > 0 && <details><summary>Extraction warnings ({preview.warnings.length})</summary><ul>{preview.warnings.map((w, i) => <li key={i}>{w}</li>)}</ul></details>}
       {preview.retained.length > 0 && <details><summary>Previously generated notes retained ({preview.retainedTotal ?? preview.retained.length})</summary><ul>{preview.retained.map(path => <li key={path}>{path}</li>)}</ul></details>}
@@ -146,15 +214,24 @@ export function ImportReview({folders=[], id, state, close, published, onImporte
       {preview.outputs.map((output, index) => <div key={`${preview.token}:${output.path}`}><OutputPreview output={output} id={id} index={preview.offset + index} />{output.key !== 'root' && <button className="runtime-button" disabled={busy || options.excludedOutputs.includes(output.key)} onClick={() => change({ excludedOutputs: [...options.excludedOutputs, output.key] })}>Exclude {output.name}</button>}</div>)}
       {preview.skipped?.map(([key, name]) => <p key={key}>{name} — excluded <button className="runtime-button" disabled={busy} onClick={() => change({ excludedOutputs: options.excludedOutputs.filter(value => value !== key) })}>Include again</button></p>)}
       {Math.max(preview.total, preview.retainedTotal ?? 0, preview.skippedTotal ?? 0) > 100 && <nav className="runtime-actions" aria-label="Output pages"><button className="runtime-button" disabled={busy || preview.offset === 0} onClick={() => void page(Math.max(0, preview.offset - 100))}>Previous outputs</button><span>{preview.offset + 1}–{Math.min(preview.offset + 100, Math.max(preview.total, preview.retainedTotal ?? 0, preview.skippedTotal ?? 0))} of {Math.max(preview.total, preview.retainedTotal ?? 0, preview.skippedTotal ?? 0)}</span><button className="runtime-button" disabled={busy || preview.offset + 100 >= Math.max(preview.total, preview.retainedTotal ?? 0, preview.skippedTotal ?? 0)} onClick={() => void page(preview.offset + 100)}>Next outputs</button></nav>}
-      <div className="runtime-actions document-dialog-actions"><span className="document-dialog-decision">{(() => {
-        const conflicts = preview.conflicts + preview.outputs.filter(output => output.conflict).length;
-        if (conflicts > 0) return `${conflicts} conflict${conflicts === 1 ? '' : 's'} to resolve`;
-        if (dirty || stale || preview.needsRefresh) return 'Refresh preview to continue';
-        if (preview.total === 0) return 'Nothing to import';
-        if (importing) return 'Importing…';
-        return `Ready · ${preview.total} ${preview.total === 1 ? 'note' : 'notes'}`;
-      })()}</span><button className="runtime-button" disabled={controlsDisabled} onClick={async () => { setWorking(true); try { await knowledge.cancel(id); close(); } catch (e) { setError(String(e)); } finally { setWorking(false); } }}>Cancel import</button><button className="runtime-button runtime-primary" disabled={busy || state !== 'review' || dirty || stale || preview.needsRefresh || (preview.conflicts > 0 || preview.outputs.some(o => o.conflict)) || preview.total === 0} onClick={() => void commit()}>Confirm import · {preview.total} {preview.total === 1 ? 'note' : 'notes'}</button></div>
     </>}
+  </div>;
+  if (gloss) {
+    return <PrismModal
+      open
+      onOpenChange={open => { if (!open) { if (!busy) close(); } }}
+      dismissible={!busy}
+      title="Review document import"
+      className="document-import-review"
+      footer={actions}
+    >
+      {body}
+    </PrismModal>;
+  }
+  return <dialog {...modal} className="runtime-dialog runtime-surface document-dialog document-import-review" aria-labelledby="document-review-title" aria-describedby={descriptionId} aria-busy={importing || undefined}>
+    <header className="runtime-heading"><h2 id="document-review-title">Review document import</h2></header>
+    {body}
+    {actions}
   </dialog>;
 }
 

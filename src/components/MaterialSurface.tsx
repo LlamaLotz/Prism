@@ -18,6 +18,11 @@ interface MaterialSurfaceProps {
  * Shared wrapper for material surfaces. The legacy `liquid-gloss-surface`
  * class is retained for layout/back-compat, while `data-material` lets the
  * theme system style the same component as a panel, chrome bar or popover.
+ *
+ * `data-glisse-surface` marks the large surfaces that may opt into the nested
+ * squircle treatment. The background span is inert unless Gloss is active and
+ * native `corner-shape` is unavailable, so Prism's existing surface paints are
+ * untouched in Industrial/Glass and in supporting browsers.
  */
 export const MaterialSurface: React.FC<MaterialSurfaceProps> = ({
   children,
@@ -28,9 +33,12 @@ export const MaterialSurface: React.FC<MaterialSurfaceProps> = ({
 }) => (
   <Component
     data-material={layer}
+    data-glisse-surface=""
+    data-squircle-surface=""
     className={`liquid-gloss-surface ${className}`.trim()}
     style={style}
   >
+    <span className="glisse-squircle-bg" aria-hidden="true" />
     {children}
   </Component>
 );

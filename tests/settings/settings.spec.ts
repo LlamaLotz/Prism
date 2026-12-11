@@ -5,6 +5,108 @@ test('settings shows the app version', async ({ page }) => {
   await expect(page.getByText(/^Prism v\d+\.\d+\.\d+$/)).toBeVisible();
 });
 
+test('gloss settings use Glisse adapters without scrolling pill groups', async ({ page }) => {
+  await page.goto('/tests/settings/harness.html?theme=gloss&mode=dark');
+  const overlay = page.locator('.settings-page-overlay');
+  await overlay.getByRole('button', { name: 'AI assistant', exact: true }).click();
+  await expect(overlay.locator('[data-glisse-adapter="switch"] .lg-switch').first()).toBeVisible();
+  await expect(overlay.locator('[data-glisse-adapter="slider"] .lg-slider').first()).toBeVisible();
+  await overlay.getByRole('button', { name: 'Appearance', exact: true }).click();
+  await expect(overlay.locator('[data-glisse-adapter="segmented"] .lg-segmented').first()).toBeVisible();
+  const scrolling = await overlay.locator('.settings-segmented').evaluateAll((groups) =>
+    groups.filter((group) => ['auto', 'scroll'].includes(getComputedStyle(group).overflowX)).length,
+  );
+  expect(scrolling).toBe(0);
+});
+
+for (const viewport of [
+  { width: 1440, height: 960 },
+  { width: 900, height: 700 },
+  { width: 390, height: 760 },
+]) {
+  test(`gloss segmented groups stay inside their tracks at ${viewport.width}x${viewport.height}`, async ({ page }) => {
+    await page.setViewportSize(viewport);
+    await page.goto('/tests/settings/harness.html?theme=gloss&mode=dark');
+    const overlay = page.locator('.settings-page-overlay');
+    await overlay.getByRole('button', { name: 'Appearance', exact: true }).click();
+    await overlay.getByRole('button', { name: /Liquid Gloss/ }).click();
+    // Let Glisse's selection spring settle before measuring the thumb.
+    await page.waitForTimeout(500);
+
+    await overlay.locator('.settings-field-row').filter({ hasText: 'Glass engine' }).screenshot({
+      path: `output/playwright/settings-glass-engine-${viewport.width}.png`,
+    });
+    await overlay.locator('.settings-field-row').filter({ hasText: 'Startup view' }).screenshot({
+      path: `output/playwright/settings-startup-view-${viewport.width}.png`,
+    });
+
+    const groups = overlay.locator('.settings-segmented');
+    await expect(groups.first()).toBeVisible();
+    const geometry = await groups.evaluateAll((nodes) =>
+      nodes.map((group) => {
+        const track = group.getBoundingClientRect();
+        const thumb = group.querySelector<HTMLElement>('.lg-segmented-thumb')?.getBoundingClientRect() ?? null;
+        const tabs = Array.from(group.querySelectorAll<HTMLElement>('.lg-tab')).map((tab) => {
+          const rect = tab.getBoundingClientRect();
+          const label = tab.querySelector<HTMLElement>('.lg-tab-text');
+          return {
+            left: rect.left,
+            right: rect.right,
+            top: rect.top,
+            bottom: rect.bottom,
+            selected: tab.hasAttribute('data-selected'),
+            labelOverflow: label ? label.scrollWidth > label.clientWidth + 1 : false,
+          };
+        });
+        return {
+          overflowX: getComputedStyle(group).overflowX,
+          scrollWidth: group.scrollWidth,
+          clientWidth: group.clientWidth,
+          trackLeft: track.left,
+          trackRight: track.right,
+          trackTop: track.top,
+          trackBottom: track.bottom,
+          thumb: thumb ? { left: thumb.left, right: thumb.right, top: thumb.top, bottom: thumb.bottom } : null,
+          tabs,
+        };
+      }),
+    );
+
+    for (const group of geometry) {
+      expect(['auto', 'scroll']).not.toContain(group.overflowX);
+      if (group.thumb) {
+        expect(group.thumb.left).toBeGreaterThanOrEqual(group.trackLeft - 1);
+        expect(group.thumb.right).toBeLessThanOrEqual(group.trackRight + 1);
+        expect(group.thumb.top).toBeGreaterThanOrEqual(group.trackTop - 1);
+        expect(group.thumb.bottom).toBeLessThanOrEqual(group.trackBottom + 1);
+        const selected = group.tabs.find((tab) => tab.selected);
+        if (selected) {
+          expect(group.thumb.left).toBeGreaterThanOrEqual(selected.left);
+          expect(group.thumb.right).toBeLessThanOrEqual(selected.right);
+        }
+      }
+      for (const tab of group.tabs) {
+        expect(tab.left).toBeGreaterThanOrEqual(group.trackLeft - 1);
+        expect(tab.right).toBeLessThanOrEqual(group.trackRight + 1);
+        expect(tab.top).toBeGreaterThanOrEqual(group.trackTop - 1);
+        expect(tab.bottom).toBeLessThanOrEqual(group.trackBottom + 1);
+        expect(tab.labelOverflow).toBe(false);
+      }
+    }
+
+    await overlay.screenshot({ path: `output/playwright/settings-segmented-${viewport.width}.png` });
+  });
+}
+
+test('non-gloss settings keep the native Prism controls', async ({ page }) => {
+  for (const theme of ['industrial', 'glass']) {
+    await page.goto(`/tests/settings/harness.html?theme=${theme}&mode=dark`);
+    const overlay = page.locator('.settings-page-overlay');
+    await overlay.getByRole('button', { name: 'AI assistant', exact: true }).click();
+    await expect(overlay.locator('[data-glisse-control]')).toHaveCount(0);
+  }
+});
+
 for (const action of ['Save Changes', 'Apply & Close']) {
   test(`${action} awaits completion and prevents duplicate saves and closing`, async ({ page }) => {
     await page.goto('/tests/settings/harness.html');

@@ -5,6 +5,7 @@ import { Minus, Square, Copy, X, FileText, Sparkles } from 'lucide-react';
 import { NavigationMenu } from './NavigationMenu';
 import { getAppIcon } from '../services/appIcon';
 import { useOpticalGlass } from './glass/useOpticalGlass';
+import { PrismButton, PrismGlass } from './glisse';
 
 // Keep the WebGPU engine and its styles out of the initial bundle. The stable
 // CSS titlebar renders immediately while this chunk loads only for opted-in
@@ -407,6 +408,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
                       onKeyDown={(e) => handleMenuKeyDown(e, key)}
                       className="titlebar-menu-popover gloss-dropdown-surface absolute top-full left-0 min-w-[220px] py-1 z-50"
                     >
+                      <PrismGlass className="titlebar-menu-glass" style={{ display: 'flex', flexDirection: 'column' }}>
                       {items.map((item, i) =>
                         item.divider ? (
                           <div key={i} role="separator" aria-orientation="horizontal" className="my-1 border-t border-border" />
@@ -427,6 +429,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
                           </button>
                         )
                       )}
+                      </PrismGlass>
                     </div>
                   )}
                 </div>
@@ -439,10 +442,12 @@ export const TitleBar: React.FC<TitleBarProps> = ({
       )}
 
       <div className="flex items-center gap-0.5 shrink-0">
-        <button type="button" onClick={() => onLayoutChange('editor')} aria-pressed={layout === 'editor' || layout === 'split'}
-          className={`titlebar-toggle flex items-center gap-1 rounded px-2 py-1 text-xs ${layout === 'editor' ? 'bg-surface text-brand-400' : 'text-text-body hover:text-offwhite hover:bg-surface-hover'}`}>
-          <FileText aria-hidden="true" className="w-3.5 h-3.5"/>Notes
-        </button>
+        <PrismButton onClick={() => onLayoutChange('editor')} aria-pressed={layout === 'editor' || layout === 'split'}
+          size="sm"
+          className={`titlebar-toggle flex items-center gap-1 rounded px-2 py-1 text-xs ${layout === 'editor' ? 'bg-surface text-brand-400' : 'text-text-body hover:text-offwhite hover:bg-surface-hover'}`}
+          icon={<FileText aria-hidden="true" className="w-3.5 h-3.5" />}>
+          Notes
+        </PrismButton>
         <NavigationMenu label="More" value={layout} items={secondaryViews}
           activeLabel={layout === 'split' ? 'Graph' : secondaryViews.find(view => view.value === layout)?.label} onSelect={onLayoutChange}/>
       </div>
@@ -451,30 +456,24 @@ export const TitleBar: React.FC<TitleBarProps> = ({
       <div className="flex-1" data-tauri-drag-region />
 
       {/* ── AI toggle (star icon) ── */}
-      <button
+      <PrismButton
         onClick={onToggleAI}
         title="AI assistant"
         aria-label="AI assistant"
         aria-pressed={showAI}
+        size="sm"
         className={`titlebar-action mr-1 p-1.5 rounded transition-colors ${
           showAI ? 'text-brand-400 bg-brand-600/10' : 'text-text-body hover:text-offwhite hover:bg-surface-hover'
         }`}
-      >
-        <Sparkles className="w-3.5 h-3.5" />
-      </button>
+        icon={<Sparkles className="w-3.5 h-3.5" />}
+      />
 
       {/* ── Windows/Linux window controls ── */}
       {!isMacOS && (
         <div className="titlebar-window-controls flex items-center h-full shrink-0">
-          <button onClick={() => appWindow.minimize()} title="Minimize" className="titlebar-window-control w-11 h-full flex items-center justify-center text-text-muted hover:text-offwhite hover:bg-surface-hover transition-colors">
-            <Minus className="w-3.5 h-3.5" />
-          </button>
-          <button onClick={() => appWindow.toggleMaximize()} title={maximized ? 'Restore' : 'Maximize'} className="titlebar-window-control w-11 h-full flex items-center justify-center text-text-muted hover:text-offwhite hover:bg-surface-hover transition-colors">
-            {maximized ? <Copy className="w-3 h-3" /> : <Square className="w-3 h-3" />}
-          </button>
-          <button onClick={() => appWindow.close()} title="Close" className="titlebar-window-control titlebar-close-control w-11 h-full flex items-center justify-center text-text-muted hover:text-white hover:bg-[#E81123] transition-colors">
-            <X className="w-4 h-4" />
-          </button>
+          <PrismButton onClick={() => appWindow.minimize()} title="Minimize" aria-label="Minimize window" size="sm" className="titlebar-window-control w-11 h-full flex items-center justify-center text-text-muted hover:text-offwhite hover:bg-surface-hover transition-colors" icon={<Minus className="w-3.5 h-3.5" />} />
+          <PrismButton onClick={() => appWindow.toggleMaximize()} title={maximized ? 'Restore' : 'Maximize'} aria-label={maximized ? 'Restore window' : 'Maximize window'} size="sm" className="titlebar-window-control w-11 h-full flex items-center justify-center text-text-muted hover:text-offwhite hover:bg-surface-hover transition-colors" icon={maximized ? <Copy className="w-3 h-3" /> : <Square className="w-3 h-3" />} />
+          <PrismButton onClick={() => appWindow.close()} title="Close" aria-label="Close window" size="sm" className="titlebar-window-control titlebar-close-control w-11 h-full flex items-center justify-center text-text-muted hover:text-white hover:bg-[#E81123] transition-colors" icon={<X className="w-4 h-4" />} />
         </div>
       )}
     </div>

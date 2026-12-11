@@ -3,8 +3,31 @@ import { invoke } from '@tauri-apps/api/core';
 import { knowledge, type AgentToolResponse } from '../services/knowledge';
 import { requestServiceRecovery } from '../services/modelRecovery';
 
-export function AIEnhancements({ path, content, onChanged }: { path: string; content: string; onChanged: () => Promise<void> }) {
-  const [open, setOpen] = useState(false);
+export function AIEnhancements({
+  path,
+  content,
+  onChanged,
+  open: controlledOpen,
+  onOpenChange,
+  returnFocus,
+  initialAction,
+}: {
+  path: string;
+  content: string;
+  onChanged: () => Promise<void>;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  returnFocus?: HTMLElement | null;
+  /** Menu submenu action to run as soon as the dialog opens. */
+  initialAction?: { type: string; nonce: number } | null;
+}) {
+  const [internalOpen, setInternalOpen] = useState(false);
+  const open = controlledOpen ?? internalOpen;
+  const setOpen = (next: boolean) => {
+    if (controlledOpen === undefined) setInternalOpen(next);
+    onOpenChange?.(next);
+  };
+  const controlled = controlledOpen !== undefined;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [proposal, setProposal] = useState<AgentToolResponse | null>(null);
@@ -24,10 +47,18 @@ export function AIEnhancements({ path, content, onChanged }: { path: string; con
   }, []);
   useEffect(() => {
     if (!open) return;
-    const previous = document.activeElement as HTMLElement | null;
+    const previous = returnFocus?.isConnected
+      ? returnFocus
+      : (document.activeElement as HTMLElement | null);
     dialog.current?.showModal();
-    return () => { dialog.current?.close(); previous?.focus(); };
-  }, [open]);
+    return () => {
+      dialog.current?.close();
+      const target = previous?.isConnected
+        ? previous
+        : document.querySelector<HTMLElement>('[aria-label="Tools"]');
+      target?.focus();
+    };
+  }, [open, returnFocus]);
   const generate = async (task: string) => {
     if (busy) return;
     const revision = generation.current;
@@ -50,13 +81,23 @@ export function AIEnhancements({ path, content, onChanged }: { path: string; con
     } catch (error) { setError(String(error)); }
     finally { setBusy(false); }
   };
+  const lastMenuAction = useRef(0);
+  useEffect(() => {
+    if (!open || !initialAction || initialAction.nonce === lastMenuAction.current) return;
+    lastMenuAction.current = initialAction.nonce;
+    void generate(initialAction.type);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, initialAction?.nonce]);
+
   const close = () => {
     generation.current++; setOpen(false); setProposal(null);
     if (pending.current) void knowledge.agentApprove(pending.current, false).catch(() => {});
     pending.current = null;
   };
   return <>
-    <button className="editor-btn" onClick={() => setOpen(true)}>AI tools</button>
+    {!controlled && (
+      <button className="editor-btn" onClick={() => setOpen(true)}>AI tools</button>
+    )}
     <dialog ref={dialog} className="runtime-dialog runtime-surface document-dialog" aria-labelledby="enhancement-title" onCancel={close}>
       <h2 id="enhancement-title">Optional AI enhancements</h2>
       <p>Save your note first. Each action uses its selected provider and privacy policy. Review the proposed changes before applying them. AI scan adds suggested tags and a category tag.</p>

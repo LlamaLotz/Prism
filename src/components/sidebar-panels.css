@@ -48,15 +48,85 @@ html .sidebar, html .sidebar-collapsed-rail { color: var(--nb-text); background-
 .sidebar, .ai-sidebar { min-width: 0; min-height: 0; overflow: hidden; }
 .sidebar svg, .ai-sidebar svg { flex-shrink: 0; }
 .sidebar-header { flex-shrink: 0; gap: 8px; }
+/* Forwarded Prism classes land on the real Glisse controls. Give the
+   header's icon actions one compact capsule each and let the Jobs badge
+   ride above the button edge without a second ring or clipping. */
+html .sidebar .sidebar-toolbar-button.lg-button {
+  width: 28px;
+  min-width: 28px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0;
+  border-radius: var(--nb-radius-sm);
+}
+html .sidebar .runtime-trigger.lg-button {
+  width: 28px;
+  min-width: 28px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0;
+  overflow: visible;
+}
+html .sidebar .runtime-count {
+  top: -5px;
+  right: -5px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--color-brand-500);
+  color: var(--color-brand-contrast);
+}
+/* The note search keeps one icon, one inset and one visible border in both
+   the native and Glisse branches. */
+html .sidebar .sidebar-note-search {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+html .sidebar .sidebar-note-search__icon {
+  left: 10px;
+  pointer-events: none;
+}
+html .sidebar .sidebar-note-search > input {
+  width: 100%;
+  height: 32px;
+  min-height: 32px;
+  padding-top: 0;
+  padding-bottom: 0;
+  padding-left: 32px;
+  border: 1px solid var(--nb-border);
+  border-radius: var(--nb-radius-sm) !important;
+  background: var(--nb-card);
+  color: var(--nb-text);
+}
+html .sidebar .sidebar-note-search > input::placeholder {
+  color: var(--nb-secondary);
+  opacity: 1;
+}
+html .sidebar .sidebar-note-search > [data-glisse-control] {
+  width: 100%;
+  min-width: 0;
+}
+html .sidebar .sidebar-note-search .lg-input {
+  width: 100%;
+  max-width: none;
+  height: 32px;
+  min-height: 32px;
+  padding-left: 32px;
+  border-radius: var(--nb-radius-sm);
+}
+html .sidebar .sidebar-note-search .lg-input input {
+  padding: 0;
+}
 .sidebar-note-row { min-width: 0; transition-property: color, background-color; }
 .sidebar-tree > *, .sidebar-note-content { min-width: 0; max-width: 100%; }
-html .sidebar :is(button, input), html .sidebar-collapsed-rail button {
+html .sidebar :is(button, input):not([data-glisse-control] *), html .sidebar-collapsed-rail button:not([data-glisse-control] *) {
   color: var(--nb-text) !important; background-color: var(--nb-card) !important; border-color: var(--nb-border) !important;
 }
-html .sidebar button:hover:not(:disabled), html .sidebar-collapsed-rail button:hover:not(:disabled) { background-color: var(--nb-selection) !important; color: var(--nb-text) !important; }
-html .sidebar :is(button, input):focus-visible, html .sidebar-collapsed-rail button:focus-visible { outline: 2px solid var(--nb-focus); outline-offset: -2px; }
-html .sidebar :is(input, textarea)::placeholder, html .ai-sidebar :is(input, textarea)::placeholder { color: var(--nb-secondary); opacity: 1; }
-html .sidebar button:disabled { opacity: 1; color: var(--nb-secondary) !important; cursor: default; }
+html .sidebar button:not([data-glisse-control] *):hover:not(:disabled), html .sidebar-collapsed-rail button:not([data-glisse-control] *):hover:not(:disabled) { background-color: var(--nb-selection) !important; color: var(--nb-text) !important; }
+html .sidebar :is(button, input):not([data-glisse-control] *):focus-visible, html .sidebar-collapsed-rail button:not([data-glisse-control] *):focus-visible { outline: 2px solid var(--nb-focus); outline-offset: -2px; }
+html .sidebar :is(input, textarea):not([data-glisse-control] *)::placeholder, html .ai-sidebar :is(input, textarea)::placeholder { color: var(--nb-secondary); opacity: 1; }
+html .sidebar button:not([data-glisse-control] *):disabled { opacity: 1; color: var(--nb-secondary) !important; cursor: default; }
 html .sidebar .gloss-dropdown-surface { color: var(--nb-text); background: var(--nb-overlay) !important; border: 1px solid var(--nb-border); max-width: calc(100cqi - 24px); }
 html .sidebar-collapsed-rail { width: 44px; }
 .sidebar-shell .study-assistant { min-height: 0; }

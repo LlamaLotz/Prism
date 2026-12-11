@@ -52,18 +52,20 @@
   display: flex;
   gap: 6px;
 }
-html .study-workspace .notebook-library__controls > div > button {
+/* The shared toolbar wraps its buttons in .prism-toolbar-group; target the
+   item class so the notebook palette still owns these controls. */
+html .study-workspace .notebook-library__controls button.prism-toolbar-item {
   color: var(--nb-text);
   background: var(--nb-card);
   border: 1px solid var(--nb-border);
   border-radius: var(--nb-radius-sm) !important;
 }
-html .study-workspace .notebook-library__controls > div > button:hover {
+html .study-workspace .notebook-library__controls button.prism-toolbar-item:hover {
   border-color: var(--nb-focus);
 }
 /* Pressed = selected segment. The tint and border carry the state; the label
    keeps full contrast (never dimmed or re-coloured to dark ink). */
-html .study-workspace .notebook-library__controls > div > button[aria-pressed='true'] {
+html .study-workspace .notebook-library__controls button.prism-toolbar-item[aria-pressed='true'] {
   background: var(--nb-selection) !important;
   border-color: var(--nb-focus) !important;
   color: var(--nb-text) !important;
@@ -74,17 +76,30 @@ html .study-workspace .notebook-library .notebook-search {
   align-items: center;
   gap: 8px;
   flex: 1;
+  min-width: 0;
   max-width: 420px;
   color: var(--nb-secondary);
 }
-html .study-workspace .notebook-library .notebook-search input {
+/* The native fallback keeps its single bordered input. The Glisse field owns
+   its own icon and rim, so it only needs to fill the label slot. */
+html .study-workspace .notebook-library .notebook-search > input,
+html .study-workspace .notebook-library .notebook-search .prism-search-field {
   width: 100%;
   color: var(--nb-text);
   background: var(--nb-card);
   border: 1px solid var(--nb-border);
   border-radius: var(--nb-radius-sm) !important;
 }
-html .study-workspace .notebook-library .notebook-search input::placeholder {
+html .study-workspace .notebook-library .notebook-search > [data-glisse-control] {
+  flex: 1;
+  min-width: 0;
+}
+html .study-workspace .notebook-library .notebook-search .lg-input {
+  width: 100%;
+  max-width: none;
+}
+html .study-workspace .notebook-library .notebook-search > input::placeholder,
+html .study-workspace .notebook-library .notebook-search .prism-search-field::placeholder {
   color: var(--nb-secondary);
   opacity: 1;
 }
@@ -505,4 +520,37 @@ html .study-workspace .notebook-add-card[data-selected='true'] { outline: 2px so
     width: 24px;
     height: 24px;
   }
+}
+
+/* --- Glisse adapter sizing ------------------------------------------------ */
+.notebook-library [data-glisse-control] .lg-button {
+  height: 30px;
+  min-height: 30px;
+  font: inherit;
+  font-size: 12px;
+}
+.notebook-library__controls [data-glisse-control] .lg-button,
+.notebook-library__caption [data-glisse-control] .lg-button {
+  height: 28px;
+  min-height: 0;
+}
+.notebook-cover__menu .study-menu-body [data-glisse-control] .lg-button {
+  width: 100%;
+  justify-content: flex-start;
+  font-size: 12px;
+}
+.notebook-cover-choices [data-glisse-control] .lg-button {
+  min-height: 34px;
+}
+
+
+/* Glisse owns the field ring. The inner native input must not draw a second
+   border/background from the study-workspace field skin. */
+html .study-workspace .notebook-library .notebook-search .lg-input input {
+  border: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  padding: 0 !important;
+  min-height: 0;
+  height: 100%;
 }

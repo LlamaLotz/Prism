@@ -394,3 +394,26 @@ html .research-preview-dialog {
     flex-wrap: wrap;
   }
 }
+
+/* --- Glisse adapter sizing ------------------------------------------------ */
+.research-panel [data-glisse-control] .lg-button,
+.research-preview-dialog [data-glisse-control] .lg-button {
+  height: 30px;
+  min-height: 30px;
+  font: inherit;
+  font-size: 12px;
+}
+.research-panel__head [data-glisse-control] .lg-button,
+.research-approval [data-glisse-control] .lg-button,
+.research-footer [data-glisse-control] .lg-button {
+  height: 28px;
+  min-height: 0;
+}
+.research-panel__options [data-glisse-control] {
+  display: inline-flex;
+  align-items: center;
+}
+.research-panel__options [data-glisse-control] .lg-button {
+  min-height: 0;
+}
+

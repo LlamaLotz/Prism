@@ -94,6 +94,20 @@ for (const theme of ['industrial', 'gloss']) for (const mode of ['light', 'dark'
     await page.keyboard.press('Control+2');
     await expect(divider(page)).toBeVisible();
     await expect(divider(page)).toHaveAttribute('aria-orientation', 'vertical');
+    await expect(page.locator('.workspace-pane-controls')).toHaveCount(0);
+    const editorToolbar = page.locator(`${editor} .editor-toolbar`);
+    const graphHeader = page.locator(`${graph} .graph-header`);
+    const editorClose = editorToolbar.getByRole('button', { name: 'Close editor pane' });
+    const graphClose = graphHeader.getByRole('button', { name: 'Close graph pane' });
+    await expect(editorToolbar.getByRole('button', { name: 'Stack note and graph' })).toBeVisible();
+    await expect(editorClose).toBeVisible();
+    await expect(graphClose).toBeVisible();
+    const centerY = async (locator: typeof editorClose) => {
+      const box = (await locator.boundingBox())!;
+      return box.y + box.height / 2;
+    };
+    expect(Math.abs((await centerY(editorClose)) - (await centerY(editorToolbar)))).toBeLessThan(3);
+    expect(Math.abs((await centerY(graphClose)) - (await centerY(graphHeader)))).toBeLessThan(3);
     const before = (await page.locator(editor).boundingBox())!.width;
     await divider(page).press('ArrowRight');
     await expect.poll(async () => (await page.locator(editor).boundingBox())!.width).toBeGreaterThan(before + 10);
@@ -119,7 +133,7 @@ for (const theme of ['industrial', 'gloss']) for (const mode of ['light', 'dark'
     await expect(page.locator(editor)).toBeVisible();
     await page.keyboard.press('Control+2');
     await expect(divider(page)).toHaveAttribute('aria-orientation', 'horizontal');
-    await page.getByRole('button', { name: 'Close note pane' }).click();
+    await page.getByRole('button', { name: 'Close editor pane' }).click();
     await expect(page.locator(editor)).toBeHidden();
     await note(page);
     await expect(divider(page)).toBeVisible();
@@ -162,6 +176,38 @@ test('graph navigation ignores hidden notes; divider preserves editor and graph 
   expect(await page.evaluate(() => localStorage.getItem('prism_note_graph_layout'))).toBe(saved);
   await page.setViewportSize({ width: 1440, height: 960 });
   await expect.poll(async () => (await page.locator(editor).boundingBox())!.width).toBeGreaterThan((await page.locator(graph).boundingBox())!.width);
+});
+
+test('editor Tools menu contains every editor action', async ({ page }) => {
+  await boot(page);
+  await note(page);
+  const editorRegion = page.locator(editor);
+  const tools = editorRegion.getByRole('button', { name: 'Tools', exact: true });
+  await tools.click();
+  const menu = editorRegion.getByRole('menu', { name: 'Tools' });
+  const groups: Record<string, string[]> = {
+    Format: ['Format note', 'Undo format'],
+    Split: ['Split note', 'Undo split'],
+    Insert: ['Insert block', 'Insert attachment'],
+    'Find & export': ['Find in note', 'Open PDF', 'Original sources'],
+    'AI tools': ['AI link suggestions', 'AI formatting', 'AI scan'],
+    Note: ['Note metadata', 'Time Machine'],
+    Links: ['Scan'],
+  };
+  for (const [group, children] of Object.entries(groups)) {
+    const trigger = menu.getByRole('button', { name: group, exact: true });
+    await expect(trigger).toBeVisible();
+    await trigger.click();
+    const submenu = menu.getByRole('menu', { name: group });
+    await expect(submenu).toBeVisible();
+    for (const name of children) {
+      await expect(submenu.getByRole('button', { name, exact: true })).toBeVisible();
+    }
+    await trigger.click();
+  }
+  await page.keyboard.press('Escape');
+  await expect(menu).toHaveCount(0);
+  await expect(tools).toBeFocused();
 });
 
 test('invalid saved split preferences fall back safely', async ({ page }) => {

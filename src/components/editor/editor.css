@@ -15,12 +15,12 @@
   border-bottom: 1px solid var(--nb-border);
   background: var(--nb-panel);
   color: var(--nb-text);
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   flex-shrink: 0;
   min-height: 52px;
 }
 .editor-title {
-  flex: 1 1 160px;
+  flex: 1 1 0;
   min-width: 0;
   max-width: 100%;
 }
@@ -41,8 +41,8 @@
   display: flex;
   align-items: center;
   gap: var(--nb-control-gap, 8px);
-  flex-wrap: wrap;
-  flex-shrink: 1;
+  flex-wrap: nowrap;
+  flex-shrink: 0;
   min-width: 0;
   justify-content: flex-end;
 }
@@ -113,6 +113,35 @@
   min-height: 26px;
   padding: 4px 12px;
   border-radius: calc(var(--nb-radius-sm) * 0.75);
+}
+/* Gloss mode group: the forwarded class lands on .lg-segmented. Keep the
+   three fixed tabs compact and inside the toolbar control track. */
+.editor-actions .editor-mode-segmented {
+  --lg-tab-width: 48px;
+  --lg-tab-height: 26px;
+  flex: 0 0 auto;
+}
+.editor-actions .editor-mode-segmented .lg-tab-labels {
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  gap: 0;
+}
+.editor-actions .editor-mode-segmented :is(.lg-tab, .lg-tab-copy) {
+  width: var(--lg-tab-width);
+  min-width: var(--lg-tab-width);
+  height: var(--lg-tab-height);
+  min-height: var(--lg-tab-height);
+  padding: 0;
+  border: 0;
+  background: none;
+  font-size: 11px;
+  line-height: 1;
+  white-space: nowrap;
+}
+.editor-actions .editor-mode-segmented .lg-tab-text {
+  display: block;
+  white-space: nowrap;
 }
 /* Suppress the app-wide brand glow inside the note toolbar: hover/focus here
    are flat tints + focus ring only, per the minimal archetype. The global
@@ -286,6 +315,141 @@
   margin: 4px 2px;
   border-top: 1px solid var(--nb-hairline);
 }
+/* The Tools menu is the editor's single overflow surface. */
+.editor-tools {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  z-index: 70;
+}
+
+/* The toolbar row scrolls horizontally in the industrial layout, but an open
+   Gloss menu must escape that clip and paint above the editor canvas. */
+.theme-gloss .editor-actions:has(.lg-menu-card[data-phase="open"]) {
+  overflow: visible;
+}
+.editor-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 60;
+  max-height: min(70dvh, 480px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+/* Menu rows keep flat menu geometry even though they live inside the
+   toolbar's generic button styling. */
+.editor-actions .editor-menu-item {
+  width: 100%;
+  min-height: 32px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  padding: 6px 10px;
+  color: var(--nb-text);
+  background: transparent;
+  border: 0;
+  border-radius: calc(var(--nb-radius-sm) * 0.6);
+  box-shadow: none;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.editor-actions .editor-menu-item:hover:not(:disabled) {
+  color: var(--nb-text);
+  background: var(--nb-hover-bg, var(--nb-selection));
+  border-color: transparent !important;
+  box-shadow: none !important;
+}
+.editor-actions .editor-menu-item:disabled {
+  color: var(--nb-secondary);
+  cursor: not-allowed;
+  opacity: 1;
+}
+/* Gloss Tools menu: one compact, bounded overflow surface with a reachable
+   final row. The forwarded class may land on the menu wrapper, so the Glisse
+   card (the actual visible popover) owns the bounds and scroll. */
+:is(.editor-tools-menu.lg-menu, .editor-tools-menu[role="menu"], .editor-tools-menu .lg-menu) {
+  max-height: none;
+  padding: 0;
+  overflow: visible;
+}
+
+:is(.editor-tools-menu .lg-menu-card, .editor-tools-menu.lg-menu-card) {
+  box-sizing: border-box;
+  width: min(320px, calc(100vw - 24px));
+  min-width: 220px;
+  max-height: none;
+  padding: 0;
+  overflow: hidden;
+}
+
+:is(.editor-tools-menu .lg-menu-content, .editor-tools-menu.lg-menu-content) {
+  box-sizing: border-box;
+  max-height: min(70dvh, 480px);
+  padding: 6px 6px 10px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+:is(.editor-tools-menu.lg-menu, .editor-tools-menu[role="menu"], .editor-tools-menu .lg-menu)
+  :is([role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], .lg-menu-item) {
+  min-height: 30px;
+  padding: 5px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  line-height: 1.35;
+  gap: 8px;
+  white-space: nowrap;
+}
+
+:is(.editor-tools-menu.lg-menu, .editor-tools-menu[role="menu"], .editor-tools-menu .lg-menu)
+  :is([role="separator"], .lg-menu-separator) {
+  height: 1px;
+  margin: 5px 4px;
+  padding: 0;
+  border: 0;
+  background: color-mix(in srgb, var(--color-border) 80%, transparent);
+}
+/* Top-level icon actions share the same 32px square target as menu rows. */
+.editor-actions .editor-icon-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.editor-actions .editor-icon-btn {
+  width: var(--nb-control-min-height, 32px);
+  height: var(--nb-control-min-height, 32px);
+  min-height: var(--nb-control-min-height, 32px);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  align-self: center;
+  padding: 0;
+  flex-shrink: 0;
+}
+.editor-actions .editor-icon-btn svg {
+  width: 14px;
+  height: 14px;
+}
+/* Gloss renders the action cluster through the Glisse toolbar adapter. */
+.editor-toolbar .prism-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: nowrap;
+}
+.editor-toolbar .prism-toolbar > * {
+  display: inline-flex;
+  align-items: center;
+}
+.editor-toolbar .glisse-control-root {
+  display: contents;
+}
 .editor-format,
 .editor-overflow {
   position: relative;
@@ -322,9 +486,10 @@
 }
 /* Narrow editor pane: title takes its own row, actions wrap below without
    colliding into the title / save-status area. */
-@container editor (max-width: 620px) {
+@container editor (max-width: 520px) {
   .editor-toolbar {
     align-items: flex-start;
+    flex-wrap: wrap;
   }
   .editor-title {
     flex: 1 1 100%;
@@ -335,6 +500,11 @@
   .editor-actions {
     flex: 1 1 100%;
     justify-content: flex-start;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .editor-actions::-webkit-scrollbar {
+    display: none;
   }
 }
 @container editor (max-width: 420px) {
@@ -906,22 +1076,22 @@ html .pdf-reader .pdf-comment-dot { border-radius: 50% !important; }
 
 /* Keep control fill and ink together despite global theme button rules.
    The annotation excerpt heading is document content, not a control. */
-html body :is(.pdf-reader, .editor-mode-group, .linkhub-tabs) button:not(.pdf-annotation-heading) {
+html body :is(.pdf-reader, .editor-mode-group, .linkhub-tabs) button:not(.pdf-annotation-heading):not([data-glisse-control] *) {
   /* Switching ink and fill atomically avoids unreadable mid-transition colors. */
   transition-property: border-color, box-shadow, transform;
   color: var(--nb-text) !important;
   background: var(--nb-card) !important;
 }
-html body :is(.pdf-reader, .editor-mode-group, .linkhub-tabs) button:not(.pdf-annotation-heading):is([aria-pressed="true"], [aria-selected="true"]) {
+html body :is(.pdf-reader, .editor-mode-group, .linkhub-tabs) button:not(.pdf-annotation-heading):not([data-glisse-control] *):is([aria-pressed="true"], [aria-selected="true"]) {
   color: var(--nb-selected-ink) !important;
   background: var(--nb-selected-bg) !important;
   border-color: var(--nb-selected-border) !important;
 }
-html body :is(.pdf-reader, .editor-mode-group, .linkhub-tabs) button:not(.pdf-annotation-heading):hover:not(:disabled):not([aria-pressed="true"]):not([aria-selected="true"]) {
+html body :is(.pdf-reader, .editor-mode-group, .linkhub-tabs) button:not(.pdf-annotation-heading):not([data-glisse-control] *):hover:not(:disabled):not([aria-pressed="true"]):not([aria-selected="true"]) {
   background: var(--nb-hover-bg) !important;
   border-color: var(--nb-focus);
 }
-html body :is(.pdf-reader, .editor-mode-group, .linkhub-tabs) button:not(.pdf-annotation-heading):disabled {
+html body :is(.pdf-reader, .editor-mode-group, .linkhub-tabs) button:not(.pdf-annotation-heading):not([data-glisse-control] *):disabled {
   color: var(--nb-secondary) !important;
   opacity: .6;
   cursor: not-allowed;
@@ -1777,4 +1947,94 @@ html body .pdf-reader .pdf-save-group .pdf-save-button[data-state="failed"]:hove
   background: var(--nb-card);
   color: var(--nb-secondary);
   border-color: var(--nb-hairline);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Nested Tools menu                                                          */
+/* ------------------------------------------------------------------------- */
+
+.editor-tools-host { display: contents; }
+.editor-menu-tree {
+  min-width: 224px;
+  max-width: min(280px, calc(100vw - 24px));
+  max-height: min(70dvh, 420px);
+  overflow: visible;
+  padding: 6px;
+}
+.editor-menu-group { position: relative; }
+.editor-menu-tree .editor-menu-item,
+.editor-submenu .editor-menu-item {
+  width: 100%;
+  justify-content: flex-start;
+  gap: 8px;
+  text-align: left;
+}
+.editor-menu-label { flex: 1 1 auto; min-width: 0; text-align: left; }
+.editor-menu-chevron {
+  width: 12px;
+  height: 12px;
+  margin-left: auto;
+  flex: none;
+  opacity: 0.65;
+}
+.editor-menu-item.has-submenu[aria-expanded="true"] {
+  background: var(--nb-selection) !important;
+  color: var(--nb-text) !important;
+}
+.editor-submenu {
+  top: -6px;
+  right: calc(100% + 6px);
+  min-width: 210px;
+  max-width: min(280px, calc(100vw - 24px));
+  max-height: none;
+  overflow: visible;
+  padding: 6px;
+  z-index: 80;
+}
+/* The toolbar's generic button chrome must not paint every menu row. */
+.editor-actions .editor-menu :is(.editor-menu-item) {
+  min-height: 30px;
+  padding: 6px 10px;
+  border: 0 !important;
+  border-radius: 6px !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  color: var(--nb-text) !important;
+  font-size: 12px;
+  font-weight: 500;
+}
+.editor-actions .editor-menu :is(.editor-menu-item:hover:not(:disabled), .editor-menu-item:focus-visible) {
+  background: var(--nb-selection) !important;
+  border: 0 !important;
+  box-shadow: none !important;
+  color: var(--nb-text) !important;
+  outline: none !important;
+}
+.editor-actions .editor-menu .editor-menu-item:disabled {
+  color: var(--nb-secondary) !important;
+  background: transparent !important;
+  cursor: default;
+}
+.editor-actions .editor-menu .editor-menu-item:focus-visible {
+  outline: 2px solid var(--nb-focus) !important;
+  outline-offset: -2px;
+}
+
+@media (max-width: 700px) {
+  /* Narrow windows cannot fit a side flyout. Expand the submenu inline and
+     let the root Tools menu own the scroll instead. */
+  .editor-menu-tree { overflow-y: auto; }
+  .editor-submenu {
+    position: static;
+    right: auto;
+    top: auto;
+    min-width: 0;
+    max-width: none;
+    max-height: none;
+    margin: 2px 0 4px 10px;
+    padding: 2px;
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+  }
 }

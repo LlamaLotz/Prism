@@ -26,6 +26,27 @@ export function migrateGlassEngine(settings: AppSettings): {
   };
 }
 
+/**
+ * Normalizes the optional Gloss-effects level. Older settings files have no
+ * value and should get the balanced default; malformed values also fall back.
+ */
+export function migrateGlossEffects(settings: AppSettings): {
+  settings: AppSettings;
+  changed: boolean;
+} {
+  const value = (settings.appearance as { glossEffects?: unknown }).glossEffects;
+  if (value === 'full' || value === 'balanced' || value === 'off') {
+    return { settings, changed: false };
+  }
+  return {
+    settings: {
+      ...settings,
+      appearance: { ...settings.appearance, glossEffects: 'balanced' },
+    },
+    changed: true,
+  };
+}
+
 function isGoogleHosted(config: OmniRouteConfig): boolean {
   const baseUrl = typeof config.baseUrl === 'string' ? config.baseUrl : '';
   return config.provider === 'google'

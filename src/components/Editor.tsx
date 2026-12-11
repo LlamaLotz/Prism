@@ -1,5 +1,5 @@
 import { Compartment } from '@codemirror/state';
-import { EditorToolbar, type EditorMode } from './editor/EditorToolbar';
+import { EditorToolbar, type EditorMode, type EditorToolAction } from './editor/EditorToolbar';
 import { NoteProperties } from './editor/NoteProperties';
 import { propertyChange, type PropertyKey } from './editor/properties';
 import { MarkdownView } from './editor/MarkdownView';
@@ -10,9 +10,10 @@ import { registerEditorRelocation } from '../services/editorRelocation';
 import { LARGE_NOTE_BYTES } from '../services/noteIO';
 import { buildSparseLineIndex, getLineRange, type SparseLineIndex } from '../utils/largeText';
 import { AIEnhancements } from './AIEnhancements';
-import { DocumentSourcesButton } from './DocumentImports';
+import { useDocumentImports } from './DocumentImports';
+import type { WorkspacePaneControls } from './NoteGraphWorkspace';
 import React, { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback } from 'react';
-import { Eye, Edit2, FileText, Calendar, Link2, ChevronUp, ChevronDown, X, Search, Anchor, Wand2, Info, Copy, Check, Scissors, History as HistoryIcon, RotateCcw, Undo2, Redo2 } from 'lucide-react';
+import { Eye, Edit2, FileText, Calendar, Link2, ChevronUp, ChevronDown, X, Search, Anchor, Wand2, Info, Copy, Check, Scissors, History as HistoryIcon, RotateCcw, Sparkles, Paperclip } from 'lucide-react';
 import { NoteFile, WikiLink, ReconstructedVersion, AppSettings } from '../types';
 import { segmentContent, extractWikiLinks, findBlockLine, findLinkAtOffset } from '../utils/markdownParser';
 import { formatNote } from '../utils/formatter';
@@ -30,7 +31,7 @@ import {
 } from '../services/structure';
 import { FormatPreviewDialog } from './editor/FormatPreviewDialog';
 import { SplitPreviewDialog, type SplitPreviewPlan } from './editor/SplitPreviewDialog';
-import { LinkerToolbar } from './LinkerToolbar';
+import { linkerToolActions } from './LinkerToolbar';
 import { LinkHub } from './LinkHub';
 import { VersionHistoryRuler } from './VersionHistoryRuler';
 import { ResizeHandle } from './ResizeHandle';
@@ -367,6 +368,7 @@ interface EditorProps {
   /** Invoked after the note is split into sections (refresh notes + graph). */
   onVaultChanged?: () => void;
   onEditorModeChange?: (mode: EditorMode) => void;
+  paneControls?: WorkspacePaneControls;
 }
 
 /** The TS formatter is a fallback only; skip it on enormous notes so the UI
@@ -417,8 +419,10 @@ export const Editor: React.FC<EditorProps> = ({
   semanticRefreshToken = 0,
   onVaultChanged,
   onEditorModeChange,
+  paneControls,
 }) => {
   const { confirm } = useDialog();
+  const documentImports = useDocumentImports();
   const [mode, setMode] = useState<EditorMode>(settings.editor.defaultMode ?? 'live');
   const liveCompartment = useRef(new Compartment());
   const [editorError, setEditorError] = useState('');
@@ -477,20 +481,10 @@ export const Editor: React.FC<EditorProps> = ({
   // Time Machine: version timeline for the active note (base snapshot + every
   // delta, each reconstructed server-side).
   const [showHistory, setShowHistory] = useState(false);
-  const [toolsOpen, setToolsOpen] = useState(false);
+  const [aiToolsOpen, setAiToolsOpen] = useState(false);
+  const [aiMenuAction, setAiMenuAction] = useState<{ type: 'LINK_SUGGEST' | 'FORMAT' | 'AI_SCAN'; nonce: number } | null>(null);
+  const aiReturnFocusRef = useRef<HTMLElement | null>(null);
   const toolsRef = useRef<HTMLDivElement | null>(null);
-
-  // Click outside to close the Tools dropdown
-  useEffect(() => {
-    if (!toolsOpen) return;
-    const handler = (e: MouseEvent) => {
-      if (toolsRef.current && !toolsRef.current.contains(e.target as Node)) {
-        setToolsOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', handler);
-    return () => document.removeEventListener('mousedown', handler);
-  }, [toolsOpen]);
 
   const [historyVersions, setHistoryVersions] = useState<ReconstructedVersion[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
@@ -2735,12 +2729,6 @@ const sidecarPath = (notePath: string): string => {
     const path = noteRef.current?.path; if (!path) return;
     try { const target = await research.attach(path, file); if (target && noteRef.current?.path === path) insertText(`![${file?.name.replace(/[\[\]]/g, '') || 'Attachment'}](${target})`); } catch(e) { setEditorError(String(e)); }
   };
-  const formatSelection = (kind: string) => {
-    const view = viewRef.current; if (!view) return;
-    const { from, to } = view.state.selection.main; const text = view.state.doc.sliceString(from, to);
-    const formats: Record<string, string> = { Bold: `**${text || 'bold'}**`, Italic: `*${text || 'italic'}*`, Heading: `## ${text || 'Heading'}`, Link: `[[${text || 'Note'}]]`, Task: `- [ ] ${text || 'Task'}`, Code: text.includes('\n') ? `\n\`\`\`\n${text}\n\`\`\`\n` : `\`${text || 'code'}\`` };
-    if (mode === 'preview') changeMode('live'); insertText(formats[kind]);
-  };
   useEffect(() => {
     const insert = (event: Event) => { const detail = (event as CustomEvent<{ text: string; path: string }>).detail; if (detail.path === noteRef.current?.path) insertText(detail.text); };
     window.addEventListener('prism-insert-quote', insert); return () => window.removeEventListener('prism-insert-quote', insert);
@@ -3016,6 +3004,156 @@ const sidecarPath = (notePath: string): string => {
     });
   };
 
+  const openFind = () => {
+    setIsSearchOpen(true);
+    requestAnimationFrame(() => {
+      const input = searchInputRef.current;
+      if (input) {
+        input.focus();
+        input.select();
+      }
+    });
+  };
+
+  const openAiAction = (type: 'LINK_SUGGEST' | 'FORMAT' | 'AI_SCAN') => {
+    aiReturnFocusRef.current = toolsRef.current?.querySelector<HTMLElement>('button') ?? null;
+    setAiMenuAction({ type, nonce: Date.now() });
+    setAiToolsOpen(true);
+  };
+
+  const editorTools: EditorToolAction[] = [
+    {
+      label: 'Format',
+      icon: <Wand2 className="w-3.5 h-3.5" />,
+      children: [
+        {
+          label: 'Format note',
+          icon: <Wand2 className="w-3.5 h-3.5" />,
+          onSelect: handleFormat,
+        },
+        {
+          label: 'Undo format',
+          icon: <RotateCcw className="w-3.5 h-3.5" />,
+          onSelect: handleUndoFormat,
+          disabled: formatSnapshot === null,
+        },
+      ],
+    },
+    {
+      label: 'Split',
+      icon: <Scissors className="w-3.5 h-3.5" />,
+      separatorBefore: true,
+      children: [
+        {
+          label: isSplitting ? 'Splitting…' : 'Split note',
+          icon: <Scissors className="w-3.5 h-3.5" />,
+          onSelect: () => void handleSplit(),
+          disabled: !content.trim() || isSplitting,
+        },
+        {
+          label: 'Undo split',
+          icon: <RotateCcw className="w-3.5 h-3.5" />,
+          onSelect: () => void handleUndoSplit(),
+          disabled: splitSnapshot === null || isSplitting,
+        },
+      ],
+    },
+    {
+      label: 'Insert',
+      icon: <Anchor className="w-3.5 h-3.5" />,
+      separatorBefore: true,
+      children: [
+        {
+          label: 'Insert block',
+          icon: <Anchor className="w-3.5 h-3.5" />,
+          onSelect: insertBlockAnchor,
+        },
+        {
+          label: 'Insert attachment',
+          icon: <Paperclip className="w-3.5 h-3.5" />,
+          onSelect: () => void insertAttachment(),
+        },
+      ],
+    },
+    {
+      label: 'Find & export',
+      icon: <Search className="w-3.5 h-3.5" />,
+      separatorBefore: true,
+      children: [
+        {
+          label: 'Find in note',
+          icon: <Search className="w-3.5 h-3.5" />,
+          onSelect: openFind,
+        },
+        {
+          label: 'Open PDF',
+          icon: <FileText className="w-3.5 h-3.5" />,
+          onSelect: () => openPdf(),
+        },
+        {
+          label: 'Original sources',
+          icon: <Link2 className="w-3.5 h-3.5" />,
+          title: 'Original document sources',
+          onSelect: () => documentImports.note(note.path),
+        },
+      ],
+    },
+    {
+      label: 'AI tools',
+      icon: <Sparkles className="w-3.5 h-3.5" />,
+      separatorBefore: true,
+      children: [
+        {
+          label: 'AI link suggestions',
+          icon: <Link2 className="w-3.5 h-3.5" />,
+          onSelect: () => openAiAction('LINK_SUGGEST'),
+        },
+        {
+          label: 'AI formatting',
+          icon: <Wand2 className="w-3.5 h-3.5" />,
+          onSelect: () => openAiAction('FORMAT'),
+        },
+        {
+          label: 'AI scan',
+          icon: <Sparkles className="w-3.5 h-3.5" />,
+          onSelect: () => openAiAction('AI_SCAN'),
+        },
+      ],
+    },
+    {
+      label: 'Note',
+      icon: <Info className="w-3.5 h-3.5" />,
+      separatorBefore: true,
+      children: [
+        {
+          label: 'Note metadata',
+          icon: <Info className="w-3.5 h-3.5" />,
+          title: 'Note metadata: View title, file path, modified time, line / word / character counts, links and keywords for this note.',
+          onSelect: () => setShowNoteMeta(true),
+        },
+        {
+          label: 'Time Machine',
+          icon: <HistoryIcon className="w-3.5 h-3.5" />,
+          title: 'Time Machine: Browse autosaved snapshots of this note and restore any older version.',
+          onSelect: openHistory,
+        },
+      ],
+    },
+    {
+      label: 'Links',
+      icon: <Link2 className="w-3.5 h-3.5" />,
+      separatorBefore: true,
+      children: linkerToolActions({
+        pendingCount: visibleSuggestions.total,
+        isScanning,
+        isReady: isLinkerReady && dictionary.length > 0,
+        isPanelOpen: linkHubVisible,
+        onScan: () => void runScan(),
+        onToggleLinks: () => toggleLinkHub(!linkHubVisible),
+      }),
+    },
+  ];
+
   return (
     <div
       data-region="editor"
@@ -3095,122 +3233,35 @@ const sidecarPath = (notePath: string): string => {
         </div>
       )}
 
-      <EditorToolbar mode={mode} change={changeMode} format={formatSelection} attach={() => void insertAttachment()} saved={isSaved} title={note.title} find={() => { setIsSearchOpen(true); requestAnimationFrame(() => searchInputRef.current?.focus()); }}>
-          <button className="editor-btn" onClick={() => openPdf()}>Open PDF</button><DocumentSourcesButton path={note.path} />
-          <LinkerToolbar
-            pendingCount={visibleSuggestions.total}
-            isScanning={isScanning}
-            isReady={isLinkerReady && dictionary.length > 0}
-            isPanelOpen={linkHubVisible}
-            onScan={runScan}
-            onToggleLinks={() => toggleLinkHub(!linkHubVisible)}
-          />
-          {/* Edit Undo/Redo: wired to the real CodeMirror history (the same
-              commands the Ctrl/Cmd+Z / Ctrl/Cmd+Shift+Z shortcuts use), so
-              button clicks undo/redo actual edits and the group disables
-              itself when the history is empty at one end. */}
-          <div className="editor-icon-group">
-            <button
-              onClick={handleUndo}
-              disabled={!canUndo}
-              title="Undo last edit: Revert the most recent change to this note. Shortcut: Ctrl/Cmd+Z"
-              className="editor-icon-btn"
-            >
-              <Undo2 className="w-3.5 h-3.5" />
-            </button>
-            <button
-              onClick={handleRedo}
-              disabled={!canRedo}
-              title="Redo edit: Re-apply the change you just undid. Shortcut: Ctrl/Cmd+Shift+Z"
-              className="editor-icon-btn"
-            >
-              <Redo2 className="w-3.5 h-3.5" />
-            </button>
-          </div>
-          <AIEnhancements key={note.path} path={note.path} content={content} onChanged={async () => {
-            const refreshed = await tauriAPI.readFile(note.path); updateContent(refreshed);
-          }} />
-          {isLargeNote && <span className="agent-mode-hint" title="Plain-text editing and full-text search. Preview is bounded; whole-note AI and automatic semantic scans are disabled.">Large-note mode</span>}
-          {/* Tools dropdown */}
-          <div className="relative" ref={toolsRef}>
-            <button
-              onClick={() => setToolsOpen(!toolsOpen)}
-              title="Editing tools: Split, Format, and Block operations"
-              className="editor-btn"
-            >
-              <Wand2 className="w-3.5 h-3.5" /> Tools
-            </button>
-            {toolsOpen && (
-              <div className="editor-menu absolute right-0 top-full mt-1 z-50">
-                <button
-                  onClick={() => { handleFormat(); setToolsOpen(false); }}
-                  className="editor-menu-item"
-                >
-                  <Wand2 className="w-3.5 h-3.5" /> Format
-                </button>
-                <button
-                  onClick={() => { handleUndoFormat(); setToolsOpen(false); }}
-                  disabled={formatSnapshot === null}
-                  className="editor-menu-item"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" /> Undo format
-                </button>
-                <div className="editor-menu-sep" />
-                <button
-                  onClick={() => { handleSplit(); setToolsOpen(false); }}
-                  disabled={!content.trim() || isSplitting}
-                  className="editor-menu-item"
-                >
-                  <Scissors className="w-3.5 h-3.5" /> {isSplitting ? 'Splitting…' : 'Split note'}
-                </button>
-                <button
-                  onClick={() => { handleUndoSplit(); setToolsOpen(false); }}
-                  disabled={splitSnapshot === null || isSplitting}
-                  className="editor-menu-item"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" /> Undo split
-                </button>
-                <div className="editor-menu-sep" />
-                <button
-                  onClick={() => { insertBlockAnchor(); setToolsOpen(false); }}
-                  className="editor-menu-item"
-                >
-                  <Anchor className="w-3.5 h-3.5" /> Insert block
-                </button>
-              </div>
-            )}
-          </div>
-          <button
-            onClick={() => {
-              setIsSearchOpen(true);
-              requestAnimationFrame(() => {
-                const inp = searchInputRef.current;
-                if (inp) {
-                  inp.focus();
-                  inp.select();
-                }
-              });
-            }}
-            title="Find in note: Search within the current note's text. Enter jumps to the next match, Shift+Enter to the previous one, Esc closes the search. Shortcut: Ctrl/Cmd+F"
-            className="editor-icon-btn"
-          >
-            <Search className="w-3.5 h-3.5" />
-          </button>
-          <button
-            onClick={() => setShowNoteMeta(true)}
-            title="Note metadata: View title, file path, modified time, line / word / character counts, links and keywords for this note."
-            className="editor-icon-btn"
-          >
-            <Info className="w-3.5 h-3.5" />
-          </button>
-          <button
-            onClick={openHistory}
-            title="Time Machine: Browse autosaved snapshots of this note and restore any older version."
-            className="editor-icon-btn"
-          >
-            <HistoryIcon className="w-3.5 h-3.5" />
-          </button>
-      </EditorToolbar>
+      <EditorToolbar
+        mode={mode}
+        change={changeMode}
+        saved={isSaved}
+        title={note.title}
+        tools={editorTools}
+        canUndo={canUndo}
+        canRedo={canRedo}
+        undo={handleUndo}
+        redo={handleRedo}
+        split={paneControls?.split}
+        stacked={paneControls?.stacked}
+        onToggleArrangement={paneControls?.toggleArrangement}
+        onClose={paneControls?.close}
+        toolsRef={toolsRef}
+      />
+      <AIEnhancements
+        key={note.path}
+        path={note.path}
+        content={content}
+        open={aiToolsOpen}
+        onOpenChange={setAiToolsOpen}
+        returnFocus={aiReturnFocusRef.current}
+        initialAction={aiMenuAction}
+        onChanged={async () => {
+          const refreshed = await tauriAPI.readFile(note.path);
+          updateContent(refreshed);
+        }}
+      />
       <NoteProperties key={note.path} content={content} change={changeProperty} source={() => changeMode('edit')} />
       {editorError && <p role="alert">{editorError}<button onClick={() => setEditorError('')}>Dismiss</button></p>}
       {/* Editor Body */}

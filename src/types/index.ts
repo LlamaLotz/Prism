@@ -264,6 +264,12 @@ export interface AppSettings {
      * 'stable' automatically when WebGPU is unavailable.
      */
     glassEngine: 'stable' | 'optical';
+    /**
+     * Liquid Gloss optical effects. 'full' keeps live per-control refraction;
+     * 'balanced' disables it and the blur on dense controls; 'off' disables
+     * decorative backdrop blur across Glisse surfaces.
+     */
+    glossEffects: 'full' | 'balanced' | 'off';
     /** Background environment rendered behind the app canvas (viewport-level). */
     backgroundEnvironment: 'none' | 'solar-system' | 'stars' | 'clouds';
   };

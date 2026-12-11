@@ -22,7 +22,9 @@ on:
 
 jobs:
   frontend:
-    runs-on: ubuntu-latest
+    # Pin the runner: on Ubuntu 26.04 (current ubuntu-latest) Playwright's
+    # --with-deps cannot install its font packages.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
