@@ -12,7 +12,7 @@ import {
   MIN_LIQUID_GLASS_OPACITY,
   MIN_LIQUID_GLASS_PANEL_OPACITY,
 } from './defaultSettings';
-import { migrateGlassEngine, migrateLegacyGoogleModel } from './services/settingsMigration';
+import { migrateGlossEffects, migrateGlassEngine, migrateLegacyGoogleModel } from './services/settingsMigration';
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { APP_PAGES, type AppPage } from './types';
 import { Sidebar } from './components/Sidebar';
@@ -146,6 +146,17 @@ export default function App() {
     const style = settings.appearance.themeStyle;
     const mode = settings.appearance.themeMode;
     root.classList.add(`theme-${style}`, `mode-${mode}`);
+
+    // Gloss optical budget. Full keeps Glisse's live per-control refraction;
+    // Balanced/Off flatten the lens and let CSS keep the tint and rim. Setting
+    // the attribute on <html> also covers portalled menus and dialogs.
+    const glossEffects = settings.appearance.glossEffects ?? 'balanced';
+    root.dataset.glossEffects = glossEffects;
+    if (style === 'gloss' && glossEffects !== 'full') {
+      root.setAttribute('data-glisse-refraction', 'off');
+    } else {
+      root.removeAttribute('data-glisse-refraction');
+    }
     // Liquid Gloss surface opacity (CSS variables consumed by gloss backgrounds).
     // Clamp here as well as at load time so a stale persisted value can never
     // push text contrast below the readable floor.
@@ -158,7 +169,7 @@ export default function App() {
       '--liquid-glass-panel-opacity',
       String(Math.max(MIN_LIQUID_GLASS_PANEL_OPACITY, glassOpacity)),
     );
-  }, [settings.appearance.themeStyle, settings.appearance.themeMode, settings.appearance.liquidGlassOpacity]);
+  }, [settings.appearance.themeStyle, settings.appearance.themeMode, settings.appearance.liquidGlassOpacity, settings.appearance.glossEffects]);
 
   useEffect(() => {setSelectedFolder('');setMoveTarget(null);setFolderReveal(null);return()=>sharedStudy.cancelAgents(settings.vaultPath);}, [settings.vaultPath]);
   const isRounded = settings.appearance.themeStyle === 'gloss';
@@ -758,8 +769,10 @@ export default function App() {
       merged = googleMigration.settings;
       const glassEngineMigration = migrateGlassEngine(merged);
       merged = glassEngineMigration.settings;
+      const glossEffectsMigration = migrateGlossEffects(merged);
+      merged = glossEffectsMigration.settings;
 
-      if (hadLegacyDefault || hadUnsafeGlassOpacity || hadGlassStyle || hadLegacyAiPrefill || googleMigration.changed || glassEngineMigration.changed) {
+      if (hadLegacyDefault || hadUnsafeGlassOpacity || hadGlassStyle || hadLegacyAiPrefill || googleMigration.changed || glassEngineMigration.changed || glossEffectsMigration.changed) {
         tauriAPI.saveRuntimeConfig(merged).catch((e) => {
           console.error('Failed to persist appearance migration:', e);
           appLogger.error('Failed to persist appearance migration', e);

@@ -159,7 +159,7 @@ export function ImportReview({folders=[], id, state, close, published, onImporte
     if (importing) return 'Importing…';
     return `Ready · ${preview.total} ${preview.total === 1 ? 'note' : 'notes'}`;
   })();
-  const actions = <div className="runtime-actions document-dialog-actions">
+  const actions = <div className="runtime-actions document-dialog-actions document-import-review-footer">
     <span className="document-dialog-decision">{decision}</span>
     {gloss
       ? <PrismButton id="document-review-cancel" disabled={busy} onClick={cancel}>Cancel import</PrismButton>
@@ -168,7 +168,7 @@ export function ImportReview({folders=[], id, state, close, published, onImporte
       ? <PrismButton variant="filled" disabled={!preview || busy || state !== 'review' || dirty || stale || !!preview?.needsRefresh || conflicts > 0 || preview.total === 0} onClick={() => void commit()}>Confirm import · {preview?.total ?? 0} {preview?.total === 1 ? 'note' : 'notes'}</PrismButton>
       : <button className="runtime-button runtime-primary" disabled={!preview || busy || state !== 'review' || dirty || stale || !!preview?.needsRefresh || conflicts > 0 || preview.total === 0} onClick={() => void commit()}>Confirm import · {preview?.total ?? 0} {preview?.total === 1 ? 'note' : 'notes'}</button>}
   </div>;
-  const body = <>
+  const body = <div className="document-import-review-body">
     <p id={descriptionId}>Extraction is staged. Notes are written only after you confirm this preview. Closing keeps the review in Jobs.</p>
     {importing && <p role="status" aria-live="polite" className="runtime-local">Importing {preview?.total ?? 0} {preview?.total === 1 ? 'note' : 'notes'} into the vault…</p>}
     {imported && <p role="status" aria-live="polite" className="runtime-local">Imported {preview?.total ?? 0} {preview?.total === 1 ? 'note' : 'notes'}.</p>}
@@ -215,7 +215,7 @@ export function ImportReview({folders=[], id, state, close, published, onImporte
       {preview.skipped?.map(([key, name]) => <p key={key}>{name} — excluded <button className="runtime-button" disabled={busy} onClick={() => change({ excludedOutputs: options.excludedOutputs.filter(value => value !== key) })}>Include again</button></p>)}
       {Math.max(preview.total, preview.retainedTotal ?? 0, preview.skippedTotal ?? 0) > 100 && <nav className="runtime-actions" aria-label="Output pages"><button className="runtime-button" disabled={busy || preview.offset === 0} onClick={() => void page(Math.max(0, preview.offset - 100))}>Previous outputs</button><span>{preview.offset + 1}–{Math.min(preview.offset + 100, Math.max(preview.total, preview.retainedTotal ?? 0, preview.skippedTotal ?? 0))} of {Math.max(preview.total, preview.retainedTotal ?? 0, preview.skippedTotal ?? 0)}</span><button className="runtime-button" disabled={busy || preview.offset + 100 >= Math.max(preview.total, preview.retainedTotal ?? 0, preview.skippedTotal ?? 0)} onClick={() => void page(preview.offset + 100)}>Next outputs</button></nav>}
     </>}
-  </>;
+  </div>;
   if (gloss) {
     return <PrismModal
       open

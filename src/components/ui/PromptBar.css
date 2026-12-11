@@ -150,14 +150,51 @@ html .prompt-bar__controls button:hover:not(:disabled) {
   background: var(--nb-selection);
   border-color: var(--nb-focus);
 }
+html .prompt-bar__controls .lg-button {
+  height: 30px;
+  min-height: 30px;
+}
 .prompt-bar__controls .model-picker {
-  max-width: 104px;
+  /* Enough for “Default model” plus the caret at the desktop breakpoint;
+     the narrow media query below still tightens this to 92px. */
+  max-width: 118px;
   min-width: 0;
 }
-.prompt-bar__controls .model-picker__trigger {
-  max-width: 104px;
-  height: 30px;
+.prompt-bar__controls .model-picker > span {
+  width: 100%;
+  min-width: 0;
+}
+.prompt-bar__controls .model-picker__trigger,
+.prompt-bar__controls .model-picker__trigger.lg-button {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100% !important;
+  height: 30px !important;
+  min-height: 0 !important;
   padding: 0 6px;
+  gap: 5px;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+
+/* The split web-search control renders through PrismButton wrappers in the
+   shared composer. Constrain the real buttons, not only direct children, and
+   keep a small gap so the caret never sits under the send tile. */
+html .prompt-bar__controls .ai-search-control {
+  gap: 2px;
+  flex: 0 0 auto;
+}
+html .prompt-bar__controls .ai-search-control .glisse-control-root:first-child button {
+  justify-content: center;
+  width: 30px;
+  min-width: 30px;
+  min-height: 30px;
+  padding-inline: 0;
+}
+html .prompt-bar__controls .ai-search-control .glisse-control-root:last-child button {
+  min-width: 24px;
+  padding: 6px 4px;
 }
 
 /* Pressed toggles (Agent ON/OFF, Web) sit on neutral panes, not on the accent,
@@ -169,18 +206,25 @@ html .prompt-bar__controls button[aria-pressed='true'] {
 }
 
 /* Accent action tile: ink is derived from the accent's luminance. */
-html .prompt-bar__controls .prompt-bar__send {
+html .prompt-bar__controls .prompt-bar__send,
+html .prompt-bar__controls .prompt-bar__send.lg-button {
   width: 32px;
+  min-width: 32px;
   height: 32px;
+  min-height: 32px;
   justify-content: center;
   padding: 0;
-  flex-shrink: 0;
+  flex: 0 0 32px;
   background: var(--color-brand-400) !important;
   color: var(--nb-accent-ink) !important;
   border-color: color-mix(in srgb, var(--color-brand-400) 70%, var(--nb-border)) !important;
 }
 html .prompt-bar__controls .prompt-bar__send svg {
   color: inherit !important;
+}
+html .prompt-bar__controls .prompt-bar__send.lg-button > svg {
+  width: 18px;
+  height: 18px;
 }
 html .prompt-bar__controls .prompt-bar__send:hover:not(:disabled) {
   background: var(--color-brand-500) !important;
@@ -226,19 +270,25 @@ html .prompt-bar__controls button:disabled {
     gap: 3px;
   }
   .prompt-bar__controls .model-picker,
-  .prompt-bar__controls .model-picker__trigger {
+  .prompt-bar__controls .model-picker__trigger,
+  .prompt-bar__controls .model-picker__trigger.lg-button {
     max-width: 92px;
   }
   .prompt-bar__controls .ai-search-caret {
-    display: none;
+    display: inline-flex;
+    flex: 0 0 auto;
   }
   .prompt-bar__controls button {
     min-height: 28px;
     padding: 5px;
   }
-  .prompt-bar__controls .prompt-bar__send {
+  .prompt-bar__controls .prompt-bar__send,
+  .prompt-bar__controls .prompt-bar__send.lg-button {
     width: 30px;
+    min-width: 30px;
     height: 30px;
+    min-height: 30px;
+    flex-basis: 30px;
   }
   .prompt-bar__context {
     max-width: 58px;

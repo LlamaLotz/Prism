@@ -8,11 +8,14 @@ import {
 } from 'react';
 
 export type GlisseMode = 'dark' | 'light';
+export type GlisseEffects = 'full' | 'balanced' | 'off';
 
 export interface GlisseThemeState {
   /** True only while Prism is rendering the Liquid Gloss archetype. */
   active: boolean;
   mode: GlisseMode;
+  /** Optical budget selected in Appearance settings. */
+  effects: GlisseEffects;
 }
 
 export interface GlisseThemeProps {
@@ -25,23 +28,29 @@ export interface GlisseThemeProps {
   theme?: GlisseMode;
   /** Optional override for the gloss-active flag. */
   active?: boolean;
+  /** Optional override used by harnesses; production reads data-gloss-effects. */
+  effects?: GlisseEffects;
   className?: string;
 }
 
 const GlisseThemeContext = createContext<GlisseThemeState>({
   active: false,
   mode: 'dark',
+  effects: 'full',
 });
 
 /** Whether Glisse should render for the current Prism theme. */
 export const useGlisseTheme = () => useContext(GlisseThemeContext);
 
 const readDomState = (): GlisseThemeState => {
-  if (typeof document === 'undefined') return { active: false, mode: 'dark' };
-  const classes = document.documentElement.classList;
+  if (typeof document === 'undefined') return { active: false, mode: 'dark', effects: 'full' };
+  const root = document.documentElement;
+  const classes = root.classList;
+  const effects = root.dataset.glossEffects;
   return {
     active: classes.contains('theme-gloss'),
     mode: classes.contains('mode-light') ? 'light' : 'dark',
+    effects: effects === 'full' || effects === 'balanced' || effects === 'off' ? effects : 'full',
   };
 };
 
@@ -91,32 +100,34 @@ export const GlisseTheme = ({
   children,
   theme,
   active,
+  effects,
   className = '',
 }: GlisseThemeProps) => {
   const [domState, setDomState] = useState<GlisseThemeState>(readDomState);
 
   useEffect(() => {
-    if (theme !== undefined || active !== undefined) return undefined;
+    if (theme !== undefined || active !== undefined || effects !== undefined) return undefined;
     const root = document.documentElement;
     const sync = () => setDomState(readDomState());
     sync();
     const observer = new MutationObserver(sync);
-    observer.observe(root, { attributes: true, attributeFilter: ['class'] });
+    observer.observe(root, { attributes: true, attributeFilter: ['class', 'data-gloss-effects'] });
     return () => observer.disconnect();
-  }, [theme, active]);
+  }, [theme, active, effects]);
 
   const state: GlisseThemeState = {
     active: active ?? domState.active,
     mode: theme ?? domState.mode,
+    effects: effects ?? domState.effects,
   };
 
   useEffect(() => {
     const workspace = document.querySelector<HTMLElement>('.liquid-gloss-app');
     if (!workspace) return undefined;
-    if (state.active) workspace.setAttribute('data-glisse-backdrop', '');
+    if (state.active && state.effects === 'full') workspace.setAttribute('data-glisse-backdrop', '');
     else workspace.removeAttribute('data-glisse-backdrop');
     return () => workspace.removeAttribute('data-glisse-backdrop');
-  }, [state.active]);
+  }, [state.active, state.effects]);
 
   return (
     <GlisseThemeContext.Provider value={state}>
@@ -124,7 +135,9 @@ export const GlisseTheme = ({
         className={`glisse-theme-root ${className}`.trim()}
         data-glisse-theme=""
         data-theme={state.mode}
-        data-glisse-backdrop={state.active ? '' : undefined}
+        data-gloss-effects={state.effects}
+        data-glisse-refraction={state.active && state.effects !== 'full' ? 'off' : undefined}
+        data-glisse-backdrop={state.active && state.effects === 'full' ? '' : undefined}
         style={TOKENS}
       >
         {children}

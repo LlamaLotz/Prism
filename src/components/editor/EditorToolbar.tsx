@@ -213,6 +213,7 @@ export function EditorToolbar({
             <PrismSegmented
               aria-label="Editor mode"
               size="sm"
+              className="editor-mode-group editor-mode-segmented"
               value={mode}
               onValueChange={(value) => change(value as EditorMode)}
               items={MODE_ITEMS.map(({ value, label }) => ({ value, label }))}
@@ -243,6 +244,7 @@ export function EditorToolbar({
                     aria-label="Tools"
                     items={menuItems}
                     align="end"
+                    className="editor-tools-menu"
                   />
                 </div>,
                 split && onToggleArrangement ? (

@@ -25,6 +25,7 @@ export function NotebookLibrary({ vaultPath, notebooks, materials, onOpen, onCre
   const [appearance, setAppearance] = useState(() => document.documentElement.className);
   useEffect(() => { const observer = new MutationObserver(() => setAppearance(document.documentElement.className)); observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] }); return () => observer.disconnect(); }, []);
   const industrial = appearance.includes('theme-industrial');
+  const gloss = appearance.includes('theme-gloss');
   const archetype = industrial ? 'industrial' : 'gloss';
   const key = `prism.notebook.library:${vaultPath}:${archetype}`;
   const [coverFor, setCoverFor] = useState<Collection | null>(null);
@@ -79,7 +80,7 @@ export function NotebookLibrary({ vaultPath, notebooks, materials, onOpen, onCre
   const changeMode = (value: string) => { setMode(value); try { localStorage.setItem(key, value); } catch { /* in-memory preference still works */ } };
   return <section className="notebook-library" aria-label="Notebook library">
     <header className="notebook-library__header"><div><span className="study-eyebrow">YOUR KNOWLEDGE, CONNECTED</span><h1>Notebooks</h1><p className="study-muted">A place for your sources, conversations, and study materials.</p></div></header>
-    <div className="notebook-library__controls"><label className="notebook-search"><Search size={17}/><PrismSearchField aria-label="Search notebooks" placeholder="Search notebooks…" value={query} onValueChange={setQuery}/></label><PrismToolbar aria-label="Library presentation" items={[[{label:'Cards', icon:<Layers size={16}/>, pressed:mode === 'cards', onSelect:() => changeMode('cards')},{label:'Grid', icon:<Grid2X2 size={16}/>, pressed:mode === 'grid', onSelect:() => changeMode('grid')}]]}/></div>
+    <div className="notebook-library__controls"><label className="notebook-search">{!gloss && <Search size={17}/>}<PrismSearchField aria-label="Search notebooks" placeholder="Search notebooks…" value={query} onValueChange={setQuery}/></label><PrismToolbar aria-label="Library presentation" items={[[{label:'Cards', icon:<Layers size={16}/>, pressed:mode === 'cards', onSelect:() => changeMode('cards')},{label:'Grid', icon:<Grid2X2 size={16}/>, pressed:mode === 'grid', onSelect:() => changeMode('grid')}]]}/></div>
     {!rows.length && (query ? <p className="study-muted">No matching notebooks. Try a different title.</p> : <div className="study-empty"><h2>Start your first notebook</h2><p className="study-muted">Collect your notes and turn them into study materials.</p></div>)}
       <div ref={track} className={`notebook-covers notebook-covers--${mode}`} data-industrial={industrial} role="group" aria-label="Notebook covers" tabIndex={mode === 'cards' ? 0 : -1}
         onKeyDown={e => { if (mode !== 'cards' || e.target !== e.currentTarget) return; if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') { e.preventDefault(); select(index + (e.key === 'ArrowRight' ? 1 : -1)); } if (e.key === 'Enter' && e.target === e.currentTarget) active ? onOpen(active.id) : onCreate(); }}

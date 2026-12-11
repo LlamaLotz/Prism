@@ -11,7 +11,7 @@ import { knowledge, type SearchPage } from '../services/knowledge';
 import { getAppIcon } from '../services/appIcon';
 import { VaultBranchedTree } from './VaultBranchedTree';
 import { traceRuntime } from '../services/traceRuntime';
-import { PrismButton, PrismGlass, PrismInput, PrismSpinner } from './glisse';
+import { PrismButton, PrismGlass, PrismInput, PrismSpinner, useGlisseTheme } from './glisse';
 
 interface SidebarProps {
   notes: NoteFile[];
@@ -154,6 +154,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenSettings,
   onCollapse,
 }) => {
+  const gloss = useGlisseTheme().active;
   const [search, setSearch] = useState('');
   const { isMinimized, setMinimized, isHidden, setHidden, progress } = useIngestion();
 
@@ -641,16 +642,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
       {/* Note Search & Creation */}
       <div className="p-3 flex gap-2 border-b border-[var(--nb-border)]">
         <div
-          className="relative flex-1 min-w-0"
+          className="sidebar-note-search relative flex-1 min-w-0"
           onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); runTraceSearch(); } }}
         >
-          <Search className="w-4 h-4 text-[var(--nb-secondary)] absolute left-2.5 top-1/2 -translate-y-1/2 z-10" />
+          <Search className="sidebar-note-search__icon w-4 h-4 text-[var(--nb-secondary)] absolute left-2.5 top-1/2 -translate-y-1/2 z-10" />
           <PrismInput
             aria-label="Search notes"
             placeholder="Search notes..."
             value={search}
             onValueChange={setSearch}
-            className="w-full bg-[var(--nb-card)] hover:bg-[var(--nb-card)] border border-border focus:border-[var(--nb-border)] text-xs rounded-lg pl-8 pr-2.5 py-1.5 text-[var(--nb-secondary)] focus:outline-none transition-colors"
+            className={gloss
+              ? 'sidebar-note-search__input w-full text-xs text-[var(--nb-secondary)] focus:outline-none'
+              : 'w-full bg-[var(--nb-card)] hover:bg-[var(--nb-card)] border border-border focus:border-[var(--nb-border)] text-xs rounded-lg pl-8 pr-2.5 py-1.5 text-[var(--nb-secondary)] focus:outline-none transition-colors'}
           />
         </div>
         {/* Single + button: dropdown between New Note and New Folder */}
