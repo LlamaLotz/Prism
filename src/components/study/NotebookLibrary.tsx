@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { ArrowLeft, ArrowRight, BookOpen, Grid2X2, Layers, Plus, Search, MoreHorizontal, ImagePlus } from 'lucide-react';
 import type { Artifact, Collection } from '../../services/study';
-import { GlisseTheme, PrismButton, PrismGlass, PrismSearchField, PrismToolbar } from '../glisse';
+import { PrismButton, PrismGlass, PrismSearchField, PrismToolbar } from '../glisse';
 import './notebook-library.css';
 
 async function imageCover(file: File): Promise<string> {
@@ -26,7 +26,6 @@ export function NotebookLibrary({ vaultPath, notebooks, materials, onOpen, onCre
   useEffect(() => { const observer = new MutationObserver(() => setAppearance(document.documentElement.className)); observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] }); return () => observer.disconnect(); }, []);
   const industrial = appearance.includes('theme-industrial');
   const gloss = appearance.includes('theme-gloss');
-  const glossMode = appearance.includes('mode-light') ? 'light' : 'dark';
   const archetype = industrial ? 'industrial' : 'gloss';
   const key = `prism.notebook.library:${vaultPath}:${archetype}`;
   const [coverFor, setCoverFor] = useState<Collection | null>(null);
@@ -79,7 +78,7 @@ export function NotebookLibrary({ vaultPath, notebooks, materials, onOpen, onCre
     selectedEl.scrollIntoView({ block: 'nearest', inline: 'center', behavior: 'instant' });
   }, [selected, index, mode]);
   const changeMode = (value: string) => { setMode(value); try { localStorage.setItem(key, value); } catch { /* in-memory preference still works */ } };
-  return <GlisseTheme active={gloss} theme={glossMode}><section className="notebook-library" aria-label="Notebook library">
+  return <section className="notebook-library" aria-label="Notebook library">
     <header className="notebook-library__header"><div><span className="study-eyebrow">YOUR KNOWLEDGE, CONNECTED</span><h1>Notebooks</h1><p className="study-muted">A place for your sources, conversations, and study materials.</p></div></header>
     <div className="notebook-library__controls"><label className="notebook-search">{!gloss && <Search size={17}/>}<PrismSearchField aria-label="Search notebooks" placeholder="Search notebooks…" value={query} onValueChange={setQuery}/></label><PrismToolbar aria-label="Library presentation" items={[[{label:'Cards', icon:<Layers size={16}/>, pressed:mode === 'cards', onSelect:() => changeMode('cards')},{label:'Grid', icon:<Grid2X2 size={16}/>, pressed:mode === 'grid', onSelect:() => changeMode('grid')}]]}/></div>
     {!rows.length && (query ? <p className="study-muted">No matching notebooks. Try a different title.</p> : <div className="study-empty"><h2>Start your first notebook</h2><p className="study-muted">Collect your notes and turn them into study materials.</p></div>)}
@@ -114,5 +113,5 @@ export function NotebookLibrary({ vaultPath, notebooks, materials, onOpen, onCre
         {coverError && <p role="alert">{coverError}</p>}{savingCover && <p role="status">Saving cover…</p>}
         <PrismButton disabled={savingCover} onClick={() => setCoverFor(null)}>Cancel</PrismButton>
       </dialog>
-  </section></GlisseTheme>;
+  </section>;
 }
