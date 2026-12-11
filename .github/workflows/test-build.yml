@@ -1,9 +1,9 @@
-name: Test branch build
+name: Test branch dev release
 
 # Full desktop build for the integration branch. Frontend validation and the
-# native ingestor contracts run first; only then are installers uploaded as
-# workflow artifacts (never published). This mirrors the ONNX staging in
-# release.yml.
+# native ingestor contracts run first; installers are uploaded as artifacts
+# and published as a Dev prerelease tagged dev-v<version>.<run>.
+# This mirrors the ONNX staging in release.yml.
 #
 # Keep the ONNX setup steps in sync with release.yml.
 
@@ -28,9 +28,24 @@ jobs:
   ingest:
     name: Native ingestor contracts
     uses: ./.github/workflows/ingest.yml
+  version:
+    name: Dev version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read package version
+        id: version
+        shell: bash
+        run: |
+          version=$(node -p "require('./package.json').version")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=dev-v${version}.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
   build:
     name: Build (${{ matrix.platform }})
-    needs: [validate, ingest]
+    needs: [validate, ingest, version]
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -205,3 +220,38 @@ jobs:
             src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
           if-no-files-found: warn
           retention-days: 7
+
+  publish:
+    name: Publish dev release
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download installers
+        uses: actions/download-artifact@v4
+        with:
+          pattern: prism-test-*
+          merge-multiple: true
+          path: dev-release
+
+      - name: Create Dev prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.version.outputs.tag }}
+          VERSION: ${{ needs.version.outputs.version }}
+        shell: bash
+        run: |
+          mapfile -t files < <(find dev-release -type f)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo 'No installers were produced; refusing to publish an empty release.' >&2
+            exit 1
+          fi
+          gh release create "$TAG" "${files[@]}" \
+            --title "Prism Dev v$VERSION" \
+            --prerelease \
+            --notes "Development build from commit \`$GITHUB_SHA\` on the \`test\` branch.
+
+          This is an unsigned development build; it is not a stable release.
+          Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
