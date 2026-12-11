@@ -248,10 +248,21 @@ jobs:
             echo 'No installers were produced; refusing to publish an empty release.' >&2
             exit 1
           fi
-          gh release create "$TAG" "${files[@]}" \
-            --title "Prism Dev v$VERSION" \
-            --prerelease \
-            --notes "Development build from commit \`$GITHUB_SHA\` on the \`test\` branch.
+          notes="Development build from commit \`$GITHUB_SHA\` on the \`test\` branch.
 
           This is an unsigned development build; it is not a stable release.
           Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          # A re-run keeps the same run number, so refresh the existing release
+          # instead of failing on a duplicate tag.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${files[@]}" --clobber
+            gh release edit "$TAG" \
+              --title "Prism Dev v$VERSION" \
+              --prerelease \
+              --notes "$notes"
+          else
+            gh release create "$TAG" "${files[@]}" \
+              --title "Prism Dev v$VERSION" \
+              --prerelease \
+              --notes "$notes"
+          fi
