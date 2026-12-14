@@ -9,7 +9,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-15-intel, windows-latest]
+        # macos-15 arm64 runners are not reliably acquired in 2026; the
+        # universal desktop build already compiles aarch64-apple-darwin on
+        # macos-15-intel, which is also what release/test builds use.
+        os: [macos-15-intel, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
