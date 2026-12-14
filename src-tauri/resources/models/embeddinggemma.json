@@ -1,0 +1,32 @@
+{
+  "source": "onnx-community/embeddinggemma-300m-ONNX",
+  "revision": "5090578d9565bb06545b4552f76e6bc2c93e4a66",
+  "license": "Gemma Terms of Use",
+  "licenseUrl": "https://ai.google.dev/gemma/terms",
+  "modelCardUrl": "https://huggingface.co/onnx-community/embeddinggemma-300m-ONNX",
+  "quantization": "q8",
+  "embeddingDim": 768,
+  "maxTokens": 512,
+  "promptPrefix": "task: sentence similarity | query: ",
+  "baseUrl": "https://huggingface.co/onnx-community/embeddinggemma-300m-ONNX/resolve/5090578d9565bb06545b4552f76e6bc2c93e4a66/",
+  "files": [
+    {
+      "file": "model_quantized.onnx",
+      "url": "onnx/model_quantized.onnx",
+      "size": 567874,
+      "sha256": "172efde319fe1542dc41f31be6154910b05b78f7a861c265c4600eec906bd6d8"
+    },
+    {
+      "file": "model_quantized.onnx_data",
+      "url": "onnx/model_quantized.onnx_data",
+      "size": 308890624,
+      "sha256": "705626e28e4c23c82ade34566b4197d97f534c12275fa406dfb71e9937d388c0"
+    },
+    {
+      "file": "tokenizer.json",
+      "url": "tokenizer.json",
+      "size": 20323312,
+      "sha256": "4dda02faaf32bc91031dc8c88457ac272b00c1016cc679757d1c441b248b9c47"
+    }
+  ]
+}

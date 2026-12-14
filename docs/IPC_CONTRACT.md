@@ -196,6 +196,12 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
       "level": null,
       "sections": 6,
       "label": "Paragraph chunks · 6 sections"
+    },
+    {
+      "mode": "semantic",
+      "level": null,
+      "sections": 0,
+      "label": "Semantic · local embeddings"
     }
   ],
   "warnings": []
@@ -205,19 +211,20 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
 - `blocks[].kind`: `heading` | `paragraph` | `list` | `table` | `code` | `quote` | `media` | `text`
 - `outline[].children` recursive; `startBlock`/`endBlock` are inclusive block IDs.
 - `maxBlocks` clamps to `1..=20000`; exceeding it returns `LIMIT: …`.
-- Deterministic; never calls the model.
+- Deterministic; never calls the model or embeddings. The `semantic` option is advertised unconditionally; its section count is only known when `plan_note_split` runs.
 - Errors: `LIMIT: …`, `INVALID_INPUT: …`
 
 ### preview_note_format
 
 - Status: draft
-- Rust: `fn preview_note_format(request: NoteFormatRequest) -> Result<NoteFormatPreview, String>`
+- Rust: `async fn preview_note_format(app: AppHandle, request: NoteFormatRequest) -> Result<NoteFormatPreview, String>`
 - Request:
 
 ```json
 {
   "title": "Research notes",
-  "content": "# Research notes\n\n##  Methods\n\nBody"
+  "content": "# Research notes\n\n##  Methods\n\nBody",
+  "generateHeadings": false
 }
 ```
 
@@ -228,18 +235,23 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
   "content": "# Research notes\n\n## Methods\n\nBody\n",
   "changed": true,
   "outline": [],
-  "warnings": []
+  "warnings": [],
+  "generatedHeadings": 0,
+  "semanticUsed": false
 }
 ```
 
-- Deterministic and offline. Performs only safe normalization: LF line endings, heading syntax/spacing, one H1 matching `title`, demotes other H1s to H2, trims trailing whitespace, collapses excess blank lines, and preserves code fences, tables, lists, links, frontmatter, and paragraph line breaks. It never joins lines or invents headings.
+- Safe formatting is deterministic and offline by default. It performs only safe normalization: LF line endings, heading syntax/spacing, one H1 matching `title`, demotes other H1s to H2, trims trailing whitespace, collapses excess blank lines, and preserves code fences, tables, lists, links, frontmatter, and paragraph line breaks. It never joins lines or invents headings.
+- `generateHeadings` is optional and defaults to `false`. When `true`, after safe formatting the command uses the local embedding stack to propose section boundaries and inserts `##` headings with extractive titles. The primary model is EmbeddingGemma 300M q8; the existing BGE engine is the fallback. No model-generated body text is inserted. `generatedHeadings` reports how many headings were added and `semanticUsed` reports whether an embedding model actually ran.
+- If the note already has a usable outline, or both embedding engines are unavailable, the command returns the safe formatted content with `generatedHeadings: 0`, `semanticUsed: false`, and a warning. It never fails the whole format preview because embeddings are unavailable.
+- The first use of the EmbeddingGemma path may download the local model (~310 MB). The model stays in the app cache and runs fully offline afterwards.
 - `outline` uses the `inspect_note_structure` outline shape.
 - Errors: `INVALID_INPUT: …`, `LIMIT: …`
 
 ### plan_note_split
 
 - Status: draft
-- Rust: `fn plan_note_split(request: NoteSplitRequest) -> Result<NoteSplitPlan, String>`
+- Rust: `async fn plan_note_split(app: AppHandle, request: NoteSplitRequest) -> Result<NoteSplitPlan, String>`
 - Request:
 
 ```json
@@ -250,14 +262,16 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
   "level": null,
   "targetChars": 6000,
   "existingPaths": ["/vault/Research notes.md"],
-  "allowModel": true
+  "allowModel": true,
+  "allowEmbeddings": true
 }
 ```
 
-- `mode`: `auto` | `headings` | `paragraph` | `topics`
+- `mode`: `auto` | `headings` | `paragraph` | `topics` | `semantic`
 - `level`: required only for `headings`; `1..=6`; ignored otherwise.
-- `targetChars`: optional paragraph/topic target, clamped `500..=50000`; default `6000`.
+- `targetChars`: optional paragraph/topic/semantic target, clamped `500..=50000`; default `6000`.
 - `allowModel`: optional, default `true`. `topics` uses the local model only when the note has no usable outline. If the note already has at least two headings at a usable level, `topics` returns the deterministic heading split without starting the model. When the model is unavailable or unusable, `topics` falls back to deterministic auto and reports a warning.
+- `allowEmbeddings`: optional, default `true`. `semantic` uses the local embedding stack only when the note has no usable outline. Existing headings remain authoritative. EmbeddingGemma 300M q8 is the primary model; the existing BGE engine is the fallback. When both are unavailable or unusable, `semantic` falls back to deterministic auto and reports a warning.
 - Response:
 
 ```json
@@ -265,6 +279,7 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
   "mode": "auto",
   "level": 2,
   "modelUsed": false,
+  "semanticUsed": false,
   "parentContent": "# Research notes\n\nIntro…\n\n## Sections\n\n- [[Methods]]\n",
   "sections": [
     {
@@ -279,7 +294,9 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
   "stats": {
     "blocks": 18,
     "sections": 4,
-    "modelMs": 0
+    "modelMs": 0,
+    "embeddingMs": 0,
+    "embeddingModel": ""
   }
 }
 ```
@@ -288,6 +305,7 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
 - `sections[].fileName` has no `.md` extension and is de-duplicated against `existingPaths` and earlier sections.
 - `sections[].content` starts with an H1 (the section title), then a parent breadcrumb/backlink. Original block text is preserved inside the section; the boundary heading block is rendered as that H1 rather than duplicated.
 - `topics` may only propose block boundaries and relative heading levels. Rust validates coverage and never accepts generated note text.
+- `semantic` proposes boundaries only from local embedding similarity and reuses extractive titles. It never accepts generated note text. `semanticUsed` is only `true` when embeddings actually ran. `stats.embeddingModel` is `embeddinggemma-300m-q8`, `bge-base-en-v1.5-q`, or empty when no embedding model ran. The first Gemma use may download ~310 MB; the model stays in the app cache and runs offline afterwards.
 - Errors:
   - `INVALID_INPUT: …`
   - `LIMIT: …`

@@ -715,6 +715,13 @@ impl EmbeddingEngine {
         Ok(out)
     }
 
+    /// Batched text embedding for the semantic splitter's BGE fallback.
+    /// Reuses the serial batch path so it respects the global inference lease
+    /// and the vendored 2-thread intra-op cap.
+    pub fn embed_texts(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
+        self.embed_serial(texts.to_vec())
+    }
+
     /// Generates a 768-dim embedding for `text` (no index lock held during
     /// inference so searches are never blocked by embedding work).
     pub fn generate_embedding(&self, text: &str) -> Result<Vec<f32>, String> {
