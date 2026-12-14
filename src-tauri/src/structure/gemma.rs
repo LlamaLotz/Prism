@@ -363,6 +363,29 @@ mod tests {
     }
 
     #[test]
+    fn embedded_file_specs_match_the_manifest() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("resources/models/embeddinggemma.json");
+        let text = std::fs::read_to_string(&path).expect("read embeddinggemma.json");
+        let value: serde_json::Value = serde_json::from_str(&text).expect("parse manifest");
+        assert_eq!(value["revision"].as_str(), Some(REVISION));
+        let files = value["files"].as_array().expect("manifest files");
+        for spec in &FILES {
+            let entry = files
+                .iter()
+                .find(|entry| entry["file"].as_str() == Some(spec.file))
+                .unwrap_or_else(|| panic!("manifest missing {}", spec.file));
+            assert_eq!(entry["size"].as_u64(), Some(spec.size));
+            assert_eq!(entry["sha256"].as_str(), Some(spec.sha256));
+            assert!(
+                entry["url"].as_str().unwrap_or("").ends_with(spec.url),
+                "manifest url drifted for {}",
+                spec.file
+            );
+        }
+    }
+
+    #[test]
     fn verify_file_checks_size_and_hash() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("small.bin"), b"hello").unwrap();
