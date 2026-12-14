@@ -8,7 +8,7 @@
   "embeddingDim": 768,
   "maxTokens": 512,
   "promptPrefix": "task: sentence similarity | query: ",
-  "baseUrl": "https://huggingface.co/onnx-community/embeddinggemma-300m-ONNX/resolve/main/",
+  "baseUrl": "https://huggingface.co/onnx-community/embeddinggemma-300m-ONNX/resolve/5090578d9565bb06545b4552f76e6bc2c93e4a66/",
   "files": [
     {
       "file": "model_quantized.onnx",

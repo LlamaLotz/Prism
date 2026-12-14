@@ -20,7 +20,7 @@ pub const MODEL_NAME: &str = "embeddinggemma-300m-q8";
 const MODEL_DIR: &str = "embeddinggemma";
 const REVISION: &str = "5090578d9565bb06545b4552f76e6bc2c93e4a66";
 const BASE_URL: &str =
-    "https://huggingface.co/onnx-community/embeddinggemma-300m-ONNX/resolve/main/";
+    "https://huggingface.co/onnx-community/embeddinggemma-300m-ONNX/resolve/5090578d9565bb06545b4552f76e6bc2c93e4a66/";
 const GRAPH: &str = "model_quantized.onnx";
 const DATA: &str = "model_quantized.onnx_data";
 const TOKENIZER: &str = "tokenizer.json";
