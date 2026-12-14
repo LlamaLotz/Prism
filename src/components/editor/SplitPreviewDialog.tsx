@@ -23,10 +23,18 @@ export interface SplitPreviewPlan {
   mode: StructureSplitMode;
   level: number | null;
   modelUsed: boolean;
+  /** True only when local embeddings actually planned this split. */
+  semanticUsed: boolean;
   parentContent: string;
   sections: SplitPreviewSection[];
   warnings: string[];
-  stats: { blocks: number; sections: number; modelMs: number };
+  stats: {
+    blocks: number;
+    sections: number;
+    modelMs: number;
+    embeddingMs: number;
+    embeddingModel: string;
+  };
   source: 'command' | 'builtin';
 }
 
@@ -65,12 +73,35 @@ const modeLabel = (mode: StructureSplitMode) =>
     ? 'Auto'
     : mode === 'headings'
       ? 'Headings'
-      : mode === 'paragraph'
-        ? 'Paragraph'
-        : 'Topics';
+      : mode === 'semantic'
+        ? 'Semantic'
+        : mode === 'paragraph'
+          ? 'Paragraph'
+          : 'Topics';
 
 const planModeLabel = (mode: StructureSplitMode, level: number | null) =>
   mode === 'headings' && level ? `Heading ${level}` : modeLabel(mode);
+
+/** Explains which engine produced the plan, with safe defaults for old plans. */
+const planEngineLabel = (plan: SplitPreviewPlan) => {
+  if (plan.semanticUsed) {
+    const model = plan.stats.embeddingModel || 'local embeddings';
+    const ms = Number.isFinite(plan.stats.embeddingMs) ? plan.stats.embeddingMs : 0;
+    return `Semantic · ${model} (${(ms / 1000).toFixed(1)}s)`;
+  }
+  if (plan.modelUsed) {
+    return `Local model used${
+      plan.stats.modelMs > 0 ? ` (${(plan.stats.modelMs / 1000).toFixed(1)}s)` : ''
+    }`;
+  }
+  return 'Deterministic split, no model used';
+};
+
+/** Semantic plans already name the mode, so they render the engine line alone. */
+const planSummaryLabel = (plan: SplitPreviewPlan) =>
+  plan.semanticUsed
+    ? planEngineLabel(plan)
+    : `${planModeLabel(plan.mode, plan.level)} · ${planEngineLabel(plan)}`;
 
 export const SplitPreviewDialog: React.FC<SplitPreviewDialogProps> = ({
   loading,
@@ -128,6 +159,8 @@ export const SplitPreviewDialog: React.FC<SplitPreviewDialogProps> = ({
           : 'No heading levels found';
       case 'auto':
         return 'Best available headings, then paragraph chunks';
+      case 'semantic':
+        return 'Local EmbeddingGemma; first use may download ~310 MB';
       case 'paragraph':
         return paragraphOption ? paragraphOption.label : 'Paragraph chunks';
       case 'topics':
@@ -227,7 +260,7 @@ export const SplitPreviewDialog: React.FC<SplitPreviewDialogProps> = ({
           <fieldset className="structure-modes">
             <legend>Split by</legend>
             <div className="structure-mode-grid" role="radiogroup" aria-label="Split mode">
-              {(['headings', 'auto', 'paragraph', 'topics'] as const).map((value) => {
+              {(['headings', 'auto', 'semantic', 'paragraph', 'topics'] as const).map((value) => {
                 const disabled =
                   value === 'headings'
                     ? usableHeadingOptions.length === 0
@@ -344,7 +377,9 @@ export const SplitPreviewDialog: React.FC<SplitPreviewDialogProps> = ({
 
       {planning && (
         <p role="status" className="structure-muted">
-          Building the split preview. The local model can take a little while…
+          {mode === 'semantic'
+            ? 'Building the split preview. The local embedding model may download on first use (about 310 MB)…'
+            : 'Building the split preview. The local model can take a little while…'}
         </p>
       )}
 
@@ -356,10 +391,7 @@ export const SplitPreviewDialog: React.FC<SplitPreviewDialogProps> = ({
                 {sectionCount(plan.sections.length)} · {plan.stats.blocks} blocks
               </h3>
               <p>
-                {planModeLabel(plan.mode, plan.level)} ·{' '}
-                {plan.modelUsed
-                  ? `Local model used${plan.stats.modelMs > 0 ? ` (${(plan.stats.modelMs / 1000).toFixed(1)}s)` : ''}`
-                  : 'Deterministic split, no model used'}
+                {planSummaryLabel(plan)}
               </p>
             </div>
             {plan.source === 'builtin' && (

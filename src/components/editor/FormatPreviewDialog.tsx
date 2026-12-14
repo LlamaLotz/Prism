@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useId, useMemo } from 'react';
 import type { NoteFormatPreview, StructureErrorInfo } from '../../services/structure';
 import {
   boundedTextPreview,
@@ -15,10 +15,13 @@ interface FormatPreviewDialogProps {
   outlineBefore: OutlineEntry[];
   /** True when the deterministic TypeScript formatter supplied the preview. */
   usedFallback: boolean;
+  /** Opt-in semantic heading pass for this preview. */
+  generateHeadings: boolean;
   error: StructureErrorInfo | null;
   staleError: string | null;
   applying: boolean;
   returnFocus?: HTMLElement | null;
+  onGenerateHeadingsChange: (next: boolean) => void;
   onRetry: () => void;
   onApply: () => void;
   onClose: () => void;
@@ -31,14 +34,21 @@ export const FormatPreviewDialog: React.FC<FormatPreviewDialogProps> = ({
   preview,
   outlineBefore,
   usedFallback,
+  generateHeadings,
   error,
   staleError,
   applying,
   returnFocus,
+  onGenerateHeadingsChange,
   onRetry,
   onApply,
   onClose,
 }) => {
+  const baseId = useId();
+  const headingsHelpId = `${baseId}-generate-headings-help`;
+  const headingsLabelId = `${baseId}-generate-headings-label`;
+  const controlsDisabled = loading || applying;
+  const generatedHeadings = preview?.generatedHeadings ?? 0;
   const bounded = useMemo(
     () => (preview ? boundedTextPreview(preview.content) : null),
     [preview?.content]
@@ -90,7 +100,36 @@ export const FormatPreviewDialog: React.FC<FormatPreviewDialogProps> = ({
     >
       {loading && (
         <p role="status" className="structure-muted">
-          Building a safe format preview…
+          {generateHeadings
+            ? 'Building a safe format preview with generated headings. The local embedding model may download on first use…'
+            : 'Building a safe format preview…'}
+        </p>
+      )}
+
+      <label className="structure-checkbox" data-disabled={controlsDisabled ? 'true' : undefined}>
+        <input
+          type="checkbox"
+          checked={generateHeadings}
+          disabled={controlsDisabled}
+          aria-labelledby={headingsLabelId}
+          aria-describedby={headingsHelpId}
+          onChange={(event) => onGenerateHeadingsChange(event.target.checked)}
+        />
+        <span className="structure-checkbox__text">
+          <strong id={headingsLabelId}>Add generated section headings</strong>
+          <span id={headingsHelpId}>
+            Uses local EmbeddingGemma to insert H2 headings at semantic boundaries. First use may
+            download ~310 MB. Standard safe formatting still applies.
+          </span>
+        </span>
+      </label>
+
+      {generatedHeadings > 0 && (
+        <p className="structure-note" role="status">
+          <strong>
+            {generatedHeadings} {generatedHeadings === 1 ? 'section heading' : 'section headings'}
+          </strong>{' '}
+          will be added.
         </p>
       )}
 
