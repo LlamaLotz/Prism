@@ -251,3 +251,126 @@ test('split plan failure surfaces the code and keeps the built-in heading split 
   const creates = (await fixtureCalls(page)).filter((call) => call.command === 'create_file');
   expect(creates).toHaveLength(2);
 });
+
+test('semantic mode is enabled without the LFM model and applies embedding sections', async ({
+  page,
+}) => {
+  const original =
+    '# Research\n\nFirst paragraph about membranes and transport.\n\nSecond paragraph with supporting detail.\n\nThird paragraph to close the note.';
+  const { editor, errors } = await boot(page, original, '&structure-model=missing');
+
+  await openToolsAction(editor, 'Split note');
+  const dialog = page.getByRole('dialog', { name: 'Split note' });
+  await expect(dialog.getByRole('radio', { name: 'Semantic' })).toBeEnabled();
+  await expect(dialog.getByRole('radio', { name: 'Topics' })).toBeDisabled();
+  await expect(dialog.getByText(/Topics is unavailable/)).toBeVisible();
+
+  await dialog.getByRole('radio', { name: 'Semantic' }).check();
+  await expect(dialog.getByRole('heading', { name: /2 sections/ })).toBeVisible();
+  // The summary names the embedding engine even though the LFM model is missing.
+  await expect(
+    dialog.locator('.structure-plan__summary').getByText(/Semantic · embeddinggemma-300m-q8/i)
+  ).toBeVisible();
+
+  const planCall = (await fixtureCalls(page))
+    .filter((call) => call.command === 'plan_note_split')
+    .at(-1);
+  expect(planCall?.args.request.mode).toBe('semantic');
+  expect(planCall?.args.request.allowEmbeddings).toBe(true);
+
+  const plan = await page.evaluate(() => (window as any).fixtureStructurePlan);
+  expect(plan.semanticUsed).toBe(true);
+  expect(plan.stats.embeddingModel).toBe('embeddinggemma-300m-q8');
+
+  await dialog.getByRole('button', { name: 'Split note' }).click();
+  await expect(dialog).toHaveCount(0);
+  const creates = (await fixtureCalls(page)).filter((call) => call.command === 'create_file');
+  expect(creates.map((call) => call.args.content)).toEqual(
+    plan.sections.map((section: any) => section.content)
+  );
+  expect(creates).toHaveLength(plan.sections.length);
+  expect(errors).toEqual([]);
+});
+
+test('generated headings are opt-in, previewed, and persisted on apply', async ({ page }) => {
+  const original =
+    '# Loose\n\nFirst paragraph with body text.\n\nSecond paragraph with more body text.\n\nThird paragraph with the final body text.';
+  const { editor, errors } = await boot(page, original);
+
+  await openToolsAction(editor, 'Format');
+  const dialog = page.getByRole('dialog', { name: 'Format preview' });
+  await expect(dialog).toBeVisible();
+  const checkbox = dialog.getByRole('checkbox', { name: /Add generated section headings/ });
+  await expect(checkbox).not.toBeChecked();
+
+  await checkbox.check();
+  await expect(checkbox).toBeChecked();
+  await expect(dialog.getByText(/2 section headings will be added/)).toBeVisible();
+
+  const previewCalls = (await fixtureCalls(page)).filter(
+    (call) => call.command === 'preview_note_format'
+  );
+  expect(previewCalls.at(-1)?.args.request.generateHeadings).toBe(true);
+
+  const after = dialog.getByRole('region', { name: 'After outline' });
+  await expect(after.getByText('Generated Section 1', { exact: true })).toBeVisible();
+  await expect(after.getByText('Generated Section 2', { exact: true })).toBeVisible();
+
+  // Unchecking returns to standard safe formatting.
+  await checkbox.uncheck();
+  await expect(checkbox).not.toBeChecked();
+  await expect(dialog.getByText(/section headings? will be added/)).toHaveCount(0);
+  const uncheckedCalls = (await fixtureCalls(page)).filter(
+    (call) => call.command === 'preview_note_format'
+  );
+  expect(uncheckedCalls.at(-1)?.args.request.generateHeadings).toBe(false);
+
+  // Re-check to apply the generated-heading preview.
+  await checkbox.check();
+  await expect(dialog.getByText(/2 section headings will be added/)).toBeVisible();
+
+  await dialog.getByRole('button', { name: 'Apply formatting' }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect.poll(() => savedContent(page)).toBe(
+    '# Loose\n\nFirst paragraph with body text.\n\n## Generated Section 1\n\nSecond paragraph with more body text.\n\n## Generated Section 2\n\nThird paragraph with the final body text.\n'
+  );
+
+  // Reopening starts from standard formatting again: the opt-in resets.
+  await openToolsAction(editor, 'Format');
+  const reopened = page.getByRole('dialog', { name: 'Format preview' });
+  await expect(
+    reopened.getByRole('checkbox', { name: /Add generated section headings/ })
+  ).not.toBeChecked();
+  const reopenedCalls = (await fixtureCalls(page)).filter(
+    (call) => call.command === 'preview_note_format'
+  );
+  expect(reopenedCalls.at(-1)?.args.request.generateHeadings).toBe(false);
+  await reopened.getByRole('button', { name: 'Cancel' }).click();
+  await expect(reopened).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test('generated heading failure retries safe formatting and still allows apply', async ({ page }) => {
+  const original = '# Loose\n\n##  Methods  \n\nBody line.';
+  const { editor } = await boot(page, original, '&structure-error=format&structure-error-code=LIMIT');
+
+  await openToolsAction(editor, 'Format');
+  const dialog = page.getByRole('dialog', { name: 'Format preview' });
+  await expect(dialog).toBeVisible();
+  await dialog.getByRole('checkbox', { name: /Add generated section headings/ }).check();
+
+  await expect(dialog.locator('[data-error-code="LIMIT"]')).toBeVisible();
+  await expect(dialog.getByText(/Generated headings were unavailable/)).toBeVisible();
+  await expect(dialog.getByRole('button', { name: 'Apply formatting' })).toBeEnabled();
+
+  const previewCalls = (await fixtureCalls(page)).filter(
+    (call) => call.command === 'preview_note_format'
+  );
+  expect(previewCalls.some((call) => call.args.request.generateHeadings === true)).toBe(true);
+  // The downgrade retries the command with generated headings disabled.
+  expect(previewCalls.at(-1)?.args.request.generateHeadings).toBe(false);
+
+  await dialog.getByRole('button', { name: 'Apply formatting' }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect.poll(() => savedContent(page)).toBe('# Loose\n\n## Methods\n\nBody line.\n');
+});

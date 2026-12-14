@@ -232,6 +232,7 @@ function fixtureStructureInspect(request: any) {
       label: `Paragraph chunks · ${chunks} section${chunks === 1 ? '' : 's'}`,
     });
   }
+  splitOptions.push({ mode: 'semantic', level: null, sections: 0, label: 'Semantic · local embeddings' });
   splitOptions.push({ mode: 'topics', level: null, sections: 0, label: 'Topics · local model' });
 
   const warnings: string[] = [];
@@ -247,6 +248,7 @@ function fixturePreviewFormat(request: any) {
   failStructureCommand('format', 'LIMIT');
   const content = String(request?.content ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   const title = String(request?.title ?? '').trim() || 'Note';
+  const generateHeadings = !!request?.generateHeadings;
   const frontmatterMatch = content.match(/^---\n[\s\S]*?\n---\n+/);
   const frontmatter = frontmatterMatch?.[0] ?? '';
   const body = content.slice(frontmatter.length);
@@ -277,12 +279,50 @@ function fixturePreviewFormat(request: any) {
   }
 
   const normalizedBody = out.join('\n').replace(/\n{3,}/g, '\n\n').trim();
-  const formatted = `${frontmatter}# ${title}\n${normalizedBody ? `\n${normalizedBody}\n` : ''}`;
+  const standardContent = `${frontmatter}# ${title}\n${normalizedBody ? `\n${normalizedBody}\n` : ''}`;
+
+  // Opt-in semantic pass: stand in for EmbeddingGemma by inserting an H2 at
+  // paragraph boundaries (blocks that aren't headings/code/lists).
+  let generatedHeadings = 0;
+  let semanticUsed = false;
+  let contentOut = standardContent;
+  const warnings: string[] = [];
+  if (generateHeadings) {
+    const blocks = normalizedBody ? normalizedBody.split(/\n{2,}/) : [];
+    const withHeadings: string[] = [];
+    blocks.forEach((block, index) => {
+      const trimmed = block.trim();
+      const isParagraph =
+        !!trimmed &&
+        !/^#{1,6}[ \t]/.test(trimmed) &&
+        !/^(`{3,}|~{3,})/.test(trimmed) &&
+        !/^([-*+]|\d+[.)])[ \t]/.test(trimmed) &&
+        !trimmed.startsWith('>') &&
+        !trimmed.startsWith('|');
+      if (isParagraph && index > 0) {
+        generatedHeadings += 1;
+        withHeadings.push(`## Generated Section ${generatedHeadings}`);
+      }
+      withHeadings.push(block);
+    });
+    if (generatedHeadings > 0) {
+      semanticUsed = true;
+      const withHeadingBody = withHeadings.join('\n\n');
+      contentOut = `${frontmatter}# ${title}\n${withHeadingBody ? `\n${withHeadingBody}\n` : ''}`;
+    } else {
+      warnings.push(
+        'No section boundaries were found, so standard safe formatting was applied without generated headings.'
+      );
+    }
+  }
+
   return {
-    content: formatted,
-    changed: formatted !== content,
-    outline: fixtureStructureInspect({ title, content: formatted }).outline,
-    warnings: [],
+    content: contentOut,
+    changed: contentOut !== content,
+    outline: fixtureStructureInspect({ title, content: contentOut }).outline,
+    warnings,
+    generatedHeadings,
+    semanticUsed,
   };
 }
 
@@ -319,6 +359,7 @@ function fixturePlanSplit(request: any) {
   let level: number | null = null;
   let starts: number[] = [];
   let modelUsed = false;
+  let semanticUsed = false;
   const warnings: string[] = [];
 
   if (requestedMode === 'headings') {
@@ -341,6 +382,21 @@ function fixturePlanSplit(request: any) {
       starts = fixtureParagraphStarts(blocks, targetChars);
       modelUsed = true;
       warnings.push('Local model proposed section boundaries; review the preview before applying.');
+    }
+  } else if (requestedMode === 'semantic') {
+    // Local embeddings never depend on the LFM structure model. Existing
+    // headings stay authoritative; otherwise stand in for EmbeddingGemma with
+    // paragraph boundaries and report that embeddings ran.
+    if (usableHeadingLevel) {
+      mode = 'semantic';
+      level = usableHeadingLevel;
+      starts = headingsAt(usableHeadingLevel);
+      warnings.push('Usable headings found; using the deterministic heading split instead of local embeddings.');
+    } else {
+      mode = 'semantic';
+      starts = fixtureParagraphStarts(blocks, targetChars);
+      semanticUsed = true;
+      warnings.push('Local embeddings proposed section boundaries; review the preview before applying.');
     }
   } else if (requestedMode === 'paragraph') {
     mode = 'paragraph';
@@ -407,6 +463,7 @@ function fixturePlanSplit(request: any) {
     mode,
     level,
     modelUsed,
+    semanticUsed,
     parentContent,
     sections,
     warnings,
@@ -414,6 +471,8 @@ function fixturePlanSplit(request: any) {
       blocks: blocks.length,
       sections: sections.length,
       modelMs: modelUsed ? 123 : 0,
+      embeddingMs: semanticUsed ? 12 : 0,
+      embeddingModel: semanticUsed ? 'embeddinggemma-300m-q8' : '',
     },
   };
   (window as any).fixtureStructurePlan = plan;

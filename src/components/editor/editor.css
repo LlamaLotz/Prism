@@ -1887,6 +1887,45 @@ html body .pdf-reader .pdf-save-group .pdf-save-button[data-state="failed"]:hove
   color: var(--nb-secondary);
 }
 .structure-note strong { color: var(--nb-text); }
+.structure-checkbox {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 11px;
+  border: 1px solid var(--nb-border);
+  border-radius: var(--nb-radius-sm);
+  background: var(--nb-card);
+  cursor: pointer;
+}
+.structure-checkbox[data-disabled='true'] {
+  cursor: not-allowed;
+  background: var(--nb-panel);
+}
+.structure-checkbox input {
+  margin: 2px 0 0;
+  accent-color: var(--color-brand-500);
+  flex-shrink: 0;
+}
+.structure-checkbox input:focus-visible {
+  outline: 2px solid var(--nb-focus);
+  outline-offset: 2px;
+}
+.structure-checkbox__text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.structure-checkbox__text strong {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--nb-text);
+}
+.structure-checkbox__text span {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--nb-secondary);
+}
 .structure-plan { min-width: 0; }
 .structure-plan__summary h3 { font-size: 13px; }
 .structure-plan__summary p { margin: 3px 0 0; }

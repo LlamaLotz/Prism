@@ -381,6 +381,8 @@ interface FormatDialogState {
   outlineBefore: OutlineEntry[];
   loading: boolean;
   usedFallback: boolean;
+  /** Opt-in semantic heading pass for the current preview. */
+  generateHeadings: boolean;
   error: StructureErrorInfo | null;
   staleError: string | null;
   applying: boolean;
@@ -1690,15 +1692,28 @@ export const Editor: React.FC<EditorProps> = ({
   // Format is always previewed before applying. The backend command is the
   // primary path; the deterministic TypeScript formatter supplies a fallback
   // preview when the command is unavailable or fails.
-  const buildFormatPreview = async (source: string, title: string) => {
+  const buildFormatPreview = async (
+    source: string,
+    title: string,
+    generateHeadings: boolean
+  ) => {
     const seq = ++formatRequestSeq.current;
     setFormatDialog((prev) =>
       prev && prev.requestContent === source
-        ? { ...prev, loading: true, error: null, staleError: null, usedFallback: false }
+        ? {
+            ...prev,
+            loading: true,
+            error: null,
+            staleError: null,
+            usedFallback: false,
+            generateHeadings,
+          }
         : prev
     );
-    try {
-      const response = await structure.previewFormat({ title, content: source });
+
+    const requestPreview = (headings: boolean) =>
+      structure.previewFormat({ title, content: source, generateHeadings: headings });
+    const acceptPreview = (response: NoteFormatPreview): NoteFormatPreview => {
       if (
         !response ||
         typeof response.content !== 'string' ||
@@ -1706,6 +1721,21 @@ export const Editor: React.FC<EditorProps> = ({
       ) {
         throw new Error('INVALID_OUTPUT: format preview returned an unexpected response.');
       }
+      return {
+        content: response.content,
+        changed: response.changed,
+        outline: Array.isArray(response.outline) ? response.outline : [],
+        warnings: Array.isArray(response.warnings) ? response.warnings : [],
+        generatedHeadings:
+          typeof response.generatedHeadings === 'number' && response.generatedHeadings >= 0
+            ? response.generatedHeadings
+            : 0,
+        semanticUsed: !!response.semanticUsed,
+      };
+    };
+
+    try {
+      const preview = acceptPreview(await requestPreview(generateHeadings));
       if (formatRequestSeq.current !== seq) return;
       setFormatDialog((prev) =>
         prev && prev.requestContent === source
@@ -1714,17 +1744,46 @@ export const Editor: React.FC<EditorProps> = ({
               loading: false,
               error: null,
               usedFallback: false,
-              preview: {
-                content: response.content,
-                changed: response.changed,
-                outline: Array.isArray(response.outline) ? response.outline : [],
-                warnings: Array.isArray(response.warnings) ? response.warnings : [],
-              },
+              preview,
             }
           : prev
       );
+      return;
     } catch (error) {
       if (formatRequestSeq.current !== seq) return;
+      appLogger.error('Safe format preview failed', error);
+
+      // The generated-heading pass is opt-in and may hit an unavailable
+      // embedding stack. Retry the standard safe format once so the preview
+      // (and the apply button) stays usable, and explain the downgrade.
+      if (generateHeadings) {
+        try {
+          const safePreview = acceptPreview(await requestPreview(false));
+          if (formatRequestSeq.current !== seq) return;
+          setFormatDialog((prev) =>
+            prev && prev.requestContent === source
+              ? {
+                  ...prev,
+                  loading: false,
+                  error: null,
+                  usedFallback: false,
+                  preview: {
+                    ...safePreview,
+                    warnings: [
+                      'Generated headings were unavailable; this preview uses standard safe formatting.',
+                      ...safePreview.warnings,
+                    ],
+                  },
+                }
+              : prev
+          );
+          return;
+        } catch (retryError) {
+          if (formatRequestSeq.current !== seq) return;
+          appLogger.error('Safe format preview retry failed', retryError);
+        }
+      }
+
       const info = parseStructureError(error);
       let formatted: string | null = null;
       if (source.length <= MAX_FALLBACK_FORMAT_CHARS) {
@@ -1734,7 +1793,6 @@ export const Editor: React.FC<EditorProps> = ({
           appLogger.error('Built-in formatter fallback failed', fallbackError);
         }
       }
-      appLogger.error('Safe format preview failed', error);
       setFormatDialog((prev) =>
         prev && prev.requestContent === source
           ? {
@@ -1749,7 +1807,13 @@ export const Editor: React.FC<EditorProps> = ({
                       content: formatted,
                       changed: formatted !== source,
                       outline: [],
-                      warnings: [],
+                      warnings: generateHeadings
+                        ? [
+                            'Generated headings were unavailable; this preview uses the built-in formatter and leaves the note unchanged until you apply it.',
+                          ]
+                        : [],
+                      generatedHeadings: 0,
+                      semanticUsed: false,
                     },
             }
           : prev
@@ -1769,11 +1833,12 @@ export const Editor: React.FC<EditorProps> = ({
       outlineBefore: markdownOutline(source),
       loading: true,
       usedFallback: false,
+      generateHeadings: false,
       error: null,
       staleError: null,
       applying: false,
     });
-    void buildFormatPreview(source, currentNote.title);
+    void buildFormatPreview(source, currentNote.title, false);
   };
 
   const closeFormatPreview = () => {
@@ -1801,7 +1866,29 @@ export const Editor: React.FC<EditorProps> = ({
           }
         : prev
     );
-    void buildFormatPreview(source, currentNote.title);
+    void buildFormatPreview(source, currentNote.title, dialog.generateHeadings);
+  };
+
+  /** Opt in/out of generated headings and rebuild the preview for the same source. */
+  const changeFormatGenerateHeadings = (next: boolean) => {
+    const dialog = formatDialog;
+    const currentNote = noteRef.current;
+    if (!dialog || !currentNote || dialog.generateHeadings === next) return;
+    const source = dialog.requestContent;
+    setFormatDialog((prev) =>
+      prev
+        ? {
+            ...prev,
+            generateHeadings: next,
+            preview: null,
+            loading: true,
+            error: null,
+            staleError: null,
+            usedFallback: false,
+          }
+        : prev
+    );
+    void buildFormatPreview(source, currentNote.title, next);
   };
 
   const applyFormatPreview = () => {
@@ -1856,6 +1943,7 @@ export const Editor: React.FC<EditorProps> = ({
       mode: plan.mode,
       level: plan.level ?? null,
       modelUsed: !!plan.modelUsed,
+      semanticUsed: !!plan.semanticUsed,
       parentContent: plan.parentContent,
       sections: plan.sections.map((section) => ({
         title: section.title,
@@ -1865,10 +1953,12 @@ export const Editor: React.FC<EditorProps> = ({
         endBlock: section.endBlock ?? null,
       })),
       warnings: Array.isArray(plan.warnings) ? plan.warnings : [],
-      stats: plan.stats ?? {
-        blocks: 0,
-        sections: plan.sections.length,
-        modelMs: 0,
+      stats: {
+        blocks: plan.stats?.blocks ?? 0,
+        sections: plan.stats?.sections ?? plan.sections.length,
+        modelMs: plan.stats?.modelMs ?? 0,
+        embeddingMs: plan.stats?.embeddingMs ?? 0,
+        embeddingModel: plan.stats?.embeddingModel ?? '',
       },
       source: 'command',
     };
@@ -1884,6 +1974,7 @@ export const Editor: React.FC<EditorProps> = ({
       mode: 'headings',
       level: 2,
       modelUsed: false,
+      semanticUsed: false,
       parentContent: plan.parentContent,
       sections: plan.sections.map((section) => ({
         title: section.title,
@@ -1899,6 +1990,8 @@ export const Editor: React.FC<EditorProps> = ({
         blocks: source.split(/\n\s*\n/).filter((block) => block.trim()).length,
         sections: plan.sections.length,
         modelMs: 0,
+        embeddingMs: 0,
+        embeddingModel: '',
       },
       source: 'builtin',
     };
@@ -1935,6 +2028,7 @@ export const Editor: React.FC<EditorProps> = ({
         targetChars: 6000,
         existingPaths: allNotes.map((n) => n.path),
         allowModel: true,
+        allowEmbeddings: true,
       });
       const preview = planToSplitPreview(response);
       if (splitPlanSeq.current !== seq) return;
@@ -3527,10 +3621,12 @@ const sidecarPath = (notePath: string): string => {
           preview={formatDialog.preview}
           outlineBefore={formatDialog.outlineBefore}
           usedFallback={formatDialog.usedFallback}
+          generateHeadings={formatDialog.generateHeadings}
           error={formatDialog.error}
           staleError={formatDialog.staleError}
           applying={formatDialog.applying}
           returnFocus={dialogReturnFocusRef.current}
+          onGenerateHeadingsChange={changeFormatGenerateHeadings}
           onRetry={retryFormatPreview}
           onApply={applyFormatPreview}
           onClose={closeFormatPreview}

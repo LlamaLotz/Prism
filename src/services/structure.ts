@@ -47,7 +47,7 @@ export interface OutlineNode {
   children: OutlineNode[];
 }
 
-export type StructureSplitMode = 'auto' | 'headings' | 'paragraph' | 'topics';
+export type StructureSplitMode = 'auto' | 'headings' | 'paragraph' | 'topics' | 'semantic';
 
 export interface SplitOption {
   mode: StructureSplitMode;
@@ -73,6 +73,8 @@ export interface StructureInspectRequest {
 export interface NoteFormatRequest {
   title: string;
   content: string;
+  /** Opt-in semantic pass: propose `##` headings at embedding boundaries. */
+  generateHeadings?: boolean;
 }
 
 export interface NoteFormatPreview {
@@ -80,6 +82,10 @@ export interface NoteFormatPreview {
   changed: boolean;
   outline: OutlineNode[];
   warnings: string[];
+  /** Number of `##` headings the semantic pass inserted (0 when it did not run). */
+  generatedHeadings: number;
+  /** True only when a local embedding model actually ran for this preview. */
+  semanticUsed: boolean;
 }
 
 export interface NoteSplitRequest {
@@ -90,6 +96,8 @@ export interface NoteSplitRequest {
   targetChars?: number | null;
   existingPaths?: string[];
   allowModel?: boolean;
+  /** Opt-in local embeddings for `semantic` mode; defaults to true server-side. */
+  allowEmbeddings?: boolean;
 }
 
 export interface SectionPlan {
@@ -104,12 +112,18 @@ export interface SplitStats {
   blocks: number;
   sections: number;
   modelMs: number;
+  /** Wall time spent in the embedding stack (0 when embeddings did not run). */
+  embeddingMs: number;
+  /** `embeddinggemma-300m-q8`, `bge-base-en-v1.5-q`, or empty when none ran. */
+  embeddingModel: string;
 }
 
 export interface NoteSplitPlan {
   mode: StructureSplitMode;
   level: number | null;
   modelUsed: boolean;
+  /** True only when the local embedding stack actually planned the split. */
+  semanticUsed: boolean;
   parentContent: string;
   sections: SectionPlan[];
   warnings: string[];

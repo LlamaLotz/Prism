@@ -460,3 +460,54 @@ export function noteTitleMatches(content: string, title: string): boolean {
   const m = scrubbed.match(/^#{1,6}\s*(.+?)\s*$/m);
   return !!m && m[1].trim().toLowerCase() === title.trim().toLowerCase();
 }
+
+/**
+ * Title-only sync for startup/rename flows.
+ *
+ * Rewrites just the note's H1 to `# ${title}` and leaves every other byte of
+ * the body untouched — no junk removal, no line joining, no heading detection.
+ * The first H1 outside code fences is replaced; when the note has no H1, one
+ * is inserted right after the frontmatter. Frontmatter is always preserved.
+ */
+export function syncNoteTitle(content: string, title: string): string {
+  const nextTitle = title.trim();
+  if (!nextTitle) return content;
+
+  const { frontmatter, body } = splitFrontmatter(content);
+  const eol = content.includes('\r\n') ? '\r\n' : '\n';
+  const h1 = `# ${nextTitle}`;
+  const lines = body.split('\n');
+  let inFence = false;
+
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const cr = raw.endsWith('\r') ? '\r' : '';
+    const line = cr ? raw.slice(0, -1) : raw;
+    const trimmed = line.trimStart();
+
+    if (/^(`{3,}|~{3,})/.test(trimmed)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+
+    // ATX H1 (`# Title` or a bare `#`); `#hashtag` is not a heading.
+    if (/^#(?:[ \t]|$)/.test(trimmed)) {
+      // Hidden local keywords usually live on the H1 line; keep them attached
+      // so a title sync never drops metadata.
+      const tokens = extractKeywordTokens(line);
+      const suffix = tokens.length > 0 ? ` ${tokens.join(' ')}` : '';
+      lines[i] = `${h1}${suffix}${cr}`;
+      return frontmatter + lines.join('\n');
+    }
+  }
+
+  const frontmatterGap = frontmatter && !frontmatter.endsWith('\n') ? eol : '';
+  const separator =
+    body.length === 0
+      ? eol
+      : body.startsWith('\n') || body.startsWith('\r')
+        ? eol
+        : `${eol}${eol}`;
+  return `${frontmatter}${frontmatterGap}${h1}${separator}${body}`;
+}

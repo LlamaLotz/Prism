@@ -256,6 +256,46 @@ test.describe('full application composition', () => {
     expect(errors).toEqual([]);
   });
 
+  test('renaming a note preserves body text that looks like a heading', async ({ page }) => {
+    test.setTimeout(90000);
+    const row = page.locator('[data-note-path="/vault/Loose.md"]');
+    const errors = await boot(page, '?view=editor&research', row);
+    const body =
+      '# Loose\n\nIntro text.\n\nChapter 1 Overview\n\nBody paragraph that must stay put.\n';
+    await page.evaluate((text) => {
+      (window as any).fixtureNoteContents['/vault/Loose.md'] = text;
+      (window as any).fixtureNoteContents['/vault/Loose renamed.md'] = text;
+    }, body);
+
+    await row.hover();
+    await row.getByRole('button', { name: 'Rename Note', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'Rename note' });
+    await expect(dialog).toBeVisible();
+    await dialog.getByRole('textbox').fill('Loose renamed');
+    await dialog.getByRole('button', { name: 'OK', exact: true }).click();
+    await expect(dialog).toHaveCount(0);
+
+    // The title-only sync rewrites the H1 and leaves the body untouched: the
+    // isolated `Chapter 1 Overview` line must never become an H2.
+    await expect
+      .poll(() =>
+        page.evaluate(() =>
+          (window as any).fixtureCalls
+            .filter(
+              (c: any) => c.command === 'write_file' && c.args.filePath === '/vault/Loose renamed.md'
+            )
+            .at(-1)?.args.content
+        )
+      )
+      .toBe(
+        '# Loose renamed\n\nIntro text.\n\nChapter 1 Overview\n\nBody paragraph that must stay put.\n'
+      );
+    expect(await page.evaluate(() => (window as any).fixtureNoteContents['/vault/Loose renamed.md'])).not.toContain(
+      '## Chapter 1 Overview'
+    );
+    expect(errors).toEqual([]);
+  });
+
   test('graph folder nodes exclude the vault root', async ({ page }) => {
     test.setTimeout(90000);
     const errors = await boot(page, '?view=editor', page.locator('[data-folder-path="Research"]'));

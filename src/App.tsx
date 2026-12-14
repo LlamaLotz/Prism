@@ -33,7 +33,7 @@ import { linkerService } from './services/linkerService';
 import { knowledge } from './services/knowledge';
 import { backfillEmbeddings, generateAndStoreEmbedding, generateAndStoreBlockEmbeddings } from './services/semantic';
 import { appLogger } from './services/appLogger';
-import { formatNote, noteTitleMatches } from './utils/formatter';
+import { syncNoteTitle, noteTitleMatches } from './utils/formatter';
 import { applyAccentColor } from './utils/accentColor';
 import { applyWindowIcon } from './services/appIcon';
 import { NoteGraphWorkspace } from './components/NoteGraphWorkspace';
@@ -874,7 +874,7 @@ export default function App() {
           if (!n.title) continue;
           const c = await tauriAPI.readFile(n.path).catch(() => '');
           if (c && !noteTitleMatches(c, n.title)) {
-            const formatted = formatNote(c, n.title);
+            const formatted = syncNoteTitle(c, n.title);
             if (formatted !== c) {
               try {
                 await tauriAPI.writeFile({ filePath: n.path, content: formatted });
@@ -1406,7 +1406,7 @@ export default function App() {
       if (!currentContent) {
         currentContent = await tauriAPI.readFile(newPath).catch(() => '');
       }
-      const formatted = formatNote(currentContent, formattedNewTitle);
+      const formatted = syncNoteTitle(currentContent, formattedNewTitle);
       if (formatted !== currentContent) {
         try {
           await tauriAPI.writeFile({ filePath: newPath, content: formatted });
