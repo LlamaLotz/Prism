@@ -256,7 +256,7 @@ fn sanitize_embedding_error(raw: String) -> String {
 }
 
 /// Lazily initializes the semantic embedding engine (model load + HNSW rebuild).
-fn get_embedding_engine(
+pub(crate) fn get_embedding_engine(
     state: &tauri::State<'_, AppState>,
     app_handle: &tauri::AppHandle,
 ) -> Result<Arc<EmbeddingEngine>, String> {

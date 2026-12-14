@@ -58,6 +58,13 @@ tokio = { version = "1", features = ["time", "sync", "macros"] }
 fastembed = { path = "vendor/fastembed", features = ["ort-download-binaries", "ort-copy-dylibs", "online"] }
 hnsw_rs = "0.3"
 rayon = "1.10"
+# Direct ONNX Runtime access for the EmbeddingGemma 300M q8 semantic splitter.
+# `tokenizers` must be 0.23.x: the pinned tokenizer.json fails to deserialize
+# with the 0.19.x release fastembed uses (ModelWrapper untagged enum).
+tokenizers = "0.23"
+# ort 2.0.0-rc.4 re-exports its own ndarray 0.15 types; matching this version is
+# required for `Value::from_array` and `try_extract_tensor`.
+ndarray = "0.15"
 [patch.crates-io]
 fastembed = { path = "vendor/fastembed" }
 hf-hub = { path = "vendor/hf-hub" }
@@ -67,9 +74,14 @@ hf-hub = { path = "vendor/hf-hub" }
 # libonnxruntime.so. Keep the existing bundled-library path on other targets.
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 fastembed = { path = "vendor/fastembed", features = ["ort-load-dynamic"] }
+ort = { version = "=2.0.0-rc.4", default-features = false, features = ["ndarray", "load-dynamic"] }
+
+# Linux links the CPU runtime statically (libonnxruntime.a) via ort-sys; the
+# download-binaries feature keeps that existing fastembed path intact.
+[target.'cfg(target_os = "linux")'.dependencies]
+ort = { version = "=2.0.0-rc.4", default-features = false, features = ["ndarray", "download-binaries"] }
 
 [target.'cfg(windows)'.dependencies]
-ort = { version = "=2.0.0-rc.4", default-features = false, features = ["load-dynamic"] }
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_Security"] }
 # Direct use of the WebView2 COM bindings (same version wry/tauri use) so the
 # app can disable browser accelerator keys natively — JS preventDefault cannot

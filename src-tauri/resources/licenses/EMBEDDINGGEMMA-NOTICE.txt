@@ -1,0 +1,19 @@
+EmbeddingGemma 300M q8 (ONNX)
+
+- Model: `onnx-community/embeddinggemma-300m-ONNX`
+- Upstream revision: `5090578d9565bb06545b4552f76e6bc2c93e4a66`
+- Upstream model card: https://huggingface.co/onnx-community/embeddinggemma-300m-ONNX
+- Files downloaded on demand (never bundled in the installer):
+  - `model_quantized.onnx`
+  - `model_quantized.onnx_data`
+  - `tokenizer.json`
+- License: Gemma Terms of Use — https://ai.google.dev/gemma/terms
+
+EmbeddingGemma is provided by Google. Prism downloads the unmodified q8 ONNX
+export into the app cache and runs it locally with ONNX Runtime. Prism does not
+modify the weights, does not use the fp16 export (the model card states the
+activations do not support fp16), and never sends note text to a remote
+service through this model.
+
+This notice is attribution, not legal advice. Review the Gemma Terms of Use
+before distributing Prism commercially.
