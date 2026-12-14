@@ -414,6 +414,11 @@ pub(crate) fn segment_blocks(
             raw[boundary]
         };
         cost[boundary] = 0.25 * previous + 0.5 * raw[boundary] + 0.25 * next;
+        // Keep the "never cut after a heading" rule hard: smoothing must not
+        // re-introduce a cut that would orphan a heading from its content.
+        if blocks[boundary - 1].level.is_some() {
+            cost[boundary] = 0.0;
+        }
     }
 
     // Prefix sums: cost prefix and character prefix.
