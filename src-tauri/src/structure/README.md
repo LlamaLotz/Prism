@@ -12,10 +12,33 @@ Optional, offline topic segmentation for notes and reviewed imports.
 
 ## Commands
 
-- `inspect_note_structure` — deterministic blocks, outline and split options.
-- `preview_note_format` — safe offline formatting; no line joining or heading inference.
-- `plan_note_split` — headings, auto, paragraph, or local-model topics. Headings win when the note already has a usable outline.
+- `inspect_note_structure` — deterministic blocks, outline and split options. Always advertises the `semantic` option.
+- `preview_note_format` — safe offline formatting; no line joining or heading inference. Optional `generateHeadings` inserts extractive `##` headings with the local embedding stack.
+- `plan_note_split` — headings, auto, paragraph, local-model topics, or local-embedding semantic. Headings win when the note already has a usable outline.
 - `get_structure_model_status` — availability, path, checksum, worker budget. Never loads the model.
+
+## Semantic split and generated headings
+
+The semantic path proposes whole-block boundaries only; titles are copied from
+the section text. It is used only when the note has no usable heading outline.
+Existing headings stay authoritative, and `topics` is unchanged.
+
+- Primary embedder: **EmbeddingGemma 300M q8 ONNX** (`sentence_embedding`,
+  768-dim). The graph, its external `_data` file, and `tokenizer.json` are
+  downloaded once into `<app cache>/embeddinggemma`, verified by size and
+  SHA-256, then run fully offline. The manifest is
+  `resources/models/embeddinggemma.json`; the weights are never bundled.
+- Fallback: the existing BGE `bge-base-en-v1.5-q` engine.
+- If both are unavailable, `semantic` falls back to deterministic auto with a
+  warning and `preview_note_format` returns the safe formatted content with
+  `generatedHeadings: 0`. Neither command fails because embeddings are down.
+
+The segmenter (`semantic.rs`) is independent of ONNX and is unit-tested with a
+fake embedder: it embeds short left/right windows at each block boundary,
+smooths the dissimilarity, favors real heading starts, and runs a size-
+constrained dynamic program over whole blocks. A boundary is never proposed
+immediately after a heading, and a leading title H1 matching the requested
+note title stays in the parent intro.
 
 ## Runtime
 
@@ -41,9 +64,19 @@ Development overrides:
 PRISM_STRUCTURE_MODEL=/path/to/model.gguf
 PRISM_STRUCTURE_LLAMA=/path/to/llama-cli
 PRISM_STRUCTURE_MODEL_SHA256=<optional pinned digest>
+# EmbeddingGemma: directory holding model_quantized.onnx,
+# model_quantized.onnx_data and tokenizer.json. Skips the download.
+PRISM_GEMMA_MODEL_DIR=/path/to/embeddinggemma
 ```
 
 Resolution order is the environment override first, then the bundled `resources/models` and `resources/bin`.
+
+The Gemma smoke test is ignored by default (it needs the ~310 MB weights):
+
+```sh
+PRISM_GEMMA_MODEL_DIR=/path/to/embeddinggemma \
+  cargo test structure::gemma -- --ignored --nocapture
+```
 
 ## Benchmark
 

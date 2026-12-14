@@ -5,7 +5,9 @@
 //! original blocks. No model output is ever inserted as note text.
 
 mod format;
+mod gemma;
 mod model;
+mod semantic;
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -74,6 +76,7 @@ pub enum SplitMode {
     Headings,
     Paragraph,
     Topics,
+    Semantic,
 }
 
 #[derive(Debug, Deserialize)]
@@ -90,9 +93,15 @@ pub struct NoteSplitRequest {
     pub existing_paths: Vec<String>,
     #[serde(default = "default_allow_model")]
     pub allow_model: bool,
+    #[serde(default = "default_allow_embeddings")]
+    pub allow_embeddings: bool,
 }
 
 fn default_allow_model() -> bool {
+    true
+}
+
+fn default_allow_embeddings() -> bool {
     true
 }
 
@@ -112,6 +121,8 @@ pub struct SplitStats {
     pub blocks: usize,
     pub sections: usize,
     pub model_ms: u64,
+    pub embedding_ms: u64,
+    pub embedding_model: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -120,6 +131,7 @@ pub struct NoteSplitPlan {
     pub mode: String,
     pub level: Option<u8>,
     pub model_used: bool,
+    pub semantic_used: bool,
     pub parent_content: String,
     pub sections: Vec<SectionPlan>,
     pub warnings: Vec<String>,
@@ -564,6 +576,14 @@ pub fn inspect(
         sections: 0,
         label: "Topics · local model".into(),
     });
+    // Advertised unconditionally, like topics: the per-note section count is
+    // only known once `plan_note_split` actually runs the embedder.
+    split_options.push(SplitOption {
+        mode: "semantic".into(),
+        level: None,
+        sections: 0,
+        label: "Semantic · local embeddings".into(),
+    });
     let mut warnings = Vec::new();
     if headings.is_empty() {
         warnings.push("No headings found; topic analysis or paragraph chunks are required.".into());
@@ -826,6 +846,7 @@ fn render_plan(
         mode: "headings".into(),
         level: None,
         model_used: false,
+        semantic_used: false,
         parent_content,
         sections: rendered,
         warnings: Vec::new(),
@@ -833,6 +854,8 @@ fn render_plan(
             blocks: parsed.blocks.len(),
             sections: sections.len(),
             model_ms: 0,
+            embedding_ms: 0,
+            embedding_model: String::new(),
         },
     })
 }
@@ -887,6 +910,7 @@ fn deterministic_sections(
             ))
         }
         SplitMode::Topics => Err("INTERNAL: topics handled by the model path".into()),
+        SplitMode::Semantic => Err("INTERNAL: semantic handled by the embedding path".into()),
     }
 }
 
@@ -1009,10 +1033,11 @@ pub fn get_structure_model_status(
 }
 
 #[tauri::command]
-pub fn preview_note_format(
+pub async fn preview_note_format(
+    app: tauri::AppHandle,
     request: format::NoteFormatRequest,
 ) -> Result<format::NoteFormatPreview, String> {
-    format::preview(request)
+    format::preview(&app, request).await
 }
 
 #[tauri::command]
@@ -1038,8 +1063,60 @@ pub async fn plan_note_split(
     let mut warnings = Vec::new();
     let mut model_used = false;
     let mut model_ms = 0u64;
+    let mut semantic_used = false;
+    let mut embedding_ms = 0u64;
+    let mut embedding_model = String::new();
 
-    let (effective_mode, level, sections) = if request.mode == SplitMode::Topics {
+    let (effective_mode, level, sections) = if request.mode == SplitMode::Semantic {
+        // Existing headings remain authoritative, exactly like `topics`: the
+        // embedder is reserved for notes without a usable outline.
+        if let Some(level) = choose_auto_level(&parsed.blocks) {
+            let sections = select_headings(&parsed.blocks, level);
+            if sections.len() >= 2 {
+                warnings.push(
+                    "Usable headings found; using the deterministic heading split instead of local embeddings."
+                        .into(),
+                );
+                (SplitMode::Semantic, Some(level), sections)
+            } else {
+                warnings.push(
+                    "No usable section headings; using deterministic auto split instead of embeddings."
+                        .into(),
+                );
+                deterministic_sections(&parsed.blocks, SplitMode::Auto, None, target)?
+            }
+        } else if !request.allow_embeddings {
+            warnings.push("Local embeddings are disabled; using deterministic auto split.".into());
+            deterministic_sections(&parsed.blocks, SplitMode::Auto, None, target)?
+        } else {
+            let title = request.title.clone();
+            let blocks = parsed.blocks.clone();
+            let analysis = tauri::async_runtime::spawn_blocking(move || {
+                semantic::split(&app, &blocks, &title, target)
+            })
+            .await
+            .map_err(|e| format!("INTERNAL: embedding worker failed: {e}"))?;
+            match analysis {
+                Ok(outcome) => {
+                    semantic_used = true;
+                    embedding_ms = outcome.elapsed_ms;
+                    embedding_model = outcome.model;
+                    warnings.extend(outcome.warnings);
+                    warnings.push(
+                        "Local embeddings proposed section boundaries; review the preview before applying."
+                            .into(),
+                    );
+                    (SplitMode::Semantic, Some(2), outcome.sections)
+                }
+                Err(error) => {
+                    warnings.push(format!(
+                        "Local embeddings unavailable or failed ({error}); using deterministic auto split."
+                    ));
+                    deterministic_sections(&parsed.blocks, SplitMode::Auto, None, target)?
+                }
+            }
+        }
+    } else if request.mode == SplitMode::Topics {
         // Headings are facts from the source. The model is reserved for
         // documents that do not already have a usable outline.
         if let Some(level) = choose_auto_level(&parsed.blocks) {
@@ -1105,12 +1182,16 @@ pub async fn plan_note_split(
         SplitMode::Headings => "headings",
         SplitMode::Paragraph => "paragraph",
         SplitMode::Topics => "topics",
+        SplitMode::Semantic => "semantic",
     }
     .into();
     plan.level = level;
     plan.model_used = model_used;
+    plan.semantic_used = semantic_used;
     plan.warnings = warnings;
     plan.stats.model_ms = model_ms;
+    plan.stats.embedding_ms = embedding_ms;
+    plan.stats.embedding_model = embedding_model;
     Ok(plan)
 }
 
@@ -1251,6 +1332,9 @@ mod tests {
             .iter()
             .any(|o| o.mode == "headings" && o.level == Some(2)));
         assert!(value.split_options.iter().any(|o| o.mode == "paragraph"));
+        assert!(value.split_options.iter().any(|o| {
+            o.mode == "semantic" && o.level.is_none() && o.label == "Semantic · local embeddings"
+        }));
         assert!(value.warnings.is_empty());
     }
 
