@@ -1029,7 +1029,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
       <div className="graph-header px-6 py-3.5 border-b border-slate-900/60 bg-slate-950/60 shrink-0 z-10">
         <div className="graph-header-title flex items-center gap-2">
           <Network className="w-4 h-4 text-brand-400 shrink-0" />
-          <h2 className="text-sm font-semibold text-slate-100">Knowledge Network</h2>
+          <h2 className="ui-heading text-sm font-semibold text-slate-100">Knowledge Network</h2>
         </div>
         <div className="graph-header-controls text-xs text-slate-500 font-medium flex items-center gap-2">
           {toolbarExtra}

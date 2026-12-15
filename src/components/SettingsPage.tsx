@@ -105,7 +105,7 @@ const SECTIONS: { id: SectionId; label: string; icon: React.ReactNode }[] = [
 
 const SectionTitle: React.FC<{ children: React.ReactNode; hint?: string }> = ({ children, hint }) => (
   <div className="mb-5">
-    <h3 className="text-sm font-semibold text-slate-100">{children}</h3>
+    <h3 className="ui-heading text-sm font-semibold text-slate-100">{children}</h3>
     {hint && <p className="text-xs text-slate-500 mt-1 leading-relaxed">{hint}</p>}
   </div>
 );
@@ -1176,7 +1176,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         <div className="flex items-center justify-between px-5 h-14 border-b border-slate-900 shrink-0">
           <div className="flex items-center gap-2">
             <SlidersHorizontal className="w-4 h-4 text-brand-400" />
-            <h2 id="settings-title" tabIndex={-1} data-autofocus className="text-sm font-semibold text-slate-100">Settings</h2>
+            <h2 id="settings-title" tabIndex={-1} data-autofocus className="ui-heading text-sm font-semibold text-slate-100">Settings</h2>
           </div>
           <button
             type="button"
@@ -1910,7 +1910,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     <div className="space-y-4">
                       {APP_ICON_GROUPS.map((group) => (
                         <div key={group.id}>
-                          <div className="text-xs uppercase font-semibold tracking-wider text-slate-500 mb-1.5">
+                          <div className="ui-accent text-xs uppercase font-semibold tracking-wider text-slate-500 mb-1.5">
                             {group.label}
                           </div>
                           <div className="grid grid-cols-3 gap-2 sm:grid-cols-4">
@@ -2366,7 +2366,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             data-closing={unsavedClosing}
             className="settings-unsaved-dialog w-80 max-w-[calc(100vw-2rem)] border rounded-xl p-5 shadow-2xl"
           >
-            <h3 id="settings-unsaved-title" className="settings-unsaved-title text-sm font-semibold mb-1.5">Unsaved changes</h3>
+            <h3 id="settings-unsaved-title" className="ui-heading settings-unsaved-title text-sm font-semibold mb-1.5">Unsaved changes</h3>
             <p id="settings-unsaved-message" className="settings-unsaved-message text-xs leading-relaxed mb-4">
               You have unsaved changes in Settings. What would you like to do?
             </p>

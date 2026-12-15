@@ -557,7 +557,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       {/* Note Folder Info & Actions */}
       <div className="p-3 bg-[var(--nb-card)] border-b border-[var(--nb-border)] space-y-2">
         <div className="flex items-center justify-between">
-          <span className="text-xs font-semibold text-[var(--nb-secondary)] uppercase tracking-wider"><span className="sidebar-secondary-label">Prism </span>Location</span>
+          <span className="ui-accent text-xs font-semibold text-[var(--nb-secondary)] uppercase tracking-wider"><span className="sidebar-secondary-label">Prism </span>Location</span>
           <PrismButton 
             onClick={onSelectVault}
             aria-label="Change vault folder"

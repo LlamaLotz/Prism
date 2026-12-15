@@ -26,18 +26,61 @@
   font-display: swap;
 }
 
+/* Theme typography faces. Cal Sans, Geo, Michroma and Momo Trust Display
+   ship a single designed weight; declare that real weight so the browser
+   never fakes a bolder one. Faustina is a full-range variable serif. */
 @font-face {
-  font-family: 'Instrument Serif';
-  src: url('./assets/fonts/InstrumentSerif-Regular.ttf') format('truetype');
+  font-family: 'Cal Sans';
+  src: url('./assets/fonts/CalSans-Regular.ttf') format('truetype');
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Geo';
+  src: url('./assets/fonts/Geo-Regular.ttf') format('truetype');
   font-weight: 400;
   font-style: normal;
   font-display: swap;
 }
 
 @font-face {
-  font-family: 'Instrument Serif';
-  src: url('./assets/fonts/InstrumentSerif-Italic.ttf') format('truetype');
+  font-family: 'Geo';
+  src: url('./assets/fonts/Geo-Italic.ttf') format('truetype');
   font-weight: 400;
+  font-style: italic;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Michroma';
+  src: url('./assets/fonts/Michroma-Regular.ttf') format('truetype');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Momo Trust Display';
+  src: url('./assets/fonts/MomoTrustDisplay-Regular.ttf') format('truetype');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Faustina';
+  src: url('./assets/fonts/Faustina-VariableFont.ttf') format('truetype');
+  font-weight: 300 800;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Faustina';
+  src: url('./assets/fonts/Faustina-Italic-VariableFont.ttf') format('truetype');
+  font-weight: 300 800;
   font-style: italic;
   font-display: swap;
 }
@@ -105,7 +148,9 @@
 
   --font-sans: 'Inter', system-ui, -apple-system, sans-serif;
   --font-display: 'Inter', system-ui, sans-serif;
-  --font-serif: 'Instrument Serif', Georgia, serif;
+  --font-heading: 'Inter', system-ui, sans-serif;
+  --font-accent: 'Inter', system-ui, sans-serif;
+  --font-serif: 'Faustina', Georgia, serif;
   --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
 
   /* Zero-radius across ALL themes — strict crystalline geometry */
@@ -246,9 +291,9 @@ pre {
 }
 
 @layer base {
-  h1, h2, h3, h4 {
-    font-family: var(--font-display);
-  }
+  /* Document headings deliberately inherit the active body/editor face.
+     Theme display type is opt-in through the UI typography roles below so
+     note content never changes when the app chrome switches theme. */
 
   button:not([data-glisse-control] *), input:not([data-glisse-control] *), textarea:not([data-glisse-control] *), select:not([data-glisse-control] *) {
     border: 1px solid var(--color-border);
@@ -1132,6 +1177,80 @@ button.titlebar-menu-dropdown:hover {
 .theme-glass.mode-light h4 {
   letter-spacing: -0.01em;
   font-weight: 700;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Theme typography roles                                                     */
+/* -------------------------------------------------------------------------- */
+/* Each archetype gets its own display/heading/accent voices while Inter stays */
+/* the reading and control face everywhere. Note content is deliberately not  */
+/* part of this system: document headings inherit the editor face.            */
+
+.theme-industrial {
+  --font-display: 'Michroma', 'Inter', system-ui, sans-serif;
+  --font-heading: 'Cal Sans', 'Inter', system-ui, sans-serif;
+  --font-accent: 'Geo', 'Inter', system-ui, sans-serif;
+}
+
+.theme-gloss {
+  --font-display: 'Momo Trust Display', 'Inter', system-ui, sans-serif;
+  --font-heading: 'Faustina', Georgia, serif;
+  --font-accent: var(--font-sans);
+}
+
+/* Legacy Glass token mapping; retired in settings but kept coherent for CSS. */
+.theme-glass {
+  --font-display: 'Faustina', Georgia, serif;
+  --font-heading: 'Faustina', Georgia, serif;
+  --font-accent: var(--font-sans);
+}
+
+.ui-display {
+  font-family: var(--font-display);
+  font-weight: 400;
+  font-synthesis-weight: none;
+  line-height: 1.16;
+}
+html.theme-industrial .ui-display { letter-spacing: 0.005em; }
+html:is(.theme-gloss, .theme-glass) .ui-display { letter-spacing: -0.015em; }
+/* Single-weight display faces must never inherit Gloss's bold heading rule. */
+html.theme-gloss.mode-dark .ui-display,
+html.theme-gloss.mode-light .ui-display,
+html.theme-glass.mode-dark .ui-display,
+html.theme-glass.mode-light .ui-display {
+  font-weight: 400;
+  font-synthesis-weight: none;
+  text-shadow: none;
+}
+html .study-workspace .study-empty h2.ui-display {
+  font-size: 20px;
+  font-weight: 400;
+  line-height: 1.25;
+}
+
+.ui-heading {
+  font-family: var(--font-heading);
+  font-synthesis-weight: none;
+}
+
+.ui-accent {
+  font-family: var(--font-accent);
+  font-synthesis-weight: none;
+}
+html.theme-industrial .ui-accent { letter-spacing: 0.09em; }
+
+/* Chrome headings that already have stable component hooks. Kept separate
+   from note/document content, whose headings inherit the editor face. */
+html .study-workspace :is(h2, h3),
+html .study-assistant .study-toolbar h2,
+html .study-assistant .study-empty h3,
+html .study-generation-dialog h2,
+html .study-workspace .notebook-cover__caption strong,
+html .runtime-heading h2,
+html .runtime-dialog > h2,
+html .prism-modal-title {
+  font-family: var(--font-heading);
+  font-synthesis-weight: none;
 }
 
 /* ==========================================================================

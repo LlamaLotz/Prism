@@ -36,7 +36,7 @@
 }
 .notebook-library h1 {
   font-size: 28px;
-  font-weight: 650;
+  line-height: 1.16;
   margin: 5px 0;
   color: var(--nb-text);
 }
@@ -314,18 +314,40 @@ html .study-workspace .notebook-cover[data-selected='true'] {
 
 /* --- Industrial: precision drafting -------------------------------------- */
 html.theme-industrial .study-workspace .notebook-library h1 {
-  letter-spacing: -0.01em;
+  font-size: 30px;
+  letter-spacing: 0.015em;
 }
-/* Technical metadata: uppercase, tracked, monospaced. */
+html.theme-gloss .study-workspace .notebook-library h1 {
+  font-size: 30px;
+  line-height: 1.12;
+}
+/* Technical metadata: tracked uppercase, with Geo on the overline and cover
+   numbers. Mono stays reserved for code, logs and terminal surfaces. */
 html.theme-industrial .study-workspace .notebook-cover__caption small,
-html.theme-industrial .study-workspace .notebook-library__caption p,
+html.theme-industrial .study-workspace .notebook-library__caption p {
+  font-family: var(--font-sans);
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
 html.theme-industrial .study-workspace .notebook-library .study-eyebrow {
-  font-family: var(--font-mono);
+  font-family: var(--font-accent);
+  font-size: 13px;
+  font-synthesis-weight: none;
   text-transform: uppercase;
   letter-spacing: 0.08em;
 }
 html.theme-industrial .study-workspace .notebook-cover__number {
-  font-family: var(--font-mono);
+  font-family: var(--font-accent);
+  font-size: 13px;
+  font-synthesis-weight: none;
+  letter-spacing: 0.08em;
+}
+html.theme-gloss .study-workspace .notebook-cover__number {
+  font-family: var(--font-heading);
+  font-size: 13px;
+  font-weight: 600;
+  font-synthesis-weight: none;
 }
 /* Flat opaque planes: no shadow at all, no lift — the sharp border is the
    only edge, and hover simply sharpens it to the focus colour. */

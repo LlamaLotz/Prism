@@ -74,7 +74,7 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick }) => {
     >
       <div className="topics-header px-6 py-2.5 border-b border-neutral-900 flex items-center justify-between shrink-0">
         <div className="flex items-center gap-3 min-w-0">
-          <h3 className="text-xs font-bold text-neutral-400 uppercase tracking-wider flex items-center gap-1.5 shrink-0">
+          <h3 className="ui-accent text-xs font-bold text-neutral-400 uppercase tracking-wider flex items-center gap-1.5 shrink-0">
             <Tags className="w-3.5 h-3.5 text-teal-400" /> Topics
           </h3>
           <span className="text-xs text-neutral-500">

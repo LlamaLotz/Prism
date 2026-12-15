@@ -290,7 +290,7 @@ export const LinkHub: React.FC<LinkHubProps> = ({
     <div className="linkhub-panel relative h-full flex flex-col overflow-hidden bg-panel rounded-t-2xl">
       <div className="linkhub-header px-6 py-2 border-b border-slate-900/40 flex items-center justify-between shrink-0">
         <div className="linkhub-header-left flex items-center gap-3 min-w-0">
-          <h3 className="text-xs font-bold text-slate-400 uppercase tracking-wider flex items-center gap-1.5 shrink-0">
+          <h3 className="ui-accent text-xs font-bold text-slate-400 uppercase tracking-wider flex items-center gap-1.5 shrink-0">
             <Link2 className="w-3.5 h-3.5 text-brand-400" /> Links
           </h3>
           <div ref={tabsRef} className="seg-control linkhub-tabs flex items-center gap-1" role="tablist" aria-label="Link filters">
