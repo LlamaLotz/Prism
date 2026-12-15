@@ -682,7 +682,7 @@ export const AISidebar: React.FC<AISidebarProps> = ({
       <div className="p-4 border-b border-[var(--color-border)] flex flex-wrap gap-3 items-center justify-between bg-panel">
         <div className="flex items-center gap-2">
           <Sparkles className="w-4.5 h-4.5 text-[var(--nb-focus)] animate-pulse" />
-          <h2 className="text-sm font-bold text-[var(--nb-secondary)]">AI assistant</h2>
+          <h2 className="ui-heading text-sm font-bold text-[var(--nb-secondary)]">AI assistant</h2>
         </div>
         <div className="flex items-center gap-2">
           <button

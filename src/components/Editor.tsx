@@ -2837,7 +2837,7 @@ const sidecarPath = (notePath: string): string => {
           <div className="w-16 h-16 rounded-2xl bg-slate-900 border border-slate-800 flex items-center justify-center mx-auto text-brand-400/80 shadow-inner">
             <FileText className="w-8 h-8" />
           </div>
-          <h3 className="text-sm font-semibold text-slate-300">No Note Selected</h3><button className="runtime-button" onClick={() => openPdf()}>Open PDF</button>
+          <h3 className="ui-heading text-sm font-semibold text-slate-300">No Note Selected</h3><button className="runtime-button" onClick={() => openPdf()}>Open PDF</button>
           <p className="text-xs text-slate-400 leading-relaxed">
             Select an existing markdown note from the sidebar or create a new one to begin connecting your knowledge.
           </p>
@@ -3511,7 +3511,7 @@ const sidecarPath = (notePath: string): string => {
                 <div className="p-1 bg-brand-500/10 border border-brand-500/20 rounded-md text-brand-400 shrink-0">
                   <Info className="w-4 h-4" />
                 </div>
-                <h3 className="text-sm font-semibold text-slate-100 truncate">Note Metadata</h3>
+                <h3 className="ui-heading text-sm font-semibold text-slate-100 truncate">Note Metadata</h3>
               </div>
               <button
                 onClick={() => setShowNoteMeta(false)}

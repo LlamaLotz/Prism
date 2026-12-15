@@ -118,14 +118,23 @@ html .study-assistant textarea:not([data-glisse-control] *) {
   letter-spacing: 0.12em;
   color: var(--nb-secondary);
 }
-/* Industrial metadata reads as drafting annotation: mono, tracked, uppercase. */
-.theme-industrial .study-eyebrow,
+/* Industrial metadata reads as drafting annotation: tracked, uppercase.
+   Geo handles the short overline; denser metadata stays in Inter so small
+   counts and paths remain legible. Mono stays reserved for code and logs. */
+.theme-industrial .study-eyebrow {
+  font-family: var(--font-accent);
+  font-size: 13px;
+  font-synthesis-weight: none;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
 .theme-industrial .study-list-heading span,
 .theme-industrial .study-source small,
 .theme-industrial .study-material-row small {
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
+  font-weight: 500;
   text-transform: uppercase;
-  letter-spacing: 0.08em;
+  letter-spacing: 0.06em;
 }
 
 .study-muted {

@@ -284,7 +284,7 @@ const DialogModal: React.FC<{
             >
               <Icon className="w-4 h-4" />
             </div>
-            <h3 id={titleId} className="text-sm font-semibold text-neutral-100 truncate">{title}</h3>
+            <h3 id={titleId} className="ui-heading text-sm font-semibold text-neutral-100 truncate">{title}</h3>
           </div>
           <button
             type="button"
