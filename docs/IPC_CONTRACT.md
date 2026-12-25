@@ -500,6 +500,8 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
 
 - `text`: may be empty when `tag` is supplied; an empty `text` with a non-empty `tag` performs a tag-only lookup.
 - `mode`: `""` | `lexical` | `semantic` | `hybrid`. An empty mode is treated as lexical by the existing callers; the UI sends `hybrid`.
+  - `lexical`: runs a fast SQLite-only FTS5 prefix query (`"term"*`) plus alias/tag/anchor search, without loading ONNX embeddings.
+  - `hybrid`: blends semantic retrieval with lexical results; used on Enter / Show in graph.
 - `folder` and `tag` are optional filters; `null` means no filter.
 - `tag`: filtering works even when `text` is empty (tag-only lookup). Matching is case-insensitively compared with any leading `@` or `#` stripped, so `"@Biology"`, `"#biology"`, and `"biology"` match the same tag.
 - `offset` and `limit` are clamped server-side (`limit` to `100`).
@@ -517,7 +519,9 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
       "snippet": "…Osmosis is the movement of water…",
       "lexical": 1.2,
       "semantic": null,
-      "score": 0.032
+      "score": 0.032,
+      "matchKind": "heading",
+      "heading": "Transport > Osmosis"
     }
   ],
   "degraded": null,
@@ -527,6 +531,8 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
 
 - `blockId` may be `null` for semantic-only hits.
 - `lexical` and `semantic` are `number | null`.
+- `matchKind`: optional `"title" | "alias" | "tag" | "heading" | "block" | "content" | null`; indicates the highest-priority signal that matched the note. `null` when no match signal was recorded (for example a semantic-only hit).
+- `heading`: optional `string | null`; matched heading breadcrumb path (for example `"Transport > Osmosis"`) when the match is inside a heading or headed block, otherwise `null`.
 - `nextOffset` is `number | null`; `null` means the page is the last.
 - `degraded` is `string | null`; non-null when semantic inference is unavailable and lexical results are used.
 - Errors: `Unsupported search mode`, plus storage/inference errors.
@@ -1307,7 +1313,9 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
   "savedRevision": null,
   "folder": "Imports",
   "ocrMode": "adaptive",
-  "videoVisualAnalysis": "ocr"
+  "videoVisualAnalysis": "ocr",
+  "webCrawlScope": "single",
+  "maxSublinks": 15
 }
 ```
 
@@ -1325,6 +1333,8 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
   - `off`: no video frame analysis.
   - `ocr`: extracts scene-change keyframes and runs batched on-frame OCR only.
   - `ocr_and_vision`: extracts scene-change keyframes, runs batched on-frame OCR, and summarizes non-text visual frames using the configured cloud vision model or the local Qwen 3.5 4B vision model (`mmproj` installed). When no vision model is available, it degrades to `ocr` behavior and reports a warning in the preview.
+- `webCrawlScope`: optional `"single" | "sublinks"`, default `"single"`. When `"sublinks"` is set on a webpage URL, the extractor crawls same-host meaningful sub-links filtered with chunked `embeddinggemma-300m` semantic scoring (or TF-IDF fallback if unavailable) and stages the seed page plus accepted sub-pages.
+- `maxSublinks`: optional `number`, default `15`, server-clamped `1..=30`; maximum number of accepted sub-links when `webCrawlScope` is `"sublinks"`.
 - Response:
 
 ```json
@@ -1357,21 +1367,27 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
 {
   "files": ["C:\\Docs\\paper.pdf"],
   "folders": ["C:\\Docs\\videos"],
+  "urls": ["https://example.com/article"],
   "includeSubfolders": true,
   "method": "yt-dlp",
   "folder": "Imports",
   "ocrMode": "adaptive",
-  "videoVisualAnalysis": "ocr"
+  "videoVisualAnalysis": "ocr",
+  "webCrawlScope": "single",
+  "maxSublinks": 15
 }
 ```
 
-- `files`: absolute file paths to import; may be empty when `folders` is non-empty.
-- `folders`: absolute folders to scan; may be empty when `files` is non-empty.
+- `files`: absolute file paths to import; may be empty when `folders` or `urls` is non-empty.
+- `folders`: absolute folders to scan; may be empty when `files` or `urls` is non-empty.
+- `urls`: optional `string[]`, default `[]`; accepts mixed YouTube and webpage URLs alongside optional `files` and `folders`. At least one of `files`, `folders`, or `urls` must be non-empty.
 - `includeSubfolders`: boolean, default `true`; recursively scans each folder when `true`.
 - `method`: extractor method applied to every source.
 - `folder`: vault-relative destination folder for all imports; must already exist.
 - `ocrMode`: `"off" | "adaptive" | "on"`, default `"adaptive"`; same semantics as `prepare_document_import` (image files and image-only PDF pages always run OCR via fast ONNX RapidOCR). Legacy `ocr: "A" | "O" | "N"` is accepted when `ocrMode` is absent and maps to `"adaptive"`, `"on"`, and `"off"` respectively; new callers send `ocrMode`.
 - `videoVisualAnalysis`: `"off" | "ocr" | "ocr_and_vision"`, default `"ocr"`; same semantics as `prepare_document_import` (scene-change keyframes, batched on-frame OCR, optional cloud/local Qwen 3.5 4B vision summary).
+- `webCrawlScope`: optional `"single" | "sublinks"`, default `"single"`; same semantics as `prepare_document_import` (applies to webpage URLs).
+- `maxSublinks`: optional `number`, default `15`, server-clamped `1..=30`; same semantics as `prepare_document_import`.
 - Response:
 
 ```json
