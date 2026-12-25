@@ -965,8 +965,8 @@ for (const theme of ["industrial", "gloss"])
       expect(menuBounds!.x + menuBounds!.width).toBeLessThanOrEqual(720);
       expect(menuBounds!.y + menuBounds!.height).toBeLessThanOrEqual(900);
       const toolsRadius = await toolsSurface.evaluate(el => parseFloat(getComputedStyle(el).borderTopLeftRadius));
-      if (theme === 'industrial') expect(toolsRadius).toBe(0);
-      else expect(toolsRadius).toBeGreaterThan(8);
+      expect(toolsRadius).toBeGreaterThanOrEqual(9);
+      expect(toolsRadius).toBeLessThanOrEqual(12);
       if (theme === 'industrial') {
         expect(await toolsSurface.evaluate(el => getComputedStyle(el).backgroundColor)).toMatch(/^rgb\(/);
       } else {

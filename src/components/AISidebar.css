@@ -1,8 +1,0 @@
-/* AI sidebar research embed. The split search control lives in
-   research/search-control.css so every prompt bar shares one implementation. */
-.ai-research-embed {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  min-width: 0;
-}

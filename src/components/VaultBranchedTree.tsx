@@ -476,7 +476,7 @@ function BranchGroup({ depth, folder, rootNotes, rootFolders, ...handlers }: Bra
 }
 
 /**
- * Liquid Gloss folder tree. BranchedMenu is deliberately a two-level menu; this
+ * Liquid Gloss folder tree. The vault tree is deliberately a two-level menu; this
  * keeps its rail, branch, fold and trace motion while rendering the vault's
  * arbitrary-depth folder/note tree.
  */

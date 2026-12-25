@@ -1,3 +1,16 @@
+/* Splash exit crossfade: the logo overlay fades out while the live app shell
+   beneath transitions from blur + slight scale to sharp and settled. */
+.splash-screen-container {
+  transition:
+    opacity 420ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .splash-screen-container {
+    transition-duration: 150ms;
+  }
+}
+
 /* Shine overlay for the Liquid Glass logo while the app is still booting.
    The layer is masked by the logo SVG itself, so the sweep only paints on
    actual logo pixels instead of drawing a band across the black splash. */

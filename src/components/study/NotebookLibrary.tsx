@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { ArrowLeft, ArrowRight, BookOpen, Grid2X2, Layers, Plus, Search, MoreHorizontal, ImagePlus } from 'lucide-react';
 import type { Artifact, Collection } from '../../services/study';
-import { PrismButton, PrismGlass, PrismSearchField, PrismToolbar } from '../glisse';
+import { PrismButton, PrismSearchField, PrismToolbar } from '../glisse';
+import { StudyMenu } from './StudyMenu';
 import './notebook-library.css';
 
 async function imageCover(file: File): Promise<string> {
@@ -49,11 +50,6 @@ export function NotebookLibrary({ vaultPath, notebooks, materials, onOpen, onCre
   const [mode, setMode] = useState('cards');
   const drag = useRef<{ x: number; y: number; moved: boolean } | null>(null);
   const track = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const closeMenus = (e: PointerEvent) => { if (!(e.target as Element).closest('.notebook-cover__menu')) track.current?.querySelectorAll('details[open]').forEach(menu => menu.removeAttribute('open')); };
-    document.addEventListener('pointerdown', closeMenus);
-    return () => document.removeEventListener('pointerdown', closeMenus);
-  }, []);
   useEffect(() => { try { setMode(localStorage.getItem(key) || 'cards'); } catch { setMode('cards'); } }, [key]);
   const rows = notebooks.filter(n => n.title.toLocaleLowerCase().includes(query.toLocaleLowerCase()));
   const index = selected === '__new__' ? rows.length : Math.max(0, rows.findIndex(n => n.id === selected));
@@ -91,16 +87,18 @@ export function NotebookLibrary({ vaultPath, notebooks, materials, onOpen, onCre
           <button className="notebook-cover__open" tabIndex={mode === 'grid' || i === index ? 0 : -1} aria-label={`${notebook.title}, ${notebook.sourceIds.length} sources, ${count} materials`} onClick={() => { if (drag.current?.moved) return; if (mode === 'grid' || i === index) onOpen(notebook.id); else setSelected(notebook.id); }}>
             <span className="notebook-cover__art" data-cover={cover.startsWith('data:') ? 'image' : cover} aria-hidden="true">{/^data:image\/(webp|png);base64,/.test(cover) ? <img src={cover} alt=""/> : <BookOpen size={40}/>}<span className="notebook-cover__number">{String(i + 1).padStart(2, '0')}</span></span><span className="notebook-cover__caption"><strong>{notebook.title}</strong><small>{notebook.sourceIds.length} sources · {count} materials</small></span>
           </button>
-          <details className="study-menu notebook-cover__menu" onPointerDown={e => e.stopPropagation()} onClick={e => e.stopPropagation()} onToggle={e => { if (e.currentTarget.open) { setSelected(notebook.id); track.current?.querySelectorAll('details[open]').forEach(menu => { if (menu !== e.currentTarget) menu.removeAttribute('open'); }); } }}>
-            <summary aria-label={`Options for ${notebook.title}`} tabIndex={mode === 'grid' || i === index ? 0 : -1}><MoreHorizontal size={20}/></summary>
-            <div className="study-menu-body" onClick={e => { if ((e.target as HTMLElement).closest('button')) (e.target as HTMLElement).closest('details')?.removeAttribute('open'); }}>
-              <PrismGlass className="study-menu-glass" style={{ display: 'flex', flexDirection: 'column' }}>
-              <PrismButton disabled={busy} onClick={e => void menuAction(e.currentTarget, () => onRename(notebook))}>Rename</PrismButton>
-              <PrismButton disabled={busy} onClick={e => { returnFocus.current = e.currentTarget.closest('details')?.querySelector('summary') ?? null; setCoverFor(notebook); }}>Choose cover image</PrismButton>
-              <PrismButton disabled={busy} onClick={e => void menuAction(e.currentTarget, () => onDelete(notebook))}>Delete notebook</PrismButton>
-              </PrismGlass>
-            </div>
-          </details>
+          <StudyMenu
+            className="notebook-cover__menu"
+            label={`Options for ${notebook.title}`}
+            icon={<MoreHorizontal size={20} />}
+            placement="above"
+            summaryTabIndex={mode === 'grid' || i === index ? 0 : -1}
+            onOpenChange={(open) => { if (open) setSelected(notebook.id); }}
+          >
+            <PrismButton disabled={busy} onClick={e => void menuAction(e.currentTarget, () => onRename(notebook))}>Rename</PrismButton>
+            <PrismButton disabled={busy} onClick={() => { returnFocus.current = null; setCoverFor(notebook); }}>Choose cover image</PrismButton>
+            <PrismButton disabled={busy} onClick={e => void menuAction(e.currentTarget, () => onDelete(notebook))}>Delete notebook</PrismButton>
+          </StudyMenu>
         </article>; })}
         <button className="notebook-add-card" disabled={busy} data-selected={index === rows.length} style={{ '--cover-distance': addDistance, '--cover-depth': Math.abs(addDistance), '--add-gap': addDistance === 0 ? '0px' : undefined, '--add-tilt': addDistance === 0 ? '0deg' : undefined, '--add-depth': addDistance === 0 ? 0 : undefined, zIndex: rows.length + 2 } as CSSProperties} tabIndex={0} onClick={() => { if (drag.current?.moved) return; onCreate(); }}><Plus size={32}/><strong>Add notebook</strong><span>A new place for your ideas</span></button>
       </div>

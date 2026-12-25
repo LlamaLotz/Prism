@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { knowledge } from '../../services/knowledge';
 import { listen } from '@tauri-apps/api/event';
 import { study, sharedStudy, useSharedStudy, STUDY_TOOLS, type Artifact, type ArtifactDetail, type Collection, type StudySource, type ToolKind } from '../../services/study';
@@ -13,7 +14,8 @@ import { StatusMark, type StatusState } from '../ui/StatusMark';
 import { Plus, ArrowLeft, FileText, MoreHorizontal, Table2, ListChecks, Layers, Headphones, Presentation, Network, SlidersHorizontal, ChevronDown, Search, Telescope, Globe } from 'lucide-react';
 import type { OmniRouteConfig, ResearchDepth } from '../../types';
 import { ResearchPanel } from '../research/ResearchPanel';
-import { PrismButton, PrismGlass, PrismInput } from '../glisse';
+import { PrismButton, PrismInput } from '../glisse';
+import { StudyMenu } from './StudyMenu';
 
 /** One study-tool generation run with its own lifecycle status. */
 interface GenerationTask { id: string; jobId?:string; progress?:number; collectionId: string; instructions: string; artifactId?: string; kind: ToolKind; parentId: string | null; status: 'preparing' | 'generating' | 'done' | 'failed' | 'cancelled'; error?: string }
@@ -28,10 +30,18 @@ export function StudyWorkspace({vaultPath,onImport,onOpenNote,onOpenSettings,uns
  const [pendingArtifact,setPendingArtifact]=useState('');
  const [revealRevision,setRevealRevision]=useState(0);
  const [adding,setAdding]=useState(false);const [configure,setConfigure]=useState<ToolKind|null>(null);const generationDialog=useRef<HTMLDialogElement>(null);
- const [research,setResearch]=useState<{key:number;query:string;depth:ResearchDepth}|null>(null);const [researchMenu,setResearchMenu]=useState(false);const researchMenuRoot=useRef<HTMLDivElement>(null);const researchTrigger=useRef<HTMLSpanElement>(null);
+ const [research,setResearch]=useState<{key:number;query:string;depth:ResearchDepth}|null>(null);const [researchMenu,setResearchMenu]=useState(false);const researchMenuRoot=useRef<HTMLDivElement>(null);const researchMenuBody=useRef<HTMLDivElement>(null);const researchTrigger=useRef<HTMLSpanElement>(null);const [researchPos,setResearchPos]=useState({left:0,top:0});
+ useLayoutEffect(()=>{
+  if(!researchMenu)return;
+  const rect=researchTrigger.current?.getBoundingClientRect();if(!rect)return;
+  const width=researchMenuBody.current?.offsetWidth??184;const height=researchMenuBody.current?.offsetHeight??0;const margin=8;const gap=4;
+  const left=Math.max(margin,Math.min(rect.right-width,window.innerWidth-width-margin));
+  let top=rect.bottom+gap;if(top+height>window.innerHeight-margin)top=Math.max(margin,rect.top-height-gap);
+  setResearchPos({left,top});
+ },[researchMenu]);
  useEffect(()=>{
   if(!researchMenu)return;
-  const outside=(event:PointerEvent)=>{if(!researchMenuRoot.current?.contains(event.target as Node))setResearchMenu(false);};
+  const outside=(event:PointerEvent)=>{const target=event.target as Node;if(!researchMenuRoot.current?.contains(target)&&!researchMenuBody.current?.contains(target))setResearchMenu(false);};
   const escape=(event:KeyboardEvent)=>{if(event.key==='Escape'){setResearchMenu(false);researchTrigger.current?.querySelector<HTMLButtonElement>('button')?.focus();}};
   document.addEventListener('pointerdown',outside);document.addEventListener('keydown',escape);
   return()=>{document.removeEventListener('pointerdown',outside);document.removeEventListener('keydown',escape);};
@@ -76,10 +86,10 @@ export function StudyWorkspace({vaultPath,onImport,onOpenNote,onOpenSettings,uns
  const canGenerate=!!active?.sourceIds.length&&!sources.some(s=>s.missing)&&!generating;
  if(!vaultPath)return <div className="study-workspace"><p>Open a vault to use Notebook.</p></div>;
  const icons = {table:Table2,quiz:ListChecks,flashcards:Layers,podcast:Headphones,slides:Presentation,mindmap:Network};
- return <section className="study-workspace" aria-label="Study Notebook" onKeyDown={event=>{if(event.key==='Escape'){const menu=(event.target as HTMLElement).closest<HTMLDetailsElement>('details.study-menu[open]');if(menu){event.stopPropagation();menu.removeAttribute('open');menu.querySelector<HTMLElement>('summary')?.focus();}}}} onClick={event=>{const target=event.target as HTMLElement;if(target.closest('button'))target.closest<HTMLDetailsElement>('details.study-menu')?.removeAttribute('open');}}>
+ return <section className="study-workspace" aria-label="Study Notebook">
   <div className="study-workspace__body" hidden={!library}><NotebookLibrary vaultPath={vaultPath} notebooks={collections} materials={allMaterials} onOpen={id=>{setSelected(id);setLibrary(false);}} onCreate={()=>void create()} onRename={renameNotebook} onDelete={deleteNotebook} onCover={coverNotebook} busy={busy}/>{error&&<p role="alert">{error}<PrismButton onClick={()=>setError('')}>Dismiss</PrismButton></p>}</div>
   <div className="study-workspace__body" hidden={library}>
-  <header className="study-header"><div className="study-toolbar"><PrismButton onClick={()=>setLibrary(true)} icon={<ArrowLeft size={15}/>}>Back to notebooks</PrismButton><div className="study-heading"><span className="study-eyebrow">NOTEBOOK</span><select aria-label="Collection" value={selected} onChange={e=>setSelected(e.target.value)}><option value="">Select collection</option>{collections.map(c=><option key={c.id} value={c.id}>{c.title}</option>)}</select></div><PrismButton disabled={busy} onClick={()=>void create()} icon={<Plus size={15}/>}>New notebook</PrismButton><details className="study-menu"><summary aria-label="Notebook actions"><MoreHorizontal size={18}/></summary><div className="study-menu-body"><PrismGlass className="study-menu-glass" style={{ display: 'flex', flexDirection: 'column' }}><PrismButton onClick={onImport}>Import content</PrismButton><PrismButton disabled={!active} onClick={()=>void run(async()=>{const title=await dialogs.prompt('Collection name',{initialValue:active?.title});if(title?.trim()&&active)await saveCollection(active.sourceIds,title.trim());})}>Rename collection</PrismButton></PrismGlass></div></details></div>{error&&<p role="alert">{error}<PrismButton onClick={()=>setError('')}>Dismiss</PrismButton><PrismButton onClick={onOpenSettings}>AI settings</PrismButton></p>}</header>
+  <header className="study-header"><div className="study-toolbar"><PrismButton onClick={()=>setLibrary(true)} icon={<ArrowLeft size={15}/>}>Back to notebooks</PrismButton><div className="study-heading"><span className="study-eyebrow">NOTEBOOK</span><select aria-label="Collection" value={selected} onChange={e=>setSelected(e.target.value)}><option value="">Select collection</option>{collections.map(c=><option key={c.id} value={c.id}>{c.title}</option>)}</select></div><PrismButton disabled={busy} onClick={()=>void create()} icon={<Plus size={15}/>}>New notebook</PrismButton><StudyMenu label="Notebook actions" icon={<MoreHorizontal size={18}/>}><PrismButton onClick={onImport}>Import content</PrismButton><PrismButton disabled={!active} onClick={()=>void run(async()=>{const title=await dialogs.prompt('Collection name',{initialValue:active?.title});if(title?.trim()&&active)await saveCollection(active.sourceIds,title.trim());})}>Rename collection</PrismButton></StudyMenu></div>{error&&<p role="alert">{error}<PrismButton onClick={()=>setError('')}>Dismiss</PrismButton><PrismButton onClick={onOpenSettings}>AI settings</PrismButton></p>}</header>
   <StudyPanels revealRevision={revealRevision} vaultPath={vaultPath} active={pane} onActive={setPane}
    sources={<div className="study-sources">
     {preview?<><div className="study-toolbar"><PrismButton onClick={()=>setPreview(null)} icon={<ArrowLeft size={14}/>}>Sources</PrismButton>{!isWebSource(preview)&&<PrismButton disabled={preview.missing} onClick={()=>onOpenNote(preview.path)}>Open in Notes</PrismButton>}</div><h3>{preview.title}</h3><pre className="study-source-preview">{preview.missing?'This note is unavailable.':preview.text}</pre></>:<>
@@ -87,18 +97,16 @@ export function StudyWorkspace({vaultPath,onImport,onOpenNote,onOpenSettings,uns
      <PrismButton className="study-add-source" disabled={!active} onClick={()=>setAdding(v=>!v)} icon={<Plus size={16}/>}>{adding?'Done adding sources':'Add sources'}</PrismButton>
      <div className="study-research-menu" ref={researchMenuRoot}>
       <span ref={researchTrigger}><PrismButton type="button" aria-haspopup="menu" aria-expanded={researchMenu} disabled={!active} onClick={()=>setResearchMenu(v=>!v)} icon={<ChevronDown size={14} aria-hidden="true"/>}>Research</PrismButton></span>
-      {researchMenu&&<div className="study-research-menu-body" role="menu" aria-label="Research options">
-       <PrismGlass className="study-research-menu-glass" style={{ display: 'flex', flexDirection: 'column' }}>
+      {researchMenu&&createPortal(<div ref={researchMenuBody} className="study-research-menu-body" role="menu" aria-label="Research options" style={{position:'fixed',left:researchPos.left,top:researchPos.top,right:'auto',zIndex:400}}>
        <PrismButton type="button" role="menuitem" onClick={()=>openResearchRun('discover')} icon={<Search size={15} aria-hidden="true"/>}>Discover</PrismButton>
        <PrismButton type="button" role="menuitem" onClick={()=>openResearchRun('deep')} icon={<Telescope size={15} aria-hidden="true"/>}>Deep Research</PrismButton>
-       </PrismGlass>
-      </div>}
+      </div>,document.body)}
      </div>
     </div>
     {research&&<ResearchPanel key={research.key} vaultPath={vaultPath} collectionId={selected||null} initialQuery={research.query} initialDepth={research.depth} includeWebDefault useSourcesDefault onClose={()=>setResearch(null)} onAdded={async collection=>{setCollections(rows=>rows.map(c=>c.id===collection.id?collection:c));await refreshSelection();}} onVaultChanged={onVaultChanged}/>}
     {adding?<div className="study-source-picker"><label className="study-field">Find vault notes<PrismInput aria-label="Find vault notes" value={query} onValueChange={value=>{setQuery(value);setOffset(0);}} placeholder="Search your vault…"/></label><PrismButton onClick={onImport}>Import content</PrismButton>{notes.map(note=><label className="study-source" key={note.id}><input type="checkbox" disabled={!active||busy} checked={active?.sourceIds.includes(note.id)??false} onChange={e=>{if(active)void run(()=>saveCollection(e.target.checked?[...active.sourceIds,note.id]:active.sourceIds.filter(id=>id!==note.id)));}}/><span>{note.title}<small>{note.path}</small></span></label>)}<div className="study-toolbar"><PrismButton disabled={offset===0} onClick={()=>setOffset(o=>Math.max(0,o-100))}>Previous</PrismButton><PrismButton disabled={next===null} onClick={()=>setOffset(next!)}>Next</PrismButton></div></div>:<>
     <p className="study-muted">{sources.length} selected source{sources.length===1?'':'s'}</p>
-    {active?sources.length?sources.map((source,i)=><div className="study-source" key={source.id}>{isWebSource(source)?<><Globe size={17} aria-hidden="true"/><span className="study-source-badge" title="Web source">Web</span></>:<FileText size={17}/>}<button className="study-source-title" onClick={()=>void run(()=>previewSource(source.id))}>{source.title}<small title={source.path}>{source.path}</small>{source.missing&&<strong>Unavailable</strong>}{unsavedPaths.some(p=>p===source.path||p.endsWith('/'+source.path))&&<strong>Unsaved edits excluded</strong>}</button><details className="study-menu"><summary aria-label={`Actions for ${source.title}`}><MoreHorizontal size={16}/></summary><div className="study-menu-body"><PrismGlass className="study-menu-glass" style={{ display: 'flex', flexDirection: 'column' }}><PrismButton disabled={busy||i===0} onClick={()=>move(i,-1)}>Move up</PrismButton><PrismButton disabled={busy||i===sources.length-1} onClick={()=>move(i,1)}>Move down</PrismButton><PrismButton disabled={busy} onClick={()=>void run(()=>saveCollection(active.sourceIds.filter(id=>id!==source.id)))}>Remove source</PrismButton></PrismGlass></div></details></div>):<div className="study-empty"><FileText size={28}/><h3>Add your first source</h3><p>Select saved notes from your vault to start learning.</p></div>:<div className="study-empty"><h3>Create a collection</h3><p>Bring your notes together in a notebook.</p></div>}
+    {active?sources.length?sources.map((source,i)=><div className="study-source" key={source.id}>{isWebSource(source)?<><Globe size={17} aria-hidden="true"/><span className="study-source-badge" title="Web source">Web</span></>:<FileText size={17}/>}<button className="study-source-title" onClick={()=>void run(()=>previewSource(source.id))}>{source.title}<small title={source.path}>{source.path}</small>{source.missing&&<strong>Unavailable</strong>}{unsavedPaths.some(p=>p===source.path||p.endsWith('/'+source.path))&&<strong>Unsaved edits excluded</strong>}</button><StudyMenu label={`Actions for ${source.title}`} icon={<MoreHorizontal size={16}/>}><PrismButton disabled={busy||i===0} onClick={()=>move(i,-1)}>Move up</PrismButton><PrismButton disabled={busy||i===sources.length-1} onClick={()=>move(i,1)}>Move down</PrismButton><PrismButton disabled={busy} onClick={()=>void run(()=>saveCollection(active.sourceIds.filter(id=>id!==source.id)))}>Remove source</PrismButton></StudyMenu></div>):<div className="study-empty"><FileText size={28}/><h3>Add your first source</h3><p>Select saved notes from your vault to start learning.</p></div>:<div className="study-empty"><h3>Create a collection</h3><p>Bring your notes together in a notebook.</p></div>}
     </>}
     {!!newImports.length&&<div className="study-notice" role="status"><p>{newImports.length} imported notes are ready.</p><PrismButton disabled={busy||!active} onClick={()=>void run(async()=>{await saveCollection([...new Set([...(active?.sourceIds??[]),...newImports.map(n=>n.id)])]);setNewImports([]);})}>Add to collection</PrismButton><PrismButton onClick={()=>setNewImports([])}>Dismiss</PrismButton></div>}
     </>}

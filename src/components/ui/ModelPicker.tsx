@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { PrismButton, PrismGlass } from '../glisse';
+import { PrismButton } from '../glisse';
 import './ModelPicker.css';
 import './notebook-tokens.css';
 
@@ -158,7 +158,6 @@ export function ModelPicker({ options, value, onChange, label = 'Chat model', pl
       }}
       data-below={below ? '' : undefined}
     >
-      <PrismGlass className="model-picker__menu-surface" variant="regular">
       {options.map((option, index) => (
         <div
           key={option.value || '(default)'}
@@ -178,7 +177,6 @@ export function ModelPicker({ options, value, onChange, label = 'Chat model', pl
           {option.tag ? <span className="model-picker__tag">{option.tag}</span> : null}
         </div>
       ))}
-      </PrismGlass>
     </div>,
     document.body,
   ) : null;

@@ -20,7 +20,7 @@ for (const theme of ['industrial', 'gloss']) for (const mode of ['light', 'dark'
       // The gloss coverflow animates cards for 450ms, and the menu is a child
       // of the card, so it moves with it. Wait for the menu to settle fully
       // on-screen instead of measuring an in-flight frame.
-      const menu = page.locator('.notebook-cover__menu[open] .study-menu-body');
+      const menu = page.locator('.study-menu-body');
       await expect.poll(async () => {
         const bounds = await menu.boundingBox();
         return bounds !== null && bounds.x >= 0 && bounds.y >= 0;

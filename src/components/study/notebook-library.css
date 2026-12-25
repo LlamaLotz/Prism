@@ -424,9 +424,11 @@ html .study-workspace .notebook-cover__art[data-cover='image'] .notebook-cover__
 html .study-workspace .notebook-cover__caption { padding-right: 52px; flex: 1; }
 html .study-workspace .notebook-cover__menu { position: absolute; right: 10px; bottom: 10px; z-index: 5; }
 html .study-workspace .notebook-cover__menu summary { display: flex; align-items: center; justify-content: center; width: 34px; height: 34px; padding: 0; list-style: none; border-radius: var(--nb-radius-sm); border: 1px solid var(--nb-border); background: var(--nb-panel); color: var(--nb-text); cursor: pointer; }
+html .study-workspace .notebook-cover__menu summary:hover { background: var(--nb-selection); }
+html .study-workspace .notebook-cover__menu summary:focus-visible { outline: 2px solid var(--nb-focus); outline-offset: 2px; }
 .notebook-cover__menu summary::-webkit-details-marker { display: none; }
-html .study-workspace .notebook-cover__menu .study-menu-body { top: auto; bottom: 42px; right: 0; min-width: 185px; }
-html .study-workspace .notebook-cover__menu .study-menu-body button { width: 100%; justify-content: flex-start; }
+html .study-workspace .notebook-cover__menu .study-menu-body { min-width: 184px; }
+html .study-workspace .notebook-cover__menu .study-menu-body :is(button, .lg-button) { width: 100%; justify-content: flex-start; }
 html .study-workspace .notebook-add-card {
   display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px;
   width: 240px; min-height: 270px; flex-shrink: 0; padding: 24px;

@@ -7,7 +7,7 @@ export const MIN_LIQUID_GLASS_PANEL_OPACITY = 0.7;
 
 export const DEFAULT_SETTINGS: AppSettings = {
   vaultPath: '',
-  ingestionScript: 'python "/Users/Shiver/Documents/Prism/Extractor Final/master_extractor.py" --vault {vault_path}',
+  ingestionScript: '',
   ingestionEngine: 'python',
   omniRoute: {
     provider: '', // none — user picks a provider in Settings

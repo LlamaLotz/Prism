@@ -1,4 +1,4 @@
-/* Liquid Gloss vault tree. BranchedMenu supplies the visual language; this
+/* Liquid Gloss vault tree. The shared menu language supplies the styling; this
    recursive variant owns the compact geometry and the vault's row content. */
 .vault-branched {
   --vb-ink: var(--nb-text);

@@ -641,6 +641,22 @@ export const Editor: React.FC<EditorProps> = ({
   const [activeMatchIndex, setActiveMatchIndex] = useState(0);
   const searchRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const openFind = useCallback(() => {
+    setIsSearchOpen(true);
+    requestAnimationFrame(() => {
+      const input = searchInputRef.current;
+      if (input) {
+        input.focus();
+        input.select();
+      }
+    });
+  }, []);
+  // Titlebar Edit → Find… asks the mounted editor to open its find overlay.
+  useEffect(() => {
+    const onOpenFind = () => openFind();
+    window.addEventListener('prism-find-in-note', onOpenFind);
+    return () => window.removeEventListener('prism-find-in-note', onOpenFind);
+  }, [openFind]);
 
   // Latest mode, read from inside async/raf callbacks (not a hook dep).
   const modeRef = useRef(mode);
@@ -1825,6 +1841,10 @@ export const Editor: React.FC<EditorProps> = ({
   const openFormatPreview = () => {
     const currentNote = noteRef.current;
     if (!currentNote) return;
+    // Large notes buffer edits in CodeMirror until an explicit materialize;
+    // flush them into contentRef before previewing so Format never works on a
+    // stale, pre-edit copy.
+    materializeLarge(currentNote.path);
     dialogReturnFocusRef.current =
       toolsRef.current?.querySelector<HTMLElement>('button') ?? null;
     const source = contentRef.current;
@@ -1851,6 +1871,7 @@ export const Editor: React.FC<EditorProps> = ({
     const dialog = formatDialog;
     const currentNote = noteRef.current;
     if (!dialog || !currentNote) return;
+    materializeLarge(currentNote.path);
     const source = contentRef.current;
     setFormatDialog((prev) =>
       prev
@@ -3007,7 +3028,9 @@ const sidecarPath = (notePath: string): string => {
       const relMatches = lineMatches.filter((m) => m.ch >= segStart && m.ch < segStart + text.length);
       for (const m of relMatches) {
         const relStart = m.ch - segStart;
-        const relEnd = m.to - segStart;
+        // Match length is line-relative: m.to is a document-absolute offset,
+        // while segStart/ch are offsets within the rendered line.
+        const relEnd = Math.min(text.length, relStart + (m.to - m.from));
         if (relStart > i) pieces.push(renderTopicTags(text.slice(i, relStart)));
         const isActive = activeMatch && m.from === activeMatch.from;
         pieces.push(
@@ -3092,17 +3115,6 @@ const sidecarPath = (notePath: string): string => {
     return d.toLocaleString(undefined, { 
       year: 'numeric', month: 'short', day: 'numeric', 
       hour: '2-digit', minute: '2-digit' 
-    });
-  };
-
-  const openFind = () => {
-    setIsSearchOpen(true);
-    requestAnimationFrame(() => {
-      const input = searchInputRef.current;
-      if (input) {
-        input.focus();
-        input.select();
-      }
     });
   };
 

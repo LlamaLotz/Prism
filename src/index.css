@@ -400,7 +400,7 @@ pre {
 .titlebar-menu-popover .titlebar-menu-dropdown:hover,
 .titlebar-menu-popover .titlebar-menu-dropdown:active {
   border: none !important;
-  border-radius: 0 !important;
+  border-radius: 6px !important;
   box-shadow: none !important;
 }
 .theme-industrial {
@@ -1093,10 +1093,10 @@ html .prism-modal-title {
 
 /* Gloss controls: icon actions stay compact; text actions get a stable
    capsule with enough horizontal breathing room for their labels. */
-.theme-gloss button:not(.titlebar-menu):not(.titlebar-menu-dropdown):not(.titlebar-window-control):not(.titlebar-action):not(.settings-archetype-option):not(.settings-section-nav-item):not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *, .squish-switch-root *, .jelly-radio *, .wake-slider *)):not(:where(.branched-menu *, .vault-branched *, [data-region="topics"] *, .ingestion-log-panel *, .editor-menu *, .document-import-review *)) {
+.theme-gloss button:not(.titlebar-menu):not(.titlebar-menu-dropdown):not(.titlebar-window-control):not(.titlebar-action):not(.settings-archetype-option):not(.settings-section-nav-item):not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *, .note-properties *, .gloss-dropdown-surface *, .sidebar-context-menu *, .study-menu-body *, .study-research-menu-body *, .model-picker__menu *, .pdf-menu-surface *, .graph-show-menu-popup *, .ai-search-menu *)):not(:where(.vault-branched *, [data-region="topics"] *, .ingestion-log-panel *, .editor-menu *, .document-import-review *)) {
   border-radius: var(--radius-button, 9999px) !important;
 }
-.theme-gloss button:not(.titlebar-menu):not(.titlebar-menu-dropdown):not(.titlebar-window-control):not(.titlebar-action):not(.settings-archetype-option):not(.settings-section-nav-item):not([data-glisse-control] *):has(span:not(.sr-only)):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *, .squish-switch-root *, .jelly-radio *, .wake-slider *)):not(:where(.branched-menu *, .vault-branched *, [data-region="topics"] *, .ingestion-log-panel *, .editor-menu *, .document-import-review *)) {
+.theme-gloss button:not(.titlebar-menu):not(.titlebar-menu-dropdown):not(.titlebar-window-control):not(.titlebar-action):not(.settings-archetype-option):not(.settings-section-nav-item):not([data-glisse-control] *):has(span:not(.sr-only)):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *, .note-properties *, .gloss-dropdown-surface *, .sidebar-context-menu *, .study-menu-body *, .study-research-menu-body *, .model-picker__menu *, .pdf-menu-surface *, .graph-show-menu-popup *, .ai-search-menu *)):not(:where(.vault-branched *, [data-region="topics"] *, .ingestion-log-panel *, .editor-menu *, .document-import-review *)) {
   min-height: 32px;
   padding-inline: 16px;
   padding-block: 6px;
@@ -1111,7 +1111,7 @@ html .prism-modal-title {
   border-radius: unset !important;
 }
 .theme-gloss button.titlebar-menu-dropdown:not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *)) {
-  border-radius: 0 !important;
+  border-radius: 6px !important;
   border: none !important;
 }
 .theme-gloss .titlebar-window-control,
@@ -1136,11 +1136,34 @@ html .prism-modal-title {
   min-height: 28px;
   padding: 6px;
 }
+.liquid-gloss-header .titlebar-toggle,
 .liquid-gloss-header .titlebar-toggle.lg-button {
   height: 28px;
   min-height: 28px;
   padding: 4px 8px;
   gap: 4px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-button, var(--nb-radius-sm, 0px));
+  box-shadow: none;
+  font-size: 12px;
+  line-height: 1;
+}
+/* Notes and the More navigation trigger share one button frame/height. */
+.liquid-gloss-header .titlebar-toggle.prism-navigation-trigger {
+  height: 28px !important;
+  min-height: 28px !important;
+  padding: 4px 8px !important;
+  gap: 4px !important;
+  border: 1px solid transparent !important;
+  border-radius: var(--radius-button, var(--nb-radius-sm, 0px)) !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  color: var(--color-text-body) !important;
+  font-size: 12px;
+}
+.liquid-gloss-header .titlebar-toggle.prism-navigation-trigger:hover {
+  background: var(--color-surface-hover) !important;
+  color: var(--color-offwhite) !important;
 }
 .liquid-gloss-header .titlebar-window-control.lg-button {
   width: 44px;
@@ -1558,11 +1581,11 @@ dialog.dialog-root::backdrop {
 }
 
 /* Gloss: hover / active / focus states */
-.theme-gloss button:not(:disabled):not([data-glisse-control] *):hover:not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *, .branched-menu *, .vault-branched *, [data-region="topics"] *, .ingestion-log-panel *, .editor-menu *, .document-import-review *)) {
+.theme-gloss button:not(:disabled):not([data-glisse-control] *):hover:not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *, .note-properties *, .gloss-dropdown-surface *, .sidebar-context-menu *, .study-menu-body *, .study-research-menu-body *, .model-picker__menu *, .pdf-menu-surface *, .graph-show-menu-popup *, .ai-search-menu *, .vault-branched *, [data-region="topics"] *, .ingestion-log-panel *, .editor-menu *, .document-import-review *)) {
   box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.8), 0 2px 12px var(--accent-glow);
   border-color: var(--accent-border);
 }
-.theme-gloss button:not(:disabled):not([data-glisse-control] *):active:not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *, .branched-menu *, .vault-branched *, [data-region="topics"] *, .ingestion-log-panel *, .editor-menu *, .document-import-review *)) {
+.theme-gloss button:not(:disabled):not([data-glisse-control] *):active:not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *, .note-properties *, .gloss-dropdown-surface *, .sidebar-context-menu *, .study-menu-body *, .study-research-menu-body *, .model-picker__menu *, .pdf-menu-surface *, .graph-show-menu-popup *, .ai-search-menu *, .vault-branched *, [data-region="topics"] *, .ingestion-log-panel *, .editor-menu *, .document-import-review *)) {
   box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.06);
 }
 /* Gloss: hairline separators */
@@ -1577,11 +1600,11 @@ dialog.dialog-root::backdrop {
 }
 
 /* Gloss: pill inputs */
-.theme-gloss input[type="text"]:not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *)),
-.theme-gloss input[type="search"]:not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *)),
-.theme-gloss input:not([type="range"]):not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="file"]):not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *)),
-.theme-gloss textarea:not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *)),
-.theme-gloss select:not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *)) {
+.theme-gloss input[type="text"]:not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *, .note-properties *)),
+.theme-gloss input[type="search"]:not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *, .note-properties *)),
+.theme-gloss input:not([type="range"]):not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="file"]):not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *, .note-properties *)),
+.theme-gloss textarea:not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *, .note-properties *)),
+.theme-gloss select:not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *, .note-properties *)) {
   border-radius: 9999px !important;
 }
 
@@ -1670,8 +1693,8 @@ html.theme-gloss {
 /* Gloss capsules: neutral frosted tracks and dynamic accent states.
    .linkhub-add is exempt — it's a filled accent primary action (editor.css)
    and must keep its accent fill + computed contrast ink in every theme. */
-.theme-gloss .liquid-gloss-surface button:not(.linkhub-add):not(.titlebar-menu):not(.titlebar-menu-dropdown):not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .branched-menu *, .vault-branched *, [data-region="topics"] *, .ingestion-log-panel *, .editor-menu *, .document-import-review *)),
-.theme-gloss button.rounded-full:not(.linkhub-add):not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .branched-menu *, .vault-branched *, [data-region="topics"] *, .ingestion-log-panel *, .editor-menu *, .document-import-review *)) {
+.theme-gloss .liquid-gloss-surface button:not(.linkhub-add):not(.titlebar-menu):not(.titlebar-menu-dropdown):not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .note-properties *, .vault-branched *, [data-region="topics"] *, .ingestion-log-panel *, .editor-menu *, .document-import-review *)),
+.theme-gloss button.rounded-full:not(.linkhub-add):not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .note-properties *, .vault-branched *, [data-region="topics"] *, .ingestion-log-panel *, .editor-menu *, .document-import-review *)) {
   background: rgba(255, 255, 255, 0.04);
   border-color: rgba(255, 255, 255, 0.12);
   box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.22);
@@ -1820,19 +1843,19 @@ html.theme-gloss {
   font-weight: 700;
 }
 
-/* Floating menus share opaque backing and archetype geometry. */
+/* Floating menus share opaque backing and one geometry contract. */
 html .gloss-dropdown-surface {
   background: var(--nb-overlay, var(--color-panel)) !important;
   color: var(--nb-text, var(--color-text-hi));
   border: 1px solid var(--nb-border, var(--color-border));
-  border-radius: var(--nb-radius-sm, 10px) !important;
+  border-radius: 10px !important;
   overflow: hidden;
   box-shadow: var(--nb-shadow, 0 12px 32px rgba(0, 0, 0, 0.24)), var(--nb-edge, none);
 }
 .gloss-dropdown-surface > button,
 .gloss-dropdown-surface .titlebar-menu-dropdown {
   border: none !important;
-  border-radius: 0 !important;
+  border-radius: 6px !important;
   box-shadow: none !important;
 }
 
@@ -1941,10 +1964,10 @@ html .gloss-dropdown-surface {
    selected fill and --ingest-active ink. */
 tab-active,
 .tab-active,
-button[aria-pressed="true"]:not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .ai-sidebar *, .prompt-bar *, .notebook-page *, .prism-navigation-menu *, .liquid-gloss-header *, .seg-control *, .settings-page-overlay *, .ingest-modal *, .titlebar *, .toolbar *, .runtime-button *, .branched-menu *, .vault-branched *, [data-region="topics"] *, .ingestion-log-panel *, .editor-menu *, .document-import-review *)),
-button[aria-selected="true"]:not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .ai-sidebar *, .prompt-bar *, .notebook-page *, .prism-navigation-menu *, .liquid-gloss-header *, .seg-control *, .settings-page-overlay *, .ingest-modal *, .titlebar *, .toolbar *, .runtime-button *, .branched-menu *, .vault-branched *, [data-region="topics"] *, .ingestion-log-panel *, .editor-menu *, .document-import-review *)),
-button[role="tab"][data-state="active"]:not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .ai-sidebar *, .prompt-bar *, .notebook-page *, .prism-navigation-menu *, .liquid-gloss-header *, .seg-control *, .settings-page-overlay *, .ingest-modal *, .titlebar *, .toolbar *, .runtime-button *, .branched-menu *, .vault-branched *, [data-region="topics"] *, .ingestion-log-panel *, .editor-menu *, .document-import-review *)),
-button[role="tab"][aria-selected="true"]:not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .ai-sidebar *, .prompt-bar *, .notebook-page *, .prism-navigation-menu *, .liquid-gloss-header *, .seg-control *, .settings-page-overlay *, .ingest-modal *, .titlebar *, .toolbar *, .runtime-button *, .branched-menu *, .vault-branched *, [data-region="topics"] *, .ingestion-log-panel *, .editor-menu *, .document-import-review *)) {
+button[aria-pressed="true"]:not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .ai-sidebar *, .prompt-bar *, .notebook-page *, .prism-navigation-menu *, .liquid-gloss-header *, .seg-control *, .settings-page-overlay *, .ingest-modal *, .titlebar *, .toolbar *, .runtime-button *, .study-menu-body *, .study-research-menu-body *, .model-picker__menu *, .ai-search-menu *, .gloss-dropdown-surface *, .sidebar-context-menu *, .pdf-menu-surface *, .vault-branched *, [data-region="topics"] *, .ingestion-log-panel *, .editor-menu *, .document-import-review *)),
+button[aria-selected="true"]:not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .ai-sidebar *, .prompt-bar *, .notebook-page *, .prism-navigation-menu *, .liquid-gloss-header *, .seg-control *, .settings-page-overlay *, .ingest-modal *, .titlebar *, .toolbar *, .runtime-button *, .study-menu-body *, .study-research-menu-body *, .model-picker__menu *, .ai-search-menu *, .gloss-dropdown-surface *, .sidebar-context-menu *, .pdf-menu-surface *, .vault-branched *, [data-region="topics"] *, .ingestion-log-panel *, .editor-menu *, .document-import-review *)),
+button[role="tab"][data-state="active"]:not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .ai-sidebar *, .prompt-bar *, .notebook-page *, .prism-navigation-menu *, .liquid-gloss-header *, .seg-control *, .settings-page-overlay *, .ingest-modal *, .titlebar *, .toolbar *, .runtime-button *, .study-menu-body *, .study-research-menu-body *, .model-picker__menu *, .ai-search-menu *, .gloss-dropdown-surface *, .sidebar-context-menu *, .pdf-menu-surface *, .vault-branched *, [data-region="topics"] *, .ingestion-log-panel *, .editor-menu *, .document-import-review *)),
+button[role="tab"][aria-selected="true"]:not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .ai-sidebar *, .prompt-bar *, .notebook-page *, .prism-navigation-menu *, .liquid-gloss-header *, .seg-control *, .settings-page-overlay *, .ingest-modal *, .titlebar *, .toolbar *, .runtime-button *, .study-menu-body *, .study-research-menu-body *, .model-picker__menu *, .ai-search-menu *, .gloss-dropdown-surface *, .sidebar-context-menu *, .pdf-menu-surface *, .vault-branched *, [data-region="topics"] *, .ingestion-log-panel *, .editor-menu *, .document-import-review *)) {
   color: var(--color-brand-contrast, #0F172A) !important;
   font-weight: 600 !important;
 }
@@ -2296,26 +2319,29 @@ button:not([data-glisse-control] *):focus-visible, [role="button"]:not([data-gli
 /* Navigation is a popover surface, not a themed pill-button group. Portaled so
    workspace overflow and glass stacking contexts cannot clip it. */
 html body .prism-navigation-menu {
-  z-index: 1000; width: 200px; max-width: calc(100vw - 16px); max-height: calc(100vh - 16px);
-  overflow: auto; padding: 5px; border: 1px solid var(--color-border);
+  z-index: 1000; width: max-content; min-width: 184px; max-width: calc(100vw - 16px); max-height: calc(100vh - 16px);
+  overflow: auto; padding: 6px; border: 1px solid var(--color-border);
   background: var(--color-base) !important; color: var(--color-text-hi);
   border-radius: 10px !important; box-shadow: 0 12px 36px #0004 !important;
   backdrop-filter: none !important;
 }
 html body .prism-navigation-menu .prism-navigation-item {
-  display: flex; align-items: center; justify-content: space-between; gap: 12px;
-  width: 100%; min-height: 34px; margin: 0; padding: 8px 10px; text-align: left;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  width: 100%; min-height: 32px; margin: 0; padding: 6px 10px; text-align: left;
   font-size: 13px; line-height: 18px; color: var(--color-text-hi);
-  border: 0 !important; border-radius: 5px !important; background: transparent !important;
+  border: 0 !important; border-radius: 6px !important; background: transparent !important;
   box-shadow: none !important; cursor: pointer;
 }
-html body .prism-navigation-menu .prism-navigation-item:hover,
-html body .prism-navigation-menu .prism-navigation-item:focus {
+html body .prism-navigation-menu .prism-navigation-item:hover {
+  background: var(--color-surface-hover, var(--color-panel)) !important;
+}
+html body .prism-navigation-menu .prism-navigation-item:focus-visible {
   background: var(--color-surface-hover, var(--color-panel)) !important;
   outline: 2px solid var(--color-brand-400); outline-offset: -2px;
 }
-html.theme-industrial body .prism-navigation-menu,
-html.theme-industrial body .prism-navigation-item { border-radius: 0 !important; }
+html body .prism-navigation-menu .prism-navigation-item:focus:not(:focus-visible) {
+  outline: none;
+}
 
 /* Ambient CSS motion (selected background environments, drawer entrances)
    should not loop or slide when the OS asks for reduced motion. */
@@ -2376,50 +2402,149 @@ html.theme-industrial body .prism-navigation-item { border-radius: 0 !important;
 }
 
 /* ------------------------------------------------------------------------- */
-/* Menu rows: one outer surface, flat rows                                   */
+/* Menu contract: one outer surface, one geometry, split hover vs focus       */
 /* ------------------------------------------------------------------------- */
+/* Every floating menu (context menus, dropdowns, titlebar menus, study/notebook
+   menus, model picker, editor tools, PDF menus) shares:
+     container: 6px inset padding, 10px radius, min-width 184px
+     rows:      min-height 32px, 6px 10px padding, 6px radius, 8px gap, left text
+     hover:     subtle tinted wash only
+     focus:     2px focus-visible ring (never on mouse hover) */
 
-/* Prism's base button chrome draws a field border/background on every button.
-   Inside a menu that becomes a grid of boxes. Rows own only their ink and a
-   hover/selected wash; the menu card owns the border. */
-:where(
+html body :is(
+  .gloss-dropdown-surface,
+  .titlebar-menu-popover,
+  .prism-navigation-menu,
+  .study-menu-body,
+  .study-research-menu-body,
+  .model-picker__menu,
+  .editor-menu,
+  .pdf-menu-surface,
+  .graph-show-menu-popup,
+  .ai-search-menu
+) {
+  padding: 6px !important;
+  border-radius: 10px !important;
+  min-width: 184px;
+}
+
+html body :is(
   .sidebar-context-menu,
   .prism-navigation-menu,
   .ai-search-menu,
   .titlebar-menu-popover,
-  .prism-menu-list
-) button {
+  .prism-menu-list,
+  .gloss-dropdown-surface,
+  .study-menu-body,
+  .study-research-menu-body,
+  .model-picker__menu,
+  .editor-menu,
+  .pdf-menu-surface,
+  .graph-show-menu-popup
+) :is(button, .lg-button, [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], .prism-navigation-item) {
   border: 0 !important;
   box-shadow: none !important;
   background: transparent !important;
+  background-image: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
   text-align: left;
   justify-content: flex-start;
   white-space: nowrap;
 }
 
-:where(
+html body :is(
   .sidebar-context-menu,
   .prism-navigation-menu,
   .ai-search-menu,
   .titlebar-menu-popover,
-  .prism-menu-list
-) button:is(:hover, :focus-visible, [aria-checked="true"], [aria-selected="true"]) {
+  .prism-menu-list,
+  .gloss-dropdown-surface,
+  .study-menu-body,
+  .study-research-menu-body,
+  .model-picker__menu,
+  .editor-menu,
+  .pdf-menu-surface,
+  .graph-show-menu-popup
+) :is(button, .lg-button, [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], .prism-navigation-item, .model-picker__option) {
+  min-height: 32px;
+  padding: 6px 10px !important;
+  border-radius: 6px !important;
+  gap: 8px !important;
+  text-align: left;
+}
+
+/* Hover: tinted wash only — no outline. */
+html body :is(
+  .sidebar-context-menu,
+  .prism-navigation-menu,
+  .ai-search-menu,
+  .titlebar-menu-popover,
+  .prism-menu-list,
+  .gloss-dropdown-surface,
+  .study-menu-body,
+  .study-research-menu-body,
+  .model-picker__menu,
+  .editor-menu,
+  .pdf-menu-surface,
+  .graph-show-menu-popup
+) :is(button, .lg-button, [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], .prism-navigation-item):hover:not(:disabled),
+html body :is(
+  .sidebar-context-menu,
+  .prism-navigation-menu,
+  .ai-search-menu,
+  .titlebar-menu-popover,
+  .prism-menu-list,
+  .gloss-dropdown-surface,
+  .study-menu-body,
+  .study-research-menu-body,
+  .model-picker__menu,
+  .editor-menu,
+  .pdf-menu-surface,
+  .graph-show-menu-popup
+) :is(button, .lg-button, [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], .prism-navigation-item):is([aria-checked="true"], [aria-selected="true"], [aria-pressed="true"]) {
   background: var(--nb-selection, var(--color-surface-hover)) !important;
   color: var(--nb-text, var(--color-text-hi)) !important;
   box-shadow: none !important;
 }
 
-:where(.sidebar-context-menu, .prism-navigation-menu) button:focus:not(:focus-visible) {
-  outline: none !important;
-}
-
-:where(.sidebar-context-menu, .prism-navigation-menu) button:focus-visible {
+/* Focus-visible: ring only for keyboard focus, with the same wash. */
+html body :is(
+  .sidebar-context-menu,
+  .prism-navigation-menu,
+  .ai-search-menu,
+  .titlebar-menu-popover,
+  .prism-menu-list,
+  .gloss-dropdown-surface,
+  .study-menu-body,
+  .study-research-menu-body,
+  .model-picker__menu,
+  .editor-menu,
+  .pdf-menu-surface,
+  .graph-show-menu-popup
+) :is(button, .lg-button, [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], .prism-navigation-item):focus-visible {
   outline: 2px solid var(--nb-focus, var(--color-brand-400)) !important;
   outline-offset: -2px;
+  background: var(--nb-selection, var(--color-surface-hover)) !important;
+  color: var(--nb-text, var(--color-text-hi)) !important;
+  box-shadow: none !important;
 }
 
-html body .prism-navigation-menu .prism-navigation-item {
-  border-radius: 6px !important;
+html body :is(
+  .sidebar-context-menu,
+  .prism-navigation-menu,
+  .ai-search-menu,
+  .titlebar-menu-popover,
+  .prism-menu-list,
+  .gloss-dropdown-surface,
+  .study-menu-body,
+  .study-research-menu-body,
+  .model-picker__menu,
+  .editor-menu,
+  .pdf-menu-surface,
+  .graph-show-menu-popup
+) :is(button, .lg-button, [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], .prism-navigation-item):focus:not(:focus-visible) {
+  outline: none !important;
 }
 
 /* The AI search menu is a two-column row: label left, On/Off right. */
@@ -2432,10 +2557,10 @@ html .prompt-bar__controls .ai-search-menu button {
   display: flex !important;
   align-items: center !important;
   justify-content: space-between !important;
-  gap: 16px !important;
+  gap: 8px !important;
   width: 100% !important;
-  min-height: 30px;
-  padding: 7px 10px !important;
+  min-height: 32px;
+  padding: 6px 10px !important;
   border-radius: 6px !important;
   white-space: nowrap;
 }
@@ -2445,12 +2570,7 @@ html .prompt-bar__controls .ai-search-menu .ai-search-menu__state {
   flex: none;
 }
 
-/* Titlebar and shared context rows stay flat on hover; no pill outline. */
-.titlebar-menu-popover .titlebar-menu-dropdown {
-  border-radius: 6px !important;
-}
-
-/* Native fallback for the gradient color sliders (industrial/glass). */
+/* Native fallback for the gradient color sliders (industrial/gloss). */
 input[type='range'].color-gradient-slider {
   appearance: none;
   height: 8px;
@@ -2484,9 +2604,4 @@ html .gloss-dropdown-surface > [role="menuitem"] {
   box-shadow: none !important;
   text-align: left;
   justify-content: flex-start;
-}
-html .gloss-dropdown-surface > button:is(:hover, :focus-visible),
-html .gloss-dropdown-surface > [role="menuitem"]:is(:hover, :focus-visible) {
-  background: var(--nb-selection, var(--color-surface-hover)) !important;
-  box-shadow: none !important;
 }

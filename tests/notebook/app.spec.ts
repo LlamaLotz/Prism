@@ -75,7 +75,7 @@ test.describe('full application composition', () => {
       // The Agent toggle now lives in the conversation ⋮ menu, and the panel no
       // longer shows a vault-context label or a jump to the other chat view.
       await openConversationMenu(page);
-      await expect(shared.getByRole('button', { name: /Agent (ON|OFF)/ })).toBeVisible();
+      await expect(page.getByRole('button', { name: /Agent (ON|OFF)/ })).toBeVisible();
       await expect(shared.getByRole('button', { name: 'Open in other view' })).toHaveCount(0);
       await openConversationMenu(page);
       await expect(shared.getByText('Vault context')).toHaveCount(0);
@@ -102,7 +102,7 @@ test.describe('full application composition', () => {
 
     // New assistant chats start with Agent on; approval is an icon-only control.
     await openConversationMenu(page);
-    await expect(shared.getByRole('button', { name: 'Agent ON', exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Agent ON', exact: true })).toBeVisible();
     await page.keyboard.press('Escape');
     const approve = shared.getByRole('button', { name: 'Approve for me OFF' });
     await expect(approve).toBeVisible();
@@ -165,7 +165,7 @@ test.describe('full application composition', () => {
     const shared = page.locator('.study-assistant');
     await expect(shared.getByRole('combobox', { name: 'Chat model' })).toContainText('Default model');
     await openConversationMenu(page);
-    await shared.getByRole('button', { name: 'Agent ON', exact: true }).click();
+    await page.getByRole('button', { name: 'Agent ON', exact: true }).click();
     await shared.getByRole('textbox', { name: 'Message', exact: true }).fill('Hello Gemini');
     await shared.getByRole('button', { name: 'Send', exact: true }).click();
 
@@ -224,7 +224,7 @@ test.describe('full application composition', () => {
 
     // "Create note here" writes the note inside the clicked folder.
     await page.locator('[data-folder-path="Research"]').click({ button: 'right' });
-    await page.getByRole('button', { name: 'Create note here', exact: true }).click();
+    await page.getByRole('menuitem', { name: 'Create note here', exact: true }).click();
     await page.getByRole('dialog').getByRole('textbox').fill('Field notes 2');
     await page.getByRole('dialog').getByRole('button', { name: 'OK', exact: true }).click();
     await expect.poll(() => page.evaluate(() =>
@@ -232,7 +232,7 @@ test.describe('full application composition', () => {
 
     // Moving into a folder that already holds that note is rejected and the dialog stays open.
     await page.locator('[data-note-path$="Drafts/Field notes.md"]').click({ button: 'right' });
-    await page.getByRole('button', { name: 'Move to folder…', exact: true }).click();
+    await page.getByRole('menuitem', { name: 'Move to folder…', exact: true }).click();
     const move = page.getByRole('dialog', { name: 'Move note to folder' });
     const folders = move.getByLabel('Vault folder', { exact: true });
     await folders.getByRole('option', { name: 'Research', exact: true }).click();

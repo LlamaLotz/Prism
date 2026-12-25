@@ -9,6 +9,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 
 export type PdfContextMenuState = {
   x: number;
@@ -103,7 +104,7 @@ export function PdfContextMenu({
     action();
   };
 
-  return (
+  return createPortal(
     <div
       ref={root}
       className="pdf-menu-surface pdf-context-menu"
@@ -225,6 +226,7 @@ export function PdfContextMenu({
           </button>
         </>
       )}
-    </div>
+    </div>,
+    document.body,
   );
 }

@@ -15,6 +15,8 @@ import './SplashScreen.css';
 interface SplashScreenProps {
   /** True while the app + vault are still booting; flips false when ready. */
   isLoading: boolean;
+  /** Called when the splash begins fading out so the app shell can crossfade in. */
+  onFadeStart?: () => void;
   /** Called after the fade-out completes so the parent can unmount this. */
   onFinish: () => void;
   /** Custom app icon id from the rainbow logo registry (falls back to /logo.png). */
@@ -92,7 +94,7 @@ function SplashLogoShine({ frameRef, logoSrc, active }: SplashLogoShineProps) {
  * wavelength refraction, chromatic edges, measured fitting and image fallback
  * all come from its own renderer/shader.
  */
-export function SplashScreen({ isLoading, onFinish, logo }: SplashScreenProps) {
+export function SplashScreen({ isLoading, onFadeStart, onFinish, logo }: SplashScreenProps) {
   const [fade, setFade] = useState(false);
   const [introDone, setIntroDone] = useState(false);
   const [fallback, setFallback] = useState(false);
@@ -102,6 +104,8 @@ export function SplashScreen({ isLoading, onFinish, logo }: SplashScreenProps) {
   const logoSrc = getSplashLogo(logo);
   const onFinishRef = useRef(onFinish);
   useEffect(() => { onFinishRef.current = onFinish; }, [onFinish]);
+  const onFadeStartRef = useRef(onFadeStart);
+  useEffect(() => { onFadeStartRef.current = onFadeStart; }, [onFadeStart]);
 
   useEffect(() => {
     document.documentElement.classList.add('splash-mode');
@@ -165,11 +169,17 @@ export function SplashScreen({ isLoading, onFinish, logo }: SplashScreenProps) {
 
   // Dismiss only after the entrance is complete. If boot finished earlier the
   // intro still plays out; if it takes longer, the shine bridges the wait.
+  // The fade itself runs ~420ms; the app shell beneath crossfades in as the
+  // splash starts leaving (onFadeStart) so there is never an empty cut.
   useEffect(() => {
     if (!introDone || isLoading) return;
     const hold = prefersReducedMotion ? 80 : 250;
-    const fadeTimer = setTimeout(() => setFade(true), hold);
-    const finishTimer = setTimeout(() => onFinishRef.current(), hold + 300);
+    const fadeMs = prefersReducedMotion ? 150 : 420;
+    const fadeTimer = setTimeout(() => {
+      setFade(true);
+      onFadeStartRef.current?.();
+    }, hold);
+    const finishTimer = setTimeout(() => onFinishRef.current(), hold + fadeMs + 20);
     return () => {
       clearTimeout(fadeTimer);
       clearTimeout(finishTimer);
@@ -187,9 +197,10 @@ export function SplashScreen({ isLoading, onFinish, logo }: SplashScreenProps) {
 
   return (
     <div
-      className={`splash-screen-container fixed inset-0 z-[100] flex items-center justify-center bg-black transition-opacity duration-300 ease-out ${
+      className={`splash-screen-container fixed inset-0 z-[1000] flex items-center justify-center bg-black ${
         fade ? 'opacity-0 pointer-events-none' : 'opacity-100'
       }`}
+      data-fading={fade ? 'true' : 'false'}
     >
       <div ref={frameRef} className="relative w-[min(90vw,48rem)]">
         <div ref={logoHostRef}>

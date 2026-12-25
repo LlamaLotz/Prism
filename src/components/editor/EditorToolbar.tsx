@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { ChevronRight, Columns2, Redo2, Rows2, Undo2, Wand2, X } from "lucide-react";
 import {
   PrismButton,
@@ -52,6 +52,8 @@ const MODE_ITEMS = [
   },
 ] as const;
 
+type SubmenuSide = "left" | "right" | "inline";
+
 export function EditorToolbar({
   mode,
   change,
@@ -71,8 +73,13 @@ export function EditorToolbar({
   const gloss = useGlisseTheme().active;
   const [toolsOpen, setToolsOpen] = useState(false);
   const [openSubmenu, setOpenSubmenu] = useState<string | null>(null);
+  const [submenuSide, setSubmenuSide] = useState<SubmenuSide>("left");
+  const [submenuTop, setSubmenuTop] = useState(0);
   const localToolsRef = useRef<HTMLDivElement | null>(null);
   const menuRootRef = toolsRef ?? localToolsRef;
+  const treeRef = useRef<HTMLDivElement | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const submenuRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
@@ -96,6 +103,49 @@ export function EditorToolbar({
       document.removeEventListener("keydown", onKeyDown);
     };
   }, [menuRootRef, toolsOpen, openSubmenu]);
+
+  const activeTopIndex = openSubmenu && toolsOpen
+    ? tools.findIndex((tool, index) => `0:${tool.label}:${index}` === openSubmenu)
+    : -1;
+  const activeTop = activeTopIndex >= 0 ? tools[activeTopIndex] : null;
+
+  // Decide where the flyout opens from the real editor bounds. Wide editor
+  // panes get the left flyout; when there isn't room on either side (split
+  // view / narrow pane), the submenu renders inline under its row so
+  // `[data-region="editor"] { overflow: hidden }` can never clip it.
+  useLayoutEffect(() => {
+    if (!toolsOpen || !openSubmenu || !activeTop || activeTopIndex < 0) return;
+    const tree = treeRef.current;
+    const row = scrollRef.current?.querySelector<HTMLElement>(
+      `[data-tool-index="${activeTopIndex}"]`,
+    );
+    if (!tree || !row) return;
+    const editor = tree.closest<HTMLElement>('[data-region="editor"]');
+    const treeRect = tree.getBoundingClientRect();
+    const rowRect = row.getBoundingClientRect();
+    const bounds = editor?.getBoundingClientRect() ?? {
+      left: 8,
+      right: window.innerWidth - 8,
+      top: 8,
+      bottom: window.innerHeight - 8,
+    };
+    const gap = 6;
+    const submenuWidth = 224;
+    let side: SubmenuSide = "inline";
+    if (treeRect.left - bounds.left >= submenuWidth + gap) side = "left";
+    else if (bounds.right - treeRect.right >= submenuWidth + gap) side = "right";
+    setSubmenuSide((prev) => (prev === side ? prev : side));
+
+    if (side !== "inline") {
+      const submenuHeight =
+        submenuRef.current?.offsetHeight ?? Math.min(360, (activeTop.children?.length ?? 1) * 34 + 12);
+      const anchorTop = rowRect.top - treeRect.top - 6;
+      const minTop = bounds.top - treeRect.top + 8;
+      const maxTop = Math.max(minTop, bounds.bottom - treeRect.top - submenuHeight - 8);
+      const nextTop = Math.max(minTop, Math.min(anchorTop, maxTop));
+      setSubmenuTop((prev) => (Math.abs(prev - nextTop) < 0.5 ? prev : nextTop));
+    }
+  }, [openSubmenu, activeTop, activeTopIndex]);
 
   const arrangeLabel = stacked ? "Arrange side by side" : "Stack note and graph";
   const ArrangeIcon = stacked ? Columns2 : Rows2;
@@ -161,6 +211,7 @@ export function EditorToolbar({
       const key = `${depth}:${tool.label}:${index}`;
       const hasChildren = !!tool.children?.length;
       const expanded = hasChildren && openSubmenu === key;
+      const inlineExpanded = expanded && (depth > 0 || submenuSide === "inline");
       return (
         <div className="editor-menu-group" key={key}>
           {tool.separatorBefore && index > 0 && (
@@ -170,6 +221,7 @@ export function EditorToolbar({
             type="button"
             disabled={tool.disabled}
             title={tool.title}
+            data-tool-index={depth === 0 ? index : undefined}
             className={`editor-menu-item${hasChildren ? " has-submenu" : ""}`}
             aria-haspopup={hasChildren ? "menu" : undefined}
             aria-expanded={hasChildren ? expanded : undefined}
@@ -192,8 +244,13 @@ export function EditorToolbar({
             <span className="editor-menu-label">{tool.label}</span>
             {hasChildren ? <ChevronRight className="editor-menu-chevron" aria-hidden="true" /> : null}
           </button>
-          {expanded && (
-            <div className="editor-menu editor-submenu" role="menu" aria-label={tool.label}>
+          {inlineExpanded && (
+            <div
+              className="editor-menu editor-submenu"
+              data-side="inline"
+              role="menu"
+              aria-label={tool.label}
+            >
               {renderToolRows(tool.children!, depth + 1)}
             </div>
           )}
@@ -220,11 +277,32 @@ export function EditorToolbar({
       </button>
       {toolsOpen && (
         <div
+          ref={treeRef}
           className="editor-menu editor-menu-tree"
           role="menu"
           aria-label="Tools"
         >
-          {renderToolRows(tools)}
+          <div
+            ref={scrollRef}
+            className="editor-menu-scroll"
+            onScroll={() => {
+              if (submenuSide !== "inline") setOpenSubmenu(null);
+            }}
+          >
+            {renderToolRows(tools)}
+          </div>
+          {activeTop?.children?.length && openSubmenu && submenuSide !== "inline" && (
+            <div
+              ref={submenuRef}
+              className="editor-menu editor-submenu"
+              data-side={submenuSide}
+              role="menu"
+              aria-label={activeTop.label}
+              style={{ top: submenuTop }}
+            >
+              {renderToolRows(activeTop.children, 1)}
+            </div>
+          )}
         </div>
       )}
     </div>

@@ -187,6 +187,11 @@ export default function App() {
   // before fading out.
   const [isBooting, setIsBooting] = useState(true);
   const [splashVisible, setSplashVisible] = useState(true);
+  // True once the splash starts fading out: the live app shell beneath it
+  // crossfades in from blur + slight scale, then settles to remove the filter
+  // and transform containing blocks.
+  const [splashReveal, setSplashReveal] = useState(false);
+  const [splashSettled, setSplashSettled] = useState(false);
   const settingsReadyRef = useRef(false);
   const vaultReadyRef = useRef(false);
   const backfillDoneRef = useRef(false);
@@ -199,6 +204,17 @@ export default function App() {
     setIsBooting(false);
   };
 
+  // The reveal transition runs ~420ms (instant crossfade for reduced motion).
+  // Once it completes, drop the blur/scale so fixed descendants (menus,
+  // dialogs, context menus) are not trapped in a filtered containing block.
+  useEffect(() => {
+    if (!splashReveal) return;
+    const reduce = typeof window !== 'undefined' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const timer = window.setTimeout(() => setSplashSettled(true), reduce ? 160 : 460);
+    return () => window.clearTimeout(timer);
+  }, [splashReveal]);
+
   // Hard safety timeout: if the splash hasn't dismissed after 15 seconds
   // (regardless of backend state — e.g. model download hangs, Rust backend
   // unresponsive), force it off so the app is never stuck on the splash
@@ -208,6 +224,7 @@ export default function App() {
       if (!splashVisible) return;
       console.warn('[splash] Hard timeout — forcing splash dismissal');
       setIsBooting(false);
+      setSplashReveal(true);
       setSplashVisible(false);
     }, 15_000);
     return () => clearTimeout(timer);
@@ -1699,13 +1716,15 @@ export default function App() {
       )}
     <TraceProvider notes={notes} activeNote={activeNote} onAutoOpen={(target) => navigateWorkspace(target)}>
     <div className="liquid-gloss-app flex flex-col h-screen w-screen bg-base text-slate-100 font-sans overflow-hidden">
-      {/* Everything except the splash is gated until the splash is fully gone
-          (splashVisible false): the heavy UI (graph force simulation, editor,
-          sidebar) only mounts after the loader animation has finished and the
-          splash has faded out, so its WebGL / force-sim init never competes
-          with the loader playback and can't stutter it in the final second. */}
-      {!splashVisible && (
-        <>
+      {/* The live app shell mounts behind the splash as soon as boot completes
+          (or the reveal starts), while <SplashScreen /> stays overlaid on top.
+          This lets the shell crossfade in from blur + scale instead of cutting
+          abruptly from a dead black frame. */}
+      {(!isBooting || splashReveal) && (
+        <div
+          className="app-shell-reveal flex flex-col flex-1 min-h-0"
+          data-revealed={splashSettled ? 'settled' : splashReveal ? 'true' : 'false'}
+        >
           {/* Custom frameless-window titlebar: drag region + view tabs + window controls */}
           <TitleBar
             appIcon={settings.appearance.appIcon}
@@ -1827,6 +1846,7 @@ export default function App() {
             <GraphViewContainer
               key={`${settings.appearance.themeStyle}|${settings.appearance.themeMode}`}
               graphData={graphData} notes={notes} folders={folders} onSelectFolder={revealFolder}
+              onSelectTopic={() => setSelectedFolder('')}
               activeNote={graphActiveNote}
               onSelectNoteByTitle={handleWikiLinkClick}
               onClose={paneControls.split ? paneControls.close : undefined}
@@ -1961,7 +1981,7 @@ export default function App() {
           }}
         />
       )}
-        </>
+        </div>
       )}
 
       <UpdateBanner />
@@ -1993,6 +2013,7 @@ export default function App() {
       {splashVisible && (
         <SplashScreen
           isLoading={isBooting}
+          onFadeStart={() => setSplashReveal(true)}
           onFinish={() => setSplashVisible(false)}
           logo={settings.appearance.appIcon || undefined}
         />

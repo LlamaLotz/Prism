@@ -52,12 +52,16 @@ html .sidebar, html .sidebar-collapsed-rail { color: var(--nb-text); background-
    header's icon actions one compact capsule each and let the Jobs badge
    ride above the button edge without a second ring or clipping. */
 html .sidebar .sidebar-toolbar-button.lg-button {
-  width: 28px;
-  min-width: 28px;
   height: 28px;
   min-height: 28px;
   padding: 0;
   border-radius: var(--nb-radius-sm);
+}
+/* Only the compact header actions stay square-icon sized; the quick-action
+   bar's flex-1 buttons expand evenly across the sidebar width. */
+html .sidebar-header .sidebar-toolbar-button.lg-button {
+  width: 28px;
+  min-width: 28px;
 }
 html .sidebar .runtime-trigger.lg-button {
   width: 28px;
@@ -120,10 +124,22 @@ html .sidebar .sidebar-note-search .lg-input input {
 }
 .sidebar-note-row { min-width: 0; transition-property: color, background-color; }
 .sidebar-tree > *, .sidebar-note-content { min-width: 0; max-width: 100%; }
-html .sidebar :is(button, input):not([data-glisse-control] *), html .sidebar-collapsed-rail button:not([data-glisse-control] *) {
+html .sidebar :is(button, input):not([data-glisse-control] *):not(.sidebar-tree *), html .sidebar-collapsed-rail button:not([data-glisse-control] *) {
   color: var(--nb-text) !important; background-color: var(--nb-card) !important; border-color: var(--nb-border) !important;
 }
-html .sidebar button:not([data-glisse-control] *):hover:not(:disabled), html .sidebar-collapsed-rail button:not([data-glisse-control] *):hover:not(:disabled) { background-color: var(--nb-selection) !important; color: var(--nb-text) !important; }
+html .sidebar button:not([data-glisse-control] *):not(.sidebar-tree *):hover:not(:disabled), html .sidebar-collapsed-rail button:not([data-glisse-control] *):hover:not(:disabled) { background-color: var(--nb-selection) !important; color: var(--nb-text) !important; }
+/* Vault-tree icon actions keep their quiet hover treatment instead of becoming
+   heavy bordered boxes. */
+html .sidebar .sidebar-tree button:not([data-glisse-control] *) {
+  background-color: transparent !important;
+  border: 0 !important;
+  box-shadow: none !important;
+}
+html .sidebar .sidebar-tree button:not([data-glisse-control] *):hover:not(:disabled) {
+  background-color: var(--nb-card) !important;
+  border: 0 !important;
+  box-shadow: none !important;
+}
 html .sidebar :is(button, input):not([data-glisse-control] *):focus-visible, html .sidebar-collapsed-rail button:not([data-glisse-control] *):focus-visible { outline: 2px solid var(--nb-focus); outline-offset: -2px; }
 html .sidebar :is(input, textarea):not([data-glisse-control] *)::placeholder, html .ai-sidebar :is(input, textarea)::placeholder { color: var(--nb-secondary); opacity: 1; }
 html .sidebar button:not([data-glisse-control] *):disabled { opacity: 1; color: var(--nb-secondary) !important; cursor: default; }
@@ -161,7 +177,52 @@ html .sidebar .sidebar-toolbar-button:hover { color: var(--nb-text) !important; 
   .sidebar-note-row [data-secondary-action] { display: none; }
   .sidebar-compact-actions { display: inline-flex; }
 }
-html body .sidebar-context-menu { background: var(--nb-overlay) !important; color: var(--nb-text); border: 1px solid var(--nb-border); border-radius: var(--nb-radius-sm); box-shadow: var(--nb-shadow); }
-html .sidebar-context-menu button { color: var(--nb-text) !important; background: transparent !important; }
-html .sidebar-context-menu button svg { color: inherit !important; }
-html .sidebar-context-menu button:is(:hover, :focus-visible) { background: var(--nb-selection) !important; color: var(--nb-text) !important; outline: 2px solid var(--nb-focus); outline-offset: -2px; }
+html body .sidebar-context-menu {
+  background: var(--nb-overlay) !important;
+  color: var(--nb-text);
+  border: 1px solid var(--nb-border);
+  border-radius: 10px !important;
+  box-shadow: var(--nb-shadow);
+  padding: 6px !important;
+  min-width: 184px;
+}
+html body .sidebar-context-menu .context-menu-item {
+  color: var(--nb-text);
+  background: transparent !important;
+}
+html body .sidebar-context-menu .context-menu-item svg { color: var(--nb-secondary); }
+html body .sidebar-context-menu .context-menu-item:not(.context-menu-danger):hover:not(:disabled) {
+  background: var(--nb-selection) !important;
+  color: var(--nb-text) !important;
+}
+html body .sidebar-context-menu .context-menu-item.context-menu-danger { color: #fda4af !important; }
+html body .sidebar-context-menu .context-menu-item.context-menu-danger svg { color: #fb7185 !important; }
+html body .sidebar-context-menu .context-menu-item.context-menu-danger:hover:not(:disabled) {
+  background: color-mix(in srgb, #f43f5e 14%, transparent) !important;
+  color: #fecdd3 !important;
+}
+html.mode-light body .sidebar-context-menu .context-menu-item.context-menu-danger { color: #be123c !important; }
+html.mode-light body .sidebar-context-menu .context-menu-item.context-menu-danger svg { color: #be123c !important; }
+html.mode-light body .sidebar-context-menu .context-menu-item.context-menu-danger:hover:not(:disabled) {
+  background: color-mix(in srgb, #e11d48 10%, transparent) !important;
+  color: #9f1239 !important;
+}
+html body .sidebar-context-menu .context-menu-item:focus-visible {
+  outline: 2px solid var(--nb-focus) !important;
+  outline-offset: -2px;
+  background: var(--nb-selection) !important;
+  color: var(--nb-text) !important;
+}
+html body .sidebar-context-menu .context-menu-item.context-menu-danger:focus-visible {
+  background: color-mix(in srgb, #f43f5e 14%, transparent) !important;
+  color: #fecdd3 !important;
+}
+html.mode-light body .sidebar-context-menu .context-menu-item.context-menu-danger:focus-visible {
+  background: color-mix(in srgb, #e11d48 10%, transparent) !important;
+  color: #9f1239 !important;
+}
+html body .sidebar-context-menu .context-menu-divider {
+  margin: 4px 2px;
+  border-top: 1px solid var(--nb-hairline);
+  border-bottom: 0;
+}

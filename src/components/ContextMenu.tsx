@@ -1,4 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Copy, Scissors, ClipboardPaste, Maximize2, FolderPlus, FolderMinus, FilePlus, Edit3, Trash2, Pencil } from 'lucide-react';
 
 interface ContextMenuProps {
@@ -147,32 +148,31 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   }) => (
     <button
       type="button"
-      role={trigger ? "menuitem" : undefined}
+      role="menuitem"
       onClick={onClick}
-      className={`w-full flex items-center gap-2.5 px-3 py-1.5 text-left text-xs font-medium transition-colors ${
-        danger
-          ? 'text-rose-300 hover:bg-rose-500/10 hover:text-rose-200'
-          : 'text-slate-200 hover:bg-brand-500/10 hover:text-brand-300'
+      className={`context-menu-item w-full min-h-[32px] flex items-center gap-2 px-2.5 py-1.5 text-left text-xs font-medium transition-colors ${
+        danger ? 'context-menu-danger text-rose-300' : 'context-menu-plain text-slate-200'
       }`}
     >
-      <Icon className={`w-3.5 h-3.5 ${danger ? 'text-rose-400/80' : 'text-slate-500'}`} />
-      {label}
+      <Icon className={`context-menu-icon w-3.5 h-3.5 shrink-0 ${danger ? 'text-rose-400/80' : 'text-slate-500'}`} />
+      <span className="min-w-0 flex-1 truncate">{label}</span>
     </button>
   );
 
-  return (
+  return createPortal(
     <div
       ref={menuRef}
-      role={trigger ? "menu" : undefined}
+      role="menu"
       aria-label={variant === 'editor' ? 'Editor actions' : 'Vault actions'}
       onKeyDown={e => {
-        const items = Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>('button') ?? []);
+        const items = Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') ?? []);
+        if (!items.length) return;
         const index = items.indexOf(document.activeElement as HTMLButtonElement);
         const next = e.key === 'ArrowDown' ? (index + 1) % items.length : e.key === 'ArrowUp' ? (index - 1 + items.length) % items.length : e.key === 'Home' ? 0 : e.key === 'End' ? items.length - 1 : -1;
         if (next >= 0) { e.preventDefault(); items[next]?.focus(); }
       }}
       style={{ left: pos.left, top: pos.top }}
-      className={`gloss-dropdown-surface fixed z-[100] w-44 py-1 ${variant === 'editor' ? '' : 'sidebar-context-menu'}`}
+      className={`gloss-dropdown-surface fixed z-[100] p-1.5 ${variant === 'editor' ? '' : 'sidebar-context-menu'}`}
       onContextMenu={(e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -211,7 +211,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
               onNewFolder?.();
             }}
           />
-          <div className="mx-2 my-1 border-t border-neutral-800" />
+          <div role="separator" className="context-menu-divider mx-1 my-1 border-t border-neutral-800" />
           <Item
             icon={Pencil}
             label="Rename Folder"
@@ -220,7 +220,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
               onRenameFolder?.();
             }}
           />
-          <div className="mx-2 my-1 border-t border-neutral-800" />
+          <div role="separator" className="context-menu-divider mx-1 my-1 border-t border-neutral-800" />
           <Item
             icon={FolderMinus}
             label="Delete Folder…"
@@ -244,7 +244,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
               onNewFolder?.();
             }}
           />
-          <div className="mx-2 my-1 border-t border-neutral-800" />
+          <div role="separator" className="context-menu-divider mx-1 my-1 border-t border-neutral-800" />
           <Item
             icon={Edit3}
             label="Rename Note"
@@ -253,7 +253,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
               onRenameNote?.();
             }}
           />
-          <div className="mx-2 my-1 border-t border-neutral-800" />
+          <div role="separator" className="context-menu-divider mx-1 my-1 border-t border-neutral-800" />
           <Item
             icon={Trash2}
             label="Delete Note"
@@ -271,10 +271,11 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           <Item icon={Copy} label="Copy" onClick={() => runAction('copy')} />
           <Item icon={Scissors} label="Cut" onClick={() => runAction('cut')} />
           <Item icon={ClipboardPaste} label="Paste" onClick={() => runAction('paste')} />
-          <div className="mx-2 my-1 border-t border-neutral-800" />
+          <div role="separator" className="context-menu-divider mx-1 my-1 border-t border-neutral-800" />
           <Item icon={Maximize2} label="Select All" onClick={() => runAction('selectall')} />
         </>
       )}
-    </div>
+    </div>,
+    document.body,
   );
 };

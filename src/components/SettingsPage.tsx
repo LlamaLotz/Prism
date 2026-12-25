@@ -24,7 +24,6 @@ import {
   Settings2,
   Gauge,
   RotateCw,
-  Lock,
   Download,
 } from 'lucide-react';
 import { AppSettings, SettingsApplyError, tauriAPI } from '../types';
@@ -1276,8 +1275,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     Prism uses a built-in Python extractor. Click{' '}
                     <strong className="text-slate-300">Run Auto-Installer</strong> to set up FFmpeg, a
                     supported Python (3.12 recommended), and the isolated extractor environment. Prism
-                    also prepares the environment automatically on first launch. <code>{'{vault_path}'}</code> is replaced with the
-                    vault path at runtime.
+                    also prepares the environment automatically on first launch.
                   </div>
                   <div className="flex items-center justify-between gap-4 mb-1.5">
                     <label className="text-xs font-medium text-slate-300">Ingestion engine</label>
@@ -1299,17 +1297,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                         ? `Rust runtime unavailable${engineStatus.reason ? ` — ${engineStatus.reason}` : ''} Ingestion will retry once with Python.`
                         : 'Experimental native worker. Failures retry once with Python; cancellation never falls back.'}
                   </div>
-                  <div className="flex items-center gap-1.5 text-xs text-slate-500 mb-1.5">
-                    <Lock className="w-3 h-3 shrink-0" /> Read-only — the extractor & installer
-                    engine is managed by Prism and can't be edited.
-                  </div>
-                  <textarea
-                    value={draft.ingestionScript}
-                    readOnly
-                    rows={3}
-                    spellCheck={false}
-                    className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs font-mono text-slate-400 cursor-not-allowed resize-y"
-                  />
                   {installLogs && (
                     <div className="mt-3 p-3 bg-slate-950 border border-slate-800 rounded-lg text-xs font-mono text-slate-300 max-h-40 overflow-y-auto whitespace-pre-wrap select-text">
                       <div className="flex items-center gap-1.5 text-emerald-400 font-semibold mb-1">
@@ -2030,7 +2017,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   Linking & Search
                 </SectionTitle>
                 <div className="rounded-xl border border-slate-800 bg-slate-900/40 p-5">
-                  <Field label="Auto-link on save" hint="Re-scan the note for link suggestions whenever it is saved.">
+                  <Field label="Auto-link on save" hint="Automatically turn pending link suggestions into [[wikilinks]] when the note is saved. Suggestions you denied are skipped.">
                     <Toggle
                       themeStyle={draft.appearance.themeStyle}
                       ariaLabel="Auto-link on save"

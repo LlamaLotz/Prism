@@ -194,8 +194,9 @@ html .model-picker__menu {
   background: var(--nb-overlay) !important;
   color: var(--nb-text);
   border: 1px solid var(--nb-border);
-  border-radius: var(--nb-radius-sm) !important;
+  border-radius: 10px !important;
   box-shadow: var(--nb-shadow), var(--nb-edge);
+  padding: 6px !important;
   overflow-y: auto;
   overscroll-behavior: contain;
 }

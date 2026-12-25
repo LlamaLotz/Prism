@@ -24,7 +24,16 @@ export function NavigationMenu<T extends string>({ label, activeLabel, value, it
   };
   useLayoutEffect(() => {
     if (!open) return;
-    const update = () => { const rect = trigger.current?.getBoundingClientRect(); if (rect) setPosition({ top: Math.min(rect.bottom + 6, Math.max(8, window.innerHeight - (menu.current?.offsetHeight ?? 180) - 8)), left: Math.max(8, Math.min(align === 'end' ? rect.right - 200 : rect.left, window.innerWidth - 208)) }); };
+    const update = () => {
+      const rect = trigger.current?.getBoundingClientRect();
+      if (!rect) return;
+      const width = menu.current?.offsetWidth ?? 184;
+      const height = menu.current?.offsetHeight ?? 180;
+      const preferredLeft = align === 'end' ? rect.right - width : rect.left;
+      const left = Math.max(8, Math.min(preferredLeft, window.innerWidth - width - 8));
+      const top = Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - height - 8));
+      setPosition({ top, left });
+    };
     update();window.addEventListener('resize',update);window.addEventListener('scroll',update,true);
     return()=>{window.removeEventListener('resize',update);window.removeEventListener('scroll',update,true);};
   },[open,align]);
@@ -42,7 +51,7 @@ export function NavigationMenu<T extends string>({ label, activeLabel, value, it
     if (!event.currentTarget.contains(event.relatedTarget as Node | null) && !menu.current?.contains(event.relatedTarget as Node | null)) setOpen(false);
   }}>
     <button ref={trigger} type="button" aria-haspopup="menu" aria-expanded={open} aria-controls={open ? id : undefined}
-      className="prism-navigation-trigger flex items-center gap-1 rounded px-2 py-1 text-xs text-text-muted hover:text-offwhite hover:bg-surface-hover"
+      className="titlebar-toggle prism-navigation-trigger flex items-center gap-1 rounded px-2 py-1 text-xs text-text-muted hover:text-offwhite hover:bg-surface-hover"
       onClick={() => { initialFocus.current = 'first'; setOpen(v => !v); }}
       onKeyDown={event => {
         if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {

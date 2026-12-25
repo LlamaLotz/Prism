@@ -1,5 +1,6 @@
 import { JobsButton } from './RuntimeActivity';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Folder, FolderOpen, FolderPlus, FolderMinus, Plus, Search, FileText, Trash2, Edit3,
   RefreshCw, Terminal, Settings, ChevronRight, Play, PanelLeftClose,
@@ -11,7 +12,7 @@ import { knowledge, type SearchPage } from '../services/knowledge';
 import { getAppIcon } from '../services/appIcon';
 import { VaultBranchedTree } from './VaultBranchedTree';
 import { traceRuntime } from '../services/traceRuntime';
-import { PrismButton, PrismGlass, PrismInput, PrismSpinner, useGlisseTheme } from './glisse';
+import { PrismButton, PrismInput, PrismSpinner, useGlisseTheme } from './glisse';
 
 interface SidebarProps {
   notes: NoteFile[];
@@ -198,12 +199,29 @@ export const Sidebar: React.FC<SidebarProps> = ({
   };
 
   // Create-menu (the + button) dropdown state + outside-click/Escape close.
+  // The popup portals to document.body with viewport clamping so the sidebar
+  // clip/overflow never trims it.
   const [createMenuOpen, setCreateMenuOpen] = useState(false);
   const createMenuRef = useRef<HTMLDivElement | null>(null);
+  const createMenuBodyRef = useRef<HTMLDivElement | null>(null);
+  const [createMenuPos, setCreateMenuPos] = useState({ left: 0, top: 0 });
+  useLayoutEffect(() => {
+    if (!createMenuOpen) return;
+    const rect = createMenuRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const width = createMenuBodyRef.current?.offsetWidth ?? 184;
+    const height = createMenuBodyRef.current?.offsetHeight ?? 0;
+    const margin = 8;
+    const left = Math.max(margin, Math.min(rect.right - width, window.innerWidth - width - margin));
+    let top = rect.bottom + 4;
+    if (top + height > window.innerHeight - margin) top = Math.max(margin, rect.top - height - 4);
+    setCreateMenuPos({ left, top });
+  }, [createMenuOpen]);
   useEffect(() => {
     if (!createMenuOpen) return;
     const close = (e: MouseEvent) => {
-      if (createMenuRef.current && !createMenuRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (!createMenuRef.current?.contains(target) && !createMenuBodyRef.current?.contains(target)) {
         setCreateMenuOpen(false);
       }
     };
@@ -669,18 +687,23 @@ export const Sidebar: React.FC<SidebarProps> = ({
             aria-haspopup="menu"
             icon={<Plus className="w-4.5 h-4.5" />}
           />
-          {createMenuOpen && vaultPath && (
-            <div className="gloss-dropdown-surface absolute right-0 top-full mt-1 z-50 w-44 py-1" role="menu" aria-label="Create">
-              <PrismGlass className="gloss-dropdown-glass" style={{ display: 'flex', flexDirection: 'column' }}>
+          {createMenuOpen && vaultPath && createPortal(
+            <div
+              ref={createMenuBodyRef}
+              className="gloss-dropdown-surface"
+              role="menu"
+              aria-label="Create"
+              style={{ position: 'fixed', left: createMenuPos.left, top: createMenuPos.top, zIndex: 400 }}
+            >
               <PrismButton
                 role="menuitem"
                 onClick={() => {
                   setCreateMenuOpen(false);
                   onNewNote();
                 }}
-                className="w-full flex items-center gap-2.5 px-3 py-1.5 text-left text-xs font-medium text-[var(--nb-secondary)] hover:bg-brand-500/10 hover:text-[var(--nb-focus)] transition-colors"
+                className="w-full min-h-[32px] flex items-center gap-2 px-2.5 py-1.5 text-left text-xs font-medium text-[var(--nb-secondary)] transition-colors"
                 style={{ width: '100%', justifyContent: 'flex-start' }}
-                icon={<FileText className="w-3.5 h-3.5 text-[var(--nb-secondary)]" />}
+                icon={<FileText className="w-3.5 h-3.5 text-[var(--nb-secondary)]" aria-hidden="true" />}
               >
                 New Note
               </PrismButton>
@@ -690,14 +713,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   setCreateMenuOpen(false);
                   onNewFolder();
                 }}
-                className="w-full flex items-center gap-2.5 px-3 py-1.5 text-left text-xs font-medium text-[var(--nb-secondary)] hover:bg-brand-500/10 hover:text-[var(--nb-focus)] transition-colors"
+                className="w-full min-h-[32px] flex items-center gap-2 px-2.5 py-1.5 text-left text-xs font-medium text-[var(--nb-secondary)] transition-colors"
                 style={{ width: '100%', justifyContent: 'flex-start' }}
-                icon={<FolderPlus className="w-3.5 h-3.5 text-[var(--nb-secondary)]" />}
+                icon={<FolderPlus className="w-3.5 h-3.5 text-[var(--nb-secondary)]" aria-hidden="true" />}
               >
                 New Folder
               </PrismButton>
-              </PrismGlass>
-            </div>
+            </div>,
+            document.body,
           )}
         </div>
       </div>

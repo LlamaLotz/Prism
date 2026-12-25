@@ -401,35 +401,46 @@ html .study-workspace .study-source-title:hover {
   position: relative;
   flex: 0 0 auto;
 }
-.study-research-menu-body {
-  position: absolute;
-  right: 0;
-  top: calc(100% + 4px);
-  z-index: 30;
+/* Portaled to document.body with viewport clamping so panel overflow never
+   clips the menu; one surface, no nested glass wrapper. */
+html .study-research-menu-body {
+  position: fixed;
+  z-index: 400;
   display: flex;
   flex-direction: column;
-  min-width: 180px;
-  max-width: calc(100vw - 40px);
-  padding: 5px;
+  min-width: 184px;
+  max-width: calc(100vw - 16px);
+  padding: 6px;
   background: var(--nb-overlay);
   border: 1px solid var(--nb-border);
-  border-radius: var(--nb-radius-sm);
+  border-radius: 10px;
   box-shadow: var(--nb-edge), var(--nb-shadow);
 }
-html .study-workspace .study-research-menu-body button {
+html .study-research-menu-body :is(button, .lg-button) {
   width: 100%;
   min-height: 32px;
-  padding: 7px 9px;
+  padding: 6px 10px;
+  gap: 8px;
   font-size: 12px;
   justify-content: flex-start;
   text-align: left;
   color: var(--nb-text);
   background: transparent;
   border: 0;
-  border-radius: calc(var(--nb-radius-sm) * 0.6);
+  border-radius: 6px;
 }
-html .study-workspace .study-research-menu-body button:hover:not(:disabled) {
+html .study-research-menu-body :is(button, .lg-button):hover:not(:disabled) {
   background: var(--nb-selection);
+  color: var(--nb-text);
+}
+html .study-research-menu-body :is(button, .lg-button):focus-visible {
+  outline: 2px solid var(--nb-focus);
+  outline-offset: -2px;
+  background: var(--nb-selection);
+  color: var(--nb-text);
+}
+html .study-research-menu-body :is(button, .lg-button):focus:not(:focus-visible) {
+  outline: none;
 }
 .study-source-badge {
   flex-shrink: 0;
@@ -642,36 +653,46 @@ html .study-menu > summary {
 }
 html .study-menu > summary:hover { color: var(--nb-text); background: var(--nb-selection); }
 .study-menu > summary::-webkit-details-marker { display: none; }
+html .study-menu > summary:focus-visible { outline: 2px solid var(--nb-focus); outline-offset: -2px; }
 html .study-menu-body {
-  position: absolute;
-  right: 0;
-  top: 100%;
-  z-index: 20;
+  position: fixed;
+  z-index: 400;
   display: flex;
   flex-direction: column;
-  min-width: 190px;
-  max-width: calc(100vw - 48px);
-  padding: 5px;
+  min-width: 184px;
+  max-width: calc(100vw - 16px);
+  padding: 6px;
   background: var(--nb-overlay);
   border: 1px solid var(--nb-border);
-  border-radius: var(--nb-radius-sm);
+  border-radius: 10px;
   box-shadow: var(--nb-edge), var(--nb-shadow);
 }
-html .study-menu-body > button {
+html .study-menu-body :is(button, .lg-button) {
   width: 100%;
   min-height: 32px;
-  padding: 7px 9px;
+  padding: 6px 10px;
+  gap: 8px;
   font-size: 12px !important;
   text-align: left;
   justify-content: flex-start;
   color: var(--nb-text);
   background: transparent !important;
   border: 0 !important;
-  border-radius: calc(var(--nb-radius-sm) * 0.6) !important;
+  border-radius: 6px !important;
   box-shadow: none !important;
 }
-html .study-menu-body > button:hover:not(:disabled) {
+html .study-menu-body :is(button, .lg-button):hover:not(:disabled) {
   background: var(--nb-selection) !important;
+  color: var(--nb-text);
+}
+html .study-menu-body :is(button, .lg-button):focus-visible {
+  outline: 2px solid var(--nb-focus);
+  outline-offset: -2px;
+  background: var(--nb-selection) !important;
+  color: var(--nb-text);
+}
+html .study-menu-body :is(button, .lg-button):focus:not(:focus-visible) {
+  outline: none;
 }
 
 /* State chip on a menu toggle row (e.g. Agent ON/OFF). The enabled value uses
@@ -687,8 +708,17 @@ html .study-menu-body > button:hover:not(:disabled) {
 .study-menu-state[data-on] {
   color: var(--nb-text);
 }
-html .study-menu-body > button[aria-pressed='true'] {
+html .study-menu-body :is(button, .lg-button)[aria-pressed='true'] {
   background: var(--nb-selection) !important;
+}
+.study-trace-actions {
+  flex-shrink: 0;
+  display: flex;
+  padding: 0 14px 6px;
+}
+.study-trace-actions button {
+  min-height: 30px;
+  font-size: 12px;
 }
 
 /* --- Material viewer ----------------------------------------------------- */
@@ -1183,11 +1213,14 @@ html .agent-history-toggle .lg-button {
 }
 html .agent-history-toggle .lg-button:hover { background: var(--nb-selection) !important; }
 .study-menu-body [data-glisse-control] .lg-button,
+.study-research-menu-body [data-glisse-control] .lg-button,
 .ai-search-menu [data-glisse-control] .lg-button {
   width: 100%;
-  height: 30px;
-  min-height: 0;
+  height: 32px !important;
+  min-height: 32px !important;
+  padding: 6px 10px !important;
   justify-content: flex-start;
+  border-radius: 6px !important;
   font-size: 12px;
 }
 .model-picker > span > [data-glisse-control] .lg-button,

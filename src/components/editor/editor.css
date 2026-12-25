@@ -506,6 +506,11 @@
   .editor-actions::-webkit-scrollbar {
     display: none;
   }
+  /* The scroll strip must not clip the open Tools menu; the editor container
+     still bounds the menu and the submenu placement keeps it inside. */
+  .editor-actions:has(.editor-tools-trigger[aria-expanded="true"]) {
+    overflow: visible;
+  }
 }
 @container editor (max-width: 420px) {
   /* Anchor to the full toolbar when a wrapped trigger is near the left edge. */
@@ -524,10 +529,12 @@
   }
 }
 .note-properties {
-  padding: 8px 16px;
+  margin: 8px 12px 0;
+  padding: 8px 12px;
   color: var(--nb-text);
   background: var(--nb-panel);
-  border-bottom: 1px solid var(--nb-hairline);
+  border: 1px solid var(--nb-border);
+  border-radius: 8px;
   max-height: 35vh;
   overflow: auto;
   flex-shrink: 0;
@@ -540,17 +547,21 @@
   min-height: var(--nb-control-min-height, 32px);
   display: inline-flex;
   align-items: center;
+  padding: 4px 2px;
+  border-radius: 8px;
+  color: var(--nb-text);
 }
 .note-properties-fields {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
   gap: 12px;
-  padding: 10px 0;
+  padding: 10px 0 4px;
 }
 .note-properties label {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
+  min-width: 0;
 }
 .note-properties input,
 .note-properties textarea,
@@ -560,19 +571,44 @@
   color: var(--nb-text);
   background: var(--nb-card);
   border: 1px solid var(--nb-border);
-  border-radius: 6px;
-  padding: 6px;
+  border-radius: 8px;
+  padding: 8px 10px;
   min-width: 0;
   min-height: var(--nb-control-min-height, 32px);
 }
-/* Properties fields are data inputs, never pills — even in glass/gloss where
-   generic text inputs become capsules. Textareas keep a small radius so the
-   resize handle and multi-line content don't clip inside a pill. */
-.theme-glass .note-properties input,
-.theme-gloss .note-properties input,
-.theme-glass .note-properties textarea,
-.theme-gloss .note-properties textarea {
-  border-radius: 6px !important;
+.note-properties input,
+.note-properties textarea {
+  width: 100%;
+}
+.note-properties textarea {
+  resize: vertical;
+  line-height: 1.45;
+}
+.note-properties button {
+  border-radius: 8px;
+  border: 1px solid var(--nb-border);
+  background: var(--nb-card);
+  color: var(--nb-text);
+  padding: 6px 10px;
+}
+/* Properties fields and controls are crisp rounded squares (8px), never
+   pills — the theme pill overrides exclude `.note-properties *` and these
+   explicit rules also outrank Industrial's zero-radius reset. */
+html .theme-industrial .note-properties,
+html .theme-gloss .note-properties {
+  border-radius: 8px !important;
+}
+html .theme-industrial .note-properties :is(input, textarea, button, summary),
+html .theme-gloss .note-properties :is(input, textarea, button, summary) {
+  border-radius: 8px !important;
+}
+.note-properties :is(input, textarea, button, summary):focus-visible {
+  outline: 2px solid var(--nb-focus);
+  outline-offset: 2px;
+}
+.note-properties input:focus-visible,
+.note-properties textarea:focus-visible {
+  border-color: var(--nb-focus);
 }
 @container properties (max-width: 520px) {
   .note-properties-fields {
@@ -581,7 +617,8 @@
 }
 @container properties (max-width: 360px) {
   .note-properties {
-    padding: 8px 12px;
+    margin: 8px 8px 0;
+    padding: 8px 10px;
   }
   .note-properties-fields {
     grid-template-columns: minmax(0, 1fr);
@@ -1328,15 +1365,15 @@ html body .pdf-reader .pdf-find-submit:focus-visible {
   top: calc(100% + 6px);
   right: 0;
   z-index: 80;
-  min-width: 210px;
+  min-width: 184px;
   max-width: min(280px, calc(100vw - 24px));
   max-height: min(70vh, 420px);
   overflow: auto;
-  padding: 4px;
+  padding: 6px;
   background: var(--nb-overlay);
   color: var(--nb-text);
   border: 1px solid var(--nb-border);
-  border-radius: var(--nb-radius-sm);
+  border-radius: 10px;
   box-shadow: var(--nb-shadow), var(--nb-edge);
 }
 .pdf-menu-surface.pdf-context-menu {
@@ -1344,7 +1381,8 @@ html body .pdf-reader .pdf-find-submit:focus-visible {
   top: auto;
   right: auto;
   z-index: 120;
-  min-width: 190px;
+  min-width: 184px;
+  border-radius: 10px;
 }
 .pdf-menu-item {
   min-height: 32px;
@@ -1390,38 +1428,53 @@ html body .pdf-reader .pdf-find-submit:focus-visible {
   flex: 0 0 auto;
 }
 
-/* Menu items keep flat menu geometry despite the PDF-wide button treatment. */
-html body .pdf-reader .pdf-menu-surface .pdf-menu-item {
+/* Menu items keep flat menu geometry despite the PDF-wide button treatment.
+   The context menu is portaled to document.body, so it is matched without a
+   `.pdf-reader` ancestor. */
+html body .pdf-reader .pdf-menu-surface .pdf-menu-item,
+html body .pdf-menu-surface.pdf-context-menu .pdf-menu-item {
   width: 100%;
+  min-height: 32px;
+  gap: 8px;
+  padding: 6px 10px;
+  justify-content: flex-start;
+  text-align: left;
   color: var(--nb-text) !important;
   background: transparent !important;
   border-color: transparent !important;
-  border-radius: calc(var(--nb-radius-sm) * 0.6) !important;
+  border-radius: 6px !important;
   box-shadow: none !important;
 }
-html body .pdf-reader .pdf-menu-surface .pdf-menu-item:hover:not(:disabled) {
+html body .pdf-reader .pdf-menu-surface .pdf-menu-item:hover:not(:disabled),
+html body .pdf-menu-surface.pdf-context-menu .pdf-menu-item:hover:not(:disabled) {
   color: var(--nb-text) !important;
   background: var(--nb-hover-bg, var(--nb-selection)) !important;
   border-color: transparent !important;
 }
-html body .pdf-reader .pdf-menu-surface .pdf-menu-item[aria-pressed="true"] {
+html body .pdf-reader .pdf-menu-surface .pdf-menu-item[aria-pressed="true"],
+html body .pdf-menu-surface.pdf-context-menu .pdf-menu-item[aria-pressed="true"] {
   color: var(--nb-selected-ink) !important;
   background: var(--nb-selected-bg) !important;
   border-color: var(--nb-selected-border) !important;
 }
-html body .pdf-reader .pdf-menu-surface .pdf-menu-item:focus-visible {
+html body .pdf-reader .pdf-menu-surface .pdf-menu-item:focus-visible,
+html body .pdf-menu-surface.pdf-context-menu .pdf-menu-item:focus-visible {
   outline: 2px solid var(--nb-focus);
   outline-offset: -2px;
+  background: var(--nb-hover-bg, var(--nb-selection)) !important;
 }
-html body .pdf-reader .pdf-menu-surface .pdf-menu-item:disabled {
+html body .pdf-reader .pdf-menu-surface .pdf-menu-item:disabled,
+html body .pdf-menu-surface.pdf-context-menu .pdf-menu-item:disabled {
   color: var(--nb-secondary) !important;
   opacity: 0.7;
   cursor: not-allowed;
 }
-html body .pdf-reader .pdf-menu-surface .pdf-menu-item.is-danger {
+html body .pdf-reader .pdf-menu-surface .pdf-menu-item.is-danger,
+html body .pdf-menu-surface.pdf-context-menu .pdf-menu-item.is-danger {
   color: #f87171 !important;
 }
-html.mode-light body .pdf-reader .pdf-menu-surface .pdf-menu-item.is-danger {
+html.mode-light body .pdf-reader .pdf-menu-surface .pdf-menu-item.is-danger,
+html.mode-light body .pdf-menu-surface.pdf-context-menu .pdf-menu-item.is-danger {
   color: #b3261e !important;
 }
 
@@ -1960,11 +2013,24 @@ html body .pdf-reader .pdf-save-group .pdf-save-button[data-state="failed"]:hove
 
 .editor-tools-host { display: contents; }
 .editor-menu-tree {
+  display: flex;
+  flex-direction: column;
   min-width: 224px;
   max-width: min(280px, calc(100vw - 24px));
   max-height: min(70dvh, 420px);
   overflow: visible;
   padding: 6px;
+}
+/* The top-level rows live in their own scroll pane so a tall Tools menu
+   scrolls cleanly without clipping the flyout submenu beside it. */
+.editor-menu-scroll {
+  display: flex;
+  flex-direction: column;
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .editor-menu-group { position: relative; }
 .editor-menu-tree .editor-menu-item,
@@ -1987,18 +2053,38 @@ html body .pdf-reader .pdf-save-group .pdf-save-button[data-state="failed"]:hove
   color: var(--nb-text) !important;
 }
 .editor-submenu {
-  top: -6px;
-  right: calc(100% + 6px);
+  top: 0;
+  left: auto;
+  right: auto;
   min-width: 210px;
   max-width: min(280px, calc(100vw - 24px));
-  max-height: none;
-  overflow: visible;
+  max-height: min(70dvh, 420px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 6px;
   z-index: 80;
 }
+.editor-submenu[data-side="left"] {
+  right: calc(100% + 6px);
+}
+.editor-submenu[data-side="right"] {
+  left: calc(100% + 6px);
+}
+.editor-submenu[data-side="inline"] {
+  position: static;
+  min-width: 0;
+  max-width: none;
+  max-height: none;
+  margin: 2px 0 4px 10px;
+  padding: 4px;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  overflow: visible;
+}
 /* The toolbar's generic button chrome must not paint every menu row. */
 .editor-actions .editor-menu :is(.editor-menu-item) {
-  min-height: 30px;
+  min-height: 32px;
   padding: 6px 10px;
   border: 0 !important;
   border-radius: 6px !important;
@@ -2008,12 +2094,11 @@ html body .pdf-reader .pdf-save-group .pdf-save-button[data-state="failed"]:hove
   font-size: 12px;
   font-weight: 500;
 }
-.editor-actions .editor-menu :is(.editor-menu-item:hover:not(:disabled), .editor-menu-item:focus-visible) {
+.editor-actions .editor-menu :is(.editor-menu-item:hover:not(:disabled)) {
   background: var(--nb-selection) !important;
   border: 0 !important;
   box-shadow: none !important;
   color: var(--nb-text) !important;
-  outline: none !important;
 }
 .editor-actions .editor-menu .editor-menu-item:disabled {
   color: var(--nb-secondary) !important;
@@ -2023,23 +2108,8 @@ html body .pdf-reader .pdf-save-group .pdf-save-button[data-state="failed"]:hove
 .editor-actions .editor-menu .editor-menu-item:focus-visible {
   outline: 2px solid var(--nb-focus) !important;
   outline-offset: -2px;
-}
-
-@media (max-width: 900px) {
-  /* Narrow windows cannot fit a side flyout without crossing the sidebar.
-     Expand the submenu inline and let the root Tools menu own the scroll. */
-  .editor-menu-tree { overflow-y: auto; }
-  .editor-submenu {
-    position: static;
-    right: auto;
-    top: auto;
-    min-width: 0;
-    max-width: none;
-    max-height: none;
-    margin: 2px 0 4px 10px;
-    padding: 2px;
-    border: 0;
-    background: transparent;
-    box-shadow: none;
-  }
+  background: var(--nb-selection) !important;
+  border: 0 !important;
+  box-shadow: none !important;
+  color: var(--nb-text) !important;
 }

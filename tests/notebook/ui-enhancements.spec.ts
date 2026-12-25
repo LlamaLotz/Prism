@@ -15,7 +15,7 @@ test('agent-off prompt preserves text, cancels, and supports chat override', asy
   await expect(page.getByRole('button',{name:'Agent OFF'})).toBeVisible();
   expect(await page.evaluate(()=>(window as any).fixtureCalls.filter((c:any)=>c.command==='agent_call_tool').length)).toBe(0);
 });
-test('AISidebar Web toggle grants the web_search tool', async ({page}) => {
+test('Assistant Web toggle grants the web_search tool', async ({page}) => {
   await page.goto('/tests/notebook/runtime-harness.html?noapproval&agent&webTool');
   await page.getByRole('button',{name:'Web search',exact:true}).click();
   const input=page.getByLabel('Message',{exact:true});
@@ -27,7 +27,7 @@ test('AISidebar Web toggle grants the web_search tool', async ({page}) => {
   expect(webCall.args.request.readOnly).toBe(true);
   expect(calls.some((c:any)=>c.command==='web_search')).toBe(false);
 });
-test('AISidebar Web off in Agent mode excludes web_search from the prompt', async ({page}) => {
+test('Assistant Web off in Agent mode excludes web_search from the prompt', async ({page}) => {
   await page.goto('/tests/notebook/runtime-harness.html?noapproval&agent&webTool');
   await page.getByRole('button',{name:'Agent OFF'}).click();
   const input=page.getByLabel('Message',{exact:true});
