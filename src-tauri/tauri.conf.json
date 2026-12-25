@@ -45,11 +45,27 @@
         "headerImage": "windows/installer-header.bmp",
         "sidebarImage": "windows/installer-sidebar.bmp",
         "uninstallerHeaderImage": "windows/installer-header.bmp"
+      },
+      "wix": {
+        "bannerPath": "windows/wix-banner.bmp",
+        "dialogImagePath": "windows/wix-dialog.bmp"
       }
     },
     "macOS": {
       "dmg": {
-        "background": "windows/dmg-background.png"
+        "background": "windows/dmg-background.png",
+        "windowSize": {
+          "width": 660,
+          "height": 400
+        },
+        "appPosition": {
+          "x": 180,
+          "y": 225
+        },
+        "applicationFolderPosition": {
+          "x": 480,
+          "y": 225
+        }
       }
     },
     "icon": [

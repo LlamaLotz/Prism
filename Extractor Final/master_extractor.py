@@ -817,6 +817,37 @@ from pypdf import PdfReader, PdfWriter
 # Crawl4AI Import
 from crawl4ai import AsyncWebCrawler, CrawlerRunConfig, CacheMode
 
+# Optional across Crawl4AI releases: pruning and fit_markdown are preferred
+# when present, while the crawler still works on older builds that only
+# return raw_markdown.
+try:
+    from crawl4ai import DefaultMarkdownGenerator
+except ImportError:
+    try:
+        from crawl4ai.markdown_generation_strategy import DefaultMarkdownGenerator
+    except ImportError:
+        DefaultMarkdownGenerator = None
+
+try:
+    from crawl4ai.content_filter_strategy import PruningContentFilter
+except ImportError:
+    try:
+        from crawl4ai import PruningContentFilter
+    except ImportError:
+        PruningContentFilter = None
+
+# Site chrome that Crawl4AI should drop before Markdown generation.  The tag
+# list covers generic page furniture; the selector list targets Wikipedia's
+# Vector/legacy interface plus infoboxes, navboxes, citations and print-only
+# elements.
+WEB_CHROME_TAGS = ["nav", "footer", "aside", "header", "script", "style", "noscript"]
+WEB_CHROME_SELECTOR = (
+    ".mw-editsection, .navbox, .vertical-navbox, .infobox, .reference, "
+    ".reflist, .hatnote, .toc, #toc, .catlinks, .sistersitebox, "
+    ".mw-jump-link, .vector-header, .vector-column-start, .vector-column-end, "
+    ".vector-page-toolbar, #mw-navigation, #p-lang-btn, .printfooter, .noprint"
+)
+
 # ==========================================
 # 1. SETUP BASE PATHS & ENGINE LOADERS
 # ==========================================
@@ -1245,14 +1276,82 @@ def sanitize_filename(name: str) -> str:
     return name
 
 
+_WIKI_UI_LINES = {
+    "jump to content",
+    "main menu",
+    "toggle the table of contents",
+    "from wikipedia, the free encyclopedia",
+}
+_WIKI_TRAILING_SECTIONS = {
+    "references",
+    "external links",
+    "categories",
+    "navbox",
+    "navboxes",
+    "navigation boxes",
+}
+_WIKI_SIGNALS = (
+    "from wikipedia, the free encyclopedia",
+    "wikipedia.org",
+    "jump to content",
+    "toggle the table of contents",
+    "mw-parser-output",
+    "vector-header",
+)
+_HEADING_RE = re.compile(r"^\s{0,3}(#{2,6})\s+(.*?)\s*#*\s*$")
+_EDIT_TOKEN_RE = re.compile(
+    r"[ \t]*(?:\[\[\s*(?:edit|edit source)\s*\]\]|\[\s*(?:edit|edit source)\s*\])"
+    r"(?:\([^()\s]*(?:\([^()\s]*\)[^()\s]*)*\))?[ \t]*",
+    re.IGNORECASE,
+)
+_CITATION_RE = re.compile(r"[ \t]*\[\d{1,4}\](?![(:])")
+_NAVBOX_MARKER_RE = re.compile(
+    r"^\s*(?:v\s*[·•|]?\s*t\s*[·•|]?\s*e|Navbox)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _markdown_plain_line(line: str) -> str:
+    """Reduce a Markdown line to its visible label for UI-chrome matching."""
+    text = re.sub(r"<[^>]+>", " ", line)
+    text = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text)
+    text = re.sub(
+        r"\[\[([^\]|]+)(?:\|([^\]]+))?\]\]",
+        lambda match: match.group(2) or match.group(1),
+        text,
+    )
+    text = re.sub(r"^#{1,6}\s*", "", text.strip())
+    text = re.sub(r"[*_`~]+", "", text)
+    text = text.replace("&nbsp;", " ")
+    text = re.sub(r"\s+", " ", text).strip().strip(".:").casefold()
+    return text
+
+
+def _wiki_heading_title(line: str) -> str | None:
+    """Return a normalized Markdown heading title, or None if not a heading."""
+    match = _HEADING_RE.match(line)
+    if not match:
+        return None
+    title = _markdown_plain_line(match.group(2))
+    return title or None
+
+
 def sanitize_web_markdown(content: str) -> str:
-    """Mirror Rust web link hygiene for Crawl4AI Markdown.
+    """Mirror Rust web link hygiene and scrub web-page chrome from Crawl4AI Markdown.
 
     Crawl4AI can preserve Wikipedia-style citation anchors as
     ``[[label]](url)``. Obsidian would read those as broken wikilinks, so
     rewrite them to plain citation text (``[label]``) or an ordinary Markdown
     link (``[label](url)``). URLs using scripting/data schemes are rejected
     and reduced to citation text. Ordinary Markdown links are left untouched.
+
+    The cleanup then removes leftover Wikipedia interface text ("Jump to
+    content", "Main menu", "Toggle the table of contents", "From Wikipedia,
+    the free encyclopedia"), edit links, plain citation brackets such as
+    ``[1]``, and - when the page came from Wikipedia - trailing References /
+    External links / Categories / navbox sections. Fenced code blocks and
+    ordinary Markdown links are preserved.
     """
     if not content:
         return content
@@ -1275,11 +1374,98 @@ def sanitize_web_markdown(content: str) -> str:
             return citation
         return f"{citation}({url})"
 
-    return re.sub(
+    content = re.sub(
         r"\[\[([^\[\]\n]*?)\]\]\(((?:[^()\s]|\([^()\s]*\))+)\)",
         _replace_citation,
         content,
     )
+
+    # UI/tail detection runs before UI lines are stripped: only Wikipedia-ish
+    # pages (UI markers, wikipedia.org links, or section [edit] tokens) get
+    # their trailing footer sections (References, External links, ...) pruned.
+    lowered = content.casefold()
+    has_wiki_signal = any(signal in lowered for signal in _WIKI_SIGNALS)
+    found_edit_token = False
+
+    cleaned_lines: list[str] = []
+    in_code_fence = False
+    for raw_line in content.splitlines():
+        stripped_left = raw_line.lstrip()
+        if stripped_left.startswith("```") or stripped_left.startswith("~~~"):
+            in_code_fence = not in_code_fence
+            cleaned_lines.append(raw_line.rstrip())
+            continue
+        if in_code_fence:
+            cleaned_lines.append(raw_line.rstrip())
+            continue
+
+        indent_match = re.match(r"[ \t]*", raw_line)
+        indent = indent_match.group(0) if indent_match else ""
+        body = raw_line[len(indent):]
+        original_body = body
+        if _EDIT_TOKEN_RE.search(body):
+            found_edit_token = True
+
+        body = _EDIT_TOKEN_RE.sub(" ", body)
+        body = _CITATION_RE.sub("", body)
+        if body != original_body:
+            body = re.sub(r"[ \t]{2,}", " ", body).strip()
+        else:
+            body = body.rstrip()
+
+        plain_line = _markdown_plain_line(body)
+        if plain_line in _WIKI_UI_LINES or plain_line.startswith(
+            "from wikipedia, the free encyclopedia"
+        ):
+            continue
+        if raw_line.strip() and (
+            not body or re.fullmatch(r"(?:#{1,6}|[-*+])", body.strip())
+        ):
+            # Drop lines that were nothing but UI tokens/edit links.
+            continue
+        cleaned_lines.append((indent + body).rstrip() if body else "")
+
+    is_wikipedia = has_wiki_signal or found_edit_token
+    if is_wikipedia:
+        # Find trailing footer sections (References, External links,
+        # Categories, navboxes) while respecting heading levels so nested
+        # subheadings inside a footer section are removed with their parent.
+        headings: list[tuple[int, int, str]] = []
+        for index, line in enumerate(cleaned_lines):
+            title = _wiki_heading_title(line)
+            if title is None:
+                continue
+            match = _HEADING_RE.match(line)
+            level = len(match.group(1)) if match else 2
+            headings.append((index, level, title))
+        if headings:
+            levels = {level for _, level, _ in headings}
+            # Wikipedia keeps the page title as H1 and sections as H2; fall
+            # back to the shallowest heading level when there is no H2.
+            section_level = 2 if 2 in levels else min(levels)
+            last_body_index: int | None = None
+            for index, level, title in headings:
+                if level == section_level and title not in _WIKI_TRAILING_SECTIONS:
+                    last_body_index = index
+            cut_index = len(cleaned_lines)
+            for index, level, title in headings:
+                if (
+                    level >= section_level
+                    and title in _WIKI_TRAILING_SECTIONS
+                    and (last_body_index is None or index > last_body_index)
+                ):
+                    cut_index = index
+                    break
+            if cut_index < len(cleaned_lines):
+                cleaned_lines = cleaned_lines[:cut_index]
+        cleaned_lines = [
+            line for line in cleaned_lines if not _NAVBOX_MARKER_RE.match(line)
+        ]
+
+    text = "\n".join(cleaned_lines)
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
 
 
 def clean_vtt_text(vtt_text: str) -> str:
@@ -1407,6 +1593,88 @@ def _install_playwright_chromium():
         )
 
 
+def _build_crawl4ai_run_config():
+    """Configure Crawl4AI to strip page chrome and prune boilerplate.
+
+    Older Crawl4AI releases may not accept every modern keyword or expose the
+    pruning generator; unsupported fields are dropped instead of breaking the
+    crawl, and extraction falls back to raw Markdown.
+    """
+    kwargs = {
+        "cache_mode": CacheMode.BYPASS,
+        "word_count_threshold": 10,
+        "remove_overlay_elements": True,
+        "excluded_tags": list(WEB_CHROME_TAGS),
+        "excluded_selector": WEB_CHROME_SELECTOR,
+    }
+    if PruningContentFilter is not None and DefaultMarkdownGenerator is not None:
+        try:
+            try:
+                content_filter = PruningContentFilter(
+                    threshold=0.45,
+                    threshold_type="fixed",
+                    min_word_threshold=5,
+                )
+            except TypeError:
+                # Older PruningContentFilter builds only accept the threshold.
+                content_filter = PruningContentFilter(threshold=0.45)
+            kwargs["markdown_generator"] = DefaultMarkdownGenerator(
+                content_filter=content_filter
+            )
+        except Exception as exc:
+            print(f"WARNING: Crawl4AI content pruning unavailable: {exc}")
+
+    # Keep only keywords this installed Crawl4AI version understands.
+    try:
+        import inspect
+
+        parameters = inspect.signature(CrawlerRunConfig).parameters
+        accepts_kwargs = any(
+            parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters.values()
+        )
+        if not accepts_kwargs:
+            unsupported = [key for key in kwargs if key not in parameters]
+            for key in unsupported:
+                kwargs.pop(key)
+            if unsupported:
+                print(
+                    "WARNING: Crawl4AI build does not support config fields: "
+                    + ", ".join(unsupported)
+                )
+    except (TypeError, ValueError):
+        pass
+
+    try:
+        return CrawlerRunConfig(**kwargs)
+    except TypeError as exc:
+        print(f"WARNING: Crawl4AI config fallback after TypeError: {exc}")
+        for key in ("markdown_generator", "excluded_selector", "excluded_tags"):
+            kwargs.pop(key, None)
+        return CrawlerRunConfig(**kwargs)
+
+
+def _extract_crawl4ai_markdown(result) -> str:
+    """Prefer pruned fit_markdown when available, falling back to raw_markdown."""
+    fallbacks: list[str] = []
+    for source in (
+        getattr(result, "markdown", None),
+        getattr(result, "markdown_v2", None),
+        result,
+    ):
+        if source is None:
+            continue
+        fit_markdown = getattr(source, "fit_markdown", None)
+        if isinstance(fit_markdown, str) and fit_markdown.strip():
+            return fit_markdown
+        raw_markdown = getattr(source, "raw_markdown", None)
+        if isinstance(raw_markdown, str) and raw_markdown.strip():
+            fallbacks.append(raw_markdown)
+        if isinstance(source, str) and source.strip():
+            fallbacks.append(source)
+    return fallbacks[0] if fallbacks else ""
+
+
 def process_web_url(url: str, item_raw_folder: Path, main_extractions_folder: Path) -> bool:
     """Crawls a web page using Crawl4AI and converts it to clean markdown."""
     print(f"Web URL detected. Routing to Crawl4AI pipeline: {url}")
@@ -1414,17 +1682,14 @@ def process_web_url(url: str, item_raw_folder: Path, main_extractions_folder: Pa
     import asyncio
 
     async def crawl():
-        config = CrawlerRunConfig(
-            cache_mode=CacheMode.BYPASS,
-            word_count_threshold=10,
-            remove_overlay_elements=True,
-        )
+        config = _build_crawl4ai_run_config()
         async with AsyncWebCrawler() as crawler:
             result = await crawler.arun(url=url, config=config)
             if not result.success:
                 raise ValueError(f"Crawl failed: {result.error_message}")
-            page_title = result.metadata.get("title", "Web Page")
-            return result.markdown, page_title
+            metadata = getattr(result, "metadata", None) or {}
+            page_title = metadata.get("title") or "Web Page"
+            return _extract_crawl4ai_markdown(result), page_title
 
     try:
         with tqdm(total=1, desc="[Crawl4AI Web Scraping]", leave=False) as pbar:
