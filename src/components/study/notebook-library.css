@@ -554,6 +554,302 @@ html .study-workspace .notebook-add-card[data-selected='true'] { outline: 2px so
 }
 
 
+/* ==========================================================================
+   Books — default 3D PerspectiveBook shelf
+   --------------------------------------------------------------------------
+   Each notebook is a tactile hardcover (PerspectiveBook) sitting in a
+   responsive bookshelf grid. The options menu stays a sibling of the 3D body
+   so it is never rotated, clipped or colliding with the title.
+   ========================================================================== */
+.notebook-covers--books {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(160px, 100%), 1fr));
+  align-items: end;
+  align-content: start;
+  gap: clamp(26px, 3.2vw, 44px) clamp(16px, 2.4vw, 30px);
+  flex: none;
+  min-height: 0;
+  padding: 18px 8px 18px;
+  perspective: none;
+  touch-action: pan-y;
+  isolation: isolate;
+}
+
+html .study-workspace .notebook-covers--books .notebook-cover {
+  position: relative;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  width: 100%;
+  height: auto;
+  padding: 8px 4px 10px;
+  overflow: visible;
+  border: 0;
+  border-radius: 0 !important;
+  background: transparent;
+  box-shadow: none !important;
+  transition: none;
+}
+html .study-workspace .notebook-covers--books .notebook-cover:hover {
+  border-color: transparent;
+}
+html .study-workspace .notebook-covers--books .notebook-cover[data-selected='true'] {
+  outline: none;
+  border-color: transparent;
+}
+html .study-workspace .notebook-covers--books .notebook-cover[data-selected='true'] .perspective-book {
+  outline: 2px solid var(--nb-focus);
+  outline-offset: 5px;
+}
+
+html .study-workspace .notebook-covers--books .notebook-book {
+  width: min(100%, 186px);
+  height: auto;
+  aspect-ratio: 3 / 4.15;
+  margin: 0 auto;
+}
+
+/* Overlay open affordance keeps the interactive button out of the 3D body. */
+html .study-workspace .notebook-covers--books .notebook-cover__open--overlay {
+  position: absolute;
+  inset: 8px 4px 10px;
+  z-index: 2;
+  display: block;
+  width: auto;
+  height: auto;
+  padding: 0;
+  color: transparent;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  cursor: pointer;
+}
+/* The overlay is an invisible hit target: hovering/focusing the slot must
+   never paint the global study-button selection tint over the hardcover. */
+html .study-workspace .notebook-covers--books .notebook-cover__open--overlay:hover,
+html .study-workspace .notebook-covers--books .notebook-cover__open--overlay:active,
+html .study-workspace .notebook-covers--books .notebook-cover__open--overlay:focus {
+  color: transparent !important;
+  background: transparent !important;
+  border-color: transparent !important;
+}
+html .study-workspace .notebook-covers--books .notebook-cover__open--overlay:focus-visible {
+  outline: 2px solid var(--nb-focus);
+  outline-offset: 3px;
+}
+
+/* Hovering/focusing the slot tilts the book even though the overlay button
+   sits over the PerspectiveBook element. */
+@media (hover: hover) and (pointer: fine) {
+  html .study-workspace .notebook-covers--books .notebook-cover:hover .perspective-book__body,
+  html .study-workspace .notebook-covers--books .notebook-cover:focus-within .perspective-book__body {
+    transform: rotateY(-20deg) translateX(2px);
+  }
+  html .study-workspace .notebook-covers--books .notebook-cover:hover .perspective-book__sheen,
+  html .study-workspace .notebook-covers--books .notebook-cover:focus-within .perspective-book__sheen {
+    opacity: 1;
+  }
+}
+
+/* Legibility scrim on non-photo covers (photo covers already carry their own
+   darker scrim in perspective-book.css). */
+html .study-workspace .notebook-covers--books .notebook-book:not([data-cover='image']) .perspective-book__content {
+  background-image: linear-gradient(
+    to top,
+    rgb(0 0 0 / 0.55),
+    rgb(0 0 0 / 0.14) 60%,
+    rgb(0 0 0 / 0.06)
+  );
+}
+
+/* Book face content: emblem, edition number, title and counts. */
+html .study-workspace .notebook-covers--books .notebook-cover__art {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  overflow: visible;
+  color: #ffffff;
+  background: transparent;
+  background-image: none;
+  border: 1px solid rgb(255 255 255 / 0.55);
+  border-radius: 0;
+  box-shadow: none;
+}
+html .study-workspace .notebook-covers--books .notebook-cover__art[data-cover='black'],
+html .study-workspace .notebook-covers--books .notebook-cover__art[data-cover='grey'],
+html .study-workspace .notebook-covers--books .notebook-cover__art[data-cover='image'] {
+  background: transparent;
+  color: #ffffff;
+}
+html.theme-gloss .study-workspace .notebook-covers--books .notebook-cover__art {
+  border-radius: 9999px !important;
+  background-color: rgb(255 255 255 / 0.12);
+}
+
+html .study-workspace .notebook-covers--books .notebook-cover__number {
+  position: absolute;
+  top: 16px;
+  left: 56px;
+  right: auto;
+  bottom: auto;
+  z-index: 5;
+  padding: 0;
+  font-size: 12px;
+  line-height: 1;
+  letter-spacing: 0.12em;
+  color: #ffffff;
+  background: transparent;
+  text-shadow: none;
+}
+html.theme-industrial .study-workspace .notebook-covers--books .notebook-cover__number {
+  font-family: var(--font-accent);
+  font-size: 13px;
+  letter-spacing: 0.08em;
+  font-synthesis-weight: none;
+}
+html.theme-gloss .study-workspace .notebook-covers--books .notebook-cover__number {
+  font-family: var(--font-heading);
+  font-size: 12px;
+  font-weight: 600;
+  font-synthesis-weight: none;
+}
+
+html .study-workspace .notebook-covers--books .notebook-cover__caption {
+  position: relative;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+  margin-top: auto;
+  padding: 0;
+  text-align: left;
+  color: #ffffff;
+  background: transparent;
+  background-image: none;
+  pointer-events: none;
+}
+html .study-workspace .notebook-covers--books .notebook-cover__caption strong {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.24;
+  color: #ffffff;
+  overflow-wrap: anywhere;
+}
+html .study-workspace .notebook-covers--books .notebook-cover__caption small {
+  font-size: 10.5px;
+  line-height: 1.35;
+  color: #eef2f8;
+  letter-spacing: 0.01em;
+}
+html.theme-industrial .study-workspace .notebook-covers--books .notebook-cover__caption small {
+  font-family: var(--font-sans);
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+/* Options menu anchored to the slot's top-right, outside the 3D transform. */
+html .study-workspace .notebook-covers--books .notebook-cover__menu {
+  position: absolute;
+  top: 10px;
+  right: 6px;
+  bottom: auto;
+  z-index: 8;
+}
+html .study-workspace .notebook-covers--books .notebook-cover__menu summary {
+  background: var(--nb-overlay);
+  box-shadow: none;
+}
+
+/* Dashed hardcover silhouette at the end of the shelf. */
+html .study-workspace .notebook-covers--books .notebook-add-card {
+  position: relative;
+  justify-self: center;
+  align-self: end;
+  width: min(100%, 186px);
+  height: auto;
+  min-height: 0;
+  aspect-ratio: 3 / 4.15;
+  margin: 8px 0 10px;
+  padding: 16px 12px;
+  gap: 10px;
+  color: var(--nb-text);
+  background: var(--nb-panel);
+  border: 2px dashed var(--nb-border);
+  border-radius: 0;
+  box-shadow: none;
+  transition: none;
+}
+html .study-workspace .notebook-covers--books .notebook-add-card:hover:not(:disabled) {
+  border-color: var(--nb-focus);
+  background: var(--nb-selection);
+}
+html.theme-gloss .study-workspace .notebook-covers--books .notebook-add-card {
+  border-radius: 2px 10px 10px 2px !important;
+  background-color: color-mix(in srgb, var(--nb-panel) 82%, transparent);
+  background-image: var(--nb-sheen);
+}
+html.theme-gloss .study-workspace .notebook-covers--books .notebook-add-card:hover:not(:disabled) {
+  background-color: var(--nb-selection);
+}
+html .study-workspace .notebook-covers--books .notebook-add-card[data-selected='true'] {
+  outline: 2px solid var(--nb-focus);
+  outline-offset: 4px;
+}
+html .study-workspace .notebook-covers--books .notebook-add-card span {
+  font-size: 11px;
+  color: var(--nb-secondary);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html .study-workspace .notebook-covers--books .notebook-cover:hover .perspective-book__body,
+  html .study-workspace .notebook-covers--books .notebook-cover:focus-within .perspective-book__body {
+    transform: rotateY(0deg) translateX(0) !important;
+  }
+}
+
+@container (max-width: 520px) {
+  .notebook-covers--books {
+    grid-template-columns: repeat(auto-fill, minmax(min(132px, 100%), 1fr));
+    gap: 26px 12px;
+    padding: 12px 2px;
+  }
+  html .study-workspace .notebook-covers--books .notebook-cover__caption strong {
+    font-size: 12px;
+  }
+  html .study-workspace .notebook-covers--books .notebook-cover__art {
+    width: 28px;
+    height: 28px;
+  }
+  html .study-workspace .notebook-covers--books .notebook-cover__number {
+    top: 13px;
+    left: 46px;
+  }
+  html .study-workspace .notebook-covers--books .notebook-book {
+    aspect-ratio: 3 / 4.3;
+  }
+  html .study-workspace .notebook-covers--books .notebook-add-card {
+    aspect-ratio: 3 / 4.3;
+    padding: 10px 8px;
+    gap: 6px;
+  }
+  html .study-workspace .notebook-covers--books .notebook-add-card span {
+    display: none;
+  }
+}
+
 /* Glisse owns the field ring. The inner native input must not draw a second
    border/background from the study-workspace field skin. */
 html .study-workspace .notebook-library .notebook-search .lg-input input {

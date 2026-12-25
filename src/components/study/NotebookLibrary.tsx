@@ -3,7 +3,19 @@ import { ArrowLeft, ArrowRight, BookOpen, Grid2X2, Layers, Plus, Search, MoreHor
 import type { Artifact, Collection } from '../../services/study';
 import { PrismButton, PrismSearchField, PrismToolbar } from '../glisse';
 import { StudyMenu } from './StudyMenu';
+import { PerspectiveBook, type PerspectiveBookCoverStyle } from './PerspectiveBook';
 import './notebook-library.css';
+
+type LibraryMode = 'books' | 'cards' | 'grid';
+
+const readMode = (storageKey: string): LibraryMode => {
+  try {
+    const stored = localStorage.getItem(storageKey);
+    return stored === 'books' || stored === 'cards' || stored === 'grid' ? stored : 'books';
+  } catch {
+    return 'books';
+  }
+};
 
 async function imageCover(file: File): Promise<string> {
   if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type) || file.size > 10 * 1024 * 1024) throw new Error('Choose a PNG, JPEG, or WebP image under 10 MB.');
@@ -28,12 +40,13 @@ export function NotebookLibrary({ vaultPath, notebooks, materials, onOpen, onCre
   const industrial = appearance.includes('theme-industrial');
   const gloss = appearance.includes('theme-gloss');
   const archetype = industrial ? 'industrial' : 'gloss';
-  const key = `prism.notebook.library:${vaultPath}:${archetype}`;
+  const key = `prism.notebook.library.v2:${vaultPath}:${archetype}`;
   const [coverFor, setCoverFor] = useState<Collection | null>(null);
   const [coverError, setCoverError] = useState('');
   const [savingCover, setSavingCover] = useState(false);
   const coverDialog = useRef<HTMLDialogElement>(null);
   const returnFocus = useRef<HTMLElement | null>(null);
+  const track = useRef<HTMLDivElement>(null);
   const restoreFocus = () => requestAnimationFrame(() => {
     const target = returnFocus.current;
     if (target?.isConnected && target.getClientRects().length) target.focus();
@@ -47,10 +60,9 @@ export function NotebookLibrary({ vaultPath, notebooks, materials, onOpen, onCre
   const saveCover = async (value: string | File) => { if (!coverFor || savingCover) return; setSavingCover(true); setCoverError(''); try { await onCover(coverFor, typeof value === 'string' ? value : await imageCover(value)); setCoverFor(null); } catch (e) { setCoverError(String(e)); } finally { setSavingCover(false); } };
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState('');
-  const [mode, setMode] = useState('cards');
+  const [mode, setMode] = useState<LibraryMode>(() => readMode(key));
   const drag = useRef<{ x: number; y: number; moved: boolean } | null>(null);
-  const track = useRef<HTMLDivElement>(null);
-  useEffect(() => { try { setMode(localStorage.getItem(key) || 'cards'); } catch { setMode('cards'); } }, [key]);
+  useEffect(() => { setMode(readMode(key)); }, [key]);
   const rows = notebooks.filter(n => n.title.toLocaleLowerCase().includes(query.toLocaleLowerCase()));
   const index = selected === '__new__' ? rows.length : Math.max(0, rows.findIndex(n => n.id === selected));
   const active = rows[index];
@@ -73,20 +85,28 @@ export function NotebookLibrary({ vaultPath, notebooks, materials, onOpen, onCre
     }
     selectedEl.scrollIntoView({ block: 'nearest', inline: 'center', behavior: 'instant' });
   }, [selected, index, mode]);
-  const changeMode = (value: string) => { setMode(value); try { localStorage.setItem(key, value); } catch { /* in-memory preference still works */ } };
+  const changeMode = (value: LibraryMode) => { setMode(value); try { localStorage.setItem(key, value); } catch { /* in-memory preference still works */ } };
+  const showCaption = mode === 'cards' || mode === 'books';
   return <section className="notebook-library" aria-label="Notebook library">
     <header className="notebook-library__header"><div><span className="study-eyebrow">YOUR KNOWLEDGE, CONNECTED</span><h1 className="ui-display">Notebooks</h1><p className="study-muted">A place for your sources, conversations, and study materials.</p></div></header>
-    <div className="notebook-library__controls"><label className="notebook-search">{!gloss && <Search size={17}/>}<PrismSearchField aria-label="Search notebooks" placeholder="Search notebooks…" value={query} onValueChange={setQuery}/></label><PrismToolbar aria-label="Library presentation" items={[[{label:'Cards', icon:<Layers size={16} filled={mode === 'cards'}/>, pressed:mode === 'cards', onSelect:() => changeMode('cards')},{label:'Grid', icon:<Grid2X2 size={16} filled={mode === 'grid'}/>, pressed:mode === 'grid', onSelect:() => changeMode('grid')}]]}/></div>
+    <div className="notebook-library__controls"><label className="notebook-search">{!gloss && <Search size={17}/>}<PrismSearchField aria-label="Search notebooks" placeholder="Search notebooks…" value={query} onValueChange={setQuery}/></label><PrismToolbar aria-label="Library presentation" items={[[{label:'Books', icon:<BookOpen size={16} filled={mode === 'books'}/>, pressed:mode === 'books', onSelect:() => changeMode('books')},{label:'Cards', icon:<Layers size={16} filled={mode === 'cards'}/>, pressed:mode === 'cards', onSelect:() => changeMode('cards')},{label:'Grid', icon:<Grid2X2 size={16} filled={mode === 'grid'}/>, pressed:mode === 'grid', onSelect:() => changeMode('grid')}]]}/></div>
     {!rows.length && (query ? <p className="study-muted">No matching notebooks. Try a different title.</p> : <div className="study-empty"><h2 className="ui-display">Start your first notebook</h2><p className="study-muted">Collect your notes and turn them into study materials.</p></div>)}
-      <div ref={track} className={`notebook-covers notebook-covers--${mode}`} data-industrial={industrial} role="group" aria-label="Notebook covers" tabIndex={mode === 'cards' ? 0 : -1}
-        onKeyDown={e => { if (mode !== 'cards' || e.target !== e.currentTarget) return; if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') { e.preventDefault(); select(index + (e.key === 'ArrowRight' ? 1 : -1)); } if (e.key === 'Enter' && e.target === e.currentTarget) active ? onOpen(active.id) : onCreate(); }}
+      <div ref={track} className={`notebook-covers notebook-covers--${mode}`} data-mode={mode} data-industrial={industrial} role="group" aria-label="Notebook covers" tabIndex={mode === 'grid' ? -1 : 0}
+        onKeyDown={e => { if (mode === 'grid' || e.target !== e.currentTarget) return; if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') { e.preventDefault(); select(index + (e.key === 'ArrowRight' ? 1 : -1)); } if (e.key === 'Enter' && e.target === e.currentTarget) active ? onOpen(active.id) : onCreate(); }}
         onPointerDown={e => { if ((e.target as HTMLElement).closest('details')) return; if (mode === 'cards') drag.current = { x: e.clientX, y: e.clientY, moved: false }; }}
         onPointerMove={e => { if (!drag.current) return; if (Math.abs(e.clientX - drag.current.x) > 12 && Math.abs(e.clientX - drag.current.x) > Math.abs(e.clientY - drag.current.y)) drag.current.moved = true; }}
         onPointerUp={e => { const start = drag.current; if (start?.moved) { select(index + Math.round((start.x - e.clientX) / 120 || (start.x > e.clientX ? 1 : -1))); e.preventDefault(); } setTimeout(() => { drag.current = null; }, 0); }} onPointerCancel={() => { drag.current = null; }}>
-        {rows.map((notebook, i) => { const distance = i - index; const count = materials.filter(a => a.collectionId === notebook.id).length; const cover = notebook.cover ?? 'accent'; const offstage = !industrial && mode === 'cards' && Math.abs(distance) > 1; return <article key={notebook.id} className="notebook-cover" data-selected={i === index} data-offstage={offstage || undefined} style={{ '--cover-distance': distance, '--cover-depth': Math.abs(distance), '--cover-hue': (i * 53 + 198) % 360, zIndex: rows.length + 1 - Math.abs(distance) } as CSSProperties}>
-          <button className="notebook-cover__open" tabIndex={mode === 'grid' || i === index ? 0 : -1} aria-label={`${notebook.title}, ${notebook.sourceIds.length} sources, ${count} materials`} onClick={() => { if (drag.current?.moved) return; if (mode === 'grid' || i === index) onOpen(notebook.id); else setSelected(notebook.id); }}>
-            <span className="notebook-cover__art" data-cover={cover.startsWith('data:') ? 'image' : cover} aria-hidden="true">{/^data:image\/(webp|png);base64,/.test(cover) ? <img src={cover} alt=""/> : <BookOpen size={40}/>}<span className="notebook-cover__number">{String(i + 1).padStart(2, '0')}</span></span><span className="notebook-cover__caption"><strong>{notebook.title}</strong><small>{notebook.sourceIds.length} sources · {count} materials</small></span>
-          </button>
+        {rows.map((notebook, i) => { const distance = i - index; const count = materials.filter(a => a.collectionId === notebook.id).length; const cover = notebook.cover ?? 'accent'; const coverIsImage = /^data:image\/(webp|png);base64,/.test(cover); const offstage = !industrial && mode === 'cards' && Math.abs(distance) > 1; const hue = (i * 53 + 198) % 360; const coverStyle: PerspectiveBookCoverStyle = coverIsImage ? 'image' : cover === 'black' || cover === 'grey' ? cover : 'accent'; return <article key={notebook.id} className={`notebook-cover${mode === 'books' ? ' notebook-cover--book' : ''}`} data-selected={i === index} data-offstage={offstage || undefined} style={{ '--cover-distance': distance, '--cover-depth': Math.abs(distance), '--cover-hue': hue, zIndex: rows.length + 1 - Math.abs(distance) } as CSSProperties}>
+          {mode === 'books' ? <>
+            <PerspectiveBook className="notebook-book" size="default" textured={!coverIsImage} coverStyle={coverStyle} coverImage={coverIsImage ? cover : undefined} hue={hue}>
+              <span className="notebook-cover__art notebook-book__art" data-cover={coverIsImage ? 'image' : cover} aria-hidden="true">{!coverIsImage && <BookOpen size={18}/>}</span>
+              <span className="notebook-cover__number">{String(i + 1).padStart(2, '0')}</span>
+              <span className="notebook-cover__caption notebook-book__caption"><strong>{notebook.title}</strong><small>{notebook.sourceIds.length} sources · {count} materials</small></span>
+            </PerspectiveBook>
+            <button type="button" className="notebook-cover__open notebook-cover__open--overlay" tabIndex={i === index ? 0 : -1} aria-label={`${notebook.title}, ${notebook.sourceIds.length} sources, ${count} materials`} onClick={() => onOpen(notebook.id)} />
+          </> : <button className="notebook-cover__open" tabIndex={mode === 'grid' || i === index ? 0 : -1} aria-label={`${notebook.title}, ${notebook.sourceIds.length} sources, ${count} materials`} onClick={() => { if (drag.current?.moved) return; if (mode === 'grid' || i === index) onOpen(notebook.id); else setSelected(notebook.id); }}>
+            <span className="notebook-cover__art" data-cover={coverIsImage ? 'image' : cover} aria-hidden="true">{coverIsImage ? <img src={cover} alt=""/> : <BookOpen size={40}/>}<span className="notebook-cover__number">{String(i + 1).padStart(2, '0')}</span></span><span className="notebook-cover__caption"><strong>{notebook.title}</strong><small>{notebook.sourceIds.length} sources · {count} materials</small></span>
+          </button>}
           <StudyMenu
             className="notebook-cover__menu"
             label={`Options for ${notebook.title}`}
@@ -102,7 +122,7 @@ export function NotebookLibrary({ vaultPath, notebooks, materials, onOpen, onCre
         </article>; })}
         <button className="notebook-add-card" disabled={busy} data-selected={index === rows.length} style={{ '--cover-distance': addDistance, '--cover-depth': Math.abs(addDistance), '--add-gap': addDistance === 0 ? '0px' : undefined, '--add-tilt': addDistance === 0 ? '0deg' : undefined, '--add-depth': addDistance === 0 ? 0 : undefined, zIndex: rows.length + 2 } as CSSProperties} tabIndex={0} onClick={() => { if (drag.current?.moved) return; onCreate(); }}><Plus size={32}/><strong>Add notebook</strong><span>A new place for your ideas</span></button>
       </div>
-      {mode === 'cards' && <footer className="notebook-library__caption"><PrismButton aria-label="Previous notebook" disabled={index === 0} onClick={() => select(index - 1)} icon={<ArrowLeft size={18}/>} /><div><h2>{active?.title ?? 'Add notebook'}</h2><p className="study-muted">{active ? `${active.sourceIds.length} sources · ${materials.filter(a => a.collectionId === active.id).length} materials` : 'Collect sources and start something new.'}</p>{active && <PrismButton onClick={() => onOpen(active.id)} icon={<ArrowRight size={15}/>}>Open notebook</PrismButton>}</div><PrismButton aria-label="Next notebook" disabled={index === rows.length} onClick={() => select(index + 1)} icon={<ArrowRight size={18}/>} /></footer>}
+      {showCaption && <footer className="notebook-library__caption"><PrismButton aria-label="Previous notebook" disabled={index === 0} onClick={() => select(index - 1)} icon={<ArrowLeft size={18}/>} /><div><h2>{active?.title ?? 'Add notebook'}</h2><p className="study-muted">{active ? `${active.sourceIds.length} sources · ${materials.filter(a => a.collectionId === active.id).length} materials` : 'Collect sources and start something new.'}</p>{active && <PrismButton onClick={() => onOpen(active.id)} icon={<ArrowRight size={15}/>}>Open notebook</PrismButton>}</div><PrismButton aria-label="Next notebook" disabled={index === rows.length} onClick={() => select(index + 1)} icon={<ArrowRight size={18}/>} /></footer>}
       <dialog ref={coverDialog} className="study-generation-dialog notebook-cover-dialog" aria-labelledby="notebook-cover-title" onCancel={e => { if (savingCover) e.preventDefault(); else setCoverFor(null); }}>
         <h2 id="notebook-cover-title">Notebook cover</h2><p className="study-muted">Choose a colour or an image for {coverFor?.title}.</p>
         <div className="notebook-cover-choices">{['accent', 'black', 'grey'].map(value => <PrismButton key={value} disabled={savingCover} aria-pressed={(coverFor?.cover ?? 'accent') === value} onClick={() => void saveCover(value)}>{value === 'accent' ? 'Accent colour' : value === 'black' ? 'Black' : 'Grey'}</PrismButton>)}</div>
