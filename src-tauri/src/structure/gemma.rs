@@ -1,22 +1,42 @@
-//! EmbeddingGemma 300M q8 local embedder.
+//! Shared EmbeddingGemma 300M q8 local embedder.
 //!
-//! This is the primary semantic-split model. The ONNX graph and its external
-//! weight file are downloaded once into the app cache, verified by size and
-//! SHA-256, and then executed fully offline. Execution uses the pinned ONNX
-//! Runtime 1.18.1 that the rest of the app already links.
+//! This is the single EmbeddingGemma instance in Prism: both the structure
+//! layer (semantic split / generated headings) and the embedding engine
+//! (LinkHub, semantic search, RAG) load the model through [`load`], which
+//! keeps one verified ONNX session in a process-wide cache.
 //!
-//! The model is only ever used to produce similarity scores between candidate
-//! section windows. It never generates note text.
+//! The ONNX graph and its external weight file are downloaded once into the
+//! app cache, verified by size and SHA-256, and then executed fully offline.
+//! Execution uses the pinned ONNX Runtime 1.18.1 that the rest of the app
+//! already links.
+//!
+//! The model is only ever used to produce embeddings. It never generates note
+//! text.
 
 use ndarray::Array;
 use ort::{GraphOptimizationLevel, Session, Value};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tauri::Manager;
 use tokenizers::{PaddingParams, Tokenizer, TruncationParams};
 
+/// Provenance/statistics name (matches `stats.embeddingModel`).
 pub const MODEL_NAME: &str = "embeddinggemma-300m-q8";
+/// Wire-facing model identifier (matches `get_embedding_model_status` and
+/// `get_structure_model_status`).
+pub const MODEL_ID: &str = "embeddinggemma-300m";
+/// SQLite embedding provenance signature. Bumping the trailing `:vN` marks a
+/// model/index upgrade: rows from older signatures are detected on load and
+/// re-indexed in the background without touching notes.
+pub const MODEL_SIGNATURE: &str = "embeddinggemma-300m:v1";
+pub const DIMENSIONS: usize = 768;
+pub const CONTEXT_TOKENS: u32 = 2_048;
+pub const MEMORY_LIMIT_MB: u64 = 2_048;
+pub const THREADS: u16 = 2;
+
 const MODEL_DIR: &str = "embeddinggemma";
 const REVISION: &str = "5090578d9565bb06545b4552f76e6bc2c93e4a66";
 const BASE_URL: &str =
@@ -24,10 +44,14 @@ const BASE_URL: &str =
 const GRAPH: &str = "model_quantized.onnx";
 const DATA: &str = "model_quantized.onnx_data";
 const TOKENIZER: &str = "tokenizer.json";
-const PROMPT_PREFIX: &str = "task: sentence similarity | query: ";
-const MAX_TOKENS: usize = 512;
+/// EmbeddingGemma task prompts.
+const PROMPT_SIMILARITY: &str = "task: sentence similarity | query: ";
+const PROMPT_SEARCH: &str = "task: search result | query: ";
+const MAX_TOKENS: usize = CONTEXT_TOKENS as usize;
 const BATCH: usize = 8;
 const VERIFIED_MARKER: &str = ".verified";
+
+static DOWNLOADING: AtomicBool = AtomicBool::new(false);
 
 struct FileSpec {
     file: &'static str,
@@ -62,6 +86,7 @@ const FILES: [FileSpec; 3] = [
 pub struct GemmaEmbedder {
     session: Session,
     tokenizer: Tokenizer,
+    inference: Mutex<()>,
 }
 
 static CACHE: OnceLock<Mutex<Option<Arc<GemmaEmbedder>>>> = OnceLock::new();
@@ -92,18 +117,128 @@ fn env_dir() -> Option<PathBuf> {
     std::env::var_os("PRISM_GEMMA_MODEL_DIR").map(PathBuf::from)
 }
 
+/// Resolves the cache directory without creating it or downloading anything.
+pub fn cache_model_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    if let Some(dir) = env_dir() {
+        return Ok(dir);
+    }
+    Ok(app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| e.to_string())?
+        .join(MODEL_DIR))
+}
+
 /// Resolves the model directory, downloading into the app cache on first use.
 pub fn model_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     if let Some(dir) = env_dir() {
         return Ok(dir);
     }
-    let dir = app
-        .path()
-        .app_cache_dir()
-        .map_err(|e| e.to_string())?
-        .join(MODEL_DIR);
+    let dir = cache_model_dir(app)?;
     ensure_downloaded(&dir)?;
     Ok(dir)
+}
+
+/// Read-only model state for status commands. Never downloads or loads.
+pub struct ModelAvailability {
+    pub state: &'static str,
+    pub path: Option<String>,
+    pub message: String,
+}
+
+struct DownloadGuard;
+impl Drop for DownloadGuard {
+    fn drop(&mut self) {
+        DOWNLOADING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Inspects the shared model cache without creating files, downloading, or
+/// loading the ONNX session. Used by both model-status commands.
+pub fn availability(app: &tauri::AppHandle) -> Result<ModelAvailability, String> {
+    let dir = cache_model_dir(app)?;
+    if DOWNLOADING.load(Ordering::SeqCst) {
+        return Ok(ModelAvailability {
+            state: "downloading",
+            path: Some(dir.to_string_lossy().to_string()),
+            message: "Downloading EmbeddingGemma 300M model…".into(),
+        });
+    }
+    if !dir.is_dir() {
+        return Ok(ModelAvailability {
+            state: "missing",
+            path: None,
+            message: "EmbeddingGemma 300M is not downloaded yet. It downloads automatically on first semantic use.".into(),
+        });
+    }
+    let path = Some(dir.to_string_lossy().to_string());
+    let marker_ok = marker_matches(&dir);
+    let mut existing = 0usize;
+    let mut wrong_size = 0usize;
+    let mut missing = 0usize;
+    for spec in &FILES {
+        let file = dir.join(spec.file);
+        match std::fs::metadata(&file) {
+            Ok(meta) => {
+                existing += 1;
+                if meta.len() != spec.size {
+                    wrong_size += 1;
+                }
+            }
+            Err(_) => missing += 1,
+        }
+    }
+    if existing == 0 {
+        return Ok(ModelAvailability {
+            state: "missing",
+            path: None,
+            message: "EmbeddingGemma 300M is not downloaded yet. It downloads automatically on first semantic use.".into(),
+        });
+    }
+    if wrong_size > 0 {
+        return Ok(ModelAvailability {
+            state: "invalid",
+            path,
+            message: "EmbeddingGemma 300M model files failed size verification; they will be re-downloaded on next semantic use.".into(),
+        });
+    }
+    if missing > 0 {
+        return Ok(ModelAvailability {
+            state: "missing",
+            path,
+            message: "EmbeddingGemma 300M download is incomplete; it resumes on first semantic use.".into(),
+        });
+    }
+    if marker_ok {
+        return Ok(ModelAvailability {
+            state: "ready",
+            path,
+            message: "Semantic boundary segmentation model is ready.".into(),
+        });
+    }
+    let mut invalid = false;
+    for spec in &FILES {
+        match cached_hash_ok(&dir, spec) {
+            Ok(true) => {}
+            Ok(false) => {
+                invalid = true;
+                break;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    if invalid {
+        return Ok(ModelAvailability {
+            state: "invalid",
+            path,
+            message: "EmbeddingGemma 300M model files failed checksum verification; they will be re-downloaded on next semantic use.".into(),
+        });
+    }
+    Ok(ModelAvailability {
+        state: "ready",
+        path,
+        message: "Semantic boundary segmentation model is ready.".into(),
+    })
 }
 
 fn marker_matches(dir: &Path) -> bool {
@@ -151,8 +286,39 @@ fn verify_file(dir: &Path, spec: &FileSpec, check_hash: bool) -> Result<bool, St
     Ok(true)
 }
 
+/// Caches hash verification by path + size + mtime so status polling does not
+/// re-hash the 309 MB weights on every call.
+fn cached_hash_ok(dir: &Path, spec: &FileSpec) -> Result<bool, String> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (u64, u64, bool)>>> = OnceLock::new();
+    let path = dir.join(spec.file);
+    let meta = std::fs::metadata(&path).map_err(|e| format!("PERSISTENCE: {e}"))?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let key = path.to_string_lossy().to_string();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some((len, stamp, ok)) = guard.get(&key).copied() {
+            if len == meta.len() && stamp == mtime {
+                return Ok(ok);
+            }
+        }
+    }
+    let actual = sha256_file(&path)?;
+    let ok = actual.eq_ignore_ascii_case(spec.sha256);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, (meta.len(), mtime, ok));
+    }
+    Ok(ok)
+}
+
 fn ensure_downloaded(dir: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("PERSISTENCE: {e}"))?;
+    DOWNLOADING.store(true, Ordering::SeqCst);
+    let _guard = DownloadGuard;
     let marker_ok = marker_matches(dir);
     for spec in &FILES {
         // If the revision marker is intact a prior pass already hashed every
@@ -225,12 +391,56 @@ fn download(dir: &Path, spec: &FileSpec, destination: &Path) -> Result<(), Strin
     Ok(())
 }
 
+fn l2_normalize(vector: &mut [f32]) {
+    let norm = vector.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if norm > f32::EPSILON && norm.is_finite() {
+        for value in vector.iter_mut() {
+            *value /= norm;
+        }
+    }
+}
+
+/// Builds the document/block embedding input EmbeddingGemma expects:
+/// `title: {note_title} > {heading_breadcrumb} | text: {block_text}`
+/// (or `title: none | text: ...` when there is no title/heading).
+pub fn document_input(title: &str, heading_path: &[String], text: &str) -> String {
+    let title = title.trim();
+    let heading = heading_path
+        .iter()
+        .map(|part| part.trim())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" > ");
+    let label = match (title.is_empty(), heading.is_empty()) {
+        (false, false) => format!("{title} > {heading}"),
+        (false, true) => title.to_string(),
+        (true, false) => heading,
+        (true, true) => "none".to_string(),
+    };
+    format!("title: {label} | text: {text}")
+}
+
+pub fn search_input(query: &str) -> String {
+    format!("{PROMPT_SEARCH}{query}")
+}
+
+pub fn similarity_input(text: &str) -> String {
+    format!("{PROMPT_SIMILARITY}{text}")
+}
+
 impl GemmaEmbedder {
     fn load(app: &tauri::AppHandle) -> Result<Self, String> {
+        #[cfg(target_os = "windows")]
+        {
+            // Ensure the bundled ONNX Runtime is loaded before ort dereferences
+            // it; structure commands may invoke the embedder before the
+            // embedding engine has initialized.
+            let _ = crate::engine::embeddings::initialize_windows_runtime();
+        }
         Self::load_at(&model_dir(app)?)
     }
 
-    fn load_at(dir: &Path) -> Result<Self, String> {
+    pub(crate) fn load_at(dir: &Path) -> Result<Self, String> {
         let dir = dir.to_path_buf();
         let graph = dir.join(GRAPH);
         if !graph.is_file() {
@@ -254,24 +464,34 @@ impl GemmaEmbedder {
             .map_err(|e| format!("MODEL_UNAVAILABLE: ONNX session: {e}"))?
             .with_optimization_level(GraphOptimizationLevel::Level3)
             .map_err(|e| format!("MODEL_UNAVAILABLE: ONNX optimization: {e}"))?
-            .with_intra_threads(2)
+            .with_intra_threads(THREADS as usize)
             .map_err(|e| format!("MODEL_UNAVAILABLE: ONNX intra-op threads: {e}"))?
             .with_inter_threads(1)
             .map_err(|e| format!("MODEL_UNAVAILABLE: ONNX inter-op threads: {e}"))?
             .commit_from_file(&graph)
             .map_err(|e| format!("MODEL_UNAVAILABLE: ONNX commit_from_file: {e}"))?;
 
-        Ok(GemmaEmbedder { session, tokenizer })
+        Ok(GemmaEmbedder {
+            session,
+            tokenizer,
+            inference: Mutex::new(()),
+        })
     }
 
-    fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
-        let prefixed: Vec<String> = texts
-            .iter()
-            .map(|text| format!("{PROMPT_PREFIX}{text}"))
-            .collect();
+    /// Runs one inference batch over already-prefixed texts. The ONNX session
+    /// is serialized inside the process so search, LinkHub, and the semantic
+    /// splitter never run concurrent inference on the shared model.
+    fn embed_batch_prefixed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let _lease = self
+            .inference
+            .lock()
+            .map_err(|_| "EmbeddingGemma inference lock is unavailable".to_string())?;
         let encodings = self
             .tokenizer
-            .encode_batch(prefixed, true)
+            .encode_batch(texts.to_vec(), true)
             .map_err(|e| format!("MODEL_INVALID: tokenizer encode: {e}"))?;
         if encodings.is_empty() {
             return Ok(Vec::new());
@@ -315,7 +535,7 @@ impl GemmaEmbedder {
             .ok_or("MODEL_INVALID: empty sentence_embedding output")?;
         let mut out = Vec::with_capacity(batch);
         for row in 0..batch {
-            let vector: Vec<f32> = tensor
+            let mut vector: Vec<f32> = tensor
                 .slice(ndarray::s![row as isize, ..])
                 .iter()
                 .copied()
@@ -323,10 +543,47 @@ impl GemmaEmbedder {
             if vector.len() != dim {
                 return Err("MODEL_INVALID: ragged embedding output".into());
             }
+            l2_normalize(&mut vector);
             out.push(vector);
         }
         Ok(out)
     }
+
+    /// Embeds texts that are already formatted with their task prompt.
+    pub fn embed_prefixed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
+        let mut out = Vec::with_capacity(texts.len());
+        for chunk in texts.chunks(BATCH) {
+            out.extend(self.embed_batch_prefixed(chunk)?);
+        }
+        Ok(out)
+    }
+
+    /// Document/block indexing embeddings (title + heading breadcrumb prefix).
+    pub fn embed_documents(
+        &self,
+        title: &str,
+        heading_path: &[String],
+        texts: &[String],
+    ) -> Result<Vec<Vec<f32>>, String> {
+        let inputs: Vec<String> = texts
+            .iter()
+            .map(|text| document_input(title, heading_path, text))
+            .collect();
+        self.embed_prefixed(&inputs)
+    }
+
+    /// Search queries (`search_text`, `search_blocks`).
+    pub fn embed_search_queries(&self, queries: &[String]) -> Result<Vec<Vec<f32>>, String> {
+        let inputs: Vec<String> = queries.iter().map(|q| search_input(q)).collect();
+        self.embed_prefixed(&inputs)
+    }
+
+    /// Sentence/note/topic similarity queries.
+    pub fn embed_similarity_queries(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
+        let inputs: Vec<String> = texts.iter().map(|t| similarity_input(t)).collect();
+        self.embed_prefixed(&inputs)
+    }
+
 }
 
 struct EmbedderShim(Arc<GemmaEmbedder>);
@@ -337,11 +594,7 @@ impl super::semantic::Embedder for EmbedderShim {
     }
 
     fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
-        let mut out = Vec::with_capacity(texts.len());
-        for chunk in texts.chunks(BATCH) {
-            out.extend(self.0.embed_batch(chunk)?);
-        }
-        Ok(out)
+        self.0.embed_similarity_queries(texts)
     }
 }
 
@@ -408,6 +661,38 @@ mod tests {
         assert!(!verify_file(dir.path(), &short, false).unwrap());
     }
 
+    #[test]
+    fn document_and_query_inputs_use_task_prefixes() {
+        assert_eq!(
+            document_input(
+                "Transport",
+                &["Osmosis".to_string(), "Water".to_string()],
+                "Water moves"
+            ),
+            "title: Transport > Osmosis > Water | text: Water moves"
+        );
+        assert_eq!(
+            document_input("", &[], "Plain body"),
+            "title: none | text: Plain body"
+        );
+        assert_eq!(
+            search_input("osmosis"),
+            "task: search result | query: osmosis"
+        );
+        assert_eq!(
+            similarity_input("osmosis"),
+            "task: sentence similarity | query: osmosis"
+        );
+    }
+
+    #[test]
+    fn l2_normalization_produces_unit_vectors() {
+        let mut vector = vec![3.0f32, 4.0, 0.0];
+        l2_normalize(&mut vector);
+        assert!((vector[0] - 0.6).abs() < 1e-6);
+        assert!((vector[1] - 0.8).abs() < 1e-6);
+    }
+
     /// Real-model smoke test. Run with:
     /// `PRISM_GEMMA_MODEL_DIR=/path/to/embeddinggemma cargo test gemma -- --ignored --nocapture`
     ///
@@ -427,7 +712,9 @@ mod tests {
             "The Calvin cycle uses ATP and NADPH to fix carbon dioxide in the stroma.".to_string(),
             "The Roman empire expanded across the Mediterranean and built roads.".to_string(),
         ];
-        let vectors = embedder.embed_batch(&texts).expect("embed batch");
+        let vectors = embedder
+            .embed_similarity_queries(&texts)
+            .expect("embed batch");
         assert_eq!(vectors.len(), 3);
         assert_eq!(vectors[0].len(), 768);
         let same = cosine(&vectors[0], &vectors[1]);

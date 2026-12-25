@@ -96,6 +96,7 @@ pub struct EditorConfig {
 #[serde(rename_all = "camelCase", default)]
 pub struct LinkingConfig {
     pub auto_link_on_save: bool,
+    #[serde(alias = "minSimilarityScore", alias = "min_similarity_score")]
     pub similarity_threshold: f32,
     pub embed_debounce_ms: u64,
     pub backfill_on_vault_open: bool,
@@ -531,7 +532,7 @@ mod tests {
         assert_eq!(back.appearance.accent_color, "#38BDF8");
         assert_eq!(back.appearance.app_icon, "");
         assert_eq!(back.appearance.gloss_effects, "balanced");
-        assert!((back.linking.similarity_threshold - 0.70).abs() < 1e-6);
+        assert!((back.linking.similarity_threshold - 0.58).abs() < 1e-6);
         assert_eq!(back.linking.embedding_threads, 1);
         assert_eq!(back.system.version_retention_days, 0);
         assert_eq!(back.omni_route.auth_mode, "api_key");

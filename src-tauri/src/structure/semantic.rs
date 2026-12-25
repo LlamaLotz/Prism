@@ -7,10 +7,8 @@
 //! whole blocks. It never splits a block and never writes note text.
 
 use super::{candidate_heading, heading_text, timestamp_heading, SelectedSection, StructureBlock};
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
-use tauri::Manager;
 
 /// Hard cap on the dynamic-programming input. Larger notes fall back to the
 /// deterministic paragraph/auto split instead of paying quadratic-ish cost.
@@ -45,7 +43,10 @@ pub(crate) struct SemanticOutcome {
     pub warnings: Vec<String>,
 }
 
-struct BgeEmbedder(Arc<crate::engine::embeddings::EmbeddingEngine>);
+/// Legacy BGE fallback used only when EmbeddingGemma cannot be loaded (for
+/// example a machine offline with an existing bge cache). The primary model
+/// is always the shared EmbeddingGemma instance.
+struct BgeEmbedder(tauri::AppHandle);
 
 impl Embedder for BgeEmbedder {
     fn name(&self) -> &'static str {
@@ -53,7 +54,7 @@ impl Embedder for BgeEmbedder {
     }
 
     fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
-        self.0.embed_texts(texts)
+        crate::engine::embeddings::bge_fallback_embed(&self.0, texts)
     }
 }
 
@@ -94,22 +95,16 @@ pub(crate) fn split(
         Err(error) => failures.push(format!("EmbeddingGemma: {error}")),
     }
 
-    let state = app.state::<crate::AppState>();
-    match crate::get_embedding_engine(&state, app) {
-        Ok(engine) => {
-            let embedder = BgeEmbedder(engine);
-            let model = embedder.name().to_string();
-            match timed_segment(blocks, title, target, &embedder) {
-                Ok((sections, elapsed_ms)) => {
-                    return Ok(SemanticOutcome {
-                        sections,
-                        model,
-                        elapsed_ms,
-                        warnings: Vec::new(),
-                    })
-                }
-                Err(error) => failures.push(format!("BGE: {error}")),
-            }
+    let embedder = BgeEmbedder(app.clone());
+    let model = embedder.name().to_string();
+    match timed_segment(blocks, title, target, &embedder) {
+        Ok((sections, elapsed_ms)) => {
+            return Ok(SemanticOutcome {
+                sections,
+                model,
+                elapsed_ms,
+                warnings: Vec::new(),
+            })
         }
         Err(error) => failures.push(format!("BGE: {error}")),
     }
@@ -308,6 +303,112 @@ fn unique_title(base: String, used: &mut HashSet<String>, parent: &str) -> Strin
     base
 }
 
+const TITLE_STOPWORDS: &[&str] = &[
+    "the", "and", "for", "with", "that", "this", "these", "those", "from", "into", "onto", "over",
+    "under", "between", "among", "about", "above", "below", "after", "before", "also", "such",
+    "then", "than", "when", "where", "which", "while", "will", "would", "could", "should", "can",
+    "may", "might", "must", "not", "but", "are", "was", "were", "been", "being", "have", "has",
+    "had", "they", "them", "their", "there", "here", "what", "who", "whom", "whose", "why", "how",
+    "you", "your", "our", "ours", "its", "his", "her", "she", "him", "one", "two", "more", "most",
+    "some", "any", "all", "each", "every", "both", "other", "another", "own", "same", "very",
+    "just", "only", "even", "still", "well", "because", "through", "during", "within", "without",
+    "against", "across", "around", "along", "upon", "using", "used", "use", "new", "many", "much",
+];
+
+fn title_terms(text: &str) -> Vec<(String, String)> {
+    // (lowercase key, original surface form) in first-occurrence order.
+    let mut out = Vec::new();
+    for raw in text.split(|c: char| !(c.is_alphanumeric() || c == '-')) {
+        let token = raw.trim_matches('-');
+        let count = token.chars().count();
+        if count < 3 {
+            continue;
+        }
+        let key = token.to_lowercase();
+        if TITLE_STOPWORDS.contains(&key.as_str()) || key.chars().all(|c| c.is_numeric()) {
+            continue;
+        }
+        out.push((key, token.to_string()));
+    }
+    out
+}
+
+fn build_idf(blocks: &[StructureBlock]) -> HashMap<String, f32> {
+    let mut df: HashMap<String, usize> = HashMap::new();
+    for block in blocks {
+        let mut seen = HashSet::new();
+        for (key, _) in title_terms(&block.text) {
+            if seen.insert(key.clone()) {
+                *df.entry(key).or_insert(0) += 1;
+            }
+        }
+    }
+    let total = blocks.len().max(1) as f32;
+    df.into_iter()
+        .map(|(key, docs)| {
+            let idf = ((1.0 + total) / (1.0 + docs as f32)).ln() + 1.0;
+            (key, idf)
+        })
+        .collect()
+}
+
+/// Deterministic extractive title from the section's highest TF-IDF terms.
+/// Terms are emitted in their original order of appearance, never invented.
+fn tfidf_phrase_title(
+    blocks: &[StructureBlock],
+    start: usize,
+    end: usize,
+    idf: &HashMap<String, f32>,
+) -> Option<String> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut first_pos: HashMap<String, (usize, String)> = HashMap::new();
+    let mut position = 0usize;
+    for block in &blocks[start..=end] {
+        for (key, surface) in title_terms(&block.text) {
+            *counts.entry(key.clone()).or_insert(0) += 1;
+            first_pos.entry(key).or_insert_with(|| {
+                let pos = position;
+                position += 1;
+                (pos, surface)
+            });
+        }
+        position += 1;
+    }
+    if counts.is_empty() {
+        return None;
+    }
+    let mut scored: Vec<(String, f32, usize)> = counts
+        .into_iter()
+        .map(|(key, tf)| {
+            let idf = idf.get(&key).copied().unwrap_or(1.0);
+            let pos = first_pos.get(&key).map(|(p, _)| *p).unwrap_or(usize::MAX);
+            (key, tf as f32 * idf, pos)
+        })
+        .collect();
+    scored.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.2.cmp(&b.2))
+            .then(a.0.cmp(&b.0))
+    });
+    scored.truncate(3);
+    scored.sort_by_key(|(_, _, pos)| *pos);
+    let phrase = scored
+        .iter()
+        .filter_map(|(key, _, _)| first_pos.get(key).map(|(_, surface)| surface.as_str()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if phrase.is_empty() {
+        return None;
+    }
+    let mut chars = phrase.chars();
+    let capitalized = match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => phrase,
+    };
+    Some(truncate_heading(&capitalized))
+}
+
 fn section_title(
     blocks: &[StructureBlock],
     start: usize,
@@ -315,6 +416,7 @@ fn section_title(
     index: usize,
     used: &mut HashSet<String>,
     parent: &str,
+    idf: &HashMap<String, f32>,
 ) -> String {
     let block = &blocks[start];
     let raw = if block.level.is_some() {
@@ -322,7 +424,9 @@ fn section_title(
     } else if candidate_heading(block) || timestamp_heading(block) {
         strip_markdown(block.text.lines().next().unwrap_or(""))
     } else {
-        first_substantive(blocks, start, end).unwrap_or_default()
+        tfidf_phrase_title(blocks, start, end, idf)
+            .or_else(|| first_substantive(blocks, start, end))
+            .unwrap_or_default()
     };
     let cleaned = truncate_heading(&raw);
     let base = if cleaned.is_empty() {
@@ -478,6 +582,7 @@ pub(crate) fn segment_blocks(
         return Err("semantic split produced fewer than two sections".into());
     }
 
+    let idf = build_idf(blocks);
     let mut used = HashSet::new();
     let mut sections = Vec::with_capacity(starts.len());
     for (index, &start) in starts.iter().enumerate() {
@@ -485,7 +590,7 @@ pub(crate) fn segment_blocks(
             .get(index + 1)
             .map(|next| next.saturating_sub(1))
             .unwrap_or(n - 1);
-        let section = section_title(blocks, start, end, index + 1, &mut used, title);
+        let section = section_title(blocks, start, end, index + 1, &mut used, title, &idf);
         sections.push(SelectedSection {
             start,
             end,

@@ -1,6 +1,7 @@
 use rusqlite::{params, Connection};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use tauri::{AppHandle, Manager};
 
 pub mod chat;
@@ -379,21 +380,67 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
-/// Replaces the topic-tag rows for `note_id` from its content. Every `@tag`
-/// mention (same pattern the editor renders as a topic pill) groups the note
-/// into that topic. Called on every save/rename so groups stay live.
+/// Normalizes a topic tag: trims whitespace and strips any leading `@`/`#`.
+/// Returns `None` for an empty tag.
+pub fn normalize_tag(raw: &str) -> Option<String> {
+    let mut value = raw.trim();
+    loop {
+        let next = value.trim_start_matches(['@', '#']).trim();
+        if next == value {
+            break;
+        }
+        value = next;
+    }
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.to_string())
+    }
+}
+
+/// Case-insensitive grouping key for a tag.
+pub fn tag_key(raw: &str) -> Option<String> {
+    normalize_tag(raw).map(|value| value.to_lowercase())
+}
+
+fn inline_tag_regex() -> &'static regex::Regex {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"@([A-Za-z][\w-]*)").expect("valid inline tag regex"))
+}
+
+/// Replaces the topic-tag rows for `note_id` from its content. Tags come from
+/// both YAML frontmatter `tags:` and inline `@topic` mentions. Every tag is
+/// trimmed, leading `@`/`#` stripped, and deduplicated case-insensitively
+/// (first spelling wins as the canonical casing). Called on every save/rename
+/// so groups stay live.
 ///
 /// Boundary rule: the `@` must not be glued to a preceding word character —
 /// `text@topic` is an email-ish token, not a tag; `text @topic` is a tag.
 pub fn sync_note_tags(conn: &Connection, note_id: &str, content: &str) -> Result<(), String> {
-    conn.execute("DELETE FROM tags WHERE note_id = ?1", params![note_id])
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM tags WHERE note_id = ?1", params![note_id])
         .map_err(|e| e.to_string())?;
 
-    let re = regex::Regex::new(r"@([A-Za-z][\w-]*)").map_err(|e| e.to_string())?;
-    let mut seen = crate::note_properties::list(content, "tags");
-    for tag in &seen {
-        conn.execute("INSERT OR IGNORE INTO tags (note_id, tag_name) VALUES (?1, ?2)", params![note_id, tag]).map_err(|e| e.to_string())?;
+    let mut seen: HashMap<String, String> = HashMap::new();
+    let mut ordered: Vec<String> = Vec::new();
+    let mut add = |raw: &str| {
+        if let Some(clean) = normalize_tag(raw) {
+            let key = clean.to_lowercase();
+            if !seen.contains_key(&key) {
+                seen.insert(key, clean.clone());
+                ordered.push(clean);
+            }
+        }
+    };
+
+    let mut yaml_tags = crate::note_properties::list(content, "tags");
+    if yaml_tags.is_empty() {
+        yaml_tags = raw_frontmatter_tags(content);
     }
+    for tag in yaml_tags {
+        add(&tag);
+    }
+    let re = inline_tag_regex();
     for cap in re.captures_iter(content) {
         let m = cap.get(0).expect("whole match");
         let preceded_by_word_char = content[..m.start()]
@@ -404,42 +451,68 @@ pub fn sync_note_tags(conn: &Connection, note_id: &str, content: &str) -> Result
         if preceded_by_word_char {
             continue;
         }
-        let tag = cap[1].to_string();
-        if !seen.contains(&tag) {
-            seen.push(tag.clone());
-            conn.execute(
-                "INSERT OR IGNORE INTO tags (note_id, tag_name) VALUES (?1, ?2)",
-                params![note_id, tag],
-            )
-            .map_err(|e| e.to_string())?;
+        if let Some(tag) = cap.get(1) {
+            add(tag.as_str());
         }
     }
-    Ok(())
+    for tag in ordered {
+        tx.execute(
+            "INSERT OR IGNORE INTO tags (note_id, tag_name) VALUES (?1, ?2)",
+            params![note_id, tag],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())
 }
 
-/// All topic groups: `(tag_name, [(note_id, title)])`, sorted by tag then
-/// title, ready for the Topics tab.
+/// All topic groups: `(tag_name, [(note_id, title)])`, grouped
+/// case-insensitively so `@Physics` and `tags: [physics]` collapse into one
+/// topic. Sorted by tag then title, ready for the Topics tab.
 pub fn get_topic_groups(conn: &Connection) -> Result<Vec<(String, Vec<(String, String)>)>, String> {
     let mut stmt = conn
         .prepare(
             "SELECT t.tag_name, t.note_id, n.title
              FROM tags t JOIN notes n ON n.id = t.note_id
-             ORDER BY t.tag_name COLLATE NOCASE, n.title COLLATE NOCASE",
+             ORDER BY lower(trim(ltrim(t.tag_name,'@# '))), n.title COLLATE NOCASE, t.note_id",
         )
         .map_err(|e| e.to_string())?;
 
-    let mut groups: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    struct Group {
+        key: String,
+        display: String,
+        notes: Vec<(String, String)>,
+        seen_notes: HashSet<String>,
+    }
+    let mut groups: Vec<Group> = Vec::new();
     let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
     while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-        let tag: String = row.get(0).map_err(|e| e.to_string())?;
+        let raw_tag: String = row.get(0).map_err(|e| e.to_string())?;
         let note_id: String = row.get(1).map_err(|e| e.to_string())?;
         let title: String = row.get(2).map_err(|e| e.to_string())?;
+        let display = normalize_tag(&raw_tag).unwrap_or_else(|| raw_tag.clone());
+        let key = display.to_lowercase();
         match groups.last_mut() {
-            Some((t, list)) if *t == tag => list.push((note_id, title)),
-            _ => groups.push((tag, vec![(note_id, title)])),
+            Some(group) if group.key == key => {
+                if group.seen_notes.insert(note_id.clone()) {
+                    group.notes.push((note_id, title));
+                }
+            }
+            _ => {
+                let mut seen_notes = HashSet::new();
+                seen_notes.insert(note_id.clone());
+                groups.push(Group {
+                    key,
+                    display,
+                    notes: vec![(note_id, title)],
+                    seen_notes,
+                });
+            }
         }
     }
-    Ok(groups)
+    Ok(groups
+        .into_iter()
+        .map(|group| (group.display, group.notes))
+        .collect())
 }
 
 /// Returns all (id, title) and (note_id, alias) pairs for the NoteLinker.
@@ -1245,6 +1318,7 @@ pub fn clear_note_embedding(conn: &Connection, note_id: &str) -> Result<(), Stri
 
 /// Deletes every stored note embedding. Used when the embedding model changes
 /// dimension (e.g. a model swap) and all vectors must be regenerated.
+#[allow(dead_code)] // public compatibility helper for model-upgrade resets
 pub fn clear_all_embeddings(conn: &Connection) -> Result<(), String> {
     conn.execute("DELETE FROM embeddings", [])
         .map_err(|e| e.to_string())?;
@@ -1252,17 +1326,104 @@ pub fn clear_all_embeddings(conn: &Connection) -> Result<(), String> {
 }
 
 /// Deletes every stored block embedding (see `clear_all_embeddings`).
+#[allow(dead_code)] // public compatibility helper for model-upgrade resets
 pub fn clear_all_block_embeddings(conn: &Connection) -> Result<(), String> {
     conn.execute("DELETE FROM block_embeddings", [])
         .map_err(|e| e.to_string())?;
     Ok(())
 }
 
-/// Returns up to `limit` block vectors for `note_id` (earliest blocks first,
-/// in insertion order). Used as topical query units for related-note search: a
-/// long note's whole-document embedding is truncated to its first ~512 tokens
-/// and long documents converge toward the centroid, so its own blocks are a
-/// far better representation of what the note is actually about.
+/// One stored block row used for representative query-unit selection.
+#[derive(Debug, Clone)]
+pub struct NoteBlockRow {
+    pub text: String,
+    pub vector: Vec<f32>,
+    pub updated_at: i64,
+    pub ordinal: usize,
+}
+
+fn heading_line_key(text: &str) -> Option<String> {
+    let first = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let hashes = first.chars().take_while(|c| *c == '#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let rest = first[hashes..].trim();
+    if rest.is_empty() {
+        None
+    } else {
+        Some(rest.to_lowercase())
+    }
+}
+
+/// Picks up to `limit` representative blocks from a note: the intro/title
+/// block, the first block of each distinct heading section, the most recently
+/// updated blocks, then evenly spread blocks to fill the remaining budget.
+/// This replaces `ORDER BY rowid LIMIT 8`, which meant edits anywhere past the
+/// first eight paragraphs never refreshed LinkHub suggestions.
+fn select_representative_indices(rows: &[NoteBlockRow], limit: usize) -> Vec<usize> {
+    if rows.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let limit = limit.min(rows.len());
+    let mut selected: Vec<usize> = Vec::new();
+    let mut seen: HashSet<usize> = HashSet::new();
+    let push = |index: usize, selected: &mut Vec<usize>, seen: &mut HashSet<usize>| {
+        if selected.len() < limit && seen.insert(index) {
+            selected.push(index);
+        }
+    };
+    // 1. Intro / title block.
+    push(0, &mut selected, &mut seen);
+    // 2. Heading-diverse representatives, reserving room for recent blocks.
+    let heading_budget = limit.saturating_sub(3).max(1);
+    let mut seen_headings: HashSet<String> = HashSet::new();
+    for (index, row) in rows.iter().enumerate() {
+        if selected.len() >= heading_budget {
+            break;
+        }
+        if let Some(heading) = heading_line_key(&row.text) {
+            if seen_headings.insert(heading) {
+                push(index, &mut selected, &mut seen);
+            }
+        }
+    }
+    // 3. Most recently updated blocks (tie-break: latest in document).
+    let mut recent: Vec<usize> = (0..rows.len()).collect();
+    recent.sort_by(|&a, &b| {
+        rows[b]
+            .updated_at
+            .cmp(&rows[a].updated_at)
+            .then(rows[b].ordinal.cmp(&rows[a].ordinal))
+    });
+    for index in recent.into_iter().take(3) {
+        push(index, &mut selected, &mut seen);
+    }
+    // 4. Evenly spread the remaining budget across the document.
+    if selected.len() < limit && rows.len() > 1 {
+        let slots = limit;
+        for slot in 0..slots {
+            if selected.len() >= limit {
+                break;
+            }
+            let index = slot * (rows.len() - 1) / (slots - 1).max(1);
+            push(index, &mut selected, &mut seen);
+        }
+        for index in 0..rows.len() {
+            if selected.len() >= limit {
+                break;
+            }
+            push(index, &mut selected, &mut seen);
+        }
+    }
+    selected.sort_unstable();
+    selected
+}
+
+/// Returns up to `limit` representative block vectors for `note_id`: intro /
+/// title, heading-diverse sections, most recently updated blocks, and evenly
+/// spread fill up to the limit. Used as topical query units for related-note
+/// search instead of only the first eight blocks.
 pub fn get_note_block_vectors(
     conn: &Connection,
     note_id: &str,
@@ -1270,21 +1431,34 @@ pub fn get_note_block_vectors(
 ) -> Result<Vec<Vec<f32>>, String> {
     let mut stmt = conn
         .prepare(
-            "SELECT vector FROM block_embeddings
-             WHERE note_id = ?1 ORDER BY rowid LIMIT ?2",
+            "SELECT text, vector, updated_at FROM block_embeddings
+             WHERE note_id = ?1 ORDER BY rowid",
         )
         .map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map(params![note_id, limit as i64], |row| {
-            row.get::<_, Vec<u8>>(0)
+    let raw = stmt
+        .query_map(params![note_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+            ))
         })
         .map_err(|e| e.to_string())?;
-
-    let mut vectors = Vec::new();
-    for row in rows {
-        vectors.push(blob_to_vector(&row.map_err(|e| e.to_string())?)?);
+    let mut rows = Vec::new();
+    for (ordinal, row) in raw.enumerate() {
+        let (text, blob, updated_at) = row.map_err(|e| e.to_string())?;
+        rows.push(NoteBlockRow {
+            text,
+            vector: blob_to_vector(&blob)?,
+            updated_at: updated_at.unwrap_or(0),
+            ordinal,
+        });
     }
-    Ok(vectors)
+    let indices = select_representative_indices(&rows, limit);
+    Ok(indices
+        .into_iter()
+        .map(|index| rows[index].vector.clone())
+        .collect())
 }
 
 /// Loads every (note_id, vector) pair stored in the database.
@@ -1411,6 +1585,506 @@ pub fn get_block_texts(
         }
     }
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Unified tag rename
+// ---------------------------------------------------------------------------
+
+fn frontmatter_end_bytes(content: &str) -> Option<usize> {
+    let first_end = content.find('\n')?;
+    if content[..first_end].trim_end_matches('\r') != "---" {
+        return None;
+    }
+    let mut offset = first_end + 1;
+    for segment in content[offset..].split_inclusive('\n') {
+        let line = segment.trim_end_matches(['\r', '\n']);
+        offset += segment.len();
+        if line == "---" || line == "..." {
+            return Some(offset);
+        }
+    }
+    None
+}
+
+fn yaml_scalar(value: &str) -> String {
+    let mut chars = value.chars();
+    let safe = chars
+        .next()
+        .is_some_and(|c| c.is_alphabetic() || c == '_')
+        && value
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '-');
+    if safe {
+        value.to_string()
+    } else {
+        format!("'{}'", value.replace('\'', "''"))
+    }
+}
+
+fn yaml_value_to_tag(value: &serde_yaml::Value) -> Option<String> {
+    match value {
+        serde_yaml::Value::String(s) => Some(s.clone()),
+        serde_yaml::Value::Number(n) => Some(n.to_string()),
+        serde_yaml::Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn split_flow_items(inner: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if let Some(active) = quote {
+            current.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' && active == '"' {
+                escaped = true;
+            } else if ch == active {
+                quote = None;
+            }
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            current.push(ch);
+        } else if ch == ',' {
+            if !current.trim().is_empty() {
+                items.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(ch);
+        }
+    }
+    if !current.trim().is_empty() {
+        items.push(current);
+    }
+    items
+}
+
+fn parse_yaml_tag_value(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    // YAML treats a leading `#` as a comment and `@` as reserved syntax, but
+    // topic tags routinely use `@Physics` / `#physics` in frontmatter. Parse
+    // flow lists and those literal forms tolerantly before delegating to YAML.
+    if trimmed.starts_with('@') || trimmed.starts_with('#') {
+        return parse_yaml_scalar(trimmed).into_iter().collect();
+    }
+    if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        return split_flow_items(inner)
+            .iter()
+            .filter_map(|item| parse_yaml_scalar(item))
+            .collect();
+    }
+    if let Ok(value) = serde_yaml::from_str::<serde_yaml::Value>(trimmed) {
+        match value {
+            serde_yaml::Value::Sequence(items) => items
+                .iter()
+                .filter_map(yaml_value_to_tag)
+                .collect(),
+            other => yaml_value_to_tag(&other).into_iter().collect(),
+        }
+    } else {
+        trimmed
+            .split(',')
+            .map(|part| {
+                part.trim()
+                    .trim_matches(|c| c == '"' || c == '\'')
+                    .to_string()
+            })
+            .filter(|part| !part.is_empty())
+            .collect()
+    }
+}
+
+fn parse_yaml_scalar(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('@') || trimmed.starts_with('#') {
+        return Some(
+            trimmed
+                .trim_matches(|c| c == '"' || c == '\'')
+                .to_string(),
+        );
+    }
+    if let Ok(value) = serde_yaml::from_str::<serde_yaml::Value>(trimmed) {
+        if let Some(tag) = yaml_value_to_tag(&value) {
+            return Some(tag);
+        }
+    }
+    Some(trimmed.trim_matches(|c| c == '"' || c == '\'').to_string())
+}
+
+/// Tolerant fallback for frontmatter `tags:` when the YAML block is not valid
+/// (for example unquoted `@Physics` or `#physics` values): extracts inline
+/// flow lists and block sequences without rewriting the note.
+fn raw_frontmatter_tags(content: &str) -> Vec<String> {
+    let Some(end) = frontmatter_end_bytes(content) else {
+        return Vec::new();
+    };
+    let normalized = content[..end].replace("\r\n", "\n");
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    let Some(delimiter) = lines.iter().enumerate().skip(1).find_map(|(index, line)| {
+        let text = line.trim_end_matches('\r');
+        (text == "---" || text == "...").then_some(index)
+    }) else {
+        return Vec::new();
+    };
+    let Some(tags_index) = (1..delimiter).find(|&index| {
+        let line = lines[index];
+        if line.len() != line.trim_start().len() {
+            return false;
+        }
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') || trimmed.starts_with('-') {
+            return false;
+        }
+        trimmed
+            .split_once(':')
+            .is_some_and(|(key, _)| key.trim() == "tags")
+    }) else {
+        return Vec::new();
+    };
+    let Some((_, rest)) = lines[tags_index].split_once(':') else {
+        return Vec::new();
+    };
+    let inline = rest.trim();
+    if !inline.is_empty() {
+        return parse_yaml_tag_value(inline);
+    }
+    let mut out = Vec::new();
+    let mut cursor = tags_index + 1;
+    while cursor < delimiter {
+        let trimmed = lines[cursor].trim_start();
+        if trimmed.is_empty() {
+            cursor += 1;
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('-') {
+            if let Some(value) = parse_yaml_scalar(rest) {
+                out.push(value);
+            }
+            cursor += 1;
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Replaces `old_key` with `new_tag` and deduplicates case-insensitively.
+/// Returns `(items, changed)`; unchanged when `old_key` is absent.
+fn replace_tag_items(items: &[String], old_key: &str, new_tag: &str) -> (Vec<String>, bool) {
+    let old_present = items
+        .iter()
+        .any(|item| tag_key(item).as_deref() == Some(old_key));
+    if !old_present {
+        return (items.to_vec(), false);
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut changed = false;
+    for item in items {
+        let Some(clean) = normalize_tag(item) else {
+            changed = true;
+            continue;
+        };
+        let value = if clean.to_lowercase() == old_key {
+            changed = true;
+            new_tag.to_string()
+        } else {
+            clean
+        };
+        let key = value.to_lowercase();
+        if seen.insert(key) {
+            out.push(value);
+        } else {
+            changed = true;
+        }
+    }
+    (out, changed)
+}
+
+fn rewrite_frontmatter_tags(frontmatter: &str, old_key: &str, new_tag: &str) -> Option<String> {
+    let crlf = frontmatter.contains("\r\n");
+    let normalized = frontmatter.replace("\r\n", "\n");
+    let mut lines: Vec<String> = normalized.split('\n').map(str::to_string).collect();
+    let delimiter = lines
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find_map(|(index, line)| {
+            let text = line.trim_end_matches('\r');
+            (text == "---" || text == "...").then_some(index)
+        })?;
+    let tags_index = (1..delimiter).find(|&index| {
+        let line = &lines[index];
+        if line.len() != line.trim_start().len() {
+            return false;
+        }
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') || trimmed.starts_with('-') {
+            return false;
+        }
+        trimmed
+            .split_once(':')
+            .is_some_and(|(key, _)| key.trim() == "tags")
+    })?;
+    let line = lines[tags_index].clone();
+    let (_, rest) = line.split_once(':')?;
+    let inline = rest.trim();
+    if inline.is_empty() {
+        // Block sequence: `tags:\n  - a\n  - b`.
+        let mut item_indices = Vec::new();
+        let mut cursor = tags_index + 1;
+        while cursor < delimiter {
+            let trimmed = lines[cursor].trim_start();
+            if trimmed.starts_with('-') {
+                item_indices.push(cursor);
+                cursor += 1;
+            } else {
+                break;
+            }
+        }
+        let items: Vec<String> = item_indices
+            .iter()
+            .filter_map(|&idx| {
+                let trimmed = lines[idx].trim_start();
+                parse_yaml_scalar(trimmed.strip_prefix('-').unwrap_or(""))
+            })
+            .collect();
+        let (new_items, changed) = replace_tag_items(&items, old_key, new_tag);
+        if !changed {
+            return None;
+        }
+        let indent = item_indices
+            .first()
+            .map(|&idx| {
+                let text = &lines[idx];
+                text[..text.len() - text.trim_start().len()].to_string()
+            })
+            .unwrap_or_else(|| "  ".to_string());
+        let mut replacement: Vec<String> = vec!["tags:".to_string()];
+        for item in &new_items {
+            replacement.push(format!("{indent}- {}", yaml_scalar(item)));
+        }
+        let end = item_indices.last().copied().unwrap_or(tags_index);
+        lines.splice(tags_index..=end, replacement);
+    } else {
+        let items = parse_yaml_tag_value(inline);
+        let (new_items, changed) = replace_tag_items(&items, old_key, new_tag);
+        if !changed {
+            return None;
+        }
+        let rendered = if inline.starts_with('[') || new_items.len() != 1 {
+            format!(
+                "[{}]",
+                new_items
+                    .iter()
+                    .map(|item| yaml_scalar(item))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        } else {
+            yaml_scalar(&new_items[0])
+        };
+        let key = line.split(':').next().unwrap_or("tags");
+        lines[tags_index] = format!("{key}: {rendered}");
+    }
+    let joined = lines.join("\n");
+    Some(if crlf {
+        joined.replace('\n', "\r\n")
+    } else {
+        joined
+    })
+}
+
+fn rename_inline_tag_mentions(text: &str, old_key: &str, new_tag: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < text.len() {
+        if bytes[i] == b'@' {
+            let preceded_by_word_char = text[..i]
+                .chars()
+                .next_back()
+                .map(|c| c.is_alphanumeric() || c == '_')
+                .unwrap_or(false);
+            if !preceded_by_word_char {
+                let rest = &text[i + 1..];
+                let mut iter = rest.char_indices();
+                let mut token_end = i + 1;
+                if let Some((_, first)) = iter.next() {
+                    if first.is_ascii_alphabetic() {
+                        token_end = i + 1 + first.len_utf8();
+                        for (offset, ch) in iter {
+                            if ch.is_alphanumeric() || ch == '_' || ch == '-' {
+                                token_end = i + 1 + offset + ch.len_utf8();
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if token_end > i + 1 {
+                    let token = &text[i + 1..token_end];
+                    if token.to_lowercase() == old_key {
+                        out.push('@');
+                        out.push_str(new_tag);
+                        i = token_end;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = text[i..].chars().next().expect("char boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Rewrites YAML frontmatter `tags:` and inline `@oldTag` mentions in one
+/// note. Returns `None` when the note does not carry `old_tag`.
+pub fn rewrite_note_tags(content: &str, old_tag: &str, new_tag: &str) -> Option<String> {
+    let old_key = tag_key(old_tag)?;
+    let new_clean = normalize_tag(new_tag)?;
+    if old_key.is_empty() || new_clean.is_empty() {
+        return None;
+    }
+    let (frontmatter_part, body) = match frontmatter_end_bytes(content) {
+        Some(end) => (Some(&content[..end]), &content[end..]),
+        None => (None, content),
+    };
+    let fm_new = frontmatter_part.and_then(|fm| {
+        rewrite_frontmatter_tags(fm, &old_key, &new_clean).map(|updated| (fm, updated))
+    });
+    let body_new = rename_inline_tag_mentions(body, &old_key, &new_clean);
+    let changed = fm_new.is_some() || body_new != body;
+    if !changed {
+        return None;
+    }
+    let mut out = String::with_capacity(content.len() + 8);
+    if let Some((_fm, updated)) = fm_new {
+        out.push_str(&updated);
+    } else if let Some(fm) = frontmatter_part {
+        out.push_str(fm);
+    }
+    out.push_str(&body_new);
+    Some(out)
+}
+
+fn write_atomic_note(path: &Path, content: &str) -> Result<(), String> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .ok_or_else(|| "PERSISTENCE: note has no parent directory".to_string())?;
+    crate::engine::indexer::suppress_self_write(path, crate::engine::indexer::SELF_WRITE_MASK_MS);
+    let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    temp.write_all(content.as_bytes())
+        .map_err(|e| e.to_string())?;
+    temp.flush().map_err(|e| e.to_string())?;
+    temp.persist(path)
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Applies a topic-tag rename across every vault note, atomically rewriting
+/// files (rolling back earlier writes if a later write fails) and re-syncing
+/// SQLite knowledge + tag rows. Returns the updated note paths.
+pub fn rename_topic_tag_in_vault(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+    old_tag: &str,
+    new_tag: &str,
+) -> Result<Vec<String>, String> {
+    let old_key =
+        tag_key(old_tag).ok_or_else(|| "INVALID_INPUT: oldTag must not be empty".to_string())?;
+    let new_clean =
+        normalize_tag(new_tag).ok_or_else(|| "INVALID_INPUT: newTag must not be empty".to_string())?;
+    let mut paths: Vec<String> = Vec::new();
+    {
+        let mut seen = HashSet::new();
+        let mut push_path = |path: String, paths: &mut Vec<String>| {
+            if crate::path_util::relative_to(root, Path::new(&path)).is_none() {
+                return;
+            }
+            if seen.insert(path.clone()) {
+                paths.push(path);
+            }
+        };
+        {
+            let mut stmt = conn
+                .prepare("SELECT path FROM knowledge_notes WHERE vault_id=?1 AND deleted=0")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([vault_id], |row| row.get::<_, String>(0))
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                push_path(row.map_err(|e| e.to_string())?, &mut paths);
+            }
+        }
+        {
+            let mut stmt = conn
+                .prepare("SELECT path FROM notes WHERE path!='' AND id=path")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                push_path(row.map_err(|e| e.to_string())?, &mut paths);
+            }
+        }
+    }
+    paths.sort();
+    let mut planned: Vec<(String, String, String)> = Vec::new();
+    for path in paths {
+        let Ok(old_content) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Some(new_content) = rewrite_note_tags(&old_content, &old_key, &new_clean) {
+            if new_content != old_content {
+                planned.push((path, old_content, new_content));
+            }
+        }
+    }
+    if planned.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut written: Vec<(String, String)> = Vec::new();
+    for (path, old_content, new_content) in &planned {
+        if let Err(error) = write_atomic_note(Path::new(path), new_content) {
+            for (previous_path, previous_content) in written.iter().rev() {
+                let _ = std::fs::write(previous_path, previous_content);
+            }
+            return Err(format!("PERSISTENCE: could not update {path}: {error}"));
+        }
+        written.push((path.clone(), old_content.clone()));
+    }
+    let mut updated = Vec::with_capacity(planned.len());
+    for (path, _old, new_content) in &planned {
+        crate::knowledge::sync(conn, vault_id, path, new_content)?;
+        let title = Path::new(path)
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let aliases = crate::note_properties::list(new_content, "aliases");
+        let _ = upsert_note(conn, path, &title, path, &aliases);
+        sync_note_tags(conn, path, new_content)?;
+        updated.push(path.clone());
+    }
+    Ok(updated)
 }
 
 #[cfg(test)]
@@ -1758,5 +2432,176 @@ mod tests {
         assert_eq!(by_id["b1"].0, "First block");
         assert_eq!(by_id["b2"].0, "Second block");
         assert_eq!(by_id["b1"].1, vec.as_slice());
+    }
+
+    #[test]
+    fn sync_note_tags_normalizes_and_dedupes_case_insensitively() {
+        let db = Database::open(":memory:").unwrap();
+        upsert_note(&db.conn, "note", "Note", "/vault/note.md", &[]).unwrap();
+        sync_note_tags(
+            &db.conn,
+            "note",
+            "---\ntags: [physics, \"@Physics\", \"#PHYSICS\", \"  biology  \"]\n---\nBody @Physics and @PHYSICS and @biology user@example.com",
+        )
+        .unwrap();
+        let mut stmt = db
+            .conn
+            .prepare("SELECT tag_name FROM tags WHERE note_id='note' ORDER BY tag_name")
+            .unwrap();
+        let tags: Vec<String> = stmt
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(tags, vec!["biology".to_string(), "physics".to_string()]);
+        let groups = get_topic_groups(&db.conn).unwrap();
+        assert_eq!(groups.len(), 2);
+        let physics = groups
+            .iter()
+            .find(|(tag, _)| tag.eq_ignore_ascii_case("physics"))
+            .expect("physics group");
+        assert_eq!(physics.1.len(), 1);
+    }
+
+    #[test]
+    fn sync_note_tags_tolerates_unquoted_at_and_hash_in_yaml() {
+        let db = Database::open(":memory:").unwrap();
+        upsert_note(&db.conn, "note", "Note", "/vault/note.md", &[]).unwrap();
+        sync_note_tags(
+            &db.conn,
+            "note",
+            "---\ntags: [@Physics, #PHYSICS, physics]\n---\nBody @physics\n",
+        )
+        .unwrap();
+        let mut stmt = db
+            .conn
+            .prepare("SELECT tag_name FROM tags WHERE note_id='note'")
+            .unwrap();
+        let tags: Vec<String> = stmt
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(tags, vec!["Physics".to_string()]);
+        // A rewrite handles the same unquoted forms cleanly.
+        let updated =
+            rewrite_note_tags("---\ntags: [@Physics, #PHYSICS]\n---\n@Physics\n", "@physics", "#physics")
+                .unwrap();
+        assert!(updated.contains("tags: [physics]"), "{updated}");
+        assert!(updated.ends_with("@physics\n"), "{updated}");
+    }
+
+    #[test]
+    fn get_topic_groups_merges_legacy_case_variants() {
+        let db = Database::open(":memory:").unwrap();
+        upsert_note(&db.conn, "a", "A", "/vault/a.md", &[]).unwrap();
+        upsert_note(&db.conn, "b", "B", "/vault/b.md", &[]).unwrap();
+        db.conn
+            .execute_batch(
+                "INSERT INTO tags(note_id, tag_name) VALUES ('a','@Physics');
+                 INSERT INTO tags(note_id, tag_name) VALUES ('b','physics');
+                 INSERT INTO tags(note_id, tag_name) VALUES ('a','#PHYSICS');",
+            )
+            .unwrap();
+        let groups = get_topic_groups(&db.conn).unwrap();
+        assert_eq!(groups.len(), 1, "case variants must collapse: {groups:?}");
+        assert_eq!(groups[0].1.len(), 2, "duplicate notes must collapse");
+    }
+
+    #[test]
+    fn query_selection_covers_intro_headings_recent_and_spread() {
+        let mut rows = Vec::new();
+        for index in 0..24 {
+            let text = if index == 0 {
+                "# Title\nIntro".to_string()
+            } else if index % 5 == 0 {
+                format!("## Section {}", index / 5)
+            } else {
+                format!("Paragraph body number {index}")
+            };
+            rows.push(NoteBlockRow {
+                text,
+                vector: vec![index as f32],
+                updated_at: if index == 23 { 999 } else { 100 + index as i64 },
+                ordinal: index,
+            });
+        }
+        let selected = select_representative_indices(&rows, 16);
+        assert_eq!(selected.len(), 16);
+        assert!(selected.contains(&0), "intro block");
+        for heading in [5, 10, 15, 20] {
+            assert!(selected.contains(&heading), "heading {heading}: {selected:?}");
+        }
+        assert!(selected.contains(&23), "most recently updated: {selected:?}");
+        assert!(selected.iter().any(|&index| index > 16), "spread covers tail");
+    }
+
+    #[test]
+    fn rewrite_note_tags_merges_yaml_and_inline_mentions() {
+        let content = "---\ntitle: X\ntags: [physics, life-sciences, \"Computer Science\"]\n---\n# Body\n@Physics and @physics-lab and email@physics.com\n";
+        let updated = rewrite_note_tags(content, "@Physics", "@life-sciences").unwrap();
+        assert!(updated.contains("tags: [life-sciences, 'Computer Science']"), "{updated}");
+        assert!(updated.contains("@life-sciences and @physics-lab"));
+        assert!(updated.contains("email@physics.com"));
+        assert!(!updated.contains("@Physics"));
+    }
+
+    #[test]
+    fn rewrite_note_tags_handles_block_sequence_and_scalar() {
+        let block = "---\ntags:\n  - physics\n  - math\n---\nBody @physics\n";
+        let updated = rewrite_note_tags(block, "physics", "life-sciences").unwrap();
+        assert!(updated.contains("tags:\n  - life-sciences\n  - math"), "{updated}");
+        assert!(updated.contains("Body @life-sciences"));
+        let scalar = "---\ntags: physics\n---\nNo inline\n";
+        let updated = rewrite_note_tags(scalar, "physics", "life-sciences").unwrap();
+        assert!(updated.contains("tags: life-sciences"), "{updated}");
+        assert!(rewrite_note_tags(scalar, "missing", "other").is_none());
+    }
+
+    #[test]
+    fn rename_topic_tag_in_vault_updates_files_and_sqlite_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let db = Database::open(":memory:").unwrap();
+        let vault_id = crate::knowledge::vault(&db.conn, &root).unwrap();
+        let write_note = |name: &str, content: &str| -> String {
+            let path = crate::path_util::path_id(&root.join(name));
+            std::fs::write(&path, content).unwrap();
+            crate::knowledge::sync(&db.conn, &vault_id, &path, content).unwrap();
+            upsert_note(&db.conn, &path, name.trim_end_matches(".md"), &path, &[]).unwrap();
+            sync_note_tags(&db.conn, &path, content).unwrap();
+            path
+        };
+        let a = write_note(
+            "a.md",
+            "---\ntags: [physics, life-sciences]\n---\nBody @Physics\n",
+        );
+        let b = write_note("b.md", "---\ntags: [physics]\n---\nBody @physics\n");
+        write_note("c.md", "---\ntags: [math]\n---\nUnrelated\n");
+
+        let updated = rename_topic_tag_in_vault(
+            &db.conn,
+            &vault_id,
+            &root,
+            "@Physics",
+            "#life-sciences",
+        )
+        .unwrap();
+        assert_eq!(updated.len(), 2);
+        let a_content = std::fs::read_to_string(&a).unwrap();
+        assert!(a_content.contains("tags: [life-sciences]"), "{a_content}");
+        assert!(a_content.contains("Body @life-sciences"));
+        let b_content = std::fs::read_to_string(&b).unwrap();
+        assert!(b_content.contains("tags: [life-sciences]"), "{b_content}");
+        assert!(b_content.contains("Body @life-sciences"));
+
+        let groups = get_topic_groups(&db.conn).unwrap();
+        assert!(groups.iter().any(|(tag, _)| tag == "life-sciences"));
+        assert!(!groups.iter().any(|(tag, _)| tag.eq_ignore_ascii_case("physics")));
+        let life = groups
+            .iter()
+            .find(|(tag, _)| tag == "life-sciences")
+            .expect("life-sciences group");
+        assert_eq!(life.1.len(), 2);
     }
 }

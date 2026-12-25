@@ -256,11 +256,14 @@ fn tags_for_path(conn: &Connection, path: &str) -> Result<HashSet<String>, Strin
         .prepare("SELECT tag_name FROM tags WHERE note_id=?1")
         .map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map([path], |r| r.get(0))
+        .query_map([path], |r| r.get::<_, String>(0))
         .map_err(|e| e.to_string())?
         .collect::<Result<Vec<String>, _>>()
         .map_err(|e| e.to_string())?;
-    Ok(rows.into_iter().collect())
+    Ok(rows
+        .into_iter()
+        .filter_map(|tag| crate::db::tag_key(&tag))
+        .collect())
 }
 
 fn tag_overlap_score(active_tags: &HashSet<String>, candidate_tags: &HashSet<String>) -> f32 {
@@ -350,35 +353,6 @@ fn build_plan_blocking(
         None => (None, None, None),
     };
 
-    let trace_id = req.trace_id.clone();
-    let mut trace = trace_id
-        .clone()
-        .map(|id| TraceRecorder::new(id, Some(app.clone())));
-    let query_anchor = active_path
-        .clone()
-        .or_else(|| trace_id.as_ref().map(|id| format!("query:{id}")));
-    {
-        let mut nodes = Vec::new();
-        if let (Some(path), Some(title)) = (&active_path, &active_title) {
-            nodes.push(trace::note_node(path, title, None, "query"));
-        } else if let (Some(id), Some(q)) = (&trace_id, Some(query.as_str())) {
-            nodes.push(trace::query_node(id, q));
-        }
-        trace::emit_step(
-            &mut trace,
-            "query",
-            "note",
-            query_anchor.clone(),
-            nodes,
-            vec![],
-            None,
-            None,
-            Some("Reading context"),
-            false,
-            None,
-        );
-    }
-
     // 1. Lexical hits (bounded to 1000, same window as search_knowledge)
     let lex_hits: Vec<SearchHit> = if query.is_empty() {
         vec![]
@@ -390,37 +364,6 @@ fn build_plan_blocking(
         };
         lexical(&conn, &scope.vault_id, &q).unwrap_or_default()
     };
-    {
-        let nodes: Vec<TraceNode> = lex_hits
-            .iter()
-            .take(trace::MAX_TRACE_NODES)
-            .map(|h| trace::note_node(&h.path, &h.title, h.lexical.map(|v| v as f32), "lexical"))
-            .collect();
-        let edges: Vec<TraceEdge> = lex_hits
-            .iter()
-            .take(trace::MAX_TRACE_NODES)
-            .filter(|h| query_anchor.as_deref() != Some(h.path.as_str()))
-            .filter_map(|h| {
-                query_anchor.as_ref().map(|anchor| {
-                    trace::edge(anchor, &h.path, "lexical", h.lexical.map(|v| v as f32))
-                })
-            })
-            .collect();
-        let counts = BTreeMap::from([("lexical".to_string(), lex_hits.len())]);
-        trace::emit_step(
-            &mut trace,
-            "lexical",
-            "note",
-            query_anchor.clone(),
-            nodes,
-            edges,
-            None,
-            Some(counts),
-            Some("Scanning notes"),
-            false,
-            None,
-        );
-    }
 
     // 2. Semantic hits for query (offline-safe)
     let mut sem_hits: Vec<SearchHit> = vec![];
@@ -464,6 +407,77 @@ fn build_plan_blocking(
         } else if !lex_hits.is_empty() || !query.is_empty() {
             degraded = Some("Local embeddings are not loaded; showing lexical results".into());
         }
+    }
+    // Anchor the trace to the active note or the top real seed/match note;
+    // a synthetic `query:<traceId>` node is only a last resort when the vault
+    // has no matching real note at all.
+    let trace_id = req.trace_id.clone();
+    let query_anchor = active_path
+        .clone()
+        .or_else(|| lex_hits.first().map(|h| h.path.clone()))
+        .or_else(|| sem_hits.first().map(|h| h.path.clone()));
+    let mut trace = trace_id
+        .clone()
+        .map(|id| TraceRecorder::new(id, Some(app.clone())));
+    {
+        let mut nodes = Vec::new();
+        if let (Some(path), Some(title)) = (&active_path, &active_title) {
+            nodes.push(trace::note_node(path, title, None, "selected"));
+        } else if let Some(path) = &query_anchor {
+            let title = lex_hits
+                .iter()
+                .chain(sem_hits.iter())
+                .find(|h| &h.path == path)
+                .map(|h| h.title.clone())
+                .unwrap_or_else(|| path.clone());
+            nodes.push(trace::note_node(path, &title, None, "selected"));
+        } else if let (Some(id), Some(q)) = (&trace_id, Some(query.as_str())) {
+            nodes.push(trace::query_node(id, q));
+        }
+        trace::emit_step(
+            &mut trace,
+            "query",
+            "note",
+            query_anchor.clone(),
+            nodes,
+            vec![],
+            None,
+            None,
+            Some("Reading context"),
+            false,
+            None,
+        );
+    }
+    {
+        let nodes: Vec<TraceNode> = lex_hits
+            .iter()
+            .take(trace::MAX_TRACE_NODES)
+            .map(|h| trace::note_node(&h.path, &h.title, h.lexical.map(|v| v as f32), "lexical"))
+            .collect();
+        let edges: Vec<TraceEdge> = lex_hits
+            .iter()
+            .take(trace::MAX_TRACE_NODES)
+            .filter(|h| query_anchor.as_deref() != Some(h.path.as_str()))
+            .filter_map(|h| {
+                query_anchor.as_ref().map(|anchor| {
+                    trace::edge(anchor, &h.path, "lexical", h.lexical.map(|v| v as f32))
+                })
+            })
+            .collect();
+        let counts = BTreeMap::from([("lexical".to_string(), lex_hits.len())]);
+        trace::emit_step(
+            &mut trace,
+            "lexical",
+            "note",
+            query_anchor.clone(),
+            nodes,
+            edges,
+            None,
+            Some(counts),
+            Some("Scanning notes"),
+            false,
+            None,
+        );
     }
     {
         let nodes: Vec<TraceNode> = sem_hits
@@ -590,7 +604,7 @@ fn build_plan_blocking(
         // tags.note_id is path; need to map to knowledge_notes.id
         // We query tags joined to knowledge_notes for vault isolation
         let sql = format!(
-            "SELECT DISTINCT n.id FROM tags t JOIN knowledge_notes n ON n.path=t.note_id WHERE n.vault_id=?1 AND n.deleted=0 AND t.tag_name IN ({})",
+            "SELECT DISTINCT n.id FROM tags t JOIN knowledge_notes n ON n.path=t.note_id WHERE n.vault_id=?1 AND n.deleted=0 AND lower(trim(ltrim(t.tag_name,'@# '))) IN ({})",
             placeholders
         );
         // Build params vector: vault_id + tag names

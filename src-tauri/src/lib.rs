@@ -77,6 +77,60 @@ impl From<linker::differ::Delta> for Delta {
     }
 }
 
+#[derive(serde::Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameTopicTagRequest {
+    pub old_tag: String,
+    pub new_tag: String,
+}
+
+#[derive(serde::Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameTopicTagResponse {
+    pub updated_notes: usize,
+}
+
+/// Renames a unified topic tag across the active vault: YAML frontmatter
+/// `tags:` and inline `@oldTag` mentions are rewritten atomically, SQLite tag
+/// rows re-synced, and `vault-changed` emitted for each modified note.
+#[tauri::command]
+fn rename_topic_tag(
+    app_handle: tauri::AppHandle,
+    request: RenameTopicTagRequest,
+) -> Result<RenameTopicTagResponse, String> {
+    let _mutation = knowledge::operations::lock()?;
+    let scope = knowledge::current(&app_handle)
+        .map_err(|_| "VAULT_CHANGED: Open a vault before renaming a topic tag.".to_string())?;
+    let old_tag = db::normalize_tag(&request.old_tag)
+        .ok_or_else(|| "INVALID_INPUT: oldTag must not be empty".to_string())?;
+    let new_tag = db::normalize_tag(&request.new_tag)
+        .ok_or_else(|| "INVALID_INPUT: newTag must not be empty".to_string())?;
+    let conn = db::init_db(&app_handle)?;
+    let updated =
+        db::rename_topic_tag_in_vault(&conn, &scope.vault_id, &scope.root, &old_tag, &new_tag)?;
+    if knowledge::current(&app_handle)
+        .map(|current| current.generation != scope.generation)
+        .unwrap_or(true)
+    {
+        return Err(
+            "VAULT_CHANGED: The active vault changed while renaming the tag. Reopen the vault and retry."
+                .into(),
+        );
+    }
+    for path in &updated {
+        let _ = app_handle.emit(
+            "vault-changed",
+            watcher::VaultChangePayload {
+                path: path.clone(),
+                kind: "modified".into(),
+            },
+        );
+    }
+    Ok(RenameTopicTagResponse {
+        updated_notes: updated.len(),
+    })
+}
+
 #[tauri::command]
 fn scan_unlinked_mentions(
     state: tauri::State<'_, AppState>,
@@ -86,9 +140,11 @@ fn scan_unlinked_mentions(
     dictionary: Vec<(String, String)>,
 ) -> Vec<LinkMention> {
     let linker = cached_linker(&state, dictionary);
-    let mentions = linker.find_mentions(&content, Some(&current_note_id));
+    let mut mentions = linker.find_mentions(&content, Some(&current_note_id));
 
-    // Keep the backlink graph in sync with each scan
+    // Keep the backlink graph in sync with each scan. DB line lookups use the
+    // byte offsets the scanner produced, so conversion to UTF-16 happens only
+    // after persistence, on the IPC payload returned to the webview.
     if let Ok(conn) = db::init_db(&app_handle) {
         let _ = db::update_backlinks(&conn, &current_note_id, &mentions, &content);
         // Applied [[wikilinks]] drive the graph tab; resync them here too so
@@ -96,6 +152,7 @@ fn scan_unlinked_mentions(
         let targets = db::extract_applied_links(&content);
         let _ = db::update_links_flat(&conn, &current_note_id, &targets);
     }
+    linker::auto_linker::convert_mentions_to_utf16(&content, &mut mentions);
 
     mentions
 }
@@ -159,7 +216,7 @@ const EMBEDDING_REQUIRED_FILES: [&str; 5] = [
 /// attempt the one-time download. An interrupted download that left the
 /// snapshot incomplete is left in place: hf_hub's `get()` re-downloads only
 /// the missing files on the next load, preserving the already-fetched weights.
-fn verify_model_cache(cache_dir: &std::path::Path) -> Result<(), String> {
+pub(crate) fn verify_model_cache(cache_dir: &std::path::Path) -> Result<(), String> {
     let repo_dir = cache_dir.join(EMBEDDING_REPO_DIR);
     if !repo_dir.exists() {
         return Ok(());
@@ -206,7 +263,7 @@ fn verify_model_cache(cache_dir: &std::path::Path) -> Result<(), String> {
 /// Backwards compatibility: an existing complete model in the legacy
 /// `~/.prism/models` location keeps being used so existing installs don't
 /// re-download the ~100 MB weights on upgrade.
-fn resolve_embedding_cache_dir(app_handle: &tauri::AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn resolve_embedding_cache_dir(app_handle: &tauri::AppHandle) -> Result<PathBuf, String> {
     let new_dir = app_handle
         .path()
         .app_cache_dir()
@@ -272,11 +329,6 @@ pub(crate) fn get_embedding_engine(
     }
 
     let conn = db::init_db(app_handle)?;
-    // Absolute, app-owned cache dir (see `resolve_embedding_cache_dir`) — a
-    // relative or symlinked path is the root cause of fastembed's
-    // `RelativeUrlWithoutBase` download failure on macOS.
-    let cache_dir = resolve_embedding_cache_dir(app_handle)?;
-    std::fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
 
     // Runtime-tunable embedding parameters (similarity threshold, threads,
     // batch size) come from the persisted config.
@@ -287,13 +339,16 @@ pub(crate) fn get_embedding_engine(
         .to_string();
     // ort can panic when a bundled library is missing or unloadable. Catch it
     // inside the mutex lifetime so a model failure cannot poison app state.
+    // The embedder is the process-wide shared EmbeddingGemma instance (also
+    // used by the structure layer), so the ONNX session is loaded once.
     let result = engine::embeddings::initialize_safely(|| {
-        verify_model_cache(&cache_dir)
-            .and_then(|_| {
-                EmbeddingEngine::new(&conn, cache_dir, &runtime_config)
-                    .map_err(sanitize_embedding_error)
-            })
+        #[cfg(target_os = "windows")]
+        engine::embeddings::initialize_windows_runtime()?;
+        let embedder =
+            crate::structure::gemma::load(app_handle).map_err(sanitize_embedding_error)?;
+        EmbeddingEngine::new(&conn, embedder, &runtime_config)
             .map(Arc::new)
+            .map_err(sanitize_embedding_error)
     });
 
     // A caught loader panic still prints its panic line via the default hook
@@ -377,17 +432,23 @@ async fn schedule_embedding(
     .map_err(|e| e.to_string())?
 }
 
-/// Returns the top-K conceptually related notes for a note (HNSW vector search).
+/// Returns the top-K conceptually related notes for a note (block+note HNSW).
+/// Runs on a blocking worker so ONNX inference never stalls Tokio workers.
 #[tauri::command]
 async fn find_semantic_related_notes(
-    state: tauri::State<'_, AppState>,
     app_handle: tauri::AppHandle,
     note_id: String,
     top_k: usize,
 ) -> Result<Vec<db::SemanticMatch>, String> {
-    let engine = get_embedding_engine(&state, &app_handle)?;
-    let conn = db::init_db(&app_handle)?;
-    engine.find_related(&conn, &note_id, top_k)
+    let app = app_handle.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let engine = get_embedding_engine(&state, &app)?;
+        let conn = db::init_db(&app)?;
+        engine.find_related(&conn, &note_id, top_k)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Generates and stores block-level embeddings for a note (fire-and-forget).
@@ -400,17 +461,23 @@ async fn generate_and_store_block_embeddings(
     schedule_embedding(app_handle, note_id, content, true).await
 }
 
-/// Returns the top-K semantically matching blocks from other notes.
+/// Returns the top-K semantically matching blocks from other notes using the
+/// block HNSW index, off the Tokio worker threads.
 #[tauri::command]
 async fn find_block_related_notes(
-    state: tauri::State<'_, AppState>,
     app_handle: tauri::AppHandle,
     note_id: String,
     top_k: usize,
 ) -> Result<Vec<db::BlockEmbedding>, String> {
-    let engine = get_embedding_engine(&state, &app_handle)?;
-    let conn = db::init_db(&app_handle)?;
-    engine.find_block_matches(&conn, &note_id, top_k)
+    let app = app_handle.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let engine = get_embedding_engine(&state, &app)?;
+        let conn = db::init_db(&app)?;
+        engine.find_block_matches(&conn, &note_id, top_k)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Embeds every note in the vault that does not yet have an embedding
@@ -438,9 +505,10 @@ async fn backfill_embeddings(app_handle: tauri::AppHandle) -> Result<usize, Stri
                 offset += entries.len();
                 for path in entries {
                     job.check()?;
-                    if fs::metadata(&path).map(|m|m.len() > engine::embeddings::MAX_EMBED_CHARS as u64).unwrap_or(true) {continue;}
                     let content = fs::read_to_string(&path).map_err(|e|e.to_string())?;
                     // Each note and inference batch releases the shared model lease.
+                    // Whole-note embeddings truncate to the model context; the
+                    // block splitter chunks arbitrarily large notes cleanly.
                     engine.generate_and_store(&conn, &path, &content)?;
                     job.check()?;
                     engine.generate_and_store_blocks(&conn, &path, &content)?;
@@ -553,14 +621,27 @@ fn apply_approved_links(
     let mut content = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
 
     // Rewrite the body first: replace each approved mention with a real
-    // [[wikilink]]. Sort by start descending so earlier offsets stay valid
-    // while replacing from the end of the file backwards.
+    // [[wikilink]]. The frontend passes the UTF-16 offsets returned by
+    // `scan_unlinked_mentions`, so convert them to byte offsets before
+    // replacing. Sort by start descending so earlier offsets stay valid while
+    // replacing from the end of the file backwards.
     let mut mentions = approved_links;
-    mentions.sort_by(|a, b| b.start.cmp(&a.start));
+    let mut byte_mentions = Vec::with_capacity(mentions.len());
+    for mention in mentions.drain(..) {
+        let start = linker::auto_linker::utf16_offset_to_byte(&content, mention.start)
+            .ok_or("INVALID_INPUT: mention start is not a valid text offset")?;
+        let end = linker::auto_linker::utf16_offset_to_byte(&content, mention.end)
+            .ok_or("INVALID_INPUT: mention end is not a valid text offset")?;
+        if start > end || end > content.len() {
+            return Err("INVALID_INPUT: mention range is invalid".into());
+        }
+        byte_mentions.push((start, end, mention));
+    }
+    byte_mentions.sort_by(|a, b| b.0.cmp(&a.0));
 
     let mut targets: Vec<String> = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for m in &mentions {
+    for (start, end, m) in &byte_mentions {
         let title = engine
             .get_note_title(&m.target_note_id)
             .unwrap_or_else(|_| m.target_note_id.clone());
@@ -569,7 +650,7 @@ fn apply_approved_links(
         } else {
             format!("[[{}|{}]]", title, m.matched_text)
         };
-        content.replace_range(m.start..m.end, &replacement);
+        content.replace_range(*start..*end, &replacement);
         if seen.insert(m.target_note_id.clone()) {
             targets.push(m.target_note_id.clone());
         }
@@ -783,11 +864,6 @@ fn write_file(
     // notes row + applied [[wikilinks]] + mention backlinks. This is cheap
     // (regex + Aho-Corasick) and makes the graph 1:1 with the vault.
     if let Ok(conn) = db::init_db(&app_handle) {
-        if content.len() as usize > engine::embeddings::MAX_EMBED_CHARS {
-            let _ = conn.execute("DELETE FROM backlinks WHERE source_path=?1", [&file_id]);
-            let _ = conn.execute("DELETE FROM links WHERE source=?1", [&file_id]);
-            return Ok(());
-        }
         let title = path
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
@@ -799,13 +875,10 @@ fn write_file(
         let targets = db::extract_applied_links(&content);
         let _ = db::update_links_flat(&conn, &file_id, &targets);
 
-        // Oversized notes skip the per-save mention/backlink rescan. Mirrors
-        // the frontend's LARGE_NOTE_CHARS gate, which already disables LinkHub
-        // scans at this size — scanning a multi-hundred-KB note against the
-        // whole vault dictionary (and rewriting backlink rows) on every
-        // autosave is pure CPU + write churn. The full vault index on open
-        // still rebuilds their backlinks.
-        if content.len() <= LARGE_NOTE_CHARS {
+        // Oversized notes skip the per-save mention/backlink rescan (the full
+        // vault index on open still rebuilds them). Note-level metadata, tags,
+        // applied links and block chunking always stay in sync.
+        if content.len() <= engine::embeddings::MAX_EMBED_CHARS {
             if let Ok(dictionary) = knowledge::current(&app_handle)
                 .and_then(|s| knowledge::dictionary(&conn, &s.vault_id))
             {
@@ -817,11 +890,6 @@ fn write_file(
     }
     Ok(())
 }
-
-/// Notes above this size skip the per-save mention/backlink rescan in
-/// `write_file` (mirrors the frontend's `LARGE_NOTE_CHARS`, which already
-/// disables LinkHub scans for oversized notes).
-const LARGE_NOTE_CHARS: usize = 200_000;
 
 #[tauri::command]
 fn read_file(file_path: String) -> Result<String, String> {
@@ -2617,6 +2685,7 @@ pub fn run() {
             init_linker,
             get_vault_dictionary,
             get_topic_groups,
+            rename_topic_tag,
             index_note,
             get_incoming_backlinks,
             start_watching_vault,
@@ -2655,6 +2724,7 @@ pub fn run() {
             generate_and_store_block_embeddings,
             find_block_related_notes,
             find_semantic_related_notes,
+            engine::embeddings::get_embedding_model_status,
             backfill_embeddings,
             setup_omniroute_environment,
             format_note_content,

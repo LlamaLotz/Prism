@@ -5,7 +5,7 @@
 //! original blocks. No model output is ever inserted as note text.
 
 mod format;
-mod gemma;
+pub(crate) mod gemma;
 mod model;
 mod semantic;
 
@@ -450,47 +450,6 @@ pub(super) fn candidate_heading(block: &StructureBlock) -> bool {
     words.len() >= 2 || (words.len() == 1 && words[0].chars().count() >= 4)
 }
 
-fn section_chars(blocks: &[StructureBlock], section: &SelectedSection) -> usize {
-    blocks[section.start..=section.end]
-        .iter()
-        .map(|block| block.text.chars().count())
-        .sum()
-}
-
-/// Model starts can be finer than topic sections. Merge only tiny adjacent
-/// sections that do not start at a heading-like block; candidate headings and
-/// existing headings remain hard boundaries.
-fn coalesce_model_sections(
-    blocks: &[StructureBlock],
-    sections: Vec<SelectedSection>,
-) -> Vec<SelectedSection> {
-    if sections.len() < 3 {
-        return sections;
-    }
-    let total: usize = blocks.iter().map(|block| block.text.chars().count()).sum();
-    let minimum = (total / 6).clamp(220, 800);
-    let original = sections.clone();
-    let mut out: Vec<SelectedSection> = Vec::with_capacity(sections.len());
-    for section in sections {
-        let can_merge = out.last().is_some_and(|previous| {
-            previous.end + 1 == section.start
-                && !(candidate_heading(&blocks[section.start])
-                    && !timestamp_heading(&blocks[section.start]))
-                && section_chars(blocks, previous) < minimum
-        });
-        if let Some(previous) = out.last_mut().filter(|_| can_merge) {
-            previous.end = section.end;
-        } else {
-            out.push(section);
-        }
-    }
-    if out.len() < 2 {
-        original
-    } else {
-        out
-    }
-}
-
 fn count_levels(blocks: &[StructureBlock]) -> [usize; 7] {
     let mut counts = [0usize; 7];
     for block in blocks {
@@ -574,7 +533,7 @@ pub fn inspect(
         mode: "topics".into(),
         level: None,
         sections: 0,
-        label: "Topics · local model".into(),
+        label: "Topics · local embeddings".into(),
     });
     // Advertised unconditionally, like topics: the per-note section count is
     // only known once `plan_note_split` actually runs the embedder.
@@ -914,117 +873,6 @@ fn deterministic_sections(
     }
 }
 
-fn model_sections(
-    blocks: &[StructureBlock],
-    proposed: Vec<model::ModelSection>,
-    title: &str,
-) -> Result<Vec<SelectedSection>, String> {
-    if proposed.is_empty() {
-        return Err("INVALID_OUTPUT: model returned no sections".into());
-    }
-    let by_id: std::collections::HashMap<&str, usize> = blocks
-        .iter()
-        .enumerate()
-        .map(|(i, b)| (b.id.as_str(), i))
-        .collect();
-    // The model returns starts only. Normalize ordering and duplicates here;
-    // coverage becomes structural because ends are derived from the next start.
-    let mut starts: std::collections::BTreeMap<usize, (u8, String)> =
-        std::collections::BTreeMap::new();
-    starts.insert(0, (2, String::new()));
-    for section in proposed {
-        let start = *by_id
-            .get(section.start_block.as_str())
-            .ok_or("INVALID_OUTPUT: unknown start block")?;
-        if !(2..=4).contains(&section.level) {
-            return Err("INVALID_OUTPUT: model heading levels must be 2–4".into());
-        }
-        starts
-            .entry(start)
-            .and_modify(|entry| {
-                if entry.1.trim().is_empty() {
-                    entry.1 = section.heading.clone();
-                }
-            })
-            .or_insert((section.level, section.heading));
-    }
-    // A leading document title belongs in the parent, not in its own section.
-    // Only drop it when it clearly matches the requested note title so a real
-    // first chapter ("CHAPTER ONE") is never discarded.
-    let title_key = title
-        .to_lowercase()
-        .chars()
-        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    let first_key = blocks[0]
-        .text
-        .lines()
-        .next()
-        .unwrap_or("")
-        .to_lowercase()
-        .chars()
-        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    if starts.len() > 2
-        && starts.contains_key(&0)
-        && !title_key.is_empty()
-        && (first_key == title_key
-            || first_key.contains(&title_key)
-            || title_key.contains(&first_key))
-    {
-        starts.remove(&0);
-    }
-    if starts.len() < 2 {
-        return Err("INVALID_OUTPUT: model returned fewer than two sections".into());
-    }
-    let keys = starts.keys().copied().collect::<Vec<_>>();
-    let mut sections = Vec::with_capacity(keys.len());
-    for (i, &start) in keys.iter().enumerate() {
-        let end = keys
-            .get(i + 1)
-            .map(|next| next.saturating_sub(1))
-            .unwrap_or(blocks.len().saturating_sub(1));
-        let (_, heading) = starts.get(&start).cloned().unwrap_or((2, String::new()));
-        let text = blocks[start..=end]
-            .iter()
-            .map(|b| b.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let title = choose_heading(&heading, &text, i + 1);
-        sections.push(SelectedSection { start, end, title });
-    }
-    Ok(coalesce_model_sections(blocks, sections))
-}
-
-fn choose_heading(model_heading: &str, section_text: &str, index: usize) -> String {
-    let candidate = truncate_title(model_heading);
-    let normalized = candidate
-        .trim_matches(|c: char| !c.is_alphanumeric())
-        .to_lowercase();
-    let haystack = section_text.to_lowercase();
-    if !normalized.is_empty() && haystack.contains(&normalized) {
-        return candidate;
-    }
-    // Do not let a small model invent a topic label. Fall back to an extractive
-    // heading from the section itself.
-    let first = section_text
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty() && !line.starts_with('#'))
-        .unwrap_or("");
-    if first.is_empty() {
-        format!("Section {index}")
-    } else {
-        truncate_title(first)
-    }
-}
-
 #[tauri::command]
 pub fn get_structure_model_status(
     app: tauri::AppHandle,
@@ -1062,119 +910,87 @@ pub async fn plan_note_split(
         .clamp(MIN_TARGET_CHARS, MAX_TARGET_CHARS);
     let mut warnings = Vec::new();
     let mut model_used = false;
-    let mut model_ms = 0u64;
+    let model_ms = 0u64;
     let mut semantic_used = false;
     let mut embedding_ms = 0u64;
     let mut embedding_model = String::new();
 
-    let (effective_mode, level, sections) = if request.mode == SplitMode::Semantic {
-        // Existing headings remain authoritative, exactly like `topics`: the
-        // embedder is reserved for notes without a usable outline.
-        if let Some(level) = choose_auto_level(&parsed.blocks) {
-            let sections = select_headings(&parsed.blocks, level);
-            if sections.len() >= 2 {
-                warnings.push(
-                    "Usable headings found; using the deterministic heading split instead of local embeddings."
-                        .into(),
-                );
-                (SplitMode::Semantic, Some(level), sections)
-            } else {
-                warnings.push(
-                    "No usable section headings; using deterministic auto split instead of embeddings."
-                        .into(),
-                );
-                deterministic_sections(&parsed.blocks, SplitMode::Auto, None, target)?
-            }
-        } else if !request.allow_embeddings {
-            warnings.push("Local embeddings are disabled; using deterministic auto split.".into());
-            deterministic_sections(&parsed.blocks, SplitMode::Auto, None, target)?
-        } else {
-            let title = request.title.clone();
-            let blocks = parsed.blocks.clone();
-            let analysis = tauri::async_runtime::spawn_blocking(move || {
-                semantic::split(&app, &blocks, &title, target)
-            })
-            .await
-            .map_err(|e| format!("INTERNAL: embedding worker failed: {e}"))?;
-            match analysis {
-                Ok(outcome) => {
-                    semantic_used = true;
-                    embedding_ms = outcome.elapsed_ms;
-                    embedding_model = outcome.model;
-                    warnings.extend(outcome.warnings);
+    let (effective_mode, level, sections) =
+        if matches!(request.mode, SplitMode::Topics | SplitMode::Semantic) {
+            let topics_mode = request.mode == SplitMode::Topics;
+            // Headings are facts from the source. Embeddings are reserved for
+            // documents that do not already have a usable outline.
+            if let Some(level) = choose_auto_level(&parsed.blocks) {
+                let sections = select_headings(&parsed.blocks, level);
+                if sections.len() >= 2 {
                     warnings.push(
-                        "Local embeddings proposed section boundaries; review the preview before applying."
+                        "Usable headings found; using the deterministic heading split instead of local embeddings."
                             .into(),
                     );
-                    (SplitMode::Semantic, Some(2), outcome.sections)
-                }
-                Err(error) => {
-                    warnings.push(format!(
-                        "Local embeddings unavailable or failed ({error}); using deterministic auto split."
-                    ));
+                    (request.mode, Some(level), sections)
+                } else {
+                    warnings.push(
+                        "No usable section headings; using deterministic auto split instead of embeddings."
+                            .into(),
+                    );
                     deterministic_sections(&parsed.blocks, SplitMode::Auto, None, target)?
                 }
-            }
-        }
-    } else if request.mode == SplitMode::Topics {
-        // Headings are facts from the source. The model is reserved for
-        // documents that do not already have a usable outline.
-        if let Some(level) = choose_auto_level(&parsed.blocks) {
-            let sections = select_headings(&parsed.blocks, level);
-            if sections.len() >= 2 {
+            } else if (topics_mode && !request.allow_model)
+                || (!topics_mode && !request.allow_embeddings)
+            {
                 warnings.push(
-                    "Usable headings found; using the deterministic heading split instead of the local model."
-                        .into(),
-                );
-                (SplitMode::Topics, Some(level), sections)
-            } else {
-                warnings.push(
-                    "Local structure model is disabled; using deterministic auto split.".into(),
+                    if topics_mode {
+                        "Local structure model is disabled; using deterministic auto split."
+                    } else {
+                        "Local embeddings are disabled; using deterministic auto split."
+                    }
+                    .into(),
                 );
                 deterministic_sections(&parsed.blocks, SplitMode::Auto, None, target)?
-            }
-        } else if !request.allow_model {
-            warnings
-                .push("Local structure model is disabled; using deterministic auto split.".into());
-            deterministic_sections(&parsed.blocks, SplitMode::Auto, None, target)?
-        } else {
-            let title = request.title.clone();
-            let blocks = parsed.blocks.clone();
-            let analysis =
-                tauri::async_runtime::spawn_blocking(move || model::analyze(&app, &title, &blocks))
-                    .await
-                    .map_err(|e| format!("INTERNAL: model worker failed: {e}"))?;
-            match analysis {
-                Ok(result) => {
-                    model_ms = result.elapsed_ms;
-                    match model_sections(&parsed.blocks, result.sections, &request.title) {
-                        Ok(sections) => {
+            } else {
+                let title = request.title.clone();
+                let blocks = parsed.blocks.clone();
+                let worker_app = app.clone();
+                let analysis = tauri::async_runtime::spawn_blocking(move || {
+                    semantic::split(&worker_app, &blocks, &title, target)
+                })
+                .await
+                .map_err(|e| format!("INTERNAL: embedding worker failed: {e}"))?;
+                match analysis {
+                    Ok(outcome) => {
+                        // `topics` and `semantic` now share the same
+                        // EmbeddingGemma boundary segmenter. `modelUsed` stays
+                        // true for `topics` for wire compatibility; both modes
+                        // report that embeddings actually ran.
+                        semantic_used = true;
+                        if topics_mode {
                             model_used = true;
-                            warnings.push(
-                                "Local model proposed section boundaries; review the preview before applying."
-                                    .into(),
-                            );
-                            (SplitMode::Topics, Some(2), sections)
                         }
-                        Err(error) => {
-                            warnings.push(format!(
-                                "Local model returned an unusable structure ({error}); using deterministic auto split."
-                            ));
-                            deterministic_sections(&parsed.blocks, SplitMode::Auto, None, target)?
-                        }
+                        embedding_ms = outcome.elapsed_ms;
+                        embedding_model = outcome.model;
+                        warnings.extend(outcome.warnings);
+                        warnings.push(
+                            "Local embeddings proposed section boundaries; review the preview before applying."
+                                .into(),
+                        );
+                        (request.mode, Some(2), outcome.sections)
+                    }
+                    Err(error) => {
+                        warnings.push(format!(
+                            "{} unavailable or failed ({error}); using deterministic auto split.",
+                            if topics_mode {
+                                "Local structure model"
+                            } else {
+                                "Local embeddings"
+                            }
+                        ));
+                        deterministic_sections(&parsed.blocks, SplitMode::Auto, None, target)?
                     }
                 }
-                Err(error) => {
-                    warnings.push(format!(
-                        "Local structure model unavailable or failed ({error}); using deterministic auto split."
-                    ));
-                    deterministic_sections(&parsed.blocks, SplitMode::Auto, None, target)?
-                }
             }
-        }
-    } else {
-        deterministic_sections(&parsed.blocks, request.mode, request.level, target)?
-    };
+        } else {
+            deterministic_sections(&parsed.blocks, request.mode, request.level, target)?
+        };
 
     let mut plan = render_plan(&parsed, &request.title, sections, &request.existing_paths)?;
     plan.mode = match effective_mode {
@@ -1242,31 +1058,6 @@ mod tests {
     }
 
     #[test]
-    fn model_starts_are_derived_into_complete_sections() {
-        let parsed = parse_note("Alpha text.\n\nBeta text.\n\nGamma text.\n\nDelta text.");
-        let proposed = vec![
-            model::ModelSection {
-                start_block: "b1".into(),
-                level: 2,
-                heading: "Beta".into(),
-            },
-            model::ModelSection {
-                start_block: "b3".into(),
-                level: 3,
-                heading: "Delta".into(),
-            },
-        ];
-        let sections = model_sections(&parsed.blocks, proposed, "Document").unwrap();
-        assert_eq!(sections.len(), 3);
-        assert_eq!(sections[0].start, 0);
-        assert_eq!(sections[0].end, 0);
-        assert_eq!(sections[1].start, 1);
-        assert_eq!(sections[1].end, 2);
-        assert_eq!(sections[2].start, 3);
-        assert_eq!(sections[2].end, 3);
-    }
-
-    #[test]
     fn candidate_headings_are_conservative() {
         let parsed = parse_note("PLANT PHYSIOLOGY\n\nPage 4\n\n12\n\nA sentence with a full stop.\n\nExecutive Summary\n\n00:00 Welcome back.");
         assert!(candidate_heading(&parsed.blocks[0]));
@@ -1275,23 +1066,6 @@ mod tests {
         assert!(!candidate_heading(&parsed.blocks[3]));
         assert!(candidate_heading(&parsed.blocks[4]));
         assert!(candidate_heading(&parsed.blocks[5]));
-    }
-
-    #[test]
-    fn coalescing_merges_tiny_non_heading_sections() {
-        let parsed = parse_note("PLANT PHYSIOLOGY\n\nPhotosynthesis converts light energy into chemical energy inside chloroplasts, and the light reactions split water while releasing oxygen as a by-product.\n\nThe Calvin cycle uses ATP and NADPH to fix carbon dioxide, and rubisco catalyzes the first stable carbon fixation step in most terrestrial plants.\n\nWater moves through the xylem under tension, and transpiration pulls the water column from roots to leaves while cohesion keeps the column intact.\n\nRoot pressure can push water upward when transpiration is low, and aquaporins regulate water movement across cell membranes in the root.\n\nGrowth begins with cell division in meristems, and hormones coordinate division, elongation, and differentiation across the plant body.\n\nEnvironmental signals shape growth, and resource allocation shifts toward roots when nutrients are scarce in the soil.");
-        let chunks = selected_from_chunks(
-            &parsed.blocks,
-            parsed
-                .blocks
-                .iter()
-                .enumerate()
-                .map(|(i, _)| (i, i))
-                .collect(),
-        );
-        let merged = coalesce_model_sections(&parsed.blocks, chunks);
-        assert!(merged.len() < parsed.blocks.len());
-        assert!(merged.len() >= 2);
     }
 
     #[test]
@@ -1342,6 +1116,26 @@ mod tests {
     fn topics_without_model_is_not_handled_deterministically() {
         let parsed = parse_note("# Note\n\nA\n\nB");
         assert!(deterministic_sections(&parsed.blocks, SplitMode::Topics, None, 6000).is_err());
+    }
+
+    #[test]
+    fn topics_fallback_is_deterministic_auto_and_needs_no_lfm() {
+        let content = (0..6)
+            .map(|i| format!(
+                "Paragraph {i} discusses osmosis and membrane transport in enough detail to stand alone as a block of content in the note."
+            ))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let parsed = parse_note(&content);
+        let (mode, level, sections) =
+            deterministic_sections(&parsed.blocks, SplitMode::Auto, None, 500).unwrap();
+        assert_eq!(mode, SplitMode::Paragraph);
+        assert!(level.is_none());
+        assert!(sections.len() >= 2);
+        // The semantic topic segmenter itself is model-agnostic and already
+        // covered with a fake embedder; EmbeddingGemma is its primary
+        // implementation and no external GGUF worker dependency exists.
+        assert_eq!(model::MODEL_NAME, "embeddinggemma-300m");
     }
 
     #[test]

@@ -54,14 +54,18 @@ pub struct NoteLinker {
 impl NoteLinker {
     pub fn new(dictionary: Vec<(String, String)>) -> Self {
         // Drop low-information titles/aliases BEFORE building the automaton so
-        // the pattern list and dictionary stay index-aligned.
+        // the pattern list and dictionary stay index-aligned. Deduplicate
+        // case-insensitively because the automaton matches ASCII case-insensitively.
+        let mut seen_patterns = std::collections::HashSet::new();
         let dictionary: Vec<(String, String)> = dictionary
             .into_iter()
             .filter(|(_, text)| is_linkworthy(text))
+            .filter(|(_, text)| seen_patterns.insert(text.trim().to_ascii_lowercase()))
             .collect();
         let patterns: Vec<String> = dictionary.iter().map(|(_, text)| text.clone()).collect();
         let ac = AhoCorasick::builder()
             .match_kind(MatchKind::LeftmostLongest)
+            .ascii_case_insensitive(true)
             .build(patterns)
             .expect("Failed to build Aho-Corasick automaton");
 
@@ -152,93 +156,129 @@ fn overlaps_ignored(ranges: &[TextRange], start: usize, end: usize) -> bool {
     false
 }
 
+/// All ignored-span regexes compiled once per process (previously rebuilt on
+/// every scan/keystroke/save).
+struct IgnoredRegexes {
+    yaml: Regex,
+    code_block: Regex,
+    inline_code: Regex,
+    wikilinks: Regex,
+    linker_footer: Regex,
+    headings: Regex,
+    md_links: Regex,
+    urls: Regex,
+    html_comments: Regex,
+}
+
+fn ignored_regexes() -> &'static IgnoredRegexes {
+    static REGEXES: std::sync::OnceLock<IgnoredRegexes> = std::sync::OnceLock::new();
+    REGEXES.get_or_init(|| IgnoredRegexes {
+        // Only YAML frontmatter at the very start of the file. Two Markdown
+        // horizontal rules (`---`) in the body must never swallow note text.
+        yaml: Regex::new(r"\A---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)").expect("yaml regex"),
+        code_block: Regex::new(r"(?m)^```[\s\S]*?```").expect("code block regex"),
+        inline_code: Regex::new(r"`[^`\n]+`").expect("inline code regex"),
+        wikilinks: Regex::new(r"\[\[[^\]]*\]\]").expect("wikilink regex"),
+        linker_footer: Regex::new(
+            r"<!--\s*LINKER_START\s*-->[\s\S]*?(?:<!--\s*LINKER_END\s*-->|$)",
+        )
+        .expect("linker footer regex"),
+        headings: Regex::new(r"(?m)^#{1,6}\s.*$").expect("heading regex"),
+        md_links: Regex::new(r"\[[^\]]*\]\([^)]*\)").expect("markdown link regex"),
+        urls: Regex::new(r"https?://[^\s)\]<>]+").expect("url regex"),
+        html_comments: Regex::new(r"<!--[\s\S]*?-->").expect("html comment regex"),
+    })
+}
+
 pub fn extract_ignored_ranges(content: &str) -> Vec<TextRange> {
+    let regexes = ignored_regexes();
     let mut ranges = Vec::new();
-
-    // YAML frontmatter
-    let re_yaml = Regex::new(r"(?m)^---[\s\S]*?---").unwrap();
-    for mat in re_yaml.find_iter(content) {
-        ranges.push(TextRange {
-            start: mat.start(),
-            end: mat.end(),
-        });
+    let patterns = [
+        &regexes.yaml,
+        &regexes.code_block,
+        &regexes.inline_code,
+        &regexes.wikilinks,
+        &regexes.linker_footer,
+        &regexes.headings,
+        &regexes.md_links,
+        &regexes.urls,
+        &regexes.html_comments,
+    ];
+    for re in patterns {
+        for mat in re.find_iter(content) {
+            ranges.push(TextRange {
+                start: mat.start(),
+                end: mat.end(),
+            });
+        }
     }
-
-    // Fenced code blocks
-    let re_code_block = Regex::new(r"(?m)^```[\s\S]*?```").unwrap();
-    for mat in re_code_block.find_iter(content) {
-        ranges.push(TextRange {
-            start: mat.start(),
-            end: mat.end(),
-        });
-    }
-
-    // Inline code
-    let re_inline_code = Regex::new(r"`[^`\n]+`").unwrap();
-    for mat in re_inline_code.find_iter(content) {
-        ranges.push(TextRange {
-            start: mat.start(),
-            end: mat.end(),
-        });
-    }
-
-    // Existing wikilinks [[...]]
-    let re_wikilinks = Regex::new(r"\[\[[^\]]*\]\]").unwrap();
-    for mat in re_wikilinks.find_iter(content) {
-        ranges.push(TextRange {
-            start: mat.start(),
-            end: mat.end(),
-        });
-    }
-
-    // Machine-generated linker footer (approved links written by atomic_write)
-    let re_linker_footer =
-        Regex::new(r"<!--\s*LINKER_START\s*-->[\s\S]*?(?:<!--\s*LINKER_END\s*-->|$)").unwrap();
-    for mat in re_linker_footer.find_iter(content) {
-        ranges.push(TextRange {
-            start: mat.start(),
-            end: mat.end(),
-        });
-    }
-
-    // Markdown headings (a title matching inside a heading is already
-    // navigational context, not an unlinked mention worth suggesting)
-    let re_headings = Regex::new(r"(?m)^#{1,6}\s.*$").unwrap();
-    for mat in re_headings.find_iter(content) {
-        ranges.push(TextRange {
-            start: mat.start(),
-            end: mat.end(),
-        });
-    }
-
-    // Markdown links [text](url) — external links, never link targets
-    let re_md_links = Regex::new(r"\[[^\]]*\]\([^)]*\)").unwrap();
-    for mat in re_md_links.find_iter(content) {
-        ranges.push(TextRange {
-            start: mat.start(),
-            end: mat.end(),
-        });
-    }
-
-    // Bare URLs
-    let re_urls = Regex::new(r"https?://[^\s)\]<>]+").unwrap();
-    for mat in re_urls.find_iter(content) {
-        ranges.push(TextRange {
-            start: mat.start(),
-            end: mat.end(),
-        });
-    }
-
-    // HTML comments
-    let re_html_comments = Regex::new(r"<!--[\s\S]*?-->").unwrap();
-    for mat in re_html_comments.find_iter(content) {
-        ranges.push(TextRange {
-            start: mat.start(),
-            end: mat.end(),
-        });
-    }
-
     ranges
+}
+
+fn utf16_offset(content: &str, byte_offset: usize) -> usize {
+    let mut clamped = byte_offset.min(content.len());
+    while clamped > 0 && !content.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    content[..clamped]
+        .chars()
+        .map(char::len_utf16)
+        .sum()
+}
+
+/// Converts a UTF-16 code-unit offset (as returned by `scan_unlinked_mentions`
+/// and used by JavaScript/CodeMirror) back to a UTF-8 byte offset.
+/// Returns `None` when the offset falls inside a surrogate pair or past the end.
+pub fn utf16_offset_to_byte(content: &str, offset: usize) -> Option<usize> {
+    let mut units = 0usize;
+    for (byte_index, ch) in content.char_indices() {
+        if units == offset {
+            return Some(byte_index);
+        }
+        let len = ch.len_utf16();
+        if offset < units + len {
+            return None;
+        }
+        units += len;
+    }
+    (units == offset).then_some(content.len())
+}
+
+/// Converts `LinkMention` byte offsets from Rust's UTF-8 slices into UTF-16
+/// code-unit offsets for JavaScript `content.slice(start, end)` / CodeMirror.
+/// Mentions are processed in document order in a single pass.
+pub fn convert_mentions_to_utf16(content: &str, mentions: &mut [LinkMention]) {
+    if mentions.is_empty() {
+        return;
+    }
+    let mut order: Vec<usize> = (0..mentions.len()).collect();
+    order.sort_by_key(|&index| mentions[index].start);
+    let mut byte_cursor = 0usize;
+    let mut utf16_cursor = 0usize;
+    for index in order {
+        let start = mentions[index].start.min(content.len());
+        let end = mentions[index].end.clamp(start, content.len());
+        if !content.is_char_boundary(start)
+            || !content.is_char_boundary(end)
+            || start < byte_cursor
+        {
+            mentions[index].start = utf16_offset(content, start);
+            mentions[index].end = utf16_offset(content, end);
+            continue;
+        }
+        for ch in content[byte_cursor..start].chars() {
+            utf16_cursor += ch.len_utf16();
+        }
+        let start16 = utf16_cursor;
+        byte_cursor = start;
+        for ch in content[byte_cursor..end].chars() {
+            utf16_cursor += ch.len_utf16();
+        }
+        let end16 = utf16_cursor;
+        byte_cursor = end;
+        mentions[index].start = start16;
+        mentions[index].end = end16;
+    }
 }
 
 fn is_word_boundary(content: &str, start: usize, end: usize) -> bool {
@@ -348,5 +388,77 @@ mod tests {
             .map(|m| m.matched_text)
             .collect();
         assert_eq!(found, vec!["Math"]);
+    }
+
+    #[test]
+    fn mentions_are_case_insensitive_and_preserve_surface_text() {
+        let linker = NoteLinker::new(vec![(
+            "nn".to_string(),
+            "Neural Network".to_string(),
+        )]);
+        let content = "A neural network and a NEURAL NETWORK improve.";
+        let found = linker.find_mentions(content, None);
+        assert_eq!(found.len(), 2, "{found:?}");
+        let texts: Vec<&str> = found.iter().map(|m| m.matched_text.as_str()).collect();
+        assert_eq!(texts, vec!["neural network", "NEURAL NETWORK"]);
+    }
+
+    #[test]
+    fn frontmatter_regex_is_anchored_and_keeps_horizontal_rules() {
+        let dictionary = vec![("astro".to_string(), "Astrology".to_string())];
+        let linker = NoteLinker::new(dictionary);
+        // Frontmatter at the very start stays ignored.
+        let with_frontmatter = "---\ntitle: Astrology\n---\n\nAstrology body";
+        assert_eq!(linker.find_mentions(with_frontmatter, None).len(), 1);
+        // Two horizontal rules in the body do NOT start a frontmatter span.
+        let rules = "Astrology intro\n\n---\n\nAstrology middle\n\n---\n\nAstrology tail";
+        let found = linker.find_mentions(rules, None);
+        assert_eq!(found.len(), 3, "{found:?}");
+    }
+
+    #[test]
+    fn utf16_offsets_slice_emoji_em_dash_accented_and_cjk() {
+        let content = "🧪 Astrology — café 日本語 Neural Network";
+        let linker = NoteLinker::new(vec![
+            ("astro".to_string(), "Astrology".to_string()),
+            ("nn".to_string(), "Neural Network".to_string()),
+        ]);
+        let mut found = linker.find_mentions(content, None);
+        assert_eq!(found.len(), 2);
+        convert_mentions_to_utf16(content, &mut found);
+        let units: Vec<u16> = content.encode_utf16().collect();
+        for mention in &found {
+            let sliced = String::from_utf16(&units[mention.start..mention.end]).unwrap();
+            assert_eq!(sliced, mention.matched_text);
+        }
+        // Emoji is a surrogate pair (2 UTF-16 units, 4 UTF-8 bytes), em-dash is
+        // 1 unit, and each CJK character is 1 unit.
+        let expected_start: usize = "🧪 ".encode_utf16().count();
+        assert_eq!(found[0].start, expected_start);
+        assert_eq!(
+            found[1].start,
+            "🧪 Astrology — café 日本語 ".encode_utf16().count()
+        );
+        for mention in &found {
+            let byte_start = utf16_offset_to_byte(content, mention.start).unwrap();
+            let byte_end = utf16_offset_to_byte(content, mention.end).unwrap();
+            assert_eq!(&content[byte_start..byte_end], mention.matched_text);
+        }
+    }
+
+    #[test]
+    fn utf16_conversion_handles_many_mentions_in_one_pass() {
+        let content = "🧪 Astrology — café\n\nAstrology again 日本語 Astrology";
+        let linker = NoteLinker::new(vec![("a".to_string(), "Astrology".to_string())]);
+        let mut found = linker.find_mentions(content, None);
+        assert_eq!(found.len(), 3);
+        convert_mentions_to_utf16(content, &mut found);
+        let units: Vec<u16> = content.encode_utf16().collect();
+        for mention in &found {
+            assert_eq!(
+                String::from_utf16(&units[mention.start..mention.end]).unwrap(),
+                "Astrology"
+            );
+        }
     }
 }
