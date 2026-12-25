@@ -12,9 +12,11 @@ Keep core actions easy to reach and group secondary tools behind clearly labeled
 
 The Advanced Notebook — the vendored Open Notebook server (Python runtime, `notebook_*` commands, its own database, upload pipeline, transformations and podcast screens) — has been removed deliberately. It is no longer "planned work", no longer bundled, and is not a candidate for reinstatement under this document.
 
+While that retired third-party Python Open Notebook server remains removed, Prism-native local multi-speaker Podcast audio generation has been reinstated natively in Prism Notebook. It is powered by Chatterbox-Nano (110M ONNX) and runs locally on Prism's shared ONNX Runtime with zero Python server.
+
 What this cost, recorded so the trade-off stays visible:
 
-- Open Notebook **sources** (file uploads), **transformations**, and its **podcast/job screens** are gone. Notebook podcast audio generation went with them; podcast artifacts keep their transcript and any audio already saved.
+- Open Notebook **sources** (file uploads), **transformations**, and its **podcast/job screens** are gone. Prism Notebook's native Podcast audio generation remains available: it runs locally with Chatterbox-Nano (110M ONNX) on Prism's shared ONNX Runtime, with no Python server. Existing podcast artifacts keep their transcript and any audio already saved.
 - Study-material **export** was implemented by running the bundled Python, so only podcast audio (`.mp3`, plain Rust copy) still exports. Other formats report the missing runtime instead of failing silently.
 - Existing Open Notebook data is **not deleted** — it stays on disk — but Prism no longer reaches it. Conversations previously linked into the chat library keep their rows and remain visible; they adopt Prism's own stored messages and can no longer be refreshed from the server.
 
