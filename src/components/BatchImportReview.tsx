@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { CheckCircle2, FolderOpen, File, AlertTriangle } from 'lucide-react';
+import { CheckCircle2, FolderOpen, File, AlertTriangle } from './icons';
 import { listen } from '@tauri-apps/api/event';
 import { documents, type BatchCommitResult, type BatchPrepareResult } from '../services/documents';
 import { PrismButton, PrismModal, useGlisseTheme } from './glisse';
@@ -172,7 +172,7 @@ export const BatchImportReview: React.FC<BatchImportReviewProps> = ({
                 </div>
                 {isImported ? (
                   <span className="batch-import-status is-done">
-                    <CheckCircle2 className="w-3.5 h-3.5" /> imported
+                    <CheckCircle2 className="w-3.5 h-3.5" filled /> imported
                   </span>
                 ) : (
                   <button

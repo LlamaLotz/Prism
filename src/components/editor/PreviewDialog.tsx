@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useRef, useState, type ReactNode } from 'react';
-import { X } from 'lucide-react';
+import { X } from '../icons';
 
 interface PreviewDialogProps {
   title: string;

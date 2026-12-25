@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { listen } from '@tauri-apps/api/event';
-import { Activity, X } from 'lucide-react';
+import { Activity, X } from './icons';
 import {
   getInlineApprovalVersion,
   isInlineApproval,
@@ -17,7 +17,7 @@ import { PrismButton } from './glisse';
 const ActivityContext = createContext({ count: 0, open: false, toggle: (_button: HTMLButtonElement) => {} });
 export function JobsButton() {
   const { count, open, toggle } = useContext(ActivityContext);
-  return <PrismButton size="sm" className="runtime-trigger" aria-label={`Jobs${count ? ` (${count})` : ''}`} title="Jobs" aria-expanded={open} aria-controls="runtime-jobs" onClick={e => toggle(e.currentTarget)} icon={<Activity size={16} aria-hidden="true" />}>
+  return <PrismButton size="sm" className="runtime-trigger" aria-label={`Jobs${count ? ` (${count})` : ''}`} title="Jobs" aria-expanded={open} aria-controls="runtime-jobs" onClick={e => toggle(e.currentTarget)} icon={<Activity size={16} aria-hidden="true" filled={open || count > 0} />}>
     {count > 0 && <span className="runtime-count">{count > 99 ? '99+' : count}</span>}
   </PrismButton>;
 }

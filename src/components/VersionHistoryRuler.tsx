@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { X, RotateCcw, History as HistoryIcon } from 'lucide-react';
+import { X, RotateCcw, History as HistoryIcon } from './icons';
 import { ReconstructedVersion } from '../types';
 import { ErrorDetails } from '../utils/errors';
 
@@ -440,7 +440,7 @@ export const VersionHistoryRuler: React.FC<VersionHistoryRulerProps> = ({
                 }
                 className="flex items-center gap-1.5 bg-brand-500 hover:bg-brand-600 text-white text-xs font-semibold px-4 py-2 rounded-xl transition-colors disabled:opacity-40 disabled:hover:bg-brand-500 shrink-0"
               >
-                <RotateCcw className="w-3.5 h-3.5" />
+                <RotateCcw className="w-3.5 h-3.5" filled />
                 {restoring ? 'Restoring…' : 'Restore Version'}
               </button>
               <div className="flex items-center gap-2 min-w-0 justify-end">

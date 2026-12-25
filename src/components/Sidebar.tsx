@@ -5,7 +5,7 @@ import {
   Folder, FolderOpen, FolderPlus, FolderMinus, Plus, Search, FileText, Trash2, Edit3,
   RefreshCw, Terminal, Settings, ChevronRight, ChevronDown, Play, PanelLeftClose,
   ArrowUp, ArrowDown, TerminalSquare, Pencil, MoreHorizontal, Hash
-} from 'lucide-react';
+} from './icons';
 import { parseTagSearch, withTagSearch } from '../utils/tagSearch';
 import { linkerService } from '../services/linkerService';
 import { appController } from '../services/appController';
@@ -582,7 +582,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           />
         )}
         <div className="sidebar-note-content flex items-center gap-2 truncate flex-1 pr-2">
-          <FileText className={`sidebar-note-icon w-4 h-4 shrink-0 ${isActive ? 'text-[var(--color-brand-500)]' : 'text-[var(--nb-secondary)]'}`} />
+          <FileText filled={isActive} className={`sidebar-note-icon w-4 h-4 shrink-0 ${isActive ? 'text-[var(--color-brand-500)]' : 'text-[var(--nb-secondary)]'}`} />
           <span className="truncate">{note.title}</span>
         </div>
 
@@ -684,7 +684,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             {isCollapsed ? (
               <Folder className="w-4 h-4 shrink-0 text-[var(--nb-secondary)]" />
             ) : (
-              <FolderOpen className="w-4 h-4 shrink-0 text-[var(--nb-focus)]" />
+              <FolderOpen className="w-4 h-4 shrink-0 text-[var(--nb-focus)]" filled />
             )}
             <span className="truncate font-medium">{folder.name}</span>
             <span className="sidebar-secondary-label text-xs text-[var(--nb-secondary)] shrink-0 tabular-nums">
@@ -839,7 +839,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               style={{ flex: 1 }}
               title={isIngesting ? "Importing..." : "Import content"}
               aria-label={isIngesting ? "Importing content" : "Import content"}
-              icon={isIngesting ? <PrismSpinner size="sm" /> : <Play className="w-4 h-4 fill-current text-text-body" />}
+              icon={isIngesting ? <PrismSpinner size="sm" /> : <Play className="w-4 h-4 fill-current text-text-body" filled />}
             />
           </div>
         )}
@@ -873,7 +873,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             aria-label="Create note or folder"
             aria-expanded={createMenuOpen}
             aria-haspopup="menu"
-            icon={<Plus className="w-4.5 h-4.5" />}
+            icon={<Plus className="w-4.5 h-4.5" filled={createMenuOpen} />}
           />
           {createMenuOpen && vaultPath && createPortal(
             <div
@@ -924,7 +924,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           >
             <Hash className="w-3 h-3" aria-hidden="true" />
             <span>Tags</span>
-            <ChevronDown className={`w-3 h-3 transition-transform ${tagsCollapsed ? '-rotate-90' : ''}`} aria-hidden="true" />
+            <ChevronDown className={`w-3 h-3 transition-transform ${tagsCollapsed ? '-rotate-90' : ''}`} aria-hidden="true" filled={!tagsCollapsed} />
           </button>
           <button
             type="button"

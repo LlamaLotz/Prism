@@ -7,7 +7,7 @@ import {
   Pencil,
   TextQuote,
   Trash2,
-} from "lucide-react";
+} from '../icons';
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 

@@ -7,7 +7,7 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import { X, AlertCircle, AlertTriangle, Type } from 'lucide-react';
+import { X, AlertCircle, AlertTriangle, Type } from './icons';
 
 // Prism's own dialog system — replaces the native window.alert / confirm /
 // prompt everywhere. The provider keeps a FIFO queue of requests (so dialogs

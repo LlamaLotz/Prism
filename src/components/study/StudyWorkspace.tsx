@@ -13,7 +13,7 @@ import '../ui/notebook-tokens.css';
 import { NotebookLibrary } from './NotebookLibrary';
 import { StudyPanels, type StudyPane } from './StudyPanels';
 import { StatusMark, type StatusState } from '../ui/StatusMark';
-import { Plus, ArrowLeft, FileText, MoreHorizontal, Table2, ListChecks, Layers, Headphones, Presentation, Network, SlidersHorizontal, ChevronDown, Search, Telescope, Globe } from 'lucide-react';
+import { Plus, ArrowLeft, FileText, MoreHorizontal, Table2, ListChecks, Layers, Headphones, Presentation, Network, SlidersHorizontal, ChevronDown, Search, Telescope, Globe } from '../icons';
 import type { NotebookSourceChooserActions, NotebookSourceChooserState, OmniRouteConfig, ResearchDepth } from '../../types';
 import { ResearchPanel } from '../research/ResearchPanel';
 import { PrismButton, PrismInput } from '../glisse';
@@ -285,7 +285,7 @@ export function StudyWorkspace({vaultPath,onImport,onOpenNote,onOpenSettings,uns
     {active&&<SourceDropZone onAddSources={paths=>{void addDroppedSources(paths);}}/>}
     {sourceNotice&&<p className="study-source-notice" role="status" aria-live="polite">{sourceNotice}</p>}
     <div className="study-source-actions">
-     <PrismButton className="study-add-source" disabled={!active} onClick={()=>setAdding(v=>!v)} icon={<Plus size={16}/>}>{adding?'Done adding sources':'Add sources'}</PrismButton>
+     <PrismButton className="study-add-source" disabled={!active} onClick={()=>setAdding(v=>!v)} icon={<Plus size={16} filled={adding}/>}>{adding?'Done adding sources':'Add sources'}</PrismButton>
      <div className="study-research-menu" ref={researchMenuRoot}>
       <span ref={researchTrigger}><PrismButton type="button" aria-haspopup="menu" aria-expanded={researchMenu} disabled={!active} onClick={()=>setResearchMenu(v=>!v)} icon={<ChevronDown size={14} aria-hidden="true"/>}>Research</PrismButton></span>
       {researchMenu&&createPortal(<div ref={researchMenuBody} className="study-research-menu-body" role="menu" aria-label="Research options" style={{position:'fixed',left:researchPos.left,top:researchPos.top,right:'auto',zIndex:400}}>

@@ -11,7 +11,7 @@ import { AIEnhancements } from './AIEnhancements';
 import { useDocumentImports } from './DocumentImports';
 import type { WorkspacePaneControls } from './NoteGraphWorkspace';
 import React, { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback } from 'react';
-import { Eye, Edit2, FileText, Calendar, Link2, ChevronUp, ChevronDown, X, Search, Anchor, Wand2, Info, Copy, Check, Scissors, History as HistoryIcon, RotateCcw, Sparkles, Paperclip } from 'lucide-react';
+import { Eye, Edit2, FileText, Calendar, Link2, ChevronUp, ChevronDown, X, Search, Anchor, Wand2, Info, Copy, Check, Scissors, History as HistoryIcon, RotateCcw, Sparkles, Paperclip } from './icons';
 import { NoteFile, WikiLink, ReconstructedVersion, AppSettings } from '../types';
 import { segmentContent, extractWikiLinks, findBlockLine, findLinkAtOffset } from '../utils/markdownParser';
 import { formatNote } from '../utils/formatter';
@@ -3316,7 +3316,7 @@ const sidecarPath = (notePath: string): string => {
     },
     {
       label: 'AI tools',
-      icon: <Sparkles className="w-3.5 h-3.5" />,
+      icon: <Sparkles className="w-3.5 h-3.5" filled />,
       separatorBefore: true,
       children: [
         {
@@ -3326,12 +3326,12 @@ const sidecarPath = (notePath: string): string => {
         },
         {
           label: 'AI formatting',
-          icon: <Wand2 className="w-3.5 h-3.5" />,
+          icon: <Wand2 className="w-3.5 h-3.5" filled />,
           onSelect: () => { void openAiAction('FORMAT'); },
         },
         {
           label: 'AI scan',
-          icon: <Sparkles className="w-3.5 h-3.5" />,
+          icon: <Sparkles className="w-3.5 h-3.5" filled />,
           onSelect: () => { void openAiAction('AI_SCAN'); },
         },
       ],
@@ -3785,7 +3785,7 @@ const sidecarPath = (notePath: string): string => {
                   title="Copy full path"
                   className="p-1 rounded-md text-slate-500 hover:text-brand-400 hover:bg-slate-800 transition-colors shrink-0"
                 >
-                  {copiedPath ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copiedPath ? <Check className="w-3.5 h-3.5 text-emerald-400" filled /> : <Copy className="w-3.5 h-3.5" />}
                 </button>
               </div>
             </div>

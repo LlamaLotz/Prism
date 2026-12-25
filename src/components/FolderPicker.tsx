@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
-import { Check } from 'lucide-react';
+import { Check } from './icons';
 
 /** Uses vault-relative paths; the empty path always means the vault root. */
 export function FolderPicker({folders=[],value,onChange,label='Vault folder',allowCreate=false}:{folders?:string[];value:string;onChange:(path:string)=>void;label?:string;allowCreate?:boolean}) {
@@ -65,7 +65,7 @@ export function FolderPicker({folders=[],value,onChange,label='Vault folder',all
         const selected=path===value;
         return <div key={path?`folder:${path}`:'vault-root'} ref={element=>{optionRefs.current[index]=element;}} className="folder-picker-option" role="option" aria-selected={selected} data-active={index===active} data-path={path} id={optionId(index)} onClick={()=>choose(path,index)} onMouseDown={event=>event.preventDefault()}>
           <span className="folder-picker-option-name">{path||'Vault root'}</span>
-          {selected&&<Check className="folder-picker-check" size={14} aria-hidden="true"/>}
+          {selected&&<Check className="folder-picker-check" size={14} aria-hidden="true" filled/>}
         </div>;
       })}
       {normalized!==''&&!hasFolderMatch&&<p className="folder-picker-empty">No folders match.</p>}

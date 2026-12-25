@@ -9,7 +9,7 @@ import {
   MoreHorizontal,
   Pencil,
   Trash2,
-} from 'lucide-react';
+} from './icons';
 import type { NoteFile } from '../types';
 import { SourceChooserCheckbox } from './SourceChooserCheckbox';
 import './VaultBranchedTree.css';
@@ -162,7 +162,7 @@ function NoteRow({
           onChange={checked => handlers.onToggleNoteSource?.(note.relativePath || note.path, checked)}
         />
       )}
-      <FileText className="vb-icon" aria-hidden="true" />
+      <FileText className="vb-icon" aria-hidden="true" filled={active} />
       <span className="vb-label" title={note.title}>
         {note.title}
       </span>
@@ -314,12 +314,12 @@ function FolderRow({
         />
       )}
       {hasChildren ? (
-        <ChevronRight className="vb-chevron" aria-hidden="true" />
+        <ChevronRight className="vb-chevron" aria-hidden="true" filled={isOpen} />
       ) : (
         <span className="vb-chevron vb-chevron--empty" aria-hidden="true" />
       )}
       {isOpen ? (
-        <FolderOpen className="vb-icon vb-icon--open" aria-hidden="true" />
+        <FolderOpen className="vb-icon vb-icon--open" aria-hidden="true" filled />
       ) : (
         <Folder className="vb-icon" aria-hidden="true" />
       )}

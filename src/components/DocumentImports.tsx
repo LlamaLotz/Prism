@@ -1,6 +1,6 @@
 import { openPdf } from '../services/research';
 import { FolderPicker } from './FolderPicker';
-import { AlertTriangle } from 'lucide-react';
+import { AlertTriangle } from './icons';
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { documents, type ImportOptions, type ImportSummary, type ImportPreview, type PreviewOutput, type DocumentSource } from '../services/documents';

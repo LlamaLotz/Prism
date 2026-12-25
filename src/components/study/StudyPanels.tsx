@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { Columns3, Maximize2, Minimize2, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
+import { Columns3, Maximize2, Minimize2, PanelLeftClose, PanelLeftOpen } from '../icons';
 import { PrismButton } from '../glisse';
 
 export type StudyPane = 'sources' | 'chat' | 'tools';
@@ -56,7 +56,7 @@ export function StudyPanels({ vaultPath, active, onActive, revealRevision, sourc
           <section className="study-panel" data-panel={p} data-collapsed={collapsed && !narrow && !expanded} aria-label={labels[p]}>
             <PrismButton className="study-panel-rail" aria-label={`Expand ${labels[p]}`} onClick={() => { setLayout(l => ({ ...l, collapsed: l.collapsed.filter(v => v !== p) })); requestAnimationFrame(() => buttons.current[p]?.querySelector<HTMLButtonElement>('button')?.focus()); }} icon={<PanelLeftOpen size={17}/>}><span>{labels[p]}</span></PrismButton>
             <header className="study-panel-header"><h2>{labels[p]}</h2><div className="study-panel-actions">
-              {!narrow && <><span ref={el => { buttons.current[p] = el; }}><PrismButton aria-label={`${expanded === p ? 'Restore' : 'Maximize'} ${labels[p]}`} title={`${expanded === p ? 'Restore' : 'Maximize'} ${labels[p]}`} onClick={() => setExpanded(v => v === p ? null : p)} icon={expanded === p ? <Minimize2 size={16}/> : <Maximize2 size={16}/>} /></span>
+              {!narrow && <><span ref={el => { buttons.current[p] = el; }}><PrismButton aria-label={`${expanded === p ? 'Restore' : 'Maximize'} ${labels[p]}`} title={`${expanded === p ? 'Restore' : 'Maximize'} ${labels[p]}`} onClick={() => setExpanded(v => v === p ? null : p)} icon={expanded === p ? <Minimize2 size={16} filled/> : <Maximize2 size={16}/>} /></span>
               <PrismButton aria-label={`Collapse ${labels[p]}`} title={`Collapse ${labels[p]}`} disabled={visible.length === 1 || !!expanded} onClick={() => { setLayout(l => ({ ...l, collapsed: [...l.collapsed, p] })); requestAnimationFrame(() => root.current?.querySelector<HTMLButtonElement>(`[data-panel="${p}"] .study-panel-rail button, [data-panel="${p}"] button.study-panel-rail`)?.focus()); }} icon={<PanelLeftClose size={16}/>} /></>}
             </div></header>
             <div className="study-panel-content">{content[p]}</div>

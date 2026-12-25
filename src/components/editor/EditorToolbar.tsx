@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
-import { ChevronRight, Columns2, Redo2, Rows2, Undo2, Wand2, X } from "lucide-react";
+import { ChevronRight, Columns2, Redo2, Rows2, Undo2, Wand2, X } from '../icons';
 import {
   PrismButton,
   PrismSegmented,
@@ -242,7 +242,7 @@ export function EditorToolbar({
           >
             {tool.icon}
             <span className="editor-menu-label">{tool.label}</span>
-            {hasChildren ? <ChevronRight className="editor-menu-chevron" aria-hidden="true" /> : null}
+            {hasChildren ? <ChevronRight className="editor-menu-chevron" aria-hidden="true" filled={expanded} /> : null}
           </button>
           {inlineExpanded && (
             <div
@@ -273,7 +273,7 @@ export function EditorToolbar({
         aria-expanded={toolsOpen}
         className="editor-btn editor-tools-trigger"
       >
-        <Wand2 className="w-3.5 h-3.5" /> Tools
+        <Wand2 className="w-3.5 h-3.5" filled={toolsOpen} /> Tools
       </button>
       {toolsOpen && (
         <div

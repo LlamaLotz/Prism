@@ -1,6 +1,6 @@
 import { FolderPicker } from './FolderPicker';
 import React, { useEffect, useId, useRef, useState } from 'react';
-import { X, File, FolderOpen, Play, AlertCircle, Trash2 } from 'lucide-react';
+import { X, File, FolderOpen, Play, AlertCircle, Trash2 } from './icons';
 import { tauriAPI, type OcrMode, type VideoVisualAnalysis } from '../types';
 import './runtime.css';
 
@@ -188,7 +188,7 @@ export const IngestModal: React.FC<IngestModalProps> = ({
         {/* Header */}
         <div className="flex items-center justify-between gap-3 px-6 py-4 border-b border-[var(--color-border)] shrink-0">
           <h2 id={titleId} className="text-[15px] font-bold text-[var(--color-text-hi)] flex items-center gap-2">
-            <Play className="w-4.5 h-4.5 text-[var(--ingest-active)] fill-current" /> Import content
+            <Play className="w-4.5 h-4.5 text-[var(--ingest-active)] fill-current" filled /> Import content
           </h2>
           <button
             type="button"
@@ -218,7 +218,7 @@ export const IngestModal: React.FC<IngestModalProps> = ({
                   : 'text-[var(--color-text-muted)] hover:text-[var(--color-text-hi)]'
               }`}
             >
-              <Play className="w-4 h-4 text-rose-500 fill-current" /> YouTube / Web Link
+              <Play className="w-4 h-4 text-rose-500 fill-current" filled={ingestType === 'url'} /> YouTube / Web Link
             </button>
             <button
               type="button"
@@ -234,7 +234,7 @@ export const IngestModal: React.FC<IngestModalProps> = ({
                   : 'text-[var(--color-text-muted)] hover:text-[var(--color-text-hi)]'
               }`}
             >
-              <File className="w-4 h-4 text-emerald-400" /> Files / Folder
+              <File className="w-4 h-4 text-emerald-400" filled={ingestType === 'files'} /> Files / Folder
             </button>
           </div>
 
@@ -443,7 +443,7 @@ export const IngestModal: React.FC<IngestModalProps> = ({
             disabled={!ready}
             className="px-4 py-2 bg-gradient-to-r from-brand-500 to-brand-600 hover:from-brand-400 hover:to-brand-500 text-[color:var(--color-brand-600-contrast)] text-xs font-bold rounded-lg flex items-center gap-1.5 shadow-md shadow-brand-500/10 hover:shadow-brand-500/20 transition-all border border-brand-400/20 disabled:opacity-45 disabled:cursor-not-allowed"
           >
-            <Play className="w-3.5 h-3.5 fill-current" /> Review import
+            <Play className="w-3.5 h-3.5 fill-current" filled /> Review import
           </button>
           </div>
         </div>

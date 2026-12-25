@@ -1,6 +1,6 @@
 import { createPortal } from 'react-dom';
 import { useEffect, useLayoutEffect, useId, useRef, useState } from 'react';
-import { Check, ChevronDown } from 'lucide-react';
+import { Check, ChevronDown } from './icons';
 
 /** Temporary navigation disclosure shared by workspace and Notebook tools. */
 export function NavigationMenu<T extends string>({ label, activeLabel, value, items, onSelect, align = 'start' }: {
@@ -60,7 +60,7 @@ export function NavigationMenu<T extends string>({ label, activeLabel, value, it
           setOpen(true);
         }
       }}>
-      {label}{activeLabel ? ` · ${activeLabel}` : ''}<ChevronDown aria-hidden="true" size={14}/>
+      {label}{activeLabel ? ` · ${activeLabel}` : ''}<ChevronDown aria-hidden="true" size={14} filled={open}/>
     </button>
     {open && createPortal(<div ref={menu} id={id} role="menu" aria-label={label}
       className="prism-navigation-menu" style={{position:'fixed',top:position.top,left:position.left}}
@@ -79,7 +79,7 @@ export function NavigationMenu<T extends string>({ label, activeLabel, value, it
       {items.map(item => <button key={item.value} type="button" role="menuitemradio" aria-checked={value === item.value}
         tabIndex={-1} className="prism-navigation-item"
         onClick={() => { onSelect(item.value); close(true); }}>
-        {item.label}{value === item.value && <Check aria-hidden="true" size={14}/>}
+        {item.label}{value === item.value && <Check aria-hidden="true" size={14} filled/>}
       </button>)}
     </div>,document.body)}
   </div>;

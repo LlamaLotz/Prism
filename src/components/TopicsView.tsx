@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Tags, Link2, ChevronDown, ChevronRight, RefreshCw, Network, Pencil } from 'lucide-react';
+import { Tags, Link2, ChevronDown, ChevronRight, RefreshCw, Network, Pencil } from './icons';
 import { listen } from '@tauri-apps/api/event';
 import { linkerService } from '../services/linkerService';
 import { renameTopicTag } from '../services/topicService';
@@ -143,7 +143,7 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
       <div className="topics-header px-6 py-2.5 border-b border-neutral-900 flex items-center justify-between shrink-0 gap-3 flex-wrap">
         <div className="flex items-center gap-3 min-w-0">
           <h3 className="ui-accent text-xs font-bold text-neutral-400 uppercase tracking-wider flex items-center gap-1.5 shrink-0">
-            <Tags className="w-3.5 h-3.5 text-teal-400" /> Topics
+            <Tags className="w-3.5 h-3.5 text-teal-400" filled /> Topics
           </h3>
           <span className="text-xs text-neutral-500">
             {loading ? 'Loading…' : `${filteredGroups.length}/${topicGroups.length} topics · ${totalNotes} notes`}
@@ -255,7 +255,7 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
                         className="topics-group-toggle flex items-center gap-2.5 text-left flex-1 min-w-0"
                       >
                         {open ? (
-                          <ChevronDown className="w-3.5 h-3.5 text-teal-400 shrink-0" />
+                          <ChevronDown className="w-3.5 h-3.5 text-teal-400 shrink-0" filled />
                         ) : (
                           <ChevronRight className="w-3.5 h-3.5 text-neutral-500 shrink-0" />
                         )}
