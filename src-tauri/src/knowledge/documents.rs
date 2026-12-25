@@ -106,6 +106,86 @@ impl Drop for ExtractionLogs {
         }
     }
 }
+/// OCR mode accepted on both single and batch import requests. Canonical wire
+/// values are `"off" | "adaptive" | "on"`; legacy `"A" | "O" | "N"` from older
+/// frontends are accepted and mapped to adaptive/on/off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum OcrMode {
+    Off,
+    #[default]
+    Adaptive,
+    On,
+}
+impl OcrMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "adaptive" | "a" => Some(Self::Adaptive),
+            "on" | "o" => Some(Self::On),
+            "off" | "n" => Some(Self::Off),
+            _ => None,
+        }
+    }
+    pub fn canonical(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Adaptive => "adaptive",
+            Self::On => "on",
+        }
+    }
+}
+impl<'de> Deserialize<'de> for OcrMode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "Invalid ocrMode '{raw}'. Use 'off', 'adaptive', or 'on'."
+            ))
+        })
+    }
+}
+
+/// Optional video visual analysis mode for local video files and YouTube URLs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum VideoVisualMode {
+    Off,
+    #[default]
+    Ocr,
+    OcrAndVision,
+}
+impl VideoVisualMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "off" | "none" | "disabled" => Some(Self::Off),
+            "ocr" => Some(Self::Ocr),
+            "ocr_and_vision" | "ocr_vision" | "vision" => Some(Self::OcrAndVision),
+            _ => None,
+        }
+    }
+    pub fn canonical(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Ocr => "ocr",
+            Self::OcrAndVision => "ocr_and_vision",
+        }
+    }
+    pub fn enabled(self) -> bool {
+        self != Self::Off
+    }
+    pub fn wants_vision(self) -> bool {
+        self == Self::OcrAndVision
+    }
+}
+impl<'de> Deserialize<'de> for VideoVisualMode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "Invalid videoVisualAnalysis '{raw}'. Use 'off', 'ocr', or 'ocr_and_vision'."
+            ))
+        })
+    }
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrepareRequest {
@@ -115,6 +195,10 @@ pub struct PrepareRequest {
     pub value: String,
     pub method: String,
     pub saved_revision: Option<String>,
+    #[serde(default, alias = "ocr")]
+    pub ocr_mode: OcrMode,
+    #[serde(default)]
+    pub video_visual_analysis: VideoVisualMode,
 }
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -125,17 +209,16 @@ pub struct BatchPrepareRequest {
     pub folders: Vec<String>,
     #[serde(default = "default_true")]
     pub include_subfolders: bool,
-    #[serde(default = "default_ocr")]
-    pub ocr: String,
+    #[serde(default, alias = "ocr")]
+    pub ocr_mode: OcrMode,
+    #[serde(default)]
+    pub video_visual_analysis: VideoVisualMode,
     pub method: String,
     #[serde(default)]
     pub folder: String,
 }
 fn default_true() -> bool {
     true
-}
-fn default_ocr() -> String {
-    "A".into()
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -502,17 +585,18 @@ pub async fn prepare_document_import(
     let c = crate::db::init_db(&app)?;
     destination(&s,&request.folder,"import.md")?;
     if !s.root.join(&request.folder).is_dir(){return Err(conflict("Destination folder is unavailable; choose another folder"));}
-    let locator = if request.kind == "file" {
-        request
-            .value
-            .rsplit_once('|')
-            .filter(|(_, suffix)| ["A", "O", "N"].contains(suffix))
-            .map(|(path, _)| path)
-            .unwrap_or(&request.value)
-            .to_string()
+    let (locator, legacy_ocr) = if request.kind == "file" {
+        match request.value.rsplit_once('|') {
+            Some((path, suffix)) if OcrMode::parse(suffix).is_some() => (
+                path.to_string(),
+                OcrMode::parse(suffix),
+            ),
+            _ => (request.value.clone(), None),
+        }
     } else {
-        request.value.clone()
+        (request.value.clone(), None)
     };
+    let ocr_mode = legacy_ocr.unwrap_or(request.ocr_mode);
     if !["file", "url"].contains(&request.kind.as_str()) {
         return Err("Unsupported source kind".into());
     }
@@ -521,6 +605,8 @@ pub async fn prepare_document_import(
             request.kind.as_str(),
             request.method.as_str(),
             request.value.strip_prefix(&locator).unwrap_or(""),
+            ocr_mode.canonical(),
+            request.video_visual_analysis.canonical(),
         ))
         .map_err(err)?
         .as_slice(),
@@ -579,9 +665,9 @@ pub async fn prepare_document_import(
                     return Err(conflict("Source changed while staging"));
                 }
                 format!(
-                    "{}{}",
+                    "{}|{}",
                     input.to_string_lossy(),
-                    request.value.strip_prefix(&locator).unwrap_or("")
+                    ocr_mode.canonical()
                 )
             } else {
                 request.value.clone()
@@ -593,6 +679,8 @@ pub async fn prepare_document_import(
                 request.kind.clone(),
                 execution_value,
                 request.method.clone(),
+                ocr_mode,
+                request.video_visual_analysis,
             )
             .await?;
         }
@@ -1041,12 +1129,8 @@ fn batch_document(
     source: &PreparedBatchSource,
     mut markdown: String,
     settings: &str,
+    native: Option<&PrismDocument>,
 ) -> PrismDocument {
-    let extractor = if source.text_direct {
-        "Prism text"
-    } else {
-        "Python fallback"
-    };
     if !source.text_direct {
         // The extractor names files after the indexed staging copy. Replace
         // those internal names so the reviewed note carries the real source.
@@ -1061,6 +1145,45 @@ fn batch_document(
         }
         markdown = markdown.replace(&source.staged_stem, &source.title);
     }
+    if let Some(native) = native {
+        let mut document = PrismDocument::new(
+            source.title.clone(),
+            Source {
+                locator: source.path.to_string_lossy().into(),
+                content_hash: source.source_hash.clone(),
+                kind: "file".into(),
+                fingerprint_kind: "bytes".into(),
+            },
+            if native.extractor.trim().is_empty() {
+                "Prism Documents".into()
+            } else {
+                native.extractor.clone()
+            },
+            env!("CARGO_PKG_VERSION").into(),
+            settings.into(),
+            native
+                .blocks
+                .iter()
+                .map(|block| Fragment {
+                    markdown: if block.markdown.trim().is_empty() {
+                        markdown.clone()
+                    } else {
+                        block.markdown.clone()
+                    },
+                    location: block.location.clone(),
+                })
+                .collect(),
+        );
+        document.warnings.extend(native.warnings.iter().cloned());
+        document.warnings.sort();
+        document.warnings.dedup();
+        return document;
+    }
+    let extractor = if source.text_direct {
+        "Prism text"
+    } else {
+        "Python fallback"
+    };
     let mut document = PrismDocument::new(
         source.title.clone(),
         Source {
@@ -1170,7 +1293,7 @@ fn prepare_document_batch_inner(
         serde_json::to_vec(&(
             "file",
             request.method.as_str(),
-            format!("|{}", request.ocr),
+            format!("|{}|{}", request.ocr_mode.canonical(), request.video_visual_analysis.canonical()),
         ))
         .map_err(err)?
         .as_slice(),
@@ -1307,7 +1430,11 @@ fn prepare_document_batch_inner(
             match std::fs::copy(&source.path, &staged) {
                 Ok(_) => match file_hash(&staged) {
                     Ok(hash) if hash == source.source_hash => {
-                        manifest.push(format!("{}|{}", staged.to_string_lossy(), request.ocr));
+                        manifest.push(format!(
+                            "{}|{}",
+                            staged.to_string_lossy(),
+                            request.ocr_mode.canonical()
+                        ));
                     }
                     Ok(_) => failures.push(BatchFailure {
                         source: source.path.to_string_lossy().into(),
@@ -1338,15 +1465,25 @@ fn prepare_document_batch_inner(
             .filter(|source| !source.was_cached)
             .map(|source| source.path.to_string_lossy().to_string())
             .collect::<Vec<_>>();
-        let run = crate::run_python_extractor(
+        let run = crate::run_extraction_engine(
             app,
             window,
-            stage.path().to_string_lossy().as_ref(),
-            "file",
-            &authorization_sources,
-            &request.ocr,
+            crate::ExtractionEngineRequest {
+                vault_path: stage.path().to_string_lossy().as_ref(),
+                kind: "file",
+                native_values: &manifest,
+                authorization_values: &authorization_sources,
+                manifest: Some(&manifest_path),
+                yt_method: &request.method,
+                ocr_mode: request.ocr_mode,
+                video_visual_analysis: request.video_visual_analysis,
+                authorization: serde_json::json!({
+                    "sources": authorization_sources,
+                    "method": request.method,
+                }),
+                vision_config: None,
+            },
             job,
-            Some(&manifest_path),
         )?;
         extraction_detail = run.stderr_tail;
     }
@@ -1407,6 +1544,20 @@ fn prepare_document_batch_inner(
                 continue;
             }
         };
+        let native = {
+            let sidecar = output.with_file_name(format!(
+                "{}.prism.json",
+                output.file_name().unwrap_or_default().to_string_lossy()
+            ));
+            if sidecar.is_file() {
+                limited_read(&sidecar)
+                    .ok()
+                    .and_then(|raw| serde_json::from_slice::<PrismDocument>(&raw).ok())
+                    .filter(|document| document.validate().is_ok())
+            } else {
+                None
+            }
+        };
         let markdown = match String::from_utf8(bytes) {
             Ok(markdown) => markdown,
             Err(_) => {
@@ -1432,7 +1583,7 @@ fn prepare_document_batch_inner(
             });
             continue;
         }
-        source.document = Some(batch_document(source, markdown, &settings));
+        source.document = Some(batch_document(source, markdown, &settings, native.as_ref()));
     }
 
     if prepared.iter().all(|source| source.document.is_none()) {
@@ -1516,9 +1667,10 @@ pub async fn prepare_document_batch(
         key_parts.extend(request.folders.clone());
         key_parts.sort();
         let key = format!(
-            "batch:{}:{}:{}",
+            "batch:{}:{}:{}:{}",
             request.method,
-            request.ocr,
+            request.ocr_mode.canonical(),
+            request.video_visual_analysis.canonical(),
             model::hash(key_parts.join("\n").as_bytes())
         );
         super::jobs::run(
@@ -2604,7 +2756,8 @@ mod tests {
             files: vec![],
             folders: vec![research.to_string_lossy().into()],
             include_subfolders: true,
-            ocr: "A".into(),
+            ocr_mode: OcrMode::Adaptive,
+            video_visual_analysis: VideoVisualMode::Ocr,
             method: "yt-dlp".into(),
             folder: String::new(),
         };
@@ -2638,13 +2791,86 @@ mod tests {
             files: vec![research.join("a.pdf").to_string_lossy().into()],
             folders: vec![],
             include_subfolders: true,
-            ocr: "A".into(),
+            ocr_mode: OcrMode::Adaptive,
+            video_visual_analysis: VideoVisualMode::Ocr,
             method: "yt-dlp".into(),
             folder: String::new(),
         };
         let (sources, _) = expand_batch_sources(&individual).unwrap();
         assert_eq!(sources.len(), 1);
         assert!(sources[0].suffix.is_empty());
+    }
+    #[test]
+    fn import_requests_accept_new_modes_and_legacy_ocr_values() {
+        use crate::knowledge::documents::{BatchPrepareRequest, OcrMode, PrepareRequest, VideoVisualMode};
+        let single: PrepareRequest = serde_json::from_value(serde_json::json!({
+            "kind": "file",
+            "value": "paper.pdf",
+            "method": "yt-dlp",
+            "ocrMode": "on",
+            "videoVisualAnalysis": "ocr_and_vision"
+        }))
+        .unwrap();
+        assert_eq!(single.ocr_mode, OcrMode::On);
+        assert_eq!(single.video_visual_analysis, VideoVisualMode::OcrAndVision);
+        assert_eq!(single.ocr_mode.canonical(), "on");
+        assert_eq!(single.video_visual_analysis.canonical(), "ocr_and_vision");
+
+        let legacy: PrepareRequest = serde_json::from_value(serde_json::json!({
+            "kind": "file",
+            "value": "paper.pdf",
+            "method": "yt-dlp",
+            "ocr": "N"
+        }))
+        .unwrap();
+        assert_eq!(legacy.ocr_mode, OcrMode::Off);
+        assert_eq!(legacy.video_visual_analysis, VideoVisualMode::Ocr);
+
+        let defaulted: PrepareRequest = serde_json::from_value(serde_json::json!({
+            "kind": "url",
+            "value": "https://youtu.be/x",
+            "method": "yt-dlp"
+        }))
+        .unwrap();
+        assert_eq!(defaulted.ocr_mode, OcrMode::Adaptive);
+        assert_eq!(defaulted.video_visual_analysis, VideoVisualMode::Ocr);
+
+        let batch: BatchPrepareRequest = serde_json::from_value(serde_json::json!({
+            "files": ["a.pdf"],
+            "method": "yt-dlp",
+            "ocrMode": "off",
+            "videoVisualAnalysis": "off"
+        }))
+        .unwrap();
+        assert_eq!(batch.ocr_mode, OcrMode::Off);
+        assert_eq!(batch.video_visual_analysis, VideoVisualMode::Off);
+        assert!(batch.include_subfolders);
+
+        let legacy_batch: BatchPrepareRequest = serde_json::from_value(serde_json::json!({
+            "files": ["a.pdf"],
+            "method": "yt-dlp",
+            "ocr": "O"
+        }))
+        .unwrap();
+        assert_eq!(legacy_batch.ocr_mode, OcrMode::On);
+        assert_eq!(legacy_batch.video_visual_analysis, VideoVisualMode::Ocr);
+
+        for (raw, expected) in [("A", OcrMode::Adaptive), ("O", OcrMode::On), ("N", OcrMode::Off)] {
+            assert_eq!(OcrMode::parse(raw), Some(expected));
+        }
+        assert!(serde_json::from_value::<BatchPrepareRequest>(serde_json::json!({
+            "files": ["a.pdf"],
+            "method": "yt-dlp",
+            "ocrMode": "sometimes"
+        }))
+        .is_err());
+        assert!(serde_json::from_value::<PrepareRequest>(serde_json::json!({
+            "kind": "file",
+            "value": "a.pdf",
+            "method": "yt-dlp",
+            "videoVisualAnalysis": "deep"
+        }))
+        .is_err());
     }
     #[test]
     fn batch_join_keeps_relative_mirror_paths() {

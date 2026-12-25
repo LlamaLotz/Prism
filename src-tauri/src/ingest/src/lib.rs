@@ -5,9 +5,11 @@ pub mod audio;
 pub mod cli;
 pub mod docs;
 pub mod fallback;
+pub mod ocr;
 pub mod output;
 pub mod pdf;
 pub mod process;
+pub mod video_visual;
 pub mod web;
 pub mod youtube;
 use serde::{Deserialize, Serialize};
@@ -53,6 +55,7 @@ pub struct Extraction {
     pub source: String,
     pub kind: String,
     #[serde(default)] pub fragments: Vec<document_model::Fragment>,
+    #[serde(default)] pub warnings: Vec<String>,
 }
 pub fn budget() -> usize {
     let hardware = (std::thread::available_parallelism()
@@ -108,12 +111,32 @@ pub fn meaningful(text: &str) -> usize {
         .sum()
 }
 pub fn extract(source: &str, ocr: cli::Ocr, method: &str, scratch: &Path) -> Result<Extraction> {
+    extract_with(
+        source,
+        ocr,
+        method,
+        scratch,
+        cli::VideoVisual::Off,
+        None,
+    )
+}
+
+/// Extracts one source with explicit OCR mode, video visual analysis mode and
+/// optional vision-provider configuration JSON.
+pub fn extract_with(
+    source: &str,
+    ocr: cli::Ocr,
+    method: &str,
+    scratch: &Path,
+    video_visual: cli::VideoVisual,
+    vision_config: Option<&str>,
+) -> Result<Extraction> {
     if let Ok(url) = url::Url::parse(source) {
         if matches!(url.scheme(), "http" | "https") {
             let host = url.host_str().unwrap_or("");
             return if host == "youtu.be" || host == "youtube.com" || host.ends_with(".youtube.com")
             {
-                youtube::extract(source, method, scratch)
+                youtube::extract_with(source, method, scratch, video_visual, vision_config)
             } else {
                 web::extract(source)
             };
@@ -129,13 +152,29 @@ pub fn extract(source: &str, ocr: cli::Ocr, method: &str, scratch: &Path) -> Res
         .to_string_lossy()
         .to_lowercase();
     let mut fragments=vec![];
+    let warnings=vec![];
+    let title = path.file_name().unwrap().to_string_lossy().into_owned();
+    let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
     let (body, engine, kind) = match ext.as_str() {
         "pdf" => {fragments=pdf::extract_fragments(path,ocr,scratch)?;(fragments.iter().map(|f|f.markdown.as_str()).collect::<Vec<_>>().join("\n\n"),"Prism PDF","document")},
         "docx" | "pptx" | "xlsx" | "html" | "htm" | "txt" | "md" => {
             {fragments=docs::extract_fragments(path)?;(fragments.iter().map(|f|f.markdown.as_str()).collect::<Vec<_>>().join("\n\n"), "Prism Documents", "document")}
         }
-        "png" | "jpg" | "jpeg" | "webp" => (pdf::ocr_image(path)?, "Tesseract OCR", "document"),
-        "mp3" | "wav" | "m4a" | "flac" | "aac" | "ogg" | "mp4" | "mov" | "mkv" | "avi" | "webm" => {
+        // Image files have no native text layer and always run OCR in every mode.
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tif" | "tiff" => {
+            (ocr::recognize_image(path)?, "RapidOCR ONNX", "document")
+        }
+        "mp3" | "wav" | "m4a" | "flac" | "aac" | "ogg" => {
+            (audio::extract(path, scratch)?, "Whisper.cpp ASR", "audio")
+        }
+        "mp4" | "mov" | "mkv" | "avi" | "webm" => {
+            if video_visual.enabled() {
+                let mut extraction =
+                    video_visual::extract(path, scratch, video_visual, vision_config)?;
+                extraction.title = title;
+                extraction.stem = stem;
+                return Ok(extraction);
+            }
             (audio::extract(path, scratch)?, "Whisper.cpp ASR", "audio")
         }
         _ => {
@@ -150,11 +189,12 @@ pub fn extract(source: &str, ocr: cli::Ocr, method: &str, scratch: &Path) -> Res
     }
     Ok(Extraction {
         fragments,
-        title: path.file_name().unwrap().to_string_lossy().into(),
-        stem: path.file_stem().unwrap().to_string_lossy().into(),
+        title,
+        stem,
         body,
         engine: engine.into(),
         source: source.into(),
         kind: kind.into(),
+        warnings,
     })
 }

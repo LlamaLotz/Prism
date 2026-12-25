@@ -31,7 +31,34 @@ pub fn validate(kind:&str,v:&Value)->Result<(),String>{
         "flashcards"=>for c in array(v,"cards")?{text(c,"front")?;text(c,"back")?;},
         "slides"=>for s in array(v,"slides")?{text(s,"title")?;if !s["bullets"].as_array().is_some_and(|a|a.len()<=12&&a.iter().all(Value::is_string))||!s["notes"].is_string(){return Err("Invalid slide bullets or speaker notes".into());}},
         "mindmap"=>{let nodes=array(v,"nodes")?;let mut ids=HashSet::new();for n in nodes{text(n,"id")?;text(n,"label")?;if !ids.insert(n["id"].as_str().unwrap()){return Err("Duplicate mind-map node".into());}}if nodes.iter().filter(|n|n["parentId"].is_null()).count()!=1{return Err("Mind map must have one root".into());}for n in nodes{let mut parent=&n["parentId"];let mut depth=1;while !parent.is_null(){let next=nodes.iter().find(|p|p["id"]==*parent).ok_or("Missing parent node")?;depth+=1;if depth>3{return Err("Mind map must be acyclic and at most three levels deep".into());}parent=&next["parentId"];}}},
-        "podcast"=>{text(v,"transcript")?;},
+        "podcast"=>{
+            let transcript_ok=v["transcript"].as_str().is_some_and(|s|!s.trim().is_empty()&&s.len()<=50_000);
+            let segments_ok=v.get("segments").is_some_and(|s|s.as_array().is_some_and(|a|!a.is_empty()));
+            if !transcript_ok && !segments_ok {return Err("Invalid transcript".into());}
+            if let Some(transcript)=v.get("transcript") {if !transcript.is_null(){
+                let valid_empty=transcript.as_str().is_some_and(|s|s.trim().is_empty()) && segments_ok;
+                if !valid_empty {text(v,"transcript")?;}
+            }}
+            let mut speaker_ids=HashSet::new();
+            if let Some(speakers)=v.get("speakers") {if !speakers.is_null(){
+                let list=array(v,"speakers")?;
+                if list.len()>12 {return Err("Use up to 12 podcast speakers".into());}
+                for speaker in list {
+                    text(speaker,"id")?;text(speaker,"name")?;text(speaker,"role")?;
+                    if !speaker_ids.insert(speaker["id"].as_str().unwrap()) {return Err("Duplicate podcast speaker".into());}
+                }
+            }}
+            if let Some(segments)=v.get("segments") {if !segments.is_null(){
+                let list=array(v,"segments")?;
+                if list.len()>500 {return Err("Podcast has too many segments".into());}
+                for segment in list {
+                    let speaker=segment["speakerId"].as_str().filter(|s|!s.trim().is_empty()).ok_or("Invalid segment speakerId")?;
+                    text(segment,"text")?;
+                    if let Some(pause)=segment.get("pauseMs") {if !pause.is_null() {if !pause.as_u64().is_some_and(|ms|ms<=5_000){return Err("Invalid segment pauseMs".into());}}}
+                    if !speaker_ids.is_empty() && !speaker_ids.contains(speaker) {return Err("Podcast segment references an unknown speaker".into());}
+                }
+            }}
+        },
         _=>return Err("Unknown study tool".into())
     }Ok(())
 }
@@ -45,7 +72,7 @@ pub fn prompt(kind:&str)->Result<&'static str,String>{Ok(match kind{
 "flashcards"=>r#"Schema: {"title":"...","shortfall":"","cards":[{"front":"...","back":"...","sourceIds":["..."]}]}. Target 20 concise cards."#,
 "slides"=>r#"Schema: {"title":"...","shortfall":"","slides":[{"title":"...","bullets":["..."],"notes":"Speaker notes","sourceIds":["..."]}]}. Target 10 slides, maximum 6 bullets each."#,
 "mindmap"=>r#"Schema: {"title":"...","shortfall":"","nodes":[{"id":"root","parentId":null,"label":"...","sourceIds":["..."]},{"id":"child","parentId":"root","label":"...","sourceIds":["..."]}]}. One root, unique IDs, no cycles, at most 3 levels."#,
-"podcast"=>r#"Schema: {"title":"...","shortfall":"","transcript":"A five-minute spoken script with speaker names","sourceIds":["..."]}. Write approximately 650 words, fewer if sources are insufficient. Audio will be generated separately with the user's existing podcast profiles."#,
+"podcast"=>r#"Schema: {"title":"...","shortfall":"","speakers":[{"id":"host","name":"Alex Host","role":"host"},{"id":"guest","name":"Maya Co-Host","role":"guest"}],"segments":[{"speakerId":"host","text":"...","pauseMs":220},{"speakerId":"guest","text":"..."}],"transcript":"Host: ...\nGuest: ...","sourceIds":["..."]}. Write approximately 650 words across natural multi-speaker turns (2-4 speakers), fewer if sources are insufficient. Keep transcript populated with the same turns as "Speaker: text" lines for compatibility. Audio is synthesized separately by the built-in Chatterbox-Nano multi-speaker engine."#,
 _=>return Err("Unknown tool".into())})}
 pub fn schedule(previous:i64,rating:&str,at:i64)->Result<(i64,i64),String>{let days=match rating{"again"=>0,"hard"=>1,"good"=>if previous==0{1}else{previous.saturating_mul(2).min(365)},"easy"=>if previous==0{4}else{previous.saturating_mul(3).min(365)},_=>return Err("Invalid review rating".into())};let due=if days==0{at.saturating_add(600)}else{at.saturating_add(days.saturating_mul(86400))};Ok((days,due))}
 pub fn review(c:&Connection,id:&str,card:&str,rating:&str,at:i64)->Result<Value,String>{let a=get(c,id)?;if a.kind!="flashcards"||!a.body["cards"].as_array().unwrap().iter().any(|v|v["id"]==card){return Err("Card not found".into());}let old=c.query_row("SELECT interval_days FROM reviews WHERE artifact_id=?1 AND card_id=?2",params![id,card],|r|r.get(0)).optional().map_err(error)?.unwrap_or(0);let (interval,due)=schedule(old,rating,at)?;let tx=c.unchecked_transaction().map_err(error)?;tx.execute("INSERT INTO reviews VALUES(?1,?2,?3,?4) ON CONFLICT(artifact_id,card_id) DO UPDATE SET interval_days=excluded.interval_days,due=excluded.due",params![id,card,interval,due]).map_err(error)?;tx.execute("INSERT INTO review_events VALUES(?1,?2,?3,?4,?5,?6)",params![uuid::Uuid::new_v4().to_string(),id,card,rating,at,due]).map_err(error)?;tx.commit().map_err(error)?;reviews(c,id)}

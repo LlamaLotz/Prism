@@ -45,6 +45,10 @@ pub fn note(e: &Extraction) -> String {
             "# Transcript: {}\n\n**Source File:** `{}`\n**Engine:** `{}`\n\n---\n\n{}",
             e.title, e.title, e.engine, e.body
         ),
+        "video" => format!(
+            "# {}\n\n**Source File:** `{}`\n**Engine:** `{}`\n\n---\n\n{}",
+            e.title, e.title, e.engine, e.body
+        ),
         "document" => format!(
             "# Note: {}\n\n**Source File:** `{}`\n\n{}",
             e.stem, e.title, e.body
@@ -99,7 +103,7 @@ pub fn stage(e: &Extraction, dir: &Path) -> Result<()> {
     } else {
         e.fragments.clone()
     };
-    let document = crate::document_model::PrismDocument::new(
+    let mut document = crate::document_model::PrismDocument::new(
         e.title.clone(),
         crate::document_model::Source {
             locator: e.source.clone(),
@@ -116,6 +120,9 @@ pub fn stage(e: &Extraction, dir: &Path) -> Result<()> {
         std::env::var("PRISM_DOCUMENT_SETTINGS").unwrap_or_default(),
         fragments,
     );
+    document.warnings.extend(e.warnings.iter().cloned());
+    document.warnings.sort();
+    document.warnings.dedup();
     document.validate().map_err(|e| Error::new("document", e))?;
     atomic(
         &dir.join(format!("{name}.prism.json")),
