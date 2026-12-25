@@ -1,0 +1,258 @@
+/* Toast Message Center — bottom-right stack above the shell.
+   Industrial Precision: 0px cards, opaque --nb-overlay, 3px status stripe,
+   Pixelarticons. Liquid Gloss: frosted rounded cards, specular rim, Solar. */
+
+.toast-center {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 950;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  width: min(380px, calc(100vw - 32px));
+  max-width: min(380px, calc(100vw - 32px));
+  pointer-events: none;
+}
+
+/* Lift above the minimized ingestion log badge; clear the expanded log window
+   on wide screens and fall back to the top edge on narrow ones. */
+html[data-ingestion-log='minimized'] .toast-center {
+  bottom: 76px;
+}
+html[data-ingestion-log='open'] .toast-center {
+  right: calc(640px + 28px);
+}
+@media (max-width: 1080px) {
+  html[data-ingestion-log='open'] .toast-center {
+    right: 16px;
+    bottom: auto;
+    top: 64px;
+  }
+}
+/* Clear the centered Agent control HUD. */
+.toast-center--agent {
+  bottom: 72px;
+}
+html[data-ingestion-log='minimized'] .toast-center.toast-center--agent {
+  bottom: 128px;
+}
+/* Keep the Settings save bar reachable while notices are visible. */
+body:has(.settings-page-overlay) .toast-center {
+  bottom: 88px;
+}
+
+.toast-center__more,
+.toast {
+  pointer-events: auto;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.toast-center__more {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 30px;
+  padding: 4px 10px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--nb-secondary, var(--color-text-body));
+  background: var(--nb-overlay, var(--color-panel));
+  border: 1px solid var(--nb-border, var(--color-border));
+  border-radius: 0;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.28);
+}
+
+.toast-center__more button {
+  min-height: 24px;
+  padding: 2px 8px;
+  font: inherit;
+  font-weight: 600;
+  color: var(--nb-text, var(--color-text-hi));
+  background: var(--nb-card, var(--color-surface));
+  border: 1px solid var(--nb-border, var(--color-border));
+  border-radius: 0;
+  cursor: pointer;
+}
+
+.toast-center__more button:hover {
+  border-color: var(--nb-focus, var(--color-brand-400));
+}
+
+.toast-center__more button:focus-visible,
+.toast__action:focus-visible,
+.toast__close:focus-visible {
+  outline: 2px solid var(--nb-focus, var(--color-brand-400));
+  outline-offset: 1px;
+}
+
+.toast {
+  --toast-accent: var(--color-brand-400, #38bdf8);
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 10px 10px 10px 15px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--nb-text, var(--color-text-hi));
+  background: var(--nb-overlay, var(--color-panel));
+  border: 1px solid var(--nb-border, var(--color-border));
+  border-radius: 0;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.35);
+  overflow: hidden;
+  animation: toast-in 180ms cubic-bezier(0.23, 1, 0.32, 1) both;
+}
+
+.toast--info {
+  --toast-accent: var(--color-brand-400, #38bdf8);
+}
+.toast--success {
+  --toast-accent: #16a34a;
+}
+.toast--warning {
+  --toast-accent: #d97706;
+}
+.toast--error {
+  --toast-accent: #dc2626;
+}
+
+/* 3px left status stripe. */
+.toast__stripe {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  background: var(--toast-accent);
+}
+
+.toast__icon {
+  flex: none;
+  margin-top: 1px;
+  color: var(--toast-accent);
+}
+
+.toast__body {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.toast__title {
+  margin-bottom: 2px;
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--nb-text, var(--color-text-hi));
+}
+
+.toast__message {
+  font-size: 12px;
+  color: var(--nb-text, var(--color-text-hi));
+  overflow-wrap: anywhere;
+}
+
+.toast__action {
+  flex: none;
+  align-self: center;
+  min-height: 28px;
+  padding: 4px 9px;
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 650;
+  line-height: 1.2;
+  white-space: nowrap;
+  color: var(--nb-text, var(--color-text-hi));
+  background: var(--nb-card, var(--color-surface));
+  border: 1px solid var(--nb-border, var(--color-border));
+  border-radius: 0;
+  cursor: pointer;
+}
+
+.toast__action:hover:not(:disabled) {
+  background: var(--nb-selection, var(--color-surface-hover));
+  border-color: var(--nb-focus, var(--color-brand-400));
+}
+
+.toast__action:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.toast__close {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  min-height: 26px;
+  padding: 0;
+  color: var(--nb-secondary, var(--color-text-body));
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  cursor: pointer;
+}
+
+.toast__close:hover {
+  color: var(--nb-text, var(--color-text-hi));
+  background: var(--nb-selection, var(--color-surface-hover));
+}
+
+/* Liquid Gloss: frosted glass cards with a subtle specular rim. */
+html.theme-gloss .toast,
+html.theme-gloss .toast-center__more {
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--nb-overlay, var(--color-panel)) 86%, transparent);
+  border-color: var(--nb-border, var(--color-border));
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.3),
+    var(--nb-shadow, 0 16px 36px rgba(0, 0, 0, 0.32));
+  -webkit-backdrop-filter: blur(18px) saturate(150%);
+  backdrop-filter: blur(18px) saturate(150%);
+}
+
+html.theme-gloss .toast__action,
+html.theme-gloss .toast__close,
+html.theme-gloss .toast-center__more button {
+  border-radius: 8px;
+}
+
+html.theme-gloss .toast__close {
+  width: 28px;
+  height: 28px;
+  min-height: 28px;
+}
+
+html.theme-gloss .toast__stripe {
+  border-radius: 12px 0 0 12px;
+}
+
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@media (max-width: 480px) {
+  .toast-center {
+    right: 12px;
+    bottom: 12px;
+    width: min(380px, calc(100vw - 24px));
+    max-width: calc(100vw - 24px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .toast {
+    animation: none;
+  }
+}

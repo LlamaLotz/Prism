@@ -22,15 +22,15 @@ export type IngestRequest =
     };
 
 const OCR_MODES: { value: OcrMode; label: string }[] = [
-  { value: 'adaptive', label: 'Adaptive — Fast (OCR scanned pages & images only)' },
-  { value: 'on', label: 'On — Full OCR' },
-  { value: 'off', label: 'Off — Text layer only' },
+  { value: 'adaptive', label: 'Adaptive (Fast)' },
+  { value: 'on', label: 'Full OCR' },
+  { value: 'off', label: 'Off' },
 ];
 
 const VIDEO_VISUAL_MODES: { value: VideoVisualAnalysis; label: string }[] = [
-  { value: 'off', label: 'Off (Audio only)' },
-  { value: 'ocr', label: 'On-Screen OCR (Recommended — Fast Local Slides & Code)' },
-  { value: 'ocr_and_vision', label: 'OCR + Vision AI (Slides, Diagrams & Visual Scenes)' },
+  { value: 'off', label: 'Off' },
+  { value: 'ocr', label: 'On-Screen OCR' },
+  { value: 'ocr_and_vision', label: 'OCR + Vision' },
 ];
 
 interface IngestModalProps {
@@ -181,8 +181,7 @@ export const IngestModal: React.FC<IngestModalProps> = ({
       }}
     >
       <p id={descriptionId} className="sr-only">
-        Import content from a web link, multiple local files, or a folder and its supported
-        subfolder files.
+        Import content from a web link, local files, or a folder.
       </p>
       <div className="dialog-panel ingest-modal w-full max-w-2xl max-h-[calc(100dvh-2rem)] bg-[var(--color-base)] border border-[var(--color-border)] rounded-xl shadow-2xl flex flex-col">
         {/* Header */}
@@ -277,7 +276,7 @@ export const IngestModal: React.FC<IngestModalProps> = ({
                 className="w-full bg-[var(--color-surface)] border border-[var(--color-border)] focus:border-brand-500 rounded-lg px-3 py-2 text-xs text-[var(--color-text-hi)] focus:outline-none"
               />
               {trimmedUrl && !validUrl && <p role="alert" className="text-xs text-rose-400">Enter a full http(s) URL.</p>}
-              {!trimmedUrl && <p className="text-xs text-[var(--color-text-muted)]">Paste a link to enable the review step.</p>}
+              {!trimmedUrl && <p className="text-xs text-[var(--color-text-muted)]">Paste a link to continue.</p>}
           </div>
 
           <div id={`${titleId}-panel-files`} role="tabpanel" aria-labelledby={`${titleId}-tab-files`} hidden={ingestType !== 'files'} className="space-y-4">
@@ -304,8 +303,7 @@ export const IngestModal: React.FC<IngestModalProps> = ({
                   </div>
                 </div>
                 <p className="text-xs text-slate-500 mt-1.5">
-                  Supports PDFs, Office files, media, images, HTML, Markdown and text. Folder
-                  ingestion mirrors the source subfolders under your chosen vault folder.
+                  PDF, Office, media, images, HTML, Markdown and text. Folders keep their subfolders.
                 </p>
               </div>
 
@@ -389,7 +387,7 @@ export const IngestModal: React.FC<IngestModalProps> = ({
                     <option key={mode.value} value={mode.value}>{mode.label}</option>
                   ))}
                 </select>
-                <small>Scanned pages and image-only files always use the fast local OCR runtime.</small>
+                <small>Scanned pages use fast local OCR.</small>
               </label>
               <label className="ingest-select-field" htmlFor={`${titleId}-video`}>
                 <span className="ingest-select-label">Video visual analysis</span>
@@ -404,24 +402,16 @@ export const IngestModal: React.FC<IngestModalProps> = ({
                     <option key={mode.value} value={mode.value}>{mode.label}</option>
                   ))}
                 </select>
-                <small>Applies to video files and YouTube links. Vision AI falls back to on-screen OCR with a warning when no vision model is available.</small>
+                <small>Falls back to on-screen OCR when vision is unavailable.</small>
               </label>
             </div>
           </fieldset>
 
           <FolderPicker folders={folders} value={folder} onChange={setFolder}/>
-          <div className="p-3 bg-[var(--color-surface)] border border-[var(--color-border)] rounded-xl flex gap-2.5">
-            <AlertCircle className="w-4 h-4 text-[var(--ingest-active)] shrink-0 mt-0.5" />
-            <div className="text-[11px] text-[var(--color-text-muted)] leading-relaxed">
-              <span className="font-semibold text-[var(--color-text-hi)] block mb-0.5 text-[11px]">
-                REVIEW BEFORE PUBLISHING
-              </span>
-              Every file is extracted into its own reviewable import. No notes are written
-              until you confirm them. Intermediate metadata stays in the isolated{' '}
-              <code className="bg-[var(--color-panel)] text-brand-300 px-1 py-0.2 rounded font-mono">
-                raw_service_files
-              </code>{' '}
-              directory.
+          <div className="p-3 bg-[var(--color-surface)] border border-[var(--color-border)] rounded-xl flex items-center gap-2.5">
+            <AlertCircle className="w-4 h-4 text-[var(--ingest-active)] shrink-0" />
+            <div className="text-xs text-[var(--color-text-body)]">
+              Review extracted notes before saving.
             </div>
           </div>
         </div>

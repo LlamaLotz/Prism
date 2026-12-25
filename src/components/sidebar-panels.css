@@ -124,10 +124,10 @@ html .sidebar .sidebar-note-search .lg-input input {
 }
 .sidebar-note-row { min-width: 0; transition-property: color, background-color; }
 .sidebar-tree > *, .sidebar-note-content { min-width: 0; max-width: 100%; }
-html .sidebar :is(button, input):not([data-glisse-control] *):not(.sidebar-tree *), html .sidebar-collapsed-rail button:not([data-glisse-control] *) {
+html .sidebar :is(button, input):not([data-glisse-control] *):not(.sidebar-tree *):not(.sidebar-tag-chip[aria-pressed='true']), html .sidebar-collapsed-rail button:not([data-glisse-control] *) {
   color: var(--nb-text) !important; background-color: var(--nb-card) !important; border-color: var(--nb-border) !important;
 }
-html .sidebar button:not([data-glisse-control] *):not(.sidebar-tree *):hover:not(:disabled), html .sidebar-collapsed-rail button:not([data-glisse-control] *):hover:not(:disabled) { background-color: var(--nb-selection) !important; color: var(--nb-text) !important; }
+html .sidebar button:not([data-glisse-control] *):not(.sidebar-tree *):not(.sidebar-tag-chip[aria-pressed='true']):hover:not(:disabled), html .sidebar-collapsed-rail button:not([data-glisse-control] *):hover:not(:disabled) { background-color: var(--nb-selection) !important; color: var(--nb-text) !important; }
 /* Vault-tree icon actions keep their quiet hover treatment instead of becoming
    heavy bordered boxes. */
 html .sidebar .sidebar-tree button:not([data-glisse-control] *) {
@@ -298,10 +298,12 @@ html body .sidebar-context-menu .context-menu-divider {
   border-radius: 999px;
   cursor: pointer;
 }
-.sidebar-tag-chip[aria-pressed='true'] {
-  color: var(--nb-text, var(--color-text-hi));
-  background: var(--nb-selection, var(--color-surface-hover));
-  border-color: var(--nb-focus, var(--color-brand-400));
+.sidebar-tag-chip[aria-pressed='true'],
+html .sidebar .sidebar-tag-chip[aria-pressed='true'],
+html .sidebar .sidebar-tag-chip[aria-pressed='true']:hover {
+  color: var(--nb-text, var(--color-text-hi)) !important;
+  background: var(--nb-selection, var(--color-surface-hover)) !important;
+  border-color: var(--nb-focus, var(--color-brand-400)) !important;
 }
 .sidebar-tag-chip__count {
   font-size: 10px;

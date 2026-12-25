@@ -68,7 +68,7 @@ export const FormatPreviewDialog: React.FC<FormatPreviewDialogProps> = ({
   return (
     <PreviewDialog
       title="Format preview"
-      description="Review the safe formatting changes before applying them to this note."
+      description="Review formatting changes before applying."
       onClose={onClose}
       panelClassName="structure-dialog--format"
       returnFocus={returnFocus}
@@ -101,8 +101,8 @@ export const FormatPreviewDialog: React.FC<FormatPreviewDialogProps> = ({
       {loading && (
         <p role="status" className="structure-muted">
           {generateHeadings
-            ? 'Building a safe format preview with generated headings. The local embedding model may download on first use…'
-            : 'Building a safe format preview…'}
+            ? 'Building the preview and local headings…'
+            : 'Building the format preview…'}
         </p>
       )}
 
@@ -118,8 +118,7 @@ export const FormatPreviewDialog: React.FC<FormatPreviewDialogProps> = ({
         <span className="structure-checkbox__text">
           <strong id={headingsLabelId}>Add generated section headings</strong>
           <span id={headingsHelpId}>
-            Uses local EmbeddingGemma to insert H2 headings at semantic boundaries. First use may
-            download ~310 MB. Standard safe formatting still applies.
+            Local EmbeddingGemma headings · ~310 MB first use.
           </span>
         </span>
       </label>
@@ -141,10 +140,7 @@ export const FormatPreviewDialog: React.FC<FormatPreviewDialogProps> = ({
           {error.detail && <p>{error.detail}</p>}
           <p>{error.action}</p>
           {usedFallback && (
-            <p>
-              The command preview was unavailable, so this preview uses Prism&apos;s built-in
-              formatter. Nothing is applied until you confirm.
-            </p>
+            <p>Using the built-in formatter; nothing applies until you confirm.</p>
           )}
         </div>
       )}
@@ -153,7 +149,7 @@ export const FormatPreviewDialog: React.FC<FormatPreviewDialogProps> = ({
         <div role="alert" className="structure-alert">
           <strong>This note changed since the preview was built.</strong>
           <p>{staleError}</p>
-          <p>Refresh the preview and review the new result before applying it.</p>
+          <p>Refresh and review before applying.</p>
         </div>
       )}
 
@@ -161,8 +157,8 @@ export const FormatPreviewDialog: React.FC<FormatPreviewDialogProps> = ({
         <>
           <p className="structure-summary" role="status">
             {preview.changed
-              ? 'This preview changes the note. Apply only when the outline and text look right.'
-              : 'This note is already formatted. There is nothing to apply.'}
+              ? 'Review the outline and text before applying.'
+              : 'Already formatted — nothing to apply.'}
           </p>
 
           {preview.warnings.length > 0 && (
@@ -195,8 +191,7 @@ export const FormatPreviewDialog: React.FC<FormatPreviewDialogProps> = ({
               </pre>
               {bounded.truncated && (
                 <p className="structure-muted">
-                  The preview is limited to the first part of the formatted note so a large note
-                  never blocks the editor. Applying still uses the complete formatted text.
+                  Preview truncated; applying uses the full text.
                 </p>
               )}
             </section>

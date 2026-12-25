@@ -113,6 +113,9 @@ if (query.has('credential')) {
 }
 
 const noteContents: Record<string,string> = {};
+let localQwenInstalled = query.has('qwen-ready');
+let localQwenRunning = false;
+let localQwenTier = 'qwen3.5-9b';
 const documentId = 'a'.repeat(64);
 let researchSession: any = null;
 let webMcpInstalled = query.has('ws-ready');
@@ -672,6 +675,12 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
         }
         case 'get_embedding_model_status':
           return { state: 'ready', model: 'embeddinggemma-300m', dimensions: 768, contextTokens: 2048, indexedNotes: vaultFiles.length, indexedBlocks: vaultFiles.length * 2, message: 'Embedding model is ready.' };
+        case 'auth_capabilities':
+          return {
+            openrouterOauthAvailable: true,
+            googleOauthAvailable: query.has('google-oauth'),
+            googleAiStudioUrl: 'https://aistudio.google.com/apikey',
+          };
         case 'auth_start_oauth': {
           const provider = args.request?.provider ?? 'openrouter';
           if (query.has('oauthfail')) throw new Error('OAUTH_CANCELLED: Sign in was cancelled.');
@@ -680,6 +689,7 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
         case 'auth_disconnect': return { ok: true };
         case 'provider_test_connection':
           if (query.has('testfail')) return { ok: false, latencyMs: 0, detectedModel: null, error: 'AUTHENTICATION: invalid key' };
+          if (query.has('googletestfail') && args.request?.apiKey) return { ok: false, latencyMs: 0, detectedModel: null, error: 'AUTHENTICATION: invalid Google key' };
           return { ok: true, latencyMs: 42, detectedModel: args.request?.model ?? 'gemma-4-31b-it', error: null };
         case 'provider_list_models':
           return { models: [
@@ -692,23 +702,66 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
             { id: 'ollama', baseUrl: 'http://127.0.0.1:11434', models: ['qwen3.5:4b'], available: true },
             { id: 'lmstudio', baseUrl: 'http://127.0.0.1:1234/v1', models: [], available: false },
           ] };
-        case 'local_llm_status':
-          if (query.has('qwen-ready')) return { modelId: 'Qwen3.5-4B-Q4_K_M', installed: true, mmprojInstalled: false, running: false, endpointUrl: null, downloading: false, progress: 1, sizeBytes: 2600000000, error: null };
-          return { modelId: 'Qwen3.5-4B-Q4_K_M', installed: false, mmprojInstalled: false, running: false, endpointUrl: null, downloading: false, progress: 0, sizeBytes: 0, error: null };
+        case 'local_llm_status': {
+          const ram = Number(query.get('ram') || 16);
+          const recommendedTier = ram >= 24 ? 'qwen3.5-35b-a3b' : ram >= 13 ? 'qwen3.5-9b' : 'qwen3.5-4b';
+          const tiers = [
+            { id: 'qwen3.5-4b', label: 'Qwen 3.5 4B', minRamGb: 8, weightsSizeBytes: 2740937888, mmprojSizeBytes: 672423616, installed: localQwenInstalled && localQwenTier === 'qwen3.5-4b', mmprojInstalled: false, recommended: recommendedTier === 'qwen3.5-4b' },
+            { id: 'qwen3.5-9b', label: 'Qwen 3.5 9B', minRamGb: 16, weightsSizeBytes: 5680522464, mmprojSizeBytes: 918166080, installed: localQwenInstalled && localQwenTier === 'qwen3.5-9b', mmprojInstalled: false, recommended: recommendedTier === 'qwen3.5-9b' },
+            { id: 'qwen3.5-35b-a3b', label: 'Qwen 3.5 35B-A3B', minRamGb: 24, weightsSizeBytes: 22016023168, mmprojSizeBytes: 899283648, installed: localQwenInstalled && localQwenTier === 'qwen3.5-35b-a3b', mmprojInstalled: false, recommended: recommendedTier === 'qwen3.5-35b-a3b' },
+          ];
+          const active = tiers.find((tier) => tier.id === localQwenTier) ?? tiers[1];
+          return {
+            modelId: localQwenTier === 'qwen3.5-4b' ? 'Qwen3.5-4B-Q4_K_M' : localQwenTier === 'qwen3.5-35b-a3b' ? 'Qwen3.5-35B-A3B-Q4_K_M' : 'Qwen3.5-9B-Q4_K_M',
+            installed: localQwenInstalled && active.installed,
+            mmprojInstalled: false,
+            runtimeInstalled: localQwenInstalled,
+            running: localQwenRunning,
+            endpointUrl: localQwenRunning ? 'http://127.0.0.1:11434/v1' : null,
+            downloading: false,
+            progress: localQwenInstalled && active.installed ? 1 : 0,
+            sizeBytes: localQwenInstalled && active.installed ? active.weightsSizeBytes : 0,
+            systemRamGb: ram,
+            recommendedTier,
+            selectedTier: localQwenTier,
+            tiers,
+            error: null,
+          };
+        }
         case 'local_llm_download': {
+          const tierId = args.request?.tierId ?? 'qwen3.5-9b';
           const includeVision = !!args.request?.includeVision;
+          localQwenTier = tierId;
+          const modelId = tierId === 'qwen3.5-4b' ? 'Qwen3.5-4B-Q4_K_M' : tierId === 'qwen3.5-35b-a3b' ? 'Qwen3.5-35B-A3B-Q4_K_M' : 'Qwen3.5-9B-Q4_K_M';
+          const totalBytes = tierId === 'qwen3.5-4b' ? 2740937888 : tierId === 'qwen3.5-35b-a3b' ? 22016023168 : 5680522464;
           setTimeout(() => emitEvent('local-llm-download-progress', {
-            modelId: 'Qwen3.5-4B-Q4_K_M', phase: 'downloading', downloadedBytes: 1000000000, totalBytes: 2600000000, progress: 0.38, error: null,
+            modelId, tierId, stage: 'weights', phase: 'downloading', downloadedBytes: Math.round(totalBytes * 0.38), totalBytes, progress: 0.38, error: null,
           }), 120);
-          setTimeout(() => emitEvent('local-llm-download-progress', {
-            modelId: 'Qwen3.5-4B-Q4_K_M', phase: 'ready', downloadedBytes: 2600000000, totalBytes: 2600000000, progress: 1, error: null, includeVision,
-          }), 600);
+          setTimeout(() => {
+            localQwenInstalled = true;
+            emitEvent('local-llm-download-progress', {
+              modelId, tierId, stage: 'ready', phase: 'ready', downloadedBytes: totalBytes, totalBytes, progress: 1, error: null, includeVision,
+            });
+          }, 600);
           return { jobId: 'qwen-job' };
         }
         case 'local_llm_cancel_download': return { ok: true };
-        case 'local_llm_delete': return { ok: true };
-        case 'local_llm_start': return { endpointUrl: 'http://127.0.0.1:11434/v1', modelId: 'Qwen3.5-4B-Q4_K_M' };
-        case 'local_llm_stop': return { ok: true };
+        case 'local_llm_delete': {
+          localQwenInstalled = false;
+          localQwenRunning = false;
+          return { ok: true };
+        }
+        case 'local_llm_start': {
+          const tierId = args.request?.tierId ?? localQwenTier;
+          localQwenInstalled = true;
+          localQwenRunning = true;
+          localQwenTier = tierId;
+          const modelId = tierId === 'qwen3.5-4b' ? 'Qwen3.5-4B-Q4_K_M' : tierId === 'qwen3.5-35b-a3b' ? 'Qwen3.5-35B-A3B-Q4_K_M' : 'Qwen3.5-9B-Q4_K_M';
+          return { endpointUrl: 'http://127.0.0.1:11434/v1', modelId };
+        }
+        case 'local_llm_stop':
+          localQwenRunning = false;
+          return { ok: true };
         case 'web_search_mcp_status':
           return {
             enabled: webMcpEnabled,

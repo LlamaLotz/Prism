@@ -20,53 +20,6 @@
   container-type: inline-size;
 }
 
-.graph-trace-trigger {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  width: 28px;
-  height: 28px;
-  padding: 0;
-  border: 1px solid var(--color-border);
-  border-radius: 6px;
-  background: color-mix(in srgb, var(--color-surface) 82%, transparent);
-  color: var(--color-text-body);
-  font-family: inherit;
-  font-size: 11px;
-  font-weight: 500;
-  white-space: nowrap;
-  transition:
-    color 120ms var(--ease-standard, ease-out),
-    border-color 120ms var(--ease-standard, ease-out),
-    background-color 120ms var(--ease-standard, ease-out);
-}
-
-.graph-trace-trigger:hover {
-  color: var(--color-text-hi);
-  border-color: color-mix(in srgb, var(--color-brand-400) 48%, var(--color-border));
-  background: var(--color-surface-hover);
-}
-
-.graph-trace-trigger[aria-pressed="true"] {
-  color: var(--color-brand-400);
-  border-color: color-mix(in srgb, var(--color-brand-400) 52%, var(--color-border));
-  background: color-mix(in srgb, var(--color-brand-500) 12%, var(--color-surface));
-}
-
-.theme-gloss .graph-trace-trigger {
-  border-radius: 999px;
-  padding-inline: 0;
-}
-
-.theme-industrial .graph-trace-trigger {
-  border-radius: 0;
-}
-
-.graph-trace-trigger__label {
-  display: none;
-}
-
 .trace-layer--3d {
   background: none;
 }

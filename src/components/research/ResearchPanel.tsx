@@ -455,14 +455,14 @@ export function ResearchPanel({
 
     {approvals.length > 0 && <div className="research-approval" role="status">
       <PrismGlass className="research-approval__glass" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-        <p>Prism needs your approval to contact <strong>{approvals[0].destination}</strong>. Progress stays on hold until you decide.</p>
+        <p>Allow Prism to contact <strong>{approvals[0].destination}</strong>?</p>
         <div className="research-approval__actions">
           <PrismButton type="button" onClick={() => void resolveApproval(approvals[0].id, true)}>Approve</PrismButton>
           <PrismButton type="button" onClick={() => void resolveApproval(approvals[0].id, false)}>Deny</PrismButton>
         </div>
       </PrismGlass>
     </div>}
-    {doneEmptyNow && <p className="research-notice" role="status">No new sources were found for this topic. Try a broader question.</p>}
+    {doneEmptyNow && <p className="research-notice" role="status">No new sources found. Try a broader question.</p>}
     {error && <p className="research-error" role="alert">{error}</p>}
 
     {candidates.length > 0 && <ul className="research-candidates" aria-label="Research candidates">
@@ -491,10 +491,10 @@ export function ResearchPanel({
           Save as notes
         </PrismButton>
       </div>
-      <p className="research-panel__hint">Sources can be saved to a notebook and/or as vault notes.</p>
+      <p className="research-panel__hint">Save sources to a notebook or as vault notes.</p>
     </footer>}
     {notice && <p className="research-success" role="status">{notice}</p>}
-    {collections && !collections.length && <p className="research-panel__hint">Create a notebook to keep researched sources, or save them as vault notes.</p>}
+    {collections && !collections.length && <p className="research-panel__hint">Create a notebook to keep sources, or save as vault notes.</p>}
 
     <dialog
       ref={previewDialog}

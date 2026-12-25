@@ -4,7 +4,7 @@ import { buildGraphFocus, focusColor, type GraphFocus } from '../services/graphF
 import { linkerService } from '../services/linkerService';
 import { listen } from '@tauri-apps/api/event';
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
-import { Box, ChevronDown, Layers, Route, Square, X } from './icons';
+import { Box, ChevronDown, Layers, Square, X } from './icons';
 import { GraphView, setGraphPalette as setPalette2D } from './GraphView';
 import { GraphView3D, setGraphPalette as setPalette3D } from './GraphView3D';
 import { RetrievalTraceOverlay } from './trace/RetrievalTraceOverlay';
@@ -413,20 +413,6 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
 
   const toggle = (
     <div className="graph-switcher">
-      {trace.available && (
-        <button
-          type="button"
-          className="graph-trace-trigger"
-          data-trace-trigger="graph"
-          aria-pressed={trace.active}
-          aria-label={trace.active ? 'Replay the retrieval trace' : 'Trace how Prism retrieves evidence'}
-          title={trace.active ? 'Replay the retrieval trace' : 'Trace how Prism retrieves evidence'}
-          onClick={() => (trace.active ? trace.replay() : trace.startDemo())}
-        >
-          <Route size={14} aria-hidden="true" filled={trace.active} />
-          <span className="graph-trace-trigger__label">{trace.active ? 'Replay' : 'Trace'}</span>
-        </button>
-      )}
       <GraphShowMenu
         showFolders={showFolders}
         showTopics={showTopics}

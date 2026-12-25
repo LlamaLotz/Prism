@@ -130,6 +130,7 @@
   --color-brand-400: #56C7F9;
   --color-brand-500: #38BDF8;
   --color-brand-600: #31A6DA;
+  --color-brand-contrast: #000000;
   --color-brand-600-contrast: #000000;
   --color-brand-700: #2A8EBA;
   --color-brand-800: #23759A;
@@ -1399,7 +1400,7 @@ dialog.dialog-root::backdrop {
 .settings-unsaved-apply {
   background: var(--color-brand-500, var(--accent-color, #38BDF8)) !important;
   border-color: color-mix(in srgb, var(--color-brand-500, var(--accent-color, #38BDF8)) 30%, transparent) !important;
-  color: #ffffff !important;
+  color: var(--color-brand-contrast, #0f172a) !important;
   border: 1px solid color-mix(in srgb, var(--color-brand-500, var(--accent-color, #38BDF8)) 30%, transparent) !important;
 }
 .settings-unsaved-apply:hover {
@@ -1691,10 +1692,10 @@ html.theme-gloss {
 }
 
 /* Gloss capsules: neutral frosted tracks and dynamic accent states.
-   .linkhub-add is exempt — it's a filled accent primary action (editor.css)
-   and must keep its accent fill + computed contrast ink in every theme. */
-.theme-gloss .liquid-gloss-surface button:not(.linkhub-add):not(.titlebar-menu):not(.titlebar-menu-dropdown):not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .note-properties *, .vault-branched *, [data-region="topics"] *, .ingestion-log-panel *, .editor-menu *, .document-import-review *)),
-.theme-gloss button.rounded-full:not(.linkhub-add):not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .note-properties *, .vault-branched *, [data-region="topics"] *, .ingestion-log-panel *, .editor-menu *, .document-import-review *)) {
+   :where() keeps this fallback at zero specificity so primary accent buttons
+   and component-owned states always keep their computed fill + contrast ink. */
+:where(.theme-gloss .liquid-gloss-surface button:not(.linkhub-add):not(.titlebar-menu):not(.titlebar-menu-dropdown):not([data-glisse-control] *):not(.structure-button):not(.runtime-primary):not(.prism-button--filled):not(.prism-button--destructive):not(.seg-button):not(.editor-actions button[aria-pressed="true"]):not(.graph-icon-btn[aria-pressed="true"]):not(:where(.study-workspace *, .study-assistant *, .note-properties *, .vault-branched *, [data-region="topics"] *, .ingestion-log-panel *, .editor-menu *, .document-import-review *))),
+:where(.theme-gloss button.rounded-full:not(.linkhub-add):not([data-glisse-control] *):not(.structure-button):not(.runtime-primary):not(.prism-button--filled):not(.prism-button--destructive):not(.seg-button):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .note-properties *, .vault-branched *, [data-region="topics"] *, .ingestion-log-panel *, .editor-menu *, .document-import-review *))) {
   background: rgba(255, 255, 255, 0.04);
   border-color: rgba(255, 255, 255, 0.12);
   box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.22);
@@ -1952,23 +1953,22 @@ html .gloss-dropdown-surface {
    modes across settings, view modes, tab switchers, and toolbar toggles.
    ===================================================================== */
 
-/* Any element explicitly marked active / pressed.
-   Selected fill is always the user accent (var(--color-brand-500)); ink is the
-   computed contrast color from applyAccentColor (black/white whichever clears
-   4.5:1), never a hardcoded dark value that vanishes on dark fills.
-   NOTE: dark ink is only correct when the pressed fill is the accent pill.
-   The Notebook, AI sidebar and legacy notebook style their own pressed state
-   on neutral or translucent surfaces, where dark ink would be unreadable, so
-   they opt out here and own both fill and ink. The titlebar toggles (Notes
-   view / AI assistant) do the same, as does the ingest modal, which owns its
-   selected fill and --ingest-active ink. */
-tab-active,
-.tab-active,
-button[aria-pressed="true"]:not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .ai-sidebar *, .prompt-bar *, .notebook-page *, .prism-navigation-menu *, .liquid-gloss-header *, .seg-control *, .settings-page-overlay *, .ingest-modal *, .titlebar *, .toolbar *, .runtime-button *, .study-menu-body *, .study-research-menu-body *, .model-picker__menu *, .ai-search-menu *, .gloss-dropdown-surface *, .sidebar-context-menu *, .pdf-menu-surface *, .vault-branched *, [data-region="topics"] *, .ingestion-log-panel *, .editor-menu *, .document-import-review *)),
-button[aria-selected="true"]:not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .ai-sidebar *, .prompt-bar *, .notebook-page *, .prism-navigation-menu *, .liquid-gloss-header *, .seg-control *, .settings-page-overlay *, .ingest-modal *, .titlebar *, .toolbar *, .runtime-button *, .study-menu-body *, .study-research-menu-body *, .model-picker__menu *, .ai-search-menu *, .gloss-dropdown-surface *, .sidebar-context-menu *, .pdf-menu-surface *, .vault-branched *, [data-region="topics"] *, .ingestion-log-panel *, .editor-menu *, .document-import-review *)),
-button[role="tab"][data-state="active"]:not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .ai-sidebar *, .prompt-bar *, .notebook-page *, .prism-navigation-menu *, .liquid-gloss-header *, .seg-control *, .settings-page-overlay *, .ingest-modal *, .titlebar *, .toolbar *, .runtime-button *, .study-menu-body *, .study-research-menu-body *, .model-picker__menu *, .ai-search-menu *, .gloss-dropdown-surface *, .sidebar-context-menu *, .pdf-menu-surface *, .vault-branched *, [data-region="topics"] *, .ingestion-log-panel *, .editor-menu *, .document-import-review *)),
-button[role="tab"][aria-selected="true"]:not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .ai-sidebar *, .prompt-bar *, .notebook-page *, .prism-navigation-menu *, .liquid-gloss-header *, .seg-control *, .settings-page-overlay *, .ingest-modal *, .titlebar *, .toolbar *, .runtime-button *, .study-menu-body *, .study-research-menu-body *, .model-picker__menu *, .ai-search-menu *, .gloss-dropdown-surface *, .sidebar-context-menu *, .pdf-menu-surface *, .vault-branched *, [data-region="topics"] *, .ingestion-log-panel *, .editor-menu *, .document-import-review *)) {
-  color: var(--color-brand-contrast, #0F172A) !important;
+/* Accent-filled active controls only. Ink follows the computed
+   --color-brand-contrast (black/white chosen to clear 4.5:1 on the accent).
+   Neutral or tinted pressed controls (graph icon toggles, sidebar tag chips,
+   toolbar toggles, runtime toggles) own their fill and keep theme foreground
+   ink so dark text never lands on a dark translucent surface. */
+:is(
+  .bg-brand-500,
+  .structure-button--primary,
+  .prism-button--filled,
+  .prism-toolbar-item.is-pressed
+):not(:disabled) {
+  color: var(--color-brand-contrast, #000000) !important;
+  font-weight: 600 !important;
+}
+.bg-brand-600:not(:disabled) {
+  color: var(--color-brand-600-contrast, var(--color-brand-contrast, #000000)) !important;
   font-weight: 600 !important;
 }
 

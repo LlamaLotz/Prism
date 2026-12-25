@@ -144,12 +144,12 @@ export const SplitPreviewDialog: React.FC<SplitPreviewDialogProps> = ({
   const hiddenSections = plan ? plan.sections.length - visibleSections.length : 0;
 
   const topicsExplanation = modelReady
-    ? 'Topics may use the local model only when the note has no usable heading outline.'
+    ? 'Uses the local model only when there is no usable heading outline.'
     : modelStatus
-      ? `${modelStatus.message} Headings, Auto, and Paragraph still work.`
+      ? `${modelStatus.message} Headings, Auto and Paragraph still work.`
       : modelStatusError
-        ? `${modelStatusError.detail || modelStatusError.title} Headings, Auto, and Paragraph still work.`
-        : 'Checking the local structure model. Headings, Auto, and Paragraph still work.';
+        ? `${modelStatusError.detail || modelStatusError.title} Headings, Auto and Paragraph still work.`
+        : 'Checking the local model.';
 
   const modeDescription = (value: StructureSplitMode) => {
     switch (value) {
@@ -158,13 +158,13 @@ export const SplitPreviewDialog: React.FC<SplitPreviewDialogProps> = ({
           ? `${headingOptions.length} heading ${headingOptions.length === 1 ? 'level' : 'levels'} found`
           : 'No heading levels found';
       case 'auto':
-        return 'Best available headings, then paragraph chunks';
+        return 'Headings, then paragraph chunks';
       case 'semantic':
-        return 'Local EmbeddingGemma; first use may download ~310 MB';
+        return 'Local embeddings · ~310 MB first use';
       case 'paragraph':
         return paragraphOption ? paragraphOption.label : 'Paragraph chunks';
       case 'topics':
-        return modelReady ? 'Local model; used only without a usable outline' : 'Unavailable';
+        return modelReady ? 'Local model · only without headings' : 'Unavailable';
     }
   };
 
@@ -173,7 +173,7 @@ export const SplitPreviewDialog: React.FC<SplitPreviewDialogProps> = ({
   return (
     <PreviewDialog
       title="Split note"
-      description="Choose how to split this note, review every section, then confirm the split."
+      description="Choose a split, review sections, then confirm."
       onClose={onClose}
       panelClassName="structure-dialog--split"
       returnFocus={returnFocus}
@@ -234,7 +234,7 @@ export const SplitPreviewDialog: React.FC<SplitPreviewDialogProps> = ({
               <button type="button" className="structure-button" onClick={onUseFallback}>
                 Use built-in heading split
               </button>
-              <span>Keeps the previous H2-based behavior without the structure preview.</span>
+              <span>Keeps the built-in H2 split.</span>
             </div>
           )}
         </div>
@@ -361,7 +361,7 @@ export const SplitPreviewDialog: React.FC<SplitPreviewDialogProps> = ({
         <div role="alert" className="structure-alert">
           <strong>This note changed after the preview was built.</strong>
           <p>{staleError}</p>
-          <p>Refresh the preview and review the new sections before applying the split.</p>
+          <p>Refresh the preview and review the new sections.</p>
         </div>
       )}
 
@@ -378,8 +378,8 @@ export const SplitPreviewDialog: React.FC<SplitPreviewDialogProps> = ({
       {planning && (
         <p role="status" className="structure-muted">
           {mode === 'semantic'
-            ? 'Building the split preview. The local embedding model may download on first use (about 310 MB)…'
-            : 'Building the split preview. The local model can take a little while…'}
+            ? 'Building the split preview. Local embeddings may download ~310 MB on first use…'
+            : 'Building the split preview…'}
         </p>
       )}
 
@@ -432,8 +432,7 @@ export const SplitPreviewDialog: React.FC<SplitPreviewDialogProps> = ({
           {hiddenSections > 0 && (
             <p className="structure-muted">
               … and {hiddenSections.toLocaleString()} more{' '}
-              {hiddenSections === 1 ? 'section' : 'sections'}. The split still applies the complete
-              plan.
+              {hiddenSections === 1 ? 'section' : 'sections'}; the full plan still applies.
             </p>
           )}
 
@@ -449,8 +448,8 @@ export const SplitPreviewDialog: React.FC<SplitPreviewDialogProps> = ({
           )}
 
           <p className="structure-muted">
-            The original note becomes an index and keeps its frontmatter and introduction. Section
-            text is rendered from the original blocks, never from model output.
+            The original note keeps its frontmatter and intro as an index; sections come from
+            original blocks.
           </p>
         </section>
       )}

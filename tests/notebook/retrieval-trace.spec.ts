@@ -114,71 +114,16 @@ test.describe('retrieval trace', () => {
     await expect(page.locator(`${graph} g[data-node-id^="query:"]`)).toHaveCount(0);
     expect(errors).toEqual([]);
   });
-
-  test('graph-only trace from the scroll trigger anchors on a real node with no synthetic query node', async ({ page }) => {
-    test.setTimeout(90000);
-    const errors = await boot(page, '?theme=gloss&mode=dark&view=graph');
-
-    await page.locator('.graph-trace-trigger').click();
-    await expect(page.locator('[data-trace-layer="2d"]')).toBeVisible();
-    await expect(page.locator('.trace-hud')).toHaveCount(0);
-    await expect(page.locator('.trace-compact')).toHaveCount(0);
-    await expect(page.locator('.trace-beacon')).toHaveCount(0);
-    await expect(page.locator('.trace-neuron--origin')).toHaveCount(1);
-    await expect(page.locator(`${graph} g.trace-origin`)).toHaveCount(1);
-    // buildMockTrace never emits a synthetic query node and always uses a real note path.
-    const mock = await page.evaluate(async () => {
-      const { buildMockTrace } = await import('/src/services/retrievalTrace.ts');
-      const trace = buildMockTrace({
-        traceId: 'trace-check',
-        notes: [{ path: '/vault/Loose.md', relativePath: 'Loose.md', name: 'Loose.md', title: 'Loose', updatedAt: 1 }],
-        activeNote: null,
-      });
-      return {
-        queryKinds: trace.flatMap((event) => event.nodes ?? []).filter((node) => node.kind === 'query').length,
-        anchors: trace.map((event) => event.queryAnchor),
-      };
-    });
-    expect(mock.queryKinds).toBe(0);
-    expect(mock.anchors.every((anchor) => typeof anchor === 'string' && !anchor.startsWith('query:'))).toBe(true);
-
-    await page.getByRole('button', { name: '3D Graph' }).click();
-    await expect(page.locator('[data-trace-layer="3d"]')).toBeVisible();
-    await expect(page.locator(`${graph} canvas`).first()).toBeVisible();
-    await expect(page.locator('.trace-neuron--origin')).toBeVisible();
-    await expect(page.locator('.trace-beacon')).toHaveCount(0);
-
-    await page.keyboard.press('Escape');
-    await expect(page.locator('[data-trace-layer]')).toHaveCount(0);
-    await expect(page.locator('[data-trace-trigger="graph"]')).toBeFocused();
-
-    expect(errors).toEqual([]);
-  });
-
-  test('reduced motion renders the complete static path', async ({ page }) => {
-    test.setTimeout(90000);
-    await page.emulateMedia({ reducedMotion: 'reduce' });
-    const errors = await boot(page, '?theme=industrial&mode=dark&view=graph');
-
-    await page.locator('.graph-trace-trigger').click();
-    await expect(page.locator('[data-trace-layer="2d"]')).toBeVisible();
-    await expect(page.locator('[data-trace-announcement]')).toContainText('Trace complete');
-    await expect(page.locator('.trace-hud')).toHaveCount(0);
-    await expect(page.getByRole('button', { name: 'Skip', exact: true })).toHaveCount(0);
-    await expect(page.locator(`${graph} g.trace-visited`).filter({ hasText: 'Loose' }).first()).toBeVisible();
-    const halo = page.locator(`${graph} .trace-node-halo`).first();
-    await expect(halo).toBeVisible();
-    expect(await halo.evaluate((el) => getComputedStyle(el).animationName)).toBe('none');
-    expect(await page.locator('.trace-neuron__halo').first().evaluate((el) => getComputedStyle(el).animationName)).toBe('none');
-
-    expect(errors).toEqual([]);
-  });
 });
 
 test.describe('retrieval trace live integration', () => {
   test('paces live events instead of jumping to the newest payload', async ({ page }) => {
     test.setTimeout(90000);
     const errors = await boot(page, '?theme=industrial&mode=dark&view=graph');
+    // The sample trace trigger button was removed; traces arrive from live
+    // retrieval/agent IPC only.
+    await expect(page.locator('.graph-trace-trigger')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: /retrieval trace|Trace how Prism/i })).toHaveCount(0);
 
     await page.evaluate(async () => {
       const { traceRuntime } = await import('/src/services/traceRuntime.ts');

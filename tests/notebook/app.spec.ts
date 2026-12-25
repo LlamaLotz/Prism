@@ -116,14 +116,14 @@ test.describe('full application composition', () => {
     await approve.click();
     const notice = shared.getByRole('dialog', { name: 'Approval details' });
     await expect(notice).toBeVisible();
-    await expect(notice).toContainText('Vault changes are approved automatically in this conversation. Undo is available in history. External processing still needs its own consent.');
+    await expect(notice).toContainText('Vault changes auto-approve here; external requests still ask.');
     // The disclaimer is only in the popup, never parked under the composer.
-    await expect(shared.getByText(/Vault changes are approved automatically/)).toHaveCount(1);
+    await expect(shared.getByText(/Vault changes auto-approve here/)).toHaveCount(1);
 
     // Escape dismisses it and leaves no inline copy behind.
     await page.keyboard.press('Escape');
     await expect(notice).toHaveCount(0);
-    await expect(shared.getByText(/Vault changes are approved automatically/)).toHaveCount(0);
+    await expect(shared.getByText(/Vault changes auto-approve here/)).toHaveCount(0);
 
     // The info affordance beside the control reopens it.
     await shared.getByRole('button', { name: 'Approval details' }).click();

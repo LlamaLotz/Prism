@@ -14,22 +14,27 @@
   pointer-events: none;
 }
 
-/* Filled and destructive buttons carry their own fill. Their ink must follow
-   the selected accent's computed contrast token, not glisse's white default. */
+/* Filled and destructive buttons carry their own fill. Filled ink follows the
+   selected accent's computed contrast token; destructive buttons always use
+   white ink on the error fill (never the accent's black/white contrast token). */
 [data-glisse-control] .lg-button[data-variant="filled"] {
-  color: var(--color-brand-contrast, #0f172a) !important;
+  color: var(--color-brand-contrast, #000000) !important;
 }
 
-[data-glisse-control] .lg-button[data-destructive] {
-  color: var(--color-brand-contrast, #fff) !important;
+[data-glisse-control] .lg-button[data-destructive],
+[data-glisse-control] .lg-button[data-destructive]:hover,
+[data-glisse-control] .lg-button[data-destructive]:active {
+  background-color: var(--status-error, #dc2626) !important;
+  color: #ffffff !important;
+  border-color: color-mix(in srgb, var(--status-error, #dc2626) 82%, #000) !important;
 }
 
 [data-glisse-control] .lg-button[data-variant="filled"] > svg {
-  color: var(--color-brand-contrast, #0f172a);
+  color: var(--color-brand-contrast, #000000);
 }
 
 [data-glisse-control] .lg-button[data-destructive] > svg {
-  color: var(--color-brand-contrast, #fff);
+  color: #ffffff;
 }
 
 /* Large Prism surfaces: native squircle when the engine has it, otherwise a
@@ -96,9 +101,13 @@ html.theme-gloss [data-glisse-surface] > .glisse-squircle-bg {
 }
 
 .prism-button--destructive {
-  background: var(--status-error, #ef4444);
-  color: var(--color-brand-contrast);
-  border-color: var(--status-error, #ef4444);
+  background: var(--status-error, #dc2626);
+  color: #ffffff;
+  border-color: color-mix(in srgb, var(--status-error, #dc2626) 82%, #000);
+}
+
+.prism-button--destructive:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--status-error, #dc2626) 86%, #000);
 }
 
 .prism-button-busy {

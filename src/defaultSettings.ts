@@ -12,6 +12,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   omniRoute: {
     provider: '', // none — user picks a provider in Settings
     apiKey: '',
+    authMode: 'api_key',
     // Nothing is preconfigured: the assistant stays unconfigured ("None")
     // until the user picks a provider, which supplies its own endpoint.
     baseUrl: '',
@@ -41,6 +42,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
     liquidGlassOpacity: 0.93,
     glossEffects: 'balanced',
     backgroundEnvironment: 'none',
+    graph3dStyle: 'regular',
+    brainDisplay: 'living',
   },
   models: {
     privacy: 'ask_before_cloud',
@@ -57,7 +60,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   },
   linking: {
     autoLinkOnSave: true,
-    similarityThreshold: 0.7,
+    similarityThreshold: 0.48,
     embedDebounceMs: 4000,
     backfillOnVaultOpen: true,
     embeddingThreads: 1,

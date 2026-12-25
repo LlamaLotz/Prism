@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { WebSearchMcpStatus } from '../types';
 import { webSearchMcpInstall, webSearchMcpSetEnabled, webSearchMcpStatus } from '../services/webSearchMcp';
+import { toast } from '../services/toast';
 
 /**
  * Settings → AI section for the optional `mrkrsl/web-search-mcp` engine.
@@ -9,8 +10,6 @@ import { webSearchMcpInstall, webSearchMcpSetEnabled, webSearchMcpStatus } from 
 export function WebSearchMcpSettings() {
   const [status, setStatus] = useState<WebSearchMcpStatus | null>(null);
   const [busy, setBusy] = useState<'loading' | 'install' | 'toggle' | null>('loading');
-  const [message, setMessage] = useState('');
-  const [error, setError] = useState('');
 
   const refresh = useCallback(async () => {
     if (typeof window !== 'undefined' && !('__TAURI_INTERNALS__' in window)) {
@@ -28,10 +27,10 @@ export function WebSearchMcpSettings() {
           browserPath: result.browserPath ?? null,
           message: String(result.message ?? ''),
         });
-        setError('');
+        toast.dismissKey('web-search-mcp-error');
       }
     } catch (e) {
-      setError(String((e as Error)?.message ?? e));
+      toast.error(String((e as Error)?.message ?? e), { key: 'web-search-mcp-error', title: 'Web Search Engine' });
     } finally {
       setBusy(current => current === 'loading' ? null : current);
     }
@@ -44,14 +43,15 @@ export function WebSearchMcpSettings() {
   const install = async () => {
     if (busy) return;
     setBusy('install');
-    setError('');
-    setMessage('');
+    toast.dismissKey('web-search-mcp-error');
     try {
       const result = await webSearchMcpInstall();
-      setMessage(result?.message || (result?.ok ? 'Installed mrkrsl/web-search-mcp.' : 'Install did not complete.'));
+      const text = result?.message || (result?.ok ? 'Installed mrkrsl/web-search-mcp.' : 'Install did not complete.');
+      if (result?.ok) toast.success(text, { key: 'web-search-mcp-status' });
+      else toast.warning(text, { key: 'web-search-mcp-status' });
       await refresh();
     } catch (e) {
-      setError(String((e as Error)?.message ?? e));
+      toast.error(String((e as Error)?.message ?? e), { key: 'web-search-mcp-error', title: 'Web Search Engine' });
     } finally {
       setBusy(null);
     }
@@ -60,8 +60,7 @@ export function WebSearchMcpSettings() {
   const toggleEnabled = async (enabled: boolean) => {
     if (busy) return;
     setBusy('toggle');
-    setError('');
-    setMessage('');
+    toast.dismissKey('web-search-mcp-error');
     try {
       const result = await webSearchMcpSetEnabled(enabled);
       setStatus(previous => previous ? {
@@ -69,12 +68,12 @@ export function WebSearchMcpSettings() {
         enabled: !!result.enabled,
         running: !!result.running,
       } : previous);
-      setMessage(result.enabled
+      toast.success(result.enabled
         ? (result.running ? 'Web search engine enabled and running.' : 'Web search engine enabled; install it or start Node.js to run.')
-        : 'Web search engine disabled.');
+        : 'Web search engine disabled.', { key: 'web-search-mcp-status' });
       await refresh();
     } catch (e) {
-      setError(String((e as Error)?.message ?? e));
+      toast.error(String((e as Error)?.message ?? e), { key: 'web-search-mcp-error', title: 'Web Search Engine' });
     } finally {
       setBusy(null);
     }
@@ -134,8 +133,6 @@ export function WebSearchMcpSettings() {
           Enable web search
         </label>
       </div>
-      {message && <p className="text-xs text-emerald-300 mt-2" role="status">{message}</p>}
-      {error && <p className="text-xs text-amber-300 mt-2" role="alert">{error}</p>}
     </section>
   );
 }

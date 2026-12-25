@@ -8,6 +8,7 @@ import { RuntimeActivity, JobsButton } from '../../src/components/RuntimeActivit
 import '../../src/index.css';
 import {AIRoutingSettings} from '../../src/components/AIRoutingSettings';
 import {DialogProvider} from '../../src/components/DialogProvider';
+import {ToastCenter} from '../../src/components/ui/ToastCenter';
 import {ChatLibraryProvider} from '../../src/services/chatLibrary';
 import type {AppSettings} from '../../src/types';
 const query=new URLSearchParams(location.search);
@@ -113,4 +114,4 @@ function Fixture(){
  <main style={{padding:16,minWidth:0,flex:1}}>{query.has('settings')?<><AIRoutingSettings draft={draft} setDraft={setDraft}/><button className="runtime-button" onClick={()=>localStorage.setItem('runtime-settings',JSON.stringify(draft))}>Save settings</button></>:<><h1>Workspace</h1>{query.has("enhancements")&&<AIEnhancements path="/vault/note.md" content="Original" onChanged={async()=>{}}/>}{query.has("documents")&&<DocumentSourcesButton path="/vault/Imported.md"/>}{query.has('batch')&&<BatchImportReview batch={batchOpen?{batchId:'batch-1',batchLabel:'Test batch',imports:[{id:'batch-a',title:'A.pdf',state:'review',revision:'r1',outputs:1,needsRefresh:false,batchId:'batch-1',batchLabel:'Test batch',source:'/docs/A.pdf',destination:'Imports/A',cached:false,warnings:query.has('visionwarning')?['Vision analysis unavailable; degraded to on-screen OCR.']:undefined},{id:'batch-b',title:'B.pdf',state:'review',revision:'r2',outputs:1,needsRefresh:false,batchId:'batch-1',batchLabel:'Test batch',source:'/docs/B.pdf',destination:'Imports/B',cached:false}],failures:[],skipped:[]}:null} onClose={()=>setBatchOpen(false)} onReview={id=>calls.push({command:'review_batch_import',id})} onPublished={()=>calls.push({command:'refresh_vault'})}/>}</>}</main>
  </div></RuntimeActivity></DocumentImports>;
 }
-createRoot(document.getElementById('root')!).render(<ChatLibraryProvider><DialogProvider><Fixture/></DialogProvider></ChatLibraryProvider>);
+createRoot(document.getElementById('root')!).render(<ChatLibraryProvider><DialogProvider><Fixture/><ToastCenter/></DialogProvider></ChatLibraryProvider>);

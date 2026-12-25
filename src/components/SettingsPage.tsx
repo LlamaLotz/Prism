@@ -2,7 +2,8 @@ import { AIRoutingSettings } from './AIRoutingSettings';
 import { ProviderOnboarding } from './ProviderOnboarding';
 import { WebSearchMcpSettings } from './WebSearchMcpSettings';
 import { appController } from '../services/appController';
-import { MIN_LIQUID_GLASS_OPACITY } from '../defaultSettings';
+import { toast } from '../services/toast';
+import { DEFAULT_SETTINGS, MIN_LIQUID_GLASS_OPACITY } from '../defaultSettings';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   hexToHsl,
@@ -919,7 +920,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const unsavedClosingRef = useRef(false);
   const savingRef = useRef(false);
   const [isSaving, setIsSaving] = useState(false);
-  const [saveError, setSaveError] = useState<string | null>(null);
   useEffect(() => () => {
     if (savedTimer.current) window.clearTimeout(savedTimer.current);
     if (closeTimer.current) window.clearTimeout(closeTimer.current);
@@ -942,14 +942,22 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const [lastOpen, setLastOpen] = useState(isOpen);
   if (isOpen && !lastOpen) {
     setLastOpen(true);
-    setDraft({ ...settings, ingestionEngine: settings.ingestionEngine ?? 'python' });
+    // Backfill the newly added default fields for pages mounted without App
+    // boot's deep merge (e.g. the settings harness).
+    setDraft({
+      ...settings,
+      ingestionEngine: settings.ingestionEngine ?? 'python',
+      appearance: { ...DEFAULT_SETTINGS.appearance, ...settings.appearance },
+      linking: { ...DEFAULT_SETTINGS.linking, ...settings.linking },
+      omniRoute: { ...DEFAULT_SETTINGS.omniRoute, ...settings.omniRoute },
+    });
     setInstallLogs(null);
     setEngineStatus(null);
     setSection(initialSection);
     setIsDirty(false);
     setShowUnsaved(false);
     setJustSaved(false);
-    setSaveError(null);
+    toast.dismissKey('settings-save-error');
     setUpdateStatus({ state: 'idle' });
     setIsClosing(false);
     closingRef.current = false;
@@ -1038,7 +1046,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const patch = <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => {
     if (savingRef.current) return;
     setJustSaved(false);
-    setSaveError(null);
+    toast.dismissKey('settings-save-error');
     setIsDirty(true);
     setDraft((d) => ({ ...d, [key]: value }));
   };
@@ -1048,7 +1056,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   ) => {
     if (savingRef.current) return;
     setJustSaved(false);
-    setSaveError(null);
+    toast.dismissKey('settings-save-error');
     setIsDirty(true);
     setDraft((d) => ({ ...d, [key]: value }));
   };
@@ -1076,12 +1084,57 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     return withEngine;
   };
 
+  // OAuth completion / Google AI Studio key connect persists immediately to
+  // ~/.prism/settings.json instead of waiting for the manual Save button.
+  const autoSaveProviderPatch = async (patch: Partial<AppSettings['omniRoute']>) => {
+    if (savingRef.current) return;
+    applyProviderPatch(patch);
+    const nextRoute: AppSettings['omniRoute'] = { ...draft.omniRoute, ...patch };
+    if (
+      Object.prototype.hasOwnProperty.call(patch, 'credentialRef') &&
+      patch.credentialRef === undefined
+    ) {
+      delete (nextRoute as Partial<AppSettings['omniRoute']>).credentialRef;
+    }
+    const nextDraft = normalizeDraft({ ...draft, omniRoute: nextRoute });
+    savingRef.current = true;
+    setIsSaving(true);
+    setJustSaved(false);
+    toast.dismissKey('settings-save-error');
+    if (savedTimer.current) window.clearTimeout(savedTimer.current);
+    try {
+      const saved = await onSave(nextDraft);
+      setDraft(saved);
+      setIsDirty(false);
+      setJustSaved(true);
+      savedTimer.current = window.setTimeout(() => setJustSaved(false), 1600);
+    } catch (error) {
+      if (error instanceof SettingsApplyError) {
+        setDraft(error.savedSettings);
+        setIsDirty(false);
+        toast.error('Settings were saved, but could not be fully applied. ' + error.message, {
+          key: 'settings-save-error',
+          title: 'Settings saved with warnings',
+        });
+      } else {
+        toast.error(
+          'Settings were not saved. Your changes are still here. ' +
+            createErrorDetails(error, 'Please try again.').human,
+          { key: 'settings-save-error', title: 'Settings not saved' },
+        );
+      }
+    } finally {
+      savingRef.current = false;
+      setIsSaving(false);
+    }
+  };
+
   const save = async (closeAfterSave: boolean) => {
     if (savingRef.current) return;
     savingRef.current = true;
     setIsSaving(true);
     setJustSaved(false);
-    setSaveError(null);
+    toast.dismissKey('settings-save-error');
     if (showUnsaved) {
       setShowUnsaved(false);
       restoreUnsavedFocus();
@@ -1098,9 +1151,15 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       if (error instanceof SettingsApplyError) {
         setDraft(error.savedSettings);
         setIsDirty(false);
-        setSaveError('Settings were saved, but could not be fully applied. ' + error.message);
+        toast.error('Settings were saved, but could not be fully applied. ' + error.message, {
+          key: 'settings-save-error',
+          title: 'Settings saved with warnings',
+        });
       } else {
-        setSaveError('Settings were not saved. Your changes are still here. ' + createErrorDetails(error, 'Please try again.').human);
+        toast.error('Settings were not saved. Your changes are still here. ' + createErrorDetails(error, 'Please try again.').human, {
+          key: 'settings-save-error',
+          title: 'Settings not saved',
+        });
       }
     } finally {
       savingRef.current = false;
@@ -1246,7 +1305,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             {/* ------------------------- General ------------------------- */}
             {section === 'general' && (
               <div>
-                <SectionTitle hint="Where your markdown notes live and how external content is imported.">
+                <SectionTitle hint="Where your notes live and how content is imported.">
                   Vault & Ingestion
                 </SectionTitle>
 
@@ -1256,8 +1315,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       <FolderOpen className="w-4 h-4 text-brand-400" /> Note Vault Folder
                     </label>
                     <div className="text-xs text-slate-500">
-                      The directory your ingest script outputs files to. All notes, folders and the
-                      knowledge graph are indexed from here.
+                      Every note, folder and graph node is indexed from here.
                     </div>
                   </div>
                   <div className="flex gap-2">
@@ -1301,10 +1359,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     </ActionButton>
                   </div>
                   <div className="text-xs text-slate-500 mb-3">
-                    Prism uses a built-in Python extractor. Click{' '}
-                    <strong className="text-slate-300">Run Auto-Installer</strong> to set up FFmpeg, a
-                    supported Python (3.12 recommended), and the isolated extractor environment. Prism
-                    also prepares the environment automatically on first launch.
+                    Sets up FFmpeg, Python 3.12, and the isolated extractor environment.
                   </div>
                   <div className="flex items-center justify-between gap-4 mb-1.5">
                     <label className="text-xs font-medium text-slate-300">Ingestion engine</label>
@@ -1341,13 +1396,14 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             {/* --------------------------- AI ---------------------------- */}
             {section === 'ai' && (
               <div>
-                <SectionTitle hint="Configure AI provider and model for the AI assistant sidebar panel.">
+                <SectionTitle hint="Provider, model and web search.">
                   AI assistant
                 </SectionTitle>
                 <ProviderOnboarding
                   variant="settings"
                   config={draft.omniRoute}
                   onChange={applyProviderPatch}
+                  onAutoSave={autoSaveProviderPatch}
                 />
                 <div className="rounded-xl border border-slate-800 bg-slate-900/40 p-5 space-y-4">
                   <div className="space-y-1.5">
@@ -1367,6 +1423,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                             model: '',
                             apiKey: '',
                             credentialRef: undefined,
+                            authMode: 'api_key',
+                            accountLabel: undefined,
+                            oauthProvider: undefined,
+                            tokenExpiresAt: undefined,
                           });
                           return;
                         }
@@ -1383,6 +1443,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                           // belonging to the previous provider.
                           apiKey: '',
                           credentialRef: undefined,
+                          authMode: 'api_key',
+                          accountLabel: undefined,
+                          oauthProvider: undefined,
+                          tokenExpiresAt: undefined,
                         });
                       }}
                       options={[
@@ -1397,8 +1461,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       <p className="text-xs text-slate-500 leading-relaxed">{aiProvider.note}</p>
                     ) : (
                       <p className="text-xs text-amber-500/90 leading-relaxed">
-                        Choose a provider above to configure the AI assistant — the fields below
-                        unlock once one is selected.
+                        Choose a provider to unlock the fields below.
                       </p>
                     )}
                   </div>
@@ -1436,7 +1499,13 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                         onChange={(v) => patchNested('omniRoute', {
                           ...draft.omniRoute,
                           apiKey: v,
-                          ...(v ? { credentialRef: undefined } : {}),
+                          ...(v ? {
+                            credentialRef: undefined,
+                            authMode: 'api_key',
+                            accountLabel: undefined,
+                            oauthProvider: undefined,
+                            tokenExpiresAt: undefined,
+                          } : {}),
                         })}
                         placeholder={draft.omniRoute.credentialRef ? 'Saved securely in system keychain — enter to replace' : aiProvider.keyPlaceholder}
                         mono
@@ -1452,15 +1521,14 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       {draft.omniRoute.apiKey.trim() &&
                         !isValidKeyForProvider(aiProvider, draft.omniRoute.apiKey) && (
                           <p className="text-xs text-amber-500/90 leading-relaxed">
-                            This doesn't look like a {aiProvider.name} API key — expected{' '}
-                            {describeKeyFormat(aiProvider)}. Double-check it before saving.
+                            Expected key format: {describeKeyFormat(aiProvider)}.
                           </p>
                         )}
                     </div>
                   ) : aiProvider ? (
                     <div className="p-3 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-400 leading-relaxed">
-                      {aiProvider.name} runs locally — no API key required. Make sure the service
-                      is running at <code className="font-mono text-slate-300">{aiProvider.baseUrl}</code>.
+                      {aiProvider.name} runs locally — no API key required at{' '}
+                      <code className="font-mono text-slate-300">{aiProvider.baseUrl}</code>.
                     </div>
                   ) : null}
 
@@ -1479,8 +1547,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                             themeStyle={draft.appearance.themeStyle}
                           />
                           <p className="text-xs text-slate-500 leading-relaxed">
-                            Defaults to <code className="font-mono">{aiProvider.baseUrl}</code> —
-                            change it only if your endpoint differs.
+                            Default: <code className="font-mono">{aiProvider.baseUrl}</code>
                           </p>
                         </>
                       ) : aiProvider ? (
@@ -1488,10 +1555,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                           <div className="bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-sm text-slate-500 font-mono cursor-not-allowed truncate">
                             {draft.omniRoute.baseUrl || aiProvider.baseUrl}
                           </div>
-                          <p className="text-xs text-slate-500 leading-relaxed">
-                            Fixed endpoint — {aiProvider.name} always uses its default base URL
-                            automatically.
-                          </p>
+                          <p className="text-xs text-slate-500 leading-relaxed">Fixed endpoint.</p>
                         </>
                       ) : (
                         <TextField
@@ -1518,8 +1582,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                         themeStyle={draft.appearance.themeStyle}
                       />
                       <p className="text-xs text-amber-500/90 leading-relaxed">
-                        Model name must be 100% accurate — it is sent to the provider exactly as
-                        typed. Check your provider's docs for the exact model ID.
+                        Sent exactly as typed.
                       </p>
                     </div>
                   </div>
@@ -1542,7 +1605,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     </Field>
                     <Field
                       label="Inject user profile into prompts"
-                      hint="Prepend your profile below to every AI request so the model knows who it's helping."
+                      hint="Prepends the profile below to every AI request."
                     >
                       <Toggle
                         themeStyle={draft.appearance.themeStyle}
@@ -1556,7 +1619,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     </Field>
                     <Field
                       label="User profile"
-                      hint="Short context about yourself, e.g. I'm a PhD researcher in quantum computing. Injected only when the toggle above is on."
+                      hint="Context for the model when injection is on."
                     >
                       <textarea
                         value={draft.omniRoute.userProfile}
@@ -1578,7 +1641,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     setDraft={(updater) => {
                       if (savingRef.current) return;
                       setJustSaved(false);
-                      setSaveError(null);
+                      toast.dismissKey('settings-save-error');
                       setIsDirty(true);
                       setDraft(updater);
                     }}
@@ -1591,7 +1654,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             {/* ------------------------ Appearance ----------------------- */}
             {section === 'appearance' && (
               <div>
-                <SectionTitle hint="How Prism looks and what it opens to on launch.">
+                <SectionTitle hint="Visual style, colors and startup layout.">
                   Appearance
                 </SectionTitle>
                 <div className="rounded-xl border border-slate-800 bg-slate-900/40 p-5">
@@ -1601,7 +1664,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       <div className="min-w-0">
                         <div className="text-[13px] font-medium text-slate-300">Style Archetype</div>
                         <div className="text-xs text-slate-500 mt-0.5 leading-relaxed">
-                          Choose the visual design language for every surface in the app.
+                          Visual design language.
                         </div>
                       </div>
                       <div className="shrink-0 flex flex-col gap-2">
@@ -1609,12 +1672,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                           {
                             value: 'industrial' as const,
                             label: 'Industrial Precision',
-                            sub: 'Square corners and opaque panels with a razor-sharp technical feel',
+                            sub: 'Square corners, opaque panels.',
                           },
                           {
                             value: 'gloss' as const,
                             label: 'Liquid Gloss',
-                            sub: 'Rounded corners and translucent frosted panels with deep blur and azure accents',
+                            sub: 'Rounded corners, translucent glass.',
                           },
                         ]).map((opt) => {
                           const active = draft.appearance.themeStyle === opt.value;
@@ -1654,9 +1717,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                         <div className="min-w-0">
                           <div className="text-[13px] font-medium text-slate-300">Gloss effects</div>
                           <div className="text-xs text-slate-500 mt-0.5 leading-relaxed">
-                            Full keeps live refraction on every control. Balanced drops the per-control
-                            lenses and blur while keeping the tinted glass; Off removes decorative blur
-                            entirely for the lightest render.
+                            Full: live refraction. Balanced: no control blur. Off: no blur.
                           </div>
                         </div>
                         <Segmented
@@ -1684,9 +1745,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     <div className="settings-field-row flex items-center justify-between gap-4">
                       <div className="min-w-0">
                         <div className="text-[13px] font-medium text-slate-300">Color Scheme</div>
-                        <div className="text-xs text-slate-500 mt-0.5 leading-relaxed">
-                          Dark or light mode applied on top of the chosen style archetype.
-                        </div>
                       </div>
                       <Segmented
                         themeStyle={draft.appearance.themeStyle}
@@ -1706,7 +1764,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     </div>
                   </div>
 
-                  <Field label="Startup view" hint="Which workspace layout to land on when the app opens.">
+                  <Field label="Startup view" hint="Layout on launch.">
                     <Segmented
                       themeStyle={draft.appearance.themeStyle}
                       ariaLabel="Startup view"
@@ -1726,7 +1784,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       }
                     />
                   </Field>
-                  <Field label="Default graph mode" hint="2D is the default and lighter on CPU; 3D remains available.">
+                  <Field label="Default graph mode" hint="2D is lighter; 3D stays available in Graph.">
                     <Segmented
                       themeStyle={draft.appearance.themeStyle}
                       ariaLabel="Default graph mode"
@@ -1743,7 +1801,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       }
                     />
                   </Field>
-                  <Field label="Graph background pattern" hint="The grid/mesh backdrop behind the knowledge graph.">
+                  <Field label="Graph background pattern" hint="Backdrop behind the graph.">
                     <Segmented
                       themeStyle={draft.appearance.themeStyle}
                       ariaLabel="Graph background pattern"
@@ -1761,7 +1819,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       }
                     />
                   </Field>
-                  <Field label="Label quality" hint="'High' renders crisp 3D labels at higher DPI (slightly more GPU).">
+                  <Field label="Label quality" hint="High renders crisp 3D labels at higher DPI.">
                     <Segmented
                       themeStyle={draft.appearance.themeStyle}
                       ariaLabel="Label quality"
@@ -1801,7 +1859,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       }
                     />
                   </Field>
-                  <Field label="Show LinkHub by default" hint="The link suggestion panel docked at the bottom of the editor.">
+                  <Field label="Show LinkHub by default" hint="Docked link suggestions under the editor.">
                     <Toggle
                       themeStyle={draft.appearance.themeStyle}
                       ariaLabel="Show LinkHub by default"
@@ -1829,7 +1887,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       suffix="px"
                     />
                   </Field>
-                  <Field label="Auto-rotate 3D graph on load" hint="Slowly orbits the camera around the graph when it opens.">
+                  <Field label="Auto-rotate 3D graph on load" hint="Orbits the camera when the graph opens.">
                     <Toggle
                       themeStyle={draft.appearance.themeStyle}
                       ariaLabel="Auto-rotate 3D graph on load"
@@ -1854,7 +1912,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       themeStyle={draft.appearance.themeStyle}
                     />
                   </Field>
-                  <Field label="Accent color" hint="Brand accent used across buttons, links, graph nodes and highlights. Applies instantly.">
+                  <Field label="Accent color" hint="Brand accent for buttons, links and highlights.">
                     <AccentColorControl
                       value={draft.appearance.accentColor}
                       onChange={(accentColor) =>
@@ -1864,7 +1922,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   </Field>
                   <Field
                     label="Hover glow color"
-                    hint="The soft underglow behind buttons and sliders when you hover them."
+                    hint="Underglow behind hovered buttons and sliders."
                   >
                     <AccentColorControl
                       value={draft.appearance.hoverGlowColor}
@@ -1875,7 +1933,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   </Field>
                   <Field
                     label="Graph node color"
-                    hint="Base color for nodes in the 2D and 3D knowledge graphs (active note, existing notes and hover shades are derived from it)."
+                    hint="Base color for graph nodes."
                   >
                     <AccentColorControl
                       value={draft.appearance.graphNodeColor}
@@ -1888,7 +1946,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   {draft.appearance.themeStyle === 'gloss' && (
                     <Field
                       label="Glass opaqueness"
-                      hint="How opaque the Liquid Gloss shell is. Text surfaces stay at 70% or higher for readability."
+                      hint="Text surfaces stay at 70% or higher."
                     >
                       <RangeField
                         label="opacity"
@@ -1905,7 +1963,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       />
                     </Field>
                   )}
-                  <Field label="Background environment" hint="Viewport-level backdrop rendered behind the application canvas.">
+                  <Field label="Background environment" hint="Backdrop behind the app canvas.">
                     <Segmented
                       themeStyle={draft.appearance.themeStyle}
                       ariaLabel="Background environment"
@@ -1926,7 +1984,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   </Field>
                   <Field
                     label="App icon"
-                    hint="Pick a Prism logo — shown in the sidebar, title bar and splash screen."
+                    hint="Logo in the sidebar, title bar and splash."
                   >
                     <div className="space-y-4">
                       {APP_ICON_GROUPS.map((group) => (
@@ -1990,7 +2048,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   </Field>
                   <Field
                     label="Sidebar status text"
-                    hint="Shown beside the sidebar logo. Use {date} and {time} for live date/time, e.g. 'Keep building · {date}'."
                   >
                     <TextField
                       value={draft.appearance.sidebarStatusText}
@@ -2014,11 +2071,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             {/* -------------------------- Editor ------------------------- */}
             {section === 'editor' && (
               <div>
-                <SectionTitle hint="Typing, rendering and search tuning for the note editor.">
+                <SectionTitle hint="Typing, rendering and search defaults.">
                   Editor
                 </SectionTitle>
                 <div className="rounded-xl border border-slate-800 bg-slate-900/40 p-5">
-                  <Field label="Default editor mode" hint="The mode a note opens in when you start editing.">
+                  <Field label="Default editor mode">
                     <Segmented
                       themeStyle={draft.appearance.themeStyle}
                       ariaLabel="Default editor mode"
@@ -2035,7 +2092,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       }
                     />
                   </Field>
-                  <Field label="Autosave debounce" hint="Pause after the last keystroke before a save is triggered.">
+                  <Field label="Autosave debounce" hint="Pause after typing before saving.">
                     <NumberField
                       label="Autosave debounce"
                       value={draft.editor.autosaveDebounceMs}
@@ -2046,7 +2103,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       suffix="ms"
                     />
                   </Field>
-                  <Field label="Full-render line threshold" hint="Notes above this many lines use windowed preview rendering.">
+                  <Field label="Full-render line threshold" hint="Notes above this use windowed preview rendering.">
                     <NumberField
                       label="Full-render line threshold"
                       value={draft.editor.fullRenderLineThreshold}
@@ -2059,7 +2116,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       suffix="lines"
                     />
                   </Field>
-                  <Field label="Find-in-note debounce" hint="Delay between typing in the find box and rescanning the document.">
+                  <Field label="Find-in-note debounce" hint="Delay before rescanning while typing in Find.">
                     <NumberField
                       label="Find-in-note debounce"
                       value={draft.editor.findDebounceMs}
@@ -2077,11 +2134,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             {/* ------------------------- Linking ------------------------- */}
             {section === 'linking' && (
               <div>
-                <SectionTitle hint="Semantic linking, embeddings and how the knowledge graph is maintained.">
+                <SectionTitle hint="Semantic linking, embeddings and graph persistence.">
                   Linking & Search
                 </SectionTitle>
                 <div className="rounded-xl border border-slate-800 bg-slate-900/40 p-5">
-                  <Field label="Auto-link on save" hint="Automatically turn pending link suggestions into [[wikilinks]] when the note is saved. Suggestions you denied are skipped.">
+                  <Field label="Auto-link on save">
                     <Toggle
                       themeStyle={draft.appearance.themeStyle}
                       ariaLabel="Auto-link on save"
@@ -2091,7 +2148,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   </Field>
                   <Field
                     label="Similarity threshold"
-                    hint="Minimum cosine similarity (0–1) for a semantic match to surface. Higher = stricter, fewer suggestions."
+                    hint="Minimum cosine similarity (0–1) for a semantic match."
                   >
                     <RangeField
                       label="threshold"
@@ -2107,7 +2164,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       themeStyle={draft.appearance.themeStyle}
                     />
                   </Field>
-                  <Field label="Embedding debounce" hint="Pause after a save before the note is re-embedded (debounced + coalesced).">
+                  <Field label="Embedding debounce" hint="Pause after saving before re-embedding.">
                     <NumberField
                       label="Embedding debounce"
                       value={draft.linking.embedDebounceMs}
@@ -2118,7 +2175,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       suffix="ms"
                     />
                   </Field>
-                  <Field label="Backfill embeddings on vault open" hint="Embed every note without an embedding when a vault is first opened.">
+                  <Field label="Backfill embeddings on vault open" hint="Embed notes without embeddings when a vault opens.">
                     <Toggle
                       themeStyle={draft.appearance.themeStyle}
                       ariaLabel="Backfill embeddings on vault open"
@@ -2130,7 +2187,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   </Field>
                   <Field
                     label="Embedding threads"
-                    hint="ONNX intra-op thread cap (fastembed). Higher uses more CPU per inference; applied on next launch."
                   >
                     <NumberField
                       label="Embedding threads"
@@ -2143,7 +2199,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       suffix="threads"
                     />
                   </Field>
-                  <Field label="Embedding batch size" hint="Notes embedded per inference pass during backfill.">
+                  <Field label="Embedding batch size" hint="Notes per inference pass during backfill.">
                     <NumberField
                       label="Embedding batch size"
                       value={draft.linking.embeddingBatchSize}
@@ -2155,7 +2211,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       suffix="notes"
                     />
                   </Field>
-                  <Field label="Persist node positions" hint="Remember where you dragged nodes in the 2D graph between sessions.">
+                  <Field label="Persist node positions" hint="Remember dragged node positions between sessions.">
                     <Toggle
                       themeStyle={draft.appearance.themeStyle}
                       ariaLabel="Persist node positions"
@@ -2172,11 +2228,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             {/* ------------------------- System -------------------------- */}
             {section === 'system' && (
               <div>
-                <SectionTitle hint="Background services and data retention.">
+                <SectionTitle hint="Background services and retention.">
                   System
                 </SectionTitle>
                 <div className="rounded-xl border border-slate-800 bg-slate-900/40 p-5">
-                  <Field label="Watch the vault" hint="React to external file changes so the sidebar and graph stay in sync.">
+                  <Field label="Watch the vault" hint="React to external file changes.">
                     <Toggle
                       themeStyle={draft.appearance.themeStyle}
                       ariaLabel="Watch the vault"
@@ -2184,7 +2240,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       onChange={(v) => patchNested('system', { ...draft.system, watchVault: v })}
                     />
                   </Field>
-                  <Field label="Sync H1 headings on startup" hint="Rewrite each note's H1 to match its filename if they've drifted.">
+                  <Field label="Sync H1 headings on startup" hint="Match each note's H1 to its filename.">
                     <Toggle
                       themeStyle={draft.appearance.themeStyle}
                       ariaLabel="Sync H1 headings on startup"
@@ -2194,7 +2250,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   </Field>
                   <Field
                     label="Version history retention"
-                    hint="Delete version-history rows older than this many days (0 = keep everything)."
+                    hint="Delete history older than this many days (0 = keep all)."
                   >
                     <NumberField
                       label="Version history retention"
@@ -2207,7 +2263,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   </Field>
                   <Field
                     label="Refresh app"
-                    hint="Restart the Prism window. Any unsaved changes are saved first, and settings that only apply on launch take effect."
                   >
                     <ActionButton
                       onClick={handleRefreshApp}
@@ -2219,7 +2274,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   </Field>
                   <Field
                     label="Check for updates"
-                    hint="Check the update server for a newer version of Prism and install it right here."
                   >
                     <div className="flex flex-col items-end gap-2">
                       <ActionButton
@@ -2301,12 +2355,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           </div>
         </div>
 
-        {saveError && <div role="alert" className="shrink-0 px-8 py-3 text-sm text-amber-300 bg-slate-950">{saveError}</div>}
         {/* Footer */}
         <div className="settings-savebar shrink-0 px-8 py-4 border-t border-slate-900 bg-slate-950/60 flex items-center justify-between">
           <div className="settings-savebar-hint text-xs text-slate-600 flex items-center gap-1.5">
             <RotateCw className="w-3 h-3" />
-            Some changes (embedding threads) apply on the next launch.
+            Embedding threads apply on next launch.
           </div>
           <div className="settings-savebar-actions flex gap-2 items-center">
             <ActionButton

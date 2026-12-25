@@ -63,14 +63,14 @@ test('OCR and video visual analysis selectors expose clarified labels and send c
   await page.getByRole('tab', { name: 'Files / Folder' }).click();
   await page.getByRole('button', { name: 'Add files' }).click();
   expect(await page.getByLabel('OCR parsing mode').locator('option').allTextContents()).toEqual([
-    'Adaptive — Fast (OCR scanned pages & images only)',
-    'On — Full OCR',
-    'Off — Text layer only',
+    'Adaptive (Fast)',
+    'Full OCR',
+    'Off',
   ]);
   expect(await page.getByLabel('Video visual analysis').locator('option').allTextContents()).toEqual([
-    'Off (Audio only)',
-    'On-Screen OCR (Recommended — Fast Local Slides & Code)',
-    'OCR + Vision AI (Slides, Diagrams & Visual Scenes)',
+    'Off',
+    'On-Screen OCR',
+    'OCR + Vision',
   ]);
   await page.getByLabel('OCR parsing mode').selectOption('on');
   await page.getByLabel('Video visual analysis').selectOption('ocr_and_vision');
