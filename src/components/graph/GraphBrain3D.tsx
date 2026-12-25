@@ -10,6 +10,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { GraphNode, GraphLink, NoteFile } from '../../types';
 import type { GraphFocus } from '../../services/graphFocus';
 import { useContextMenu, type ContextMenuEntry } from '../../services/contextMenuBus';
@@ -18,6 +22,7 @@ import { mixHex, normalizeAccent } from '../../utils/accentColor';
 import { usePrefersReducedMotion } from '../../utils/usePrefersReducedMotion';
 import type { TraceGlow } from '../../services/traceGlow';
 import {
+  buildCortexWebThreads,
   buildSynapticTracts,
   generateBrainScaffold,
   placeNotesInBrain,
@@ -41,6 +46,8 @@ export interface GraphBrain3DProps {
   nodeColor?: string;
   themeStyle?: 'industrial' | 'gloss';
   themeMode?: 'dark' | 'light';
+  /** Dark-only palette variant (Default Dark / After Dark / Pure Black). */
+  darkVariant?: 'default' | 'after-dark' | 'pure-black';
   /** Folder/topic spotlight currently previewed or pinned by the container. */
   focus?: (GraphFocus & { pinned: boolean }) | null;
   /** Id of the sticky hub, used to suppress hover after a second click. */
@@ -96,13 +103,14 @@ function hexToRgb01(hex: string): { r: number; g: number; b: number } {
 }
 
 /**
- * Custom ShaderMaterials below write raw sRGB values straight to the
- * framebuffer (no Three color-space include), so hex colors are unpacked as
- * sRGB components instead of Three's linear working-space conversion.
+ * Three's ColorManagement converts sRGB hex inputs into the linear working
+ * space used by the HDR render targets. Custom shaders blend these linear
+ * colors and write HDR values (> 1.0) for bloom; the final tone mapping and
+ * sRGB encode happen in OutputPass (dark composer) or the shader's
+ * tonemapping/colorspace chunks (direct light rendering).
  */
 function rawColor(hex: string): THREE.Color {
-  const { r, g, b } = hexToRgb01(hex);
-  return new THREE.Color().setRGB(r, g, b);
+  return new THREE.Color(hex);
 }
 
 function clearGroup(group: THREE.Group): void {
@@ -132,14 +140,22 @@ uniform float uRefDist;
 uniform float uDepthFloor;
 attribute vec3 aNormal;
 attribute float aFolding;
+attribute float aScale;
+attribute float aRandom;
 varying float vShade;
 varying float vFolding;
 varying float vDepthFade;
+varying float vTwinkle;
 void main() {
-  vec4 mv = modelViewMatrix * vec4(position, 1.0);
+  // organic shimmer / breathing; frozen when prefers-reduced-motion stops uTime
+  float phase = uTime * 0.8 + aRandom * 6.2831853;
+  float breathe = 1.0 + 0.06 * sin(phase);
+  vec3 drifted = position + aNormal * (0.0045 * sin(phase));
+  vec4 mv = modelViewMatrix * vec4(drifted, 1.0);
   float dist = max(0.6, -mv.z);
-  float breathe = 1.0 + 0.06 * sin(uTime * 0.55 + dot(position, vec3(1.7, 1.3, 1.9)));
-  gl_PointSize = clamp(uSize * uPixelRatio * breathe * (uRefDist / dist), 1.0, 16.0);
+  // tiny crisp screen dots: 1.5px..4.2px
+  float screenSize = clamp(uSize * aScale * breathe * (uRefDist / dist), 1.5, 4.2);
+  gl_PointSize = screenSize * uPixelRatio;
   vec3 n = normalize(normalMatrix * aNormal);
   vec3 viewDir = normalize(-mv.xyz);
   float facing = dot(n, viewDir);
@@ -148,6 +164,7 @@ void main() {
   // structures (cerebellum, brainstem) never bleed through as a flat overlay.
   vDepthFade = mix(uDepthFloor, 1.0, smoothstep(-0.25, 0.45, facing));
   vFolding = aFolding;
+  vTwinkle = 0.72 + 0.28 * sin(phase);
   gl_Position = projectionMatrix * mv;
 }
 `;
@@ -159,14 +176,23 @@ uniform float uOpacity;
 varying float vShade;
 varying float vFolding;
 varying float vDepthFade;
+varying float vTwinkle;
 void main() {
-  vec2 c = gl_PointCoord - 0.5;
-  float d = length(c) * 2.0;
-  float disc = smoothstep(1.0, 0.28, d);
-  if (disc < 0.02) discard;
-  vec3 col = mix(uColorDeep, uColorCrest, smoothstep(0.15, 0.95, vFolding));
-  col *= vShade;
-  gl_FragColor = vec4(col, disc * uOpacity * vDepthFade);
+  vec2 c = (gl_PointCoord - 0.5) * 2.0;
+  float d = length(c);
+  if (d > 1.0) discard;
+  // Pinpoint glowing dust: hot core + soft aura; dense folds stack into a
+  // delicate, faded cortical mist instead of competing with real nodes.
+  float core = exp(-d * d * 14.0);
+  float aura = pow(max(1.0 - d, 0.0), 3.0) * 0.35;
+  float intensity = (core + aura) * vTwinkle;
+  vec3 col = mix(uColorDeep, uColorCrest, clamp(vFolding * 0.7 + vShade * 0.3, 0.0, 1.0));
+  col *= 0.55 + 0.45 * vShade;
+  float alpha = intensity * vDepthFade * uOpacity;
+  if (alpha < 0.004) discard;
+  gl_FragColor = vec4(col, clamp(alpha, 0.0, 1.0));
+  #include <tonemapping_fragment>
+  #include <colorspace_fragment>
 }
 `;
 
@@ -181,11 +207,13 @@ uniform float uRefDist;
 uniform float uPointScale;
 uniform float uHoverIndex;
 attribute vec3 aColor;
+attribute float aHdr;
 attribute float aSize;
 attribute float aPhase;
 attribute float aIndex;
 attribute vec4 aState;
 varying vec3 vColor;
+varying float vHdr;
 varying float vVisibility;
 varying float vGlow;
 varying float vPending;
@@ -199,8 +227,9 @@ void main() {
   float boost = aState.y + hover * 0.55;
   float halo = max(aState.w, hover * 0.6);
   float size = aSize * uPointScale * uPixelRatio * (uRefDist / dist) * (0.92 + 0.18 * breathe + boost * 0.42 + halo * 0.35);
-  gl_PointSize = clamp(size, 1.25, 96.0);
+  gl_PointSize = clamp(size, 1.5, 84.0);
   vColor = aColor;
+  vHdr = aHdr;
   vVisibility = aState.x;
   vGlow = boost;
   vPending = aState.z;
@@ -213,8 +242,11 @@ void main() {
 const LIVING_FRAGMENT = /* glsl */ `
 uniform float uTime;
 uniform float uOpacity;
+uniform float uHdrScale;
+uniform float uWhiteHot;
 uniform vec3 uAccentLight;
 varying vec3 vColor;
+varying float vHdr;
 varying float vVisibility;
 varying float vGlow;
 varying float vPending;
@@ -227,16 +259,22 @@ void main() {
   float core = smoothstep(0.62, 0.05, d);
   float glow = pow(max(0.0, 1.0 - d), 2.0);
   float ring = smoothstep(0.085, 0.0, abs(d - (0.66 + 0.03 * sin(uTime * 2.4)))) * step(0.02, vHalo);
-  vec3 hot = mix(uAccentLight, vec3(1.0), 0.25);
-  vec3 col = mix(vColor, hot, clamp(vGlow * 0.62, 0.0, 0.9));
-  col = mix(col, vec3(1.0, 0.74, 0.26), clamp(vPending, 0.0, 1.0) * 0.75);
+  // Real vault nodes are the only HDR-bright stars: boost the linear domain
+  // color (notes > 1.25, folder/topic hubs higher) and add a white-hot core.
+  vec3 base = pow(max(vColor, vec3(0.0)), vec3(2.2)) * vHdr * uHdrScale;
+  vec3 hot = uAccentLight * mix(1.15, 1.7, uWhiteHot);
+  vec3 col = mix(base, hot, clamp(vGlow * 0.62, 0.0, 0.9));
+  col = mix(col, vec3(1.0, 0.74, 0.26) * mix(1.0, 1.5, uWhiteHot), clamp(vPending, 0.0, 1.0) * 0.75);
   col *= 0.86 + vGlow * 0.42 + vHalo * 0.2;
-  col += vec3(1.0) * pow(core, 3.0) * (0.25 + vGlow * 0.45);
+  col += vec3(1.0) * pow(core, 3.0) * (0.25 + vGlow * 0.45) * uHdrScale;
+  col = mix(col, vec3(1.6, 1.7, 2.0) * uHdrScale, clamp(core * 0.65, 0.0, 1.0) * uWhiteHot);
   float alpha = core * 0.92 + glow * (0.42 + vGlow * 0.4) * vTwinkle;
   alpha += ring * vHalo * 0.5;
   alpha *= vVisibility * uOpacity;
   if (alpha < 0.008) discard;
   gl_FragColor = vec4(col, clamp(alpha, 0.0, 1.0));
+  #include <tonemapping_fragment>
+  #include <colorspace_fragment>
 }
 `;
 
@@ -284,11 +322,14 @@ void main() {
   float trailDelta = delta + 0.12;
   float trail = exp(-(trailDelta * trailDelta) / 0.012) * 0.3;
   float pulse = (band + trail) * inten * uPulseBoost;
-  vec3 col = mix(vColor, uFiberColor, uFiberMix);
-  col = mix(col, vec3(1.0), clamp(band * inten * 0.55, 0.0, 0.6));
+  vec3 colBase = pow(max(vColor, vec3(0.0)), vec3(2.2));
+  vec3 col = mix(colBase * 1.35, uFiberColor * 1.25, uFiberMix);
+  col = mix(col, vec3(1.6, 1.7, 2.0), clamp(band * inten * 0.55, 0.0, 0.6));
   float alpha = (uBaseAlpha * inten + pulse) * uOpacity;
   if (alpha < 0.004) discard;
   gl_FragColor = vec4(col, clamp(alpha, 0.0, 1.0));
+  #include <tonemapping_fragment>
+  #include <colorspace_fragment>
 }
 `;
 
@@ -327,10 +368,13 @@ void main() {
   if (d > 1.0) discard;
   float core = smoothstep(0.55, 0.0, d);
   float halo = pow(max(0.0, 1.0 - d), 2.2);
-  vec3 col = mix(vColor, vec3(1.0), 0.55) + vec3(1.0) * core * 0.6;
+  vec3 base = pow(max(vColor, vec3(0.0)), vec3(2.2)) * 1.8;
+  vec3 col = mix(base, vec3(1.6, 1.7, 2.0), 0.55) + vec3(1.0) * core * 0.6;
   float alpha = (core + halo * 0.55) * clamp(vIntensity, 0.0, 1.4) * uOpacity;
   if (alpha < 0.006) discard;
   gl_FragColor = vec4(col, clamp(alpha, 0.0, 1.0));
+  #include <tonemapping_fragment>
+  #include <colorspace_fragment>
 }
 `;
 
@@ -345,6 +389,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
   nodeColor = '#38BDF8',
   themeStyle = 'industrial',
   themeMode = 'dark',
+  darkVariant = 'default',
   focus = null,
   pinnedFocusId = null,
   onHoverFocus,
@@ -363,6 +408,8 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
   const sceneRef = useRef<THREE.Scene | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
+  const composerRef = useRef<EffectComposer | null>(null);
+  const bloomFailedRef = useRef(false);
   const controlsRef = useRef<OrbitControls | null>(null);
   const contentGroupRef = useRef<THREE.Group | null>(null);
   const tractGroupRef = useRef<THREE.Group | null>(null);
@@ -373,6 +420,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
   const noteInstancesRef = useRef<THREE.InstancedMesh | null>(null);
   const noteStateAttrRef = useRef<THREE.BufferAttribute | null>(null);
   const instanceBaseColorsRef = useRef<Float32Array | null>(null);
+  const instanceBaseHdrRef = useRef<Float32Array | null>(null);
   const instanceBaseRadiiRef = useRef<Float32Array | null>(null);
   const placementRef = useRef<BrainNotePlacement | null>(null);
   const nodesByIndexRef = useRef<Array<GraphNode | undefined>>([]);
@@ -422,12 +470,17 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
 
   const isDark = themeMode === 'dark';
   const isGlass = themeStyle === 'gloss';
-  const bgHex = isGlass
-    ? isDark
-      ? '#111318'
-      : '#eef0f3'
-    : isDark
-      ? '#0D0E12'
+  const darkModeRef = useRef(isDark);
+  darkModeRef.current = isDark;
+  // Deep-void scene background in Dark modes, light paper in Light mode.
+  const bgHex = isDark
+    ? darkVariant === 'pure-black'
+      ? '#000000'
+      : darkVariant === 'after-dark'
+        ? '#050507'
+        : '#030408'
+    : isGlass
+      ? '#eef0f3'
       : '#EDEDF0';
   const accent = normalizeAccent(nodeColor);
   const accentLightHex = mixHex(accent, '#ffffff', 0.35);
@@ -501,9 +554,11 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     r += (bg.r - r) * fade;
     g += (bg.g - g) * fade;
     b += (bg.b - b) * fade;
-    // Built-in materials expect linear working-space instance colors; declare
-    // these sRGB components so spheres match the domain tints on the canvas.
+    // Placement colors are sRGB base components; convert into the linear
+    // working space, then push into HDR (> 1.0) so the nodes catch bloom.
     _color.setRGB(r, g, b, THREE.SRGBColorSpace);
+    const hdrBoost = instanceBaseHdrRef.current?.[index] ?? 1.4;
+    _color.multiplyScalar(hdrBoost * (darkModeRef.current ? 1 : 0.45));
     mesh.setColorAt(index, _color);
   }, []);
 
@@ -540,6 +595,8 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
     renderer.setPixelRatio(pixelRatio);
     renderer.setClearColor(bgHexRef.current, 1);
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.05;
     const canvas = renderer.domElement;
     canvas.style.width = '100%';
     canvas.style.height = '100%';
@@ -577,10 +634,44 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     contentGroupRef.current = contentGroup;
     tractGroupRef.current = tractGroup;
 
+    // HDR bloom pipeline (Dark modes): RenderPass → UnrealBloomPass → OutputPass
+    // (ACES tone mapping + sRGB). Falls back to direct rendering in Light mode
+    // or when half-float render targets are unavailable (software WebGL).
+    bloomFailedRef.current = false;
+    composerRef.current = null;
+    try {
+      const gl = renderer.getContext();
+      const canRenderHalfFloat = !!(
+        gl.getExtension('EXT_color_buffer_float') ||
+        gl.getExtension('EXT_color_buffer_half_float')
+      );
+      if (canRenderHalfFloat) {
+        const composer = new EffectComposer(renderer);
+        composer.addPass(new RenderPass(scene, camera));
+        composer.addPass(new UnrealBloomPass(new THREE.Vector2(1, 1), 1.15, 0.62, 0.22));
+        composer.addPass(new OutputPass());
+        composerRef.current = composer;
+      }
+    } catch (error) {
+      composerRef.current = null;
+      bloomFailedRef.current = true;
+      console.warn('[brain] HDR bloom unavailable; rendering directly.', error);
+    }
+
     const applySize = (width: number, height: number) => {
       const w = Math.max(1, Math.round(width));
       const h = Math.max(1, Math.round(height));
       renderer.setSize(w, h, false);
+      const composer = composerRef.current;
+      if (composer && !bloomFailedRef.current) {
+        try {
+          composer.setSize(w, h);
+        } catch (error) {
+          bloomFailedRef.current = true;
+          composerRef.current = null;
+          console.warn('[brain] Bloom resize failed; falling back to direct rendering.', error);
+        }
+      }
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
       sizeRef.current = { width: w, height: h };
@@ -793,7 +884,19 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
         }
       }
 
-      renderer.render(scene, camera);
+      const activeComposer = composerRef.current;
+      if (darkModeRef.current && activeComposer && !bloomFailedRef.current) {
+        try {
+          activeComposer.render();
+        } catch (error) {
+          bloomFailedRef.current = true;
+          composerRef.current = null;
+          console.warn('[brain] Bloom render failed; falling back to direct rendering.', error);
+          renderer.render(scene, camera);
+        }
+      } else {
+        renderer.render(scene, camera);
+      }
     };
     raf = requestAnimationFrame(tick);
 
@@ -807,6 +910,23 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       canvas.removeEventListener('pointercancel', onPointerCancel);
       canvas.removeEventListener('contextmenu', onContextMenu);
       controls.dispose();
+      const activeComposer = composerRef.current;
+      if (activeComposer) {
+        for (const pass of activeComposer.passes) {
+          try {
+            (pass as unknown as { dispose?: () => void }).dispose?.();
+          } catch {
+            /* Pass already disposed. */
+          }
+        }
+        try {
+          activeComposer.dispose();
+        } catch {
+          /* Render targets already released. */
+        }
+      }
+      composerRef.current = null;
+      bloomFailedRef.current = false;
       if (canvas.parentElement === host) host.removeChild(canvas);
       sceneRef.current = null;
       cameraRef.current = null;
@@ -842,55 +962,80 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     noteInstancesRef.current = null;
     noteStateAttrRef.current = null;
     instanceBaseColorsRef.current = null;
+    instanceBaseHdrRef.current = null;
     instanceBaseRadiiRef.current = null;
 
     const dark = themeMode === 'dark';
     const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
 
-    // Dormant cortical scaffold (shared by both display modes).
+    // Faded bioluminescent cortical dust: ~16k micro-dots, low-saturation
+    // cool slate mist at subtle alpha. Never competes with real vault nodes.
     const cortexGeo = new THREE.BufferGeometry();
     cortexGeo.setAttribute('position', new THREE.BufferAttribute(scaffold.positions, 3));
     cortexGeo.setAttribute('aNormal', new THREE.BufferAttribute(scaffold.normals, 3));
     cortexGeo.setAttribute('aFolding', new THREE.BufferAttribute(scaffold.folding, 1));
+    cortexGeo.setAttribute('aScale', new THREE.BufferAttribute(scaffold.scales, 1));
+    cortexGeo.setAttribute('aRandom', new THREE.BufferAttribute(scaffold.randoms, 1));
     cortexGeo.boundingSphere = FRAME_SPHERE;
     const cortexMat = new THREE.ShaderMaterial({
       uniforms: {
         uTime: { value: shaderTimeRef.current },
         uPixelRatio: { value: pixelRatio },
         uSize: {
-          value:
-            brainDisplay === 'living'
-              ? dark
-                ? 6.1
-                : 6.2
-              : dark
-                ? 4.8
-                : 4.9,
+          value: brainDisplay === 'living' ? 4.0 : 3.6,
         },
         uRefDist: { value: REF_DISTANCE },
         uDepthFloor: { value: dark ? 0.28 : 0.8 },
-        uOpacity: { value: 1 },
-        uColorDeep: { value: rawColor(dark ? '#4a566d' : '#52627a') },
-        uColorCrest: { value: rawColor(dark ? '#aebbd0' : '#8798ae') },
+        uOpacity: {
+          value: dark
+            ? brainDisplay === 'living'
+              ? 0.19
+              : 0.16
+            : brainDisplay === 'living'
+              ? 0.42
+              : 0.34,
+        },
+        uColorDeep: { value: rawColor(dark ? '#4f5b6e' : '#6b7280') },
+        uColorCrest: { value: rawColor(dark ? '#707f96' : '#9ca3af') },
       },
       vertexShader: CORTEX_VERTEX,
       fragmentShader: CORTEX_FRAGMENT,
       transparent: true,
-      depthWrite: true,
+      depthWrite: false,
       depthTest: true,
-      blending: THREE.NormalBlending,
+      blending: dark ? THREE.AdditiveBlending : THREE.NormalBlending,
     });
-    cortexMat.toneMapped = false;
     const cortexPoints = new THREE.Points(cortexGeo, cortexMat);
     cortexPoints.frustumCulled = false;
     cortexPoints.renderOrder = 0;
     group.add(cortexPoints);
     cortexMaterialRef.current = cortexMat;
 
+    // Ultra-faint hairline web threads connecting nearby cortical dust points.
+    const threadPositions = buildCortexWebThreads(scaffold);
+    if (threadPositions.length > 0) {
+      const threadGeo = new THREE.BufferGeometry();
+      threadGeo.setAttribute('position', new THREE.BufferAttribute(threadPositions, 3));
+      threadGeo.boundingSphere = FRAME_SPHERE;
+      const threadMat = new THREE.LineBasicMaterial({
+        color: rawColor(dark ? '#7c8aa0' : '#9aa1ac'),
+        transparent: true,
+        opacity: dark ? 0.045 : 0.06,
+        blending: dark ? THREE.AdditiveBlending : THREE.NormalBlending,
+        depthWrite: false,
+        depthTest: true,
+      });
+      const threads = new THREE.LineSegments(threadGeo, threadMat);
+      threads.frustumCulled = false;
+      threads.renderOrder = 1;
+      group.add(threads);
+    }
+
     if (brainDisplay === 'living' && placement.count > 0) {
       const geo = new THREE.BufferGeometry();
       geo.setAttribute('position', new THREE.BufferAttribute(placement.positions, 3));
       geo.setAttribute('aColor', new THREE.BufferAttribute(placement.colors, 3));
+      geo.setAttribute('aHdr', new THREE.BufferAttribute(placement.hdr, 1));
       geo.setAttribute('aSize', new THREE.BufferAttribute(placement.sizes, 1));
       geo.setAttribute('aPhase', new THREE.BufferAttribute(placement.phases, 1));
       const indices = new Float32Array(placement.count);
@@ -911,6 +1056,8 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
           uHoverIndex: { value: -1 },
           uAccentLight: { value: rawColor(accentLightHex) },
           uOpacity: { value: dark ? 1 : 0.95 },
+          uHdrScale: { value: dark ? 1 : 0.45 },
+          uWhiteHot: { value: dark ? 1 : 0 },
         },
         vertexShader: LIVING_VERTEX,
         fragmentShader: LIVING_FRAGMENT,
@@ -919,7 +1066,6 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
         depthTest: true,
         blending: dark ? THREE.AdditiveBlending : THREE.NormalBlending,
       });
-      mat.toneMapped = false;
       const points = new THREE.Points(geo, mat);
       points.frustumCulled = false;
       points.renderOrder = 2;
@@ -931,7 +1077,6 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     if (brainDisplay === 'nodes' && placement.count > 0) {
       const sphereGeo = new THREE.SphereGeometry(1, 16, 16);
       const mat = new THREE.MeshBasicMaterial({ color: 0xffffff });
-      mat.toneMapped = false;
       const mesh = new THREE.InstancedMesh(sphereGeo, mat, placement.count);
       mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
       const colorArray = new Float32Array(placement.count * 3);
@@ -943,6 +1088,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       group.add(mesh);
       noteInstancesRef.current = mesh;
       instanceBaseColorsRef.current = new Float32Array(placement.colors);
+      instanceBaseHdrRef.current = new Float32Array(placement.hdr);
       const radii = new Float32Array(placement.count);
       for (let i = 0; i < placement.count; i += 1) {
         radii[i] = Math.max(0.0035, placement.sizes[i] * 0.0022);
@@ -957,6 +1103,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       noteInstancesRef.current = null;
       noteStateAttrRef.current = null;
       instanceBaseColorsRef.current = null;
+      instanceBaseHdrRef.current = null;
       instanceBaseRadiiRef.current = null;
     };
   }, [
@@ -1040,7 +1187,6 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       depthTest: true,
       blending: living && dark ? THREE.AdditiveBlending : THREE.NormalBlending,
     });
-    lineMat.toneMapped = false;
     const lines = new THREE.LineSegments(lineGeo, lineMat);
     lines.frustumCulled = false;
     lines.renderOrder = 1;
@@ -1072,7 +1218,6 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
         depthTest: true,
         blending: dark ? THREE.AdditiveBlending : THREE.NormalBlending,
       });
-      pulseMat.toneMapped = false;
       const pulses = new THREE.Points(pulseGeo, pulseMat);
       pulses.frustumCulled = false;
       pulses.renderOrder = 3;
@@ -1214,12 +1359,20 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     if (livingMat) {
       livingMat.uniforms.uAccentLight.value.set(accentLightHex);
       livingMat.uniforms.uOpacity.value = dark ? 1 : 0.95;
+      livingMat.uniforms.uHdrScale.value = dark ? 1 : 0.45;
+      livingMat.uniforms.uWhiteHot.value = dark ? 1 : 0;
       livingMat.uniforms.uHoverIndex.value = hoveredIndexRef.current;
     }
 
     const cortexMat = cortexMaterialRef.current;
     if (cortexMat) {
-      const base = brainDisplay === 'living' ? (dark ? 0.95 : 0.98) : dark ? 0.46 : 0.42;
+      const base = dark
+        ? brainDisplay === 'living'
+          ? 0.19
+          : 0.16
+        : brainDisplay === 'living'
+          ? 0.42
+          : 0.34;
       const factor = traceGlow ? 0.34 : focus ? 0.58 : 1;
       cortexMat.uniforms.uOpacity.value = base * factor;
     }

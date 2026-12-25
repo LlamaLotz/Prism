@@ -821,8 +821,11 @@ html .theme-gloss .note-properties :is(input, textarea, button, summary) {
   border-radius: var(--nb-radius-sm);
 }
 .rich-markdown code {
-  font-family: monospace;
+  font-family: var(--font-mono, monospace);
   background: var(--nb-card);
+}
+.rich-markdown pre {
+  font-family: var(--font-mono, monospace);
 }
 .rich-markdown blockquote {
   border-left: 3px solid var(--nb-border);

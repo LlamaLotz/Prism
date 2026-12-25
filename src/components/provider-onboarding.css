@@ -346,29 +346,6 @@
   color: var(--nb-text, var(--color-text-hi));
 }
 
-.provider-onboarding__google-fallback {
-  display: grid;
-  gap: 8px;
-  padding: 10px;
-  background: var(--nb-card, var(--color-surface));
-  border: 1px solid var(--nb-border, var(--color-border));
-  border-radius: var(--nb-radius-sm, 6px);
-}
-
-.provider-onboarding__google-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 6px;
-}
-
-.provider-onboarding__google-head span {
-  font-size: 11px;
-  color: var(--nb-secondary, var(--color-text-body));
-  font-family: var(--font-mono, monospace);
-}
-
 .provider-onboarding__tiers {
   display: grid;
   gap: 6px;
@@ -430,4 +407,108 @@
   .provider-onboarding__key-row input {
     flex-basis: 100%;
   }
+}
+
+/* ── Compact first-run card (embedded in the AI sidebar) ─────────────────── */
+.provider-onboarding--first-run {
+  gap: 8px;
+  padding: 10px;
+}
+
+.provider-onboarding--first-run .provider-onboarding__head {
+  gap: 8px;
+}
+
+.provider-onboarding--first-run .provider-onboarding__head h3 {
+  margin-bottom: 2px;
+  font-size: 12.5px;
+}
+
+.provider-onboarding--first-run .provider-onboarding__head p,
+.provider-onboarding--first-run .provider-onboarding__hint {
+  font-size: 11px;
+}
+
+.provider-onboarding--first-run .provider-onboarding__tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  flex-wrap: nowrap;
+  gap: 2px;
+  padding: 2px;
+}
+
+.provider-onboarding--first-run .provider-onboarding__tab {
+  flex: initial;
+  min-width: 0;
+  min-height: 28px;
+  padding: 4px 4px;
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.provider-onboarding--first-run .provider-onboarding__panel {
+  gap: 8px;
+}
+
+.provider-onboarding--first-run .provider-onboarding__grid {
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+}
+
+.provider-onboarding--first-run .provider-onboarding__field input,
+.provider-onboarding--first-run .provider-onboarding__field select {
+  min-height: 28px;
+  padding: 4px 6px;
+  font-size: 11.5px;
+}
+
+.provider-onboarding--first-run .provider-onboarding__primary,
+.provider-onboarding--first-run .provider-onboarding__secondary,
+.provider-onboarding--first-run .provider-onboarding__ghost,
+.provider-onboarding--first-run .provider-onboarding__danger,
+.provider-onboarding--first-run .provider-onboarding__link {
+  min-height: 28px;
+  padding: 4px 8px;
+  font-size: 11px;
+}
+
+.provider-onboarding--first-run .provider-onboarding__actions {
+  gap: 4px;
+}
+
+.provider-onboarding--first-run .provider-onboarding__tier {
+  gap: 6px;
+  padding: 6px 8px;
+}
+
+.provider-onboarding--first-run .provider-onboarding__tier-copy strong {
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.provider-onboarding--first-run .provider-onboarding__tier-copy span {
+  font-size: 10.5px;
+}
+
+.provider-onboarding--first-run .provider-onboarding__badge {
+  padding: 1px 4px;
+  font-size: 9px;
+  letter-spacing: 0.02em;
+}
+
+.provider-onboarding--first-run .provider-onboarding__checkbox {
+  font-size: 11px;
+  gap: 6px;
+}
+
+.provider-onboarding--first-run .provider-onboarding__status,
+.provider-onboarding--first-run .provider-onboarding__error {
+  padding: 5px 7px;
+  font-size: 11px;
+}
+
+.provider-onboarding--first-run .provider-onboarding__connected {
+  padding: 6px 8px;
 }

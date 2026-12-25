@@ -60,6 +60,8 @@ interface GraphViewContainerProps {
   nodeColor: string;
   themeStyle: ThemeStyle;
   themeMode: ThemeMode;
+  /** Dark-only palette variant (After Dark / Pure Black) for the 3D brain. */
+  darkVariant?: 'default' | 'after-dark' | 'pure-black';
   /** 3D graph style configured in Settings -> Graph. */
   graph3dStyle?: 'regular' | 'brain';
   /** Brain display mode configured in Settings -> Graph (only used when graph3dStyle === 'brain'). */
@@ -163,6 +165,7 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
   nodeColor = '#38BDF8',
   themeStyle = 'industrial',
   themeMode = 'dark',
+  darkVariant = 'default',
   graph3dStyle = 'regular',
   brainDisplay = 'living',
 }) => {
@@ -559,6 +562,7 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
           nodeColor={nodeColor}
           themeStyle={themeStyle}
           themeMode={themeMode}
+          darkVariant={darkVariant}
           focus={focus}
           pinnedFocusId={pinnedFocusId}
           onHoverFocus={handleHoverFocus}

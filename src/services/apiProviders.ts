@@ -94,6 +94,7 @@ const CONSOLE_URLS: Record<string, string> = {
   openrouter: 'https://openrouter.ai/keys',
   perplexity: 'https://www.perplexity.ai/settings/api',
   pollinations: 'https://pollinations.ai/',
+  'prism-local': '',
   qwen: 'https://bailian.console.alibabacloud.com/',
   scaleway: 'https://console.scaleway.com/',
   siliconflow: 'https://cloud.siliconflow.cn/',
@@ -205,10 +206,10 @@ const PROVIDER_SEEDS: ApiProviderSeed[] = [
     keyPlaceholder: 'AIza... or AQ...',
     needsKey: true,
     defaultModel: 'gemini-2.5-flash',
-    authModes: ['oauth', 'apiKey'],
+    authModes: ['apiKey'],
     // Native Gemini SDK path (see apiService.ts) — always uses Google's
     // endpoint, so the base URL is fixed like the other direct providers.
-    note: 'Google Gemini via OpenAI-compatible endpoint. Free tier: ~1,500 req/day. Sign in with Google or create a key at aistudio.google.com.',
+    note: 'Google Gemini API. Create a key at aistudio.google.com.',
     suggestedModels: ['gemma-4-31b-it', 'gemini-2.5-flash', 'gemini-2.5-pro'],
   },
   {
@@ -328,15 +329,19 @@ const PROVIDER_SEEDS: ApiProviderSeed[] = [
     keyPrefixes: ['sk-or-', 'sk-'],
     keyPlaceholder: 'sk-or-...',
     needsKey: true,
-    defaultModel: 'google/gemma-4-31b-it',
+    defaultModel: 'openrouter/free',
     authModes: ['oauth', 'apiKey'],
-    note: 'Multi-model aggregator. Sign in with OpenRouter to unlock OpenAI, Claude, Gemini, Gemma 4 31B and DeepSeek in one login; free models use the :free suffix (20 RPM / 200 RPD).',
+    note: 'Multi-model aggregator. Sign in with OpenRouter or paste a key; free models use the :free suffix (20 RPM / 200 RPD).',
     suggestedModels: [
+      'openrouter/free',
+      'nvidia/nemotron-3.5-super-vl:free',
+      'nvidia/nemotron-3.5-lightning:free',
+      'nvidia/nemotron-3-ultra-550b-a55b:free',
+      'google/gemma-4-31b-it:free',
+      'google/gemma-4-26b-a4b-it:free',
+      'z-ai/glm-5.3:free',
       'openai/gpt-5.4',
       'anthropic/claude-sonnet-4-5',
-      'google/gemini-2.5-flash',
-      'google/gemma-4-31b-it',
-      'deepseek/deepseek-chat',
     ],
   },
   {
@@ -360,6 +365,19 @@ const PROVIDER_SEEDS: ApiProviderSeed[] = [
     needsKey: false,
     defaultModel: 'openai',
     note: 'Free keyless tier — openai, qwen-coder, mistral, deepseek, grok and more. No signup required.',
+  },
+  {
+    id: 'prism-local',
+    name: 'Prism Local (Qwen 3.5)',
+    baseUrl: 'local://prism-qwen',
+    canEditBaseUrl: false,
+    keyPrefixes: [],
+    keyPlaceholder: 'no API key needed',
+    needsKey: false,
+    defaultModel: 'qwen3.5-4b',
+    authModes: ['none'],
+    note: 'Downloaded offline Qwen 3.5 models managed automatically by Prism.',
+    suggestedModels: ['qwen3.5-4b', 'qwen3.5-9b', 'qwen3.5-35b-a3b'],
   },
   {
     id: 'qwen',
@@ -416,6 +434,24 @@ const PROVIDER_SEEDS: ApiProviderSeed[] = [
     defaultModel: 'grok-2-latest',
     note: 'Paid API. Keys from console.x.ai.',
   },
+];
+
+export interface OpenRouterFreeSuggestion {
+  id: string;
+  label: string;
+  badge?: string;
+}
+
+/**
+ * One-click OpenRouter free-model picks shown in onboarding and Settings → AI.
+ * `openrouter/free` is the OpenRouter OAuth default (auto-selects a free model).
+ */
+export const OPENROUTER_FREE_SUGGESTIONS: OpenRouterFreeSuggestion[] = [
+  { id: 'openrouter/free', label: 'Auto Free', badge: 'Recommended' },
+  { id: 'nvidia/nemotron-3.5-super-vl:free', label: 'Nemotron 3.5 Super VL' },
+  { id: 'nvidia/nemotron-3.5-lightning:free', label: 'Nemotron 3.5 Lightning' },
+  { id: 'google/gemma-4-31b-it:free', label: 'Gemma 4 31B' },
+  { id: 'z-ai/glm-5.3:free', label: 'GLM 5.3' },
 ];
 
 export const API_PROVIDERS: ApiProvider[] = PROVIDER_SEEDS.map((seed) => {

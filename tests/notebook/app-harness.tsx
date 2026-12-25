@@ -76,6 +76,7 @@ const settings = {
   appearance: {
     themeStyle: query.get('theme') || 'industrial',
     themeMode: query.get('mode') || 'dark',
+    darkVariant: query.get('variant') || 'default',
     liquidGlassOpacity: 0.93,
     glossEffects: query.get('effects') || 'balanced',
     backgroundEnvironment: query.get('bg') || 'none',
@@ -128,6 +129,10 @@ const noteContents: Record<string,string> = {};
 let localQwenInstalled = query.has('qwen-ready');
 let localQwenRunning = false;
 let localQwenTier = 'qwen3.5-9b';
+const customFontsFixture: Array<{ id: string; family: string; fileName: string; format: 'ttf' | 'otf' | 'woff2'; sizeBytes: number }> =
+  query.has('custom-font')
+    ? [{ id: 'font_fixture1', family: 'Fixture Sans', fileName: 'FixtureSans.ttf', format: 'ttf', sizeBytes: 48210 }]
+    : [];
 const documentId = 'a'.repeat(64);
 let researchSession: any = null;
 let webMcpInstalled = query.has('ws-ready');
@@ -801,11 +806,44 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
           if (query.has('googletestfail') && args.request?.apiKey) return { ok: false, latencyMs: 0, detectedModel: null, error: 'AUTHENTICATION: invalid Google key' };
           return { ok: true, latencyMs: 42, detectedModel: args.request?.model ?? 'gemma-4-31b-it', error: null };
         case 'provider_list_models':
+          if (args.request?.provider === 'openrouter') {
+            return { models: [
+              { id: 'openrouter/free', label: 'Auto Free', supportsVision: false, supportsTools: true },
+              { id: 'nvidia/nemotron-3.5-super-vl:free', label: 'Nemotron 3.5 Super VL (Free)', supportsVision: true, supportsTools: true },
+              { id: 'nvidia/nemotron-3.5-lightning:free', label: 'Nemotron 3.5 Lightning (Free)', supportsVision: false, supportsTools: true },
+              { id: 'google/gemma-4-31b-it:free', label: 'Gemma 4 31B (Free)', supportsVision: false, supportsTools: true },
+              { id: 'z-ai/glm-5.3:free', label: 'GLM 5.3 (Free)', supportsVision: false, supportsTools: true },
+              { id: 'deepseek/deepseek-r1:free', label: 'DeepSeek R1 (Free)', supportsVision: false, supportsTools: true },
+              { id: 'openai/gpt-5.4', label: 'GPT-5.4', supportsVision: true, supportsTools: true },
+            ] };
+          }
           return { models: [
             { id: 'gemma-4-31b-it', label: 'Gemma 4 31B', supportsVision: false, supportsTools: true },
             { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash', supportsVision: true, supportsTools: true },
             { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro', supportsVision: true, supportsTools: true },
           ] };
+        case 'list_custom_fonts': return { fonts: structuredClone(customFontsFixture) };
+        case 'import_custom_font': {
+          const entry = { id: 'font_fixture1', family: 'Fixture Sans', fileName: 'FixtureSans.ttf', format: 'ttf' as const, sizeBytes: 48210 };
+          if (!customFontsFixture.some(font => font.id === entry.id)) customFontsFixture.push(entry);
+          return structuredClone(entry);
+        }
+        case 'read_custom_font_data': {
+          const entry = customFontsFixture.find(font => font.id === args.request?.id);
+          if (!entry) throw new Error('NOT_FOUND: custom font');
+          const bytes = new Uint8Array(await (await fetch('/src/assets/fonts/CalSans-Regular.ttf')).arrayBuffer());
+          let binary = '';
+          const chunk = 0x8000;
+          for (let i = 0; i < bytes.length; i += chunk) {
+            binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+          }
+          return { id: entry.id, family: entry.family, format: entry.format, dataBase64: btoa(binary) };
+        }
+        case 'delete_custom_font': {
+          const index = customFontsFixture.findIndex(font => font.id === args.request?.id);
+          if (index >= 0) customFontsFixture.splice(index, 1);
+          return { ok: true };
+        }
         case 'detect_local_providers':
           return { providers: [
             { id: 'ollama', baseUrl: 'http://127.0.0.1:11434', models: ['qwen3.5:4b'], available: true },

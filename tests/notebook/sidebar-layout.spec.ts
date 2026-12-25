@@ -209,9 +209,9 @@ for (const viewport of [
     }
     if (geometry.trigger && geometry.send) {
       expect(geometry.trigger.width).toBeLessThanOrEqual(135);
-      expect(geometry.trigger.height).toBeCloseTo(30, 0);
-      expect(geometry.send.width).toBeGreaterThanOrEqual(29);
-      expect(geometry.send.width).toBeLessThanOrEqual(33);
+      expect(geometry.trigger.height).toBeCloseTo(28, 0);
+      expect(geometry.send.width).toBeGreaterThanOrEqual(27);
+      expect(geometry.send.width).toBeLessThanOrEqual(29);
       expect(geometry.trigger.right).toBeLessThanOrEqual(geometry.send.left + 1);
     }
     if (geometry.modeRect) {
@@ -259,9 +259,9 @@ for (const viewport of [
     expect(geometry.send).not.toBeNull();
     if (geometry.trigger && geometry.send) {
       expect(geometry.trigger.width).toBeLessThanOrEqual(135);
-      expect(geometry.trigger.height).toBeCloseTo(30, 0);
-      expect(geometry.send.width).toBeGreaterThanOrEqual(29);
-      expect(geometry.send.width).toBeLessThanOrEqual(33);
+      expect(geometry.trigger.height).toBeCloseTo(28, 0);
+      expect(geometry.send.width).toBeGreaterThanOrEqual(27);
+      expect(geometry.send.width).toBeLessThanOrEqual(29);
       expect(geometry.trigger.right).toBeLessThanOrEqual(geometry.send.left + 1);
     }
     await page.screenshot({ path: `output/playwright/assistant-prompt-${viewport.width}.png` });

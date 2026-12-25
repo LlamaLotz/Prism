@@ -663,28 +663,56 @@ html .study-workspace .study-material-row:hover:not(:disabled) {
   flex: 1;
   min-height: 0;
   min-width: 0;
-  gap: 8px;
-  padding: 0 14px 12px;
+  gap: 6px;
+  padding: 0 12px 10px;
 }
 .study-chat-header {
   display: flex;
   flex-shrink: 0;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
+  padding: 6px 8px;
 }
-.study-chat-header select { flex: 1; min-width: 0; }
-.study-chat-header > button { padding: 7px !important; }
+.study-chat-header select {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+.study-chat-header > button,
+.study-chat-header .prism-button,
+.study-chat-header [data-glisse-control] button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 30px;
+  height: 30px;
+  min-width: 30px;
+  min-height: 30px;
+  padding: 0 !important;
+}
+.study-chat-header [data-glisse-control] {
+  flex: none;
+}
+.study-chat-header .study-menu > summary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  min-height: 30px;
+  padding: 0;
+}
 
-/* Unconfigured assistant: the onboarding card takes the empty-state slot
-   (no duplicate "Ask your sources" hero above it) and scrolls cleanly inside
-   the conversation viewport so every setup button stays reachable on short
-   panes. */
+/* Unconfigured assistant: onboarding owns the full scrollable body of the
+   sidebar (single scroll container, no nested scrollers), while a docked
+   onboarding card above the composer stays capped and scrollable. */
 .study-chat__onboarding {
   width: 100%;
   min-width: 0;
   min-height: 0;
-  margin: auto 0;
-  padding: 2px 0;
   overflow-y: auto;
   overscroll-behavior: contain;
 }
@@ -692,13 +720,21 @@ html .study-workspace .study-material-row:hover:not(:disabled) {
   width: 100%;
   min-width: 0;
 }
+.study-chat__onboarding--full {
+  flex: 1 1 0;
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 10px;
+}
+.study-chat__onboarding--full > .provider-onboarding {
+  flex: 0 0 auto;
+}
 .study-chat__onboarding--docked {
   flex: 0 1 auto;
+  max-height: 56%;
   margin: 0;
-}
-.study-chat .message-scroller__content > .study-chat__onboarding {
-  flex: 0 0 auto;
-  margin-block: auto;
+  padding: 2px 0;
 }
 
 /* --- Assistant header (HextaUI-style title + status rhythm) -------------- */
@@ -715,7 +751,9 @@ html .study-workspace .study-material-row:hover:not(:disabled) {
   flex-direction: column;
   gap: 2px;
   min-width: 0;
-  padding-left: 14px;
+  /* Aligns the title with the compact conversation selector inside the
+     6px/8px padded chat header (10px assistant padding + 12px chat + 8px). */
+  padding-left: 20px;
 }
 .study-assistant__heading h2 {
   flex: none;
@@ -805,10 +843,35 @@ html .study-assistant .study-assistant__actions button {
 
 .study-scope-note {
   flex-shrink: 0;
-  margin: 0 !important;
-  padding: 0 14px;
-  font-size: 12px !important;
+  margin: 2px 0 0 !important;
+  padding: 0 2px;
+  font-size: 11px !important;
+  line-height: 1.4;
   color: var(--nb-secondary);
+  opacity: 0.78;
+}
+
+/* Compact inline retry beside the status/error line (never a full-width bar). */
+.study-chat__error-row {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.study-chat .study-chat__retry,
+.study-chat .study-chat__retry.lg-button {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  width: auto;
+  height: 28px;
+  min-height: 28px;
+  max-height: 28px;
+  margin: 0;
+  padding: 0 10px;
+  font-size: 11.5px;
+  line-height: 1;
 }
 
 /* --- Overflow menus (opaque so content cannot bleed through) ------------- */
@@ -1331,7 +1394,7 @@ html .study-workspace .study-podcast-generate { min-height: 34px; }
   flex-direction: column !important;
   min-height: 0;
   max-height: 50%;
-  margin: 8px 0 0;
+  margin: 4px 0 0;
   overflow: hidden;
   background-color: var(--nb-panel) !important;
   background-image: var(--nb-sheen);
@@ -1345,10 +1408,11 @@ html .agent-history-toggle {
   display: flex !important;
   align-items: center !important;
   justify-content: flex-start !important;
-  gap: 8px !important;
+  gap: 6px !important;
   width: 100%;
+  min-height: 30px;
   margin: 0;
-  padding: 8px 10px !important;
+  padding: 5px 10px !important;
   font: inherit !important;
   font-size: 12px !important;
   line-height: 1.4 !important;
@@ -1363,7 +1427,7 @@ html .agent-history-toggle {
 html .agent-history-toggle:hover { background: var(--nb-selection) !important; }
 .agent-history-counts {
   margin-left: auto;
-  font-size: 12px !important;
+  font-size: 11px !important;
   font-weight: 400 !important;
   color: var(--nb-secondary) !important;
 }

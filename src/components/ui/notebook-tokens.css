@@ -133,6 +133,90 @@
   --nb-sheen: linear-gradient(180deg, rgb(255 255 255 / 0.55), rgb(255 255 255 / 0) 46%);
 }
 
+/* ==========================================================================
+   3. AFTER DARK — strict monochrome black & white; the accent is the only
+   color left on screen. Industrial = opaque planes, Liquid Gloss = monochrome
+   frosted glass with a crisp white specular top edge.
+   ========================================================================== */
+:root.theme-industrial.mode-dark.dark-after-dark {
+  --nb-canvas: #0c0c0c;
+  --nb-panel: #141414;
+  --nb-card: #1d1d1d;
+  --nb-menu: #1a1a1a;
+  --nb-overlay: #1a1a1a;
+  --nb-text: #ffffff;
+  --nb-secondary: #d0d0d0;
+  --nb-border: #333333;
+  --nb-hairline: #2a2a2a;
+  --nb-focus: var(--color-brand-400);
+  --nb-selection: color-mix(in srgb, var(--color-brand-500) 16%, var(--nb-panel));
+  --nb-radius: 0px;
+  --nb-radius-sm: 0px;
+  --nb-edge: inset 0 0 0 0 transparent;
+  --nb-shadow: inset 0 0 0 0 transparent;
+  --nb-sheen: none;
+}
+:root.theme-gloss.mode-dark.dark-after-dark {
+  --nb-canvas: #0a0a0a;
+  --nb-panel: rgb(20 20 20 / 0.72);
+  --nb-card: rgb(32 32 32 / 0.66);
+  --nb-menu: rgb(24 24 24 / 0.98);
+  --nb-overlay: rgb(22 22 22);
+  --nb-text: #ffffff;
+  --nb-secondary: #d0d0d0;
+  --nb-border: rgb(255 255 255 / 0.34);
+  --nb-hairline: rgb(255 255 255 / 0.16);
+  --nb-focus: var(--color-brand-400);
+  --nb-selection: color-mix(in srgb, var(--color-brand-500) 16%, var(--nb-panel));
+  --nb-radius: 20px;
+  --nb-radius-sm: 12px;
+  --nb-edge: inset 0 1px 0 0 rgb(255 255 255 / 0.34), inset 0 0 0 1px rgb(255 255 255 / 0.06);
+  --nb-shadow: 0 22px 48px -24px rgb(0 0 0 / 0.72);
+  --nb-sheen: linear-gradient(180deg, rgb(255 255 255 / 0.09), rgb(255 255 255 / 0) 42%);
+}
+
+/* ==========================================================================
+   4. PURE BLACK — true OLED #000000 canvas with achromatic hairlines.
+   Industrial = flat #000 planes; Liquid Gloss = obsidian glass with a subtle
+   white sheen and specular rim.
+   ========================================================================== */
+:root.theme-industrial.mode-dark.dark-pure-black {
+  --nb-canvas: #000000;
+  --nb-panel: #000000;
+  --nb-card: #0a0a0a;
+  --nb-menu: #0a0a0a;
+  --nb-overlay: #050505;
+  --nb-text: #ffffff;
+  --nb-secondary: #c8c8c8;
+  --nb-border: #262626;
+  --nb-hairline: #1c1c1c;
+  --nb-focus: var(--color-brand-400);
+  --nb-selection: color-mix(in srgb, var(--color-brand-500) 16%, var(--nb-panel));
+  --nb-radius: 0px;
+  --nb-radius-sm: 0px;
+  --nb-edge: inset 0 0 0 0 transparent;
+  --nb-shadow: inset 0 0 0 0 transparent;
+  --nb-sheen: none;
+}
+:root.theme-gloss.mode-dark.dark-pure-black {
+  --nb-canvas: #000000;
+  --nb-panel: rgb(0 0 0 / 0.86);
+  --nb-card: rgb(12 12 12 / 0.82);
+  --nb-menu: rgb(4 4 4 / 0.98);
+  --nb-overlay: #050505;
+  --nb-text: #ffffff;
+  --nb-secondary: #c8c8c8;
+  --nb-border: rgb(255 255 255 / 0.24);
+  --nb-hairline: rgb(255 255 255 / 0.12);
+  --nb-focus: var(--color-brand-400);
+  --nb-selection: color-mix(in srgb, var(--color-brand-500) 16%, var(--nb-panel));
+  --nb-radius: 20px;
+  --nb-radius-sm: 12px;
+  --nb-edge: inset 0 1px 0 0 rgb(255 255 255 / 0.24), inset 0 0 0 1px rgb(255 255 255 / 0.05);
+  --nb-shadow: 0 22px 48px -24px rgb(0 0 0 / 0.9);
+  --nb-sheen: linear-gradient(180deg, rgb(255 255 255 / 0.07), rgb(255 255 255 / 0) 40%);
+}
+
 /* --------------------------------------------------------------------------
    Remap the host app tokens inside every notebook-owned subtree so Tailwind
    utility classes (used by the shared chat and the AI sidebar) inherit the
