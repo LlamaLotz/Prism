@@ -3015,10 +3015,12 @@ const sidecarPath = (notePath: string): string => {
   // Live theme switch: App.tsx swaps mode-dark/mode-light (and theme-*) on
   // <html>; reconfigure the active CodeMirror view's theme compartment as
   // soon as the mode changes so light mode never keeps oneDark's charcoal
-  // surface. Selection and scroll position are preserved by reconfigure.
+  // surface. Both themes share the same typography/padding metrics and gutter
+  // border, so the reconfigure itself never changes the line layout.
   useEffect(() => {
     const root = document.documentElement;
     let light = root.classList.contains('mode-light');
+    let restoreFrame = 0;
     const observer = new MutationObserver(() => {
       const nextLight = root.classList.contains('mode-light');
       if (nextLight === light) return;
@@ -3026,20 +3028,35 @@ const sidecarPath = (notePath: string): string => {
       const view = viewRef.current;
       if (!view) return;
       const scroller = view.scrollDOM;
-      const scrollTop = scroller.scrollTop;
+      const savedScrollTop = scroller.scrollTop;
+      const savedScrollLeft = scroller.scrollLeft;
+      const restoreScroll = () => {
+        if (!view.dom.isConnected) return;
+        if (scroller.scrollTop !== savedScrollTop) scroller.scrollTop = savedScrollTop;
+        if (scroller.scrollLeft !== savedScrollLeft) scroller.scrollLeft = savedScrollLeft;
+      };
       view.dispatch({
         effects: themeCompartmentRef.current.reconfigure(editorThemeExtension(nextLight)),
       });
-      // Theme swaps can change gutter/font metrics mid-measure; pin the
-      // reader's scroll position so a live light <-> dark switch never jumps.
-      if (Math.abs(scroller.scrollTop - scrollTop) > 0.5) scroller.scrollTop = scrollTop;
-      requestAnimationFrame(() => {
-        if (viewRef.current !== view) return;
-        if (scroller.scrollTop < scrollTop - 0.5) scroller.scrollTop = scrollTop;
+      // Theme swaps can change highlight/gutter rules mid-measure and snap
+      // scrollTop back toward the caret on some font stacks. Pin both scroll
+      // axes immediately and after the measure frame so a live light <-> dark
+      // switch never jumps the reader's position.
+      restoreScroll();
+      if (restoreFrame) cancelAnimationFrame(restoreFrame);
+      restoreFrame = requestAnimationFrame(() => {
+        restoreScroll();
+        restoreFrame = requestAnimationFrame(() => {
+          restoreFrame = 0;
+          restoreScroll();
+        });
       });
     });
     observer.observe(root, { attributes: true, attributeFilter: ['class'] });
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      if (restoreFrame) cancelAnimationFrame(restoreFrame);
+    };
   }, []);
 
   const linkContextRef = useRef({ notes: allNotes, notePath: note?.path ?? '', activeContent: content, onOpen: onWikiLinkClick });
