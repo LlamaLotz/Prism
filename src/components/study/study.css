@@ -1387,7 +1387,8 @@ html .study-workspace .study-podcast-generate { min-height: 34px; }
   overflow: auto;
 }
 
-/* Agent history: collapsed bar, expanded body capped at half the chat view. */
+/* Agent history: collapsed bar, expanded body capped below half the chat view
+   and at 320px so long operation lists always scroll in place. */
 .agent-history {
   position: relative;
   isolation: isolate;
@@ -1395,7 +1396,7 @@ html .study-workspace .study-podcast-generate { min-height: 34px; }
   flex: 0 0 auto;
   flex-direction: column !important;
   min-height: 0;
-  max-height: 50%;
+  max-height: min(46%, 320px);
   margin: 4px 0 0;
   overflow: hidden;
   background-color: var(--nb-panel) !important;
