@@ -1,5 +1,6 @@
 import { openPdf } from '../services/research';
 import { FolderPicker } from './FolderPicker';
+import { AlertTriangle } from 'lucide-react';
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { documents, type ImportOptions, type ImportSummary, type ImportPreview, type PreviewOutput, type DocumentSource } from '../services/documents';
@@ -94,6 +95,8 @@ function OutputPreview({ output, id, index }: { output: PreviewOutput; id: strin
 
 type ImportPhase = 'idle' | 'importing' | 'imported' | 'error';
 const needsFreshPreview = (message: string) => /CONFLICT|RECOVERY_REQUIRED/i.test(message);
+/** Matches warnings emitted when ocr_and_vision falls back to on-screen OCR. */
+export const isVisionDegradationWarning = (warning: string) => /vision|visual|degrad|qwen|ocr_and_vision/i.test(warning);
 
 export function ImportReview({folders=[], id, state, close, published, onImported, vaultPath }: { folders?:string[]; id: string; vaultPath?: string; state: string; close: () => void; published: () => void; onImported: (op: { operationId: string; count: number }) => void }) {
   const [preview, setPreview] = useState<ImportPreview | null>(null);
@@ -151,6 +154,8 @@ export function ImportReview({folders=[], id, state, close, published, onImporte
   const page = async (offset: number) => { setWorking(true); try { setPreview(await documents.preview(id, offset)); setError(''); } catch (e) { setError(String(e)); } finally { setWorking(false); } };
   const controlsDisabled = busy || state !== 'review' || imported;
   const conflicts = preview ? preview.conflicts + preview.outputs.filter(output => output.conflict).length : 0;
+  const visionWarnings = preview ? preview.warnings.filter(isVisionDegradationWarning) : [];
+  const otherWarnings = preview ? preview.warnings.filter(warning => !isVisionDegradationWarning(warning)) : [];
   const decision = (() => {
     if (!preview || !options) return 'Loading preview…';
     if (conflicts > 0) return `${conflicts} conflict${conflicts === 1 ? '' : 's'} to resolve`;
@@ -208,7 +213,8 @@ export function ImportReview({folders=[], id, state, close, published, onImporte
         </fieldset>
       </details>
       {(dirty || stale || preview.needsRefresh) && <p role="status" className="runtime-error">Refresh the preview before confirming. Changes and restarts invalidate the previous approval.</p>}
-      {preview.warnings.length > 0 && <details><summary>Extraction warnings ({preview.warnings.length})</summary><ul>{preview.warnings.map((w, i) => <li key={i}>{w}</li>)}</ul></details>}
+      {visionWarnings.length > 0 && <div className="vision-degradation-warning" role="status"><AlertTriangle className="w-4 h-4" aria-hidden="true"/><div><strong>Vision analysis degraded to on-screen OCR</strong><ul>{visionWarnings.map((warning, i) => <li key={i}>{warning}</li>)}</ul></div></div>}
+      {otherWarnings.length > 0 && <details><summary>Extraction warnings ({otherWarnings.length})</summary><ul>{otherWarnings.map((w, i) => <li key={i}>{w}</li>)}</ul></details>}
       {preview.retained.length > 0 && <details><summary>Previously generated notes retained ({preview.retainedTotal ?? preview.retained.length})</summary><ul>{preview.retained.map(path => <li key={path}>{path}</li>)}</ul></details>}
       <h3>Output outline · {preview.total} {preview.total === 1 ? 'note' : 'notes'}</h3>{preview.conflicts > 0 && <p className="runtime-error">{preview.conflicts} outputs have conflicts. Choose new destinations before confirming.</p>}
       {preview.outputs.map((output, index) => <div key={`${preview.token}:${output.path}`}><OutputPreview output={output} id={id} index={preview.offset + index} />{output.key !== 'root' && <button className="runtime-button" disabled={busy || options.excludedOutputs.includes(output.key)} onClick={() => change({ excludedOutputs: [...options.excludedOutputs, output.key] })}>Exclude {output.name}</button>}</div>)}

@@ -38,6 +38,20 @@ let topicGroupsFixture: [string, [string, string][]][] = [
   ['loose', [['/vault/Loose.md', 'Loose']]],
 ];
 if (query.has('empty')) { vaultFiles = []; vaultFolders = []; }
+if (query.has('source-chooser')) {
+  sources.push(
+    { id: 's3', title: 'Thiruvalluvar', path: 'Literature/Thiruvalluvar.md', text: 'Thiruvalluvar source.', hash: 'h3', missing: false },
+    { id: 's4', title: 'Loose', path: 'Loose.md', text: 'Loose source.', hash: 'h4', missing: false },
+  );
+  collections = [{ id: 'c1', title: 'Learning across disciplines', sourceIds: ['s1'], revision: 1 }];
+  vaultFiles = [
+    { path: '/vault/Literature/திருக்குறள்.md', relativePath: 'Literature/திருக்குறள்.md', name: 'திருக்குறள்.md', title: 'திருக்குறள் · Virtue and learning', updatedAt: 1 },
+    { path: '/vault/Literature/Thiruvalluvar.md', relativePath: 'Literature/Thiruvalluvar.md', name: 'Thiruvalluvar.md', title: 'Thiruvalluvar', updatedAt: 1 },
+    { path: '/vault/Computer Science/Testing.md', relativePath: 'Computer Science/Testing.md', name: 'Testing.md', title: 'Testing fundamentals', updatedAt: 1 },
+    { path: '/vault/Loose.md', relativePath: 'Loose.md', name: 'Loose.md', title: 'Loose', updatedAt: 1 },
+  ];
+  vaultFolders = ['Literature', 'Computer Science'];
+}
 const artifacts = query.has('empty') ? [] : [{
   id: 'a1', collectionId: 'c1', kind: 'flashcards' as const, title: 'Thirukkural structure', version: 1,
   parentId: null, snapshotId: 'snap', created: 1700000000,
@@ -751,8 +765,16 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
           switch (args.action) {
             case 'collections': return structuredClone(collections);
             case 'artifacts': return structuredClone(artifacts.filter(a => !payload.collectionId || a.collectionId === payload.collectionId));
-            case 'sources': return sources.filter(s => collections.find(c => c.id === payload.collectionId)?.sourceIds.includes(s.id));
-            case 'notes': return { items: sources, nextOffset: null };
+            case 'sources': return structuredClone(sources.filter(s => collections.find(c => c.id === payload.collectionId)?.sourceIds.includes(s.id)));
+            case 'notes': return { items: structuredClone(sources), nextOffset: null };
+            case 'saveCollection': {
+              if (collections.some(c => c.id !== payload.id && c.title.trim().toLowerCase() === String(payload.title).trim().toLowerCase())) {
+                throw new Error('A notebook with this name already exists');
+              }
+              const row = { ...payload, id: payload.id || crypto.randomUUID(), revision: (payload.revision ?? 0) + 1 };
+              collections = collections.filter(c => c.id !== row.id).concat(row);
+              return structuredClone(row);
+            }
             case 'chat': return { session: null, collectionId: payload.collectionId ?? null, managed: true, messages: [] };
             case 'newChat': return { id: crypto.randomUUID(), title: 'New conversation', origin: 'copilot', collectionId: payload.collectionId ?? null, messageCount: 0 };
             case 'setChatProvider':

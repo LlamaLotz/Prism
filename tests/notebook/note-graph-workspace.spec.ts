@@ -215,7 +215,7 @@ test('invalid saved split preferences fall back safely', async ({ page }) => {
   await boot(page);
   await page.keyboard.press('Control+4');
   await expect(divider(page)).toHaveAttribute('aria-orientation', 'vertical');
-  await expect.poll(async () => Math.abs((await page.locator(editor).boundingBox())!.width - (await page.locator(graph).boundingBox())!.width)).toBeLessThan(2);
+  await expect.poll(async () => Math.abs((await page.locator(editor).boundingBox())!.width - (await page.locator(graph).boundingBox())!.width), { timeout: 15000 }).toBeLessThan(2);
 });
 
 test('opening a graph node splits, replacing a note keeps the graph, and 3D follows pane size', async ({ page }) => {

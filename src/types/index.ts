@@ -387,6 +387,115 @@ export interface StudyChatDeltaEvent {
   done: boolean;
 }
 
+// ---------------------------------------------------------------------------
+// Podcast TTS + study-task-progress — mirrors docs/IPC_CONTRACT.md.
+// ---------------------------------------------------------------------------
+
+export type PodcastTtsState = 'ready' | 'missing' | 'downloading' | 'error';
+
+export interface PodcastVoiceProfile {
+  id: string;
+  name: string;
+  role: string;
+  sampleAvailable: boolean;
+}
+
+export interface PodcastTtsStatus {
+  state: PodcastTtsState;
+  model: string;
+  voices: PodcastVoiceProfile[];
+  message: string;
+}
+
+export interface PodcastSpeakerMapping {
+  speakerId: string;
+  voiceId: string;
+}
+
+export interface StudyGeneratePodcastAudioRequest {
+  vaultPath: string;
+  artifactId: string;
+  speakers: PodcastSpeakerMapping[];
+  requestId?: string | null;
+}
+
+export interface PodcastAudioResult {
+  artifactId: string;
+  audioPath: string;
+  durationSec: number;
+  sizeBytes: number;
+}
+
+export interface StudyPreviewVoiceRequest {
+  voiceId: string;
+}
+
+export interface StudyTaskProgressEvent {
+  vaultPath: string;
+  requestId: string | null;
+  jobId: string;
+  progress: number;
+  stage?: string | null;
+  currentSegment?: number | null;
+  totalSegments?: number | null;
+  collectionId?: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// Document ingest options — mirrors prepare_document_import / batch contract.
+// ---------------------------------------------------------------------------
+
+export type OcrMode = 'off' | 'adaptive' | 'on';
+
+export type VideoVisualAnalysis = 'off' | 'ocr' | 'ocr_and_vision';
+
+export interface PrepareDocumentImportRequest {
+  kind: 'file' | 'url';
+  value: string;
+  method: string;
+  savedRevision: string | null;
+  folder: string;
+  ocrMode: OcrMode;
+  videoVisualAnalysis: VideoVisualAnalysis;
+}
+
+export interface PrepareDocumentBatchRequest {
+  files: string[];
+  folders: string[];
+  includeSubfolders: boolean;
+  method: string;
+  folder: string;
+  ocrMode: OcrMode;
+  videoVisualAnalysis: VideoVisualAnalysis;
+}
+
+// ---------------------------------------------------------------------------
+// Notebook sidebar source chooser bridge (App <-> StudyWorkspace <-> Sidebar).
+// ---------------------------------------------------------------------------
+
+export interface NotebookSourceChooserState {
+  enabled: boolean;
+  notebookId: string | null;
+  notebookTitle: string;
+  selectedSourceIds: Set<string>;
+  sourceIdByPath: Map<string, string>;
+  selectedSourcePaths: Set<string>;
+}
+
+export interface NotebookSourceChooserActions {
+  toggleNoteSource: (notePathOrId: string, checked: boolean) => void;
+  addDroppedSources: (notePathsOrIds: string[]) => void;
+}
+
+export const EMPTY_SOURCE_CHOOSER_STATE: NotebookSourceChooserState = {
+  enabled: false,
+  notebookId: null,
+  notebookTitle: '',
+  selectedSourceIds: new Set(),
+  sourceIdByPath: new Map(),
+  selectedSourcePaths: new Set(),
+};
+
 /**
  * Normalizes a vault path for comparisons and event correlation: strips
  * Windows `\\?\` verbatim prefixes, unifies separators, removes trailing

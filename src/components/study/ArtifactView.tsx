@@ -1,8 +1,12 @@
-import { MoreHorizontal, ChevronLeft, ChevronRight, RotateCcw } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
-import { study, type Artifact, type ArtifactDetail } from '../../services/study';
+import { MoreHorizontal, ChevronLeft, ChevronRight, RotateCcw, Play, Square } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { study, getPodcastTtsStatus, generatePodcastAudio, previewVoice, type Artifact, type ArtifactDetail } from '../../services/study';
+import { knowledge } from '../../services/knowledge';
+import { listen } from '@tauri-apps/api/event';
+import { vaultPathsEqual, type PodcastAudioResult, type PodcastTtsStatus, type StudyTaskProgressEvent } from '../../types';
+import { buildPodcastTranscript, reconcileVoiceAssignments, formatPodcastDuration, formatPodcastSize } from '../../utils/podcast';
 import { FlipCard } from '../ui/FlipCard';
-import { PrismButton } from '../glisse';
+import { PrismButton, PrismSpinner } from '../glisse';
 
 export function ArtifactView({vaultPath,detail,onRefresh,onRegenerate,onSource}:{vaultPath:string;detail:ArtifactDetail;onRefresh:()=>Promise<void>;onRegenerate:()=>void;onSource:(id:string)=>void}){
  const a=detail.artifact;const [body,setBody]=useState(()=>structuredClone(a.body));const [title,setTitle]=useState(a.title);const [editing,setEditing]=useState(false);const [error,setError]=useState('');const [notice,setNotice]=useState('');const [busy,setBusy]=useState(false);
@@ -36,12 +40,255 @@ export function ArtifactView({vaultPath,detail,onRefresh,onRegenerate,onSource}:
   {a.kind==='flashcards'&&(editing?<div>{body.cards.map((c:any,i:number)=><fieldset key={c.id}><label>Front<textarea value={c.front} onChange={e=>update('cards',i,'front',e.target.value)}/></label><label>Back<textarea value={c.back} onChange={e=>update('cards',i,'back',e.target.value)}/></label>{refs(c)}</fieldset>)}</div>:<div className="study-flashcards"><div className="study-progress"><span>{due.length} due · {body.cards.length} cards</span><label><input type="checkbox" checked={practice} onChange={e=>{setPractice(e.target.checked);setCardIndex(0);setFlipped(false);}}/> Browse all cards</label></div>{card?<><FlipCard className="study-flashcard" flipped={flipped} onFlip={()=>setFlipped(v=>!v)} frontLabel="Show answer" backLabel="Show question" header={<span className="study-card-count">{cardIndex%cards.length+1} / {cards.length}</span>} front={<span className="study-card-text">{card.front}</span>} back={<span className="study-card-text">{card.back}</span>} footer={<span className="study-card-hint">{flipped?'See question':'See answer'} · Space to flip</span>}/>{flipped&&refs(card)}<footer className="study-player-controls">{practice?<><PrismButton type="button" aria-label="Previous card" disabled={cardIndex===0} onClick={()=>{setCardIndex(i=>i-1);setFlipped(false);}}><ChevronLeft size={20}/></PrismButton><span className="study-muted">Browsing does not change progress</span><PrismButton type="button" aria-label="Next card" disabled={cardIndex>=cards.length-1} onClick={()=>{setCardIndex(i=>i+1);setFlipped(false);}}><ChevronRight size={20}/></PrismButton></>:flipped?['again','hard','good','easy'].map(rating=><PrismButton type="button" key={rating} disabled={busy} onClick={()=>void run(async()=>{await study.request(vaultPath,'review',{id:a.id,cardId:card.id,rating});setFlipped(false);await onRefresh();})}>{rating[0].toUpperCase()+rating.slice(1)}</PrismButton>):<span className="study-muted">Flip the card to rate your recall</span>}</footer></>:<div className="study-empty"><RotateCcw size={28}/><h3>No cards due</h3><p>Your progress is saved. Browse all cards to keep practicing.</p></div>}</div>)}
   {a.kind==='slides'&&<>{editing?body.slides.map((s:any,i:number)=><fieldset key={s.id}><input aria-label={`Slide ${i+1} title`} value={s.title} onChange={e=>update('slides',i,'title',e.target.value)}/><textarea aria-label={`Slide ${i+1} bullets`} value={s.bullets.join('\n')} onChange={e=>update('slides',i,'bullets',e.target.value.split('\n'))}/><textarea aria-label={`Slide ${i+1} speaker notes`} value={s.notes} onChange={e=>update('slides',i,'notes',e.target.value)}/><PrismButton type="button" disabled={i===0} onClick={()=>setBody(b=>{const slides=[...b.slides];[slides[i-1],slides[i]]=[slides[i],slides[i-1]];return {...b,slides};})}>Move up</PrismButton>{refs(s)}</fieldset>):<div className="study-slide-player"><div className="study-slide-stage">{showSlide(body.slides[slide])}</div><details className="study-speaker-notes"><summary>Speaker notes</summary><p>{body.slides[slide].notes}</p></details><div className="study-player-controls"><PrismButton type="button" disabled={slide===0} onClick={()=>setSlide(s=>s-1)}>Previous slide</PrismButton><span>{slide+1}/{body.slides.length}</span><PrismButton type="button" disabled={slide===body.slides.length-1} onClick={()=>setSlide(s=>s+1)}>Next slide</PrismButton></div></div>}</>}
   {a.kind==='mindmap'&&<><div className="study-toolbar"><PrismButton type="button" onClick={()=>setZoom(z=>Math.max(.5,z-.1))}>Zoom out</PrismButton><PrismButton type="button" onClick={()=>setZoom(z=>Math.min(2,z+.1))}>Zoom in</PrismButton><PrismButton type="button" onClick={()=>{setZoom(1);setCollapsed([]);}}>Reset map</PrismButton></div><div ref={pan} className="study-map" onPointerDown={e=>{if((e.target as HTMLElement).closest('button,input,select'))return;drag.current={x:e.clientX,y:e.clientY,left:e.currentTarget.scrollLeft,top:e.currentTarget.scrollTop};e.currentTarget.setPointerCapture(e.pointerId);}} onPointerUp={()=>{drag.current=null;}} onPointerMove={e=>{if(drag.current){e.currentTarget.scrollLeft=drag.current.left+drag.current.x-e.clientX;e.currentTarget.scrollTop=drag.current.top+drag.current.y-e.clientY;}}}><div style={{transform:`scale(${zoom})`,transformOrigin:'top left',width: `${100/Math.min(1,zoom)}%`}}>{(()=>{const render=(parent:string|null,depth:number):React.ReactNode=>body.nodes.filter((n:any)=>n.parentId===parent).map((n:any)=><div key={n.id} className="study-node" style={{marginLeft:depth*16}}><PrismButton type="button" aria-expanded={!collapsed.includes(n.id)} onClick={()=>setCollapsed(c=>c.includes(n.id)?c.filter(id=>id!==n.id):[...c,n.id])}>{collapsed.includes(n.id)?'+':'−'}</PrismButton>{editing?<input aria-label={`Node ${n.id}`} value={n.label} onChange={e=>update('nodes',body.nodes.findIndex((x:any)=>x.id===n.id),'label',e.target.value)}/>:<strong>{n.label}</strong>}{refs(n)}{!collapsed.includes(n.id)&&render(n.id,depth+1)}</div>);return render(null,0);})()}</div></div></>}
-  {a.kind==='podcast'&&<>{editing?<textarea aria-label="Podcast transcript" value={body.transcript} onChange={e=>setBody(b=>({...b,transcript:e.target.value}))}/>:<><PodcastAudio vaultPath={vaultPath} artifact={a}/><details><summary>Transcript</summary><p className="study-prewrap">{body.transcript}</p></details></>}</>}
+  {a.kind==='podcast'&&<>{editing?<textarea aria-label="Podcast transcript" value={typeof body.transcript==='string'?body.transcript:''} onChange={e=>setBody(b=>({...b,transcript:e.target.value}))}/>:<PodcastAudio vaultPath={vaultPath} artifact={a} body={body}/>}</>}
   </div>
  </section>;
 }
-function PodcastAudio({vaultPath,artifact:a}:{vaultPath:string;artifact:Artifact}){
- const [url,setUrl]=useState('');
- useEffect(()=>{let alive=true;let object='';void study.request<number[]>(vaultPath,'audio',{id:a.id}).then(bytes=>{if(alive&&bytes.length){object=URL.createObjectURL(new Blob([new Uint8Array(bytes)],{type:'audio/mpeg'}));setUrl(object);}}).catch(()=>{});return()=>{alive=false;if(object)URL.revokeObjectURL(object);};},[vaultPath,a.id,a.version]);
- return <div className="study-card">{url?<audio controls src={url}/>:<p className="study-muted">No saved audio for this episode.</p>}<p>Five-minute target · uses this artifact’s saved source-grounded script.</p></div>;
+const SPEAKER_COLORS = ['#60a5fa', '#f472b6', '#34d399', '#fbbf24', '#a78bfa', '#fb7185'];
+
+interface PodcastProgressState {
+ progress: number;
+ stage?: string;
+ currentSegment?: number | null;
+ totalSegments?: number | null;
+}
+
+function PodcastAudio({vaultPath,artifact:a,body}:{vaultPath:string;artifact:Artifact;body:Record<string,any>}){
+ const transcript=useMemo(()=>buildPodcastTranscript(body),[body]);
+ const speakerKey=transcript.speakers.join('\u0000');
+ const transcriptRef=useRef(transcript);transcriptRef.current=transcript;
+ const [tts,setTts]=useState<PodcastTtsStatus|null>(null);
+ const [ttsError,setTtsError]=useState('');
+ const [ttsLoading,setTtsLoading]=useState(true);
+ const [voiceBySpeaker,setVoiceBySpeaker]=useState<Record<string,string>>({});
+ const [previewSpeaker,setPreviewSpeaker]=useState<string|null>(null);
+ const [previewBusy,setPreviewBusy]=useState<string|null>(null);
+ const previewAudioRef=useRef<HTMLAudioElement|null>(null);
+ const previewUrlRef=useRef('');
+ const [audioUrl,setAudioUrl]=useState('');
+ const audioUrlRef=useRef('');
+ const [audioInfo,setAudioInfo]=useState<PodcastAudioResult|null>(null);
+ const [hasGenerated,setHasGenerated]=useState(false);
+ const [generating,setGenerating]=useState(false);
+ const [progress,setProgress]=useState<PodcastProgressState|null>(null);
+ const [error,setError]=useState('');
+ const [notice,setNotice]=useState('');
+ const requestIdRef=useRef<string|null>(null);
+ const jobIdRef=useRef<string|null>(null);
+ const cancelledRef=useRef(false);
+ const mountedRef=useRef(true);
+
+ useEffect(()=>{
+  mountedRef.current=true;
+  return ()=>{
+   mountedRef.current=false;
+   previewAudioRef.current?.pause();
+   if(previewUrlRef.current){URL.revokeObjectURL(previewUrlRef.current);previewUrlRef.current='';}
+   if(audioUrlRef.current){URL.revokeObjectURL(audioUrlRef.current);audioUrlRef.current='';}
+  };
+ },[]);
+
+ // Chatterbox-Nano status (badge + voice profiles).
+ useEffect(()=>{
+  let alive=true;
+  setTtsLoading(true);setTtsError('');
+  getPodcastTtsStatus().then(status=>{
+   if(!alive)return;
+   setTts(status);
+   setVoiceBySpeaker(previous=>reconcileVoiceAssignments(transcriptRef.current.speakers,status?.voices??[],previous));
+  }).catch(reason=>{if(alive)setTtsError(String(reason));}).finally(()=>{if(alive)setTtsLoading(false);});
+  return ()=>{alive=false;};
+ },[vaultPath]);
+
+ useEffect(()=>{
+  if(!tts)return;
+  setVoiceBySpeaker(previous=>reconcileVoiceAssignments(transcriptRef.current.speakers,tts.voices??[],previous));
+ },[tts,speakerKey]);
+
+ const applyAudioBytes=useCallback((bytes:number[]|null|undefined)=>{
+  if(!Array.isArray(bytes)||!bytes.length)return false;
+  const next=URL.createObjectURL(new Blob([new Uint8Array(bytes)],{type:'audio/mpeg'}));
+  if(audioUrlRef.current)URL.revokeObjectURL(audioUrlRef.current);
+  audioUrlRef.current=next;setAudioUrl(next);return true;
+ },[]);
+
+ // Saved MP3 for this artifact (kept across regeneration).
+ useEffect(()=>{
+  let alive=true;
+  setAudioInfo(null);setHasGenerated(false);
+  if(audioUrlRef.current){URL.revokeObjectURL(audioUrlRef.current);audioUrlRef.current='';}
+  setAudioUrl('');
+  void study.request<number[]>(vaultPath,'audio',{id:a.id}).then(bytes=>{if(alive)applyAudioBytes(bytes);}).catch(()=>{});
+  return ()=>{alive=false;};
+ },[vaultPath,a.id,a.version,applyAudioBytes]);
+
+ // Multi-speaker synthesis progress (stage + currentSegment / totalSegments).
+ useEffect(()=>{
+  let alive=true;let unlisten:(()=>void)|undefined;
+  void listen<StudyTaskProgressEvent>('study-task-progress',({payload})=>{
+   if(!alive||!payload)return;
+   if(!vaultPathsEqual(payload.vaultPath,vaultPath))return;
+   const activeRequest=requestIdRef.current;
+   if(!activeRequest||payload.requestId!==activeRequest)return;
+   if(payload.jobId){
+    jobIdRef.current=payload.jobId;
+    if(cancelledRef.current)void knowledge.cancel(payload.jobId).catch(()=>{});
+   }
+   setProgress({
+    progress:typeof payload.progress==='number'&&Number.isFinite(payload.progress)?payload.progress:0,
+    stage:typeof payload.stage==='string'?payload.stage:undefined,
+    currentSegment:typeof payload.currentSegment==='number'?payload.currentSegment:null,
+    totalSegments:typeof payload.totalSegments==='number'?payload.totalSegments:null,
+   });
+  }).then(stop=>{unlisten=stop;if(!alive){stop();unlisten=undefined;}}).catch(()=>{});
+  return ()=>{alive=false;unlisten?.();};
+ },[vaultPath]);
+
+ const stopPreview=useCallback(()=>{
+  const audio=previewAudioRef.current;
+  previewAudioRef.current=null;
+  if(audio){try{audio.pause();audio.src='';}catch{/* ignore */}}
+  if(previewUrlRef.current){URL.revokeObjectURL(previewUrlRef.current);previewUrlRef.current='';}
+  setPreviewSpeaker(null);
+ },[]);
+
+ const playPreview=async(speaker:string,voiceId:string)=>{
+  if(!voiceId||previewBusy)return;
+  stopPreview();
+  setPreviewBusy(speaker);setError('');
+  try{
+   const bytes=await previewVoice(voiceId);
+   if(!mountedRef.current)return;
+   if(!Array.isArray(bytes)||!bytes.length)throw new Error('The voice preview returned no audio.');
+   const url=URL.createObjectURL(new Blob([new Uint8Array(bytes)],{type:'audio/wav'}));
+   previewUrlRef.current=url;
+   const audio=new Audio(url);
+   previewAudioRef.current=audio;
+   setPreviewSpeaker(speaker);
+   audio.addEventListener('ended',()=>{if(mountedRef.current)stopPreview();});
+   void audio.play().then(()=>undefined,()=>{if(mountedRef.current&&previewAudioRef.current===audio)setPreviewSpeaker(null);});
+  }catch(reason){
+   stopPreview();
+   if(mountedRef.current)setError(String(reason));
+  }finally{
+   if(mountedRef.current)setPreviewBusy(null);
+  }
+ };
+
+ const setSpeakerVoice=(speaker:string,voiceId:string)=>setVoiceBySpeaker(previous=>({...previous,[speaker]:voiceId}));
+
+ const generate=async()=>{
+  if(generating)return;
+  const voices=tts?.voices??[];
+  const valid=new Set(voices.map(voice=>voice.id));
+  const mappings=transcript.speakers.map(speaker=>({speakerId:speaker,voiceId:voiceBySpeaker[speaker]??''}));
+  if(!mappings.length){setError('This podcast has no speakers to synthesize.');return;}
+  if(mappings.some(mapping=>!mapping.voiceId||(valid.size>0&&!valid.has(mapping.voiceId)))){
+   setError('Assign a voice to every speaker before generating audio.');return;
+  }
+  const requestId=typeof crypto!=='undefined'&&typeof crypto.randomUUID==='function'?crypto.randomUUID():`podcast-${Date.now()}`;
+  requestIdRef.current=requestId;jobIdRef.current=null;cancelledRef.current=false;
+  setGenerating(true);setError('');setNotice('');
+  setProgress({progress:0,stage:'Preparing podcast audio…',currentSegment:null,totalSegments:null});
+  try{
+   const result=await generatePodcastAudio({vaultPath,artifactId:a.id,speakers:mappings,requestId});
+   if(!mountedRef.current)return;
+   setAudioInfo(result);setHasGenerated(true);
+   setProgress({progress:1,stage:'Podcast audio ready',currentSegment:null,totalSegments:null});
+   const detail=[formatPodcastDuration(result.durationSec),formatPodcastSize(result.sizeBytes)].filter(Boolean).join(' · ');
+   setNotice(detail?`Podcast audio ready · ${detail}`:'Podcast audio ready.');
+   try{
+    const bytes=await study.request<number[]>(vaultPath,'audio',{id:a.id});
+    if(mountedRef.current)applyAudioBytes(bytes);
+   }catch{/* metadata still confirms generated audio */}
+  }catch(reason){
+   if(!mountedRef.current)return;
+   const message=String(reason);
+   if(cancelledRef.current||/cancel/i.test(message))setNotice('Audio generation cancelled.');
+   else setError(message);
+   setProgress(null);
+  }finally{
+   if(mountedRef.current)setGenerating(false);
+   requestIdRef.current=null;jobIdRef.current=null;
+  }
+ };
+
+ const cancelGeneration=async()=>{
+  if(!generating)return;
+  cancelledRef.current=true;
+  setNotice('Cancelling audio generation…');
+  const jobId=jobIdRef.current;
+  if(!jobId)return;
+  try{await knowledge.cancel(jobId);}catch(reason){if(mountedRef.current)setError(String(reason));}
+ };
+
+ const voices=tts?.voices??[];
+ const voicesReady=tts?.state==='ready'&&voices.length>0;
+ const mappingsValid=transcript.speakers.length>0&&transcript.segments.length>0&&transcript.speakers.every(speaker=>{
+  const selected=voiceBySpeaker[speaker]??'';
+  return !!selected&&(voices.length===0||voices.some(voice=>voice.id===selected));
+ });
+ const canGenerate=voicesReady&&mappingsValid&&!generating;
+ const statusState=tts?.state??(ttsError?'error':ttsLoading?'loading':'error');
+ const statusLabel=tts?({ready:'Ready · Chatterbox-Nano 110M (Local)',missing:'Download needed on first run',downloading:'Downloading Chatterbox-Nano model…',error:'Error'}[tts.state]??'Error'):ttsError?'Error':'Checking local voices…';
+ const progressValue=progress?Math.max(0,Math.min(1,progress.progress)):0;
+ const percent=Math.round(progressValue*100);
+ const segmentSummary=progress?.currentSegment&&progress?.totalSegments?`${progress.currentSegment} / ${progress.totalSegments}`:`${percent}%`;
+ let fileUrl='';
+ if(audioInfo?.audioPath){
+  try{
+   const internals=(window as unknown as {__TAURI_INTERNALS__?:{convertFileSrc?:(path:string)=>string}}).__TAURI_INTERNALS__;
+   if(typeof internals?.convertFileSrc==='function')fileUrl=internals.convertFileSrc(audioInfo.audioPath);
+  }catch{/* fall back to the fetched audio blob */}
+ }
+ const hasAudio=!!audioUrl||!!fileUrl||!!audioInfo||hasGenerated;
+ const playableUrl=audioUrl||fileUrl;
+
+ return <div className="study-podcast-studio">
+  <div className="study-podcast-status-row">
+   <span className="study-tts-badge" data-state={statusState} role="status" title={tts?.message||ttsError||undefined}>{statusLabel}</span>
+   {(ttsError||tts?.message)&&<span className="study-muted study-podcast-status-message">{ttsError||tts?.message}</span>}
+  </div>
+  <fieldset className="study-speaker-panel">
+   <legend>Speakers &amp; voices</legend>
+   {transcript.speakers.map((speaker,index)=>{
+    const selectedVoice=voiceBySpeaker[speaker]??'';
+    const profile=voices.find(voice=>voice.id===selectedVoice);
+    const previewEnabled=!!selectedVoice&&profile?.sampleAvailable!==false&&tts?.state==='ready'&&!generating&&previewBusy===null;
+    return <div className="study-speaker-row" key={speaker} style={{['--speaker-accent' as string]:SPEAKER_COLORS[index%SPEAKER_COLORS.length]}}>
+     <span className="study-speaker-chip">{speaker}</span>
+     <select className="study-voice-select" aria-label={`Voice for ${speaker}`} value={selectedVoice} disabled={!voices.length||generating} onChange={event=>setSpeakerVoice(speaker,event.target.value)}>
+      {!voices.length&&<option value="">{tts?.state==='missing'?'Voice model needed':'No voices available'}</option>}
+      {voices.map(voice=><option key={voice.id} value={voice.id}>{voice.name}{voice.role?` · ${voice.role}`:''}</option>)}
+     </select>
+     <PrismButton type="button" className="study-voice-preview" aria-label={`Preview voice for ${speaker}`} title={profile?`Preview ${profile.name}`:'Preview voice'} disabled={!previewEnabled} onClick={()=>{if(previewSpeaker===speaker){stopPreview();return;}void playPreview(speaker,selectedVoice);}}>
+      {previewBusy===speaker?<PrismSpinner size="sm"/>:previewSpeaker===speaker?<Square size={12}/>:<Play size={12}/>}
+      <span>{previewBusy===speaker?'Preparing…':previewSpeaker===speaker?'Playing…':'Preview'}</span>
+     </PrismButton>
+    </div>;
+   })}
+  </fieldset>
+  <div className="study-podcast-action-row">
+   <PrismButton type="button" className="study-podcast-generate" disabled={!canGenerate} onClick={()=>void generate()}>
+    {generating?<PrismSpinner size="sm"/>:<Play size={13}/>}
+    <span>{generating?'Generating audio…':hasAudio?'Regenerate Audio':'Generate Podcast Audio'}</span>
+   </PrismButton>
+   {generating&&<PrismButton type="button" className="study-podcast-cancel" onClick={()=>void cancelGeneration()}>Cancel</PrismButton>}
+  </div>
+  {!voicesReady&&!ttsLoading&&!generating&&<p className="study-muted">{tts?.state==='missing'?'Chatterbox-Nano downloads automatically on first use.':ttsError?'Could not load local voice profiles.':tts?.message||'Voice profiles are unavailable.'}</p>}
+  {generating&&<div className="study-podcast-progress" role="group" aria-label="Podcast audio generation progress" data-stage={progress?.stage??''} data-current-segment={progress?.currentSegment??''} data-total-segments={progress?.totalSegments??''}>
+   <div className="study-progress"><span>{progress?.stage??'Generating podcast audio…'}</span><span>{segmentSummary}</span></div>
+   <div className="study-progress-track" role="progressbar" aria-label="Podcast audio progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}><span style={{width:`${percent}%`}}/></div>
+  </div>}
+  {error&&<p role="alert">{error}</p>}
+  {notice&&<p role="status" className="study-podcast-notice">{notice}</p>}
+  {playableUrl?<div className="study-podcast-player"><audio controls src={playableUrl} aria-label="Generated podcast audio"/>{audioInfo&&<p className="study-muted">Generated audio · {formatPodcastDuration(audioInfo.durationSec)} · {formatPodcastSize(audioInfo.sizeBytes)}</p>}</div>:<p className="study-muted">No saved audio for this episode yet. Generate podcast audio to listen and export MP3.</p>}
+  {transcript.segments.length>0?<div className="study-podcast-turns" aria-label="Podcast transcript turns">
+   {transcript.segments.map((segment,index)=><div className="study-podcast-turn" key={`${segment.speakerId}:${index}`} style={{['--speaker-accent' as string]:SPEAKER_COLORS[Math.max(0,transcript.speakers.indexOf(segment.speakerId))%SPEAKER_COLORS.length]}}>
+    <strong className="study-podcast-speaker">{segment.speakerId}</strong>
+    <p>{segment.text}</p>
+   </div>)}
+  </div>:<p className="study-muted">This episode has no transcript text yet.</p>}
+  <details className="study-podcast-transcript"><summary>Transcript</summary><p className="study-muted">Speaker-colored turns are shown above. Edit this material to revise the script, then regenerate audio.</p></details>
+ </div>;
 }

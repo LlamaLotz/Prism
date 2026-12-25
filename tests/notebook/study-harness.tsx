@@ -4,6 +4,7 @@ import {StudyWorkspace} from '../../src/components/study/StudyWorkspace';
 import {AssistantWorkspace} from '../../src/components/study/AssistantWorkspace';
 import {NavigationMenu} from '../../src/components/NavigationMenu';
 import {DialogProvider} from '../../src/components/DialogProvider';
+import {ModelServiceRecovery} from '../../src/components/ModelServiceRecovery';
 import {sharedStudy} from '../../src/services/study';
 import '../../src/index.css';
 import { GlisseTheme } from '../../src/components/glisse';
@@ -11,13 +12,16 @@ const query=new URLSearchParams(location.search);
 document.documentElement.className=`theme-${query.get('theme')||'industrial'} mode-${query.get('mode')||'dark'}`;
 const glossActive=document.documentElement.classList.contains('theme-gloss');
 const glossMode=document.documentElement.classList.contains('mode-light')?'light':'dark';
-const calls:any[]=[],chats:any[]=query.has('reopen')?[{id:'chat-open',title:'Reopened chat',origin:'copilot',collectionId:null,messageCount:0,createdAt:1,updatedAt:1}]:[],messages:Record<string,any[]>={};if(query.has('reopen'))messages['chat-open']=[];let pending:any[]=[],operations:any[]=[];
+const calls:any[]=[],chats:any[]=query.has('reopen')?[{id:'chat-open',title:'Reopened chat',origin:'copilot',collectionId:null,messageCount:0,createdAt:1,updatedAt:1}]:[],messages:Record<string,any[]>={};if(query.has('reopen'))messages['chat-open']=[];let pending:any[]=[],operations:any[]=JSON.parse(localStorage.getItem('fixture-operations')||'[]');
 if(query.has('history'))operations=Array.from({length:12},(_,i)=>({id:`op${i}`,tool:'edit_note',notePath:`/vault/Note ${i}.md`,state:'applied',undoAvailable:true}));
+if(query.has('manyoperations'))operations=Array.from({length:10},(_,i)=>({id:`op-${i}`,tool:'edit_note',notePath:'/vault/'+'long-folder/'.repeat(12)+'note.md',state:i===0?'recovery_required':'applied',undoAvailable:i!==0,error:i===0?'Index failed; recovery data retained':null}));
+let conflictPending=query.has('conflict');let checks=0;
 const sources=[{id:'s1',title:'திருக்குறள் · Virtue and learning',path:'Literature/திருக்குறள்.md',text:'Selected Tamil source. Learning is a lifelong practice.',hash:'h1',missing:false},{id:'s2',title:'Testing fundamentals and a deliberately long source title',path:'Computer Science/Testing.md',text:'Tests verify behavior.',hash:'h2',missing:false}];
 let collections:any[]=query.has('empty')?[]:[{id:'c1',title:'Learning across disciplines',sourceIds:['s1','s2'],revision:1}];
 if(query.has('websource')){sources.push({id:'web:9',title:'Saved web page',path:'https://example.com/page',hash:'hweb',text:'Captured web page text.',missing:false,kind:'web',url:'https://example.com/page'});collections[0]?.sourceIds.push('web:9');}
 if(query.has('library'))collections.push(...Array.from({length:5},(_,i)=>({id:`book${i}`,title:i===2?'அறத்துப்பால் · A deliberately long notebook title for studying multilingual content':`Research notebook ${i+1}`,sourceIds:['s1'],revision:1})));
 const bodies:any={flashcards:{cards:[{id:'f1',front:'What are the three main sections of the Thirukkural?',back:'Virtue, wealth, and love.',sourceIds:['s1']},{id:'f2',front:'அறத்துப்பால் (Virtue): What is the value of learning?',back:'Learning supports wisdom.',sourceIds:['s1']}]},quiz:{questions:[{id:'q1',question:'What does a good test verify?',options:['Behavior','Formatting alone','Nothing'],answer:0,explanation:'Behavior matters.',sourceIds:['s2']},{id:'q2',question:'Which section concerns virtue?',options:['அறத்துப்பால்','Other'],answer:0,explanation:'அறத்துப்பால் concerns virtue.',sourceIds:['s1']}]},slides:{slides:[{id:'sl1',title:'அறத்துப்பால் (Virtue): Introduction',bullets:['Section: பாயிரவியல் (Introduction)','Chapter 1: The Praise of God','Chapter 2: The Excellence of Rain'],notes:'Introduce the main themes.',sourceIds:['s1']},{id:'sl2',title:'Testing fundamentals',bullets:['Verify observable behavior','Keep tests understandable'],notes:'Connect with the source.',sourceIds:['s2']}]},table:{columns:['Topic','Description'],rows:[{cells:['Virtue','அறத்துப்பால்'],sourceIds:['s1']},{cells:['Testing','Behavior'],sourceIds:['s2']}]},mindmap:{nodes:[{id:'n1',parentId:null,label:'Learning',sourceIds:['s1']},{id:'n2',parentId:'n1',label:'Testing',sourceIds:['s2']}]},podcast:{transcript:'A source-grounded conversation about learning.'}};
+if(query.has('podcastStudio'))bodies.podcast={transcript:'Host: Welcome to the learning show.\nGuest: Thanks for having me.\nHost: Let us explore how sources become understanding.'};
 let artifacts=query.has('empty')?[]:Object.keys(bodies).map((kind,i)=>({id:kind,collectionId:'c1',kind,title:{flashcards:'Thirukkural Structure and Testing Fundamentals',quiz:'Learning check',slides:'Introduction to the Thirukkural',table:'Learning comparison',mindmap:'Connected ideas',podcast:'A conversation about learning'}[kind],version:1,parentId:null,snapshotId:'snap',body:bodies[kind],created:1700000000+i}));
 const reviews:any[]=[],attempts:any[]=[];
 const snapshot={id:'snap',sources,context:sources.map(s=>s.text).join('\n'),excerpts:true,created:1};
@@ -27,7 +31,22 @@ Object.assign(window,{fixtureCalls:calls,fixtureMessages:messages});
 Object.defineProperty(window,'__TAURI_EVENT_PLUGIN_INTERNALS__',{value:{unregisterListener:()=>{}}});
 const eventCallbacks:Record<number,(event:any)=>void>={};const eventHandlers:Record<string,Set<number>>={};let callbackId=0;let researchSession:any=null;
 const emitEvent=(event:string,payload:unknown)=>{for(const id of eventHandlers[event]??[])eventCallbacks[id]?.({event,id,payload});};
-Object.assign(window,{fixtureEmit:emitEvent,fixtureEventCount:(event:string)=>eventHandlers[event]?.size??0,fixtureResearch:()=>researchSession});
+const podcastAudio:Record<string,number[]>={};
+let pendingPodcast:{jobId:string;requestId:string;artifactId:string;resolve:(value:unknown)=>void;reject:(reason:unknown)=>void}|null=null;
+const donePodcastAudio=()=>[73,68,51,4,0,0,0,0,0,0,255,251,80,0,0,0,0,0,0,0];
+const fixturePodcastProgress=(currentSegment:number,totalSegments:number,stage?:string,progress?:number,requestId?:string,jobId='podcast-job')=>{
+ const lastPodcast=[...calls].reverse().find(call=>call.command==='study_generate_podcast_audio');
+ const activeRequest=requestId??lastPodcast?.args?.request?.requestId??null;
+ emitEvent('study-task-progress',{vaultPath:'/vault',requestId:activeRequest,jobId,progress:progress??currentSegment/totalSegments,stage:stage??`Synthesizing podcast segment ${currentSegment} of ${totalSegments}`,currentSegment,totalSegments});
+};
+const fixtureFinishPodcast=()=>{
+ if(!pendingPodcast)return false;
+ const pending=pendingPodcast;pendingPodcast=null;
+ podcastAudio[pending.artifactId]=donePodcastAudio();
+ pending.resolve({artifactId:pending.artifactId,audioPath:`/vault/.prism/study/media/${pending.artifactId}.mp3`,durationSec:312.4,sizeBytes:4997120});
+ return true;
+};
+Object.assign(window,{fixtureEmit:emitEvent,fixtureEventCount:(event:string)=>eventHandlers[event]?.size??0,fixtureResearch:()=>researchSession,fixturePodcastProgress,fixtureFinishPodcast});
 Object.defineProperty(window,'__TAURI_INTERNALS__',{value:{transformCallback:(callback:(event:any)=>void)=>{const id=++callbackId;eventCallbacks[id]=callback;return id;},unregisterCallback:(id:number)=>{delete eventCallbacks[id];},invoke:async(command:string,args:any={})=>{
  calls.push({command,args});
  if(command==='plugin:event|listen'){const {event,handler}=args;(eventHandlers[event]??=new Set()).add(handler);return handler;}
@@ -93,7 +112,7 @@ Object.defineProperty(window,'__TAURI_INTERNALS__',{value:{transformCallback:(ca
    case 'chat':{const c=chats.find(c=>c.id===p.id);return {session:c,collectionId:c.collectionId,managed:true,providerId:c.providerId,messages:structuredClone(messages[p.id]??[])};}
    case 'isManaged':return true;
    case 'adoptChat':chats.find(c=>c.id===p.id).collectionId=p.collectionId;return true;
-   case 'audio':throw new Error('No audio saved');
+   case 'audio':return podcastAudio[p.id]??[];
    case 'cancelChat':return true;
   }
  }
@@ -107,14 +126,54 @@ Object.defineProperty(window,'__TAURI_INTERNALS__',{value:{transformCallback:(ca
  if(command==='agent_list_pending')return structuredClone(pending);
  if(command==='agent_list_operations')return structuredClone(operations);
  if(command==='agent_call_tool'){const {tool,input,webEnabled}=args.request;if(tool==='web_search'){if(webEnabled===false)return {tool,requiresApproval:false,approvalId:null,preview:null,result:null,error:'WEB_DISABLED: web access is disabled for this turn'};return {tool,requiresApproval:false,approvalId:null,preview:null,result:[{title:'Example result',url:'https://example.com/result',snippet:'A result snippet.'}],error:null};}if(tool==='read_note')return {tool,result:{text:'Retrieved source'},requiresApproval:false};pending=[{id:'p1',tool,input,preview:bigPreview,notePath:'/vault/Test.md'}];return {tool,approvalId:'p1',requiresApproval:true,preview:pending[0].preview};}
+ if(command==='get_podcast_tts_status'){
+  if(query.has('ttsError'))throw new Error('STORAGE_ERROR: Voice profiles could not be read');
+  const missing=query.has('ttsMissing');
+  return {state:missing?'missing':'ready',model:'chatterbox-nano-110m-onnx',voices:missing?[]:[{id:'narrator-us',name:'Alex',role:'host',sampleAvailable:true},{id:'guest-uk',name:'Maya',role:'guest',sampleAvailable:true},{id:'guest-soft',name:'Sam',role:'guest',sampleAvailable:true}],message:missing?'Chatterbox-Nano model is not installed yet.':'Podcast TTS is ready.'};
+ }
+ if(command==='study_preview_voice')return [82,73,70,70,36,0,0,0,87,65,86,69,102,109,116,32,16,0,0,0,1,0,1,0,64,31,0,0,128,62,0,0,2,0,16,0,100,97,116,97];
+ if(command==='study_generate_podcast_audio'){
+  const request=args.request as {vaultPath:string;artifactId:string;speakers:{speakerId:string;voiceId:string}[];requestId?:string};
+  const artifact=artifacts.find(entry=>entry.id===request?.artifactId);
+  if(!artifact)throw new Error('NOT_FOUND: Podcast artifact was not found');
+  if(!Array.isArray(request.speakers)||!request.speakers.length)throw new Error('INVALID_INPUT: map at least one speaker');
+  const jobId='podcast-job';const requestId=request.requestId??null;
+  const emitProgress=(segment:number,total:number,progress:number)=>emitEvent('study-task-progress',{vaultPath:'/vault',requestId,jobId,progress,stage:`Synthesizing podcast segment ${segment} of ${total}`,currentSegment:segment,totalSegments:total});
+  emitProgress(1,3,0.12);
+  if(query.has('podcastManual')){
+   return await new Promise((resolve,reject)=>{pendingPodcast={jobId,requestId:requestId??'',artifactId:request.artifactId,resolve,reject};});
+  }
+  await new Promise(resolve=>setTimeout(resolve,140));
+  if(query.has('podcastFail'))throw new Error('GENERATION_FAILED: fixture synthesis failed');
+  emitProgress(2,3,0.5);
+  await new Promise(resolve=>setTimeout(resolve,140));
+  emitProgress(3,3,0.86);
+  await new Promise(resolve=>setTimeout(resolve,140));
+  podcastAudio[request.artifactId]=donePodcastAudio();
+  return {artifactId:request.artifactId,audioPath:`/vault/.prism/study/media/${request.artifactId}.mp3`,durationSec:312.4,sizeBytes:4997120};
+ }
+ if(command==='cancel_knowledge_job'){
+  if(pendingPodcast&&args.id===pendingPodcast.jobId){const pending=pendingPodcast;pendingPodcast=null;pending.reject(new Error('Operation cancelled'));}
+  return;
+ }
  if(command==='agent_resolve_pending'){
   if(query.has('applyFailure'))throw new Error('PERSISTENCE: The change was written but could not be indexed');
-  pending=[];if(args.approved)operations=[{id:'op1',tool:'edit_note',notePath:'/vault/Test.md',state:'applied',undoAvailable:true}];
-  return {approved:args.approved,id:'p1',result:args.approved?{operationId:'op1',undoAvailable:true,notePath:'/vault/Test.md',relativePath:'Test.md',preview:'Updated Test.md',indexed:true}:undefined};
+  if(args.approved&&conflictPending){conflictPending=false;pending=[];throw new Error('CONFLICT: Source changed since review. Generate a fresh preview.');}
+  pending=[];
+  if(args.approved){operations=[{id:'op1',tool:'edit_note',notePath:'/vault/Test.md',state:'applied',undoAvailable:true,error:null}];localStorage.setItem('fixture-operations',JSON.stringify(operations));}
+  return {approved:args.approved,id:args.id,result:args.approved?{operationId:'op1',undoAvailable:true,notePath:'/vault/Test.md',relativePath:'Test.md',preview:'Updated Test.md',indexed:true}:undefined};
  }
- if(command==='agent_undo_operation'){operations=[];return {relativePath:'Test.md'};}
- if(command==='execute_model'){if(query.has('timeout'))throw new Error('TIMEOUT: The AI request timed out after 30 seconds');modelRound++;if(query.has('slow'))await new Promise(r=>setTimeout(r,800));if(query.has('webTool'))return modelRound===1?'```json\n{"tool":"web_search","input":{"query":"rust async runtime"}}\n```':'[Example result](https://example.com/result)';return modelRound===1?'```json\n{"tool":"read_note","input":{"noteId":"s1"}}\n```':'Agent answer using selected sources.';}
+ if(command==='agent_undo_operation'){
+  if(query.has('undoconflict'))throw new Error('CONFLICT: Source changed after the operation.');
+  operations=[];localStorage.setItem('fixture-operations','[]');return {relativePath:'Test.md'};
+ }
+ if(command==='agent_recheck_operation'){
+  operations=operations.map((op:any)=>op.id===args.operationId||op.id===args.id?{...op,state:'applied',undoAvailable:true,error:null}:op);
+  localStorage.setItem('fixture-operations',JSON.stringify(operations));return;
+ }
+ if(command==='model_service_status'){checks++;return {state:checks>1?'ready':'unavailable',command:'ollama serve',message:checks>1?'Ready':'Start your installed service.'};}
+ if(command==='execute_model'){if(query.has('service')&&checks<2)throw new Error('SERVICE_UNAVAILABLE: Provider connection failed');if(query.has('timeout'))throw new Error('TIMEOUT: The AI request timed out after 30 seconds');modelRound++;if(query.has('slow'))await new Promise(r=>setTimeout(r,800));if(query.has('webTool'))return modelRound===1?'```json\n{"tool":"web_search","input":{"query":"rust async runtime"}}\n```':'[Example result](https://example.com/result)';return modelRound===1?'```json\n{"tool":"read_note","input":{"noteId":"s1"}}\n```':'Agent answer using selected sources.';}
  throw new Error(`Unhandled fixture ${command}: ${args.action}`);
 }}});
-function Fixture(){const [view,setView]=useState('notebook');const [vault,setVault]=useState('/vault');const [chatModel,setChatModel]=useState(query.has('default-model')?'':'m1');const config={provider:query.has('default-model')?'google':'fixture',apiKey:'fixture-only-key',baseUrl:query.has('default-model')?'https://generativelanguage.googleapis.com/v1beta/openai/':'fixture',model:query.has('default-model')?'gemini-2.5-flash':'fixture'} as any;const modelPicker={value:chatModel,options:[{value:'',label:'Default model',description:'Google Gemini · gemini-2.5-flash'},{value:'m1',label:'Fixture model',description:'fixture · fast'},{value:'m2',label:'Other model',description:'fixture · precise',tag:'Chat'}],onChange:async(value:string)=>{if(query.has('modelError'))throw new Error('Unable to save model');setChatModel(value);calls.push({command:'set_model',args:{value}});}};return <DialogProvider><main style={{height:'100vh',display:'flex',flexDirection:'column',maxWidth:query.has('narrow')?700:undefined,background:'var(--color-base)'}}><nav style={{display:'flex',gap:12,padding:8}}><NavigationMenu label="More" activeLabel="Notebook" value="notebook" items={['Graph','Topics','Split View','Notebook'].map(label=>({label,value:label.toLowerCase()}))} onSelect={()=>{}}/><button onClick={()=>{sharedStudy.cancelAgents(vault);setVault('/other');}}>Switch vault</button><button onClick={()=>setView(view==='notebook'?'assistant':'notebook')}>{view==='notebook'?'Switch to assistant view':'Switch to notebook view'}</button></nav><div style={{flex:1,minHeight:0}}>{view==='notebook'?<StudyWorkspace key={vault} vaultPath={vault} config={config} modelPicker={modelPicker} onImport={()=>calls.push({command:'import'})} onOpenNote={()=>calls.push({command:'open_note'})} onOpenSettings={()=>{}} legacy={<p>Legacy Notebook</p>}/>:<AssistantWorkspace config={config} modelPicker={modelPicker} vaultPath={vault} onConsumed={()=>{}} onOpenSettings={()=>{}}/>}</div></main></DialogProvider>;}
+function Fixture(){const [view,setView]=useState('notebook');const [vault,setVault]=useState('/vault');const [chatModel,setChatModel]=useState(query.has('default-model')?'':'m1');const config={provider:query.has('default-model')?'google':'fixture',apiKey:'fixture-only-key',baseUrl:query.has('default-model')?'https://generativelanguage.googleapis.com/v1beta/openai/':'fixture',model:query.has('default-model')?'gemini-2.5-flash':'fixture'} as any;const modelPicker={value:chatModel,options:[{value:'',label:'Default model',description:'Google Gemini · gemini-2.5-flash'},{value:'m1',label:'Fixture model',description:'fixture · fast'},{value:'m2',label:'Other model',description:'fixture · precise',tag:'Chat'}],onChange:async(value:string)=>{if(query.has('modelError'))throw new Error('Unable to save model');setChatModel(value);calls.push({command:'set_model',args:{value}});}};return <DialogProvider><ModelServiceRecovery/><main style={{height:'100vh',display:'flex',flexDirection:'column',maxWidth:query.has('narrow')?700:undefined,background:'var(--color-base)'}}><nav style={{display:'flex',gap:12,padding:8}}><NavigationMenu label="More" activeLabel="Notebook" value="notebook" items={['Graph','Topics','Split View','Notebook'].map(label=>({label,value:label.toLowerCase()}))} onSelect={()=>{}}/><button onClick={()=>{sharedStudy.cancelAgents(vault);setVault('/other');}}>Switch vault</button><button onClick={()=>setView(view==='notebook'?'assistant':'notebook')}>{view==='notebook'?'Switch to assistant view':'Switch to notebook view'}</button></nav><div style={{flex:1,minHeight:0}}>{view==='notebook'?<StudyWorkspace key={vault} vaultPath={vault} config={config} modelPicker={modelPicker} onImport={()=>calls.push({command:'import'})} onOpenNote={()=>calls.push({command:'open_note'})} onOpenSettings={()=>{}} legacy={<p>Legacy Notebook</p>}/>:<AssistantWorkspace config={config} modelPicker={modelPicker} vaultPath={vault} onConsumed={()=>{}} onOpenSettings={()=>{}}/>}</div></main></DialogProvider>;}
 createRoot(document.getElementById('root')!).render(<GlisseTheme active={glossActive} theme={glossMode}><Fixture/></GlisseTheme>);

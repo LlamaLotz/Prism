@@ -4,7 +4,7 @@ import { runAgentTurn } from './agentRunner';
 import { sendChatMessage } from './apiService';
 import { buildAgentSystemPrompt, UI_AGENT_TOOL_NAMES } from './systemMessages';
 import { appController } from './appController';
-import { normalizeVaultPath, type OmniRouteConfig, type StudyChatDeltaEvent, type StudyChatRequest } from '../types';
+import { normalizeVaultPath, type OmniRouteConfig, type PodcastAudioResult, type PodcastTtsStatus, type StudyChatDeltaEvent, type StudyChatRequest, type StudyGeneratePodcastAudioRequest, type StudyPreviewVoiceRequest } from '../types';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useSyncExternalStore } from 'react';
@@ -24,8 +24,17 @@ export interface Artifact {id:string;collectionId:string;kind:ToolKind;title:str
 export interface ArtifactDetail {artifact:Artifact;snapshot:StudySnapshot;sourcesChanged:boolean;reviews:{cardId:string;intervalDays:number;due:number}[];attempts:{score:number;total:number;created:number}[]}
 export interface ChatDetail {session:ChatLibrarySession;collectionId:string|null;managed:boolean;providerId?:string|null;messages:ChatLibraryMessage[]}
 export function studyRequest<T>(vaultPath:string,action:string,payload:unknown={}):Promise<T>{return invoke<T>('study_request',{vaultPath,action,payload});}
+/** Local Chatterbox-Nano podcast TTS status (`get_podcast_tts_status`). */
+export function getPodcastTtsStatus():Promise<PodcastTtsStatus>{return invoke<PodcastTtsStatus>('get_podcast_tts_status');}
+/** Synthesize multi-speaker podcast audio (`study_generate_podcast_audio`). */
+export function generatePodcastAudio(request:StudyGeneratePodcastAudioRequest):Promise<PodcastAudioResult>{return invoke<PodcastAudioResult>('study_generate_podcast_audio',{request});}
+/** Synthesize a short WAV preview (`study_preview_voice`). */
+export function previewVoice(voiceId:string):Promise<number[]>{return invoke<number[]>('study_preview_voice',{request:{voiceId} satisfies StudyPreviewVoiceRequest});}
 export const study = {
  request:studyRequest,
+ getPodcastTtsStatus,
+ generatePodcastAudio,
+ previewVoice,
  generate:(vaultPath:string,collectionId:string,kind:ToolKind,instructions:string,parentId:string|null=null,requestId?:string)=>invoke<Artifact>('study_generate',{vaultPath,collectionId,kind,instructions,parentId,requestId}),
  export:(vaultPath:string,id:string,format:string)=>invoke<boolean>('study_export',{vaultPath,id,format}),
  /** Make a chat-library conversation writable by the notebook. Sessions that

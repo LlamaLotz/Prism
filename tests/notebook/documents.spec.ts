@@ -134,3 +134,17 @@ test('batch partial failure stays open with results',async({page})=>{
  await page.waitForTimeout(1200);
  await expect(dialog).toBeVisible();
 });
+
+test('vision degradation warnings surface in review preview and batch cards',async({page})=>{
+ await review(page,'visionwarning');
+ const dialog=page.getByRole('dialog',{name:'Review document import'});
+ const warning=dialog.locator('.vision-degradation-warning');
+ await expect(warning).toBeVisible();
+ await expect(warning).toContainText('Vision analysis degraded to on-screen OCR');
+ await expect(warning).toContainText('Vision analysis unavailable; degraded to on-screen OCR.');
+ await expect(dialog.getByText('Extraction warnings (1)')).toBeVisible();
+ await page.goto('/tests/notebook/runtime-harness.html?noapproval&batch&visionwarning');
+ const batch=page.getByRole('dialog',{name:'Review batch import'});
+ await expect(batch).toBeVisible();
+ await expect(batch.locator('.vision-degradation-note')).toContainText('degraded to on-screen OCR');
+});

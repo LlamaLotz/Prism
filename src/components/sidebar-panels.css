@@ -313,3 +313,37 @@ html body .sidebar-context-menu .context-menu-divider {
   font-size: 11px;
   color: var(--nb-secondary, var(--color-text-body));
 }
+
+/* Notebook source chooser checkboxes (notes, folders, and mixed folder state).
+   Native inputs keep keyboard Space toggling and announce `indeterminate`
+   folders as mixed to assistive tech. */
+.sidebar-tree .source-choice,
+.source-choice {
+  width: 15px;
+  height: 15px;
+  min-width: 15px;
+  flex: none;
+  margin: 0 4px 0 0;
+  padding: 0;
+  accent-color: var(--nb-focus, var(--color-brand-500));
+  cursor: pointer;
+}
+
+.sidebar-tree .source-choice:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+.source-choice:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+html .sidebar-tree .source-choice:focus-visible {
+  outline: 2px solid var(--nb-focus, var(--color-brand-400));
+  outline-offset: 2px;
+}
+
+.sidebar-tree [data-source-checked='true'] > .vb-label,
+.sidebar-tree .sidebar-note-row[data-source-checked='true'] .sidebar-note-content span {
+  color: var(--nb-text);
+}

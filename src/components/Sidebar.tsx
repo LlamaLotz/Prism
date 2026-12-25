@@ -15,7 +15,10 @@ import { useIngestion } from '../services/ingestionStore';
 import { knowledge, type SearchPage } from '../services/knowledge';
 import { getAppIcon } from '../services/appIcon';
 import { VaultBranchedTree } from './VaultBranchedTree';
+import { SourceChooserCheckbox } from './SourceChooserCheckbox';
 import { traceRuntime } from '../services/traceRuntime';
+import { sourceDrag } from '../services/sourceDrag';
+import { normalizeSourcePath } from '../utils/sourcePaths';
 import { PrismButton, PrismInput, PrismSpinner, useGlisseTheme } from './glisse';
 
 interface SidebarProps {
@@ -61,6 +64,13 @@ interface SidebarProps {
   searchRequest?: { query: string; ts: number } | null;
   /** Opens the graph with the Topics layer focused on a tag. */
   onShowTagInGraph?: (tag: string) => void;
+  /** Notebook source chooser: checkboxes beside every note/folder + drop drag. */
+  sourceChooserMode?: boolean;
+  selectedSourceIds?: ReadonlySet<string>;
+  sourceIdByPath?: ReadonlyMap<string, string>;
+  selectedSourcePaths?: ReadonlySet<string>;
+  onToggleNoteSource?: (notePathOrId: string, checked: boolean) => void;
+  onAddDroppedSources?: (notePathsOrIds: string[]) => void;
 }
 
 /** A single folder in the sidebar tree. */
@@ -164,6 +174,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onCollapse,
   searchRequest = null,
   onShowTagInGraph,
+  sourceChooserMode = false,
+  selectedSourceIds,
+  sourceIdByPath,
+  selectedSourcePaths,
+  onToggleNoteSource,
+  onAddDroppedSources,
 }) => {
   const gloss = useGlisseTheme().active;
   const [search, setSearch] = useState('');
@@ -331,12 +347,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   // Pointer-based in-app dragging is used instead of HTML5 drag events. It
   // works consistently in Tauri's WebView and supports dropping onto folders
-  // or the sidebar background to move an item to the vault root.
+  // or the sidebar background to move an item to the vault root. While the
+  // notebook source chooser is active, a note drag becomes a source drag
+  // (HTML5 dataTransfer + this pointer fallback) onto the Sources drop zone.
   const [dragOverFolder, setDragOverFolder] = useState<string | null>(null);
   const [draggingPath, setDraggingPath] = useState<string | null>(null);
   const notesRef = useRef(notes);
   const moveNoteRef = useRef(onMoveNoteToFolder);
   const moveFolderRef = useRef(onMoveFolderToFolder);
+  const toggleSourceRef = useRef(onToggleNoteSource);
+  const addSourceRef = useRef(onAddDroppedSources);
+  const nativeDragActiveRef = useRef(false);
   const pointerDragRef = useRef<{
     type: 'note' | 'folder';
     path: string;
@@ -344,18 +365,96 @@ export const Sidebar: React.FC<SidebarProps> = ({
     startY: number;
     dragging: boolean;
     target: string | null;
+    sourcePaths?: string[];
+    overDropZone?: boolean;
   } | null>(null);
   const suppressClickRef = useRef(false);
   notesRef.current = notes;
   moveNoteRef.current = onMoveNoteToFolder;
   moveFolderRef.current = onMoveFolderToFolder;
+  toggleSourceRef.current = onToggleNoteSource;
+  addSourceRef.current = onAddDroppedSources;
+
+  const isNoteSourceSelected = (note: NoteFile) => {
+    if (!sourceChooserMode) return false;
+    const rel = normalizeSourcePath(note.relativePath || note.path);
+    const id = sourceIdByPath?.get(rel);
+    if (id && selectedSourceIds?.has(id)) return true;
+    if (selectedSourcePaths?.has(rel)) return true;
+    if (!id && selectedSourceIds?.has(note.relativePath)) return true;
+    return false;
+  };
+  const sourceDragPathsFor = (note: NoteFile) => {
+    const path = note.relativePath || note.path;
+    if (!isNoteSourceSelected(note)) return [path];
+    // Dragging a checked note carries the whole checked selection together.
+    const selected = notes
+      .filter(entry => isNoteSourceSelected(entry))
+      .map(entry => entry.relativePath || entry.path);
+    return selected.length > 1 ? selected : [path];
+  };
+  const collectFolderNotes = (folder: FolderNode): NoteFile[] => [
+    ...folder.notes,
+    ...folder.children.flatMap(child => collectFolderNotes(child)),
+  ];
+  const folderSourceState = (folder: FolderNode) => {
+    const list = collectFolderNotes(folder);
+    const checked = list.filter(isNoteSourceSelected).length;
+    return {
+      checked: list.length > 0 && checked === list.length,
+      indeterminate: checked > 0 && checked < list.length,
+      disabled: list.length === 0,
+    };
+  };
+  const toggleFolderSources = (folder: FolderNode, nextChecked: boolean) => {
+    for (const note of collectFolderNotes(folder)) {
+      if (isNoteSourceSelected(note) === nextChecked) continue;
+      toggleSourceRef.current?.(note.relativePath || note.path, nextChecked);
+    }
+  };
+  const startNativeSourceDrag = (event: React.DragEvent, note: NoteFile) => {
+    if (!sourceChooserMode) return;
+    const paths = sourceDragPathsFor(note);
+    nativeDragActiveRef.current = true;
+    sourceDrag.begin(paths);
+    setDraggingPath(note.path);
+    if (event.dataTransfer) {
+      event.dataTransfer.effectAllowed = 'copy';
+      try {
+        event.dataTransfer.setData('application/x-prism-note-paths', JSON.stringify(paths));
+        event.dataTransfer.setData('text/plain', paths.join('\n'));
+      } catch {
+        // Embedded webviews may restrict custom MIME writes; text/plain stays best-effort.
+      }
+    }
+  };
+  const endNativeSourceDrag = () => {
+    nativeDragActiveRef.current = false;
+    sourceDrag.end();
+    setDraggingPath(null);
+  };
 
   const startPointerDrag = (
     event: React.PointerEvent,
-    item: { type: 'note' | 'folder'; path: string }
+    item: { type: 'note' | 'folder'; path: string },
+    note?: NoteFile
   ) => {
     const target = event.target;
-    if (event.button !== 0 || (target instanceof Element && target.closest('button'))) return;
+    if (event.button !== 0 || (target instanceof Element && target.closest('button, input, select, textarea, a, summary'))) return;
+    if (sourceChooserMode) {
+      // In source-chooser mode only note rows drag: to the Sources drop zone.
+      if (item.type !== 'note' || !note) return;
+      pointerDragRef.current = {
+        ...item,
+        startX: event.clientX,
+        startY: event.clientY,
+        dragging: false,
+        target: null,
+        sourcePaths: sourceDragPathsFor(note),
+        overDropZone: false,
+      };
+      return;
+    }
     pointerDragRef.current = {
       ...item,
       startX: event.clientX,
@@ -376,6 +475,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
         suppressClickRef.current = true;
         setDraggingPath(drag.path);
         document.body.style.userSelect = 'none';
+        if (drag.sourcePaths) sourceDrag.begin(drag.sourcePaths);
+      }
+
+      if (drag.sourcePaths) {
+        event.preventDefault();
+        const element = document.elementFromPoint(event.clientX, event.clientY);
+        const over = !!element?.closest('[data-source-drop-zone]');
+        drag.overDropZone = over;
+        sourceDrag.hover(over);
+        return;
       }
 
       event.preventDefault();
@@ -386,13 +495,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
       setDragOverFolder(drag.target);
     };
 
-    const handlePointerUp = () => {
+    const handlePointerUp = (event: PointerEvent) => {
       const drag = pointerDragRef.current;
       pointerDragRef.current = null;
       document.body.style.userSelect = '';
       setDragOverFolder(null);
       setDraggingPath(null);
-      if (!drag?.dragging) return;
+      if (!drag?.dragging) {
+        if (drag?.sourcePaths) sourceDrag.end();
+        return;
+      }
 
       // A drag may end over the sidebar background (no row click follows), so
       // clear the click guard after the browser has had a chance to dispatch
@@ -400,6 +512,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
       window.setTimeout(() => {
         suppressClickRef.current = false;
       }, 0);
+
+      if (drag.sourcePaths) {
+        const cancelled = event.type === 'pointercancel';
+        if (!cancelled && drag.overDropZone) addSourceRef.current?.(drag.sourcePaths);
+        if (!nativeDragActiveRef.current) sourceDrag.end();
+        return;
+      }
 
       if (drag.target === null) return;
 
@@ -425,10 +544,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   const renderNote = (note: NoteFile, depth: number) => {
     const isActive = activeNote?.path === note.path;
+    const sourceSelected = isNoteSourceSelected(note);
     return (
       <div
         key={note.path}
         data-note-path={note.path}
+        data-source-checked={sourceChooserMode ? (sourceSelected ? 'true' : 'false') : undefined}
+        draggable={sourceChooserMode || undefined}
         className={`sidebar-note-row group flex items-center justify-between text-xs px-3 py-2.5 rounded-lg transition-all ${
           draggingPath === note.path ? 'cursor-grabbing' : 'cursor-default'
         } ${
@@ -446,16 +568,26 @@ export const Sidebar: React.FC<SidebarProps> = ({
           onSelectNote(note);
         }}
         onDoubleClick={() => onOpenNote(note)}
-        onPointerDown={(e) => startPointerDrag(e, { type: 'note', path: note.path })}
-        title="Double-click to open in the full editor; drag to move"
+        onPointerDown={(e) => startPointerDrag(e, { type: 'note', path: note.path }, note)}
+        onDragStart={sourceChooserMode ? (event) => startNativeSourceDrag(event, note) : undefined}
+        onDragEnd={sourceChooserMode ? endNativeSourceDrag : undefined}
+        title={sourceChooserMode ? 'Check to add to the notebook; drag onto the Sources drop zone' : 'Double-click to open in the full editor; drag to move'}
       >
+        {sourceChooserMode && (
+          <SourceChooserCheckbox
+            checked={sourceSelected}
+            ariaLabel={`Include ${note.title} as notebook source`}
+            title={sourceSelected ? 'Included in this notebook' : 'Add to this notebook’s sources'}
+            onChange={checked => toggleSourceRef.current?.(note.relativePath || note.path, checked)}
+          />
+        )}
         <div className="sidebar-note-content flex items-center gap-2 truncate flex-1 pr-2">
           <FileText className={`sidebar-note-icon w-4 h-4 shrink-0 ${isActive ? 'text-[var(--color-brand-500)]' : 'text-[var(--nb-secondary)]'}`} />
           <span className="truncate">{note.title}</span>
         </div>
 
         {/* Note Hover Actions */}
-        <div className="flex items-center gap-1.5 shrink-0 opacity-100 transition-opacity">
+        {!sourceChooserMode && <div className="flex items-center gap-1.5 shrink-0 opacity-100 transition-opacity">
           <button
             onClick={(e) => {
               e.stopPropagation();
@@ -491,7 +623,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </button>
           <button className="sidebar-compact-actions p-1 rounded" aria-label={`Actions for ${note.title}`} title="Note actions" aria-haspopup="menu"
             onClick={e => { e.stopPropagation(); onNoteMenu(note, e.currentTarget); }}><MoreHorizontal className="w-3.5 h-3.5" /></button>
-        </div>
+        </div>}
       </div>
     );
   };
@@ -503,13 +635,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const renderFolder = (folder: FolderNode, depth: number) => {
     const isCollapsed = collapsed.has(folder.relativePath);
     const total = countNotes(folder);
+    const folderChoice = sourceChooserMode ? folderSourceState(folder) : null;
     return (
       <div key={folder.relativePath} data-folder-drop-target={folder.relativePath}>
         <div
           tabIndex={0}
           aria-expanded={!isCollapsed}
-          onKeyDown={e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();onSelectFolder?.(folder.relativePath);toggleFolder(folder.relativePath);}}}
+          onKeyDown={e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();if(!sourceChooserMode)onSelectFolder?.(folder.relativePath);toggleFolder(folder.relativePath);}}}
           data-folder-path={folder.relativePath}
+          data-source-checked={folderChoice ? (folderChoice.checked ? 'true' : folderChoice.indeterminate ? 'mixed' : 'false') : undefined}
           className={`group flex items-center justify-between text-xs px-3 py-2 rounded-lg transition-all ${
             draggingPath === folder.relativePath ? 'cursor-grabbing' : 'cursor-default'
           } ${
@@ -523,13 +657,25 @@ export const Sidebar: React.FC<SidebarProps> = ({
               suppressClickRef.current = false;
               return;
             }
-            onSelectFolder?.(folder.relativePath);
+            // Source chooser rule: a folder row click only expands/collapses;
+            // it never auto-selects the notes inside.
+            if (!sourceChooserMode) onSelectFolder?.(folder.relativePath);
             toggleFolder(folder.relativePath);
           }}
           onPointerDown={(e) => startPointerDrag(e, { type: 'folder', path: folder.relativePath })}
-          title={`${isCollapsed ? 'Expand' : 'Collapse'} ${folder.name}; drag to move or nest` }
+          title={sourceChooserMode ? `${isCollapsed ? 'Expand' : 'Collapse'} ${folder.name}` : `${isCollapsed ? 'Expand' : 'Collapse'} ${folder.name}; drag to move or nest`}
         >
           <div className="flex items-center gap-1.5 truncate flex-1 pr-2">
+            {folderChoice && (
+              <SourceChooserCheckbox
+                checked={folderChoice.checked}
+                indeterminate={folderChoice.indeterminate}
+                disabled={folderChoice.disabled}
+                ariaLabel={`Include all notes in ${folder.name} as notebook sources`}
+                title={folderChoice.checked ? `Remove all notes in ${folder.name}` : `Add all notes in ${folder.name}`}
+                onChange={checked => toggleFolderSources(folder, checked)}
+              />
+            )}
             <ChevronRight
               className={`w-3.5 h-3.5 shrink-0 transition-transform ${
                 isCollapsed ? '' : 'rotate-90'
@@ -547,7 +693,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
 
           {/* Folder Hover Actions — delete lives in the folder pill */}
-          <div className="flex items-center gap-1.5 shrink-0 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+          {!sourceChooserMode && <div className="flex items-center gap-1.5 shrink-0 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
             <button
               onClick={(e) => {
                 e.stopPropagation();
@@ -558,7 +704,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             >
               <FolderMinus className="w-3.5 h-3.5" />
             </button>
-          </div>
+          </div>}
         </div>
 
         {!isCollapsed && (
@@ -843,6 +989,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
               onDeleteNote={onDeleteNote}
               onRenameNote={onRenameNote}
               startPointerDrag={startPointerDrag}
+              sourceChooserMode={sourceChooserMode}
+              selectedSourceIds={selectedSourceIds}
+              sourceIdByPath={sourceIdByPath}
+              selectedSourcePaths={selectedSourcePaths}
+              onToggleNoteSource={onToggleNoteSource}
+              onAddDroppedSources={onAddDroppedSources}
+              isNoteSourceSelected={isNoteSourceSelected}
+              folderSourceState={(folder) => folderSourceState(folder as FolderNode)}
+              onToggleFolderSources={(folder, checked) => toggleFolderSources(folder as FolderNode, checked)}
+              onNativeSourceDragStart={startNativeSourceDrag}
+              onNativeSourceDragEnd={endNativeSourceDrag}
+              sourceDragPathsFor={sourceDragPathsFor}
             />
           ) : (
             <>

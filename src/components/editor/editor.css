@@ -1034,10 +1034,15 @@ html .theme-gloss .note-properties :is(input, textarea, button, summary) {
   }
 }
 
-/* Floating find controls must obscure the document beneath them. */
+/* Floating find controls must obscure the document beneath them. They live
+   inside the editor body (below the toolbar) so wrapped toolbar rows cannot
+   overlap or intercept their buttons at narrow pane widths. */
+.editor-body {
+  position: relative;
+}
 .editor-find {
   position: absolute;
-  top: 64px;
+  top: 8px;
   right: 12px;
   z-index: 30;
   display: flex;

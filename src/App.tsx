@@ -15,8 +15,8 @@ import {
   MIN_LIQUID_GLASS_PANEL_OPACITY,
 } from './defaultSettings';
 import { migrateEditorMode, migrateGlossEffects, migrateLegacyGoogleModel } from './services/settingsMigration';
-import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { APP_PAGES, type AppPage } from './types';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import { APP_PAGES, EMPTY_SOURCE_CHOOSER_STATE, type AppPage, type NotebookSourceChooserActions, type NotebookSourceChooserState } from './types';
 import { Sidebar } from './components/Sidebar';
 import { Editor } from './components/Editor';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -78,6 +78,31 @@ function graphSignature(g: { nodes: GraphNode[]; links: GraphLink[] }): string {
   return `${g.nodes.length}#${nodes}||${g.links.length}#${links}`;
 }
 
+function setsEqual<T>(a: ReadonlySet<T>, b: ReadonlySet<T>): boolean {
+  if (a === b) return true;
+  if (a.size !== b.size) return false;
+  for (const value of a) if (!b.has(value)) return false;
+  return true;
+}
+
+function mapsEqual<K, V>(a: ReadonlyMap<K, V>, b: ReadonlyMap<K, V>): boolean {
+  if (a === b) return true;
+  if (a.size !== b.size) return false;
+  for (const [key, value] of a) if (b.get(key) !== value) return false;
+  return true;
+}
+
+function sameSourceChooserState(a: NotebookSourceChooserState, b: NotebookSourceChooserState): boolean {
+  return (
+    a.enabled === b.enabled &&
+    a.notebookId === b.notebookId &&
+    a.notebookTitle === b.notebookTitle &&
+    setsEqual(a.selectedSourceIds, b.selectedSourceIds) &&
+    setsEqual(a.selectedSourcePaths, b.selectedSourcePaths) &&
+    mapsEqual(a.sourceIdByPath, b.sourceIdByPath)
+  );
+}
+
 // Deep-merges persisted settings over the defaults so a config file written by
 // an older version (missing newly-added fields) never leaves the app with
 // undefined values. Nested objects (omniRoute, appearance, editor, linking,
@@ -129,6 +154,22 @@ export default function App() {
   const [graphModeRequest, setGraphModeRequest] = useState<{ mode: '2d' | '3d'; ts: number } | null>(null);
   const [topicsFocusTag, setTopicsFocusTag] = useState<{ tag: string; ts: number } | null>(null);
   const [sidebarSearchRequest, setSidebarSearchRequest] = useState<{ query: string; ts: number } | null>(null);
+  // Notebook source chooser bridge: StudyWorkspace publishes the active
+  // notebook selection; Sidebar renders checkboxes and drag sources from it.
+  const [notebookSourceChooser, setNotebookSourceChooser] = useState<NotebookSourceChooserState>(EMPTY_SOURCE_CHOOSER_STATE);
+  const sourceChooserActions = useRef<NotebookSourceChooserActions | null>(null);
+  const handleSourceChooserState = useCallback((next: NotebookSourceChooserState) => {
+    setNotebookSourceChooser(previous => (sameSourceChooserState(previous, next) ? previous : next));
+  }, []);
+  const registerSourceChooserActions = useCallback((actions: NotebookSourceChooserActions | null) => {
+    sourceChooserActions.current = actions;
+  }, []);
+  const handleToggleNoteSource = useCallback((notePathOrId: string, checked: boolean) => {
+    sourceChooserActions.current?.toggleNoteSource(notePathOrId, checked);
+  }, []);
+  const handleAddDroppedSources = useCallback((notePathsOrIds: string[]) => {
+    sourceChooserActions.current?.addDroppedSources(notePathsOrIds);
+  }, []);
 
   const openSettings = (section?: SectionId) => {
     setSettingsInitialSection(section ?? 'general');
@@ -1178,7 +1219,10 @@ export default function App() {
       if (request.type === 'url') {
         // Background output is collected by the IngestionProvider listeners
         // (ingestion-progress / ingestion-error) while the panel is minimized.
-        const prepared = await documents.prepare('url', request.value, request.method, null, folder);
+        const prepared = await documents.prepare('url', request.value, request.method, null, folder, {
+          ocrMode: request.ocrMode,
+          videoVisualAnalysis: request.videoVisualAnalysis,
+        });
         setDocumentReviewRequest({ id: prepared.id, ts: Date.now(), vault: settings.vaultPath });
         addLog({
           level: 'success',
@@ -1194,7 +1238,8 @@ export default function App() {
           files: request.files,
           folders: request.folders,
           includeSubfolders: request.includeSubfolders,
-          ocr: request.ocr,
+          ocrMode: request.ocrMode,
+          videoVisualAnalysis: request.videoVisualAnalysis,
           method: 'yt-dlp',
           folder,
         });
@@ -1983,6 +2028,12 @@ export default function App() {
             themeStyle={settings.appearance.themeStyle}
             searchRequest={sidebarSearchRequest}
             onShowTagInGraph={showTopicInGraph}
+            sourceChooserMode={layout === 'notebook' && notebookSourceChooser.enabled}
+            selectedSourceIds={notebookSourceChooser.selectedSourceIds}
+            sourceIdByPath={notebookSourceChooser.sourceIdByPath}
+            selectedSourcePaths={notebookSourceChooser.selectedSourcePaths}
+            onToggleNoteSource={handleToggleNoteSource}
+            onAddDroppedSources={handleAddDroppedSources}
           />
           </MaterialSurface>
         </div>
@@ -2061,6 +2112,8 @@ export default function App() {
               <ErrorBoundary fallbackTitle="Notebook encountered an error">
                 <StudyWorkspace config={settings.omniRoute} modelPicker={chatModelPicker} onVaultChanged={handleAgentVaultChanged} onConfigChange={handleProviderConfigChange} unsavedPaths={studyUnsavedPaths} key={settings.vaultPath} vaultPath={settings.vaultPath}
                   onImport={() => setIsIngestModalOpen(true)} onOpenSettings={() => openSettings('ai')}
+                  onSourceChooserStateChange={handleSourceChooserState}
+                  registerSourceChooserActions={registerSourceChooserActions}
                   onOpenNote={path => { const found = notes.find(n => n.relativePath === path); if (found) handleSelectNote(found); }} />
               </ErrorBoundary>
             </div>

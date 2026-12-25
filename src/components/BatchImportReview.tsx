@@ -5,6 +5,7 @@ import { documents, type BatchCommitResult, type BatchPrepareResult } from '../s
 import { PrismButton, PrismModal, useGlisseTheme } from './glisse';
 
 type BatchPhase = 'idle' | 'committing' | 'committed' | 'error';
+const isVisionWarning = (warning: string) => /vision|visual|degrad|qwen|ocr_and_vision/i.test(warning);
 interface DocumentImportProgress {
   id: string;
   batchId: string | null;
@@ -158,6 +159,16 @@ export const BatchImportReview: React.FC<BatchImportReviewProps> = ({
                   <p className="batch-import-source" title={item.source}>
                     {item.source}
                   </p>
+                  {(item.warnings ?? []).map((warning, index) => (
+                    <p
+                      key={`${item.id}:warning:${index}`}
+                      className={isVisionWarning(warning) ? 'vision-degradation-note' : 'batch-import-warning'}
+                      role="status"
+                    >
+                      {isVisionWarning(warning) ? <AlertTriangle className="w-3.5 h-3.5" aria-hidden="true" /> : null}
+                      <span>{warning}</span>
+                    </p>
+                  ))}
                 </div>
                 {isImported ? (
                   <span className="batch-import-status is-done">

@@ -88,7 +88,7 @@ test('AI thinking status reflects real request phases and clears when done', asy
 });
 
 test('tool runs report per-task status and failed runs offer retry', async ({ page }) => {
-  await page.goto(studyUrl + '?failure');await page.getByRole('button',{name:'Open notebook',exact:true}).click();
+  await page.goto(studyUrl + '?failure&slowTools');await page.getByRole('button',{name:'Open notebook',exact:true}).click();
   await page.getByRole('button', { name: 'Quiz', exact: true }).click();
   await page.getByRole('button', { name: 'Generate', exact: true }).click();
   await expect(page.getByText('Generating Quiz…', { exact: false })).toBeVisible();
