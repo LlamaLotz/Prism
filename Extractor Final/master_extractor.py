@@ -970,6 +970,29 @@ def get_docling(enable_ocr=False):
 
 EXTRACTOR_VERSION = "2026.09.05-pdf-text-v2"
 
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
+AUDIO_EXTENSIONS = {".mp3", ".wav", ".m4a", ".flac", ".aac", ".ogg"}
+VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".avi", ".webm"}
+
+
+def _extract_pymupdf_page_text(page) -> str:
+    text = (page.get_text("text") or "").strip()
+    if not text:
+        blocks = page.get_text("blocks") or []
+        text = "\n".join(
+            str(block[4]).strip()
+            for block in blocks
+            if len(block) > 4 and str(block[4]).strip()
+        ).strip()
+    if not text:
+        words = page.get_text("words") or []
+        text = " ".join(
+            str(word[4]).strip()
+            for word in words
+            if len(word) > 4 and str(word[4]).strip()
+        ).strip()
+    return text
+
 
 def _extract_pymupdf_text_layer(pdf_path: str) -> dict[int, str]:
     """Extract selectable PDF text with PyMuPDF."""
@@ -981,21 +1004,7 @@ def _extract_pymupdf_text_layer(pdf_path: str) -> dict[int, str]:
     extracted: dict[int, str] = {}
     with pymupdf.open(pdf_path) as document:
         for page_number, page in enumerate(document, start=1):
-            text = (page.get_text("text") or "").strip()
-            if not text:
-                blocks = page.get_text("blocks") or []
-                text = "\n".join(
-                    str(block[4]).strip()
-                    for block in blocks
-                    if len(block) > 4 and str(block[4]).strip()
-                ).strip()
-            if not text:
-                words = page.get_text("words") or []
-                text = " ".join(
-                    str(word[4]).strip()
-                    for word in words
-                    if len(word) > 4 and str(word[4]).strip()
-                ).strip()
+            text = _extract_pymupdf_page_text(page)
             if text:
                 extracted[page_number] = text
     return extracted
@@ -1065,47 +1074,145 @@ def _extract_pdf_text_layer(reader: PdfReader, pdf_path: str | None = None) -> s
     return "\n\n---\n\n".join(pages)
 
 
+def _count_pdf_words(text: str) -> int:
+    return len(re.findall(r"\w+", text or ""))
+
+
+def extract_pdf_fast_text(
+    pdf_path: str, min_words_per_page: float = 50.0
+) -> tuple[str, bool]:
+    """Quickly inspect a PDF's selectable text layer before invoking Docling/OCR.
+
+    Uses PyMuPDF first, then pypdf and PDFium for pages PyMuPDF could not
+    decode. Returns ``(markdown_text, is_clean_text_layer)``. The layer is
+    considered clean when every content page has selectable text, no page is
+    image-only, and the average word count per page meets
+    ``min_words_per_page``.
+    """
+    page_text_by_number: dict[int, str] = {}
+    total_pages = 0
+    image_only_pages: set[int] = set()
+    pymupdf_inspected = False
+
+    try:
+        import pymupdf
+    except ImportError:
+        try:
+            import fitz as pymupdf
+        except ImportError:
+            pymupdf = None
+
+    if pymupdf is not None:
+        try:
+            with pymupdf.open(pdf_path) as document:
+                total_pages = len(document)
+                pymupdf_inspected = True
+                for page_number, page in enumerate(document, start=1):
+                    text = _extract_pymupdf_page_text(page)
+                    if text:
+                        page_text_by_number[page_number] = text
+                        continue
+                    try:
+                        has_images = bool(page.get_images(full=True))
+                    except Exception:
+                        has_images = False
+                    if has_images:
+                        image_only_pages.add(page_number)
+        except Exception as exc:
+            print(f"WARNING: PyMuPDF fast text inspection failed: {exc}")
+            page_text_by_number = {}
+            total_pages = 0
+            image_only_pages = set()
+            pymupdf_inspected = False
+
+    reader = None
+    try:
+        reader = PdfReader(pdf_path)
+        if total_pages == 0:
+            total_pages = len(reader.pages)
+    except Exception as exc:
+        print(f"WARNING: pypdf could not open PDF for fast text check: {exc}")
+
+    if reader is not None and len(page_text_by_number) < total_pages:
+        for page_number, page in enumerate(reader.pages, start=1):
+            if page_number in page_text_by_number:
+                continue
+            try:
+                page_text = (page.extract_text() or "").strip()
+            except Exception as exc:
+                print(f"WARNING: Could not extract text from PDF page {page_number} with pypdf: {exc}")
+                page_text = ""
+            if page_text:
+                page_text_by_number[page_number] = page_text
+                image_only_pages.discard(page_number)
+
+    if total_pages and len(page_text_by_number) < total_pages:
+        try:
+            for page_number, page_text in _extract_pdfium_text_layer(pdf_path).items():
+                if page_number not in page_text_by_number and page_text.strip():
+                    page_text_by_number[page_number] = page_text.strip()
+                    image_only_pages.discard(page_number)
+        except Exception as exc:
+            print(f"WARNING: PDFium fast text fallback failed: {exc}")
+
+    pages = [
+        f"### Page {page_number}\n\n{page_text_by_number[page_number]}"
+        for page_number in sorted(page_text_by_number)
+    ]
+    markdown = "\n\n---\n\n".join(pages)
+
+    if not pymupdf_inspected:
+        # Without PyMuPDF we cannot distinguish blank pages from image-only
+        # pages, so any page lacking selectable text is treated as unclean.
+        image_only_pages = {
+            page_number
+            for page_number in range(1, total_pages + 1)
+            if page_number not in page_text_by_number
+        }
+
+    total_words = sum(
+        _count_pdf_words(page_text) for page_text in page_text_by_number.values()
+    )
+    average_words = (total_words / total_pages) if total_pages else 0.0
+    is_clean = (
+        total_pages > 0
+        and not image_only_pages
+        and len(page_text_by_number) > 0
+        and average_words >= min_words_per_page
+    )
+
+    print(
+        f"Fast PDF text check: {len(page_text_by_number)}/{total_pages} pages, "
+        f"{average_words:.1f} words/page, image-only pages: {len(image_only_pages)}, "
+        f"clean text layer: {is_clean}."
+    )
+    return markdown, is_clean
+
+
 # Worker function for process pool execution
 def _docling_worker(pdf_path: str, ocr_preference: str = "adaptive") -> str:
     # Explicit OCR-off mode should preserve the PDF text layer directly. The
     # Docling layout exporter may emit an image placeholder for a page even
     # when that page contains selectable text.
-    if ocr_preference.lower() in ["off", "n", "no"]:
+    preference = (ocr_preference or "adaptive").lower().strip()
+    if preference in ["off", "n", "no"]:
         return _extract_pdf_text_layer(PdfReader(pdf_path), pdf_path)
 
-    # Pass 1: Try without OCR unless force-on
-    docling_no_ocr = get_docling(enable_ocr=False)
-    
-    # If forced on, we skip the adaptive check and just use OCR
-    if ocr_preference.lower() in ["on", "o"]:
-        docling_ocr = get_docling(enable_ocr=True)
-        res = docling_ocr.convert(pdf_path)
-        return res.document.export_to_markdown()
+    if preference in ["adaptive", "a"]:
+        fast_text, is_clean = extract_pdf_fast_text(pdf_path)
+        if is_clean:
+            print(f"Fast selectable PDF text layer accepted for {pdf_path}.")
+            return fast_text
+        print(
+            f"Fast text layer incomplete for {pdf_path}; running single-pass Docling OCR."
+        )
 
-    res = docling_no_ocr.convert(pdf_path)
-    content = res.document.export_to_markdown()
-
-    # If forced off, we don't try OCR at all. Otherwise, check content.
-    if ocr_preference.lower() in ["adaptive", "a"]:
-        # Calculate meaningful text content
-        total_words = len(content.split())
-        # Identify lines that are page markers (e.g., "Page 1", "page 31", "P. 1", "Page-1")
-        marker_lines = re.findall(r'(?i)^\s*(page|p\.?)\s*[-.]?\s*\d+\s*$', content, flags=re.MULTILINE)
-        
-        # Count words contributed by markers
-        marker_words = sum(len(line.split()) for line in marker_lines)
-        
-        # Meaningful content is total minus page markers
-        meaningful_words = total_words - marker_words
-        
-        # Simple check: If meaningful content is too short, try OCR
-        if meaningful_words < 50:
-            logger.info(f"Low meaningful text content found in {pdf_path} ({meaningful_words} words). Retrying with OCR...")
-            docling_ocr = get_docling(enable_ocr=True)
-            res = docling_ocr.convert(pdf_path)
-            content = res.document.export_to_markdown()
-    
-    return content
+    # OCR is required (forced on, or adaptive after the fast text check failed).
+    # Run one do_ocr=True pass directly instead of a no-OCR pass followed by a
+    # redundant full-document OCR pass.
+    docling_ocr = get_docling(enable_ocr=True)
+    res = docling_ocr.convert(pdf_path)
+    return res.document.export_to_markdown()
 
 
 def safe_write_file(file_path: Path, content: str, encoding: str = "utf-8"):
@@ -1210,6 +1317,28 @@ def clean_vtt_text(vtt_text: str) -> str:
 # 3. LOCAL EVALUATION & ROUTING ENGINE
 # ==========================================
 
+def count_meaningful_words(text: str) -> int:
+    """Count words while ignoring punctuation-only tokens and non-speech caption tags."""
+    if not text:
+        return 0
+    cleaned = re.sub(r"\[[^\]]*\]", " ", text)
+    cleaned = re.sub(r"[♪♫♬]", " ", cleaned)
+    return sum(1 for token in cleaned.split() if any(ch.isalnum() for ch in token))
+
+
+def native_captions_meet_quality_threshold(
+    text: str, duration_seconds: float | None
+) -> bool:
+    """Return whether native YouTube captions are complete enough to skip Whisper.
+
+    Requires at least 50 meaningful words, or 10 for a short video (<= 60s).
+    """
+    words = count_meaningful_words(text)
+    is_short = duration_seconds is not None and duration_seconds <= 60
+    threshold = 10 if is_short else 50
+    return words >= threshold
+
+
 def inspect_text_quality(text: str) -> dict:
     """Calculates word count and punctuation density locally."""
     if not text:
@@ -1244,8 +1373,8 @@ def select_best_extract_locally(native_sub: str, whisper_sub: str) -> tuple[str,
     if whisper_stats["words"] > (native_stats["words"] * 1.25) and whisper_stats["punc_ratio"] >= 0.02:
         return "Whisper ASR", whisper_sub, f"Whisper is significantly more complete ({whisper_stats['words']} vs {native_stats['words']} words)."
 
-    if native_stats["words"] > (native_stats["words"] * 1.25) and native_stats["punc_ratio"] >= 0.02:
-        return "yt-dlp Native", native_sub, f"Native captions are significantly more complete ({native_stats['words']} vs {native_stats['words']} words)."
+    if native_stats["words"] > (whisper_stats["words"] * 1.25) and native_stats["punc_ratio"] >= 0.02:
+        return "yt-dlp Native", native_sub, f"Native captions are significantly more complete ({native_stats['words']} vs {whisper_stats['words']} words)."
 
     if native_stats["score"] >= whisper_stats["score"]:
         return "yt-dlp Native", native_sub, "Native captions selected (Higher quality score/structure)."
@@ -1406,6 +1535,7 @@ def process_youtube_url(video_url: str, item_raw_folder: Path, main_extractions_
     native_text = ""
     whisper_text = ""
     video_title = "YouTube Video"
+    video_duration = None
     
     # Define priorities based on preference
     # "auto": native -> whisper (original logic)
@@ -1430,6 +1560,9 @@ def process_youtube_url(video_url: str, item_raw_folder: Path, main_extractions_
                 with yt_dlp.YoutubeDL(ydl_opts_subs) as ydl:
                     info = ydl.extract_info(video_url, download=False)
                     video_title = info.get("title", "YouTube Video")
+                    raw_duration = info.get("duration")
+                    if isinstance(raw_duration, (int, float)):
+                        video_duration = float(raw_duration)
                     
                     # Combine manual subtitles and auto-generated ones
                     manual_subs = info.get("subtitles") or {}
@@ -1491,10 +1624,28 @@ def process_youtube_url(video_url: str, item_raw_folder: Path, main_extractions_
         except Exception as e:
             print(f"WARNING: Native caption stream skipped: {e}")
 
+    # In auto mode, avoid downloading the full audio track and running Whisper
+    # redundantly when native captions already meet the quality threshold.
+    skip_whisper_for_native = (
+        preferred_method == "auto"
+        and bool(native_text.strip())
+        and native_captions_meet_quality_threshold(native_text, video_duration)
+    )
+    if skip_whisper_for_native:
+        print(
+            "[Fast Path]: Native YouTube captions passed the quality threshold "
+            f"({count_meaningful_words(native_text)} meaningful words). "
+            "Skipping audio download and Whisper ASR."
+        )
+
     # Step B: Download Audio Track and transcribe with Whisper
     audio_file = DOWNLOADS_DIR / f"temp_{int(time.time())}.mp3"
     
-    should_try_whisper = (preferred_method == "auto" or preferred_method == "whisper" or (preferred_method == "captions" and not native_text))
+    should_try_whisper = (
+        preferred_method == "whisper"
+        or (preferred_method == "captions" and not native_text)
+        or (preferred_method == "auto" and not skip_whisper_for_native)
+    )
     
     if should_try_whisper:
         pbar_dl = tqdm(total=100, unit="%", desc="[Downloading Audio Track]", leave=False)
@@ -1570,9 +1721,17 @@ def process_youtube_url(video_url: str, item_raw_folder: Path, main_extractions_
                 print(f"WARNING: Fallback Whisper pipeline also failed: {e_fallback}")
 
     # Step C: Local Evaluation / Winner Selection
-    # If "auto", we use the original quality comparison
+    # If "auto", we use the original quality comparison unless native captions
+    # already qualified and Whisper was intentionally skipped.
     if preferred_method == "auto":
-        winner_name, winner_text, reason = select_best_extract_locally(native_text, whisper_text)
+        if skip_whisper_for_native:
+            winner_name, winner_text, reason = (
+                "yt-dlp Native",
+                native_text,
+                f"Native captions passed quality threshold ({count_meaningful_words(native_text)} meaningful words); Whisper skipped.",
+            )
+        else:
+            winner_name, winner_text, reason = select_best_extract_locally(native_text, whisper_text)
     elif preferred_method == "captions":
         if native_text:
             winner_name, winner_text, reason = "yt-dlp Native", native_text, "Preferred method (Captions) succeeded."
@@ -1632,7 +1791,143 @@ def process_youtube_url(video_url: str, item_raw_folder: Path, main_extractions_
     }, indent=2), encoding="utf-8")
 
 
-def process_local_file(file_path: str, item_raw_folder: Path, main_extractions_folder: Path, ocr_preference: str = "adaptive"):
+def _extract_video_keyframes(
+    video_path: Path, frames_dir: Path, max_frames: int = 12
+) -> list[Path]:
+    """Extract up to ``max_frames`` scene-change keyframes with ffmpeg."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        print("WARNING: ffmpeg is not available; skipping video keyframe extraction.")
+        return []
+
+    try:
+        frames_dir.mkdir(parents=True, exist_ok=True)
+        for existing in frames_dir.glob("frame-*.jpg"):
+            existing.unlink()
+    except OSError as exc:
+        print(f"WARNING: Could not prepare keyframe folder: {exc}")
+        return []
+
+    output_pattern = str(frames_dir / "frame-%04d.jpg")
+    scene_filter = (
+        "select='gt(scene,0.28)+isnan(prev_selected_t)',"
+        "showinfo,scale='min(960,iw)':-2"
+    )
+
+    def _run_ffmpeg(vf: str, flag_args: list[str]) -> tuple[bool, str]:
+        cmd = [
+            ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+            "-i", str(video_path),
+            "-vf", vf, *flag_args,
+            "-frames:v", str(max_frames), "-q:v", "3",
+            output_pattern,
+        ]
+        try:
+            result = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=300, check=False
+            )
+        except Exception as exc:
+            return False, str(exc)
+        return result.returncode == 0, (result.stderr or "").strip()
+
+    scene_succeeded = False
+    last_error = ""
+    for flag in ("-fps_mode", "-vsync"):
+        ok, error = _run_ffmpeg(scene_filter, [flag, "vfr"])
+        if ok:
+            scene_succeeded = True
+            break
+        last_error = error
+        lowered = error.lower()
+        if "unrecognized option" in lowered or "option not found" in lowered:
+            continue
+        break
+
+    frames = sorted(frames_dir.glob("frame-*.jpg"))
+    if scene_succeeded and frames:
+        return frames
+
+    # Fallback for videos with no scene cuts (e.g. static talking-head shots).
+    if not scene_succeeded:
+        for stale in frames_dir.glob("frame-*.jpg"):
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+
+    ok, error = _run_ffmpeg("fps=1/30,scale='min(960,iw)':-2", [])
+    if ok:
+        frames = sorted(frames_dir.glob("frame-*.jpg"))
+        if frames:
+            return frames
+
+    error_text = (error or last_error).strip()
+    last_line = error_text.splitlines()[-1] if error_text else ""
+    print(
+        "WARNING: Video keyframe extraction failed; continuing without visual analysis. "
+        f"{last_line}".strip()
+    )
+    return []
+
+
+def analyze_video_visual(
+    video_path: Path, item_raw_folder: Path, video_visual: str = "off"
+) -> str:
+    """Optionally OCR keyframes from a local video, degrading gracefully on failure."""
+    mode = (video_visual or "off").lower().strip().replace("-", "_")
+    if mode in ("", "off", "none", "disabled"):
+        return ""
+    if mode not in ("ocr", "ocr_and_vision", "ocr_vision", "vision"):
+        print(f"WARNING: Unknown video visual mode '{video_visual}'; skipping visual analysis.")
+        return ""
+
+    if mode in ("ocr_and_vision", "ocr_vision", "vision"):
+        print(
+            "WARNING: Vision summaries are unavailable in the Python extractor; "
+            "degrading to on-screen OCR only."
+        )
+
+    frames = _extract_video_keyframes(video_path, item_raw_folder / "video_keyframes")
+    if not frames:
+        return ""
+
+    try:
+        docling_ocr = get_docling(enable_ocr=True)
+    except Exception as exc:
+        print(f"WARNING: Could not initialize OCR for video frames: {exc}")
+        return ""
+
+    sections = []
+    for index, frame in enumerate(frames, start=1):
+        try:
+            result = docling_ocr.convert(str(frame))
+            text = (result.document.export_to_markdown() or "").strip()
+        except Exception as exc:
+            print(f"WARNING: OCR failed for video keyframe {frame.name}: {exc}")
+            continue
+        if text:
+            sections.append(f"### Keyframe {index} ({frame.name})\n\n{text}")
+
+    if not sections:
+        print("Video visual OCR found no readable on-screen text.")
+        return ""
+
+    visual_markdown = "\n\n".join(sections)
+    safe_write_file(
+        item_raw_folder / "video_visual_raw.md",
+        f"# Raw Video Visual OCR: {video_path.name}\n\n{visual_markdown}",
+    )
+    print(f"Video visual OCR extracted text from {len(sections)} keyframe(s).")
+    return visual_markdown
+
+
+def process_local_file(
+    file_path: str,
+    item_raw_folder: Path,
+    main_extractions_folder: Path,
+    ocr_preference: str = "adaptive",
+    video_visual: str = "off",
+):
     """Processes local documents/media via Docling or Whisper, routing cleanly."""
     path = Path(file_path).resolve()
     if not path.exists():
@@ -1640,7 +1935,7 @@ def process_local_file(file_path: str, item_raw_folder: Path, main_extractions_f
         return
 
     # Audio & Video Media Extensions to Route to Faster-Whisper ASR
-    media_extensions = {".mp3", ".wav", ".m4a", ".flac", ".aac", ".ogg", ".mp4", ".mov", ".mkv", ".avi", ".webm"}
+    media_extensions = AUDIO_EXTENSIONS | VIDEO_EXTENSIONS
     is_media_file = path.suffix.lower() in media_extensions
 
     content = ""
@@ -1649,10 +1944,21 @@ def process_local_file(file_path: str, item_raw_folder: Path, main_extractions_f
         # Transcribe local media with Whisper
         print(f"Media File Detected ({path.suffix.upper()}). Routing to Faster-Whisper ASR pipeline...")
         content = transcribe_audio_whisper(str(path))
+
+        visual_content = ""
+        if path.suffix.lower() in VIDEO_EXTENSIONS:
+            visual_content = analyze_video_visual(path, item_raw_folder, video_visual)
         
         # Save raw to item-specific folder
         raw_out_file = item_raw_folder / "whisper_asr_raw.md"
         safe_write_file(raw_out_file, f"# Raw Whisper ASR: {path.name}\n\n{content}")
+
+        note_content = content
+        if visual_content:
+            note_content = (
+                f"{content}\n\n---\n\n"
+                f"## On-screen Visual Text\n\n{visual_content}"
+            )
             
         # Save clean winning note
         sanitized_name = sanitize_filename(path.stem)
@@ -1662,15 +1968,16 @@ def process_local_file(file_path: str, item_raw_folder: Path, main_extractions_f
             f"**Source File:** `{path.name}`\n"
             f"**Engine:** `Faster-Whisper ASR`\n\n"
             f"---\n\n"
-            f"{content}"
+            f"{note_content}"
         )
-            
+
     elif path.suffix.lower() == ".pdf":
         # Safe Handling for Large PDFs
         reader = PdfReader(str(path))
         total_pages = len(reader.pages)
 
-        ocr_disabled = ocr_preference.lower() in ["off", "n", "no"]
+        ocr_mode = (ocr_preference or "adaptive").lower().strip()
+        ocr_disabled = ocr_mode in ["off", "n", "no"]
         if ocr_disabled:
             print("OCR disabled. Extracting the PDF's selectable text layer directly...")
             content = _extract_pdf_text_layer(reader, str(path))
@@ -1682,74 +1989,93 @@ def process_local_file(file_path: str, item_raw_folder: Path, main_extractions_f
                 )
                 print(f"ERROR: {diagnostic}")
                 content = f"[PDF extraction produced no text] {diagnostic}"
-        elif total_pages > 100:
-            print(f"Large PDF Detected ({total_pages} pages). Processing in 50-page chunks in parallel with process timeout safety...")
-            chunk_size = 50
-            DOWNLOADS_DIR.mkdir(exist_ok=True)
-            
-            # Create all temp chunk files first
-            chunk_files = []
-            for start in range(0, total_pages, chunk_size):
-                end = min(start + chunk_size, total_pages)
-                writer = PdfWriter()
-                for i in range(start, end):
-                    writer.add_page(reader.pages[i])
-                temp_chunk_path = DOWNLOADS_DIR / f"temp_chunk_{start}_{end}.pdf"
-                with open(temp_chunk_path, "wb") as f:
-                    writer.write(f)
-                chunk_files.append((start, end, temp_chunk_path))
-                
-            # Run parallel execution using a shared ProcessPoolExecutor outside the loop
-            results_dict = {}
-            max_workers = min(4, len(chunk_files)) # process chunks in parallel using up to 4 worker processes
-            
-            with tqdm(total=total_pages, unit="page", desc="[Docling PDF Parsing]", leave=False) as pbar:
-                with concurrent.futures.ProcessPoolExecutor(max_workers=max_workers) as executor:
-                    # Submit all chunks to pool
-                    future_to_chunk = {
-                        executor.submit(_docling_worker, str(p), ocr_preference): (start, end, p)
-                        for start, end, p in chunk_files
-                    }
-                    
-                    # Gather results as they complete
-                    for future in concurrent.futures.as_completed(future_to_chunk):
-                        start, end, p = future_to_chunk[future]
-                        chunk_md = None
-                        try:
-                            # 90 seconds timeout per chunk
-                            chunk_md = future.result(timeout=90)
-                        except concurrent.futures.TimeoutError:
-                            print(f"\nWARNING: Chunk pages {start+1}-{end} timed out. Falling back to raw text extraction...")
-                        except Exception as err:
-                            print(f"\nWARNING: Chunk pages {start+1}-{end} failed layout conversion ({err}). Falling back to raw text extraction...")
-                        
-                        # Fallback if docling failed or timed out
-                        if chunk_md is None:
-                            fallback_text = []
-                            for i in range(start, end):
-                                page_text = reader.pages[i].extract_text() or ""
-                                fallback_text.append(f"### Page {i+1}\n\n{page_text}")
-                            chunk_md = "\n\n".join(fallback_text)
-                            
-                        results_dict[start] = chunk_md
-                        pbar.update(end - start)
-                        
-                        # Cleanup temp file
-                        if p.exists():
-                            p.unlink()
-            
-            # Sort by start page to maintain order
-            full_markdown = [results_dict[start] for start in sorted(results_dict.keys())]
-            content = "\n\n---\n\n".join(full_markdown)
-            gc.collect()
-        elif total_pages <= 100:
-            with tqdm(total=total_pages, unit="page", desc="[Docling PDF Parsing]", leave=False) as pbar:
-                content = _docling_worker(str(path), ocr_preference=ocr_preference)
-                pbar.update(total_pages)
+        else:
+            use_docling = True
+            docling_ocr_preference = ocr_preference
+
+            if ocr_mode in ["adaptive", "a"]:
+                # Fast text-first bypass: clean selectable PDFs should never
+                # pay for neural layout analysis or OCR.
+                print("Checking PDF for a clean selectable text layer before Docling/OCR...")
+                fast_text, is_clean = extract_pdf_fast_text(str(path))
+                if is_clean and fast_text.strip():
+                    print("Clean selectable PDF text layer found; skipping Docling/OCR.")
+                    content = fast_text
+                    use_docling = False
+                else:
+                    # Docling is needed for scanned/image-only pages: run a
+                    # single OCR pass directly instead of no-OCR then OCR.
+                    print("PDF requires OCR for scanned/low-text pages; running single-pass Docling OCR...")
+                    docling_ocr_preference = "on"
+
+            if use_docling and total_pages > 100:
+                print(f"Large PDF Detected ({total_pages} pages). Processing in 50-page chunks in parallel with process timeout safety...")
+                chunk_size = 50
+                DOWNLOADS_DIR.mkdir(exist_ok=True)
+
+                # Create all temp chunk files first
+                chunk_files = []
+                for start in range(0, total_pages, chunk_size):
+                    end = min(start + chunk_size, total_pages)
+                    writer = PdfWriter()
+                    for i in range(start, end):
+                        writer.add_page(reader.pages[i])
+                    temp_chunk_path = DOWNLOADS_DIR / f"temp_chunk_{start}_{end}.pdf"
+                    with open(temp_chunk_path, "wb") as f:
+                        writer.write(f)
+                    chunk_files.append((start, end, temp_chunk_path))
+
+                # Run parallel execution using a shared ProcessPoolExecutor outside the loop
+                results_dict = {}
+                max_workers = min(4, len(chunk_files)) # process chunks in parallel using up to 4 worker processes
+
+                with tqdm(total=total_pages, unit="page", desc="[Docling PDF Parsing]", leave=False) as pbar:
+                    with concurrent.futures.ProcessPoolExecutor(max_workers=max_workers) as executor:
+                        # Submit all chunks to pool
+                        future_to_chunk = {
+                            executor.submit(_docling_worker, str(p), docling_ocr_preference): (start, end, p)
+                            for start, end, p in chunk_files
+                        }
+
+                        # Gather results as they complete
+                        for future in concurrent.futures.as_completed(future_to_chunk):
+                            start, end, p = future_to_chunk[future]
+                            chunk_md = None
+                            try:
+                                # 90 seconds timeout per chunk
+                                chunk_md = future.result(timeout=90)
+                            except concurrent.futures.TimeoutError:
+                                print(f"\nWARNING: Chunk pages {start+1}-{end} timed out. Falling back to raw text extraction...")
+                            except Exception as err:
+                                print(f"\nWARNING: Chunk pages {start+1}-{end} failed layout conversion ({err}). Falling back to raw text extraction...")
+
+                            # Fallback if docling failed or timed out
+                            if chunk_md is None:
+                                fallback_text = []
+                                for i in range(start, end):
+                                    page_text = reader.pages[i].extract_text() or ""
+                                    fallback_text.append(f"### Page {i+1}\n\n{page_text}")
+                                chunk_md = "\n\n".join(fallback_text)
+
+                            results_dict[start] = chunk_md
+                            pbar.update(end - start)
+
+                            # Cleanup temp file
+                            if p.exists():
+                                p.unlink()
+
+                # Sort by start page to maintain order
+                full_markdown = [results_dict[start] for start in sorted(results_dict.keys())]
+                content = "\n\n---\n\n".join(full_markdown)
+                gc.collect()
+            elif use_docling and total_pages <= 100:
+                with tqdm(total=total_pages, unit="page", desc="[Docling PDF Parsing]", leave=False) as pbar:
+                    content = _docling_worker(str(path), ocr_preference=docling_ocr_preference)
+                    pbar.update(total_pages)
         # Save raw to raw_service_files folder
         raw_out_file = item_raw_folder / "docling_raw.md"
         safe_write_file(raw_out_file, f"# Raw Docling Extraction: {path.name}\n\n{content}")
-        
+
         # Save clean note to main extractions directory
         sanitized_name = sanitize_filename(path.stem)
         master_out_file = main_extractions_folder / f"{sanitized_name}.md"
@@ -1757,9 +2083,16 @@ def process_local_file(file_path: str, item_raw_folder: Path, main_extractions_f
 
             
     else:
-        # standard office files layout extraction via Docling
+        # standard office files / images layout extraction via Docling
+        is_image_file = path.suffix.lower() in IMAGE_EXTENSIONS
         with tqdm(total=1, desc=f"[Docling Parsing {path.suffix.upper()}]", leave=False) as pbar:
-            enable_ocr = (ocr_preference == "on")
+            # Images have no selectable text layer, so OCR is always required
+            # regardless of the user's OCR preference.
+            enable_ocr = is_image_file or (
+                (ocr_preference or "adaptive").lower().strip() in ["on", "o"]
+            )
+            if is_image_file:
+                print(f"Image file detected ({path.suffix.lower()}). Running OCR extraction...")
             docling = get_docling(enable_ocr=enable_ocr)
             if not docling:
                 content = "Office conversion failed: 'docling' not installed."
@@ -1802,7 +2135,7 @@ def open_file_picker() -> list[str]:
             ("Audio / Speech", "*.mp3 *.wav *.m4a *.flac"),
             ("Video Files", "*.mp4 *.mov *.mkv *.avi"),
             ("Office Documents", "*.docx *.pptx *.xlsx"),
-            ("Images / OCR", "*.png *.jpg *.jpeg *.webp"),
+            ("Images / OCR", "*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff"),
             ("All Files", "*.*")
         ]
     )
@@ -1831,6 +2164,14 @@ def run_prism():
     parser.add_argument("--urls", type=str, nargs="+", help="Automated batch URLs processing list")
     parser.add_argument("--yt_method", type=str, default="auto", help="YouTube extraction method: 'auto', 'captions', or 'whisper'")
     parser.add_argument("--ocr", type=str, default="adaptive", choices=["on", "off", "adaptive"], help="OCR mode: 'on', 'off', or 'adaptive' (default)")
+    parser.add_argument(
+        "--video-visual",
+        dest="video_visual",
+        type=str,
+        default="off",
+        choices=["off", "ocr", "ocr_and_vision"],
+        help="Local video visual analysis mode: 'off', 'ocr', or 'ocr_and_vision' (default 'off')",
+    )
     
     args = parser.parse_args()
 
@@ -1948,7 +2289,13 @@ def run_prism():
             if source.startswith("http://") or source.startswith("https://"):
                 item_succeeded = process_youtube_url(source, item_raw_folder, main_extractions_folder, preferred_method=args.yt_method if args.yt_method else "auto")
             else:
-                process_local_file(source, item_raw_folder, main_extractions_folder, ocr_preference=ocr_mode)
+                process_local_file(
+                    source,
+                    item_raw_folder,
+                    main_extractions_folder,
+                    ocr_preference=ocr_mode,
+                    video_visual=args.video_visual,
+                )
                 item_succeeded = True
 
             if item_succeeded is False:
