@@ -182,16 +182,21 @@ test.describe('full application composition', () => {
     await expect(shared.getByRole('alert')).toHaveCount(0);
   });
 
-  test('an unconfigured AI assistant defaults to None and explains what is missing', async ({ page }) => {
+  test('an unconfigured AI assistant shows full onboarding instead of a disabled composer or duplicate alert', async ({ page }) => {
     test.setTimeout(90000);
     const errors = await boot(page, '?view=editor&unconfigured', page.locator('.study-assistant'));
     const shared = page.locator('.study-assistant');
 
-    await expect(shared.getByRole('combobox', { name: 'Chat model' })).toContainText('None');
-    await expect(shared.getByRole('alert')).toContainText('No AI model is configured yet');
-    // Nothing is dispatched without a model: the composer refuses to send.
-    await shared.getByRole('textbox', { name: 'Message', exact: true }).fill('Hello');
-    await expect(shared.getByRole('button', { name: 'Send', exact: true })).toBeDisabled();
+    // Unconfigured: the full onboarding card replaces the cluttered disabled
+    // composer, model chip, duplicate "No AI model" alert and approval note.
+    await expect(shared.getByRole('region', { name: 'AI provider setup' })).toBeVisible();
+    await expect(shared.getByRole('combobox', { name: 'Chat model' })).toHaveCount(0);
+    await expect(shared.getByRole('textbox', { name: 'Message', exact: true })).toHaveCount(0);
+    await expect(shared.getByText('No AI model is configured yet')).toHaveCount(0);
+    await expect(shared.getByText('Vault changes wait for your approval.')).toHaveCount(0);
+    await expect(shared.getByRole('alert')).toHaveCount(0);
+    await expect(shared.getByRole('button', { name: 'Sign in with OpenRouter' })).toBeVisible();
+    await expect(shared.getByRole('button', { name: 'Sign in with Google' })).toHaveCount(0);
     expect(errors).toEqual([]);
   });
 

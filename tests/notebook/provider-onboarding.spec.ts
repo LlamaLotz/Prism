@@ -18,10 +18,17 @@ test('First-run onboarding signs in with OpenRouter OAuth, shows account label a
   await expect(assistant).toBeVisible({ timeout: 45000 });
   const onboarding = assistant.getByRole('region', { name: 'AI provider setup' });
   await expect(onboarding).toBeVisible();
-  await onboarding.getByRole('tab', { name: 'Sign in with Account' }).click();
+  await onboarding.getByRole('tab', { name: 'OpenRouter', exact: true }).click();
   await onboarding.getByRole('button', { name: 'Sign in with OpenRouter' }).click();
   await expect(onboarding.getByText(/Connected as/)).toBeVisible();
   await expect(onboarding.getByText('openrouter-user')).toBeVisible();
+  // Free-model suggestion chips appear as soon as OpenRouter is connected.
+  const chips = onboarding.getByRole('group', { name: 'OpenRouter free models' });
+  await expect(chips).toBeVisible();
+  await expect(chips.getByRole('button', { name: 'Auto Free', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(chips.getByRole('button', { name: 'Nemotron 3.5 Super VL', exact: true })).toBeVisible();
+  await expect(chips.getByRole('button', { name: 'Gemma 4 31B', exact: true })).toBeVisible();
+  await expect(chips.getByRole('button', { name: 'GLM 5.3', exact: true })).toBeVisible();
   const calls = await page.evaluate(() => (window as any).fixtureCalls);
   expect(calls.find((call: any) => call.command === 'auth_start_oauth')?.args).toEqual({ request: { provider: 'openrouter' } });
   const saved = calls.filter((call: any) => call.command === 'save_runtime_config').at(-1)?.args?.config?.omniRoute;
@@ -30,6 +37,8 @@ test('First-run onboarding signs in with OpenRouter OAuth, shows account label a
   expect(saved?.accountLabel).toBe('openrouter-user');
   expect(saved?.oauthProvider).toBe('openrouter');
   expect(saved?.tokenExpiresAt).toBeNull();
+  expect(saved?.model).toBe('openrouter/free');
+  await expect(onboarding.getByRole('button', { name: 'Sign in with Google' })).toHaveCount(0);
   await onboarding.getByRole('button', { name: 'Disconnect' }).click();
   await expect(onboarding.getByRole('button', { name: 'Sign in with OpenRouter' })).toBeVisible();
   const after = await page.evaluate(() => (window as any).fixtureCalls);
@@ -138,69 +147,70 @@ test('Qwen 3.5 tier recommendation follows detected RAM', async ({ page }) => {
   });
 });
 
-test('Settings AI: Google without OAuth opens AI Studio and auto-verifies a pasted key', async ({ page }) => {
+test('Settings AI: OpenRouter free-model chips apply a pick and load live :free models', async ({ page }) => {
   test.setTimeout(120000);
   const errors: string[] = [];
   page.on('pageerror', (error) => errors.push(error.message));
   await page.goto('/tests/notebook/app-harness.html?view=editor&unconfigured');
   const overlay = await openSettingsAI(page);
   const onboarding = overlay.getByRole('region', { name: 'AI provider setup' });
-  await page.evaluate(() => {
-    (window as any).__openedUrl = null;
-    window.open = ((url: string) => {
-      (window as any).__openedUrl = url;
-      return { opener: null } as any;
-    }) as any;
-  });
-  await onboarding.getByRole('button', { name: 'Sign in with Google' }).click();
-  await expect.poll(() => page.evaluate(() => (window as any).__openedUrl)).toBe('https://aistudio.google.com/apikey');
-  const fallback = onboarding.locator('[data-google-fallback]');
-  await expect(fallback).toBeVisible();
-  await expect(fallback).toContainText('gemma-4-31b-it');
-  await expect(page.getByText(/PRISM_GOOGLE_CLIENT_ID/)).toHaveCount(0);
-  const before = await page.evaluate(() => (window as any).fixtureCalls);
-  expect(before.some((call: any) => call.command === 'auth_start_oauth' && call.args?.request?.provider === 'google')).toBe(false);
+  // Google OAuth is retired: the sign-in tab only offers OpenRouter.
+  await expect(onboarding.getByRole('button', { name: 'Sign in with Google' })).toHaveCount(0);
+  await expect(onboarding.getByRole('tab', { name: 'Sign in with Account' })).toBeVisible();
 
-  await fallback.getByLabel('Google AI Studio API key').fill('AIza-test-key-12345');
-  await expect(fallback.getByText('Google AI Studio connected.')).toBeVisible({ timeout: 5000 });
+  // Google Gemini stays available through an API key.
+  await overlay.getByLabel('Provider', { exact: true }).selectOption('google');
+  await expect(overlay.getByLabel('Google Gemini API key', { exact: true })).toBeVisible();
+  await expect(overlay.getByText('Google Gemini API. Create a key at aistudio.google.com.')).toBeVisible();
+
+  // OpenRouter shows the 1-click free-model chips and a live :free loader.
+  await overlay.getByLabel('Provider', { exact: true }).selectOption('openrouter');
+  await expect(overlay.locator('input[aria-label="Model"]')).toHaveValue('openrouter/free');
+  const chips = overlay.getByRole('group', { name: 'OpenRouter free models' });
+  await expect(chips).toBeVisible();
+  for (const label of ['Auto Free', 'Nemotron 3.5 Super VL', 'Nemotron 3.5 Lightning', 'Gemma 4 31B', 'GLM 5.3']) {
+    await expect(chips.getByRole('button', { name: label, exact: true })).toBeVisible();
+  }
+  await expect(chips.getByRole('button', { name: 'Auto Free', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await chips.getByRole('button', { name: 'Gemma 4 31B', exact: true }).click();
+  await expect(overlay.locator('input[aria-label="Model"]')).toHaveValue('google/gemma-4-31b-it:free');
+  await expect(chips.getByRole('button', { name: 'Gemma 4 31B', exact: true })).toHaveAttribute('aria-pressed', 'true');
+
+  await chips.getByRole('button', { name: 'Load live :free models' }).click();
+  await expect(chips.getByRole('button', { name: 'DeepSeek R1 (Free)', exact: true })).toBeVisible();
+  await expect(chips.getByRole('button', { name: 'DeepSeek R1 (Free)', exact: true })).toHaveAttribute('aria-pressed', 'false');
+  await chips.getByRole('button', { name: 'DeepSeek R1 (Free)', exact: true }).click();
+  await expect(overlay.locator('input[aria-label="Model"]')).toHaveValue('deepseek/deepseek-r1:free');
   const calls = await page.evaluate(() => (window as any).fixtureCalls);
-  const verify = calls.find((call: any) => call.command === 'provider_test_connection' && call.args?.request?.apiKey === 'AIza-test-key-12345');
-  expect(verify?.args?.request).toMatchObject({
-    provider: 'google',
-    baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai/',
-    model: 'gemma-4-31b-it',
-    authMode: 'apiKey',
-  });
-  const saved = calls.filter((call: any) => call.command === 'save_runtime_config').at(-1)?.args?.config?.omniRoute;
-  expect(saved).toMatchObject({
-    provider: 'google',
-    baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai/',
-    model: 'gemma-4-31b-it',
-    apiKey: 'AIza-test-key-12345',
-    authMode: 'api_key',
-  });
-  expect(saved?.credentialRef).toBeUndefined();
+  expect(calls.some((call: any) => call.command === 'provider_list_models' && call.args?.request?.provider === 'openrouter')).toBe(true);
   expect(errors).toEqual([]);
 });
 
-test('Settings AI: Google OAuth completion persists full metadata immediately', async ({ page }) => {
+test('OpenRouter onboarding chips persist the chosen free model immediately', async ({ page }) => {
   test.setTimeout(120000);
-  await page.goto('/tests/notebook/app-harness.html?view=editor&unconfigured&google-oauth');
-  const overlay = await openSettingsAI(page);
-  const onboarding = overlay.getByRole('region', { name: 'AI provider setup' });
-  await onboarding.getByRole('button', { name: 'Sign in with Google' }).click();
-  await expect(onboarding.getByText(/Connected as/)).toBeVisible();
-  const calls = await page.evaluate(() => (window as any).fixtureCalls);
-  const saved = calls.filter((call: any) => call.command === 'save_runtime_config').at(-1)?.args?.config?.omniRoute;
-  expect(saved).toMatchObject({
-    provider: 'google',
-    authMode: 'oauth',
-    accountLabel: 'user@example.com',
-    oauthProvider: 'google',
-    credentialRef: 'oauth:google:fixture',
-    tokenExpiresAt: null,
-    apiKey: '',
-  });
+  const errors: string[] = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  await page.goto('/tests/notebook/app-harness.html?view=editor&unconfigured');
+  const assistant = page.locator('.study-assistant');
+  await expect(assistant).toBeVisible({ timeout: 45000 });
+  const onboarding = assistant.getByRole('region', { name: 'AI provider setup' });
+  await onboarding.getByRole('button', { name: 'Sign in with OpenRouter' }).click();
+  const chips = onboarding.getByRole('group', { name: 'OpenRouter free models' });
+  await expect(chips).toBeVisible();
+  await chips.getByRole('button', { name: 'GLM 5.3', exact: true }).click();
+  await expect.poll(async () => page.evaluate(() => {
+    const calls = (window as any).fixtureCalls.filter((call: any) => call.command === 'save_runtime_config');
+    return calls.at(-1)?.args?.config?.omniRoute?.model;
+  })).toBe('z-ai/glm-5.3:free');
+  await chips.getByRole('button', { name: 'Load live :free models' }).click();
+  const live = chips.getByRole('button', { name: 'DeepSeek R1 (Free)', exact: true });
+  await expect(live).toBeVisible();
+  await live.click();
+  await expect.poll(async () => page.evaluate(() => {
+    const calls = (window as any).fixtureCalls.filter((call: any) => call.command === 'save_runtime_config');
+    return calls.at(-1)?.args?.config?.omniRoute?.model;
+  })).toBe('deepseek/deepseek-r1:free');
+  expect(errors).toEqual([]);
 });
 
 test('AIRoutingSettings edits mark Settings dirty and are never silently dropped', async ({ page }) => {

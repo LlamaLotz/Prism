@@ -37,6 +37,9 @@ import { BatchImportReview } from './components/BatchImportReview';
 import { IngestionLogPanel } from './components/IngestionLogPanel';
 import { useIngestion } from './services/ingestionStore';
 import { AppSettings, SettingsApplyError, NoteFile, GraphNode, GraphLink, GraphPayload, tauriAPI } from './types';
+import type { CustomFontEntry, LocalLlmTierId, LocalLlmTierStatus } from './types';
+import { localLlmStatus } from './services/localLlm';
+import { applyTypographySettings, listCustomFonts, loadCustomFontsIntoDocument } from './services/fonts';
 import { listen } from '@tauri-apps/api/event';
 import { linkerService } from './services/linkerService';
 import { knowledge } from './services/knowledge';
@@ -85,6 +88,82 @@ function graphSignature(g: { nodes: GraphNode[]; links: GraphLink[] }): string {
     .sort()
     .join(';');
   return `${g.nodes.length}#${nodes}||${g.links.length}#${links}`;
+}
+
+const LOCAL_LLM_CHANGED_EVENT = 'prism:local-llm-changed';
+const CUSTOM_FONTS_CHANGED_EVENT = 'prism:custom-fonts-changed';
+const PRISM_LOCAL_PROVIDER = 'prism-local';
+const PRISM_LOCAL_BASE_URL = 'local://prism-qwen';
+
+const LOCAL_TIER_LABELS: Record<string, string> = {
+  'qwen3.5-4b': 'Qwen 3.5 4B',
+  'qwen3.5-9b': 'Qwen 3.5 9B',
+  'qwen3.5-35b-a3b': 'Qwen 3.5 35B-A3B',
+};
+
+type InstalledLocalTier = {
+  id: LocalLlmTierId;
+  label: string;
+  mmprojInstalled: boolean;
+};
+
+type ConfiguredProvider = NonNullable<NonNullable<AppSettings['models']>['providers']>[number];
+
+/** Reads installed Qwen 3.5 tiers from the desktop backend; no-op in previews. */
+async function readInstalledLocalTiers(): Promise<InstalledLocalTier[]> {
+  if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return [];
+  try {
+    const status = await localLlmStatus();
+    const tiers: LocalLlmTierStatus[] = Array.isArray(status?.tiers) ? status.tiers : [];
+    return tiers
+      .filter((tier) => tier?.installed)
+      .map((tier) => ({
+        id: tier.id,
+        label: tier.label || LOCAL_TIER_LABELS[tier.id] || tier.id,
+        mmprojInstalled: !!tier.mmprojInstalled,
+      }));
+  } catch {
+    // Local models are optional; keep whatever was previously known.
+    return [];
+  }
+}
+
+function localTierLabel(tierId: string, tiers: InstalledLocalTier[]): string {
+  return tiers.find((tier) => tier.id === tierId)?.label ?? LOCAL_TIER_LABELS[tierId] ?? tierId;
+}
+
+/** Configured-provider entry for a downloaded Qwen 3.5 tier (prism-local). */
+function prismLocalProviderEntry(
+  baseRoute: AppSettings['omniRoute'],
+  tierId: string,
+  tier?: InstalledLocalTier,
+): ConfiguredProvider {
+  const id = `${PRISM_LOCAL_PROVIDER}:${tierId}`;
+  const label = tier?.label ?? localTierLabel(tierId, []);
+  const capabilities = ['generation', ...(tier?.mmprojInstalled ? ['vision'] : [])];
+  const config: AppSettings['omniRoute'] = {
+    ...baseRoute,
+    provider: PRISM_LOCAL_PROVIDER,
+    baseUrl: PRISM_LOCAL_BASE_URL,
+    model: tierId,
+    apiKey: '',
+    credentialRef: undefined,
+    authMode: 'local',
+    accountLabel: undefined,
+    oauthProvider: undefined,
+    tokenExpiresAt: undefined,
+  };
+  return { id, name: `${label} (Local)`, config, capabilities };
+}
+
+function upsertConfiguredProvider(
+  providers: ConfiguredProvider[] | undefined,
+  entry: ConfiguredProvider,
+): ConfiguredProvider[] {
+  const list = Array.isArray(providers) ? providers : [];
+  return list.some((provider) => provider.id === entry.id)
+    ? list.map((provider) => (provider.id === entry.id ? entry : provider))
+    : [...list, entry];
 }
 
 /** True when the configured route or a saved provider looks vision-capable. */
@@ -254,15 +333,28 @@ export default function App() {
   }, [settings.appearance.accentColor, settings.appearance.hoverGlowColor]);
 
   // Apply theme classes to the root element: .theme-industrial or .theme-gloss
-  // combined with .mode-dark or .mode-light. CSS tokens swap instantly.
+  // combined with .mode-dark or .mode-light, plus the optional monochrome
+  // dark variants (.dark-after-dark, .dark-pure-black). CSS tokens swap instantly.
   useEffect(() => {
     const root = document.documentElement;
     // Clear all theme/mode classes first.
-    root.classList.remove('theme-industrial', 'theme-gloss', 'mode-dark', 'mode-light');
+    root.classList.remove(
+      'theme-industrial',
+      'theme-gloss',
+      'mode-dark',
+      'mode-light',
+      'dark-after-dark',
+      'dark-pure-black',
+    );
     // Mount the active combination.
     const style = settings.appearance.themeStyle;
     const mode = settings.appearance.themeMode;
     root.classList.add(`theme-${style}`, `mode-${mode}`);
+    if (mode === 'dark') {
+      const variant = settings.appearance.darkVariant ?? 'default';
+      if (variant === 'after-dark') root.classList.add('dark-after-dark');
+      else if (variant === 'pure-black') root.classList.add('dark-pure-black');
+    }
 
     // Gloss optical budget. Full keeps Glisse's live per-control refraction;
     // Balanced/Off flatten the lens and let CSS keep the tint and rim. Setting
@@ -286,7 +378,54 @@ export default function App() {
       '--liquid-glass-panel-opacity',
       String(Math.max(MIN_LIQUID_GLASS_PANEL_OPACITY, glassOpacity)),
     );
-  }, [settings.appearance.themeStyle, settings.appearance.themeMode, settings.appearance.liquidGlassOpacity, settings.appearance.glossEffects]);
+  }, [
+    settings.appearance.themeStyle,
+    settings.appearance.themeMode,
+    settings.appearance.darkVariant,
+    settings.appearance.liquidGlassOpacity,
+    settings.appearance.glossEffects,
+  ]);
+
+  // ── Downloaded Qwen 3.5 tiers (first-class Prism Local provider) ──────────
+  const [installedLocalTiers, setInstalledLocalTiers] = useState<InstalledLocalTier[]>([]);
+  const refreshInstalledLocalTiers = useCallback(async () => {
+    const tiers = await readInstalledLocalTiers();
+    setInstalledLocalTiers(tiers);
+    return tiers;
+  }, []);
+  useEffect(() => {
+    void refreshInstalledLocalTiers();
+    const onChanged = () => {
+      void refreshInstalledLocalTiers();
+    };
+    window.addEventListener(LOCAL_LLM_CHANGED_EVENT, onChanged);
+    return () => window.removeEventListener(LOCAL_LLM_CHANGED_EVENT, onChanged);
+  }, [refreshInstalledLocalTiers]);
+
+  // ── Typography: custom fonts + bundled font picker CSS variables ──────────
+  const [customFonts, setCustomFonts] = useState<CustomFontEntry[]>([]);
+  const refreshCustomFonts = useCallback(async () => {
+    const fonts = await listCustomFonts();
+    setCustomFonts(fonts);
+  }, []);
+  useEffect(() => {
+    void refreshCustomFonts();
+    const onChanged = () => {
+      void refreshCustomFonts();
+    };
+    window.addEventListener(CUSTOM_FONTS_CHANGED_EVENT, onChanged);
+    return () => window.removeEventListener(CUSTOM_FONTS_CHANGED_EVENT, onChanged);
+  }, [refreshCustomFonts]);
+  useEffect(() => {
+    let active = true;
+    applyTypographySettings(settings.appearance, customFonts);
+    void loadCustomFontsIntoDocument(customFonts).then(() => {
+      if (active) applyTypographySettings(settings.appearance, customFonts);
+    });
+    return () => {
+      active = false;
+    };
+  }, [settings.appearance, customFonts]);
 
   useEffect(() => {setSelectedFolder('');setMoveTarget(null);setFolderReveal(null);return()=>sharedStudy.cancelAgents(settings.vaultPath);}, [settings.vaultPath]);
   const isRounded = settings.appearance.themeStyle === 'gloss';
@@ -950,11 +1089,20 @@ export default function App() {
         rawBrainDisplay === 'nodes' || rawBrainDisplay === 'static' ? 'nodes' : 'living';
       const hadGraphStyleMigration =
         rawGraph3dStyle !== graph3dStyle || rawBrainDisplay !== brainDisplay;
+      const rawDarkVariant = cleanAppearance.darkVariant as string | undefined;
+      const darkVariant: AppSettings['appearance']['darkVariant'] =
+        cleanAppearance.themeMode === 'light'
+          ? 'default'
+          : rawDarkVariant === 'after-dark' || rawDarkVariant === 'pure-black'
+            ? rawDarkVariant
+            : 'default';
+      const hadDarkVariantMigration = rawDarkVariant !== darkVariant;
       const migratedAppearance = {
         ...cleanAppearance,
         liquidGlassOpacity: safeGlassOpacity,
         graph3dStyle,
         brainDisplay,
+        darkVariant,
         accentColor: cleanAppearance.accentColor?.toLowerCase() === legacyDefault
           ? '#38BDF8'
           : cleanAppearance.accentColor,
@@ -995,7 +1143,7 @@ export default function App() {
       const similarityMigration = migrateSimilarityThreshold(merged);
       merged = similarityMigration.settings;
 
-      if (hadLegacyDefault || hadUnsafeGlassOpacity || hadGlassStyle || hadLegacyAiPrefill || hadRetiredAppearanceFields || hadGraphStyleMigration || googleMigration.changed || glossEffectsMigration.changed || editorModeMigration.changed || similarityMigration.changed) {
+      if (hadLegacyDefault || hadUnsafeGlassOpacity || hadGlassStyle || hadLegacyAiPrefill || hadRetiredAppearanceFields || hadGraphStyleMigration || hadDarkVariantMigration || googleMigration.changed || glossEffectsMigration.changed || editorModeMigration.changed || similarityMigration.changed) {
         tauriAPI.saveRuntimeConfig(merged).catch((e) => {
           console.error('Failed to persist appearance migration:', e);
           appLogger.error('Failed to persist appearance migration', e);
@@ -1237,7 +1385,30 @@ export default function App() {
   // 3. Save Settings Handler — persists to Rust (~/.prism/settings.json) as
   // the source of truth, keeping localStorage as a lightweight cache.
   const handleSaveSettings = async (newSettings: AppSettings): Promise<AppSettings> => {
-    const { settings: rawSaved, runtimeWarning } = await tauriAPI.saveRuntimeConfig(newSettings);
+    let prepared = newSettings;
+    // Downloaded Qwen 3.5 tiers are first-class `prism-local` providers: keep
+    // omniRoute canonical and register the tier in the saved provider registry
+    // so it is pickable in every model selector and per-task route dropdown.
+    if (prepared.omniRoute?.provider === PRISM_LOCAL_PROVIDER) {
+      const tiers = await refreshInstalledLocalTiers();
+      const tierId = String(prepared.omniRoute.model || 'qwen3.5-4b');
+      const tier =
+        tiers.find((entry) => entry.id === tierId) ??
+        installedLocalTiers.find((entry) => entry.id === tierId);
+      const entry = prismLocalProviderEntry(prepared.omniRoute, tierId, tier);
+      const models = {
+        privacy: 'ask_before_cloud',
+        idleSeconds: 300,
+        routes: {},
+        ...prepared.models,
+      } as NonNullable<AppSettings['models']>;
+      prepared = {
+        ...prepared,
+        omniRoute: entry.config,
+        models: { ...models, providers: upsertConfiguredProvider(models.providers, entry) },
+      };
+    }
+    const { settings: rawSaved, runtimeWarning } = await tauriAPI.saveRuntimeConfig(prepared);
     // Older backends did not serialize the Gloss effects field. Keep the
     // in-memory value so switching effects does not silently snap back.
     const rawAppearance = rawSaved.appearance as Partial<AppSettings['appearance']>;
@@ -1246,6 +1417,10 @@ export default function App() {
       appearance: {
         ...rawSaved.appearance,
         glossEffects: rawAppearance.glossEffects ?? newSettings.appearance.glossEffects ?? 'balanced',
+        darkVariant:
+          rawAppearance.darkVariant ??
+          newSettings.appearance.darkVariant ??
+          'default',
       },
     };
     setSettings(saved);
@@ -1288,7 +1463,30 @@ export default function App() {
     const models = { privacy: 'ask_before_cloud', idleSeconds: 300, routes: {}, ...settings.models } as NonNullable<AppSettings['models']>;
     const routes = { ...models.routes };
     if (providerId) routes.CHAT = providerId; else delete routes.CHAT;
-    await handleSaveSettings({ ...settings, models: { ...models, routes } });
+    let nextModels: NonNullable<AppSettings['models']> = { ...models, routes };
+    let nextRoute: AppSettings['omniRoute'] | null = null;
+    if (providerId && providerId.startsWith(`${PRISM_LOCAL_PROVIDER}:`)) {
+      const tierId = providerId.slice(`${PRISM_LOCAL_PROVIDER}:`.length);
+      if (tierId) {
+        const tier = installedLocalTiers.find((entry) => entry.id === tierId);
+        const entry = prismLocalProviderEntry(settings.omniRoute, tierId, tier);
+        nextModels = {
+          ...nextModels,
+          providers: upsertConfiguredProvider(models.providers, entry),
+        };
+        // Fresh install with no default provider: point the default route at
+        // this tier so every AI tool (formatting, splitting, link suggest,
+        // scan, summarize, Notebook Studio) works out of the box right away.
+        if (!settings.omniRoute.provider || !settings.omniRoute.model) {
+          nextRoute = entry.config;
+        }
+      }
+    }
+    await handleSaveSettings({
+      ...settings,
+      ...(nextRoute ? { omniRoute: nextRoute } : {}),
+      models: nextModels,
+    });
   };
   const chatModelPicker = useMemo<ChatModelPicker>(() => {
     const routes = settings.models?.routes ?? {};
@@ -1297,12 +1495,23 @@ export default function App() {
     // No default provider is configured (fresh install, or the user cleared
     // it): the empty route means "no AI selected", not a hidden default.
     const hasDefault = !!(settings.omniRoute.provider && settings.omniRoute.model);
+    // Every downloaded Qwen 3.5 tier is selectable as Prism Local, deduped
+    // against already-registered provider entries.
+    const localOptions: ModelPickerOption[] = installedLocalTiers
+      .filter((tier) => !providers.some((provider) => provider.id === `${PRISM_LOCAL_PROVIDER}:${tier.id}`))
+      .map((tier) => ({
+        value: `${PRISM_LOCAL_PROVIDER}:${tier.id}`,
+        label: `${tier.label} (Local)`,
+        description: 'Offline · Qwen 3.5',
+        tag: 'Local',
+      }));
     const options: ModelPickerOption[] = [
       {
         value: '',
         label: hasDefault ? 'Default model' : 'None',
         description: hasDefault ? inherited : 'No model selected',
       },
+      ...localOptions,
       ...providers.filter(p => p.capabilities.includes('generation')).map((p) => ({
         value: p.id,
         label: p.name,
@@ -1312,7 +1521,7 @@ export default function App() {
     ];
     return { value: routes.CHAT ?? '', options, onChange: (next) => handleSetChatModel(next || null) };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [settings]);
+  }, [settings, installedLocalTiers]);
 
   // 4. Folder Select Trigger
   const handleSelectVault = async () => {
@@ -2329,7 +2538,7 @@ export default function App() {
             )}
             graph={paneControls => (layout === 'graph' || layout === 'split') && (
             <GraphViewContainer
-              key={`${settings.appearance.themeStyle}|${settings.appearance.themeMode}`}
+              key={`${settings.appearance.themeStyle}|${settings.appearance.themeMode}|${settings.appearance.darkVariant ?? 'default'}`}
               graphData={graphData} notes={notes} folders={folders} onSelectFolder={revealFolder}
               onSelectTopic={handleGraphSelectTopic}
               onViewTopicView={showTopicView}
@@ -2353,6 +2562,7 @@ export default function App() {
               nodeColor={settings.appearance.graphNodeColor}
               themeStyle={settings.appearance.themeStyle}
               themeMode={settings.appearance.themeMode}
+              darkVariant={settings.appearance.darkVariant ?? 'default'}
               graph3dStyle={settings.appearance.graph3dStyle}
               brainDisplay={settings.appearance.brainDisplay}
             />

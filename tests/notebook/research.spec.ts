@@ -324,25 +324,17 @@ test('AI sidebar Web menu turns on Discover and renders research candidates inli
   await expect(page.getByLabel('Save to notebook')).toHaveValue('c1');
 });
 
-test('SharedChat lets Discover start even when no AI provider is configured', async ({ page }) => {
+test('unconfigured SharedChat shows full onboarding instead of the disabled composer or duplicate alert', async ({ page }) => {
   await page.goto('/tests/notebook/app-harness.html?view=editor&unconfigured');
   const assistant = page.locator('.study-assistant');
   await expect(assistant).toBeVisible({ timeout: 45000 });
-  await expect(assistant.getByRole('alert')).toContainText('No AI model is configured yet');
-  await assistant.getByRole('button', { name: 'Search options' }).click();
-  const menu = page.getByRole('menu', { name: 'Search options' });
-  await expect(menu.getByRole('menuitemcheckbox', { name: 'Deep Research' })).toBeEnabled();
-  await menu.getByRole('menuitemcheckbox', { name: 'Discover sources' }).click();
-  await assistant.getByLabel('Message', { exact: true }).fill('Research deep learning');
-  await expect(assistant.getByRole('button', { name: 'Send', exact: true })).toBeEnabled();
-  await assistant.getByRole('button', { name: 'Send', exact: true }).click();
-  const panel = page.getByRole('region', { name: 'Research' });
-  await expect(panel).toBeVisible({ timeout: 5000 });
-  await expect(panel.getByRole('radio', { name: 'Discover', exact: true })).toBeChecked();
-  const calls = await page.evaluate(() => (window as any).fixtureCalls);
-  const start = calls.find((call: any) => call.command === 'research_start');
-  expect(start.args).toMatchObject({ vaultPath: '/vault', query: 'Research deep learning', depth: 'discover' });
-  expect(calls.some((call: any) => call.command === 'study_chat' || call.command === 'execute_model')).toBe(false);
+  // The onboarding card owns the unconfigured empty state; the disabled
+  // composer and duplicate "No AI model is configured yet" alert are gone.
+  await expect(assistant.getByRole('region', { name: 'AI provider setup' })).toBeVisible();
+  await expect(assistant.getByRole('alert')).toHaveCount(0);
+  await expect(assistant.getByText('No AI model is configured yet')).toHaveCount(0);
+  await expect(assistant.locator('.prompt-bar')).toHaveCount(0);
+  await expect(assistant.getByLabel('Message', { exact: true })).toHaveCount(0);
 });
 
 test('AI sidebar Web toggle grants the AI web_search tool access', async ({ page }) => {

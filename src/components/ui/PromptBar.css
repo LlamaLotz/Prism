@@ -10,11 +10,11 @@ html .prompt-bar {
   position: relative;
   flex: none;
   min-width: 0;
-  padding: 12px 12px 14px !important;
-  margin: 6px 0 0;
+  padding: 8px 10px !important;
+  margin: 4px 0 0;
   display: flex !important;
   flex-direction: column;
-  gap: 8px;
+  gap: 5px;
   background-color: var(--nb-card) !important;
   background-image: var(--nb-sheen) !important;
   border: 1px solid var(--nb-border) !important;
@@ -46,16 +46,16 @@ html .prompt-bar:focus-within {
 html .prompt-bar textarea {
   display: block;
   width: 100%;
-  min-height: 24px !important;
-  max-height: 120px;
-  line-height: 24px !important;
+  min-height: 20px !important;
+  max-height: 96px;
+  line-height: 20px !important;
   padding: 0 !important;
   border: 0 !important;
   border-radius: 0 !important;
   background: transparent !important;
   color: var(--nb-text) !important;
   font: inherit;
-  font-size: 13px;
+  font-size: 12.5px;
   resize: none;
   overflow-y: auto;
   caret-color: var(--nb-focus);
@@ -76,13 +76,13 @@ html .prompt-bar textarea:focus-visible {
   display: flex;
   align-items: center;
   flex-wrap: nowrap;
-  gap: 4px;
+  gap: 3px;
   min-width: 0;
-  padding-top: 8px;
+  padding-top: 5px;
   border-top: 1px solid var(--nb-hairline);
 }
 .prompt-bar__context {
-  font-size: 12px;
+  font-size: 11px;
   color: var(--nb-secondary);
   min-width: 0;
   overflow-wrap: anywhere;
@@ -95,7 +95,7 @@ html .prompt-bar textarea:focus-visible {
 /* Icon-only companion to "Approve for me": reopens its disclaimer after the
    automatic first showing. */
 html .prompt-bar__controls button.prompt-bar__info {
-  padding: 6px;
+  padding: 0 5px;
 }
 
 /* Approve-for-me disclaimer. It floats above the composer so it never covers
@@ -146,26 +146,33 @@ html .prompt-bar__controls .prompt-bar__notice button:hover:not(:disabled) {
 html .prompt-bar__controls button {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  justify-content: center;
+  gap: 4px;
   border: 1px solid var(--nb-border);
   background: var(--nb-panel);
   color: var(--nb-text);
   font: inherit;
-  font-size: 12px;
-  padding: 6px 8px;
+  font-size: 11.5px;
+  line-height: 1;
+  padding: 0 6px;
   border-radius: var(--nb-radius-sm) !important;
   box-shadow: none !important;
-  min-height: 30px;
+  min-height: 26px;
+  height: 26px;
   max-width: 100%;
   white-space: normal;
+}
+html .prompt-bar__controls button svg {
+  width: 14px;
+  height: 14px;
 }
 html .prompt-bar__controls button:hover:not(:disabled) {
   background: var(--nb-selection);
   border-color: var(--nb-focus);
 }
 html .prompt-bar__controls .lg-button {
-  height: 30px;
-  min-height: 30px;
+  height: 26px;
+  min-height: 26px;
 }
 .prompt-bar__controls .model-picker {
   /* Enough for “Default model” plus the caret at the desktop breakpoint;
@@ -182,10 +189,11 @@ html .prompt-bar__controls .lg-button {
   box-sizing: border-box;
   width: 100%;
   max-width: 100% !important;
-  height: 30px !important;
+  height: 28px !important;
   min-height: 0 !important;
-  padding: 0 6px;
-  gap: 5px;
+  padding: 0 8px;
+  gap: 4px;
+  font-size: 11.5px;
   flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
@@ -198,16 +206,23 @@ html .prompt-bar__controls .ai-search-control {
   gap: 2px;
   flex: 0 0 auto;
 }
+html .prompt-bar__controls .ai-search-control button[aria-label='Web search'],
 html .prompt-bar__controls .ai-search-control .glisse-control-root:first-child button {
   justify-content: center;
-  width: 30px;
-  min-width: 30px;
-  min-height: 30px;
-  padding-inline: 0;
+  width: 28px;
+  min-width: 28px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0;
 }
+html .prompt-bar__controls .ai-search-control button.ai-search-caret,
 html .prompt-bar__controls .ai-search-control .glisse-control-root:last-child button {
-  min-width: 24px;
-  padding: 6px 4px;
+  justify-content: center;
+  min-width: 22px;
+  width: 22px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0 3px;
 }
 
 /* Pressed toggles (Agent ON/OFF, Web) sit on neutral panes, not on the accent,
@@ -221,23 +236,21 @@ html .prompt-bar__controls button[aria-pressed='true'] {
 /* Accent action tile: ink is derived from the accent's luminance. */
 html .prompt-bar__controls .prompt-bar__send,
 html .prompt-bar__controls .prompt-bar__send.lg-button {
-  width: 32px;
-  min-width: 32px;
-  height: 32px;
-  min-height: 32px;
+  width: 28px;
+  min-width: 28px;
+  height: 28px;
+  min-height: 28px;
   justify-content: center;
   padding: 0;
-  flex: 0 0 32px;
+  flex: 0 0 28px;
   background: var(--color-brand-400) !important;
   color: var(--nb-accent-ink) !important;
   border-color: color-mix(in srgb, var(--color-brand-400) 70%, var(--nb-border)) !important;
 }
-html .prompt-bar__controls .prompt-bar__send svg {
-  color: inherit !important;
-}
+html .prompt-bar__controls .prompt-bar__send svg,
 html .prompt-bar__controls .prompt-bar__send.lg-button > svg {
-  width: 18px;
-  height: 18px;
+  width: 14px;
+  height: 14px;
 }
 html .prompt-bar__controls .prompt-bar__send:hover:not(:disabled) {
   background: var(--color-brand-500) !important;
@@ -302,16 +315,17 @@ html .prompt-bar__controls button:disabled {
     flex: 0 0 auto;
   }
   .prompt-bar__controls button {
-    min-height: 28px;
-    padding: 5px;
+    min-height: 26px;
+    height: 26px;
+    padding: 0 5px;
   }
   .prompt-bar__controls .prompt-bar__send,
   .prompt-bar__controls .prompt-bar__send.lg-button {
-    width: 30px;
-    min-width: 30px;
-    height: 30px;
-    min-height: 30px;
-    flex-basis: 30px;
+    width: 28px;
+    min-width: 28px;
+    height: 28px;
+    min-height: 28px;
+    flex-basis: 28px;
   }
   .prompt-bar__context {
     max-width: 58px;

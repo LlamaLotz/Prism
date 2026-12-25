@@ -184,7 +184,8 @@ const flashField = StateField.define<{ line: number; cls: string }>({
 const cmTheme = EditorView.theme({
   '&': { height: '100%', fontSize: '13px' },
   '.cm-scroller': {
-    fontFamily: "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+    fontFamily:
+      "var(--font-editor, 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace)",
     lineHeight: '1.65',
   },
   '.cm-content': { padding: '28px 24px' },
@@ -197,7 +198,26 @@ const cmTheme = EditorView.theme({
 // scroll position) when the app toggles dark <-> light.
 const cmDarkTheme = EditorView.theme(
   {
-    '&': { colorScheme: 'dark' },
+    '&': {
+      colorScheme: 'dark',
+      // Follow the active dark palette (Default Dark, After Dark, Pure Black)
+      // instead of oneDark's fixed #282c34 charcoal.
+      backgroundColor: 'var(--color-bg-primary, #0c0c0c)',
+      color: 'var(--color-text-primary, #f5f2f2)',
+    },
+    '.cm-content': {
+      caretColor: 'var(--color-text-primary, #f5f2f2)',
+    },
+    '.cm-cursor, .cm-dropCursor': {
+      borderLeftColor: 'var(--color-text-primary, #f5f2f2)',
+    },
+    '.cm-gutters': {
+      backgroundColor: 'var(--color-bg-primary, #0c0c0c)',
+      color: 'var(--color-text-muted, #a1a1aa)',
+      // Match the light theme's 1px gutter rule so a live theme swap never
+      // changes the content width and re-wraps lines mid-scroll.
+      borderRight: '1px solid var(--color-border, #383737)',
+    },
   },
   { dark: true },
 );
@@ -267,7 +287,7 @@ const editorThemeExtension = (light: boolean) =>
         syntaxHighlighting(cmLightHighlightStyle),
         cmLightTheme,
       ]
-    : [oneDark, cmDarkTheme];
+    : [cmDarkTheme, oneDark];
 
 // ---- Find-in-note machinery ------------------------------------------------
 // One shared match list drives highlighting + navigation in BOTH modes:
@@ -3005,8 +3025,17 @@ const sidecarPath = (notePath: string): string => {
       light = nextLight;
       const view = viewRef.current;
       if (!view) return;
+      const scroller = view.scrollDOM;
+      const scrollTop = scroller.scrollTop;
       view.dispatch({
         effects: themeCompartmentRef.current.reconfigure(editorThemeExtension(nextLight)),
+      });
+      // Theme swaps can change gutter/font metrics mid-measure; pin the
+      // reader's scroll position so a live light <-> dark switch never jumps.
+      if (Math.abs(scroller.scrollTop - scrollTop) > 0.5) scroller.scrollTop = scrollTop;
+      requestAnimationFrame(() => {
+        if (viewRef.current !== view) return;
+        if (scroller.scrollTop < scrollTop - 0.5) scroller.scrollTop = scrollTop;
       });
     });
     observer.observe(root, { attributes: true, attributeFilter: ['class'] });

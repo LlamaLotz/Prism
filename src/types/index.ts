@@ -332,6 +332,48 @@ export interface AuthCapabilities {
   googleAiStudioUrl: string;
 }
 
+/** Bundled custom-font formats accepted by the desktop font store. */
+export type CustomFontFormat = 'ttf' | 'otf' | 'woff2';
+
+/** One imported user font stored under `<appDataDir>/fonts`. */
+export interface CustomFontEntry {
+  id: string;
+  family: string;
+  fileName: string;
+  format: CustomFontFormat;
+  sizeBytes: number;
+}
+
+export interface CustomFontListResponse {
+  fonts: CustomFontEntry[];
+}
+
+export interface ImportCustomFontRequest {
+  path?: string | null;
+}
+
+export interface CustomFontData {
+  id: string;
+  family: string;
+  format: CustomFontFormat;
+  dataBase64: string;
+}
+
+export interface ReadCustomFontDataRequest {
+  id: string;
+}
+
+export interface DeleteCustomFontRequest {
+  id: string;
+}
+
+export interface CustomFontDeleteResponse {
+  ok: boolean;
+}
+
+/** Monochrome dark variants layered over the active archetype. */
+export type DarkVariant = 'default' | 'after-dark' | 'pure-black';
+
 export interface WebSearchMcpStatus {
   enabled: boolean;
   installed: boolean;
@@ -579,8 +621,8 @@ export interface OmniRouteConfig {
   provider: string;
   apiKey: string;
   credentialRef?: string;
-  /** Credential strategy persisted alongside the provider (e.g. `oauth`). */
-  authMode?: ProviderAuthMode | 'api_key';
+  /** Credential strategy persisted alongside the provider (e.g. `oauth`, `local`). */
+  authMode?: ProviderAuthMode | 'api_key' | 'local';
   /** Human-readable account label for OAuth credentials. */
   accountLabel?: string;
   /** Provider whose OAuth flow issued the credential. */
@@ -640,6 +682,18 @@ export interface AppSettings {
     themeStyle: 'industrial' | 'gloss';
     /** Color scheme: 'dark' or 'light'. */
     themeMode: 'dark' | 'light';
+    /**
+     * Dark-only palette variant: 'default' keeps the archetype's dark palette,
+     * 'after-dark' is strict monochrome black & white (accent only),
+     * 'pure-black' uses a true OLED #000000 canvas.
+     */
+    darkVariant?: DarkVariant;
+    /** App UI font choice (bundled id, custom:<id>, or 'theme-default'). */
+    uiFont?: string;
+    /** Note editor / read-mode font choice (bundled id, custom:<id>, or 'match-ui'). */
+    editorFont?: string;
+    /** Code / monospace font choice (bundled id, custom:<id>, or 'jetbrains-mono'). */
+    monoFont?: string;
     startupView: AppPage;
     defaultGraphMode: '2d' | '3d';
     backgroundPattern: 'grid' | 'mesh' | 'solid';

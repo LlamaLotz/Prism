@@ -30,8 +30,16 @@ import {
   RotateCw,
   Download,
   Network,
+  Trash2,
+  Upload,
 } from './icons';
-import { AppSettings, SettingsApplyError, tauriAPI } from '../types';
+import {
+  AppSettings,
+  SettingsApplyError,
+  tauriAPI,
+  type CustomFontEntry,
+  type LocalLlmTierStatus,
+} from '../types';
 import { APP_VERSION } from '../version';
 import {
   checkForAppUpdate,
@@ -47,6 +55,20 @@ import {
   injectTokenValue,
   isValidKeyForProvider,
 } from '../services/apiProviders';
+import { providerListModels } from '../services/providerRuntime';
+import { localLlmStatus } from '../services/localLlm';
+import {
+  customFontStack,
+  deleteCustomFont,
+  fontOptionsFor,
+  importCustomFont,
+  listCustomFonts,
+  loadCustomFontsIntoDocument,
+  resolveFontStack,
+  unloadCustomFontFromDocument,
+  type FontOptionDefinition,
+} from '../services/fonts';
+import { OpenRouterFreeModels } from './OpenRouterFreeModels';
 import { APP_ICON_GROUPS, getAppIcon } from '../services/appIcon';
 import { createErrorDetails } from '../utils/errors';
 import { useDialogFocus } from '../utils/useDialogFocus';
@@ -827,6 +849,43 @@ const SelectField: React.FC<{
   );
 };
 
+const FontSelect: React.FC<{
+  id: string;
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  bundled: FontOptionDefinition[];
+  custom: FontOptionDefinition[];
+}> = ({ id, label, value, onChange, bundled, custom }) => (
+  <div className="settings-typography__field">
+    <label htmlFor={id}>{label}</label>
+    <select
+      id={id}
+      aria-label={label}
+      className="settings-font-select"
+      value={value}
+      onChange={(event) => onChange(event.target.value)}
+    >
+      <optgroup label="Bundled">
+        {bundled.map((font) => (
+          <option key={font.id} value={font.id}>
+            {font.label}
+          </option>
+        ))}
+      </optgroup>
+      {custom.length > 0 && (
+        <optgroup label="Custom">
+          {custom.map((font) => (
+            <option key={font.id} value={font.id}>
+              {font.label}
+            </option>
+          ))}
+        </optgroup>
+      )}
+    </select>
+  </div>
+);
+
 const ActionButton: React.FC<{
   children: React.ReactNode;
   onClick?: () => void;
@@ -941,6 +1000,50 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       .catch(() => setEngineStatus(null));
   }, [isOpen, section]);
 
+  // Typography (bundled + custom fonts) and downloaded Qwen 3.5 tiers.
+  const [customFonts, setCustomFonts] = useState<CustomFontEntry[]>([]);
+  const [importingFont, setImportingFont] = useState(false);
+  const [fontError, setFontError] = useState('');
+  const [fontNotice, setFontNotice] = useState('');
+  const [installedLocalTiers, setInstalledLocalTiers] = useState<LocalLlmTierStatus[]>([]);
+  useEffect(() => {
+    if (!isOpen) return undefined;
+    let alive = true;
+    const loadFonts = async () => {
+      const fonts = await listCustomFonts();
+      if (!alive) return;
+      setCustomFonts(fonts);
+      void loadCustomFontsIntoDocument(fonts);
+    };
+    const loadLocalTiers = async () => {
+      if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return;
+      try {
+        const status = await localLlmStatus();
+        if (!alive) return;
+        setInstalledLocalTiers(
+          Array.isArray(status?.tiers) ? status.tiers.filter((tier) => tier.installed) : [],
+        );
+      } catch {
+        /* Local models are optional. */
+      }
+    };
+    void loadFonts();
+    void loadLocalTiers();
+    const onFontsChanged = () => {
+      void loadFonts();
+    };
+    const onLocalChanged = () => {
+      void loadLocalTiers();
+    };
+    window.addEventListener('prism:custom-fonts-changed', onFontsChanged);
+    window.addEventListener('prism:local-llm-changed', onLocalChanged);
+    return () => {
+      alive = false;
+      window.removeEventListener('prism:custom-fonts-changed', onFontsChanged);
+      window.removeEventListener('prism:local-llm-changed', onLocalChanged);
+    };
+  }, [isOpen]);
+
   // Re-seed the draft whenever the page is (re)opened with fresh settings.
   const [lastOpen, setLastOpen] = useState(isOpen);
   if (isOpen && !lastOpen) {
@@ -956,6 +1059,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     });
     setInstallLogs(null);
     setEngineStatus(null);
+    setFontError('');
+    setFontNotice('');
     setSection(initialSection);
     setIsDirty(false);
     setShowUnsaved(false);
@@ -1085,6 +1190,72 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       return { ...withEngine, omniRoute: { ...withEngine.omniRoute, baseUrl: provider.baseUrl } };
     }
     return withEngine;
+  };
+
+  /** Imports a custom .ttf/.otf/.woff2 through the desktop font store. */
+  const handleImportCustomFont = async () => {
+    if (importingFont) return;
+    setImportingFont(true);
+    setFontError('');
+    setFontNotice('');
+    try {
+      const entry = await importCustomFont();
+      if (!entry) {
+        const hasBridge = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+        setFontNotice(hasBridge ? 'Font import was cancelled.' : 'Font import is available in the desktop app.');
+        return;
+      }
+      setCustomFonts((previous) =>
+        previous.some((font) => font.id === entry.id)
+          ? previous.map((font) => (font.id === entry.id ? entry : font))
+          : [...previous, entry],
+      );
+      await loadCustomFontsIntoDocument([entry]);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('prism:custom-fonts-changed'));
+      }
+      setFontNotice(`${entry.family} added.`);
+    } catch (error) {
+      setFontError(String((error as Error)?.message ?? error));
+    } finally {
+      setImportingFont(false);
+    }
+  };
+
+  /** Deletes a custom font and resets selectors still pointing at it. */
+  const handleDeleteCustomFont = async (font: CustomFontEntry) => {
+    setFontError('');
+    setFontNotice('');
+    const ok = await deleteCustomFont(font.id);
+    if (!ok) {
+      setFontError(`Could not delete ${font.family}.`);
+      return;
+    }
+    unloadCustomFontFromDocument(font.id);
+    setCustomFonts((previous) => previous.filter((entry) => entry.id !== font.id));
+    const value = `custom:${font.id}`;
+    const appearance = draft.appearance;
+    const inUse =
+      appearance.uiFont === value || appearance.editorFont === value || appearance.monoFont === value;
+    if (inUse) {
+      setDraft((previous) => {
+        const current = previous.appearance;
+        return {
+          ...previous,
+          appearance: {
+            ...current,
+            ...(current.uiFont === value ? { uiFont: 'theme-default' } : {}),
+            ...(current.editorFont === value ? { editorFont: '' } : {}),
+            ...(current.monoFont === value ? { monoFont: '' } : {}),
+          },
+        };
+      });
+      setIsDirty(true);
+    }
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('prism:custom-fonts-changed'));
+    }
+    setFontNotice(`${font.family} deleted.`);
   };
 
   // OAuth completion / Google AI Studio key connect persists immediately to
@@ -1244,6 +1415,17 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       : 0;
   const glossActive = isGlossTheme(draft.appearance.themeStyle);
   const glossTheme = isLightMode(draft.appearance.themeMode) ? 'light' : 'dark';
+  const uiFontOptions = fontOptionsFor('ui', customFonts);
+  const editorFontOptions = fontOptionsFor('editor', customFonts);
+  const monoFontOptions = fontOptionsFor('mono', customFonts);
+  const colorSchemeValue =
+    draft.appearance.themeMode === 'light'
+      ? 'light'
+      : draft.appearance.darkVariant === 'after-dark'
+        ? 'after-dark'
+        : draft.appearance.darkVariant === 'pure-black'
+          ? 'pure-black'
+          : 'dark';
 
   return (
     <GlisseTheme active={glossActive} theme={glossTheme}>
@@ -1435,19 +1617,21 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                           return;
                         }
                         const current = getApiProvider(draft.omniRoute.provider);
+                        const local = next.id === 'prism-local';
                         patchNested('omniRoute', {
                           ...draft.omniRoute,
                           provider: next.id,
                           baseUrl: next.baseUrl,
-                          model:
-                            !draft.omniRoute.model || draft.omniRoute.model === current?.defaultModel
+                          model: local
+                            ? installedLocalTiers[0]?.id ?? ''
+                            : !draft.omniRoute.model || draft.omniRoute.model === current?.defaultModel
                               ? next.defaultModel
                               : draft.omniRoute.model,
                           // Switching provider clears any key or keychain ref
                           // belonging to the previous provider.
                           apiKey: '',
                           credentialRef: undefined,
-                          authMode: 'api_key',
+                          authMode: local ? 'local' : 'api_key',
                           accountLabel: undefined,
                           oauthProvider: undefined,
                           tokenExpiresAt: undefined,
@@ -1529,13 +1713,56 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                           </p>
                         )}
                     </div>
-                  ) : aiProvider ? (
+                  ) : aiProvider && aiProvider.id !== 'prism-local' ? (
                     <div className="p-3 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-400 leading-relaxed">
                       {aiProvider.name} runs locally — no API key required at{' '}
                       <code className="font-mono text-slate-300">{aiProvider.baseUrl}</code>.
                     </div>
                   ) : null}
 
+                  {aiProvider?.id === 'prism-local' ? (
+                    <div className="space-y-1.5" data-prism-local-model>
+                      <label className="text-xs font-medium text-slate-400" htmlFor="settings-prism-local-model">
+                        Model
+                      </label>
+                      <SelectField
+                        themeStyle={draft.appearance.themeStyle}
+                        ariaLabel="Model"
+                        className="w-full max-w-sm"
+                        disabled={installedLocalTiers.length === 0}
+                        value={
+                          draft.omniRoute.model || installedLocalTiers[0]?.id || ''
+                        }
+                        onChange={(v) =>
+                          patchNested('omniRoute', { ...draft.omniRoute, model: v })
+                        }
+                        options={
+                          installedLocalTiers.length > 0
+                            ? [
+                                ...(draft.omniRoute.model &&
+                                !installedLocalTiers.some((tier) => tier.id === draft.omniRoute.model)
+                                  ? [
+                                      {
+                                        value: draft.omniRoute.model,
+                                        label: `${draft.omniRoute.model} (not installed)`,
+                                      },
+                                    ]
+                                  : []),
+                                ...installedLocalTiers.map((tier) => ({
+                                  value: tier.id,
+                                  label: tier.label || tier.id,
+                                })),
+                              ]
+                            : [{ value: '', label: 'No local model downloaded' }]
+                        }
+                      />
+                      <p className="text-xs text-slate-500 leading-relaxed">
+                        {installedLocalTiers.length > 0
+                          ? 'Runs offline through Prism Local (Qwen 3.5) — no API key or base URL needed.'
+                          : 'No Qwen 3.5 model is downloaded yet. Open the Qwen 3.5 (Optional) tab in Quick setup above to download one.'}
+                      </p>
+                    </div>
+                  ) : (
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                     <div className="space-y-1.5">
                       <label className="text-xs font-medium text-slate-400">API Base URL</label>
@@ -1588,8 +1815,33 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       <p className="text-xs text-amber-500/90 leading-relaxed">
                         Sent exactly as typed.
                       </p>
+                      {draft.omniRoute.provider === 'openrouter' && (
+                        <div className="pt-1.5">
+                          <OpenRouterFreeModels
+                            selected={draft.omniRoute.model}
+                            disabled={isSaving}
+                            onSelect={(modelId) =>
+                              patchNested('omniRoute', { ...draft.omniRoute, model: modelId })
+                            }
+                            loadModels={async () => {
+                              const response = await providerListModels({
+                                provider: 'openrouter',
+                                baseUrl: draft.omniRoute.baseUrl.trim() || null,
+                                apiKey: draft.omniRoute.apiKey.trim() || null,
+                                credentialRef: draft.omniRoute.credentialRef ?? null,
+                                authMode:
+                                  draft.omniRoute.credentialRef && !draft.omniRoute.apiKey.trim()
+                                    ? 'oauth'
+                                    : 'apiKey',
+                              });
+                              return Array.isArray(response?.models) ? response.models : [];
+                            }}
+                          />
+                        </div>
+                      )}
                     </div>
                   </div>
+                  )}
 
                   <div className="pt-2 border-t border-slate-800/60">
                     <Field label="Creativity (temperature)">
@@ -1749,23 +2001,154 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     <div className="settings-field-row flex items-center justify-between gap-4">
                       <div className="min-w-0">
                         <div className="text-[13px] font-medium text-slate-300">Color Scheme</div>
+                        <div className="text-xs text-slate-500 mt-0.5 leading-relaxed">
+                          After Dark is monochrome black &amp; white with your accent only. Pure Black uses a true OLED #000 canvas.
+                        </div>
                       </div>
                       <Segmented
                         themeStyle={draft.appearance.themeStyle}
                         ariaLabel="Color Scheme"
                         options={[
-                          { value: 'dark', label: 'Dark' },
                           { value: 'light', label: 'Light' },
+                          { value: 'dark', label: 'Dark' },
+                          { value: 'after-dark', label: 'After Dark' },
+                          { value: 'pure-black', label: 'Pure Black' },
                         ]}
-                        value={draft.appearance.themeMode}
+                        value={colorSchemeValue}
                         onChange={(v) =>
                           patchNested('appearance', {
                             ...draft.appearance,
-                            themeMode: v as 'dark' | 'light',
+                            themeMode: v === 'light' ? 'light' : 'dark',
+                            darkVariant:
+                              v === 'after-dark' ? 'after-dark' : v === 'pure-black' ? 'pure-black' : 'default',
                           })
                         }
                       />
                     </div>
+                  </div>
+
+                  {/* ---- Typography (bundled + custom fonts) ---- */}
+                  <div className="py-3.5 border-b border-slate-800/60" data-settings-typography>
+                    <div className="settings-typography__head">
+                      <div className="min-w-0">
+                        <div className="text-[13px] font-medium text-slate-300">Typography</div>
+                        <div className="text-xs text-slate-500 mt-0.5 leading-relaxed">
+                          App interface, note editor and code fonts. Add your own .ttf, .otf or .woff2.
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="settings-font-upload"
+                        aria-label="Upload font (.ttf, .otf, .woff2)"
+                        disabled={importingFont}
+                        onClick={() => void handleImportCustomFont()}
+                      >
+                        <Upload size={14} aria-hidden="true" />
+                        <span>{importingFont ? 'Importing…' : 'Upload font (.ttf, .otf, .woff2)'}</span>
+                      </button>
+                    </div>
+                    <div className="settings-typography__grid mt-3">
+                      <FontSelect
+                        id="settings-ui-font"
+                        label="App UI font"
+                        value={draft.appearance.uiFont || 'theme-default'}
+                        onChange={(v) =>
+                          patchNested('appearance', { ...draft.appearance, uiFont: v })
+                        }
+                        bundled={uiFontOptions.bundled}
+                        custom={uiFontOptions.custom}
+                      />
+                      <FontSelect
+                        id="settings-editor-font"
+                        label="Editor / Note font"
+                        value={draft.appearance.editorFont || 'match-ui'}
+                        onChange={(v) =>
+                          patchNested('appearance', {
+                            ...draft.appearance,
+                            editorFont: v === 'match-ui' ? '' : v,
+                          })
+                        }
+                        bundled={editorFontOptions.bundled}
+                        custom={editorFontOptions.custom}
+                      />
+                      <FontSelect
+                        id="settings-mono-font"
+                        label="Code / Monospace font"
+                        value={draft.appearance.monoFont || 'jetbrains-mono'}
+                        onChange={(v) =>
+                          patchNested('appearance', { ...draft.appearance, monoFont: v })
+                        }
+                        bundled={monoFontOptions.bundled}
+                        custom={monoFontOptions.custom}
+                      />
+                    </div>
+                    <div className="settings-font-preview mt-3" aria-label="Font preview" role="group">
+                      <strong
+                        style={{
+                          fontFamily:
+                            resolveFontStack(draft.appearance.uiFont, 'ui', customFonts) ??
+                            'var(--font-heading)',
+                        }}
+                      >
+                        Prism · Notes, connected
+                      </strong>
+                      <p
+                        style={{
+                          fontFamily:
+                            resolveFontStack(draft.appearance.editorFont, 'editor', customFonts) ??
+                            'var(--font-editor, var(--font-sans))',
+                        }}
+                      >
+                        A calm reading rhythm for every note, draft and idea.
+                      </p>
+                      <code
+                        style={{
+                          fontFamily:
+                            resolveFontStack(draft.appearance.monoFont, 'mono', customFonts) ??
+                            'var(--font-mono)',
+                        }}
+                      >
+                        const model = 'qwen3.5-9b';
+                      </code>
+                    </div>
+                    {customFonts.length > 0 && (
+                      <ul className="settings-custom-fonts mt-3" aria-label="Custom fonts">
+                        {customFonts.map((font) => (
+                          <li key={font.id}>
+                            <span
+                              className="settings-custom-fonts__name"
+                              style={{ fontFamily: customFontStack(font.family, 'ui') }}
+                            >
+                              {font.family}
+                            </span>
+                            <small>
+                              {font.format.toUpperCase()} ·{' '}
+                              {Math.max(1, Math.round(font.sizeBytes / 1024))} KB
+                            </small>
+                            <button
+                              type="button"
+                              className="settings-custom-fonts__delete"
+                              aria-label={`Delete ${font.family}`}
+                              title={`Delete ${font.family}`}
+                              onClick={() => void handleDeleteCustomFont(font)}
+                            >
+                              <Trash2 size={13} aria-hidden="true" />
+                              <span>Delete</span>
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    {fontError && (
+                      <p className="settings-font-message is-error" role="alert">
+                        {fontError}
+                      </p>
+                    )}
+                    {fontNotice && (
+                      <p className="settings-font-message" role="status">
+                        {fontNotice}
+                      </p>
+                    )}
                   </div>
 
                   <Field label="Startup view" hint="Layout on launch.">

@@ -24,6 +24,12 @@ export const DEFAULT_SETTINGS: AppSettings = {
   appearance: {
     themeStyle: 'industrial',
     themeMode: 'dark',
+    darkVariant: 'default',
+    // '' / defaults leave the archetype's own fonts untouched. editorFont ''
+    // keeps CodeMirror's mono face while Read mode follows the UI sans.
+    uiFont: 'theme-default',
+    editorFont: '',
+    monoFont: '',
     startupView: 'editor',
     defaultGraphMode: '2d',
     backgroundPattern: 'grid',

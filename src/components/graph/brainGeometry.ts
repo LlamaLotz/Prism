@@ -144,7 +144,7 @@ function fbm3(
 
 export interface BrainScaffoldOptions {
   seed?: number;
-  /** Total cerebral particles across both hemispheres (default 7600). */
+  /** Total cerebral particles across both hemispheres (default 16000). */
   cerebralCount?: number;
   cerebellumPerSide?: number;
   brainstemCount?: number;
@@ -162,6 +162,10 @@ export interface BrainScaffold {
   regions: Uint8Array;
   /** 0 = left hemisphere, 1 = right hemisphere per particle. */
   hemispheres: Uint8Array;
+  /** Sub-pixel micro-dust size factor (0.45..1.05) per particle. */
+  scales: Float32Array;
+  /** Deterministic 0..1 random per particle for organic twinkle/drift. */
+  randoms: Float32Array;
   count: number;
   /** Minimum longitudinal fissure half-width: cortical particles satisfy |x| >= fissureWidth. */
   fissureWidth: number;
@@ -201,7 +205,7 @@ function classifyCortexRegion(ax: number, ay: number, az: number): 0 | 1 | 2 | 3
 
 export function generateBrainScaffold(options: BrainScaffoldOptions = {}): BrainScaffold {
   const seed = (options.seed ?? 0x5eed1a7) | 0;
-  const cerebralCount = Math.max(0, Math.floor(options.cerebralCount ?? 7600));
+  const cerebralCount = Math.max(0, Math.floor(options.cerebralCount ?? 16000));
   const cerebellumPerSide = Math.max(0, Math.floor(options.cerebellumPerSide ?? 430));
   const brainstemCount = Math.max(0, Math.floor(options.brainstemCount ?? 360));
   const medialPerSide = Math.max(0, Math.floor(options.medialPerSide ?? 110));
@@ -212,6 +216,8 @@ export function generateBrainScaffold(options: BrainScaffoldOptions = {}): Brain
   const folding = new Float32Array(total);
   const regions = new Uint8Array(total);
   const hemispheres = new Uint8Array(total);
+  const scales = new Float32Array(total);
+  const randoms = new Float32Array(total);
   let cursor = 0;
 
   const write = (
@@ -234,6 +240,10 @@ export function generateBrainScaffold(options: BrainScaffoldOptions = {}): Brain
     folding[cursor] = clamp(fold, 0, 1);
     regions[cursor] = region;
     hemispheres[cursor] = hemisphere;
+    // Micro-dust scale: sub-pixel 0.45..1.05, driven into 1.5px..4.2px screen
+    // dots by the cortex shader. `randoms` drives twinkle/drift phase.
+    scales[cursor] = 0.45 + hash01(cursor, 1301) * 0.6;
+    randoms[cursor] = hash01(cursor, 1307);
     cursor += 1;
   };
 
@@ -485,6 +495,8 @@ export function generateBrainScaffold(options: BrainScaffoldOptions = {}): Brain
     folding,
     regions,
     hemispheres,
+    scales,
+    randoms,
     count: cursor,
     fissureWidth: FISSURE_HALF,
     bounds: { minX, maxX, minY, maxY, minZ, maxZ },
@@ -497,6 +509,76 @@ let defaultScaffold: BrainScaffold | null = null;
 export function getDefaultBrainScaffold(): BrainScaffold {
   if (!defaultScaffold) defaultScaffold = generateBrainScaffold();
   return defaultScaffold;
+}
+
+/**
+ * Ultra-faint neural web threads between nearby cortical dust particles.
+ *
+ * Deterministically samples up to `sampleLimit` cortical particles and links
+ * each to its nearest sampled neighbour within `maxDistSq`, returning xyz
+ * line-segment endpoints (two vertices per thread) for a `LineSegments`
+ * `LineBasicMaterial`. O(sampleLimit²) with a default cap of 1200 points.
+ */
+export function buildCortexWebThreads(
+  scaffold: BrainScaffold,
+  sampleLimit = 1200,
+  maxDistSq = 0.012,
+): Float32Array {
+  if (!scaffold || scaffold.count < 2 || sampleLimit < 2) return new Float32Array(0);
+  const cortical: number[] = [];
+  for (let i = 0; i < scaffold.count; i += 1) {
+    if (scaffold.regions[i] < CORTICAL_REGIONS.length) cortical.push(i);
+  }
+  if (cortical.length < 2) return new Float32Array(0);
+
+  const limit = Math.max(2, Math.floor(sampleLimit));
+  const sampleCount = Math.min(limit, cortical.length);
+  const stride = cortical.length / sampleCount;
+  const samplePos = new Float32Array(sampleCount * 3);
+  const src = scaffold.positions;
+  for (let k = 0; k < sampleCount; k += 1) {
+    const pick = cortical[Math.min(cortical.length - 1, Math.floor((k + 0.5) * stride))];
+    samplePos[k * 3] = src[pick * 3];
+    samplePos[k * 3 + 1] = src[pick * 3 + 1];
+    samplePos[k * 3 + 2] = src[pick * 3 + 2];
+  }
+
+  const maxD2 = Math.max(1e-6, maxDistSq);
+  const segments: number[] = [];
+  const seen = new Set<number>();
+  for (let a = 0; a < sampleCount; a += 1) {
+    const ax = samplePos[a * 3];
+    const ay = samplePos[a * 3 + 1];
+    const az = samplePos[a * 3 + 2];
+    let best = -1;
+    let bestD2 = maxD2;
+    for (let b = 0; b < sampleCount; b += 1) {
+      if (b === a) continue;
+      const dx = samplePos[b * 3] - ax;
+      const dy = samplePos[b * 3 + 1] - ay;
+      const dz = samplePos[b * 3 + 2] - az;
+      const d2 = dx * dx + dy * dy + dz * dz;
+      if (d2 < bestD2) {
+        bestD2 = d2;
+        best = b;
+      }
+    }
+    if (best < 0) continue;
+    const lo = Math.min(a, best);
+    const hi = Math.max(a, best);
+    const key = lo * sampleCount + hi;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    segments.push(
+      ax,
+      ay,
+      az,
+      samplePos[best * 3],
+      samplePos[best * 3 + 1],
+      samplePos[best * 3 + 2],
+    );
+  }
+  return Float32Array.from(segments);
 }
 
 // ---------------------------------------------------------------------------
@@ -548,8 +630,10 @@ export interface BrainNotePlacement {
   ids: string[];
   /** xyz per note. */
   positions: Float32Array;
-  /** Linear rgb (0..1) per note. */
+  /** Linear rgb (0..1) sRGB base color per note/hub. */
   colors: Float32Array;
+  /** HDR intensity boost per node (notes ~1.45, folder/topic hubs 1.75-1.85). */
+  hdr: Float32Array;
   /** Base point size (CSS px at reference camera distance) per note. */
   sizes: Float32Array;
   /** Deterministic breathing phase (radians) per note. */
@@ -691,6 +775,7 @@ export function placeNotesInBrain(
     ids: [],
     positions: new Float32Array(0),
     colors: new Float32Array(0),
+    hdr: new Float32Array(0),
     sizes: new Float32Array(0),
     phases: new Float32Array(0),
     regions: new Uint8Array(0),
@@ -840,6 +925,7 @@ export function placeNotesInBrain(
 
   const positions = new Float32Array(count * 3);
   const colors = new Float32Array(count * 3);
+  const hdr = new Float32Array(count);
   const sizes = new Float32Array(count);
   const phases = new Float32Array(count);
   const regions = new Uint8Array(count);
@@ -901,25 +987,37 @@ export function placeNotesInBrain(
     let cr = domainColors[dIdx * 3];
     let cg = domainColors[dIdx * 3 + 1];
     let cb = domainColors[dIdx * 3 + 2];
+    // Real vault nodes are the ONLY vivid, HDR-bright elements in the brain:
+    // notes carry their domain/accent hue, folder hubs glow violet/indigo and
+    // topic hubs glow emerald/cyan (the shader applies the HDR boost + bloom).
+    let boost = 1.45;
     if (kind === 'folder') {
-      // Harmonize the folder hub toward the graph's folder violet.
-      cr = lerp(cr, 0.655, 0.45);
-      cg = lerp(cg, 0.545, 0.45);
-      cb = lerp(cb, 0.98, 0.45);
+      const violet =
+        hash01(hashString(ids[i] || String(node.title ?? 'folder')), 17) >= 0.5;
+      const [fr, fg, fb] = hexToRgb01(violet ? '#a855f7' : '#8b5cf6');
+      cr = fr;
+      cg = fg;
+      cb = fb;
+      boost = 1.85;
     } else if (kind === 'topic') {
-      // Harmonize topic hubs toward the graph's teal.
-      cr = lerp(cr, 0.176, 0.5);
-      cg = lerp(cg, 0.831, 0.5);
-      cb = lerp(cb, 0.749, 0.5);
+      const cyan =
+        hash01(hashString(ids[i] || String(node.tag ?? node.title ?? 'topic')), 23) >= 0.5;
+      const [tr, tg, tb] = hexToRgb01(cyan ? '#00e5ff' : '#2dd4bf');
+      cr = tr;
+      cg = tg;
+      cb = tb;
+      boost = 1.75;
     }
     if (node.exists === false) {
       cr *= 0.62;
       cg *= 0.62;
       cb *= 0.62;
+      boost *= 0.62;
     }
     colors[i * 3] = clamp(cr, 0, 1);
     colors[i * 3 + 1] = clamp(cg, 0, 1);
     colors[i * 3 + 2] = clamp(cb, 0, 1);
+    hdr[i] = boost;
 
     const weight =
       kind === 'folder'
@@ -934,11 +1032,88 @@ export function placeNotesInBrain(
     domains[i] = dIdx;
   }
 
+  // ── Hub anchoring ─────────────────────────────────────────────────────────
+  // Folder hubs sit at their cortical cluster centroid; topic hubs sit beside
+  // the notes they tag. Both stay inside the brain envelope and on their
+  // assigned hemisphere side of the longitudinal fissure.
+  const centroidByDomain = new Map<number, { x: number; y: number; z: number; n: number }>();
+  for (let i = 0; i < count; i += 1) {
+    if (kinds[i] !== 'note') continue;
+    const d = domains[i];
+    const acc = centroidByDomain.get(d);
+    if (acc) {
+      acc.x += positions[i * 3];
+      acc.y += positions[i * 3 + 1];
+      acc.z += positions[i * 3 + 2];
+      acc.n += 1;
+    } else {
+      centroidByDomain.set(d, {
+        x: positions[i * 3],
+        y: positions[i * 3 + 1],
+        z: positions[i * 3 + 2],
+        n: 1,
+      });
+    }
+  }
+  const topicCentroids = new Map<number, { x: number; y: number; z: number; n: number }>();
+  for (let l = 0; l < linkList.length; l += 1) {
+    const link = linkList[l];
+    if (!link) continue;
+    const a = resolveIndex(link.source);
+    const b = resolveIndex(link.target);
+    if (a < 0 || b < 0 || a === b) continue;
+    const topicIdx = kinds[a] === 'topic' ? a : kinds[b] === 'topic' ? b : -1;
+    if (topicIdx < 0) continue;
+    const noteIdx = topicIdx === a ? b : a;
+    if (kinds[noteIdx] === 'topic' || kinds[noteIdx] === 'folder') continue;
+    const acc = topicCentroids.get(topicIdx);
+    if (acc) {
+      acc.x += positions[noteIdx * 3];
+      acc.y += positions[noteIdx * 3 + 1];
+      acc.z += positions[noteIdx * 3 + 2];
+      acc.n += 1;
+    } else {
+      topicCentroids.set(topicIdx, {
+        x: positions[noteIdx * 3],
+        y: positions[noteIdx * 3 + 1],
+        z: positions[noteIdx * 3 + 2],
+        n: 1,
+      });
+    }
+  }
+  const clampHub = (i: number, centroid: { x: number; y: number; z: number; n: number }) => {
+    if (!centroid || centroid.n <= 0) return;
+    const minEdge = scaffold.fissureWidth * 0.85;
+    let x = centroid.x / centroid.n + (hash01(i, 811) - 0.5) * 0.032;
+    let y = centroid.y / centroid.n + (hash01(i, 823) - 0.5) * 0.032;
+    let z = centroid.z / centroid.n + (hash01(i, 827) - 0.5) * 0.032;
+    // Stay on the centroid's side of the longitudinal fissure, never inside it.
+    if (Math.abs(x) < minEdge) x = (x < 0 ? -1 : 1) * minEdge;
+    x = clamp(x, -1.12, 1.12);
+    y = clamp(y, -1.36, 0.98);
+    z = clamp(z, -1.28, 1.28);
+    positions[i * 3] = x;
+    positions[i * 3 + 1] = y;
+    positions[i * 3 + 2] = z;
+  };
+  for (let i = 0; i < count; i += 1) {
+    const kind = kinds[i];
+    if (kind === 'folder') {
+      const acc = centroidByDomain.get(domains[i]);
+      if (acc) clampHub(i, acc);
+    } else if (kind === 'topic') {
+      const linked = topicCentroids.get(i);
+      const acc = linked ?? centroidByDomain.get(domains[i]);
+      if (acc) clampHub(i, acc);
+    }
+  }
+
   return {
     count,
     ids,
     positions,
     colors,
+    hdr,
     sizes,
     phases,
     regions,

@@ -30,8 +30,22 @@ for (const viewport of [
     const overlay = page.locator('.settings-page-overlay');
     await overlay.getByRole('button', { name: 'Appearance', exact: true }).click();
     await overlay.getByRole('button', { name: /Liquid Gloss/ }).click();
-    // Let Glisse's selection spring settle before measuring the thumb.
-    await page.waitForTimeout(500);
+    // Wait for Glisse's selection spring to settle (a fixed timeout flakes
+    // under parallel load) by polling until every thumb sits inside its
+    // selected tab before measuring the geometry.
+    await expect.poll(
+      () =>
+        overlay.locator('.settings-segmented').evaluateAll((nodes) =>
+          nodes.every((group) => {
+            const thumb = group.querySelector<HTMLElement>('.lg-segmented-thumb')?.getBoundingClientRect();
+            const selected = group.querySelector<HTMLElement>('.lg-tab[data-selected]')?.getBoundingClientRect();
+            if (!thumb || !selected) return true;
+            return thumb.left >= selected.left && thumb.right <= selected.right;
+          }),
+        ),
+      { timeout: 10000, intervals: [100, 150, 200, 300] },
+    ).toBe(true);
+    await page.waitForTimeout(120);
 
     await overlay.locator('.settings-field-row').filter({ hasText: 'Gloss effects' }).screenshot({
       path: `output/playwright/settings-gloss-effects-${viewport.width}.png`,

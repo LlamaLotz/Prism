@@ -491,9 +491,9 @@ test.describe('Living 3D Brain particle graph', () => {
     expect(result.smallBase).toBeLessThanOrEqual(11);
     expect(result.largeBase).toBeGreaterThanOrEqual(1.6);
 
-    // 2. Scaffold anatomy
-    expect(result.scaffold.count).toBeGreaterThanOrEqual(7500);
-    expect(result.scaffold.count).toBeLessThanOrEqual(10000);
+    // 2. Scaffold anatomy (bioluminescent dust cloud: ~16k cortical particles)
+    expect(result.scaffold.count).toBeGreaterThanOrEqual(16000);
+    expect(result.scaffold.count).toBeLessThanOrEqual(20000);
     expect(result.scaffold.finite).toBe(true);
     expect(result.scaffold.corticalMinAbsX).toBeGreaterThanOrEqual(result.scaffold.fissureWidth - 1e-5);
     expect(result.scaffold.leftCortex).toBeGreaterThan(2000);
