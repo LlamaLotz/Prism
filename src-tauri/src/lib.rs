@@ -1543,6 +1543,8 @@ async fn run_builtin_extractor_async(
             value,
             method: yt_method,
             saved_revision: None,
+            ocr_mode: knowledge::documents::OcrMode::Adaptive,
+            video_visual_analysis: knowledge::documents::VideoVisualMode::Ocr,
         },
     )
     .await?;
@@ -1596,6 +1598,7 @@ pub(crate) fn run_python_extractor(
     ingest_type: &str,
     values: &[String],
     yt_method: &str,
+    ocr_mode: &str,
     job: &knowledge::jobs::JobContext,
     files_from: Option<&Path>,
 ) -> Result<PythonRun, String> {
@@ -1660,6 +1663,8 @@ pub(crate) fn run_python_extractor(
     cmd.arg(clean_script_path);
     cmd.arg("--vault");
     cmd.arg(vault_path);
+    cmd.arg("--ocr");
+    cmd.arg(ocr_mode);
     cmd.arg("--yt_method");
     cmd.arg(yt_method);
 
@@ -1764,6 +1769,222 @@ pub(crate) fn run_python_extractor(
     })
 }
 
+pub(crate) struct ExtractionRun {
+    pub success: bool,
+    pub stderr_tail: String,
+}
+
+pub(crate) struct ExtractionEngineRequest<'a> {
+    pub vault_path: &'a str,
+    pub kind: &'a str,
+    /// Source values for the native Rust worker (`path|ocr-mode` allowed).
+    pub native_values: &'a [String],
+    /// Source values for Python authorization/arguments when no manifest is used.
+    pub authorization_values: &'a [String],
+    pub manifest: Option<&'a Path>,
+    pub yt_method: &'a str,
+    pub ocr_mode: knowledge::documents::OcrMode,
+    pub video_visual_analysis: knowledge::documents::VideoVisualMode,
+    pub authorization: serde_json::Value,
+    pub vision_config: Option<String>,
+}
+
+fn looks_vision_capable(model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    [
+        "gemini", "gemma-4", "gemma4", "gpt-4o", "gpt-4.1", "gpt-5", "claude", "qwen3-vl",
+        "qwen3.5", "qwen2.5-vl", "llava", "pixtral", "vision", "-vl",
+    ]
+    .iter()
+    .any(|needle| model.contains(needle))
+}
+
+fn provider_supports_vision(profile: &knowledge::models::ConfiguredModel) -> bool {
+    profile
+        .capabilities
+        .iter()
+        .any(|capability| {
+            matches!(
+                capability.to_ascii_lowercase().as_str(),
+                "vision" | "image" | "multimodal" | "vlm"
+            )
+        })
+        || looks_vision_capable(&profile.config.model)
+}
+
+fn is_local_provider_url(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_owned))
+        .is_some_and(|host| matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1"))
+}
+
+/// Resolves an optional vision-capable provider for `ocr_and_vision` video
+/// analysis. Prefers a running local Qwen 3.5 4B server with the vision
+/// projector; cloud providers are skipped under Strict Local privacy.
+pub(crate) fn resolve_vision_config(
+    app: &tauri::AppHandle,
+    video_visual: knowledge::documents::VideoVisualMode,
+) -> Option<String> {
+    if !video_visual.wants_vision() {
+        return None;
+    }
+    if let Ok(status) = crate::local_llm::local_llm_status(app.clone()) {
+        if status.mmproj_installed && status.running {
+            if let Some(endpoint) = status.endpoint_url {
+                return Some(
+                    serde_json::json!({
+                        "provider": "openai-compatible",
+                        "baseUrl": endpoint,
+                        "model": crate::local_llm::MODEL_ID,
+                        "apiKey": ""
+                    })
+                    .to_string(),
+                );
+            }
+        }
+    }
+    let cfg = config::load_runtime_config(app)?;
+    if cfg.models.privacy == knowledge::models::PrivacyMode::StrictLocal {
+        return None;
+    }
+    let mut candidates: Vec<&config::OmniRouteConfig> = cfg
+        .models
+        .providers
+        .iter()
+        .filter(|profile| {
+            profile.capabilities.iter().any(|capability| capability == "generation")
+                && provider_supports_vision(profile)
+        })
+        .map(|profile| &profile.config)
+        .collect();
+    if looks_vision_capable(&cfg.omni_route.model) {
+        candidates.push(&cfg.omni_route);
+    }
+    for route in candidates {
+        let provider = route.provider.trim();
+        let base_url = route.base_url.trim();
+        let model = route.model.trim();
+        if base_url.is_empty() || model.is_empty() {
+            continue;
+        }
+        let Ok(key) = tauri::async_runtime::block_on(config::provider_key_async(route)) else {
+            continue;
+        };
+        if key.is_empty()
+            && !is_local_provider_url(base_url)
+            && !matches!(provider, "ollama" | "lmstudio" | "llamacpp")
+        {
+            continue;
+        }
+        return Some(
+            serde_json::json!({
+                "provider": provider,
+                "baseUrl": base_url,
+                "model": model,
+                "apiKey": key
+            })
+            .to_string(),
+        );
+    }
+    None
+}
+
+/// Shared ingestion engine router used by single and batch imports.
+/// Prefers the Rust worker when configured, then falls back once to Python.
+pub(crate) fn run_extraction_engine(
+    app: &tauri::AppHandle,
+    window: &tauri::Window,
+    request: ExtractionEngineRequest<'_>,
+    job: &knowledge::jobs::JobContext,
+) -> Result<ExtractionRun, String> {
+    #[cfg(feature = "ingest-rust")]
+    if config::load_runtime_config(app)
+        .unwrap_or_default()
+        .ingestion_engine
+        == config::IngestionEngine::Rust
+    {
+        knowledge::models::authorize(
+            app,
+            "Document extractor subprocess",
+            "EXTRACT",
+            &request.authorization.to_string(),
+            false,
+            false,
+        )?;
+        let vision_config = if request.video_visual_analysis.wants_vision() {
+            request
+                .vision_config
+                .clone()
+                .or_else(|| resolve_vision_config(app, request.video_visual_analysis))
+        } else {
+            None
+        };
+        let result = native_ingest::run(
+            app,
+            window,
+            request.vault_path,
+            native_ingest::RunSpec {
+                kind: request.kind,
+                values: request.native_values,
+                method: request.yt_method,
+                ocr_mode: request.ocr_mode.canonical(),
+                video_visual: request.video_visual_analysis.canonical(),
+                vision_config: vision_config.as_deref(),
+            },
+            || {
+                job.check()?;
+                if config::load_runtime_config(app)
+                    .unwrap_or_default()
+                    .models
+                    .privacy
+                    == knowledge::models::PrivacyMode::StrictLocal
+                {
+                    return Err("Extraction cancelled".into());
+                }
+                Ok(())
+            },
+        );
+        match result {
+            Ok(_) => {
+                return Ok(ExtractionRun {
+                    success: true,
+                    stderr_tail: String::new(),
+                })
+            }
+            Err(error) if error == "Extraction cancelled" || job.check().is_err() => {
+                return Err(error)
+            }
+            Err(error) if error.starts_with("FALLBACK_ATTEMPTED:") => return Err(error),
+            Err(error) => {
+                let _ = window.emit(
+                    "ingestion-progress",
+                    format!(
+                        "[Prism] Rust engine failed ({error}); retrying once with Python."
+                    ),
+                );
+            }
+        }
+    }
+    #[cfg(not(feature = "ingest-rust"))]
+    let _ = request.native_values;
+    let run = run_python_extractor(
+        app,
+        window,
+        request.vault_path,
+        request.kind,
+        request.authorization_values,
+        request.yt_method,
+        request.ocr_mode.canonical(),
+        job,
+        request.manifest,
+    )?;
+    Ok(ExtractionRun {
+        success: run.success,
+        stderr_tail: run.stderr_tail,
+    })
+}
+
 async fn extract_to_stage_async(
     app: tauri::AppHandle,
     window: Window,
@@ -1771,9 +1992,15 @@ async fn extract_to_stage_async(
     ingest_type: String,
     value: String,
     yt_method: String,
+    ocr_mode: knowledge::documents::OcrMode,
+    video_visual_analysis: knowledge::documents::VideoVisualMode,
 ) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let key = knowledge::blocks::hash(&format!("{ingest_type}:{value}:{yt_method}"));
+        let key = knowledge::blocks::hash(&format!(
+            "{ingest_type}:{value}:{yt_method}:{}:{}",
+            ocr_mode.canonical(),
+            video_visual_analysis.canonical()
+        ));
         knowledge::jobs::run(
             &app,
             "EXTRACT",
@@ -1788,7 +2015,9 @@ async fn extract_to_stage_async(
                 knowledge::validate_path(&app, Path::new(&vault_path))?;
                 let source_path = value
                     .rsplit_once('|')
-                    .filter(|(_, s)| ["A", "O", "N"].contains(s))
+                    .filter(|(_, suffix)| {
+                        knowledge::documents::OcrMode::parse(suffix).is_some()
+                    })
                     .map(|(p, _)| p)
                     .unwrap_or(&value);
                 let source_hash = if ingest_type == "file" {
@@ -1799,72 +2028,23 @@ async fn extract_to_stage_async(
                 let authorization =
                     serde_json::json!({"source":value,"revision":source_hash,"method":yt_method})
                         .to_string();
-                // Production runtime switch (Python default). The `ingest-rust` feature
-                // only controls whether the native worker is compiled in; the persisted
-                // `ingestionEngine` setting controls which path runs. Rust failures fall
-                // through once to Python; cancellation never falls back.
-                #[cfg(feature = "ingest-rust")]
-                if config::load_runtime_config(&app)
-                    .unwrap_or_default()
-                    .ingestion_engine
-                    == config::IngestionEngine::Rust
-                {
-                    knowledge::models::authorize(
-                        &app,
-                        "Document extractor subprocess",
-                        "EXTRACT",
-                        &authorization,
-                        false,
-                        false,
-                    )?;
-                    match native_ingest::run(
-                        &app,
-                        &window,
-                        &vault_path,
-                        &ingest_type,
-                        &value,
-                        &yt_method,
-                        || {
-                            job.check().map_err(|e| e.to_string())?;
-                            if config::load_runtime_config(&app)
-                                .unwrap_or_default()
-                                .models
-                                .privacy
-                                == knowledge::models::PrivacyMode::StrictLocal
-                            {
-                                return Err("Extraction cancelled".into());
-                            }
-                            Ok(())
-                        },
-                    ) {
-                        Ok(ok) => return Ok(ok),
-                        Err(e) if e == "Extraction cancelled" || job.check().is_err() => {
-                            return Err(e)
-                        }
-                        Err(e) if e.starts_with("FALLBACK_ATTEMPTED:") => return Err(e),
-                        Err(e) => {
-                            let _ = window.emit(
-                                "ingestion-progress",
-                                format!(
-                                    "[Prism] Rust engine failed ({e}); retrying once with Python."
-                                ),
-                            );
-                        }
-                    }
-                }
-
-                #[cfg(not(feature = "ingest-rust"))]
-                let _ = &authorization;
-
-                let run = run_python_extractor(
+                let run = run_extraction_engine(
                     &app,
                     &window,
-                    &vault_path,
-                    &ingest_type,
-                    std::slice::from_ref(&value),
-                    &yt_method,
+                    ExtractionEngineRequest {
+                        vault_path: &vault_path,
+                        kind: &ingest_type,
+                        native_values: std::slice::from_ref(&value),
+                        authorization_values: std::slice::from_ref(&value),
+                        manifest: None,
+                        yt_method: &yt_method,
+                        ocr_mode,
+                        video_visual_analysis,
+                        authorization: serde_json::from_str(&authorization)
+                            .map_err(|e| e.to_string())?,
+                        vision_config: None,
+                    },
                     job,
-                    None,
                 )?;
                 let detail = if run.stderr_tail.trim().is_empty() {
                     String::new()
@@ -2644,6 +2824,9 @@ pub fn run() {
             study::study_generate,
             study::study_chat,
             study::exports::study_export,
+            study::podcast_tts::get_podcast_tts_status,
+            study::podcast_tts::study_preview_voice,
+            study::podcast_tts::study_generate_podcast_audio,
             knowledge::knowledge_snapshot,
             knowledge::get_knowledge_blocks,
             knowledge::search::search_knowledge,

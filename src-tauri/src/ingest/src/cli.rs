@@ -1,6 +1,6 @@
 use clap::{Parser, ValueEnum};
 use std::path::PathBuf;
-#[derive(Debug, Clone, Copy, ValueEnum, PartialEq)]
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
 pub enum Ocr {
     Adaptive,
     On,
@@ -22,6 +22,40 @@ impl Ocr {
             Self::Off => "off",
         }
     }
+    pub fn canonical(self) -> &'static str {
+        self.name()
+    }
+}
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum VideoVisual {
+    Off,
+    #[value(name = "ocr")]
+    Ocr,
+    #[value(name = "ocr_and_vision", alias = "ocr-and-vision")]
+    OcrAndVision,
+}
+impl VideoVisual {
+    pub fn parse(s: &str) -> crate::Result<Self> {
+        match s.to_ascii_lowercase().replace('-', "_").as_str() {
+            "off" | "none" | "disabled" => Ok(Self::Off),
+            "ocr" => Ok(Self::Ocr),
+            "ocr_and_vision" | "ocr_vision" | "vision" => Ok(Self::OcrAndVision),
+            _ => Err(crate::Error::new("input", "Invalid video visual analysis mode")),
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Ocr => "ocr",
+            Self::OcrAndVision => "ocr_and_vision",
+        }
+    }
+    pub fn enabled(self) -> bool {
+        self != Self::Off
+    }
+    pub fn wants_vision(self) -> bool {
+        self == Self::OcrAndVision
+    }
 }
 #[derive(Debug, Parser)]
 #[command(
@@ -40,6 +74,8 @@ pub struct Args {
     pub yt_method: String,
     #[arg(long, value_enum, default_value = "adaptive")]
     pub ocr: Ocr,
+    #[arg(long = "video-visual", value_enum, default_value = "ocr")]
+    pub video_visual: VideoVisual,
     #[arg(long)]
     pub follow_links: bool,
     #[arg(long, default_value_t = 10)]

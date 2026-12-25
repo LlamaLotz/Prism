@@ -1,6 +1,7 @@
 //! Local study library. Collections refer to vault identities, never copied vault files.
 pub mod artifacts;
 pub mod exports;
+pub mod podcast_tts;
 mod library;
 mod web;
 use crate::knowledge::{self, operations, Scope};

@@ -23,6 +23,8 @@ fn extract_one(
     source: &str,
     ocr: prism_ingest::cli::Ocr,
     method: &str,
+    video_visual: prism_ingest::cli::VideoVisual,
+    vision_config: Option<String>,
     follow_links: bool,
     max_pages: usize,
     scratch: &std::path::Path,
@@ -35,7 +37,14 @@ fn extract_one(
         let result = if follow_links && task_source.starts_with("http") {
             prism_ingest::web::crawl(&task_source, max_pages)
         } else {
-            prism_ingest::extract(&task_source, ocr, &task_method, &task_scratch)
+            prism_ingest::extract_with(
+                &task_source,
+                ocr,
+                &task_method,
+                &task_scratch,
+                video_visual,
+                vision_config.as_deref(),
+            )
         };
         let _ = tx.send(result);
     });
@@ -100,6 +109,8 @@ fn run(args: Args) -> Result<()> {
             source,
             *ocr,
             &args.yt_method,
+            args.video_visual,
+            std::env::var("PRISM_VISION_CONFIG").ok(),
             args.follow_links,
             args.max_pages,
             scratch.path(),

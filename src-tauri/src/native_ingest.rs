@@ -28,13 +28,47 @@ pub fn executable(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
     }
     None
 }
+pub struct RunSpec<'a> {
+    pub kind: &'a str,
+    pub values: &'a [String],
+    pub method: &'a str,
+    pub ocr_mode: &'a str,
+    pub video_visual: &'a str,
+    pub vision_config: Option<&'a str>,
+}
+
+fn onnxruntime_library(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
+    let name = if cfg!(target_os = "windows") {
+        "onnxruntime.dll"
+    } else if cfg!(target_os = "macos") {
+        "libonnxruntime.dylib"
+    } else {
+        "libonnxruntime.so"
+    };
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            candidates.push(parent.join("onnxruntime").join(name));
+            candidates.push(parent.join(name));
+        }
+    }
+    if let Ok(resource_dir) = app.path().resource_dir() {
+        candidates.push(resource_dir.join("onnxruntime").join(name));
+        candidates.push(resource_dir.join("onnxruntime").join("onnxruntime").join(name));
+        candidates.push(resource_dir.join(name));
+    }
+    candidates.push(super::resolve_resource_file(
+        app,
+        &format!("onnxruntime/{name}"),
+    ));
+    candidates.into_iter().find(|path| path.is_file())
+}
+
 pub fn run(
     app: &tauri::AppHandle,
     window: &tauri::Window,
     vault: &str,
-    kind: &str,
-    value: &str,
-    method: &str,
+    spec: RunSpec<'_>,
     check: impl Fn() -> Result<(), String>,
 ) -> Result<String, String> {
     check()?;
@@ -49,16 +83,32 @@ pub fn run(
     command
         .env("PRISM_INGEST_WORK", work.path())
         .env("PRISM_INGEST_DATA", Path::new(vault).join("diagnostics"))
-        .env("PRISM_INGEST_SUPERVISED", "1");
+        .env("PRISM_INGEST_SUPERVISED", "1")
+        .env("PRISM_INGEST_VIDEO_VISUAL", spec.video_visual);
+    if let Ok(cache) = app.path().app_cache_dir() {
+        command.env("PRISM_APP_CACHE", cache);
+    }
+    if let Some(runtime) = onnxruntime_library(app) {
+        command.env("PRISM_ONNXRUNTIME_DLL", runtime);
+    }
+    if let Some(config) = spec.vision_config {
+        command.env("PRISM_VISION_CONFIG", config);
+    }
     command.args([
         "--supervised",
         "--vault",
         vault,
+        "--ocr",
+        spec.ocr_mode,
+        "--video-visual",
+        spec.video_visual,
         "--yt_method",
-        method,
-        if kind == "url" { "--urls" } else { "--files" },
-        value,
+        spec.method,
+        if spec.kind == "url" { "--urls" } else { "--files" },
     ]);
+    for value in spec.values {
+        command.arg(value);
+    }
     let script = super::resolve_resource_file(app, "Extractor Final/master_extractor.py");
     if script.is_file() {
         command.arg("--python-script").arg(script);
@@ -115,6 +165,7 @@ pub fn run(
     let mut groups = HashSet::<i32>::new();
     let mut publication_guard = None;
     let mut fallback_attempted = false;
+    let mut completed_sources = 0usize;
     let result = (|| {
         writeln!(stdin, "{{\"start\":true}}").map_err(|e| e.to_string())?;
         loop {
@@ -151,6 +202,7 @@ pub fn run(
                         }
                         "result" => {
                             publication_guard.take();
+                            completed_sources += 1;
                             let _ = window.emit("ingestion-progress", message);
                         }
                         "python_required" => {
@@ -160,7 +212,7 @@ pub fn run(
                                 app,
                                 "Python extraction fallback",
                                 "EXTRACT",
-                                &serde_json::json!({"source":value,"method":method}).to_string(),
+                                &serde_json::json!({"source":spec.values,"method":spec.method}).to_string(),
                                 false,
                                 false,
                             )?;
@@ -193,6 +245,10 @@ pub fn run(
                     let status = child.wait().map_err(|e| e.to_string())?;
                     return if status.success() {
                         Ok("Extraction completed successfully.".into())
+                    } else if completed_sources > 0 {
+                        Ok(format!(
+                            "Extraction completed with partial failures; {completed_sources} source(s) published."
+                        ))
                     } else {
                         Err("Extraction failed. Check logs for details.".into())
                     };

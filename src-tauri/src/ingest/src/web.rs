@@ -452,6 +452,7 @@ fn page(
                 source: url.into(),
                 engine: "Prism Web".into(),
                 kind: "web".into(),
+                warnings: vec![],
             },
             links,
         ));
@@ -473,6 +474,7 @@ fn page(
             source: url.into(),
             engine: "Prism Web".into(),
             kind: "web".into(),
+            warnings: vec![],
         },
         links,
     ))
@@ -588,5 +590,6 @@ pub fn crawl(source: &str, max: usize) -> Result<Extraction> {
         engine: "Prism Web".into(),
         kind: "crawl".into(),
         body: sections.join("\n\n---\n\n"),
+        warnings: vec![],
     })
 }

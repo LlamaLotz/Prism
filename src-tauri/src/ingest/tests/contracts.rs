@@ -39,6 +39,39 @@ fn ocr_precedence() {
     );
 }
 #[test]
+fn video_visual_mode_parsing_and_cli_default() {
+    use prism_ingest::cli::VideoVisual;
+    assert_eq!(VideoVisual::parse("off").unwrap(), VideoVisual::Off);
+    assert_eq!(VideoVisual::parse("ocr").unwrap(), VideoVisual::Ocr);
+    assert_eq!(
+        VideoVisual::parse("ocr_and_vision").unwrap(),
+        VideoVisual::OcrAndVision
+    );
+    assert_eq!(
+        VideoVisual::parse("ocr-and-vision").unwrap(),
+        VideoVisual::OcrAndVision
+    );
+    assert!(VideoVisual::parse("bogus").is_err());
+    let args = Args::parse_from(["prism-ingest", "--files", "clip.mp4"]);
+    assert_eq!(args.video_visual, VideoVisual::Ocr);
+    let off = Args::parse_from([
+        "prism-ingest",
+        "--video-visual",
+        "off",
+        "--files",
+        "clip.mp4",
+    ]);
+    assert_eq!(off.video_visual, VideoVisual::Off);
+    let vision = Args::parse_from([
+        "prism-ingest",
+        "--video-visual",
+        "ocr_and_vision",
+        "--files",
+        "clip.mp4",
+    ]);
+    assert_eq!(vision.video_visual, VideoVisual::OcrAndVision);
+}
+#[test]
 fn pdf_boundaries() {
     assert_eq!(pdf::chunks(0), vec![]);
     assert_eq!(pdf::chunks(100), vec![(0, 100)]);
@@ -110,6 +143,7 @@ fn atomic_replace_and_sidecar() {
         engine: "yt-dlp Native".into(),
         source: "https://youtu.be/test".into(),
         kind: "youtube".into(),
+        warnings: vec![],
     };
     output::stage(&e, &stage).unwrap();
     output::publish(&stage, &vault).unwrap();
@@ -242,7 +276,7 @@ fn structured_office_boundaries_and_document_sidecar() {
     let sheets=prism_ingest::docs::extract_fragments(&fixture("sheets.xlsx")).unwrap();
     assert!(sheets.iter().all(|f|f.location.as_ref().unwrap().sheet.is_some()));
     let temp=tempfile::tempdir().unwrap();
-    let extracted=prism_ingest::Extraction{title:"Original".into(),stem:"Original".into(),source:fixture("ordered.pptx").to_string_lossy().into(),engine:"fixture".into(),kind:"document".into(),body:slides.iter().map(|f|f.markdown.as_str()).collect::<Vec<_>>().join("\n\n"),fragments:slides};
+    let extracted=prism_ingest::Extraction{title:"Original".into(),stem:"Original".into(),source:fixture("ordered.pptx").to_string_lossy().into(),engine:"fixture".into(),kind:"document".into(),body:slides.iter().map(|f|f.markdown.as_str()).collect::<Vec<_>>().join("\n\n"),fragments:slides,warnings:vec![]};
     output::stage(&extracted,temp.path()).unwrap();
     let document:prism_ingest::document_model::PrismDocument=serde_json::from_slice(&std::fs::read(temp.path().join("Original.md.prism.json")).unwrap()).unwrap();
     document.validate().unwrap();assert!(document.blocks.iter().all(|b|b.location.as_ref().unwrap().slide.is_some()));
