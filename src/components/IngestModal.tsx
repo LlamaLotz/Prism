@@ -1,18 +1,37 @@
 import { FolderPicker } from './FolderPicker';
 import React, { useEffect, useId, useRef, useState } from 'react';
 import { X, File, FolderOpen, Play, AlertCircle, Trash2 } from 'lucide-react';
-import { tauriAPI } from '../types';
+import { tauriAPI, type OcrMode, type VideoVisualAnalysis } from '../types';
 import './runtime.css';
 
 export type IngestRequest =
-  | { type: 'url'; value: string; method: 'yt-dlp' | 'whisper' }
+  | {
+      type: 'url';
+      value: string;
+      method: 'yt-dlp' | 'whisper';
+      ocrMode: OcrMode;
+      videoVisualAnalysis: VideoVisualAnalysis;
+    }
   | {
       type: 'files';
       files: string[];
       folders: string[];
       includeSubfolders: boolean;
-      ocr: 'A' | 'O' | 'N';
+      ocrMode: OcrMode;
+      videoVisualAnalysis: VideoVisualAnalysis;
     };
+
+const OCR_MODES: { value: OcrMode; label: string }[] = [
+  { value: 'adaptive', label: 'Adaptive — Fast (OCR scanned pages & images only)' },
+  { value: 'on', label: 'On — Full OCR' },
+  { value: 'off', label: 'Off — Text layer only' },
+];
+
+const VIDEO_VISUAL_MODES: { value: VideoVisualAnalysis; label: string }[] = [
+  { value: 'off', label: 'Off (Audio only)' },
+  { value: 'ocr', label: 'On-Screen OCR (Recommended — Fast Local Slides & Code)' },
+  { value: 'ocr_and_vision', label: 'OCR + Vision AI (Slides, Diagrams & Visual Scenes)' },
+];
 
 interface IngestModalProps {
   folders?: string[];
@@ -41,7 +60,8 @@ export const IngestModal: React.FC<IngestModalProps> = ({
   const [selectedFolders, setSelectedFolders] = useState<string[]>([]);
   const [includeSubfolders, setIncludeSubfolders] = useState(true);
   const [ytMethod, setYtMethod] = useState<'yt-dlp' | 'whisper'>('yt-dlp');
-  const [ocrMode, setOcrMode] = useState<'A' | 'O' | 'N'>('A');
+  const [ocrMode, setOcrMode] = useState<OcrMode>('adaptive');
+  const [videoVisualAnalysis, setVideoVisualAnalysis] = useState<VideoVisualAnalysis>('ocr');
 
   const [folder,setFolder]=useState(initialFolder);
   useEffect(()=>{if(isOpen)setFolder(initialFolder);},[isOpen,initialFolder]);
@@ -121,7 +141,10 @@ export const IngestModal: React.FC<IngestModalProps> = ({
   const handleStartIngest = async () => {
     if (!ready) return;
     if (ingestType === 'url') {
-      onIngest({ type: 'url', value: trimmedUrl, method: ytMethod }, folder);
+      onIngest(
+        { type: 'url', value: trimmedUrl, method: ytMethod, ocrMode, videoVisualAnalysis },
+        folder,
+      );
     } else {
       onIngest(
         {
@@ -129,7 +152,8 @@ export const IngestModal: React.FC<IngestModalProps> = ({
           files: selectedFiles,
           folders: selectedFolders,
           includeSubfolders,
-          ocr: ocrMode,
+          ocrMode,
+          videoVisualAnalysis,
         },
         folder,
       );
@@ -346,31 +370,44 @@ export const IngestModal: React.FC<IngestModalProps> = ({
                 </label>
               )}
 
-              {/* OCR Mode Selection */}
-              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                <span id={`${titleId}-ocr-label`} className="text-xs font-medium text-[var(--color-text-muted)]">OCR Parsing Mode</span>
-                <div role="group" aria-labelledby={`${titleId}-ocr-label`} className="flex bg-[var(--color-surface)] border border-[var(--color-border)] rounded-lg p-1 gap-1">
-                  {[
-                    { label: 'Adaptive', value: 'A' },
-                    { label: 'On', value: 'O' },
-                    { label: 'Off', value: 'N' },
-                  ].map((mode) => (
-                    <button
-                      key={mode.value}
-                      onClick={() => setOcrMode(mode.value as 'A' | 'O' | 'N')}
-                      aria-pressed={ocrMode === mode.value}
-                      className={`ingest-choice px-2 py-1 text-xs font-bold rounded transition-all ${
-                        ocrMode === mode.value
-                          ? 'bg-[var(--color-surface)] text-[var(--ingest-active)]'
-                          : 'text-[var(--color-text-muted)] hover:text-[var(--color-text-hi)]'
-                      }`}
-                    >
-                      {mode.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
           </div>
+
+          {/* Content analysis: fast OCR + video visual analysis selectors */}
+          <fieldset className="ingest-analysis">
+            <legend>Analysis options</legend>
+            <div className="ingest-analysis-grid">
+              <label className="ingest-select-field" htmlFor={`${titleId}-ocr`}>
+                <span className="ingest-select-label">OCR mode</span>
+                <select
+                  id={`${titleId}-ocr`}
+                  aria-label="OCR parsing mode"
+                  className="ingest-select"
+                  value={ocrMode}
+                  onChange={(event) => setOcrMode(event.target.value as OcrMode)}
+                >
+                  {OCR_MODES.map((mode) => (
+                    <option key={mode.value} value={mode.value}>{mode.label}</option>
+                  ))}
+                </select>
+                <small>Scanned pages and image-only files always use the fast local OCR runtime.</small>
+              </label>
+              <label className="ingest-select-field" htmlFor={`${titleId}-video`}>
+                <span className="ingest-select-label">Video visual analysis</span>
+                <select
+                  id={`${titleId}-video`}
+                  aria-label="Video visual analysis"
+                  className="ingest-select"
+                  value={videoVisualAnalysis}
+                  onChange={(event) => setVideoVisualAnalysis(event.target.value as VideoVisualAnalysis)}
+                >
+                  {VIDEO_VISUAL_MODES.map((mode) => (
+                    <option key={mode.value} value={mode.value}>{mode.label}</option>
+                  ))}
+                </select>
+                <small>Applies to video files and YouTube links. Vision AI falls back to on-screen OCR with a warning when no vision model is available.</small>
+              </label>
+            </div>
+          </fieldset>
 
           <FolderPicker folders={folders} value={folder} onChange={setFolder}/>
           <div className="p-3 bg-[var(--color-surface)] border border-[var(--color-border)] rounded-xl flex gap-2.5">

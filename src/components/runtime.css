@@ -189,6 +189,13 @@
 .batch-import-destination { margin: 2px 0 0; font-size: 12px; color: var(--color-text-body); overflow-wrap: anywhere; }
 .batch-import-source { margin: 2px 0 0; font-size: 11px; color: var(--color-text-body); opacity: .75; overflow-wrap: anywhere; }
 .batch-import-status { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; font-size: 12px; color: var(--color-brand-500); }
+.batch-import-warning,
+.vision-degradation-note { display: flex; align-items: flex-start; gap: 5px; margin: 4px 0 0; font-size: 11px; line-height: 1.45; color: var(--color-text-body); overflow-wrap: anywhere; }
+.vision-degradation-note svg { flex: none; margin-top: 1px; color: #f59e0b; }
+.vision-degradation-warning { display: flex; align-items: flex-start; gap: 8px; margin: 8px 0; padding: 10px 12px; font-size: 12px; color: var(--color-text-hi); background: color-mix(in srgb, #f59e0b 12%, var(--color-surface)); border: 1px solid color-mix(in srgb, #f59e0b 45%, var(--color-border)); border-left: 3px solid #f59e0b; border-radius: var(--nb-radius-sm, 8px); }
+.vision-degradation-warning > svg { flex: none; margin-top: 2px; color: #f59e0b; }
+.vision-degradation-warning strong { display: block; margin-bottom: 3px; }
+.vision-degradation-warning ul { margin: 0; padding-left: 16px; list-style: disc; }
 .batch-import-note { display: flex; align-items: flex-start; gap: 8px; margin: 14px 0; font-size: 12px; color: var(--color-text-body); }
 
 .document-undo-notice {
@@ -302,6 +309,71 @@
   color: var(--ingest-active) !important;
   background: color-mix(in srgb, var(--color-brand-500) 14%, var(--color-panel)) !important;
   border-color: color-mix(in srgb, var(--color-brand-500) 38%, transparent) !important;
+}
+
+/* Ingest analysis selectors (OCR mode + video visual analysis). Native
+   selects keep their dropdowns unclipped in every theme; geometry stays
+   rounded-square (industrial 0px, gloss radius token) — never pill-shaped. */
+.ingest-modal .ingest-analysis {
+  min-width: 0;
+  margin: 0;
+  padding: 12px;
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--nb-radius-sm, 8px);
+}
+
+.ingest-modal .ingest-analysis legend {
+  padding: 0 6px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--color-text-muted);
+}
+
+.ingest-modal .ingest-analysis-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px 16px;
+}
+
+.ingest-modal .ingest-select-field {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--color-text-body);
+}
+
+.ingest-modal .ingest-select-label {
+  font-weight: 600;
+  color: var(--color-text-hi);
+}
+
+.ingest-modal .ingest-select {
+  width: 100%;
+  min-width: 0;
+  height: 34px;
+  padding: 0 8px;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--color-text-hi);
+  background: var(--color-base);
+  border: 1px solid var(--color-border);
+  border-radius: var(--nb-radius-sm, 8px);
+}
+
+.ingest-modal .ingest-select:focus-visible {
+  outline: 2px solid var(--ingest-active);
+  outline-offset: 1px;
+}
+
+.ingest-modal .ingest-select-field small {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--color-text-muted);
 }
 
 /* Advanced AI routing: one collapsed block, internally grouped into runtime

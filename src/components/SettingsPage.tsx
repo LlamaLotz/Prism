@@ -895,6 +895,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     appController.updateState({ activeSettingsTab: isOpen ? section : null });
     return () => { if (isOpen) appController.updateState({ activeSettingsTab: null }); };
   }, [isOpen, section]);
+  // Each settings section opens at its top; keeping the previous section's
+  // scroll position can push anchored popovers (for example the accent color
+  // picker) above the viewport.
+  useEffect(() => {
+    if (isOpen) settingsScrollRef.current?.scrollTo({ top: 0 });
+  }, [isOpen, section]);
   const [isInstallingEngine, setIsInstallingEngine] = useState(false);
   const [installLogs, setInstallLogs] = useState<string | null>(null);
   // Dirty tracking: any patch marks the draft unsaved; closing with unsaved
@@ -908,6 +914,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const closeTimer = useRef<number | null>(null);
   const unsavedCloseTimer = useRef<number | null>(null);
   const unsavedTriggerRef = useRef<HTMLElement | null>(null);
+  const settingsScrollRef = useRef<HTMLDivElement | null>(null);
   const closingRef = useRef(false);
   const unsavedClosingRef = useRef(false);
   const savingRef = useRef(false);
@@ -1231,7 +1238,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
       {/* Main content */}
       <div className="flex-1 flex flex-col min-w-0 min-h-0">
-        <div className="flex-1 min-h-0 overflow-y-auto">
+        <div ref={settingsScrollRef} className="flex-1 min-h-0 overflow-y-auto">
           <div className="max-w-3xl mx-auto px-8 py-8">
             {/* ------------------------- General ------------------------- */}
             {section === 'general' && (

@@ -851,7 +851,7 @@ test("PDF edits during save retain newer text and advance recovery revision", as
   expect(await draft(page)).toBeNull();
 });
 
-test("Live tasks autosave and undo; self embeds refresh; local media resolves fragments", async ({
+test("task edits autosave and undo; self embeds refresh; local media resolves fragments", async ({
   page,
 }) => {
   await boot(
@@ -859,9 +859,19 @@ test("Live tasks autosave and undo; self embeds refresh; local media resolves fr
     "# Original\n\n- [ ] Verify\n\n![[Loose]]\n\n![Local](../attachments/research.png#preview)\n",
   );
   const editor = page.locator('[data-region="editor"]');
-  const task = editor.getByRole("checkbox", { name: "Toggle task" });
-  await expect(task).toBeVisible();
-  await task.check();
+  const cm = editor.locator(".cm-content");
+  await expect(cm).toContainText("- [ ] Verify");
+  // Edit the GFM task marker directly in source mode; autosave persists it.
+  await cm.press("Control+Home");
+  await cm.press("ArrowDown");
+  await cm.press("ArrowDown");
+  await cm.press("Home");
+  await cm.press("ArrowRight");
+  await cm.press("ArrowRight");
+  await cm.press("ArrowRight");
+  await cm.press("Delete");
+  await page.keyboard.type("x");
+  await expect(cm).toContainText("- [x] Verify");
   await expect
     .poll(() =>
       page.evaluate(
@@ -869,7 +879,11 @@ test("Live tasks autosave and undo; self embeds refresh; local media resolves fr
       ),
     )
     .toContain("- [x] Verify");
-  await editor.locator(".cm-content").press("Control+z");
+  for (let i = 0; i < 4; i++) {
+    if ((await cm.innerText()).includes("- [ ] Verify")) break;
+    await cm.press("Control+z");
+  }
+  await expect(cm).toContainText("- [ ] Verify");
   await expect
     .poll(() =>
       page.evaluate(
@@ -877,9 +891,12 @@ test("Live tasks autosave and undo; self embeds refresh; local media resolves fr
       ),
     )
     .toContain("- [ ] Verify");
-  await editor.locator(".cm-content").press("Control+Home");
-  await editor.locator(".cm-content").press("End");
+  await cm.press("Control+Home");
+  await cm.press("End");
   await page.keyboard.type(" revised");
+  await expect(cm).toContainText("# Original revised");
+  // Self embeds render in Read mode and refresh from the edited content.
+  await editor.getByRole("button", { name: "Read", exact: true }).click();
   await expect(editor.locator(".embedded-note")).toContainText(
     "Original revised",
   );

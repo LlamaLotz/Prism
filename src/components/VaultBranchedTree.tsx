@@ -11,6 +11,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import type { NoteFile } from '../types';
+import { SourceChooserCheckbox } from './SourceChooserCheckbox';
 import './VaultBranchedTree.css';
 
 /** The folder shape built by Sidebar's `buildFolderTree`. */
@@ -44,7 +45,21 @@ interface TreeHandlers {
   startPointerDrag: (
     event: React.PointerEvent,
     item: { type: 'note' | 'folder'; path: string },
+    note?: NoteFile,
   ) => void;
+  /** Notebook source chooser: checkboxes, drag payloads and folder mixed state. */
+  sourceChooserMode?: boolean;
+  selectedSourceIds?: ReadonlySet<string>;
+  sourceIdByPath?: ReadonlyMap<string, string>;
+  selectedSourcePaths?: ReadonlySet<string>;
+  onToggleNoteSource?: (notePathOrId: string, checked: boolean) => void;
+  onAddDroppedSources?: (notePathsOrIds: string[]) => void;
+  isNoteSourceSelected?: (note: NoteFile) => boolean;
+  folderSourceState?: (folder: VaultFolderNode) => { checked: boolean; indeterminate: boolean; disabled: boolean };
+  onToggleFolderSources?: (folder: VaultFolderNode, checked: boolean) => void;
+  onNativeSourceDragStart?: (event: React.DragEvent, note: NoteFile) => void;
+  onNativeSourceDragEnd?: () => void;
+  sourceDragPathsFor?: (note: NoteFile) => string[];
 }
 
 interface VaultBranchedTreeProps extends Omit<TreeHandlers, 'activeFolderPaths'> {
@@ -102,6 +117,8 @@ function NoteRow({
   handlers: TreeHandlers;
 }) {
   const isDragging = handlers.draggingPath === note.path;
+  const sourceMode = handlers.sourceChooserMode === true;
+  const sourceSelected = sourceMode && !!handlers.isNoteSourceSelected?.(note);
   return (
     <div
       className={`vb-row vb-note sidebar-note-row${active ? ' sidebar-note-row-active' : ''}${
@@ -110,9 +127,11 @@ function NoteRow({
       data-note-path={note.path}
       data-active={active ? '' : undefined}
       data-branch-root-active={rootActive ? '' : undefined}
+      data-source-checked={sourceMode ? (sourceSelected ? 'true' : 'false') : undefined}
+      draggable={sourceMode || undefined}
       aria-current={active ? 'page' : undefined}
       tabIndex={0}
-      title="Double-click to open in the full editor; drag to move"
+      title={sourceMode ? 'Check to add to the notebook; drag onto the Sources drop zone' : 'Double-click to open in the full editor; drag to move'}
       onClick={() => {
         if (handlers.suppressClickRef.current) {
           handlers.suppressClickRef.current = false;
@@ -121,7 +140,9 @@ function NoteRow({
         handlers.onSelectNote(note);
       }}
       onDoubleClick={() => handlers.onOpenNote(note)}
-      onPointerDown={(event) => handlers.startPointerDrag(event, { type: 'note', path: note.path })}
+      onPointerDown={(event) => handlers.startPointerDrag(event, { type: 'note', path: note.path }, note)}
+      onDragStart={sourceMode ? (event) => handlers.onNativeSourceDragStart?.(event, note) : undefined}
+      onDragEnd={sourceMode ? () => handlers.onNativeSourceDragEnd?.() : undefined}
       onKeyDown={(event) => {
         if (event.target !== event.currentTarget) return;
         if (event.key !== 'Enter' && event.key !== ' ') return;
@@ -133,12 +154,20 @@ function NoteRow({
         handlers.onSelectNote(note);
       }}
     >
+      {sourceMode && (
+        <SourceChooserCheckbox
+          checked={sourceSelected}
+          ariaLabel={`Include ${note.title} as notebook source`}
+          title={sourceSelected ? 'Included in this notebook' : 'Add to this notebook’s sources'}
+          onChange={checked => handlers.onToggleNoteSource?.(note.relativePath || note.path, checked)}
+        />
+      )}
       <FileText className="vb-icon" aria-hidden="true" />
       <span className="vb-label" title={note.title}>
         {note.title}
       </span>
 
-      <div className="vb-actions">
+      {!sourceMode && <div className="vb-actions">
         <button
           type="button"
           className="vb-action"
@@ -206,7 +235,7 @@ function NoteRow({
         >
           <MoreHorizontal aria-hidden="true" />
         </button>
-      </div>
+      </div>}
     </div>
   );
 }
@@ -228,6 +257,8 @@ function FolderRow({
   const total = countNotes(folder);
   const isDropTarget = handlers.dragOverFolder === folder.relativePath;
   const isDragging = handlers.draggingPath === folder.relativePath;
+  const sourceMode = handlers.sourceChooserMode === true;
+  const folderChoice = sourceMode ? handlers.folderSourceState?.(folder) : null;
 
   return (
     <div
@@ -243,15 +274,18 @@ function FolderRow({
       data-folder-path={folder.relativePath}
       data-open={isOpen ? '' : undefined}
       data-branch-root-active={rootActive ? '' : undefined}
+      data-source-checked={folderChoice ? (folderChoice.checked ? 'true' : folderChoice.indeterminate ? 'mixed' : 'false') : undefined}
       aria-expanded={hasChildren ? isOpen : undefined}
       tabIndex={0}
-      title={`${isCollapsed ? 'Expand' : 'Collapse'} ${folder.name}; drag to move or nest`}
+      title={sourceMode ? `${isCollapsed ? 'Expand' : 'Collapse'} ${folder.name}` : `${isCollapsed ? 'Expand' : 'Collapse'} ${folder.name}; drag to move or nest`}
       onClick={() => {
         if (handlers.suppressClickRef.current) {
           handlers.suppressClickRef.current = false;
           return;
         }
-        handlers.onSelectFolder?.(folder.relativePath);
+        // Source chooser rule: folder rows only expand/collapse, never select
+        // the notes beneath them.
+        if (!sourceMode) handlers.onSelectFolder?.(folder.relativePath);
         handlers.onToggleFolder(folder.relativePath);
       }}
       onPointerDown={(event) =>
@@ -265,10 +299,20 @@ function FolderRow({
           handlers.suppressClickRef.current = false;
           return;
         }
-        handlers.onSelectFolder?.(folder.relativePath);
+        if (!sourceMode) handlers.onSelectFolder?.(folder.relativePath);
         handlers.onToggleFolder(folder.relativePath);
       }}
     >
+      {sourceMode && folderChoice && (
+        <SourceChooserCheckbox
+          checked={folderChoice.checked}
+          indeterminate={folderChoice.indeterminate}
+          disabled={folderChoice.disabled}
+          ariaLabel={`Include all notes in ${folder.name} as notebook sources`}
+          title={folderChoice.checked ? `Remove all notes in ${folder.name}` : `Add all notes in ${folder.name}`}
+          onChange={checked => handlers.onToggleFolderSources?.(folder, checked)}
+        />
+      )}
       {hasChildren ? (
         <ChevronRight className="vb-chevron" aria-hidden="true" />
       ) : (
@@ -286,7 +330,7 @@ function FolderRow({
         {total} {total === 1 ? 'note' : 'notes'}
       </span>
 
-      <div className="vb-actions">
+      {!sourceMode && <div className="vb-actions">
         <button
           type="button"
           className="vb-action vb-action--danger"
@@ -303,7 +347,7 @@ function FolderRow({
         >
           <FolderMinus aria-hidden="true" />
         </button>
-      </div>
+      </div>}
     </div>
   );
 }

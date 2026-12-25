@@ -171,6 +171,19 @@
   white-space: nowrap;
 }
 
+/* Source chooser keeps the native checkbox compact and aligned with the row
+   rail without shifting the branch geometry. */
+.vault-branched .source-choice {
+  width: 14px;
+  height: 14px;
+  min-width: 14px;
+  margin-right: 1px;
+}
+
+.vb-note[data-source-checked='true'] .vb-label {
+  color: var(--vb-ink);
+}
+
 .vb-count {
   flex: none;
   margin-left: auto;

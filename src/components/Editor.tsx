@@ -3442,65 +3442,6 @@ const sidecarPath = (notePath: string): string => {
       className="editor-container relative flex-1 bg-slate-900/10 flex flex-col h-full"
     >
       
-      {/* Find-in-note overlay */}
-      {isSearchOpen && (
-        <div className="editor-find" role="search" aria-label="Find in note">
-          <Search className="w-3.5 h-3.5 text-brand-400 shrink-0" />
-          <input
-            ref={searchInputRef}
-            value={searchInput}
-            onChange={(e) => setSearchInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                e.preventDefault();
-                // Flush the debounce so navigation applies to the text just
-                // typed instead of the previous (possibly empty) query.
-                setSearchQuery(searchInput);
-                if (e.shiftKey) goToMatch(-1);
-                else goToMatch(1);
-              }
-              if (e.key === 'Escape') closeSearch();
-            }}
-            placeholder="Find in note…"
-            aria-label="Find in note"
-          />
-          <button
-            onClick={() => setSearchCaseSensitive((v) => !v)}
-            title="Match case"
-            aria-label="Match case"
-            aria-pressed={searchCaseSensitive}
-          >
-            Aa
-          </button>          <span className="editor-find-count text-xs whitespace-nowrap text-center min-w-12 tabular-nums" title={searchTruncated ? 'Showing the first 20,000 matches.' : undefined}>
-
-            {searchQuery
-              ? `${matches.length ? activeMatchIndex + 1 : 0}/${searchTruncated ? '20,000+' : matches.length}`
-              : ''}
-          </span>
-          <button
-            onClick={() => goToMatch(-1)}
-            title="Previous match (Shift+Enter)"
-            className="p-0.5 text-slate-400 hover:text-brand-400 transition-colors"
-          >
-            <ChevronUp className="w-3.5 h-3.5" />
-          </button>
-          <button
-            onClick={() => goToMatch(1)}
-            title="Next match (Enter)"
-            className="p-0.5 text-slate-400 hover:text-brand-400 transition-colors"
-          >
-            <ChevronDown className="w-3.5 h-3.5" />
-          </button>
-          <button
-            onClick={closeSearch}
-            title="Close (Esc)"
-            className="p-0.5 text-slate-500 hover:text-red-400 transition-colors"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
-        </div>
-      )}
-
       {/* Jump status badge (debug aid for block-link navigation) */}
       {jumpStatus && (
         <div className="absolute top-16 left-6 z-20 flex items-center gap-1.5 bg-slate-950/95 border border-brand-500/30 rounded-lg shadow-xl px-3 py-1.5 text-xs text-brand-300">
@@ -3552,6 +3493,65 @@ const sidecarPath = (notePath: string): string => {
       {editorError && <p role="alert">{editorError}<button onClick={() => setEditorError('')}>Dismiss</button></p>}
       {/* Editor Body */}
       <div className="editor-body flex-1 overflow-hidden flex flex-col" onDragOver={e => { if (e.dataTransfer.types.includes('Files')) e.preventDefault(); }} onDrop={e => { if (e.dataTransfer.files.length) { e.preventDefault(); void insertAttachment(e.dataTransfer.files[0]); } }} onPaste={e => { const file = e.clipboardData.files[0]; if (file) { e.preventDefault(); void insertAttachment(file); } }}>
+        {/* Find-in-note overlay: anchored to the body below the toolbar so a
+            wrapped narrow toolbar can never cover its controls. */}
+        {isSearchOpen && (
+          <div className="editor-find" role="search" aria-label="Find in note">
+            <Search className="w-3.5 h-3.5 text-brand-400 shrink-0" />
+            <input
+              ref={searchInputRef}
+              value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  // Flush the debounce so navigation applies to the text just
+                  // typed instead of the previous (possibly empty) query.
+                  setSearchQuery(searchInput);
+                  if (e.shiftKey) goToMatch(-1);
+                  else goToMatch(1);
+                }
+                if (e.key === 'Escape') closeSearch();
+              }}
+              placeholder="Find in note…"
+              aria-label="Find in note"
+            />
+            <button
+              onClick={() => setSearchCaseSensitive((v) => !v)}
+              title="Match case"
+              aria-label="Match case"
+              aria-pressed={searchCaseSensitive}
+            >
+              Aa
+            </button>          <span className="editor-find-count text-xs whitespace-nowrap text-center min-w-12 tabular-nums" title={searchTruncated ? 'Showing the first 20,000 matches.' : undefined}>
+
+              {searchQuery
+                ? `${matches.length ? activeMatchIndex + 1 : 0}/${searchTruncated ? '20,000+' : matches.length}`
+                : ''}
+            </span>
+            <button
+              onClick={() => goToMatch(-1)}
+              title="Previous match (Shift+Enter)"
+              className="p-0.5 text-slate-400 hover:text-brand-400 transition-colors"
+            >
+              <ChevronUp className="w-3.5 h-3.5" />
+            </button>
+            <button
+              onClick={() => goToMatch(1)}
+              title="Next match (Enter)"
+              className="p-0.5 text-slate-400 hover:text-brand-400 transition-colors"
+            >
+              <ChevronDown className="w-3.5 h-3.5" />
+            </button>
+            <button
+              onClick={closeSearch}
+              title="Close (Esc)"
+              className="p-0.5 text-slate-500 hover:text-red-400 transition-colors"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
         {/* CodeMirror editor: always mounted so scroll/highlight state survives
             mode switches; hidden (display:none) while in preview. */}
         <div
