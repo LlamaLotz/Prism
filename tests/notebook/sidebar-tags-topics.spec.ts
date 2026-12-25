@@ -81,7 +81,7 @@ test('TopicsView filters, sorts, renames/merges tags and jumps to Graph focus', 
   await region.getByRole('button', { name: 'Rename or merge @loose' }).click();
   await region.getByLabel('New tag for @loose').fill('loose-renamed');
   await region.getByRole('button', { name: 'Save tag' }).click();
-  await expect(region.getByText(/Renamed @loose to @loose-renamed/)).toBeVisible();
+  await expect(page.getByText(/Renamed @loose to @loose-renamed/)).toBeVisible();
   expect(await page.evaluate(() =>
     (window as any).fixtureCalls.find((call: any) => call.command === 'rename_topic_tag')?.args
   )).toEqual({ request: { oldTag: 'loose', newTag: 'loose-renamed' } });

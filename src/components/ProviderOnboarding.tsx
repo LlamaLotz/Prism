@@ -1,7 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { LocalLlmDownloadProgressEvent, LocalLlmStatus, OAuthProvider, OAuthSession, OmniRouteConfig, ProviderModel } from '../types';
+import type {
+  AuthCapabilities,
+  LocalLlmDownloadProgressEvent,
+  LocalLlmStatus,
+  LocalLlmTierId,
+  OAuthProvider,
+  OAuthSession,
+  OmniRouteConfig,
+  ProviderModel,
+} from '../types';
 import { API_PROVIDERS, getApiProvider } from '../services/apiProviders';
 import {
+  authCapabilities,
   authDisconnect,
   authStartOAuth,
   detectLocalProviders,
@@ -22,10 +32,24 @@ import './provider-onboarding.css';
 
 type OnboardingTab = 'signin' | 'apiKey' | 'local';
 
+const GOOGLE_FALLBACK_MODEL = 'gemma-4-31b-it';
+const GOOGLE_AI_STUDIO_URL = 'https://aistudio.google.com/apikey';
+
+const DEFAULT_AUTH_CAPABILITIES: AuthCapabilities = {
+  openrouterOauthAvailable: true,
+  googleOauthAvailable: false,
+  googleAiStudioUrl: GOOGLE_AI_STUDIO_URL,
+};
+
 export interface ProviderOnboardingProps {
   config: OmniRouteConfig;
   /** Applies the chosen provider/model/credentials to settings. */
   onChange?: (patch: Partial<OmniRouteConfig>) => void | Promise<unknown>;
+  /**
+   * Settings-page hook: persists the patch to `~/.prism/settings.json`
+   * immediately (used on OAuth completion and Google AI Studio key connect).
+   */
+  onAutoSave?: (patch: Partial<OmniRouteConfig>) => void | Promise<unknown>;
   /** Optional jump to full Settings from the first-run card. */
   onOpenSettings?: () => void;
   /** 'first-run' shows the compact welcome card; 'settings' embeds in Settings → AI. */
@@ -38,8 +62,13 @@ function oauthProviderFromRef(credentialRef?: string): OAuthProvider | null {
   return match ? (match[1] as OAuthProvider) : null;
 }
 
-function connectedLabel(session: OAuthSession | null, credentialRef?: string): string {
+function connectedLabel(
+  session: OAuthSession | null,
+  credentialRef?: string,
+  accountLabel?: string,
+): string {
   if (session?.accountLabel) return session.accountLabel;
+  if (accountLabel) return accountLabel;
   const provider = oauthProviderFromRef(credentialRef);
   if (!provider) return '';
   return provider === 'google' ? 'Google account' : 'OpenRouter account';
@@ -51,96 +80,137 @@ function formatBytes(bytes: number): string {
   return `${Math.max(1, Math.round(bytes / (1024 ** 2)))} MB`;
 }
 
+function openExternal(url: string) {
+  try {
+    const opened = window.open(url, '_blank', 'noopener,noreferrer');
+    if (opened) {
+      try {
+        opened.opener = null;
+      } catch {
+        /* Cross-origin window handles may be immutable. */
+      }
+      return;
+    }
+  } catch {
+    /* Fall through to an anchor click in restricted webviews. */
+  }
+  const link = document.createElement('a');
+  link.href = url;
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+}
+
 export function ProviderOnboarding({
   config,
   onChange,
+  onAutoSave,
   onOpenSettings,
   variant = 'settings',
 }: ProviderOnboardingProps) {
   const [tab, setTab] = useState<OnboardingTab>('signin');
-  const applyConfig = async (patch: Partial<OmniRouteConfig>) => {
+  const applyConfig = async (
+    patch: Partial<OmniRouteConfig>,
+    options: { autoSave?: boolean } = {},
+  ) => {
     await onChange?.(patch);
+    if (options.autoSave && onAutoSave) await onAutoSave(patch);
   };
+  const applyConfigRef = useRef(applyConfig);
+  applyConfigRef.current = applyConfig;
+
+  // ── Auth capabilities (Google OAuth fallback) ───────────────────────────
+  const [caps, setCaps] = useState<AuthCapabilities>(DEFAULT_AUTH_CAPABILITIES);
+  useEffect(() => {
+    if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return undefined;
+    let alive = true;
+    authCapabilities()
+      .then((result) => {
+        if (!alive || !result || typeof result !== 'object') return;
+        setCaps({
+          openrouterOauthAvailable: result.openrouterOauthAvailable !== false,
+          googleOauthAvailable: result.googleOauthAvailable === true,
+          googleAiStudioUrl: result.googleAiStudioUrl || GOOGLE_AI_STUDIO_URL,
+        });
+      })
+      .catch(() => {
+        /* Capabilities are advisory; default to the AI Studio key fallback. */
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   // ── Path 1: OAuth PKCE ────────────────────────────────────────────────
   const [oauthBusy, setOauthBusy] = useState<OAuthProvider | null>(null);
   const [oauthSession, setOauthSession] = useState<OAuthSession | null>(null);
   const [oauthError, setOauthError] = useState('');
-  const configuredOAuthProvider = oauthProviderFromRef(config.credentialRef);
+  const configuredOAuthProvider =
+    oauthProviderFromRef(config.credentialRef) ??
+    (config.oauthProvider === 'google' || config.oauthProvider === 'openrouter'
+      ? config.oauthProvider
+      : null);
   const connectedProvider = oauthSession?.provider ?? configuredOAuthProvider;
-  const isConnected = (!!config.credentialRef && !!configuredOAuthProvider) || !!oauthSession;
-  const connectedCredentialRef = config.credentialRef ?? oauthSession?.credentialRef ?? '';
+  const isConnected =
+    (!!config.credentialRef && !!configuredOAuthProvider) || !!oauthSession;
 
-  const signIn = async (provider: OAuthProvider) => {
-    if (oauthBusy) return;
-    setOauthBusy(provider);
-    setOauthError('');
-    try {
-      const session = await authStartOAuth(provider);
-      setOauthSession(session);
-      const entry = getApiProvider(provider);
-      await applyConfig({
-        provider: entry?.id ?? provider,
-        baseUrl: entry?.baseUrl ?? config.baseUrl,
-        model: entry?.defaultModel ?? config.model,
-        apiKey: '',
-        credentialRef: session.credentialRef,
-      });
-    } catch (error) {
-      const message = String((error as Error)?.message ?? error);
-      setOauthError(/OAUTH_CANCELLED/.test(message) ? 'Sign in was cancelled.' : message);
-    } finally {
-      setOauthBusy(null);
-    }
-  };
-
-  const disconnect = async () => {
-    const provider = connectedProvider;
-    const credentialRef = config.credentialRef ?? oauthSession?.credentialRef;
-    if (!provider || !credentialRef) return;
-    setOauthBusy(provider);
-    setOauthError('');
-    try {
-      await authDisconnect(provider, credentialRef);
-    } catch (error) {
-      // Disconnect failures still clear the local reference only if the
-      // keychain already reports the credential absent; surface the error.
-      const message = String((error as Error)?.message ?? error);
-      if (!/KEYCHAIN_ERROR|already|not found/i.test(message)) {
-        setOauthError(message);
-        setOauthBusy(null);
-        return;
-      }
-    }
-    setOauthSession(null);
-    await applyConfig({
-      ...(config.provider === provider
-        ? { provider: '', baseUrl: '', model: '' }
-        : {}),
-      apiKey: '',
-      credentialRef: undefined,
-    });
-    setOauthBusy(null);
-  };
+  // Google AI Studio fallback panel (when Google OAuth is not configured).
+  const [googleFallbackOpen, setGoogleFallbackOpen] = useState(false);
+  const [googleKey, setGoogleKey] = useState('');
+  const [showGoogleKey, setShowGoogleKey] = useState(false);
+  const [googleVerify, setGoogleVerify] = useState<{
+    state: 'idle' | 'checking' | 'ok' | 'error';
+    message?: string;
+  }>({ state: 'idle' });
+  const googleVerifySeq = useRef(0);
+  const googleSavedKeyRef = useRef('');
 
   // ── Path 2: API key / cloud / local server ────────────────────────────
   const [providerId, setProviderId] = useState(() => config.provider || 'openrouter');
   const [apiKey, setApiKey] = useState(config.apiKey ?? '');
-  const [baseUrl, setBaseUrl] = useState(() => config.baseUrl || getApiProvider(config.provider || 'openrouter')?.baseUrl || '');
-  const [model, setModel] = useState(() => config.model || getApiProvider(config.provider || 'openrouter')?.defaultModel || '');
+  const [baseUrl, setBaseUrl] = useState(
+    () => config.baseUrl || getApiProvider(config.provider || 'openrouter')?.baseUrl || '',
+  );
+  const [model, setModel] = useState(
+    () => config.model || getApiProvider(config.provider || 'openrouter')?.defaultModel || '',
+  );
   const [showKey, setShowKey] = useState(false);
   const [testBusy, setTestBusy] = useState(false);
-  const [testResult, setTestResult] = useState<{ ok: boolean; latencyMs?: number; detectedModel?: string | null; error?: string | null } | null>(null);
+  const [testResult, setTestResult] = useState<{
+    ok: boolean;
+    latencyMs?: number;
+    detectedModel?: string | null;
+    error?: string | null;
+  } | null>(null);
   const [modelsBusy, setModelsBusy] = useState(false);
   const [models, setModels] = useState<ProviderModel[]>([]);
   const [modelsError, setModelsError] = useState('');
   const [detectBusy, setDetectBusy] = useState(false);
-  const [detected, setDetected] = useState<Array<{ id: string; baseUrl: string; models: string[]; available: boolean }>>([]);
+  const [detected, setDetected] = useState<
+    Array<{ id: string; baseUrl: string; models: string[]; available: boolean }>
+  >([]);
   const [detectError, setDetectError] = useState('');
   const [saveError, setSaveError] = useState('');
   const provider = getApiProvider(providerId) ?? API_PROVIDERS[0];
   const suggestedModels = provider?.suggestedModels ?? [];
   const credentialRef = config.credentialRef;
+
+  const openGoogleFallback = () => {
+    const google = getApiProvider('google');
+    setOauthError('');
+    setOauthBusy(null);
+    setGoogleFallbackOpen(true);
+    setProviderId('google');
+    setBaseUrl(google?.baseUrl ?? 'https://generativelanguage.googleapis.com/v1beta/openai/');
+    setModel(GOOGLE_FALLBACK_MODEL);
+    setGoogleKey('');
+    setGoogleVerify({ state: 'idle' });
+    googleVerifySeq.current += 1;
+    googleSavedKeyRef.current = '';
+    openExternal(caps.googleAiStudioUrl || GOOGLE_AI_STUDIO_URL);
+  };
 
   // Keep the local form in sync when the parent settings config changes from
   // elsewhere (for example an OAuth sign-in).
@@ -244,25 +314,186 @@ export function ProviderOnboarding({
         throw new Error(`Enter a ${provider.name} API key or use Sign in with Account.`);
       }
       if (!model.trim()) throw new Error('Choose or enter a model first.');
+      const keepOAuth =
+        !apiKey.trim() && !!credentialRef && config.provider === providerId;
       await applyConfig({
         provider: providerId,
         baseUrl: baseUrl.trim() || provider?.baseUrl || '',
         model: model.trim(),
         apiKey: provider?.needsKey ? apiKey.trim() : '',
-        ...(credentialRef && config.provider === providerId ? {} : { credentialRef: undefined }),
+        ...(keepOAuth
+          ? {
+              credentialRef,
+              authMode: 'oauth' as const,
+              accountLabel: config.accountLabel,
+              oauthProvider: config.oauthProvider,
+              tokenExpiresAt: config.tokenExpiresAt,
+            }
+          : {
+              credentialRef: undefined,
+              authMode: 'api_key' as const,
+              accountLabel: undefined,
+              oauthProvider: undefined,
+              tokenExpiresAt: undefined,
+            }),
       });
     } catch (error) {
       setSaveError(String((error as Error)?.message ?? error));
     }
   };
 
-  // ── Path 3: Optional built-in Qwen 3.5 4B ─────────────────────────────
+  const disconnect = async () => {
+    const oauthProvider = connectedProvider;
+    const ref = config.credentialRef ?? oauthSession?.credentialRef;
+    if (!oauthProvider || !ref) return;
+    setOauthBusy(oauthProvider);
+    setOauthError('');
+    try {
+      await authDisconnect(oauthProvider, ref);
+    } catch (error) {
+      // Disconnect failures still clear the local reference only if the
+      // keychain already reports the credential absent; surface the error.
+      const message = String((error as Error)?.message ?? error);
+      if (!/KEYCHAIN_ERROR|already|not found/i.test(message)) {
+        setOauthError(message);
+        setOauthBusy(null);
+        return;
+      }
+    }
+    setOauthSession(null);
+    await applyConfig(
+      {
+        ...(config.provider === oauthProvider ? { provider: '', baseUrl: '', model: '' } : {}),
+        apiKey: '',
+        credentialRef: undefined,
+        authMode: 'api_key',
+        accountLabel: undefined,
+        oauthProvider: undefined,
+        tokenExpiresAt: undefined,
+      },
+      { autoSave: true },
+    );
+    setOauthBusy(null);
+  };
+
+  const signIn = async (oauthProvider: OAuthProvider) => {
+    if (oauthBusy) return;
+    if (oauthProvider === 'google' && !caps.googleOauthAvailable) {
+      openGoogleFallback();
+      return;
+    }
+    setOauthBusy(oauthProvider);
+    setOauthError('');
+    try {
+      const session = await authStartOAuth(oauthProvider);
+      setOauthSession(session);
+      const entry = getApiProvider(oauthProvider);
+      const nextModel =
+        oauthProvider === 'google'
+          ? entry?.defaultModel ?? GOOGLE_FALLBACK_MODEL
+          : entry?.defaultModel ?? config.model;
+      await applyConfig(
+        {
+          provider: entry?.id ?? oauthProvider,
+          baseUrl: entry?.baseUrl ?? config.baseUrl,
+          model: nextModel,
+          apiKey: '',
+          credentialRef: session.credentialRef,
+          authMode: 'oauth',
+          accountLabel: session.accountLabel,
+          oauthProvider: session.provider ?? oauthProvider,
+          tokenExpiresAt: session.expiresAt ?? null,
+        },
+        { autoSave: true },
+      );
+      setGoogleFallbackOpen(false);
+    } catch (error) {
+      const message = String((error as Error)?.message ?? error);
+      if (
+        oauthProvider === 'google' &&
+        /PRISM_GOOGLE_CLIENT_ID|OAUTH_FAILED.*google|google.*oauth.*(unavailable|not configured)/i.test(message)
+      ) {
+        openGoogleFallback();
+      } else {
+        setOauthError(/OAUTH_CANCELLED/.test(message) ? 'Sign in was cancelled.' : message);
+      }
+    } finally {
+      setOauthBusy(null);
+    }
+  };
+
+  // Google AI Studio key fallback: paste once, auto-verify, auto-connect.
+  useEffect(() => {
+    if (!googleFallbackOpen) return undefined;
+    const key = googleKey.trim();
+    if (!key) {
+      setGoogleVerify({ state: 'idle' });
+      return undefined;
+    }
+    if (key.length < 8) {
+      setGoogleVerify({ state: 'idle', message: 'Paste your Google AI Studio API key.' });
+      return undefined;
+    }
+    const seq = ++googleVerifySeq.current;
+    setGoogleVerify({ state: 'checking', message: 'Checking key…' });
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const googleBase = getApiProvider('google')?.baseUrl ?? 'https://generativelanguage.googleapis.com/v1beta/openai/';
+          const result = await providerTestConnection({
+            provider: 'google',
+            baseUrl: googleBase,
+            apiKey: key,
+            model: GOOGLE_FALLBACK_MODEL,
+            authMode: 'apiKey',
+          });
+          if (seq !== googleVerifySeq.current) return;
+          if (!result?.ok) {
+            setGoogleVerify({ state: 'error', message: result?.error || 'Connection failed.' });
+            return;
+          }
+          if (googleSavedKeyRef.current !== key) {
+            await applyConfigRef.current(
+              {
+                provider: 'google',
+                baseUrl: googleBase,
+                model: GOOGLE_FALLBACK_MODEL,
+                apiKey: key,
+                credentialRef: undefined,
+                authMode: 'api_key',
+                accountLabel: undefined,
+                oauthProvider: undefined,
+                tokenExpiresAt: undefined,
+              },
+              { autoSave: true },
+            );
+            googleSavedKeyRef.current = key;
+          }
+          if (seq === googleVerifySeq.current) {
+            setGoogleVerify({ state: 'ok', message: 'Google AI Studio connected.' });
+          }
+        } catch (error) {
+          if (seq === googleVerifySeq.current) {
+            googleSavedKeyRef.current = '';
+            setGoogleVerify({
+              state: 'error',
+              message: String((error as Error)?.message ?? error),
+            });
+          }
+        }
+      })();
+    }, 450);
+    return () => window.clearTimeout(timer);
+  }, [googleFallbackOpen, googleKey]);
+
+  // ── Path 3: Optional RAM-tiered Qwen 3.5 ───────────────────────────────
+  const [tierId, setTierId] = useState<LocalLlmTierId | ''>('');
   const [includeVision, setIncludeVision] = useState(false);
   const [llm, setLlm] = useState<LocalLlmStatus | null>(null);
   const [llmStatusError, setLlmStatusError] = useState('');
   const [llmBusy, setLlmBusy] = useState(false);
   const [llmProgress, setLlmProgress] = useState<LocalLlmDownloadProgressEvent | null>(null);
-  const startAfterDownload = useRef(false);
+  const startTierRef = useRef<LocalLlmTierId | null>(null);
   const alive = useRef(true);
 
   const refreshLlmStatus = useCallback(async () => {
@@ -280,60 +511,85 @@ export function ProviderOnboarding({
   }, []);
 
   useEffect(() => {
+    if (!llm) return;
+    const ids = (llm.tiers ?? []).map((tier) => tier.id);
+    if (!tierId) {
+      const initial = llm.selectedTier || llm.recommendedTier || ids[0];
+      if (initial) setTierId(initial);
+    } else if (ids.length && !ids.includes(tierId)) {
+      const fallback = llm.selectedTier || llm.recommendedTier || ids[0];
+      if (fallback) setTierId(fallback);
+    }
+  }, [llm, tierId]);
+
+  useEffect(() => {
     alive.current = true;
     void refreshLlmStatus();
     const unsubscribe = subscribeLocalLlmDownloadProgress((event) => {
       if (!alive.current) return;
       setLlmProgress(event);
-      setLlm((previous) => ({
-        modelId: previous?.modelId ?? event.modelId ?? LOCAL_QWEN_MODEL_ID,
-        installed: event.phase === 'ready' ? true : previous?.installed ?? false,
-        mmprojInstalled: previous?.mmprojInstalled ?? false,
-        running: previous?.running ?? false,
-        endpointUrl: previous?.endpointUrl ?? null,
-        downloading: event.phase === 'downloading' || event.phase === 'verifying',
-        progress: event.phase === 'ready' ? 1 : event.progress,
-        sizeBytes: event.phase === 'ready' && event.totalBytes ? event.totalBytes : previous?.sizeBytes ?? 0,
-        error: event.phase === 'error' ? event.error ?? 'Download failed.' : null,
-      }));
-      if (event.phase === 'error') {
-        startAfterDownload.current = false;
-        setLlmBusy(false);
-      } else if (event.phase === 'cancelled') {
-        startAfterDownload.current = false;
-        setLlmBusy(false);
-      } else if (event.phase === 'ready') {
-        if (startAfterDownload.current) {
-          startAfterDownload.current = false;
-          void (async () => {
-            try {
-              const started = await localLlmStart();
-              if (!alive.current) return;
-              setLlm((previous) => previous ? {
-                ...previous,
-                installed: true,
-                running: true,
-                endpointUrl: started.endpointUrl,
-                progress: 1,
-              } : previous);
-              await applyConfig({
-                provider: 'ollama',
-                baseUrl: started.endpointUrl,
-                model: started.modelId,
-                apiKey: '',
-                credentialRef: undefined,
-              });
-            } catch (error) {
-              if (alive.current) {
-                setLlm((previous) => previous ? { ...previous, error: String((error as Error)?.message ?? error) } : previous);
-              }
-            } finally {
-              if (alive.current) setLlmBusy(false);
+      setLlm((previous) =>
+        previous
+          ? {
+              ...previous,
+              modelId: event.modelId ?? previous.modelId,
+              downloading: event.phase === 'downloading' || event.phase === 'verifying',
+              progress: event.phase === 'ready' ? 1 : event.progress,
+              error: event.phase === 'error' ? event.error ?? 'Download failed.' : previous.error,
             }
-          })();
-        } else {
+          : previous,
+      );
+      if (event.phase === 'error' || event.phase === 'cancelled') {
+        startTierRef.current = null;
+        setLlmBusy(false);
+        void refreshLlmStatus();
+      } else if (event.phase === 'ready') {
+        const startTier = startTierRef.current ?? event.tierId ?? null;
+        startTierRef.current = null;
+        if (!startTier) {
           setLlmBusy(false);
+          void refreshLlmStatus();
+          return;
         }
+        void (async () => {
+          try {
+            const started = await localLlmStart(startTier);
+            if (!alive.current) return;
+            setLlm((previous) =>
+              previous
+                ? {
+                    ...previous,
+                    installed: true,
+                    running: true,
+                    endpointUrl: started.endpointUrl,
+                    progress: 1,
+                  }
+                : previous,
+            );
+            await applyConfigRef.current({
+              provider: 'ollama',
+              baseUrl: started.endpointUrl,
+              model: started.modelId,
+              apiKey: '',
+              credentialRef: undefined,
+              authMode: 'api_key',
+              accountLabel: undefined,
+              oauthProvider: undefined,
+              tokenExpiresAt: undefined,
+            });
+            void refreshLlmStatus();
+          } catch (error) {
+            if (alive.current) {
+              setLlm((previous) =>
+                previous
+                  ? { ...previous, error: String((error as Error)?.message ?? error) }
+                  : previous,
+              );
+            }
+          } finally {
+            if (alive.current) setLlmBusy(false);
+          }
+        })();
       }
     });
     return () => {
@@ -344,28 +600,38 @@ export function ProviderOnboarding({
 
   const downloadQwen = async () => {
     if (llmBusy) return;
+    const target = tierId || llm?.recommendedTier || 'qwen3.5-4b';
     setLlmBusy(true);
     setLlmStatusError('');
     setLlmProgress(null);
-    startAfterDownload.current = true;
+    startTierRef.current = target;
     try {
-      const response = await localLlmDownload(includeVision);
+      const response = await localLlmDownload({ tierId: target, includeVision });
       if (!alive.current) return;
       if (response?.jobId) {
-        setLlm((previous) => previous ? { ...previous, downloading: true, error: null } : {
-          modelId: LOCAL_QWEN_MODEL_ID,
-          installed: false,
-          mmprojInstalled: false,
-          running: false,
-          endpointUrl: null,
-          downloading: true,
-          progress: 0,
-          sizeBytes: 0,
-          error: null,
-        });
+        setLlm((previous) =>
+          previous
+            ? { ...previous, downloading: true, error: null, selectedTier: target, progress: 0 }
+            : {
+                modelId: LOCAL_QWEN_MODEL_ID,
+                installed: false,
+                mmprojInstalled: false,
+                runtimeInstalled: false,
+                running: false,
+                endpointUrl: null,
+                downloading: true,
+                progress: 0,
+                sizeBytes: 0,
+                systemRamGb: 0,
+                recommendedTier: target,
+                selectedTier: target,
+                tiers: [],
+                error: null,
+              },
+        );
       }
     } catch (error) {
-      startAfterDownload.current = false;
+      startTierRef.current = null;
       setLlmBusy(false);
       setLlmStatusError(String((error as Error)?.message ?? error));
     }
@@ -374,28 +640,37 @@ export function ProviderOnboarding({
   const cancelQwen = async () => {
     try {
       await localLlmCancelDownload();
-      startAfterDownload.current = false;
-      setLlm((previous) => previous ? { ...previous, downloading: false } : previous);
+      startTierRef.current = null;
+      setLlm((previous) => (previous ? { ...previous, downloading: false } : previous));
       setLlmBusy(false);
+      void refreshLlmStatus();
     } catch (error) {
       setLlmStatusError(String((error as Error)?.message ?? error));
     }
   };
 
   const startQwen = async () => {
+    const target = tierId || llm?.selectedTier || undefined;
     setLlmBusy(true);
     setLlmStatusError('');
     try {
-      const started = await localLlmStart();
+      const started = await localLlmStart(target);
       if (!alive.current) return;
-      setLlm((previous) => previous ? { ...previous, running: true, endpointUrl: started.endpointUrl } : previous);
-      await applyConfig({
+      setLlm((previous) =>
+        previous ? { ...previous, running: true, endpointUrl: started.endpointUrl } : previous,
+      );
+      await applyConfigRef.current({
         provider: 'ollama',
         baseUrl: started.endpointUrl,
         model: started.modelId,
         apiKey: '',
         credentialRef: undefined,
+        authMode: 'api_key',
+        accountLabel: undefined,
+        oauthProvider: undefined,
+        tokenExpiresAt: undefined,
       });
+      void refreshLlmStatus();
     } catch (error) {
       if (alive.current) setLlmStatusError(String((error as Error)?.message ?? error));
     } finally {
@@ -408,7 +683,10 @@ export function ProviderOnboarding({
     try {
       await localLlmStop();
       if (alive.current) {
-        setLlm((previous) => previous ? { ...previous, running: false, endpointUrl: null } : previous);
+        setLlm((previous) =>
+          previous ? { ...previous, running: false, endpointUrl: null } : previous,
+        );
+        void refreshLlmStatus();
       }
     } catch (error) {
       if (alive.current) setLlmStatusError(String((error as Error)?.message ?? error));
@@ -418,21 +696,27 @@ export function ProviderOnboarding({
   };
 
   const deleteQwen = async () => {
+    const target = tierId || llm?.selectedTier || undefined;
     setLlmBusy(true);
     try {
-      await localLlmDelete();
+      await localLlmDelete(target);
       if (alive.current) {
-        setLlm((previous) => previous ? {
-          ...previous,
-          installed: false,
-          mmprojInstalled: false,
-          running: false,
-          endpointUrl: null,
-          progress: 0,
-          sizeBytes: 0,
-          error: null,
-        } : previous);
+        setLlm((previous) =>
+          previous
+            ? {
+                ...previous,
+                installed: false,
+                mmprojInstalled: false,
+                running: false,
+                endpointUrl: null,
+                progress: 0,
+                sizeBytes: 0,
+                error: null,
+              }
+            : previous,
+        );
         setLlmProgress(null);
+        void refreshLlmStatus();
       }
     } catch (error) {
       if (alive.current) setLlmStatusError(String((error as Error)?.message ?? error));
@@ -441,24 +725,55 @@ export function ProviderOnboarding({
     }
   };
 
-  const qwenPercent = Math.max(0, Math.min(100, Math.round((llmProgress?.progress ?? llm?.progress ?? 0) * 100)));
-  const qwenDownloading = !!llm?.downloading || llmProgress?.phase === 'downloading' || llmProgress?.phase === 'verifying';
-  const qwenError = llmStatusError || llm?.error || (llmProgress?.phase === 'error' ? llmProgress.error : '');
-  const tabItems = useMemo<Array<{ id: OnboardingTab; label: string }>>(() => [
-    { id: 'signin', label: 'Sign in with Account' },
-    { id: 'apiKey', label: 'API Key / Local Server' },
-    { id: 'local', label: 'Qwen 3.5 4B (Optional)' },
-  ], []);
+  const tiers = llm?.tiers ?? [];
+  const activeTier =
+    tiers.find((tier) => tier.id === tierId) ??
+    tiers.find((tier) => tier.id === llm?.selectedTier) ??
+    tiers.find((tier) => tier.id === llm?.recommendedTier) ??
+    tiers[0] ??
+    null;
+  const recommendedTier =
+    tiers.find((tier) => tier.recommended) ??
+    tiers.find((tier) => tier.id === llm?.recommendedTier) ??
+    null;
+  const activeTierInstalled = activeTier?.installed ?? llm?.installed ?? false;
+  const activeTierMmproj = activeTier?.mmprojInstalled ?? llm?.mmprojInstalled ?? false;
+  const qwenPercent = Math.max(
+    0,
+    Math.min(100, Math.round((llmProgress?.progress ?? llm?.progress ?? 0) * 100)),
+  );
+  const qwenDownloading =
+    !!llm?.downloading ||
+    llmProgress?.phase === 'downloading' ||
+    llmProgress?.phase === 'verifying';
+  const qwenError =
+    llmStatusError ||
+    llm?.error ||
+    (llmProgress?.phase === 'error' ? llmProgress.error : '');
+  const tabItems = useMemo<Array<{ id: OnboardingTab; label: string }>>(
+    () => [
+      { id: 'signin', label: 'Sign in with Account' },
+      { id: 'apiKey', label: 'API Key / Local Server' },
+      { id: 'local', label: 'Qwen 3.5 (Optional)' },
+    ],
+    [],
+  );
 
   return (
-    <section className={`provider-onboarding provider-onboarding--${variant}`} aria-label="AI provider setup" data-agent-id="provider-onboarding">
+    <section
+      className={`provider-onboarding provider-onboarding--${variant}`}
+      aria-label="AI provider setup"
+      data-agent-id="provider-onboarding"
+    >
       <header className="provider-onboarding__head">
         <div>
           <h3>{variant === 'first-run' ? 'Connect an AI provider' : 'Quick setup'}</h3>
-          <p>Sign in with an account, paste an API key, connect a local server, or add the optional offline Qwen 3.5 4B assistant.</p>
+          <p>Connect an AI provider or run locally.</p>
         </div>
         {onOpenSettings && variant === 'first-run' && (
-          <button type="button" className="provider-onboarding__link" onClick={onOpenSettings}>Open AI settings</button>
+          <button type="button" className="provider-onboarding__link" onClick={onOpenSettings}>
+            Open AI settings
+          </button>
         )}
       </header>
       <div className="provider-onboarding__tabs" role="tablist" aria-label="Provider setup path">
@@ -480,40 +795,116 @@ export function ProviderOnboarding({
       {tab === 'signin' && (
         <div role="tabpanel" aria-label="Sign in with Account" className="provider-onboarding__panel">
           <p className="provider-onboarding__hint">
-            Browser OAuth 2.0 + PKCE — tokens stay in your system keychain. OpenRouter unlocks OpenAI, Claude, Gemini, Gemma 4 31B and DeepSeek in one login; Google signs in directly to Google AI.
+            Browser sign-in keeps tokens in the system keychain.
           </p>
           {isConnected && connectedProvider ? (
             <div className="provider-onboarding__connected" role="status">
               <span>
-                Connected as <strong>{connectedLabel(oauthSession, config.credentialRef)}</strong>
-                <small>{connectedProvider === 'google' ? 'Google' : 'OpenRouter'} · protected by the system keychain</small>
+                Connected as{' '}
+                <strong>
+                  {connectedLabel(oauthSession, config.credentialRef, config.accountLabel)}
+                </strong>
+                <small>
+                  {connectedProvider === 'google' ? 'Google' : 'OpenRouter'} · system keychain
+                </small>
               </span>
-              <button type="button" className="provider-onboarding__danger" disabled={oauthBusy !== null} onClick={() => void disconnect()}>
+              <button
+                type="button"
+                className="provider-onboarding__danger"
+                disabled={oauthBusy !== null}
+                onClick={() => void disconnect()}
+              >
                 {oauthBusy ? 'Disconnecting…' : 'Disconnect'}
               </button>
             </div>
           ) : (
             <div className="provider-onboarding__oauth-buttons">
-              <button type="button" className="provider-onboarding__primary" disabled={oauthBusy !== null} onClick={() => void signIn('openrouter')}>
+              <button
+                type="button"
+                className="provider-onboarding__primary"
+                disabled={oauthBusy !== null}
+                onClick={() => void signIn('openrouter')}
+              >
                 {oauthBusy === 'openrouter' ? 'Waiting for browser sign-in…' : 'Sign in with OpenRouter'}
               </button>
-              <button type="button" className="provider-onboarding__secondary" disabled={oauthBusy !== null} onClick={() => void signIn('google')}>
+              <button
+                type="button"
+                className="provider-onboarding__secondary"
+                disabled={oauthBusy !== null}
+                onClick={() => void signIn('google')}
+              >
                 {oauthBusy === 'google' ? 'Waiting for browser sign-in…' : 'Sign in with Google'}
               </button>
             </div>
           )}
-          {oauthError && <p className="provider-onboarding__error" role="alert">{oauthError}</p>}
+          {googleFallbackOpen && (
+            <div className="provider-onboarding__google-fallback" data-google-fallback>
+              <div className="provider-onboarding__google-head">
+                <strong>Google AI Studio</strong>
+                <span>Model: {GOOGLE_FALLBACK_MODEL}</span>
+              </div>
+              <label className="provider-onboarding__field" htmlFor="provider-onboarding-google-key">
+                <span>Google AI Studio API key</span>
+                <div className="provider-onboarding__key-row">
+                  <input
+                    id="provider-onboarding-google-key"
+                    type={showGoogleKey ? 'text' : 'password'}
+                    value={googleKey}
+                    onChange={(event) => setGoogleKey(event.target.value)}
+                    placeholder="AIza..."
+                    autoComplete="off"
+                    aria-label="Google AI Studio API key"
+                  />
+                  <button
+                    type="button"
+                    className="provider-onboarding__ghost"
+                    onClick={() => setShowGoogleKey((value) => !value)}
+                  >
+                    {showGoogleKey ? 'Hide key' : 'Show key'}
+                  </button>
+                  <a
+                    className="provider-onboarding__link"
+                    href={caps.googleAiStudioUrl || GOOGLE_AI_STUDIO_URL}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    Open AI Studio
+                  </a>
+                </div>
+              </label>
+              {googleVerify.message && (
+                <p
+                  className={`provider-onboarding__status ${googleVerify.state === 'error' ? 'is-error' : googleVerify.state === 'ok' ? 'is-ok' : ''}`}
+                  role={googleVerify.state === 'error' ? 'alert' : 'status'}
+                >
+                  {googleVerify.message}
+                </p>
+              )}
+            </div>
+          )}
+          {oauthError && (
+            <p className="provider-onboarding__error" role="alert">
+              {oauthError}
+            </p>
+          )}
         </div>
       )}
 
       {tab === 'apiKey' && (
         <div role="tabpanel" aria-label="API Key / Local Server" className="provider-onboarding__panel">
+          <p className="provider-onboarding__hint">Paste a key or connect a local server.</p>
           <div className="provider-onboarding__grid">
             <label className="provider-onboarding__field">
               <span>Provider</span>
-              <select aria-label="Connect provider" value={providerId} onChange={(event) => chooseProvider(event.target.value)}>
+              <select
+                aria-label="Connect provider"
+                value={providerId}
+                onChange={(event) => chooseProvider(event.target.value)}
+              >
                 {API_PROVIDERS.map((entry) => (
-                  <option key={entry.id} value={entry.id}>{entry.name}</option>
+                  <option key={entry.id} value={entry.id}>
+                    {entry.name}
+                  </option>
                 ))}
               </select>
             </label>
@@ -527,14 +918,23 @@ export function ProviderOnboarding({
                 list="provider-onboarding-suggested-models"
               />
               <datalist id="provider-onboarding-suggested-models">
-                {suggestedModels.map((entry) => <option key={entry} value={entry} />)}
-                {models.map((entry) => <option key={entry.id} value={entry.id} label={entry.label} />)}
+                {suggestedModels.map((entry) => (
+                  <option key={entry} value={entry} />
+                ))}
+                {models.map((entry) => (
+                  <option key={entry.id} value={entry.id} label={entry.label} />
+                ))}
               </datalist>
             </label>
             {provider?.canEditBaseUrl && (
               <label className="provider-onboarding__field provider-onboarding__field--wide">
                 <span>API Base URL</span>
-                <input aria-label="Connect base URL" value={baseUrl} onChange={(event) => setBaseUrl(event.target.value)} placeholder={provider.baseUrl} />
+                <input
+                  aria-label="Connect base URL"
+                  value={baseUrl}
+                  onChange={(event) => setBaseUrl(event.target.value)}
+                  placeholder={provider.baseUrl}
+                />
               </label>
             )}
             {provider?.needsKey ? (
@@ -547,41 +947,77 @@ export function ProviderOnboarding({
                     type={showKey ? 'text' : 'password'}
                     value={apiKey}
                     onChange={(event) => setApiKey(event.target.value)}
-                    placeholder={credentialRef ? 'Saved securely in system keychain — enter to replace' : provider.keyPlaceholder}
+                    placeholder={
+                      credentialRef
+                        ? 'Saved in keychain — enter to replace'
+                        : provider.keyPlaceholder
+                    }
                     autoComplete="off"
                   />
-                  <button type="button" className="provider-onboarding__ghost" onClick={() => setShowKey((value) => !value)}>
+                  <button
+                    type="button"
+                    className="provider-onboarding__ghost"
+                    onClick={() => setShowKey((value) => !value)}
+                  >
                     {showKey ? 'Hide key' : 'Show key'}
                   </button>
                   {provider.consoleUrl && (
-                    <a className="provider-onboarding__link" href={provider.consoleUrl} target="_blank" rel="noreferrer">Get API Key</a>
+                    <a
+                      className="provider-onboarding__link"
+                      href={provider.consoleUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      Get API Key
+                    </a>
                   )}
                 </div>
               </div>
             ) : (
               <p className="provider-onboarding__hint provider-onboarding__field--wide">
-                {provider?.name} runs locally or keyless — no API key required. Endpoint: <code>{baseUrl || provider?.baseUrl}</code>
+                {provider?.name} needs no API key. Endpoint: <code>{baseUrl || provider?.baseUrl}</code>
               </p>
             )}
           </div>
           {models.length > 0 && (
             <label className="provider-onboarding__field">
               <span>Available models</span>
-              <select aria-label="Available models" value={model} onChange={(event) => setModel(event.target.value)}>
+              <select
+                aria-label="Available models"
+                value={model}
+                onChange={(event) => setModel(event.target.value)}
+              >
                 {models.map((entry) => (
-                  <option key={entry.id} value={entry.id}>{entry.label || entry.id}</option>
+                  <option key={entry.id} value={entry.id}>
+                    {entry.label || entry.id}
+                  </option>
                 ))}
               </select>
             </label>
           )}
           <div className="provider-onboarding__actions">
-            <button type="button" className="provider-onboarding__secondary" disabled={testBusy} onClick={() => void testConnection()}>
+            <button
+              type="button"
+              className="provider-onboarding__secondary"
+              disabled={testBusy}
+              onClick={() => void testConnection()}
+            >
               {testBusy ? 'Testing…' : 'Test Connection'}
             </button>
-            <button type="button" className="provider-onboarding__secondary" disabled={modelsBusy} onClick={() => void refreshModels()}>
+            <button
+              type="button"
+              className="provider-onboarding__secondary"
+              disabled={modelsBusy}
+              onClick={() => void refreshModels()}
+            >
               {modelsBusy ? 'Refreshing…' : 'Refresh Models'}
             </button>
-            <button type="button" className="provider-onboarding__secondary" disabled={detectBusy} onClick={() => void detectLocal()}>
+            <button
+              type="button"
+              className="provider-onboarding__secondary"
+              disabled={detectBusy}
+              onClick={() => void detectLocal()}
+            >
               {detectBusy ? 'Detecting…' : 'Detect Local Ollama / LM Studio'}
             </button>
             <button type="button" className="provider-onboarding__primary" onClick={() => void useProvider()}>
@@ -589,19 +1025,35 @@ export function ProviderOnboarding({
             </button>
           </div>
           {testResult && (
-            <p className={`provider-onboarding__status ${testResult.ok ? 'is-ok' : 'is-error'}`} role={testResult.ok ? 'status' : 'alert'}>
+            <p
+              className={`provider-onboarding__status ${testResult.ok ? 'is-ok' : 'is-error'}`}
+              role={testResult.ok ? 'status' : 'alert'}
+            >
               {testResult.ok
                 ? `Connection OK · ${Math.round(testResult.latencyMs ?? 0)} ms${testResult.detectedModel ? ` · ${testResult.detectedModel}` : ''}`
                 : `Connection failed: ${testResult.error ?? 'unknown error'}`}
             </p>
           )}
-          {modelsError && <p className="provider-onboarding__error" role="alert">{modelsError}</p>}
-          {detectError && <p className="provider-onboarding__error" role="alert">{detectError}</p>}
+          {modelsError && (
+            <p className="provider-onboarding__error" role="alert">
+              {modelsError}
+            </p>
+          )}
+          {detectError && (
+            <p className="provider-onboarding__error" role="alert">
+              {detectError}
+            </p>
+          )}
           {detected.length > 0 && (
             <ul className="provider-onboarding__detected" aria-label="Detected local providers">
               {detected.map((entry) => (
                 <li key={entry.id}>
-                  <span><strong>{entry.id === 'lmstudio' ? 'LM Studio' : 'Ollama'}</strong> · {entry.available ? `${entry.models.length} model${entry.models.length === 1 ? '' : 's'} at ${entry.baseUrl}` : 'not running'}</span>
+                  <span>
+                    <strong>{entry.id === 'lmstudio' ? 'LM Studio' : 'Ollama'}</strong> ·{' '}
+                    {entry.available
+                      ? `${entry.models.length} model${entry.models.length === 1 ? '' : 's'} at ${entry.baseUrl}`
+                      : 'not running'}
+                  </span>
                   {entry.available && (
                     <button
                       type="button"
@@ -620,22 +1072,64 @@ export function ProviderOnboarding({
               ))}
             </ul>
           )}
-          {saveError && <p className="provider-onboarding__error" role="alert">{saveError}</p>}
+          {saveError && (
+            <p className="provider-onboarding__error" role="alert">
+              {saveError}
+            </p>
+          )}
         </div>
       )}
 
       {tab === 'local' && (
-        <div role="tabpanel" aria-label="Qwen 3.5 4B Optional" className="provider-onboarding__panel">
+        <div role="tabpanel" aria-label="Qwen 3.5 (Optional)" className="provider-onboarding__panel">
           <div className="provider-onboarding__qwen-head">
             <div>
-              <strong>Qwen 3.5 4B</strong>
+              <strong>Qwen 3.5</strong>
               <span className="provider-onboarding__optional">Optional</span>
             </div>
-            <span className="provider-onboarding__size">~2.5 GB · Q4_K_M</span>
           </div>
-          <p className="provider-onboarding__hint">
-            Optional built-in offline assistant. Downloads the Qwen 3.5 4B Q4_K_M weights locally and runs on this device — no account or cloud key needed. ~2.5 GB download; add the optional vision projector (mmproj) for +0.7 GB.
-          </p>
+          <p className="provider-onboarding__hint">Offline local assistant. Runs on this device.</p>
+          {llm && llm.systemRamGb > 0 && (
+            <p className="provider-onboarding__ram" role="status">
+              {llm.systemRamGb} GB RAM detected · Recommended:{' '}
+              {recommendedTier?.label ?? llm.recommendedTier}
+            </p>
+          )}
+          <fieldset className="provider-onboarding__tiers">
+            <legend>Model tier</legend>
+            {tiers.length === 0 && (
+              <p className="provider-onboarding__hint">Checking local model status…</p>
+            )}
+            {tiers.map((tier) => (
+              <label
+                key={tier.id}
+                className="provider-onboarding__tier"
+                data-selected={tierId === tier.id ? 'true' : undefined}
+              >
+                <input
+                  type="radio"
+                  name="qwen-tier"
+                  value={tier.id}
+                  checked={tierId === tier.id}
+                  disabled={qwenDownloading || llmBusy}
+                  aria-label={`${tier.label} · ${tier.minRamGb} GB+`}
+                  onChange={() => setTierId(tier.id)}
+                />
+                <span className="provider-onboarding__tier-copy">
+                  <strong>
+                    {tier.label} · {tier.minRamGb} GB+
+                  </strong>
+                  <span>
+                    {formatBytes(tier.weightsSizeBytes)}
+                    {tier.installed ? ' · installed' : ''}
+                  </span>
+                </span>
+                {tier.recommended && (
+                  <span className="provider-onboarding__badge">Recommended</span>
+                )}
+              </label>
+            ))}
+          </fieldset>
           <label className="provider-onboarding__checkbox">
             <input
               type="checkbox"
@@ -644,37 +1138,81 @@ export function ProviderOnboarding({
               disabled={qwenDownloading || llmBusy}
               onChange={(event) => setIncludeVision(event.target.checked)}
             />
-            <span>Also download vision projector (mmproj, +0.7 GB)</span>
+            <span>
+              Include vision projector
+              {activeTier ? ` (+${formatBytes(activeTier.mmprojSizeBytes)})` : ''}
+            </span>
           </label>
           {qwenDownloading && (
             <div className="provider-onboarding__progress" role="status">
               <progress aria-label="Qwen download progress" max={100} value={qwenPercent} />
-              <span>{qwenPercent}%{llmProgress ? ` · ${formatBytes(llmProgress.downloadedBytes)} of ${formatBytes(llmProgress.totalBytes)}` : ''}</span>
+              <span>
+                {qwenPercent}%
+                {llmProgress
+                  ? ` · ${formatBytes(llmProgress.downloadedBytes)} of ${formatBytes(llmProgress.totalBytes)}`
+                  : ''}
+              </span>
             </div>
           )}
-          {llm?.installed && !qwenDownloading && (
+          {activeTierInstalled && !qwenDownloading && (
             <p className="provider-onboarding__status is-ok" role="status">
-              {llm.running ? `Running at ${llm.endpointUrl ?? 'local endpoint'}` : 'Installed on this device'}
-              {llm.sizeBytes ? ` · ${formatBytes(llm.sizeBytes)}` : ''}
-              {llm.mmprojInstalled ? ' · vision ready' : ''}
+              {llm?.running ? `Running at ${llm.endpointUrl ?? 'local endpoint'}` : 'Installed on this device'}
+              {llm?.sizeBytes ? ` · ${formatBytes(llm.sizeBytes)}` : ''}
+              {activeTierMmproj ? ' · vision ready' : ''}
             </p>
           )}
-          {qwenError && <p className="provider-onboarding__error" role="alert">{qwenError}</p>}
+          {qwenError && (
+            <p className="provider-onboarding__error" role="alert">
+              {qwenError}
+            </p>
+          )}
           <div className="provider-onboarding__actions">
             {qwenDownloading ? (
-              <button type="button" className="provider-onboarding__danger" onClick={() => void cancelQwen()}>Cancel download</button>
-            ) : !llm?.installed ? (
-              <button type="button" className="provider-onboarding__primary" disabled={llmBusy} onClick={() => void downloadQwen()}>
+              <button
+                type="button"
+                className="provider-onboarding__danger"
+                onClick={() => void cancelQwen()}
+              >
+                Cancel download
+              </button>
+            ) : !activeTierInstalled ? (
+              <button
+                type="button"
+                className="provider-onboarding__primary"
+                disabled={llmBusy || !tierId}
+                onClick={() => void downloadQwen()}
+              >
                 {llmBusy ? 'Starting download…' : 'Download & Enable'}
               </button>
             ) : (
               <>
-                {llm.running ? (
-                  <button type="button" className="provider-onboarding__secondary" disabled={llmBusy} onClick={() => void stopQwen()}>Stop</button>
+                {llm?.running ? (
+                  <button
+                    type="button"
+                    className="provider-onboarding__secondary"
+                    disabled={llmBusy}
+                    onClick={() => void stopQwen()}
+                  >
+                    Stop
+                  </button>
                 ) : (
-                  <button type="button" className="provider-onboarding__primary" disabled={llmBusy} onClick={() => void startQwen()}>Start</button>
+                  <button
+                    type="button"
+                    className="provider-onboarding__primary"
+                    disabled={llmBusy}
+                    onClick={() => void startQwen()}
+                  >
+                    Start
+                  </button>
                 )}
-                <button type="button" className="provider-onboarding__danger" disabled={llmBusy} onClick={() => void deleteQwen()}>Delete</button>
+                <button
+                  type="button"
+                  className="provider-onboarding__danger"
+                  disabled={llmBusy}
+                  onClick={() => void deleteQwen()}
+                >
+                  Delete
+                </button>
               </>
             )}
           </div>

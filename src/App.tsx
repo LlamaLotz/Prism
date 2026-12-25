@@ -14,7 +14,7 @@ import {
   MIN_LIQUID_GLASS_OPACITY,
   MIN_LIQUID_GLASS_PANEL_OPACITY,
 } from './defaultSettings';
-import { migrateEditorMode, migrateGlossEffects, migrateLegacyGoogleModel } from './services/settingsMigration';
+import { migrateEditorMode, migrateGlossEffects, migrateLegacyGoogleModel, migrateSimilarityThreshold } from './services/settingsMigration';
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { APP_PAGES, EMPTY_SOURCE_CHOOSER_STATE, type AppPage, type NotebookSourceChooserActions, type NotebookSourceChooserState } from './types';
 import { Sidebar } from './components/Sidebar';
@@ -46,7 +46,7 @@ import { ContextMenu } from './components/ContextMenu';
 import { useDialog } from './components/DialogProvider';
 import { TitleBar } from './components/TitleBar';
 import { MaterialSurface } from './components/MaterialSurface';
-import { createErrorDetails, createRawErrorDetails, errorDialogMessage, ErrorDetails } from './utils/errors';
+import { createErrorDetails, createRawErrorDetails, errorDialogMessage } from './utils/errors';
 
 import { documents, type BatchPrepareResult } from './services/documents';
 import { DocumentImports } from './components/DocumentImports';
@@ -54,6 +54,8 @@ import { RuntimeActivity, JobsButton } from './components/RuntimeActivity';
 import { SplashScreen } from './components/SplashScreen';
 import { UpdateBanner } from './components/UpdateBanner';
 import { PanelLeftOpen } from './components/icons';
+import { ToastCenter } from './components/ui/ToastCenter';
+import { toast } from './services/toast';
 
 const LOCAL_STORAGE_KEY = 'prism_app_settings';
 
@@ -516,8 +518,6 @@ export default function App() {
   // Incremented when the once-per-session semantic backfill completes, so the
   // Related Notes panel knows embeddings now exist and refreshes itself.
   const [semanticTick, setSemanticTick] = useState(0);
-  // Visible banner when the embedding model fails to load (e.g. OOM).
-  const [embeddingError, setEmbeddingError] = useState<ErrorDetails | null>(null);
 
   const loadGraph = () => {
     tauriAPI
@@ -863,8 +863,10 @@ export default function App() {
       merged = glossEffectsMigration.settings;
       const editorModeMigration = migrateEditorMode(merged);
       merged = editorModeMigration.settings;
+      const similarityMigration = migrateSimilarityThreshold(merged);
+      merged = similarityMigration.settings;
 
-      if (hadLegacyDefault || hadUnsafeGlassOpacity || hadGlassStyle || hadLegacyAiPrefill || hadRetiredAppearanceFields || googleMigration.changed || glossEffectsMigration.changed || editorModeMigration.changed) {
+      if (hadLegacyDefault || hadUnsafeGlassOpacity || hadGlassStyle || hadLegacyAiPrefill || hadRetiredAppearanceFields || googleMigration.changed || glossEffectsMigration.changed || editorModeMigration.changed || similarityMigration.changed) {
         tauriAPI.saveRuntimeConfig(merged).catch((e) => {
           console.error('Failed to persist appearance migration:', e);
           appLogger.error('Failed to persist appearance migration', e);
@@ -995,7 +997,10 @@ export default function App() {
           })
           .catch((e) => {
             console.error('Embedding backfill failed:', e);
-            setEmbeddingError(createErrorDetails(e, 'Semantic search is unavailable.'));
+            toast.error(createErrorDetails(e, 'Semantic search is unavailable.').human, {
+              key: 'embedding-error',
+              title: 'Semantic search unavailable',
+            });
             backfillDoneRef.current = true;
             markBootReady();
           });
@@ -2066,7 +2071,10 @@ export default function App() {
                 onEditorModeChange={mode => {
                   void handleSaveSettings({ ...settings, editor: { ...settings.editor, defaultMode: mode } }).catch(e => {
                     if (e instanceof SettingsApplyError) {
-                      setEmbeddingError(createRawErrorDetails(e.message, 'Editor preference saved. Semantic search is unavailable.'));
+                      toast.error('Editor preference saved. Semantic search is unavailable.', {
+                        key: 'embedding-error',
+                        title: 'Semantic search unavailable',
+                      });
                       return;
                     }
                     return alert(String(e), { title: 'Could not save editor preference' });
@@ -2232,29 +2240,7 @@ export default function App() {
 
       <UpdateBanner />
       <AgentHud />
-
-      {embeddingError && (
-        <div className="fixed right-4 top-12 z-[90] flex max-w-[min(420px,calc(100vw-2rem))] items-start gap-3 border border-amber-400/30 bg-slate-950/95 px-4 py-3 text-xs text-slate-300 shadow-2xl backdrop-blur-md">
-          <div className="min-w-0 flex-1">
-            <div className="font-semibold text-amber-300">Semantic search unavailable</div>
-            <div className="mt-1 break-words text-slate-500">{embeddingError.human}</div>
-            <details className="mt-2 text-slate-500">
-              <summary className="cursor-pointer hover:text-slate-300">Raw error</summary>
-              <pre className="mt-1 max-h-28 overflow-auto whitespace-pre-wrap break-words font-mono text-xs">{embeddingError.raw}</pre>
-            </details>
-            <p className="mt-2 text-slate-500">Related notes and block matching will work once the embedding model is available. This is a one-time cost on first launch.</p>
-          </div>
-          <button
-            type="button"
-            onClick={() => setEmbeddingError(null)}
-            className="shrink-0 p-1 text-slate-500 transition-colors hover:text-slate-200"
-            title="Dismiss"
-            aria-label="Dismiss embedding error"
-          >
-            ×
-          </button>
-        </div>
-      )}
+      <ToastCenter />
 
       {/* Startup splash overlay (fades out once boot completes) */}
       {splashVisible && (

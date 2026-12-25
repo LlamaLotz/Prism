@@ -13,6 +13,7 @@ import { appController } from '../services/appController';
 import './runtime.css';
 import { useDocumentImports } from './DocumentImports';
 import { PrismButton } from './glisse';
+import { toast } from '../services/toast';
 
 const ActivityContext = createContext({ count: 0, open: false, toggle: (_button: HTMLButtonElement) => {} });
 export function JobsButton() {
@@ -30,8 +31,6 @@ export function RuntimeActivity({ children }: { children?: ReactNode }) {
   const [approvals, setApprovals] = useState<CloudApproval[]>([]);
   const [jobs, setJobs] = useState<KnowledgeJob[]>([]);
   const [open, setOpen] = useState(false);
-  const [error, setError] = useState('');
-  const [loadError, setLoadError] = useState('');
   const [approvalError, setApprovalError] = useState('');
   const [busy, setBusy] = useState(false);
   const [position, setPosition] = useState({ left: 12, top: 70 });
@@ -49,8 +48,8 @@ export function RuntimeActivity({ children }: { children?: ReactNode }) {
   useEffect(() => {
     let alive = true;
     const refresh = async () => {
-      try { const [a, j] = await Promise.all([knowledge.approvals(), knowledge.jobs()]); if (alive) { setApprovals(a); setJobs(j); setLoadError(''); } }
-      catch { if (alive) setLoadError('Unable to refresh activity. Retrying…'); }
+      try { const [a, j] = await Promise.all([knowledge.approvals(), knowledge.jobs()]); if (alive) { setApprovals(a); setJobs(j); toast.dismissKey('jobs-error'); } }
+      catch { if (alive) toast.error('Unable to refresh activity. Retrying…', { key: 'jobs-error', title: 'Background jobs' }); }
     };
     const subscription = listen('knowledge-event', refresh);
     const timer = window.setInterval(refresh, 2000);
@@ -101,14 +100,13 @@ export function RuntimeActivity({ children }: { children?: ReactNode }) {
     {open && <aside id="runtime-jobs" ref={panel} tabIndex={-1} aria-label="Background jobs" className="runtime-panel runtime-surface" style={{ ...position, maxHeight: `min(560px, calc(100dvh - ${position.top + 12}px))` }} onKeyDown={e => { if (e.key === 'Escape') { e.stopPropagation(); close(); } }}>
       <header className="runtime-heading"><div><h2>Background jobs</h2><p>{active.length ? `${active.length} active` : 'All caught up'}</p></div><PrismButton className="runtime-button" aria-label="Close jobs" onClick={close} icon={<X size={16}/>} /></header>
       {imports.imports.map(item => <article className="runtime-job" key={`import:${item.id}`}><strong>{item.title}</strong><p>{item.state === 'review' ? 'Ready for review · no notes published' : item.state.replaceAll('_', ' ')}</p>{item.batchLabel && <p>Batch: {item.batchLabel}</p>}<PrismButton className="runtime-button" onClick={() => imports.review(item.id)}>Review import</PrismButton></article>)}
-      {jobs.length === 0 && <p className="runtime-empty">No recent jobs. Indexing and AI activity will appear here.</p>}
+      {jobs.length === 0 && <p className="runtime-empty">No recent jobs.</p>}
       {jobs.map(job => <article className="runtime-job" key={job.id}>
         <div className="runtime-heading"><strong>{taskLabel(job.kind)}</strong><span className="runtime-state">{job.state.replaceAll('_', ' ')}</span></div>
         <progress aria-label={`${job.kind} progress`} max={1} value={job.progress} />
         {job.error && <p className="runtime-error">{job.error}</p>}
-        {active.includes(job) && <PrismButton className="runtime-button" onClick={async () => { try { await knowledge.cancel(job.id); setJobs(await knowledge.jobs()); } catch(e) { setError(String(e)); } }}>Cancel</PrismButton>}
+        {active.includes(job) && <PrismButton className="runtime-button" onClick={async () => { try { await knowledge.cancel(job.id); setJobs(await knowledge.jobs()); } catch(e) { toast.error(String(e), { key: 'jobs-action-error', title: 'Job action failed' }); } }}>Cancel</PrismButton>}
       </article>)}
-      {(error || loadError) && <p role="alert" className="runtime-error">{error || loadError}</p>}
     </aside>}
     {approval && <dialog ref={dialog} tabIndex={-1} aria-modal="true" aria-labelledby="cloud-title" aria-describedby="cloud-scope" className="runtime-dialog runtime-surface" onKeyDown={e => {
       if (e.key !== 'Tab') return;
@@ -121,7 +119,7 @@ export function RuntimeActivity({ children }: { children?: ReactNode }) {
     }} onCancel={e => { e.preventDefault(); void resolve(false); }}>
       <h2 id="cloud-title">Allow external processing?</h2>
       <dl className="runtime-details"><dt>Destination</dt><dd>{approval.destination}</dd><dt>Task</dt><dd>{taskLabel(approval.task)}</dd><dt>Content scope</dt><dd id="cloud-scope">{approval.scope}</dd></dl>
-      <p>This approval applies only to this request. Your configured provider may process its content outside this device.</p>
+      <p>Applies to this request only; content may be processed off-device.</p>
       <div className="runtime-actions">
         <PrismButton className="runtime-button" disabled={busy} onClick={() => void resolve(false)}>Deny</PrismButton>
         <PrismButton className="runtime-button runtime-primary" disabled={busy} onClick={() => void resolve(true)}>Allow this request</PrismButton>

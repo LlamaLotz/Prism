@@ -1,6 +1,15 @@
 import { EditorToolbar, type EditorMode, type EditorToolAction } from './editor/EditorToolbar';
 import { NoteProperties } from './editor/NoteProperties';
-import { propertyChange, type PropertyKey } from './editor/properties';
+import {
+  extractInlineTags,
+  findInlineTagTokens,
+  mergeNoteTags,
+  propertyChange,
+  readProperties,
+  removeInlineTag,
+  tagKey,
+  type PropertyKey,
+} from './editor/properties';
 import { MarkdownView } from './editor/MarkdownView';
 import { research, openPdf } from '../services/research';
 import './editor/editor.css';
@@ -34,6 +43,7 @@ import { LinkHub } from './LinkHub';
 import { VersionHistoryRuler } from './VersionHistoryRuler';
 import { ResizeHandle } from './ResizeHandle';
 import { appController, type EditorBridgeHandlers } from '../services/appController';
+import { toast } from '../services/toast';
 import { linkerService, LinkMention, BacklinkInfo, DeniedLink } from '../services/linkerService';
 import {
   findSemanticRelatedNotes,
@@ -266,33 +276,15 @@ const searchField = StateField.define<{
 });
 
 // Decorates "@Topic" keyword groups in the edit mode with a pill mark, so they
-// read as groupings rather than plain text. Only mounted for non-oversized
-// notes (a per-keystroke full-doc scan is too costly on multi-MB notes).
+// read as groupings rather than plain text. Uses the shared properties scanner
+// so emails, frontmatter, code fences, inline code and [[wikilinks]] are never
+// styled as tags. Only mounted for non-oversized notes.
 const topicTagMark = Decoration.mark({ class: 'topic-tag' });
 
 const buildTopicTagRanges = (doc: Text): Range<Decoration>[] => {
-  const ranges: Range<Decoration>[] = [];
-  const topicRe = /@[A-Za-z][\w-]*/g;
-  const linkRe = /\[\[.*?\]\]/g;
-  for (let lineNo = 1; lineNo <= doc.lines; lineNo++) {
-    const line = doc.line(lineNo);
-    const linkSpans: Array<[number, number]> = [];
-    let lm: RegExpExecArray | null;
-    linkRe.lastIndex = 0;
-    while ((lm = linkRe.exec(line.text)) !== null) {
-      linkSpans.push([lm.index, lm.index + lm[0].length]);
-    }
-    let m: RegExpExecArray | null;
-    topicRe.lastIndex = 0;
-    while ((m = topicRe.exec(line.text)) !== null) {
-      const start = m.index;
-      const end = m.index + m[0].length;
-      // Skip @tokens that live inside [[...]] (link aliases like [[Note|@Math]])
-      if (linkSpans.some(([s, e]) => start >= s && end <= e)) continue;
-      ranges.push(topicTagMark.range(line.from + start, line.from + end));
-    }
-  }
-  return ranges;
+  const tokens = findInlineTagTokens(doc.toString());
+  if (!tokens.length) return [];
+  return tokens.map((token) => topicTagMark.range(token.start, token.end));
 };
 
 const topicTagField = StateField.define<Range<Decoration>[]>({
@@ -429,7 +421,6 @@ export const Editor: React.FC<EditorProps> = ({
   const [mode, setMode] = useState<EditorMode>(
     settings.editor.defaultMode === 'preview' ? 'preview' : 'edit'
   );
-  const [editorError, setEditorError] = useState('');
   // Bumped on every CodeMirror doc change so the toolbar Undo/Redo buttons
   // re-evaluate their disabled state against the live history depth.
   const [histTick, setHistTick] = useState(0);
@@ -616,21 +607,13 @@ export const Editor: React.FC<EditorProps> = ({
     () => (isLargeNote ? [] : extractKeywords(content)),
     [content, isLargeNote]
   );
-  // Transient diagnostic message shown when a jump is performed (debug aid).
-  const [jumpStatus, setJumpStatus] = useState<string | null>(null);
-  const jumpStatusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Transient diagnostic notice when a block/line jump runs (toast center).
   const flashJumpStatus = (msg: string) => {
-    setJumpStatus(msg);
-    if (jumpStatusTimerRef.current) clearTimeout(jumpStatusTimerRef.current);
-    jumpStatusTimerRef.current = setTimeout(() => setJumpStatus(null), 4000);
+    toast.info(msg, { key: 'editor-jump', durationMs: 4000 });
   };
-  // Transient error shown when a duplicate local keyword is typed/added.
-  const [keywordError, setKeywordError] = useState<string | null>(null);
-  const keywordErrorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Duplicate local keyword warning (toast center, updated in place).
   const flashKeywordError = useCallback((msg: string) => {
-    setKeywordError(msg);
-    if (keywordErrorTimerRef.current) clearTimeout(keywordErrorTimerRef.current);
-    keywordErrorTimerRef.current = setTimeout(() => setKeywordError(null), 4000);
+    toast.warning(msg, { key: 'editor-keyword', durationMs: 5000 });
   }, []);
   // Find-in-note state (shared by edit/preview modes).
   const [isSearchOpen, setIsSearchOpen] = useState(false);
@@ -2677,7 +2660,6 @@ export const Editor: React.FC<EditorProps> = ({
     return () => {
       if (timerRef.current) clearTimeout(timerRef.current);
       if (scanDebounceRef.current) clearTimeout(scanDebounceRef.current);
-      if (keywordErrorTimerRef.current) clearTimeout(keywordErrorTimerRef.current);
       if (idleHistoryTimerRef.current) clearTimeout(idleHistoryTimerRef.current);
       // Editor unmount (app close / note deleted): flush a final save and
       // checkpoint the version history of the note that was open.
@@ -2923,12 +2905,77 @@ const sidecarPath = (notePath: string): string => {
   linkContextRef.current = { notes: allNotes, notePath: note?.path ?? '', activeContent: content, onOpen: onWikiLinkClick };
   const changeMode = (next: EditorMode) => { if (next === 'preview') forceSave(); setMode(next); onEditorModeChange?.(next); requestAnimationFrame(() => viewRef.current?.requestMeasure()); };
   const changeProperty = (key: PropertyKey, value: string | string[]) => {
-    try { const view = viewRef.current; if (view) view.dispatch({ changes: propertyChange(view.state.doc.toString(), key, value), userEvent: 'input' }); setEditorError(''); } catch (e) { setEditorError(String(e)); }
+    try {
+      const view = viewRef.current;
+      if (!view) return;
+      const doc = view.state.doc.toString();
+      if (key !== 'tags') {
+        view.dispatch({ changes: propertyChange(doc, key, value), userEvent: 'input' });
+        toast.dismissKey('editor-error');
+        return;
+      }
+
+      // Bidirectional @tag <-> Properties sync:
+      // added tags are written to YAML `tags:`; removed tags leave YAML and
+      // lose only their leading `@` in the body, in one atomic transaction.
+      const parsed = readProperties(doc);
+      if (parsed.error) throw new Error(parsed.error);
+      const current = mergeNoteTags(parsed.values.tags, extractInlineTags(doc));
+      const requested = Array.isArray(value) ? value : value.trim() ? [value] : [];
+      const next = mergeNoteTags(requested, []);
+      const keyOf = (tag: string) => tagKey(tag) ?? tag.toLowerCase();
+      const currentKeys = new Set(current.map(keyOf));
+      const nextKeys = new Set(next.map(keyOf));
+      const added = next.filter((tag) => !currentKeys.has(keyOf(tag)));
+      const removed = current.filter((tag) => !nextKeys.has(keyOf(tag)));
+
+      let nextText = doc;
+      for (const tag of removed) nextText = removeInlineTag(nextText, tag);
+
+      const removedKeys = new Set(removed.map(keyOf));
+      const keptFrontmatter = parsed.values.tags.filter(
+        (tag) => !removedKeys.has(keyOf(tag)),
+      );
+      const removedFromFrontmatter = keptFrontmatter.length !== parsed.values.tags.length;
+      if (added.length || removedFromFrontmatter) {
+        const frontmatterTags = mergeNoteTags([...keptFrontmatter, ...added], []);
+        const patch = propertyChange(nextText, 'tags', frontmatterTags);
+        nextText = nextText.slice(0, patch.from) + patch.insert + nextText.slice(patch.to);
+      }
+
+      if (nextText !== doc) {
+        // Collapse the rewrite into one minimal change so unrelated bytes and
+        // the surrounding text stay intact under a single undo step.
+        let prefix = 0;
+        const max = Math.min(doc.length, nextText.length);
+        while (prefix < max && doc.charCodeAt(prefix) === nextText.charCodeAt(prefix)) prefix++;
+        let suffix = 0;
+        while (
+          suffix < doc.length - prefix &&
+          suffix < nextText.length - prefix &&
+          doc.charCodeAt(doc.length - 1 - suffix) ===
+            nextText.charCodeAt(nextText.length - 1 - suffix)
+        ) {
+          suffix++;
+        }
+        view.dispatch({
+          changes: {
+            from: prefix,
+            to: doc.length - suffix,
+            insert: nextText.slice(prefix, nextText.length - suffix),
+          },
+          userEvent: 'input',
+        });
+      }
+      toast.dismissKey('editor-error');
+    } catch (e) {
+      toast.error(String(e), { key: 'editor-error', title: 'Editor error' });
+    }
   };
   const insertText = (text: string) => { const view = viewRef.current; if (!view) return; view.dispatch(view.state.replaceSelection(text), { userEvent: 'input' }); view.focus(); };
   const insertAttachment = async (file?: File) => {
     const path = noteRef.current?.path; if (!path) return;
-    try { const target = await research.attach(path, file); if (target && noteRef.current?.path === path) insertText(`![${file?.name.replace(/[\[\]]/g, '') || 'Attachment'}](${target})`); } catch(e) { setEditorError(String(e)); }
+    try { const target = await research.attach(path, file); if (target && noteRef.current?.path === path) insertText(`![${file?.name.replace(/[\[\]]/g, '') || 'Attachment'}](${target})`); } catch(e) { toast.error(String(e), { key: 'editor-error', title: 'Could not add attachment' }); }
   };
   useEffect(() => {
     const insert = (event: Event) => { const detail = (event as CustomEvent<{ text: string; path: string }>).detail; if (detail.path === noteRef.current?.path) insertText(detail.text); };
@@ -2965,9 +3012,9 @@ const sidecarPath = (notePath: string): string => {
           <div className="w-16 h-16 rounded-2xl bg-slate-900 border border-slate-800 flex items-center justify-center mx-auto text-brand-400/80 shadow-inner">
             <FileText className="w-8 h-8" />
           </div>
-          <h3 className="ui-heading text-sm font-semibold text-slate-300">No Note Selected</h3><button className="runtime-button" onClick={() => openPdf()}>Open PDF</button>
+          <h3 className="ui-heading text-sm font-semibold text-slate-300">No note selected</h3>
           <p className="text-xs text-slate-400 leading-relaxed">
-            Select an existing markdown note from the sidebar or create a new one to begin connecting your knowledge.
+            Pick a note from the sidebar or create one.
           </p>
         </div>
       </div>
@@ -3442,20 +3489,6 @@ const sidecarPath = (notePath: string): string => {
       className="editor-container relative flex-1 bg-slate-900/10 flex flex-col h-full"
     >
       
-      {/* Jump status badge (debug aid for block-link navigation) */}
-      {jumpStatus && (
-        <div className="absolute top-16 left-6 z-20 flex items-center gap-1.5 bg-slate-950/95 border border-brand-500/30 rounded-lg shadow-xl px-3 py-1.5 text-xs text-brand-300">
-          {jumpStatus}
-        </div>
-      )}
-
-      {/* Duplicate local-keyword error */}
-      {keywordError && (
-        <div className="absolute top-28 left-6 z-20 flex items-center gap-1.5 bg-red-950/95 border border-red-500/40 rounded-lg shadow-xl px-3 py-1.5 text-xs text-red-300">
-          <X className="w-3 h-3" /> {keywordError}
-        </div>
-      )}
-
       <EditorToolbar
         mode={mode}
         change={changeMode}
@@ -3490,7 +3523,6 @@ const sidecarPath = (notePath: string): string => {
         }}
       />
       <NoteProperties key={`note-properties:${note.path}`} content={content} change={changeProperty} source={() => changeMode('edit')} />
-      {editorError && <p role="alert">{editorError}<button onClick={() => setEditorError('')}>Dismiss</button></p>}
       {/* Editor Body */}
       <div className="editor-body flex-1 overflow-hidden flex flex-col" onDragOver={e => { if (e.dataTransfer.types.includes('Files')) e.preventDefault(); }} onDrop={e => { if (e.dataTransfer.files.length) { e.preventDefault(); void insertAttachment(e.dataTransfer.files[0]); } }} onPaste={e => { const file = e.clipboardData.files[0]; if (file) { e.preventDefault(); void insertAttachment(file); } }}>
         {/* Find-in-note overlay: anchored to the body below the toolbar so a
@@ -3565,7 +3597,7 @@ const sidecarPath = (notePath: string): string => {
             className="markdown-body flex-1 overflow-y-auto px-8 py-6 max-w-4xl mx-auto w-full select-text"
           >
             {content.length === 0 ? (
-              <div className="text-slate-600 italic text-xs">This note is empty. Switch to Source to add content.</div>
+              <div className="text-slate-600 italic text-xs">Empty note. Switch to Source to edit.</div>
             ) : (
               (() => {
                 const totalLines = lineCount;

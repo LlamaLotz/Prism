@@ -4,6 +4,7 @@ import { SettingsPage } from '../../src/components/SettingsPage';
 import { DEFAULT_SETTINGS } from '../../src/defaultSettings';
 import { AppSettings, SettingsApplyError } from '../../src/types';
 import { applyAccentColor } from '../../src/utils/accentColor';
+import { ToastCenter } from '../../src/components/ui/ToastCenter';
 import '../../src/index.css';
 
 const query = new URLSearchParams(location.search);
@@ -29,6 +30,7 @@ function Harness() {
       setSettings(result);
       return result;
     }} />
+    <ToastCenter />
   </>;
 }
 Object.assign(window, { SettingsApplyError });

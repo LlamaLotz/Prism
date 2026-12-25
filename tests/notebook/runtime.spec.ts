@@ -1,6 +1,10 @@
 import {test,expect} from '@playwright/test';
 import { DEFAULT_SETTINGS } from '../../src/defaultSettings';
-import { DEFAULT_GEMINI_MODEL, migrateLegacyGoogleModel } from '../../src/services/settingsMigration';
+import {
+  DEFAULT_GEMINI_MODEL,
+  migrateLegacyGoogleModel,
+  migrateSimilarityThreshold,
+} from '../../src/services/settingsMigration';
 
 test.beforeEach(async ({page})=>{
  page.on('pageerror',error=>{throw error;});
@@ -30,6 +34,30 @@ test('retired Google and Anthropic models migrate in global settings and saved p
  const again=migrateLegacyGoogleModel(migratedResult.settings);
  expect(again.changed).toBe(false);
  expect(again.settings).toBe(migratedResult.settings);
+});
+
+test('settings default similarity is 0.48 with one-way legacy 0.7 migration and 3D brain fields', () => {
+  expect(DEFAULT_SETTINGS.linking.similarityThreshold).toBe(0.48);
+  expect(DEFAULT_SETTINGS.omniRoute.authMode).toBe('api_key');
+  expect(DEFAULT_SETTINGS.appearance.graph3dStyle).toBe('regular');
+  expect(DEFAULT_SETTINGS.appearance.brainDisplay).toBe('living');
+
+  const legacy = {
+    ...DEFAULT_SETTINGS,
+    linking: { ...DEFAULT_SETTINGS.linking, similarityThreshold: 0.7 },
+  };
+  const migrated = migrateSimilarityThreshold(legacy);
+  expect(migrated.changed).toBe(true);
+  expect(migrated.settings.linking.similarityThreshold).toBe(0.48);
+  expect(migrateSimilarityThreshold(migrated.settings).changed).toBe(false);
+
+  const custom = {
+    ...DEFAULT_SETTINGS,
+    linking: { ...DEFAULT_SETTINGS.linking, similarityThreshold: 0.6 },
+  };
+  const untouched = migrateSimilarityThreshold(custom);
+  expect(untouched.changed).toBe(false);
+  expect(untouched.settings).toBe(custom);
 });
 
 test('cloud approval is explicit, scoped, and does not auto-focus Deny',async({page})=>{

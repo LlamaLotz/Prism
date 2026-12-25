@@ -50,7 +50,11 @@ const glisseAttrs = <T extends object>(props: T): T => {
 };
 
 const destructiveInk: CSSProperties = {
-  color: 'var(--color-brand-contrast, #0f172a)',
+  color: '#ffffff',
+};
+
+const filledInk: CSSProperties = {
+  color: 'var(--color-brand-contrast, #000000)',
 };
 
 /** True only when the active Prism appearance is Liquid Gloss. */
@@ -90,7 +94,10 @@ export const PrismButton = ({
           tint={tint}
           size={size}
           className={className}
-          style={{ ...style, ...(variant === 'glass' ? undefined : destructiveInk) }}
+          style={{
+            ...style,
+            ...(variant === 'filled' ? filledInk : variant === 'destructive' ? destructiveInk : undefined),
+          }}
           {...glisseAttrs(rest)}
         >
           {children}

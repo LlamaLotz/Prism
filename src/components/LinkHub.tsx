@@ -383,7 +383,7 @@ export const LinkHub: React.FC<LinkHubProps> = ({
         >
           <div className="flex items-center justify-between mb-2 gap-2">
             <p className="text-xs text-slate-500">
-              Dismissed suggestions for this note. Restore to bring them back.
+              Dismissed suggestions for this note.
             </p>
             {deniedSuggestions.length > 0 && (
               <PrismButton
@@ -445,7 +445,7 @@ export const LinkHub: React.FC<LinkHubProps> = ({
         >
           <div className="flex items-center justify-between mb-2 gap-2">
             <p className="text-xs text-slate-500">
-              Applied links hidden from this list. Restore to show them again.
+              Hidden applied links for this note.
             </p>
             {hiddenLinks.length > 0 && (
               <PrismButton
@@ -536,7 +536,7 @@ export const LinkHub: React.FC<LinkHubProps> = ({
             </div>
           ) : (
             <p className="text-xs text-slate-600">
-              No keywords yet. Add one below to tag this note locally.
+              No keywords yet.
             </p>
           )}
           <div
@@ -579,12 +579,12 @@ export const LinkHub: React.FC<LinkHubProps> = ({
             <Link2 className="w-3.5 h-3.5 text-slate-600 shrink-0" />
             <span>
               {deniedEntries.length > 0
-                ? 'All suggestions dismissed for this note.'
+                ? 'All suggestions dismissed.'
                 : !deniedLoaded
                   ? 'Loading denied links…'
                   : isLoading
-                    ? 'Scanning for keyword, semantic and backlink connections…'
-                    : 'No links found. Run a scan or edit the note to discover connections.'}
+                    ? 'Scanning for connections…'
+                    : 'No links found.'}
             </span>
           </div>
         ) : (

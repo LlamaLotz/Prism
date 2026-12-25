@@ -85,7 +85,7 @@ test('safe format preview applies only after confirmation and undo restores the 
   await openToolsAction(editor, 'Format');
   const dialog = page.getByRole('dialog', { name: 'Format preview' });
   await expect(dialog).toBeVisible();
-  await expect(dialog.getByText(/This preview changes the note/)).toBeVisible();
+  await expect(dialog.getByText(/Review the outline and text/)).toBeVisible();
   await expect(dialog.getByRole('heading', { name: 'Before' })).toBeVisible();
   await expect(dialog.getByRole('heading', { name: 'After' })).toBeVisible();
   await expect(dialog.locator('pre[aria-label="Formatted text"]')).toContainText('## Methods');
@@ -111,7 +111,7 @@ test('format preview reports a no-op and does not enable apply or undo', async (
 
   await openToolsAction(editor, 'Format');
   const dialog = page.getByRole('dialog', { name: 'Format preview' });
-  await expect(dialog.getByText(/already formatted/)).toBeVisible();
+  await expect(dialog.getByText(/Already formatted/)).toBeVisible();
   await expect(dialog.getByRole('button', { name: 'Apply formatting' })).toBeDisabled();
   await dialog.getByRole('button', { name: 'Cancel' }).click();
   await expect(dialog).toHaveCount(0);

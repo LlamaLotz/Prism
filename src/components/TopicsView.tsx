@@ -3,6 +3,7 @@ import { Tags, Link2, ChevronDown, ChevronRight, RefreshCw, Network, Pencil } fr
 import { listen } from '@tauri-apps/api/event';
 import { linkerService } from '../services/linkerService';
 import { renameTopicTag } from '../services/topicService';
+import { toast } from '../services/toast';
 
 interface TopicGroup {
   tag: string;
@@ -31,8 +32,6 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
   const [editingTag, setEditingTag] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState('');
   const [renaming, setRenaming] = useState(false);
-  const [notice, setNotice] = useState('');
-  const [error, setError] = useState('');
 
   const loadTopics = useCallback(() => {
     setLoading(true);
@@ -103,14 +102,14 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
   const beginRename = (tag: string) => {
     setEditingTag(tag);
     setRenameValue(tag);
-    setNotice('');
-    setError('');
+    toast.dismissKey('topics-notice');
+    toast.dismissKey('topics-error');
   };
 
   const commitRename = async (oldTag: string) => {
     const newTag = renameValue.trim().replace(/^[@#]+/, '');
     if (!newTag) {
-      setError('Enter a non-empty tag name.');
+      toast.error('Enter a non-empty tag name.', { key: 'topics-error', title: 'Rename tag' });
       return;
     }
     if (newTag.toLowerCase() === oldTag.toLowerCase()) {
@@ -118,16 +117,16 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
       return;
     }
     setRenaming(true);
-    setError('');
-    setNotice('');
+    toast.dismissKey('topics-error');
+    toast.dismissKey('topics-notice');
     try {
       const result = await renameTopicTag(oldTag, newTag);
-      setNotice(`Renamed @${oldTag} to @${newTag} (${result.updatedNotes} note${result.updatedNotes === 1 ? '' : 's'} updated).`);
+      toast.success(`Renamed @${oldTag} to @${newTag} (${result.updatedNotes} note${result.updatedNotes === 1 ? '' : 's'} updated).`, { key: 'topics-notice' });
       setEditingTag(null);
       loadTopics();
       onVaultChanged?.();
     } catch (e) {
-      setError(String((e as Error)?.message ?? e));
+      toast.error(String((e as Error)?.message ?? e), { key: 'topics-error', title: 'Rename tag' });
     } finally {
       setRenaming(false);
     }
@@ -201,8 +200,6 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
       </div>
 
       <div className="topics-scroll flex-1 overflow-y-auto px-6 py-4">
-        {error && <p role="alert" className="topics-error text-xs text-rose-300 mb-2">{error}</p>}
-        {notice && <p role="status" className="topics-notice text-xs text-teal-300 mb-2">{notice}</p>}
         {loading && topicGroups.length === 0 ? (
           <div className="text-xs text-neutral-500 italic">Loading topics…</div>
         ) : topicGroups.length === 0 ? (

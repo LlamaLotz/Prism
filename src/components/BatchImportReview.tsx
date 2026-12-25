@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { CheckCircle2, FolderOpen, File, AlertTriangle } from './icons';
 import { listen } from '@tauri-apps/api/event';
 import { documents, type BatchCommitResult, type BatchPrepareResult } from '../services/documents';
+import { toast } from '../services/toast';
 import { PrismButton, PrismModal, useGlisseTheme } from './glisse';
 
 type BatchPhase = 'idle' | 'committing' | 'committed' | 'error';
@@ -83,10 +84,18 @@ export const BatchImportReview: React.FC<BatchImportReviewProps> = ({
       setImported((current) => [...new Set([...current, ...outcome.committed])]);
       if (outcome.committed.length > 0) onPublished();
       const fullSuccess = outcome.failed.length === 0 && outcome.skipped.length === 0 && outcome.committed.length === readyCount;
+      const summary = `Imported ${outcome.committed.length} ${outcome.committed.length === 1 ? 'note' : 'notes'}` +
+        (outcome.skipped.length ? ` · skipped ${outcome.skipped.length}` : '') +
+        (outcome.failed.length ? ` · failed ${outcome.failed.length}` : '') + '.';
+      if (outcome.failed.length > 0) toast.error(summary, { key: 'batch-import', title: 'Batch import finished with errors' });
+      else if (outcome.skipped.length > 0) toast.warning(summary, { key: 'batch-import', title: 'Batch import finished' });
+      else toast.success(summary, { key: 'batch-import' });
       setPhase('committed');
       if (fullSuccess) onClose();
     } catch (err) {
-      setError(String(err));
+      const message = String(err);
+      setError(message);
+      toast.error(message, { key: 'batch-import', title: 'Batch import failed' });
       setPhase('error');
     }
   };
@@ -108,9 +117,6 @@ export const BatchImportReview: React.FC<BatchImportReviewProps> = ({
             ? `Importing ${Math.max(progress.completed, 0)} of ${progress.total}${progress.title ? ` · ${progress.title}` : ''}`
             : 'Importing…'}
         </p>
-      )}
-      {committed && result && result.failed.length === 0 && result.skipped.length === 0 && (
-        <p role="status" aria-live="polite" className="runtime-local">Imported {result.committed.length} {result.committed.length === 1 ? 'note' : 'notes'}.</p>
       )}
       {error && <p className="runtime-error" role="alert">{error}</p>}
 

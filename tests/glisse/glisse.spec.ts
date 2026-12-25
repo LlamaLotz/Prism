@@ -114,9 +114,15 @@ test.describe('glisse theme adapter', () => {
       return { filled: read('filled-button'), destructive: read('destructive-button') };
     });
 
+    // Filled buttons follow the accent's computed contrast ink.
+    expect(result.filled.matchesBrand).toBe(true);
+    expect(result.filled.ratio).toBeGreaterThanOrEqual(4.5);
+    // Destructive buttons always use white ink on the error fill, never the
+    // accent's black/white contrast token (which turned black on red).
+    expect(result.destructive.ink.slice(0, 3).map(Math.round)).toEqual([255, 255, 255]);
+    expect(result.destructive.matchesBrand).toBe(false);
+    expect(result.destructive.ratio).toBeGreaterThanOrEqual(4.5);
     for (const button of [result.filled, result.destructive]) {
-      expect(button.matchesBrand).toBe(true);
-      expect(button.ratio).toBeGreaterThanOrEqual(4.5);
       // Prism's global button skin must not leak into the Glisse subtree.
       expect(button.borderWidth).toBe('0px');
       expect(button.borderStyle).toBe('none');

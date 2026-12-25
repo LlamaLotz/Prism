@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import type {
+  AuthCapabilities,
   AuthDisconnectResponse,
   DetectLocalProvidersResponse,
   OAuthProvider,
@@ -16,6 +17,9 @@ import type {
  * reference returned by `auth_start_oauth` is the only credential handle the
  * frontend stores.
  */
+export const authCapabilities = (): Promise<AuthCapabilities> =>
+  invoke<AuthCapabilities>('auth_capabilities');
+
 export const authStartOAuth = (provider: OAuthProvider): Promise<OAuthSession> =>
   invoke<OAuthSession>('auth_start_oauth', { request: { provider } });
 
@@ -32,6 +36,7 @@ export const detectLocalProviders = (): Promise<DetectLocalProvidersResponse> =>
   invoke<DetectLocalProvidersResponse>('detect_local_providers');
 
 export const providerRuntime = {
+  authCapabilities,
   authStartOAuth,
   authDisconnect,
   providerTestConnection,

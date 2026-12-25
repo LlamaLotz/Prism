@@ -9,6 +9,10 @@ export const CURATED_GOOGLE_MODELS = ['gemma-4-31b-it', 'gemini-2.5-flash', 'gem
 /** Retired Anthropic snapshot replaced by the current Claude model. */
 export const LEGACY_ANTHROPIC_MODEL = 'claude-3-5-sonnet-20241022';
 export const DEFAULT_ANTHROPIC_MODEL = 'claude-sonnet-4-5';
+/** Previous default semantic similarity threshold (EmbeddingGemma needs 0.48). */
+export const LEGACY_SIMILARITY_THRESHOLD = 0.7;
+/** Current default semantic similarity threshold (mirrors Rust MIN_SIMILARITY_SCORE). */
+export const DEFAULT_SIMILARITY_THRESHOLD = 0.48;
 
 const GOOGLE_API = 'https://generativelanguage.googleapis.com';
 
@@ -124,6 +128,26 @@ export function migrateLegacyGoogleModel(settings: AppSettings): {
     },
     changed,
   };
+}
+
+export function migrateSimilarityThreshold(settings: AppSettings): {
+  settings: AppSettings;
+  changed: boolean;
+} {
+  const value = settings.linking?.similarityThreshold;
+  if (typeof value === 'number' && Math.abs(value - LEGACY_SIMILARITY_THRESHOLD) < 1e-6) {
+    return {
+      settings: {
+        ...settings,
+        linking: {
+          ...settings.linking,
+          similarityThreshold: DEFAULT_SIMILARITY_THRESHOLD,
+        },
+      },
+      changed: true,
+    };
+  }
+  return { settings, changed: false };
 }
 
 /** Combined retired-model migration entry point used by App boot. */

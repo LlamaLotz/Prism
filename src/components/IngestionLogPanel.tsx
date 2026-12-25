@@ -46,6 +46,16 @@ export const IngestionLogPanel: React.FC = () => {
   const listRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
 
+  // Expose panel visibility to the Toast Center so the two never overlap.
+  useEffect(() => {
+    const root = document.documentElement;
+    if (isHidden) delete root.dataset.ingestionLog;
+    else root.dataset.ingestionLog = isMinimized ? 'minimized' : 'open';
+    return () => {
+      delete root.dataset.ingestionLog;
+    };
+  }, [isHidden, isMinimized]);
+
   // Floating-window behavior: the log window floats freely. Both the
   // collapsed badge and the expanded window share one position (persisted).
   const POS_KEY = 'prism_log_position';

@@ -4,31 +4,34 @@ import type {
   LocalLlmCancelDownloadResponse,
   LocalLlmDeleteResponse,
   LocalLlmDownloadProgressEvent,
+  LocalLlmDownloadRequest,
   LocalLlmDownloadResponse,
   LocalLlmStartResponse,
   LocalLlmStatus,
   LocalLlmStopResponse,
+  LocalLlmTierId,
 } from '../types';
 
-/** Optional built-in offline assistant: Qwen 3.5 4B (Qwen3.5-4B-Q4_K_M). */
+/** Optional built-in offline assistant: RAM-tiered Qwen 3.5 models. */
 export const LOCAL_QWEN_MODEL_ID = 'Qwen3.5-4B-Q4_K_M';
-export const LOCAL_QWEN_DOWNLOAD_LABEL = '~2.5 GB';
-export const LOCAL_QWEN_VISION_DOWNLOAD_LABEL = '+0.7 GB mmproj';
+export const LOCAL_QWEN_TIER_IDS: LocalLlmTierId[] = ['qwen3.5-4b', 'qwen3.5-9b', 'qwen3.5-35b-a3b'];
 
 export const localLlmStatus = (): Promise<LocalLlmStatus> =>
   invoke<LocalLlmStatus>('local_llm_status');
 
-export const localLlmDownload = (includeVision: boolean): Promise<LocalLlmDownloadResponse> =>
-  invoke<LocalLlmDownloadResponse>('local_llm_download', { request: { includeVision } });
+export const localLlmDownload = (
+  request: LocalLlmDownloadRequest,
+): Promise<LocalLlmDownloadResponse> =>
+  invoke<LocalLlmDownloadResponse>('local_llm_download', { request });
 
 export const localLlmCancelDownload = (): Promise<LocalLlmCancelDownloadResponse> =>
   invoke<LocalLlmCancelDownloadResponse>('local_llm_cancel_download');
 
-export const localLlmDelete = (): Promise<LocalLlmDeleteResponse> =>
-  invoke<LocalLlmDeleteResponse>('local_llm_delete');
+export const localLlmDelete = (tierId?: LocalLlmTierId | null): Promise<LocalLlmDeleteResponse> =>
+  invoke<LocalLlmDeleteResponse>('local_llm_delete', { request: { tierId: tierId ?? null } });
 
-export const localLlmStart = (): Promise<LocalLlmStartResponse> =>
-  invoke<LocalLlmStartResponse>('local_llm_start');
+export const localLlmStart = (tierId?: LocalLlmTierId | null): Promise<LocalLlmStartResponse> =>
+  invoke<LocalLlmStartResponse>('local_llm_start', { request: { tierId: tierId ?? null } });
 
 export const localLlmStop = (): Promise<LocalLlmStopResponse> =>
   invoke<LocalLlmStopResponse>('local_llm_stop');

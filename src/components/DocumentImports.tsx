@@ -1,4 +1,5 @@
 import { openPdf } from '../services/research';
+import { toast } from '../services/toast';
 import { FolderPicker } from './FolderPicker';
 import { AlertTriangle } from './icons';
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
@@ -24,9 +25,6 @@ export function DocumentImports({ children, onPublished, onRequestHandled, reque
   const [selected, setSelected] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [block, setBlock] = useState<string | null>(null);
-  const [undoNotice, setUndoNotice] = useState<{ operationId: string; count: number } | null>(null);
-  const [undoBusy, setUndoBusy] = useState(false);
-  const [undoError, setUndoError] = useState('');
   useEffect(() => { if (request) setSelected(request.id); }, [request]);
   useEffect(() => {
     let alive = true;
@@ -35,27 +33,30 @@ export function DocumentImports({ children, onPublished, onRequestHandled, reque
     const timer = window.setInterval(refresh, 2000); void refresh();
     return () => { alive = false; clearInterval(timer); void subscription.then(stop => stop()).catch(() => {}); };
   }, []);
-  useEffect(() => {
-    if (!undoNotice) return;
-    const timer = window.setTimeout(() => setUndoNotice(null), 10000);
-    return () => clearTimeout(timer);
-  }, [undoNotice]);
   const finish = () => { setSelected(null); onRequestHandled?.(); };
+  const notifyImported = (operation: { operationId: string; count: number }) => {
+    toast.success(`Imported ${operation.count} ${operation.count === 1 ? 'note' : 'notes'}.`, {
+      key: 'document-import',
+      action: {
+        label: 'Undo',
+        onClick: async () => {
+          try {
+            await knowledge.agentUndoOperation(operation.operationId);
+            toast.dismissKey('document-import-error');
+            onPublished();
+          } catch (error) {
+            toast.error(String(error), { key: 'document-import-error', title: 'Undo failed' });
+            throw error;
+          }
+        },
+      },
+    });
+  };
   return <GlisseTheme><Context.Provider value={{ imports, review: setSelected, source: setBlock, note: setNote }}>
     {children}
-    {selected && <ImportReview folders={folders} vaultPath={vaultPath} key={selected} id={selected} state={imports.find(i => i.id === selected)?.state ?? 'review'} close={finish} published={() => { setImports(rows => rows.filter(i => i.id !== selected)); onPublished(); }} onImported={(op) => setUndoNotice(op)} />}
+    {selected && <ImportReview folders={folders} vaultPath={vaultPath} key={selected} id={selected} state={imports.find(i => i.id === selected)?.state ?? 'review'} close={finish} published={() => { setImports(rows => rows.filter(i => i.id !== selected)); onPublished(); }} onImported={notifyImported} />}
     {note && <NoteSources key={note} path={note} close={() => setNote(null)} choose={id => { setNote(null); setBlock(id); }} />}
     {block && <SourceDetails key={block} blockId={block} close={() => setBlock(null)} review={id => { setBlock(null); setSelected(id); }} />}
-    {undoNotice && <div className="runtime-local document-undo-notice" role="status" aria-live="polite">
-      <span>Imported {undoNotice.count} {undoNotice.count === 1 ? 'note' : 'notes'}</span>
-      <button type="button" className="runtime-button" disabled={undoBusy} onClick={async () => {
-        setUndoBusy(true); setUndoError('');
-        try { await knowledge.agentUndoOperation(undoNotice.operationId); setUndoNotice(null); onPublished(); }
-        catch (e) { setUndoError(String(e)); }
-        finally { setUndoBusy(false); }
-      }}>Undo</button>
-      {undoError && <span className="runtime-error" role="alert">{undoError}</span>}
-    </div>}
   </Context.Provider></GlisseTheme>;
 }
 
@@ -174,7 +175,7 @@ export function ImportReview({folders=[], id, state, close, published, onImporte
       : <button className="runtime-button runtime-primary" disabled={!preview || busy || state !== 'review' || dirty || stale || !!preview?.needsRefresh || conflicts > 0 || preview.total === 0} onClick={() => void commit()}>Confirm import · {preview?.total ?? 0} {preview?.total === 1 ? 'note' : 'notes'}</button>}
   </div>;
   const body = <div className="document-import-review-body">
-    <p id={descriptionId}>Extraction is staged. Notes are written only after you confirm this preview. Closing keeps the review in Jobs.</p>
+    <p id={descriptionId}>Notes are written only after you confirm. Closing keeps this review in Jobs.</p>
     {importing && <p role="status" aria-live="polite" className="runtime-local">Importing {preview?.total ?? 0} {preview?.total === 1 ? 'note' : 'notes'} into the vault…</p>}
     {imported && <p role="status" aria-live="polite" className="runtime-local">Imported {preview?.total ?? 0} {preview?.total === 1 ? 'note' : 'notes'}.</p>}
     {error && <p className="runtime-error" role="alert">{error}</p>}
@@ -206,13 +207,13 @@ export function ImportReview({folders=[], id, state, close, published, onImporte
           </label>
           <label className="document-checkbox"><input type="checkbox" checked={options.keepSource} onChange={e => change({ keepSource: e.target.checked })} />Keep source in vault (immutable local copy)</label>
           <label className="document-checkbox"><input type="checkbox" checked={options.separateCopy} onChange={e => change({ separateCopy: e.target.checked })} />Import a separate copy with new filenames</label>
-          <p>Splitting keeps introductory content and section links in a parent note. Edited, moved, deleted, or replaced generated notes cannot be overwritten. Choose a new name or folder for a separate copy.</p>
+          <p>Splitting keeps an index in the parent note. Edited, moved, deleted or replaced notes cannot be overwritten.</p>
           {gloss
             ? <PrismButton disabled={busy} onClick={() => void refresh()}>Refresh preview</PrismButton>
             : <button className="runtime-button" disabled={busy} onClick={() => void refresh()}>Refresh preview</button>}
         </fieldset>
       </details>
-      {(dirty || stale || preview.needsRefresh) && <p role="status" className="runtime-error">Refresh the preview before confirming. Changes and restarts invalidate the previous approval.</p>}
+      {(dirty || stale || preview.needsRefresh) && <p role="status" className="runtime-error">Refresh the preview before confirming.</p>}
       {visionWarnings.length > 0 && <div className="vision-degradation-warning" role="status"><AlertTriangle className="w-4 h-4" aria-hidden="true"/><div><strong>Vision analysis degraded to on-screen OCR</strong><ul>{visionWarnings.map((warning, i) => <li key={i}>{warning}</li>)}</ul></div></div>}
       {otherWarnings.length > 0 && <details><summary>Extraction warnings ({otherWarnings.length})</summary><ul>{otherWarnings.map((w, i) => <li key={i}>{w}</li>)}</ul></details>}
       {preview.retained.length > 0 && <details><summary>Previously generated notes retained ({preview.retainedTotal ?? preview.retained.length})</summary><ul>{preview.retained.map(path => <li key={path}>{path}</li>)}</ul></details>}

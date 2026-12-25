@@ -1,5 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
-import { propertyKeys, readProperties, type PropertyKey } from "./properties";
+import {
+  extractInlineTags,
+  mergeNoteTags,
+  propertyKeys,
+  readProperties,
+  type PropertyKey,
+} from "./properties";
 export function NoteProperties({
   content,
   change,
@@ -10,6 +16,12 @@ export function NoteProperties({
   source: () => void;
 }) {
   const parsed = useMemo(() => readProperties(content), [content]);
+  // Unified tag list: frontmatter `tags:` plus inline `@tag` mentions in the
+  // note body, deduplicated case-insensitively (same order as Rust sync).
+  const tags = useMemo(
+    () => mergeNoteTags(parsed.values.tags, extractInlineTags(content)),
+    [parsed.values.tags, content],
+  );
   return (
     <details className="note-properties">
       <summary>Properties</summary>
@@ -23,7 +35,7 @@ export function NoteProperties({
             <PropertyField
               key={key}
               name={key}
-              value={parsed.values[key]}
+              value={key === "tags" ? tags : parsed.values[key]}
               commit={(value) => change(key, value)}
             />
           ))}

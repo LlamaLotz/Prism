@@ -328,7 +328,7 @@ const PROVIDER_SEEDS: ApiProviderSeed[] = [
     keyPrefixes: ['sk-or-', 'sk-'],
     keyPlaceholder: 'sk-or-...',
     needsKey: true,
-    defaultModel: 'openai/gpt-5.4',
+    defaultModel: 'google/gemma-4-31b-it',
     authModes: ['oauth', 'apiKey'],
     note: 'Multi-model aggregator. Sign in with OpenRouter to unlock OpenAI, Claude, Gemini, Gemma 4 31B and DeepSeek in one login; free models use the :free suffix (20 RPM / 200 RPD).',
     suggestedModels: [

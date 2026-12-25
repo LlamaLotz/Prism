@@ -270,9 +270,9 @@ html .graph-mode-group.seg-control .seg-button[aria-pressed="true"] {
   background: var(--nb-hover-bg, var(--nb-selection));
 }
 .graph-icon-btn[aria-pressed="true"] {
-  background: var(--nb-selected-bg, var(--color-brand-500));
-  color: var(--nb-selected-ink, var(--color-brand-contrast, #0b0e13));
-  border-color: var(--nb-selected-border, var(--color-brand-600));
+  background: color-mix(in srgb, var(--color-brand-500) 20%, var(--nb-card, var(--color-surface)));
+  color: var(--nb-text, var(--color-text-hi));
+  border-color: var(--nb-focus, var(--color-brand-500));
 }
 .graph-icon-btn:focus-visible,
 .graph-show-trigger:focus-visible {

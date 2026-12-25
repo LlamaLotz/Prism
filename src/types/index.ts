@@ -249,21 +249,47 @@ export interface DetectLocalProvidersResponse {
 }
 
 export type LocalLlmModelId = 'Qwen3.5-4B-Q4_K_M' | string;
+export type LocalLlmTierId = 'qwen3.5-4b' | 'qwen3.5-9b' | 'qwen3.5-35b-a3b';
+
+export interface LocalLlmTierStatus {
+  id: LocalLlmTierId;
+  label: string;
+  minRamGb: number;
+  weightsSizeBytes: number;
+  mmprojSizeBytes: number;
+  installed: boolean;
+  mmprojInstalled: boolean;
+  recommended: boolean;
+}
 
 export interface LocalLlmStatus {
   modelId: LocalLlmModelId;
   installed: boolean;
   mmprojInstalled: boolean;
+  runtimeInstalled: boolean;
   running: boolean;
   endpointUrl: string | null;
   downloading: boolean;
   progress: number;
   sizeBytes: number;
+  systemRamGb: number;
+  recommendedTier: LocalLlmTierId;
+  selectedTier: LocalLlmTierId;
+  tiers: LocalLlmTierStatus[];
   error: string | null;
 }
 
 export interface LocalLlmDownloadRequest {
+  tierId?: LocalLlmTierId | null;
   includeVision: boolean;
+}
+
+export interface LocalLlmStartRequest {
+  tierId?: LocalLlmTierId | null;
+}
+
+export interface LocalLlmDeleteRequest {
+  tierId?: LocalLlmTierId | null;
 }
 
 export interface LocalLlmDownloadResponse {
@@ -291,11 +317,19 @@ export type LocalLlmDownloadPhase = 'downloading' | 'verifying' | 'ready' | 'can
 
 export interface LocalLlmDownloadProgressEvent {
   modelId: LocalLlmModelId;
+  tierId?: LocalLlmTierId;
   phase: LocalLlmDownloadPhase;
+  stage?: 'runtime' | 'weights' | 'vision' | 'verifying' | 'ready';
   downloadedBytes: number;
   totalBytes: number;
   progress: number;
   error: string | null;
+}
+
+export interface AuthCapabilities {
+  openrouterOauthAvailable: boolean;
+  googleOauthAvailable: boolean;
+  googleAiStudioUrl: string;
 }
 
 export interface WebSearchMcpStatus {
@@ -521,6 +555,14 @@ export interface OmniRouteConfig {
   provider: string;
   apiKey: string;
   credentialRef?: string;
+  /** Credential strategy persisted alongside the provider (e.g. `oauth`). */
+  authMode?: ProviderAuthMode | 'api_key';
+  /** Human-readable account label for OAuth credentials. */
+  accountLabel?: string;
+  /** Provider whose OAuth flow issued the credential. */
+  oauthProvider?: OAuthProvider;
+  /** Unix epoch milliseconds when the OAuth access token expires. */
+  tokenExpiresAt?: number | null;
   baseUrl: string;
   model: string;
   /** Chat sampling temperature (0..2) sent with every AI request. */
@@ -604,6 +646,10 @@ export interface AppSettings {
     glossEffects: 'full' | 'balanced' | 'off';
     /** Background environment rendered behind the app canvas (viewport-level). */
     backgroundEnvironment: 'none' | 'solar-system' | 'stars' | 'clouds';
+    /** 3D knowledge-graph visual style (Wave 2: neural brain layout). */
+    graph3dStyle: 'regular' | 'neural' | 'classic';
+    /** 3D Brain motion/display mode. */
+    brainDisplay: 'living' | 'static';
   };
   editor: {
     defaultMode?: 'edit' | 'preview';
@@ -613,7 +659,7 @@ export interface AppSettings {
   };
   linking: {
     autoLinkOnSave: boolean;
-    similarityThreshold: number; // Rust MIN_SIMILARITY_SCORE (default 0.70)
+    similarityThreshold: number; // Rust MIN_SIMILARITY_SCORE (default 0.48)
     embedDebounceMs: number;
     backfillOnVaultOpen: boolean;
     embeddingThreads: number; // fastembed intra-op cap (default 1)
