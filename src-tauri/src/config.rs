@@ -86,6 +86,21 @@ pub struct AppearanceConfig {
     /// 3D brain display mode: living or static.
     #[serde(default = "default_brain_display")]
     pub brain_display: String,
+    /// Dark theme variant (default or pure-black).
+    #[serde(default = "default_dark_variant")]
+    pub dark_variant: String,
+    /// UI font selection; `theme-default` leaves the archetype font intact.
+    #[serde(default = "default_ui_font")]
+    pub ui_font: String,
+    /// Editor font selection; empty matches the UI font.
+    #[serde(default)]
+    pub editor_font: String,
+    /// Monospace font selection; empty uses the bundled default.
+    #[serde(default)]
+    pub mono_font: String,
+    /// Whether knowledge-graph nodes carry bioluminescent glow.
+    #[serde(default = "default_true")]
+    pub graph_bioluminescence: bool,
 }
 
 pub fn default_graph_3d_style() -> String {
@@ -94,6 +109,18 @@ pub fn default_graph_3d_style() -> String {
 
 pub fn default_brain_display() -> String {
     "living".to_string()
+}
+
+fn default_dark_variant() -> String {
+    "default".to_string()
+}
+
+fn default_ui_font() -> String {
+    "theme-default".to_string()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -210,6 +237,11 @@ impl Default for AppearanceConfig {
             background_environment: "none".to_string(),
             graph_3d_style: default_graph_3d_style(),
             brain_display: default_brain_display(),
+            dark_variant: default_dark_variant(),
+            ui_font: default_ui_font(),
+            editor_font: String::new(),
+            mono_font: String::new(),
+            graph_bioluminescence: default_true(),
         }
     }
 }
@@ -613,6 +645,81 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&configured).unwrap()).unwrap();
         assert_eq!(round_tripped.graph_3d_style, "neural");
         assert_eq!(round_tripped.brain_display, "static");
+    }
+
+    #[test]
+    fn appearance_typography_and_bioluminescence_round_trip_preserves_every_field() {
+        let raw = r#"{
+            "appearance": {
+                "darkVariant": "pure-black",
+                "uiFont": "faustina",
+                "editorFont": "custom:font_123",
+                "monoFont": "fira-code",
+                "graphBioluminescence": false
+            }
+        }"#;
+
+        let config: RuntimeConfig = serde_json::from_str(raw).unwrap();
+        assert_eq!(config.appearance.dark_variant, "pure-black");
+        assert_eq!(config.appearance.ui_font, "faustina");
+        assert_eq!(config.appearance.editor_font, "custom:font_123");
+        assert_eq!(config.appearance.mono_font, "fira-code");
+        assert!(!config.appearance.graph_bioluminescence);
+
+        let serialized = serde_json::to_value(&config).unwrap();
+        let saved = serialized
+            .get("appearance")
+            .and_then(serde_json::Value::as_object)
+            .expect("serialized appearance object");
+        assert_eq!(
+            saved.get("darkVariant").and_then(serde_json::Value::as_str),
+            Some("pure-black")
+        );
+        assert_eq!(
+            saved.get("uiFont").and_then(serde_json::Value::as_str),
+            Some("faustina")
+        );
+        assert_eq!(
+            saved.get("editorFont").and_then(serde_json::Value::as_str),
+            Some("custom:font_123")
+        );
+        assert_eq!(
+            saved.get("monoFont").and_then(serde_json::Value::as_str),
+            Some("fira-code")
+        );
+        assert_eq!(
+            saved
+                .get("graphBioluminescence")
+                .and_then(serde_json::Value::as_bool),
+            Some(false)
+        );
+
+        let reopened: RuntimeConfig = serde_json::from_value(serialized).unwrap();
+        assert_eq!(reopened.appearance.dark_variant, "pure-black");
+        assert_eq!(reopened.appearance.ui_font, "faustina");
+        assert_eq!(reopened.appearance.editor_font, "custom:font_123");
+        assert_eq!(reopened.appearance.mono_font, "fira-code");
+        assert!(!reopened.appearance.graph_bioluminescence);
+    }
+
+    #[test]
+    fn appearance_typography_and_bioluminescence_default_for_legacy_settings() {
+        let legacy: RuntimeConfig = serde_json::from_value(serde_json::json!({
+            "appearance": {"themeStyle": "glass"}
+        }))
+        .unwrap();
+        assert_eq!(legacy.appearance.dark_variant, "default");
+        assert_eq!(legacy.appearance.ui_font, "theme-default");
+        assert_eq!(legacy.appearance.editor_font, "");
+        assert_eq!(legacy.appearance.mono_font, "");
+        assert!(legacy.appearance.graph_bioluminescence);
+
+        let defaults = AppearanceConfig::default();
+        assert_eq!(defaults.dark_variant, "default");
+        assert_eq!(defaults.ui_font, "theme-default");
+        assert_eq!(defaults.editor_font, "");
+        assert_eq!(defaults.mono_font, "");
+        assert!(defaults.graph_bioluminescence);
     }
 
     #[test]
