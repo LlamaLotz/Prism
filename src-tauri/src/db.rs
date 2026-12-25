@@ -46,7 +46,7 @@ pub struct GraphPayload {
     pub links: Vec<GraphLinkMeta>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct SemanticMatch {
     pub note_id: String,
     pub score: f32,
@@ -1334,6 +1334,7 @@ pub fn clear_all_block_embeddings(conn: &Connection) -> Result<(), String> {
 }
 
 /// One stored block row used for representative query-unit selection.
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct NoteBlockRow {
     pub text: String,
@@ -1342,74 +1343,141 @@ pub struct NoteBlockRow {
     pub ordinal: usize,
 }
 
-fn heading_line_key(text: &str) -> Option<String> {
-    let first = text.lines().map(str::trim).find(|line| !line.is_empty())?;
-    let hashes = first.chars().take_while(|c| *c == '#').count();
+fn markdown_heading_title(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    let hashes = trimmed.chars().take_while(|c| *c == '#').count();
     if !(1..=6).contains(&hashes) {
         return None;
     }
-    let rest = first[hashes..].trim();
-    if rest.is_empty() {
-        None
-    } else {
-        Some(rest.to_lowercase())
+    let rest = &trimmed[hashes..];
+    if !rest.starts_with(' ') && !rest.starts_with('\t') {
+        return None;
     }
+    let title = rest.trim().trim_end_matches('#').trim();
+    (!title.is_empty()).then(|| title.to_string())
 }
 
-/// Picks up to `limit` representative blocks from a note: the intro/title
-/// block, the first block of each distinct heading section, the most recently
-/// updated blocks, then evenly spread blocks to fill the remaining budget.
-/// This replaces `ORDER BY rowid LIMIT 8`, which meant edits anywhere past the
-/// first eight paragraphs never refreshed LinkHub suggestions.
-fn select_representative_indices(rows: &[NoteBlockRow], limit: usize) -> Vec<usize> {
-    if rows.is_empty() || limit == 0 {
+fn is_heading_only_text(text: &str) -> bool {
+    let mut saw_heading = false;
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        if markdown_heading_title(line).is_none() {
+            return false;
+        }
+        saw_heading = true;
+    }
+    saw_heading
+}
+
+const BOILERPLATE_SECTION_TITLES: &[&str] = &[
+    "references",
+    "external links",
+    "see also",
+    "further reading",
+    "citations",
+    "categories",
+    "navigation menu",
+    "bibliography",
+];
+
+/// True for a UI chrome/reference block left over from an older (pre-clean)
+/// chunker: bare headings, Wikipedia reference/citation lists, and similar
+/// link-only trailing sections must never be chosen as LinkHub query units.
+fn is_prose_block(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || is_heading_only_text(trimmed) {
+        return false;
+    }
+    let non_empty: Vec<&str> = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if let Some(first) = non_empty.first() {
+        if let Some(title) = markdown_heading_title(first) {
+            let lower = title.to_lowercase();
+            let rest = non_empty.get(1..).unwrap_or(&[]).join(" ");
+            let word_count = rest.split_whitespace().count();
+            let always_drop = BOILERPLATE_SECTION_TITLES.contains(&lower.as_str());
+            // `Notes` / `Sources` are only boilerplate when short/link-list.
+            if always_drop || ((lower == "notes" || lower == "sources") && word_count <= 20) {
+                return false;
+            }
+        }
+    }
+    let non_heading_chars: usize = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && markdown_heading_title(line).is_none())
+        .map(|line| line.chars().filter(|c| c.is_alphanumeric()).count())
+        .sum();
+    non_heading_chars >= 20
+}
+
+fn section_key(text: &str) -> Option<String> {
+    let headings: Vec<String> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .filter_map(markdown_heading_title)
+        .map(|title| title.to_lowercase())
+        .collect();
+    (!headings.is_empty()).then(|| headings.join(" > "))
+}
+
+/// Picks up to `limit` representative prose chunks from a note: the intro
+/// chunk, the first chunk of each distinct heading section, then evenly spread
+/// body chunks to fill the budget. Standalone headings, reference lists and
+/// trailing boilerplate are skipped; recency never biases selection toward the
+/// tail of the note.
+fn select_representative_indices_impl(
+    texts: &[&str],
+    _updated_at: &[i64],
+    _ordinals: &[usize],
+    limit: usize,
+) -> Vec<usize> {
+    if texts.is_empty() || limit == 0 {
         return Vec::new();
     }
-    let limit = limit.min(rows.len());
-    let mut selected: Vec<usize> = Vec::new();
+    let valid: Vec<usize> = (0..texts.len())
+        .filter(|&index| is_prose_block(texts[index]))
+        .collect();
+    if valid.is_empty() {
+        return Vec::new();
+    }
+    let limit = limit.min(valid.len());
+    let mut selected: Vec<usize> = Vec::with_capacity(limit);
     let mut seen: HashSet<usize> = HashSet::new();
     let push = |index: usize, selected: &mut Vec<usize>, seen: &mut HashSet<usize>| {
         if selected.len() < limit && seen.insert(index) {
             selected.push(index);
         }
     };
-    // 1. Intro / title block.
-    push(0, &mut selected, &mut seen);
-    // 2. Heading-diverse representatives, reserving room for recent blocks.
-    let heading_budget = limit.saturating_sub(3).max(1);
-    let mut seen_headings: HashSet<String> = HashSet::new();
-    for (index, row) in rows.iter().enumerate() {
-        if selected.len() >= heading_budget {
+    // 1. Intro / first prose chunk.
+    push(valid[0], &mut selected, &mut seen);
+    // 2. Section-diverse body chunks (first chunk of each heading section).
+    let section_budget = (limit * 3 / 4).max(1);
+    let mut seen_sections: HashSet<String> = HashSet::new();
+    for &index in &valid {
+        if selected.len() >= section_budget {
             break;
         }
-        if let Some(heading) = heading_line_key(&row.text) {
-            if seen_headings.insert(heading) {
+        if let Some(section) = section_key(texts[index]) {
+            if seen_sections.insert(section) {
                 push(index, &mut selected, &mut seen);
             }
         }
     }
-    // 3. Most recently updated blocks (tie-break: latest in document).
-    let mut recent: Vec<usize> = (0..rows.len()).collect();
-    recent.sort_by(|&a, &b| {
-        rows[b]
-            .updated_at
-            .cmp(&rows[a].updated_at)
-            .then(rows[b].ordinal.cmp(&rows[a].ordinal))
-    });
-    for index in recent.into_iter().take(3) {
-        push(index, &mut selected, &mut seen);
-    }
-    // 4. Evenly spread the remaining budget across the document.
-    if selected.len() < limit && rows.len() > 1 {
-        let slots = limit;
-        for slot in 0..slots {
+    // 3. Evenly spread the remaining budget across the document.
+    if selected.len() < limit {
+        let total = valid.len();
+        for slot in 1..limit {
             if selected.len() >= limit {
                 break;
             }
-            let index = slot * (rows.len() - 1) / (slots - 1).max(1);
-            push(index, &mut selected, &mut seen);
+            let position = slot * (total - 1) / (limit - 1).max(1);
+            push(valid[position], &mut selected, &mut seen);
         }
-        for index in 0..rows.len() {
+        for &index in &valid {
             if selected.len() >= limit {
                 break;
             }
@@ -1420,18 +1488,32 @@ fn select_representative_indices(rows: &[NoteBlockRow], limit: usize) -> Vec<usi
     selected
 }
 
-/// Returns up to `limit` representative block vectors for `note_id`: intro /
-/// title, heading-diverse sections, most recently updated blocks, and evenly
-/// spread fill up to the limit. Used as topical query units for related-note
-/// search instead of only the first eight blocks.
-pub fn get_note_block_vectors(
+#[allow(dead_code)]
+fn select_representative_indices(rows: &[NoteBlockRow], limit: usize) -> Vec<usize> {
+    let texts: Vec<&str> = rows.iter().map(|row| row.text.as_str()).collect();
+    let updated_at: Vec<i64> = rows.iter().map(|row| row.updated_at).collect();
+    let ordinals: Vec<usize> = rows.iter().map(|row| row.ordinal).collect();
+    select_representative_indices_impl(&texts, &updated_at, &ordinals, limit)
+}
+
+/// One selected representative chunk of a note (text + vector + block id).
+#[derive(Debug, Clone)]
+pub struct SelectedNoteBlock {
+    pub block_id: String,
+    pub text: String,
+    pub vector: Vec<f32>,
+}
+
+/// Returns up to `limit` representative prose chunks (block id, text, vector)
+/// for `note_id`: intro, section-diverse body chunks, and evenly spread fill.
+pub fn get_representative_block_embeddings(
     conn: &Connection,
     note_id: &str,
     limit: usize,
-) -> Result<Vec<Vec<f32>>, String> {
+) -> Result<Vec<SelectedNoteBlock>, String> {
     let mut stmt = conn
         .prepare(
-            "SELECT text, vector, updated_at FROM block_embeddings
+            "SELECT block_id, text, vector, updated_at FROM block_embeddings
              WHERE note_id = ?1 ORDER BY rowid",
         )
         .map_err(|e| e.to_string())?;
@@ -1439,26 +1521,118 @@ pub fn get_note_block_vectors(
         .query_map(params![note_id], |row| {
             Ok((
                 row.get::<_, String>(0)?,
-                row.get::<_, Vec<u8>>(1)?,
-                row.get::<_, Option<i64>>(2)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+                row.get::<_, Option<i64>>(3)?,
             ))
         })
         .map_err(|e| e.to_string())?;
-    let mut rows = Vec::new();
+    let mut rows: Vec<SelectedNoteBlock> = Vec::new();
+    let mut updated_at: Vec<i64> = Vec::new();
+    let mut ordinals: Vec<usize> = Vec::new();
     for (ordinal, row) in raw.enumerate() {
-        let (text, blob, updated_at) = row.map_err(|e| e.to_string())?;
-        rows.push(NoteBlockRow {
+        let (block_id, text, blob, updated) = row.map_err(|e| e.to_string())?;
+        rows.push(SelectedNoteBlock {
+            block_id,
             text,
             vector: blob_to_vector(&blob)?,
-            updated_at: updated_at.unwrap_or(0),
-            ordinal,
         });
+        updated_at.push(updated.unwrap_or(0));
+        ordinals.push(ordinal);
     }
-    let indices = select_representative_indices(&rows, limit);
+    let texts: Vec<&str> = rows.iter().map(|row| row.text.as_str()).collect();
+    let indices = select_representative_indices_impl(&texts, &updated_at, &ordinals, limit);
     Ok(indices
         .into_iter()
-        .map(|index| rows[index].vector.clone())
+        .map(|index| rows[index].clone())
         .collect())
+}
+
+/// Returns up to `limit` representative block vectors for `note_id`. Used as
+/// topical query units for related-note search.
+pub fn get_note_block_vectors(
+    conn: &Connection,
+    note_id: &str,
+    limit: usize,
+) -> Result<Vec<Vec<f32>>, String> {
+    Ok(get_representative_block_embeddings(conn, note_id, limit)?
+        .into_iter()
+        .map(|block| block.vector)
+        .collect())
+}
+
+/// One lexical (FTS5 BM25) candidate note. `score` is SQLite's raw `bm25()`
+/// value: smaller (more negative) is a better match.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bm25NoteHit {
+    pub note_path: String,
+    pub score: f64,
+}
+
+/// Queries `knowledge_fts` with an `OR` of quoted salient terms/phrases and
+/// returns note paths ordered by best (lowest) BM25 score. Rows with an empty
+/// query or unsupported FTS schema return an empty list at callers' discretion;
+/// SQL failures are surfaced as errors.
+pub fn fts_bm25_candidates(
+    conn: &Connection,
+    terms: &[String],
+    exclude_note_id: &str,
+    limit: usize,
+) -> Result<Vec<Bm25NoteHit>, String> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let filtered: Vec<String> = terms
+        .iter()
+        .map(|term| term.trim())
+        .filter(|term| !term.is_empty() && term.chars().any(|c| c.is_alphanumeric()))
+        .take(16)
+        .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
+        .collect();
+    if filtered.is_empty() {
+        return Ok(Vec::new());
+    }
+    let query = filtered.join(" OR ");
+    // FTS5 auxiliary functions (bm25) only work in a direct MATCH query, not
+    // inside aggregates, so rank block rows in a materialized CTE and fold
+    // multiple blocks per note in Rust (first hit per note is its best score).
+    let row_limit = limit.saturating_mul(16).clamp(64, 4000) as i64;
+    let mut stmt = conn
+        .prepare(
+            "WITH matches AS MATERIALIZED (
+                 SELECT n.path AS note_path,
+                        bm25(knowledge_fts, 0, 0, 3, 1) AS relevance
+                 FROM knowledge_fts f
+                 JOIN knowledge_notes n ON n.id = f.note_id
+                 WHERE knowledge_fts MATCH ?1
+                   AND n.deleted = 0
+                   AND n.path != ?2
+                 ORDER BY relevance ASC, note_path ASC
+                 LIMIT ?3
+             )
+             SELECT note_path, relevance FROM matches",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![query, exclude_note_id, row_limit], |row| {
+            Ok(Bm25NoteHit {
+                note_path: row.get(0)?,
+                score: row.get(1)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    let mut out: Vec<Bm25NoteHit> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for row in rows {
+        let hit = row.map_err(|e| e.to_string())?;
+        if out.len() >= limit {
+            break;
+        }
+        if seen.insert(hit.note_path.clone()) {
+            out.push(hit);
+        }
+    }
+    Ok(out)
 }
 
 /// Loads every (note_id, vector) pair stored in the database.
@@ -2509,31 +2683,79 @@ mod tests {
     }
 
     #[test]
-    fn query_selection_covers_intro_headings_recent_and_spread() {
+    fn query_selection_covers_intro_sections_and_even_spread_without_reference_bias() {
         let mut rows = Vec::new();
         for index in 0..24 {
             let text = if index == 0 {
-                "# Title\nIntro".to_string()
+                "# Title\nIntro paragraph with enough prose content to stand alone.".to_string()
             } else if index % 5 == 0 {
-                format!("## Section {}", index / 5)
+                format!(
+                    "## Section {}\nProse body for section {} with enough characters to matter.",
+                    index / 5,
+                    index / 5
+                )
+            } else if index == 22 || index == 23 {
+                format!(
+                    "## References\n[{}] Reference entry link one. [{}] Reference entry link two.",
+                    index, index
+                )
             } else {
-                format!("Paragraph body number {index}")
+                format!("Paragraph body number {index} with enough prose content to stand alone.")
             };
             rows.push(NoteBlockRow {
                 text,
                 vector: vec![index as f32],
-                updated_at: if index == 23 { 999 } else { 100 + index as i64 },
+                updated_at: if index == 21 { 999 } else { 100 + index as i64 },
                 ordinal: index,
             });
         }
         let selected = select_representative_indices(&rows, 16);
         assert_eq!(selected.len(), 16);
         assert!(selected.contains(&0), "intro block");
-        for heading in [5, 10, 15, 20] {
-            assert!(selected.contains(&heading), "heading {heading}: {selected:?}");
+        for section in [5, 10, 15, 20] {
+            assert!(
+                selected.contains(&section),
+                "section {section}: {selected:?}"
+            );
         }
-        assert!(selected.contains(&23), "most recently updated: {selected:?}");
-        assert!(selected.iter().any(|&index| index > 16), "spread covers tail");
+        assert!(
+            !selected.contains(&22) && !selected.contains(&23),
+            "reference blocks must not be selected: {selected:?}"
+        );
+        assert!(
+            selected.iter().any(|&index| index > 16),
+            "spread covers the tail: {selected:?}"
+        );
+    }
+
+    #[test]
+    fn representative_selection_ignores_standalone_headings() {
+        let rows = vec![
+            NoteBlockRow {
+                text: "## Bare heading".into(),
+                vector: vec![0.0],
+                updated_at: 999,
+                ordinal: 0,
+            },
+            NoteBlockRow {
+                text: "A prose paragraph with enough characters to be chosen as a query unit.".into(),
+                vector: vec![1.0],
+                updated_at: 100,
+                ordinal: 1,
+            },
+            NoteBlockRow {
+                text: "Another prose paragraph with enough characters to be chosen as a query unit.".into(),
+                vector: vec![2.0],
+                updated_at: 101,
+                ordinal: 2,
+            },
+        ];
+        let selected = select_representative_indices(&rows, 8);
+        assert_eq!(selected, vec![1, 2]);
+        assert!(
+            select_representative_indices(&rows[..1], 8).is_empty(),
+            "heading-only notes have no prose query units"
+        );
     }
 
     #[test]

@@ -17,10 +17,15 @@ const OAUTH_TIMEOUT: Duration = Duration::from_secs(300);
 const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const GOOGLE_SCOPES: &str =
-    "openid email profile https://www.googleapis.com/auth/generative-language.retriever";
+    "openid email profile https://www.googleapis.com/auth/generative-language";
+const GOOGLE_AI_STUDIO_URL: &str = "https://aistudio.google.com/apikey";
 const OPENROUTER_AUTH_URL: &str = "https://openrouter.ai/auth";
 const OPENROUTER_EXCHANGE_URL: &str = "https://openrouter.ai/api/v1/auth/keys";
 const OPENROUTER_KEY_URL: &str = "https://openrouter.ai/api/v1/auth/key";
+/// Compile-time Google Desktop OAuth client overrides; runtime environment
+/// variables take precedence so packaged builds can be overridden per host.
+const BUILD_GOOGLE_CLIENT_ID: Option<&str> = option_env!("PRISM_GOOGLE_CLIENT_ID");
+const BUILD_GOOGLE_CLIENT_SECRET: Option<&str> = option_env!("PRISM_GOOGLE_CLIENT_SECRET");
 
 // ---------------------------------------------------------------------------
 // Wire types (docs/IPC_CONTRACT.md)
@@ -55,6 +60,14 @@ pub struct AuthDisconnectRequest {
 #[derive(Serialize, Clone, Debug)]
 pub struct AuthDisconnectResponse {
     pub ok: bool,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthCapabilities {
+    pub openrouter_oauth_available: bool,
+    pub google_oauth_available: bool,
+    pub google_ai_studio_url: String,
 }
 
 #[derive(Deserialize, Clone, Debug, Default)]
@@ -197,14 +210,40 @@ pub(crate) fn validate_state(expected: &str, received: &str) -> bool {
 // Browser + loopback callback
 // ---------------------------------------------------------------------------
 
+/// Only web URLs are opened in the system browser: HTTPS anywhere, or the
+/// loopback HTTP callback used by local OAuth tooling. Everything else
+/// (`file:`, `javascript:`, custom schemes) is rejected before spawning.
+pub(crate) fn allowed_browser_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c == '"') {
+        return false;
+    }
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    match parsed.scheme() {
+        "https" => parsed.host_str().is_some(),
+        "http" => parsed.host_str() == Some("127.0.0.1"),
+        _ => false,
+    }
+}
+
+/// Arguments passed to the shell-free Windows URL handler. `rundll32.exe`
+/// invokes the registered protocol handler directly, so `&`, `=`, `%` and
+/// other OAuth query characters arrive at the browser untouched (no `cmd.exe`
+/// quoting or metacharacter parsing).
+pub(crate) fn windows_browser_args(url: &str) -> [String; 2] {
+    ["url.dll,FileProtocolHandler".to_string(), url.to_string()]
+}
+
 fn open_system_browser(url: &str) -> Result<(), String> {
+    if !allowed_browser_url(url) {
+        return Err("OAUTH_FAILED: Refusing to open an unsafe browser URL.".into());
+    }
     #[cfg(target_os = "windows")]
     {
-        // `start` is a cmd builtin and must be invoked through cmd; quoting the
-        // URL keeps `&` query separators from being parsed as command breaks.
-        let command_line = format!("start \"\" \"{}\"", url.replace('"', "%22"));
-        std::process::Command::new("cmd")
-            .args(["/C", &command_line])
+        std::process::Command::new("rundll32.exe")
+            .args(windows_browser_args(url))
             .spawn()
             .map_err(|e| format!("Could not open the system browser: {e}"))?;
         Ok(())
@@ -491,34 +530,52 @@ fn oauth_openrouter() -> Result<OAuthSession, String> {
     })
 }
 
-fn google_client_id() -> Result<String, String> {
-    [
+fn resolve_google_client_id(
+    runtime: Option<String>,
+    compile_time: Option<&'static str>,
+) -> Option<String> {
+    [runtime, compile_time.map(str::to_string)]
+        .into_iter()
+        .flatten()
+        .map(|value| value.trim().to_string())
+        .find(|value| !value.is_empty())
+}
+
+/// Google Desktop OAuth client ID from runtime environment or the
+/// compile-time `PRISM_GOOGLE_CLIENT_ID` build override.
+pub(crate) fn google_client_id() -> Option<String> {
+    let runtime = [
         "PRISM_GOOGLE_CLIENT_ID",
         "GOOGLE_OAUTH_CLIENT_ID",
         "GOOGLE_CLIENT_ID",
     ]
     .iter()
-    .find_map(|key| std::env::var(key).ok())
-    .filter(|value| !value.trim().is_empty())
-    .ok_or_else(|| {
-        "OAUTH_FAILED: Set PRISM_GOOGLE_CLIENT_ID to connect Google OAuth, or paste a Google AI Studio API key instead."
-            .to_string()
-    })
+    .filter_map(|key| std::env::var(key).ok())
+    .find(|value| !value.trim().is_empty());
+    resolve_google_client_id(runtime, BUILD_GOOGLE_CLIENT_ID)
 }
 
 fn google_client_secret() -> Option<String> {
-    [
+    let runtime = [
         "PRISM_GOOGLE_CLIENT_SECRET",
         "GOOGLE_OAUTH_CLIENT_SECRET",
         "GOOGLE_CLIENT_SECRET",
     ]
     .iter()
-    .find_map(|key| std::env::var(key).ok())
-    .filter(|value| !value.trim().is_empty())
+    .filter_map(|key| std::env::var(key).ok())
+    .find(|value| !value.trim().is_empty());
+    [runtime, BUILD_GOOGLE_CLIENT_SECRET.map(str::to_string)]
+        .into_iter()
+        .flatten()
+        .map(|value| value.trim().to_string())
+        .find(|value| !value.is_empty())
 }
 
 fn oauth_google() -> Result<OAuthSession, String> {
-    let client_id = google_client_id()?;
+    let client_id = google_client_id().ok_or_else(|| {
+        "OAUTH_FAILED: Set PRISM_GOOGLE_CLIENT_ID to connect Google OAuth, or paste a Google AI Studio API key instead."
+            .to_string()
+    })?;
     let client_secret = google_client_secret();
     let listener = TcpListener::bind("127.0.0.1:0")
         .map_err(|e| format!("OAUTH_FAILED: Could not open the local callback port: {e}"))?;
@@ -615,6 +672,15 @@ fn oauth_google() -> Result<OAuthSession, String> {
         account_label,
         credential_ref,
         expires_at,
+    })
+}
+
+#[tauri::command]
+pub fn auth_capabilities() -> Result<AuthCapabilities, String> {
+    Ok(AuthCapabilities {
+        openrouter_oauth_available: true,
+        google_oauth_available: google_client_id().is_some(),
+        google_ai_studio_url: GOOGLE_AI_STUDIO_URL.to_string(),
     })
 }
 
@@ -1599,5 +1665,104 @@ mod tests {
         assert_eq!(record.access_token, "new-token");
         assert_eq!(record.refresh_token.as_deref(), Some("rotated"));
         assert!(record.expires_at.unwrap() > now_ms());
+    }
+
+    #[test]
+    fn windows_browser_launch_is_shell_free_and_preserves_oauth_query() {
+        let url = "https://openrouter.ai/auth?callback_url=http%3A%2F%2F127.0.0.1%3A51234%2Fcallback&code_challenge=abc_DEF-123&code_challenge_method=S256&state=s1";
+        let args = windows_browser_args(url);
+        assert_eq!(args[0], "url.dll,FileProtocolHandler");
+        assert_eq!(args[1], url);
+        let joined = args.join(" ");
+        assert!(!joined.to_lowercase().contains("cmd"), "must not shell out: {joined}");
+        assert!(!joined.contains("/C"), "must not use cmd /C: {joined}");
+        assert!(!joined.contains("\\\""), "must not escape query quotes: {joined}");
+        assert!(args[1].contains("&code_challenge="));
+        assert!(args[1].contains("&code_challenge_method=S256"));
+        assert!(args[1].contains("%3A%2F%2F"), "percent escapes must survive");
+    }
+
+    #[test]
+    fn browser_url_validation_only_allows_https_or_loopback_http() {
+        assert!(allowed_browser_url("https://openrouter.ai/auth?a=1&b=2"));
+        assert!(allowed_browser_url("https://accounts.google.com/o/oauth2/v2/auth"));
+        assert!(allowed_browser_url("http://127.0.0.1:51234/callback?code=x"));
+        assert!(!allowed_browser_url("http://example.com/auth"));
+        assert!(!allowed_browser_url("http://localhost:51234/callback"));
+        assert!(!allowed_browser_url("file:///C:/Windows/System32/calc.exe"));
+        assert!(!allowed_browser_url("javascript:alert(1)"));
+        assert!(!allowed_browser_url("ms-settings:privacy"));
+        assert!(!allowed_browser_url(""));
+        assert!(!allowed_browser_url("https://openrouter.ai/auth?x=\"quoted\""));
+    }
+
+    #[test]
+    fn google_scopes_request_full_generative_language_access() {
+        assert_eq!(
+            GOOGLE_SCOPES,
+            "openid email profile https://www.googleapis.com/auth/generative-language"
+        );
+        assert!(!GOOGLE_SCOPES.contains(".retriever"));
+        assert!(GOOGLE_SCOPES.contains("https://www.googleapis.com/auth/generative-language"));
+    }
+
+    #[test]
+    fn google_client_resolution_prefers_runtime_then_compile_time() {
+        assert_eq!(
+            resolve_google_client_id(Some(" runtime-id ".into()), Some("build-id")).as_deref(),
+            Some("runtime-id")
+        );
+        assert_eq!(
+            resolve_google_client_id(Some("   ".into()), Some(" build-id ")).as_deref(),
+            Some("build-id")
+        );
+        assert_eq!(
+            resolve_google_client_id(None, Some("build-id")).as_deref(),
+            Some("build-id")
+        );
+        assert_eq!(resolve_google_client_id(None, None), None);
+        assert_eq!(resolve_google_client_id(Some(String::new()), Some("  ")), None);
+    }
+
+    #[test]
+    fn auth_capabilities_matches_contract_shape() {
+        let capabilities = auth_capabilities().unwrap();
+        assert!(capabilities.openrouter_oauth_available);
+        assert_eq!(
+            capabilities.google_oauth_available,
+            google_client_id().is_some()
+        );
+        assert_eq!(
+            capabilities.google_ai_studio_url,
+            "https://aistudio.google.com/apikey"
+        );
+        let value = serde_json::to_value(&capabilities).unwrap();
+        assert_eq!(value["openrouterOauthAvailable"], true);
+        assert_eq!(
+            value["googleOauthAvailable"],
+            google_client_id().is_some()
+        );
+        assert_eq!(value["googleAiStudioUrl"], "https://aistudio.google.com/apikey");
+        assert!(value.get("openrouterOauthAvailable").is_some());
+    }
+
+    #[test]
+    fn openrouter_pkce_authorize_url_keeps_all_query_parameters() {
+        let mut auth_url = reqwest::Url::parse(OPENROUTER_AUTH_URL).unwrap();
+        let redirect = "http://127.0.0.1:45678/callback";
+        let verifier = generate_code_verifier();
+        let challenge = code_challenge_s256(&verifier);
+        auth_url
+            .query_pairs_mut()
+            .append_pair("callback_url", redirect)
+            .append_pair("code_challenge", &challenge)
+            .append_pair("code_challenge_method", "S256");
+        let url = auth_url.to_string();
+        assert!(url.starts_with("https://openrouter.ai/auth?"));
+        assert!(url.contains("callback_url=http%3A%2F%2F127.0.0.1%3A45678%2Fcallback"));
+        assert!(url.contains(&format!("code_challenge={challenge}")));
+        assert!(url.contains("code_challenge_method=S256"));
+        assert!(allowed_browser_url(&url));
+        assert_eq!(OPENROUTER_EXCHANGE_URL, "https://openrouter.ai/api/v1/auth/keys");
     }
 }

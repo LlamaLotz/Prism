@@ -40,3 +40,48 @@ fn safe_links_and_wiki_links_are_preserved() {
     let markdown = "[x](https://example.test/a_(b)) and [[Real Note]]";
     assert_eq!(web::sanitize_markdown_links(markdown), markdown);
 }
+
+#[test]
+fn wikipedia_chrome_selectors_are_stripped_at_ingest() {
+    let html = r#"
+    <html><head><title>Bach</title></head><body>
+      <main>
+        <header>VECTOR-HEADER-CHROME</header>
+        <div id="mw-navigation">MW-NAVIGATION-CHROME</div>
+        <h1>Johann Sebastian Bach</h1>
+        <p>Bach was a German composer.<span class="mw-editsection">[edit]</span><sup class="reference">[1]</sup></p>
+        <aside>ASIDE-CHROME</aside>
+        <table class="infobox"><tr><td>INFOBOX-CHROME</td></tr></table>
+        <div class="hatnote">HATNOTE-CHROME</div>
+        <div id="toc" class="toc">TOC-CHROME</div>
+        <div class="navbox"><table><tr><td>v · t · e NAVBOX-CHROME</td></tr></table></div>
+        <div class="reflist"><ol><li>REFLIST-CHROME</li></ol></div>
+        <p>His cantatas include BWV 110.</p>
+        <div class="printfooter">PRINTFOOTER-CHROME</div>
+        <div class="catlinks">CATLINKS-CHROME</div>
+      </main>
+    </body></html>
+    "#;
+    let markdown = web::markdown(html);
+    for chrome in [
+        "VECTOR-HEADER-CHROME",
+        "MW-NAVIGATION-CHROME",
+        "ASIDE-CHROME",
+        "INFOBOX-CHROME",
+        "HATNOTE-CHROME",
+        "TOC-CHROME",
+        "NAVBOX-CHROME",
+        "REFLIST-CHROME",
+        "PRINTFOOTER-CHROME",
+        "CATLINKS-CHROME",
+        "[edit]",
+    ] {
+        assert!(
+            !markdown.contains(chrome),
+            "{chrome} leaked into web clip output:\n{markdown}"
+        );
+    }
+    assert!(markdown.contains("Johann Sebastian Bach"), "{markdown}");
+    assert!(markdown.contains("Bach was a German composer."), "{markdown}");
+    assert!(markdown.contains("BWV 110"), "{markdown}");
+}

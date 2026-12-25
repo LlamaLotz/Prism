@@ -22,8 +22,15 @@ fn remove_selector() -> &'static scraper::Selector {
     SELECTOR.get_or_init(|| {
         // img/picture carry no extractable value (media is never downloaded);
         // their attribute dumps are pure noise. figure/figcaption text stays.
+        // Wikipedia/Vector chrome (edit links, navboxes, infoboxes, reference
+        // lists, categories, site header/sidebar) is stripped right at ingest
+        // time so clipped notes never contain navigation boilerplate.
         scraper::Selector::parse(
-            "script, style, nav, footer, noscript, iframe, button, img, picture",
+            "script, style, nav, footer, header, aside, noscript, iframe, button, img, picture, \
+             .mw-editsection, .navbox, .vertical-navbox, .infobox, .reference, .reflist, \
+             .hatnote, .toc, #toc, .catlinks, .sistersitebox, .mw-jump-link, .vector-header, \
+             .vector-column-start, .vector-column-end, .vector-page-toolbar, #mw-navigation, \
+             #p-lang-btn, .printfooter, .noprint",
         )
         .unwrap()
     })
