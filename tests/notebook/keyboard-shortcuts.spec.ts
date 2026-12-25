@@ -21,7 +21,7 @@ test('Ctrl+K / Ctrl+Shift+F focus Omnisearch, Ctrl+Shift+I opens Import, Escape 
   await page.keyboard.press('Control+K');
   await expect(input).toBeFocused();
   expect(await input.evaluate((el: HTMLInputElement) => [el.selectionStart, el.selectionEnd])).toEqual([0, 5]);
-  expect((await page.locator('.vault-shell').boundingBox())!.width).toBeGreaterThan(150);
+  await expect.poll(async () => (await page.locator('.vault-shell').boundingBox())?.width ?? 0).toBeGreaterThan(150);
 
   // Ctrl+Shift+F also focuses and selects the Omnisearch input.
   await page.locator('.sidebar-header').click();
