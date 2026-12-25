@@ -4,8 +4,8 @@
     "resources": [
       "../Extractor Final",
       "onnxruntime/*.dll",
-      "resources/models",
-      "resources/bin",
+      "resources/models/embeddinggemma.json",
+      "resources/models/manifest.json",
       "resources/licenses"
     ]
   }

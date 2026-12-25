@@ -18,7 +18,7 @@ pub struct SearchQuery {
     /// emits `retrieval-trace` events for this search.
     pub trace_id: Option<String>,
 }
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchHit {
     pub note_id: String,
@@ -55,13 +55,33 @@ pub(crate) fn eligible(
         .as_deref()
         .filter(|tag| !tag.trim_matches(['@', '#', ' ']).is_empty())
         .map(normalized_tag);
-    c.query_row("SELECT n.id,n.title FROM knowledge_notes n WHERE n.path=?1 AND n.vault_id=?2 AND n.deleted=0 AND (?3 IS NULL OR instr(n.path,rtrim(?3,'/')||'/')=1) AND (?4 IS NULL OR EXISTS(SELECT 1 FROM tags t WHERE t.note_id=n.path AND lower(ltrim(t.tag_name,'@# '))=lower(?4)))",params![path,vault,q.folder,tag],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|e|e.to_string())
+    c.query_row(
+        "SELECT n.id,n.title FROM knowledge_notes n
+         WHERE n.path=?1 AND n.vault_id=?2 AND n.deleted=0
+           AND (?3 IS NULL OR instr(n.path,rtrim(?3,'/')||'/')=1)
+           AND (?4 IS NULL OR EXISTS(
+               SELECT 1 FROM tags t
+               WHERE t.note_id=n.path
+                 AND lower(trim(ltrim(t.tag_name,'@# ')))=?4))",
+        params![path, vault, q.folder, tag],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+    .map_err(|e| e.to_string())
 }
 pub(crate) fn normalized_tag(tag: &str) -> String {
-    tag.trim()
-        .trim_start_matches(['@', '#'])
-        .trim()
-        .to_lowercase()
+    crate::db::normalize_tag(tag)
+        .map(|value| value.to_lowercase())
+        .unwrap_or_default()
+}
+
+fn tag_snippet(text: &str) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() > 240 {
+        format!("{}…", collapsed.chars().take(239).collect::<String>())
+    } else {
+        collapsed
+    }
 }
 
 pub fn lexical(c: &Connection, vault: &str, q: &SearchQuery) -> Result<Vec<SearchHit>, String> {
@@ -77,20 +97,29 @@ pub fn lexical(c: &Connection, vault: &str, q: &SearchQuery) -> Result<Vec<Searc
         };
         let mut stmt = c
             .prepare(
-                "SELECT n.id,n.path,n.title FROM tags t JOIN knowledge_notes n ON n.path=t.note_id \
-                 WHERE n.vault_id=?1 AND n.deleted=0 AND lower(ltrim(t.tag_name,'@# '))=?2 \
-                 AND (?3 IS NULL OR instr(n.path,rtrim(?3,'/')||'/')=1) \
-                 GROUP BY n.id ORDER BY n.title,n.id LIMIT 1000",
+                "SELECT n.id,n.path,n.title,
+                        COALESCE((SELECT b.text FROM knowledge_blocks b
+                                  WHERE b.note_id=n.id AND b.deleted=0 AND b.kind!='heading'
+                                  ORDER BY b.ordinal LIMIT 1),
+                                 (SELECT b.text FROM knowledge_blocks b
+                                  WHERE b.note_id=n.id AND b.deleted=0
+                                  ORDER BY b.ordinal LIMIT 1),'') AS excerpt
+                 FROM tags t JOIN knowledge_notes n ON n.path=t.note_id
+                 WHERE n.vault_id=?1 AND n.deleted=0
+                   AND lower(trim(ltrim(t.tag_name,'@# ')))=?2
+                   AND (?3 IS NULL OR instr(n.path,rtrim(?3,'/')||'/')=1)
+                 GROUP BY n.id ORDER BY n.title COLLATE NOCASE,n.id LIMIT 1000",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params![vault, tag, q.folder], |r| {
+                let excerpt: String = r.get(3)?;
                 Ok(SearchHit {
                     note_id: r.get(0)?,
                     block_id: None,
                     path: r.get(1)?,
                     title: r.get(2)?,
-                    snippet: String::new(),
+                    snippet: tag_snippet(&excerpt),
                     lexical: Some(1.0),
                     semantic: None,
                     score: 0.0,
@@ -101,7 +130,7 @@ pub fn lexical(c: &Connection, vault: &str, q: &SearchQuery) -> Result<Vec<Searc
             .map_err(|e| e.to_string())?;
         return Ok(rows);
     }
-    let mut stmt=c.prepare("WITH matches AS MATERIALIZED (SELECT n.id AS note_id,f.block_id,n.path,n.title,snippet(knowledge_fts,3,'','', ' … ',36) AS excerpt,bm25(knowledge_fts,0,0,3,1) AS relevance FROM knowledge_fts f JOIN knowledge_notes n ON n.id=f.note_id WHERE knowledge_fts MATCH ?1 AND n.vault_id=?2 AND n.deleted=0 AND (?3 IS NULL OR instr(n.path,rtrim(?3,'/')||'/')=1) AND (?4 IS NULL OR EXISTS(SELECT 1 FROM tags t WHERE t.note_id=n.path AND lower(ltrim(t.tag_name,'@# '))=lower(ltrim(?4,'@# '))))), ranked AS (SELECT *,row_number() OVER (PARTITION BY note_id ORDER BY relevance,block_id) AS block_rank FROM matches) SELECT note_id,block_id,path,title,excerpt,relevance FROM ranked WHERE block_rank=1 ORDER BY relevance,note_id,block_id LIMIT 1000").map_err(|e|e.to_string())?;
+    let mut stmt=c.prepare("WITH matches AS MATERIALIZED (SELECT n.id AS note_id,f.block_id,n.path,n.title,snippet(knowledge_fts,3,'','', ' … ',36) AS excerpt,bm25(knowledge_fts,0,0,3,1) AS relevance FROM knowledge_fts f JOIN knowledge_notes n ON n.id=f.note_id WHERE knowledge_fts MATCH ?1 AND n.vault_id=?2 AND n.deleted=0 AND (?3 IS NULL OR instr(n.path,rtrim(?3,'/')||'/')=1) AND (?4 IS NULL OR EXISTS(SELECT 1 FROM tags t WHERE t.note_id=n.path AND lower(trim(ltrim(t.tag_name,'@# ')))=?4))), ranked AS (SELECT *,row_number() OVER (PARTITION BY note_id ORDER BY relevance,block_id) AS block_rank FROM matches) SELECT note_id,block_id,path,title,excerpt,relevance FROM ranked WHERE block_rank=1 ORDER BY relevance,note_id,block_id LIMIT 1000").map_err(|e|e.to_string())?;
     let result = stmt
         .query_map(params![fts_query(&q.text), vault, q.folder, tag_normalized], |r| {
             Ok(SearchHit {
@@ -146,6 +175,23 @@ pub fn fuse(lex: Vec<SearchHit>, sem: Vec<SearchHit>) -> Vec<SearchHit> {
     out.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.note_id.cmp(&b.note_id)));
     out
 }
+/// Real-note retrieval-trace anchor: active note first, then top fused hit,
+/// then top lexical/semantic hit. Never returns a synthetic `query:` ID.
+pub(crate) fn trace_anchor_from_hits(
+    active: Option<&str>,
+    items: &[SearchHit],
+    lex: &[SearchHit],
+    sem: &[SearchHit],
+) -> Option<String> {
+    active
+        .filter(|path| !path.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| items.first().map(|hit| hit.path.clone()))
+        .or_else(|| lex.first().map(|hit| hit.path.clone()))
+        .or_else(|| sem.first().map(|hit| hit.path.clone()))
+        .filter(|path| !path.is_empty() && !path.starts_with("query:"))
+}
+
 #[tauri::command]
 pub async fn search_knowledge(
     app: tauri::AppHandle,
@@ -157,63 +203,12 @@ pub async fn search_knowledge(
         if !["", "lexical", "semantic", "hybrid"].contains(&query.mode.as_str()) {
             return Err("Unsupported search mode".into());
         }
-        let trace_id = query.trace_id.clone();
-        let mut trace = trace_id
-            .clone()
-            .map(|id| TraceRecorder::new(id, Some(app.clone())));
-        let query_anchor = trace_id.as_ref().map(|id| format!("query:{id}"));
-        trace::emit_step(
-            &mut trace,
-            "query",
-            "note",
-            query_anchor.clone(),
-            vec![trace::query_node(
-                trace_id.as_deref().unwrap_or("search"),
-                &query.text,
-            )],
-            vec![],
-            None,
-            None,
-            Some("Reading query"),
-            false,
-            None,
-        );
         let lex = lexical(&c, &scope.vault_id, &query)?;
-        {
-            let nodes: Vec<TraceNode> = lex
-                .iter()
-                .take(trace::MAX_TRACE_NODES)
-                .map(|h| {
-                    trace::note_node(&h.path, &h.title, h.lexical.map(|v| v as f32), "lexical")
-                })
-                .collect();
-            let edges: Vec<TraceEdge> = lex
-                .iter()
-                .take(trace::MAX_TRACE_NODES)
-                .filter_map(|h| {
-                    query_anchor.as_ref().map(|anchor| {
-                        trace::edge(anchor, &h.path, "lexical", h.lexical.map(|v| v as f32))
-                    })
-                })
-                .collect();
-            let counts = BTreeMap::from([("lexical".to_string(), lex.len())]);
-            trace::emit_step(
-                &mut trace,
-                "lexical",
-                "note",
-                query_anchor.clone(),
-                nodes,
-                edges,
-                None,
-                Some(counts),
-                Some("Scanning notes"),
-                false,
-                None,
-            );
-        }
         let mut sem = vec![];
         let mut degraded = None;
-        if query.mode == "semantic" || query.mode == "hybrid" {
+        if !query.text.trim().is_empty()
+            && (query.mode == "semantic" || query.mode == "hybrid")
+        {
             // Search never initializes or downloads a model. Existing background loading is separate.
             let state = app.state::<crate::AppState>();
             let engine = state
@@ -253,44 +248,116 @@ pub async fn search_knowledge(
                 degraded = Some("Local embeddings are not loaded; showing lexical results".into());
             }
         }
+        let items = if query.mode == "semantic"
+            && degraded.is_none()
+            && !query.text.trim().is_empty()
         {
-            let nodes: Vec<TraceNode> = sem
+            fuse(vec![], sem.clone())
+        } else {
+            fuse(lex.clone(), sem.clone())
+        };
+
+        // Anchor the trace to a real note path (the top seed/match note)
+        // instead of a synthetic `query:<traceId>` node whenever results exist.
+        let trace_id = query.trace_id.clone();
+        let anchor = trace_anchor_from_hits(None, &items, &lex, &sem);
+        let mut trace = trace_id
+            .clone()
+            .map(|id| TraceRecorder::new(id, Some(app.clone())));
+        if trace.is_some() {
+            let anchor_title = anchor
+                .as_ref()
+                .and_then(|path| {
+                    items
+                        .iter()
+                        .chain(lex.iter())
+                        .chain(sem.iter())
+                        .find(|h| &h.path == path)
+                        .map(|h| h.title.clone())
+                })
+                .unwrap_or_else(|| anchor.clone().unwrap_or_default());
+            let query_nodes = match &anchor {
+                Some(path) => vec![trace::note_node(path, &anchor_title, None, "selected")],
+                None => trace_id
+                    .as_ref()
+                    .map(|id| vec![trace::query_node(id, &query.text)])
+                    .unwrap_or_default(),
+            };
+            trace::emit_step(
+                &mut trace,
+                "query",
+                "note",
+                anchor.clone(),
+                query_nodes,
+                vec![],
+                None,
+                None,
+                Some("Reading query"),
+                false,
+                None,
+            );
+            let lex_nodes: Vec<TraceNode> = lex
+                .iter()
+                .take(trace::MAX_TRACE_NODES)
+                .map(|h| {
+                    trace::note_node(&h.path, &h.title, h.lexical.map(|v| v as f32), "lexical")
+                })
+                .collect();
+            let lex_edges: Vec<TraceEdge> = lex
+                .iter()
+                .take(trace::MAX_TRACE_NODES)
+                .filter(|h| anchor.as_deref() != Some(h.path.as_str()))
+                .filter_map(|h| {
+                    anchor.as_ref().map(|source| {
+                        trace::edge(source, &h.path, "lexical", h.lexical.map(|v| v as f32))
+                    })
+                })
+                .collect();
+            let counts = BTreeMap::from([("lexical".to_string(), lex.len())]);
+            trace::emit_step(
+                &mut trace,
+                "lexical",
+                "note",
+                anchor.clone(),
+                lex_nodes,
+                lex_edges,
+                None,
+                Some(counts),
+                Some("Scanning notes"),
+                false,
+                None,
+            );
+            let sem_nodes: Vec<TraceNode> = sem
                 .iter()
                 .take(trace::MAX_TRACE_NODES)
                 .map(|h| trace::note_node(&h.path, &h.title, h.semantic, "semantic"))
                 .collect();
-            let edges: Vec<TraceEdge> = sem
+            let sem_edges: Vec<TraceEdge> = sem
                 .iter()
                 .take(trace::MAX_TRACE_NODES)
+                .filter(|h| anchor.as_deref() != Some(h.path.as_str()))
                 .filter_map(|h| {
-                    query_anchor
+                    anchor
                         .as_ref()
-                        .map(|anchor| trace::edge(anchor, &h.path, "semantic", h.semantic))
+                        .map(|source| trace::edge(source, &h.path, "semantic", h.semantic))
                 })
                 .collect();
-            let counts = BTreeMap::from([("semantic".to_string(), sem.len())]);
+            let sem_counts = BTreeMap::from([("semantic".to_string(), sem.len())]);
             trace::emit_step(
                 &mut trace,
                 "semantic",
                 "note",
-                query_anchor.clone(),
-                nodes,
-                edges,
+                anchor.clone(),
+                sem_nodes,
+                sem_edges,
                 None,
-                Some(counts),
+                Some(sem_counts),
                 Some("Matching meaning"),
                 false,
                 None,
             );
-        }
-        let items = if query.mode == "semantic" && degraded.is_none() {
-            fuse(vec![], sem)
-        } else {
-            fuse(lex, sem)
-        };
-        {
             let ranked_limit = 12;
-            let nodes: Vec<TraceNode> = items
+            let rank_nodes: Vec<TraceNode> = items
                 .iter()
                 .take(trace::MAX_TRACE_NODES)
                 .enumerate()
@@ -310,7 +377,7 @@ pub async fn search_knowledge(
                     )
                 })
                 .collect();
-            let counts = BTreeMap::from([
+            let rank_counts = BTreeMap::from([
                 ("candidates".to_string(), items.len()),
                 ("ranked".to_string(), items.len().min(ranked_limit)),
                 (
@@ -325,11 +392,11 @@ pub async fn search_knowledge(
                 &mut trace,
                 "rank",
                 "note",
-                query_anchor.clone(),
-                nodes,
+                anchor.clone(),
+                rank_nodes,
                 vec![],
                 None,
-                Some(counts),
+                Some(rank_counts),
                 Some("Ranking evidence"),
                 false,
                 None,
@@ -343,7 +410,7 @@ pub async fn search_knowledge(
         };
         let next = (items.len() > start + limit).then_some(start + limit);
         let page_items: Vec<SearchHit> = items.into_iter().skip(start).take(limit).collect();
-        {
+        if trace.is_some() {
             let mut nodes = Vec::new();
             let mut selected = Vec::new();
             for h in page_items.iter().take(trace::MAX_TRACE_NODES) {
@@ -367,7 +434,7 @@ pub async fn search_knowledge(
                 &mut trace,
                 "select",
                 level,
-                query_anchor.clone(),
+                anchor.clone(),
                 nodes,
                 vec![],
                 Some(selected),
@@ -380,7 +447,7 @@ pub async fn search_knowledge(
                 &mut trace,
                 "done",
                 level,
-                query_anchor.clone(),
+                anchor,
                 vec![],
                 vec![],
                 None,
@@ -764,6 +831,62 @@ mod integration_tests {
         )
         .unwrap();
         assert!(empty.is_empty());
+    }
+    #[test]
+    fn tag_only_search_returns_snippets_and_handles_at_hash_spellings() {
+        let (c, a, _) = fixture();
+        super::super::sync(
+            &c,
+            &a,
+            "/a/one.md",
+            "# Transport\n\nQuantum information about membranes and water.",
+        )
+        .unwrap();
+        c.execute("INSERT INTO tags VALUES ('/a/one.md','@Biology')", [])
+            .unwrap();
+        for tag in ["Biology", "@biology", "#BIOLOGY"] {
+            let hits = lexical(
+                &c,
+                &a,
+                &SearchQuery {
+                    text: String::new(),
+                    tag: Some(tag.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(hits.len(), 1, "tag {tag} should match");
+            assert!(
+                hits[0].snippet.contains("Quantum information"),
+                "tag-only hit should carry a readable snippet, got {:?}",
+                hits[0].snippet
+            );
+        }
+    }
+    #[test]
+    fn trace_anchor_prefers_real_note_and_never_invents_query_node() {
+        fn hit(path: &str) -> SearchHit {
+            SearchHit {
+                note_id: path.into(),
+                block_id: None,
+                path: path.into(),
+                title: path.into(),
+                snippet: String::new(),
+                lexical: Some(1.0),
+                semantic: None,
+                score: 0.0,
+            }
+        }
+        let lex = vec![hit("/vault/a.md")];
+        assert_eq!(
+            trace_anchor_from_hits(None, &lex, &lex, &[]).as_deref(),
+            Some("/vault/a.md")
+        );
+        assert_eq!(
+            trace_anchor_from_hits(Some("/vault/active.md"), &lex, &lex, &[]).as_deref(),
+            Some("/vault/active.md")
+        );
+        assert_eq!(trace_anchor_from_hits(None, &[], &[], &[]), None);
     }
     #[test]
     fn explicit_block_edges_keep_source_and_incoming_links() {
