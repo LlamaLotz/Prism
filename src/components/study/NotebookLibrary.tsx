@@ -9,6 +9,10 @@ import './notebook-library.css';
 
 type LibraryMode = 'books' | 'cards' | 'grid';
 
+/** "1 source" / "2 sources" — count-aware noun for notebook metadata. */
+const pluralize = (count: number, singular: string, plural: string) =>
+  `${count} ${count === 1 ? singular : plural}`;
+
 const readMode = (storageKey: string): LibraryMode => {
   try {
     const stored = localStorage.getItem(storageKey);
@@ -120,11 +124,11 @@ export function NotebookLibrary({ vaultPath, notebooks, materials, onOpen, onCre
             <PerspectiveBook className="notebook-book" size="default" textured={!coverIsImage} coverStyle={coverStyle} coverImage={coverIsImage ? cover : undefined} hue={hue}>
               <span className="notebook-cover__art notebook-book__art" data-cover={coverIsImage ? 'image' : cover} aria-hidden="true">{!coverIsImage && <BookOpen size={18}/>}</span>
               <span className="notebook-cover__number">{String(i + 1).padStart(2, '0')}</span>
-              <span className="notebook-cover__caption notebook-book__caption"><strong>{notebook.title}</strong><small>{notebook.sourceIds.length} sources · {count} materials</small></span>
+              <span className="notebook-cover__caption notebook-book__caption"><strong>{notebook.title}</strong><small>{pluralize(notebook.sourceIds.length, 'source', 'sources')} · {pluralize(count, 'material', 'materials')}</small></span>
             </PerspectiveBook>
-            <button type="button" className="notebook-cover__open notebook-cover__open--overlay" tabIndex={i === index ? 0 : -1} aria-label={`${notebook.title}, ${notebook.sourceIds.length} sources, ${count} materials`} onClick={() => onOpen(notebook.id)} />
-          </> : <button className="notebook-cover__open" tabIndex={mode === 'grid' || i === index ? 0 : -1} aria-label={`${notebook.title}, ${notebook.sourceIds.length} sources, ${count} materials`} onClick={() => { if (drag.current?.moved) return; if (mode === 'grid' || i === index) onOpen(notebook.id); else setSelected(notebook.id); }}>
-            <span className="notebook-cover__art" data-cover={coverIsImage ? 'image' : cover} aria-hidden="true">{coverIsImage ? <img src={cover} alt=""/> : <BookOpen size={40}/>}<span className="notebook-cover__number">{String(i + 1).padStart(2, '0')}</span></span><span className="notebook-cover__caption"><strong>{notebook.title}</strong><small>{notebook.sourceIds.length} sources · {count} materials</small></span>
+            <button type="button" className="notebook-cover__open notebook-cover__open--overlay" tabIndex={i === index ? 0 : -1} aria-label={`${notebook.title}, ${pluralize(notebook.sourceIds.length, 'source', 'sources')}, ${pluralize(count, 'material', 'materials')}`} onClick={() => onOpen(notebook.id)} />
+          </> : <button className="notebook-cover__open" tabIndex={mode === 'grid' || i === index ? 0 : -1} aria-label={`${notebook.title}, ${pluralize(notebook.sourceIds.length, 'source', 'sources')}, ${pluralize(count, 'material', 'materials')}`} onClick={() => { if (drag.current?.moved) return; if (mode === 'grid' || i === index) onOpen(notebook.id); else setSelected(notebook.id); }}>
+            <span className="notebook-cover__art" data-cover={coverIsImage ? 'image' : cover} aria-hidden="true">{coverIsImage ? <img src={cover} alt=""/> : <BookOpen size={40}/>}<span className="notebook-cover__number">{String(i + 1).padStart(2, '0')}</span></span><span className="notebook-cover__caption"><strong>{notebook.title}</strong><small>{pluralize(notebook.sourceIds.length, 'source', 'sources')} · {pluralize(count, 'material', 'materials')}</small></span>
           </button>}
           <StudyMenu
             className="notebook-cover__menu"
@@ -141,7 +145,7 @@ export function NotebookLibrary({ vaultPath, notebooks, materials, onOpen, onCre
         </article>; })}
         <button className="notebook-add-card" disabled={busy} data-selected={index === rows.length} style={{ '--cover-distance': addDistance, '--cover-depth': Math.abs(addDistance), '--add-gap': addDistance === 0 ? '0px' : undefined, '--add-tilt': addDistance === 0 ? '0deg' : undefined, '--add-depth': addDistance === 0 ? 0 : undefined, zIndex: rows.length + 2 } as CSSProperties} tabIndex={0} onClick={() => { if (drag.current?.moved) return; onCreate(); }}><Plus size={32}/><strong>Add notebook</strong></button>
       </div>
-      {showCaption && <footer className="notebook-library__caption"><PrismButton aria-label="Previous notebook" disabled={index === 0} onClick={() => select(index - 1)} icon={<ArrowLeft size={18}/>} /><div><h2>{active?.title ?? 'Add notebook'}</h2><p className="study-muted">{active ? `${active.sourceIds.length} sources · ${materials.filter(a => a.collectionId === active.id).length} materials` : 'Pick sources to begin.'}</p>{active && <PrismButton onClick={() => onOpen(active.id)} icon={<ArrowRight size={15}/>}>Open notebook</PrismButton>}</div><PrismButton aria-label="Next notebook" disabled={index === rows.length} onClick={() => select(index + 1)} icon={<ArrowRight size={18}/>} /></footer>}
+      {showCaption && <footer className="notebook-library__caption"><PrismButton aria-label="Previous notebook" disabled={index === 0} onClick={() => select(index - 1)} icon={<ArrowLeft size={18}/>} /><div><h2>{active?.title ?? 'Add notebook'}</h2><p className="study-muted">{active ? `${pluralize(active.sourceIds.length, 'source', 'sources')} · ${pluralize(materials.filter(a => a.collectionId === active.id).length, 'material', 'materials')}` : 'Pick sources to begin.'}</p>{active && <PrismButton onClick={() => onOpen(active.id)} icon={<ArrowRight size={15}/>}>Open notebook</PrismButton>}</div><PrismButton aria-label="Next notebook" disabled={index === rows.length} onClick={() => select(index + 1)} icon={<ArrowRight size={18}/>} /></footer>}
       <dialog ref={coverDialog} className="study-generation-dialog notebook-cover-dialog" aria-labelledby="notebook-cover-title" onCancel={e => { if (savingCover) e.preventDefault(); else setCoverFor(null); }}>
         <h2 id="notebook-cover-title">Notebook cover</h2><p className="study-muted">Choose a cover for {coverFor?.title}.</p>
         <div className="notebook-cover-choices">{['accent', 'black', 'grey'].map(value => <PrismButton key={value} disabled={savingCover} aria-pressed={(coverFor?.cover ?? 'accent') === value} onClick={() => void saveCover(value)}>{value === 'accent' ? 'Accent colour' : value === 'black' ? 'Black' : 'Grey'}</PrismButton>)}</div>

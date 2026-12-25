@@ -46,15 +46,29 @@ export const IngestionLogPanel: React.FC = () => {
   const listRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
 
+  // Settings owns the whole viewport when open (including its Save Changes /
+  // Apply & Close bar). Hide the floating log UI while it is mounted so the
+  // minimized pill can never sit on top of the save bar or AI footer. Also
+  // clear the Toast Center offset so it does not lift for an invisible pill.
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  useEffect(() => {
+    const check = () =>
+      setSettingsOpen(!!document.querySelector('.settings-page-overlay, .settings-savebar'));
+    check();
+    const observer = new MutationObserver(check);
+    observer.observe(document.body, { childList: true, subtree: true });
+    return () => observer.disconnect();
+  }, []);
+
   // Expose panel visibility to the Toast Center so the two never overlap.
   useEffect(() => {
     const root = document.documentElement;
-    if (isHidden) delete root.dataset.ingestionLog;
+    if (isHidden || settingsOpen) delete root.dataset.ingestionLog;
     else root.dataset.ingestionLog = isMinimized ? 'minimized' : 'open';
     return () => {
       delete root.dataset.ingestionLog;
     };
-  }, [isHidden, isMinimized]);
+  }, [isHidden, isMinimized, settingsOpen]);
 
   // Floating-window behavior: the log window floats freely. Both the
   // collapsed badge and the expanded window share one position (persisted).
@@ -223,8 +237,9 @@ export const IngestionLogPanel: React.FC = () => {
   const truncate = (s: string, n: number) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
 
   // Hidden (X): nothing to render. The sidebar Logs button and the first
-  // ingestion log both reveal the panel (setHidden(false)).
-  if (isHidden) return null;
+  // ingestion log both reveal the panel (setHidden(false)). Settings sits
+  // above the floating log layer while open.
+  if (isHidden || settingsOpen) return null;
 
   // Minimized: floating status badge (free-draggable like the expanded
   // window), persistent across all views
@@ -240,7 +255,7 @@ export const IngestionLogPanel: React.FC = () => {
           if (justDraggedRef.current) return;
           setMinimized(false);
         }}
-        className="fixed z-50 flex items-center gap-2.5 pl-3 pr-3.5 py-2 rounded-xl bg-slate-950/95 border border-slate-800 shadow-2xl shadow-black/50 backdrop-blur hover:border-brand-500/40 transition-colors group cursor-grab active:cursor-grabbing touch-none select-none"
+        className="fixed z-40 flex items-center gap-2.5 pl-3 pr-3.5 py-2 rounded-xl bg-slate-950/95 border border-slate-800 shadow-2xl shadow-black/50 backdrop-blur hover:border-brand-500/40 transition-colors group cursor-grab active:cursor-grabbing touch-none select-none"
         style={{
           left: pos ? Math.min(pos.x, window.innerWidth - bw) : window.innerWidth - bw - 16,
           top: pos ? Math.min(pos.y, window.innerHeight - bh) : window.innerHeight - bh - 16,

@@ -74,7 +74,16 @@ export const IngestionProvider: React.FC<{ children: ReactNode }> = ({ children 
   // Completely hidden (closed) — distinct from minimized, which still shows
   // the compact floating status badge. Toggled by the sidebar "Logs" button.
   const [isHidden, setIsHidden] = useState(true);
-  const hasLogsRef = useRef(false);
+  // Keep the latest progress/visibility readable from stable callbacks without
+  // stale closures; addLog uses these to distinguish an active ingestion from
+  // background startup probes.
+  const progressRef = useRef(progress);
+  progressRef.current = progress;
+  const hiddenRef = useRef(isHidden);
+  hiddenRef.current = isHidden;
+  // Set when the user explicitly closes the panel during a run so streaming
+  // log lines do not immediately pop it back open.
+  const dismissedRef = useRef(false);
 
   const addLog = useCallback((entry: Omit<LogEntry, 'id' | 'timestamp'>) => {
     const full: LogEntry = {
@@ -82,10 +91,17 @@ export const IngestionProvider: React.FC<{ children: ReactNode }> = ({ children 
       id: makeId(),
       timestamp: formatTimestamp(),
     };
-    // First activity of a run: surface the panel (collapsed to the badge) so
-    // the user notices extraction is underway, even if it was closed.
-    if (!hasLogsRef.current) {
-      hasLogsRef.current = true;
+    // Surface the panel (collapsed to the badge) only while an ingestion is
+    // actually in flight (`status === 'ingesting'`). Background startup probes
+    // (extractor missing, model probes, etc.) can emit warnings/errors while
+    // the user is just opening the app; surfacing a floating pill for those
+    // painted it over Settings and the AI assistant footer.
+    if (
+      progressRef.current.status === 'ingesting' &&
+      hiddenRef.current &&
+      !dismissedRef.current
+    ) {
+      hiddenRef.current = false;
       setIsHidden(false);
       setIsMinimized(true);
     }
@@ -97,13 +113,26 @@ export const IngestionProvider: React.FC<{ children: ReactNode }> = ({ children 
   }, []);
 
   const clearLogs = useCallback(() => {
-    hasLogsRef.current = false;
+    dismissedRef.current = false;
+    progressRef.current = { current: 0, total: 0, currentFileName: '', status: 'idle' };
     setLogs([]);
-    setProgress({ current: 0, total: 0, currentFileName: '', status: 'idle' });
+    setProgress(progressRef.current);
   }, []);
 
   const updateProgress = useCallback((patch: Partial<IngestionProgress>) => {
+    const previous = progressRef.current;
+    const next = { ...previous, ...patch };
+    progressRef.current = next;
+    if (previous.status !== 'ingesting' && next.status === 'ingesting') {
+      dismissedRef.current = false;
+    }
     setProgress((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const setHidden = useCallback((hidden: boolean) => {
+    dismissedRef.current = hidden;
+    hiddenRef.current = hidden;
+    setIsHidden(hidden);
   }, []);
 
   // Interpret a freeform progress line from the extractor's stdout
@@ -112,19 +141,18 @@ export const IngestionProvider: React.FC<{ children: ReactNode }> = ({ children 
       const line = rawLine.trim();
       if (!line) return;
 
-      setProgress((prev) => {
-        const next = { ...prev, status: 'ingesting' as const };
-        const ratio = line.match(PROGRESS_RE);
-        if (ratio) {
-          next.current = parseInt(ratio[1], 10);
-          next.total = parseInt(ratio[2], 10);
-        }
-        const fileMatch = line.match(FILE_EXT_RE);
-        if (fileMatch && fileMatch[1].length < 120) {
-          next.currentFileName = fileMatch[1];
-        }
-        return next;
-      });
+      const next: IngestionProgress = { ...progressRef.current, status: 'ingesting' };
+      const ratio = line.match(PROGRESS_RE);
+      if (ratio) {
+        next.current = parseInt(ratio[1], 10);
+        next.total = parseInt(ratio[2], 10);
+      }
+      const fileMatch = line.match(FILE_EXT_RE);
+      if (fileMatch && fileMatch[1].length < 120) {
+        next.currentFileName = fileMatch[1];
+      }
+      progressRef.current = next;
+      setProgress(next);
 
       addLog({ level: detectLevel(line), message: line });
     },
@@ -182,9 +210,9 @@ export const IngestionProvider: React.FC<{ children: ReactNode }> = ({ children 
       clearLogs,
       updateProgress,
       setMinimized: setIsMinimized,
-      setHidden: setIsHidden,
+      setHidden,
     }),
-    [logs, progress, isMinimized, isHidden, addLog, clearLogs, updateProgress]
+    [logs, progress, isMinimized, isHidden, addLog, clearLogs, updateProgress, setHidden]
   );
 
   return createElement(IngestionContext.Provider, { value }, children);

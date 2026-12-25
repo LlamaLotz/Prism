@@ -122,6 +122,31 @@ html .sidebar .sidebar-note-search .lg-input {
 html .sidebar .sidebar-note-search .lg-input input {
   padding: 0;
 }
+/* Search focus follows the shell's own rounded geometry. In Gloss the
+   Glisse field is a rounded pill-like shell around a square inner <input>;
+   putting the focus ring on the inner input drew a rectangular outline that
+   poked through the pill corners. The shell owns the ring and the inner
+   input stays outline-free. */
+html .sidebar .sidebar-note-search .lg-input {
+  border-radius: var(--nb-radius-sm) !important;
+}
+html .sidebar .sidebar-note-search .lg-input:focus-within {
+  outline: 2px solid var(--nb-focus) !important;
+  outline-offset: 2px;
+  border-radius: var(--nb-radius-sm) !important;
+}
+html .sidebar .sidebar-note-search .lg-input input:focus,
+html .sidebar .sidebar-note-search .lg-input input:focus-visible {
+  outline: none !important;
+  box-shadow: none !important;
+  border-radius: inherit !important;
+}
+/* Industrial/native branch: the square input draws its own square ring. */
+html .sidebar .sidebar-note-search > input:focus-visible {
+  outline: 2px solid var(--nb-focus) !important;
+  outline-offset: -2px;
+  border-radius: var(--nb-radius-sm) !important;
+}
 .sidebar-note-row { min-width: 0; transition-property: color, background-color; }
 .sidebar-tree > *, .sidebar-note-content { min-width: 0; max-width: 100%; }
 html .sidebar :is(button, input):not([data-glisse-control] *):not(.sidebar-tree *), html .sidebar-collapsed-rail button:not([data-glisse-control] *) {

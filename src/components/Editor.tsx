@@ -57,11 +57,12 @@ import {
 import { listen } from '@tauri-apps/api/event';
 import { tauriAPI } from '../types';
 import { EditorView, keymap, lineNumbers, highlightActiveLine, Decoration, ViewUpdate, WidgetType } from '@codemirror/view';
-import { EditorState, StateEffect, StateField, Range, Text, Transaction } from '@codemirror/state';
+import { EditorState, StateEffect, StateField, Range, Text, Transaction, Compartment } from '@codemirror/state';
 import { history, historyKeymap, defaultKeymap, indentWithTab, undo, redo, undoDepth, redoDepth } from '@codemirror/commands';
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown';
-import { syntaxHighlighting, defaultHighlightStyle } from '@codemirror/language';
+import { HighlightStyle, syntaxHighlighting, defaultHighlightStyle } from '@codemirror/language';
 import { oneDark } from '@codemirror/theme-one-dark';
+import { tags as highlightTags } from '@lezer/highlight';
 import { appLogger } from '../services/appLogger';
 import { useDialog } from './DialogProvider';
 import { createErrorDetails, createRawErrorDetails, ErrorDetails } from '../utils/errors';
@@ -188,6 +189,85 @@ const cmTheme = EditorView.theme({
   },
   '.cm-content': { padding: '28px 24px' },
 });
+
+// ---- Light / dark CodeMirror theme -----------------------------------------
+// oneDark is a dark-only surface (#282c34). It must never sit in the base
+// extension list or every light-mode note renders as a charcoal rectangle.
+// A Compartment swaps the theme atomically (preserving doc, selection and
+// scroll position) when the app toggles dark <-> light.
+const cmDarkTheme = EditorView.theme(
+  {
+    '&': { colorScheme: 'dark' },
+  },
+  { dark: true },
+);
+
+const cmLightTheme = EditorView.theme(
+  {
+    '&': {
+      backgroundColor: 'var(--color-bg-primary, #f8fafc)',
+      color: 'var(--color-text-primary, #0f172a)',
+    },
+    '.cm-content': {
+      caretColor: 'var(--color-text-primary, #0f172a)',
+    },
+    '.cm-cursor, .cm-dropCursor': {
+      borderLeftColor: 'var(--color-text-primary, #0f172a)',
+    },
+    '.cm-gutters': {
+      backgroundColor: 'var(--color-bg-primary, #f8fafc)',
+      color: 'var(--color-text-muted, #475569)',
+      borderRight: '1px solid var(--color-border, #cbd5e1)',
+    },
+    '.cm-activeLine': {
+      backgroundColor: 'rgba(15, 23, 42, 0.04)',
+    },
+    '.cm-activeLineGutter': {
+      backgroundColor: 'rgba(15, 23, 42, 0.06)',
+      color: 'var(--color-text-primary, #0f172a)',
+    },
+    '&.cm-focused .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection': {
+      backgroundColor: 'color-mix(in srgb, var(--color-brand-500) 20%, transparent)',
+    },
+  },
+  { dark: false },
+);
+
+// High-contrast light-paper syntax palette: every colour clears 4.5:1 on both
+// #ffffff and #f8fafc surfaces.
+const cmLightHighlightStyle = HighlightStyle.define([
+  {
+    tag: [
+      highlightTags.heading1,
+      highlightTags.heading2,
+      highlightTags.heading3,
+      highlightTags.heading4,
+      highlightTags.heading5,
+      highlightTags.heading6,
+    ],
+    color: '#0f172a',
+    fontWeight: '600',
+  },
+  { tag: highlightTags.strong, color: '#0f172a', fontWeight: '600' },
+  { tag: highlightTags.emphasis, color: '#1e293b' },
+  { tag: [highlightTags.link, highlightTags.url], color: '#1d4ed8', textDecoration: 'underline' },
+  { tag: [highlightTags.monospace, highlightTags.labelName], color: '#0f766e' },
+  { tag: [highlightTags.quote, highlightTags.comment], color: '#475569' },
+  { tag: [highlightTags.processingInstruction, highlightTags.meta, highlightTags.contentSeparator], color: '#475569' },
+  { tag: [highlightTags.string, highlightTags.escape, highlightTags.character], color: '#b45309' },
+  { tag: highlightTags.keyword, color: '#1d4ed8' },
+  { tag: highlightTags.strikethrough, textDecoration: 'line-through' },
+  { tag: highlightTags.invalid, color: '#b91c1c' },
+]);
+
+const editorThemeExtension = (light: boolean) =>
+  light
+    ? [
+        syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
+        syntaxHighlighting(cmLightHighlightStyle),
+        cmLightTheme,
+      ]
+    : [oneDark, cmDarkTheme];
 
 // ---- Find-in-note machinery ------------------------------------------------
 // One shared match list drives highlighting + navigation in BOTH modes:
@@ -585,6 +665,10 @@ export const Editor: React.FC<EditorProps> = ({
   const onWikiLinkClickRef = useRef(onWikiLinkClick);
   onWikiLinkClickRef.current = onWikiLinkClick;
   const [previewScrollTop, setPreviewScrollTop] = useState(0);
+  // Theme compartment for the CodeMirror view: lets dark <-> light switch
+  // reconfigure syntax/editor theme without rebuilding the view (cursor and
+  // scroll position stay put).
+  const themeCompartmentRef = useRef(new Compartment());
   const [previewViewportHeight, setPreviewViewportHeight] = useState(0);
   // Target line + flash class for the preview mode block-jump highlight.
   const [previewHighlight, setPreviewHighlight] = useState<{ line: number; cls: string } | null>(null);
@@ -2766,7 +2850,9 @@ const sidecarPath = (notePath: string): string => {
       // undo runway while bounding the retained memory.
       history({ minDepth: 50, newGroupDelay: 500 }),
       keymap.of([...defaultKeymap, ...historyKeymap, indentWithTab]),
-      oneDark,
+      themeCompartmentRef.current.of(
+        editorThemeExtension(document.documentElement.classList.contains('mode-light')),
+      ),
       cmTheme,
       flashField,
       searchField,
@@ -2883,7 +2969,7 @@ const sidecarPath = (notePath: string): string => {
       }),
     ];
     if (!isLargeNote) {
-      sharedExtensions.push(markdown({base:markdownLanguage}), syntaxHighlighting(defaultHighlightStyle));
+      sharedExtensions.push(markdown({base:markdownLanguage}));
       sharedExtensions.push(topicTagField);
       sharedExtensions.push(localKeywordField);
     }
@@ -2905,6 +2991,27 @@ const sidecarPath = (notePath: string): string => {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [note?.path, isLargeNote]);
+
+  // Live theme switch: App.tsx swaps mode-dark/mode-light (and theme-*) on
+  // <html>; reconfigure the active CodeMirror view's theme compartment as
+  // soon as the mode changes so light mode never keeps oneDark's charcoal
+  // surface. Selection and scroll position are preserved by reconfigure.
+  useEffect(() => {
+    const root = document.documentElement;
+    let light = root.classList.contains('mode-light');
+    const observer = new MutationObserver(() => {
+      const nextLight = root.classList.contains('mode-light');
+      if (nextLight === light) return;
+      light = nextLight;
+      const view = viewRef.current;
+      if (!view) return;
+      view.dispatch({
+        effects: themeCompartmentRef.current.reconfigure(editorThemeExtension(nextLight)),
+      });
+    });
+    observer.observe(root, { attributes: true, attributeFilter: ['class'] });
+    return () => observer.disconnect();
+  }, []);
 
   const linkContextRef = useRef({ notes: allNotes, notePath: note?.path ?? '', activeContent: content, onOpen: onWikiLinkClick });
   linkContextRef.current = { notes: allNotes, notePath: note?.path ?? '', activeContent: content, onOpen: onWikiLinkClick };

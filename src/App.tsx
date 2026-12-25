@@ -495,7 +495,7 @@ export default function App() {
   };
 
 
-  const { addLog, updateProgress, isHidden: isIngestionHidden, setHidden: setIngestionHidden } = useIngestion();
+  const { addLog, updateProgress, isHidden: isIngestionHidden, setHidden: setIngestionHidden, setMinimized: setIngestionMinimized } = useIngestion();
 
   // Prepare the isolated Python extractor once, at first launch (and after an
   // update changes the extractor/requirements), instead of making the first
@@ -1350,6 +1350,10 @@ export default function App() {
     appLogger.info(`Ingestion started: ${label}`);
     addLog({ level: 'info', message: 'Initializing ingestion pipeline...' });
     updateProgress({ status: 'ingesting', current: 0, total: 0, currentFileName: '' });
+    // User-initiated ingestion always surfaces the collapsed status badge so
+    // progress is visible without blocking the workspace.
+    setIngestionHidden(false);
+    setIngestionMinimized(true);
 
     try {
       if (request.type === 'url') {

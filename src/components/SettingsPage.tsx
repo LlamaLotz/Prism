@@ -669,7 +669,7 @@ const RangeField: React.FC<{
             if (e.key === 'Escape') setEditing(false);
           }}
           onFocus={(e) => e.target.select()}
-          className="w-14 bg-[var(--color-surface)] border border-[var(--color-brand-500,#38BDF8)] rounded px-1.5 py-0.5 text-xs text-[var(--color-text-hi)] focus:outline-none tabular-nums text-right font-semibold"
+          className="min-w-[3.25rem] px-2 bg-[var(--color-surface)] border border-[var(--color-brand-500,#38BDF8)] rounded py-0.5 text-xs text-[var(--color-text-hi)] focus:outline-none tabular-nums text-center font-semibold"
         />
       ) : (
         <button
@@ -677,7 +677,7 @@ const RangeField: React.FC<{
           onClick={startEdit}
           disabled={disabled}
           title="Click to type a value"
-          className="w-14 text-right text-xs text-[var(--color-text-body)] font-semibold hover:text-[var(--color-brand-500,#38BDF8)] tabular-nums cursor-text transition-colors disabled:cursor-not-allowed"
+          className="px-2 min-w-[3.25rem] text-center text-xs text-[var(--color-text-body)] font-semibold hover:text-[var(--color-brand-500,#38BDF8)] tabular-nums cursor-text transition-colors disabled:cursor-not-allowed"
         >
           {display}
         </button>

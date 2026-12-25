@@ -94,6 +94,10 @@ export function SharedChat({vaultPath,collectionId=null,onOpenSettings,onConfigC
  const linked=collections.find(c=>c.id===detail?.collectionId);
  const researchMode=researchDepth!==null;
  const running=!!(id&&shared.running[id]);
+ const showFirstRunOnboarding=unconfigured||(!researchMode&&!id&&!!config.credentialRef&&config.credentialRef.startsWith('oauth:'));
+ const emptyConversation=!detail?.messages.length&&!researchRun&&!running;
+ const showOnboarding=showFirstRunOnboarding&&!researchMode;
+ const onboardingInEmpty=showOnboarding&&emptyConversation;
  const newChat=()=>{setNoticeOpen(false);void run(async()=>{setDraftProvider(null);setDraftAgent(true);await createChat();});};
  const resendMessage=(content:string)=>{
   if(!content.trim()||!id)return;
@@ -155,7 +159,6 @@ export function SharedChat({vaultPath,collectionId=null,onOpenSettings,onConfigC
   }
   return 'suppress';
  });
- const showFirstRunOnboarding=unconfigured||(!researchMode&&!id&&!!config.credentialRef&&config.credentialRef.startsWith('oauth:'));
  const researchPanelState=useRef({run:researchRun,depth:researchDepth});
  researchPanelState.current={run:researchRun,depth:researchDepth};
  useEffect(()=>appController.registerPanel('research',{
@@ -170,7 +173,8 @@ export function SharedChat({vaultPath,collectionId=null,onOpenSettings,onConfigC
    <MessageScroller>
     <MessageScrollerViewport aria-label="Conversation">
      <MessageScrollerContent streaming={running}>
-      {!detail?.messages.length&&!researchRun&&!running&&<ChatEmpty title="Ask your sources" description="Answers grounded in your notes." />}
+      {emptyConversation&&!showOnboarding&&<ChatEmpty title="Ask your sources" description="Answers grounded in your notes." />}
+      {onboardingInEmpty&&<div className="study-chat__onboarding"><ProviderOnboarding variant="first-run" config={config} onChange={onConfigChange} onOpenSettings={onOpenSettings} /></div>}
       {detail?.messages.map(m=>{
        const excerpt=excerptNotice(m.metadata);
        if(m.role==='user'){
@@ -222,7 +226,7 @@ export function SharedChat({vaultPath,collectionId=null,onOpenSettings,onConfigC
    </MessageScroller>
   </MessageScrollerProvider>
   {id&&shared.activity[id]&&<AiStatusLine activity={shared.activity[id]} phase={shared.phases[id]||''}/>}
-  {showFirstRunOnboarding&&!researchMode&&<ProviderOnboarding variant="first-run" config={config} onChange={onConfigChange} onOpenSettings={onOpenSettings} />}
+  {showOnboarding&&!onboardingInEmpty&&<div className="study-chat__onboarding study-chat__onboarding--docked"><ProviderOnboarding variant="first-run" config={config} onChange={onConfigChange} onOpenSettings={onOpenSettings} /></div>}
   {trace.active&&<div className="study-trace-actions"><PrismButton type="button" className="study-trace-button" aria-label="View retrieval trace in graph" title="View retrieval trace in graph" onClick={()=>{if(onViewTraceInGraph)onViewTraceInGraph();else trace.viewInGraph();}}>View in graph</PrismButton></div>}
   {agent&&id&&<AgentReview key={vaultPath} onVaultChanged={onVaultChanged} onMessage={async text=>{const row=await knowledge.appendChat(id,'assistant',text,JSON.stringify({agent:true}));await sharedStudy.refreshMessage(vaultPath,id,row);}}/>}
   <PromptBar value={input} onChange={setInput} onSend={send} running={running} onStop={()=>id?sharedStudy.cancel(vaultPath,id):Promise.resolve()} model={conversationModel} disabled={!researchMode&&(unavailable||unconfigured)} placeholder={researchDepth==='deep'?'Deep research a topic…':researchDepth==='discover'?'Research a topic…':undefined} extra={<>
