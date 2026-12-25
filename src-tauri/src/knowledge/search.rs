@@ -50,15 +50,60 @@ pub(crate) fn eligible(
     vault: &str,
     q: &SearchQuery,
 ) -> Result<Option<(String, String)>, String> {
-    c.query_row("SELECT n.id,n.title FROM knowledge_notes n WHERE n.path=?1 AND n.vault_id=?2 AND n.deleted=0 AND (?3 IS NULL OR instr(n.path,rtrim(?3,'/')||'/')=1) AND (?4 IS NULL OR EXISTS(SELECT 1 FROM tags t WHERE t.note_id=n.path AND t.tag_name=?4))",params![path,vault,q.folder,q.tag],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|e|e.to_string())
+    let tag = q
+        .tag
+        .as_deref()
+        .filter(|tag| !tag.trim_matches(['@', '#', ' ']).is_empty())
+        .map(normalized_tag);
+    c.query_row("SELECT n.id,n.title FROM knowledge_notes n WHERE n.path=?1 AND n.vault_id=?2 AND n.deleted=0 AND (?3 IS NULL OR instr(n.path,rtrim(?3,'/')||'/')=1) AND (?4 IS NULL OR EXISTS(SELECT 1 FROM tags t WHERE t.note_id=n.path AND lower(ltrim(t.tag_name,'@# '))=lower(?4)))",params![path,vault,q.folder,tag],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|e|e.to_string())
 }
+pub(crate) fn normalized_tag(tag: &str) -> String {
+    tag.trim()
+        .trim_start_matches(['@', '#'])
+        .trim()
+        .to_lowercase()
+}
+
 pub fn lexical(c: &Connection, vault: &str, q: &SearchQuery) -> Result<Vec<SearchHit>, String> {
+    let tag_normalized = q
+        .tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|tag| !tag.trim_matches(['@', '#', ' ']).is_empty())
+        .map(|_| normalized_tag(q.tag.as_deref().unwrap_or("")));
     if q.text.trim().is_empty() {
-        return Ok(vec![]);
+        let Some(tag) = tag_normalized else {
+            return Ok(vec![]);
+        };
+        let mut stmt = c
+            .prepare(
+                "SELECT n.id,n.path,n.title FROM tags t JOIN knowledge_notes n ON n.path=t.note_id \
+                 WHERE n.vault_id=?1 AND n.deleted=0 AND lower(ltrim(t.tag_name,'@# '))=?2 \
+                 AND (?3 IS NULL OR instr(n.path,rtrim(?3,'/')||'/')=1) \
+                 GROUP BY n.id ORDER BY n.title,n.id LIMIT 1000",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![vault, tag, q.folder], |r| {
+                Ok(SearchHit {
+                    note_id: r.get(0)?,
+                    block_id: None,
+                    path: r.get(1)?,
+                    title: r.get(2)?,
+                    snippet: String::new(),
+                    lexical: Some(1.0),
+                    semantic: None,
+                    score: 0.0,
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        return Ok(rows);
     }
-    let mut stmt=c.prepare("WITH matches AS MATERIALIZED (SELECT n.id AS note_id,f.block_id,n.path,n.title,snippet(knowledge_fts,3,'','', ' … ',36) AS excerpt,bm25(knowledge_fts,0,0,3,1) AS relevance FROM knowledge_fts f JOIN knowledge_notes n ON n.id=f.note_id WHERE knowledge_fts MATCH ?1 AND n.vault_id=?2 AND n.deleted=0 AND (?3 IS NULL OR instr(n.path,rtrim(?3,'/')||'/')=1) AND (?4 IS NULL OR EXISTS(SELECT 1 FROM tags t WHERE t.note_id=n.path AND t.tag_name=?4))), ranked AS (SELECT *,row_number() OVER (PARTITION BY note_id ORDER BY relevance,block_id) AS block_rank FROM matches) SELECT note_id,block_id,path,title,excerpt,relevance FROM ranked WHERE block_rank=1 ORDER BY relevance,note_id,block_id LIMIT 1000").map_err(|e|e.to_string())?;
+    let mut stmt=c.prepare("WITH matches AS MATERIALIZED (SELECT n.id AS note_id,f.block_id,n.path,n.title,snippet(knowledge_fts,3,'','', ' … ',36) AS excerpt,bm25(knowledge_fts,0,0,3,1) AS relevance FROM knowledge_fts f JOIN knowledge_notes n ON n.id=f.note_id WHERE knowledge_fts MATCH ?1 AND n.vault_id=?2 AND n.deleted=0 AND (?3 IS NULL OR instr(n.path,rtrim(?3,'/')||'/')=1) AND (?4 IS NULL OR EXISTS(SELECT 1 FROM tags t WHERE t.note_id=n.path AND lower(ltrim(t.tag_name,'@# '))=lower(ltrim(?4,'@# '))))), ranked AS (SELECT *,row_number() OVER (PARTITION BY note_id ORDER BY relevance,block_id) AS block_rank FROM matches) SELECT note_id,block_id,path,title,excerpt,relevance FROM ranked WHERE block_rank=1 ORDER BY relevance,note_id,block_id LIMIT 1000").map_err(|e|e.to_string())?;
     let result = stmt
-        .query_map(params![fts_query(&q.text), vault, q.folder, q.tag], |r| {
+        .query_map(params![fts_query(&q.text), vault, q.folder, tag_normalized], |r| {
             Ok(SearchHit {
                 note_id: r.get(0)?,
                 block_id: r.get(1)?,
@@ -687,6 +732,38 @@ mod integration_tests {
         assert_eq!(lexical(&c, &a, &q).unwrap().len(), 1);
         super::super::remove(&c, "/a/one.md").unwrap();
         assert!(lexical(&c, &a, &q).unwrap().is_empty());
+    }
+    #[test]
+    fn tag_only_search_works_for_all_tag_spellings() {
+        let (c, a, _) = fixture();
+        super::super::sync(&c, &a, "/a/one.md", "Quantum information").unwrap();
+        c.execute_batch("CREATE TABLE IF NOT EXISTS tags(note_id TEXT,tag_name TEXT); CREATE TABLE IF NOT EXISTS aliases(note_id TEXT,alias TEXT)").ok();
+        c.execute("INSERT INTO tags VALUES ('/a/one.md','Biology')", []).unwrap();
+        for tag in ["Biology", "@biology", "#BIOLOGY"] {
+            let hits = lexical(
+                &c,
+                &a,
+                &SearchQuery {
+                    text: String::new(),
+                    tag: Some(tag.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(hits.len(), 1, "tag {tag} should match");
+            assert_eq!(hits[0].path, "/a/one.md");
+        }
+        let empty = lexical(
+            &c,
+            &a,
+            &SearchQuery {
+                text: String::new(),
+                tag: Some("@".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(empty.is_empty());
     }
     #[test]
     fn explicit_block_edges_keep_source_and_incoming_links() {

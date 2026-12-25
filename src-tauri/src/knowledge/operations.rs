@@ -950,7 +950,8 @@ mod tests {
     use super::*;
     fn fixture() -> (tempfile::TempDir, crate::db::Database, Scope) {
         let dir = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let canonical = std::fs::canonicalize(dir.path()).unwrap();
+        let root = std::path::PathBuf::from(crate::path_util::path_id(&canonical));
         let db = crate::db::Database::open(":memory:").unwrap();
         let vault_id = super::super::vault(&db.conn, &root).unwrap();
         (
@@ -968,7 +969,7 @@ mod tests {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(&p, text).unwrap();
         super::super::sync(c, &s.vault_id, &p.to_string_lossy(), text).unwrap();
-        p.to_string_lossy().into()
+        crate::path_util::path_id(&p)
     }
     #[test]
     fn streamed_save_capture_is_journaled_and_undoable_across_thresholds() {
@@ -1267,7 +1268,8 @@ mod tests {
     #[test]
     fn completed_operations_survive_database_reopen() {
         let dir = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let canonical = std::fs::canonicalize(dir.path()).unwrap();
+        let root = std::path::PathBuf::from(crate::path_util::path_id(&canonical));
         let path = root.join("index.db");
         let (scope, id, p) = {
             let db = crate::db::Database::open(path.to_str().unwrap()).unwrap();

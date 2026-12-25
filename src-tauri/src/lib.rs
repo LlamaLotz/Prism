@@ -14,10 +14,13 @@ use tauri::{Emitter, Manager, Window};
 #[cfg(windows)]
 use windows_core::Interface;
 
+mod auth;
 mod config;
 mod db;
 mod engine;
 mod knowledge;
+mod local_llm;
+mod mcp_search;
 mod search;
 pub mod linker;
 pub mod menu;
@@ -2683,11 +2686,30 @@ pub fn run() {
             knowledge::research::research_add_sources,
             knowledge::research::notes::research_create_notes,
             knowledge::research::research_add_url,
-            knowledge::research::research_preview
+            knowledge::research::research_preview,
+            auth::auth_start_oauth,
+            auth::auth_disconnect,
+            auth::provider_test_connection,
+            auth::provider_list_models,
+            auth::detect_local_providers,
+            local_llm::local_llm_status,
+            local_llm::local_llm_download,
+            local_llm::local_llm_cancel_download,
+            local_llm::local_llm_delete,
+            local_llm::local_llm_start,
+            local_llm::local_llm_stop,
+            mcp_search::web_search_mcp_status,
+            mcp_search::web_search_mcp_install,
+            mcp_search::web_search_mcp_set_enabled
         ])
         .build(app_context())
         .expect("error while building tauri application")
-        .run(|_, _| {});
+        .run(|_, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                mcp_search::shutdown();
+                local_llm::shutdown();
+            }
+        });
 }
 
 #[cfg(feature = "settings-smoke")]

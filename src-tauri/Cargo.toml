@@ -22,7 +22,12 @@ serde_json = "1.0"
 serde_yaml = "0.9"
 serde = { version = "1.0", features = ["derive"] }
 log = "0.4"
-tauri = { version = "2.11.3", features = ["macos-private-api"] }
+# Windows omits tauri's `common-controls-v6` default feature so unit-test
+# executables (which tauri-build does not embed a manifest into) do not
+# statically import TaskDialogIndirect from comctl32 v6 and fail to load
+# before tests run. The shipped app binary still gets a manifest via
+# tauri-build.
+tauri = { version = "2.11.3", default-features = false, features = ["wry", "compression", "dynamic-acl", "x11", "dbus", "macos-private-api"] }
 tauri-plugin-log = "2"
 # Rust-backed fetch for the AI Co-Pilot: the OpenAI SDK runs in the webview,
 # and WebView2's own network stack can fail (proxy/TLS quirks) where plain

@@ -35,6 +35,7 @@ pub struct ToolDefinition {
 pub fn tool_definitions() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition { name: "web_search".into(), description: "Search the public web for current information. Input: query. External processing consent still applies. Cite returned URLs.".into(), requires_approval: false, category: "read".into() },
+        ToolDefinition { name: "web_fetch_page".into(), description: "Fetch a public web page as readable text. Input: url. External processing consent still applies.".into(), requires_approval: false, category: "read".into() },
         // Reads — auto-approved, vault-scoped
         ToolDefinition { name: "vault_overview".into(), description: "List vault folder and note metadata. Paginate with offset and limit; optionally filter by folder.".into(), requires_approval: false, category: "read".into() },
         ToolDefinition { name: "read_note".into(), description: "Read a note's full content and blocks by stable id or path".into(), requires_approval: false, category: "read".into() },
@@ -80,7 +81,7 @@ fn web_enabled_default() -> bool {
 }
 
 fn ensure_tool_allowed(tool: &str, web_enabled: bool, read_only: bool) -> Result<(), String> {
-    if tool == "web_search" && !web_enabled {
+    if matches!(tool, "web_search" | "web_fetch_page") && !web_enabled {
         return Err("WEB_DISABLED: web access is disabled for this turn".into());
     }
     if read_only {
@@ -176,20 +177,183 @@ fn prune_all_expired() {
 // Helpers — vault scoping, note resolution, path validation
 // ---------------------------------------------------------------------------
 
-fn resolve_note(
+fn normalize_note_ref_path(scope: &super::Scope, path: &str) -> String {
+    let normalized = crate::path_util::path_id(Path::new(path));
+    // Keep emitting a path that `relative_to` can still interpret if the DB
+    // row was stored with a Windows verbatim prefix on another platform.
+    if crate::path_util::relative_to(&scope.root, Path::new(&normalized)).is_some() {
+        normalized
+    } else {
+        crate::path_util::strip_verbatim_str(path)
+    }
+}
+
+fn lookup_note_row(
     conn: &rusqlite::Connection,
     vault_id: &str,
+    reference: &str,
+) -> Result<Option<(String, String)>, String> {
+    conn.query_row(
+        "SELECT id, path FROM knowledge_notes WHERE vault_id=?1 AND deleted=0 AND (id=?2 OR path=?2)",
+        params![vault_id, reference],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
+fn join_candidate_path(root: &Path, relative: &Path) -> String {
+    let root_text = root.to_string_lossy();
+    if crate::path_util::is_windows_absolute(&root_text) {
+        format!(
+            "{}/{}",
+            root_text.trim_end_matches(['\\', '/']),
+            relative.to_string_lossy().replace('\\', "/")
+        )
+    } else {
+        root.join(relative).to_string_lossy().to_string()
+    }
+}
+
+fn resolve_note(
+    conn: &rusqlite::Connection,
+    scope: &super::Scope,
     note_ref: &str,
 ) -> Result<(String, String), String> {
-    let row: Option<(String, String)> = conn
-        .query_row(
-            "SELECT id, path FROM knowledge_notes WHERE vault_id=?1 AND (id=?2 OR path=?2) AND deleted=0",
-            params![vault_id, note_ref],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
+    let raw = note_ref.trim();
+    if raw.is_empty() {
+        return Err("Note not found: ".into());
+    }
+    if raw.contains('\0') {
+        return Err("Invalid vault path".into());
+    }
+    // Reject traversal in either separator spelling before any lookup.
+    if raw.replace('\\', "/").split('/').any(|part| part == "..") {
+        return Err("Invalid vault path: '..' traversal is not allowed".into());
+    }
+    let stripped = crate::path_util::strip_verbatim_str(raw);
+    let windows_absolute = crate::path_util::is_windows_absolute(raw);
+    let posix_absolute = stripped.starts_with('/');
+    let absolute_inside = (windows_absolute || posix_absolute)
+        && crate::path_util::relative_to(&scope.root, Path::new(&stripped)).is_some();
+    if windows_absolute && !absolute_inside {
+        return Err("Note is outside the active vault".into());
+    }
+
+    // Stable note IDs are accepted regardless of path spelling.
+    if let Some((id, path)) = lookup_note_row(conn, &scope.vault_id, raw)? {
+        if crate::path_util::relative_to(&scope.root, Path::new(&path)).is_none() {
+            return Err("Note is outside the active vault".into());
+        }
+        return Ok((id, normalize_note_ref_path(scope, &path)));
+    }
+
+    let mut path_candidates: Vec<String> = Vec::new();
+    let push_candidate = |list: &mut Vec<String>, value: String| {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let key = crate::path_util::compare_key(trimmed);
+        if !list
+            .iter()
+            .any(|existing| crate::path_util::compare_key(existing) == key)
+        {
+            list.push(trimmed.to_string());
+        }
+    };
+    push_candidate(&mut path_candidates, raw.to_string());
+    push_candidate(&mut path_candidates, stripped.clone());
+    push_candidate(
+        &mut path_candidates,
+        crate::path_util::path_id(Path::new(&stripped)),
+    );
+    if stripped.contains('\\') && !windows_absolute {
+        push_candidate(&mut path_candidates, stripped.replace('\\', "/"));
+    }
+    if stripped.contains('/') && !windows_absolute {
+        push_candidate(&mut path_candidates, stripped.replace('/', "\\"));
+    }
+
+    let mut relative_candidates: Vec<String> = Vec::new();
+    let relative_inputs = [
+        raw.to_string(),
+        stripped.clone(),
+        stripped.trim_start_matches('/').to_string(),
+    ];
+    for input in relative_inputs {
+        if let Ok(relative) = crate::path_util::normalize_note_path(&input, true) {
+            push_candidate(
+                &mut relative_candidates,
+                relative.to_string_lossy().to_string(),
+            );
+            push_candidate(
+                &mut path_candidates,
+                join_candidate_path(&scope.root, &relative),
+            );
+        }
+    }
+
+    if let Some((id, path)) = lookup_note_row(conn, &scope.vault_id, &stripped)? {
+        if crate::path_util::relative_to(&scope.root, Path::new(&path)).is_none() {
+            return Err("Note is outside the active vault".into());
+        }
+        return Ok((id, normalize_note_ref_path(scope, &path)));
+    }
+    for candidate in &path_candidates {
+        if let Some((id, path)) = lookup_note_row(conn, &scope.vault_id, candidate)? {
+            if crate::path_util::relative_to(&scope.root, Path::new(&path)).is_none() {
+                return Err("Note is outside the active vault".into());
+            }
+            return Ok((id, normalize_note_ref_path(scope, &path)));
+        }
+    }
+
+    // Slash/case/verbatim-insensitive fallback compares every indexed row.
+    let mut statement = conn
+        .prepare("SELECT id, path FROM knowledge_notes WHERE vault_id=?1 AND deleted=0")
         .map_err(|e| e.to_string())?;
-    row.ok_or_else(|| format!("Note not found: {note_ref}"))
+    let rows = statement
+        .query_map([&scope.vault_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    let case_insensitive = cfg!(windows)
+        || crate::path_util::is_windows_absolute(&scope.root.to_string_lossy());
+    let keys_equal = |a: &str, b: &str| {
+        let left = crate::path_util::compare_key(a);
+        let right = crate::path_util::compare_key(b);
+        if case_insensitive {
+            left.eq_ignore_ascii_case(&right)
+        } else {
+            left == right
+        }
+    };
+    for (id, path) in rows {
+        let normalized = crate::path_util::path_id(Path::new(&path));
+        let matches_absolute = path_candidates
+            .iter()
+            .any(|candidate| keys_equal(candidate, &path) || keys_equal(candidate, &normalized));
+        let matches_relative = crate::path_util::relative_to(&scope.root, Path::new(&path))
+            .is_some_and(|relative| {
+                let relative_text = relative.to_string_lossy().to_string();
+                relative_candidates
+                    .iter()
+                    .any(|candidate| keys_equal(candidate, &relative_text))
+            });
+        if matches_absolute || matches_relative {
+            if crate::path_util::relative_to(&scope.root, Path::new(&path)).is_none() {
+                return Err("Note is outside the active vault".into());
+            }
+            return Ok((id, normalize_note_ref_path(scope, &path)));
+        }
+    }
+    if posix_absolute && !absolute_inside {
+        return Err("Note is outside the active vault".into());
+    }
+    Err(format!("Note not found: {note_ref}"))
 }
 
 fn resolve_block(
@@ -659,7 +823,7 @@ fn read_note_blocking(
 ) -> Result<serde_json::Value, String> {
     let scope = super::current(&app)?;
     let conn = crate::db::init_db(&app)?;
-    let (id, path) = resolve_note(&conn, &scope.vault_id, &note_ref)?;
+    let (id, path) = resolve_note(&conn, &scope, &note_ref)?;
     let abs = Path::new(&path);
     if crate::path_util::relative_to(&scope.root, abs)
         .filter(|relative| !relative.as_os_str().is_empty())
@@ -966,24 +1130,111 @@ fn trace_note_meta(conn: &rusqlite::Connection, vault: &str, id: &str) -> Option
     .flatten()
 }
 
+fn related_search_items(
+    conn: &rusqlite::Connection,
+    scope: &super::Scope,
+    query: &str,
+    topic: Option<&str>,
+    limit: usize,
+) -> Result<Vec<serde_json::Value>, String> {
+    let tag = topic
+        .map(|topic| topic.trim().trim_start_matches(['@', '#']).trim().to_string())
+        .filter(|topic| !topic.is_empty());
+    if query.trim().is_empty() && tag.is_none() {
+        return Ok(Vec::new());
+    }
+    let hits = super::search::lexical(
+        conn,
+        &scope.vault_id,
+        &super::search::SearchQuery {
+            text: query.trim().to_string(),
+            mode: "lexical".into(),
+            folder: None,
+            tag,
+            offset: 0,
+            limit: limit.clamp(1, 100),
+            trace_id: None,
+        },
+    )?;
+    Ok(hits
+        .into_iter()
+        .map(|hit| {
+            serde_json::json!({
+                "noteId": hit.note_id,
+                "source": hit.note_id,
+                "target": hit.note_id,
+                "sourcePath": null,
+                "sourceTitle": null,
+                "targetPath": hit.path,
+                "targetTitle": hit.title,
+                "relativePath": vault_relative(scope, &hit.path),
+                "snippet": hit.snippet,
+                "relationType": "query",
+                "sourceBlock": null,
+                "targetBlock": hit.block_id,
+                "targetAnchor": null,
+                "timestamp": 0,
+                "confidence": hit.score,
+                "origin": "search"
+            })
+        })
+        .collect())
+}
+
 fn get_related_blocking(
     app: tauri::AppHandle,
-    note_ref: String,
+    mut note_ref: String,
+    query: Option<String>,
+    topic: Option<String>,
     kinds: Vec<String>,
+    limit: usize,
 ) -> Result<serde_json::Value, String> {
     let scope = super::current(&app)?;
     let conn = crate::db::init_db(&app)?;
-    let (id, path) = if !note_ref.trim().is_empty() {
-        let (i, p) = resolve_note(&conn, &scope.vault_id, &note_ref)?;
-        (Some(i), Some(p))
+    let limit = limit.clamp(1, 100);
+    let query_text = query.unwrap_or_default();
+    let has_search = !query_text.trim().is_empty()
+        || topic
+            .as_deref()
+            .is_some_and(|topic| !topic.trim().is_empty());
+    if note_ref.trim().is_empty() {
+        // Contract: when no note reference and neither query nor topic is
+        // supplied, use the active/most recently touched vault note.
+        if !has_search {
+            let recent: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM knowledge_notes WHERE vault_id=?1 AND deleted=0 ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+                    [&scope.vault_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            let Some(recent) = recent else {
+                return Ok(serde_json::json!([]));
+            };
+            note_ref = recent;
+        } else {
+            let items =
+                related_search_items(&conn, &scope, &query_text, topic.as_deref(), limit)?;
+            return Ok(serde_json::json!(items));
+        }
+    }
+    let kinds = if kinds.is_empty() {
+        vec![
+            "wiki".to_string(),
+            "tag".to_string(),
+            "folder".to_string(),
+        ]
     } else {
-        (None, None)
+        kinds
     };
+    let (id, path) = resolve_note(&conn, &scope, &note_ref)?;
+    let (id, path) = (Some(id), Some(path));
     let q = super::search::RelationQuery {
         note_id: id.clone(),
         kinds: kinds.clone(),
         offset: 0,
-        limit: 100,
+        limit,
     };
     // Handle semantic separately (it requires engine and special path like get_relations)
     let include_sem = kinds.iter().any(|k| k == "semantic");
@@ -1038,7 +1289,7 @@ fn get_related_blocking(
     } else {
         super::search::relations(&conn, &scope.vault_id, &q)?
     };
-    let items: Vec<_> = relations.into_iter().map(|r| {
+    let mut items: Vec<serde_json::Value> = relations.into_iter().map(|r| {
         let source_meta = trace_note_meta(&conn, &scope.vault_id, &r.source);
         let target_meta = trace_note_meta(&conn, &scope.vault_id, &r.target);
         serde_json::json!({
@@ -1053,6 +1304,19 @@ fn get_related_blocking(
             "timestamp": r.timestamp, "confidence": r.confidence, "origin": r.origin
         })
     }).collect();
+    if has_search {
+        let extra = related_search_items(&conn, &scope, &query_text, topic.as_deref(), limit)?;
+        for item in extra {
+            let target = item["target"].as_str().unwrap_or("");
+            if target.is_empty()
+                || items.iter().any(|existing| existing["target"].as_str() == Some(target))
+            {
+                continue;
+            }
+            items.push(item);
+        }
+    }
+    items.truncate(limit);
     Ok(serde_json::json!(items))
 }
 
@@ -1062,7 +1326,7 @@ fn get_backlinks_blocking(
 ) -> Result<serde_json::Value, String> {
     let scope = super::current(&app)?;
     let conn = crate::db::init_db(&app)?;
-    let (_, path) = resolve_note(&conn, &scope.vault_id, &note_ref)?;
+    let (_, path) = resolve_note(&conn, &scope, &note_ref)?;
     let rows = super::search::backlinks(&conn, &scope.vault_id, &path)?;
     let items: Vec<_> = rows.into_iter().map(|b| serde_json::json!({
         "sourcePath": b.source_path, "relativePath": vault_relative(&scope, &b.source_path), "sourceTitle": b.source_title, "startLine": b.start_line, "endLine": b.end_line, "matchedText": b.matched_text
@@ -1170,7 +1434,7 @@ fn preview_edit_note(
         .and_then(|v| v.as_str())
         .ok_or("edit_note requires noteId")?
         .to_string();
-    let (note_id, note_path) = resolve_note(&conn, &scope.vault_id, &note_ref)?;
+    let (note_id, note_path) = resolve_note(&conn, &scope, &note_ref)?;
     ensure_inside_vault(&scope, Path::new(&note_path))?;
     let old_content =
         std::fs::read_to_string(&note_path).map_err(|e| format!("PERSISTENCE: {e}"))?;
@@ -1284,7 +1548,7 @@ fn preview_delete_note(
         .and_then(|v| v.as_str())
         .ok_or("delete_note requires noteId")?
         .to_string();
-    let (note_id, note_path) = resolve_note(&conn, &scope.vault_id, &note_ref)?;
+    let (note_id, note_path) = resolve_note(&conn, &scope, &note_ref)?;
     ensure_inside_vault(&scope, Path::new(&note_path))?;
     let old_content =
         std::fs::read_to_string(&note_path).map_err(|e| format!("PERSISTENCE: {e}"))?;
@@ -1322,7 +1586,7 @@ fn preview_rename_note(
         .and_then(|v| v.as_str())
         .ok_or("rename_note requires newPath")?;
     let new_rel = crate::path_util::normalize_note_path(new_rel, true)?;
-    let (note_id, old_path) = resolve_note(&conn, &scope.vault_id, &note_ref)?;
+    let (note_id, old_path) = resolve_note(&conn, &scope, &note_ref)?;
     ensure_inside_vault(&scope, Path::new(&old_path))?;
     let new_abs = ensure_inside_vault(&scope, &new_rel)?;
     if new_abs.exists() {
@@ -1443,7 +1707,7 @@ fn preview_wikilink_or_tag(
         .and_then(|v| v.as_str())
         .ok_or(format!("{tool} requires noteId"))?
         .to_string();
-    let (note_id, note_path) = resolve_note(&conn, &scope.vault_id, &note_ref)?;
+    let (note_id, note_path) = resolve_note(&conn, &scope, &note_ref)?;
     ensure_inside_vault(&scope, Path::new(&note_path))?;
     let old_content = std::fs::read_to_string(&note_path).map_err(|e| e.to_string())?;
     super::sync(&conn, &scope.vault_id, &note_path, &old_content)?;
@@ -1521,7 +1785,7 @@ fn preview_format_note(
         .and_then(|v| v.as_str())
         .ok_or("format_note requires noteId")?
         .to_string();
-    let (note_id, note_path) = resolve_note(&conn, &scope.vault_id, &note_ref)?;
+    let (note_id, note_path) = resolve_note(&conn, &scope, &note_ref)?;
     ensure_inside_vault(&scope, Path::new(&note_path))?;
     let old_content =
         std::fs::read_to_string(&note_path).map_err(|e| format!("PERSISTENCE: {e}"))?;
@@ -1833,6 +2097,28 @@ fn emit_tool_read_event(
     );
 }
 
+fn tool_error_response(tool: &str, error: impl Into<String>) -> AgentToolResponse {
+    AgentToolResponse {
+        tool: tool.to_string(),
+        requires_approval: false,
+        approval_id: None,
+        preview: None,
+        result: None,
+        error: Some(error.into()),
+    }
+}
+
+fn tool_ok_response(tool: &str, result: serde_json::Value) -> AgentToolResponse {
+    AgentToolResponse {
+        tool: tool.to_string(),
+        requires_approval: false,
+        approval_id: None,
+        preview: None,
+        result: Some(result),
+        error: None,
+    }
+}
+
 #[tauri::command]
 pub async fn agent_call_tool(
     app: tauri::AppHandle,
@@ -1845,26 +2131,55 @@ pub async fn agent_call_tool(
         .clone()
         .map(|id| TraceRecorder::new(id, Some(app.clone())));
     let query_anchor = trace_id.as_ref().map(|id| format!("query:{id}"));
-    // Reads — direct, no approval
+    // Reads — direct, no approval. Recoverable tool failures are returned in
+    // `AgentToolResponse.error` so the agent loop can continue.
     match tool.as_str() {
         "web_search" => {
             let scope = super::current(&app)?;
-            let query = request.input["query"]
+            let Some(query) = request.input["query"]
                 .as_str()
-                .ok_or("web_search requires query")?
-                .to_string();
-            let results = crate::web_search(app.clone(), query).await?;
-            if super::current(&app)?.generation != scope.generation {
-                return Err("Vault changed".into());
+                .map(str::to_string)
+            else {
+                return Ok(tool_error_response(&tool, "web_search requires query"));
+            };
+            let grant_scope = trace_id.as_deref().map(|id| format!("trace:{id}"));
+            match crate::search::run_with_grant(app.clone(), query, grant_scope).await {
+                Ok(results) => {
+                    if super::current(&app)?.generation != scope.generation {
+                        return Err("Vault changed".into());
+                    }
+                    Ok(tool_ok_response(&tool, serde_json::json!(results)))
+                }
+                Err(error) => Ok(tool_error_response(&tool, error)),
             }
-            Ok(AgentToolResponse {
-                tool,
-                requires_approval: false,
-                approval_id: None,
-                preview: None,
-                result: Some(serde_json::json!(results)),
-                error: None,
-            })
+        }
+        "web_fetch_page" => {
+            let scope = super::current(&app)?;
+            let Some(url) = request.input["url"]
+                .as_str()
+                .or_else(|| request.input["pageUrl"].as_str())
+                .map(str::trim)
+                .filter(|url| !url.is_empty())
+                .map(str::to_string)
+            else {
+                return Ok(tool_error_response(&tool, "web_fetch_page requires url"));
+            };
+            let grant_scope = trace_id.as_deref().map(|id| format!("trace:{id}"));
+            let page = match grant_scope.as_deref() {
+                Some(scope) => {
+                    crate::search::fetch_page_with_grant(&app, &url, Some(scope)).await
+                }
+                None => crate::search::fetch_page(&app, &url).await,
+            };
+            match page {
+                Ok(page) => {
+                    if super::current(&app)?.generation != scope.generation {
+                        return Err("Vault changed".into());
+                    }
+                    Ok(tool_ok_response(&tool, page))
+                }
+                Err(error) => Ok(tool_error_response(&tool, error)),
+            }
         }
         "vault_overview" => {
             let scope = super::current(&app)?;
@@ -1876,7 +2191,7 @@ pub async fn agent_call_tool(
                 .unwrap_or("")
                 .trim_matches('/')
                 .to_owned();
-            let result=tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value,String> {
+            let res = tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value,String> {
                 let mut entries=Vec::new();
                 for entry in walkdir::WalkDir::new(&scope.root).follow_links(false).sort_by_file_name().into_iter().filter_entry(|e|e.depth()==0 || !e.file_name().to_string_lossy().starts_with('.')) {
                     let entry=entry.map_err(|e|e.to_string())?;
@@ -1889,82 +2204,73 @@ pub async fn agent_call_tool(
                 }
                 let total=entries.len();let page=entries.into_iter().skip(offset).take(limit).collect::<Vec<_>>();
                 Ok(serde_json::json!({"entries":page,"total":total,"nextOffset":if offset+limit<total{Some(offset+limit)}else{None}}))
-            }).await.map_err(|e|e.to_string())??;
+            }).await.map_err(|e|e.to_string())?;
             if super::current(&app)?.generation != generation {
                 return Err("Vault changed".into());
             }
-            Ok(AgentToolResponse {
-                tool,
-                requires_approval: false,
-                approval_id: None,
-                preview: None,
-                result: Some(result),
-                error: None,
-            })
+            match res {
+                Ok(result) => Ok(tool_ok_response(&tool, result)),
+                Err(error) => Ok(tool_error_response(&tool, error)),
+            }
         }
         "read_note" => {
-            let note_ref = request
+            let Some(note_ref) = request
                 .input
                 .get("noteId")
                 .or_else(|| request.input.get("note_id"))
                 .or_else(|| request.input.get("path"))
                 .and_then(|v| v.as_str())
-                .ok_or("read_note requires noteId")?
-                .to_string();
+                .map(str::to_string)
+            else {
+                return Ok(tool_error_response(&tool, "read_note requires noteId"));
+            };
             let app2 = app.clone();
-            let res =
-                tauri::async_runtime::spawn_blocking(move || read_note_blocking(app2, note_ref))
-                    .await
-                    .map_err(|e| e.to_string())??;
-            emit_tool_read_event(&mut trace, &query_anchor, &res, false);
-            Ok(AgentToolResponse {
-                tool,
-                requires_approval: false,
-                approval_id: None,
-                preview: None,
-                result: Some(res),
-                error: None,
-            })
+            let res = tauri::async_runtime::spawn_blocking(move || read_note_blocking(app2, note_ref))
+                .await
+                .map_err(|e| e.to_string())?;
+            match res {
+                Ok(result) => {
+                    emit_tool_read_event(&mut trace, &query_anchor, &result, false);
+                    Ok(tool_ok_response(&tool, result))
+                }
+                Err(error) => Ok(tool_error_response(&tool, error)),
+            }
         }
         "read_block" => {
-            let block_id = request
+            let Some(block_id) = request
                 .input
                 .get("blockId")
                 .or_else(|| request.input.get("block_id"))
                 .and_then(|v| v.as_str())
-                .ok_or("read_block requires blockId")?
-                .to_string();
+                .map(str::to_string)
+            else {
+                return Ok(tool_error_response(&tool, "read_block requires blockId"));
+            };
             let app2 = app.clone();
-            let res =
-                tauri::async_runtime::spawn_blocking(move || read_block_blocking(app2, block_id))
-                    .await
-                    .map_err(|e| e.to_string())??;
-            emit_tool_read_event(&mut trace, &query_anchor, &res, true);
-            Ok(AgentToolResponse {
-                tool,
-                requires_approval: false,
-                approval_id: None,
-                preview: None,
-                result: Some(res),
-                error: None,
-            })
+            let res = tauri::async_runtime::spawn_blocking(move || read_block_blocking(app2, block_id))
+                .await
+                .map_err(|e| e.to_string())?;
+            match res {
+                Ok(result) => {
+                    emit_tool_read_event(&mut trace, &query_anchor, &result, true);
+                    Ok(tool_ok_response(&tool, result))
+                }
+                Err(error) => Ok(tool_error_response(&tool, error)),
+            }
         }
         "search_vault" => {
             let input = request.input.clone();
             let app2 = app.clone();
-            let res =
-                tauri::async_runtime::spawn_blocking(move || search_vault_blocking(app2, input))
-                    .await
-                    .map_err(|e| e.to_string())??;
-            emit_tool_search_event(&mut trace, &query_anchor, &res);
-            Ok(AgentToolResponse {
-                tool,
-                requires_approval: false,
-                approval_id: None,
-                preview: None,
-                result: Some(res),
-                error: None,
-            })
+            let res = tauri::async_runtime::spawn_blocking(move || search_vault_blocking(app2, input))
+                .await
+                .map_err(|e| e.to_string())?;
+            match res {
+                Ok(result) => {
+                    emit_tool_search_event(&mut trace, &query_anchor, &result);
+                    Ok(tool_ok_response(&tool, result))
+                }
+                Err(error) => Ok(tool_error_response(&tool, error)),
+            }
         }
         "get_related_notes" => {
             let note_ref = request
@@ -1974,6 +2280,17 @@ pub async fn agent_call_tool(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
+            let query = request
+                .input
+                .get("query")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let topic = request
+                .input
+                .get("topic")
+                .or_else(|| request.input.get("tag"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
             let kinds = request
                 .input
                 .get("kinds")
@@ -1985,44 +2302,41 @@ pub async fn agent_call_tool(
                         .collect()
                 })
                 .unwrap_or_else(|| vec!["wiki".into(), "tag".into(), "folder".into()]);
+            let limit = request.input["limit"].as_u64().unwrap_or(20).clamp(1, 100) as usize;
             let app2 = app.clone();
             let res = tauri::async_runtime::spawn_blocking(move || {
-                get_related_blocking(app2, note_ref, kinds)
+                get_related_blocking(app2, note_ref, query, topic, kinds, limit)
             })
             .await
-            .map_err(|e| e.to_string())??;
-            emit_tool_related_event(&mut trace, &query_anchor, &res);
-            Ok(AgentToolResponse {
-                tool,
-                requires_approval: false,
-                approval_id: None,
-                preview: None,
-                result: Some(res),
-                error: None,
-            })
+            .map_err(|e| e.to_string())?;
+            match res {
+                Ok(result) => {
+                    emit_tool_related_event(&mut trace, &query_anchor, &result);
+                    Ok(tool_ok_response(&tool, result))
+                }
+                Err(error) => Ok(tool_error_response(&tool, error)),
+            }
         }
         "get_backlinks" => {
-            let note_ref = request
+            let Some(note_ref) = request
                 .input
                 .get("noteId")
                 .or_else(|| request.input.get("note_id"))
                 .and_then(|v| v.as_str())
-                .ok_or("get_backlinks requires noteId")?
-                .to_string();
+                .map(str::to_string)
+            else {
+                return Ok(tool_error_response(&tool, "get_backlinks requires noteId"));
+            };
             let app2 = app.clone();
             let res = tauri::async_runtime::spawn_blocking(move || {
                 get_backlinks_blocking(app2, note_ref)
             })
             .await
-            .map_err(|e| e.to_string())??;
-            Ok(AgentToolResponse {
-                tool,
-                requires_approval: false,
-                approval_id: None,
-                preview: None,
-                result: Some(res),
-                error: None,
-            })
+            .map_err(|e| e.to_string())?;
+            match res {
+                Ok(result) => Ok(tool_ok_response(&tool, result)),
+                Err(error) => Ok(tool_error_response(&tool, error)),
+            }
         }
         // Writes — create pending approval with preview
         "edit_note" | "create_note" | "delete_note" | "rename_note" | "create_folder"
@@ -2030,7 +2344,7 @@ pub async fn agent_call_tool(
             let input = request.input.clone();
             let tool_clone = tool.clone();
             let app2 = app.clone();
-            let pending =
+            let pending_result =
                 tauri::async_runtime::spawn_blocking(move || -> Result<PendingEdit, String> {
                     let _guard = super::operations::lock()?;
                     let runtime_app = app2.clone();
@@ -2066,7 +2380,11 @@ pub async fn agent_call_tool(
                     Ok(pending)
                 })
                 .await
-                .map_err(|e| e.to_string())??;
+                .map_err(|e| e.to_string())?;
+            let pending = match pending_result {
+                Ok(pending) => pending,
+                Err(error) => return Ok(tool_error_response(&tool, error)),
+            };
             let pending_note_path = pending.note_path.clone();
             let (id, preview) = store_pending(pending);
             if tool == "add_wikilink" {
@@ -2165,7 +2483,7 @@ pub fn agent_list_pending(app: tauri::AppHandle) -> Result<Vec<PendingView>, Str
 }
 
 #[tauri::command]
-pub fn agent_resolve_pending(
+pub async fn agent_resolve_pending(
     app: tauri::AppHandle,
     id: String,
     approved: bool,
@@ -2194,12 +2512,12 @@ pub fn agent_resolve_pending(
         // Remove before apply to avoid double-apply on concurrent calls
         map.remove(&id).unwrap()
     };
-    // Apply — convert to blocking work (filesystem + DB)
+    // Apply — convert to blocking work (filesystem + DB) without blocking the
+    // Tokio worker thread on a nested runtime call.
     let app2 = app.clone();
-    let res = tauri::async_runtime::block_on(tauri::async_runtime::spawn_blocking(move || {
-        apply_pending(&app2, pending)
-    }))
-    .map_err(|e| e.to_string())??;
+    let res = tauri::async_runtime::spawn_blocking(move || apply_pending(&app2, pending))
+        .await
+        .map_err(|e| e.to_string())??;
     Ok(serde_json::json!({ "approved": true, "id": id, "result": res }))
 }
 
@@ -2591,6 +2909,135 @@ mod tests {
         assert!(ensure_tool_allowed("create_note", true, false).is_ok());
         assert!(ensure_tool_allowed("edit_note", true, false).is_ok());
     }
+
+    #[test]
+    fn web_fetch_page_is_gated_by_web_enabled() {
+        assert!(ensure_tool_allowed("web_fetch_page", false, false)
+            .unwrap_err()
+            .starts_with("WEB_DISABLED:"));
+        assert!(ensure_tool_allowed("web_fetch_page", true, true).is_ok());
+    }
+
+    fn resolve_fixture() -> (tempfile::TempDir, super::super::Scope, rusqlite::Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let notes_dir = root.join("notes");
+        std::fs::create_dir_all(&notes_dir).unwrap();
+        let note_path = notes_dir.join("transport.md");
+        std::fs::write(&note_path, "Osmosis moves water.").unwrap();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE knowledge_notes(id TEXT PRIMARY KEY, vault_id TEXT, title TEXT, path TEXT, hash TEXT, deleted INTEGER DEFAULT 0)",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO knowledge_notes(id,vault_id,title,path,hash,deleted) VALUES ('note-1','vault-1','Transport',?1,'',0)",
+            [crate::path_util::path_id(&note_path)],
+        )
+        .unwrap();
+        let scope = super::super::Scope {
+            vault_id: "vault-1".into(),
+            root,
+            generation: "gen-1".into(),
+        };
+        (dir, scope, conn)
+    }
+
+    #[test]
+    fn resolve_note_accepts_id_absolute_slash_and_relative_forms() {
+        let (_dir, scope, conn) = resolve_fixture();
+        let note_path = scope.root.join("notes").join("transport.md");
+        let canonical = crate::path_util::path_id(&note_path);
+
+        // Stable note ID.
+        assert_eq!(resolve_note(&conn, &scope, "note-1").unwrap().0, "note-1");
+
+        // Canonical absolute path.
+        let (id, resolved) = resolve_note(&conn, &scope, &canonical).unwrap();
+        assert_eq!(id, "note-1");
+        assert_eq!(resolved, canonical);
+
+        // POSIX-style slash variant of the canonical path.
+        let slash_variant = canonical.replace('\\', "/");
+        assert_eq!(resolve_note(&conn, &scope, &slash_variant).unwrap().0, "note-1");
+
+        // Windows verbatim prefix on the canonical path.
+        let verbatim = format!(r"\\?\{}", canonical.replace('/', "\\"));
+        assert_eq!(resolve_note(&conn, &scope, &verbatim).unwrap().0, "note-1");
+
+        // Vault-relative path, both separator variants and with a leading slash.
+        for reference in [
+            "notes/transport.md",
+            r"notes\transport.md",
+            "/notes/transport.md",
+            "notes/transport",
+        ] {
+            assert_eq!(
+                resolve_note(&conn, &scope, reference).unwrap().0,
+                "note-1",
+                "reference {reference} should resolve"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_note_rejects_traversal_and_outside_vault_paths() {
+        let (dir, scope, conn) = resolve_fixture();
+        let outside = dir.path().parent().unwrap().join("outside.md");
+        for reference in [
+            "../outside.md",
+            "notes/../../outside.md",
+            r"notes\..\..\outside.md",
+            outside.to_string_lossy().as_ref(),
+        ] {
+            assert!(
+                resolve_note(&conn, &scope, reference).is_err(),
+                "reference {reference} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_note_handles_windows_absolute_paths_cross_platform() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE knowledge_notes(id TEXT PRIMARY KEY, vault_id TEXT, title TEXT, path TEXT, hash TEXT, deleted INTEGER DEFAULT 0)",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO knowledge_notes(id,vault_id,title,path,hash,deleted) VALUES ('win-1','v','Note',?1,'',0)",
+            [r"C:\Vault\notes\Note.md"],
+        )
+        .unwrap();
+        let scope = super::super::Scope {
+            vault_id: "v".into(),
+            root: std::path::PathBuf::from(r"\\?\C:\Vault"),
+            generation: "g".into(),
+        };
+        assert_eq!(
+            resolve_note(&conn, &scope, r"C:\Vault\notes\Note.md")
+                .unwrap()
+                .1,
+            r"C:\Vault\notes\Note.md"
+        );
+        assert_eq!(
+            resolve_note(&conn, &scope, "C:/Vault/notes/Note.md")
+                .unwrap()
+                .0,
+            "win-1"
+        );
+        assert_eq!(
+            resolve_note(&conn, &scope, r"\\?\C:\Vault\notes\Note.md")
+                .unwrap()
+                .0,
+            "win-1"
+        );
+        assert_eq!(
+            resolve_note(&conn, &scope, r"notes\Note.md").unwrap().0,
+            "win-1"
+        );
+        assert!(resolve_note(&conn, &scope, r"C:\Other\Note.md").is_err());
+    }
 }
 
 #[derive(Deserialize)]
@@ -2626,7 +3073,7 @@ pub async fn prepare_ai_enhancement(
     let scope = super::current(&app)?;
     let (note_id, source_path, original_hash, candidates) = {
         let conn = crate::db::init_db(&app)?;
-        let (id, source) = resolve_note(&conn, &scope.vault_id, &path)?;
+        let (id, source) = resolve_note(&conn, &scope, &path)?;
         ensure_inside_vault(&scope, Path::new(&source))?;
         let content = std::fs::read_to_string(&source).map_err(|e| e.to_string())?;
         if content != expected_content {
@@ -2681,6 +3128,7 @@ pub async fn prepare_ai_enhancement(
             request_id: None,
             vault_path: None,
             session_id: None,
+            tools: None,
         },
     )
     .await?;
@@ -2731,7 +3179,7 @@ pub async fn prepare_ai_enhancement(
                     .iter()
                     .find(|c| c.note_id == id)
                     .ok_or("Invalid links: unknown note identity")?;
-                let (_, current_path) = resolve_note(&conn, &scope.vault_id, &id)?;
+                let (_, current_path) = resolve_note(&conn, &scope, &id)?;
                 if current_path != candidate.path {
                     return Err("CONFLICT: Link candidate moved. Generate a fresh preview.".into());
                 }

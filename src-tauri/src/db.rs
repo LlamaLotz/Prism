@@ -539,12 +539,20 @@ pub fn rename_folder_paths(
     let old_prefix = format!(
         "{}{}",
         crate::path_util::path_id(Path::new(old_prefix)),
-        std::path::MAIN_SEPARATOR
+        if old_prefix.starts_with('/') {
+            '/'
+        } else {
+            std::path::MAIN_SEPARATOR
+        }
     );
     let new_prefix = format!(
         "{}{}",
         crate::path_util::path_id(Path::new(new_prefix)),
-        std::path::MAIN_SEPARATOR
+        if new_prefix.starts_with('/') {
+            '/'
+        } else {
+            std::path::MAIN_SEPARATOR
+        }
     );
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     tx.execute_batch("PRAGMA defer_foreign_keys = ON")

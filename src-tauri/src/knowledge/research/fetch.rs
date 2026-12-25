@@ -1,6 +1,6 @@
 //! Safe HTML fetching and readable-text extraction for research.
 use reqwest::{
-    header::CONTENT_TYPE,
+    header::{ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE},
     redirect::Policy,
     Url,
 };
@@ -14,6 +14,9 @@ use super::dedupe::sha256_hex;
 
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CHARS: usize = 240_000;
+const MAX_REDIRECTS: usize = 5;
+const BROWSER_USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const SKIP: [&str; 9] = [
     "nav", "footer", "header", "aside", "form", "script", "style", "noscript", "iframe",
 ];
@@ -130,20 +133,102 @@ fn validate_url(url: &Url) -> Result<(), String> {
     Ok(())
 }
 
+fn host_related(a: &str, b: &str) -> bool {
+    let a = a.trim_end_matches('.').to_lowercase();
+    let b = b.trim_end_matches('.').to_lowercase();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    a == b || a.ends_with(&format!(".{b}")) || b.ends_with(&format!(".{a}"))
+}
+
+fn registrable_site(host: &str) -> Option<String> {
+    let host = host.trim_end_matches('.').to_lowercase();
+    let labels: Vec<&str> = host
+        .split('.')
+        .filter(|label| !label.is_empty())
+        .collect();
+    if labels.len() < 2 {
+        return None;
+    }
+    let two_part = matches!(
+        labels[labels.len() - 1],
+        "uk" | "au" | "nz" | "jp" | "br" | "in" | "za" | "ca"
+    ) && matches!(labels[labels.len() - 2], "co" | "com" | "org" | "net" | "ac" | "gov");
+    let take = if two_part && labels.len() >= 3 { 3 } else { 2 };
+    Some(labels[labels.len() - take..].join("."))
+}
+
+fn private_hostname(host: &str) -> bool {
+    let host = host.trim_matches(['[', ']']).to_lowercase();
+    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") || host.ends_with(".internal") {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return !is_global_ip(ip);
+    }
+    false
+}
+
+/// Allows only HTTP(S) redirects between the same site or its subdomains,
+/// including `example.com -> www.example.com`, `wikipedia.org ->
+/// en.wikipedia.org` and `http -> https`. Downgrades and cross-site redirects
+/// are stopped so discovery cannot be bounced to arbitrary/private targets.
+pub(crate) fn redirect_allowed(from: &Url, to: &Url) -> bool {
+    if !matches!(to.scheme(), "http" | "https") {
+        return false;
+    }
+    if !to.username().is_empty() || to.password().is_some() {
+        return false;
+    }
+    if from.scheme() == "https" && to.scheme() == "http" {
+        return false;
+    }
+    let (Some(from_host), Some(to_host)) = (from.host_str(), to.host_str()) else {
+        return false;
+    };
+    if private_hostname(to_host) {
+        return false;
+    }
+    let same_site = !host_related(from_host, to_host)
+        && registrable_site(from_host).is_some_and(|site| {
+            registrable_site(to_host).as_deref() == Some(site.as_str())
+        });
+    if !host_related(from_host, to_host) && !same_site {
+        return false;
+    }
+    // Custom non-web ports are not followed across hosts/subdomains.
+    let from_port = from.port_or_known_default().unwrap_or(80);
+    let to_port = to.port_or_known_default().unwrap_or(443);
+    let standard = |port: u16| port == 80 || port == 443;
+    if !standard(from_port) || !standard(to_port) {
+        return from_host.eq_ignore_ascii_case(to_host) && from_port == to_port;
+    }
+    true
+}
+
 fn client() -> Result<reqwest::Client, String> {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        ACCEPT,
+        reqwest::header::HeaderValue::from_static(
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.7",
+        ),
+    );
+    headers.insert(
+        ACCEPT_LANGUAGE,
+        reqwest::header::HeaderValue::from_static("en-US,en;q=0.9"),
+    );
     reqwest::Client::builder()
-        .user_agent("PrismResearch/1.0")
+        .user_agent(BROWSER_USER_AGENT)
+        .default_headers(headers)
         .timeout(Duration::from_secs(8))
         .redirect(Policy::custom(|attempt| {
-            if attempt.previous().len() >= 5 {
+            if attempt.previous().len() >= MAX_REDIRECTS {
                 return attempt.stop();
             }
-            let same_host = attempt
-                .previous()
-                .first()
-                .and_then(|url| url.host_str())
-                == attempt.url().host_str();
-            if same_host {
+            let previous = attempt.previous().last().unwrap_or(attempt.url());
+            if redirect_allowed(previous, attempt.url()) {
                 attempt.follow()
             } else {
                 attempt.stop()
@@ -244,8 +329,32 @@ pub(crate) async fn fetch_page(
 ) -> Result<FetchedPage, String> {
     let url = Url::parse(raw_url).map_err(|_| "Invalid URL")?;
     validate_url(&url)?;
-    crate::knowledge::models::authorize(app, url.as_str(), "RESEARCH", query, false, false)?;
+    crate::knowledge::models::authorize_async(
+        app,
+        url.as_str(),
+        "RESEARCH",
+        query,
+        false,
+        false,
+    )
+    .await?;
+    fetch_validated(url).await
+}
 
+/// Fetches a page whose caller has already obtained authorization (for
+/// example the agent's `web_fetch_page` tool). URL validation and SSRF
+/// checks still run here.
+pub(crate) async fn fetch_page_preauthorized(
+    _app: &tauri::AppHandle,
+    raw_url: &str,
+    _query: &str,
+) -> Result<FetchedPage, String> {
+    let url = Url::parse(raw_url).map_err(|_| "Invalid URL")?;
+    validate_url(&url)?;
+    fetch_validated(url).await
+}
+
+async fn fetch_validated(url: Url) -> Result<FetchedPage, String> {
     let mut response = client()?
         .get(url.clone())
         .send()
@@ -315,6 +424,41 @@ pub(crate) async fn fetch_page(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_site_and_subdomain_redirects_are_allowed() {
+        let cases = [
+            ("http://example.com/a", "https://example.com/a"),
+            ("https://example.com", "https://www.example.com/"),
+            ("https://wikipedia.org/wiki/X", "https://en.wikipedia.org/wiki/X"),
+            ("https://en.wikipedia.org/wiki/X", "https://en.m.wikipedia.org/wiki/X"),
+            ("http://www.example.com/a", "https://example.com/a"),
+        ];
+        for (from, to) in cases {
+            assert!(
+                redirect_allowed(&Url::parse(from).unwrap(), &Url::parse(to).unwrap()),
+                "{from} -> {to} should be allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn cross_site_downgrade_and_private_redirects_are_rejected() {
+        let cases = [
+            ("https://example.com/a", "https://evil.example/steal"),
+            ("https://example.com/a", "https://example.com.evil.test/"),
+            ("https://example.com/a", "http://example.com/a"),
+            ("https://example.com/a", "http://127.0.0.1/admin"),
+            ("https://example.com/a", "file:///etc/passwd"),
+            ("https://example.com/a", "https://user:pass@example.com/"),
+        ];
+        for (from, to) in cases {
+            assert!(
+                !redirect_allowed(&Url::parse(from).unwrap(), &Url::parse(to).unwrap()),
+                "{from} -> {to} should be rejected"
+            );
+        }
+    }
 
     #[test]
     fn ssrf_host_classification_rejects_local_and_reserved_ranges() {

@@ -115,6 +115,58 @@ pub fn is_markdown_path(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
 }
 
+pub fn strip_verbatim_str(text: &str) -> String {
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    if let Some(rest) = text.strip_prefix("//?/UNC/") {
+        return format!("//{rest}");
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        return rest.to_string();
+    }
+    if let Some(rest) = text.strip_prefix("//?/") {
+        return rest.to_string();
+    }
+    text.to_string()
+}
+
+/// Normalizes a path spelling for comparison only: strips Windows verbatim
+/// prefixes, converts both slash styles to `/`, collapses repeated slashes and
+/// lowercases Windows drive/UNC spellings. Never use the result as a database
+/// identity; `path_id` owns that.
+pub fn compare_key(path: &str) -> String {
+    let stripped = strip_verbatim_str(path);
+    let bytes = stripped.as_bytes();
+    let windows_absolute = (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        || stripped.starts_with(r"\\")
+        || stripped.starts_with("//");
+    let slashed = stripped.replace('\\', "/");
+    let leading = slashed.starts_with('/');
+    let parts: Vec<&str> = slashed.split('/').filter(|p| !p.is_empty()).collect();
+    let mut out = String::new();
+    if leading && !(parts.first().is_some_and(|p| {
+        p.len() == 2 && p.as_bytes()[0].is_ascii_alphabetic() && p.as_bytes()[1] == b':'
+    })) {
+        out.push('/');
+    }
+    out.push_str(&parts.join("/"));
+    if windows_absolute {
+        out.to_lowercase()
+    } else {
+        out
+    }
+}
+
+/// True for a Windows drive/UNC absolute spelling, independent of host OS.
+pub fn is_windows_absolute(text: &str) -> bool {
+    let stripped = strip_verbatim_str(text);
+    let bytes = stripped.as_bytes();
+    (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        || stripped.starts_with(r"\\")
+        || stripped.starts_with("//")
+}
+
 /// Returns the canonical database identity for a filesystem path.
 ///
 /// `components().collect()` collapses repeated separators and rewrites mixed
@@ -122,6 +174,32 @@ pub fn is_markdown_path(path: &Path) -> bool {
 /// as a `knowledge_notes.path` key.
 pub fn path_id(path: &Path) -> String {
     let stripped = strip_verbatim(path);
+    let text = stripped.to_string_lossy();
+    let is_windows_native = {
+        let bytes = text.as_bytes();
+        (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+            || text.starts_with(r"\\")
+    };
+    // On Windows, POSIX-style or relative `/` paths (used by virtual vault
+    // fixtures and frontend-relative helpers) keep their `/` spelling instead
+    // of acquiring a leading `\`; real drive/UNC paths still use native form.
+    if cfg!(windows) && !is_windows_native {
+        let slashed = text.replace('\\', "/");
+        let leading = slashed.starts_with('/');
+        let parts: Vec<&str> = slashed
+            .split('/')
+            .filter(|part| !part.is_empty() && *part != ".")
+            .collect();
+        if parts.is_empty() {
+            return slashed;
+        }
+        let mut out = String::new();
+        if leading {
+            out.push('/');
+        }
+        out.push_str(&parts.join("/"));
+        return out;
+    }
     stripped
         .components()
         .collect::<PathBuf>()
@@ -259,6 +337,25 @@ mod tests {
         assert!(is_markdown_path(Path::new("Note.MARKDOWN")));
         assert!(!is_markdown_path(Path::new("Note.txt")));
         assert!(!is_markdown_path(Path::new("Note")));
+    }
+
+    // `has_windows_prefix` already covers drive/UNC spellings above.
+    // Retained as a regression test against separator normalization changes.
+    #[test]
+    fn compare_keys_match_slash_and_verbatim_variants() {
+        assert_eq!(
+            compare_key(r"\\?\C:\Vault\notes\A.md"),
+            compare_key("C:/Vault/notes/A.md")
+        );
+        assert_eq!(
+            compare_key("C:/Vault/Notes/a.md"),
+            compare_key(r"C:\vault\notes\A.md")
+        );
+        assert_eq!(
+            compare_key(r"\\?\UNC\server\share\a.md"),
+            compare_key("//server/share/a.md")
+        );
+        assert_ne!(compare_key("/Vault/A.md"), compare_key("/Vault/B.md"));
     }
 
     #[test]

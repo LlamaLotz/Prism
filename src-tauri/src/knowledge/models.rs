@@ -79,6 +79,8 @@ pub struct Approval {
     pub expires: Instant,
     #[serde(skip)]
     pub decision: Option<bool>,
+    #[serde(skip)]
+    pub notify: Arc<tokio::sync::Notify>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -93,6 +95,12 @@ pub struct ModelRequest {
     pub vault_path: Option<String>,
     #[serde(default)]
     pub session_id: Option<String>,
+    /// Optional provider-agnostic tool/function schema. Entries may be in
+    /// OpenAI form (`{type:"function", function:{...}}`) or `{name,
+    /// description, parameters}` form. Native tool calls come back as JSON
+    /// tool-call blocks so existing text-based agent loops stay compatible.
+    #[serde(default)]
+    pub tools: Option<serde_json::Value>,
 }
 #[derive(Serialize, Deserialize)]
 pub struct Message {
@@ -114,12 +122,16 @@ pub fn list_approvals(app: tauri::AppHandle) -> Result<Vec<Approval>, String> {
 pub fn resolve_approval(app: tauri::AppHandle, id: String, approved: bool) -> Result<(), String> {
     let scope = super::current(&app)?;
     let runtime = app.state::<super::KnowledgeRuntime>();
-    let mut guard = runtime.approvals.lock().unwrap();
-    let a = guard.get_mut(&id).ok_or("Approval expired")?;
-    if a.generation != scope.generation || a.expires <= Instant::now() {
-        return Err("Approval expired".into());
-    }
-    a.decision = Some(approved);
+    let notify = {
+        let mut guard = runtime.approvals.lock().unwrap();
+        let a = guard.get_mut(&id).ok_or("Approval expired")?;
+        if a.generation != scope.generation || a.expires <= Instant::now() {
+            return Err("Approval expired".into());
+        }
+        a.decision = Some(approved);
+        a.notify.clone()
+    };
+    notify.notify_waiters();
     Ok(())
 }
 
@@ -141,6 +153,117 @@ fn policy(mode: &PrivacyMode, local: bool, explicit_cloud: bool) -> PolicyDecisi
     }
 }
 
+/// Reason a clarification prompt was waiting, tracked so research fetch
+/// deadlines can exclude time the user spent deciding.
+static APPROVAL_WAIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn record_approval_wait(started: Instant) {
+    let elapsed = started.elapsed().as_millis() as u64;
+    APPROVAL_WAIT_MS.fetch_add(elapsed, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Total milliseconds spent inside user approval waits since process start.
+pub(crate) fn approval_wait_millis() -> u64 {
+    APPROVAL_WAIT_MS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+struct Grant {
+    expires: Instant,
+    run_id: Option<String>,
+}
+
+static GRANTS: OnceLock<Mutex<HashMap<String, Grant>>> = OnceLock::new();
+
+fn grants() -> &'static Mutex<HashMap<String, Grant>> {
+    GRANTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn grant_storage_key(generation: &str, task: &str, scope: Option<&str>) -> String {
+    format!("{generation}\x1f{task}\x1f{}", scope.unwrap_or("*"))
+}
+
+fn insert_grant(
+    generation: &str,
+    task: &str,
+    scope: Option<&str>,
+    run_id: Option<String>,
+    expires: Instant,
+) {
+    let mut map = grants().lock().unwrap();
+    let now = Instant::now();
+    map.retain(|_, grant| grant.expires > now);
+    map.insert(
+        grant_storage_key(generation, task, scope),
+        Grant { expires, run_id },
+    );
+}
+
+fn has_grant(generation: &str, task: &str, scope: Option<&str>) -> bool {
+    let now = Instant::now();
+    let mut map = grants().lock().unwrap();
+    map.retain(|_, grant| grant.expires > now);
+    let wildcard = map.contains_key(&grant_storage_key(generation, task, None));
+    let scoped = scope.is_some_and(|scope| {
+        map.contains_key(&grant_storage_key(generation, task, Some(scope)))
+    });
+    wildcard || scoped
+}
+
+/// Removes grants that belonged to a finished research run.
+pub(crate) fn revoke_run_grants(run_id: &str) {
+    let mut map = grants().lock().unwrap();
+    map.retain(|_, grant| grant.run_id.as_deref() != Some(run_id));
+}
+
+/// Runs one up-front approval for a whole research run, then grants the
+/// run's downstream search/fetch/model requests for its lifetime.
+pub(crate) async fn authorize_research_run(
+    app: &tauri::AppHandle,
+    scope: &super::Scope,
+    query: &str,
+    run_id: &str,
+) -> Result<(), String> {
+    authorize_async_granted(
+        app,
+        "Public web research and source pages",
+        "RESEARCH_RUN",
+        query,
+        false,
+        true,
+        None,
+    )
+    .await?;
+    let expires = Instant::now() + Duration::from_secs(900);
+    for task in ["RESEARCH", "WEB_SEARCH"] {
+        insert_grant(
+            &scope.generation,
+            task,
+            None,
+            Some(run_id.to_string()),
+            expires,
+        );
+    }
+    Ok(())
+}
+
+fn approval_scope_for_request(request: &ModelRequest) -> Option<String> {
+    if let Some(session) = request
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|session| !session.is_empty())
+    {
+        return Some(format!("session:{session}"));
+    }
+    request
+        .provider_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|provider| !provider.is_empty())
+        .map(|provider| format!("provider:{provider}"))
+}
+
+/// Synchronous authorization entry point for blocking worker threads.
 pub fn authorize(
     app: &tauri::AppHandle,
     destination: &str,
@@ -148,6 +271,70 @@ pub fn authorize(
     payload: &str,
     local: bool,
     explicit_cloud: bool,
+) -> Result<(), String> {
+    tauri::async_runtime::block_on(authorize_async_granted(
+        app,
+        destination,
+        task,
+        payload,
+        local,
+        explicit_cloud,
+        None,
+    ))
+}
+
+/// Async authorization entry point for Tokio workers.
+/// Scoped variant for session/agent-turn/trace grants: one approval allows
+/// repeated requests sharing the same `grant_scope` for ten minutes.
+pub(crate) async fn authorize_async_scoped(
+    app: &tauri::AppHandle,
+    destination: &str,
+    task: &str,
+    payload: &str,
+    local: bool,
+    explicit_cloud: bool,
+    grant_scope: Option<&str>,
+) -> Result<(), String> {
+    authorize_async_granted(
+        app,
+        destination,
+        task,
+        payload,
+        local,
+        explicit_cloud,
+        grant_scope,
+    )
+    .await
+}
+
+pub async fn authorize_async(
+    app: &tauri::AppHandle,
+    destination: &str,
+    task: &str,
+    payload: &str,
+    local: bool,
+    explicit_cloud: bool,
+) -> Result<(), String> {
+    authorize_async_granted(
+        app,
+        destination,
+        task,
+        payload,
+        local,
+        explicit_cloud,
+        None,
+    )
+    .await
+}
+
+async fn authorize_async_granted(
+    app: &tauri::AppHandle,
+    destination: &str,
+    task: &str,
+    payload: &str,
+    local: bool,
+    explicit_cloud: bool,
+    grant_scope: Option<&str>,
 ) -> Result<(), String> {
     let settings = crate::config::load_runtime_config(app).unwrap_or_default();
     match policy(&settings.models.privacy, local, explicit_cloud) {
@@ -158,6 +345,9 @@ pub fn authorize(
         PolicyDecision::Ask => {}
     }
     let scope = super::current(app)?;
+    if has_grant(&scope.generation, task, grant_scope) {
+        return Ok(());
+    }
     let runtime = app.state::<super::KnowledgeRuntime>();
     let id = uuid::Uuid::new_v4().to_string();
     let approval = Approval {
@@ -174,6 +364,7 @@ pub fn authorize(
         generation: scope.generation.clone(),
         expires: Instant::now() + Duration::from_secs(600),
         decision: None,
+        notify: Arc::new(tokio::sync::Notify::new()),
     };
     super::jobs::approval_wait(true)?;
     runtime
@@ -183,9 +374,11 @@ pub fn authorize(
         .insert(id.clone(), approval);
     let c = crate::db::init_db(app)?;
     super::emit(app, &c, &scope.vault_id, "approval_required", &id)?;
+    let wait_started = Instant::now();
     loop {
         if let Err(error) = super::jobs::checkpoint() {
             runtime.approvals.lock().unwrap().remove(&id);
+            record_approval_wait(wait_started);
             return Err(error);
         }
         let mode = crate::config::load_runtime_config(app)
@@ -194,26 +387,48 @@ pub fn authorize(
             .privacy;
         if mode == PrivacyMode::StrictLocal || super::current(app)?.generation != scope.generation {
             runtime.approvals.lock().unwrap().remove(&id);
+            record_approval_wait(wait_started);
             return Err("Privacy policy or vault changed".into());
         }
-        {
+        let (decision, notify) = {
             let mut guard = runtime.approvals.lock().unwrap();
-            let a = guard.get(&id).ok_or("Approval expired")?;
+            let Some(a) = guard.get(&id) else {
+                record_approval_wait(wait_started);
+                return Err("Approval expired".into());
+            };
             if a.expires <= Instant::now() {
                 guard.remove(&id);
+                record_approval_wait(wait_started);
                 return Err("Cloud approval timed out".into());
             }
+            let notify = a.notify.clone();
             if let Some(yes) = a.decision {
                 guard.remove(&id);
-                drop(guard);
-                return if yes {
-                    super::jobs::approval_wait(false)
-                } else {
-                    Err("Cloud request denied".into())
-                };
+                (Some(yes), notify)
+            } else {
+                (None, notify)
             }
+        };
+        if let Some(yes) = decision {
+            record_approval_wait(wait_started);
+            if yes {
+                if let Some(grant_scope) = grant_scope {
+                    insert_grant(
+                        &scope.generation,
+                        task,
+                        Some(grant_scope),
+                        None,
+                        Instant::now() + Duration::from_secs(600),
+                    );
+                }
+                return super::jobs::approval_wait(false);
+            }
+            return Err("Cloud request denied".into());
         }
-        std::thread::sleep(Duration::from_millis(100));
+        tokio::select! {
+            _ = notify.notified() => {},
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {},
+        }
     }
 }
 
@@ -417,6 +632,773 @@ async fn polled<T>(
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ToolCall {
+    pub tool: String,
+    pub input: serde_json::Value,
+}
+
+#[derive(Clone, Debug)]
+struct NormalizedTool {
+    name: String,
+    description: String,
+    parameters: serde_json::Value,
+}
+
+fn normalize_parameters(value: Option<&serde_json::Value>) -> serde_json::Value {
+    let mut schema = match value {
+        Some(serde_json::Value::Object(map)) => serde_json::Value::Object(map.clone()),
+        _ => serde_json::json!({"type": "object", "properties": {}}),
+    };
+    if let Some(object) = schema.as_object_mut() {
+        if object.get("type").is_none() {
+            object.insert("type".into(), serde_json::json!("object"));
+        }
+        if object.get("type").and_then(|value| value.as_str()) == Some("object")
+            && object.get("properties").is_none()
+        {
+            object.insert("properties".into(), serde_json::json!({}));
+        }
+    }
+    schema
+}
+
+fn normalize_tools(tools: &serde_json::Value) -> Vec<NormalizedTool> {
+    let entries: Vec<&serde_json::Value> = if let Some(array) = tools.as_array() {
+        array.iter().collect()
+    } else if let Some(array) = tools
+        .get("tools")
+        .or_else(|| tools.get("functions"))
+        .and_then(|value| value.as_array())
+    {
+        array.iter().collect()
+    } else {
+        vec![tools]
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let function = entry
+            .get("function")
+            .filter(|value| value.is_object())
+            .unwrap_or(entry);
+        let Some(name) = function
+            .get("name")
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        else {
+            continue;
+        };
+        let description = function
+            .get("description")
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let parameters = normalize_parameters(
+            function
+                .get("parameters")
+                .or_else(|| function.get("input_schema"))
+                .or_else(|| function.get("schema")),
+        );
+        if out
+            .iter()
+            .any(|existing: &NormalizedTool| existing.name == name)
+        {
+            continue;
+        }
+        out.push(NormalizedTool {
+            name: name.to_string(),
+            description,
+            parameters,
+        });
+    }
+    out
+}
+
+fn openai_tools_payload(tools: &[NormalizedTool]) -> serde_json::Value {
+    serde_json::Value::Array(
+        tools
+            .iter()
+            .map(|tool| {
+                serde_json::json!({
+                    "type": "function",
+                    "function": {
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": tool.parameters,
+                    }
+                })
+            })
+            .collect(),
+    )
+}
+
+fn anthropic_tools_payload(tools: &[NormalizedTool]) -> serde_json::Value {
+    serde_json::Value::Array(
+        tools
+            .iter()
+            .map(|tool| {
+                serde_json::json!({
+                    "name": tool.name,
+                    "description": tool.description,
+                    "input_schema": tool.parameters,
+                })
+            })
+            .collect(),
+    )
+}
+
+fn sanitize_gemini_schema(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (key, value) in map {
+                if matches!(
+                    key.as_str(),
+                    "$schema" | "$id" | "additionalProperties" | "$defs" | "definitions"
+                ) {
+                    continue;
+                }
+                out.insert(key.clone(), sanitize_gemini_schema(value));
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(items) => serde_json::Value::Array(
+            items.iter().map(sanitize_gemini_schema).collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn gemini_function_declarations(tools: &[NormalizedTool]) -> serde_json::Value {
+    serde_json::Value::Array(
+        tools
+            .iter()
+            .map(|tool| {
+                serde_json::json!({
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": sanitize_gemini_schema(&tool.parameters),
+                })
+            })
+            .collect(),
+    )
+}
+
+fn parse_arguments(value: Option<&serde_json::Value>) -> serde_json::Value {
+    match value {
+        Some(serde_json::Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                serde_json::json!({})
+            } else {
+                serde_json::from_str(trimmed)
+                    .unwrap_or_else(|_| serde_json::json!({"raw": trimmed}))
+            }
+        }
+        Some(value) if !value.is_null() => value.clone(),
+        _ => serde_json::json!({}),
+    }
+}
+
+fn parse_openai_tool_calls(body: &serde_json::Value) -> Vec<ToolCall> {
+    let mut calls = Vec::new();
+    for message in [
+        body.pointer("/choices/0/message"),
+        body.pointer("/choices/0/delta"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(tool_calls) = message.get("tool_calls").and_then(|v| v.as_array()) {
+            for call in tool_calls {
+                let function = call.get("function").unwrap_or(call);
+                let name = function
+                    .get("name")
+                    .or_else(|| call.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if name.is_empty() {
+                    continue;
+                }
+                calls.push(ToolCall {
+                    tool: name.to_string(),
+                    input: parse_arguments(
+                        function.get("arguments").or_else(|| call.get("input")),
+                    ),
+                });
+            }
+        }
+        if let Some(function) = message.get("function_call") {
+            if let Some(name) = function.get("name").and_then(|v| v.as_str()) {
+                if !name.trim().is_empty() {
+                    calls.push(ToolCall {
+                        tool: name.trim().to_string(),
+                        input: parse_arguments(function.get("arguments")),
+                    });
+                }
+            }
+        }
+    }
+    calls
+}
+
+fn parse_anthropic_tool_calls(body: &serde_json::Value) -> Vec<ToolCall> {
+    let mut calls = Vec::new();
+    if let Some(parts) = body.get("content").and_then(|v| v.as_array()) {
+        for part in parts {
+            if part.get("type").and_then(|v| v.as_str()) != Some("tool_use") {
+                continue;
+            }
+            let Some(name) = part
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            else {
+                continue;
+            };
+            calls.push(ToolCall {
+                tool: name.to_string(),
+                input: parse_arguments(part.get("input")),
+            });
+        }
+    }
+    calls
+}
+
+fn parse_gemini_tool_calls(body: &serde_json::Value) -> Vec<ToolCall> {
+    let mut calls = Vec::new();
+    if let Some(candidates) = body.get("candidates").and_then(|v| v.as_array()) {
+        for candidate in candidates {
+            if let Some(parts) = candidate
+                .pointer("/content/parts")
+                .and_then(|v| v.as_array())
+            {
+                for part in parts {
+                    if let Some(call) = part.get("functionCall") {
+                        let name = call
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim();
+                        if name.is_empty() {
+                            continue;
+                        }
+                        calls.push(ToolCall {
+                            tool: name.to_string(),
+                            input: parse_arguments(call.get("args")),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    calls
+}
+
+fn parse_gemini_body(body: &serde_json::Value) -> (String, Vec<ToolCall>) {
+    let mut text = String::new();
+    if let Some(candidates) = body.get("candidates").and_then(|v| v.as_array()) {
+        if let Some(parts) = candidates.first().and_then(|c| c.pointer("/content/parts")).and_then(|v| v.as_array()) {
+            for part in parts {
+                if let Some(chunk) = part.get("text").and_then(|v| v.as_str()) {
+                    text.push_str(chunk);
+                }
+            }
+        }
+    }
+    (text, parse_gemini_tool_calls(body))
+}
+
+fn parse_native_tool_calls(body: &serde_json::Value) -> Vec<ToolCall> {
+    let mut calls = parse_openai_tool_calls(body);
+    calls.extend(parse_anthropic_tool_calls(body));
+    calls.extend(parse_gemini_tool_calls(body));
+    let mut deduped = Vec::new();
+    for call in calls {
+        if !deduped
+            .iter()
+            .any(|existing: &ToolCall| existing.tool == call.tool && existing.input == call.input)
+        {
+            deduped.push(call);
+        }
+    }
+    deduped
+}
+
+fn extract_response_text(body: &serde_json::Value) -> Option<String> {
+    if body.get("choices").is_some() {
+        let content = &body["choices"][0]["message"]["content"];
+        if let Some(text) = content.as_str() {
+            return Some(text.to_string());
+        }
+        if let Some(parts) = content.as_array() {
+            let text = parts
+                .iter()
+                .filter_map(|part| {
+                    part.get("text")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| part.as_str())
+                })
+                .collect::<Vec<_>>()
+                .join("");
+            if !text.is_empty() {
+                return Some(text);
+            }
+        }
+        return None;
+    }
+    if let Some(parts) = body.get("content").and_then(|v| v.as_array()) {
+        let text = parts
+            .iter()
+            .filter(|part| {
+                part.get("type")
+                    .and_then(|v| v.as_str())
+                    .map(|kind| kind == "text")
+                    .unwrap_or_else(|| part.get("text").is_some())
+            })
+            .filter_map(|part| part.get("text").and_then(|v| v.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        return (!text.is_empty()).then_some(text);
+    }
+    if body.get("candidates").is_some() {
+        let (text, _) = parse_gemini_body(body);
+        return (!text.is_empty()).then_some(text);
+    }
+    if let Some(text) = body.get("text").and_then(|v| v.as_str()) {
+        return Some(text.to_string());
+    }
+    None
+}
+
+fn render_tool_calls(text: &str, calls: &[ToolCall]) -> String {
+    if calls.is_empty() {
+        return text.to_string();
+    }
+    let json = serde_json::to_string(calls).unwrap_or_else(|_| "[]".into());
+    let fence = format!("```json\n{json}\n```");
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        fence
+    } else {
+        format!("{trimmed}\n\n{fence}")
+    }
+}
+
+#[derive(Default)]
+struct StreamToolCall {
+    name: String,
+    arguments: String,
+}
+
+fn accumulate_openai_stream_tool_calls(accums: &mut Vec<StreamToolCall>, delta: &serde_json::Value) {
+    if let Some(tool_calls) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+        for call in tool_calls {
+            let index = call.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            if accums.len() <= index {
+                accums.resize_with(index + 1, StreamToolCall::default);
+            }
+            if let Some(name) = call
+                .pointer("/function/name")
+                .and_then(|v| v.as_str())
+                .filter(|name| !name.is_empty())
+            {
+                accums[index].name = name.to_string();
+            }
+            if let Some(arguments) = call
+                .pointer("/function/arguments")
+                .and_then(|v| v.as_str())
+            {
+                accums[index].arguments.push_str(arguments);
+            }
+        }
+    }
+    if let Some(function) = delta.get("function_call") {
+        if accums.is_empty() {
+            accums.push(StreamToolCall::default());
+        }
+        if let Some(name) = function
+            .get("name")
+            .and_then(|v| v.as_str())
+            .filter(|name| !name.is_empty())
+        {
+            accums[0].name = name.to_string();
+        }
+        if let Some(arguments) = function.get("arguments").and_then(|v| v.as_str()) {
+            accums[0].arguments.push_str(arguments);
+        }
+    }
+}
+
+fn accumulate_anthropic_stream_tool_calls(
+    accums: &mut Vec<StreamToolCall>,
+    item: &serde_json::Value,
+) {
+    match item.get("type").and_then(|v| v.as_str()) {
+        Some("content_block_start") => {
+            let block = &item["content_block"];
+            if block.get("type").and_then(|v| v.as_str()) == Some("tool_use") {
+                let index = item.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                if accums.len() <= index {
+                    accums.resize_with(index + 1, StreamToolCall::default);
+                }
+                if let Some(name) = block.get("name").and_then(|v| v.as_str()) {
+                    accums[index].name = name.to_string();
+                }
+                if let Some(input) = block.get("input") {
+                    if !input.is_null() {
+                        accums[index].arguments.push_str(&input.to_string());
+                    }
+                }
+            }
+        }
+        Some("content_block_delta") => {
+            let delta = &item["delta"];
+            if delta.get("type").and_then(|v| v.as_str()) == Some("input_json_delta") {
+                let index = item.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                if accums.len() <= index {
+                    accums.resize_with(index + 1, StreamToolCall::default);
+                }
+                if let Some(partial) = delta.get("partial_json").and_then(|v| v.as_str()) {
+                    accums[index].arguments.push_str(partial);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn finalize_stream_tool_calls(accums: &[StreamToolCall]) -> Vec<ToolCall> {
+    accums
+        .iter()
+        .filter(|call| !call.name.trim().is_empty())
+        .map(|call| ToolCall {
+            tool: call.name.trim().to_string(),
+            input: parse_arguments(Some(&serde_json::Value::String(call.arguments.clone()))),
+        })
+        .collect()
+}
+
+fn tools_unsupported(status: reqwest::StatusCode, detail: &str) -> bool {
+    if !matches!(status.as_u16(), 400 | 404 | 422 | 501) {
+        return false;
+    }
+    let lower = detail.to_lowercase();
+    ["tool", "function", "unsupported parameter", "unknown field", "unknown parameter"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
+fn is_loopback_url(url: &reqwest::Url) -> bool {
+    url.host_str().is_some_and(|host| {
+        host.eq_ignore_ascii_case("localhost")
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    })
+}
+
+fn is_local_model_url(url: &reqwest::Url, provider: &str) -> bool {
+    if !is_loopback_url(url) {
+        return false;
+    }
+    matches!(
+        provider,
+        "ollama" | "lmstudio" | "omniroute" | "llamacpp" | "local-llm" | "local"
+    ) || crate::local_llm::is_managed_endpoint(url.as_str())
+}
+
+fn google_model_name(model: &str) -> String {
+    model
+        .trim()
+        .trim_start_matches("models/")
+        .to_lowercase()
+}
+
+fn google_native_base(base: &str) -> String {
+    let trimmed = base.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "https://generativelanguage.googleapis.com" {
+        return "https://generativelanguage.googleapis.com/v1beta".to_string();
+    }
+    if trimmed.contains("aiplatform.googleapis.com") {
+        return trimmed.to_string();
+    }
+    let trimmed = trimmed.strip_suffix("/openai").unwrap_or(trimmed);
+    trimmed.trim_end_matches('/').to_string()
+}
+
+fn google_native_url(base: &str, model: &str, stream: bool, vertex: bool) -> String {
+    let action = if stream {
+        "streamGenerateContent?alt=sse"
+    } else {
+        "generateContent"
+    };
+    let base = base.trim_end_matches('/');
+    if vertex || base.contains("aiplatform.googleapis.com") {
+        let base = if base.contains("/v1") {
+            base.to_string()
+        } else {
+            format!("{base}/v1")
+        };
+        format!("{base}/publishers/google/models/{model}:{action}")
+    } else {
+        format!("{base}/models/{model}:{action}")
+    }
+}
+
+fn google_native_endpoints(base: &str, model: &str, stream: bool, key_is_aq: bool) -> Vec<String> {
+    let primary_base = google_native_base(base);
+    let primary_vertex = primary_base.contains("aiplatform.googleapis.com");
+    let mut endpoints = vec![google_native_url(
+        &primary_base,
+        model,
+        stream,
+        primary_vertex,
+    )];
+    let studio_hosted = base.trim().is_empty()
+        || base.contains("generativelanguage.googleapis.com")
+        || primary_base.contains("generativelanguage.googleapis.com");
+    if key_is_aq && !primary_vertex && studio_hosted {
+        endpoints.push(google_native_url(
+            "https://aiplatform.googleapis.com/v1",
+            model,
+            stream,
+            true,
+        ));
+    }
+    endpoints
+}
+
+fn google_native_payload(
+    messages: &[Message],
+    tools: &[NormalizedTool],
+    temperature: f32,
+) -> serde_json::Value {
+    let system = messages
+        .iter()
+        .filter(|message| message.role == "system")
+        .map(|message| message.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let mut contents: Vec<serde_json::Value> = Vec::new();
+    for message in messages.iter().filter(|message| message.role != "system") {
+        let role = if message.role == "assistant" {
+            "model"
+        } else {
+            "user"
+        };
+        if let Some(last) = contents.last_mut() {
+            if last.get("role").and_then(|v| v.as_str()) == Some(role) {
+                if let Some(parts) = last.get_mut("parts").and_then(|v| v.as_array_mut()) {
+                    parts.push(serde_json::json!({"text": message.content}));
+                    continue;
+                }
+            }
+        }
+        contents.push(serde_json::json!({
+            "role": role,
+            "parts": [{"text": message.content}],
+        }));
+    }
+    let mut payload = serde_json::json!({
+        "contents": contents,
+        "generationConfig": {
+            "temperature": temperature,
+            "maxOutputTokens": 4096,
+        }
+    });
+    if !system.trim().is_empty() {
+        payload["systemInstruction"] = serde_json::json!({
+            "parts": [{"text": system}]
+        });
+    }
+    if !tools.is_empty() {
+        payload["tools"] = serde_json::json!([{
+            "functionDeclarations": gemini_function_declarations(tools),
+        }]);
+    }
+    payload
+}
+
+fn google_api_key_style(key: &str) -> bool {
+    key.starts_with("AIza") || key.starts_with("AQ.")
+}
+
+fn append_google_key(url: String, key: &str) -> String {
+    if !google_api_key_style(key) {
+        return url;
+    }
+    let separator = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{separator}key={}", urlencoding::encode(key))
+}
+
+async fn google_native_exchange(
+    client: &reqwest::Client,
+    endpoints: &[String],
+    key: &str,
+    payload: &serde_json::Value,
+    callback: Option<&(dyn Fn(&str) + Send + Sync)>,
+) -> Result<String, String> {
+    let mut last_error = String::new();
+    for (index, endpoint) in endpoints.iter().enumerate() {
+        let stream_requested = endpoint.contains("streamGenerateContent");
+        let url = append_google_key(endpoint.clone(), key);
+        let mut request = client
+            .post(&url)
+            .header("content-type", "application/json");
+        request = if google_api_key_style(key) {
+            request.header("x-goog-api-key", key)
+        } else if key.is_empty() {
+            request
+        } else {
+            request.bearer_auth(key)
+        };
+        let request = request.json(payload);
+        let mut response = match polled(request.send()).await {
+            Ok(response) => response,
+            Err(error) => {
+                last_error = error;
+                if index + 1 < endpoints.len() {
+                    continue;
+                }
+                return Err(last_error);
+            }
+        };
+        let status = response.status();
+        if !status.is_success() {
+            let detail = tokio::time::timeout(Duration::from_secs(10), response.text())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            let lower = detail.to_lowercase();
+            let retryable = index + 1 < endpoints.len()
+                && (matches!(status.as_u16(), 403 | 404)
+                    || ["not found", "not supported", "unsupported", "routing", "permission", "location"]
+                        .iter()
+                        .any(|needle| lower.contains(needle)));
+            last_error = status_error(status, &detail);
+            if retryable {
+                continue;
+            }
+            return Err(last_error);
+        }
+        if stream_requested {
+            let mut buffer = Vec::new();
+            let mut text = String::new();
+            let mut calls = Vec::new();
+            let mut saw_data = false;
+            let mut complete = false;
+            loop {
+                super::jobs::checkpoint()?;
+                let chunk = tokio::select! {
+                    result = response.chunk() => result.map_err(|_| "CONNECTION_LOST: Provider stream interrupted; retry manually")?,
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => continue,
+                };
+                let Some(chunk) = chunk else { break };
+                buffer.extend_from_slice(&chunk);
+                if buffer.len() > 8 * 1024 * 1024 || text.len() > 8 * 1024 * 1024 {
+                    return Err("Provider response exceeds 8 MB".into());
+                }
+                while let Some(end) = buffer.iter().position(|b| *b == b'\n') {
+                    let line = String::from_utf8(buffer.drain(..=end).collect())
+                        .map_err(|_| "Invalid provider text")?;
+                    let Some(data) = line.trim().strip_prefix("data:") else {
+                        continue;
+                    };
+                    let data = data.trim();
+                    if data.is_empty() {
+                        continue;
+                    }
+                    if data == "[DONE]" {
+                        complete = true;
+                        continue;
+                    }
+                    let item: serde_json::Value =
+                        serde_json::from_str(data).map_err(|_| "Invalid provider stream")?;
+                    if let Some(error) = item.get("error") {
+                        let detail = error
+                            .get("message")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Provider reported an error while streaming");
+                        return Err(format!("PROVIDER_ERROR: {detail}"));
+                    }
+                    saw_data = true;
+                    let (chunk_text, chunk_calls) = parse_gemini_body(&item);
+                    if !chunk_text.is_empty() {
+                        text.push_str(&chunk_text);
+                        if let Some(callback) = callback {
+                            callback(&text);
+                        }
+                    }
+                    calls.extend(chunk_calls);
+                    if item
+                        .pointer("/candidates/0/finishReason")
+                        .and_then(|v| v.as_str())
+                        .is_some()
+                    {
+                        complete = true;
+                    }
+                }
+            }
+            let rendered = render_tool_calls(&text, &calls);
+            if !saw_data || (!complete && calls.is_empty() && text.trim().is_empty()) {
+                return Err("CONNECTION_LOST: Provider stream ended before a complete response; retry manually".into());
+            }
+            if rendered.trim().is_empty() {
+                return Err("Provider returned no text".into());
+            }
+            if rendered != text {
+                if let Some(callback) = callback {
+                    callback(&rendered);
+                }
+            }
+            return Ok(rendered);
+        }
+        let body: serde_json::Value = polled(response.json()).await?;
+        let (text, calls) = parse_gemini_body(&body);
+        let rendered = render_tool_calls(&text, &calls);
+        if rendered.trim().is_empty() {
+            return Err("Provider returned no text".into());
+        }
+        if let Some(callback) = callback {
+            callback(&rendered);
+        }
+        return Ok(rendered);
+    }
+    Err(last_error)
+}
+
+fn apply_model_auth(
+    request: reqwest::RequestBuilder,
+    is_anthropic: bool,
+    provider: &str,
+    key: &str,
+) -> reqwest::RequestBuilder {
+    if is_anthropic {
+        request
+            .header("anthropic-version", "2023-06-01")
+            .header("x-api-key", key)
+    } else if provider == "google" {
+        if key.is_empty() {
+            request
+        } else if google_api_key_style(key) {
+            request.bearer_auth(key).header("x-goog-api-key", key)
+        } else {
+            request.bearer_auth(key)
+        }
+    } else if !key.is_empty() {
+        request.bearer_auth(key)
+    } else {
+        request
+    }
+}
+
 async fn execute_inner(app: &tauri::AppHandle, request: ModelRequest, callback: Option<&(dyn Fn(&str) + Send + Sync)>) -> Result<String, String> {
     if !["CHAT", "SUMMARIZE", "TAG", "FORMAT", "CLASSIFY", "LINK_SUGGEST", "AI_SCAN", "RESEARCH"].contains(&request.task.as_str()) {
         return Err("Model capability is not available for this task".into());
@@ -430,9 +1412,18 @@ async fn execute_inner(app: &tauri::AppHandle, request: ModelRequest, callback: 
     let cancel = request_id.as_deref().map(CancelRegistration::register);
     let cfg = crate::config::load_runtime_config(app).ok_or("Configure an AI provider first")?;
     let model = resolve_model_config(request.provider_id.as_deref(), &task, &cfg.models, &cfg.omni_route)?;
+    let grant_scope = approval_scope_for_request(&request).or_else(|| {
+        let provider = model.provider.trim();
+        (!provider.is_empty()).then(|| format!("provider:{provider}"))
+    });
     if model.base_url.is_empty() || model.model.is_empty() {
         return Err("Configure an AI provider and model first".into());
     }
+    let tools = request
+        .tools
+        .as_ref()
+        .map(normalize_tools)
+        .unwrap_or_default();
     let mut messages = request.messages;
     if messages
         .iter()
@@ -450,18 +1441,16 @@ async fn execute_inner(app: &tauri::AppHandle, request: ModelRequest, callback: 
         );
     }
     let is_anthropic = model.provider == "anthropic";
+    let is_google = model.provider == "google";
     let mut base = model.base_url.trim_end_matches('/').to_string();
     if !base.ends_with("/v1") && is_anthropic {
         base.push_str("/v1");
     }
-    let url = format!(
-        "{base}/{}",
-        if is_anthropic {
-            "messages"
-        } else {
-            "chat/completions"
-        }
-    );
+    let url = if is_anthropic {
+        format!("{base}/messages")
+    } else {
+        format!("{base}/chat/completions")
+    };
     let parsed = reqwest::Url::parse(&url).map_err(|_| "Invalid provider URL")?;
     if !["https", "http"].contains(&parsed.scheme())
         || !parsed.username().is_empty()
@@ -469,35 +1458,74 @@ async fn execute_inner(app: &tauri::AppHandle, request: ModelRequest, callback: 
     {
         return Err("Invalid provider URL".into());
     }
-    let model_name = if model.provider == "google" {
-        model.model.to_lowercase()
+    let key = crate::config::provider_key_async(model).await?;
+    let google_key_is_aq = is_google && key.starts_with("AQ.");
+    let google_native = is_google
+        && (!tools.is_empty()
+            || google_key_is_aq
+            || model.base_url.to_lowercase().contains("aiplatform.googleapis.com"));
+    let model_name = if is_google {
+        google_model_name(&model.model)
     } else {
         model.model.clone()
     };
-    let mut payload = if is_anthropic {
-        let system = messages
-            .iter()
-            .filter(|m| m.role == "system")
-            .map(|m| m.content.as_str())
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        serde_json::json!({"model":model_name,"system":system,"messages":messages.iter().filter(|m|m.role!="system").collect::<Vec<_>>(),"max_tokens":4096,"temperature":model.temperature})
-    } else {
-        serde_json::json!({"model":model_name,"messages":messages,"temperature":model.temperature})
+    let build_openai_payload = |with_tools: bool| -> serde_json::Value {
+        let mut payload = if is_anthropic {
+            let system = messages
+                .iter()
+                .filter(|m| m.role == "system")
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            serde_json::json!({"model":&model_name,"system":system,"messages":messages.iter().filter(|m|m.role!="system").collect::<Vec<_>>(),"max_tokens":4096,"temperature":model.temperature})
+        } else {
+            serde_json::json!({"model":&model_name,"messages":&messages,"temperature":model.temperature})
+        };
+        if callback.is_some() {
+            payload["stream"] = serde_json::json!(true);
+        }
+        if with_tools && !tools.is_empty() {
+            payload["tools"] = if is_anthropic {
+                anthropic_tools_payload(&tools)
+            } else {
+                openai_tools_payload(&tools)
+            };
+        }
+        payload
     };
-    if callback.is_some() { payload["stream"] = serde_json::json!(true); }
-    // A configurable localhost server may itself forward to cloud. Treat it as external.
-    authorize(
+    let google_payload = if google_native {
+        Some(google_native_payload(&messages, &tools, model.temperature))
+    } else {
+        None
+    };
+    let mut destination = parsed.origin().ascii_serialization();
+    if google_native && google_key_is_aq {
+        let endpoints = google_native_endpoints(
+            &model.base_url,
+            &model_name,
+            callback.is_some(),
+            google_key_is_aq,
+        );
+        if endpoints.iter().any(|endpoint| endpoint.contains("aiplatform.googleapis.com")) {
+            destination.push_str(", https://aiplatform.googleapis.com");
+        }
+    }
+    let auth_payload = google_payload
+        .as_ref()
+        .map(serde_json::Value::to_string)
+        .unwrap_or_else(|| build_openai_payload(!tools.is_empty()).to_string());
+    authorize_async_granted(
         app,
-        parsed.origin().ascii_serialization().as_str(),
+        &destination,
         &task,
-        &payload.to_string(),
-        false,
+        &auth_payload,
+        is_local_model_url(&parsed, &model.provider),
         cfg.models.routes.contains_key(&task),
-    )?;
+        grant_scope.as_deref(),
+    )
+    .await?;
     // The consent wait above is deliberately excluded from the request deadline.
     let timeout = cfg.models.request_timeout();
-    let key = crate::config::provider_key(model)?;
     let runtime = app.state::<super::KnowledgeRuntime>();
     let client = runtime.http.get_or_init(|| {
         reqwest::Client::builder()
@@ -506,14 +1534,6 @@ async fn execute_inner(app: &tauri::AppHandle, request: ModelRequest, callback: 
             .build()
             .expect("Rustls HTTP client initialization")
     });
-    let mut req = client.post(&url).json(&payload);
-    if is_anthropic {
-        req = req
-            .header("anthropic-version", "2023-06-01")
-            .header("x-api-key", key);
-    } else if !key.is_empty() {
-        req = req.bearer_auth(key);
-    }
     let phase = |label: &str| {
         emit_phase(
             app,
@@ -525,66 +1545,151 @@ async fn execute_inner(app: &tauri::AppHandle, request: ModelRequest, callback: 
     };
     let exchange = async {
         phase("Contacting provider");
-        let mut response = polled(req.send()).await?;
-        let status = response.status();
-        if !status.is_success() {
-            let detail = tokio::time::timeout(Duration::from_secs(10), response.text())
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or_default();
-            return Err(status_error(status, &detail));
-        }
-        phase("Waiting for model");
-        if let Some(callback) = callback {
-            if response.headers().get("content-type").and_then(|v|v.to_str().ok()).unwrap_or("").contains("text/event-stream") {
-                let mut buffer=Vec::new();let mut text=String::new();let mut complete=false;let mut first_chunk=true;
-                loop {
-                    super::jobs::checkpoint()?;
-                    let chunk=tokio::select! {
-                        result=response.chunk()=>result.map_err(|_|"CONNECTION_LOST: Provider stream interrupted; retry manually")?,
-                        _=tokio::time::sleep(Duration::from_millis(100))=>continue,
-                    };
-                    let Some(chunk)=chunk else {break};
-                    if first_chunk { phase("Reading response"); first_chunk=false; }
-                    buffer.extend_from_slice(&chunk);
-                    if buffer.len()>8*1024*1024 || text.len()>8*1024*1024{return Err("Provider response exceeds 8 MB".into());}
-                    while let Some(end)=buffer.iter().position(|b|*b==b'\n') {
-                        let line=String::from_utf8(buffer.drain(..=end).collect()).map_err(|_|"Invalid provider text")?;
-                        if let Some(data)=line.trim().strip_prefix("data:") {
-                            let data=data.trim();if data=="[DONE]"{complete=true;continue;}
-                            let item:serde_json::Value=serde_json::from_str(data).map_err(|_|"Invalid provider stream")?;
-                            if let Some(error)=item.get("error"){
-                                let detail=error.get("message").and_then(|message|message.as_str()).unwrap_or("Provider reported an error while streaming");
-                                return Err(format!("PROVIDER_ERROR: {detail}"));
-                            }
-                            if item["type"]=="message_stop" || !item["choices"][0]["finish_reason"].is_null(){complete=true;}
-                            let delta=if is_anthropic {item["delta"]["text"].as_str()}else{item["choices"][0]["delta"]["content"].as_str()};
-                            if let Some(delta)=delta {text.push_str(delta);callback(&text);}
-                        }
+        if let (true, Some(payload)) = (google_native, google_payload.as_ref()) {
+            let endpoints = google_native_endpoints(
+                &model.base_url,
+                &model_name,
+                callback.is_some(),
+                google_key_is_aq,
+            );
+            phase("Waiting for model");
+            match google_native_exchange(client, &endpoints, &key, payload, callback).await {
+                Ok(value) => return Ok(value),
+                Err(error) => {
+                    // Gemma/some Vertex routes reject function declarations; fall
+                    // back to a plain text request instead of failing the turn.
+                    let lower = error.to_lowercase();
+                    let tools_rejected = !tools.is_empty()
+                        && (lower.contains("tool")
+                            || lower.contains("function")
+                            || lower.contains("unsupported parameter")
+                            || lower.contains("unknown field"));
+                    if tools_rejected {
+                        let plain = google_native_payload(&messages, &[], model.temperature);
+                        return google_native_exchange(client, &endpoints, &key, &plain, callback)
+                            .await;
                     }
+                    return Err(error);
                 }
-                if !complete || text.trim().is_empty(){return Err("CONNECTION_LOST: Provider stream ended before a complete response; retry manually".into());}
-                return Ok(text);
             }
         }
-        phase("Reading response");
-        let body: serde_json::Value = polled(response.json()).await?;
-        let text = if is_anthropic {
-            body["content"].as_array().map(|parts| {
-                parts
-                    .iter()
-                    .filter_map(|p| p["text"].as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })
-        } else {
-            body["choices"][0]["message"]["content"]
-                .as_str()
-                .map(String::from)
-        };
-        if let (Some(callback), Some(text)) = (callback, text.as_ref()) { callback(text); }
-        text.ok_or("Provider returned no text".into())
+        let mut with_tools = !tools.is_empty();
+        loop {
+            let payload = build_openai_payload(with_tools);
+            let request = apply_model_auth(client.post(&url), is_anthropic, &model.provider, &key)
+                .json(&payload);
+            let mut response = polled(request.send()).await?;
+            let status = response.status();
+            if !status.is_success() {
+                let detail = tokio::time::timeout(Duration::from_secs(10), response.text())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default();
+                if with_tools && tools_unsupported(status, &detail) {
+                    // Provider/model does not accept native tools; fall back to
+                    // the existing text protocol without re-sending an error.
+                    with_tools = false;
+                    continue;
+                }
+                return Err(status_error(status, &detail));
+            }
+            phase("Waiting for model");
+            if let Some(callback) = callback {
+                let is_event_stream = response
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .contains("text/event-stream");
+                if is_event_stream {
+                    let mut buffer = Vec::new();
+                    let mut text = String::new();
+                    let mut complete = false;
+                    let mut first_chunk = true;
+                    let mut tool_accums: Vec<StreamToolCall> = Vec::new();
+                    loop {
+                        super::jobs::checkpoint()?;
+                        let chunk = tokio::select! {
+                            result = response.chunk() => result.map_err(|_| "CONNECTION_LOST: Provider stream interrupted; retry manually")?,
+                            _ = tokio::time::sleep(Duration::from_millis(100)) => continue,
+                        };
+                        let Some(chunk) = chunk else { break };
+                        if first_chunk {
+                            phase("Reading response");
+                            first_chunk = false;
+                        }
+                        buffer.extend_from_slice(&chunk);
+                        if buffer.len() > 8 * 1024 * 1024 || text.len() > 8 * 1024 * 1024 {
+                            return Err("Provider response exceeds 8 MB".into());
+                        }
+                        while let Some(end) = buffer.iter().position(|b| *b == b'\n') {
+                            let line = String::from_utf8(buffer.drain(..=end).collect())
+                                .map_err(|_| "Invalid provider text")?;
+                            if let Some(data) = line.trim().strip_prefix("data:") {
+                                let data = data.trim();
+                                if data == "[DONE]" {
+                                    complete = true;
+                                    continue;
+                                }
+                                let item: serde_json::Value = serde_json::from_str(data)
+                                    .map_err(|_| "Invalid provider stream")?;
+                                if let Some(error) = item.get("error") {
+                                    let detail = error
+                                        .get("message")
+                                        .and_then(|message| message.as_str())
+                                        .unwrap_or("Provider reported an error while streaming");
+                                    return Err(format!("PROVIDER_ERROR: {detail}"));
+                                }
+                                if is_anthropic {
+                                    accumulate_anthropic_stream_tool_calls(&mut tool_accums, &item);
+                                    if item["type"] == "message_stop" {
+                                        complete = true;
+                                    }
+                                    if let Some(delta) = item["delta"]["text"].as_str() {
+                                        text.push_str(delta);
+                                        callback(&text);
+                                    }
+                                } else {
+                                    let delta = &item["choices"][0]["delta"];
+                                    accumulate_openai_stream_tool_calls(&mut tool_accums, delta);
+                                    if !item["choices"][0]["finish_reason"].is_null() {
+                                        complete = true;
+                                    }
+                                    if let Some(delta) = delta["content"].as_str() {
+                                        text.push_str(delta);
+                                        callback(&text);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let calls = finalize_stream_tool_calls(&tool_accums);
+                    if !complete || (text.trim().is_empty() && calls.is_empty()) {
+                        return Err("CONNECTION_LOST: Provider stream ended before a complete response; retry manually".into());
+                    }
+                    let rendered = render_tool_calls(&text, &calls);
+                    if rendered != text {
+                        callback(&rendered);
+                    }
+                    return Ok(rendered);
+                }
+            }
+            phase("Reading response");
+            let body: serde_json::Value = polled(response.json()).await?;
+            let calls = parse_native_tool_calls(&body);
+            let rendered = render_tool_calls(
+                &extract_response_text(&body).unwrap_or_default(),
+                &calls,
+            );
+            if rendered.trim().is_empty() {
+                return Err("Provider returned no text".into());
+            }
+            if let Some(callback) = callback {
+                callback(&rendered);
+            }
+            return Ok(rendered);
+        }
     };
     let operation = async {
         match timeout {
@@ -768,6 +1873,160 @@ mod tests {
         assert!(generic.starts_with("PROVIDER_ERROR:"));
         assert!(generic.contains("Bad request"));
     }
+
+    #[test]
+    fn normalizes_provider_tool_schemas_and_payloads() {
+        let tools = serde_json::json!([
+            {"type": "function", "function": {"name": "web_search", "description": "Search", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "additionalProperties": false}}}
+        ]);
+        let normalized = normalize_tools(&tools);
+        assert_eq!(normalized.len(), 1);
+        assert_eq!(normalized[0].name, "web_search");
+        let openai = openai_tools_payload(&normalized);
+        assert_eq!(openai[0]["function"]["name"], "web_search");
+        let anthropic = anthropic_tools_payload(&normalized);
+        assert_eq!(anthropic[0]["input_schema"]["type"], "object");
+        let google = gemini_function_declarations(&normalized);
+        assert_eq!(google[0]["name"], "web_search");
+        assert!(google[0]["parameters"].get("additionalProperties").is_none());
+
+        let native = serde_json::json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": [{"functionDeclarations": [{"name": "search", "description": "d", "parameters": {"type": "object"}}]}]
+        });
+        assert_eq!(native["tools"][0]["functionDeclarations"][0]["name"], "search");
+    }
+
+    #[test]
+    fn parses_native_tool_calls_from_all_provider_shapes() {
+        let openai = serde_json::json!({
+            "choices": [{"message": {"content": null, "tool_calls": [
+                {"type": "function", "function": {"name": "search_vault", "arguments": "{\"query\":\"osmosis\"}"}}
+            ]}}]
+        });
+        let calls = parse_openai_tool_calls(&openai);
+        assert_eq!(calls[0].tool, "search_vault");
+        assert_eq!(calls[0].input["query"], "osmosis");
+
+        let anthropic = serde_json::json!({
+            "content": [
+                {"type": "text", "text": "Let me check."},
+                {"type": "tool_use", "name": "read_note", "input": {"noteId": "abc"}}
+            ]
+        });
+        let calls = parse_anthropic_tool_calls(&anthropic);
+        assert_eq!(calls[0].tool, "read_note");
+        assert_eq!(calls[0].input["noteId"], "abc");
+        assert_eq!(extract_response_text(&anthropic).as_deref(), Some("Let me check."));
+
+        let gemini = serde_json::json!({
+            "candidates": [{"content": {"parts": [
+                {"text": "Searching"},
+                {"functionCall": {"name": "web_search", "args": {"query": "rust"}}}
+            ]}}]
+        });
+        let calls = parse_gemini_tool_calls(&gemini);
+        assert_eq!(calls[0].tool, "web_search");
+        assert_eq!(calls[0].input["query"], "rust");
+        let (text, _) = parse_gemini_body(&gemini);
+        assert_eq!(text, "Searching");
+    }
+
+    #[test]
+    fn renders_tool_calls_as_agent_compatible_json_fences() {
+        let calls = vec![ToolCall {
+            tool: "web_search".into(),
+            input: serde_json::json!({"query": "osmosis"}),
+        }];
+        let rendered = render_tool_calls("", &calls);
+        assert!(rendered.starts_with("```json\n"));
+        assert!(rendered.contains("\"tool\":\"web_search\""));
+        assert!(rendered.contains("\"input\":{\"query\":\"osmosis\"}"));
+        let with_text = render_tool_calls("Let me look that up.", &calls);
+        assert!(with_text.starts_with("Let me look that up."));
+        assert!(with_text.contains("```json"));
+        assert_eq!(render_tool_calls("plain", &[]), "plain");
+    }
+
+    #[test]
+    fn stream_deltas_accumulate_fragmented_tool_arguments() {
+        let mut openai_accums = Vec::new();
+        accumulate_openai_stream_tool_calls(
+            &mut openai_accums,
+            &serde_json::json!({"tool_calls": [{"index": 0, "function": {"name": "search_vault", "arguments": "{\"query\":"}}]}),
+        );
+        accumulate_openai_stream_tool_calls(
+            &mut openai_accums,
+            &serde_json::json!({"tool_calls": [{"index": 0, "function": {"arguments": "\"tokio\"}"}}]}),
+        );
+        let calls = finalize_stream_tool_calls(&openai_accums);
+        assert_eq!(calls[0].tool, "search_vault");
+        assert_eq!(calls[0].input["query"], "tokio");
+
+        let mut anthropic_accums = Vec::new();
+        accumulate_anthropic_stream_tool_calls(
+            &mut anthropic_accums,
+            &serde_json::json!({"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "name": "read_note"}}),
+        );
+        accumulate_anthropic_stream_tool_calls(
+            &mut anthropic_accums,
+            &serde_json::json!({"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": "{\"noteId\":\"n1\"}"}}),
+        );
+        let calls = finalize_stream_tool_calls(&anthropic_accums);
+        assert_eq!(calls[0].tool, "read_note");
+        assert_eq!(calls[0].input["noteId"], "n1");
+    }
+
+    #[test]
+    fn google_native_prompt_uses_contents_and_function_declarations() {
+        let messages = vec![
+            Message { role: "system".into(), content: "Be concise.".into() },
+            Message { role: "user".into(), content: "Find osmosis".into() },
+        ];
+        let tools = vec![NormalizedTool {
+            name: "web_search".into(),
+            description: "Search the web".into(),
+            parameters: serde_json::json!({"type": "object", "properties": {"query": {"type": "string"}}, "additionalProperties": false}),
+        }];
+        let payload = google_native_payload(&messages, &tools, 0.2);
+        assert_eq!(payload["systemInstruction"]["parts"][0]["text"], "Be concise.");
+        assert_eq!(payload["contents"][0]["role"], "user");
+        assert_eq!(payload["contents"][0]["parts"][0]["text"], "Find osmosis");
+        assert_eq!(payload["tools"][0]["functionDeclarations"][0]["name"], "web_search");
+        assert!(payload["tools"][0]["functionDeclarations"][0]["parameters"].get("additionalProperties").is_none());
+    }
+
+    #[test]
+    fn google_aq_keys_add_vertex_express_fallback() {
+        let aq = google_native_endpoints(
+            "https://generativelanguage.googleapis.com/v1beta/openai/",
+            "gemma-4-31b-it",
+            false,
+            true,
+        );
+        assert_eq!(aq.len(), 2);
+        assert!(aq[0].starts_with("https://generativelanguage.googleapis.com/v1beta/models/gemma-4-31b-it:generateContent"));
+        assert!(aq[1].starts_with("https://aiplatform.googleapis.com/v1/publishers/google/models/gemma-4-31b-it:generateContent"));
+        let classic = google_native_endpoints(
+            "https://generativelanguage.googleapis.com/v1beta/openai/",
+            "gemma-4-31b-it",
+            false,
+            false,
+        );
+        assert_eq!(classic.len(), 1);
+        let native = google_native_base("https://generativelanguage.googleapis.com/v1beta/openai/");
+        assert_eq!(native, "https://generativelanguage.googleapis.com/v1beta");
+        assert_eq!(google_model_name("models/Gemma-4-31B-IT"), "gemma-4-31b-it");
+    }
+
+    #[test]
+    fn local_endpoint_classification_distinguishes_managed_loopback_from_custom_servers() {
+        let ollama = reqwest::Url::parse("http://127.0.0.1:11434/v1/chat/completions").unwrap();
+        assert!(is_local_model_url(&ollama, "ollama"));
+        assert!(!is_local_model_url(&ollama, "openai"));
+        let remote = reqwest::Url::parse("https://api.openai.com/v1/chat/completions").unwrap();
+        assert!(!is_local_model_url(&remote, "openai"));
+    }
 }
 
 /// The built-in formatter is deterministic and cannot send content externally.
@@ -804,9 +2063,11 @@ pub async fn model_service_status(app: tauri::AppHandle, task: String) -> Result
         return Ok(ServiceStatus { state: "manual".into(), command: None, message: "Check the configured provider address, credentials, and service. Prism does not start remote or custom services.".into() });
     }
     let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(3)).build().map_err(|e| e.to_string())?;
-    let key = crate::config::provider_key(model)?;
+    let key = crate::config::provider_key_async(model).await?;
     let mut request = client.get(format!("{}/models", model.base_url.trim_end_matches('/')));
-    if !key.is_empty() { request = request.bearer_auth(key); }
+    if !key.is_empty() {
+        request = request.bearer_auth(key);
+    }
     let (state, message) = match request.send().await {
         Ok(r) if r.status().is_success() => ("ready", "Service is reachable. Retry your request when ready; model availability is checked when dispatched."),
         Ok(r) if matches!(r.status().as_u16(), 401 | 403) => ("authentication", "Service is running, but credentials were rejected. Check provider settings."),

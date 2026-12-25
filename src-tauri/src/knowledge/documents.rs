@@ -357,7 +357,7 @@ fn destination(s: &Scope, folder: &str, name: &str) -> Result<String, String> {
     {
         return Err(conflict("Choose a relative note folder outside .prism"));
     }
-    Ok(p.to_string_lossy().into())
+    Ok(crate::path_util::path_id(&p))
 }
 fn regenerate(c: &Connection, s: &Scope, p: &mut Plan, doc: &PrismDocument) -> Result<(), String> {
     if p.options.require_existing_folder && !s.root.join(&p.options.folder).is_dir(){return Err(conflict("Destination folder is unavailable; choose another folder"));}
@@ -2519,7 +2519,8 @@ mod tests {
     use super::*;
     fn fixture() -> (tempfile::TempDir, crate::db::Database, Scope) {
         let dir = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let canonical = std::fs::canonicalize(dir.path()).unwrap();
+        let root = std::path::PathBuf::from(crate::path_util::path_id(&canonical));
         let db = crate::db::Database::open(":memory:").unwrap();
         let vault_id = super::super::vault(&db.conn, &root).unwrap();
         (

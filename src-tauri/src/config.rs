@@ -22,6 +22,18 @@ pub struct OmniRouteConfig {
     pub api_key: String,
     #[serde(default)]
     pub credential_ref: String,
+    /// Credential strategy: `api_key` (default) or `oauth`.
+    #[serde(default = "default_auth_mode")]
+    pub auth_mode: String,
+    /// Human-readable account label for OAuth credentials.
+    #[serde(default)]
+    pub account_label: Option<String>,
+    /// Provider whose OAuth flow issued the credential.
+    #[serde(default)]
+    pub oauth_provider: Option<String>,
+    /// Unix epoch milliseconds when the OAuth access token expires.
+    #[serde(default)]
+    pub token_expires_at: Option<i64>,
     pub base_url: String,
     pub model: String,
     pub temperature: f32,
@@ -29,6 +41,10 @@ pub struct OmniRouteConfig {
     /// Free-form user context injected into AI system prompts when
     /// `inject_user_profile` is enabled.
     pub user_profile: String,
+}
+
+pub fn default_auth_mode() -> String {
+    "api_key".to_string()
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -60,8 +76,6 @@ pub struct AppearanceConfig {
     pub sidebar_status_text: String,
     /// Opacity of Liquid Gloss glass surfaces.
     pub liquid_glass_opacity: f64,
-    /// Glass renderer for Liquid Gloss: stable CSS or the optical engine.
-    pub glass_engine: String,
     /// Liquid Gloss optical budget: full, balanced, or off.
     pub gloss_effects: String,
     /// Viewport-level background environment.
@@ -69,7 +83,7 @@ pub struct AppearanceConfig {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct EditorConfig {
     #[serde(default = "default_editor_mode")]
     pub default_mode: String,
@@ -79,7 +93,7 @@ pub struct EditorConfig {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct LinkingConfig {
     pub auto_link_on_save: bool,
     pub similarity_threshold: f32,
@@ -91,7 +105,7 @@ pub struct LinkingConfig {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct SystemConfig {
     pub watch_vault: bool,
     pub sync_h1_on_startup: bool,
@@ -116,7 +130,7 @@ impl Default for IngestionEngine {
 /// Full runtime configuration, wire-compatible with the frontend
 /// `AppSettings` interface (camelCase keys).
 #[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct RuntimeConfig {
     #[serde(default)]
     pub models: crate::knowledge::models::ModelSettings,
@@ -125,6 +139,9 @@ pub struct RuntimeConfig {
     pub ingestion_script: String,
     #[serde(default)]
     pub ingestion_engine: IngestionEngine,
+    /// Opt-in local `mrkrsl/web-search-mcp` client for web search.
+    #[serde(default)]
+    pub web_search_mcp_enabled: bool,
     pub omni_route: OmniRouteConfig,
     pub appearance: AppearanceConfig,
     pub editor: EditorConfig,
@@ -138,6 +155,10 @@ impl Default for OmniRouteConfig {
             provider: String::new(),
             api_key: String::new(),
             credential_ref: String::new(),
+            auth_mode: default_auth_mode(),
+            account_label: None,
+            oauth_provider: None,
+            token_expires_at: None,
             // No provider is assumed before the user picks one: an empty
             // endpoint/model is the unconfigured state, never a silent default.
             base_url: String::new(),
@@ -170,14 +191,13 @@ impl Default for AppearanceConfig {
             app_icon: String::new(),
             sidebar_status_text: "{time}".to_string(),
             liquid_glass_opacity: 0.93,
-            glass_engine: "stable".to_string(),
             gloss_effects: "balanced".to_string(),
             background_environment: "none".to_string(),
         }
     }
 }
 
-fn default_editor_mode() -> String { "live".into() }
+fn default_editor_mode() -> String { "edit".into() }
 
 impl Default for EditorConfig {
     fn default() -> Self {
@@ -225,8 +245,9 @@ impl Default for RuntimeConfig {
         Self {
             models: Default::default(),
             vault_path: String::new(),
-            ingestion_script: "python \"/Users/Shiver/Documents/Prism/Extractor Final/master_extractor.py\" --vault {vault_path}".to_string(),
+            ingestion_script: String::new(),
             ingestion_engine: IngestionEngine::default(),
+            web_search_mcp_enabled: false,
             omni_route: OmniRouteConfig::default(),
             appearance: AppearanceConfig::default(),
             editor: EditorConfig::default(),
@@ -289,6 +310,18 @@ fn save_config_at(
                 && previous.omni_route.base_url == config.omni_route.base_url
             {
                 config.omni_route.credential_ref = previous.omni_route.credential_ref;
+                if config.omni_route.auth_mode == default_auth_mode() {
+                    config.omni_route.auth_mode = previous.omni_route.auth_mode;
+                }
+                if config.omni_route.account_label.is_none() {
+                    config.omni_route.account_label = previous.omni_route.account_label;
+                }
+                if config.omni_route.oauth_provider.is_none() {
+                    config.omni_route.oauth_provider = previous.omni_route.oauth_provider;
+                }
+                if config.omni_route.token_expires_at.is_none() {
+                    config.omni_route.token_expires_at = previous.omni_route.token_expires_at;
+                }
             }
         }
     }
@@ -487,29 +520,73 @@ mod tests {
         assert!(json.contains("\"appIcon\""));
         assert!(json.contains("\"sidebarStatusText\""));
         assert!(json.contains("\"liquidGlassOpacity\""));
-        assert!(json.contains("\"glassEngine\""));
+        assert!(!json.contains("\"glassEngine\""), "retired glassEngine must not be serialized");
         assert!(json.contains("\"glossEffects\""));
         assert!(json.contains("\"backgroundEnvironment\""));
+        assert!(json.contains("\"webSearchMcpEnabled\""));
 
         let back: RuntimeConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(back.appearance.background_pattern, "grid");
         assert_eq!(back.appearance.default_graph_mode, "2d");
         assert_eq!(back.appearance.accent_color, "#38BDF8");
         assert_eq!(back.appearance.app_icon, "");
-        assert_eq!(back.appearance.glass_engine, "stable");
         assert_eq!(back.appearance.gloss_effects, "balanced");
         assert!((back.linking.similarity_threshold - 0.70).abs() < 1e-6);
         assert_eq!(back.linking.embedding_threads, 1);
         assert_eq!(back.system.version_retention_days, 0);
+        assert_eq!(back.omni_route.auth_mode, "api_key");
+        assert!(!back.web_search_mcp_enabled);
+    }
+
+    #[test]
+    fn legacy_glass_engine_and_live_editor_settings_load_cleanly() {
+        let legacy = serde_json::json!({
+            "appearance": {"glassEngine": "optical", "themeStyle": "glass"},
+            "editor": {"defaultMode": "live", "autosaveDebounceMs": 500},
+            "omniRoute": {"provider": "openrouter", "apiKey": "fixture-only", "authMode": "oauth", "accountLabel": "user@example.com", "oauthProvider": "openrouter", "tokenExpiresAt": 42},
+            "ingestionScript": ""
+        });
+        let config: RuntimeConfig = serde_json::from_value(legacy).unwrap();
+        assert_eq!(config.appearance.theme_style, "glass");
+        assert_eq!(config.editor.default_mode, "live");
+        assert_eq!(config.omni_route.auth_mode, "oauth");
+        assert_eq!(config.omni_route.account_label.as_deref(), Some("user@example.com"));
+        assert_eq!(config.omni_route.oauth_provider.as_deref(), Some("openrouter"));
+        assert_eq!(config.omni_route.token_expires_at, Some(42));
+        assert_eq!(config.ingestion_script, "");
+    }
+
+    #[test]
+    fn untouched_defaults_use_edit_mode_and_no_hardcoded_ingestion_script() {
+        let config = RuntimeConfig::default();
+        assert_eq!(config.editor.default_mode, "edit");
+        assert_eq!(config.ingestion_script, "");
+        assert_eq!(config.omni_route.auth_mode, "api_key");
+        assert!(!config.web_search_mcp_enabled);
+        let parsed: EditorConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(parsed.default_mode, "edit");
     }
 }
 
 pub fn provider_key(config: &OmniRouteConfig) -> Result<String, String> {
     provider_key_with(config, |reference| {
-        keyring::Entry::new("com.prism.app.models", reference)
-            .and_then(|entry| entry.get_password())
+        crate::auth::resolve_credential_sync(reference)
             .map_err(|_| "credential-store lookup failed".to_string())
     })
+}
+
+/// Async credential resolution used on Tokio workers: plain API keys pass
+/// through and OAuth references refresh before returning the bearer token.
+pub async fn provider_key_async(config: &OmniRouteConfig) -> Result<String, String> {
+    if config.credential_ref.is_empty() {
+        return Ok(config.api_key.clone());
+    }
+    crate::auth::resolve_credential_async(&config.credential_ref)
+        .await
+        .map_err(|_| {
+            "Provider credential unavailable; unlock the system credential store or configure the provider again"
+                .to_string()
+        })
 }
 
 fn provider_key_with(

@@ -159,7 +159,7 @@ pub fn research_start(
     use_sources: bool,
     request_id: Option<String>,
 ) -> Result<ResearchStart, String> {
-    discover::validate_request(&query, &depth, include_web)?;
+    discover::validate_request(&query, &depth, include_web, use_sources)?;
     let scope = crate::study::scope(&app, &vault_path)?;
     if let Some(id) = collection_id.as_deref() {
         let library = crate::study::db(&scope)?;
@@ -202,7 +202,27 @@ pub fn research_start(
                 15,
                 &dedup,
                 payload,
-                |job| discover::run(app, job, &scope, session_ref, request_id),
+                |job| {
+                    let result = (|| -> Result<Vec<Candidate>, String> {
+                        // One upfront approval covers all web searches, page
+                        // fetches and planning calls for this run.
+                        if session_ref.include_web {
+                            tauri::async_runtime::block_on(
+                                knowledge::models::authorize_research_run(
+                                    app,
+                                    &scope,
+                                    &session_ref.query,
+                                    &worker_job_id,
+                                ),
+                            )?;
+                        }
+                        discover::run(app, job, &scope, session_ref, request_id)
+                    })();
+                    if session_ref.include_web {
+                        knowledge::models::revoke_run_grants(&worker_job_id);
+                    }
+                    result
+                },
             )
         };
         match outcome {
