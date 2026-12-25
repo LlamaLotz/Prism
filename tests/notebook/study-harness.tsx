@@ -12,7 +12,7 @@ const query=new URLSearchParams(location.search);
 document.documentElement.className=`theme-${query.get('theme')||'industrial'} mode-${query.get('mode')||'dark'}`;
 const glossActive=document.documentElement.classList.contains('theme-gloss');
 const glossMode=document.documentElement.classList.contains('mode-light')?'light':'dark';
-const calls:any[]=[],chats:any[]=query.has('reopen')?[{id:'chat-open',title:'Reopened chat',origin:'copilot',collectionId:null,messageCount:0,createdAt:1,updatedAt:1}]:[],messages:Record<string,any[]>={};if(query.has('reopen'))messages['chat-open']=[];let pending:any[]=[],operations:any[]=JSON.parse(localStorage.getItem('fixture-operations')||'[]');
+const calls:any[]=[],chats:any[]=query.has('reopen')?[{id:'chat-open',title:'Reopened chat',origin:'copilot',collectionId:null,messageCount:0,createdAt:1,updatedAt:1}]:[],messages:Record<string,any[]>={};if(query.has('reopen'))messages['chat-open']=[];if(query.has('longchat')){const longMessages=Array.from({length:26},(_,i)=>({id:`long-${i}`,role:i%2===0?'user':'assistant',content:i%2===0?`Question ${i+1}: ${'Explain the selected source in detail. '.repeat(3)}`:`Answer ${i+1}: ${'This grounded response references the selected sources with careful explanation. '.repeat(4)}`}));messages['chat-long']=longMessages;chats.push({id:'chat-long',title:'Long study conversation',origin:'copilot',collectionId:null,messageCount:longMessages.length,createdAt:1,updatedAt:1});}let pending:any[]=[],operations:any[]=JSON.parse(localStorage.getItem('fixture-operations')||'[]');
 if(query.has('history'))operations=Array.from({length:12},(_,i)=>({id:`op${i}`,tool:'edit_note',notePath:`/vault/Note ${i}.md`,state:'applied',undoAvailable:true}));
 if(query.has('manyoperations'))operations=Array.from({length:10},(_,i)=>({id:`op-${i}`,tool:'edit_note',notePath:'/vault/'+'long-folder/'.repeat(12)+'note.md',state:i===0?'recovery_required':'applied',undoAvailable:i!==0,error:i===0?'Index failed; recovery data retained':null}));
 let conflictPending=query.has('conflict');let checks=0;
@@ -32,6 +32,8 @@ Object.defineProperty(window,'__TAURI_EVENT_PLUGIN_INTERNALS__',{value:{unregist
 const eventCallbacks:Record<number,(event:any)=>void>={};const eventHandlers:Record<string,Set<number>>={};let callbackId=0;let researchSession:any=null;
 const emitEvent=(event:string,payload:unknown)=>{for(const id of eventHandlers[event]??[])eventCallbacks[id]?.({event,id,payload});};
 const podcastAudio:Record<string,number[]>={};
+let pendingChat:(()=>void)|null=null;let heldChat=false;
+const fixtureFinishChat=()=>{const finish=pendingChat;pendingChat=null;if(!finish)return false;finish();return true;};
 let pendingPodcast:{jobId:string;requestId:string;artifactId:string;resolve:(value:unknown)=>void;reject:(reason:unknown)=>void}|null=null;
 const donePodcastAudio=()=>[73,68,51,4,0,0,0,0,0,0,255,251,80,0,0,0,0,0,0,0];
 const fixturePodcastProgress=(currentSegment:number,totalSegments:number,stage?:string,progress?:number,requestId?:string,jobId='podcast-job')=>{
@@ -46,7 +48,7 @@ const fixtureFinishPodcast=()=>{
  pending.resolve({artifactId:pending.artifactId,audioPath:`/vault/.prism/study/media/${pending.artifactId}.mp3`,durationSec:312.4,sizeBytes:4997120});
  return true;
 };
-Object.assign(window,{fixtureEmit:emitEvent,fixtureEventCount:(event:string)=>eventHandlers[event]?.size??0,fixtureResearch:()=>researchSession,fixturePodcastProgress,fixtureFinishPodcast});
+Object.assign(window,{fixtureEmit:emitEvent,fixtureEventCount:(event:string)=>eventHandlers[event]?.size??0,fixtureResearch:()=>researchSession,fixturePodcastProgress,fixtureFinishPodcast,fixtureFinishChat});
 Object.defineProperty(window,'__TAURI_INTERNALS__',{value:{transformCallback:(callback:(event:any)=>void)=>{const id=++callbackId;eventCallbacks[id]=callback;return id;},unregisterCallback:(id:number)=>{delete eventCallbacks[id];},invoke:async(command:string,args:any={})=>{
  calls.push({command,args});
  if(command==='plugin:event|listen'){const {event,handler}=args;(eventHandlers[event]??=new Set()).add(handler);return handler;}
@@ -109,14 +111,22 @@ Object.defineProperty(window,'__TAURI_INTERNALS__',{value:{transformCallback:(ca
    case 'quizAttempt':attempts.push({score:p.answers.filter((v:number)=>v===0).length,total:2,created:1});return true;
    case 'newChat':{const c={id:`chat${chats.length}`,title:'Study conversation',origin:'copilot',collectionId:p.collectionId,messageCount:0};chats.push(c);messages[c.id]=[];return c;}
    case 'setChatProvider':{if(typeof p.providerId!=='string')throw new Error('Missing providerId; select Default model or a saved provider.');if(query.has('modelError'))throw new Error('Unable to save model');chats.find(c=>c.id===p.id).providerId=p.providerId;return true;}
-   case 'chat':{const c=chats.find(c=>c.id===p.id);return {session:c,collectionId:c.collectionId,managed:true,providerId:c.providerId,messages:structuredClone(messages[p.id]??[])};}
+   case 'chat':{const c=chats.find(c=>c.id===p.id);const rows=(messages[p.id]??[]).filter(m=>!(query.has('holdChat')&&heldChat&&m.id==='user-hold'));return {session:c,collectionId:c.collectionId,managed:true,providerId:c.providerId,messages:structuredClone(rows)};}
    case 'isManaged':return true;
    case 'adoptChat':chats.find(c=>c.id===p.id).collectionId=p.collectionId;return true;
    case 'audio':return podcastAudio[p.id]??[];
    case 'cancelChat':return true;
   }
  }
- if(command==='study_chat'){messages[args.sessionId]??=[];messages[args.sessionId].push({id:'user'+Date.now(),role:'user',content:args.message},{id:'reply'+Date.now(),role:'assistant',content:'A grounded answer from your selected sources.'});return true;}
+ if(command==='study_chat'){
+  messages[args.sessionId]??=[];
+  if(query.has('holdChat')){
+   heldChat=true;
+   messages[args.sessionId].push({id:'user-hold',role:'user',content:args.message});
+   return await new Promise(resolve=>{pendingChat=()=>{messages[args.sessionId].push({id:'reply-hold',role:'assistant',content:'Streamed grounded answer.'});heldChat=false;resolve(true);};});
+  }
+  messages[args.sessionId].push({id:'user'+Date.now(),role:'user',content:args.message},{id:'reply'+Date.now(),role:'assistant',content:'A grounded answer from your selected sources.'});return true;
+ }
  if(command==='study_generate'){await new Promise(r=>setTimeout(r,query.has('slowTools')?2500:350));if(query.has('failure'))throw new Error('Generation failed. Please retry.');const a={...artifacts.find(a=>a.kind===args.kind)!,id:crypto.randomUUID(),collectionId:args.collectionId,title:'New learning material'};artifacts.push(a);return a;}
  if(command==='study_export')return true;
  if(command==='list_approvals')return [];

@@ -482,7 +482,7 @@ function findScrollable(start: Element | null): HTMLElement | null {
     if (scrollable) return scrollable;
   }
   // Prefer the largest visible scroll surface in the app shell.
-  const visible = Array.from(document.querySelectorAll<HTMLElement>('.study-messages, .study-source-preview, .study-assistant, .sidebar-tree, .topics-scroll, .markdown-body, .cm-scroller, [role="tabpanel"]'))
+  const visible = Array.from(document.querySelectorAll<HTMLElement>('.message-scroller__viewport, .study-messages, .study-source-preview, .study-assistant, .sidebar-tree, .topics-scroll, .markdown-body, .cm-scroller, [role="tabpanel"]'))
     .filter((el) => isElementVisible(el) && el.scrollHeight > el.clientHeight + 1);
   if (visible.length) {
     visible.sort((a, b) => {
