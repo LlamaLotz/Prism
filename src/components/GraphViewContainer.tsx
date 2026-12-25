@@ -7,6 +7,7 @@ import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 
 import { Box, ChevronDown, Layers, Square, X } from './icons';
 import { GraphView, setGraphPalette as setPalette2D } from './GraphView';
 import { GraphView3D, setGraphPalette as setPalette3D } from './GraphView3D';
+import { GraphBrain3D, type BrainDisplay } from './graph/GraphBrain3D';
 import { RetrievalTraceOverlay } from './trace/RetrievalTraceOverlay';
 import { buildTraceGlow } from '../services/traceGlow';
 import { useTrace } from './trace/TraceProvider';
@@ -48,6 +49,10 @@ interface GraphViewContainerProps {
   nodeColor: string;
   themeStyle: ThemeStyle;
   themeMode: ThemeMode;
+  /** 3D graph style configured in Settings -> Graph. */
+  graph3dStyle?: 'regular' | 'brain';
+  /** Brain display mode configured in Settings -> Graph (only used when graph3dStyle === 'brain'). */
+  brainDisplay?: BrainDisplay;
 }
 
 /** Layers dropdown in the graph toolbar. Rows use native checkboxes so the
@@ -147,6 +152,8 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
   nodeColor = '#38BDF8',
   themeStyle = 'industrial',
   themeMode = 'dark',
+  graph3dStyle = 'regular',
+  brainDisplay = 'living',
 }) => {
   // Re-theme both graph palettes synchronously during every render — the
   // module-level let assignments are cheap and this guarantees that the
@@ -477,6 +484,42 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
               matchedIds={traceGlow?.matchedIds ?? []}
             />
           ) : null}
+        />
+      ) : graph3dStyle === 'brain' ? (
+        <GraphBrain3D
+          graphData={data}
+          activeNote={activeNote}
+          onSelectNoteByTitle={select}
+          toolbarExtra={toggle}
+          onClose={onClose}
+          backgroundPattern={backgroundPattern}
+          autoRotateOnLoad={autoRotateOnLoad}
+          autoRotateSpeed={autoRotateSpeed}
+          labelQuality={labelQuality}
+          nodeColor={nodeColor}
+          themeStyle={themeStyle}
+          themeMode={themeMode}
+          focus={focus}
+          pinnedFocusId={pinnedFocusId}
+          onHoverFocus={handleHoverFocus}
+          onClearFocus={clearFocus}
+          onClearTrace={trace.clear}
+          focusOverlay={focusChip}
+          traceGlow={traceGlow}
+          traceProjectorRef={traceProjectorRef}
+          traceOverlay={trace.active ? (
+            <RetrievalTraceOverlay
+              mode="3d"
+              overlayNodes={traceGlow?.overlayNodes ?? []}
+              overlayEdges={traceGlow?.overlayEdges ?? []}
+              projectTraceNode={projectTraceNode}
+              projectGraphIds={traceGlow?.projectGraphIds ?? []}
+              originId={traceGlow?.originId ?? null}
+              firingIds={traceGlow?.firingIds ?? []}
+              matchedIds={traceGlow?.matchedIds ?? []}
+            />
+          ) : null}
+          brainDisplay={brainDisplay}
         />
       ) : (
         <GraphView3D

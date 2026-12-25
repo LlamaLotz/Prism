@@ -646,10 +646,10 @@ export interface AppSettings {
     glossEffects: 'full' | 'balanced' | 'off';
     /** Background environment rendered behind the app canvas (viewport-level). */
     backgroundEnvironment: 'none' | 'solar-system' | 'stars' | 'clouds';
-    /** 3D knowledge-graph visual style (Wave 2: neural brain layout). */
-    graph3dStyle: 'regular' | 'neural' | 'classic';
-    /** 3D Brain motion/display mode. */
-    brainDisplay: 'living' | 'static';
+    /** 3D knowledge-graph visual style: regular force constellation or living brain. */
+    graph3dStyle: 'regular' | 'brain';
+    /** 3D Brain display mode: living particle brain or explicit note nodes. */
+    brainDisplay: 'living' | 'nodes';
   };
   editor: {
     defaultMode?: 'edit' | 'preview';

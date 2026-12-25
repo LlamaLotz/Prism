@@ -823,9 +823,22 @@ export default function App() {
           cleanAppearance.liquidGlassOpacity ?? DEFAULT_SETTINGS.appearance.liquidGlassOpacity,
         ),
       );
+      // Normalize retired 3D-graph style labels: 'neural' folds into 'brain',
+      // 'classic' into 'regular'; the retired 'static' brain display maps to
+      // the explicit 'nodes' display.
+      const rawGraph3dStyle = cleanAppearance.graph3dStyle as string | undefined;
+      const rawBrainDisplay = cleanAppearance.brainDisplay as string | undefined;
+      const graph3dStyle: AppSettings['appearance']['graph3dStyle'] =
+        rawGraph3dStyle === 'brain' || rawGraph3dStyle === 'neural' ? 'brain' : 'regular';
+      const brainDisplay: AppSettings['appearance']['brainDisplay'] =
+        rawBrainDisplay === 'nodes' || rawBrainDisplay === 'static' ? 'nodes' : 'living';
+      const hadGraphStyleMigration =
+        rawGraph3dStyle !== graph3dStyle || rawBrainDisplay !== brainDisplay;
       const migratedAppearance = {
         ...cleanAppearance,
         liquidGlassOpacity: safeGlassOpacity,
+        graph3dStyle,
+        brainDisplay,
         accentColor: cleanAppearance.accentColor?.toLowerCase() === legacyDefault
           ? '#38BDF8'
           : cleanAppearance.accentColor,
@@ -866,7 +879,7 @@ export default function App() {
       const similarityMigration = migrateSimilarityThreshold(merged);
       merged = similarityMigration.settings;
 
-      if (hadLegacyDefault || hadUnsafeGlassOpacity || hadGlassStyle || hadLegacyAiPrefill || hadRetiredAppearanceFields || googleMigration.changed || glossEffectsMigration.changed || editorModeMigration.changed || similarityMigration.changed) {
+      if (hadLegacyDefault || hadUnsafeGlassOpacity || hadGlassStyle || hadLegacyAiPrefill || hadRetiredAppearanceFields || hadGraphStyleMigration || googleMigration.changed || glossEffectsMigration.changed || editorModeMigration.changed || similarityMigration.changed) {
         tauriAPI.saveRuntimeConfig(merged).catch((e) => {
           console.error('Failed to persist appearance migration:', e);
           appLogger.error('Failed to persist appearance migration', e);
@@ -1844,7 +1857,7 @@ export default function App() {
       const live = appBridgeLiveRef.current;
       if (page === 'settings') {
         const tab = options?.settingsTab;
-        const valid: SectionId[] = ['general', 'ai', 'appearance', 'editor', 'linking', 'system'];
+        const valid: SectionId[] = ['general', 'ai', 'appearance', 'graph', 'editor', 'linking', 'system'];
         live.openSettings(valid.includes(tab as SectionId) ? tab as SectionId : 'general');
         return;
       }
@@ -1900,7 +1913,7 @@ export default function App() {
       if (modal === 'ingest') live.setIsIngestModalOpen(true);
       else if (modal === 'settings') {
         const tab = String(payload.section ?? payload.tab ?? payload.settingsTab ?? 'general');
-        const valid: SectionId[] = ['general', 'ai', 'appearance', 'editor', 'linking', 'system'];
+        const valid: SectionId[] = ['general', 'ai', 'appearance', 'graph', 'editor', 'linking', 'system'];
         live.openSettings(valid.includes(tab as SectionId) ? tab as SectionId : 'general');
       } else if (modal === 'new_note') {
         await live.handleNewNote(typeof payload.folder === 'string' ? payload.folder : live.selectedFolder);
@@ -2111,6 +2124,8 @@ export default function App() {
               nodeColor={settings.appearance.graphNodeColor}
               themeStyle={settings.appearance.themeStyle}
               themeMode={settings.appearance.themeMode}
+              graph3dStyle={settings.appearance.graph3dStyle}
+              brainDisplay={settings.appearance.brainDisplay}
             />
             )}
           />

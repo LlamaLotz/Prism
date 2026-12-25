@@ -29,6 +29,7 @@ import {
   Gauge,
   RotateCw,
   Download,
+  Network,
 } from './icons';
 import { AppSettings, SettingsApplyError, tauriAPI } from '../types';
 import { APP_VERSION } from '../version';
@@ -78,7 +79,7 @@ interface SettingsPageProps {
   initialSection?: SectionId;
 }
 
-export type SectionId = 'general' | 'ai' | 'appearance' | 'editor' | 'linking' | 'system';
+export type SectionId = 'general' | 'ai' | 'appearance' | 'graph' | 'editor' | 'linking' | 'system';
 
 /** Preset swatches for the appearance accent-color picker. */
 const ACCENT_PRESETS = [
@@ -97,6 +98,7 @@ const SECTIONS: { id: SectionId; label: string; icon: React.ElementType }[] = [
   { id: 'general', label: 'Vault & Ingestion', icon: FolderOpen },
   { id: 'ai', label: 'AI assistant', icon: Cpu },
   { id: 'appearance', label: 'Appearance', icon: Palette },
+  { id: 'graph', label: 'Graph', icon: Network },
   { id: 'editor', label: 'Editor', icon: Gauge },
   { id: 'linking', label: 'Linking & Search', icon: Link2 },
   { id: 'system', label: 'System', icon: Settings2 },
@@ -718,6 +720,7 @@ const Segmented: React.FC<{
         <button
           key={o.value}
           type="button"
+          aria-pressed={value === o.value}
           onClick={() => onChange(o.value)}
           className={`px-3 py-1.5 text-xs transition-colors ${
             value === o.value
@@ -1784,58 +1787,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       }
                     />
                   </Field>
-                  <Field label="Default graph mode" hint="2D is lighter; 3D stays available in Graph.">
-                    <Segmented
-                      themeStyle={draft.appearance.themeStyle}
-                      ariaLabel="Default graph mode"
-                      options={[
-                        { value: '2d', label: '2D' },
-                        { value: '3d', label: '3D' },
-                      ]}
-                      value={draft.appearance.defaultGraphMode}
-                      onChange={(v) =>
-                        patchNested('appearance', {
-                          ...draft.appearance,
-                          defaultGraphMode: v as AppSettings['appearance']['defaultGraphMode'],
-                        })
-                      }
-                    />
-                  </Field>
-                  <Field label="Graph background pattern" hint="Backdrop behind the graph.">
-                    <Segmented
-                      themeStyle={draft.appearance.themeStyle}
-                      ariaLabel="Graph background pattern"
-                      options={[
-                        { value: 'grid', label: 'Grid' },
-                        { value: 'mesh', label: 'Mesh' },
-                        { value: 'solid', label: 'Solid' },
-                      ]}
-                      value={draft.appearance.backgroundPattern}
-                      onChange={(v) =>
-                        patchNested('appearance', {
-                          ...draft.appearance,
-                          backgroundPattern: v as AppSettings['appearance']['backgroundPattern'],
-                        })
-                      }
-                    />
-                  </Field>
-                  <Field label="Label quality" hint="High renders crisp 3D labels at higher DPI.">
-                    <Segmented
-                      themeStyle={draft.appearance.themeStyle}
-                      ariaLabel="Label quality"
-                      options={[
-                        { value: 'standard', label: 'Standard' },
-                        { value: 'high', label: 'High' },
-                      ]}
-                      value={draft.appearance.labelQuality}
-                      onChange={(v) =>
-                        patchNested('appearance', {
-                          ...draft.appearance,
-                          labelQuality: v as AppSettings['appearance']['labelQuality'],
-                        })
-                      }
-                    />
-                  </Field>
                   <Field label="Open AI assistant on start">
                     <Toggle
                       themeStyle={draft.appearance.themeStyle}
@@ -1887,31 +1838,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       suffix="px"
                     />
                   </Field>
-                  <Field label="Auto-rotate 3D graph on load" hint="Orbits the camera when the graph opens.">
-                    <Toggle
-                      themeStyle={draft.appearance.themeStyle}
-                      ariaLabel="Auto-rotate 3D graph on load"
-                      checked={draft.appearance.autoRotateOnLoad}
-                      onChange={(v) =>
-                        patchNested('appearance', { ...draft.appearance, autoRotateOnLoad: v })
-                      }
-                    />
-                  </Field>
-                  <Field label="Auto-rotate speed">
-                    <RangeField
-                      label="speed"
-                      value={draft.appearance.autoRotateSpeed}
-                      onChange={(v) =>
-                        patchNested('appearance', { ...draft.appearance, autoRotateSpeed: v })
-                      }
-                      min={0.01}
-                      max={3}
-                      step={0.05}
-                      format={(v) => `${v.toFixed(2)}×`}
-                      disabled={isSaving}
-                      themeStyle={draft.appearance.themeStyle}
-                    />
-                  </Field>
                   <Field label="Accent color" hint="Brand accent for buttons, links and highlights.">
                     <AccentColorControl
                       value={draft.appearance.accentColor}
@@ -1928,17 +1854,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       value={draft.appearance.hoverGlowColor}
                       onChange={(hoverGlowColor) =>
                         patchNested('appearance', { ...draft.appearance, hoverGlowColor })
-                      }
-                    />
-                  </Field>
-                  <Field
-                    label="Graph node color"
-                    hint="Base color for graph nodes."
-                  >
-                    <AccentColorControl
-                      value={draft.appearance.graphNodeColor}
-                      onChange={(graphNodeColor) =>
-                        patchNested('appearance', { ...draft.appearance, graphNodeColor })
                       }
                     />
                   </Field>
@@ -2062,6 +1977,138 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       className="w-full max-w-[340px]"
                       ariaLabel="Sidebar status text"
                       themeStyle={draft.appearance.themeStyle}
+                    />
+                  </Field>
+                </div>
+              </div>
+            )}
+
+            {/* --------------------------- Graph -------------------------- */}
+            {section === 'graph' && (
+              <div>
+                <SectionTitle hint="3D style, motion and colors.">
+                  Graph
+                </SectionTitle>
+                <div className="rounded-xl border border-slate-800 bg-slate-900/40 p-5">
+                  <Field label="Default graph mode" hint="2D is lighter; 3D stays available in Graph.">
+                    <Segmented
+                      themeStyle={draft.appearance.themeStyle}
+                      ariaLabel="Default graph mode"
+                      options={[
+                        { value: '2d', label: '2D' },
+                        { value: '3d', label: '3D' },
+                      ]}
+                      value={draft.appearance.defaultGraphMode}
+                      onChange={(v) =>
+                        patchNested('appearance', {
+                          ...draft.appearance,
+                          defaultGraphMode: v as AppSettings['appearance']['defaultGraphMode'],
+                        })
+                      }
+                    />
+                  </Field>
+                  <Field label="3D Graph Style" hint="Regular force graph or Brain.">
+                    <Segmented
+                      themeStyle={draft.appearance.themeStyle}
+                      ariaLabel="3D Graph Style"
+                      options={[
+                        { value: 'regular', label: 'Regular' },
+                        { value: 'brain', label: 'Brain' },
+                      ]}
+                      value={draft.appearance.graph3dStyle === 'brain' ? 'brain' : 'regular'}
+                      onChange={(v) =>
+                        patchNested('appearance', {
+                          ...draft.appearance,
+                          graph3dStyle: v === 'brain' ? 'brain' : 'regular',
+                        })
+                      }
+                    />
+                  </Field>
+                  {draft.appearance.graph3dStyle === 'brain' && (
+                    <Field label="Brain Display" hint="Living particles or note nodes.">
+                      <Segmented
+                        themeStyle={draft.appearance.themeStyle}
+                        ariaLabel="Brain Display"
+                        options={[
+                          { value: 'living', label: 'Living Brain' },
+                          { value: 'nodes', label: 'Note Nodes' },
+                        ]}
+                        value={draft.appearance.brainDisplay === 'nodes' ? 'nodes' : 'living'}
+                        onChange={(v) =>
+                          patchNested('appearance', {
+                            ...draft.appearance,
+                            brainDisplay: v === 'nodes' ? 'nodes' : 'living',
+                          })
+                        }
+                      />
+                    </Field>
+                  )}
+                  <Field label="Graph background pattern" hint="Backdrop behind the graph.">
+                    <Segmented
+                      themeStyle={draft.appearance.themeStyle}
+                      ariaLabel="Graph background pattern"
+                      options={[
+                        { value: 'grid', label: 'Grid' },
+                        { value: 'mesh', label: 'Mesh' },
+                        { value: 'solid', label: 'Solid' },
+                      ]}
+                      value={draft.appearance.backgroundPattern}
+                      onChange={(v) =>
+                        patchNested('appearance', {
+                          ...draft.appearance,
+                          backgroundPattern: v as AppSettings['appearance']['backgroundPattern'],
+                        })
+                      }
+                    />
+                  </Field>
+                  <Field label="Label quality" hint="High renders crisp 3D labels at higher DPI.">
+                    <Segmented
+                      themeStyle={draft.appearance.themeStyle}
+                      ariaLabel="Label quality"
+                      options={[
+                        { value: 'standard', label: 'Standard' },
+                        { value: 'high', label: 'High' },
+                      ]}
+                      value={draft.appearance.labelQuality}
+                      onChange={(v) =>
+                        patchNested('appearance', {
+                          ...draft.appearance,
+                          labelQuality: v as AppSettings['appearance']['labelQuality'],
+                        })
+                      }
+                    />
+                  </Field>
+                  <Field label="Auto-rotate 3D graph on load" hint="Orbits the camera when the graph opens.">
+                    <Toggle
+                      themeStyle={draft.appearance.themeStyle}
+                      ariaLabel="Auto-rotate 3D graph on load"
+                      checked={draft.appearance.autoRotateOnLoad}
+                      onChange={(v) =>
+                        patchNested('appearance', { ...draft.appearance, autoRotateOnLoad: v })
+                      }
+                    />
+                  </Field>
+                  <Field label="Auto-rotate speed">
+                    <RangeField
+                      label="speed"
+                      value={draft.appearance.autoRotateSpeed}
+                      onChange={(v) =>
+                        patchNested('appearance', { ...draft.appearance, autoRotateSpeed: v })
+                      }
+                      min={0.01}
+                      max={3}
+                      step={0.05}
+                      format={(v) => `${v.toFixed(2)}×`}
+                      disabled={isSaving}
+                      themeStyle={draft.appearance.themeStyle}
+                    />
+                  </Field>
+                  <Field label="Graph node color" hint="Base color for graph nodes.">
+                    <AccentColorControl
+                      value={draft.appearance.graphNodeColor}
+                      onChange={(graphNodeColor) =>
+                        patchNested('appearance', { ...draft.appearance, graphNodeColor })
+                      }
                     />
                   </Field>
                 </div>

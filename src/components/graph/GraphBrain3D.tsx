@@ -1,0 +1,1404 @@
+/**
+ * GraphBrain3D — Living Infinite-Capacity 3D Brain Particle Graph.
+ *
+ * Design lane: "restrained scientific instrument". The canvas is 100% HUD-free:
+ * only the procedural brain particle cloud, synaptic fiber pulses, the standard
+ * graph header controls, and the standard hover tooltip. Everything else
+ * (2D|3D mode lives in the container toolbar, Brain style/display live in
+ * Settings → Graph) stays outside the canvas.
+ */
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import * as THREE from 'three';
+import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { GraphNode, GraphLink, NoteFile } from '../../types';
+import type { GraphFocus } from '../../services/graphFocus';
+import { Network, Home, Orbit, X } from '../icons';
+import { mixHex, normalizeAccent } from '../../utils/accentColor';
+import { usePrefersReducedMotion } from '../../utils/usePrefersReducedMotion';
+import type { TraceGlow } from '../../services/traceGlow';
+import {
+  buildSynapticTracts,
+  generateBrainScaffold,
+  placeNotesInBrain,
+  type BrainNotePlacement,
+  type BrainScaffold,
+} from './brainGeometry';
+
+export type BrainDisplay = 'living' | 'nodes';
+
+export interface GraphBrain3DProps {
+  graphData: { nodes: GraphNode[]; links: GraphLink[] };
+  activeNote: NoteFile | null;
+  onSelectNoteByTitle: (title: string) => void;
+  toolbarExtra?: React.ReactNode;
+  /** Close the graph pane when the workspace is split. */
+  onClose?: () => void;
+  backgroundPattern?: 'grid' | 'mesh' | 'solid';
+  autoRotateOnLoad?: boolean;
+  autoRotateSpeed?: number;
+  labelQuality?: 'standard' | 'high';
+  nodeColor?: string;
+  themeStyle?: 'industrial' | 'gloss';
+  themeMode?: 'dark' | 'light';
+  /** Folder/topic spotlight currently previewed or pinned by the container. */
+  focus?: (GraphFocus & { pinned: boolean }) | null;
+  /** Id of the sticky hub, used to suppress hover after a second click. */
+  pinnedFocusId?: string | null;
+  onHoverFocus?: (id: string | null) => void;
+  onClearFocus?: () => void;
+  /** Dismisses the retrieval trace on an empty-canvas click. */
+  onClearTrace?: () => void;
+  /** Focus chip rendered above the canvas by the container. */
+  focusOverlay?: React.ReactNode;
+  /** Retrieval-trace layer rendered above the canvas by the container. */
+  traceOverlay?: React.ReactNode;
+  /** Trace glow applied to the real graph notes and fibers. */
+  traceGlow?: TraceGlow | null;
+  /** Receives a screen-space projector for trace block satellites. */
+  traceProjectorRef?: React.MutableRefObject<((id: string) => { x: number; y: number } | null) | null>;
+  /** Brain render mode: living particle neurons or explicit note-node spheres. */
+  brainDisplay?: BrainDisplay;
+}
+
+interface TooltipState {
+  x: number;
+  y: number;
+  title: string;
+  linksCount: number;
+  exists: boolean;
+}
+
+const HOME_POSITION = new THREE.Vector3(3.85, 1.05, 1.6);
+const HOME_TARGET = new THREE.Vector3(0, -0.18, 0);
+const REF_DISTANCE = HOME_POSITION.distanceTo(HOME_TARGET);
+const CAMERA_FOV = 42;
+const MAX_TRACTS = 1100;
+const TRACT_SEGMENTS = 14;
+const FRAME_SPHERE = new THREE.Sphere(new THREE.Vector3(0, -0.2, 0), 2.2);
+
+const _matrix = new THREE.Matrix4();
+const _color = new THREE.Color();
+
+function clamp(value: number, min: number, max: number): number {
+  return value < min ? min : value > max ? max : value;
+}
+
+function hexToRgb01(hex: string): { r: number; g: number; b: number } {
+  const clean = /^#[0-9a-f]{6}$/i.test(hex) ? hex : '#38BDF8';
+  return {
+    r: parseInt(clean.slice(1, 3), 16) / 255,
+    g: parseInt(clean.slice(3, 5), 16) / 255,
+    b: parseInt(clean.slice(5, 7), 16) / 255,
+  };
+}
+
+/**
+ * Custom ShaderMaterials below write raw sRGB values straight to the
+ * framebuffer (no Three color-space include), so hex colors are unpacked as
+ * sRGB components instead of Three's linear working-space conversion.
+ */
+function rawColor(hex: string): THREE.Color {
+  const { r, g, b } = hexToRgb01(hex);
+  return new THREE.Color().setRGB(r, g, b);
+}
+
+function clearGroup(group: THREE.Group): void {
+  for (let i = group.children.length - 1; i >= 0; i -= 1) {
+    const child = group.children[i];
+    group.remove(child);
+    const renderable = child as unknown as {
+      geometry?: { dispose?: () => void };
+      material?: { dispose?: () => void } | Array<{ dispose?: () => void }>;
+    };
+    renderable.geometry?.dispose?.();
+    const material = renderable.material;
+    if (Array.isArray(material)) material.forEach((entry) => entry.dispose?.());
+    else material?.dispose?.();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// GLSL — dormant cortical scaffold (soft gyri/sulci shaded particle shell)
+// ---------------------------------------------------------------------------
+
+const CORTEX_VERTEX = /* glsl */ `
+uniform float uTime;
+uniform float uPixelRatio;
+uniform float uSize;
+uniform float uRefDist;
+uniform float uDepthFloor;
+attribute vec3 aNormal;
+attribute float aFolding;
+varying float vShade;
+varying float vFolding;
+varying float vDepthFade;
+void main() {
+  vec4 mv = modelViewMatrix * vec4(position, 1.0);
+  float dist = max(0.6, -mv.z);
+  float breathe = 1.0 + 0.06 * sin(uTime * 0.55 + dot(position, vec3(1.7, 1.3, 1.9)));
+  gl_PointSize = clamp(uSize * uPixelRatio * breathe * (uRefDist / dist), 1.0, 16.0);
+  vec3 n = normalize(normalMatrix * aNormal);
+  vec3 viewDir = normalize(-mv.xyz);
+  float facing = dot(n, viewDir);
+  vShade = 0.46 + 0.54 * smoothstep(0.0, 0.85, abs(facing));
+  // Front-facing cortex dominates; the far hemisphere recedes so inner
+  // structures (cerebellum, brainstem) never bleed through as a flat overlay.
+  vDepthFade = mix(uDepthFloor, 1.0, smoothstep(-0.25, 0.45, facing));
+  vFolding = aFolding;
+  gl_Position = projectionMatrix * mv;
+}
+`;
+
+const CORTEX_FRAGMENT = /* glsl */ `
+uniform vec3 uColorDeep;
+uniform vec3 uColorCrest;
+uniform float uOpacity;
+varying float vShade;
+varying float vFolding;
+varying float vDepthFade;
+void main() {
+  vec2 c = gl_PointCoord - 0.5;
+  float d = length(c) * 2.0;
+  float disc = smoothstep(1.0, 0.28, d);
+  if (disc < 0.02) discard;
+  vec3 col = mix(uColorDeep, uColorCrest, smoothstep(0.15, 0.95, vFolding));
+  col *= vShade;
+  gl_FragColor = vec4(col, disc * uOpacity * vDepthFade);
+}
+`;
+
+// ---------------------------------------------------------------------------
+// GLSL — living note neurons (domain colors, breathing glow, halo, trace states)
+// ---------------------------------------------------------------------------
+
+const LIVING_VERTEX = /* glsl */ `
+uniform float uTime;
+uniform float uPixelRatio;
+uniform float uRefDist;
+uniform float uPointScale;
+uniform float uHoverIndex;
+attribute vec3 aColor;
+attribute float aSize;
+attribute float aPhase;
+attribute float aIndex;
+attribute vec4 aState;
+varying vec3 vColor;
+varying float vVisibility;
+varying float vGlow;
+varying float vPending;
+varying float vHalo;
+varying float vTwinkle;
+void main() {
+  vec4 mv = modelViewMatrix * vec4(position, 1.0);
+  float dist = max(0.5, -mv.z);
+  float hover = 1.0 - step(0.5, abs(aIndex - uHoverIndex));
+  float breathe = 0.9 + 0.1 * sin(uTime * 1.15 + aPhase);
+  float boost = aState.y + hover * 0.55;
+  float halo = max(aState.w, hover * 0.6);
+  float size = aSize * uPointScale * uPixelRatio * (uRefDist / dist) * (0.92 + 0.18 * breathe + boost * 0.42 + halo * 0.35);
+  gl_PointSize = clamp(size, 1.25, 96.0);
+  vColor = aColor;
+  vVisibility = aState.x;
+  vGlow = boost;
+  vPending = aState.z;
+  vHalo = halo;
+  vTwinkle = 0.78 + 0.22 * sin(uTime * 2.1 + aPhase * 1.7);
+  gl_Position = projectionMatrix * mv;
+}
+`;
+
+const LIVING_FRAGMENT = /* glsl */ `
+uniform float uTime;
+uniform float uOpacity;
+uniform vec3 uAccentLight;
+varying vec3 vColor;
+varying float vVisibility;
+varying float vGlow;
+varying float vPending;
+varying float vHalo;
+varying float vTwinkle;
+void main() {
+  vec2 c = (gl_PointCoord - 0.5) * 2.0;
+  float d = length(c);
+  if (d > 1.0) discard;
+  float core = smoothstep(0.62, 0.05, d);
+  float glow = pow(max(0.0, 1.0 - d), 2.0);
+  float ring = smoothstep(0.085, 0.0, abs(d - (0.66 + 0.03 * sin(uTime * 2.4)))) * step(0.02, vHalo);
+  vec3 hot = mix(uAccentLight, vec3(1.0), 0.25);
+  vec3 col = mix(vColor, hot, clamp(vGlow * 0.62, 0.0, 0.9));
+  col = mix(col, vec3(1.0, 0.74, 0.26), clamp(vPending, 0.0, 1.0) * 0.75);
+  col *= 0.86 + vGlow * 0.42 + vHalo * 0.2;
+  col += vec3(1.0) * pow(core, 3.0) * (0.25 + vGlow * 0.45);
+  float alpha = core * 0.92 + glow * (0.42 + vGlow * 0.4) * vTwinkle;
+  alpha += ring * vHalo * 0.5;
+  alpha *= vVisibility * uOpacity;
+  if (alpha < 0.008) discard;
+  gl_FragColor = vec4(col, clamp(alpha, 0.0, 1.0));
+}
+`;
+
+// ---------------------------------------------------------------------------
+// GLSL — white-matter fiber tracts + travelling synaptic packets
+// ---------------------------------------------------------------------------
+
+const TRACT_VERTEX = /* glsl */ `
+attribute float aProgress;
+attribute float aPhase;
+attribute float aIntensity;
+attribute vec3 aColor;
+varying float vProgress;
+varying float vPhase;
+varying float vIntensity;
+varying vec3 vColor;
+void main() {
+  vProgress = aProgress;
+  vPhase = aPhase;
+  vIntensity = aIntensity;
+  vColor = aColor;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}
+`;
+
+const TRACT_FRAGMENT = /* glsl */ `
+uniform float uTime;
+uniform float uSpeed;
+uniform float uBaseAlpha;
+uniform float uPulseBoost;
+uniform float uContrast;
+uniform float uOpacity;
+uniform float uFiberMix;
+uniform vec3 uFiberColor;
+varying float vProgress;
+varying float vPhase;
+varying float vIntensity;
+varying vec3 vColor;
+void main() {
+  float inten = pow(max(vIntensity, 0.001), uContrast);
+  float head = fract(uTime * uSpeed + vPhase);
+  float delta = vProgress - head;
+  delta -= floor(delta + 0.5);
+  float band = exp(-(delta * delta) / 0.005);
+  float trailDelta = delta + 0.12;
+  float trail = exp(-(trailDelta * trailDelta) / 0.012) * 0.3;
+  float pulse = (band + trail) * inten * uPulseBoost;
+  vec3 col = mix(vColor, uFiberColor, uFiberMix);
+  col = mix(col, vec3(1.0), clamp(band * inten * 0.55, 0.0, 0.6));
+  float alpha = (uBaseAlpha * inten + pulse) * uOpacity;
+  if (alpha < 0.004) discard;
+  gl_FragColor = vec4(col, clamp(alpha, 0.0, 1.0));
+}
+`;
+
+const PULSE_VERTEX = /* glsl */ `
+uniform float uTime;
+uniform float uPixelRatio;
+uniform float uRefDist;
+uniform float uPulseSize;
+uniform float uSpeed;
+attribute vec3 aControl;
+attribute vec3 aEnd;
+attribute float aPhase;
+attribute vec3 aColor;
+attribute float aIntensity;
+varying vec3 vColor;
+varying float vIntensity;
+void main() {
+  float t = fract(uTime * uSpeed + aPhase);
+  vec3 p = mix(mix(position, aControl, t), mix(aControl, aEnd, t), t);
+  vec4 mv = modelViewMatrix * vec4(p, 1.0);
+  float dist = max(0.5, -mv.z);
+  gl_PointSize = clamp(uPulseSize * uPixelRatio * (uRefDist / dist) * (0.7 + aIntensity * 0.65), 2.0, 30.0);
+  vColor = aColor;
+  vIntensity = aIntensity;
+  gl_Position = projectionMatrix * mv;
+}
+`;
+
+const PULSE_FRAGMENT = /* glsl */ `
+uniform float uOpacity;
+varying vec3 vColor;
+varying float vIntensity;
+void main() {
+  vec2 c = (gl_PointCoord - 0.5) * 2.0;
+  float d = length(c);
+  if (d > 1.0) discard;
+  float core = smoothstep(0.55, 0.0, d);
+  float halo = pow(max(0.0, 1.0 - d), 2.2);
+  vec3 col = mix(vColor, vec3(1.0), 0.55) + vec3(1.0) * core * 0.6;
+  float alpha = (core + halo * 0.55) * clamp(vIntensity, 0.0, 1.4) * uOpacity;
+  if (alpha < 0.006) discard;
+  gl_FragColor = vec4(col, clamp(alpha, 0.0, 1.0));
+}
+`;
+
+export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
+  graphData,
+  activeNote,
+  onSelectNoteByTitle,
+  toolbarExtra,
+  onClose,
+  autoRotateOnLoad = false,
+  autoRotateSpeed = 0.67,
+  nodeColor = '#38BDF8',
+  themeStyle = 'industrial',
+  themeMode = 'dark',
+  focus = null,
+  pinnedFocusId = null,
+  onHoverFocus,
+  onClearFocus,
+  onClearTrace,
+  focusOverlay,
+  traceOverlay,
+  traceGlow,
+  traceProjectorRef,
+  brainDisplay = 'living',
+}) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const sceneRef = useRef<THREE.Scene | null>(null);
+  const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
+  const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
+  const controlsRef = useRef<OrbitControls | null>(null);
+  const contentGroupRef = useRef<THREE.Group | null>(null);
+  const tractGroupRef = useRef<THREE.Group | null>(null);
+  const cortexMaterialRef = useRef<THREE.ShaderMaterial | null>(null);
+  const livingMaterialRef = useRef<THREE.ShaderMaterial | null>(null);
+  const tractMaterialRef = useRef<THREE.ShaderMaterial | null>(null);
+  const pulseMaterialRef = useRef<THREE.ShaderMaterial | null>(null);
+  const noteInstancesRef = useRef<THREE.InstancedMesh | null>(null);
+  const noteStateAttrRef = useRef<THREE.BufferAttribute | null>(null);
+  const instanceBaseColorsRef = useRef<Float32Array | null>(null);
+  const instanceBaseRadiiRef = useRef<Float32Array | null>(null);
+  const placementRef = useRef<BrainNotePlacement | null>(null);
+  const nodesByIndexRef = useRef<Array<GraphNode | undefined>>([]);
+  const stateArraysRef = useRef<{
+    vis: Float32Array;
+    glow: Float32Array;
+    pending: Float32Array;
+    halo: Float32Array;
+  } | null>(null);
+  const hoveredIndexRef = useRef(-1);
+  const suppressedHubRef = useRef<string | null>(null);
+  const resetAnimRef = useRef<{
+    start: number;
+    duration: number;
+    fromPos: THREE.Vector3;
+    fromTarget: THREE.Vector3;
+  } | null>(null);
+  const sizeRef = useRef({ width: 0, height: 0 });
+  const lastTooltipKeyRef = useRef('');
+  const shaderTimeRef = useRef(0);
+
+  const prefersReducedMotion = usePrefersReducedMotion();
+  const reduceMotionRef = useRef(prefersReducedMotion);
+  reduceMotionRef.current = prefersReducedMotion;
+
+  const [webglFailed, setWebglFailed] = useState(false);
+  const [autoRotate, setAutoRotate] = useState(autoRotateOnLoad && !prefersReducedMotion);
+  const [tooltip, setTooltip] = useState<TooltipState | null>(null);
+
+  const onSelectNoteByTitleRef = useRef(onSelectNoteByTitle);
+  onSelectNoteByTitleRef.current = onSelectNoteByTitle;
+  const onHoverFocusRef = useRef(onHoverFocus);
+  onHoverFocusRef.current = onHoverFocus;
+  const onClearFocusRef = useRef(onClearFocus);
+  onClearFocusRef.current = onClearFocus;
+  const onClearTraceRef = useRef(onClearTrace);
+  onClearTraceRef.current = onClearTrace;
+  const pinnedFocusIdRef = useRef(pinnedFocusId);
+  pinnedFocusIdRef.current = pinnedFocusId;
+  const brainDisplayRef = useRef(brainDisplay);
+  brainDisplayRef.current = brainDisplay;
+
+  const activeTitleLower = (activeNote?.title ?? '').toLowerCase();
+  const activeTitleRef = useRef(activeTitleLower);
+  activeTitleRef.current = activeTitleLower;
+
+  const isDark = themeMode === 'dark';
+  const isGlass = themeStyle === 'gloss';
+  const bgHex = isGlass
+    ? isDark
+      ? '#111318'
+      : '#eef0f3'
+    : isDark
+      ? '#0D0E12'
+      : '#EDEDF0';
+  const accent = normalizeAccent(nodeColor);
+  const accentLightHex = mixHex(accent, '#ffffff', 0.35);
+  const bgRgbRef = useRef({ r: 0, g: 0, b: 0 });
+  bgRgbRef.current = hexToRgb01(bgHex);
+  const accentLightRef = useRef({ r: 0, g: 0, b: 0 });
+  accentLightRef.current = hexToRgb01(accentLightHex);
+  const bgHexRef = useRef(bgHex);
+  bgHexRef.current = bgHex;
+
+  const scaffold = useMemo<BrainScaffold>(() => generateBrainScaffold(), []);
+  const placement = useMemo<BrainNotePlacement>(
+    () => placeNotesInBrain(graphData.nodes, graphData.links, { nodeColor: accent, scaffold }),
+    [graphData, accent, scaffold],
+  );
+
+  // Keep the placement ref fresh for callbacks that run outside effects.
+  placementRef.current = placement;
+
+  const projectVecRef = useRef(new THREE.Vector3());
+  const projectPlacementIndex = useCallback((index: number): { x: number; y: number } | null => {
+    const p = placementRef.current;
+    const camera = cameraRef.current;
+    if (!p || index < 0 || index >= p.count || !camera) return null;
+    const { width, height } = sizeRef.current;
+    if (width < 1 || height < 1) return null;
+    const v = projectVecRef.current
+      .set(p.positions[index * 3], p.positions[index * 3 + 1], p.positions[index * 3 + 2])
+      .project(camera);
+    if (!Number.isFinite(v.x) || !Number.isFinite(v.y)) return null;
+    return { x: (v.x + 1) * 0.5 * width, y: (1 - v.y) * 0.5 * height };
+  }, []);
+
+  const writeInstance = useCallback((index: number) => {
+    const mesh = noteInstancesRef.current;
+    const baseColors = instanceBaseColorsRef.current;
+    const radii = instanceBaseRadiiRef.current;
+    const positions = placementRef.current?.positions;
+    const states = stateArraysRef.current;
+    if (!mesh || !baseColors || !radii || !positions || !states || index < 0 || index >= mesh.count) {
+      return;
+    }
+    const vis = states.vis[index] ?? 1;
+    const hovered = hoveredIndexRef.current === index;
+    const glow = (states.glow[index] ?? 0) + (hovered ? 0.6 : 0);
+    const pending = Math.min(1, states.pending[index] ?? 0);
+    const radius =
+      radii[index] * (1 + glow * 0.4 + (hovered ? 0.35 : 0)) * (0.72 + 0.28 * vis);
+    _matrix.makeScale(radius, radius, radius);
+    _matrix.setPosition(positions[index * 3], positions[index * 3 + 1], positions[index * 3 + 2]);
+    mesh.setMatrixAt(index, _matrix);
+
+    const bg = bgRgbRef.current;
+    const acc = accentLightRef.current;
+    let r = baseColors[index * 3];
+    let g = baseColors[index * 3 + 1];
+    let b = baseColors[index * 3 + 2];
+    const mix = Math.min(1, glow * 0.6);
+    r += (acc.r - r) * mix;
+    g += (acc.g - g) * mix;
+    b += (acc.b - b) * mix;
+    const pv = pending * 0.75;
+    r += (1 - r) * pv;
+    g += (0.74 - g) * pv;
+    b += (0.26 - b) * pv;
+    const bright = 0.92 + glow * 0.32;
+    r = Math.min(1, r * bright);
+    g = Math.min(1, g * bright);
+    b = Math.min(1, b * bright);
+    const fade = 1 - vis;
+    r += (bg.r - r) * fade;
+    g += (bg.g - g) * fade;
+    b += (bg.b - b) * fade;
+    // Built-in materials expect linear working-space instance colors; declare
+    // these sRGB components so spheres match the domain tints on the canvas.
+    _color.setRGB(r, g, b, THREE.SRGBColorSpace);
+    mesh.setColorAt(index, _color);
+  }, []);
+
+  const applyInstanceAt = useCallback(
+    (index: number) => {
+      const mesh = noteInstancesRef.current;
+      if (!mesh || index < 0 || index >= mesh.count) return;
+      writeInstance(index);
+      mesh.instanceMatrix.needsUpdate = true;
+      if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+    },
+    [writeInstance],
+  );
+
+  // ── Engine lifecycle (renderer, camera, controls, pointer picking, RAF) ────
+  useEffect(() => {
+    const host = hostRef.current;
+    const container = containerRef.current;
+    if (!host || !container) return;
+
+    let renderer: THREE.WebGLRenderer;
+    try {
+      renderer = new THREE.WebGLRenderer({
+        antialias: true,
+        alpha: true,
+        powerPreference: 'high-performance',
+      });
+    } catch {
+      // Headless / WebGL-unavailable environments get the clean empty fallback.
+      setWebglFailed(true);
+      return;
+    }
+
+    const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+    renderer.setPixelRatio(pixelRatio);
+    renderer.setClearColor(bgHexRef.current, 1);
+    const canvas = renderer.domElement;
+    canvas.style.width = '100%';
+    canvas.style.height = '100%';
+    canvas.style.display = 'block';
+    canvas.style.touchAction = 'none';
+    canvas.style.cursor = 'grab';
+    canvas.setAttribute('aria-hidden', 'true');
+    host.appendChild(canvas);
+
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(CAMERA_FOV, 1, 0.05, 100);
+    camera.position.copy(HOME_POSITION);
+    camera.lookAt(HOME_TARGET);
+
+    const controls = new OrbitControls(camera, canvas);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.08;
+    controls.rotateSpeed = 0.62;
+    controls.zoomSpeed = 0.85;
+    controls.panSpeed = 0.7;
+    controls.minDistance = 1.6;
+    controls.maxDistance = 9.5;
+    controls.target.copy(HOME_TARGET);
+    controls.update();
+
+    const contentGroup = new THREE.Group();
+    const tractGroup = new THREE.Group();
+    scene.add(tractGroup);
+    scene.add(contentGroup);
+
+    sceneRef.current = scene;
+    cameraRef.current = camera;
+    rendererRef.current = renderer;
+    controlsRef.current = controls;
+    contentGroupRef.current = contentGroup;
+    tractGroupRef.current = tractGroup;
+
+    const applySize = (width: number, height: number) => {
+      const w = Math.max(1, Math.round(width));
+      const h = Math.max(1, Math.round(height));
+      renderer.setSize(w, h, false);
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+      sizeRef.current = { width: w, height: h };
+    };
+    const initialRect = container.getBoundingClientRect();
+    applySize(
+      initialRect.width || container.clientWidth || 800,
+      initialRect.height || container.clientHeight || 600,
+    );
+    const resizeObserver = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (!entry) return;
+      const { width, height } = entry.contentRect;
+      if (width > 0 && height > 0) applySize(width, height);
+    });
+    resizeObserver.observe(container);
+
+    const pickVec = new THREE.Vector3();
+    const pickAt = (clientX: number, clientY: number): number => {
+      const p = placementRef.current;
+      const cam = cameraRef.current;
+      if (!p || p.count === 0 || !cam) return -1;
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width < 1 || rect.height < 1) return -1;
+      const px = clientX - rect.left;
+      const py = clientY - rect.top;
+      if (px < 0 || py < 0 || px > rect.width || py > rect.height) return -1;
+      const positions = p.positions;
+      const sizes = p.sizes;
+      const count = p.count;
+      const display = brainDisplayRef.current;
+      let best = -1;
+      let bestD2 = Infinity;
+      for (let i = 0; i < count; i += 1) {
+        const ix = i * 3;
+        pickVec.set(positions[ix], positions[ix + 1], positions[ix + 2]).project(cam);
+        if (pickVec.z < -1 || pickVec.z > 1) continue;
+        const sx = (pickVec.x + 1) * 0.5 * rect.width;
+        const dx = sx - px;
+        if (dx > 28 || dx < -28) continue;
+        const sy = (1 - pickVec.y) * 0.5 * rect.height;
+        const dy = sy - py;
+        if (dy > 28 || dy < -28) continue;
+        const d2 = dx * dx + dy * dy;
+        const hit = Math.min(22, (display === 'nodes' ? 4 : 5) + sizes[i] * 0.55);
+        if (d2 <= hit * hit && d2 < bestD2) {
+          bestD2 = d2;
+          best = i;
+        }
+      }
+      return best;
+    };
+
+    const setHoveredIndex = (index: number) => {
+      const prev = hoveredIndexRef.current;
+      if (prev === index) return;
+      hoveredIndexRef.current = index;
+      if (livingMaterialRef.current) {
+        livingMaterialRef.current.uniforms.uHoverIndex.value = index;
+      }
+      if (noteInstancesRef.current) {
+        applyInstanceAt(prev);
+        applyInstanceAt(index);
+      }
+      const prevNode = prev >= 0 ? nodesByIndexRef.current[prev] : undefined;
+      const nextNode = index >= 0 ? nodesByIndexRef.current[index] : undefined;
+      if (
+        prevNode &&
+        (prevNode.kind === 'folder' || prevNode.kind === 'topic') &&
+        prevNode.id !== nextNode?.id &&
+        suppressedHubRef.current === prevNode.id
+      ) {
+        suppressedHubRef.current = null;
+      }
+      if (nextNode && (nextNode.kind === 'folder' || nextNode.kind === 'topic')) {
+        if (suppressedHubRef.current !== nextNode.id) onHoverFocusRef.current?.(nextNode.id);
+      } else {
+        onHoverFocusRef.current?.(null);
+      }
+      if (index < 0) {
+        lastTooltipKeyRef.current = '';
+        setTooltip(null);
+      }
+      canvas.style.cursor = index >= 0 ? 'pointer' : 'grab';
+    };
+
+    let pointerInside = false;
+    let pointerDirty = false;
+    let pointerX = 0;
+    let pointerY = 0;
+    let downX = 0;
+    let downY = 0;
+    let downButton = -1;
+
+    const onPointerMove = (event: PointerEvent) => {
+      pointerInside = true;
+      pointerX = event.clientX;
+      pointerY = event.clientY;
+      pointerDirty = true;
+    };
+    const onPointerLeave = () => {
+      pointerInside = false;
+      pointerDirty = false;
+      setHoveredIndex(-1);
+      onHoverFocusRef.current?.(null);
+      suppressedHubRef.current = null;
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      if (event.button !== 0) return;
+      downX = event.clientX;
+      downY = event.clientY;
+      downButton = 0;
+    };
+    const onPointerUp = (event: PointerEvent) => {
+      if (downButton !== 0) return;
+      downButton = -1;
+      if (event.button !== 0) return;
+      const moved = Math.hypot(event.clientX - downX, event.clientY - downY);
+      if (moved > 6) return;
+      const index = pickAt(event.clientX, event.clientY);
+      setHoveredIndex(index);
+      const node = index >= 0 ? nodesByIndexRef.current[index] : undefined;
+      if (node) {
+        const isHub = node.kind === 'folder' || node.kind === 'topic';
+        if (isHub && pinnedFocusIdRef.current === node.id) {
+          suppressedHubRef.current = node.id;
+          onHoverFocusRef.current?.(null);
+        } else if (isHub) {
+          suppressedHubRef.current = null;
+        }
+        onSelectNoteByTitleRef.current(node.id);
+      } else {
+        onClearFocusRef.current?.();
+        onClearTraceRef.current?.();
+      }
+    };
+    const onPointerCancel = () => {
+      downButton = -1;
+    };
+    const onContextMenu = (event: Event) => {
+      event.preventDefault();
+    };
+
+    canvas.addEventListener('pointermove', onPointerMove);
+    canvas.addEventListener('pointerleave', onPointerLeave);
+    canvas.addEventListener('pointerdown', onPointerDown);
+    canvas.addEventListener('pointerup', onPointerUp);
+    canvas.addEventListener('pointercancel', onPointerCancel);
+    canvas.addEventListener('contextmenu', onContextMenu);
+
+    let raf = 0;
+    let lastFrame = performance.now();
+    let lastTooltipAt = 0;
+    const tick = (now: number) => {
+      raf = requestAnimationFrame(tick);
+      const dt = Math.min(0.05, Math.max(0, (now - lastFrame) / 1000));
+      lastFrame = now;
+      if (!reduceMotionRef.current) shaderTimeRef.current += dt;
+      const time = shaderTimeRef.current;
+      const cortexMat = cortexMaterialRef.current;
+      if (cortexMat) cortexMat.uniforms.uTime.value = time;
+      const livingMat = livingMaterialRef.current;
+      if (livingMat) livingMat.uniforms.uTime.value = time;
+      const tractMat = tractMaterialRef.current;
+      if (tractMat) tractMat.uniforms.uTime.value = time;
+      const pulseMat = pulseMaterialRef.current;
+      if (pulseMat) pulseMat.uniforms.uTime.value = time;
+
+      const resetAnim = resetAnimRef.current;
+      if (resetAnim) {
+        const progress =
+          resetAnim.duration <= 0 ? 1 : clamp((now - resetAnim.start) / resetAnim.duration, 0, 1);
+        const eased =
+          progress < 0.5
+            ? 4 * progress * progress * progress
+            : 1 - Math.pow(-2 * progress + 2, 3) / 2;
+        camera.position.lerpVectors(resetAnim.fromPos, HOME_POSITION, eased);
+        controls.target.lerpVectors(resetAnim.fromTarget, HOME_TARGET, eased);
+        if (progress >= 1) resetAnimRef.current = null;
+      }
+      controls.update();
+      camera.updateMatrixWorld();
+      camera.matrixWorldInverse.copy(camera.matrixWorld).invert();
+
+      if (pointerInside) {
+        if (pointerDirty) {
+          pointerDirty = false;
+          setHoveredIndex(pickAt(pointerX, pointerY));
+        }
+        const hovered = hoveredIndexRef.current;
+        if (hovered >= 0 && now - lastTooltipAt > 70) {
+          lastTooltipAt = now;
+          const node = nodesByIndexRef.current[hovered];
+          const screen = projectPlacementIndex(hovered);
+          if (node && screen) {
+            const next: TooltipState = {
+              x: screen.x,
+              y: screen.y,
+              title: node.title ?? node.id,
+              linksCount: node.linksCount ?? 0,
+              exists: node.exists !== false,
+            };
+            const key = `${Math.round(next.x)}:${Math.round(next.y)}:${next.title}:${next.linksCount}:${next.exists}`;
+            if (key !== lastTooltipKeyRef.current) {
+              lastTooltipKeyRef.current = key;
+              setTooltip(next);
+            }
+          }
+        }
+      }
+
+      renderer.render(scene, camera);
+    };
+    raf = requestAnimationFrame(tick);
+
+    return () => {
+      cancelAnimationFrame(raf);
+      resizeObserver.disconnect();
+      canvas.removeEventListener('pointermove', onPointerMove);
+      canvas.removeEventListener('pointerleave', onPointerLeave);
+      canvas.removeEventListener('pointerdown', onPointerDown);
+      canvas.removeEventListener('pointerup', onPointerUp);
+      canvas.removeEventListener('pointercancel', onPointerCancel);
+      canvas.removeEventListener('contextmenu', onContextMenu);
+      controls.dispose();
+      if (canvas.parentElement === host) host.removeChild(canvas);
+      sceneRef.current = null;
+      cameraRef.current = null;
+      rendererRef.current = null;
+      controlsRef.current = null;
+      contentGroupRef.current = null;
+      tractGroupRef.current = null;
+      resetAnimRef.current = null;
+      hoveredIndexRef.current = -1;
+      renderer.dispose();
+    };
+  }, [applyInstanceAt, projectPlacementIndex]);
+
+  // ── Content build: dormant cortex + living neurons / instanced note spheres ─
+  useEffect(() => {
+    const nodesByIndex: Array<GraphNode | undefined> = new Array(placement.count);
+    for (const node of graphData.nodes) {
+      const index = placement.indexById.get(node.id);
+      if (index !== undefined) nodesByIndex[index] = node;
+    }
+    nodesByIndexRef.current = nodesByIndex;
+    placementRef.current = placement;
+    hoveredIndexRef.current = -1;
+    lastTooltipKeyRef.current = '';
+    setTooltip(null);
+
+    const group = contentGroupRef.current;
+    if (!group || webglFailed) return;
+    clearGroup(group);
+    cortexMaterialRef.current = null;
+    livingMaterialRef.current = null;
+    noteInstancesRef.current = null;
+    noteStateAttrRef.current = null;
+    instanceBaseColorsRef.current = null;
+    instanceBaseRadiiRef.current = null;
+
+    const dark = themeMode === 'dark';
+    const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+
+    // Dormant cortical scaffold (shared by both display modes).
+    const cortexGeo = new THREE.BufferGeometry();
+    cortexGeo.setAttribute('position', new THREE.BufferAttribute(scaffold.positions, 3));
+    cortexGeo.setAttribute('aNormal', new THREE.BufferAttribute(scaffold.normals, 3));
+    cortexGeo.setAttribute('aFolding', new THREE.BufferAttribute(scaffold.folding, 1));
+    cortexGeo.boundingSphere = FRAME_SPHERE;
+    const cortexMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: { value: shaderTimeRef.current },
+        uPixelRatio: { value: pixelRatio },
+        uSize: {
+          value:
+            brainDisplay === 'living'
+              ? dark
+                ? 6.1
+                : 6.2
+              : dark
+                ? 4.8
+                : 4.9,
+        },
+        uRefDist: { value: REF_DISTANCE },
+        uDepthFloor: { value: dark ? 0.28 : 0.8 },
+        uOpacity: { value: 1 },
+        uColorDeep: { value: rawColor(dark ? '#4a566d' : '#52627a') },
+        uColorCrest: { value: rawColor(dark ? '#aebbd0' : '#8798ae') },
+      },
+      vertexShader: CORTEX_VERTEX,
+      fragmentShader: CORTEX_FRAGMENT,
+      transparent: true,
+      depthWrite: true,
+      depthTest: true,
+      blending: THREE.NormalBlending,
+    });
+    cortexMat.toneMapped = false;
+    const cortexPoints = new THREE.Points(cortexGeo, cortexMat);
+    cortexPoints.frustumCulled = false;
+    cortexPoints.renderOrder = 0;
+    group.add(cortexPoints);
+    cortexMaterialRef.current = cortexMat;
+
+    if (brainDisplay === 'living' && placement.count > 0) {
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(placement.positions, 3));
+      geo.setAttribute('aColor', new THREE.BufferAttribute(placement.colors, 3));
+      geo.setAttribute('aSize', new THREE.BufferAttribute(placement.sizes, 1));
+      geo.setAttribute('aPhase', new THREE.BufferAttribute(placement.phases, 1));
+      const indices = new Float32Array(placement.count);
+      for (let i = 0; i < placement.count; i += 1) indices[i] = i;
+      geo.setAttribute('aIndex', new THREE.BufferAttribute(indices, 1));
+      const stateArray = new Float32Array(placement.count * 4);
+      const stateAttr = new THREE.BufferAttribute(stateArray, 4);
+      stateAttr.setUsage(THREE.DynamicDrawUsage);
+      geo.setAttribute('aState', stateAttr);
+      geo.boundingSphere = FRAME_SPHERE;
+
+      const mat = new THREE.ShaderMaterial({
+        uniforms: {
+          uTime: { value: shaderTimeRef.current },
+          uPixelRatio: { value: pixelRatio },
+          uRefDist: { value: REF_DISTANCE },
+          uPointScale: { value: 1 },
+          uHoverIndex: { value: -1 },
+          uAccentLight: { value: rawColor(accentLightHex) },
+          uOpacity: { value: dark ? 1 : 0.95 },
+        },
+        vertexShader: LIVING_VERTEX,
+        fragmentShader: LIVING_FRAGMENT,
+        transparent: true,
+        depthWrite: false,
+        depthTest: true,
+        blending: dark ? THREE.AdditiveBlending : THREE.NormalBlending,
+      });
+      mat.toneMapped = false;
+      const points = new THREE.Points(geo, mat);
+      points.frustumCulled = false;
+      points.renderOrder = 2;
+      group.add(points);
+      livingMaterialRef.current = mat;
+      noteStateAttrRef.current = stateAttr;
+    }
+
+    if (brainDisplay === 'nodes' && placement.count > 0) {
+      const sphereGeo = new THREE.SphereGeometry(1, 16, 16);
+      const mat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+      mat.toneMapped = false;
+      const mesh = new THREE.InstancedMesh(sphereGeo, mat, placement.count);
+      mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      const colorArray = new Float32Array(placement.count * 3);
+      const colorAttr = new THREE.InstancedBufferAttribute(colorArray, 3);
+      colorAttr.setUsage(THREE.DynamicDrawUsage);
+      mesh.instanceColor = colorAttr;
+      mesh.frustumCulled = false;
+      mesh.renderOrder = 2;
+      group.add(mesh);
+      noteInstancesRef.current = mesh;
+      instanceBaseColorsRef.current = new Float32Array(placement.colors);
+      const radii = new Float32Array(placement.count);
+      for (let i = 0; i < placement.count; i += 1) {
+        radii[i] = Math.max(0.0035, placement.sizes[i] * 0.0022);
+      }
+      instanceBaseRadiiRef.current = radii;
+    }
+
+    return () => {
+      clearGroup(group);
+      cortexMaterialRef.current = null;
+      livingMaterialRef.current = null;
+      noteInstancesRef.current = null;
+      noteStateAttrRef.current = null;
+      instanceBaseColorsRef.current = null;
+      instanceBaseRadiiRef.current = null;
+    };
+  }, [
+    placement,
+    scaffold,
+    graphData,
+    brainDisplay,
+    themeMode,
+    themeStyle,
+    accentLightHex,
+    webglFailed,
+  ]);
+
+  // ── White-matter fiber tracts (rebuilt when priority/trace links change) ───
+  useEffect(() => {
+    const group = tractGroupRef.current;
+    if (!group || webglFailed) return;
+    clearGroup(group);
+    tractMaterialRef.current = null;
+    pulseMaterialRef.current = null;
+    if (placement.count < 2 || graphData.links.length === 0) return;
+
+    const priorityIds = new Set<string>();
+    if (focus) for (const id of focus.ids) priorityIds.add(id);
+    if (traceGlow) {
+      for (const [id, state] of traceGlow.nodes) {
+        if (!state.pruned) priorityIds.add(id);
+      }
+    }
+    let activeId: string | null = null;
+    if (activeTitleLower) {
+      for (const node of graphData.nodes) {
+        if (
+          (node.title ?? node.id).toLowerCase() === activeTitleLower ||
+          node.id.toLowerCase() === activeTitleLower
+        ) {
+          activeId = node.id;
+          break;
+        }
+      }
+    }
+
+    const tracts = buildSynapticTracts(placement, graphData.links, {
+      maxTracts: MAX_TRACTS,
+      segments: TRACT_SEGMENTS,
+      priorityIds,
+      activeId,
+    });
+    if (tracts.tractCount === 0) return;
+
+    const dark = themeMode === 'dark';
+    const living = brainDisplay === 'living';
+    const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+
+    const lineGeo = new THREE.BufferGeometry();
+    lineGeo.setAttribute('position', new THREE.BufferAttribute(tracts.positions, 3));
+    lineGeo.setAttribute('aProgress', new THREE.BufferAttribute(tracts.progresses, 1));
+    lineGeo.setAttribute('aPhase', new THREE.BufferAttribute(tracts.phases, 1));
+    lineGeo.setAttribute('aIntensity', new THREE.BufferAttribute(tracts.intensities, 1));
+    lineGeo.setAttribute('aColor', new THREE.BufferAttribute(tracts.colors, 3));
+    lineGeo.boundingSphere = FRAME_SPHERE;
+    const lineMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: { value: shaderTimeRef.current },
+        uSpeed: { value: 0.14 },
+        uBaseAlpha: { value: living ? (dark ? 0.075 : 0.1) : dark ? 0.34 : 0.32 },
+        uPulseBoost: { value: living ? 0.9 : 0 },
+        uContrast: { value: 1 },
+        uOpacity: { value: 1 },
+        uFiberMix: { value: living ? (dark ? 0.42 : 0.5) : 0.86 },
+        uFiberColor: {
+          value: rawColor(
+            living ? (dark ? '#cbd5e1' : '#64748b') : dark ? '#e2e8f0' : '#475569',
+          ),
+        },
+      },
+      vertexShader: TRACT_VERTEX,
+      fragmentShader: TRACT_FRAGMENT,
+      transparent: true,
+      depthWrite: false,
+      depthTest: true,
+      blending: living && dark ? THREE.AdditiveBlending : THREE.NormalBlending,
+    });
+    lineMat.toneMapped = false;
+    const lines = new THREE.LineSegments(lineGeo, lineMat);
+    lines.frustumCulled = false;
+    lines.renderOrder = 1;
+    group.add(lines);
+    tractMaterialRef.current = lineMat;
+
+    if (living && tracts.pulseCount > 0) {
+      const pulseGeo = new THREE.BufferGeometry();
+      pulseGeo.setAttribute('position', new THREE.BufferAttribute(tracts.pulseStarts, 3));
+      pulseGeo.setAttribute('aControl', new THREE.BufferAttribute(tracts.pulseControls, 3));
+      pulseGeo.setAttribute('aEnd', new THREE.BufferAttribute(tracts.pulseEnds, 3));
+      pulseGeo.setAttribute('aPhase', new THREE.BufferAttribute(tracts.pulsePhases, 1));
+      pulseGeo.setAttribute('aColor', new THREE.BufferAttribute(tracts.pulseColors, 3));
+      pulseGeo.setAttribute('aIntensity', new THREE.BufferAttribute(tracts.pulseIntensities, 1));
+      pulseGeo.boundingSphere = FRAME_SPHERE;
+      const pulseMat = new THREE.ShaderMaterial({
+        uniforms: {
+          uTime: { value: shaderTimeRef.current },
+          uPixelRatio: { value: pixelRatio },
+          uRefDist: { value: REF_DISTANCE },
+          uPulseSize: { value: 7.6 },
+          uSpeed: { value: 0.14 },
+          uOpacity: { value: dark ? 0.95 : 0.8 },
+        },
+        vertexShader: PULSE_VERTEX,
+        fragmentShader: PULSE_FRAGMENT,
+        transparent: true,
+        depthWrite: false,
+        depthTest: true,
+        blending: dark ? THREE.AdditiveBlending : THREE.NormalBlending,
+      });
+      pulseMat.toneMapped = false;
+      const pulses = new THREE.Points(pulseGeo, pulseMat);
+      pulses.frustumCulled = false;
+      pulses.renderOrder = 3;
+      group.add(pulses);
+      pulseMaterialRef.current = pulseMat;
+    }
+
+    return () => {
+      clearGroup(group);
+      tractMaterialRef.current = null;
+      pulseMaterialRef.current = null;
+    };
+  }, [
+    placement,
+    graphData,
+    brainDisplay,
+    themeMode,
+    themeStyle,
+    accentLightHex,
+    traceGlow,
+    focus,
+    activeTitleLower,
+    webglFailed,
+  ]);
+
+  // ── Highlight / focus / traceGlow state (uniform + attribute updates) ─────
+  useEffect(() => {
+    const p = placementRef.current;
+    if (!p) return;
+    const count = p.count;
+    const nodeByIndex = nodesByIndexRef.current;
+    const vis = new Float32Array(count);
+    vis.fill(1);
+    const glow = new Float32Array(count);
+    const pending = new Float32Array(count);
+    const halo = new Float32Array(count);
+
+    for (let i = 0; i < count; i += 1) {
+      const node = nodeByIndex[i];
+      if (node && (node.kind === 'folder' || node.kind === 'topic')) halo[i] = 0.26;
+    }
+
+    const activeLower = activeTitleRef.current;
+    let activeIndex = -1;
+    if (activeLower) {
+      for (let i = 0; i < count; i += 1) {
+        const node = nodeByIndex[i];
+        if (!node) continue;
+        if (
+          (node.title ?? node.id).toLowerCase() === activeLower ||
+          node.id.toLowerCase() === activeLower
+        ) {
+          activeIndex = i;
+          break;
+        }
+      }
+    }
+    if (activeIndex >= 0) {
+      glow[activeIndex] += 0.55;
+      halo[activeIndex] = Math.max(halo[activeIndex], 0.45);
+    }
+
+    let dimmed = false;
+    if (focus) {
+      dimmed = true;
+      for (let i = 0; i < count; i += 1) {
+        const node = nodeByIndex[i];
+        if (!node) continue;
+        if (focus.ids.has(node.id)) {
+          const isHub = node.id === focus.hubId;
+          glow[i] += isHub ? 0.75 : 0.26;
+          halo[i] = Math.max(halo[i], isHub ? 1.0 : 0.3);
+        } else {
+          vis[i] *= 0.2;
+        }
+      }
+    }
+
+    if (traceGlow) {
+      dimmed = true;
+      for (let i = 0; i < count; i += 1) {
+        const node = nodeByIndex[i];
+        if (!node) continue;
+        const state = traceGlow.nodes.get(node.id);
+        if (!state) {
+          vis[i] = Math.min(vis[i], 0.12);
+          glow[i] = 0;
+          pending[i] = 0;
+          halo[i] = 0;
+          continue;
+        }
+        const score = Math.max(0, Math.min(1, state.score ?? 0));
+        if (state.pruned) {
+          vis[i] = 0.22;
+          glow[i] = 0.04;
+          pending[i] = 0;
+          halo[i] = 0;
+          continue;
+        }
+        vis[i] = 1;
+        if (state.pending) {
+          pending[i] = 1;
+          glow[i] = 0.45 + score * 0.25;
+          halo[i] = Math.max(halo[i], 0.25);
+        } else if (state.origin) {
+          glow[i] = 1.15 + score * 0.35;
+          halo[i] = 1.0;
+        } else if (state.firing) {
+          glow[i] = 0.85 + score * 0.35;
+          halo[i] = Math.max(halo[i], 0.6);
+        } else if (state.selected) {
+          glow[i] = 0.8 + score * 0.3;
+          halo[i] = Math.max(halo[i], 0.45);
+        } else {
+          glow[i] = 0.5 + score * 0.3;
+          halo[i] = Math.max(halo[i], 0.25);
+        }
+      }
+    }
+    stateArraysRef.current = { vis, glow, pending, halo };
+
+    const stateAttr = noteStateAttrRef.current;
+    if (stateAttr) {
+      const array = stateAttr.array as Float32Array;
+      if (array.length >= count * 4) {
+        for (let i = 0; i < count; i += 1) {
+          const offset = i * 4;
+          array[offset] = vis[i];
+          array[offset + 1] = glow[i];
+          array[offset + 2] = pending[i];
+          array[offset + 3] = halo[i];
+        }
+        stateAttr.needsUpdate = true;
+      }
+    }
+
+    const dark = themeMode === 'dark';
+    const livingMat = livingMaterialRef.current;
+    if (livingMat) {
+      livingMat.uniforms.uAccentLight.value.set(accentLightHex);
+      livingMat.uniforms.uOpacity.value = dark ? 1 : 0.95;
+      livingMat.uniforms.uHoverIndex.value = hoveredIndexRef.current;
+    }
+
+    const cortexMat = cortexMaterialRef.current;
+    if (cortexMat) {
+      const base = brainDisplay === 'living' ? (dark ? 0.95 : 0.98) : dark ? 0.46 : 0.42;
+      const factor = traceGlow ? 0.34 : focus ? 0.58 : 1;
+      cortexMat.uniforms.uOpacity.value = base * factor;
+    }
+
+    const tractMat = tractMaterialRef.current;
+    if (tractMat) {
+      tractMat.uniforms.uContrast.value = dimmed ? 2.4 : 1;
+      tractMat.uniforms.uPulseBoost.value = brainDisplay === 'living' ? (dimmed ? 1.25 : 0.9) : 0;
+    }
+    const pulseMat = pulseMaterialRef.current;
+    if (pulseMat) {
+      pulseMat.uniforms.uOpacity.value = dimmed ? (dark ? 1 : 0.95) : dark ? 0.9 : 0.7;
+    }
+
+    const mesh = noteInstancesRef.current;
+    if (mesh) {
+      for (let i = 0; i < mesh.count; i += 1) writeInstance(i);
+      mesh.instanceMatrix.needsUpdate = true;
+      if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+    }
+  }, [
+    placement,
+    brainDisplay,
+    themeMode,
+    themeStyle,
+    activeTitleLower,
+    focus,
+    traceGlow,
+    accentLightHex,
+    webglFailed,
+    writeInstance,
+  ]);
+
+  // ── Trace satellite projector (canvas-relative screen coordinates) ────────
+  useEffect(() => {
+    if (!traceProjectorRef) return;
+    const project = (id: string): { x: number; y: number } | null => {
+      const p = placementRef.current;
+      if (!p) return null;
+      let index = p.indexById.get(id);
+      if (index === undefined) {
+        const lower = String(id ?? '').toLowerCase();
+        for (let i = 0; i < p.count; i += 1) {
+          const node = nodesByIndexRef.current[i];
+          if (
+            node &&
+            ((node.title ?? node.id).toLowerCase() === lower || node.id.toLowerCase() === lower)
+          ) {
+            index = i;
+            break;
+          }
+        }
+      }
+      if (index === undefined) return null;
+      return projectPlacementIndex(index);
+    };
+    traceProjectorRef.current = project;
+    return () => {
+      if (traceProjectorRef.current === project) traceProjectorRef.current = null;
+    };
+  }, [traceProjectorRef, placement, projectPlacementIndex]);
+
+  // ── Theme clear color / auto-rotate controls ──────────────────────────────
+  useEffect(() => {
+    const renderer = rendererRef.current;
+    if (!renderer) return;
+    renderer.setClearColor(bgHex, 1);
+  }, [bgHex, webglFailed]);
+
+  useEffect(() => {
+    setAutoRotate(autoRotateOnLoad && !prefersReducedMotion);
+  }, [autoRotateOnLoad, prefersReducedMotion]);
+
+  useEffect(() => {
+    const controls = controlsRef.current;
+    if (!controls) return;
+    controls.autoRotate = autoRotate && !prefersReducedMotion;
+    controls.autoRotateSpeed = autoRotateSpeed;
+  }, [autoRotate, autoRotateSpeed, prefersReducedMotion, webglFailed]);
+
+  const handleResetCamera = useCallback(() => {
+    const camera = cameraRef.current;
+    const controls = controlsRef.current;
+    if (!camera || !controls) return;
+    if (reduceMotionRef.current) {
+      resetAnimRef.current = null;
+      camera.position.copy(HOME_POSITION);
+      controls.target.copy(HOME_TARGET);
+      controls.update();
+      return;
+    }
+    resetAnimRef.current = {
+      start: performance.now(),
+      duration: 600,
+      fromPos: camera.position.clone(),
+      fromTarget: controls.target.clone(),
+    };
+  }, []);
+
+  return (
+    <div
+      data-region="graph"
+      className="flex-1 bg-neutral-950/20 border-r border-slate-900/60 flex flex-col h-full relative select-none overflow-hidden"
+    >
+      <div className="graph-header px-6 py-3.5 border-b border-slate-900/60 bg-slate-950/20 shrink-0">
+        <div className="graph-header-title flex items-center gap-2">
+          <Network className="w-4 h-4 text-brand-400 shrink-0" aria-hidden="true" />
+          <h2 className="ui-heading text-sm font-semibold text-slate-100">Knowledge Network</h2>
+        </div>
+        <div className="graph-header-controls text-xs text-slate-500 font-medium flex items-center gap-2">
+          {toolbarExtra}
+          <span className="graph-hint">Drag to rotate • Scroll to zoom • Right-drag to pan</span>
+          <button
+            type="button"
+            onClick={() => setAutoRotate((value) => !value)}
+            title="Slowly rotate the camera around the graph"
+            aria-label="Auto-rotate camera"
+            aria-pressed={autoRotate}
+            className={`graph-icon-btn p-1.5 rounded-md border transition-colors flex items-center gap-1 ${
+              autoRotate
+                ? 'bg-brand-500/20 border-brand-500/50 text-brand-400'
+                : 'bg-slate-900/60 border-slate-800/80 text-slate-400 hover:text-brand-400 hover:border-brand-500/50'
+            }`}
+          >
+            <Orbit className="w-3.5 h-3.5" filled={autoRotate} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            onClick={handleResetCamera}
+            title="Reset camera to fit all nodes in view"
+            aria-label="Reset camera"
+            className="graph-icon-btn p-1.5 rounded-md bg-slate-900/60 border border-slate-800/80 text-slate-400 hover:text-brand-400 hover:border-brand-500/50 transition-colors flex items-center gap-1"
+          >
+            <Home className="w-3.5 h-3.5" aria-hidden="true" />
+          </button>
+          {onClose && (
+            <button
+              type="button"
+              onClick={onClose}
+              title="Close graph pane"
+              aria-label="Close graph pane"
+              className="graph-icon-btn graph-pane-close p-1.5 rounded-md bg-slate-900/60 border border-slate-800/80 text-slate-400 hover:text-brand-400 hover:border-brand-500/50 transition-colors flex items-center gap-1"
+            >
+              <X className="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
+          )}
+        </div>
+      </div>
+      <div
+        ref={containerRef}
+        data-brain-graph
+        data-brain-display={brainDisplay}
+        className="graph-canvas brain-canvas flex-1 overflow-hidden relative"
+        style={{ backgroundColor: bgHex }}
+        title="Drag to rotate • Scroll to zoom • Right-drag to pan"
+      >
+        <div ref={hostRef} className="absolute inset-0 overflow-hidden" />
+        {focusOverlay}
+        {traceOverlay}
+        {tooltip && (
+          <div
+            className="absolute z-10 pointer-events-none bg-slate-900/95 border border-slate-700/80 rounded-lg px-3 py-2 shadow-2xl backdrop-blur-sm"
+            style={{
+              left: tooltip.x + 14,
+              top: tooltip.y - 8,
+              transform: 'translateY(-100%)',
+            }}
+          >
+            <div className="text-xs font-semibold text-slate-100 max-w-[220px] truncate">
+              {tooltip.title}
+            </div>
+            <div className="text-xs text-slate-400 mt-0.5 flex items-center gap-1.5">
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  tooltip.exists
+                    ? tooltip.title.toLowerCase() === activeTitleLower
+                      ? 'bg-brand-500'
+                      : 'bg-brand-400'
+                    : 'bg-slate-600'
+                }`}
+              />
+              {tooltip.linksCount} connection{tooltip.linksCount === 1 ? '' : 's'}
+              {!tooltip.exists && ' \u2022 uncreated'}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
