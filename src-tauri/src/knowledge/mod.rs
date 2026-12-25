@@ -84,6 +84,265 @@ pub fn vault(conn: &Connection, root: &Path) -> Result<String, String> {
     )
     .map_err(|e| e.to_string())
 }
+
+/// Whether an optional legacy table exists on this connection. Search and
+/// metadata indexing tolerate databases that only carry the knowledge schema.
+pub(crate) fn table_exists(conn: &Connection, name: &str) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        [name],
+        |r| r.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
+fn note_aliases(conn: &Connection, path: &str) -> Vec<String> {
+    if !table_exists(conn, "aliases") {
+        return Vec::new();
+    }
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT alias FROM aliases
+         WHERE note_id=?1 AND alias IS NOT NULL AND trim(alias)!=''
+         ORDER BY alias COLLATE NOCASE",
+    ) else {
+        return Vec::new();
+    };
+    let rows = stmt
+        .query_map([path], |r| r.get::<_, String>(0))
+        .map(|rows| rows.filter_map(Result::ok).collect())
+        .unwrap_or_default();
+    rows
+}
+
+fn note_tags(conn: &Connection, path: &str) -> Vec<String> {
+    if !table_exists(conn, "tags") {
+        return Vec::new();
+    }
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT tag_name FROM tags
+         WHERE note_id=?1 AND tag_name IS NOT NULL AND trim(tag_name)!=''
+         ORDER BY tag_name COLLATE NOCASE",
+    ) else {
+        return Vec::new();
+    };
+    let rows = stmt
+        .query_map([path], |r| r.get::<_, String>(0))
+        .map(|rows| rows.filter_map(Result::ok).collect())
+        .unwrap_or_default();
+    rows
+}
+
+/// Vault-relative folder segments for a note path (the filename is excluded).
+pub(crate) fn folder_segments(root: &str, path: &str) -> Vec<String> {
+    let rel = crate::path_util::relative_to(Path::new(root), Path::new(path));
+    let Some(rel) = rel else {
+        return Vec::new();
+    };
+    let Some(parent) = rel.parent() else {
+        return Vec::new();
+    };
+    parent
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(value) => {
+                let text = value.to_string_lossy().trim().to_string();
+                (!text.is_empty()).then_some(text)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Synthetic FTS metadata body: aliases, normalized tags, vault-relative folder
+/// segments, and explicit block anchors (`^anchor`).
+fn metadata_text(
+    conn: &Connection,
+    path: &str,
+    root: &str,
+    anchors: &[String],
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for alias in note_aliases(conn, path) {
+        parts.push(alias);
+    }
+    for tag in note_tags(conn, path) {
+        if let Some(clean) = crate::db::normalize_tag(&tag) {
+            parts.push(clean);
+        }
+    }
+    parts.extend(folder_segments(root, path));
+    for anchor in anchors {
+        let anchor = anchor.trim();
+        if !anchor.is_empty() {
+            parts.push(format!("^{anchor}"));
+        }
+    }
+    parts.join("\n")
+}
+
+fn write_meta_row(
+    conn: &Connection,
+    note_id: &str,
+    path: &str,
+    title: &str,
+    root: &str,
+) -> Result<(), String> {
+    let anchors: Vec<String> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT anchor FROM knowledge_blocks
+                 WHERE note_id=?1 AND deleted=0 AND anchor IS NOT NULL AND trim(anchor)!=''
+                 ORDER BY ordinal",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([note_id], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    let text = metadata_text(conn, path, root, &anchors);
+    let previous: Option<i64> = conn
+        .query_row(
+            "SELECT fts_rowid FROM knowledge_note_meta WHERE note_id=?1",
+            [note_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if let Some(rowid) = previous {
+        conn.execute("DELETE FROM knowledge_fts WHERE rowid=?1", [rowid])
+            .map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM knowledge_note_meta WHERE note_id=?1",
+            [note_id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    conn.execute(
+        "INSERT INTO knowledge_fts(block_id,note_id,title,text) VALUES ('__meta__',?1,?2,?3)",
+        params![note_id, title, text],
+    )
+    .map_err(|e| e.to_string())?;
+    let rowid = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO knowledge_note_meta(note_id,fts_rowid) VALUES (?1,?2)
+         ON CONFLICT(note_id) DO UPDATE SET fts_rowid=excluded.fts_rowid",
+        params![note_id, rowid],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Rebuilds the synthetic `__meta__` FTS row for a note identified by path.
+/// No-op when the path is not (or no longer) an active knowledge note.
+pub fn refresh_meta_fts(conn: &Connection, path: &str) -> Result<(), String> {
+    let path = crate::path_util::path_id(Path::new(path));
+    let row: Option<(String, String, String, String)> = conn
+        .query_row(
+            "SELECT n.id,n.title,n.path,v.root
+             FROM knowledge_notes n JOIN knowledge_vaults v ON v.id=n.vault_id
+             WHERE n.path=?1 AND n.deleted=0",
+            [&path],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some((note_id, title, note_path, root)) = row else {
+        return Ok(());
+    };
+    write_meta_row(conn, &note_id, &note_path, &title, &root)
+}
+
+/// One-time additive upgrade step: materialize `__meta__` rows for notes that
+/// predate metadata indexing and re-index their block FTS rows with heading
+/// breadcrumbs. Idempotent because mapped notes are skipped.
+pub(super) fn backfill_meta_fts(conn: &Connection) -> Result<(), String> {
+    struct Missing {
+        id: String,
+        path: String,
+        title: String,
+        root: String,
+    }
+    let missing: Vec<Missing> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT n.id,n.path,n.title,v.root FROM knowledge_notes n
+                 JOIN knowledge_vaults v ON v.id=n.vault_id
+                 LEFT JOIN knowledge_note_meta m ON m.note_id=n.id
+                 WHERE n.deleted=0 AND m.note_id IS NULL",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(Missing {
+                    id: r.get(0)?,
+                    path: r.get(1)?,
+                    title: r.get(2)?,
+                    root: r.get(3)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    for note in missing {
+        let blocks: Vec<(String, String, String)> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id,text,heading_path FROM knowledge_blocks
+                     WHERE note_id=?1 AND deleted=0 ORDER BY ordinal",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([&note.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
+        };
+        // Rebuild block rows so existing notes gain heading->body matching
+        // immediately after the upgrade instead of waiting for a resave.
+        conn.execute("DELETE FROM knowledge_fts WHERE note_id=?1", [&note.id])
+            .map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM knowledge_note_meta WHERE note_id=?1",
+            [&note.id],
+        )
+        .map_err(|e| e.to_string())?;
+        if blocks.is_empty() {
+            conn.execute(
+                "INSERT INTO knowledge_fts(block_id,note_id,title,text) VALUES (NULL,?1,?2,'')",
+                params![note.id, note.title],
+            )
+            .map_err(|e| e.to_string())?;
+            conn.execute(
+                "UPDATE knowledge_notes SET empty_fts_rowid=?2 WHERE id=?1",
+                params![note.id, conn.last_insert_rowid()],
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            for (block_id, text, heading_path) in &blocks {
+                conn.execute(
+                    "INSERT INTO knowledge_fts(block_id,note_id,title,text) VALUES (?1,?2,?3,?4)",
+                    params![
+                        block_id,
+                        note.id,
+                        note.title,
+                        indexed_block_text(heading_path, text)
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+                conn.execute(
+                    "UPDATE knowledge_blocks SET fts_rowid=?2 WHERE id=?1",
+                    params![block_id, conn.last_insert_rowid()],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        write_meta_row(conn, &note.id, &note.path, &note.title, &note.root)?;
+    }
+    Ok(())
+}
 pub fn sync_file(app: &tauri::AppHandle, path: &Path, content: &str) -> Result<(), String> {
     let scope = current(app)?;
     let canonical = std::fs::canonicalize(path).map_err(|e| e.to_string())?;
@@ -99,6 +358,30 @@ pub fn sync_file(app: &tauri::AppHandle, path: &Path, content: &str) -> Result<(
         emit(app, &conn, &scope.vault_id, "note_changed", &id)?;
     }
     Ok(())
+}
+
+/// Breadcrumb string (`H1 > H2 > H3`) decoded from a block's stored heading path.
+pub(crate) fn heading_breadcrumb(heading_path: &str) -> String {
+    let headings: Vec<String> = serde_json::from_str(heading_path).unwrap_or_default();
+    headings
+        .iter()
+        .map(|heading| heading.trim())
+        .filter(|heading| !heading.is_empty())
+        .collect::<Vec<_>>()
+        .join(" > ")
+}
+
+/// Text stored in `knowledge_fts` for a content block: its active heading
+/// breadcrumb followed by the raw block text, so a heading + body query
+/// (`"mitochondria atp"`) matches the body block instantaneously. Display
+/// reads still use the raw `knowledge_blocks.text`.
+pub(crate) fn indexed_block_text(heading_path: &str, text: &str) -> String {
+    let breadcrumb = heading_breadcrumb(heading_path);
+    if breadcrumb.is_empty() {
+        text.to_string()
+    } else {
+        format!("{breadcrumb}\n{text}")
+    }
 }
 
 pub fn sync(
@@ -129,7 +412,19 @@ pub fn sync(
         .map_err(|e| e.to_string())?;
     if let Some((id, old, deleted, old_title)) = &existing {
         if old == &digest && *deleted == 0 && old_title == title.as_ref() {
-            return Ok((id.clone(), false));
+            let id = id.clone();
+            let has_meta: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM knowledge_note_meta WHERE note_id=?1)",
+                    [&id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            if !has_meta {
+                refresh_meta_fts(&tx, path)?;
+                tx.commit().map_err(|e| e.to_string())?;
+            }
+            return Ok((id, false));
         }
     }
     let title_changed = existing
@@ -277,7 +572,7 @@ pub fn sync(
         }
         tx.execute(
             "INSERT INTO knowledge_fts(block_id,note_id,title,text) VALUES (?1,?2,?3,?4)",
-            params![bid, id, title, b.text],
+            params![bid, id, title, indexed_block_text(&heading, &b.text)],
         )
         .map_err(|e| e.to_string())?;
         tx.execute(
@@ -299,6 +594,7 @@ pub fn sync(
         )
         .map_err(|e| e.to_string())?;
     }
+    refresh_meta_fts(&tx, path)?;
     tx.execute(
         "UPDATE knowledge_vaults SET revision=revision+1 WHERE id=?1",
         [vault_id],
@@ -353,7 +649,9 @@ pub fn move_path(conn: &Connection, old: &str, new: &str) -> Result<(), String> 
         params![new, old],
     )
     .map_err(|e| e.to_string())?;
-    tx.commit().map_err(|e| e.to_string())
+    tx.commit().map_err(|e| e.to_string())?;
+    refresh_meta_fts(conn, &new)?;
+    Ok(())
 }
 pub fn remove(conn: &Connection, path: &str) -> Result<(), String> {
     let path = crate::path_util::path_id(Path::new(path));
@@ -363,6 +661,11 @@ pub fn remove(conn: &Connection, path: &str) -> Result<(), String> {
     record_path_change(&tx, path, "note_deleted")?;
     tx.execute(
         "DELETE FROM knowledge_fts WHERE note_id IN (SELECT id FROM knowledge_notes WHERE path=?1)",
+        [path],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "DELETE FROM knowledge_note_meta WHERE note_id IN (SELECT id FROM knowledge_notes WHERE path=?1)",
         [path],
     )
     .map_err(|e| e.to_string())?;
@@ -414,6 +717,8 @@ pub fn reconcile_paths(conn: &Connection, vault_id: &str) -> Result<usize, Strin
         )
         .map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM knowledge_fts WHERE note_id=?1", params![id])
+            .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM knowledge_note_meta WHERE note_id=?1", params![id])
             .map_err(|e| e.to_string())?;
         tx.execute(
             "DELETE FROM knowledge_edges WHERE source=?1 OR target_ref=?2",
@@ -576,6 +881,65 @@ mod tests {
     }
 
     #[test]
+    fn sync_indexes_metadata_row_with_aliases_tags_folders_and_anchors() {
+        let c = setup();
+        c.execute_batch(
+            "CREATE TABLE aliases(note_id TEXT, alias TEXT);
+             CREATE TABLE tags(note_id TEXT, tag_name TEXT);",
+        )
+        .unwrap();
+        let v = vault(&c, Path::new("/vault")).unwrap();
+        super::sync(
+            &c,
+            &v,
+            "/vault/Biology/Cell.md",
+            "# Mitochondria\n\nATP energy ^energy-anchor",
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO aliases VALUES ('/vault/Biology/Cell.md','Plasma Membrane')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO tags VALUES ('/vault/Biology/Cell.md','@cytology')",
+            [],
+        )
+        .unwrap();
+        refresh_meta_fts(&c, "/vault/Biology/Cell.md").unwrap();
+        let (block_id, title, text): (String, String, String) = c
+            .query_row(
+                "SELECT f.block_id,f.title,f.text FROM knowledge_fts f
+                 JOIN knowledge_note_meta m ON m.fts_rowid=f.rowid
+                 WHERE m.note_id=(SELECT id FROM knowledge_notes WHERE path='/vault/Biology/Cell.md')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(block_id, "__meta__");
+        assert_eq!(title, "Cell");
+        for expected in ["Plasma Membrane", "cytology", "Biology", "^energy-anchor"] {
+            assert!(text.contains(expected), "meta text missing {expected}: {text}");
+        }
+        let indexed: String = c
+            .query_row(
+                "SELECT text FROM knowledge_fts WHERE block_id=(SELECT id FROM knowledge_blocks WHERE kind='paragraph' AND deleted=0 LIMIT 1)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(indexed.starts_with("Mitochondria\n"), "{indexed}");
+        // Removing the note clears both the FTS metadata row and its mapping.
+        remove(&c, "/vault/Biology/Cell.md").unwrap();
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM knowledge_note_meta", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
     fn citation_links_do_not_create_knowledge_edges() {
         let c = setup();
         let v = vault(&c, Path::new("/vault")).unwrap();
@@ -711,7 +1075,7 @@ mod incremental_tests {
             c.query_row("SELECT count(*) FROM knowledge_fts", [], |r| r
                 .get::<_, i64>(0))
                 .unwrap(),
-            3
+            4
         );
         remove(&c, "/v/n.md").unwrap();
         sync(&c, &v, "/v/n.md", "First\n\nEdited middle\n\nLast").unwrap();
@@ -719,7 +1083,7 @@ mod incremental_tests {
             c.query_row("SELECT count(*) FROM knowledge_fts", [], |r| r
                 .get::<_, i64>(0))
                 .unwrap(),
-            3
+            4
         );
     }
     #[test]

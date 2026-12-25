@@ -8,10 +8,10 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
-    if version > 4 {
+    if version > 5 {
         return Err("This database was created by a newer Prism version".into());
     }
-    if version == 4 {
+    if version == 5 {
         return Ok(());
     }
     // SQLite backup includes committed WAL pages; copying just the main file does not.
@@ -28,10 +28,20 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
         tx.execute_batch(JOURNAL).map_err(|e| e.to_string())?;
     }
     if version < 3 { tx.execute_batch(DOCUMENTS).map_err(|e| e.to_string())?; }
-    tx.execute_batch("PRAGMA user_version = 4")
+    if version < 5 {
+        tx.execute_batch(META_FTS).map_err(|e| e.to_string())?;
+        super::backfill_meta_fts(&tx)?;
+    }
+    tx.execute_batch("PRAGMA user_version = 5")
         .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())
 }
+
+/// Tracks the synthetic `__meta__` FTS row per note so alias/tag/folder/anchor
+/// changes can replace it without scanning the whole FTS index.
+const META_FTS: &str = r#"
+CREATE TABLE IF NOT EXISTS knowledge_note_meta(note_id TEXT PRIMARY KEY, fts_rowid INTEGER NOT NULL);
+"#;
 
 const DOCUMENTS: &str = r#"
 CREATE TABLE knowledge_documents(id TEXT NOT NULL, vault_id TEXT NOT NULL, locator TEXT NOT NULL, PRIMARY KEY(vault_id,id));
@@ -101,6 +111,53 @@ mod tests {
             .is_ok());
     }
     #[test]
+    fn v5_upgrade_backfills_meta_fts_rows_once() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        c.execute_batch(DOCUMENTS).unwrap();
+        c.execute_batch(
+            "CREATE TABLE aliases(note_id TEXT, alias TEXT);
+             CREATE TABLE tags(note_id TEXT, tag_name TEXT);
+             INSERT INTO knowledge_vaults(id,root) VALUES ('v','/vault');
+             INSERT INTO knowledge_notes(id,vault_id,path,title,hash) VALUES ('n1','v','/vault/Biology/Cell.md','Cell','h');
+             INSERT INTO aliases VALUES ('/vault/Biology/Cell.md','Plasma Membrane');
+             INSERT INTO tags VALUES ('/vault/Biology/Cell.md','@cytology');
+             INSERT INTO knowledge_blocks(id,note_id,text,kind,heading_path,hash,ordinal,start_line,end_line,anchor)
+               VALUES ('b1','n1','ATP fuel','paragraph','[\"Cell\"]','h',0,1,1,'energy');
+             PRAGMA user_version=4;",
+        )
+        .unwrap();
+        migrate(&c).unwrap();
+        let (block_id, title, text): (String, String, String) = c
+            .query_row(
+                "SELECT f.block_id,f.title,f.text FROM knowledge_fts f JOIN knowledge_note_meta m ON m.fts_rowid=f.rowid WHERE m.note_id='n1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(block_id, "__meta__");
+        assert_eq!(title, "Cell");
+        assert!(text.contains("Plasma Membrane"), "{text}");
+        assert!(text.contains("cytology"), "{text}");
+        assert!(text.contains("Biology"), "{text}");
+        assert!(text.contains("^energy"), "{text}");
+        // Re-running the migration (or an upgrade) must not duplicate rows:
+        // one rebuilt block FTS row plus one synthetic metadata row.
+        migrate(&c).unwrap();
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM knowledge_fts", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM knowledge_note_meta", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
+    #[test]
     fn failed_schema_rolls_back() {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch("CREATE TABLE knowledge_blocks(id TEXT)")
@@ -136,7 +193,7 @@ mod backup_tests {
             assert_eq!(
                 c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                     .unwrap(),
-                if fail { 1 } else { 4 }
+                if fail { 1 } else { 5 }
             );
             assert_eq!(
                 c.query_row("SELECT value FROM history", [], |r| r.get::<_, String>(0))
@@ -189,7 +246,7 @@ mod backup_tests {
             assert_eq!(
                 c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                     .unwrap(),
-                if fail { 2 } else { 4 }
+                if fail { 2 } else { 5 }
             );
             if fail {
                 assert!(c.prepare("SELECT * FROM knowledge_documents").is_err());

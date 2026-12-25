@@ -7,6 +7,8 @@ use std::{
     collections::{HashMap, HashSet},
     io::Read,
     path::{Path, PathBuf},
+    sync::OnceLock,
+    time::Duration,
 };
 use tauri::Emitter;
 const CACHE_QUOTA: u64 = 2 * 1024 * 1024 * 1024;
@@ -186,6 +188,48 @@ impl<'de> Deserialize<'de> for VideoVisualMode {
     }
 }
 
+/// Same-host webpage crawl scope for URL imports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum WebCrawlScope {
+    #[default]
+    Single,
+    Sublinks,
+}
+impl WebCrawlScope {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "" | "single" | "page" | "none" => Some(Self::Single),
+            "sublinks" | "sublink" | "crawl" => Some(Self::Sublinks),
+            _ => None,
+        }
+    }
+    pub fn canonical(self) -> &'static str {
+        match self {
+            Self::Single => "single",
+            Self::Sublinks => "sublinks",
+        }
+    }
+    pub fn wants_sublinks(self) -> bool {
+        self == Self::Sublinks
+    }
+}
+pub fn parse_web_crawl_scope(value: Option<&str>) -> Result<WebCrawlScope, String> {
+    match value {
+        None => Ok(WebCrawlScope::Single),
+        Some(raw) => WebCrawlScope::parse(raw).ok_or_else(|| {
+            format!("INVALID_INPUT: Invalid webCrawlScope '{raw}'. Use 'single' or 'sublinks'.")
+        }),
+    }
+}
+
+pub const DEFAULT_MAX_SUBLINKS: usize = 15;
+pub const MAX_SUBLINKS_CAP: usize = 30;
+pub(crate) fn effective_max_sublinks(value: Option<usize>) -> usize {
+    value
+        .unwrap_or(DEFAULT_MAX_SUBLINKS)
+        .clamp(1, MAX_SUBLINKS_CAP)
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrepareRequest {
@@ -199,6 +243,10 @@ pub struct PrepareRequest {
     pub ocr_mode: OcrMode,
     #[serde(default)]
     pub video_visual_analysis: VideoVisualMode,
+    #[serde(default)]
+    pub web_crawl_scope: Option<String>,
+    #[serde(default)]
+    pub max_sublinks: Option<usize>,
 }
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -207,12 +255,18 @@ pub struct BatchPrepareRequest {
     pub files: Vec<String>,
     #[serde(default)]
     pub folders: Vec<String>,
+    #[serde(default)]
+    pub urls: Vec<String>,
     #[serde(default = "default_true")]
     pub include_subfolders: bool,
     #[serde(default, alias = "ocr")]
     pub ocr_mode: OcrMode,
     #[serde(default)]
     pub video_visual_analysis: VideoVisualMode,
+    #[serde(default)]
+    pub web_crawl_scope: Option<String>,
+    #[serde(default)]
+    pub max_sublinks: Option<usize>,
     pub method: String,
     #[serde(default)]
     pub folder: String,
@@ -228,6 +282,8 @@ pub struct BatchImportItem {
     pub source: String,
     pub destination: String,
     pub cached: bool,
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -553,6 +609,979 @@ fn summary(p: &Plan, state: &str, s: &Scope) -> ImportSummary {
         batch_label: p.batch_label.clone(),
     }
 }
+
+// ---------------------------------------------------------------------------
+// Smart webpage crawl: same-host sub-link discovery + chunked EmbeddingGemma
+// semantic scoring (TF-IDF fallback when the local model is unavailable).
+// ---------------------------------------------------------------------------
+
+pub(crate) const CRAWL_MIN_WORDS: usize = 120;
+pub(crate) const CRAWL_MAX_LINK_LIST_RATIO: f64 = 0.60;
+pub(crate) const SUBLINK_SCORE_THRESHOLD: f32 = 0.52;
+pub(crate) const SUBLINK_TFIDF_THRESHOLD: f32 = 0.12;
+pub(crate) const SUBLINK_FALLBACK_WARNING: &str =
+    "EmbeddingGemma semantic scoring is unavailable; sub-links were filtered with TF-IDF fallback.";
+pub(crate) const EMBED_MAX_CHUNK_CHARS: usize = 4_400;
+pub(crate) const EMBED_CHUNK_OVERLAP_CHARS: usize = 400;
+pub(crate) const EMBED_MAX_CHUNKS_PER_PAGE: usize = 12;
+pub(crate) const EMBED_MAX_INPUT_CHARS: usize = 4_800;
+pub(crate) const EMBED_CONTEXT_TOKENS: usize = 2_048;
+const CRAWL_FETCH_WORKERS: usize = 4;
+const CRAWL_PAGE_TIMEOUT_SECS: u64 = 10;
+const CRAWL_MAX_FETCH_CANDIDATES: usize = 45;
+const CRAWL_HTML_CAP: u64 = 140 * 1024 * 1024;
+
+fn web_main_selector() -> &'static scraper::Selector {
+    static SELECTOR: OnceLock<scraper::Selector> = OnceLock::new();
+    SELECTOR.get_or_init(|| scraper::Selector::parse("main, article").unwrap())
+}
+fn web_title_selector() -> &'static scraper::Selector {
+    static SELECTOR: OnceLock<scraper::Selector> = OnceLock::new();
+    SELECTOR.get_or_init(|| scraper::Selector::parse("title").unwrap())
+}
+fn web_h1_selector() -> &'static scraper::Selector {
+    static SELECTOR: OnceLock<scraper::Selector> = OnceLock::new();
+    SELECTOR.get_or_init(|| scraper::Selector::parse("h1").unwrap())
+}
+fn web_link_selector() -> &'static scraper::Selector {
+    static SELECTOR: OnceLock<scraper::Selector> = OnceLock::new();
+    SELECTOR.get_or_init(|| scraper::Selector::parse("a[href]").unwrap())
+}
+fn web_remove_selector() -> &'static scraper::Selector {
+    static SELECTOR: OnceLock<scraper::Selector> = OnceLock::new();
+    SELECTOR.get_or_init(|| {
+        scraper::Selector::parse(
+            "script, style, nav, footer, header, aside, noscript, iframe, button, img, picture, \
+             form, dialog, [role=\"navigation\"], [role=\"banner\"], [role=\"contentinfo\"], \
+             [aria-hidden=\"true\"], .sidebar, .menu, .navbar, .breadcrumb, .cookie-banner, \
+             .newsletter, .comments, .share, .related-posts, \
+             .mw-editsection, .navbox, .vertical-navbox, .infobox, .reference, .reflist, \
+             .hatnote, .toc, #toc, .catlinks, .sistersitebox, .mw-jump-link, .vector-header, \
+             .vector-column-start, .vector-column-end, .vector-page-toolbar, #mw-navigation, \
+             #p-lang-btn, .printfooter, .noprint",
+        )
+        .unwrap()
+    })
+}
+fn citation_link_regex() -> &'static regex::Regex {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"\[\[([^\]]+)\]\]\(([^)]*)\)").unwrap())
+}
+fn unsafe_link_regex() -> &'static regex::Regex {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"(?i)\[([^\]]*)\]\((?:javascript|data|vbscript):[^)]*\)").unwrap())
+}
+fn sanitize_crawl_markdown(markdown: &str) -> String {
+    let citations = citation_link_regex().replace_all(markdown, "[$1]($2)");
+    unsafe_link_regex().replace_all(&citations, "[$1]").into_owned()
+}
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+fn clean_web_page_parts(html: &str) -> (String, String) {
+    let doc = scraper::Html::parse_document(html);
+    let title = doc
+        .select(web_title_selector())
+        .next()
+        .map(|node| node.text().collect::<String>())
+        .map(|title| collapse_whitespace(&title))
+        .filter(|title| !title.is_empty())
+        .or_else(|| {
+            doc.select(web_h1_selector())
+                .next()
+                .map(|node| collapse_whitespace(&node.text().collect::<String>()))
+                .filter(|title| !title.is_empty())
+        })
+        .unwrap_or_else(|| "Web Page".into());
+    let content = doc
+        .select(web_main_selector())
+        .max_by_key(|node| node.text().map(str::len).sum::<usize>())
+        .map(|element| element.html())
+        .unwrap_or_else(|| html.to_string());
+    let mut content = content;
+    if content.len() > 2 * 1024 * 1024 {
+        let mut end = 2 * 1024 * 1024;
+        while !content.is_char_boundary(end) {
+            end -= 1;
+        }
+        content.truncate(end);
+    }
+    let mut fragment = scraper::Html::parse_fragment(&content);
+    let ids = fragment
+        .select(web_remove_selector())
+        .map(|node| node.id())
+        .collect::<Vec<_>>();
+    for id in ids {
+        if let Some(mut node) = fragment.tree.get_mut(id) {
+            node.detach();
+        }
+    }
+    let markdown = sanitize_crawl_markdown(html2md::parse_html(&fragment.html()).trim());
+    (title, markdown)
+}
+fn count_text_words(text: &str) -> usize {
+    text.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'))
+        .filter(|word| word.chars().any(|c| c.is_alphanumeric()))
+        .count()
+}
+fn markdown_link_regex() -> &'static regex::Regex {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"\[([^\]]*)\]\([^)]*\)").unwrap())
+}
+fn bare_url_regex() -> &'static regex::Regex {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"https?://\S+").unwrap())
+}
+pub(crate) fn crawl_page_word_count(markdown: &str) -> usize {
+    let without_urls = bare_url_regex().replace_all(markdown, " ");
+    let with_labels = markdown_link_regex().replace_all(&without_urls, "$1");
+    count_text_words(&with_labels)
+}
+fn is_short_link_only_list_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') || !trimmed.contains("](") {
+        return false;
+    }
+    let labels_only = markdown_link_regex().replace_all(trimmed, "$1");
+    let full_words = count_text_words(&labels_only);
+    let without_links = markdown_link_regex().replace_all(trimmed, " ");
+    let outside_words = count_text_words(&without_links);
+    outside_words <= 2 && full_words <= 12
+}
+pub(crate) fn crawl_link_list_ratio(markdown: &str) -> f64 {
+    let mut total = 0usize;
+    let mut link_lines = 0usize;
+    for line in markdown.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        total += 1;
+        if is_short_link_only_list_line(line) {
+            link_lines += 1;
+        }
+    }
+    if total == 0 {
+        0.0
+    } else {
+        link_lines as f64 / total as f64
+    }
+}
+pub(crate) fn is_meaningful_crawl_page(markdown: &str) -> bool {
+    crawl_page_word_count(markdown) >= CRAWL_MIN_WORDS
+        && crawl_link_list_ratio(markdown) <= CRAWL_MAX_LINK_LIST_RATIO
+}
+pub(crate) fn is_tracking_param(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower.starts_with("utm_")
+        || matches!(
+            lower.as_str(),
+            "fbclid"
+                | "gclid"
+                | "dclid"
+                | "msclkid"
+                | "mc_cid"
+                | "mc_eid"
+                | "igshid"
+                | "yclid"
+                | "_hsenc"
+                | "_hsmi"
+                | "ref"
+                | "ref_src"
+                | "si"
+                | "mkt_tok"
+        )
+}
+fn strip_tracking_params(mut url: reqwest::Url) -> reqwest::Url {
+    url.set_fragment(None);
+    let pairs: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(key, _)| !is_tracking_param(key))
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    let had_query = url.query().is_some();
+    if had_query {
+        url.set_query(None);
+        if !pairs.is_empty() {
+            let mut query = url.query_pairs_mut();
+            for (key, value) in pairs {
+                query.append_pair(&key, &value);
+            }
+        }
+    }
+    url
+}
+fn same_host_crawl_url(base: &reqwest::Url, raw: &str) -> Option<reqwest::Url> {
+    let url = base.join(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str() != base.host_str() {
+        return None;
+    }
+    Some(strip_tracking_params(url))
+}
+const CRAWL_BLOCKED_SEGMENTS: &[&str] = &[
+    "login", "signin", "sign-in", "logout", "signout", "signup", "sign-up", "register",
+    "privacy", "terms", "tos", "legal", "cookie", "cookies", "pricing", "cart", "checkout",
+    "search", "tag", "tags", "author", "wp-admin", "wp-login", "account", "auth",
+];
+const CRAWL_BLOCKED_EXTENSIONS: &[&str] = &[
+    "css", "js", "mjs", "map", "svg", "zip", "gz", "tar", "ico", "woff", "woff2", "ttf",
+    "eot", "png", "jpg", "jpeg", "gif", "webp", "bmp", "pdf", "mp3", "mp4", "webm", "mov",
+    "avi", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "xml", "json", "rss", "atom", "exe",
+    "dmg", "iso",
+];
+pub(crate) fn is_crawl_candidate_url(url: &reqwest::Url) -> bool {
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    let path = url.path().to_ascii_lowercase();
+    for segment in path.split('/').filter(|segment| !segment.is_empty()) {
+        if CRAWL_BLOCKED_SEGMENTS.iter().any(|keyword| {
+            segment == *keyword
+                || segment.starts_with(&format!("{keyword}-"))
+                || segment.starts_with(&format!("{keyword}_"))
+                || segment.starts_with(&format!("{keyword}."))
+        }) {
+            return false;
+        }
+    }
+    let last = path.rsplit('/').next().unwrap_or("");
+    if let Some((_, ext)) = last.rsplit_once('.') {
+        if CRAWL_BLOCKED_EXTENSIONS.contains(&ext) || ext.starts_with("woff") {
+            return false;
+        }
+    }
+    true
+}
+pub(crate) fn filter_crawl_candidate_url(
+    base: &reqwest::Url,
+    raw: &str,
+) -> Option<reqwest::Url> {
+    let url = same_host_crawl_url(base, raw)?;
+    is_crawl_candidate_url(&url).then_some(url)
+}
+pub(crate) fn extract_crawl_links(html: &str, base: &reqwest::Url) -> Vec<reqwest::Url> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let doc = scraper::Html::parse_document(html);
+    for root in doc.select(web_main_selector()) {
+        for anchor in root.select(web_link_selector()) {
+            if let Some(href) = anchor.value().attr("href") {
+                if let Some(url) = same_host_crawl_url(base, href) {
+                    if seen.insert(url.to_string()) {
+                        out.push(url);
+                    }
+                }
+            }
+        }
+    }
+    if out.len() < 2 {
+        let mut fallback = scraper::Html::parse_document(html);
+        let ids = fallback
+            .select(web_remove_selector())
+            .map(|node| node.id())
+            .collect::<Vec<_>>();
+        for id in ids {
+            if let Some(mut node) = fallback.tree.get_mut(id) {
+                node.detach();
+            }
+        }
+        for anchor in fallback.root_element().select(web_link_selector()) {
+            if let Some(href) = anchor.value().attr("href") {
+                if let Some(url) = same_host_crawl_url(base, href) {
+                    if seen.insert(url.to_string()) {
+                        out.push(url);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct PageChunk {
+    heading: String,
+    text: String,
+}
+fn markdown_heading_line(line: &str) -> Option<(usize, &str)> {
+    let hashes = line.chars().take_while(|c| *c == '#').count();
+    if (1..=6).contains(&hashes) && line.as_bytes().get(hashes) == Some(&b' ') {
+        Some((hashes, line[hashes + 1..].trim()))
+    } else {
+        None
+    }
+}
+fn split_page_blocks(markdown: &str) -> Vec<(String, String)> {
+    let mut blocks = Vec::new();
+    let mut headings: Vec<(usize, String)> = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    let mut fence: Option<char> = None;
+    let flush = |headings: &[(usize, String)], current: &mut Vec<&str>, blocks: &mut Vec<(String, String)>| {
+        let text = current.join("\n").trim().to_string();
+        current.clear();
+        if !text.is_empty() {
+            let heading = headings
+                .iter()
+                .map(|(_, name)| name.as_str())
+                .collect::<Vec<_>>()
+                .join(" > ");
+            blocks.push((heading, text));
+        }
+    };
+    for line in markdown.lines() {
+        let trimmed = line.trim_start();
+        if let Some(ch) = fence {
+            current.push(line);
+            let closing = trimmed.chars().take_while(|c| *c == ch).count() >= 3
+                && trimmed.chars().all(|c| c == ch || c.is_whitespace());
+            if closing {
+                fence = None;
+            }
+            continue;
+        }
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            flush(&headings, &mut current, &mut blocks);
+            fence = trimmed.chars().next();
+            current.push(line);
+            continue;
+        }
+        if let Some((level, name)) = markdown_heading_line(trimmed) {
+            flush(&headings, &mut current, &mut blocks);
+            while headings.last().is_some_and(|(l, _)| *l >= level) {
+                headings.pop();
+            }
+            headings.push((level, name.to_string()));
+            continue;
+        }
+        if trimmed.trim().is_empty() {
+            flush(&headings, &mut current, &mut blocks);
+            continue;
+        }
+        current.push(line);
+    }
+    flush(&headings, &mut current, &mut blocks);
+    blocks
+}
+fn tail_chars(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars {
+        return text.to_string();
+    }
+    let slice: String = chars[chars.len() - max_chars..].iter().collect();
+    if let Some(position) = slice.find(char::is_whitespace) {
+        slice[position..].trim_start().to_string()
+    } else {
+        slice
+    }
+}
+fn last_chars_within(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars {
+        return text.to_string();
+    }
+    chars[chars.len() - max_chars..].iter().collect()
+}
+fn cap_representative_chunks(chunks: Vec<PageChunk>) -> Vec<PageChunk> {
+    if chunks.len() <= EMBED_MAX_CHUNKS_PER_PAGE {
+        return chunks;
+    }
+    let last = chunks.len() - 1;
+    let mut out = Vec::with_capacity(EMBED_MAX_CHUNKS_PER_PAGE);
+    for index in 0..EMBED_MAX_CHUNKS_PER_PAGE {
+        let source = index * last / (EMBED_MAX_CHUNKS_PER_PAGE - 1);
+        out.push(chunks[source].clone());
+    }
+    out
+}
+fn split_page_chunks(markdown: &str) -> Vec<PageChunk> {
+    let blocks = split_page_blocks(markdown);
+    let mut chunks: Vec<PageChunk> = Vec::new();
+    let mut current = String::new();
+    let mut current_heading = String::new();
+    for (heading, text) in blocks {
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let needs_heading = !heading.is_empty() && heading != current_heading;
+        let prefix = if needs_heading {
+            format!("{heading}\n")
+        } else {
+            String::new()
+        };
+        let piece = format!("{prefix}{text}");
+        if piece.chars().count() <= EMBED_MAX_CHUNK_CHARS {
+            if !current.trim().is_empty()
+                && current.chars().count() + 2 + piece.chars().count() > EMBED_MAX_CHUNK_CHARS
+            {
+                chunks.push(PageChunk {
+                    heading: current_heading.clone(),
+                    text: current.trim().to_string(),
+                });
+                let overlap = tail_chars(&current, EMBED_CHUNK_OVERLAP_CHARS);
+                let available = EMBED_MAX_CHUNK_CHARS.saturating_sub(piece.chars().count() + 1);
+                current = last_chars_within(&overlap, available);
+                if !current.is_empty() {
+                    current.push('\n');
+                }
+            } else if !current.trim().is_empty() {
+                current.push_str("\n\n");
+            }
+            current.push_str(&piece);
+            current_heading = heading;
+        } else {
+            if !current.trim().is_empty() {
+                chunks.push(PageChunk {
+                    heading: current_heading.clone(),
+                    text: current.trim().to_string(),
+                });
+                current.clear();
+            }
+            let heading_prefix = if heading.is_empty() {
+                String::new()
+            } else {
+                format!("{heading}\n")
+            };
+            let reserve = heading_prefix.chars().count();
+            let max_body = EMBED_MAX_CHUNK_CHARS.saturating_sub(reserve).max(800);
+            let chars: Vec<char> = text.chars().collect();
+            let step = max_body.saturating_sub(EMBED_CHUNK_OVERLAP_CHARS).max(1);
+            let mut start = 0usize;
+            while start < chars.len() {
+                let end = (start + max_body).min(chars.len());
+                let body: String = chars[start..end].iter().collect();
+                let chunk_text = format!("{heading_prefix}{}", body.trim());
+                if !chunk_text.trim().is_empty() {
+                    chunks.push(PageChunk {
+                        heading: heading.clone(),
+                        text: chunk_text,
+                    });
+                }
+                if end >= chars.len() {
+                    break;
+                }
+                start += step;
+            }
+            current_heading = heading;
+        }
+    }
+    if !current.trim().is_empty() {
+        chunks.push(PageChunk {
+            heading: current_heading,
+            text: current.trim().to_string(),
+        });
+    }
+    cap_representative_chunks(chunks)
+}
+/// Heading-aware chunks formatted with EmbeddingGemma's document prefix,
+/// capped at 12 representative chunks and safely inside the 2,048-token window.
+pub(crate) fn embedding_chunk_inputs(page_title: &str, markdown: &str) -> Vec<String> {
+    let title = page_title.trim();
+    split_page_chunks(markdown)
+        .into_iter()
+        .map(|chunk| {
+            let mut input = format!("title: {title} | text: {}", chunk.text);
+            if input.chars().count() > EMBED_MAX_INPUT_CHARS {
+                input = input.chars().take(EMBED_MAX_INPUT_CHARS).collect();
+            }
+            input
+        })
+        .collect()
+}
+pub(crate) fn approx_token_count(text: &str) -> usize {
+    text.chars().count() / 4 + 16
+}
+pub(crate) fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() || a.is_empty() {
+        return 0.0;
+    }
+    let mut dot = 0.0f64;
+    let mut norm_a = 0.0f64;
+    let mut norm_b = 0.0f64;
+    for (x, y) in a.iter().zip(b) {
+        let x = *x as f64;
+        let y = *y as f64;
+        dot += x * y;
+        norm_a += x * x;
+        norm_b += y * y;
+    }
+    if norm_a == 0.0 || norm_b == 0.0 {
+        return 0.0;
+    }
+    (dot / (norm_a * norm_b).sqrt()) as f32
+}
+/// `0.6 * max_{s,c} cos(s,c) + 0.4 * mean_top2(s,c)`.
+pub(crate) fn semantic_sublink_score(seed: &[Vec<f32>], candidate: &[Vec<f32>]) -> f32 {
+    if seed.is_empty() || candidate.is_empty() {
+        return 0.0;
+    }
+    let mut sims: Vec<f32> = Vec::with_capacity(seed.len() * candidate.len());
+    for left in seed {
+        for right in candidate {
+            sims.push(cosine_similarity(left, right));
+        }
+    }
+    sims.sort_by(|a, b| b.total_cmp(a));
+    let best = sims[0];
+    let top2_mean = if sims.len() == 1 {
+        sims[0]
+    } else {
+        (sims[0] + sims[1]) / 2.0
+    };
+    0.6 * best + 0.4 * top2_mean
+}
+pub(crate) fn select_semantic_sublinks(
+    seed_embeddings: &[Vec<f32>],
+    candidates: Vec<(String, Vec<Vec<f32>>)>,
+    max_sublinks: usize,
+) -> Vec<(String, f32)> {
+    let mut scored: Vec<(String, f32)> = candidates
+        .into_iter()
+        .map(|(url, embeddings)| (url, semantic_sublink_score(seed_embeddings, &embeddings)))
+        .filter(|(_, score)| *score >= SUBLINK_SCORE_THRESHOLD)
+        .collect();
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    scored.truncate(max_sublinks);
+    scored
+}
+const CRAWL_STOPWORDS: &[&str] = &[
+    "the", "and", "for", "are", "but", "not", "you", "all", "any", "can", "had", "her", "was",
+    "one", "our", "out", "his", "has", "how", "its", "may", "new", "now", "old", "see", "two",
+    "way", "who", "did", "get", "let", "put", "say", "she", "too", "use", "with", "that", "this",
+    "from", "they", "will", "would", "there", "their", "what", "about", "which", "when", "were",
+    "been", "have", "into", "more", "also", "than", "them", "then", "some", "such", "only",
+    "over", "very", "just", "your", "youre", "here", "each", "most", "other", "these", "those",
+];
+fn crawl_tokenize(text: &str) -> Vec<String> {
+    let without_urls = bare_url_regex().replace_all(text, " ");
+    let with_labels = markdown_link_regex().replace_all(&without_urls, "$1");
+    let mut tokens = Vec::new();
+    for raw in with_labels.split(|c: char| !c.is_alphanumeric()) {
+        if raw.is_empty() {
+            continue;
+        }
+        let lower = raw.to_lowercase();
+        if lower.chars().count() >= 2 && !CRAWL_STOPWORDS.contains(&lower.as_str()) {
+            tokens.push(lower);
+        }
+    }
+    tokens
+}
+fn crawl_tfidf_vector(tokens: &[String], idf: &HashMap<String, f32>) -> HashMap<String, f32> {
+    let mut counts: HashMap<String, f32> = HashMap::new();
+    for token in tokens {
+        *counts.entry(token.clone()).or_insert(0.0) += 1.0;
+    }
+    let total = tokens.len().max(1) as f32;
+    let mut vector: HashMap<String, f32> = counts
+        .into_iter()
+        .map(|(token, count)| {
+            let weight = (count / total) * idf.get(&token).copied().unwrap_or(1.0);
+            (token, weight)
+        })
+        .collect();
+    let norm = vector.values().map(|value| value * value).sum::<f32>().sqrt();
+    if norm > f32::EPSILON {
+        for value in vector.values_mut() {
+            *value /= norm;
+        }
+    }
+    vector
+}
+pub(crate) fn tfidf_similarities(seed: &str, candidates: &[&str]) -> Vec<f32> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let mut docs: Vec<Vec<String>> = Vec::with_capacity(candidates.len() + 1);
+    docs.push(crawl_tokenize(seed));
+    for candidate in candidates {
+        docs.push(crawl_tokenize(candidate));
+    }
+    let n = docs.len() as f32;
+    let mut df: HashMap<String, usize> = HashMap::new();
+    for doc in &docs {
+        let unique: HashSet<&String> = doc.iter().collect();
+        for token in unique {
+            *df.entry(token.clone()).or_insert(0) += 1;
+        }
+    }
+    let idf: HashMap<String, f32> = df
+        .into_iter()
+        .map(|(token, count)| {
+            let value = ((1.0 + n) / (1.0 + count as f32)).ln() + 1.0;
+            (token, value)
+        })
+        .collect();
+    let seed_vector = crawl_tfidf_vector(&docs[0], &idf);
+    docs.iter()
+        .skip(1)
+        .map(|doc| {
+            let vector = crawl_tfidf_vector(doc, &idf);
+            let (small, large) = if seed_vector.len() <= vector.len() {
+                (&seed_vector, &vector)
+            } else {
+                (&vector, &seed_vector)
+            };
+            small
+                .iter()
+                .filter_map(|(token, weight)| large.get(token).map(|other| weight * other))
+                .sum::<f32>()
+                .clamp(0.0, 1.0)
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug)]
+struct CrawledPage {
+    url: String,
+    title: String,
+    markdown: String,
+    score: f32,
+}
+fn web_crawl_client(host: Option<String>) -> Result<reqwest::blocking::Client, String> {
+    reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(CRAWL_PAGE_TIMEOUT_SECS))
+        .user_agent("Prism/1.0")
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 10 {
+                return attempt.error("Too many redirects");
+            }
+            if host
+                .as_ref()
+                .is_some_and(|expected| attempt.url().host_str() != Some(expected))
+            {
+                return attempt.error("Cross-host crawl redirect");
+            }
+            if !matches!(attempt.url().scheme(), "http" | "https") {
+                return attempt.error("Non-web redirect");
+            }
+            attempt.follow()
+        }))
+        .build()
+        .map_err(|error| format!("NETWORK_ERROR: {error}"))
+}
+fn fetch_web_html(client: &reqwest::blocking::Client, url: &str) -> Result<String, String> {
+    let response = client
+        .get(url)
+        .send()
+        .and_then(|response| response.error_for_status())
+        .map_err(|error| format!("NETWORK_ERROR: {error}"))?;
+    if response.content_length().is_some_and(|length| length > CRAWL_HTML_CAP) {
+        return Err("LIMIT: Webpage exceeds the download limit".into());
+    }
+    let mut bytes = Vec::new();
+    response
+        .take(CRAWL_HTML_CAP + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("NETWORK_ERROR: {error}"))?;
+    if bytes.len() as u64 > CRAWL_HTML_CAP {
+        return Err("LIMIT: Webpage exceeds the download limit".into());
+    }
+    String::from_utf8(bytes).map_err(|error| format!("INVALID_INPUT: Unsupported webpage encoding: {error}"))
+}
+fn authorize_web_crawl(app: &tauri::AppHandle, sources: &[String]) -> Result<(), String> {
+    super::models::authorize(
+        app,
+        "Web document crawler",
+        "EXTRACT",
+        &serde_json::json!({"sources": sources, "method": "web-crawl"}).to_string(),
+        false,
+        false,
+    )
+}
+fn is_youtube_url(url: &reqwest::Url) -> bool {
+    url.host_str().is_some_and(|host| {
+        let host = host.to_ascii_lowercase();
+        host == "youtu.be" || host == "youtube.com" || host.ends_with(".youtube.com")
+    })
+}
+fn is_web_page_url(raw: &str) -> bool {
+    reqwest::Url::parse(raw.trim())
+        .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && !is_youtube_url(&url))
+}
+fn web_page_document(
+    page: &CrawledPage,
+    locator: &str,
+    settings: &str,
+    warnings: &[String],
+    title_override: Option<String>,
+) -> PrismDocument {
+    let mut fragments = Vec::new();
+    fragments.push(Fragment {
+        markdown: page.markdown.clone(),
+        location: Some(model::Location {
+            url: Some(page.url.clone()),
+            ..Default::default()
+        }),
+    });
+    let title = title_override
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or_else(|| page.title.clone());
+    let mut document = PrismDocument::new(
+        title,
+        Source {
+            locator: locator.to_string(),
+            content_hash: model::hash(page.markdown.as_bytes()),
+            kind: "url".into(),
+            fingerprint_kind: "extracted_snapshot".into(),
+        },
+        "Prism Web Crawler".into(),
+        env!("CARGO_PKG_VERSION").into(),
+        settings.to_string(),
+        fragments,
+    );
+    document.warnings.extend(warnings.iter().cloned());
+    document.warnings.push(
+        "This revision fingerprints the extracted web snapshot. Refresh fetches the source again with privacy authorization.".into(),
+    );
+    document.warnings.sort();
+    document.warnings.dedup();
+    document
+}
+/// Builds the single review document for a `sublinks` import: seed content
+/// first, accepted sub-pages appended as headed sections with URL provenance.
+fn combined_web_crawl_document(
+    pages: &[CrawledPage],
+    locator: &str,
+    settings: &str,
+    warnings: &[String],
+) -> PrismDocument {
+    let seed = &pages[0];
+    let mut fragments = Vec::new();
+    for (index, page) in pages.iter().enumerate() {
+        let markdown = if index == 0 {
+            page.markdown.clone()
+        } else {
+            format!("## {}\n\nURL: {}\n\n{}", page.title, page.url, page.markdown)
+        };
+        fragments.push(Fragment {
+            markdown,
+            location: Some(model::Location {
+                url: Some(page.url.clone()),
+                ..Default::default()
+            }),
+        });
+    }
+    let combined_hash = model::hash(
+        pages
+            .iter()
+            .map(|page| page.markdown.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n---\n\n")
+            .as_bytes(),
+    );
+    let mut document = PrismDocument::new(
+        seed.title.clone(),
+        Source {
+            locator: locator.to_string(),
+            content_hash: combined_hash,
+            kind: "url".into(),
+            fingerprint_kind: "extracted_snapshot".into(),
+        },
+        "Prism Web Crawler".into(),
+        env!("CARGO_PKG_VERSION").into(),
+        settings.to_string(),
+        fragments,
+    );
+    document.warnings.extend(warnings.iter().cloned());
+    document.warnings.push(
+        "This revision fingerprints the extracted web snapshot. Refresh fetches the source again with privacy authorization.".into(),
+    );
+    document.warnings.sort();
+    document.warnings.dedup();
+    document
+}
+fn gemma_scoring_ready(app: &tauri::AppHandle) -> bool {
+    matches!(
+        crate::structure::gemma::availability(app),
+        Ok(availability) if availability.state == "ready"
+    )
+}
+/// Crawls one webpage URL. `Single` returns only the seed page; `Sublinks`
+/// discovers same-host candidates, applies the minimum-content/link-list gate,
+/// and ranks them with chunked EmbeddingGemma scoring (TF-IDF fallback).
+fn crawl_web_pages(
+    app: &tauri::AppHandle,
+    seed_url: &str,
+    scope: WebCrawlScope,
+    max_sublinks: usize,
+) -> Result<(Vec<CrawledPage>, Vec<String>), String> {
+    let seed = reqwest::Url::parse(seed_url.trim())
+        .map_err(|error| format!("INVALID_INPUT: Invalid URL: {error}"))?;
+    if !matches!(seed.scheme(), "http" | "https") {
+        return Err("INVALID_INPUT: Only http and https URLs can be crawled".into());
+    }
+    let client = web_crawl_client(seed.host_str().map(str::to_owned))?;
+    let seed_html = fetch_web_html(&client, seed.as_str())?;
+    let (seed_title, seed_markdown) = clean_web_page_parts(&seed_html);
+    if seed_markdown.trim().is_empty() {
+        return Err("QUALITY: Insufficient webpage content".into());
+    }
+    let seed_page = CrawledPage {
+        url: seed_url.trim().to_string(),
+        title: seed_title,
+        markdown: seed_markdown,
+        score: 1.0,
+    };
+    let mut warnings = Vec::new();
+    if !scope.wants_sublinks() {
+        return Ok((vec![seed_page], warnings));
+    }
+    let max_sublinks = max_sublinks.clamp(1, MAX_SUBLINKS_CAP);
+    let seed_canonical = strip_tracking_params(seed.clone());
+    let mut seen = HashSet::new();
+    let mut candidate_urls = Vec::new();
+    for link in extract_crawl_links(&seed_html, &seed) {
+        if link == seed_canonical || !is_crawl_candidate_url(&link) {
+            continue;
+        }
+        if seen.insert(link.to_string()) {
+            candidate_urls.push(link);
+        }
+    }
+    let fetch_cap = max_sublinks
+        .saturating_mul(3)
+        .min(CRAWL_MAX_FETCH_CANDIDATES);
+    candidate_urls.truncate(fetch_cap);
+    let mut candidates: Vec<CrawledPage> = Vec::new();
+    for batch in candidate_urls.chunks(CRAWL_FETCH_WORKERS) {
+        let results: Vec<(usize, Result<(String, String), String>)> = std::thread::scope(|threads| {
+            let handles: Vec<_> = batch
+                .iter()
+                .enumerate()
+                .map(|(index, url)| {
+                    let client = client.clone();
+                    let url = url.clone();
+                    threads.spawn(move || {
+                        let result = fetch_web_html(&client, url.as_str())
+                            .map(|html| clean_web_page_parts(&html));
+                        (index, result)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| match handle.join() {
+                    Ok(done) => done,
+                    Err(_) => (usize::MAX, Err("Crawl worker panicked".to_string())),
+                })
+                .collect()
+        });
+        let mut ordered = results;
+        ordered.sort_by_key(|(index, _)| *index);
+        for (index, result) in ordered {
+            let Some(url) = batch.get(index) else {
+                continue;
+            };
+            if let Ok((title, markdown)) = result {
+                if is_meaningful_crawl_page(&markdown) {
+                    candidates.push(CrawledPage {
+                        url: url.to_string(),
+                        title,
+                        markdown,
+                        score: 0.0,
+                    });
+                }
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Ok((vec![seed_page], warnings));
+    }
+    let mut ranked: Vec<CrawledPage> = Vec::new();
+    let mut semantic_used = false;
+    if gemma_scoring_ready(app) {
+        let seed_inputs = embedding_chunk_inputs(&seed_page.title, &seed_page.markdown);
+        let candidate_inputs: Vec<Vec<String>> = candidates
+            .iter()
+            .map(|page| embedding_chunk_inputs(&page.title, &page.markdown))
+            .collect();
+        let mut all_inputs = seed_inputs.clone();
+        for inputs in &candidate_inputs {
+            all_inputs.extend(inputs.iter().cloned());
+        }
+        let embedded = (|| -> Result<Vec<Vec<f32>>, String> {
+            if seed_inputs.is_empty() || all_inputs.is_empty() {
+                return Err("No embedding chunks".into());
+            }
+            let embedder = crate::structure::gemma::load(app)?;
+            let vectors = embedder.embed_prefixed(&all_inputs)?;
+            if vectors.len() != all_inputs.len() {
+                return Err("Embedding count mismatch".into());
+            }
+            Ok(vectors)
+        })();
+        if let Ok(vectors) = embedded {
+            semantic_used = true;
+            let seed_embeddings = vectors[..seed_inputs.len()].to_vec();
+            let mut offset = seed_inputs.len();
+            let mut scored_candidates = Vec::new();
+            for (page, inputs) in candidates.iter().zip(candidate_inputs) {
+                let end = offset + inputs.len();
+                let embeddings = vectors[offset..end].to_vec();
+                offset = end;
+                scored_candidates.push((page.clone(), embeddings));
+            }
+            let scored = select_semantic_sublinks(
+                &seed_embeddings,
+                scored_candidates
+                    .iter()
+                    .map(|(page, embeddings)| (page.url.clone(), embeddings.clone()))
+                    .collect(),
+                max_sublinks,
+            );
+            let mut by_url: HashMap<String, CrawledPage> = scored_candidates
+                .into_iter()
+                .map(|(page, _)| (page.url.clone(), page))
+                .collect();
+            for (url, score) in scored {
+                if let Some(mut page) = by_url.remove(&url) {
+                    page.score = score;
+                    ranked.push(page);
+                }
+            }
+        }
+    }
+    if !semantic_used {
+        warnings.push(SUBLINK_FALLBACK_WARNING.to_string());
+        let seed_text = format!("{}\n{}", seed_page.title, seed_page.markdown);
+        let texts: Vec<&str> = candidates
+            .iter()
+            .map(|page| page.markdown.as_str())
+            .collect();
+        let scores = tfidf_similarities(&seed_text, &texts);
+        let mut scored: Vec<(CrawledPage, f32)> = candidates
+            .into_iter()
+            .zip(scores)
+            .filter(|(_, score)| *score >= SUBLINK_TFIDF_THRESHOLD)
+            .collect();
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.url.cmp(&b.0.url)));
+        scored.truncate(max_sublinks);
+        for (mut page, score) in scored {
+            page.score = score;
+            ranked.push(page);
+        }
+    }
+    let mut pages = vec![seed_page];
+    pages.extend(ranked);
+    Ok((pages, warnings))
+}
+
+/// App-side same-host sub-link discovery/ranking entry point: seed page first,
+/// accepted sub-pages sorted by chunked EmbeddingGemma score (or TF-IDF).
+fn discover_meaningful_sublinks(
+    app: &tauri::AppHandle,
+    seed_url: &str,
+    max_sublinks: usize,
+) -> Result<(Vec<CrawledPage>, Vec<String>), String> {
+    crawl_web_pages(app, seed_url, WebCrawlScope::Sublinks, max_sublinks)
+}
+
 fn runtime_signature(app: &tauri::AppHandle) -> String {
     let script = crate::resolve_resource_file(app, "Extractor Final/master_extractor.py");
     let config = crate::config::load_runtime_config(app).unwrap_or_default();
@@ -600,6 +1629,8 @@ pub async fn prepare_document_import(
     if !["file", "url"].contains(&request.kind.as_str()) {
         return Err("Unsupported source kind".into());
     }
+    let crawl_scope = parse_web_crawl_scope(request.web_crawl_scope.as_deref())?;
+    let max_sublinks = effective_max_sublinks(request.max_sublinks);
     let settings = model::hash(
         serde_json::to_vec(&(
             request.kind.as_str(),
@@ -607,6 +1638,8 @@ pub async fn prepare_document_import(
             request.value.strip_prefix(&locator).unwrap_or(""),
             ocr_mode.canonical(),
             request.video_visual_analysis.canonical(),
+            crawl_scope.canonical(),
+            max_sublinks,
         ))
         .map_err(err)?
         .as_slice(),
@@ -631,6 +1664,27 @@ pub async fn prepare_document_import(
     };
     let documents = if let Some(doc) = cached {
         vec![doc]
+    } else if request.kind == "url"
+        && crawl_scope.wants_sublinks()
+        && is_web_page_url(&locator)
+    {
+        authorize_web_crawl(&app, std::slice::from_ref(&locator))?;
+        let crawl_app = app.clone();
+        let crawl_url = locator.clone();
+        let (pages, warnings) = tauri::async_runtime::spawn_blocking(move || {
+            discover_meaningful_sublinks(&crawl_app, &crawl_url, max_sublinks)
+        })
+        .await
+        .map_err(err)??;
+        if super::current(&app)?.generation != s.generation {
+            return Err(conflict("Vault changed during extraction"));
+        }
+        vec![combined_web_crawl_document(
+            &pages,
+            &locator,
+            &settings,
+            &warnings,
+        )]
     } else {
         let stage = tempfile::Builder::new()
             .prefix("extract-")
@@ -681,6 +1735,8 @@ pub async fn prepare_document_import(
                 request.method.clone(),
                 ocr_mode,
                 request.video_visual_analysis,
+                crawl_scope.canonical().to_string(),
+                max_sublinks,
             )
             .await?;
         }
@@ -1080,6 +2136,8 @@ fn expand_batch_sources(
 struct PreparedBatchSource {
     index: usize,
     path: PathBuf,
+    /// Original source string (local path or URL) surfaced to the review UI.
+    source: String,
     title: String,
     source_hash: String,
     plan_folder: String,
@@ -1087,6 +2145,7 @@ struct PreparedBatchSource {
     staged_stem: String,
     text_direct: bool,
     was_cached: bool,
+    is_url: bool,
     document: Option<PrismDocument>,
 }
 
@@ -1208,6 +2267,191 @@ fn batch_document(
     document
 }
 
+fn web_page_display_title(url: &reqwest::Url, title: &str) -> String {
+    let title = title.trim();
+    if !title.is_empty() && !title.eq_ignore_ascii_case("web page") {
+        return title.to_string();
+    }
+    url.path_segments()
+        .and_then(|mut segments| {
+            segments
+                .next_back()
+                .map(str::trim)
+                .filter(|segment| !segment.is_empty())
+                .map(|segment| segment.trim_end_matches(".html").trim_end_matches(".htm"))
+                .map(|segment| segment.replace(['-', '_'], " "))
+        })
+        .or_else(|| url.host_str().map(str::to_string))
+        .map(|value| collapse_whitespace(&value))
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "Web Page".into())
+}
+
+/// Extracts a URL that needs the external engine (YouTube / yt-dlp / Whisper)
+/// into a staged review document inside the batch's private staging area.
+fn extract_url_document_via_engine(
+    app: &tauri::AppHandle,
+    window: &tauri::Window,
+    scope: &Scope,
+    url: &str,
+    method: &str,
+    ocr_mode: OcrMode,
+    video_visual_analysis: VideoVisualMode,
+    settings: &str,
+    job: &super::jobs::JobContext,
+) -> Result<PrismDocument, String> {
+    let stage = tempfile::Builder::new()
+        .prefix("batch-url-")
+        .tempdir_in(private_dir(scope, "staging")?)
+        .map_err(err)?;
+    let values = vec![url.to_string()];
+    let authorization = serde_json::json!({"source": url, "method": method});
+    let run = crate::run_extraction_engine(
+        app,
+        window,
+        crate::ExtractionEngineRequest {
+            vault_path: stage.path().to_string_lossy().as_ref(),
+            kind: "url",
+            native_values: &values,
+            authorization_values: &values,
+            manifest: None,
+            yt_method: method,
+            ocr_mode,
+            video_visual_analysis,
+            web_crawl_scope: "single",
+            max_sublinks: DEFAULT_MAX_SUBLINKS,
+            authorization,
+            vision_config: None,
+        },
+        job,
+    )?;
+    if !run.success {
+        let detail = run.stderr_tail.lines().last().unwrap_or("").trim();
+        return Err(if detail.is_empty() {
+            "Extraction failed. Check logs for details.".into()
+        } else {
+            format!("Extraction failed. {detail}")
+        });
+    }
+    let mut docs = Vec::new();
+    for entry in walkdir::WalkDir::new(stage.path())
+        .max_depth(1)
+        .follow_links(false)
+        .sort_by_file_name()
+    {
+        let entry = entry.map_err(err)?;
+        if entry.file_type().is_symlink() {
+            return Err(conflict("Extractor emitted a symlink"));
+        }
+        if !entry.file_type().is_file() || entry.path().extension().map_or(true, |e| e != "md") {
+            continue;
+        }
+        let markdown = String::from_utf8(limited_read(entry.path())?).map_err(err)?;
+        let sidecar = entry.path().with_file_name(format!(
+            "{}.prism.json",
+            entry.file_name().to_string_lossy()
+        ));
+        let native = if sidecar.is_file() {
+            limited_read(&sidecar)
+                .ok()
+                .and_then(|raw| serde_json::from_slice::<PrismDocument>(&raw).ok())
+                .filter(|document| document.validate().is_ok())
+        } else {
+            None
+        };
+        let title = native
+            .as_ref()
+            .map(|document| document.title.clone())
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or_else(|| {
+                entry
+                    .path()
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            });
+        let fragments = native
+            .as_ref()
+            .map(|document| {
+                document
+                    .blocks
+                    .iter()
+                    .map(|block| Fragment {
+                        markdown: block.markdown.clone(),
+                        location: block.location.clone(),
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_else(|| {
+                vec![Fragment {
+                    markdown: markdown.clone(),
+                    location: Some(model::Location {
+                        url: Some(url.to_string()),
+                        ..Default::default()
+                    }),
+                }]
+            });
+        let mut document = PrismDocument::new(
+            title,
+            Source {
+                locator: url.to_string(),
+                content_hash: model::hash(markdown.as_bytes()),
+                kind: "url".into(),
+                fingerprint_kind: "extracted_snapshot".into(),
+            },
+            native
+                .as_ref()
+                .map(|document| document.extractor.clone())
+                .filter(|extractor| !extractor.trim().is_empty())
+                .unwrap_or_else(|| "Url Extractor".into()),
+            env!("CARGO_PKG_VERSION").into(),
+            settings.to_string(),
+            fragments,
+        );
+        if let Some(native) = native {
+            document.warnings.extend(native.warnings);
+        }
+        document.warnings.push(
+            "This revision fingerprints the extracted web snapshot. Refresh fetches the source again with privacy authorization.".into(),
+        );
+        document.warnings.sort();
+        document.warnings.dedup();
+        docs.push(document);
+    }
+    if docs.is_empty() {
+        return Err("Extraction produced no Markdown documents".into());
+    }
+    let mut primary = docs.remove(0);
+    if !docs.is_empty() {
+        let fragments = std::iter::once(&primary)
+            .chain(docs.iter())
+            .flat_map(|document| {
+                document.blocks.iter().map(|block| Fragment {
+                    markdown: block.markdown.clone(),
+                    location: block.location.clone(),
+                })
+            })
+            .collect();
+        let mut combined = PrismDocument::new(
+            primary.title.clone(),
+            primary.source.clone(),
+            primary.extractor.clone(),
+            primary.extractor_version.clone(),
+            primary.settings_fingerprint.clone(),
+            fragments,
+        );
+        combined.warnings.extend(primary.warnings.clone());
+        for document in &docs {
+            combined.warnings.extend(document.warnings.clone());
+        }
+        combined.warnings.sort();
+        combined.warnings.dedup();
+        primary = combined;
+    }
+    Ok(primary)
+}
+
 fn create_batch_plan(
     c: &Connection,
     s: &Scope,
@@ -1265,7 +2509,7 @@ fn prepare_document_batch_inner(
     }
 
     let (sources, skipped) = expand_batch_sources(request)?;
-    if sources.is_empty() {
+    if sources.is_empty() && request.urls.is_empty() {
         if let Some(first) = skipped.first() {
             return Err(format!("No files could be prepared: {}", first.error));
         }
@@ -1273,21 +2517,9 @@ fn prepare_document_batch_inner(
     }
 
     let batch_id = uuid::Uuid::new_v4().to_string();
-    let batch_label = if request.files.len() == 1 && request.folders.is_empty() {
-        Path::new(&request.files[0])
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .map(batch_component)
-            .unwrap_or_else(|| "Document".into())
-    } else if request.folders.len() == 1 && request.files.is_empty() {
-        Path::new(&request.folders[0])
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(batch_component)
-            .unwrap_or_else(|| "Folder".into())
-    } else {
-        format!("{} file(s)", sources.len())
-    };
+    let local_source_count = sources.len();
+    let crawl_scope = parse_web_crawl_scope(request.web_crawl_scope.as_deref())?;
+    let max_sublinks = effective_max_sublinks(request.max_sublinks);
     let runtime = runtime_signature(app);
     let settings = model::hash(
         serde_json::to_vec(&(
@@ -1298,10 +2530,21 @@ fn prepare_document_batch_inner(
         .map_err(err)?
         .as_slice(),
     );
+    let web_settings = model::hash(
+        serde_json::to_vec(&(
+            "url",
+            request.method.as_str(),
+            request.ocr_mode.canonical(),
+            request.video_visual_analysis.canonical(),
+            crawl_scope.canonical(),
+            max_sublinks,
+        ))
+        .map_err(err)?
+        .as_slice(),
+    );
 
     let mut prepared = Vec::new();
     let mut failures = Vec::new();
-    let total_sources = sources.len();
     for (offset, source) in sources.into_iter().enumerate() {
         job.check()?;
         let title = source
@@ -1310,11 +2553,12 @@ fn prepare_document_batch_inner(
             .and_then(|stem| stem.to_str())
             .map(str::to_string)
             .unwrap_or_else(|| "Document".into());
+        let source_display = source.path.to_string_lossy().to_string();
         let source_hash = match file_hash(&source.path) {
             Ok(hash) => hash,
             Err(error) => {
                 failures.push(BatchFailure {
-                    source: source.path.to_string_lossy().into(),
+                    source: source_display,
                     error,
                 });
                 continue;
@@ -1334,6 +2578,7 @@ fn prepare_document_batch_inner(
         let mut prepared_source = PreparedBatchSource {
             index,
             path: source.path,
+            source: source_display,
             title,
             source_hash: source_hash.clone(),
             plan_folder,
@@ -1341,6 +2586,7 @@ fn prepare_document_batch_inner(
             staged_stem,
             text_direct,
             was_cached: false,
+            is_url: false,
             document: None,
         };
         if let Some(revision) = cached_revision(
@@ -1358,6 +2604,134 @@ fn prepare_document_batch_inner(
         }
         prepared.push(prepared_source);
     }
+
+    // Mixed batches accept YouTube URLs, webpage URLs, local files and folders.
+    let mut valid_urls: Vec<(String, reqwest::Url)> = Vec::new();
+    for raw in &request.urls {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match reqwest::Url::parse(trimmed) {
+            Ok(url) if matches!(url.scheme(), "http" | "https") => {
+                valid_urls.push((trimmed.to_string(), url));
+            }
+            _ => failures.push(BatchFailure {
+                source: trimmed.to_string(),
+                error: "Invalid URL".into(),
+            }),
+        }
+    }
+    let webpage_urls: Vec<String> = valid_urls
+        .iter()
+        .filter(|(_, url)| !is_youtube_url(url))
+        .map(|(source, _)| source.clone())
+        .collect();
+    if !webpage_urls.is_empty() {
+        authorize_web_crawl(app, &webpage_urls)?;
+    }
+    let mut next_index = local_source_count + 1;
+    for (source_url, parsed) in valid_urls {
+        job.check()?;
+        if is_youtube_url(&parsed) {
+            match extract_url_document_via_engine(
+                app,
+                window,
+                &s,
+                &source_url,
+                &request.method,
+                request.ocr_mode,
+                request.video_visual_analysis,
+                &web_settings,
+                job,
+            ) {
+                Ok(document) => {
+                    let title = document.title.clone();
+                    let index = next_index;
+                    next_index += 1;
+                    prepared.push(PreparedBatchSource {
+                        index,
+                        path: PathBuf::from(&source_url),
+                        source: source_url,
+                        title: title.clone(),
+                        source_hash: document.source.content_hash.clone(),
+                        plan_folder: batch_join(&request.folder, ""),
+                        plan_name: batch_component(&title),
+                        staged_stem: format!("{index:04}__{}", batch_component(&title)),
+                        text_direct: false,
+                        was_cached: false,
+                        is_url: true,
+                        document: Some(document),
+                    });
+                }
+                Err(error) => failures.push(BatchFailure {
+                    source: source_url,
+                    error,
+                }),
+            }
+        } else {
+            match crawl_web_pages(app, &source_url, crawl_scope, max_sublinks) {
+                Ok((pages, warnings)) => {
+                    for page in pages {
+                        let page_url =
+                            reqwest::Url::parse(&page.url).unwrap_or_else(|_| parsed.clone());
+                        let title = web_page_display_title(&page_url, &page.title);
+                        let document = web_page_document(
+                            &page,
+                            &page.url,
+                            &web_settings,
+                            &warnings,
+                            Some(title.clone()),
+                        );
+                        let index = next_index;
+                        next_index += 1;
+                        prepared.push(PreparedBatchSource {
+                            index,
+                            path: PathBuf::from(&page.url),
+                            source: page.url.clone(),
+                            title: title.clone(),
+                            source_hash: document.source.content_hash.clone(),
+                            plan_folder: batch_join(&request.folder, ""),
+                            plan_name: batch_component(&title),
+                            staged_stem: format!("{index:04}__{}", batch_component(&title)),
+                            text_direct: false,
+                            was_cached: false,
+                            is_url: true,
+                            document: Some(document),
+                        });
+                    }
+                }
+                Err(error) => failures.push(BatchFailure {
+                    source: source_url,
+                    error,
+                }),
+            }
+        }
+    }
+    let total_sources = prepared.len();
+    let batch_label = if request.files.len() == 1
+        && request.folders.is_empty()
+        && request.urls.is_empty()
+    {
+        Path::new(&request.files[0])
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .map(batch_component)
+            .unwrap_or_else(|| "Document".into())
+    } else if request.folders.len() == 1 && request.files.is_empty() && request.urls.is_empty() {
+        Path::new(&request.folders[0])
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(batch_component)
+            .unwrap_or_else(|| "Folder".into())
+    } else if request.urls.len() == 1 && request.files.is_empty() && request.folders.is_empty() {
+        reqwest::Url::parse(request.urls[0].trim())
+            .ok()
+            .map(|url| batch_component(&web_page_display_title(&url, "")))
+            .unwrap_or_else(|| "Webpage".into())
+    } else {
+        format!("{} file(s)", prepared.len())
+    };
 
     // Disambiguate note names within each mirrored destination folder.
     let mut used_names = HashMap::<(String, String), usize>::new();
@@ -1388,7 +2762,7 @@ fn prepare_document_batch_inner(
 
     for source in &prepared {
         job.check()?;
-        if source.was_cached {
+        if source.was_cached || source.is_url || source.document.is_some() {
             continue;
         }
         let _ = window.emit(
@@ -1410,13 +2784,13 @@ fn prepare_document_batch_inner(
                 Ok(text) => {
                     if let Err(error) = std::fs::write(&output, text) {
                         failures.push(BatchFailure {
-                            source: source.path.to_string_lossy().into(),
+                            source: source.source.clone(),
                             error: error.to_string(),
                         });
                     }
                 }
                 Err(error) => failures.push(BatchFailure {
-                    source: source.path.to_string_lossy().into(),
+                    source: source.source.clone(),
                     error: format!("Could not read text source: {error}"),
                 }),
             }
@@ -1437,16 +2811,16 @@ fn prepare_document_batch_inner(
                         ));
                     }
                     Ok(_) => failures.push(BatchFailure {
-                        source: source.path.to_string_lossy().into(),
+                        source: source.source.clone(),
                         error: "Source changed while staging".into(),
                     }),
                     Err(error) => failures.push(BatchFailure {
-                        source: source.path.to_string_lossy().into(),
+                        source: source.source.clone(),
                         error,
                     }),
                 },
                 Err(error) => failures.push(BatchFailure {
-                    source: source.path.to_string_lossy().into(),
+                    source: source.source.clone(),
                     error: error.to_string(),
                 }),
             }
@@ -1462,8 +2836,8 @@ fn prepare_document_batch_inner(
         .map_err(err)?;
         let authorization_sources = prepared
             .iter()
-            .filter(|source| !source.was_cached)
-            .map(|source| source.path.to_string_lossy().to_string())
+            .filter(|source| !source.was_cached && !source.is_url && source.document.is_none())
+            .map(|source| source.source.clone())
             .collect::<Vec<_>>();
         let run = crate::run_extraction_engine(
             app,
@@ -1477,6 +2851,8 @@ fn prepare_document_batch_inner(
                 yt_method: &request.method,
                 ocr_mode: request.ocr_mode,
                 video_visual_analysis: request.video_visual_analysis,
+                web_crawl_scope: crawl_scope.canonical(),
+                max_sublinks,
                 authorization: serde_json::json!({
                     "sources": authorization_sources,
                     "method": request.method,
@@ -1515,7 +2891,7 @@ fn prepare_document_batch_inner(
         job.check()?;
         let Some(output) = outputs.remove(&source.index) else {
             failures.push(BatchFailure {
-                source: source.path.to_string_lossy().into(),
+                source: source.source.clone(),
                 error: if extraction_detail.trim().is_empty() {
                     "Extractor produced no Markdown note for this file".into()
                 } else {
@@ -1529,7 +2905,7 @@ fn prepare_document_batch_inner(
         };
         if file_hash(&source.path)? != source.source_hash {
             failures.push(BatchFailure {
-                source: source.path.to_string_lossy().into(),
+                source: source.source.clone(),
                 error: "Source changed during extraction".into(),
             });
             continue;
@@ -1538,7 +2914,7 @@ fn prepare_document_batch_inner(
             Ok(bytes) => bytes,
             Err(error) => {
                 failures.push(BatchFailure {
-                    source: source.path.to_string_lossy().into(),
+                    source: source.source.clone(),
                     error,
                 });
                 continue;
@@ -1562,7 +2938,7 @@ fn prepare_document_batch_inner(
             Ok(markdown) => markdown,
             Err(_) => {
                 failures.push(BatchFailure {
-                    source: source.path.to_string_lossy().into(),
+                    source: source.source.clone(),
                     error: "Extractor output was not UTF-8 Markdown".into(),
                 });
                 continue;
@@ -1578,7 +2954,7 @@ fn prepare_document_batch_inner(
             .any(|placeholder| markdown.contains(placeholder))
         {
             failures.push(BatchFailure {
-                source: source.path.to_string_lossy().into(),
+                source: source.source.clone(),
                 error: "Extractor produced an empty or failure placeholder".into(),
             });
             continue;
@@ -1603,6 +2979,7 @@ fn prepare_document_batch_inner(
         let Some(document) = source.document.take() else {
             continue;
         };
+        let warnings = document.warnings.clone();
         let plan = match create_batch_plan(
             &c,
             &s,
@@ -1615,7 +2992,7 @@ fn prepare_document_batch_inner(
             Ok(plan) => plan,
             Err(error) => {
                 failures.push(BatchFailure {
-                    source: source.path.to_string_lossy().into(),
+                    source: source.source.clone(),
                     error,
                 });
                 continue;
@@ -1624,9 +3001,10 @@ fn prepare_document_batch_inner(
         let summary = summary(&plan, "review", &s);
         imports.push(BatchImportItem {
             summary,
-            source: source.path.to_string_lossy().into(),
+            source: source.source.clone(),
             destination: batch_join(&plan.options.folder, &plan.options.name),
             cached: source.was_cached,
+            warnings,
         });
         super::emit(app, &c, &s.vault_id, "document_review_required", &plan.id)?;
     }
@@ -1663,14 +3041,18 @@ pub async fn prepare_document_batch(
     request: BatchPrepareRequest,
 ) -> Result<BatchPrepareResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let crawl_scope = parse_web_crawl_scope(request.web_crawl_scope.as_deref())?;
         let mut key_parts = request.files.clone();
         key_parts.extend(request.folders.clone());
+        key_parts.extend(request.urls.clone());
         key_parts.sort();
         let key = format!(
-            "batch:{}:{}:{}:{}",
+            "batch:{}:{}:{}:{}:{}:{}",
             request.method,
             request.ocr_mode.canonical(),
             request.video_visual_analysis.canonical(),
+            crawl_scope.canonical(),
+            effective_max_sublinks(request.max_sublinks),
             model::hash(key_parts.join("\n").as_bytes())
         );
         super::jobs::run(
@@ -2755,9 +4137,12 @@ mod tests {
         let request = BatchPrepareRequest {
             files: vec![],
             folders: vec![research.to_string_lossy().into()],
+            urls: vec![],
             include_subfolders: true,
             ocr_mode: OcrMode::Adaptive,
             video_visual_analysis: VideoVisualMode::Ocr,
+            web_crawl_scope: None,
+            max_sublinks: None,
             method: "yt-dlp".into(),
             folder: String::new(),
         };
@@ -2790,9 +4175,12 @@ mod tests {
         let individual = BatchPrepareRequest {
             files: vec![research.join("a.pdf").to_string_lossy().into()],
             folders: vec![],
+            urls: vec![],
             include_subfolders: true,
             ocr_mode: OcrMode::Adaptive,
             video_visual_analysis: VideoVisualMode::Ocr,
+            web_crawl_scope: None,
+            max_sublinks: None,
             method: "yt-dlp".into(),
             folder: String::new(),
         };
@@ -2834,17 +4222,61 @@ mod tests {
         .unwrap();
         assert_eq!(defaulted.ocr_mode, OcrMode::Adaptive);
         assert_eq!(defaulted.video_visual_analysis, VideoVisualMode::Ocr);
+        assert_eq!(
+            parse_web_crawl_scope(defaulted.web_crawl_scope.as_deref()).unwrap(),
+            WebCrawlScope::Single
+        );
+        assert_eq!(effective_max_sublinks(defaulted.max_sublinks), 15);
+
+        let crawled: PrepareRequest = serde_json::from_value(serde_json::json!({
+            "kind": "url",
+            "value": "https://example.com/guide",
+            "method": "yt-dlp",
+            "webCrawlScope": "sublinks",
+            "maxSublinks": 99
+        }))
+        .unwrap();
+        assert_eq!(crawled.web_crawl_scope.as_deref(), Some("sublinks"));
+        assert_eq!(
+            parse_web_crawl_scope(crawled.web_crawl_scope.as_deref()).unwrap(),
+            WebCrawlScope::Sublinks
+        );
+        assert_eq!(effective_max_sublinks(crawled.max_sublinks), 30);
+        let zero: PrepareRequest = serde_json::from_value(serde_json::json!({
+            "kind": "url",
+            "value": "https://example.com/guide",
+            "method": "yt-dlp",
+            "webCrawlScope": "sublinks",
+            "maxSublinks": 0
+        }))
+        .unwrap();
+        assert_eq!(effective_max_sublinks(zero.max_sublinks), 1);
 
         let batch: BatchPrepareRequest = serde_json::from_value(serde_json::json!({
             "files": ["a.pdf"],
+            "folders": ["C:\\Docs"],
+            "urls": ["https://youtu.be/x", "https://example.com/article"],
             "method": "yt-dlp",
             "ocrMode": "off",
-            "videoVisualAnalysis": "off"
+            "videoVisualAnalysis": "off",
+            "webCrawlScope": "sublinks",
+            "maxSublinks": 7
         }))
         .unwrap();
         assert_eq!(batch.ocr_mode, OcrMode::Off);
         assert_eq!(batch.video_visual_analysis, VideoVisualMode::Off);
+        assert_eq!(batch.urls.len(), 2);
+        assert_eq!(batch.web_crawl_scope.as_deref(), Some("sublinks"));
+        assert_eq!(effective_max_sublinks(batch.max_sublinks), 7);
         assert!(batch.include_subfolders);
+        let invalid_scope: BatchPrepareRequest = serde_json::from_value(serde_json::json!({
+            "files": [],
+            "urls": ["https://example.com/a"],
+            "method": "yt-dlp",
+            "webCrawlScope": "everything"
+        }))
+        .unwrap();
+        assert!(parse_web_crawl_scope(invalid_scope.web_crawl_scope.as_deref()).is_err());
 
         let legacy_batch: BatchPrepareRequest = serde_json::from_value(serde_json::json!({
             "files": ["a.pdf"],
@@ -2887,6 +4319,7 @@ mod tests {
         let source = PreparedBatchSource {
             index: 1,
             path: s.root.join("original.txt"),
+            source: s.root.join("original.txt").to_string_lossy().into(),
             title: "Q1".into(),
             source_hash: doc.source.content_hash.clone(),
             plan_folder: "Imported/Research/Papers".into(),
@@ -2894,6 +4327,7 @@ mod tests {
             staged_stem: "0001__Q1".into(),
             text_direct: true,
             was_cached: false,
+            is_url: false,
             document: None,
         };
         let p = create_batch_plan(c, &s, &doc, &source, "batch-1", "Research", "runtime")
@@ -3185,6 +4619,274 @@ mod tests {
         regenerate(&db.conn, &restarted, &mut again, &doc).unwrap();
         assert_ne!(old_token, again.token);
         assert!(!summary(&again, "review", &restarted).needs_refresh);
+    }
+    #[test]
+    fn crawl_url_prefilter_rejects_chrome_assets_and_strips_tracking() {
+        let base = reqwest::Url::parse("https://example.test/guide/start").unwrap();
+        let ok = filter_crawl_candidate_url(
+            &base,
+            "/articles/cells?utm_source=feed&id=7&fbclid=x#section",
+        )
+        .expect("clean same-host article URL");
+        assert_eq!(ok.as_str(), "https://example.test/articles/cells?id=7");
+        assert!(filter_crawl_candidate_url(&base, "https://other.test/a").is_none());
+        assert!(filter_crawl_candidate_url(&base, "javascript:alert(1)").is_none());
+        for path in [
+            "/login",
+            "/signup",
+            "/register",
+            "/privacy",
+            "/terms",
+            "/cookie-policy",
+            "/pricing",
+            "/cart",
+            "/search?q=x",
+            "/tag/biology",
+            "/author/me",
+            "/wp-admin/options",
+            "/account/settings",
+            "/legal/notice",
+            "/auth/callback",
+        ] {
+            assert!(
+                filter_crawl_candidate_url(&base, path).is_none(),
+                "{path} should be rejected"
+            );
+        }
+        for path in [
+            "/style.css",
+            "/app.js",
+            "/logo.svg",
+            "/archive.zip",
+            "/favicon.ico",
+            "/font.woff2",
+            "/font.woff",
+            "/photo.png",
+            "/photo.jpg",
+            "/paper.pdf",
+        ] {
+            assert!(
+                filter_crawl_candidate_url(&base, path).is_none(),
+                "{path} should be rejected"
+            );
+        }
+    }
+    #[test]
+    fn crawl_meaningful_gate_rejects_thin_and_link_list_pages() {
+        let prose = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu ".repeat(12);
+        assert!(crawl_page_word_count(&prose) >= CRAWL_MIN_WORDS);
+        assert!(is_meaningful_crawl_page(&prose));
+        assert!(!is_meaningful_crawl_page("Only a few words."));
+        let mut directory = format!("{prose}\n\n");
+        for index in 0..12 {
+            directory.push_str(&format!("- [Page {index}](https://example.test/p{index})\n"));
+        }
+        assert!(crawl_page_word_count(&directory) >= CRAWL_MIN_WORDS);
+        assert!(
+            crawl_link_list_ratio(&directory) > CRAWL_MAX_LINK_LIST_RATIO,
+            "ratio was {}",
+            crawl_link_list_ratio(&directory)
+        );
+        assert!(!is_meaningful_crawl_page(&directory));
+    }
+    #[test]
+    fn crawl_chunks_respect_heading_budget_overlap_and_prefix() {
+        let mut markdown = String::from("# Main\n\n## Alpha\n\n");
+        markdown.push_str(&"alpha cell membrane transport ".repeat(220));
+        markdown.push_str("\n\n## Beta\n\n");
+        markdown.push_str(&"beta mitochondria atp energy ".repeat(220));
+        let inputs = embedding_chunk_inputs("Seed Title", &markdown);
+        assert!(inputs.len() >= 2, "expected multiple chunks, got {}", inputs.len());
+        assert!(inputs.len() <= EMBED_MAX_CHUNKS_PER_PAGE);
+        for input in &inputs {
+            assert!(
+                input.starts_with("title: Seed Title | text: "),
+                "missing EmbeddingGemma prefix: {input:?}"
+            );
+            assert!(
+                input.chars().count() <= EMBED_MAX_INPUT_CHARS,
+                "chunk exceeded char budget: {}",
+                input.chars().count()
+            );
+            assert!(
+                input.chars().count() <= 4_800,
+                "chunk exceeded target 3,600-4,800 char range"
+            );
+            assert!(
+                approx_token_count(input) <= EMBED_CONTEXT_TOKENS,
+                "chunk exceeded 2,048 token window (~{} tokens)",
+                approx_token_count(input)
+            );
+        }
+        assert!(inputs.iter().any(|input| input.contains("Alpha")));
+        assert!(inputs.iter().any(|input| input.contains("Beta")));
+
+        // Oversized blocks split into windows with ~400-char overlap.
+        let huge = "word ".repeat(12_000);
+        let huge_inputs = embedding_chunk_inputs("Big Page", &huge);
+        assert_eq!(huge_inputs.len(), EMBED_MAX_CHUNKS_PER_PAGE);
+        for input in &huge_inputs {
+            assert!(approx_token_count(input) <= EMBED_CONTEXT_TOKENS);
+            assert!(input.chars().count() <= EMBED_MAX_INPUT_CHARS);
+        }
+        let tail: String = huge_inputs[0]
+            .chars()
+            .rev()
+            .take(40)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        assert!(
+            huge_inputs[1].contains(&tail),
+            "consecutive chunks should share ~400 chars of overlap"
+        );
+    }
+    #[test]
+    fn semantic_score_is_six_tenths_max_plus_four_tenths_top2_mean() {
+        let seed = vec![vec![1.0f32, 0.0]];
+        let candidate = vec![
+            vec![0.9f32, (1.0 - 0.81f32).sqrt()],
+            vec![0.5f32, (1.0 - 0.25f32).sqrt()],
+            vec![0.0f32, 1.0],
+        ];
+        let score = semantic_sublink_score(&seed, &candidate);
+        let expected = 0.6 * 0.9 + 0.4 * ((0.9 + 0.5) / 2.0);
+        assert!(
+            (score - expected).abs() < 1e-5,
+            "expected {expected}, got {score}"
+        );
+        // Selection threshold (0.52), descending order, and max cap.
+        let low = vec![vec![0.3f32, (1.0 - 0.09f32).sqrt()]];
+        let best = vec![
+            vec![0.95f32, (1.0 - 0.9025f32).sqrt()],
+            vec![0.91f32, (1.0 - 0.8281f32).sqrt()],
+        ];
+        let selected = select_semantic_sublinks(
+            &seed,
+            vec![
+                ("https://example.test/low".into(), low),
+                ("https://example.test/mid".into(), candidate),
+                ("https://example.test/best".into(), best),
+            ],
+            1,
+        );
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].0, "https://example.test/best");
+        assert!(selected[0].1 > 0.9);
+        let all = select_semantic_sublinks(
+            &seed,
+            vec![
+                (
+                    "https://example.test/low".into(),
+                    vec![vec![0.3f32, (1.0 - 0.09f32).sqrt()]],
+                ),
+                (
+                    "https://example.test/mid".into(),
+                    vec![
+                        vec![0.9f32, (1.0 - 0.81f32).sqrt()],
+                        vec![0.5f32, (1.0 - 0.25f32).sqrt()],
+                    ],
+                ),
+            ],
+            10,
+        );
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].0, "https://example.test/mid");
+    }
+    #[test]
+    fn tfidf_fallback_prefers_overlap_and_is_thresholded() {
+        let seed = "Mitochondria produce ATP through oxidative phosphorylation in cells.";
+        let related =
+            "Oxidative phosphorylation inside mitochondria generates ATP for cellular work.";
+        let unrelated = "The Roman empire built roads and aqueducts across the Mediterranean.";
+        let scores = tfidf_similarities(seed, &[related, unrelated]);
+        assert_eq!(scores.len(), 2);
+        assert!(scores[0] > scores[1], "scores: {scores:?}");
+        assert!(scores[0] >= SUBLINK_TFIDF_THRESHOLD);
+        assert!(scores[1] < SUBLINK_TFIDF_THRESHOLD);
+        assert!(SUBLINK_FALLBACK_WARNING.contains("EmbeddingGemma"));
+        assert!(SUBLINK_FALLBACK_WARNING.contains("TF-IDF"));
+    }
+    #[test]
+    fn mixed_youtube_webpage_and_local_batch_request_is_supported() {
+        let request: BatchPrepareRequest = serde_json::from_value(serde_json::json!({
+            "files": ["C:\\Docs\\paper.pdf"],
+            "folders": ["C:\\Docs\\videos"],
+            "urls": [
+                "https://www.youtube.com/watch?v=abc123",
+                "https://example.com/articles/cells",
+                "https://example.com/articles/atp"
+            ],
+            "includeSubfolders": true,
+            "method": "yt-dlp",
+            "folder": "Imports",
+            "webCrawlScope": "sublinks",
+            "maxSublinks": 15
+        }))
+        .unwrap();
+        assert_eq!(request.files.len(), 1);
+        assert_eq!(request.folders.len(), 1);
+        assert_eq!(request.urls.len(), 3);
+        assert_eq!(request.web_crawl_scope.as_deref(), Some("sublinks"));
+        assert_eq!(effective_max_sublinks(request.max_sublinks), 15);
+        let youtube = reqwest::Url::parse(&request.urls[0]).unwrap();
+        assert!(is_youtube_url(&youtube));
+        assert!(!is_web_page_url(&request.urls[0]));
+        let webpage = reqwest::Url::parse(&request.urls[1]).unwrap();
+        assert!(!is_youtube_url(&webpage));
+        assert!(is_web_page_url(&request.urls[1]));
+        assert_eq!(
+            web_page_display_title(&webpage, "Web Page"),
+            "cells"
+        );
+        assert_eq!(
+            web_page_display_title(&webpage, "Cell Biology"),
+            "Cell Biology"
+        );
+    }
+    #[test]
+    fn combined_crawl_document_stages_seed_and_subpages_with_fallback_warning() {
+        let seed = CrawledPage {
+            url: "https://example.test/guide".into(),
+            title: "Guide".into(),
+            markdown: "# Guide\n\nSeed page body.".into(),
+            score: 1.0,
+        };
+        let sub = CrawledPage {
+            url: "https://example.test/guide/cells".into(),
+            title: "Cells".into(),
+            markdown: "Cell membrane details.".into(),
+            score: 0.66,
+        };
+        let warnings = vec![SUBLINK_FALLBACK_WARNING.to_string()];
+        let combined = combined_web_crawl_document(
+            &[seed.clone(), sub.clone()],
+            "https://example.test/guide",
+            "settings",
+            &warnings,
+        );
+        let markdown = combined.markdown();
+        assert!(markdown.contains("Seed page body."));
+        assert!(markdown.contains("## Cells"));
+        assert!(markdown.contains("https://example.test/guide/cells"));
+        assert!(combined
+            .warnings
+            .iter()
+            .any(|warning| warning == SUBLINK_FALLBACK_WARNING));
+        assert!(combined
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("web snapshot")));
+        assert_eq!(combined.source.locator, "https://example.test/guide");
+        assert_eq!(combined.blocks[0].location.as_ref().and_then(|location| location.url.as_deref()), Some("https://example.test/guide"));
+        let single = web_page_document(&sub, &sub.url, "settings", &warnings, Some("Cells".into()));
+        assert_eq!(single.title, "Cells");
+        assert_eq!(single.source.locator, "https://example.test/guide/cells");
+        assert!(single
+            .warnings
+            .iter()
+            .any(|warning| warning == SUBLINK_FALLBACK_WARNING));
     }
 }
 

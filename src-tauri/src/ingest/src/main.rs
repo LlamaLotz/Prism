@@ -27,15 +27,23 @@ fn extract_one(
     vision_config: Option<String>,
     follow_links: bool,
     max_pages: usize,
+    web_crawl_scope: &str,
+    max_sublinks: usize,
     scratch: &std::path::Path,
 ) -> Result<prism_ingest::Extraction> {
     let (tx, rx) = mpsc::channel();
     let task_source = source.to_owned();
     let task_method = method.to_owned();
     let task_scratch = scratch.to_owned();
+    let web_crawl_scope = web_crawl_scope.to_ascii_lowercase();
     std::thread::spawn(move || {
+        let is_webpage = task_source.starts_with("http")
+            && !task_source.contains("youtube.com")
+            && !task_source.contains("youtu.be");
         let result = if follow_links && task_source.starts_with("http") {
             prism_ingest::web::crawl(&task_source, max_pages)
+        } else if web_crawl_scope == "sublinks" && is_webpage {
+            prism_ingest::web::extract_with_sublinks(&task_source, max_sublinks)
         } else {
             prism_ingest::extract_with(
                 &task_source,
@@ -113,6 +121,8 @@ fn run(args: Args) -> Result<()> {
             std::env::var("PRISM_VISION_CONFIG").ok(),
             args.follow_links,
             args.max_pages,
+            &args.web_crawl_scope,
+            args.max_sublinks,
             scratch.path(),
         );
         let staged = match result {

@@ -395,6 +395,8 @@ fn build_plan_blocking(
                                 lexical: None,
                                 semantic: Some(m.score),
                                 score: 0.0,
+                                match_kind: None,
+                                heading: None,
                             });
                         }
                     }
