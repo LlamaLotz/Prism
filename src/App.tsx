@@ -12,7 +12,7 @@ import {
   MIN_LIQUID_GLASS_OPACITY,
   MIN_LIQUID_GLASS_PANEL_OPACITY,
 } from './defaultSettings';
-import { migrateGlossEffects, migrateGlassEngine, migrateLegacyGoogleModel } from './services/settingsMigration';
+import { migrateEditorMode, migrateGlossEffects, migrateLegacyGoogleModel } from './services/settingsMigration';
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { APP_PAGES, type AppPage } from './types';
 import { Sidebar } from './components/Sidebar';
@@ -141,7 +141,7 @@ export default function App() {
   useEffect(() => {
     const root = document.documentElement;
     // Clear all theme/mode classes first.
-    root.classList.remove('theme-industrial', 'theme-glass', 'theme-gloss', 'mode-dark', 'mode-light');
+    root.classList.remove('theme-industrial', 'theme-gloss', 'mode-dark', 'mode-light');
     // Mount the active combination.
     const style = settings.appearance.themeStyle;
     const mode = settings.appearance.themeMode;
@@ -722,34 +722,44 @@ export default function App() {
       if (hadGlassStyle) merged.appearance.themeStyle = 'gloss';
 
       // Migrate the former built-in amber defaults without overwriting any
-      // custom color the user has explicitly chosen.
+      // custom color the user has explicitly chosen. Legacy settings files may
+      // carry retired appearance fields; tolerate them on load and drop any
+      // field Prism no longer defines before persisting the upgraded config.
       const legacyDefault = '#feb05d';
+      const cleanAppearance = { ...merged.appearance } as AppSettings['appearance'] & Record<string, unknown>;
+      let hadRetiredAppearanceFields = false;
+      for (const key of Object.keys(cleanAppearance)) {
+        if (!(key in DEFAULT_SETTINGS.appearance)) {
+          delete cleanAppearance[key];
+          hadRetiredAppearanceFields = true;
+        }
+      }
       const safeGlassOpacity = Math.min(
         1,
         Math.max(
           MIN_LIQUID_GLASS_OPACITY,
-          merged.appearance.liquidGlassOpacity ?? DEFAULT_SETTINGS.appearance.liquidGlassOpacity,
+          cleanAppearance.liquidGlassOpacity ?? DEFAULT_SETTINGS.appearance.liquidGlassOpacity,
         ),
       );
       const migratedAppearance = {
-        ...merged.appearance,
+        ...cleanAppearance,
         liquidGlassOpacity: safeGlassOpacity,
-        accentColor: merged.appearance.accentColor?.toLowerCase() === legacyDefault
+        accentColor: cleanAppearance.accentColor?.toLowerCase() === legacyDefault
           ? '#38BDF8'
-          : merged.appearance.accentColor,
-        hoverGlowColor: merged.appearance.hoverGlowColor?.toLowerCase() === legacyDefault
+          : cleanAppearance.accentColor,
+        hoverGlowColor: cleanAppearance.hoverGlowColor?.toLowerCase() === legacyDefault
           ? '#38BDF8'
-          : merged.appearance.hoverGlowColor,
-        graphNodeColor: merged.appearance.graphNodeColor?.toLowerCase() === legacyDefault
+          : cleanAppearance.hoverGlowColor,
+        graphNodeColor: cleanAppearance.graphNodeColor?.toLowerCase() === legacyDefault
           ? '#38BDF8'
-          : merged.appearance.graphNodeColor,
+          : cleanAppearance.graphNodeColor,
       };
       const hadLegacyDefault =
-        merged.appearance.accentColor?.toLowerCase() === legacyDefault ||
-        merged.appearance.hoverGlowColor?.toLowerCase() === legacyDefault ||
-        merged.appearance.graphNodeColor?.toLowerCase() === legacyDefault;
+        cleanAppearance.accentColor?.toLowerCase() === legacyDefault ||
+        cleanAppearance.hoverGlowColor?.toLowerCase() === legacyDefault ||
+        cleanAppearance.graphNodeColor?.toLowerCase() === legacyDefault;
       const hadUnsafeGlassOpacity =
-        safeGlassOpacity !== merged.appearance.liquidGlassOpacity;
+        safeGlassOpacity !== cleanAppearance.liquidGlassOpacity;
       merged = { ...merged, appearance: migratedAppearance };
 
       // A settings file that still carries the retired hardcoded OmniRoute
@@ -767,12 +777,12 @@ export default function App() {
       // Migrate both the global config and saved generation profiles once.
       const googleMigration = migrateLegacyGoogleModel(merged);
       merged = googleMigration.settings;
-      const glassEngineMigration = migrateGlassEngine(merged);
-      merged = glassEngineMigration.settings;
       const glossEffectsMigration = migrateGlossEffects(merged);
       merged = glossEffectsMigration.settings;
+      const editorModeMigration = migrateEditorMode(merged);
+      merged = editorModeMigration.settings;
 
-      if (hadLegacyDefault || hadUnsafeGlassOpacity || hadGlassStyle || hadLegacyAiPrefill || googleMigration.changed || glassEngineMigration.changed || glossEffectsMigration.changed) {
+      if (hadLegacyDefault || hadUnsafeGlassOpacity || hadGlassStyle || hadLegacyAiPrefill || hadRetiredAppearanceFields || googleMigration.changed || glossEffectsMigration.changed || editorModeMigration.changed) {
         tauriAPI.saveRuntimeConfig(merged).catch((e) => {
           console.error('Failed to persist appearance migration:', e);
           appLogger.error('Failed to persist appearance migration', e);
@@ -1012,14 +1022,13 @@ export default function App() {
   // the source of truth, keeping localStorage as a lightweight cache.
   const handleSaveSettings = async (newSettings: AppSettings): Promise<AppSettings> => {
     const { settings: rawSaved, runtimeWarning } = await tauriAPI.saveRuntimeConfig(newSettings);
-    // Older backends did not serialize the Gloss engine fields. Keep the
-    // in-memory value so switching Off/Optical does not silently snap back.
+    // Older backends did not serialize the Gloss effects field. Keep the
+    // in-memory value so switching effects does not silently snap back.
     const rawAppearance = rawSaved.appearance as Partial<AppSettings['appearance']>;
     const saved: AppSettings = {
       ...rawSaved,
       appearance: {
         ...rawSaved.appearance,
-        glassEngine: rawAppearance.glassEngine ?? newSettings.appearance.glassEngine ?? 'stable',
         glossEffects: rawAppearance.glossEffects ?? newSettings.appearance.glossEffects ?? 'balanced',
       },
     };
@@ -1701,9 +1710,6 @@ export default function App() {
           <TitleBar
             appIcon={settings.appearance.appIcon}
             themeMode={settings.appearance.themeMode}
-            themeStyle={settings.appearance.themeStyle}
-            glassEngine={settings.appearance.glassEngine}
-            backgroundEnvironment={settings.appearance.backgroundEnvironment}
             layout={layout}
             onLayoutChange={navigateWorkspace}
             showAI={showAICoPilot && layout !== 'notebook'}

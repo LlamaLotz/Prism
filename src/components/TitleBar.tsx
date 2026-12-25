@@ -1,18 +1,11 @@
 import { openPdf } from '../services/research';
-import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { Minus, Square, Copy, X, FileText, Sparkles } from 'lucide-react';
 import { NavigationMenu } from './NavigationMenu';
 import { getAppIcon } from '../services/appIcon';
-import { useOpticalGlass } from './glass/useOpticalGlass';
-import { PrismButton, PrismGlass } from './glisse';
-
-// Keep the WebGPU engine and its styles out of the initial bundle. The stable
-// CSS titlebar renders immediately while this chunk loads only for opted-in
-// Liquid Gloss + Optical sessions.
-const TitlebarGlass = lazy(() =>
-  import('./glass/TitlebarGlass').then(module => ({ default: module.TitlebarGlass })),
-);
+import { PrismButton } from './glisse';
 
 const isMacOS = navigator.userAgent.includes('Mac');
 
@@ -22,12 +15,6 @@ interface TitleBarProps {
   appIcon?: string;
   /** Current theme mode — used to swap white logos to grey in light mode. */
   themeMode?: 'dark' | 'light';
-  /** Visual archetype; optical glass is only available on Liquid Gloss. */
-  themeStyle?: 'industrial' | 'gloss';
-  /** Selected Liquid Gloss renderer. */
-  glassEngine?: 'stable' | 'optical';
-  /** In-app backdrop used as the optical glass content. */
-  backgroundEnvironment?: 'none' | 'solar-system' | 'stars' | 'clouds';
   layout: Layout;
   onLayoutChange: (layout: Layout) => void;
   showAI: boolean;
@@ -59,9 +46,6 @@ interface MenuItem {
 export const TitleBar: React.FC<TitleBarProps> = ({
   appIcon = '',
   themeMode = 'dark',
-  themeStyle = 'industrial',
-  glassEngine = 'stable',
-  backgroundEnvironment = 'none',
   layout,
   onLayoutChange,
   showAI,
@@ -78,12 +62,13 @@ export const TitleBar: React.FC<TitleBarProps> = ({
 }) => {
   const [maximized, setMaximized] = useState(false);
   const [openMenu, setOpenMenu] = useState<string | null>(null);
+  const [menuPos, setMenuPos] = useState({ left: 0, top: 0 });
   const barRef = useRef<HTMLDivElement>(null);
   const triggerRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const menuRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const pendingMenuFocusRef = useRef<'first' | 'last' | null>(null);
+  const skipMenuFocusRef = useRef(false);
   const appWindow = useMemo(() => getCurrentWindow(), []);
-  const optical = useOpticalGlass(themeStyle, glassEngine);
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -103,15 +88,42 @@ export const TitleBar: React.FC<TitleBarProps> = ({
 
   const closeMenu = useCallback(() => setOpenMenu(null), []);
 
-  // Close on outside click
+  // Close on outside click. The dropdown is portaled to document.body so it
+  // must be checked explicitly alongside the titlebar.
   useEffect(() => {
     if (!openMenu) return;
     const h = (e: MouseEvent) => {
-      if (barRef.current && !barRef.current.contains(e.target as Node)) closeMenu();
+      const target = e.target as Node;
+      if (barRef.current?.contains(target)) return;
+      if (Object.values(menuRefs.current).some(menu => menu?.contains(target))) return;
+      closeMenu();
     };
     window.addEventListener('mousedown', h, true);
     return () => window.removeEventListener('mousedown', h, true);
   }, [openMenu, closeMenu]);
+
+  // Keep the portaled dropdown anchored to its trigger and clamped inside the
+  // viewport (no clipping by titlebar/layout overflow or right-edge overflow).
+  useLayoutEffect(() => {
+    if (!openMenu) return;
+    const place = () => {
+      const trigger = triggerRefs.current[openMenu];
+      if (!trigger) return;
+      const rect = trigger.getBoundingClientRect();
+      const width = menuRefs.current[openMenu]?.offsetWidth ?? 200;
+      const height = menuRefs.current[openMenu]?.offsetHeight ?? 0;
+      const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
+      const top = Math.max(8, Math.min(rect.bottom, window.innerHeight - height - 8));
+      setMenuPos({ left, top });
+    };
+    place();
+    window.addEventListener('resize', place);
+    window.addEventListener('scroll', place, true);
+    return () => {
+      window.removeEventListener('resize', place);
+      window.removeEventListener('scroll', place, true);
+    };
+  }, [openMenu]);
 
   // Global keyboard shortcuts
   useEffect(() => {
@@ -132,12 +144,20 @@ export const TitleBar: React.FC<TitleBarProps> = ({
       if (k === '3') { e.preventDefault(); onLayoutChange('topics'); }
       if (k === '5') { e.preventDefault(); onLayoutChange('notebook'); }
       if (k === '4') { e.preventDefault(); onLayoutChange('split'); }
-      if (k === 'a' && e.shiftKey) { e.preventDefault(); onToggleAI(); }
+      if (k === 'a' && e.shiftKey) { e.preventDefault(); if (layout !== 'notebook') onToggleAI(); }
       if (k === 's' && e.shiftKey) { e.preventDefault(); onToggleSidebar(); }
     };
     window.addEventListener('keydown', h);
     return () => window.removeEventListener('keydown', h);
-  }, [onSettings, onNewNote, onNewFolder, onOpenPrism, onIngestContent, onLayoutChange, onToggleAI, onToggleSidebar]);
+  }, [onSettings, onNewNote, onNewFolder, onOpenPrism, onIngestContent, onLayoutChange, onToggleAI, onToggleSidebar, layout]);
+
+  const openFindInEditor = () => {
+    onLayoutChange('editor');
+    closeMenu();
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      window.dispatchEvent(new CustomEvent('prism-find-in-note'));
+    }));
+  };
 
   const menus: Record<string, { label: string; items: MenuItem[] }> = {
     prism: {
@@ -170,7 +190,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
         { label: 'Paste', shortcut: 'Ctrl+V', action: () => { document.execCommand('paste'); closeMenu(); } },
         { divider: true, label: '' },
         { label: 'Select All', shortcut: 'Ctrl+A', action: () => { document.execCommand('selectAll'); closeMenu(); } },
-        { label: 'Find…', shortcut: 'Ctrl+F', action: () => { closeMenu(); } },
+        { label: 'Find…', shortcut: 'Ctrl+F', action: openFindInEditor },
       ],
     },
     view: {
@@ -179,11 +199,17 @@ export const TitleBar: React.FC<TitleBarProps> = ({
         { label: 'Notes', shortcut: 'Ctrl+1', action: () => { onLayoutChange('editor'); closeMenu(); }, disabled: layout === 'editor' },
         { label: 'Graph', shortcut: 'Ctrl+2', action: () => { onLayoutChange('graph'); closeMenu(); }, disabled: layout === 'graph' },
         { label: 'Topics', shortcut: 'Ctrl+3', action: () => { onLayoutChange('topics'); closeMenu(); }, disabled: layout === 'topics' },
+        { label: 'Split', shortcut: 'Ctrl+4', action: () => { onLayoutChange('split'); closeMenu(); }, disabled: layout === 'split' },
         { label: 'Notebook', shortcut: 'Ctrl+5', action: () => { onLayoutChange('notebook'); closeMenu(); }, disabled: layout === 'notebook' },
         { divider: true, label: '' },
         { label: 'Ingestion Logs', action: () => { onToggleIngestionLogs(); closeMenu(); } },
         { divider: true, label: '' },
-        { label: `${showAI ? 'Hide' : 'Show'} AI assistant`, shortcut: 'Ctrl+Shift+A', action: () => { onToggleAI(); closeMenu(); } },
+        {
+          label: `${showAI ? 'Hide' : 'Show'} AI assistant`,
+          shortcut: 'Ctrl+Shift+A',
+          action: () => { onToggleAI(); closeMenu(); },
+          disabled: layout === 'notebook',
+        },
         { label: `${sidebarVisible ? 'Hide' : 'Show'} Sidebar`, shortcut: 'Ctrl+Shift+S', action: () => { onToggleSidebar(); closeMenu(); } },
       ],
     },
@@ -199,6 +225,16 @@ export const TitleBar: React.FC<TitleBarProps> = ({
 
   const openMenuAt = (key: string, focus: 'first' | 'last' = 'first') => {
     pendingMenuFocusRef.current = focus;
+    skipMenuFocusRef.current = false;
+    setOpenMenu(key);
+  };
+
+  // Mouse-opened menus keep focus in the underlying editor (CodeMirror
+  // selections and Edit commands keep working); keyboard-opened menus focus
+  // their first/last item for arrow-key navigation.
+  const openMenuFromPointer = (key: string) => {
+    skipMenuFocusRef.current = true;
+    pendingMenuFocusRef.current = null;
     setOpenMenu(key);
   };
 
@@ -207,6 +243,10 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   // so arrow keys keep working without a second click.
   useEffect(() => {
     if (!openMenu) return;
+    if (skipMenuFocusRef.current) {
+      skipMenuFocusRef.current = false;
+      return;
+    }
     const focus = pendingMenuFocusRef.current;
     if (!focus) return;
     pendingMenuFocusRef.current = null;
@@ -327,16 +367,8 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   ] as const;
 
   return (
-    <div className={`titlebar-host${optical.active ? ' optical-titlebar-host' : ''}`}>
-      {optical.active && (
-        <Suspense fallback={null}>
-          <TitlebarGlass
-            appearance={themeMode}
-            backgroundEnvironment={backgroundEnvironment}
-          />
-        </Suspense>
-      )}
-    <div ref={barRef} data-tauri-drag-region data-material="chrome" className={`liquid-gloss-header relative flex items-center h-9 bg-base shrink-0 select-none z-40 rounded-none${optical.active ? ' optical-titlebar-surface' : ''}`}>
+    <div className="titlebar-host">
+    <div ref={barRef} data-tauri-drag-region data-material="chrome" className="liquid-gloss-header relative flex items-center h-9 bg-base shrink-0 select-none z-40 rounded-none">
       {/* ── macOS: left-side traffic lights (in-app approximation until the
              Tauri window can opt into native macOS chrome). ── */}
       {isMacOS && (
@@ -384,7 +416,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
                         closeMenu();
                         triggerRefs.current[key]?.focus();
                       } else {
-                        openMenuAt(key, 'first');
+                        openMenuFromPointer(key);
                       }
                     }}
                     onMouseEnter={() => { if (openMenu && openMenu !== key) openMenuAt(key, 'first'); }}
@@ -398,20 +430,21 @@ export const TitleBar: React.FC<TitleBarProps> = ({
                     {label}
                   </button>
 
-                  {openMenu === key && (
+                  {openMenu === key && createPortal(
                     <div
                       id={menuId}
                       ref={(el) => { menuRefs.current[key] = el; }}
                       role="menu"
                       aria-label={label}
                       data-material="popover"
+                      onMouseDown={(e) => e.preventDefault()}
                       onKeyDown={(e) => handleMenuKeyDown(e, key)}
-                      className="titlebar-menu-popover gloss-dropdown-surface absolute top-full left-0 min-w-[220px] py-1 z-50"
+                      style={{ left: menuPos.left, top: menuPos.top }}
+                      className="titlebar-menu-popover gloss-dropdown-surface fixed z-[200]"
                     >
-                      <PrismGlass className="titlebar-menu-glass" style={{ display: 'flex', flexDirection: 'column' }}>
                       {items.map((item, i) =>
                         item.divider ? (
-                          <div key={i} role="separator" aria-orientation="horizontal" className="my-1 border-t border-border" />
+                          <div key={i} role="separator" aria-orientation="horizontal" className="titlebar-menu-divider my-1 border-t border-border" />
                         ) : (
                           <button
                             key={i}
@@ -419,18 +452,19 @@ export const TitleBar: React.FC<TitleBarProps> = ({
                             role="menuitem"
                             tabIndex={-1}
                             disabled={item.disabled}
+                            onMouseDown={(e) => e.preventDefault()}
                             onClick={() => activateMenuItem(item, key)}
-                            className={`w-full px-3 py-1 flex items-center justify-between gap-6 text-left text-[12px] transition-colors titlebar-menu-dropdown focus:bg-brand-500/20 focus:text-offwhite ${
-                              item.disabled ? 'text-text-muted/50 cursor-default' : 'text-slate-300 hover:bg-brand-500/20 hover:text-offwhite'
+                            className={`w-full min-h-[32px] flex items-center justify-between gap-2 px-2.5 py-1.5 text-left text-[12px] transition-colors titlebar-menu-dropdown ${
+                              item.disabled ? 'text-text-muted/50 cursor-default' : 'text-slate-300'
                             }`}
                           >
-                            <span>{item.label}</span>
-                            {item.shortcut && <span className="text-xs text-text-muted ml-4 whitespace-nowrap">{item.shortcut}</span>}
+                            <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                            {item.shortcut && <span className="text-xs text-text-muted ml-auto whitespace-nowrap">{item.shortcut}</span>}
                           </button>
                         )
                       )}
-                      </PrismGlass>
-                    </div>
+                    </div>,
+                    document.body,
                   )}
                 </div>
               );
@@ -455,18 +489,20 @@ export const TitleBar: React.FC<TitleBarProps> = ({
       {/* ── Spacer (drag region) ── */}
       <div className="flex-1" data-tauri-drag-region />
 
-      {/* ── AI toggle (star icon) ── */}
-      <PrismButton
-        onClick={onToggleAI}
-        title="AI assistant"
-        aria-label="AI assistant"
-        aria-pressed={showAI}
-        size="sm"
-        className={`titlebar-action mr-1 p-1.5 rounded transition-colors ${
-          showAI ? 'text-brand-400 bg-brand-600/10' : 'text-text-body hover:text-offwhite hover:bg-surface-hover'
-        }`}
-        icon={<Sparkles className="w-3.5 h-3.5" />}
-      />
+      {/* ── AI toggle (star icon); Notebook owns its own chat surface ── */}
+      {layout !== 'notebook' && (
+        <PrismButton
+          onClick={onToggleAI}
+          title="AI assistant"
+          aria-label="AI assistant"
+          aria-pressed={showAI}
+          size="sm"
+          className={`titlebar-action mr-1 p-1.5 rounded transition-colors ${
+            showAI ? 'text-brand-400 bg-brand-600/10' : 'text-text-body hover:text-offwhite hover:bg-surface-hover'
+          }`}
+          icon={<Sparkles className="w-3.5 h-3.5" />}
+        />
+      )}
 
       {/* ── Windows/Linux window controls ── */}
       {!isMacOS && (

@@ -14,7 +14,7 @@ const boot = async (
     page.locator('[data-region="editor"] .cm-content'),
   ).toContainText(content.split("\n")[0].replace(/^#+\s*/, ""));
 };
-test("live/source/read preserve edits and undo; properties use the editor save path", async ({
+test("source/read preserve edits and undo; properties use the editor save path", async ({
   page,
 }) => {
   const errors: string[] = [];
@@ -22,16 +22,15 @@ test("live/source/read preserve edits and undo; properties use the editor save p
   await boot(page);
   const editor = page.locator('[data-region="editor"]');
   await expect(
-    editor.getByRole("button", { name: "Live", exact: true }),
+    editor.getByRole("button", { name: "Source", exact: true }),
   ).toHaveAttribute("aria-pressed", "true");
-  await editor.getByRole("button", { name: "Source", exact: true }).click();
   const cm = editor.locator(".cm-content");
   await cm.fill("# Research\n\nChanged content.");
   await editor.getByRole("button", { name: "Read", exact: true }).click();
   await expect(editor.locator(".rich-markdown")).toContainText(
     "Changed content.",
   );
-  await editor.getByRole("button", { name: "Live", exact: true }).click();
+  await editor.getByRole("button", { name: "Source", exact: true }).click();
   // `fill` on CodeMirror can land as one history group or as select-all +
   // insert (two groups) depending on timing. Undo until the original text is
   // back instead of assuming a fixed number of steps.
@@ -1011,10 +1010,7 @@ for (const theme of ["industrial", "gloss"])
       await expect(find).toHaveCount(0);
       const sourceMode = editor.getByRole('radio', { name: 'Source', exact: true })
         .or(editor.getByRole('button', { name: 'Source', exact: true }));
-      const liveMode = editor.getByRole('radio', { name: 'Live', exact: true })
-        .or(editor.getByRole('button', { name: 'Live', exact: true }));
       await sourceMode.click();
-      await liveMode.click();
       const reader = await openReader(page);
       expect(await reader.evaluate(el => getComputedStyle(el).backgroundColor)).toMatch(/^rgb\(/);
       // At narrow widths the header wraps, but the visible top row must stay

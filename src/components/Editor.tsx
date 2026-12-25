@@ -1,9 +1,7 @@
-import { Compartment } from '@codemirror/state';
 import { EditorToolbar, type EditorMode, type EditorToolAction } from './editor/EditorToolbar';
 import { NoteProperties } from './editor/NoteProperties';
 import { propertyChange, type PropertyKey } from './editor/properties';
 import { MarkdownView } from './editor/MarkdownView';
-import { liveMarkdown } from './editor/liveMarkdown';
 import { research, openPdf } from '../services/research';
 import './editor/editor.css';
 import { registerEditorRelocation } from '../services/editorRelocation';
@@ -425,8 +423,11 @@ export const Editor: React.FC<EditorProps> = ({
 }) => {
   const { confirm } = useDialog();
   const documentImports = useDocumentImports();
-  const [mode, setMode] = useState<EditorMode>(settings.editor.defaultMode ?? 'live');
-  const liveCompartment = useRef(new Compartment());
+  // Legacy editor-mode preferences are normalized on load and again here so
+  // the editor can never open into the retired mode.
+  const [mode, setMode] = useState<EditorMode>(
+    settings.editor.defaultMode === 'preview' ? 'preview' : 'edit'
+  );
   const [editorError, setEditorError] = useState('');
   // Bumped on every CodeMirror doc change so the toolbar Undo/Redo buttons
   // re-evaluate their disabled state against the live history depth.
@@ -2660,7 +2661,6 @@ const sidecarPath = (notePath: string): string => {
     prevKeywordsRef.current = new Set(extractKeywords(initial).map((k) => k.toLowerCase()));
 
     const sharedExtensions = [
-      liveCompartment.current.of(!isLargeNote && modeRef.current === 'live' ? liveMarkdown(() => linkContextRef.current) : []),
       lineNumbers(),
       highlightActiveLine(),
       // Cap the undo history depth: CodeMirror keeps every undo group's doc
@@ -2811,9 +2811,6 @@ const sidecarPath = (notePath: string): string => {
 
   const linkContextRef = useRef({ notes: allNotes, notePath: note?.path ?? '', activeContent: content, onOpen: onWikiLinkClick });
   linkContextRef.current = { notes: allNotes, notePath: note?.path ?? '', activeContent: content, onOpen: onWikiLinkClick };
-  useEffect(() => {
-    viewRef.current?.dispatch({ effects: liveCompartment.current.reconfigure(!isLargeNote && mode === 'live' ? liveMarkdown(() => linkContextRef.current) : []) });
-  }, [mode, isLargeNote]);
   const changeMode = (next: EditorMode) => { if (next === 'preview') forceSave(); setMode(next); onEditorModeChange?.(next); requestAnimationFrame(() => viewRef.current?.requestMeasure()); };
   const changeProperty = (key: PropertyKey, value: string | string[]) => {
     try { const view = viewRef.current; if (view) view.dispatch({ changes: propertyChange(view.state.doc.toString(), key, value), userEvent: 'input' }); setEditorError(''); } catch (e) { setEditorError(String(e)); }
@@ -3373,7 +3370,7 @@ const sidecarPath = (notePath: string): string => {
             className="markdown-body flex-1 overflow-y-auto px-8 py-6 max-w-4xl mx-auto w-full select-text"
           >
             {content.length === 0 ? (
-              <div className="text-slate-600 italic text-xs">This note is empty. Choose Live or Source to add content.</div>
+              <div className="text-slate-600 italic text-xs">This note is empty. Switch to Source to add content.</div>
             ) : (
               (() => {
                 const totalLines = lineCount;

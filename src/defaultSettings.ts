@@ -39,7 +39,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
     appIcon: '',
     sidebarStatusText: '{time}',
     liquidGlassOpacity: 0.93,
-    glassEngine: 'stable',
     glossEffects: 'balanced',
     backgroundEnvironment: 'none',
   },
@@ -51,7 +50,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     requestTimeoutSeconds: 180,
   },
   editor: {
-    defaultMode: 'live',
+    defaultMode: 'edit',
     autosaveDebounceMs: 800,
     fullRenderLineThreshold: 8000,
     findDebounceMs: 1000,

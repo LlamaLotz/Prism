@@ -259,12 +259,6 @@ export interface AppSettings {
     /** Opacity of Liquid Gloss glass surfaces (0.0–1.0). Only affects the 'gloss' theme style. */
     liquidGlassOpacity: number;
     /**
-     * Glass renderer for Liquid Gloss. 'stable' is the CSS material path;
-     * 'optical' requests the WebGPU refraction engine and falls back to
-     * 'stable' automatically when WebGPU is unavailable.
-     */
-    glassEngine: 'stable' | 'optical';
-    /**
      * Liquid Gloss optical effects. 'full' keeps live per-control refraction;
      * 'balanced' disables it and the blur on dense controls; 'off' disables
      * decorative backdrop blur across Glisse surfaces.
@@ -274,7 +268,7 @@ export interface AppSettings {
     backgroundEnvironment: 'none' | 'solar-system' | 'stars' | 'clouds';
   };
   editor: {
-    defaultMode?: 'live' | 'edit' | 'preview';
+    defaultMode?: 'edit' | 'preview';
     autosaveDebounceMs: number;
     fullRenderLineThreshold: number;
     findDebounceMs: number;

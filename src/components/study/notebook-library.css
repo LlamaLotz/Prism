@@ -358,20 +358,6 @@ html.theme-industrial .study-workspace .notebook-covers--grid {
   gap: 18px;
 }
 
-/* --- Glass: rounded, frosted, lifting ------------------------------------ */
-html.theme-glass .study-workspace .notebook-cover {
-  box-shadow: var(--nb-edge), var(--nb-shadow);
-}
-html.theme-glass .study-workspace .notebook-covers--grid .notebook-cover:hover {
-  transform: translateY(-4px);
-}
-html.theme-glass .study-workspace .notebook-cover__art {
-  border-bottom: none;
-}
-html.theme-glass .study-workspace .notebook-cover__caption {
-  border-top: 1px solid var(--nb-border);
-}
-
 /* --- Gloss: deepest translucency + specular sheen ------------------------ */
 html.theme-gloss .study-workspace .notebook-cover {
   box-shadow: var(--nb-edge), var(--nb-shadow);

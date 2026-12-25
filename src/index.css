@@ -403,8 +403,7 @@ pre {
   border-radius: 0 !important;
   box-shadow: none !important;
 }
-.theme-industrial,
-.theme-glass.mode-dark {
+.theme-industrial {
   --material-popover-bg: rgba(15, 23, 42, 0.75);
   --material-popover-border: 1px solid rgba(255, 255, 255, 0.2);
   --material-popover-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.12);
@@ -606,11 +605,45 @@ input[type='range'].hue-slider::-moz-range-thumb {
   line-height: 1.4;
 }
 
-/* Glass theme: note tags become rounded pills */
-.theme-glass .topic-tag,
-.theme-glass .keyword-tag {
-  border-radius: 9999px !important;
-  padding: 0 10px;
+/* Startup reveal: the live shell behind the splash transitions from a soft
+   blur + slight scale into place while the splash fades out. Once settled the
+   filter/transform are removed so fixed overlays are never trapped. */
+.app-shell-reveal {
+  opacity: 0;
+  filter: blur(12px);
+  transform: scale(1.012);
+  transition:
+    opacity 420ms cubic-bezier(0.22, 1, 0.36, 1),
+    filter 420ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 420ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: opacity, filter, transform;
+}
+.app-shell-reveal[data-revealed='true'] {
+  opacity: 1;
+  filter: blur(0px);
+  transform: scale(1);
+}
+.app-shell-reveal[data-revealed='settled'] {
+  opacity: 1;
+  filter: none;
+  transform: none;
+  transition: none;
+  will-change: auto;
+}
+@media (prefers-reduced-motion: reduce) {
+  .app-shell-reveal {
+    filter: none;
+    transform: none;
+    transition: opacity 150ms ease;
+    will-change: opacity;
+  }
+  .app-shell-reveal[data-revealed='true'] {
+    filter: none;
+    transform: none;
+  }
+  .app-shell-reveal[data-revealed='settled'] {
+    transition: none;
+  }
 }
 
 /* Splash screen. The Liquid Glass logo owns its entrance animation; only the
@@ -705,98 +738,7 @@ input[type='range'].hue-slider::-moz-range-thumb {
   color-scheme: light;
 }
 
-/* === 3. LIQUID GLASS DARK (Smoked Obsidian) ================================ */
-.theme-glass.mode-dark {
-  --color-base: #08090a;
-  --color-panel: rgba(18, 20, 24, 0.72);
-  --color-surface: rgba(30, 34, 42, 0.6);
-  --color-surface-hover: rgba(45, 52, 64, 0.8);
-  --color-border: rgba(255, 255, 255, 0.3);
-  --color-text-hi: #ffffff;
-  --color-text-body: #d1d5db;
-  --color-text-muted: #9ca3af;
-  --color-offwhite: #ffffff;
-
-  --color-slate-50: #fafafa;
-  --color-slate-100: #f4f4f5;
-  --color-slate-200: #e4e4e7;
-  --color-slate-300: #d4d4d8;
-  --color-slate-400: #a1a1aa;
-  --color-slate-500: #71717a;
-  --color-slate-600: #52525b;
-  --color-slate-700: #3f3f46;
-  --color-slate-800: #27272a;
-  --color-slate-900: #181a1e;
-  --color-slate-950: #0d0e12;
-
-  --color-neutral-50: #fafafa;
-  --color-neutral-100: #f4f4f5;
-  --color-neutral-200: #e4e4e7;
-  --color-neutral-300: #d4d4d8;
-  --color-neutral-400: #a1a1aa;
-  --color-neutral-500: #71717a;
-  --color-neutral-600: #52525b;
-  --color-neutral-700: #3f3f46;
-  --color-neutral-800: #27272a;
-  --color-neutral-900: #181a1e;
-  --color-neutral-950: #0d0e12;
-
-  --glass-specular-edge: inset 0 1px 0 0 rgba(255, 255, 255, 0.25),
-                         inset 0 0 0 1px rgba(255, 255, 255, 0.08);
-  --glass-shadow: 0 8px 32px 0 rgba(0, 0, 0, 0.55);
-  --backdrop-blur: blur(20px) saturate(190%);
-  --glass-border: 1px solid rgba(255, 255, 255, 0.1);
-  color-scheme: dark;
-}
-
-/* === 4. LIQUID GLASS LIGHT (Crystalline Quartz) ============================ */
-.theme-glass.mode-light {
-  --color-base: #e2e5ea;
-  --color-panel: rgba(255, 255, 255, 0.68);
-  --color-surface: rgba(255, 255, 255, 0.82);
-  --color-surface-hover: rgba(255, 255, 255, 0.95);
-  /* Frosted panes still need a visible edge: a white hairline on a light
-     canvas composites to nothing, so light modes draw a dark translucent one. */
-  --color-border: rgba(15, 23, 42, 0.18);
-  --color-text-hi: #000000;
-  --color-text-body: #1f2937;
-  --color-text-muted: #4b5563;
-  --color-offwhite: #000000;
-
-  /* Inverted ramp: low numbers = dark text, high numbers = light bg */
-  --color-slate-50: #0f172a;
-  --color-slate-100: #1e293b;
-  --color-slate-200: #334155;
-  --color-slate-300: #475569;
-  --color-slate-400: #64748b;
-  --color-slate-500: #94a3b8;
-  --color-slate-600: #cbd5e1;
-  --color-slate-700: #e2e8f0;
-  --color-slate-800: #f1f5f9;
-  --color-slate-900: #f8fafc;
-  --color-slate-950: #ffffff;
-
-  --color-neutral-50: #171717;
-  --color-neutral-100: #262626;
-  --color-neutral-200: #404040;
-  --color-neutral-300: #525252;
-  --color-neutral-400: #737373;
-  --color-neutral-500: #a3a3a3;
-  --color-neutral-600: #d4d4d4;
-  --color-neutral-700: #e5e5e5;
-  --color-neutral-800: #f5f5f5;
-  --color-neutral-900: #f8fafc;
-  --color-neutral-950: #ffffff;
-
-  --glass-specular-edge: inset 0 1px 0 0 rgba(255, 255, 255, 0.95),
-                         inset 0 0 0 1px rgba(0, 0, 0, 0.04);
-  --glass-shadow: 0 4px 20px rgba(0, 0, 0, 0.06);
-  --backdrop-blur: blur(20px) saturate(190%);
-  --glass-border: 1px solid rgba(0, 0, 0, 0.08);
-  color-scheme: light;
-}
-
-/* === 5. LIQUID GLOSS DARK (Pure Neutral Glass) ============================= */
+/* === 3. LIQUID GLOSS DARK (Pure Neutral Glass) ============================= */
 .theme-gloss.mode-dark {
   --color-base: #121212;
   --color-panel: rgba(15, 15, 15, var(--liquid-glass-panel-opacity, 0.7));
@@ -930,7 +872,7 @@ input[type='range'].hue-slider::-moz-range-thumb {
    near-white panel with nothing to see — measured 1.0–1.5:1, far under the 3:1
    non-text minimum — which is why the settings dropdowns and the notebook
    conversation picker vanished into their surfaces in light mode. */
-:is(.theme-industrial, .theme-glass, .theme-gloss).mode-light
+:is(.theme-industrial, .theme-gloss).mode-light
   :is(select, textarea, input:not([type='range']):not([type='checkbox']):not([type='radio']):not([type='color']):not([type='file'])) {
   border-color: color-mix(in srgb, var(--color-text-muted) 80%, var(--color-border));
 }
@@ -938,12 +880,10 @@ input[type='range'].hue-slider::-moz-range-thumb {
 /* Ingestion modal: keep the complete outer curve visible in rounded themes.
    The footer is clipped by the modal surface instead of forming square lower
    corners over the dialog boundary. */
-.theme-glass .ingest-modal,
 .theme-gloss .ingest-modal {
   border-radius: 24px !important;
   overflow: hidden !important;
 }
-.theme-glass .ingest-modal-footer,
 .theme-gloss .ingest-modal-footer {
   border-bottom-left-radius: inherit !important;
   border-bottom-right-radius: inherit !important;
@@ -952,13 +892,9 @@ input[type='range'].hue-slider::-moz-range-thumb {
 
 /* -------------------------------------------------------------------------- */
 /* Glass surfaces: backdrop-blur + specular bevel on key panels */
-.theme-glass .sidebar,
 .theme-gloss .sidebar,
-.theme-glass [data-region="graph"],
 .theme-gloss [data-region="graph"],
-.theme-glass .ai-panel,
 .theme-gloss .ai-panel,
-.theme-glass .dialog-modal,
 .theme-gloss .dialog-modal {
   box-shadow: var(--glass-specular-edge);
 }
@@ -980,63 +916,6 @@ input[type='range'].hue-slider::-moz-range-thumb {
   -webkit-backdrop-filter: none !important;
 }
 
-/* Glass theme: radius tokens — pill-shaped rounded edges */
-.theme-glass {
-  --radius-none: 0px;
-  --radius-sm: 6px;
-  --radius: 9999px;
-  --radius-md: 12px;
-  --radius-lg: 16px;
-  --radius-xl: 20px;
-  --radius-2xl: 24px;
-  --radius-3xl: 28px;
-  --radius-4xl: 32px;
-  --thumb-radius: 9999px;
-}
-
-/* Glass theme: cards, panels, modals get pill-soft radii */
-.theme-glass [class*="rounded-2xl"] { border-radius: var(--radius-2xl) !important; }
-.theme-glass [class*="rounded-xl"] { border-radius: var(--radius-xl) !important; }
-.theme-glass [class*="rounded-lg"] { border-radius: var(--radius-lg) !important; }
-.theme-glass [class*="rounded-md"] { border-radius: var(--radius-md) !important; }
-.theme-glass [class*="rounded-sm"] { border-radius: var(--radius-sm) !important; }
-.theme-glass [class*="rounded-full"] { border-radius: 9999px !important; }
-.theme-glass .rounded-none { border-radius: 0 !important; }
-
-/* Glass theme: bare `rounded` class — pill (9999px) */
-.theme-glass .rounded:not(.rounded-none):not(.rounded-sm):not(.rounded-md):not(.rounded-lg):not(.rounded-xl):not(.rounded-2xl):not(.rounded-3xl):not(.rounded-4xl):not(.rounded-full) {
-  border-radius: 9999px !important;
-}
-
-/* Glass theme: workspace panels — consistent rounded corners + overflow containment */
-.theme-glass [data-region="sidebar"],
-.theme-glass .sidebar {
-  border-radius: var(--radius-2xl) !important;
-  overflow: hidden;
-}
-
-/* Glass theme: main workspace area — rounded corners only.
-   Must NOT have overflow:hidden — that would break the flex height chain
-   (inner row can't compute flex-1 from a parent that clips its own size). */
-.theme-glass [data-region="workspace"] {
-  border-radius: var(--radius-2xl) !important;
-}
-
-/* Glass theme: AI Co-Pilot panel */
-.theme-glass .ai-panel {
-  border-radius: var(--radius-2xl) !important;
-  overflow: hidden;
-  flex-shrink: 0 !important;
-}
-
-/* Glass theme: outer window margin so rounded corners don't flatten against edges */
-body.theme-glass {
-  padding: 8px;
-}
-html.theme-glass {
-  background: var(--color-base);
-}
-
 /* Editor and graph fill their independently sized workspace panes. */
 .workspace-pane-content > [data-region="editor"],
 .workspace-pane-content > [data-region="graph"] {
@@ -1054,23 +933,13 @@ html.theme-glass {
   background-color: var(--color-surface);
   border: 1px solid var(--color-border);
 }
-.theme-glass .version-history-modal {
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
-  background-color: var(--color-base) !important;
-}
 
 /* Timeline tick markers: no rounded wrapping from glass pill rule */
 .version-history-modal button.rounded-none {
   border-radius: 0 !important;
 }
 
-/* Glass theme: every button without an explicit radius class becomes a pill */
-.theme-glass button:not([class*="rounded"]):not([class*="titlebar"]):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *)) {
-  border-radius: 9999px !important;
-}
-
-/* Title bar menu dropdown items: no pill shapes, no borders, no glow */
+/* Title bar menu dropdown items: no borders, no glow */
 button.titlebar-menu-dropdown {
   border: none !important;
 }
@@ -1079,79 +948,11 @@ button.titlebar-menu-dropdown:hover {
   box-shadow: none !important;
 }
 
-/* Glass theme: menu bar dropdown items stay unpilled */
-.theme-glass button.titlebar-menu-dropdown:not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *)) {
-  border-radius: 0 !important;
-  border: none !important;
-}
-
-/* Glass theme: text-like inputs are pills */
-.theme-glass input[type="text"]:not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *)),
-.theme-glass input[type="search"]:not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *)),
-.theme-glass input:not([type="range"]):not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="file"]):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *)),
-.theme-glass textarea:not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *)),
-.theme-glass select:not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *)) {
-  border-radius: 9999px !important;
-}
-
-/* Glass theme: menu bar dropdown items keep their natural radius */
-.theme-glass button.titlebar-menu:not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *)),
-.theme-glass [class*="titlebar"] button {
-  border-radius: unset !important;
-}
-
-/* Glass theme: panels get glass backdrop + specular edge */
-.theme-glass [class*="bg-slate-900"],
-.theme-glass [class*="bg-slate-950"],
-.theme-glass [class*="bg-neutral-900"],
-.theme-glass [class*="bg-neutral-950"],
-.theme-glass [class*="bg-panel"] {
-  backdrop-filter: var(--backdrop-blur) !important;
-  -webkit-backdrop-filter: var(--backdrop-blur) !important;
-}
-
-/* Strip backdrop-filter from editor content to prevent scroll jank.
-   'editor-container *' covers every child/element that scrolls. */
-.theme-glass .editor-container,
-.theme-glass .editor-container * {
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
-}
-
-/* Glass theme: button hover is a static specular highlight, not amber glow */
-.theme-glass button:not(:disabled):hover:not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *)) {
-  box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.6), 0 2px 8px rgba(0, 0, 0, 0.04);
-  border-color: var(--color-border);
-}
-.theme-glass button:not(:disabled):active:not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *)) {
-  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.08);
-}
-
-/* Glass + Gloss: high-contrast focus ring (>=3:1 in both appearances).
-   Focus appearance must be instant; never transition the outline. */
-:is(.theme-glass, .theme-gloss) *:focus-visible {
+/* Gloss: high-contrast focus ring (>=3:1 in dark & light). Focus appearance
+   is instant; never transition the outline. */
+.theme-gloss *:focus-visible {
   outline: 2px solid var(--color-text-hi) !important;
   outline-offset: 2px;
-}
-
-/* Glass theme: hairline translucent separators */
-.theme-glass .border-slate-900\/60,
-.theme-glass .border-slate-800\/60,
-.theme-glass .border-slate-800\/80,
-.theme-glass .border-slate-800,
-.theme-glass .border-slate-900,
-.theme-glass .border-neutral-800,
-.theme-glass .border-neutral-900 {
-  border-color: rgba(255, 255, 255, 0.1);
-}
-
-/* Glass theme: scrollbar */
-.theme-glass ::-webkit-scrollbar-track {
-  background: transparent;
-}
-.theme-glass ::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.12);
-  border-radius: 0;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1160,24 +961,6 @@ button.titlebar-menu-dropdown:hover {
 
 /* Industrial: standard crisp rendering */
 .theme-industrial { -webkit-font-smoothing: antialiased; }
-
-/* Glass Dark: headings get text shadow for legibility over translucent backdrops */
-.theme-glass.mode-dark h1,
-.theme-glass.mode-dark h2,
-.theme-glass.mode-dark h3,
-.theme-glass.mode-dark h4 {
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.6);
-  font-weight: 600;
-}
-
-/* Glass Light: tight tracking, bold headings for high contrast */
-.theme-glass.mode-light h1,
-.theme-glass.mode-light h2,
-.theme-glass.mode-light h3,
-.theme-glass.mode-light h4 {
-  letter-spacing: -0.01em;
-  font-weight: 700;
-}
 
 /* -------------------------------------------------------------------------- */
 /* Theme typography roles                                                     */
@@ -1190,19 +973,14 @@ button.titlebar-menu-dropdown:hover {
   --font-display: 'Michroma', 'Inter', system-ui, sans-serif;
   --font-heading: 'Cal Sans', 'Inter', system-ui, sans-serif;
   --font-accent: 'Geo', 'Inter', system-ui, sans-serif;
+  --font-serif: 'Faustina', Georgia, serif;
 }
 
 .theme-gloss {
   --font-display: 'Momo Trust Display', 'Inter', system-ui, sans-serif;
   --font-heading: 'Faustina', Georgia, serif;
   --font-accent: var(--font-sans);
-}
-
-/* Legacy Glass token mapping; retired in settings but kept coherent for CSS. */
-.theme-glass {
-  --font-display: 'Faustina', Georgia, serif;
-  --font-heading: 'Faustina', Georgia, serif;
-  --font-accent: var(--font-sans);
+  --font-serif: 'Faustina', Georgia, serif;
 }
 
 .ui-display {
@@ -1212,12 +990,10 @@ button.titlebar-menu-dropdown:hover {
   line-height: 1.16;
 }
 html.theme-industrial .ui-display { letter-spacing: 0.005em; }
-html:is(.theme-gloss, .theme-glass) .ui-display { letter-spacing: -0.015em; }
+html.theme-gloss .ui-display { letter-spacing: -0.015em; }
 /* Single-weight display faces must never inherit Gloss's bold heading rule. */
 html.theme-gloss.mode-dark .ui-display,
-html.theme-gloss.mode-light .ui-display,
-html.theme-glass.mode-dark .ui-display,
-html.theme-glass.mode-light .ui-display {
+html.theme-gloss.mode-light .ui-display {
   font-weight: 400;
   font-synthesis-weight: none;
   text-shadow: none;
@@ -1252,7 +1028,6 @@ html .prism-modal-title {
   font-family: var(--font-heading);
   font-synthesis-weight: none;
 }
-
 /* ==========================================================================
    LIQUID GLOSS: neutral translucent glass with dynamic accent states.
    ========================================================================== */
@@ -1443,7 +1218,6 @@ html .prism-modal-title {
   position: relative;
   z-index: 2;
 }
-.theme-glass.mode-light .switch-track[aria-checked="true"] .switch-thumb,
 .theme-gloss.mode-light .switch-track[aria-checked="true"] .switch-thumb {
   transform: translateX(22px);
 }
@@ -1559,9 +1333,6 @@ dialog.dialog-root::backdrop {
    here — the container padding insets the rail to the same edge as the
    expanded sidebar and the workspace, so toggling the sidebar never shifts
    the workspace vertically. */
-.theme-glass .sidebar-collapsed-rail {
-  margin: 0;
-}
 /* Match the collapsed rail to the workspace and expanded sidebar geometry. */
 .theme-gloss .sidebar-collapsed-rail {
   margin: 0;
@@ -2012,13 +1783,11 @@ html.theme-gloss {
   background: rgba(0, 0, 0, 0.06) !important;
   color: #0f172a !important;
 }
-.theme-glass .switch-track,
 .theme-gloss .switch-track {
   box-sizing: border-box;
   overflow: visible !important;
   padding: 2px !important;
 }
-.theme-glass .switch-thumb,
 .theme-gloss .switch-thumb {
   position: relative;
   z-index: 2 !important;
@@ -2477,7 +2246,7 @@ button[role="tab"][aria-selected="true"]:not([data-glisse-control] *):not(:where
 /* Shared control geometry is declared last to override legacy utility rules. */
 :root { --control-radius: 0px; --app-radius: 0px; --control-edge: #71717a; }
 .mode-light { --control-edge: #72727a; }
-.theme-glass, .theme-gloss { --control-radius: 12px; --app-radius: 16px; }
+.theme-gloss { --control-radius: 12px; --app-radius: 16px; }
 .theme-industrial :is(button,input,select,textarea,[role="button"],dialog) { border-radius: 0 !important; }
 .theme-industrial .status-indicator-dot { border-radius: 50% !important; }
 
@@ -2485,7 +2254,6 @@ button[role="tab"][aria-selected="true"]:not([data-glisse-control] *):not(:where
    Hover is a background fill; focus gets an inset ring because an outer
    outline would clip against the window edge or the adjacent titlebar. */
 .titlebar-window-control,
-.theme-glass .titlebar-window-control,
 .theme-gloss .titlebar-window-control,
 .theme-industrial .titlebar-window-control {
   border: 0 !important;
@@ -2494,7 +2262,6 @@ button[role="tab"][aria-selected="true"]:not([data-glisse-control] *):not(:where
 }
 .titlebar-window-control:not(:disabled):hover,
 .titlebar-window-control:not(:disabled):active,
-.theme-glass .titlebar-window-control:hover,
 .theme-gloss .titlebar-window-control:hover,
 .theme-industrial .titlebar-window-control:hover {
   border: 0 !important;
@@ -2508,9 +2275,9 @@ button[role="tab"][aria-selected="true"]:not([data-glisse-control] *):not(:where
     inset 0 0 0 2px var(--color-text-hi),
     inset 0 0 0 4px rgba(0, 0, 0, 0.55) !important;
 }
-:is(.theme-glass,.theme-gloss) .liquid-gloss-app { border-radius: var(--app-radius) !important; overflow: hidden; isolation: isolate; clip-path: inset(0 round var(--app-radius)); }
+.theme-gloss .liquid-gloss-app { border-radius: var(--app-radius) !important; overflow: hidden; isolation: isolate; clip-path: inset(0 round var(--app-radius)); }
 .window-edge-to-edge { --app-radius: 0px; }
-:is(.theme-glass,.theme-gloss) body, :is(.theme-glass,.theme-gloss) #root { background: transparent; }
+.theme-gloss body, .theme-gloss #root { background: transparent; }
 :is(.runtime-button,.runtime-trigger,.nb-button) { border-color: var(--control-edge); border-radius: var(--control-radius); min-height: var(--nb-control-min-height, 32px); }
 /* Pressed runtime buttons (agent toggles and similar switches) use the
    user-accent fill + computed contrast ink so selection is immediately
@@ -2565,90 +2332,12 @@ html.theme-industrial body .prism-navigation-item { border-radius: 0 !important;
 }
 
 /* -------------------------------------------------------------------------- */
-/* OPTICAL LIQUID GLASS TITLEBAR PILOT                                        */
+/* TITLEBAR HOST                                                              */
 /* -------------------------------------------------------------------------- */
-/* The optical backdrop is a separate bounded layer behind the existing      */
-/* titlebar content. Menus, drag regions and window controls stay on top.    */
 
 .titlebar-host {
   position: relative;
   flex: 0 0 auto;
-}
-
-.optical-titlebar-host {
-  margin: 8px 8px 0;
-}
-
-.optical-titlebar-host > .liquid-gloss-header {
-  margin: 0 !important;
-  background: transparent !important;
-  border-color: transparent !important;
-  box-shadow: none !important;
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
-}
-
-.optical-titlebar-backdrop {
-  position: absolute;
-  inset: 0;
-  z-index: 0;
-  overflow: hidden;
-  pointer-events: none;
-  border-radius: var(--material-chrome-radius, 9999px);
-}
-
-.optical-titlebar-scene,
-.optical-titlebar-content {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  overflow: hidden;
-}
-
-.optical-titlebar-content > .prism-bg-environment {
-  position: absolute !important;
-  top: 0 !important;
-  left: 0 !important;
-  width: 100vw !important;
-  height: 100vh !important;
-  z-index: 0;
-}
-
-.optical-titlebar-glass {
-  position: absolute;
-  inset: 0;
-}
-
-.optical-titlebar-ambient {
-  position: absolute;
-  inset: 0;
-  width: 100vw;
-  height: 100vh;
-  background:
-    radial-gradient(120% 180% at 18% 0%, rgba(56, 189, 248, 0.24), transparent 58%),
-    radial-gradient(90% 140% at 100% 20%, rgba(167, 139, 250, 0.14), transparent 62%),
-    linear-gradient(135deg, #090b10 0%, #11151c 48%, #0a0d14 100%);
-}
-
-.mode-light .optical-titlebar-ambient {
-  background:
-    radial-gradient(120% 180% at 18% 0%, rgba(56, 189, 248, 0.28), transparent 58%),
-    radial-gradient(90% 140% at 100% 20%, rgba(167, 139, 250, 0.16), transparent 62%),
-    linear-gradient(135deg, #eef2f7 0%, #e3e9f1 48%, #eef2f7 100%);
-}
-
-.optical-titlebar-surface {
-  position: relative;
-  z-index: 1;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .optical-titlebar-backdrop {
-    /* The library also honours reduced motion; this keeps any CSS-only
-       fallback motionless as well. */
-    transition: none !important;
-  }
 }
 
 /* -------------------------------------------------------------------------- */

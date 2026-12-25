@@ -2,7 +2,7 @@
 // provider stack as src/main.tsx against a mocked Tauri bridge, so Notebook and
 // the AI sidebar are exercised as they actually ship (App applies the theme
 // classes from settings, builds the model picker from the provider registry and
-// mounts StudyWorkspace + AISidebar together). No production code is mocked.
+// mounts StudyWorkspace and the assistant together). No production code is mocked.
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import App from '../../src/App';
@@ -49,7 +49,6 @@ const settings = {
     themeStyle: query.get('theme') || 'industrial',
     themeMode: query.get('mode') || 'dark',
     liquidGlassOpacity: 0.93,
-    glassEngine: query.get('glass') || 'stable',
     glossEffects: query.get('effects') || 'balanced',
     backgroundEnvironment: query.get('bg') || 'none',
     // 'notebook' composes the library; any other page composes the AI sidebar

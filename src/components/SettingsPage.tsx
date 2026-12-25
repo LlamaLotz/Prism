@@ -1596,36 +1596,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     </div>
                   </div>
 
-                  {/* ---- Glass Engine (Liquid Gloss only) ---- */}
-                  {draft.appearance.themeStyle === 'gloss' && (
-                    <div className="py-3.5 border-b border-slate-800/60">
-                      <div className="settings-field-row flex items-center justify-between gap-4">
-                        <div className="min-w-0">
-                          <div className="text-[13px] font-medium text-slate-300">Glass engine</div>
-                          <div className="text-xs text-slate-500 mt-0.5 leading-relaxed">
-                            Stable uses the CSS material. Optical adds WebGPU refraction
-                            and falls back automatically when the device cannot render it.
-                          </div>
-                        </div>
-                        <Segmented
-                          themeStyle={draft.appearance.themeStyle}
-                          ariaLabel="Glass engine"
-                          options={[
-                            { value: 'stable', label: 'Stable' },
-                            { value: 'optical', label: 'Optical (Beta)' },
-                          ]}
-                          value={draft.appearance.glassEngine ?? 'stable'}
-                          onChange={(v) =>
-                            patchNested('appearance', {
-                              ...draft.appearance,
-                              glassEngine: v as 'stable' | 'optical',
-                            })
-                          }
-                        />
-                      </div>
-                    </div>
-                  )}
-
                   {/* ---- Gloss Effects ---- */}
                   {draft.appearance.themeStyle === 'gloss' && (
                     <div className="py-3.5 border-b border-slate-800/60">
@@ -1997,6 +1967,23 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   Editor
                 </SectionTitle>
                 <div className="rounded-xl border border-slate-800 bg-slate-900/40 p-5">
+                  <Field label="Default editor mode" hint="The mode a note opens in when you start editing.">
+                    <Segmented
+                      themeStyle={draft.appearance.themeStyle}
+                      ariaLabel="Default editor mode"
+                      options={[
+                        { value: 'edit', label: 'Source' },
+                        { value: 'preview', label: 'Read' },
+                      ]}
+                      value={draft.editor.defaultMode === 'preview' ? 'preview' : 'edit'}
+                      onChange={(v) =>
+                        patchNested('editor', {
+                          ...draft.editor,
+                          defaultMode: v as AppSettings['editor']['defaultMode'],
+                        })
+                      }
+                    />
+                  </Field>
                   <Field label="Autosave debounce" hint="Pause after the last keystroke before a save is triggered.">
                     <NumberField
                       label="Autosave debounce"

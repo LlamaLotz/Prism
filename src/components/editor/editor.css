@@ -114,10 +114,10 @@
   padding: 4px 12px;
   border-radius: calc(var(--nb-radius-sm) * 0.75);
 }
-/* Gloss mode group: the forwarded class lands on .lg-segmented. Keep the
-   three fixed tabs compact and inside the toolbar control track. */
+/* Gloss mode group: the forwarded class lands on .lg-segmented. Keep the two
+   fixed tabs compact and inside the toolbar control track. */
 .editor-actions .editor-mode-segmented {
-  --lg-tab-width: 48px;
+  --lg-tab-width: 60px;
   --lg-tab-height: 26px;
   flex: 0 0 auto;
 }
@@ -886,40 +886,6 @@
 }
 .note-media audio {
   max-width: 100%;
-}
-.live-heading {
-  font-weight: 700;
-}
-.live-h1 {
-  font-size: 1.8em;
-}
-.live-h2 {
-  font-size: 1.5em;
-}
-.live-h3 {
-  font-size: 1.2em;
-}
-.live-strong {
-  font-weight: 700;
-}
-.live-emphasis {
-  font-style: italic;
-}
-.live-inline-code,
-.live-code {
-  background: var(--nb-card);
-}
-.live-quote {
-  border-left: 3px solid var(--nb-border);
-  padding-left: 12px !important;
-}
-.live-rendered .rich-markdown,
-.live-rendered .rich-markdown p {
-  display: inline;
-  margin: 0;
-}
-.live-rendered .note-media img {
-  max-height: 240px;
 }
 .editor-container :focus-visible,
 .pdf-reader :focus-visible {

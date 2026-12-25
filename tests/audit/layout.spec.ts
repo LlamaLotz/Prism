@@ -81,7 +81,7 @@ const inside = (inner: Box, outer: Box, tolerance = 1) =>
 const gapAfter = (a: Box, b: Box) => b.left - a.right;
 
 /* ------------------------------------------------------------------------- */
-/* Settings: Glass engine and Startup view                                    */
+/* Settings: Gloss effects and Startup view                                   */
 /* ------------------------------------------------------------------------- */
 
 for (const theme of ALL_THEMES) {
@@ -150,7 +150,7 @@ for (const theme of ALL_THEMES) {
       };
 
       if (theme.theme === 'gloss') {
-        await checkGroup('Glass engine', 'settings-glass-engine', true);
+        await checkGroup('Gloss effects', 'settings-gloss-effects', true);
       }
       await checkGroup('Startup view', 'settings-startup-view', theme.theme === 'gloss');
     }

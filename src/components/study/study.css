@@ -211,7 +211,6 @@ html .study-assistant textarea:not([data-glisse-control] *) {
   min-height: 0;
   position: relative;
 }
-.theme-glass .study-panes,
 .theme-gloss .study-panes { gap: 12px; }
 
 html .study-panel {

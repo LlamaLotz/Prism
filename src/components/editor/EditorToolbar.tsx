@@ -7,7 +7,7 @@ import {
   useGlisseTheme,
 } from "../glisse";
 
-export type EditorMode = "live" | "edit" | "preview";
+export type EditorMode = "edit" | "preview";
 
 export interface EditorToolAction {
   label: string;
@@ -39,7 +39,6 @@ interface EditorToolbarProps {
 }
 
 const MODE_ITEMS = [
-  { value: "live", label: "Live", title: "Live Markdown" },
   {
     value: "edit",
     label: "Source",

@@ -33,8 +33,8 @@ for (const viewport of [
     // Let Glisse's selection spring settle before measuring the thumb.
     await page.waitForTimeout(500);
 
-    await overlay.locator('.settings-field-row').filter({ hasText: 'Glass engine' }).screenshot({
-      path: `output/playwright/settings-glass-engine-${viewport.width}.png`,
+    await overlay.locator('.settings-field-row').filter({ hasText: 'Gloss effects' }).screenshot({
+      path: `output/playwright/settings-gloss-effects-${viewport.width}.png`,
     });
     await overlay.locator('.settings-field-row').filter({ hasText: 'Startup view' }).screenshot({
       path: `output/playwright/settings-startup-view-${viewport.width}.png`,

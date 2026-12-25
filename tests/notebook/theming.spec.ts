@@ -91,8 +91,8 @@ test('the retired Rounded archetype migrates to Liquid Gloss and persists', asyn
     document.documentElement.classList.contains('theme-gloss')
   )).toBe(true);
   expect(await page.evaluate(() =>
-    document.documentElement.classList.contains('theme-glass')
-  )).toBe(false);
+    Array.from(document.documentElement.classList).filter((name) => name.startsWith('theme-'))
+  )).toEqual(['theme-gloss']);
 
   const saves = await page.evaluate(() =>
     (window as any).fixtureCalls.filter((call: any) => call.command === 'save_runtime_config')
