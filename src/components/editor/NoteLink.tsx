@@ -113,19 +113,29 @@ export function NoteLink({
   const note = resolveNote(context.notes, targetTitle, context.notePath);
   const [open, setOpen] = useState(false);
   const [focusRequest, setFocusRequest] = useState(0);
-  const suppressFocus = useRef(false);
-  const dismiss = () => {
-    clearTimeout(timer.current);
-    setOpen(false);
-    suppressFocus.current = true;
-    root.current?.querySelector("button")?.focus();
-    suppressFocus.current = false;
-  };
+  const [position, setPosition] = useState({ left: 0, top: 0 });
   const root = useRef<HTMLSpanElement>(null),
     popup = useRef<HTMLSpanElement>(null),
-    timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const [position, setPosition] = useState({ left: 0, top: 0 });
+    timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined),
+    suppressFocus = useRef(false),
+    dismissing = useRef(false);
+  const dismiss = () => {
+    clearTimeout(timer.current);
+    dismissing.current = true;
+    setOpen(false);
+    suppressFocus.current = true;
+    // Restore trigger focus before the portal unmounts so Escape lands on the
+    // trigger even if a parent render is in flight.
+    root.current?.querySelector("button")?.focus();
+    // Keep suppression active through React's commit / focus settling, then
+    // release it so a delayed focus event cannot reopen the popover.
+    queueMicrotask(() => {
+      suppressFocus.current = false;
+      dismissing.current = false;
+    });
+  };
   const show = () => {
+    if (dismissing.current) return;
     clearTimeout(timer.current);
     const box = root.current?.getBoundingClientRect();
     if (box)
@@ -136,6 +146,8 @@ export function NoteLink({
     setOpen(true);
   };
   const hide = () => {
+    clearTimeout(timer.current);
+    if (dismissing.current) return;
     timer.current = setTimeout(() => setOpen(false), 180);
   };
   useEffect(() => () => clearTimeout(timer.current), []);
@@ -164,6 +176,7 @@ export function NoteLink({
       }}
       onBlur={(e) => {
         if (
+          !dismissing.current &&
           !root.current?.contains(e.relatedTarget) &&
           !popup.current?.contains(e.relatedTarget)
         )
@@ -205,6 +218,7 @@ export function NoteLink({
             onFocus={() => clearTimeout(timer.current)}
             onBlur={(e) => {
               if (
+                !dismissing.current &&
                 !popup.current?.contains(e.relatedTarget) &&
                 !root.current?.contains(e.relatedTarget)
               )
