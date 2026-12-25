@@ -31,7 +31,7 @@ pub const MODEL_ID: &str = "embeddinggemma-300m";
 /// SQLite embedding provenance signature. Bumping the trailing `:vN` marks a
 /// model/index upgrade: rows from older signatures are detected on load and
 /// re-indexed in the background without touching notes.
-pub const MODEL_SIGNATURE: &str = "embeddinggemma-300m:v1";
+pub const MODEL_SIGNATURE: &str = "embeddinggemma-300m:v2-clean";
 pub const DIMENSIONS: usize = 768;
 pub const CONTEXT_TOKENS: u32 = 2_048;
 pub const MEMORY_LIMIT_MB: u64 = 2_048;
@@ -403,14 +403,25 @@ fn l2_normalize(vector: &mut [f32]) {
 /// Builds the document/block embedding input EmbeddingGemma expects:
 /// `title: {note_title} > {heading_breadcrumb} | text: {block_text}`
 /// (or `title: none | text: ...` when there is no title/heading).
+///
+/// A leading heading equal to the note title (the note's H1) is dropped from
+/// the breadcrumb so a chunk never emits `title: X > X > Section`.
 pub fn document_input(title: &str, heading_path: &[String], text: &str) -> String {
     let title = title.trim();
-    let heading = heading_path
+    let mut parts: Vec<&str> = heading_path
         .iter()
         .map(|part| part.trim())
         .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(" > ");
+        .collect();
+    if !title.is_empty() {
+        while parts
+            .first()
+            .is_some_and(|first| first.eq_ignore_ascii_case(title))
+        {
+            parts.remove(0);
+        }
+    }
+    let heading = parts.join(" > ");
     let label = match (title.is_empty(), heading.is_empty()) {
         (false, false) => format!("{title} > {heading}"),
         (false, true) => title.to_string(),
@@ -674,6 +685,19 @@ mod tests {
         assert_eq!(
             document_input("", &[], "Plain body"),
             "title: none | text: Plain body"
+        );
+        // An H1 identical to the note title is not duplicated in the label.
+        assert_eq!(
+            document_input(
+                "Transport",
+                &["Transport".to_string(), "Osmosis".to_string()],
+                "Water moves"
+            ),
+            "title: Transport > Osmosis | text: Water moves"
+        );
+        assert_eq!(
+            document_input("Transport", &["transport".to_string()], "Intro"),
+            "title: Transport | text: Intro"
         );
         assert_eq!(
             search_input("osmosis"),

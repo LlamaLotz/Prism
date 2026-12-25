@@ -49,6 +49,8 @@ sha2 = "0.10"
 base64 = "0.22"
 memmap2 = "0.9"
 tempfile = "3.10"
+# Zip extraction for the on-demand pinned llama.cpp `llama-server` runtime.
+zip = { version = "4", default-features = false, features = ["deflate-flate2"] }
 notify = "6.1"
 tokio = { version = "1", features = ["time", "sync", "macros"] }
 # Prism patch: vendored fastembed with the ONNX intra-op thread pool capped
@@ -87,7 +89,7 @@ ort = { version = "=2.0.0-rc.4", default-features = false, features = ["ndarray"
 ort = { version = "=2.0.0-rc.4", default-features = false, features = ["ndarray", "download-binaries"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_Security"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_Security"] }
 # Direct use of the WebView2 COM bindings (same version wry/tauri use) so the
 # app can disable browser accelerator keys natively — JS preventDefault cannot
 # stop WebView2's own handling of Ctrl+P / Ctrl+R / F5 / F12 / etc.

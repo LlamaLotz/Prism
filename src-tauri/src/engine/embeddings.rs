@@ -27,13 +27,13 @@ const HNSW_MAX_CONNECTION: usize = 24;
 const HNSW_EF_CONSTRUCTION: usize = 200;
 const HNSW_EF_SEARCH: usize = 128;
 
-/// Calibrated EmbeddingGemma minimum cosine similarity for a LinkHub match.
+/// Calibrated EmbeddingGemma minimum similarity for a LinkHub match.
 /// Runtime-configurable through `linking.similarityThreshold`.
-pub const MIN_SIMILARITY_SCORE: f32 = 0.58;
+pub const MIN_SIMILARITY_SCORE: f32 = 0.48;
 
-/// Maximum representative query units (title/intro + heading-diverse blocks +
-/// recently updated blocks) used to characterize a note for LinkHub.
-const QUERY_UNIT_LIMIT: usize = 16;
+/// Maximum representative query units (intro + section-diverse prose chunks +
+/// evenly spread body chunks) used to characterize a note for LinkHub.
+const QUERY_UNIT_LIMIT: usize = 24;
 
 /// Number of texts fed to the model per inference pass during backfill.
 pub const BACKFILL_BATCH_SIZE: usize = 16;
@@ -50,9 +50,20 @@ pub const MAX_BLOCKS_PER_NOTE: usize = 400;
 /// Texts fed to the model per inference pass for block embeddings.
 const BLOCK_EMBED_BATCH: usize = 32;
 
+/// Target clean chunk size (~300–500 tokens at ~4 chars/token).
+const TARGET_CHUNK_CHARS: usize = 1_800;
 /// Oversized paragraphs are chunked with a small overlap instead of skipped.
-const OVERSIZED_BLOCK_CHARS: usize = 1_500;
+const OVERSIZED_BLOCK_CHARS: usize = 1_800;
 const OVERSIZED_BLOCK_OVERLAP: usize = 150;
+
+/// Reciprocal-rank-fusion blend weights for dense vs BM25 lexical ranks.
+const RRF_DENSE_WEIGHT: f32 = 0.65;
+const RRF_BM25_WEIGHT: f32 = 0.35;
+const RRF_RANK_CONSTANT: f32 = 60.0;
+
+/// Candidate notes reranked with exact chunk × chunk cosine similarity.
+const MAX_RERANK_CANDIDATES: usize = 48;
+const MAX_BM25_CANDIDATES: usize = 32;
 
 /// Retained for compatibility with the file-size gates: note-level embeddings
 /// truncate to the model context, and blocks handle everything else.
@@ -199,6 +210,12 @@ impl EmbeddingIndex {
             }
         }
         self.insert_new(note_id.to_string(), vector);
+    }
+
+    /// Whole-note vector for `note_id`, when indexed.
+    fn vector_for(&self, note_id: &str) -> Option<&Vec<f32>> {
+        let id = *self.id_map.get(note_id)?;
+        self.points.get(id)?.as_ref().map(|(_, vector)| vector)
     }
 
     fn remove(&mut self, note_id: &str) {
@@ -358,6 +375,18 @@ impl BlockIndex {
     fn rebuild(&mut self) {
         let live: Vec<BlockPoint> = self.points.iter().filter_map(|point| point.clone()).collect();
         *self = Self::build(live);
+    }
+
+    /// All live `(block_id, vector)` chunks stored for `note_id`.
+    fn chunks_for_note(&self, note_id: &str) -> Vec<(String, Vec<f32>)> {
+        let Some(slots) = self.note_slots.get(note_id) else {
+            return Vec::new();
+        };
+        slots
+            .iter()
+            .filter_map(|&slot| self.points.get(slot).and_then(|point| point.as_ref()))
+            .map(|point| (point.block_id.clone(), point.vector.clone()))
+            .collect()
     }
 
     /// HNSW search returning `(note_id, block_id, score)` for live points,
@@ -825,18 +854,21 @@ impl EmbeddingEngine {
     }
 
     pub fn generate_embedding(&self, text: &str) -> Result<Vec<f32>, String> {
-        self.embed_document("", text)
+        let cleaned = clean_markdown_for_embedding(text);
+        self.embed_document("", &cleaned)
     }
 
     /// Embeds `content` (whole-note document embedding) and persists it to
-    /// SQLite + the in-memory note HNSW graph.
+    /// SQLite + the in-memory note HNSW graph. Markdown/web chrome is cleaned
+    /// first so clipper boilerplate never pollutes the embedding.
     pub fn generate_and_store(
         &self,
         conn: &Connection,
         note_id: &str,
         content: &str,
     ) -> Result<(), String> {
-        if !is_embeddable_content(content) {
+        let cleaned = clean_markdown_for_embedding(content);
+        if !is_embeddable_content(&cleaned) {
             crate::db::clear_note_embedding(conn, note_id)?;
             self.index.lock().unwrap().remove(note_id);
             self.last_embedded_hash.lock().unwrap().remove(note_id);
@@ -855,7 +887,7 @@ impl EmbeddingEngine {
         }
 
         let title = note_title(conn, note_id);
-        let inference_text = truncate_chars(content, NOTE_EMBED_TRUNCATE_CHARS);
+        let inference_text = truncate_chars(&cleaned, NOTE_EMBED_TRUNCATE_CHARS);
         let vector = self.embed_document(&title, &inference_text)?;
         crate::knowledge::jobs::checkpoint()?;
         ensure_current(note_id, content)?;
@@ -1020,10 +1052,42 @@ impl EmbeddingEngine {
         Ok(matches)
     }
 
-    /// Finds the top-K conceptually related notes for `note_id` using the
-    /// block-level HNSW index aggregated per target note plus the note HNSW
-    /// index, with representative multi-section query units and title/tag
-    /// boosts. Large notes are chunked, never rejected.
+    fn query_chunks_for_note(
+        &self,
+        conn: &Connection,
+        note_id: &str,
+    ) -> Result<Vec<QueryChunk>, String> {
+        let mut chunks: Vec<QueryChunk> = crate::db::get_representative_block_embeddings(
+            conn,
+            note_id,
+            QUERY_UNIT_LIMIT,
+        )?
+        .into_iter()
+        .filter(|block| !block.vector.is_empty())
+        .map(|block| QueryChunk {
+            block_id: Some(block.block_id),
+            text: block.text,
+            vector: block.vector,
+        })
+        .collect();
+        if chunks.is_empty() {
+            if let Some(vector) = crate::db::get_note_embedding(conn, note_id)? {
+                if !vector.is_empty() {
+                    chunks.push(QueryChunk {
+                        block_id: None,
+                        text: String::new(),
+                        vector,
+                    });
+                }
+            }
+        }
+        Ok(chunks)
+    }
+
+    /// Finds the top-K conceptually related notes for `note_id` using exact
+    /// chunk-to-chunk MaxSim / top-3 dense matching over selected clean chunks
+    /// blended (Reciprocal Rank Fusion) with FTS5 BM25 lexical candidates, plus
+    /// title/tag boosts. Large notes are chunked, never rejected.
     pub fn find_related(
         &self,
         conn: &Connection,
@@ -1033,18 +1097,28 @@ impl EmbeddingEngine {
         if is_empty_note(conn, note_id) || is_short_note(conn, note_id) {
             return Ok(vec![]);
         }
-        let units = self.note_query_units(conn, note_id)?;
-        if units.is_empty() {
+        let query_chunks = self.query_chunks_for_note(conn, note_id)?;
+        if query_chunks.is_empty() {
             return Err(format!("No embedding stored for note: {note_id}"));
         }
         let query_title = note_title(conn, note_id);
+        let raw_content = note_path(conn, note_id)
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .unwrap_or_default();
+        let query_cleaned = clean_markdown_for_embedding(&raw_content);
         let query_tags = tags_for_note(conn, note_id);
-        self.aggregate_matches(
+        let blocks = self.blocks.lock().unwrap();
+        let index = self.index.lock().unwrap();
+        rank_related(
             conn,
-            &units,
-            top_k,
-            Some(note_id),
+            note_id,
             &query_title,
+            &query_cleaned,
+            &query_chunks,
+            &blocks,
+            &index,
+            top_k,
+            self.min_similarity(),
             &query_tags,
         )
     }
@@ -1264,10 +1338,12 @@ impl EmbeddingEngine {
             let inputs: Vec<String> = chunk
                 .iter()
                 .map(|(id, content)| {
+                    let title = note_title(conn, id);
+                    let cleaned = clean_markdown_for_embedding(content);
                     gemma::document_input(
-                        &note_title(conn, id),
+                        &title,
                         &[],
-                        &truncate_chars(content, NOTE_EMBED_TRUNCATE_CHARS),
+                        &truncate_chars(&cleaned, NOTE_EMBED_TRUNCATE_CHARS),
                     )
                 })
                 .collect();
@@ -1332,6 +1408,447 @@ impl EmbeddingEngine {
         }
         Ok(count)
     }
+}
+
+// ---------------------------------------------------------------------------
+// Markdown cleaning for embeddings
+// ---------------------------------------------------------------------------
+
+fn html_comment_regex() -> &'static regex::Regex {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"(?s)<!--.*?-->").expect("valid html comment regex"))
+}
+
+fn html_tag_regex() -> &'static regex::Regex {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"</?[A-Za-z][^>]*>").expect("valid html tag regex"))
+}
+
+fn citation_bracket_link_regex() -> &'static regex::Regex {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"\[\[[^\]]*\]\]\(\s*#[^)]*\)").expect("valid citation link regex"))
+}
+
+fn citation_anchor_regex() -> &'static regex::Regex {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"\[[^\]]*\]\(\s*#cite[^)]*\)").expect("valid citation anchor regex"))
+}
+
+/// Finds the matching bracket/paren for balanced Markdown link parsing.
+fn find_matching_delimiter(chars: &[char], start: usize, open: char, close: char) -> Option<usize> {
+    if chars.get(start) != Some(&open) {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (offset, &ch) in chars.iter().enumerate().skip(start) {
+        if ch == open {
+            depth += 1;
+        } else if ch == close {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(offset);
+            }
+        }
+    }
+    None
+}
+
+/// Drops Markdown images `![alt](url)` and converts inline links
+/// `[anchor text](target)` to `anchor text`. Balanced parentheses inside URLs
+/// (for example `.../Bach_(composer)`) are handled; `[[wiki links]]` are left
+/// untouched unless rendered as an html2md citation (`[[1]](#cite_note-1)`).
+fn strip_markdown_links_and_images(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0usize;
+    while index < chars.len() {
+        if chars[index] == '!' && chars.get(index + 1) == Some(&'[') {
+            if let Some(close_bracket) =
+                find_matching_delimiter(&chars, index + 1, '[', ']')
+            {
+                if chars.get(close_bracket + 1) == Some(&'(') {
+                    if let Some(close_paren) =
+                        find_matching_delimiter(&chars, close_bracket + 1, '(', ')')
+                    {
+                        index = close_paren + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        if chars[index] == '[' {
+            if let Some(close_bracket) = find_matching_delimiter(&chars, index, '[', ']') {
+                if chars.get(close_bracket + 1) == Some(&'(') {
+                    if let Some(close_paren) =
+                        find_matching_delimiter(&chars, close_bracket + 1, '(', ')')
+                    {
+                        let wiki_style = chars.get(index + 1) == Some(&'[');
+                        let label_start = if wiki_style { index + 2 } else { index + 1 };
+                        let label_end = if wiki_style {
+                            close_bracket.saturating_sub(1)
+                        } else {
+                            close_bracket
+                        };
+                        if label_end > label_start {
+                            out.extend(&chars[label_start..label_end]);
+                        }
+                        index = close_paren + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(chars[index]);
+        index += 1;
+    }
+    out
+}
+
+fn bare_url_regex() -> &'static regex::Regex {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"(?i)\bhttps?://[^\s<>()]+").expect("valid URL regex"))
+}
+
+fn footnote_marker_regex() -> &'static regex::Regex {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)\[\s*(?:\d+|[a-z](?:\s*,\s*[a-z])?|citation needed|edit|note\s+\d+|nb\s+\d+|clarification needed|when\?|according to whom\?|improper synthesis\?)\s*\]",
+        )
+        .expect("valid footnote marker regex")
+    })
+}
+
+fn navbox_marker_regex() -> &'static regex::Regex {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(r"(?i)\bv\s*[·•∙|]\s*[td]\s*[·•∙|]\s*e\b").expect("valid navbox regex")
+    })
+}
+
+fn is_code_fence(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with("```") || trimmed.starts_with("~~~")
+}
+
+fn is_horizontal_rule(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.len() >= 3
+        && trimmed
+            .chars()
+            .all(|c| matches!(c, '-' | '*' | '_') || c.is_whitespace())
+        && trimmed.chars().filter(|c| !c.is_whitespace()).count() >= 3
+}
+
+fn collapse_inline_whitespace(line: &str) -> String {
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn chrome_line_key(line: &str) -> String {
+    let stripped = line
+        .trim()
+        .trim_start_matches(['>', '-', '*', '#', ' ', '\t'])
+        .trim()
+        .trim_matches('*')
+        .trim();
+    collapse_inline_whitespace(stripped).to_lowercase()
+}
+
+fn is_chrome_line(line: &str) -> bool {
+    let lower = chrome_line_key(line);
+    if lower.is_empty() {
+        return false;
+    }
+    const CHROME_LINES: &[&str] = &[
+        "jump to content",
+        "main menu",
+        "toggle the table of contents",
+        "from wikipedia, the free encyclopedia",
+        "search",
+        "donate",
+        "create account",
+        "log in",
+        "personal tools",
+        "appearance",
+        "move to sidebar",
+        "hide",
+        "navigation menu",
+        "contents",
+        "tools",
+        "print/export",
+        "languages",
+        "sidebar",
+        "view history",
+        "talk",
+        "read",
+        "edit source",
+        "menu",
+    ];
+    if CHROME_LINES.contains(&lower.as_str()) {
+        return true;
+    }
+    if lower.starts_with("source url:") || lower.starts_with("url:") {
+        return true;
+    }
+    // Wikipedia's condensed language selector, e.g. "47 languages".
+    if let Some(prefix) = lower.strip_suffix(" languages") {
+        let prefix = prefix.trim();
+        if !prefix.is_empty() && prefix.chars().all(|c| c.is_ascii_digit()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn heading_level_and_title(line: &str) -> Option<(u8, String)> {
+    markdown_heading(line)
+}
+
+const BOILERPLATE_HEADINGS: &[&str] = &[
+    "references",
+    "external links",
+    "see also",
+    "further reading",
+    "citations",
+    "categories",
+    "navigation menu",
+    "bibliography",
+];
+
+fn heading_is_boilerplate(title: &str) -> Option<bool> {
+    let lower = title
+        .trim()
+        .trim_end_matches("[edit]")
+        .trim()
+        .to_lowercase();
+    if BOILERPLATE_HEADINGS.contains(&lower.as_str()) {
+        return Some(true);
+    }
+    if lower == "notes" || lower == "sources" {
+        // Conditional: drop only when the section body is chrome/citations.
+        return Some(false);
+    }
+    None
+}
+
+fn section_body_is_chrome(body: &[String]) -> bool {
+    let non_empty: Vec<&str> = body
+        .iter()
+        .map(|line| line.trim())
+        .filter(|line| !line.is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return true;
+    }
+    let mut chrome_lines = 0usize;
+    let mut prose_lines = 0usize;
+    for line in &non_empty {
+        let lower = line.to_lowercase();
+        let list_like = line.starts_with('*')
+            || line.starts_with('-')
+            || line.starts_with('+')
+            || line.starts_with('^')
+            || line
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit());
+        let citation_like = lower.contains("isbn")
+            || lower.contains("doi")
+            || lower.contains("archived")
+            || lower.contains("retrieved")
+            || lower.contains("cite ")
+            || lower.contains("http://")
+            || lower.contains("https://");
+        let words = line.split_whitespace().count();
+        if list_like || citation_like {
+            chrome_lines += 1;
+        } else if words >= 12 {
+            prose_lines += 1;
+        } else {
+            chrome_lines += 1;
+        }
+    }
+    chrome_lines >= prose_lines && prose_lines <= 1
+}
+
+fn clean_line_for_embedding(line: &str) -> String {
+    let mut text = line.trim_end().replace('\t', " ");
+    if text.contains("<!--") {
+        text = html_comment_regex().replace_all(&text, "").into_owned();
+    }
+    if text.contains('<') && text.contains('>') {
+        text = html_tag_regex().replace_all(&text, "").into_owned();
+    }
+    if text.contains("#cite") || text.contains("](#") {
+        text = citation_bracket_link_regex().replace_all(&text, "").into_owned();
+        text = citation_anchor_regex().replace_all(&text, "").into_owned();
+    }
+    if text.contains("![") || text.contains("](") {
+        text = strip_markdown_links_and_images(&text);
+    }
+    if text.contains('[') {
+        text = footnote_marker_regex().replace_all(&text, "").into_owned();
+        text = text.replace("[]", "");
+    }
+    if text.contains("http://") || text.contains("https://") || text.contains("HTTP://") || text.contains("HTTPS://") {
+        text = bare_url_regex().replace_all(&text, "").into_owned();
+    }
+    collapse_inline_whitespace(&text)
+}
+
+/// Cleans Markdown / web-clipped content before embedding or chunking:
+/// strips YAML frontmatter, linker footers, HTML comments/tags, `Source URL`
+/// headers, Wikipedia/clipper UI chrome, footnote/citation markers, images,
+/// raw URLs and trailing boilerplate sections (References, External links, …)
+/// while preserving real headings, prose, and link anchor text.
+pub fn clean_markdown_for_embedding(content: &str) -> String {
+    let body = strip_metadata(content);
+    // Strip HTML comments across lines before splitting.
+    let body = if body.contains("<!--") {
+        html_comment_regex().replace_all(body, "").into_owned()
+    } else {
+        body.to_string()
+    };
+    let raw_lines: Vec<&str> = body.lines().collect();
+
+    // Pass 1: clean each non-code line; code fences stay byte-intact.
+    let mut processed: Vec<String> = Vec::with_capacity(raw_lines.len());
+    let mut in_code = false;
+    let mut code_fence = String::new();
+    for line in &raw_lines {
+        let trimmed_start = line.trim_start();
+        if is_code_fence(line) {
+            if !in_code {
+                let ch = trimmed_start.chars().next().unwrap_or('`');
+                code_fence = std::iter::repeat(ch)
+                    .take(trimmed_start.chars().take_while(|c| *c == ch).count())
+                    .collect();
+                in_code = true;
+            } else if trimmed_start.starts_with(&code_fence)
+                && trimmed_start
+                    .trim_end()
+                    .chars()
+                    .all(|c| code_fence.starts_with(c))
+            {
+                in_code = false;
+            }
+            processed.push(line.trim_end().to_string());
+            continue;
+        }
+        if in_code {
+            processed.push(line.trim_end().to_string());
+        } else {
+            processed.push(clean_line_for_embedding(line));
+        }
+    }
+
+    // Pass 2: compute boilerplate-section and navbox-table drop ranges.
+    let mut dropped = vec![false; processed.len()];
+    let mut i = 0usize;
+    let mut in_code = false;
+    while i < processed.len() {
+        let line = processed[i].as_str();
+        if is_code_fence(line) {
+            in_code = !in_code;
+            i += 1;
+            continue;
+        }
+        if in_code {
+            i += 1;
+            continue;
+        }
+        // Navbox table blocks (`v · t · e`) are pure navigation chrome.
+        if line.trim_start().starts_with('|') {
+            let start = i;
+            let mut end = i;
+            let mut has_navbox = false;
+            while end < processed.len() && processed[end].trim_start().starts_with('|') {
+                if navbox_marker_regex().is_match(&processed[end]) {
+                    has_navbox = true;
+                }
+                end += 1;
+            }
+            if has_navbox {
+                for slot in &mut dropped[start..end] {
+                    *slot = true;
+                }
+                i = end;
+                continue;
+            }
+        }
+        if let Some((level, title)) = heading_level_and_title(line) {
+            if let Some(always_drop) = heading_is_boilerplate(&title) {
+                let start = i;
+                let mut end = i + 1;
+                let mut scan_in_code = false;
+                while end < processed.len() {
+                    let candidate = processed[end].as_str();
+                    if is_code_fence(candidate) {
+                        scan_in_code = !scan_in_code;
+                        end += 1;
+                        continue;
+                    }
+                    if !scan_in_code {
+                        if let Some((next_level, _)) = heading_level_and_title(candidate) {
+                            if next_level <= level {
+                                break;
+                            }
+                        }
+                    }
+                    end += 1;
+                }
+                let body_lines: Vec<String> = processed[start + 1..end].to_vec();
+                let drop_section = always_drop || section_body_is_chrome(&body_lines);
+                if drop_section {
+                    for slot in &mut dropped[start..end] {
+                        *slot = true;
+                    }
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    // Pass 3: filter, drop chrome/blank-line runs, preserve code exactly.
+    let mut out: Vec<String> = Vec::with_capacity(processed.len());
+    let mut in_code = false;
+    let mut blank_run = 0usize;
+    for (index, line) in processed.iter().enumerate() {
+        if dropped[index] {
+            continue;
+        }
+        if is_code_fence(line) {
+            in_code = !in_code;
+            out.push(line.clone());
+            blank_run = 0;
+            continue;
+        }
+        if in_code {
+            out.push(line.clone());
+            continue;
+        }
+        if line.trim().is_empty() || is_horizontal_rule(line) {
+            blank_run += 1;
+            if blank_run == 1 && !out.is_empty() {
+                out.push(String::new());
+            }
+            continue;
+        }
+        if is_chrome_line(line) || navbox_marker_regex().is_match(line) {
+            continue;
+        }
+        blank_run = 0;
+        out.push(line.clone());
+    }
+    while out.last().is_some_and(|line| line.trim().is_empty()) {
+        out.pop();
+    }
+    while out.first().is_some_and(|line| line.trim().is_empty()) {
+        out.remove(0);
+    }
+    out.join("\n")
 }
 
 // ---------------------------------------------------------------------------
@@ -1441,11 +1958,26 @@ fn table_start(lines: &[&str], index: usize) -> bool {
     index + 1 < lines.len() && lines[index].contains('|') && table_delimiter_row(lines[index + 1])
 }
 
-fn flush_buffer(buffer: &mut String, out: &mut Vec<RawBlock>, heading_path: &[String]) {
+fn heading_path_of(stack: &[(u8, String)]) -> Vec<String> {
+    stack.iter().map(|(_, title)| title.clone()).collect()
+}
+
+fn flush_prose(
+    buffer: &mut String,
+    pending_headings: &mut Vec<String>,
+    out: &mut Vec<RawBlock>,
+    heading_path: &[String],
+) {
     let text = buffer.trim();
     if !text.is_empty() {
+        let mut combined = String::new();
+        for heading in pending_headings.drain(..) {
+            combined.push_str(&heading);
+            combined.push('\n');
+        }
+        combined.push_str(text);
         out.push(RawBlock {
-            text: text.to_string(),
+            text: combined,
             heading_path: heading_path.to_vec(),
             atomic: false,
         });
@@ -1453,27 +1985,62 @@ fn flush_buffer(buffer: &mut String, out: &mut Vec<RawBlock>, heading_path: &[St
     buffer.clear();
 }
 
-fn heading_path_of(stack: &[(u8, String)]) -> Vec<String> {
-    stack.iter().map(|(_, title)| title.clone()).collect()
+fn push_atomic_with_headings(
+    text: &str,
+    pending_headings: &mut Vec<String>,
+    out: &mut Vec<RawBlock>,
+    heading_path: &[String],
+) {
+    let body = text.trim();
+    if body.is_empty() {
+        return;
+    }
+    let mut combined = String::new();
+    for heading in pending_headings.drain(..) {
+        combined.push_str(&heading);
+        combined.push('\n');
+    }
+    combined.push_str(body);
+    out.push(RawBlock {
+        text: combined,
+        heading_path: heading_path.to_vec(),
+        atomic: true,
+    });
 }
 
+/// Splits a note body into raw blocks. A heading is never emitted on its own:
+/// it stays pending until the next prose/table/code block starts and is then
+/// merged into that block's leading text. Consecutive headings accumulate onto
+/// the following block; trailing headings at EOF are attached to the previous
+/// block.
 fn collect_raw_blocks(body: &str) -> Vec<RawBlock> {
     let lines: Vec<&str> = body.lines().collect();
     let mut out: Vec<RawBlock> = Vec::new();
     let mut stack: Vec<(u8, String)> = Vec::new();
+    let mut pending_headings: Vec<String> = Vec::new();
     let mut buffer = String::new();
     let mut i = 0usize;
     while i < lines.len() {
         let line = lines[i];
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            flush_buffer(&mut buffer, &mut out, &heading_path_of(&stack));
+            flush_prose(
+                &mut buffer,
+                &mut pending_headings,
+                &mut out,
+                &heading_path_of(&stack),
+            );
             i += 1;
             continue;
         }
         let t = line.trim_start();
         if t.starts_with("```") || t.starts_with("~~~") {
-            flush_buffer(&mut buffer, &mut out, &heading_path_of(&stack));
+            flush_prose(
+                &mut buffer,
+                &mut pending_headings,
+                &mut out,
+                &heading_path_of(&stack),
+            );
             let ch = t.chars().next().expect("fence char");
             let width = t.chars().take_while(|c| *c == ch).count();
             let start = i;
@@ -1488,28 +2055,34 @@ fn collect_raw_blocks(body: &str) -> Vec<RawBlock> {
                 }
             }
             let text = lines[start..i].join("\n").trim().to_string();
-            if !text.is_empty() {
-                out.push(RawBlock {
-                    text,
-                    heading_path: heading_path_of(&stack),
-                    atomic: true,
-                });
-            }
+            push_atomic_with_headings(
+                &text,
+                &mut pending_headings,
+                &mut out,
+                &heading_path_of(&stack),
+            );
             continue;
         }
         if let Some((level, title)) = markdown_heading(line) {
-            flush_buffer(&mut buffer, &mut out, &heading_path_of(&stack));
+            flush_prose(
+                &mut buffer,
+                &mut pending_headings,
+                &mut out,
+                &heading_path_of(&stack),
+            );
             stack.retain(|(existing_level, _)| *existing_level < level);
             stack.push((level, title));
-            if !buffer.is_empty() {
-                buffer.push('\n');
-            }
-            buffer.push_str(line.trim_end());
+            pending_headings.push(line.trim_end().to_string());
             i += 1;
             continue;
         }
         if table_start(&lines, i) {
-            flush_buffer(&mut buffer, &mut out, &heading_path_of(&stack));
+            flush_prose(
+                &mut buffer,
+                &mut pending_headings,
+                &mut out,
+                &heading_path_of(&stack),
+            );
             let start = i;
             i += 1;
             while i < lines.len() {
@@ -1525,13 +2098,12 @@ fn collect_raw_blocks(body: &str) -> Vec<RawBlock> {
                 i += 1;
             }
             let text = lines[start..i].join("\n").trim().to_string();
-            if !text.is_empty() {
-                out.push(RawBlock {
-                    text,
-                    heading_path: heading_path_of(&stack),
-                    atomic: true,
-                });
-            }
+            push_atomic_with_headings(
+                &text,
+                &mut pending_headings,
+                &mut out,
+                &heading_path_of(&stack),
+            );
             continue;
         }
         if !buffer.is_empty() {
@@ -1540,7 +2112,59 @@ fn collect_raw_blocks(body: &str) -> Vec<RawBlock> {
         buffer.push_str(line.trim_end());
         i += 1;
     }
-    flush_buffer(&mut buffer, &mut out, &heading_path_of(&stack));
+    flush_prose(
+        &mut buffer,
+        &mut pending_headings,
+        &mut out,
+        &heading_path_of(&stack),
+    );
+    if !pending_headings.is_empty() {
+        let trailing = pending_headings.join("\n");
+        if let Some(last) = out.last_mut() {
+            last.text.push('\n');
+            last.text.push_str(&trailing);
+        }
+    }
+    out
+}
+
+/// Defensive normalization: any block whose lines are all headings is merged
+/// into its following block (or appended to the previous one at EOF). This
+/// guarantees `split_into_sections` never yields a standalone heading chunk.
+fn merge_heading_only_blocks(blocks: Vec<RawBlock>) -> Vec<RawBlock> {
+    let mut out: Vec<RawBlock> = Vec::with_capacity(blocks.len());
+    let mut pending: Vec<String> = Vec::new();
+    for block in blocks {
+        let heading_only = block
+            .text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .all(|line| markdown_heading(line).is_some());
+        if heading_only {
+            pending.push(block.text);
+            continue;
+        }
+        if !pending.is_empty() {
+            let mut combined = pending.drain(..).collect::<Vec<_>>().join("\n");
+            combined.push('\n');
+            combined.push_str(&block.text);
+            out.push(RawBlock {
+                text: combined,
+                heading_path: block.heading_path,
+                atomic: block.atomic,
+            });
+        } else {
+            out.push(block);
+        }
+    }
+    if !pending.is_empty() {
+        let trailing = pending.join("\n");
+        if let Some(last) = out.last_mut() {
+            last.text.push('\n');
+            last.text.push_str(&trailing);
+        }
+    }
     out
 }
 
@@ -1609,14 +2233,114 @@ fn split_oversized_text(text: &str, max_chars: usize, overlap: usize) -> Vec<Str
     out
 }
 
-/// Heading-aware chunker. Fenced code blocks and Markdown tables stay intact,
-/// oversized paragraphs are split with overlap, and every chunk carries its
-/// active Markdown heading breadcrumb (H1 > H2 > H3 …).
+/// Splits an oversized Markdown table along row boundaries, repeating the
+/// header (and delimiter row) at the top of every resulting chunk. Very wide
+/// single rows fall back to bounded text splitting so no chunk explodes.
+fn split_oversized_table(text: &str, max_chars: usize) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() <= 2 || text.chars().count() <= max_chars {
+        return split_oversized_text(text, max_chars, 0);
+    }
+    let header_end = if lines.len() > 1 && table_delimiter_row(lines[1]) {
+        2
+    } else {
+        1
+    };
+    let header = lines[..header_end].join("\n");
+    let header_chars = header.chars().count();
+    if header_chars + 2 >= max_chars {
+        return split_oversized_text(text, max_chars, 0);
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut current = header.clone();
+    let mut has_rows = false;
+    for row in &lines[header_end..] {
+        let row = row.trim_end();
+        if row.trim().is_empty() {
+            continue;
+        }
+        let row_chars = row.chars().count();
+        if has_rows && current.chars().count() + 1 + row_chars > max_chars {
+            out.push(current.trim().to_string());
+            current = header.clone();
+            has_rows = false;
+        }
+        if row_chars + header_chars + 1 > max_chars {
+            if has_rows {
+                out.push(current.trim().to_string());
+                current = header.clone();
+                has_rows = false;
+            }
+            let budget = max_chars.saturating_sub(header_chars + 1).max(200);
+            for piece in split_oversized_text(row, budget, 0) {
+                let mut chunk = header.clone();
+                chunk.push('\n');
+                chunk.push_str(&piece);
+                out.push(chunk.trim().to_string());
+            }
+            continue;
+        }
+        current.push('\n');
+        current.push_str(row);
+        has_rows = true;
+    }
+    if has_rows {
+        out.push(current.trim().to_string());
+    }
+    if out.is_empty() {
+        out.push(text.trim().to_string());
+    }
+    out
+}
+
+/// Heading-aware, title-anchored chunker targeting clean ~300–500 token
+/// chunks (~1,200–1,900 chars). Markdown is cleaned first (web/Wikipedia
+/// chrome stripped). Headings are never emitted standalone — each heading is
+/// merged into the start of its following prose chunk — fenced code blocks
+/// stay intact, oversized paragraphs and giant tables are split safely, and
+/// every chunk carries its active Markdown heading breadcrumb (H1 > H2 > H3 …).
 pub fn split_into_sections(content: &str, title: &str) -> Vec<BlockChunk> {
-    let body = strip_metadata(content);
+    let cleaned = clean_markdown_for_embedding(content);
     let mut chunks: Vec<RawBlock> = Vec::new();
-    for raw in collect_raw_blocks(body) {
-        if !raw.atomic && raw.text.chars().count() > OVERSIZED_BLOCK_CHARS {
+    for raw in collect_raw_blocks(&cleaned) {
+        let text_len = raw.text.chars().count();
+        if raw.atomic && text_len > OVERSIZED_BLOCK_CHARS && raw.text.contains('|') {
+            // Separate any leading heading prefix from the table body so the
+            // header row is repeated correctly on every split chunk.
+            let mut prefix_lines: Vec<&str> = Vec::new();
+            let mut body_lines: Vec<&str> = Vec::new();
+            for line in raw.text.lines() {
+                if body_lines.is_empty() && markdown_heading(line).is_some() {
+                    prefix_lines.push(line);
+                } else {
+                    body_lines.push(line);
+                }
+            }
+            let prefix = prefix_lines.join("\n");
+            let prefix_chars = prefix.chars().count();
+            let body = body_lines.join("\n");
+            let budget = OVERSIZED_BLOCK_CHARS.saturating_sub(prefix_chars + 1).max(400);
+            let pieces = if prefix.is_empty() {
+                split_oversized_table(&body, OVERSIZED_BLOCK_CHARS)
+            } else {
+                split_oversized_table(&body, budget)
+            };
+            for piece in pieces {
+                if piece.trim().is_empty() {
+                    continue;
+                }
+                let text = if prefix.is_empty() {
+                    piece
+                } else {
+                    format!("{prefix}\n{piece}")
+                };
+                chunks.push(RawBlock {
+                    text,
+                    heading_path: raw.heading_path.clone(),
+                    atomic: true,
+                });
+            }
+        } else if !raw.atomic && text_len > OVERSIZED_BLOCK_CHARS {
             for piece in split_oversized_text(
                 &raw.text,
                 OVERSIZED_BLOCK_CHARS,
@@ -1635,15 +2359,19 @@ pub fn split_into_sections(content: &str, title: &str) -> Vec<BlockChunk> {
         }
     }
 
-    // Merge undersized non-atomic fragments into a neighbour so short lines
-    // don't each become their own chunk. Code blocks and tables stay intact.
+    // Never let a heading-only fragment survive.
+    let chunks = merge_heading_only_blocks(chunks);
+
+    // Merge adjacent non-atomic prose blocks from the same section up to the
+    // target chunk size (~300–500 tokens). Code blocks and tables stay intact.
     let mut merged: Vec<RawBlock> = Vec::with_capacity(chunks.len());
     for block in chunks {
         let can_merge = merged.last().is_some_and(|previous| {
             !previous.atomic
                 && !block.atomic
-                && (previous.text.len() < MIN_BLOCK_CHARS || block.text.len() < MIN_BLOCK_CHARS)
-                && previous.text.len() + block.text.len() + 1 <= 3 * MIN_BLOCK_CHARS
+                && previous.heading_path == block.heading_path
+                && previous.text.chars().count() + block.text.chars().count() + 1
+                    <= TARGET_CHUNK_CHARS
         });
         if let Some(previous) = merged.last_mut().filter(|_| can_merge) {
             previous.text.push('\n');
@@ -1699,6 +2427,692 @@ pub fn split_into_blocks(content: &str) -> Vec<(String, String)> {
         .into_iter()
         .map(|chunk| (chunk.id, chunk.text))
         .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Chunk-to-chunk MaxSim + BM25 lexical RRF scoring
+// ---------------------------------------------------------------------------
+
+/// Dense chunk-to-chunk match statistics between two notes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChunkPairScore {
+    /// Highest-scoring chunk pair cosine similarity.
+    pub max_sim: f32,
+    /// Mean of the top-3 highest-scoring distinct chunk pairs (or all
+    /// available pairs when fewer than three exist).
+    pub top3_mean: f32,
+    /// `0.55 * max_sim + 0.45 * top3_mean`.
+    pub dense_score: f32,
+    pub best_query_index: Option<usize>,
+    pub best_candidate_index: Option<usize>,
+}
+
+/// Scores Note A vs Note B by exactly comparing every selected chunk of Note A
+/// against every chunk of Note B (chunk × chunk cosine similarity).
+pub fn chunk_pair_score(
+    query_vectors: &[Vec<f32>],
+    candidate_vectors: &[Vec<f32>],
+) -> ChunkPairScore {
+    if query_vectors.is_empty() || candidate_vectors.is_empty() {
+        return ChunkPairScore {
+            max_sim: 0.0,
+            top3_mean: 0.0,
+            dense_score: 0.0,
+            best_query_index: None,
+            best_candidate_index: None,
+        };
+    }
+    let mut pairs: Vec<(f32, usize, usize)> =
+        Vec::with_capacity(query_vectors.len().saturating_mul(candidate_vectors.len()));
+    for (query_index, query) in query_vectors.iter().enumerate() {
+        for (candidate_index, candidate) in candidate_vectors.iter().enumerate() {
+            let similarity = cosine_similarity(query, candidate).clamp(0.0, 1.0);
+            pairs.push((similarity, query_index, candidate_index));
+        }
+    }
+    pairs.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then(a.1.cmp(&b.1))
+            .then(a.2.cmp(&b.2))
+    });
+    let max_sim = pairs[0].0;
+    let take = pairs.len().min(3);
+    let top3_mean = pairs[..take].iter().map(|(score, _, _)| *score).sum::<f32>() / take as f32;
+    let dense_score = (0.55 * max_sim + 0.45 * top3_mean).clamp(0.0, 1.0);
+    ChunkPairScore {
+        max_sim,
+        top3_mean,
+        dense_score,
+        best_query_index: Some(pairs[0].1),
+        best_candidate_index: Some(pairs[0].2),
+    }
+}
+
+/// One salient keyword/phrase extracted from a note for BM25 lexical search.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SalientTerm {
+    pub text: String,
+    pub weight: f32,
+}
+
+fn stop_words() -> &'static HashSet<&'static str> {
+    static STOP: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    STOP.get_or_init(|| {
+        [
+            "the", "and", "for", "with", "that", "this", "from", "into", "note", "notes",
+            "untitled", "chapter", "section", "page", "part", "of", "in", "to", "a", "an",
+            "is", "was", "were", "are", "be", "been", "being", "am", "by", "as", "on", "at",
+            "or", "but", "if", "then", "than", "so", "such", "his", "her", "their", "its",
+            "it", "he", "she", "they", "we", "you", "your", "our", "my", "me", "him", "them",
+            "us", "i", "which", "who", "whom", "whose", "also", "not", "had", "has", "have",
+            "into", "over", "under", "after", "before", "may", "can", "could", "should",
+            "would", "will", "one", "two", "first", "new", "more", "most", "other", "some",
+            "only", "when", "where", "while", "during", "between", "through", "about",
+            "against", "because", "both", "each", "few", "many", "much", "very", "there",
+            "here", "what", "all", "any", "no", "nor", "up", "out", "off", "down", "again",
+            "further", "once", "same", "too", "do", "does", "did", "doing", "now", "use",
+            "used", "using", "known", "often", "well", "see", "also", "however", "although",
+            "though", "within", "without", "upon", "among", "across", "since", "until",
+            "while", "where", "why", "how", "who", "whom", "whose", "what", "whether",
+            "there", "then", "thus", "hence", "therefore", "also", "very", "just", "like",
+            "made", "make", "makes", "many", "much", "more", "most", "less", "least",
+            "wikipedia", "jump", "content", "main", "menu", "toggle", "table", "contents",
+            "languages", "search", "donate", "create", "account", "log", "appearance",
+            "move", "sidebar", "hide", "free", "encyclopedia", "edit", "citation", "needed",
+            "source", "url", "retrieved", "archived", "references", "external", "links",
+        ]
+        .into_iter()
+        .collect()
+    })
+}
+
+fn is_stop_word(word: &str) -> bool {
+    stop_words().contains(word.to_ascii_lowercase().as_str())
+}
+
+/// Lowercases and reduces punctuation to single spaces for phrase-overlap
+/// matching that is insensitive to Markdown/hyphenation differences.
+pub fn normalize_for_match(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last_space = true;
+    for ch in text.chars() {
+        if ch.is_alphanumeric() {
+            for lower in ch.to_lowercase() {
+                out.push(lower);
+            }
+            last_space = false;
+        } else if !last_space {
+            out.push(' ');
+            last_space = true;
+        }
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn catalog_id_regex() -> &'static regex::Regex {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(r"\b\p{Lu}{2,6}[- ]?\d{1,5}[A-Za-z0-9-]*\b")
+            .expect("valid catalog id regex")
+    })
+}
+
+fn capitalized_phrase_regex() -> &'static regex::Regex {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(r"\b\p{Lu}\p{L}*(?:\s+\p{Lu}\p{L}*){1,4}\b")
+            .expect("valid capitalized phrase regex")
+    })
+}
+
+fn capitalized_word_regex() -> &'static regex::Regex {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(r"\b\p{Lu}\p{L}{2,}\b").expect("valid capitalized word regex")
+    })
+}
+
+fn word_token_regex() -> &'static regex::Regex {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(r"[\p{L}\p{N}][\p{L}\p{N}'’-]*").expect("valid word token regex")
+    })
+}
+
+const PHRASE_LEADING_STOP_WORDS: &[&str] = &[
+    "the", "a", "an", "in", "on", "at", "by", "for", "from", "to", "of", "and", "but", "or",
+    "as", "when", "while", "after", "before", "during", "this", "that", "these", "those", "it",
+    "he", "she", "they", "we", "his", "her", "their", "its", "also", "however", "although",
+];
+
+fn trim_phrase_leading_stop_words(phrase: &str) -> String {
+    let words: Vec<&str> = phrase.split_whitespace().collect();
+    let mut start = 0usize;
+    while start + 1 < words.len()
+        && PHRASE_LEADING_STOP_WORDS
+            .iter()
+            .any(|stop| words[start].eq_ignore_ascii_case(stop))
+    {
+        start += 1;
+    }
+    words[start..].join(" ")
+}
+
+fn push_salient_term(
+    map: &mut HashMap<String, SalientTerm>,
+    order: &mut Vec<String>,
+    text: &str,
+    weight: f32,
+) {
+    let cleaned = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() {
+        return;
+    }
+    let key = normalize_for_match(&cleaned);
+    if key.is_empty() || key.chars().filter(|c| c.is_alphanumeric()).count() < 2 {
+        return;
+    }
+    if key.split_whitespace().count() == 1 && is_stop_word(&key) {
+        return;
+    }
+   match map.get_mut(&key) {
+        Some(existing) => {
+            if weight > existing.weight {
+                existing.weight = weight;
+                existing.text = cleaned;
+            }
+        }
+        None => {
+            order.push(key.clone());
+            map.insert(key, SalientTerm { text: cleaned, weight });
+        }
+    }
+}
+
+fn push_title_entity_part(parts: &mut Vec<String>, part: &str) {
+    let normalized = normalize_for_match(part);
+    if normalized.is_empty() {
+        return;
+    }
+    let alnum = normalized.chars().filter(|c| c.is_alphanumeric()).count();
+    let words = normalized.split_whitespace().count();
+    let generic_single = words == 1 && (alnum < 4 || is_stop_word(&normalized));
+    if alnum >= 3 && !generic_single && !parts.contains(&normalized) {
+        parts.push(normalized);
+    }
+}
+
+fn title_entity_parts(title: &str) -> Vec<String> {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for piece in trimmed.split(|c: char| matches!(c, ',' | ';' | ':' | '|' | '/' | '–' | '—')) {
+        let piece = piece.trim();
+        if piece.split_whitespace().count() >= 2 || catalog_id_regex().find(piece).is_some() {
+            push_title_entity_part(&mut parts, piece);
+        }
+    }
+    for catalog in catalog_id_regex().find_iter(trimmed) {
+        push_title_entity_part(&mut parts, catalog.as_str());
+    }
+    for phrase in capitalized_phrase_regex().find_iter(trimmed) {
+        let trimmed_phrase = trim_phrase_leading_stop_words(phrase.as_str());
+        if trimmed_phrase.split_whitespace().count() >= 2 {
+            push_title_entity_part(&mut parts, &trimmed_phrase);
+        }
+    }
+    for word in capitalized_word_regex().find_iter(trimmed) {
+        if !is_stop_word(word.as_str()) {
+            push_title_entity_part(&mut parts, word.as_str());
+        }
+    }
+    // Whole title as a last resort for multi-word names.
+    if parts.is_empty() && trimmed.split_whitespace().count() >= 2 {
+        push_title_entity_part(&mut parts, trimmed);
+    }
+    parts
+}
+
+fn phrase_occurs_in(haystack_padded: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    haystack_padded.contains(&format!(" {needle} "))
+}
+
+fn title_entity_hit(
+    query_title: &str,
+    candidate_title: &str,
+    query_norm: &str,
+    candidate_norm: &str,
+) -> bool {
+    let query_padded = format!(" {query_norm} ");
+    let candidate_padded = format!(" {candidate_norm} ");
+    let query_parts = title_entity_parts(query_title);
+    let candidate_parts = title_entity_parts(candidate_title);
+    let query_in_candidate = query_parts
+        .iter()
+        .any(|part| phrase_occurs_in(&candidate_padded, part));
+    let candidate_in_query = candidate_parts
+        .iter()
+        .any(|part| phrase_occurs_in(&query_padded, part));
+    query_in_candidate || candidate_in_query
+}
+
+/// Extracts salient keywords and proper-noun phrases from a note's title and
+/// cleaned text: proper nouns, capitalized multi-word names, alphanumeric
+/// catalog IDs (for example `BWV 110`), and top term-frequency words.
+pub fn extract_salient_terms_weighted(title: &str, cleaned_body: &str) -> Vec<SalientTerm> {
+    let mut map: HashMap<String, SalientTerm> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+    let title = title.trim();
+
+    // Title phrases (split on separators such as "Unser Mund …, BWV 110").
+    for piece in title.split(|c: char| matches!(c, ',' | ';' | ':' | '|' | '/' | '–' | '—')) {
+        let piece = piece.trim();
+        if piece.is_empty() {
+            continue;
+        }
+        let normalized = normalize_for_match(piece);
+        if normalized.is_empty() {
+            continue;
+        }
+        let has_catalog = catalog_id_regex().find(piece).is_some();
+        if piece.split_whitespace().count() >= 2 {
+            push_salient_term(&mut map, &mut order, piece, 2.8);
+        }
+        if has_catalog {
+            for catalog in catalog_id_regex().find_iter(piece) {
+                push_salient_term(&mut map, &mut order, catalog.as_str(), 3.2);
+            }
+        }
+    }
+    for catalog in catalog_id_regex().find_iter(title) {
+        push_salient_term(&mut map, &mut order, catalog.as_str(), 3.2);
+    }
+    for phrase in capitalized_phrase_regex().find_iter(title) {
+        let trimmed = trim_phrase_leading_stop_words(phrase.as_str());
+        if trimmed.split_whitespace().count() >= 2 {
+            push_salient_term(&mut map, &mut order, &trimmed, 3.0);
+        }
+    }
+    for word in capitalized_word_regex().find_iter(title) {
+        if !is_stop_word(word.as_str()) {
+            push_salient_term(&mut map, &mut order, word.as_str(), 2.5);
+        }
+    }
+
+    // Catalog IDs anywhere in the cleaned body.
+    for catalog in catalog_id_regex().find_iter(cleaned_body) {
+        push_salient_term(&mut map, &mut order, catalog.as_str(), 3.2);
+    }
+    // Capitalized multi-word proper-noun phrases.
+    for phrase in capitalized_phrase_regex().find_iter(cleaned_body) {
+        let trimmed = trim_phrase_leading_stop_words(phrase.as_str());
+        let words: Vec<&str> = trimmed.split_whitespace().collect();
+        if words.len() >= 2 {
+            push_salient_term(&mut map, &mut order, &trimmed, 3.0);
+        } else if let Some(single) = words.first() {
+            if !is_stop_word(single) {
+                push_salient_term(&mut map, &mut order, single, 2.0);
+            }
+        }
+    }
+    // Proper-noun singletons: in the title, repeated, or mid-sentence.
+    let mut singleton_stats: HashMap<String, (String, usize, usize)> = HashMap::new();
+    for word in capitalized_word_regex().find_iter(cleaned_body) {
+        let raw = word.as_str();
+        if is_stop_word(raw) {
+            continue;
+        }
+        let key = raw.to_lowercase();
+        let before = &cleaned_body[..word.start()];
+        let preceded_by_sentence_break = before
+            .chars()
+            .rev()
+            .find(|c| !c.is_whitespace() && !matches!(c, '#' | '>' | '-' | '*' | '"' | '\''))
+            .is_none_or(|c| matches!(c, '.' | '!' | '?' | ':' | ';'));
+        let entry = singleton_stats
+            .entry(key)
+            .or_insert_with(|| (raw.to_string(), 0, 0));
+        entry.1 += 1;
+        if !preceded_by_sentence_break {
+            entry.2 += 1;
+        }
+    }
+    for (key, (spelling, count, mid_sentence)) in &singleton_stats {
+        let in_title = normalize_for_match(title).split_whitespace().any(|word| word == *key);
+        if in_title || *count >= 2 || *mid_sentence > 0 {
+            push_salient_term(&mut map, &mut order, spelling, 2.0);
+        }
+    }
+
+    // Top term-frequency keywords (frequency across title + cleaned body).
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for token in word_token_regex().find_iter(cleaned_body) {
+        let lower = token.as_str().to_lowercase();
+        if lower.chars().count() < 3 || is_stop_word(&lower) {
+            continue;
+        }
+        if lower.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        *counts.entry(lower).or_insert(0) += 1;
+    }
+    for token in word_token_regex().find_iter(title) {
+        let lower = token.as_str().to_lowercase();
+        if lower.chars().count() < 3 || is_stop_word(&lower) {
+            continue;
+        }
+        *counts.entry(lower).or_insert(0) += 2;
+    }
+    let mut ranked_terms: Vec<(String, usize)> = counts.into_iter().collect();
+    ranked_terms.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    for (token, count) in ranked_terms.into_iter().take(12) {
+        let weight = 1.0 + (count.min(5) as f32 * 0.25);
+        push_salient_term(&mut map, &mut order, &token, weight);
+    }
+
+    let mut terms: Vec<SalientTerm> = order
+        .into_iter()
+        .filter_map(|key| map.remove(&key))
+        .collect();
+    terms.sort_by(|a, b| {
+        b.weight
+            .total_cmp(&a.weight)
+            .then_with(|| a.text.to_lowercase().cmp(&b.text.to_lowercase()))
+    });
+    terms.truncate(16);
+    terms
+}
+
+/// Public convenience wrapper returning just the salient term strings.
+#[allow(dead_code)]
+pub fn extract_salient_terms(title: &str, cleaned_body: &str) -> Vec<String> {
+    extract_salient_terms_weighted(title, cleaned_body)
+        .into_iter()
+        .map(|term| term.text)
+        .collect()
+}
+
+/// Fraction of weighted query salient terms occurring in `candidate_text`
+/// (normalized phrase containment).
+pub fn lexical_overlap_score(terms: &[SalientTerm], candidate_text: &str) -> f32 {
+    if terms.is_empty() {
+        return 0.0;
+    }
+    let normalized = normalize_for_match(candidate_text);
+    if normalized.is_empty() {
+        return 0.0;
+    }
+    let padded = format!(" {normalized} ");
+    let mut total = 0.0f32;
+    let mut matched = 0.0f32;
+    for term in terms {
+        total += term.weight;
+        let needle = normalize_for_match(&term.text);
+        if phrase_occurs_in(&padded, &needle) {
+            matched += term.weight;
+        }
+    }
+    if total <= 0.0 {
+        0.0
+    } else {
+        (matched / total).clamp(0.0, 1.0)
+    }
+}
+
+/// Reciprocal Rank Fusion of dense and BM25 ranks. Returns `(rrf, rrf_norm)`
+/// where `rrf_norm` is normalized to `0..=1` (`1.0` when both signals rank the
+/// candidate first).
+pub fn rrf_score(dense_rank: Option<usize>, bm25_rank: Option<usize>) -> (f32, f32) {
+    let mut rrf = 0.0f32;
+    if let Some(rank) = dense_rank {
+        rrf += RRF_DENSE_WEIGHT / (RRF_RANK_CONSTANT + rank.max(1) as f32);
+    }
+    if let Some(rank) = bm25_rank {
+        rrf += RRF_BM25_WEIGHT / (RRF_RANK_CONSTANT + rank.max(1) as f32);
+    }
+    let max_rrf = 1.0 / (RRF_RANK_CONSTANT + 1.0);
+    (rrf, (rrf / max_rrf).clamp(0.0, 1.0))
+}
+
+/// Calibrated final similarity in `0.0..=1.0`: lifts candidates that have BOTH
+/// strong chunk similarity and lexical entity overlap while keeping strong
+/// pure-dense or strong exact-entity pairs above the `0.48` default threshold.
+pub fn calibrate_match_score(dense_score: f32, lexical_score: f32, rrf_norm: f32) -> f32 {
+    let dense = dense_score.clamp(0.0, 1.0);
+    let lexical = lexical_score.clamp(0.0, 1.0);
+    let rrf_norm = rrf_norm.clamp(0.0, 1.0);
+    let combined = 0.65 * dense + 0.35 * lexical + 0.12 * dense.min(lexical);
+    let rrf_bonus = 0.04 * rrf_norm;
+    (combined + rrf_bonus)
+        .max(dense + 0.02 * rrf_norm)
+        .max(0.70 * lexical + 0.02 * rrf_norm)
+        .clamp(0.0, 1.0)
+}
+
+#[derive(Clone, Debug)]
+struct QueryChunk {
+    #[allow(dead_code)]
+    block_id: Option<String>,
+    #[allow(dead_code)]
+    text: String,
+    vector: Vec<f32>,
+}
+
+struct CandidateEvaluation {
+    note_id: String,
+    title: String,
+    tags: HashSet<String>,
+    dense_score: f32,
+    lexical_score: f32,
+    bm25_rank: Option<usize>,
+    best_block_id: Option<String>,
+}
+
+/// Ranks candidate notes for `note_id` using exact chunk-to-chunk MaxSim /
+/// top-3 dense scoring, FTS5 BM25 lexical retrieval, and Reciprocal Rank
+/// Fusion with a calibrated final similarity score.
+#[allow(clippy::too_many_arguments)]
+fn rank_related(
+    conn: &Connection,
+    note_id: &str,
+    query_title: &str,
+    query_cleaned: &str,
+    query_chunks: &[QueryChunk],
+    blocks: &BlockIndex,
+    index: &EmbeddingIndex,
+    top_k: usize,
+    min_similarity: f32,
+    query_tags: &HashSet<String>,
+) -> Result<Vec<SemanticMatch>, String> {
+    if top_k == 0 || query_chunks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let candidate_k = top_k.max(8).saturating_mul(4);
+
+    // 1. Dense candidate discovery via the block and note HNSW graphs.
+    let mut dense_approx: HashMap<String, f32> = HashMap::new();
+    for chunk in query_chunks {
+        for (candidate, _block_id, score) in
+            blocks.search(&chunk.vector, candidate_k, Some(note_id))
+        {
+            let entry = dense_approx.entry(candidate).or_insert(0.0);
+            if score > *entry {
+                *entry = score;
+            }
+        }
+        for (candidate, score) in index.raw_search(&chunk.vector, candidate_k, note_id) {
+            let entry = dense_approx.entry(candidate).or_insert(0.0);
+            if score > *entry {
+                *entry = score;
+            }
+        }
+    }
+
+    // 2. BM25 lexical candidates from salient terms/phrases.
+    let salient_terms = extract_salient_terms_weighted(query_title, query_cleaned);
+    let salient_strings: Vec<String> = salient_terms
+        .iter()
+        .map(|term| term.text.clone())
+        .collect();
+    let bm25_hits = crate::db::fts_bm25_candidates(
+        conn,
+        &salient_strings,
+        note_id,
+        MAX_BM25_CANDIDATES.max(candidate_k.min(200)),
+    )
+    .unwrap_or_default();
+    let mut bm25_rank: HashMap<String, usize> = HashMap::new();
+    for (position, hit) in bm25_hits.iter().enumerate() {
+        bm25_rank.entry(hit.note_path.clone()).or_insert(position + 1);
+    }
+
+    // 3. Union of dense and lexical candidates, bounded for exact reranking.
+    let mut dense_candidates: Vec<String> = dense_approx.keys().cloned().collect();
+    dense_candidates.sort_by(|a, b| {
+        dense_approx[b]
+            .total_cmp(&dense_approx[a])
+            .then_with(|| a.cmp(b))
+    });
+    dense_candidates.truncate(MAX_RERANK_CANDIDATES);
+    let mut candidates: Vec<String> = dense_candidates;
+    let mut seen_candidates: HashSet<String> = candidates.iter().cloned().collect();
+    for hit in &bm25_hits {
+        if seen_candidates.insert(hit.note_path.clone()) {
+            candidates.push(hit.note_path.clone());
+        }
+    }
+
+    let excluded = excluded_note_ids(conn, note_id, "semantic")?;
+    let query_vectors: Vec<Vec<f32>> = query_chunks
+        .iter()
+        .map(|chunk| chunk.vector.clone())
+        .collect();
+    let query_norm = normalize_for_match(&format!("{query_title}\n{query_cleaned}"));
+
+    // 4. Exact chunk × chunk reranking plus lexical calibration.
+    let mut evaluations: Vec<CandidateEvaluation> = Vec::new();
+    for candidate in candidates {
+        if candidate == note_id
+            || excluded.contains(&candidate)
+            || is_empty_note(conn, &candidate)
+            || !Path::new(&candidate).is_file()
+        {
+            continue;
+        }
+        let mut candidate_block_ids: Vec<Option<String>> = Vec::new();
+        let mut candidate_vectors: Vec<Vec<f32>> = Vec::new();
+        for (block_id, vector) in blocks.chunks_for_note(&candidate) {
+            candidate_block_ids.push(Some(block_id));
+            candidate_vectors.push(vector);
+        }
+        if candidate_vectors.is_empty() {
+            if let Some(vector) = index.vector_for(&candidate) {
+                candidate_block_ids.push(None);
+                candidate_vectors.push(vector.clone());
+            }
+        }
+        if candidate_vectors.is_empty() {
+            continue;
+        }
+        let pair_score = chunk_pair_score(&query_vectors, &candidate_vectors);
+        let best_block_id = pair_score
+            .best_candidate_index
+            .and_then(|position| candidate_block_ids.get(position).cloned().flatten());
+
+        let candidate_title = note_title(conn, &candidate);
+        let candidate_cleaned = std::fs::read_to_string(&candidate)
+            .map(|raw| clean_markdown_for_embedding(&raw))
+            .unwrap_or_default();
+        let candidate_combined = format!("{candidate_title}\n{candidate_cleaned}");
+        let candidate_norm = normalize_for_match(&candidate_combined);
+
+        let overlap = lexical_overlap_score(&salient_terms, &candidate_combined);
+        let rank_bm25 = bm25_rank.get(&candidate).copied();
+        let bm25_signal = rank_bm25
+            .map(|rank| 1.0 / (1.0 + 0.35 * rank.saturating_sub(1) as f32))
+            .unwrap_or(0.0);
+        let entity_hit = title_entity_hit(query_title, &candidate_title, &query_norm, &candidate_norm);
+        let mut lexical_score = (0.65 * overlap + 0.35 * bm25_signal).clamp(0.0, 1.0);
+        if entity_hit {
+            lexical_score = (lexical_score + 0.35).min(1.0);
+        }
+        let candidate_tags = tags_for_note(conn, &candidate);
+
+        evaluations.push(CandidateEvaluation {
+            note_id: candidate,
+            title: candidate_title,
+            tags: candidate_tags,
+            dense_score: pair_score.dense_score,
+            lexical_score,
+            bm25_rank: rank_bm25,
+            best_block_id,
+        });
+    }
+
+    // 5. Dense ranks + RRF blend + calibrated threshold.
+    let mut dense_order: Vec<usize> = (0..evaluations.len()).collect();
+    dense_order.sort_by(|&a, &b| {
+        evaluations[b]
+            .dense_score
+            .total_cmp(&evaluations[a].dense_score)
+            .then_with(|| evaluations[a].note_id.cmp(&evaluations[b].note_id))
+    });
+    let mut dense_rank: Vec<usize> = vec![0; evaluations.len()];
+    for (position, &index) in dense_order.iter().enumerate() {
+        dense_rank[index] = position + 1;
+    }
+
+    let mut matches: Vec<SemanticMatch> = Vec::new();
+    for (index, evaluation) in evaluations.into_iter().enumerate() {
+        let (_rrf, rrf_norm) = rrf_score(Some(dense_rank[index]), evaluation.bm25_rank);
+        let mut score =
+            calibrate_match_score(evaluation.dense_score, evaluation.lexical_score, rrf_norm);
+        score = (score
+            + title_tag_boost(
+                query_title,
+                query_tags,
+                &evaluation.title,
+                &evaluation.tags,
+            ))
+        .clamp(0.0, 1.0);
+        if score < min_similarity {
+            continue;
+        }
+        matches.push(SemanticMatch {
+            note_id: evaluation.note_id,
+            score,
+            matched_text: None,
+            matched_block_id: evaluation.best_block_id,
+        });
+    }
+    matches.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.note_id.cmp(&b.note_id)));
+    matches.truncate(top_k);
+
+    let keys: Vec<(String, String)> = matches
+        .iter()
+        .filter_map(|m| {
+            m.matched_block_id
+                .as_ref()
+                .map(|block_id| (m.note_id.clone(), block_id.clone()))
+        })
+        .collect();
+    if !keys.is_empty() {
+        let texts = get_block_texts(conn, &keys)?;
+        for m in matches.iter_mut() {
+            if let Some(block_id) = &m.matched_block_id {
+                m.matched_text = texts.get(&(m.note_id.clone(), block_id.clone())).cloned();
+            }
+        }
+    }
+    Ok(matches)
 }
 
 // ---------------------------------------------------------------------------
@@ -2171,8 +3585,9 @@ mod tests {
     fn split_into_blocks_merges_tiny_fragments() {
         let content = "A tiny fragment\n\nAnother small line\n\nA normal sized paragraph that has more than the minimum number of characters in it so it should remain its own block.\n";
         let blocks = split_into_blocks(content);
-        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks.len(), 1);
         assert!(blocks[0].1.contains("A tiny fragment\nAnother small line"));
+        assert!(blocks[0].1.contains("A normal sized paragraph"));
     }
 
     #[test]
@@ -2195,7 +3610,8 @@ mod tests {
             &chunks[1].heading_path,
             &chunks[1].text,
         );
-        assert!(embedding_input.starts_with("title: Transport > Transport > Osmosis | text: "));
+        // The H1 equal to the note title is deduplicated from the breadcrumb.
+        assert!(embedding_input.starts_with("title: Transport > Osmosis | text: "));
     }
 
     #[test]
@@ -2306,8 +3722,8 @@ mod tests {
 
     #[test]
     fn model_signature_is_versioned_embeddinggemma() {
-        assert_eq!(gemma::MODEL_SIGNATURE, "embeddinggemma-300m:v1");
-        assert_eq!(MIN_SIMILARITY_SCORE, 0.58);
+        assert_eq!(gemma::MODEL_SIGNATURE, "embeddinggemma-300m:v2-clean");
+        assert_eq!(MIN_SIMILARITY_SCORE, 0.48);
     }
 
     #[test]
@@ -2421,5 +3837,633 @@ mod tests {
         assert!(is_short_note(&db.conn, "missing"));
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn bach_wiki_note() -> String {
+        [
+            "---",
+            "title: Johann Sebastian Bach",
+            "tags: [music, baroque]",
+            "---",
+            "# Johann Sebastian Bach",
+            "",
+            "**Source URL:** https://en.wikipedia.org/wiki/Johann_Sebastian_Bach",
+            "",
+            "From Wikipedia, the free encyclopedia",
+            "",
+            "Jump to content",
+            "",
+            "Main menu",
+            "",
+            "Toggle the table of contents",
+            "",
+            "47 languages",
+            "",
+            "Johann Sebastian Bach was a German composer and musician of the late Baroque period. He is known for instrumental compositions such as the [Brandenburg Concertos](https://en.wikipedia.org/wiki/Brandenburg_Concertos) and vocal music such as the St Matthew Passion.[[1]](#cite_note-1) He worked as Thomaskantor in [Leipzig](https://en.wikipedia.org/wiki/Leipzig).[citation needed]",
+            "",
+            "## Life [edit]",
+            "",
+            "![Portrait of Bach](https://upload.wikimedia.org/bach.jpg)",
+            "",
+            "Bach was born in Eisenach into a musical family. He held positions as organist and court musician before moving to Leipzig in 1723. See https://example.org/bach for a timeline.",
+            "",
+            "## Works",
+            "",
+            "His church cantatas include [Unser Mund sei voll Lachens, BWV 110](https://en.wikipedia.org/wiki/Unser_Mund_sei_voll_Lachens,_BWV_110), written for Christmas Day. He also composed the Mass in B minor and many chorales.[23] A later scholar, [Georg Christian Lehms](https://en.wikipedia.org/wiki/Georg_Christian_Lehms), wrote the libretto for some cantatas.",
+            "",
+            "<div class=\"navbox\">",
+            "| v · t · e Baroque music |",
+            "| --- |",
+            "| Composers | Bach |",
+            "</div>",
+            "",
+            "## References",
+            "",
+            "1. Boyd, Malcolm (2000). Bach: The Brandenburg Concertos. Cambridge University Press. ISBN 978-0-521-62428-2.",
+            "2. https://en.wikipedia.org/wiki/Johann_Sebastian_Bach",
+            "",
+            "## External links",
+            "",
+            "* [Bach Digital](https://www.bach-digital.de)",
+            "* https://example.org/bach",
+            "",
+            "## Categories",
+            "",
+            "Spring in Leipzig",
+        ]
+        .join("\n")
+    }
+
+    fn lehms_wiki_note() -> String {
+        [
+            "# Georg Christian Lehms",
+            "",
+            "**Source URL:** https://en.wikipedia.org/wiki/Georg_Christian_Lehms",
+            "",
+            "From Wikipedia, the free encyclopedia",
+            "",
+            "47 languages",
+            "",
+            "Georg Christian Lehms was a German poet and librettist. He wrote cantata texts for [Johann Sebastian Bach](https://en.wikipedia.org/wiki/Johann_Sebastian_Bach), including Unser Mund sei voll Lachens, BWV 110, first performed in Leipzig in 1725.[1]",
+            "",
+            "[edit]",
+            "",
+            "## Life",
+            "",
+            "Lehms studied in Leipzig and worked as a court poet. He also wrote occasional poetry for Dresden.[2]",
+            "",
+            "## Works",
+            "",
+            "His libretti were set by several composers of the Baroque era. https://example.org/lehmsworks",
+            "",
+            "## References",
+            "",
+            "1. Literarischer Verein (1855). Lehms, Georg Christian. Leipzig.",
+            "",
+            "## External links",
+            "",
+            "* [Lehms bibliography](https://example.org/lehms)",
+        ]
+        .join("\n")
+    }
+
+    fn bwv110_wiki_note() -> String {
+        [
+            "# Unser Mund sei voll Lachens, BWV 110",
+            "",
+            "**Source URL:** https://en.wikipedia.org/wiki/Unser_Mund_sei_voll_Lachens,_BWV_110",
+            "",
+            "From Wikipedia, the free encyclopedia",
+            "",
+            "Jump to content",
+            "",
+            "## Background",
+            "",
+            "Unser Mund sei voll Lachens (Let your mouth be full of laughter), BWV 110, is a church cantata by [Johann Sebastian Bach](https://en.wikipedia.org/wiki/Johann_Sebastian_Bach). Bach composed it in Leipzig for Christmas Day and first performed it on 25 December 1725.[1]",
+            "",
+            "## Music",
+            "",
+            "The cantata in seven movements is scored for four vocal soloists, a four-part choir, and a Baroque instrumental ensemble. The text was written by [Georg Christian Lehms](https://en.wikipedia.org/wiki/Georg_Christian_Lehms).[edit]",
+            "",
+            "## References",
+            "",
+            "1. Dürr, Alfred (2005). The Cantatas of J. S. Bach. Oxford University Press. ISBN 978-0-19-816707-5.",
+            "",
+            "## External links",
+            "",
+            "* [Bach cantatas website](https://www.bach-cantatas.com/BWV110.htm)",
+        ]
+        .join("\n")
+    }
+
+    fn quantum_wiki_note() -> String {
+        [
+            "# Quantum mechanics",
+            "",
+            "**Source URL:** https://en.wikipedia.org/wiki/Quantum_mechanics",
+            "",
+            "From Wikipedia, the free encyclopedia",
+            "",
+            "Jump to content",
+            "",
+            "Main menu",
+            "",
+            "47 languages",
+            "",
+            "Quantum mechanics is a fundamental theory in physics that describes nature at the smallest scales of energy levels of atoms and subatomic particles.[1] It explains phenomena such as superposition, entanglement, and the uncertainty principle.",
+            "",
+            "[edit]",
+            "",
+            "## Overview",
+            "",
+            "In classical physics, measurements are continuous and deterministic. Quantum theory introduced quantized energy and wave-particle duality through experiments on black-body radiation and the photoelectric effect.",
+            "",
+            "## Mathematical formulation",
+            "",
+            "The theory is formulated using wave functions, operators, and the Schrödinger equation. Matrix mechanics and path integrals provide equivalent descriptions.",
+            "",
+            "## References",
+            "",
+            "1. Griffiths, David (2018). Introduction to Quantum Mechanics. Cambridge University Press.",
+            "",
+            "## External links",
+            "",
+            "* [Quantum mechanics overview](https://example.org/quantum)",
+        ]
+        .join("\n")
+    }
+
+    fn sourdough_wiki_note() -> String {
+        [
+            "# Sourdough",
+            "",
+            "**Source URL:** https://en.wikipedia.org/wiki/Sourdough",
+            "",
+            "From Wikipedia, the free encyclopedia",
+            "",
+            "47 languages",
+            "",
+            "Sourdough is a bread made by fermenting flour and water with wild yeast and lactic acid bacteria. The process produces a tangy flavor and an airy crumb.[1]",
+            "",
+            "[edit]",
+            "",
+            "## Preparation",
+            "",
+            "A starter culture is maintained by feeding it flour and water daily. The dough is shaped by hand and baked in a hot oven with steam for a crisp crust.",
+            "",
+            "## History",
+            "",
+            "Sourdough baking dates back thousands of years, long before commercial yeast was available. Bakers in ancient Egypt and Rome used similar fermentation methods.",
+            "",
+            "## References",
+            "",
+            "1. Gänzle, Michael (2014). Enzymatic and bacterial conversions during sourdough fermentation.",
+            "",
+            "## External links",
+            "",
+            "* [Sourdough guide](https://example.org/sourdough)",
+        ]
+        .join("\n")
+    }
+
+    fn wiki_regression_notes() -> Vec<(&'static str, String)> {
+        vec![
+            ("Johann Sebastian Bach", bach_wiki_note()),
+            ("Georg Christian Lehms", lehms_wiki_note()),
+            ("Unser Mund sei voll Lachens, BWV 110", bwv110_wiki_note()),
+            ("Quantum mechanics", quantum_wiki_note()),
+            ("Sourdough", sourdough_wiki_note()),
+        ]
+    }
+
+    #[test]
+    fn clean_markdown_strips_web_clipper_and_wikipedia_chrome() {
+        let cleaned = clean_markdown_for_embedding(&bach_wiki_note());
+        for forbidden in [
+            "Jump to content",
+            "Main menu",
+            "Toggle the table of contents",
+            "From Wikipedia, the free encyclopedia",
+            "47 languages",
+            "[edit]",
+            "[citation needed]",
+            "](https://",
+            "http://",
+            "https://",
+            "![Portrait",
+            "## References",
+            "## External links",
+            "## Categories",
+            "v · t · e",
+            "Source URL",
+            "<div",
+            "Boyd, Malcolm",
+        ] {
+            assert!(
+                !cleaned.contains(forbidden),
+                "expected chrome {forbidden:?} to be removed:\n{cleaned}"
+            );
+        }
+        for required in [
+            "Johann Sebastian Bach",
+            "Georg Christian Lehms",
+            "BWV 110",
+            "Unser Mund sei voll Lachens",
+            "Leipzig",
+            "Brandenburg Concertos",
+            "Mass in B minor",
+            "Thomaskantor",
+        ] {
+            assert!(
+                cleaned.contains(required),
+                "expected anchor/prose {required:?} to survive:\n{cleaned}"
+            );
+        }
+        // No markdown link/image syntax or citation markers remain.
+        assert!(!cleaned.contains("]("));
+        assert!(!cleaned.contains("[["));
+        assert!(!cleaned.contains("[1]"));
+        assert!(!cleaned.contains("[23]"));
+
+        // Balanced parentheses inside Wikipedia link targets are handled.
+        let paren_link = clean_markdown_for_embedding(
+            "See [Bach (composer)](https://en.wikipedia.org/wiki/Johann_Sebastian_Bach_(composer)) today.",
+        );
+        assert_eq!(paren_link, "See Bach (composer) today.");
+
+        // Unrelated noisy Wikipedia notes are cleaned the same way.
+        let quantum = clean_markdown_for_embedding(&quantum_wiki_note());
+        assert!(!quantum.contains("Jump to content"));
+        assert!(!quantum.contains("## References"));
+        assert!(quantum.contains("superposition"));
+        assert!(quantum.contains("Schrödinger equation"));
+    }
+
+    #[test]
+    fn clean_markdown_keeps_real_prose_notes_and_sources_sections() {
+        let real = [
+            "---",
+            "title: Research notes",
+            "---",
+            "# Research notes",
+            "",
+            "Opening paragraph with enough real prose to stay.",
+            "",
+            "## Notes",
+            "",
+            "This paragraph is real prose that explains the author's own observations in detail, with more than twenty words so it is clearly not a citation list or link farm.",
+            "",
+            "## Sources",
+            "",
+            "* [Archived source](https://example.org/source)",
+            "--- end of file ---",
+            "<!-- LINKER_START -->",
+            "Linked from somewhere",
+            "<!-- LINKER_END -->",
+        ]
+        .join("\n");
+        let cleaned = clean_markdown_for_embedding(&real);
+        assert!(!cleaned.contains("title: Research notes"));
+        assert!(!cleaned.contains("Linked from somewhere"));
+        assert!(!cleaned.contains("LINKER_START"));
+        assert!(!cleaned.contains("https://"));
+        assert!(
+            cleaned.contains("## Notes"),
+            "real Notes prose must survive:\n{cleaned}"
+        );
+        assert!(cleaned.contains("author's own observations"));
+        assert!(
+            !cleaned.contains("## Sources"),
+            "link-list Sources section should be dropped:\n{cleaned}"
+        );
+        assert!(!cleaned.contains("Archived source"));
+    }
+
+    #[test]
+    fn chunks_never_emit_standalone_headings_and_carry_note_title() {
+        for (title, raw) in wiki_regression_notes() {
+            let chunks = split_into_sections(&raw, title);
+            assert!(!chunks.is_empty(), "note {title} produced no chunks");
+            for chunk in &chunks {
+                assert!(
+                    !chunk.text.trim().is_empty(),
+                    "empty chunk in {title}"
+                );
+                let has_prose = chunk
+                    .text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .any(|line| markdown_heading(line).is_none());
+                assert!(
+                    has_prose,
+                    "standalone heading-only chunk in {title}: {:?}",
+                    chunk.text
+                );
+                let embedding_input =
+                    gemma::document_input(title, &chunk.heading_path, &chunk.text);
+                assert!(
+                    embedding_input.starts_with(&format!("title: {title}")),
+                    "chunk missing note title anchor for {title}: {embedding_input}"
+                );
+                let label = embedding_input
+                    .split(" | text: ")
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                assert!(
+                    !label.contains(&format!("{title} > {title}").to_ascii_lowercase()),
+                    "duplicate title in embedding input: {embedding_input}"
+                );
+                assert!(
+                    !chunk.text.contains("https://") && !chunk.text.contains("Jump to content"),
+                    "chrome leaked into chunk: {}",
+                    chunk.text
+                );
+                assert!(
+                    chunk.text.chars().count() <= OVERSIZED_BLOCK_CHARS + 400,
+                    "chunk too large ({} chars) in {title}",
+                    chunk.text.chars().count()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn giant_tables_split_with_repeated_header_without_standalone_headings() {
+        let mut content = String::from("## Table\n\n| Name | Value |\n| --- | --- |\n");
+        for index in 0..200 {
+            content.push_str(&format!(
+                "| row-{index:03} | some value text for row {index} with padding |\n"
+            ));
+        }
+        let chunks = split_into_sections(&content, "Big");
+        assert!(chunks.len() > 1, "giant table should split");
+        for chunk in &chunks {
+            assert!(chunk.text.contains("| Name | Value |"), "{}", chunk.text);
+            assert!(chunk.text.contains("| --- | --- |"), "{}", chunk.text);
+            assert!(chunk
+                .text
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .any(|line| markdown_heading(line).is_none()));
+            assert!(chunk.text.chars().count() <= OVERSIZED_BLOCK_CHARS + 100);
+        }
+    }
+
+    #[test]
+    fn salient_terms_extract_names_and_catalog_ids() {
+        let raw = bach_wiki_note();
+        let cleaned = clean_markdown_for_embedding(&raw);
+        let terms = extract_salient_terms("Johann Sebastian Bach", &cleaned);
+        let lowered: Vec<String> = terms.iter().map(|term| term.to_lowercase()).collect();
+        assert!(
+            lowered.iter().any(|term| term == "johann sebastian bach"),
+            "missing full name: {terms:?}"
+        );
+        assert!(
+            lowered.iter().any(|term| term == "georg christian lehms"),
+            "missing second name: {terms:?}"
+        );
+        assert!(
+            lowered.iter().any(|term| term == "bwv 110"),
+            "missing catalog id: {terms:?}"
+        );
+
+        let weighted = extract_salient_terms_weighted("Johann Sebastian Bach", &cleaned);
+        let lehms_cleaned = clean_markdown_for_embedding(&lehms_wiki_note());
+        let quantum_cleaned = clean_markdown_for_embedding(&quantum_wiki_note());
+        let lehms_overlap = lexical_overlap_score(&weighted, &lehms_cleaned);
+        let quantum_overlap = lexical_overlap_score(&weighted, &quantum_cleaned);
+        assert!(
+            lehms_overlap > 0.10,
+            "expected lexical entity overlap with Lehms, got {lehms_overlap}"
+        );
+        assert!(
+            quantum_overlap < 0.05,
+            "unrelated quantum note must not overlap: {quantum_overlap}"
+        );
+    }
+
+    #[test]
+    fn chunk_pair_maxsim_top3_rrf_and_calibration() {
+        let query = vec![vec![1.0f32, 0.0, 0.0]];
+        let candidate = vec![
+            vec![1.0f32, 0.0, 0.0],
+            vec![0.8f32, 0.6, 0.0],
+            vec![0.6f32, 0.8, 0.0],
+        ];
+        let score = chunk_pair_score(&query, &candidate);
+        assert!((score.max_sim - 1.0).abs() < 1e-5);
+        let expected_top3 = (1.0 + 0.8 + 0.6) / 3.0;
+        assert!((score.top3_mean - expected_top3).abs() < 1e-4);
+        assert!(
+            (score.dense_score - (0.55 * 1.0 + 0.45 * expected_top3)).abs() < 1e-4
+        );
+        assert_eq!(score.best_candidate_index, Some(0));
+        assert_eq!(score.best_query_index, Some(0));
+
+        // Fewer than three available pairs average cleanly.
+        let small = chunk_pair_score(&[vec![1.0f32, 0.0]], &[vec![0.6f32, 0.8]]);
+        assert!((small.max_sim - 0.6).abs() < 1e-5);
+        assert!((small.top3_mean - 0.6).abs() < 1e-5);
+        assert!((small.dense_score - 0.6).abs() < 1e-5);
+
+        // Exact RRF formula: w_dense/(60+rank) + w_bm25/(60+rank).
+        let (rrf_both, norm_both) = rrf_score(Some(1), Some(1));
+        let expected_rrf = 0.65 / 61.0 + 0.35 / 61.0;
+        assert!((rrf_both - expected_rrf).abs() < 1e-6);
+        assert!((norm_both - 1.0).abs() < 1e-6);
+        let (rrf_dense, norm_dense) = rrf_score(Some(1), None);
+        assert!((rrf_dense - 0.65 / 61.0).abs() < 1e-6);
+        assert!((norm_dense - 0.65).abs() < 1e-5);
+        let (rrf_bm25, _) = rrf_score(None, Some(1));
+        assert!((rrf_bm25 - 0.35 / 61.0).abs() < 1e-6);
+
+        // Strong pure-dense and strong exact-entity pairs both pass 0.48.
+        assert!(calibrate_match_score(0.58, 0.0, 0.65) >= 0.48);
+        assert!(calibrate_match_score(0.30, 0.0, 0.30) < 0.48);
+        assert!(calibrate_match_score(0.20, 0.80, 0.50) >= 0.48);
+        // Both strong signals are lifted above either signal alone.
+        let both = calibrate_match_score(0.55, 0.60, 0.80);
+        assert!(both > calibrate_match_score(0.55, 0.0, 0.80));
+        assert!(both > calibrate_match_score(0.0, 0.60, 0.80));
+    }
+
+    fn topic_vector(topic: usize, chunk_index: usize) -> Vec<f32> {
+        let mut vector = vec![0.0f32; 8];
+        vector[topic] = 1.0;
+        vector[4 + (chunk_index % 4)] = 0.03 * ((chunk_index % 3) + 1) as f32;
+        vector
+    }
+
+    /// Mandatory regression: realistic noisy Wikipedia-clipped notes for
+    /// Johann Sebastian Bach, Georg Christian Lehms, and BWV 110 plus two
+    /// unrelated notes. Verifies cleaning, heading/title-anchored chunks, and
+    /// that chunk-to-chunk MaxSim + BM25 RRF ranks the music trio strongly
+    /// above the unrelated notes.
+    #[test]
+    fn bach_lehms_bwv110_rank_above_unrelated_wikipedia_notes_with_maxsim_and_bm25_rrf() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Database::open(":memory:").unwrap();
+        let vault_id = crate::knowledge::vault(&db.conn, dir.path()).unwrap();
+        let notes = wiki_regression_notes();
+        let topics = [0usize, 0, 0, 1, 2];
+
+        let mut paths: Vec<String> = Vec::new();
+        let mut all_chunks: Vec<(String, String, Vec<f32>)> = Vec::new();
+        let mut bach_query_chunks: Vec<QueryChunk> = Vec::new();
+        let mut bach_path = String::new();
+        let mut bach_cleaned = String::new();
+
+        for ((title, raw), topic) in notes.iter().zip(topics) {
+            let path = dir.path().join(format!("{title}.md"));
+            std::fs::write(&path, raw).unwrap();
+            let path_str = path.to_string_lossy().to_string();
+            paths.push(path_str.clone());
+            db.conn
+                .execute(
+                    "INSERT INTO notes (id, title, path, updated_at) VALUES (?1, ?2, ?3, 0)",
+                    params![path_str, title, path_str],
+                )
+                .unwrap();
+            db.conn
+                .execute(
+                    "INSERT INTO knowledge_notes (id, vault_id, path, title, hash, deleted) VALUES (?1, ?2, ?3, ?4, ?5, 0)",
+                    params![path_str, vault_id, path_str, title, "test-hash"],
+                )
+                .unwrap();
+            let chunks = split_into_sections(raw, title);
+            assert!(!chunks.is_empty());
+            for (index, chunk) in chunks.iter().enumerate() {
+                let vector = topic_vector(topic, index);
+                db.conn
+                    .execute(
+                        "INSERT INTO knowledge_fts (block_id, note_id, title, text) VALUES (?1, ?2, ?3, ?4)",
+                        params![chunk.id, path_str, title, chunk.text],
+                    )
+                    .unwrap();
+                save_block_embedding(&db.conn, &path_str, &chunk.id, &chunk.text, &vector)
+                    .unwrap();
+                all_chunks.push((path_str.clone(), chunk.id.clone(), vector.clone()));
+                if *title == "Johann Sebastian Bach" {
+                    bach_query_chunks.push(QueryChunk {
+                        block_id: Some(chunk.id.clone()),
+                        text: chunk.text.clone(),
+                        vector,
+                    });
+                }
+            }
+            if *title == "Johann Sebastian Bach" {
+                bach_path = path_str.clone();
+                bach_cleaned = clean_markdown_for_embedding(raw);
+            }
+        }
+
+        // BM25 lexical candidates over salient terms include the music trio.
+        let bach_terms = extract_salient_terms("Johann Sebastian Bach", &bach_cleaned);
+        let bm25_hits = crate::db::fts_bm25_candidates(
+            &db.conn,
+            &bach_terms,
+            &bach_path,
+            20,
+        )
+        .unwrap();
+        let bm25_paths: Vec<&str> = bm25_hits.iter().map(|hit| hit.note_path.as_str()).collect();
+        assert!(
+            bm25_paths.iter().any(|path| path.contains("Georg Christian Lehms")),
+            "BM25 should retrieve Lehms: {bm25_paths:?}"
+        );
+        assert!(
+            bm25_paths.iter().any(|path| path.contains("BWV 110")),
+            "BM25 should retrieve BWV 110: {bm25_paths:?}"
+        );
+
+        let block_points: Vec<BlockPoint> = all_chunks
+            .iter()
+            .map(|(note_id, block_id, vector)| BlockPoint {
+                note_id: note_id.clone(),
+                block_id: block_id.clone(),
+                vector: vector.clone(),
+            })
+            .collect();
+        let blocks = BlockIndex::build(block_points);
+        let note_entries: Vec<(String, Vec<f32>)> = paths
+            .iter()
+            .enumerate()
+            .map(|(index, path)| (path.clone(), topic_vector(topics[index], 0)))
+            .collect();
+        let index = EmbeddingIndex::from_embeddings(note_entries, MIN_SIMILARITY_SCORE);
+
+        let matches = rank_related(
+            &db.conn,
+            &bach_path,
+            "Johann Sebastian Bach",
+            &bach_cleaned,
+            &bach_query_chunks,
+            &blocks,
+            &index,
+            5,
+            MIN_SIMILARITY_SCORE,
+            &HashSet::new(),
+        )
+        .unwrap();
+
+        assert!(
+            matches.len() >= 2,
+            "expected Lehms and BWV 110 matches, got {matches:?}"
+        );
+        let top_two: HashSet<&str> = matches
+            .iter()
+            .take(2)
+            .map(|m| m.note_id.as_str())
+            .collect();
+        assert!(
+            top_two.iter().any(|path| path.contains("Georg Christian Lehms")),
+            "Lehms must rank in top two: {:?}",
+            matches
+                .iter()
+                .map(|m| (&m.note_id, m.score))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            top_two.iter().any(|path| path.contains("BWV 110")),
+            "BWV 110 must rank in top two: {:?}",
+            matches
+                .iter()
+                .map(|m| (&m.note_id, m.score))
+                .collect::<Vec<_>>()
+        );
+        for m in matches.iter().take(2) {
+            assert!(
+                m.score >= MIN_SIMILARITY_SCORE,
+                "music trio must pass calibrated threshold: {m:?}"
+            );
+            assert!(m.matched_block_id.is_some(), "missing matched block id");
+            let text = m.matched_text.as_deref().unwrap_or_default();
+            assert!(!text.trim().is_empty(), "missing explanation snippet");
+            assert!(!text.contains("https://"), "snippet leaked URL: {text}");
+        }
+        assert!(
+            !matches.iter().take(2).any(|m| m.note_id.contains("Quantum") || m.note_id.contains("Sourdough")),
+            "unrelated notes must not outrank the trio: {:?}",
+            matches
+                .iter()
+                .map(|m| (&m.note_id, m.score))
+                .collect::<Vec<_>>()
+        );
+        // Unrelated notes either fall below the threshold or rank clearly lower.
+        for m in matches.iter().skip(2) {
+            assert!(
+                m.note_id.contains("Quantum") || m.note_id.contains("Sourdough"),
+                "unexpected extra match: {m:?}"
+            );
+            assert!(
+                m.score + 0.10 < matches[0].score,
+                "unrelated note scored too close: {m:?} vs {:?}",
+                matches[0]
+            );
+        }
     }
 }

@@ -80,6 +80,20 @@ pub struct AppearanceConfig {
     pub gloss_effects: String,
     /// Viewport-level background environment.
     pub background_environment: String,
+    /// 3D knowledge-graph visual style: regular, neural, or classic.
+    #[serde(default = "default_graph_3d_style")]
+    pub graph_3d_style: String,
+    /// 3D brain display mode: living or static.
+    #[serde(default = "default_brain_display")]
+    pub brain_display: String,
+}
+
+pub fn default_graph_3d_style() -> String {
+    "regular".to_string()
+}
+
+pub fn default_brain_display() -> String {
+    "living".to_string()
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -194,6 +208,8 @@ impl Default for AppearanceConfig {
             liquid_glass_opacity: 0.93,
             gloss_effects: "balanced".to_string(),
             background_environment: "none".to_string(),
+            graph_3d_style: default_graph_3d_style(),
+            brain_display: default_brain_display(),
         }
     }
 }
@@ -524,6 +540,8 @@ mod tests {
         assert!(!json.contains("\"glassEngine\""), "retired glassEngine must not be serialized");
         assert!(json.contains("\"glossEffects\""));
         assert!(json.contains("\"backgroundEnvironment\""));
+        assert!(json.contains("\"graph3dStyle\""));
+        assert!(json.contains("\"brainDisplay\""));
         assert!(json.contains("\"webSearchMcpEnabled\""));
 
         let back: RuntimeConfig = serde_json::from_str(&json).unwrap();
@@ -532,7 +550,9 @@ mod tests {
         assert_eq!(back.appearance.accent_color, "#38BDF8");
         assert_eq!(back.appearance.app_icon, "");
         assert_eq!(back.appearance.gloss_effects, "balanced");
-        assert!((back.linking.similarity_threshold - 0.58).abs() < 1e-6);
+        assert_eq!(back.appearance.graph_3d_style, "regular");
+        assert_eq!(back.appearance.brain_display, "living");
+        assert!((back.linking.similarity_threshold - 0.48).abs() < 1e-6);
         assert_eq!(back.linking.embedding_threads, 1);
         assert_eq!(back.system.version_retention_days, 0);
         assert_eq!(back.omni_route.auth_mode, "api_key");
@@ -566,6 +586,33 @@ mod tests {
         assert!(!config.web_search_mcp_enabled);
         let parsed: EditorConfig = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(parsed.default_mode, "edit");
+    }
+
+    #[test]
+    fn appearance_3d_brain_settings_default_and_round_trip() {
+        let defaults: AppearanceConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(defaults.graph_3d_style, "regular");
+        assert_eq!(defaults.brain_display, "living");
+
+        // Legacy settings files that predate these fields still load cleanly.
+        let legacy: RuntimeConfig = serde_json::from_value(serde_json::json!({
+            "appearance": {"themeStyle": "glass"}
+        }))
+        .unwrap();
+        assert_eq!(legacy.appearance.graph_3d_style, "regular");
+        assert_eq!(legacy.appearance.brain_display, "living");
+
+        let configured: AppearanceConfig = serde_json::from_value(serde_json::json!({
+            "graph3dStyle": "neural",
+            "brainDisplay": "static"
+        }))
+        .unwrap();
+        assert_eq!(configured.graph_3d_style, "neural");
+        assert_eq!(configured.brain_display, "static");
+        let round_tripped: AppearanceConfig =
+            serde_json::from_str(&serde_json::to_string(&configured).unwrap()).unwrap();
+        assert_eq!(round_tripped.graph_3d_style, "neural");
+        assert_eq!(round_tripped.brain_display, "static");
     }
 }
 

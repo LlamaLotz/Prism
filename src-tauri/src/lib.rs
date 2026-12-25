@@ -1836,7 +1836,7 @@ pub(crate) fn resolve_vision_config(
                     serde_json::json!({
                         "provider": "openai-compatible",
                         "baseUrl": endpoint,
-                        "model": crate::local_llm::MODEL_ID,
+                        "model": status.model_id,
                         "apiKey": ""
                     })
                     .to_string(),
@@ -2940,6 +2940,7 @@ pub fn run() {
             knowledge::research::notes::research_create_notes,
             knowledge::research::research_add_url,
             knowledge::research::research_preview,
+            auth::auth_capabilities,
             auth::auth_start_oauth,
             auth::auth_disconnect,
             auth::provider_test_connection,
