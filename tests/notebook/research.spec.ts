@@ -203,18 +203,53 @@ test('Cancel stops the job and returns the panel to idle', async ({ page }) => {
   expect(calls).toContainEqual({ command: 'research_cancel', args: { jobId: 'job1' } });
 });
 
-test('Deep Research shows the not-available notice without leaving the panel', async ({ page }) => {
+test('Deep Research is enabled from the notebook and starts with the deep depth', async ({ page }) => {
   await openNotebook(page);
   const panel = await openDeepResearch(page);
 
   await expect(panel.getByRole('heading', { name: /Research · Deep/ })).toBeVisible();
+  // The depth toggle works directly inside the panel.
+  await panel.getByRole('radio', { name: 'Discover', exact: true }).click();
+  await expect(panel.getByRole('radio', { name: 'Discover', exact: true })).toBeChecked();
+  await expect(panel.getByRole('heading', { name: /Research · Deep/ })).toHaveCount(0);
+  await panel.getByRole('radio', { name: 'Deep Research', exact: true }).click();
+  await expect(panel.getByRole('radio', { name: 'Deep Research', exact: true })).toBeChecked();
+  await expect(panel.getByRole('heading', { name: /Research · Deep/ })).toBeVisible();
+
+  await expect(panel.getByText('Deep Research is coming in a later update', { exact: false })).toHaveCount(0);
   await panel.getByRole('button', { name: 'Start research' }).click();
-  await expect(panel.getByText('Deep Research is coming in a later update. Use Discover for now.')).toBeVisible();
-  await expect(panel.getByRole('button', { name: 'Start research' })).toBeEnabled();
+  await waitForResearchListener(page);
+  await expect(page.getByText('Deep Research is coming in a later update', { exact: false })).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Add sources', exact: true })).toBeVisible();
 
   const calls = await page.evaluate(() => (window as any).fixtureCalls);
   expect(calls.find((call: any) => call.command === 'research_start').args.depth).toBe('deep');
+  await emitPhase(page, 'done', 1);
+  await expect(panel.getByRole('button', { name: 'Start research' })).toBeEnabled();
+});
+
+test('Use my sources works without Include web, and Add URL wires research_add_url', async ({ page }) => {
+  await openNotebook(page);
+  const panel = await openDiscover(page);
+  await panel.getByRole('switch', { name: 'Include web' }).click();
+  // Sources alone are enough to start research; Include web is not required.
+  await expect(panel.getByRole('switch', { name: 'Use my sources' })).toBeChecked();
+  await panel.getByRole('button', { name: 'Start research' }).click();
+  await waitForResearchListener(page);
+  const calls = await page.evaluate(() => (window as any).fixtureCalls);
+  const start = calls.find((call: any) => call.command === 'research_start');
+  expect(start.args).toMatchObject({ includeWeb: false, useSources: true });
+
+  await emitPhase(page, 'done', 1);
+  await expect(panel.getByRole('button', { name: 'Start research' })).toBeEnabled();
+  await panel.getByLabel('Source URL').fill('https://example.com/new-source');
+  await panel.getByRole('button', { name: 'Add URL' }).click();
+  await expect(panel.getByText(/Added https:\/\/example.com\/new-source/)).toBeVisible();
+  const afterAdd = await page.evaluate(() => (window as any).fixtureCalls);
+  expect(afterAdd).toContainEqual({
+    command: 'research_add_url',
+    args: { vaultPath: '/vault', collectionId: 'c1', url: 'https://example.com/new-source' },
+  });
 });
 
 test('Deep Research candidates can be saved as notes', async ({ page }) => {
@@ -261,7 +296,8 @@ test('AI sidebar Web menu turns on Discover and renders research candidates inli
 
   const menu = page.getByRole('menu', { name: 'Search options' });
   await expect(menu.getByRole('menuitemcheckbox', { name: 'Web search' })).toBeVisible();
-  await expect(menu.getByRole('menuitem', { name: 'Deep research (soon)' })).toBeDisabled();
+  await expect(menu.getByRole('menuitemcheckbox', { name: 'Deep Research' })).toBeEnabled();
+  await expect(menu.getByRole('menuitem', { name: 'Deep research (soon)' })).toHaveCount(0);
   await menu.getByRole('menuitemcheckbox', { name: 'Discover sources' }).click();
   await expect(menu).toHaveCount(0);
   await expect(options).toBeFocused();
@@ -286,6 +322,27 @@ test('AI sidebar Web menu turns on Discover and renders research candidates inli
   await expect(panel.getByRole('link', { name: 'Deep learning overview' })).toBeVisible();
   await expect(panel.getByText('Ranking results', { exact: false })).toBeVisible();
   await expect(page.getByLabel('Save to notebook')).toHaveValue('c1');
+});
+
+test('SharedChat lets Discover start even when no AI provider is configured', async ({ page }) => {
+  await page.goto('/tests/notebook/app-harness.html?view=editor&unconfigured');
+  const assistant = page.locator('.study-assistant');
+  await expect(assistant).toBeVisible({ timeout: 45000 });
+  await expect(assistant.getByRole('alert')).toContainText('No AI model is configured yet');
+  await assistant.getByRole('button', { name: 'Search options' }).click();
+  const menu = page.getByRole('menu', { name: 'Search options' });
+  await expect(menu.getByRole('menuitemcheckbox', { name: 'Deep Research' })).toBeEnabled();
+  await menu.getByRole('menuitemcheckbox', { name: 'Discover sources' }).click();
+  await assistant.getByLabel('Message', { exact: true }).fill('Research deep learning');
+  await expect(assistant.getByRole('button', { name: 'Send', exact: true })).toBeEnabled();
+  await assistant.getByRole('button', { name: 'Send', exact: true }).click();
+  const panel = page.getByRole('region', { name: 'Research' });
+  await expect(panel).toBeVisible({ timeout: 5000 });
+  await expect(panel.getByRole('radio', { name: 'Discover', exact: true })).toBeChecked();
+  const calls = await page.evaluate(() => (window as any).fixtureCalls);
+  const start = calls.find((call: any) => call.command === 'research_start');
+  expect(start.args).toMatchObject({ vaultPath: '/vault', query: 'Research deep learning', depth: 'discover' });
+  expect(calls.some((call: any) => call.command === 'study_chat' || call.command === 'execute_model')).toBe(false);
 });
 
 test('AI sidebar Web toggle grants the AI web_search tool access', async ({ page }) => {

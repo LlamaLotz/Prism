@@ -172,10 +172,239 @@ export interface RetrievalTraceEvent {
   error?: string | null;
 }
 
-export interface WebSearchResult {
+export type WebSearchResult = {
   title: string;
   url: string;
   snippet: string;
+};
+
+// ---------------------------------------------------------------------------
+// Wave 2 IPC contract mirrors (docs/IPC_CONTRACT.md). These types are the
+// frontend's exact wire surface for provider onboarding, local Qwen 3.5 4B,
+// web-search MCP, embeddings, tag rename and the upgraded related-notes tool.
+// ---------------------------------------------------------------------------
+
+export type OAuthProvider = 'openrouter' | 'google';
+export type ProviderAuthMode = 'apiKey' | 'oauth' | 'none';
+
+export interface AuthStartOAuthRequest {
+  provider: OAuthProvider;
+}
+
+export interface OAuthSession {
+  authMode: 'oauth';
+  provider: OAuthProvider;
+  accountLabel: string;
+  credentialRef: string;
+  expiresAt: number | null;
+}
+
+export interface AuthDisconnectRequest {
+  provider: string;
+  credentialRef: string;
+}
+
+export interface AuthDisconnectResponse {
+  ok: boolean;
+}
+
+export interface ProviderTestRequest {
+  provider: string;
+  baseUrl?: string | null;
+  apiKey?: string | null;
+  credentialRef?: string | null;
+  model?: string | null;
+  authMode?: ProviderAuthMode | null;
+}
+
+export interface ProviderTestResult {
+  ok: boolean;
+  latencyMs: number;
+  detectedModel: string | null;
+  error: string | null;
+}
+
+export type ProviderListModelsRequest = Omit<ProviderTestRequest, 'model'>;
+
+export interface ProviderModel {
+  id: string;
+  label: string;
+  supportsVision: boolean;
+  supportsTools: boolean;
+}
+
+export interface ProviderModelsResponse {
+  models: ProviderModel[];
+}
+
+export interface DetectedLocalProvider {
+  id: 'ollama' | 'lmstudio' | string;
+  baseUrl: string;
+  models: string[];
+  available: boolean;
+}
+
+export interface DetectLocalProvidersResponse {
+  providers: DetectedLocalProvider[];
+}
+
+export type LocalLlmModelId = 'Qwen3.5-4B-Q4_K_M' | string;
+
+export interface LocalLlmStatus {
+  modelId: LocalLlmModelId;
+  installed: boolean;
+  mmprojInstalled: boolean;
+  running: boolean;
+  endpointUrl: string | null;
+  downloading: boolean;
+  progress: number;
+  sizeBytes: number;
+  error: string | null;
+}
+
+export interface LocalLlmDownloadRequest {
+  includeVision: boolean;
+}
+
+export interface LocalLlmDownloadResponse {
+  jobId: string;
+}
+
+export interface LocalLlmCancelDownloadResponse {
+  ok: boolean;
+}
+
+export interface LocalLlmDeleteResponse {
+  ok: boolean;
+}
+
+export interface LocalLlmStartResponse {
+  endpointUrl: string;
+  modelId: LocalLlmModelId;
+}
+
+export interface LocalLlmStopResponse {
+  ok: boolean;
+}
+
+export type LocalLlmDownloadPhase = 'downloading' | 'verifying' | 'ready' | 'cancelled' | 'error';
+
+export interface LocalLlmDownloadProgressEvent {
+  modelId: LocalLlmModelId;
+  phase: LocalLlmDownloadPhase;
+  downloadedBytes: number;
+  totalBytes: number;
+  progress: number;
+  error: string | null;
+}
+
+export interface WebSearchMcpStatus {
+  enabled: boolean;
+  installed: boolean;
+  running: boolean;
+  nodeAvailable: boolean;
+  browserPath: string | null;
+  message: string;
+}
+
+export interface WebSearchMcpInstallResult {
+  ok: boolean;
+  message: string;
+}
+
+export interface WebSearchMcpSetEnabledRequest {
+  enabled: boolean;
+}
+
+export interface WebSearchMcpEnabledResult {
+  enabled: boolean;
+  running: boolean;
+}
+
+export type EmbeddingModelState = 'ready' | 'downloading' | 'missing' | 'error';
+
+export interface EmbeddingModelStatus {
+  state: EmbeddingModelState;
+  model: string;
+  dimensions: number;
+  contextTokens: number;
+  indexedNotes: number;
+  indexedBlocks: number;
+  message: string;
+}
+
+export interface RenameTopicTagRequest {
+  oldTag: string;
+  newTag: string;
+}
+
+export interface RenameTopicTagResponse {
+  updatedNotes: number;
+}
+
+/** Upgraded `get_related_notes` tool input (agent_call_tool). */
+export interface RelatedNotesInput {
+  noteId?: string;
+  query?: string;
+  topic?: string;
+  limit?: number;
+}
+
+export type SearchKnowledgeMode = '' | 'lexical' | 'semantic' | 'hybrid';
+
+export interface SearchKnowledgeRequest {
+  text: string;
+  mode?: SearchKnowledgeMode;
+  folder?: string | null;
+  tag?: string | null;
+  offset?: number;
+  limit?: number;
+  traceId?: string | null;
+}
+
+export interface StudyChatRequest {
+  vaultPath: string;
+  sessionId: string;
+  message: string;
+  requestId?: string | null;
+  providerId?: string | null;
+  webEnabled?: boolean;
+}
+
+export interface StudyChatMessage {
+  id: string;
+  sessionId: string;
+  role: 'assistant' | string;
+  content: string;
+  metadata: string | null;
+  createdAt: number;
+}
+
+export interface StudyChatDeltaEvent {
+  vaultPath: string;
+  conversationId: string;
+  delta: string;
+  done: boolean;
+}
+
+/**
+ * Normalizes a vault path for comparisons and event correlation: strips
+ * Windows `\\?\` verbatim prefixes, unifies separators, removes trailing
+ * slashes and folds case (Windows paths are case-insensitive). The backend
+ * contract guarantees normalized paths in event payloads; older configs may
+ * still carry a verbatim or differently-cased path.
+ */
+export function normalizeVaultPath(value: string | null | undefined): string {
+  let path = String(value ?? '').trim();
+  if (!path) return '';
+  path = path.replace(/^\\\\\?\\/, '').replace(/^\/\/\?\//, '');
+  path = path.replace(/\\/g, '/').replace(/\/+/g, '/');
+  if (path.length > 1 && !/^[A-Za-z]:\/$/.test(path)) path = path.replace(/\/+$/, '');
+  return path.toLowerCase();
+}
+
+export function vaultPathsEqual(a: string | null | undefined, b: string | null | undefined): boolean {
+  return normalizeVaultPath(a) === normalizeVaultPath(b);
 }
 
 export interface OmniRouteConfig {

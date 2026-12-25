@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { useTrace } from './TraceProvider';
 import type { TraceEdgeState, TraceNodeState } from '../../services/retrievalTrace';
 import type { TraceOverlayNode } from '../../services/traceGlow';
@@ -6,9 +6,7 @@ import './trace.css';
 
 const WIDTH = 1000;
 const HEIGHT = 620;
-const QUERY = { x: 500, y: 98 };
 const CENTER = { x: 500, y: 350 };
-const RADIUS = 200;
 
 type Point = { x: number; y: number };
 
@@ -61,11 +59,15 @@ function isBlock(state: TraceNodeState): boolean {
   return state.node.kind === 'block' || state.node.id.includes('#');
 }
 
+const FIRING_EDGE_KINDS = new Set(['semantic', 'explicit', 'backlink', 'tag', 'folder', 'lexical', 'read']);
+
 /**
  * The trace is drawn as a separate layer so it can sit over either graph
  * renderer without changing the underlying force simulation or Three.js scene.
- * Real note/path glow now belongs to the graph; this layer only carries the
- * query beacon, block satellites and temporary/external edges.
+ * Real note/path glow belongs to the graph; this layer carries block
+ * satellites, synapse pulses, neuron rings around the real origin/firing nodes
+ * and temporary/external edges. There is no synthetic query node or beacon:
+ * the origin is an existing real graph node.
  */
 export function RetrievalTraceOverlay({
   mode,
@@ -73,6 +75,9 @@ export function RetrievalTraceOverlay({
   overlayEdges,
   projectTraceNode,
   projectGraphIds,
+  originId = null,
+  firingIds = [],
+  matchedIds = [],
 }: {
   mode: '2d' | '3d';
   /** When supplied, only these external/block nodes are drawn. */
@@ -81,21 +86,30 @@ export function RetrievalTraceOverlay({
   overlayEdges?: TraceEdgeState[];
   /** Screen-space projection for a real graph node id. */
   projectTraceNode?: (id: string) => Point | null;
-  /** Real graph ids needed to anchor temporary/external edges. */
+  /** Real graph ids needed to anchor temporary/external edges and neuron rings. */
   projectGraphIds?: string[];
+  originId?: string | null;
+  firingIds?: string[];
+  matchedIds?: string[];
 }) {
   const trace = useTrace();
   const svgRef = useRef<SVGSVGElement | null>(null);
   const [parents, setParents] = useState<Record<string, Point>>({});
 
+  const firingKey = firingIds.join('|');
+  const matchedKey = matchedIds.join('|');
   const parentIds = useMemo(() => {
     const ids = new Set<string>();
     for (const node of overlayNodes ?? []) {
       if (node.parentGraphId) ids.add(node.parentGraphId);
     }
     for (const id of projectGraphIds ?? []) ids.add(id);
+    if (originId) ids.add(originId);
+    for (const id of firingIds) ids.add(id);
+    for (const id of matchedIds) ids.add(id);
     return [...ids].sort();
-  }, [overlayNodes, projectGraphIds]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [overlayNodes, projectGraphIds, originId, firingKey, matchedKey]);
   const parentKey = parentIds.join('|');
 
   // The graph projector returns canvas pixels. Convert into the overlay's
@@ -149,25 +163,14 @@ export function RetrievalTraceOverlay({
   }, [projectTraceNode, parentKey, parentIds, toViewBox]);
 
   const layout = useMemo(() => {
-    const source: TraceOverlayNode[] = overlayNodes ?? [...trace.nodes.values()].map((state) => ({
-      state,
-      parentGraphId: null,
-      kind: isBlock(state) ? 'block' : 'external',
-    }));
-    const queryNode = [...trace.nodes.values()].find((node) => node.node.kind === 'query');
-    const positions = new Map<string, PositionedNode>();
-
-    if (queryNode) {
-      positions.set(queryNode.node.id, {
-        state: queryNode,
+    const source: TraceOverlayNode[] = overlayNodes ?? [...trace.nodes.values()]
+      .filter((state) => state.node.kind !== 'query')
+      .map((state) => ({
+        state,
         parentGraphId: null,
-        kind: 'external',
-        x: QUERY.x,
-        y: QUERY.y,
-        radius: 13,
-        depth: 0.1,
-      });
-    }
+        kind: isBlock(state) ? 'block' as const : 'external' as const,
+      }));
+    const positions = new Map<string, PositionedNode>();
 
     const byParent = new Map<string, TraceOverlayNode[]>();
     for (const node of source) {
@@ -212,7 +215,7 @@ export function RetrievalTraceOverlay({
       });
     }
 
-    return { positions, queryNode };
+    return { positions };
   }, [overlayNodes, parents, trace.nodes]);
 
   const projected = useMemo(() => {
@@ -233,15 +236,22 @@ export function RetrievalTraceOverlay({
     return map;
   }, [layout, mode]);
 
-  const queryId = layout.queryNode?.node.id;
-  const queryPosition = queryId ? projected.get(queryId) : null;
-
   const edgePoint = (id: string) => {
     const point = projected.get(id);
     if (point) return { px: point.px, py: point.py, scale: point.scale };
     const parent = parents[id];
     return parent ? { px: parent.x, py: parent.y, scale: 1 } : null;
   };
+
+  const edges = (overlayEdges ?? trace.edges).filter((edge) => edge.kind !== 'contains');
+  const neuronTargets = useMemo(() => {
+    const unique = new Map<string, 'origin' | 'firing' | 'matched'>();
+    if (originId) unique.set(originId, 'origin');
+    for (const id of firingIds) if (!unique.has(id)) unique.set(id, 'firing');
+    for (const id of matchedIds) if (!unique.has(id)) unique.set(id, 'matched');
+    return [...unique.entries()].filter(([id]) => !!parents[id]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [originId, firingKey, matchedKey, parents]);
 
   return (
     <div className={`trace-layer trace-layer--${mode}`} data-trace-layer={mode}>
@@ -262,25 +272,38 @@ export function RetrievalTraceOverlay({
         )}
 
         <g className="trace-edges">
-          {(overlayEdges ?? trace.edges).map((edge) => {
+          {edges.map((edge, index) => {
             const source = edgePoint(edge.source);
             const target = edgePoint(edge.target);
             if (!source || !target) return null;
             const pending = edge.kind === 'pending-link';
+            const firing = FIRING_EDGE_KINDS.has(edge.kind) && !pending;
             return (
-              <line
-                key={edge.id}
-                className={[
-                  'trace-edge',
-                  `trace-edge--${edge.kind}`,
-                  edge.selectedPath ? 'is-selected' : '',
-                  pending ? 'is-pending' : '',
-                ].filter(Boolean).join(' ')}
-                x1={source.px}
-                y1={source.py}
-                x2={target.px}
-                y2={target.py}
-              />
+              <g key={edge.id} className="trace-edge-group">
+                <line
+                  className={[
+                    'trace-edge',
+                    `trace-edge--${edge.kind}`,
+                    edge.selectedPath ? 'is-selected' : '',
+                    pending ? 'is-pending' : '',
+                    firing ? 'is-firing' : '',
+                  ].filter(Boolean).join(' ')}
+                  x1={source.px}
+                  y1={source.py}
+                  x2={target.px}
+                  y2={target.py}
+                />
+                {firing && (
+                  <line
+                    className="trace-edge-pulse"
+                    x1={source.px}
+                    y1={source.py}
+                    x2={target.px}
+                    y2={target.py}
+                    style={{ animationDelay: `${(index % 6) * 110}ms` }}
+                  />
+                )}
+              </g>
             );
           })}
           {(overlayNodes ?? []).map((node) => {
@@ -297,6 +320,29 @@ export function RetrievalTraceOverlay({
                 x2={child.px}
                 y2={child.py}
               />
+            );
+          })}
+        </g>
+
+        <g className="trace-synapses">
+          {neuronTargets.map(([id, kind], index) => {
+            const point = parents[id];
+            if (!point) return null;
+            const baseRadius = kind === 'origin' ? 18 : kind === 'firing' ? 13 : 10;
+            return (
+              <g
+                key={`neuron-${id}`}
+                className={`trace-neuron trace-neuron--${kind}`}
+                data-trace-neuron={kind}
+                data-trace-node-id={id}
+                transform={`translate(${point.x} ${point.y})`}
+                style={{ '--trace-delay': `${kind === 'origin' ? 0 : (index % 8) * 120}ms` } as CSSProperties}
+              >
+                <circle className="trace-neuron__bloom" r={baseRadius + 12} />
+                <circle className="trace-neuron__halo" r={baseRadius + 5} />
+                <circle className="trace-neuron__ring" r={baseRadius} />
+                <circle className="trace-neuron__spark" r={kind === 'origin' ? 3.4 : 2.4} />
+              </g>
             );
           })}
         </g>
@@ -345,15 +391,6 @@ export function RetrievalTraceOverlay({
               </g>
             );
           })}
-        </g>
-
-        <g className="trace-beacon" transform={`translate(${queryPosition?.px ?? QUERY.x} ${queryPosition?.py ?? QUERY.y})`}>
-          <circle className="trace-beacon__pulse" r="30" />
-          <circle className="trace-beacon__ring" r="18" />
-          <circle className="trace-beacon__core" r="7" />
-          <circle className="trace-beacon__spark" r="2.2" />
-          <text className="trace-beacon__label" y="-34" textAnchor="middle">QUERY</text>
-          <text className="trace-beacon__title" y="-21" textAnchor="middle">{truncate(trace.queryTitle, 34)}</text>
         </g>
       </svg>
     </div>

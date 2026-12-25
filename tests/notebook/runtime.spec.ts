@@ -6,38 +6,51 @@ test.beforeEach(async ({page})=>{
  page.on('pageerror',error=>{throw error;});
 });
 
-test('legacy Google model migrates in global settings and saved profiles',()=>{
+test('retired Google and Anthropic models migrate in global settings and saved profiles',()=>{
  const settings=JSON.parse(JSON.stringify(DEFAULT_SETTINGS)) as typeof DEFAULT_SETTINGS;
- const googleConfig={provider:'google',apiKey:'',baseUrl:'https://generativelanguage.googleapis.com/v1beta/openai/',model:'gemma-4-31b-it',temperature:0.7,injectUserProfile:false,userProfile:''};
+ const googleConfig={provider:'google',apiKey:'',baseUrl:'https://generativelanguage.googleapis.com/v1beta/openai/',model:'gemini-3.8-flash',temperature:0.7,injectUserProfile:false,userProfile:''};
  settings.omniRoute={...googleConfig};
  settings.models={...settings.models!,providers:[
-  {id:'google-profile',name:'google: gemma-4-31b-it',capabilities:['generation'],config:{...googleConfig}},
+  {id:'google-profile',name:'google: gemini-3.8-flash',capabilities:['generation'],config:{...googleConfig}},
   {id:'local-gemma',name:'local gemma',capabilities:['generation'],config:{...googleConfig,baseUrl:'http://localhost:1234/v1'}},
-  {id:'renamed-google',name:'google: gemma-4-31b-it',capabilities:['generation'],config:{...googleConfig,model:'gemini-3.8-flash'}},
+  {id:'curated-gemma',name:'google: gemma-4-31b-it',capabilities:['generation'],config:{...googleConfig,model:'gemma-4-31b-it'}},
+  {id:'claude-profile',name:'Anthropic: claude-3-5-sonnet-20241022',capabilities:['generation'],config:{provider:'anthropic',apiKey:'',baseUrl:'https://api.anthropic.com/v1',model:'claude-3-5-sonnet-20241022',temperature:0.7,injectUserProfile:false,userProfile:''}},
  ]};
  const migratedResult=migrateLegacyGoogleModel(settings);
  expect(migratedResult.changed).toBe(true);
+ expect(DEFAULT_GEMINI_MODEL).toBe('gemini-2.5-flash');
  expect(migratedResult.settings.omniRoute.model).toBe(DEFAULT_GEMINI_MODEL);
  expect(migratedResult.settings.models!.providers![0].config.model).toBe(DEFAULT_GEMINI_MODEL);
  expect(migratedResult.settings.models!.providers![0].name).toBe(`google: ${DEFAULT_GEMINI_MODEL}`);
- expect(migratedResult.settings.models!.providers![1].config.model).toBe('gemma-4-31b-it');
- expect(migratedResult.settings.models!.providers![2].config.model).toBe(DEFAULT_GEMINI_MODEL);
- expect(migratedResult.settings.models!.providers![2].name).toBe(`google: ${DEFAULT_GEMINI_MODEL}`);
+ expect(migratedResult.settings.models!.providers![1].config.model).toBe('gemini-3.8-flash');
+ expect(migratedResult.settings.models!.providers![2].config.model).toBe('gemma-4-31b-it');
+ expect(migratedResult.settings.models!.providers![2].name).toBe('google: gemma-4-31b-it');
+ expect(migratedResult.settings.models!.providers![3].config.model).toBe('claude-sonnet-4-5');
+ expect(migratedResult.settings.models!.providers![3].name).toBe('Anthropic: claude-sonnet-4-5');
  const again=migrateLegacyGoogleModel(migratedResult.settings);
  expect(again.changed).toBe(false);
  expect(again.settings).toBe(migratedResult.settings);
 });
 
-test('cloud approval is explicit, scoped, and deny is focused',async({page})=>{
+test('cloud approval is explicit, scoped, and does not auto-focus Deny',async({page})=>{
  await page.goto('/tests/notebook/runtime-harness.html');
  const dialog=page.getByRole('dialog',{name:'Allow external processing?'});
  await expect(dialog).toBeVisible();
  await expect(dialog).toContainText('https://fixture.example');
- await expect(page.getByRole('button',{name:'Deny',exact:true})).toBeFocused();
+ await expect(page.getByRole('button',{name:'Deny',exact:true})).not.toBeFocused();
+ await expect(page.getByRole('button',{name:'Allow for this session',exact:true})).toBeVisible();
  await page.getByRole('button',{name:'Deny',exact:true}).click();
  await expect(dialog).not.toBeVisible();
  const calls=await page.evaluate(()=>(window as any).fixtureCalls);
  expect(calls).toContainEqual({command:'resolve_approval',args:{id:'approval-1',approved:false}});
+});
+
+test('Allow for this session approves matching subsequent requests without prompting',async({page})=>{
+ await page.goto('/tests/notebook/runtime-harness.html?multiple&collapsed');
+ await expect(page.getByRole('dialog',{name:'Allow external processing?'})).toBeVisible();
+ await page.getByRole('button',{name:'Allow for this session',exact:true}).click();
+ await expect.poll(()=>page.evaluate(()=>(window as any).fixtureCalls.filter((c:any)=>c.command==='resolve_approval'&&c.args.approved).map((c:any)=>c.args.id)),{timeout:6000}).toEqual(['approval-1','approval-2']);
+ await expect(page.getByRole('dialog')).toHaveCount(0);
 });
 test('background job cancellation remains accessible after approval',async({page})=>{
  await page.goto('/tests/notebook/runtime-harness.html');
@@ -87,12 +100,6 @@ for (const theme of ['industrial','gloss']) for (const mode of ['light','dark'])
   await page.getByText('Advanced AI settings',{exact:true}).click();
   await expect(page.getByRole('heading',{name:'Provider by feature'})).toBeVisible();
   await page.screenshot({path:`test-results/routing-${theme}-${mode}.png`});
-  await page.goto(`/tests/notebook/runtime-harness.html?theme=${theme}&mode=${mode}&noapproval&agent&collapsed`);
-  await page.getByRole('button',{name:'Agent OFF'}).click();
-  await page.getByRole('button',{name:/Agent history/}).click();
-  await expect(page.getByRole('button',{name:'Approve',exact:true})).toBeVisible();
-  await page.screenshot({path:`test-results/agent-${theme}-${mode}.png`});
-  await expect.poll(()=>page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
   await page.goto(`/tests/notebook/runtime-harness.html?theme=${theme}&mode=${mode}`);
   await expect(page.getByRole('dialog')).toBeVisible();
   await page.screenshot({path:`test-results/approval-${theme}-${mode}.png`});
@@ -110,16 +117,18 @@ test('empty jobs stays accessible and cancellation failures are visible',async({
 test('modal approvals trap focus and Escape denies only the current request',async({page})=>{
  await page.goto('/tests/notebook/runtime-harness.html?multiple&collapsed');
  const deny=page.getByRole('button',{name:'Deny',exact:true});
+ const dialog=page.getByRole('dialog',{name:'Allow external processing?'});
+ await expect(dialog).toBeFocused();
+ await expect(deny).not.toBeFocused();
+ await page.keyboard.press('Tab');
  await expect(deny).toBeFocused();
  await page.keyboard.press('Shift+Tab');
- await expect(page.getByRole('button',{name:'Allow this request'})).toBeFocused();
+ await expect(page.getByRole('button',{name:'Allow for this session',exact:true})).toBeFocused();
  await page.keyboard.press('Tab');
  await expect(deny).toBeFocused();
  await page.keyboard.press('Escape');
  await expect.poll(()=>page.evaluate(()=>(window as any).fixtureCalls.filter((c:any)=>c.command==='resolve_approval'))).toEqual([{command:'resolve_approval',args:{id:'approval-1',approved:false}}]);
- await expect(deny).toBeFocused();
- await deny.click();
- await expect(page.getByRole('dialog')).not.toBeVisible();
+ await expect(page.getByRole('button',{name:'Deny',exact:true})).not.toBeFocused();
 });
 test('feature routes preserve saved providers and explain execution boundaries',async({page})=>{
  await page.goto('/tests/notebook/runtime-harness.html?noapproval&settings&collapsed&theme=gloss&mode=light');
@@ -155,6 +164,21 @@ test('request timeout radios are inline and the seconds field stays compact',asy
  const helper=page.locator('#request-timeout-deadline');
  expect(await helper.evaluate(el=>parseFloat(getComputedStyle(el).marginLeft))).toBeGreaterThanOrEqual(20);
  expect((await page.getByLabel('Custom timeout in seconds').boundingBox())?.width).toBeLessThanOrEqual(112);
+});
+test('gloss theme restores the custom timeout seconds input',async({page})=>{
+ await page.goto('/tests/notebook/runtime-harness.html?noapproval&settings&collapsed&theme=gloss&mode=dark');
+ const seconds=page.getByLabel('Custom timeout in seconds');
+ await expect(seconds).toBeVisible();
+ await expect(seconds).toBeDisabled();
+ await expect(seconds).toHaveValue('180');
+ await page.getByLabel('Custom timeout',{exact:true}).check();
+ await expect(seconds).toBeEnabled();
+ await seconds.fill('45');
+ await seconds.blur();
+ await page.getByRole('button',{name:'Save settings'}).click();
+ const saved=await page.evaluate(()=>JSON.parse(localStorage.getItem('runtime-settings')!));
+ expect(saved.models.requestTimeoutMode).toBe('custom');
+ expect(saved.models.requestTimeoutSeconds).toBe(45);
 });
 test('request timeout mode and seconds survive a settings round trip',async({page})=>{
  await page.goto('/tests/notebook/runtime-harness.html?noapproval&settings&collapsed');

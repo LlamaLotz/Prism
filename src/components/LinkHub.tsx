@@ -169,8 +169,19 @@ export const LinkHub: React.FC<LinkHubProps> = ({
     (d) => d.kind === 'outbound' || d.kind === 'backlink'
   );
 
-  const titleForId = (id: string) =>
-    dictionary.find(([noteId]) => noteId === id)?.[1] ?? id;
+  const titleForId = (id: string) => {
+    const needle = String(id ?? '').toLowerCase();
+    const note = allNotes.find((n) =>
+      n.path.toLowerCase() === needle ||
+      n.relativePath.toLowerCase() === needle ||
+      n.title.toLowerCase() === needle
+    );
+    if (note) return note.title;
+    const entry = dictionary.find(([path, label]) =>
+      path?.toLowerCase() === needle || label?.toLowerCase() === needle
+    );
+    return entry?.[1] ?? id;
+  };
   const titleByPath = (path: string) =>
     allNotes.find((n) => n.path === path)?.title ??
     path.split(/[\\/]/).pop()?.replace(/\.md$/i, '') ??
@@ -625,7 +636,7 @@ export const LinkHub: React.FC<LinkHubProps> = ({
             {visibleMentions.map((m) => {
               const title = titleForId(m.targetNoteId);
               return (
-                <div key={mentionKey(m)} className={CARD_CLS} onClick={() => onWikiLinkClick(title)}>
+                <div key={`${mentionKey(m)}:${m.start}:${m.end}`} className={CARD_CLS} onClick={() => onWikiLinkClick(title)}>
                   <TagPill kind="keyword" />
                   <div className="flex-1 min-w-0">
                     <div className="text-xs font-semibold text-slate-200 truncate">

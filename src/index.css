@@ -2605,3 +2605,64 @@ html .gloss-dropdown-surface > [role="menuitem"] {
   text-align: left;
   justify-content: flex-start;
 }
+
+/* Upgraded Topics controls */
+.topics-controls {
+  background: color-mix(in srgb, var(--color-surface) 40%, transparent);
+}
+.topics-filter {
+  flex: 1 1 180px;
+  min-width: 120px;
+  max-width: 300px;
+  min-height: 28px;
+}
+.topics-filter:focus-visible,
+.topics-sort-button:focus-visible,
+.topics-group-action:focus-visible,
+.topics-group-toggle:focus-visible,
+.topics-rename-input:focus-visible {
+  outline: 2px solid var(--color-brand-400);
+  outline-offset: 1px;
+}
+.topics-sort-button {
+  min-height: 28px;
+  color: var(--color-text-body);
+  background: transparent;
+  border-color: var(--color-border);
+  cursor: pointer;
+}
+.topics-sort-button[aria-pressed='true'] {
+  color: var(--color-text-hi);
+  background: color-mix(in srgb, var(--color-brand-500) 18%, transparent);
+  border-color: var(--color-brand-400);
+}
+.topics-group-toggle {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.topics-group-action {
+  flex: none;
+  border: 0;
+  background: transparent;
+  padding: 2px 4px;
+  font: inherit;
+  cursor: pointer;
+}
+.topics-rename-form {
+  cursor: default;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.topics-rename-input {
+  min-height: 26px;
+  min-width: 80px;
+  flex: 1 1 110px;
+}
+.topics-error { color: #fda4af; }
+.topics-notice { color: #5eead4; }
+html.mode-light .topics-error { color: #9f1239; }
+html.mode-light .topics-notice { color: #0f766e; }

@@ -9,17 +9,33 @@ test('folder graph keeps path identities, empty folders and original note degree
  // The vault root is the canvas, not a folder node: nothing may reference it.
  expect(graph.nodes.some(n=>n.id==='folder:')).toBe(false);expect(graph.links.some(l=>l.source==='folder:'||l.target==='folder:')).toBe(false);expect(graph.links).toContainEqual({source:'folder:A',target:'A/Note.md',kind:'contains'});expect(graph.links.some(l=>l.target==='Loose.md'&&l.kind==='contains')).toBe(false);
 });
-test('repetition requires six redundant calls and two active minutes, handles cycles',()=>{
- const guard=new RepetitionGuard();expect(guard.observe('read',{a:1},{text:'a'},0)).toBe(false);expect(guard.observe('read',{b:1},{text:'b'},1000)).toBe(false);
- for(let i=0;i<5;i++)expect(guard.observe('read',i%2?{b:1}:{a:1},i%2?{text:'b'}:{text:'a'},121000)).toBe(false);
- expect(guard.observe('read',{b:1},{text:'b'},121000)).toBe(true);
- expect(guard.observe('edit',{}, {approved:true},122000,true)).toBe(false);
- const waiting=new RepetitionGuard();waiting.observe('read',{},'same',0);waiting.excludeWait(200000);for(let i=0;i<10;i++)expect(waiting.observe('read',{},'same',210000)).toBe(false);
+test('repetition guard stops after three identical or failing calls without waiting',()=>{
+ const guard=new RepetitionGuard();expect(guard.observe('read',{a:1},{text:'a'},0)).toBe(false);expect(guard.observe('read',{b:1},{text:'b'},1)).toBe(false);
+ // Immediate loop detection: three identical calls with no new evidence stop.
+ expect(guard.observe('read',{a:1},{text:'a'},2)).toBe(false);
+ expect(guard.observe('read',{b:1},{text:'b'},3)).toBe(false);
+ expect(guard.observe('read',{a:1},{text:'a'},4)).toBe(true);
+ expect(guard.observe('edit',{}, {approved:true},5,true)).toBe(false);
+ const failing=new RepetitionGuard();
+ expect(failing.observe('edit_note',{a:1},{error:'CONFLICT: stale'},0)).toBe(false);
+ expect(failing.observe('edit_note',{a:1},{error:'CONFLICT: stale'},1)).toBe(false);
+ expect(failing.observe('edit_note',{a:1},{error:'CONFLICT: stale'},2)).toBe(true);
 });
 test('agent completes more than five productive rounds and continues after approval',async()=>{
  const previous=knowledge.agentCall;let calls=0;const posts:string[]=[];
  knowledge.agentCall=async tool=>({tool,requiresApproval:tool==='edit_note',approvalId:tool==='edit_note'?'approval':null,preview:'change',result:{page:++calls},error:null});
  try{let round=0;await runAgentTurn({messages:[{role:'user',content:'Do the task'}],complete:async()=>++round<=8?'```json\n'+JSON.stringify({tool:round===3?'edit_note':'read_note',input:{page:round}})+'\n```':'Done',post:text=>{posts.push(text);},approval:async()=>({approved:true})});expect(calls).toBe(8);expect(posts.at(-1)).toBe('Done');}finally{knowledge.agentCall=previous;}
+});
+test('agent max steps stops unbounded loops',async()=>{
+ const previous=knowledge.agentCall;let calls=0;const posts:string[]=[];
+ knowledge.agentCall=async tool=>({tool,requiresApproval:false,approvalId:null,preview:null,result:{page:++calls},error:null});
+ try{
+  let round=0;
+  await runAgentTurn({messages:[{role:'user',content:'Loop forever'}],complete:async()=>'```json\n'+JSON.stringify({tool:'read_note',input:{page:++round}})+'\n```',post:text=>{posts.push(text);},approval:async()=>({approved:true})});
+  expect(calls).toBeLessThanOrEqual(12);
+  expect(calls).toBeGreaterThanOrEqual(9);
+  expect(posts.some(text=>text.includes('Stopped after 12 steps')||text.includes('repeated the same work')||text.includes('Paused because'))).toBe(true);
+ }finally{knowledge.agentCall=previous;}
 });
 test('tool calls parse fenced and whole-message JSON in nested or flat shapes',()=>{
  const call={tool:'create_note',input:{path:'A.md',content:'x'}};
@@ -32,8 +48,15 @@ test('tool calls parse fenced and whole-message JSON in nested or flat shapes',(
  expect(extractToolCalls('{"tool":"read_note","arguments":"{\\"noteId\\":\\"A.md\\"}"}')).toEqual([{tool:'read_note',input:{noteId:'A.md'}}]);
  expect(extractToolCalls('{"tool":"vault_overview"}')).toEqual([{tool:'vault_overview',input:{}}]);
  expect(extractToolCalls('{"tool":"read_note","input":{"noteId":"A.md"},"noteId":"B.md"}')).toEqual([{tool:'read_note',input:{noteId:'A.md'}}]);
- expect(extractToolCalls('For example, {"tool":"create_note","input":{}} is the shape.')).toEqual([]);
- expect(extractToolCalls('Here you go:\n'+JSON.stringify(call))).toEqual([]);
+ // Prose + JSON fallback: tool JSON embedded in natural language is parsed.
+ expect(extractToolCalls('For example, {"tool":"create_note","input":{}} is the shape.')).toEqual([{tool:'create_note',input:{}}]);
+ expect(extractToolCalls('Here you go:\n'+JSON.stringify(call))).toEqual([call]);
+ // Multiple bare JSON calls and NDJSON are both supported.
+ expect(extractToolCalls(JSON.stringify(call)+'\n'+JSON.stringify({tool:'read_note',input:{noteId:'B.md'}}))).toEqual([call,{tool:'read_note',input:{noteId:'B.md'}}]);
+ expect(extractToolCalls('{"tool":"read_note","input":{"noteId":"A.md"}}\n{"tool":"read_note","input":{"noteId":"B.md"}}')).toEqual([{tool:'read_note',input:{noteId:'A.md'}},{tool:'read_note',input:{noteId:'B.md'}}]);
+ // Native backend tool-call envelopes are accepted.
+ expect(extractToolCalls(JSON.stringify({content:'',toolCalls:[{name:'read_note',arguments:'{"noteId":"A.md"}'}]}))).toEqual([{tool:'read_note',input:{noteId:'A.md'}}]);
+ expect(extractToolCalls('Working...\n```json\n{"tool":"read_note","input":{"noteId":"A.md"}}\n```\nAlso {"tool":"vault_overview","input":{}}')).toEqual([{tool:'read_note',input:{noteId:'A.md'}},{tool:'vault_overview',input:{}}]);
 });
 test('bare JSON create_note calls are approved instead of posted as text',async()=>{
  const previous=knowledge.agentCall;const calls:Array<{tool:string;input:unknown}>=[];const approved:unknown[]=[];const posts:string[]=[];
@@ -118,7 +141,7 @@ test('auto-approved apply failures are surfaced and mark the turn failed',async(
 test('manual approval waits for the reviewer and applies the change',async({page})=>{
  await page.goto('/tests/notebook/study-harness.html');await page.getByRole('button',{name:'Open notebook',exact:true}).click();await toggleAgent(page);
  await page.getByLabel('Message',{exact:true}).fill('{"tool":"edit_note","input":{"noteId":"s1","operations":[]}}');await page.getByRole('button',{name:'Send',exact:true}).click();
- await page.getByRole('button',{name:/Agent history/}).click();
+ await expect(page.getByRole('button',{name:/Agent history/})).toHaveAttribute('aria-expanded','true');
  await expect(page.getByRole('button',{name:'Approve',exact:true})).toBeVisible();
  expect(await page.evaluate(()=>(window as any).fixtureCalls.filter((c:any)=>c.command==='agent_resolve_pending').length)).toBe(0);
  await page.getByRole('button',{name:'Approve',exact:true}).click();

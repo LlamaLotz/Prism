@@ -554,14 +554,14 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     const trace = glow?.nodes.get(String(mesh.userData.traceId ?? ''));
     const next = mesh.material as any;
     if (trace) {
-      next.opacity = trace.pruned ? 0.18 : 1;
+      next.opacity = trace.pruned ? 0.16 : 1;
       next.transparent = trace.pruned;
-      const emissive = trace.pending ? '#fbbf24' : trace.selected || trace.visited ? configuredNodeColor : '#000000';
+      const emissive = trace.pending ? '#fbbf24' : trace.selected || trace.visited || trace.origin || trace.firing || trace.matched ? configuredNodeColor : '#000000';
       next.emissive?.set(emissive);
-      next.emissiveIntensity = trace.pruned ? 0 : trace.selected ? 0.55 : trace.visited ? 0.28 : trace.pending ? 0.42 : 0;
+      next.emissiveIntensity = trace.pruned ? 0 : trace.origin ? 1.05 : trace.firing ? 0.72 : trace.selected ? 0.65 : trace.visited ? 0.38 : trace.pending ? 0.42 : 0;
     } else if (glow) {
       // Everything outside the retrieval path recedes while the trace runs.
-      next.opacity = 0.16;
+      next.opacity = 0.14;
       next.transparent = true;
       next.emissive?.set('#000000');
       next.emissiveIntensity = 0;
@@ -617,10 +617,12 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     };
   }, [projectTraceNode, traceProjectorRef]);
 
-  const traceEmissive = (state: { selected: boolean; visited: boolean; pending: boolean; pruned: boolean; score?: number }) => {
+  const traceEmissive = (state: { selected: boolean; visited: boolean; pending: boolean; pruned: boolean; score?: number; origin?: boolean; firing?: boolean; matched?: boolean }) => {
     const score = Math.max(0, Math.min(1, state.score ?? 0));
     if (state.pruned) return 0;
     if (state.pending) return 0.42 + score * 0.22;
+    if (state.origin) return 0.95 + score * 0.45;
+    if (state.firing) return 0.52 + score * 0.32;
     if (state.selected) return 0.55 + score * 0.4;
     return 0.3 + score * 0.32;
   };
@@ -677,30 +679,34 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
         continue;
       }
       if (!state) {
-        material.opacity = 0.16;
+        material.opacity = 0.14;
         material.transparent = true;
         material.emissive?.set('#000000');
         material.emissiveIntensity = 0;
         mesh.scale.set(base, base, base);
-        if (label) { label.material.opacity = 0.2; label.material.transparent = true; }
+        if (label) { label.material.opacity = 0.18; label.material.transparent = true; }
         continue;
       }
       const score = Math.max(0, Math.min(1, state.score ?? 0));
       const scale = state.pruned
         ? base * (0.88 - score * 0.05)
-        : state.selected
-          ? base * (1.25 + score * 0.25)
-          : state.visited
-            ? base * (1.02 + score * 0.22)
-            : base;
+        : state.origin
+          ? base * (1.5 + score * 0.25)
+          : state.firing
+            ? base * (1.32 + score * 0.22)
+            : state.selected
+              ? base * (1.25 + score * 0.25)
+              : state.visited
+                ? base * (1.02 + score * 0.22)
+                : base;
       mesh.scale.set(scale, scale, scale);
-      material.opacity = state.pruned ? 0.18 : 1;
+      material.opacity = state.pruned ? 0.16 : 1;
       material.transparent = state.pruned;
-      const emissive = state.pending ? '#fbbf24' : state.selected || state.visited ? configuredNodeColor : '#000000';
+      const emissive = state.pending ? '#fbbf24' : state.origin || state.firing || state.selected || state.visited || state.matched ? configuredNodeColor : '#000000';
       material.emissive?.set(emissive);
       material.emissiveIntensity = traceEmissive(state);
       if (label) {
-        label.material.opacity = state.pruned ? 0.2 : 1;
+        label.material.opacity = state.pruned ? 0.18 : 1;
         label.material.transparent = state.pruned;
       }
     }

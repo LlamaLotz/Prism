@@ -941,6 +941,9 @@ export const GraphView: React.FC<GraphViewProps> = ({
         .classed('trace-selected', (d: any) => !!traceGlow?.nodes.get(d.id)?.selected)
         .classed('trace-pruned', (d: any) => !!traceGlow?.nodes.get(d.id)?.pruned)
         .classed('trace-pending', (d: any) => !!traceGlow?.nodes.get(d.id)?.pending)
+        .classed('trace-origin', (d: any) => !!traceGlow?.nodes.get(d.id)?.origin)
+        .classed('trace-firing', (d: any) => !!traceGlow?.nodes.get(d.id)?.firing)
+        .classed('trace-matched', (d: any) => !!traceGlow?.nodes.get(d.id)?.matched)
         .classed('trace-dim', (d: any) => !!traceGlow && !traceGlow.nodes.has(d.id));
 
       // Score changes the real mark's weight, not a second mark: a high-scored
@@ -968,7 +971,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
               .attr('pointer-events', 'none') as any;
           }
           halo
-            .attr('r', radius + 4 + score * 6)
+            .attr('r', radius + 4 + score * 6 + (state.origin ? 5 : state.firing ? 2 : 0))
             .classed('is-selected', state.selected)
             .classed('is-pending', state.pending);
         } else {

@@ -1,5 +1,11 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, type Page } from '@playwright/test';
 import { sidebarLayout, savedPanelWidth } from '../../src/utils/sidebarLayout';
+
+/** Loads the composed app and waits for the splash reveal to settle. */
+const openApp = async (page: Page, target: string) => {
+  await page.goto(target);
+  await expect(page.locator('.app-shell-reveal[data-revealed="settled"]')).toBeVisible({ timeout: 20000 });
+};
 
 const base = { width: 1200, viewport: 1200, gap: 8, vault: 264, ai: 320, collapsed: false, aiVisible: true, manualExpanded: false };
 test('sidebar allocation preserves preferences, bounds, and workspace space', () => {
@@ -33,7 +39,7 @@ for (const theme of ['industrial', 'gloss']) for (const mode of ['light', 'dark'
         return original.call(this, key, value);
       };
     });
-    await page.goto(`/tests/notebook/app-harness.html?theme=${theme}&mode=${mode}&view=editor`);
+    await openApp(page, `/tests/notebook/app-harness.html?theme=${theme}&mode=${mode}&view=editor`);
     const vault = page.locator('.vault-shell');
     const ai = page.locator('.ai-shell');
     const vaultHandle = page.getByRole('separator', { name: 'Resize Vault sidebar' });
@@ -108,7 +114,7 @@ for (const theme of ['industrial', 'gloss']) for (const mode of ['light', 'dark'
 
 test('capture cancellation, rapid events, keyboard steps, and draft retention', async ({ page }) => {
   test.setTimeout(90000);
-  await page.goto('/tests/notebook/app-harness.html?theme=gloss&mode=dark&view=editor');
+  await openApp(page, '/tests/notebook/app-harness.html?theme=gloss&mode=dark&view=editor');
   const handle = page.getByRole('separator', { name: 'Resize AI sidebar' });
   await expect(handle).toBeVisible({ timeout: 45000 });
   const draft = page.getByRole('textbox', { name: 'Message', exact: true });
@@ -140,7 +146,7 @@ for (const viewport of [
   test(`gloss forwarded control geometry at ${viewport.width}x${viewport.height}`, async ({ page }) => {
     test.setTimeout(90000);
     await page.setViewportSize({ width: 1440, height: 960 });
-    await page.goto('/tests/notebook/app-harness.html?theme=gloss&mode=dark&view=editor');
+    await openApp(page, '/tests/notebook/app-harness.html?theme=gloss&mode=dark&view=editor');
     await expect(page.locator('.sidebar-note-row').first()).toBeVisible({ timeout: 45000 });
     await page.locator('.sidebar-note-row').first().click();
     await expect(page.locator('.editor-toolbar')).toBeVisible({ timeout: 45000 });
@@ -265,7 +271,7 @@ for (const viewport of [
 for (const mode of ['light', 'dark']) {
   test(`gloss ${mode} text contrast against rendered pixels`, async ({ page }) => {
     test.setTimeout(90000);
-    await page.goto(`/tests/notebook/app-harness.html?theme=gloss&mode=${mode}&view=editor`);
+    await openApp(page, `/tests/notebook/app-harness.html?theme=gloss&mode=${mode}&view=editor`);
     await expect(page.locator('.study-assistant')).toBeVisible({ timeout: 45000 });
     const samples = await page.evaluate(() => {
       const result: { label: string; color: number[]; x: number; y: number }[] = [];
@@ -308,7 +314,7 @@ for (const mode of ['light', 'dark']) {
 for (const mode of ['dark', 'light']) {
   test(`selected note row is marked and unfilled at rest (${mode})`, async ({ page }) => {
     test.setTimeout(90000);
-    await page.goto(`/tests/notebook/app-harness.html?theme=gloss&mode=${mode}&view=editor`);
+    await openApp(page, `/tests/notebook/app-harness.html?theme=gloss&mode=${mode}&view=editor`);
     const row = page.locator('[data-note-path$="Loose.md"]');
     await expect(row).toBeVisible({ timeout: 45000 });
 
@@ -328,7 +334,7 @@ for (const mode of ['dark', 'light']) {
 
 test('resize performance trace with both sidebars and an open note', async ({ page, context }) => {
   test.setTimeout(90000);
-  await page.goto('/tests/notebook/app-harness.html?theme=gloss&mode=dark&view=editor');
+  await openApp(page, '/tests/notebook/app-harness.html?theme=gloss&mode=dark&view=editor');
   await expect(page.locator('.sidebar-note-row').first()).toBeVisible({ timeout: 45000 });
   await page.locator('.sidebar-note-row').first().click();
   await expect(page.locator('.vault-expanded')).toHaveCSS('overflow-x', 'hidden');

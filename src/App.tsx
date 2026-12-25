@@ -7,6 +7,8 @@ import { AssistantWorkspace } from './components/study/AssistantWorkspace';
 import { sharedStudy, study } from './services/study';
 import { ModelServiceRecovery } from './components/ModelServiceRecovery';
 import { TraceProvider } from './components/trace/TraceProvider';
+import { AgentHud } from './components/AgentHud';
+import { appController } from './services/appController';
 import {
   DEFAULT_SETTINGS,
   MIN_LIQUID_GLASS_OPACITY,
@@ -123,10 +125,32 @@ export default function App() {
   // Which Settings section to land on when the window opens (the AI Co-Pilot
   // "Configure Now" link jumps straight to the AI page).
   const [settingsInitialSection, setSettingsInitialSection] = useState<SectionId>('general');
+  const [graphTopicFocus, setGraphTopicFocus] = useState<{ tag: string; ts: number } | null>(null);
+  const [graphModeRequest, setGraphModeRequest] = useState<{ mode: '2d' | '3d'; ts: number } | null>(null);
+  const [topicsFocusTag, setTopicsFocusTag] = useState<{ tag: string; ts: number } | null>(null);
+  const [sidebarSearchRequest, setSidebarSearchRequest] = useState<{ query: string; ts: number } | null>(null);
 
   const openSettings = (section?: SectionId) => {
     setSettingsInitialSection(section ?? 'general');
     setIsSettingsOpen(true);
+  };
+  const showTopicInGraph = (tag: string) => {
+    setSelectedFolder('');
+    setLayout('graph');
+    setGraphTopicFocus({ tag, ts: Date.now() });
+  };
+  const showTopicView = (tag: string) => {
+    setTopicsFocusTag({ tag, ts: Date.now() });
+    setLayout('topics');
+  };
+  const searchTopicInSidebar = (tag: string) => {
+    setSidebarSearchRequest({ query: `@${tag}`, ts: Date.now() });
+    setSidebarCollapsed(false);
+    setSelectedFolder('');
+  };
+  const handleGraphSelectTopic = (tag: string) => {
+    setSelectedFolder('');
+    setGraphTopicFocus((previous) => (previous?.tag === tag ? previous : { tag, ts: Date.now() }));
   };
 
   // Re-theme the brand ramp + hover glow whenever the saved colors change.
@@ -1071,6 +1095,15 @@ export default function App() {
     return saved;
   };
 
+  const handleProviderConfigChange = async (patch: Partial<AppSettings['omniRoute']>) => {
+    const nextRoute: AppSettings['omniRoute'] = { ...settings.omniRoute, ...patch };
+    // Explicitly allow clearing credentialRef when disconnecting OAuth.
+    if (Object.prototype.hasOwnProperty.call(patch, 'credentialRef') && patch.credentialRef === undefined) {
+      delete (nextRoute as Partial<AppSettings['omniRoute']>).credentialRef;
+    }
+    await handleSaveSettings({ ...settings, omniRoute: nextRoute });
+  };
+
   // Model chooser shared by the notebook and AI sidebar prompt bars. It edits
   // the existing per-task route (models.routes.CHAT) over the saved provider
   // registry — no separate model store — so the selection persists through the
@@ -1636,8 +1669,29 @@ export default function App() {
     if (!matched && resolvedTitle) {
       try {
         const entries = await linkerService.getVaultDictionary();
-        const paths = [...new Set(entries.filter(([label]) => label.toLowerCase() === resolvedTitle.toLowerCase()).map(([, path]) => path))];
-        if (paths.length === 1) matched = notes.find(n => n.path === paths[0]) ?? null;
+        const wanted = resolvedTitle.toLowerCase();
+        // Dictionary entries are [path, titleOrAlias]; match on either side and
+        // resolve the canonical note from the live vault index (allNotes).
+        const paths = new Set<string>();
+        for (const [path, label] of entries ?? []) {
+          const pathLower = String(path ?? '').toLowerCase();
+          const labelLower = String(label ?? '').toLowerCase();
+          const basename = pathLower.replace(/\\/g, '/').split('/').pop()?.replace(/\.md$/i, '') ?? '';
+          if (!pathLower) continue;
+          if (labelLower === wanted || pathLower === wanted || basename === wanted) paths.add(path);
+        }
+        for (const path of paths) {
+          const pathLower = path.toLowerCase();
+          const found = notes.find((n) =>
+            n.path.toLowerCase() === pathLower ||
+            n.relativePath.toLowerCase() === pathLower ||
+            n.title.toLowerCase() === pathLower
+          );
+          if (found) {
+            matched = found;
+            break;
+          }
+        }
       } catch { /* Title/path navigation still works while indexing is unavailable. */ }
     }
 
@@ -1703,6 +1757,139 @@ export default function App() {
 
   useEffect(()=>{sharedStudy.setContext(settings.vaultPath,activeNote?.relativePath??null,selectedFolder);},[settings.vaultPath,activeNote?.relativePath,selectedFolder]);
   useEffect(()=>{const refresh=()=>{void handleAgentVaultChanged();};window.addEventListener('agent-vault-changed',refresh);return()=>window.removeEventListener('agent-vault-changed',refresh);},[settings.vaultPath]);
+
+  // Full-app agent controller bridge: navigation, note open/close, panels and
+  // modals are scriptable by the agent's ui_* tools. The live ref always points
+  // at the latest render's handlers/state.
+  const appBridgeLiveRef = useRef<Record<string, any>>({});
+  appBridgeLiveRef.current = {
+    layout,
+    activeNote,
+    notes,
+    note: activeNote,
+    selectedFolder,
+    sidebarCollapsed,
+    showAICoPilot,
+    isIngestionHidden,
+    isSettingsOpen,
+    isIngestModalOpen,
+    settingsInitialSection,
+    setLayout,
+    setActiveNote,
+    setScrollRequest,
+    setSidebarCollapsed,
+    setShowAICoPilot,
+    setIngestionHidden,
+    navigateWorkspace,
+    handleSelectNote,
+    handleNewNote,
+    handleNewFolder,
+    openSettings,
+    setIsSettingsOpen,
+    setIsIngestModalOpen,
+    setGraphModeRequest,
+  };
+  useEffect(() => appController.registerAppBridge({
+    navigate: async (page, options) => {
+      const live = appBridgeLiveRef.current;
+      if (page === 'settings') {
+        const tab = options?.settingsTab;
+        const valid: SectionId[] = ['general', 'ai', 'appearance', 'editor', 'linking', 'system'];
+        live.openSettings(valid.includes(tab as SectionId) ? tab as SectionId : 'general');
+        return;
+      }
+      if (page === 'notes') live.setLayout('editor');
+      else if (page === 'graph') live.setLayout('graph');
+      else if (page === 'graph3d') { live.setLayout('graph'); live.setGraphModeRequest({ mode: '3d', ts: Date.now() }); }
+      else if (page === 'split') live.setLayout('split');
+      else if (page === 'notebook') live.setLayout('notebook');
+      else if (page === 'topics') live.setLayout('topics');
+    },
+    openNote: async (ref) => {
+      const live = appBridgeLiveRef.current;
+      const wanted = [ref.path, ref.relativePath, ref.title, ref.note]
+        .filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
+        .map((value) => value.trim().toLowerCase());
+      if (!wanted.length) throw new Error('A note title or path is required.');
+      const list = live.notes as NoteFile[];
+      const find = (matcher: (note: NoteFile) => boolean) => list.find(matcher);
+      const normalize = (value: string) => value.replace(/\\/g, '/').replace(/\.md$/i, '').toLowerCase();
+      let note: NoteFile | undefined;
+      for (const needle of wanted) {
+        note = find((candidate) =>
+          candidate.path.toLowerCase() === needle ||
+          candidate.relativePath.toLowerCase() === needle ||
+          candidate.title.toLowerCase() === needle ||
+          candidate.title.toLowerCase() === needle.replace(/\.md$/i, '') ||
+          normalize(candidate.relativePath) === normalize(needle)
+        );
+        if (note) break;
+      }
+      if (!note) throw new Error(`Note "${ref.title ?? ref.path ?? ref.relativePath ?? ref.note}" was not found.`);
+      live.handleSelectNote(note);
+      return { note: { path: note.path, title: note.title } };
+    },
+    closeNote: async () => {
+      const live = appBridgeLiveRef.current;
+      live.setActiveNote(null);
+      live.setScrollRequest(null);
+    },
+    setSidebarOpen: async (open) => {
+      const live = appBridgeLiveRef.current;
+      live.setSidebarCollapsed(!open);
+    },
+    setPanel: async (panel, open) => {
+      const live = appBridgeLiveRef.current;
+      if (panel === 'sidebar') live.setSidebarCollapsed(!open);
+      else if (panel === 'aiAssistant') live.setShowAICoPilot(open);
+      else if (panel === 'ingestionLogs') live.setIngestionHidden(!open);
+      else throw new Error(`Panel "${panel}" is handled by another surface.`);
+    },
+    openModal: async (modal, payload = {}) => {
+      const live = appBridgeLiveRef.current;
+      if (modal === 'ingest') live.setIsIngestModalOpen(true);
+      else if (modal === 'settings') {
+        const tab = String(payload.section ?? payload.tab ?? payload.settingsTab ?? 'general');
+        const valid: SectionId[] = ['general', 'ai', 'appearance', 'editor', 'linking', 'system'];
+        live.openSettings(valid.includes(tab as SectionId) ? tab as SectionId : 'general');
+      } else if (modal === 'new_note') {
+        await live.handleNewNote(typeof payload.folder === 'string' ? payload.folder : live.selectedFolder);
+      } else if (modal === 'new_folder') {
+        await live.handleNewFolder();
+      } else if (modal === 'new_notebook') {
+        live.setLayout('notebook');
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 80));
+        return appController.executeTool('ui_notebook_action', { action: 'create', ...payload });
+      } else {
+        throw new Error(`Modal "${modal}" is handled by the editor.`);
+      }
+    },
+    closeModal: async (modal) => {
+      const live = appBridgeLiveRef.current;
+      if (!modal || modal === 'settings') live.setIsSettingsOpen(false);
+      if (!modal || modal === 'ingest') live.setIsIngestModalOpen(false);
+    },
+    getState: () => {
+      const live = appBridgeLiveRef.current;
+      const active = live.activeNote as NoteFile | null;
+      const openModals: string[] = [];
+      if (live.isSettingsOpen) openModals.push('settings');
+      if (live.isIngestModalOpen) openModals.push('ingest');
+      return {
+        layout: live.layout,
+        activeLayout: live.layout,
+        activeNote: active ? { path: active.path, title: active.title, relativePath: active.relativePath } : null,
+        openModals,
+        panels: {
+          sidebar: !live.sidebarCollapsed,
+          aiAssistant: live.showAICoPilot && live.layout !== 'notebook',
+          ingestionLogs: !live.isIngestionHidden,
+        },
+        activeSettingsTab: live.isSettingsOpen ? live.settingsInitialSection : null,
+      };
+    },
+  }), []);
+
   return (
     <DocumentImports folders={folders} vaultPath={settings.vaultPath} key={settings.vaultPath} request={documentReviewRequest?.vault === settings.vaultPath ? documentReviewRequest : null} onPublished={() => { void handleAgentVaultChanged(); }} onRequestHandled={() => setDocumentReviewRequest(null)}>
     <RuntimeActivity>
@@ -1714,7 +1901,7 @@ export default function App() {
           className={`prism-bg-environment prism-bg-${settings.appearance.backgroundEnvironment === 'solar-system' ? 'solar' : settings.appearance.backgroundEnvironment}`}
         />
       )}
-    <TraceProvider notes={notes} activeNote={activeNote} onAutoOpen={(target) => navigateWorkspace(target)}>
+    <TraceProvider notes={notes} activeNote={activeNote} layout={layout} onAutoOpen={(target) => navigateWorkspace(target)}>
     <div className="liquid-gloss-app flex flex-col h-screen w-screen bg-base text-slate-100 font-sans overflow-hidden">
       {/* The live app shell mounts behind the splash as soon as boot completes
           (or the reveal starts), while <SplashScreen /> stays overlaid on top.
@@ -1794,6 +1981,8 @@ export default function App() {
             appIcon={settings.appearance.appIcon}
             themeMode={settings.appearance.themeMode}
             themeStyle={settings.appearance.themeStyle}
+            searchRequest={sidebarSearchRequest}
+            onShowTagInGraph={showTopicInGraph}
           />
           </MaterialSurface>
         </div>
@@ -1846,7 +2035,11 @@ export default function App() {
             <GraphViewContainer
               key={`${settings.appearance.themeStyle}|${settings.appearance.themeMode}`}
               graphData={graphData} notes={notes} folders={folders} onSelectFolder={revealFolder}
-              onSelectTopic={() => setSelectedFolder('')}
+              onSelectTopic={handleGraphSelectTopic}
+              onViewTopicView={showTopicView}
+              onSearchTag={searchTopicInSidebar}
+              focusTopic={graphTopicFocus}
+              modeRequest={graphModeRequest}
               activeNote={graphActiveNote}
               onSelectNoteByTitle={handleWikiLinkClick}
               onClose={paneControls.split ? paneControls.close : undefined}
@@ -1866,14 +2059,14 @@ export default function App() {
           {(notebookVisited || layout === 'notebook') && (
             <div className="flex-1 min-w-0 h-full" style={{ display: layout === 'notebook' ? undefined : 'none' }}>
               <ErrorBoundary fallbackTitle="Notebook encountered an error">
-                <StudyWorkspace config={settings.omniRoute} modelPicker={chatModelPicker} onVaultChanged={handleAgentVaultChanged} unsavedPaths={studyUnsavedPaths} key={settings.vaultPath} vaultPath={settings.vaultPath}
+                <StudyWorkspace config={settings.omniRoute} modelPicker={chatModelPicker} onVaultChanged={handleAgentVaultChanged} onConfigChange={handleProviderConfigChange} unsavedPaths={studyUnsavedPaths} key={settings.vaultPath} vaultPath={settings.vaultPath}
                   onImport={() => setIsIngestModalOpen(true)} onOpenSettings={() => openSettings('ai')}
                   onOpenNote={path => { const found = notes.find(n => n.relativePath === path); if (found) handleSelectNote(found); }} />
               </ErrorBoundary>
             </div>
           )}
           {/* Vault-wide @topic groups Pane */}
-          {layout === 'topics' && <TopicsView onWikiLinkClick={handleWikiLinkClick} />}
+          {layout === 'topics' && <TopicsView onWikiLinkClick={handleWikiLinkClick} onViewInGraph={showTopicInGraph} onVaultChanged={() => { void fetchNotes(); void loadGraph(); }} focusTag={topicsFocusTag} />}
 
         </div>
       </div>
@@ -1888,7 +2081,7 @@ export default function App() {
             onResizeStart={() => { setPanelDragging(true); setPanelAnimating(false); }} onResizeEnd={(w, changed) => finishPanelResize('ai', w, changed)} className="sidebar-resizer-left" />}
           <div className="ai-panel-clip">
           <MaterialSurface className="h-full ai-panel sidebar-content">
-          <AssistantWorkspace expanded={expandedAI} autoExpanded={windowWidth < 1000} onExpand={toggleAIExpansion} onCollapse={closeAI} config={settings.omniRoute} modelPicker={chatModelPicker} onVaultChanged={handleAgentVaultChanged} key={settings.vaultPath} vaultPath={settings.vaultPath} openRequest={copilotOpenRequest}
+          <AssistantWorkspace expanded={expandedAI} autoExpanded={windowWidth < 1000} onExpand={toggleAIExpansion} onCollapse={closeAI} config={settings.omniRoute} onConfigChange={handleProviderConfigChange} modelPicker={chatModelPicker} onVaultChanged={handleAgentVaultChanged} key={settings.vaultPath} vaultPath={settings.vaultPath} openRequest={copilotOpenRequest}
             onConsumed={() => setCopilotOpenRequest(null)}
             onOpenSettings={() => openSettings('ai')}
             onViewTraceInGraph={() => {
@@ -1985,6 +2178,7 @@ export default function App() {
       )}
 
       <UpdateBanner />
+      <AgentHud />
 
       {embeddingError && (
         <div className="fixed right-4 top-12 z-[90] flex max-w-[min(420px,calc(100vw-2rem))] items-start gap-3 border border-amber-400/30 bg-slate-950/95 px-4 py-3 text-xs text-slate-300 shadow-2xl backdrop-blur-md">

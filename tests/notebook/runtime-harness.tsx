@@ -20,7 +20,7 @@ if(query.has('noapproval')) approvals=[];
 if(query.has('multiple')) approvals.push({...approvals[0],id:'approval-2'});
 if(query.has('states')) jobs.push(...['queued','waiting_for_approval','failed','cancelled'].map((state,i)=>({id:`job-${i+2}`,kind:'INDEX',state,priority:10,progress:0,error:state==='failed'?'Unable to process '+ 'long-path/'.repeat(35):null})));
 let pending=[{id:'edit-1',tool:'edit_note',vaultId:'vault-1',notePath:'/vault/'+ 'long-folder/'.repeat(12)+'note.md',preview:'- Original paragraph\n+ Revised paragraph with source citation',createdAt:0,input:{noteId:'note-1',operations:[{op:'append',text:'Revised'}]}}];
-if(query.has('rounds')) pending=[];
+if(query.has('rounds')||query.has('manyoperations')) pending=[];
 let operations=JSON.parse(localStorage.getItem('fixture-operations') || '[]');
 if(query.has('manyoperations')) operations=Array.from({length:10},(_,i)=>({id:`op-${i}`,tool:'edit_note',notePath:'/vault/'+ 'long-folder/'.repeat(12)+'note.md',state:i===0?'recovery_required':'applied',undoAvailable:i!==0,error:i===0?'Index failed; recovery data retained':null}));
 let chats=JSON.parse(localStorage.getItem('fixture-chats') || '[]');
@@ -42,7 +42,6 @@ Object.defineProperty(window,'__TAURI_INTERNALS__',{value:{transformCallback:(ca
  if(command==='plugin:event|listen'){const {event,handler}=args as any;(eventHandlers[event]??=new Set()).add(handler);return handler;}
  if(command==='plugin:event|unlisten'){const {event,eventId}=args as any;eventHandlers[event]?.delete(eventId);return;}
  if(command==='research_start'){
-  if(args.depth==='deep')throw new Error('NOT_AVAILABLE: Deep research requires the local research service.');
   researchSession={sessionId:'ses1',jobId:'job1',query:args.query,depth:args.depth,includeWeb:args.includeWeb,useSources:args.useSources,collectionId:args.collectionId??null,status:'running',phase:'planning',progress:0,candidates:[],addedKeys:[],error:null,created:1};
   return {jobId:'job1',sessionId:'ses1'};
  }
