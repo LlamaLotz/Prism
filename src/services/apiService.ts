@@ -3,7 +3,10 @@ import { invoke } from '@tauri-apps/api/core';
 import { OmniRouteConfig } from '../types';
 import { getSystemMessages, MAX_NOTE_CONTEXT_CHARS } from './systemMessages';
 import { traceRuntime } from './traceRuntime';
+import { completionText, stripReasoningTags } from './modelText';
 import type { RetrievalPlan } from './knowledge';
+
+export { stripReasoningTags };
 function truncateForPrompt(content: string): string {
   return content.length <= MAX_NOTE_CONTEXT_CHARS ? content : `${content.slice(0, MAX_NOTE_CONTEXT_CHARS)}\n...[note truncated]`;
 }
@@ -11,10 +14,26 @@ function truncateForPrompt(content: string): string {
 export type ModelProgress = { requestId: string; vaultPath: string; sessionId: string };
 
 async function executeModel(request: { providerId?:string; task: string; messages: Array<{ role: string; content: string }>; requestId?:string; vaultPath?:string; sessionId?:string }): Promise<string> {
-  try { return await invoke<string>('execute_model', { request }); }
-  catch (error) {
+  try {
+    const result = await invoke<unknown>('execute_model', { request });
+    // Native tool-call responses can arrive as structured objects; preserve
+    // them as a JSON envelope that the agent runner understands.
+    if (result && typeof result === 'object') {
+      const record = result as { content?: unknown; toolCalls?: unknown; tool_calls?: unknown };
+      if (record.toolCalls !== undefined || record.tool_calls !== undefined) {
+        return JSON.stringify({
+          content: typeof record.content === 'string' ? stripReasoningTags(record.content) : '',
+          toolCalls: record.toolCalls ?? record.tool_calls,
+        });
+      }
+      return completionText(result);
+    }
+    return stripReasoningTags(String(result ?? ''));
+  } catch (error) {
     if (String(error).includes('SERVICE_UNAVAILABLE:') && await requestServiceRecovery(request.task)) {
-      return invoke<string>('execute_model', { request });
+      const retried = await invoke<unknown>('execute_model', { request });
+      if (retried && typeof retried === 'object') return completionText(retried);
+      return stripReasoningTags(String(retried ?? ''));
     }
     throw error;
   }
@@ -27,7 +46,7 @@ export async function sendChatMessage(
   progress?: ModelProgress,
 ): Promise<string> {
   const result = await executeModel({ task, messages, providerId, ...progress });
-  return result.replace(/<thought>[\s\S]*?<\/thought>\s*/gi, '').trim();
+  return stripReasoningTags(result).trim();
 }
 
 export async function sendChatMessageWithRetrieval(
@@ -75,7 +94,7 @@ export async function sendChatMessageWithRetrieval(
   }
   onPhase?.('Generating…');
   const result = await executeModel({ task, messages: injected, providerId, ...progress });
-  return { text: result.replace(/<thought>[\s\S]*?<\/thought>\s*/gi, '').trim(), retrieval };
+  return { text: stripReasoningTags(result).trim(), retrieval };
 }
 
 /**

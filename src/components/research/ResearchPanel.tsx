@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import type { Collection } from '../../services/study';
-import { knowledge, type CloudApproval } from '../../services/knowledge';
+import { claimInlineApproval, knowledge, releaseInlineApproval, type CloudApproval } from '../../services/knowledge';
 import { researchRuntime, type ResearchPreview } from '../../services/researchRuntime';
+import { appController } from '../../services/appController';
 import type { ResearchCandidate, ResearchDepth } from '../../types';
 import { CandidateCard } from './CandidateCard';
 import { PrismButton, PrismGlass, PrismInput, PrismProgress, PrismSwitch } from '../glisse';
@@ -78,7 +79,7 @@ export function ResearchPanel({
   const [topic, setTopic] = useState(initialQuery);
   const [includeWeb, setIncludeWeb] = useState(includeWebDefault);
   const [useSources, setUseSources] = useState(useSourcesDefault);
-  const [depth] = useState<ResearchDepth>(initialDepth);
+  const [depth, setDepth] = useState<ResearchDepth>(initialDepth);
   const [running, setRunning] = useState(false);
   const [phase, setPhase] = useState<{ phase: string; progress: number } | null>(null);
   const [candidates, setCandidates] = useState<ResearchCandidate[]>([]);
@@ -90,9 +91,10 @@ export function ResearchPanel({
   const [notesSaved, setNotesSaved] = useState<Set<string>>(() => new Set());
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
-  const [deepUnavailable, setDeepUnavailable] = useState(false);
   const [preview, setPreview] = useState<ResearchPreview | null>(null);
   const [approvals, setApprovals] = useState<CloudApproval[]>([]);
+  const [urlInput, setUrlInput] = useState('');
+  const [addingUrl, setAddingUrl] = useState(false);
   const previewDialog = useRef<HTMLDialogElement>(null);
   const previewClose = useRef<HTMLSpanElement>(null);
   const stopRef = useRef<(() => void) | null>(null);
@@ -117,6 +119,24 @@ export function ResearchPanel({
     }
   }, [collectionId, collections]);
 
+  // The Research panel owns its inline approval card: claim those approval ids
+  // so RuntimeActivity does not open a duplicate global modal.
+  const approvalKey = approvals.map((entry) => entry.id).join('|');
+  useEffect(() => {
+    const ids = approvalKey ? approvalKey.split('|') : [];
+    ids.forEach((id) => claimInlineApproval(id));
+    return () => { ids.forEach((id) => releaseInlineApproval(id)); };
+  }, [approvalKey]);
+
+  // Expose open/close to the app controller while mounted.
+  useEffect(() => {
+    return appController.registerPanel('research', {
+      open: () => { /* Research is already open when this panel is mounted. */ },
+      close: () => onClose?.(),
+      isOpen: () => true,
+    });
+  }, [onClose]);
+
   const mergeCandidates = (rows: ResearchCandidate[]) => {
     if (!rows?.length) return;
     setCandidates((current) => {
@@ -130,13 +150,15 @@ export function ResearchPanel({
     const query = topic.trim();
     if (!query || running) return;
     if (!vaultPath) { setError('Open a vault before starting research.'); return; }
+    if (!includeWeb && !useSources) { setError('Enable web scanning or Use my sources to start research.'); return; }
+    const targetCollection = collectionId || destination || undefined;
+    if (useSources && !targetCollection) { setError('Choose a notebook to use your selected sources.'); return; }
     stopRef.current?.();
     stopRef.current = null;
     const token = ++runToken.current;
     setRunning(true);
     setError('');
     setNotice('');
-    setDeepUnavailable(false);
     setPhase(null);
     setCandidates([]);
     setSelected(new Set());
@@ -146,7 +168,7 @@ export function ResearchPanel({
     try {
       const result = await researchRuntime.start({
         vaultPath,
-        ...(collectionId ? { collectionId } : {}),
+        ...(targetCollection ? { collectionId: targetCollection } : {}),
         query,
         depth,
         includeWeb,
@@ -192,12 +214,9 @@ export function ResearchPanel({
       if (!alive.current || token !== runToken.current) return;
       setRunning(false);
       const message = String((e as { message?: string })?.message ?? e ?? '');
-      if (/NOT_AVAILABLE/i.test(message)) {
-        setDeepUnavailable(true);
-      } else {
-        const detail = errorDetail(e);
-        setError(detail ? `Research could not start. ${detail}` : 'Research could not start.');
-      }
+      const detail = errorDetail(e);
+      setError(detail ? `Research could not start. ${detail}` : 'Research could not start.');
+      void message;
     }
   }
 
@@ -214,7 +233,6 @@ export function ResearchPanel({
     setNotebookSaved({});
     setNotesSaved(new Set());
     setError('');
-    setDeepUnavailable(false);
     setNotice('');
     if (jobId) {
       try { await researchRuntime.cancel(jobId); }
@@ -277,6 +295,29 @@ export function ResearchPanel({
     }
   }
 
+  async function addUrl() {
+    const url = urlInput.trim();
+    const target = collectionId || destination;
+    if (!url) { setError('Enter a URL to add.'); return; }
+    if (!/^https?:\/\//i.test(url)) { setError('Enter a valid http(s) URL.'); return; }
+    if (!target) { setError('Choose a notebook before adding a URL.'); return; }
+    setAddingUrl(true);
+    setError('');
+    setNotice('');
+    try {
+      const collection = await researchRuntime.addUrl(vaultPath, target, url);
+      if (!alive.current) return;
+      setUrlInput('');
+      setNotice(`Added ${url} to “${collection.title}”.`);
+      await onAdded?.(collection);
+      onVaultChanged?.();
+    } catch (e) {
+      if (alive.current) setError(`Could not add URL. ${errorDetail(e)}`.trim());
+    } finally {
+      if (alive.current) setAddingUrl(false);
+    }
+  }
+
   async function openPreview(key: string) {
     setError('');
     try {
@@ -330,6 +371,7 @@ export function ResearchPanel({
   async function resolveApproval(id: string, approved: boolean) {
     try {
       await knowledge.approve(id, approved);
+      releaseInlineApproval(id);
       setApprovals((current) => current.filter((row) => row.id !== id));
     } catch (e) {
       setError(`Approval failed. ${errorDetail(e)}`.trim());
@@ -343,11 +385,31 @@ export function ResearchPanel({
   const canSaveToNotebook = notebookKeys.length > 0 && !!destination && !savingNotebook;
   const canSaveAsNotes = noteKeys.length > 0 && !savingNotes;
   const doneEmpty = !running && !error && phase?.phase === 'done' && candidates.length === 0;
+  const doneEmptyNow = doneEmpty;
   return <section className="research-panel" aria-label="Research">
     <header className="research-panel__head">
       <h3>Research {depth === 'deep' ? '· Deep' : ''}</h3>
       {onClose && <PrismButton type="button" className="research-panel__close" onClick={onClose} aria-label="Close research">Close</PrismButton>}
     </header>
+
+    <div className="research-panel__depth" role="radiogroup" aria-label="Research depth">
+      <button
+        type="button"
+        role="radio"
+        aria-checked={depth === 'discover'}
+        className={`research-depth-option${depth === 'discover' ? ' is-active' : ''}`}
+        disabled={running}
+        onClick={() => setDepth('discover')}
+      >Discover</button>
+      <button
+        type="button"
+        role="radio"
+        aria-checked={depth === 'deep'}
+        className={`research-depth-option${depth === 'deep' ? ' is-active' : ''}`}
+        disabled={running}
+        onClick={() => setDepth('deep')}
+      >Deep Research</button>
+    </div>
 
     <label className="research-panel__field">Topic
       <PrismInput
@@ -370,6 +432,21 @@ export function ResearchPanel({
         : <PrismButton type="button" onClick={() => void start()} disabled={!topic.trim() || !vaultPath}>Start research</PrismButton>}
     </div>
 
+    <div className="research-panel__url">
+      <label className="research-panel__field">Add a source URL
+        <PrismInput
+          aria-label="Source URL"
+          value={urlInput}
+          disabled={addingUrl || running}
+          onValueChange={setUrlInput}
+          placeholder="https://example.com/article"
+        />
+      </label>
+      <PrismButton type="button" onClick={() => void addUrl()} disabled={addingUrl || !urlInput.trim() || !(collectionId || destination)}>
+        {addingUrl ? 'Adding URL…' : 'Add URL'}
+      </PrismButton>
+    </div>
+
     {(phase || running) && <div className="research-progress" role="status">
       <span>{phase ? phaseLabel(phase.phase) : 'Starting research…'}</span>
       {phase && <PrismProgress value={progress} max={100} aria-label="Research progress" />}
@@ -385,8 +462,7 @@ export function ResearchPanel({
         </div>
       </PrismGlass>
     </div>}
-    {deepUnavailable && <p className="research-notice" role="status">Deep Research is coming in a later update. Use Discover for now.</p>}
-    {doneEmpty && <p className="research-notice" role="status">No new sources were found for this topic. Try a broader question.</p>}
+    {doneEmptyNow && <p className="research-notice" role="status">No new sources were found for this topic. Try a broader question.</p>}
     {error && <p className="research-error" role="alert">{error}</p>}
 
     {candidates.length > 0 && <ul className="research-candidates" aria-label="Research candidates">

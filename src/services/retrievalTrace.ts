@@ -131,11 +131,6 @@ export function buildMockTrace({
     const parent = note.path.split('/').slice(-2, -1)[0] || 'Vault';
     note.title = `${note.title} · ${parent}`;
   }
-  const queryId = `query:${traceId}`;
-  // Contract: queryAnchor is the active note path or the synthetic query node
-  // id — never an arbitrary candidate. With no active note the query node owns
-  // the anchor.
-  const anchorPath = activeNote?.path ?? queryId;
   const selected = nodes.slice(0, Math.min(4, nodes.length));
   const selectedIds = selected.map((note) => note.path);
   const pending = nodes[Math.min(5, nodes.length - 1)] ?? nodes[0];
@@ -143,12 +138,17 @@ export function buildMockTrace({
   const lexical = nodes.slice(0, 5);
   const semantic = nodes.slice(0, 7);
   const graph = nodes.slice(6, 10);
-
-  const queryNode: RetrievalTraceNode = {
-    id: queryId,
-    kind: 'query',
-    title: query.length > 52 ? `${query.slice(0, 49)}…` : query,
-  };
+  // Contract: queryAnchor MUST be an existing real note path (active note or
+  // top seed). Never emit a synthetic query:<traceId> node when real graph
+  // nodes exist.
+  const anchorEntry = activeNote?.path
+    ? { path: activeNote.path, title: activeNote.title }
+    : selected[0] ?? nodes[0] ?? null;
+  const anchorPath = anchorEntry?.path ?? null;
+  const anchorId = anchorEntry?.path ?? selectedIds[0] ?? nodes[0]?.path ?? '';
+  const anchorNodes: RetrievalTraceNode[] = anchorEntry
+    ? [noteNode(anchorEntry.path, anchorEntry.title, 'selected', 0.96)]
+    : [];
 
   const asNodes = (
     entries: { path: string; title: string }[],
@@ -165,7 +165,9 @@ export function buildMockTrace({
     );
 
   const baseEdges = (kind: RetrievalTraceEdgeKind, entries: { path: string }[]): RetrievalTraceEdge[] =>
-    entries.map((note) => edge(queryId, note.path, kind));
+    anchorId
+      ? entries.filter((note) => note.path !== anchorId).map((note) => edge(anchorId, note.path, kind))
+      : [];
 
   const rankNodes = nodes.map((note, index) => {
     const isSelected = selectedIds.includes(note.path);
@@ -203,7 +205,7 @@ export function buildMockTrace({
       atMs: 0,
       level: 'note',
       queryAnchor: anchorPath,
-      nodes: [queryNode],
+      nodes: anchorNodes,
       edges: [],
       counts: {},
       summary: 'Reading the request',
@@ -272,7 +274,9 @@ export function buildMockTrace({
       edges: [
         ...baseEdges('semantic', semantic),
         ...graphEdges,
-        ...pruned.map((note) => edge(queryId, note.path, 'semantic', 0.12)),
+        ...pruned
+          .filter((note) => note.path !== anchorId)
+          .map((note) => edge(anchorId, note.path, 'semantic', 0.12)),
       ],
       counts: { lexical: 42, semantic: 18, graph: 7, pruned: 31 },
       summary: phaseLabel('rank'),

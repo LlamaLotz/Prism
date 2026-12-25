@@ -47,7 +47,15 @@ export interface ApiProvider {
    * Settings UI renders a matching input that fills it in live.
    */
   extraFields?: ProviderExtraField[];
+  /** Supported sign-in paths, in the order the onboarding UI offers them. */
+  authModes: ProviderAuthMode[];
+  /** Where the user creates an API key or signs in. */
+  consoleUrl: string;
+  /** Curated starting models shown in onboarding and refresh dropdowns. */
+  suggestedModels: string[];
 }
+
+export type ProviderAuthMode = 'oauth' | 'apiKey' | 'none';
 
 export interface ProviderExtraField {
   /** Placeholder token in baseUrl, e.g. "account_id" → "{account_id}". */
@@ -57,7 +65,43 @@ export interface ProviderExtraField {
   hint?: string;
 }
 
-export const API_PROVIDERS: ApiProvider[] = [
+type ApiProviderSeed = Omit<ApiProvider, 'authModes' | 'consoleUrl' | 'suggestedModels'> & {
+  authModes?: ProviderAuthMode[];
+  consoleUrl?: string;
+  suggestedModels?: string[];
+};
+
+const CONSOLE_URLS: Record<string, string> = {
+  agentrouter: 'https://agentrouter.ai/',
+  anthropic: 'https://console.anthropic.com/settings/keys',
+  bazaarlink: 'https://bazaarlink.ai/',
+  cerebras: 'https://cloud.cerebras.ai/',
+  cloudflare: 'https://dash.cloudflare.com/',
+  cohere: 'https://dashboard.cohere.com/api-keys',
+  deepseek: 'https://platform.deepseek.com/api_keys',
+  fireworks: 'https://app.fireworks.ai/settings/users/api-keys',
+  google: 'https://aistudio.google.com/app/apikey',
+  groq: 'https://console.groq.com/keys',
+  huggingface: 'https://huggingface.co/settings/tokens',
+  lmstudio: 'https://lmstudio.ai/',
+  meta: 'https://llama.com/',
+  minimax: 'https://platform.minimax.io/',
+  mistral: 'https://console.mistral.ai/api-keys',
+  nvidia: 'https://build.nvidia.com/',
+  ollama: 'https://ollama.com/',
+  omniroute: 'https://github.com/diegosouzapw/OmniRoute',
+  openai: 'https://platform.openai.com/api-keys',
+  openrouter: 'https://openrouter.ai/keys',
+  perplexity: 'https://www.perplexity.ai/settings/api',
+  pollinations: 'https://pollinations.ai/',
+  qwen: 'https://bailian.console.alibabacloud.com/',
+  scaleway: 'https://console.scaleway.com/',
+  siliconflow: 'https://cloud.siliconflow.cn/',
+  together: 'https://api.together.ai/settings/api-keys',
+  xai: 'https://console.x.ai/',
+};
+
+const PROVIDER_SEEDS: ApiProviderSeed[] = [
   {
     id: 'agentrouter',
     name: 'AgentRouter',
@@ -76,8 +120,9 @@ export const API_PROVIDERS: ApiProvider[] = [
     keyPrefixes: ['sk-ant-'],
     keyPlaceholder: 'sk-ant-...',
     needsKey: true,
-    defaultModel: 'claude-3-5-sonnet-20241022',
+    defaultModel: 'claude-sonnet-4-5',
     note: 'Paid API. Keys from console.anthropic.com.',
+    suggestedModels: ['claude-sonnet-4-5', 'claude-opus-4-1', 'claude-haiku-4-5'],
   },
   {
     id: 'bazaarlink',
@@ -159,10 +204,12 @@ export const API_PROVIDERS: ApiProvider[] = [
     keyPrefixes: ['AIza', 'AQ.'],
     keyPlaceholder: 'AIza... or AQ...',
     needsKey: true,
-    defaultModel: 'gemini-3.8-flash',
+    defaultModel: 'gemini-2.5-flash',
+    authModes: ['oauth', 'apiKey'],
     // Native Gemini SDK path (see apiService.ts) — always uses Google's
     // endpoint, so the base URL is fixed like the other direct providers.
-    note: 'Google Gemini via OpenAI-compatible endpoint. Free tier: ~1,500 req/day. Keys from aistudio.google.com.',
+    note: 'Google Gemini via OpenAI-compatible endpoint. Free tier: ~1,500 req/day. Sign in with Google or create a key at aistudio.google.com.',
+    suggestedModels: ['gemma-4-31b-it', 'gemini-2.5-flash', 'gemini-2.5-pro'],
   },
   {
     id: 'groq',
@@ -269,8 +316,9 @@ export const API_PROVIDERS: ApiProvider[] = [
     keyPrefixes: ['sk-'],
     keyPlaceholder: 'sk-...',
     needsKey: true,
-    defaultModel: 'gpt-4o',
+    defaultModel: 'gpt-5.4',
     note: 'Paid API. Keys from platform.openai.com/api-keys.',
+    suggestedModels: ['gpt-5.4', 'gpt-5.4-mini', 'gpt-4.1', 'o4-mini'],
   },
   {
     id: 'openrouter',
@@ -280,8 +328,16 @@ export const API_PROVIDERS: ApiProvider[] = [
     keyPrefixes: ['sk-or-', 'sk-'],
     keyPlaceholder: 'sk-or-...',
     needsKey: true,
-    defaultModel: 'openai/gpt-4o',
-    note: 'Multi-model aggregator. Free models at $0/token with the :free suffix (20 RPM / 200 RPD). Keys from openrouter.ai/keys.',
+    defaultModel: 'openai/gpt-5.4',
+    authModes: ['oauth', 'apiKey'],
+    note: 'Multi-model aggregator. Sign in with OpenRouter to unlock OpenAI, Claude, Gemini, Gemma 4 31B and DeepSeek in one login; free models use the :free suffix (20 RPM / 200 RPD).',
+    suggestedModels: [
+      'openai/gpt-5.4',
+      'anthropic/claude-sonnet-4-5',
+      'google/gemini-2.5-flash',
+      'google/gemma-4-31b-it',
+      'deepseek/deepseek-chat',
+    ],
   },
   {
     id: 'perplexity',
@@ -361,6 +417,20 @@ export const API_PROVIDERS: ApiProvider[] = [
     note: 'Paid API. Keys from console.x.ai.',
   },
 ];
+
+export const API_PROVIDERS: ApiProvider[] = PROVIDER_SEEDS.map((seed) => {
+  const authModes: ProviderAuthMode[] = seed.authModes?.length
+    ? seed.authModes
+    : seed.needsKey
+      ? ['apiKey']
+      : ['none'];
+  return {
+    ...seed,
+    authModes,
+    consoleUrl: seed.consoleUrl ?? CONSOLE_URLS[seed.id] ?? '',
+    suggestedModels: seed.suggestedModels?.length ? seed.suggestedModels : [seed.defaultModel],
+  };
+});
 
 /**
  * Looks up a provider by id. Returns null when the id is empty (the settings

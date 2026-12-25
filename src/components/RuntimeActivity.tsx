@@ -1,7 +1,15 @@
-import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { Activity, X } from 'lucide-react';
-import { knowledge, type CloudApproval, type KnowledgeJob } from '../services/knowledge';
+import {
+  getInlineApprovalVersion,
+  isInlineApproval,
+  knowledge,
+  subscribeInlineApprovals,
+  type CloudApproval,
+  type KnowledgeJob,
+} from '../services/knowledge';
+import { appController } from '../services/appController';
 import './runtime.css';
 import { useDocumentImports } from './DocumentImports';
 import { PrismButton } from './glisse';
@@ -14,6 +22,7 @@ export function JobsButton() {
   </PrismButton>;
 }
 const taskLabel = (value: string) => ({ EMBED: 'Embeddings', INDEX: 'Indexing', CHAT: 'Chat', EXTRACT: 'Extraction', NOTEBOOK: 'Notebook' }[value.toUpperCase()] ?? value.replaceAll('_', ' ').toLowerCase());
+const approvalKey = (approval: CloudApproval) => `${approval.destination}\u0000${approval.task}`;
 
 /** The controller stays mounted even when navigation collapses. */
 export function RuntimeActivity({ children }: { children?: ReactNode }) {
@@ -29,8 +38,13 @@ export function RuntimeActivity({ children }: { children?: ReactNode }) {
   const trigger = useRef<HTMLButtonElement | null>(null);
   const panel = useRef<HTMLElement>(null);
   const dialog = useRef<HTMLDialogElement>(null);
-  const deny = useRef<HTMLSpanElement>(null);
-  const approval = approvals[0];
+  const busyRef = useRef(false);
+  const sessionAllowedRef = useRef<Set<string>>(new Set());
+  // Subscribe to inline-approval ownership so a ResearchPanel's inline card
+  // suppresses the duplicate global modal immediately.
+  useSyncExternalStore(subscribeInlineApprovals, getInlineApprovalVersion, getInlineApprovalVersion);
+  const visibleApprovals = approvals.filter((entry) => !isInlineApproval(entry.id));
+  const approval = visibleApprovals[0];
   const active = jobs.filter(j => ['queued', 'running', 'waiting_for_approval'].includes(j.state));
   useEffect(() => {
     let alive = true;
@@ -53,18 +67,35 @@ export function RuntimeActivity({ children }: { children?: ReactNode }) {
     return () => { window.removeEventListener('resize', place); document.removeEventListener('pointerdown', outside); };
   }, [open]);
   useEffect(() => {
-    if (!approval) return;
-    const previous = document.activeElement as HTMLElement | null;
-    dialog.current?.showModal(); deny.current?.querySelector<HTMLButtonElement>('button')?.focus(); setApprovalError('');
-    return () => { dialog.current?.close(); previous?.focus(); };
-  }, [approval?.id]);
-  const resolve = async (approved: boolean) => {
-    if (!approval || busy) return;
+    // Jobs panel is scriptable by the agent controller.
+    return appController.registerPanel('jobs', { open: () => setOpen(true), close: () => setOpen(false), isOpen: () => open });
+  }, [open]);
+  async function resolve(approved: boolean, rememberForSession = false) {
+    if (!approval || busyRef.current) return;
+    busyRef.current = true;
     setBusy(true); setApprovalError('');
-    try { await knowledge.approve(approval.id, approved); setApprovals(a => a.filter(x => x.id !== approval.id)); }
-    catch (e) { setApprovalError(String(e)); }
-    finally { setBusy(false); }
-  };
+    try {
+      await knowledge.approve(approval.id, approved);
+      if (approved && rememberForSession) sessionAllowedRef.current.add(approvalKey(approval));
+      setApprovals(current => current.filter(entry => entry.id !== approval.id));
+    } catch (e) { setApprovalError(String(e)); }
+    finally { busyRef.current = false; setBusy(false); }
+  }
+  useEffect(() => {
+    if (!approval) return;
+    if (sessionAllowedRef.current.has(approvalKey(approval))) {
+      void resolve(true);
+      return;
+    }
+    const previous = document.activeElement as HTMLElement | null;
+    dialog.current?.showModal();
+    // Do not preselect Deny (an accidental Enter must not reject); focus the
+    // dialog container itself so the user makes an explicit choice.
+    dialog.current?.focus();
+    setApprovalError('');
+    return () => { dialog.current?.close(); previous?.focus(); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [approval?.id]);
   return <ActivityContext.Provider value={{ count: active.length, open, toggle: button => { trigger.current = button; setOpen(value => !value); } }}>
     {children}
     {open && <aside id="runtime-jobs" ref={panel} tabIndex={-1} aria-label="Background jobs" className="runtime-panel runtime-surface" style={{ ...position, maxHeight: `min(560px, calc(100dvh - ${position.top + 12}px))` }} onKeyDown={e => { if (e.key === 'Escape') { e.stopPropagation(); close(); } }}>
@@ -79,17 +110,23 @@ export function RuntimeActivity({ children }: { children?: ReactNode }) {
       </article>)}
       {(error || loadError) && <p role="alert" className="runtime-error">{error || loadError}</p>}
     </aside>}
-    {approval && <dialog ref={dialog} aria-modal="true" aria-labelledby="cloud-title" aria-describedby="cloud-scope" className="runtime-dialog runtime-surface" onKeyDown={e => {
+    {approval && <dialog ref={dialog} tabIndex={-1} aria-modal="true" aria-labelledby="cloud-title" aria-describedby="cloud-scope" className="runtime-dialog runtime-surface" onKeyDown={e => {
       if (e.key !== 'Tab') return;
       const buttons = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'));
+      if (!buttons.length) return;
       const first = buttons[0], last = buttons[buttons.length - 1];
-      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last?.focus(); }
+      if (e.shiftKey && (document.activeElement === first || document.activeElement === dialog.current)) { e.preventDefault(); last?.focus(); }
       else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first?.focus(); }
+      else if (!e.shiftKey && document.activeElement === dialog.current) { e.preventDefault(); first?.focus(); }
     }} onCancel={e => { e.preventDefault(); void resolve(false); }}>
       <h2 id="cloud-title">Allow external processing?</h2>
       <dl className="runtime-details"><dt>Destination</dt><dd>{approval.destination}</dd><dt>Task</dt><dd>{taskLabel(approval.task)}</dd><dt>Content scope</dt><dd id="cloud-scope">{approval.scope}</dd></dl>
       <p>This approval applies only to this request. Your configured provider may process its content outside this device.</p>
-      <div className="runtime-actions"><span ref={deny}><PrismButton className="runtime-button" disabled={busy} onClick={() => void resolve(false)}>Deny</PrismButton></span><PrismButton className="runtime-button runtime-primary" disabled={busy} onClick={() => void resolve(true)}>Allow this request</PrismButton></div>
+      <div className="runtime-actions">
+        <PrismButton className="runtime-button" disabled={busy} onClick={() => void resolve(false)}>Deny</PrismButton>
+        <PrismButton className="runtime-button runtime-primary" disabled={busy} onClick={() => void resolve(true)}>Allow this request</PrismButton>
+        <PrismButton className="runtime-button" disabled={busy} onClick={() => void resolve(true, true)}>Allow for this session</PrismButton>
+      </div>
       {approvalError && <p role="alert" className="runtime-error">{approvalError}</p>}
     </dialog>}
   </ActivityContext.Provider>;

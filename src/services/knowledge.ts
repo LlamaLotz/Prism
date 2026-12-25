@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import type { RetrievalTraceEvent } from '../types';
+import type { RelatedNotesInput, RetrievalTraceEvent, SearchKnowledgeMode } from '../types';
 export interface SearchHit { noteId: string; blockId: string | null; path: string; title: string; snippet: string; score: number; lexical: number | null; semantic: number | null }
 export interface SearchPage { items: SearchHit[]; degraded: string | null; nextOffset: number | null }
 export interface KnowledgeJob { id: string; kind: string; state: string; priority: number; progress: number; error: string | null }
@@ -67,8 +67,60 @@ export interface ChatLibraryMessage {
   createdAt: number;
 }
 
+export interface SearchOptions {
+  tag?: string | null;
+  folder?: string | null;
+  mode?: SearchKnowledgeMode;
+  limit?: number;
+}
+
+// Inline approval ownership: when a study/research surface already renders an
+// approval card (e.g. ResearchPanel), RuntimeActivity must not also open its
+// modal dialog for the same approval id.
+const inlineApprovalIds = new Set<string>();
+const inlineApprovalListeners = new Set<() => void>();
+let inlineApprovalVersion = 0;
+function notifyInlineApprovals() {
+  inlineApprovalVersion++;
+  for (const listener of inlineApprovalListeners) listener();
+}
+export function claimInlineApproval(id: string): void {
+  if (!id || inlineApprovalIds.has(id)) return;
+  inlineApprovalIds.add(id);
+  notifyInlineApprovals();
+}
+export function releaseInlineApproval(id: string): void {
+  if (!inlineApprovalIds.delete(id)) return;
+  notifyInlineApprovals();
+}
+export function isInlineApproval(id: string): boolean {
+  return inlineApprovalIds.has(id);
+}
+export function getInlineApprovalVersion(): number {
+  return inlineApprovalVersion;
+}
+export function subscribeInlineApprovals(listener: () => void): () => void {
+  inlineApprovalListeners.add(listener);
+  return () => inlineApprovalListeners.delete(listener);
+}
+
 export const knowledge = {
-  search: (text: string, offset = 0, traceId?: string | null) => invoke<SearchPage>('search_knowledge', { query: { text, mode: 'hybrid', offset, limit: 100, traceId: traceId ?? null } }),
+  search: (text: string, offset = 0, traceId?: string | null, options: SearchOptions = {}) => invoke<SearchPage>('search_knowledge', {
+    query: {
+      text,
+      mode: options.mode ?? 'hybrid',
+      folder: options.folder ?? null,
+      tag: options.tag ?? null,
+      offset,
+      limit: options.limit ?? 100,
+      traceId: traceId ?? null,
+    },
+  }),
+  /** Upgraded `get_related_notes` tool input: { noteId?, query?, topic?, limit? }. */
+  getRelatedNotes: (input: RelatedNotesInput, options: { traceId?: string | null } = {}) =>
+    invoke<AgentToolResponse>('agent_call_tool', {
+      request: { tool: 'get_related_notes', input, webEnabled: true, readOnly: true, traceId: options.traceId ?? null },
+    }),
   jobs: () => invoke<KnowledgeJob[]>('list_knowledge_jobs'),
   cancel: (id: string) => invoke<void>('cancel_knowledge_job', { id }),
   approvals: () => invoke<CloudApproval[]>('list_approvals'),

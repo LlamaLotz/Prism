@@ -3,10 +3,14 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 're
 import { createPortal } from 'react-dom';
 import {
   Folder, FolderOpen, FolderPlus, FolderMinus, Plus, Search, FileText, Trash2, Edit3,
-  RefreshCw, Terminal, Settings, ChevronRight, Play, PanelLeftClose,
-  ArrowUp, ArrowDown, TerminalSquare, Pencil, MoreHorizontal
+  RefreshCw, Terminal, Settings, ChevronRight, ChevronDown, Play, PanelLeftClose,
+  ArrowUp, ArrowDown, TerminalSquare, Pencil, MoreHorizontal, Hash
 } from 'lucide-react';
+import { parseTagSearch, withTagSearch } from '../utils/tagSearch';
+import { linkerService } from '../services/linkerService';
+import { appController } from '../services/appController';
 import { NoteFile, tauriAPI } from '../types';
+import { listen } from '@tauri-apps/api/event';
 import { useIngestion } from '../services/ingestionStore';
 import { knowledge, type SearchPage } from '../services/knowledge';
 import { getAppIcon } from '../services/appIcon';
@@ -53,6 +57,10 @@ interface SidebarProps {
   isIngesting: boolean;
   onOpenSettings: () => void;
   onCollapse: () => void;
+  /** External request to populate the search box (e.g. graph "Search notes"). */
+  searchRequest?: { query: string; ts: number } | null;
+  /** Opens the graph with the Topics layer focused on a tag. */
+  onShowTagInGraph?: (tag: string) => void;
 }
 
 /** A single folder in the sidebar tree. */
@@ -154,9 +162,37 @@ export const Sidebar: React.FC<SidebarProps> = ({
   isIngesting,
   onOpenSettings,
   onCollapse,
+  searchRequest = null,
+  onShowTagInGraph,
 }) => {
   const gloss = useGlisseTheme().active;
   const [search, setSearch] = useState('');
+  const [topicGroups, setTopicGroups] = useState<[string, [string, string][]][]>([]);
+  const [tagsCollapsed, setTagsCollapsed] = useState(false);
+  const parsedSearch = useMemo(() => parseTagSearch(search), [search]);
+  const hasSearch = parsedSearch.text.length > 0 || !!parsedSearch.tag;
+  const activeTag = parsedSearch.tag;
+  useEffect(() => {
+    if (!searchRequest?.ts) return;
+    setSearch(searchRequest.query);
+  }, [searchRequest?.ts]);
+  useEffect(() => {
+    appController.updateState({ search });
+  }, [search]);
+  useEffect(() => () => { appController.updateState({ search: '' }); }, []);
+  useEffect(() => {
+    if (!vaultPath) { setTopicGroups([]); return; }
+    let alive = true;
+    let unlisten: (() => void) | undefined;
+    const load = () => {
+      linkerService.getTopicGroups()
+        .then((groups) => { if (alive) setTopicGroups(Array.isArray(groups) ? groups : []); })
+        .catch(() => { if (alive) setTopicGroups([]); });
+    };
+    load();
+    listen('vault-changed', load).then((fn) => { if (alive) unlisten = fn; }).catch(() => {});
+    return () => { alive = false; unlisten?.(); };
+  }, [vaultPath]);
   const { isMinimized, setMinimized, isHidden, setHidden, progress } = useIngestion();
 
   // Live status line beside the logo ({date}/{time} tokens). Only ticks when
@@ -254,33 +290,39 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const searchRevision = useRef(0);
   const searchTraceId = useRef<string | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
+  const parsedSearchRef = useRef(parsedSearch);
+  parsedSearchRef.current = parsedSearch;
   useEffect(() => {
     let cancelled = false;
     ++searchRevision.current; setLoadingMore(false);
     setSearchResult(null); setSearchError('');
-    if (!search.trim()) return;
+    const parsed = parseTagSearch(search);
+    if (!parsed.text && !parsed.tag) return;
     const timer = window.setTimeout(() => {
-      void knowledge.search(search).then(result => { if (!cancelled) setSearchResult(result); })
+      void knowledge.search(parsed.text, 0, null, { tag: parsed.tag })
+        .then(result => { if (!cancelled) setSearchResult(result); })
         .catch(error => { if (!cancelled) setSearchError(String(error)); });
     }, 180);
     return () => { cancelled = true; clearTimeout(timer); };
   }, [search, notes]);
   const runTraceSearch = () => {
-    const text = search.trim();
-    if (!text) return;
+    const parsed = parseTagSearch(search.trim());
+    if (!parsed.text && !parsed.tag) return;
     const traceId = traceRuntime.begin('search');
     searchTraceId.current = traceId;
-    void knowledge.search(text, 0, traceId)
+    void knowledge.search(parsed.text, 0, traceId, { tag: parsed.tag })
       .then(result => setSearchResult(result))
       .catch(error => setSearchError(String(error)));
   };
   const filteredNotes = useMemo(() => {
-    if (!search.trim()) return notes;
+    if (!hasSearch) return notes;
     const byPath = new Map(notes.map(note => [note.path, note]));
+    const byRelative = new Map(notes.map(note => [note.relativePath.replace(/\\/g, '/').toLowerCase(), note]));
     return (searchResult?.items ?? []).flatMap(hit => {
-      const note = byPath.get(hit.path); return note ? [note] : [];
+      const note = byPath.get(hit.path) ?? byRelative.get(String(hit.path).replace(/\\/g, '/').toLowerCase());
+      return note ? [note] : [];
     });
-  }, [notes, search, searchResult]);
+  }, [notes, hasSearch, searchResult]);
 
   const { rootNotes, folders } = useMemo(
     () => buildFolderTree(notes, foldersProp),
@@ -529,7 +571,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     );
   };
 
-  const showTree = search.trim() === '';
+  const showTree = !hasSearch;
 
   return (
     <div
@@ -725,6 +767,53 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
       </div>
 
+      {/* Quick @tag filter chips + Show in Graph shortcut */}
+      <div className="sidebar-tag-filters" data-sidebar-tag-filters>
+        <div className="sidebar-tag-filters__head">
+          <button
+            type="button"
+            className="sidebar-tag-toggle"
+            aria-expanded={!tagsCollapsed}
+            onClick={() => setTagsCollapsed(value => !value)}
+          >
+            <Hash className="w-3 h-3" aria-hidden="true" />
+            <span>Tags</span>
+            <ChevronDown className={`w-3 h-3 transition-transform ${tagsCollapsed ? '-rotate-90' : ''}`} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className="sidebar-tag-graph"
+            disabled={!activeTag}
+            onClick={() => activeTag && onShowTagInGraph?.(activeTag)}
+          >
+            Show in Graph
+          </button>
+        </div>
+        {!tagsCollapsed && (
+          topicGroups.length > 0 ? (
+            <div className="sidebar-tag-chips" role="group" aria-label="Topic tags">
+              {topicGroups.map(([tag]) => {
+                const active = activeTag?.toLowerCase() === tag.toLowerCase();
+                return (
+                  <button
+                    key={tag}
+                    type="button"
+                    className="sidebar-tag-chip"
+                    aria-pressed={active}
+                    onClick={() => setSearch(withTagSearch(active ? null : tag, parsedSearch.text))}
+                  >
+                    @{tag}
+                    <span className="sidebar-tag-chip__count">{topicGroups.find(([name]) => name === tag)?.[1]?.length ?? 0}</span>
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <p className="sidebar-tag-empty">No @topic tags yet</p>
+          )
+        )}
+      </div>
+
       {/* Notes List */}
       <div className="sidebar-tree flex-1 min-h-0 overflow-y-auto overflow-x-hidden p-2 space-y-1">
         {notes.length === 0 && folders.length === 0 ? (
@@ -770,8 +859,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
             {searchResult?.degraded && <p className="px-2 py-1 text-xs text-amber-300" role="status">{searchResult.degraded}</p>}
             {filteredNotes.map((note) => renderNote(note, 0))}
             {searchResult?.nextOffset != null && <button disabled={loadingMore} className="w-full p-2 text-xs underline" onClick={() => {
-              const text = search; const revision = searchRevision.current; setLoadingMore(true);
-              void knowledge.search(text, searchResult.nextOffset!, searchTraceId.current).then(page => {
+              const parsed = parsedSearchRef.current;
+              const revision = searchRevision.current; setLoadingMore(true);
+              void knowledge.search(parsed.text, searchResult.nextOffset!, searchTraceId.current, { tag: parsed.tag }).then(page => {
                 if (revision === searchRevision.current) setSearchResult(previous => previous ? { ...page, items: [...previous.items, ...page.items] } : page);
               }).catch(e => {if (revision === searchRevision.current) setSearchError(String(e));}).finally(() => {if (revision === searchRevision.current) setLoadingMore(false);});
             }}>Load more results</button>}

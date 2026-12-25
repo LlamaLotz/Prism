@@ -33,6 +33,10 @@ let vaultFiles = [
   { path: '/vault/Loose.md', relativePath: 'Loose.md', name: 'Loose.md', title: 'Loose', updatedAt: 1 },
 ];
 let vaultFolders = ['Research', 'Drafts'];
+let topicGroupsFixture: [string, [string, string][]][] = [
+  ['research', [['/vault/A/Note.md', 'Note'], ['/vault/Loose.md', 'Loose']]],
+  ['loose', [['/vault/Loose.md', 'Loose']]],
+];
 if (query.has('empty')) { vaultFiles = []; vaultFolders = []; }
 const artifacts = query.has('empty') ? [] : [{
   id: 'a1', collectionId: 'c1', kind: 'flashcards' as const, title: 'Thirukkural structure', version: 1,
@@ -86,9 +90,20 @@ if (query.has('gemini')) {
   settings.omniRoute.baseUrl = 'https://generativelanguage.googleapis.com/v1beta/openai/';
   settings.omniRoute.model = 'gemini-2.5-flash';
 }
+if (query.has('credential')) {
+  settings.omniRoute.provider = 'google';
+  settings.omniRoute.apiKey = '';
+  settings.omniRoute.credentialRef = 'oauth:google:fixture';
+  settings.omniRoute.baseUrl = 'https://generativelanguage.googleapis.com/v1beta/openai/';
+  settings.omniRoute.model = 'gemini-2.5-flash';
+}
 
 const noteContents: Record<string,string> = {};
 const documentId = 'a'.repeat(64);
+let researchSession: any = null;
+let webMcpInstalled = query.has('ws-ready');
+let webMcpEnabled = query.has('ws-ready');
+let webMcpRunning = query.has('ws-ready');
 let annotationFile = JSON.parse(localStorage.getItem('fixture-annotations') || 'null') || { version: 1, documentId, revision: 0, entries: [] };
 
 // ---- Offline structure command fixtures ---------------------------------
@@ -480,14 +495,38 @@ function fixturePlanSplit(request: any) {
 
 Object.assign(window, { fixtureCalls: calls, fixtureSettings: settings, fixtureNoteContents: noteContents });
 Object.defineProperty(window, '__TAURI_EVENT_PLUGIN_INTERNALS__', { value: { unregisterListener: () => {} } });
+const eventCallbacks: Record<number, (event: any) => void> = {};
+const eventHandlers: Record<string, Set<number>> = {};
+let callbackId = 0;
+const emitEvent = (event: string, payload: unknown) => {
+  for (const id of eventHandlers[event] ?? []) eventCallbacks[id]?.({ event, id, payload });
+};
+Object.assign(window, {
+  fixtureEmit: emitEvent,
+  fixtureEventCount: (event: string) => eventHandlers[event]?.size ?? 0,
+});
 Object.defineProperty(window, '__TAURI_INTERNALS__', {
   value: {
     metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } },
     convertFileSrc: (handle: string) => handle === 'fixture-image' ? '/tests/fixtures/research.png' : '/tests/fixtures/research.pdf',
-    transformCallback: () => 1,
-    unregisterCallback: () => {},
+    transformCallback: (callback: (event: any) => void) => {
+      const id = ++callbackId;
+      eventCallbacks[id] = callback;
+      return id;
+    },
+    unregisterCallback: (id: number) => { delete eventCallbacks[id]; },
     invoke: async (command: string, args: any = {}) => {
       calls.push({ command, args });
+      if (command === 'plugin:event|listen') {
+        const { event, handler } = args as { event: string; handler: number };
+        (eventHandlers[event] ??= new Set()).add(handler);
+        return handler;
+      }
+      if (command === 'plugin:event|unlisten') {
+        const { event, eventId } = args as { event: string; eventId: number };
+        eventHandlers[event]?.delete(eventId);
+        return;
+      }
       if (command.startsWith('plugin:')) return command.endsWith('is_maximized') ? false : null;
       switch (command) {
         case 'research_asset': return { handle: 'fixture-image', name: 'research.png', mime: 'image/png', size: 68, documentId: null };
@@ -542,21 +581,163 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
           const text = noteContents[args.path] ?? `# ${note?.title ?? 'Note'}\n\nA fixture note for workspace layout and resizing.\n`;
           return { text, revision: 'fixture-1', nextOffset: null, bytes: new TextEncoder().encode(text).length };
         }
-        case 'get_vault_dictionary':
+        case 'get_vault_dictionary': return query.has('mentions')
+          ? [['/vault/Research/Field notes.md', 'Field notes'], ['/vault/Loose.md', 'Loose']]
+          : [];
         case 'get_denied_links':
         case 'get_backlinks_for_note':
         case 'get_incoming_backlinks':
-        case 'scan_unlinked_mentions':
         case 'find_semantic_related_notes':
         case 'find_block_related_notes': return [];
+        case 'scan_unlinked_mentions': {
+          if (!query.has('mentions')) return [];
+          const content = String(args.content ?? '');
+          const current = String(args.currentNoteId ?? '');
+          const dictionary = (args.dictionary ?? []) as [string, string][];
+          const results: Array<{ target_note_id: string; matched_text: string; start: number; end: number }> = [];
+          const linkSpans: Array<[number, number]> = [];
+          for (const match of content.matchAll(/\[\[[^\]]*\]\]/g)) {
+            linkSpans.push([match.index ?? 0, (match.index ?? 0) + match[0].length]);
+          }
+          for (const [target, label] of dictionary) {
+            if (!target || !label || target === current) continue;
+            const haystack = content.toLowerCase();
+            const needle = label.toLowerCase();
+            let from = 0;
+            while (needle && from <= haystack.length - needle.length) {
+              const at = haystack.indexOf(needle, from);
+              if (at < 0) break;
+              const insideLink = linkSpans.some(([start, end]) => at >= start && at < end);
+              if (!insideLink) {
+                results.push({ target_note_id: target, matched_text: content.slice(at, at + label.length), start: at, end: at + label.length });
+              }
+              from = at + label.length;
+              if (results.length >= 500) break;
+            }
+          }
+          return results.sort((a, b) => a.start - b.start).slice(0, 500);
+        }
+        case 'search_knowledge': {
+          const search = args.query ?? {};
+          const tag = String(search.tag ?? '').replace(/^[@#]+/, '').toLowerCase();
+          const text = String(search.text ?? '').toLowerCase();
+          const items = vaultFiles
+            .filter((file) => !tag || file.title.toLowerCase().includes(tag) || tag === 'research' || tag === 'loose')
+            .filter((file) => !text || file.title.toLowerCase().includes(text) || `${file.relativePath}`.toLowerCase().includes(text))
+            .map((file) => ({
+              noteId: file.path,
+              blockId: null,
+              path: file.path,
+              title: file.title,
+              snippet: tag ? `@${tag}` : text,
+              lexical: 1,
+              semantic: null,
+              score: 0.9,
+            }));
+          return { items, degraded: null, nextOffset: null };
+        }
+        case 'rename_topic_tag': {
+          const oldTag = String(args.request?.oldTag ?? '').replace(/^[@#]+/, '').toLowerCase();
+          const newTag = String(args.request?.newTag ?? '').replace(/^[@#]+/, '');
+          let updated = 0;
+          const merged = new Map<string, Set<string>>();
+          for (const [tag, entries] of topicGroupsFixture) {
+            const target = tag.toLowerCase() === oldTag ? newTag : tag;
+            if (tag.toLowerCase() === oldTag) updated += entries.length;
+            const set = merged.get(target) ?? new Set<string>();
+            for (const [path, title] of entries) set.add(`${path}\u0000${title}`);
+            merged.set(target, set);
+          }
+          if (updated > 0) {
+            topicGroupsFixture = [...merged.entries()].map(([tag, entries]) => [
+              tag,
+              [...entries].map((entry) => entry.split('\u0000') as [string, string]),
+            ]);
+          }
+          return { updatedNotes: updated };
+        }
+        case 'get_embedding_model_status':
+          return { state: 'ready', model: 'embeddinggemma-300m', dimensions: 768, contextTokens: 2048, indexedNotes: vaultFiles.length, indexedBlocks: vaultFiles.length * 2, message: 'Embedding model is ready.' };
+        case 'auth_start_oauth': {
+          const provider = args.request?.provider ?? 'openrouter';
+          if (query.has('oauthfail')) throw new Error('OAUTH_CANCELLED: Sign in was cancelled.');
+          return { authMode: 'oauth', provider, accountLabel: provider === 'google' ? 'user@example.com' : 'openrouter-user', credentialRef: `oauth:${provider}:fixture`, expiresAt: null };
+        }
+        case 'auth_disconnect': return { ok: true };
+        case 'provider_test_connection':
+          if (query.has('testfail')) return { ok: false, latencyMs: 0, detectedModel: null, error: 'AUTHENTICATION: invalid key' };
+          return { ok: true, latencyMs: 42, detectedModel: args.request?.model ?? 'gemma-4-31b-it', error: null };
+        case 'provider_list_models':
+          return { models: [
+            { id: 'gemma-4-31b-it', label: 'Gemma 4 31B', supportsVision: false, supportsTools: true },
+            { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash', supportsVision: true, supportsTools: true },
+            { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro', supportsVision: true, supportsTools: true },
+          ] };
+        case 'detect_local_providers':
+          return { providers: [
+            { id: 'ollama', baseUrl: 'http://127.0.0.1:11434', models: ['qwen3.5:4b'], available: true },
+            { id: 'lmstudio', baseUrl: 'http://127.0.0.1:1234/v1', models: [], available: false },
+          ] };
+        case 'local_llm_status':
+          if (query.has('qwen-ready')) return { modelId: 'Qwen3.5-4B-Q4_K_M', installed: true, mmprojInstalled: false, running: false, endpointUrl: null, downloading: false, progress: 1, sizeBytes: 2600000000, error: null };
+          return { modelId: 'Qwen3.5-4B-Q4_K_M', installed: false, mmprojInstalled: false, running: false, endpointUrl: null, downloading: false, progress: 0, sizeBytes: 0, error: null };
+        case 'local_llm_download': {
+          const includeVision = !!args.request?.includeVision;
+          setTimeout(() => emitEvent('local-llm-download-progress', {
+            modelId: 'Qwen3.5-4B-Q4_K_M', phase: 'downloading', downloadedBytes: 1000000000, totalBytes: 2600000000, progress: 0.38, error: null,
+          }), 120);
+          setTimeout(() => emitEvent('local-llm-download-progress', {
+            modelId: 'Qwen3.5-4B-Q4_K_M', phase: 'ready', downloadedBytes: 2600000000, totalBytes: 2600000000, progress: 1, error: null, includeVision,
+          }), 600);
+          return { jobId: 'qwen-job' };
+        }
+        case 'local_llm_cancel_download': return { ok: true };
+        case 'local_llm_delete': return { ok: true };
+        case 'local_llm_start': return { endpointUrl: 'http://127.0.0.1:11434/v1', modelId: 'Qwen3.5-4B-Q4_K_M' };
+        case 'local_llm_stop': return { ok: true };
+        case 'web_search_mcp_status':
+          return {
+            enabled: webMcpEnabled,
+            installed: webMcpInstalled,
+            running: webMcpRunning,
+            nodeAvailable: true,
+            browserPath: '/usr/bin/chromium',
+            message: webMcpInstalled ? (webMcpRunning ? 'Web search MCP is ready.' : 'Web search MCP is installed.') : 'Web search MCP is not installed.',
+          };
+        case 'web_search_mcp_install': webMcpInstalled = true; return { ok: true, message: 'Installed mrkrsl/web-search-mcp.' };
+        case 'web_search_mcp_set_enabled': {
+          webMcpEnabled = !!args.request?.enabled;
+          webMcpRunning = webMcpEnabled && webMcpInstalled;
+          return { enabled: webMcpEnabled, running: webMcpRunning };
+        }
+        case 'research_start': {
+          researchSession = { sessionId: 'ses1', jobId: 'job1', query: args.query, depth: args.depth, includeWeb: args.includeWeb, useSources: args.useSources, collectionId: args.collectionId ?? null, status: 'running', phase: 'planning', progress: 0, candidates: [], addedKeys: [], error: null, created: 1 };
+          return { jobId: 'job1', sessionId: 'ses1' };
+        }
+        case 'research_get': return structuredClone(researchSession ?? { sessionId: 'ses1', jobId: 'job1', query: '', depth: 'discover', includeWeb: true, useSources: false, collectionId: null, status: 'running', phase: 'planning', progress: 0, candidates: [], addedKeys: [], error: null, created: 1 });
+        case 'research_cancel': if (researchSession) researchSession.status = 'cancelled'; return;
+        case 'research_add_sources': {
+          const collection = collections.find((c) => c.id === args.collectionId);
+          if (!collection) throw new Error('Notebook not found');
+          collection.sourceIds = [...new Set([...collection.sourceIds, ...args.keys])];
+          return structuredClone(collection);
+        }
+        case 'research_create_notes': {
+          const folder = `Researched Sources/${args.folder}`;
+          return { folder, paths: (args.keys as string[]).map((key) => `${folder}/${String(key).replace(/[^a-z0-9]+/gi, '-')}.md`) };
+        }
+        case 'research_preview': return { title: `Preview ${args.key}`, text: `Extracted text for ${args.key}.`, url: 'https://example.com/preview', chars: 32 };
+        case 'research_add_url': {
+          const collection = collections.find((c) => c.id === args.collectionId);
+          if (!collection) throw new Error('Notebook not found');
+          collection.sourceIds.push(args.url);
+          return structuredClone(collection);
+        }
         case 'rename_file': return null;
         case 'get_graph': return { nodes: [{ id: '/vault/A/Note.md', title: 'Note', exists: true }, { id: '/vault/Loose.md', title: 'Loose', exists: true }], links: [{ source: '/vault/A/Note.md', target: '/vault/Loose.md' }] };
         // Full vault paths exercise withTopics' suffix resolution against the
         // vault-relative ids produced by noteGraph.
-        case 'get_topic_groups': return [
-          ['research', [['/vault/A/Note.md', 'Note'], ['/vault/Loose.md', 'Loose']]],
-          ['loose', [['/vault/Loose.md', 'Loose']]],
-        ];
+        case 'get_topic_groups': return structuredClone(topicGroupsFixture);
         // Agent surface: enabling Agent mounts AgentReview, which reads these.
         case 'agent_list_tools': return [{ name: 'read_note', description: 'Read a note', requiresApproval: false }];
         case 'agent_list_pending':

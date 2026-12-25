@@ -11,15 +11,15 @@ const boot = async (page: Page, search: string) => {
   return errors;
 };
 
-const startLiveTrace = async (page: Page, nodes: any[], edges: any[] = [], selected?: string[]) => {
-  await page.evaluate(async ({ nodes: liveNodes, edges: liveEdges, selected: liveSelected }) => {
+const ingestTrace = async (page: Page, options: { nodes: any[]; edges?: any[]; selected?: string[]; queryAnchor?: string; queryNode?: boolean }) => {
+  await page.evaluate(async ({ nodes, edges = [], selected, queryAnchor, queryNode = false }) => {
     const { traceRuntime } = await import('/src/services/traceRuntime.ts');
     const id = traceRuntime.begin('chat');
     const base = {
       version: 1 as const,
       traceId: id,
       level: 'note' as const,
-      queryAnchor: '/vault/Loose.md',
+      queryAnchor: queryAnchor ?? (nodes[0]?.notePath ?? nodes[0]?.id ?? '/vault/Loose.md'),
     };
     traceRuntime.ingest({
       ...base,
@@ -27,7 +27,9 @@ const startLiveTrace = async (page: Page, nodes: any[], edges: any[] = [], selec
       phase: 'query',
       atMs: 0,
       done: false,
-      nodes: [{ id: `query:${id}`, kind: 'query', title: 'Live query' }],
+      nodes: queryNode
+        ? [{ id: `query:${id}`, kind: 'query', title: 'Synthetic query' }]
+        : (nodes[0] ? [nodes[0]] : []),
     });
     traceRuntime.ingest({
       ...base,
@@ -35,48 +37,85 @@ const startLiveTrace = async (page: Page, nodes: any[], edges: any[] = [], selec
       phase: 'graph',
       atMs: 300,
       done: true,
-      nodes: liveNodes,
-      edges: liveEdges,
-      selected: liveSelected,
+      nodes,
+      edges,
+      selected,
       summary: 'Following connections',
     });
-  }, { nodes, edges, selected });
+  }, options);
+};
+
+const startLiveTrace = async (page: Page, nodes: any[], edges: any[] = [], selected?: string[]) => {
+  await ingestTrace(page, { nodes, edges, selected, queryAnchor: '/vault/Loose.md', queryNode: true });
 };
 
 test.describe('retrieval trace', () => {
-  test('starts from the AI sidebar, opens split, and clears with Escape', async ({ page }) => {
+  test('strict panel gating: never plays or auto-opens when a note is open in Notes view', async ({ page }) => {
     test.setTimeout(90000);
     const errors = await boot(page, '?theme=industrial&mode=dark&view=editor');
 
-    // A note is open, so starting the trace must auto-open Split, not Graph.
     await page.getByText('Loose', { exact: true }).first().click();
-    const composer = page.getByRole('textbox', { name: 'Message', exact: true });
-    await composer.focus();
-    await page.evaluate(async () => {
-      const { traceRuntime } = await import('/src/services/traceRuntime.ts');
-      const { buildMockTrace } = await import('/src/services/retrievalTrace.ts');
-      const id = traceRuntime.begin('chat');
-      const note = { path: '/vault/Loose.md', relativePath: 'Loose.md', name: 'Loose.md', title: 'Loose', updatedAt: 1 };
-      traceRuntime.ingestAll(buildMockTrace({ traceId: id, notes: [note], activeNote: note }), { replay: true });
-    });
-    await expect(page.locator('.note-graph-workspace[data-split="true"]')).toBeVisible();
-    await expect(page.locator('[data-trace-layer="2d"]')).toBeVisible();
-    await expect(page.locator('[data-trace-announcement]')).toHaveAttribute('aria-live', 'polite');
-    await expect(page.locator('.trace-hud')).toHaveCount(0);
-    await expect(page.locator('.trace-compact')).toHaveCount(0);
-
-    // The graph itself owns the animation: the visited real note glows.
-    await expect(page.locator(`${graph} g.trace-visited`).filter({ hasText: 'Loose' }).first()).toBeVisible();
-
-    await page.keyboard.press('Escape');
+    await expect(page.locator('[data-region="editor"] .cm-content')).toBeVisible();
+    // Note is open in Notes (editor)-only layout: starting a trace must not
+    // hijack layout into Graph/Split nor animate the graph.
+    await startLiveTrace(page, [
+      { id: '/vault/Loose.md', kind: 'note', title: 'Loose', notePath: '/vault/Loose.md', reason: 'selected', score: 0.92 },
+    ]);
+    await page.waitForTimeout(900);
     await expect(page.locator('[data-trace-layer]')).toHaveCount(0);
-    await expect(page.locator(`${graph} g.trace-visited`)).toHaveCount(0);
-    await expect(composer).toBeFocused();
-
+    await expect(page.locator('.note-graph-workspace[data-split="true"]')).toHaveCount(0);
+    await expect(page.locator(graph)).toHaveCount(0);
+    await expect(page.locator('[data-trace-announcement]')).toHaveText('');
+    await expect(page.locator('.agent-hud, [data-agent-hud]')).toHaveCount(0);
     expect(errors).toEqual([]);
   });
 
-  test('runs from Graph without a note and keeps 3D parity', async ({ page }) => {
+  test('strict panel gating: never plays in Split view while a note is open', async ({ page }) => {
+    test.setTimeout(90000);
+    const errors = await boot(page, '?theme=industrial&mode=dark&view=split');
+    await page.getByText('Loose', { exact: true }).first().click();
+    await expect(page.locator('.note-graph-workspace[data-split="true"]')).toBeVisible();
+    await startLiveTrace(page, [
+      { id: '/vault/Loose.md', kind: 'note', title: 'Loose', notePath: '/vault/Loose.md', reason: 'semantic', score: 0.8 },
+    ]);
+    await page.waitForTimeout(700);
+    await expect(page.locator('[data-trace-layer]')).toHaveCount(0);
+    await expect(page.locator(`${graph} g.trace-visited`)).toHaveCount(0);
+    await expect(page.locator(`${graph} g.trace-dim`)).toHaveCount(0);
+    expect(errors).toEqual([]);
+  });
+
+  test('plays in Graph-only view even when a note remains open after closing the editor pane', async ({ page }) => {
+    test.setTimeout(90000);
+    const errors = await boot(page, '?theme=industrial&mode=dark&view=split');
+    await page.getByText('Loose', { exact: true }).first().click();
+    await expect(page.locator('.note-graph-workspace[data-split="true"]')).toBeVisible();
+    await page.getByRole('button', { name: 'Close editor pane' }).click();
+    // Graph-only layout, active note still selected in state.
+    await expect(page.locator('.note-graph-workspace[data-split="true"]')).toHaveCount(0);
+    await expect(page.locator(graph)).toBeVisible();
+
+    await ingestTrace(page, {
+      nodes: [
+        { id: '/vault/Loose.md', kind: 'note', title: 'Loose', notePath: '/vault/Loose.md', reason: 'selected', score: 0.94 },
+        { id: '/vault/A/Note.md', kind: 'note', title: 'Note', notePath: '/vault/A/Note.md', reason: 'semantic', score: 0.48 },
+      ],
+      edges: [{ source: '/vault/Loose.md', target: '/vault/A/Note.md', kind: 'semantic', score: 0.55 }],
+      selected: ['/vault/Loose.md'],
+      queryAnchor: '/vault/Loose.md',
+    });
+    await expect(page.locator('[data-trace-layer="2d"]')).toBeVisible({ timeout: 5000 });
+    await expect(page.locator(`${graph} g.trace-origin`).filter({ hasText: 'Loose' }).first()).toBeVisible();
+    await expect(page.locator('.trace-neuron--origin')).toBeVisible();
+    await expect(page.locator('.trace-neuron--firing')).toBeVisible();
+    await expect(page.locator(`${graph} g.trace-firing`)).toHaveCount(1);
+    // No synthetic query beacon ever appears.
+    await expect(page.locator('.trace-beacon')).toHaveCount(0);
+    await expect(page.locator(`${graph} g[data-node-id^="query:"]`)).toHaveCount(0);
+    expect(errors).toEqual([]);
+  });
+
+  test('graph-only trace from the scroll trigger anchors on a real node with no synthetic query node', async ({ page }) => {
     test.setTimeout(90000);
     const errors = await boot(page, '?theme=gloss&mode=dark&view=graph');
 
@@ -84,11 +123,30 @@ test.describe('retrieval trace', () => {
     await expect(page.locator('[data-trace-layer="2d"]')).toBeVisible();
     await expect(page.locator('.trace-hud')).toHaveCount(0);
     await expect(page.locator('.trace-compact')).toHaveCount(0);
+    await expect(page.locator('.trace-beacon')).toHaveCount(0);
+    await expect(page.locator('.trace-neuron--origin')).toHaveCount(1);
+    await expect(page.locator(`${graph} g.trace-origin`)).toHaveCount(1);
+    // buildMockTrace never emits a synthetic query node and always uses a real note path.
+    const mock = await page.evaluate(async () => {
+      const { buildMockTrace } = await import('/src/services/retrievalTrace.ts');
+      const trace = buildMockTrace({
+        traceId: 'trace-check',
+        notes: [{ path: '/vault/Loose.md', relativePath: 'Loose.md', name: 'Loose.md', title: 'Loose', updatedAt: 1 }],
+        activeNote: null,
+      });
+      return {
+        queryKinds: trace.flatMap((event) => event.nodes ?? []).filter((node) => node.kind === 'query').length,
+        anchors: trace.map((event) => event.queryAnchor),
+      };
+    });
+    expect(mock.queryKinds).toBe(0);
+    expect(mock.anchors.every((anchor) => typeof anchor === 'string' && !anchor.startsWith('query:'))).toBe(true);
 
     await page.getByRole('button', { name: '3D Graph' }).click();
     await expect(page.locator('[data-trace-layer="3d"]')).toBeVisible();
     await expect(page.locator(`${graph} canvas`).first()).toBeVisible();
-    await expect(page.locator('.trace-beacon')).toBeVisible();
+    await expect(page.locator('.trace-neuron--origin')).toBeVisible();
+    await expect(page.locator('.trace-beacon')).toHaveCount(0);
 
     await page.keyboard.press('Escape');
     await expect(page.locator('[data-trace-layer]')).toHaveCount(0);
@@ -111,6 +169,7 @@ test.describe('retrieval trace', () => {
     const halo = page.locator(`${graph} .trace-node-halo`).first();
     await expect(halo).toBeVisible();
     expect(await halo.evaluate((el) => getComputedStyle(el).animationName)).toBe('none');
+    expect(await page.locator('.trace-neuron__halo').first().evaluate((el) => getComputedStyle(el).animationName)).toBe('none');
 
     expect(errors).toEqual([]);
   });
@@ -124,10 +183,10 @@ test.describe('retrieval trace live integration', () => {
     await page.evaluate(async () => {
       const { traceRuntime } = await import('/src/services/traceRuntime.ts');
       const id = traceRuntime.begin('chat');
-      const base = { version: 1 as const, traceId: id, level: 'note' as const, queryAnchor: `/query:${id}` };
+      const base = { version: 1 as const, traceId: id, level: 'note' as const, queryAnchor: '/vault/Loose.md' };
       traceRuntime.ingest({
         ...base, seq: 0, phase: 'query', atMs: 0, done: false,
-        nodes: [{ id: `query:${id}`, kind: 'query', title: 'Live query' }],
+        nodes: [{ id: `/query:${id}`, kind: 'query', title: 'Live query' }],
       });
       traceRuntime.ingest({
         ...base, seq: 1, phase: 'lexical', atMs: 900, done: false,
@@ -193,7 +252,7 @@ test.describe('retrieval trace live integration', () => {
       const base = { version: 1 as const, traceId: id, level: 'note' as const, queryAnchor: '/vault/Loose.md' };
       traceRuntime.ingest({
         ...base, seq: 0, phase: 'query', atMs: 0, done: false,
-        nodes: [{ id: `query:${id}`, kind: 'query', title: 'Read this paragraph' }],
+        nodes: [{ id: '/vault/Loose.md', kind: 'note', title: 'Loose', notePath: '/vault/Loose.md', reason: 'selected' }],
       });
       traceRuntime.ingest({
         ...base, seq: 1, phase: 'tool_search', atMs: 400, done: true,
@@ -247,6 +306,9 @@ test('weights real 2D node radius by trace score', async ({ page }) => {
     }, score);
     await expect(page.locator(`${graph} .graph-container g.trace-visited`).filter({ hasText: 'Loose' }).first()).toBeVisible({ timeout: 5000 });
     await expect(page.locator(`${graph} .trace-node-halo`).first()).toBeVisible();
+    // Live events are paced by TraceProvider: wait until the scored semantic
+    // event has been revealed before measuring its real node radius.
+    await expect.poll(() => page.locator('[data-trace-announcement]').innerText(), { timeout: 5000 }).toContain('Matching meaning');
   };
 
   const radius = async () => Number(await page

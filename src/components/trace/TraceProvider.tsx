@@ -86,6 +86,8 @@ interface TraceProviderProps {
   children: ReactNode;
   notes: NoteFile[];
   activeNote: NoteFile | null;
+  /** Current workspace layout — gates whether the graph animation may play. */
+  layout?: string;
   /** Selects where the trace should be visible: split with a note, graph otherwise. */
   onAutoOpen: (target: 'split' | 'graph') => void;
 }
@@ -99,7 +101,7 @@ interface TraceProviderProps {
  * Swapping `buildMockTrace` for `listen('retrieval-trace', ...)` later should
  * not change any of the consumers below.
  */
-export function TraceProvider({ children, notes, activeNote, onAutoOpen }: TraceProviderProps) {
+export function TraceProvider({ children, notes, activeNote, layout = 'editor', onAutoOpen }: TraceProviderProps) {
   const [traceId, setTraceId] = useState('');
   const [events, setEvents] = useState<RetrievalTraceEvent[]>([]);
   const [cursor, setCursor] = useState(0);
@@ -109,6 +111,7 @@ export function TraceProvider({ children, notes, activeNote, onAutoOpen }: Trace
 
   const notesRef = useRef(notes);
   const activeNoteRef = useRef(activeNote);
+  const layoutRef = useRef(layout);
   const onAutoOpenRef = useRef(onAutoOpen);
   const reducedRef = useRef(reducedMotion);
   const returnFocusRef = useRef<HTMLElement | null>(null);
@@ -124,8 +127,29 @@ export function TraceProvider({ children, notes, activeNote, onAutoOpen }: Trace
   eventsRef.current = events;
   notesRef.current = notes;
   activeNoteRef.current = activeNote;
+  layoutRef.current = layout;
   onAutoOpenRef.current = onAutoOpen;
   reducedRef.current = reducedMotion;
+
+  /**
+   * Strict panel-open rule (docs/IPC_CONTRACT.md § retrieval-trace):
+   * The neuron-firing graph animation plays ONLY when the user is in the
+   * Graph panel alone (layout === 'graph') OR has no note open. When a note is
+   * open in Notes/Split/Topics/Notebook, the trace must neither auto-switch
+   * layout nor play the graph animation.
+   */
+  const canPlayGraphTrace = () =>
+    layoutRef.current === 'graph' || activeNoteRef.current === null;
+  const autoOpenTargetForTrace = (): 'split' | 'graph' => {
+    if (layoutRef.current === 'graph') return 'graph';
+    return activeNoteRef.current ? 'split' : 'graph';
+  };
+  const shouldAutoOpenLayout = () => {
+    if (!canPlayGraphTrace()) return false;
+    // Already in the graph-only panel: stay there (never switch to split).
+    if (layoutRef.current === 'graph') return false;
+    return true;
+  };
 
   // The services own the real traceId and the Tauri channel. Mirror their
   // snapshot into React state; live events are already paced by the backend,
@@ -150,6 +174,20 @@ export function TraceProvider({ children, notes, activeNote, onAutoOpen }: Trace
       }
       if (snapshot.traceId !== lastRuntimeTraceRef.current) {
         lastRuntimeTraceRef.current = snapshot.traceId;
+        const allowed = canPlayGraphTrace();
+        if (!allowed) {
+          // A note is open outside the Graph-only panel: never hijack layout
+          // or animate the graph. Keep the stream state idle.
+          setTraceId(snapshot.traceId);
+          setEvents(snapshot.events);
+          setCursor(snapshot.events.length ? snapshot.events.length - 1 : 0);
+          cursorRef.current = snapshot.events.length ? snapshot.events.length - 1 : 0;
+          setActive(false);
+          setPlaying(false);
+          playingRef.current = false;
+          activeRef.current = false;
+          return;
+        }
         const focused = document.activeElement;
         returnFocusRef.current = focused instanceof HTMLElement ? focused : null;
         returnFocusSelectorRef.current = focused instanceof HTMLElement
@@ -164,8 +202,18 @@ export function TraceProvider({ children, notes, activeNote, onAutoOpen }: Trace
         cursorRef.current = reducedRef.current ? last : 0;
         playingRef.current = !reducedRef.current;
         activeRef.current = true;
-        onAutoOpenRef.current(activeNoteRef.current ? 'split' : 'graph');
+        if (shouldAutoOpenLayout()) onAutoOpenRef.current(autoOpenTargetForTrace());
       } else {
+        if (!canPlayGraphTrace()) {
+          if (activeRef.current) {
+            setActive(false);
+            setPlaying(false);
+            playingRef.current = false;
+            activeRef.current = false;
+          }
+          setEvents(snapshot.events);
+          return;
+        }
         setEvents(snapshot.events);
         // Live events append; the paced queue advances one event at a time.
         // If playback had reached the old end, a newly arrived event restarts
@@ -232,6 +280,9 @@ export function TraceProvider({ children, notes, activeNote, onAutoOpen }: Trace
   }, [reducedMotion, active, events.length, cursor]);
 
   const startDemo = useCallback(() => {
+    // Strict panel-open rule: do not generate or play a trace while a note is
+    // open outside the Graph-only panel.
+    if (!canPlayGraphTrace()) return;
     traceRuntime.clear();
     lastRuntimeTraceRef.current = null;
     const focused = document.activeElement;
@@ -254,7 +305,7 @@ export function TraceProvider({ children, notes, activeNote, onAutoOpen }: Trace
     cursorRef.current = reducedRef.current ? Math.max(0, next.length - 1) : 0;
     playingRef.current = !reducedRef.current;
     activeRef.current = true;
-    onAutoOpenRef.current(activeNoteRef.current ? 'split' : 'graph');
+    if (shouldAutoOpenLayout()) onAutoOpenRef.current(autoOpenTargetForTrace());
   }, []);
 
   const skip = useCallback(() => {
@@ -266,6 +317,7 @@ export function TraceProvider({ children, notes, activeNote, onAutoOpen }: Trace
   }, [events.length]);
 
   const replay = useCallback(() => {
+    if (!canPlayGraphTrace()) return;
     const canonical = traceRuntime.getReplayEvents();
     const source = canonical.length ? canonical : events;
     if (!source.length) {
@@ -327,6 +379,8 @@ export function TraceProvider({ children, notes, activeNote, onAutoOpen }: Trace
   }, [active, clear]);
 
   const viewInGraph = useCallback(() => {
+    // Explicit user navigation only; automatic trace playback never gets here
+    // while a note is open outside the Graph panel.
     onAutoOpenRef.current(activeNoteRef.current ? 'split' : 'graph');
   }, []);
 

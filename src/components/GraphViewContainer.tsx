@@ -1,5 +1,5 @@
 import { withFolders } from '../services/folderGraph';
-import { withTopics, type TopicGroup } from '../services/topicGraph';
+import { withTopics, topicId, type TopicGroup } from '../services/topicGraph';
 import { buildGraphFocus, focusColor, type GraphFocus } from '../services/graphFocus';
 import { linkerService } from '../services/linkerService';
 import { listen } from '@tauri-apps/api/event';
@@ -27,6 +27,14 @@ interface GraphViewContainerProps {
   onSelectFolder?:(path:string)=>void;
   /** Optional hook for topic-node activation (FE-6 focus wiring). */
   onSelectTopic?:(tag:string)=>void;
+  /** Quick jump from a focused topic to the Topics view. */
+  onViewTopicView?:(tag:string)=>void;
+  /** Quick jump from a focused topic to Sidebar tag search. */
+  onSearchTag?:(tag:string)=>void;
+  /** External request to focus a topic in the graph (enables Topics layer). */
+  focusTopic?:{tag:string;ts:number}|null;
+  /** External request to switch 2D/3D mode. */
+  modeRequest?:{mode:'2d'|'3d';ts:number}|null;
   activeNote: NoteFile | null;
   onSelectNoteByTitle: (title: string) => void;
   /** Close the graph pane when the workspace is split. */
@@ -126,7 +134,7 @@ const GraphShowMenu: React.FC<{
  * self-contained.
  */
 export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
-  graphData, notes=[], folders=[], onSelectFolder, onSelectTopic,
+  graphData, notes=[], folders=[], onSelectFolder, onSelectTopic, onViewTopicView, onSearchTag, focusTopic=null, modeRequest=null,
   activeNote,
   onSelectNoteByTitle,
   onClose,
@@ -223,7 +231,7 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
   // themselves glow; the overlay is reserved for things the graph cannot own.
   const traceGlow = useMemo(
     () => (trace.active ? buildTraceGlow(trace, data, notes) : null),
-    [trace.active, trace.nodes, trace.edges, trace.selected, data, notes],
+    [trace.active, trace.nodes, trace.edges, trace.selected, trace.queryAnchor, data, notes],
   );
 
   // Focus is a graph-pane concern, not navigation: hovering a folder/topic hub
@@ -341,6 +349,26 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
           <X size={12} aria-hidden="true" />
         </button>
       )}
+      {focus.kind === 'topic' && (
+        <>
+          <button
+            type="button"
+            className="graph-focus-jump"
+            title="Open this topic in Topics view"
+            onClick={() => onViewTopicView?.(focus.label.replace(/^@+/, ''))}
+          >
+            Topics view
+          </button>
+          <button
+            type="button"
+            className="graph-focus-jump"
+            title="Search notes for this tag in the Sidebar"
+            onClick={() => onSearchTag?.(focus.label.replace(/^@+/, ''))}
+          >
+            Search notes
+          </button>
+        </>
+      )}
     </div>
   ) : null;
 
@@ -348,6 +376,31 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
     setGraphMode(mode);
     localStorage.setItem(GRAPH_MODE_KEY, mode);
   };
+
+  // External mode request from the agent controller (ui_navigate graph3d).
+  useEffect(() => {
+    if (!modeRequest?.ts) return;
+    switchMode(modeRequest.mode);
+  }, [modeRequest?.ts, modeRequest?.mode]);
+
+  const [pendingTopicFocus, setPendingTopicFocus] = useState<{ tag: string; ts: number } | null>(null);
+  // External focus request (Topics view "View in Graph" / Sidebar shortcut):
+  // enable the Topics layer and pin the hub once its group is loaded.
+  useEffect(() => {
+    if (!focusTopic?.ts) return;
+    setShowTopics(true);
+    localStorage.setItem(GRAPH_TOPICS_KEY, 'true');
+    setHoverFocusId(null);
+    setPendingTopicFocus({ tag: String(focusTopic.tag ?? '').replace(/^[@#]+/, ''), ts: focusTopic.ts });
+  }, [focusTopic?.ts]);
+  useEffect(() => {
+    if (!pendingTopicFocus) return;
+    const id = topicId(pendingTopicFocus.tag);
+    if (data.nodes.some((node) => node.id === id)) {
+      setPinnedFocusId(id);
+      setPendingTopicFocus(null);
+    }
+  }, [pendingTopicFocus, data]);
 
   const toggleFolders = (checked: boolean) => {
     setShowFolders(checked);
@@ -433,6 +486,9 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
               overlayEdges={traceGlow?.overlayEdges ?? []}
               projectTraceNode={projectTraceNode}
               projectGraphIds={traceGlow?.projectGraphIds ?? []}
+              originId={traceGlow?.originId ?? null}
+              firingIds={traceGlow?.firingIds ?? []}
+              matchedIds={traceGlow?.matchedIds ?? []}
             />
           ) : null}
         />
@@ -465,6 +521,9 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
               overlayEdges={traceGlow?.overlayEdges ?? []}
               projectTraceNode={projectTraceNode}
               projectGraphIds={traceGlow?.projectGraphIds ?? []}
+              originId={traceGlow?.originId ?? null}
+              firingIds={traceGlow?.firingIds ?? []}
+              matchedIds={traceGlow?.matchedIds ?? []}
             />
           ) : null}
         />

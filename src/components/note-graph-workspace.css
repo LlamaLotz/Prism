@@ -348,3 +348,31 @@ html .graph-mode-group.seg-control .seg-button[aria-pressed="true"] {
     font-size: 12px;
   }
 }
+
+/* Quick topic jumps from the graph focus chip */
+.graph-focus-jump {
+  flex: none;
+  min-height: 22px;
+  padding: 2px 7px;
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--nb-text, var(--color-text-hi));
+  background: var(--nb-card, var(--color-surface));
+  border: 1px solid var(--nb-border, var(--color-border));
+  border-radius: calc(var(--nb-radius-sm) * 0.75);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.graph-focus-jump:hover {
+  border-color: var(--nb-focus, var(--color-brand-400));
+  background: var(--nb-hover-bg, var(--nb-selection));
+}
+.graph-focus-jump:focus-visible {
+  outline: 2px solid var(--nb-focus, var(--color-brand-500));
+  outline-offset: 1px;
+}
+.graph-focus-chip:has(.graph-focus-jump) {
+  max-width: min(420px, calc(100cqi - 24px));
+  flex-wrap: wrap;
+}

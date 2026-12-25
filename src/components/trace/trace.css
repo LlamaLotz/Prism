@@ -525,27 +525,51 @@
 
 /* Real graph glow -------------------------------------------------------
    The trace decorates the graph's own nodes/links rather than drawing a
-   duplicate constellation over them. The overlay above only carries the
-   query beacon, temporary semantic edges and pending external nodes. */
+   duplicate constellation over them. The overlay above only carries block
+   satellites, synapse pulses and neuron rings around real graph nodes. */
 .graph-container g[data-node-id] {
   transition: opacity 180ms var(--ease-standard, ease-out);
+}
+
+.graph-container g[data-node-id].trace-dim {
+  opacity: 0.14 !important;
+  filter: saturate(0.25) blur(0.5px);
 }
 
 .graph-container g[data-node-id].trace-pruned {
   opacity: 0.28;
 }
 
-.graph-container g[data-node-id].trace-visited .node-circle {
-  stroke: var(--color-brand-400);
-  stroke-width: 1.8;
-  filter: drop-shadow(0 0 5px color-mix(in srgb, var(--color-brand-400) 55%, transparent));
-}
-
+.graph-container g[data-node-id].trace-origin .node-circle,
 .graph-container g[data-node-id].trace-selected .node-circle {
   fill: var(--color-brand-500) !important;
   stroke: color-mix(in srgb, var(--color-text-hi) 88%, transparent);
-  stroke-width: 2.6;
-  filter: drop-shadow(0 0 8px color-mix(in srgb, var(--color-brand-500) 70%, transparent));
+  stroke-width: 2.8;
+  filter: drop-shadow(0 0 10px color-mix(in srgb, var(--color-brand-400) 85%, transparent));
+}
+
+.graph-container g[data-node-id].trace-firing .node-circle,
+.graph-container g[data-node-id].trace-visited .node-circle {
+  stroke: var(--color-brand-300, var(--color-brand-400));
+  stroke-width: 2.2;
+  filter: drop-shadow(0 0 8px color-mix(in srgb, var(--color-brand-400) 72%, transparent));
+}
+
+.graph-container g[data-node-id].trace-origin .trace-node-halo {
+  stroke: var(--color-brand-300, var(--color-brand-400));
+  stroke-width: 2.2;
+  opacity: 0.9;
+  animation-duration: 1.5s;
+}
+
+.graph-container g[data-node-id].trace-firing .trace-node-halo {
+  stroke-width: 1.4;
+  animation-duration: 2s;
+}
+
+.graph-container g[data-node-id].trace-origin text {
+  fill: var(--color-text-hi);
+  font-weight: 700;
 }
 
 .graph-container g[data-node-id].trace-pending .node-circle {
@@ -681,11 +705,12 @@
 .trace-flow {
   fill: none;
   stroke: var(--color-brand-400);
-  stroke-width: 2;
+  stroke-width: 2.2;
   stroke-linecap: round;
   stroke-dasharray: 7 9;
-  opacity: 0.92;
+  opacity: 0.95;
   pointer-events: none;
+  filter: drop-shadow(0 2px 4px color-mix(in srgb, var(--color-brand-400) 65%, transparent));
   animation: trace-flow-dash 900ms linear infinite;
 }
 
@@ -705,11 +730,93 @@
 
 /* Everything outside the trace recedes; trace marks keep full visibility. */
 .graph-container g[data-node-id].trace-dim {
-  opacity: 0.16 !important;
+  opacity: 0.14 !important;
+  filter: saturate(0.25) blur(0.5px);
 }
 
 .links line.trace-dim {
   opacity: 0.1 !important;
+}
+
+/* Synapse pulses & neuron rings ----------------------------------------- */
+.trace-edge-pulse {
+  fill: none;
+  stroke: var(--color-brand-300, var(--color-brand-400));
+  stroke-width: 2.4;
+  stroke-linecap: round;
+  stroke-dasharray: 5 26;
+  opacity: 0.95;
+  pointer-events: none;
+  filter: drop-shadow(0 2px 5px color-mix(in srgb, var(--color-brand-400, #38bdf8) 70%, transparent));
+  animation: trace-synapse-travel 1.35s linear infinite;
+}
+
+.trace-neuron {
+  pointer-events: none;
+}
+
+.trace-neuron__bloom {
+  fill: color-mix(in srgb, var(--color-brand-400, #38bdf8) 32%, transparent);
+  opacity: 0.3;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: trace-neuron-bloom 1.9s ease-out infinite;
+  animation-delay: var(--trace-delay, 0ms);
+}
+
+.trace-neuron__halo {
+  fill: none;
+  stroke: color-mix(in srgb, var(--color-brand-300, #7dd3fc) 75%, transparent);
+  stroke-width: 1.4;
+  opacity: 0.75;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: trace-neuron-ring 1.7s ease-out infinite;
+  animation-delay: var(--trace-delay, 0ms);
+}
+
+.trace-neuron__ring {
+  fill: none;
+  stroke: var(--color-brand-300, var(--color-brand-400));
+  stroke-width: 1.8;
+  opacity: 0.85;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: trace-neuron-pulse 1.5s ease-in-out infinite;
+  animation-delay: var(--trace-delay, 0ms);
+}
+
+.trace-neuron__spark {
+  fill: var(--color-text-hi, #fff);
+  filter: drop-shadow(0 0 5px var(--color-brand-300, #7dd3fc));
+}
+
+.trace-neuron--origin .trace-neuron__spark {
+  fill: #fff;
+}
+
+.trace-neuron--matched .trace-neuron__bloom {
+  opacity: 0.18;
+}
+
+@keyframes trace-synapse-travel {
+  to { stroke-dashoffset: -31; }
+}
+
+@keyframes trace-neuron-ring {
+  0% { opacity: 0.85; transform: scale(0.72); }
+  75% { opacity: 0; transform: scale(1.65); }
+  100% { opacity: 0; transform: scale(1.65); }
+}
+
+@keyframes trace-neuron-pulse {
+  0%, 100% { opacity: 0.85; transform: scale(0.96); }
+  50% { opacity: 0.35; transform: scale(1.1); }
+}
+
+@keyframes trace-neuron-bloom {
+  0%, 100% { opacity: 0.32; transform: scale(0.92); }
+  50% { opacity: 0.12; transform: scale(1.12); }
 }
 
 @keyframes trace-flow-dash {
@@ -719,7 +826,11 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .trace-flow {
+  .trace-flow,
+  .trace-edge-pulse,
+  .trace-neuron__bloom,
+  .trace-neuron__halo,
+  .trace-neuron__ring {
     animation: none;
     stroke-dasharray: none;
   }

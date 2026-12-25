@@ -1,4 +1,7 @@
 import { AIRoutingSettings } from './AIRoutingSettings';
+import { ProviderOnboarding } from './ProviderOnboarding';
+import { WebSearchMcpSettings } from './WebSearchMcpSettings';
+import { appController } from '../services/appController';
 import { MIN_LIQUID_GLASS_OPACITY } from '../defaultSettings';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -883,6 +886,15 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 }) => {
   const [section, setSection] = useState<SectionId>('general');
   const [draft, setDraft] = useState<AppSettings>(settings);
+  // External navigation (agent ui_navigate settingsTab / openSettings) can
+  // switch the active tab while the page is already open.
+  useEffect(() => {
+    if (isOpen) setSection(initialSection);
+  }, [initialSection, isOpen]);
+  useEffect(() => {
+    appController.updateState({ activeSettingsTab: isOpen ? section : null });
+    return () => { if (isOpen) appController.updateState({ activeSettingsTab: null }); };
+  }, [isOpen, section]);
   const [isInstallingEngine, setIsInstallingEngine] = useState(false);
   const [installLogs, setInstallLogs] = useState<string | null>(null);
   // Dirty tracking: any patch marks the draft unsaved; closing with unsaved
@@ -1032,6 +1044,13 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     setSaveError(null);
     setIsDirty(true);
     setDraft((d) => ({ ...d, [key]: value }));
+  };
+  const applyProviderPatch = (patch: Partial<AppSettings['omniRoute']>) => {
+    const next: AppSettings['omniRoute'] = { ...draft.omniRoute, ...patch };
+    if (Object.prototype.hasOwnProperty.call(patch, 'credentialRef') && patch.credentialRef === undefined) {
+      delete (next as Partial<AppSettings['omniRoute']>).credentialRef;
+    }
+    patchNested('omniRoute', next);
   };
 
   const handleSelectFolder = async () => {
@@ -1315,6 +1334,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 <SectionTitle hint="Configure AI provider and model for the AI assistant sidebar panel.">
                   AI assistant
                 </SectionTitle>
+                <ProviderOnboarding
+                  variant="settings"
+                  config={draft.omniRoute}
+                  onChange={applyProviderPatch}
+                />
                 <div className="rounded-xl border border-slate-800 bg-slate-900/40 p-5 space-y-4">
                   <div className="space-y-1.5">
                     <label className="text-xs font-medium text-slate-400">Provider</label>
@@ -1322,11 +1346,18 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       value={draft.omniRoute.provider}
                       onChange={(id) => {
                         const next = getApiProvider(id);
-                        // "None" just clears the provider; switching providers
-                        // auto-fills the base URL and swaps the example model
-                        // when it still holds the previous default.
+                        // "None" clears the provider and all derived endpoint,
+                        // model and credential fields so nothing stale leaks
+                        // into the next provider selection.
                         if (!next) {
-                          patchNested('omniRoute', { ...draft.omniRoute, provider: id });
+                          patchNested('omniRoute', {
+                            ...draft.omniRoute,
+                            provider: '',
+                            baseUrl: '',
+                            model: '',
+                            apiKey: '',
+                            credentialRef: undefined,
+                          });
                           return;
                         }
                         const current = getApiProvider(draft.omniRoute.provider);
@@ -1338,6 +1369,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                             !draft.omniRoute.model || draft.omniRoute.model === current?.defaultModel
                               ? next.defaultModel
                               : draft.omniRoute.model,
+                          // Switching provider clears any key or keychain ref
+                          // belonging to the previous provider.
+                          apiKey: '',
+                          credentialRef: undefined,
                         });
                       }}
                       options={[
@@ -1388,13 +1423,22 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       <TextField
                         type="password"
                         value={draft.omniRoute.apiKey}
-                        onChange={(v) => patchNested('omniRoute', { ...draft.omniRoute, apiKey: v })}
-                        placeholder={aiProvider.keyPlaceholder}
+                        onChange={(v) => patchNested('omniRoute', {
+                          ...draft.omniRoute,
+                          apiKey: v,
+                          ...(v ? { credentialRef: undefined } : {}),
+                        })}
+                        placeholder={draft.omniRoute.credentialRef ? 'Saved securely in system keychain — enter to replace' : aiProvider.keyPlaceholder}
                         mono
                         disabled={!aiProvider}
                         ariaLabel={`${aiProvider.name} API key`}
                         themeStyle={draft.appearance.themeStyle}
                       />
+                      {draft.omniRoute.credentialRef && (
+                        <p className="text-xs text-emerald-300/90 leading-relaxed" data-keychain-note>
+                          Saved securely in system keychain — enter to replace
+                        </p>
+                      )}
                       {draft.omniRoute.apiKey.trim() &&
                         !isValidKeyForProvider(aiProvider, draft.omniRoute.apiKey) && (
                           <p className="text-xs text-amber-500/90 leading-relaxed">
@@ -1432,7 +1476,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       ) : aiProvider ? (
                         <>
                           <div className="bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-sm text-slate-500 font-mono cursor-not-allowed truncate">
-                            &nbsp;
+                            {draft.omniRoute.baseUrl || aiProvider.baseUrl}
                           </div>
                           <p className="text-xs text-slate-500 leading-relaxed">
                             Fixed endpoint — {aiProvider.name} always uses its default base URL
@@ -1519,8 +1563,18 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   </div>
                 </div>
                 <div className="mt-6">
-                  <AIRoutingSettings draft={draft} setDraft={setDraft} />
+                  <AIRoutingSettings
+                    draft={draft}
+                    setDraft={(updater) => {
+                      if (savingRef.current) return;
+                      setJustSaved(false);
+                      setSaveError(null);
+                      setIsDirty(true);
+                      setDraft(updater);
+                    }}
+                  />
                 </div>
+                <WebSearchMcpSettings />
               </div>
             )}
 

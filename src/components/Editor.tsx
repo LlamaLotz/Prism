@@ -33,6 +33,7 @@ import { linkerToolActions } from './LinkerToolbar';
 import { LinkHub } from './LinkHub';
 import { VersionHistoryRuler } from './VersionHistoryRuler';
 import { ResizeHandle } from './ResizeHandle';
+import { appController, type EditorBridgeHandlers } from '../services/appController';
 import { linkerService, LinkMention, BacklinkInfo, DeniedLink } from '../services/linkerService';
 import {
   findSemanticRelatedNotes,
@@ -484,6 +485,10 @@ export const Editor: React.FC<EditorProps> = ({
   // Time Machine: version timeline for the active note (base snapshot + every
   // delta, each reconstructed server-side).
   const [showHistory, setShowHistory] = useState(false);
+  const linkHubVisibleRef = useRef(linkHubVisible);
+  linkHubVisibleRef.current = linkHubVisible;
+  const showHistoryRef = useRef(showHistory);
+  showHistoryRef.current = showHistory;
   const [aiToolsOpen, setAiToolsOpen] = useState(false);
   const [aiMenuAction, setAiMenuAction] = useState<{ type: 'LINK_SUGGEST' | 'FORMAT' | 'AI_SCAN'; nonce: number } | null>(null);
   const aiReturnFocusRef = useRef<HTMLElement | null>(null);
@@ -736,7 +741,7 @@ export const Editor: React.FC<EditorProps> = ({
     if (pending?.path === path) { contentRef.current = pending.view.state.doc.toString(); pendingLargeDoc.current = null; setContent(contentRef.current); }
     return contentRef.current;
   };
-  const forceSave = useCallback(() => {
+  const forceSave = useCallback(async (): Promise<void> => {
     if (!dirtyRef.current) return;
     if (timerRef.current) clearTimeout(timerRef.current);
     timerRef.current = null;
@@ -747,7 +752,12 @@ export const Editor: React.FC<EditorProps> = ({
       materializeLarge(path);
       autoApplyMentionsRef.current();
       const content = contentRef.current;
-      void saveRef.current(path, content).then(() => publishStudySaved(path, content)).catch(() => publishStudySaveFailed(path));
+      try {
+        await saveRef.current(path, content);
+        publishStudySaved(path, content);
+      } catch {
+        publishStudySaveFailed(path);
+      }
     }
   }, [publishStudySaveFailed, publishStudySaved]);
 
@@ -799,25 +809,68 @@ export const Editor: React.FC<EditorProps> = ({
     };
   }, [mode]);
 
-  // Initialize linker and fetch the vault dictionary
+  // Initialize linker, then load and refresh the vault dictionary whenever the
+  // vault notes change (new/deleted/renamed notes must not leave stale alias
+  // entries in the linker dictionary).
   useEffect(() => {
     if (!vaultPath) {
       setIsLinkerReady(false);
       setDictionary([]);
       return;
     }
+    let cancelled = false;
     linkerService
       .initLinker(['**/*.md'])
-      .then(() => linkerService.getVaultDictionary())
-      .then((dict) => {
-        setDictionary(dict);
-        setIsLinkerReady(true);
+      .then(() => {
+        if (!cancelled) setIsLinkerReady(true);
       })
       .catch((e) => {
         console.error('Linker initialization failed:', e);
         appLogger.error('Linker initialization failed', e);
       });
+    return () => {
+      cancelled = true;
+    };
   }, [vaultPath]);
+
+  const dictionaryNotesKey = useMemo(
+    () => allNotes.map((n) => `${n.path}\u0000${n.title}`).join('\u0001'),
+    [allNotes]
+  );
+  useEffect(() => {
+    if (!vaultPath || !isLinkerReady) return;
+    let cancelled = false;
+    linkerService
+      .getVaultDictionary()
+      .then((dict) => {
+        if (!cancelled) setDictionary(dict);
+      })
+      .catch((e) => {
+        console.error('Linker dictionary refresh failed:', e);
+        appLogger.error('Linker dictionary refresh failed', e);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [vaultPath, isLinkerReady, dictionaryNotesKey]);
+
+  // Canonical note title resolution always prefers live allNotes metadata over
+  // the possibly out-of-date/alphabetic linker dictionary.
+  const resolveCanonicalTitle = useCallback((idOrPath: string): string => {
+    const needle = String(idOrPath ?? '').toLowerCase();
+    const note = allNotesRef.current.find(
+      (candidate) =>
+        candidate.path.toLowerCase() === needle ||
+        candidate.relativePath.toLowerCase() === needle ||
+        candidate.title.toLowerCase() === needle
+    );
+    if (note) return note.title;
+    const entry = dictionaryRef.current.find(
+      ([path, label]) => path?.toLowerCase() === needle || label?.toLowerCase() === needle
+    );
+    if (entry) return entry[1];
+    return idOrPath;
+  }, []);
 
   // Load persisted dismissals whenever the active note changes.
   useEffect(() => {
@@ -862,26 +915,14 @@ export const Editor: React.FC<EditorProps> = ({
             : `keyword-${d.target}-${d.matched_text ?? ''}`;
 
   // Dismiss a suggestion (and mirror it in state so it vanishes immediately
-  // without waiting for a re-scan). Keyword mentions are special: "unlink"
-  // removes the mention *text* from the document itself (positions come from
-  // the scan; the range is re-verified against the live doc before deleting,
-  // so stale offsets never corrupt content). No persistent dismissal is
-  // written for the delete path — the text is gone, and if the user retypes
-  // the phrase later it should be suggestable again.
+  // without waiting for a re-scan). Every dismissal is non-destructive: the
+  // note text is never modified or deleted here — only the persistent denial
+  // record is written and the suggestion disappears from the LinkHub.
   const denyLink = useCallback(
-    (kind: string, target: string, matchedText?: string | null, start?: number, end?: number) => {
+    (kind: string, target: string, matchedText?: string | null, _start?: number, _end?: number) => {
       const path = note?.path;
       if (!path) return;
       const entry: DeniedLink = { kind, target, matched_text: matchedText ?? null };
-
-      if (kind === 'keyword' && matchedText && typeof start === 'number' && typeof end === 'number') {
-        const view = viewRef.current;
-        if (view && view.state.doc.sliceString(start, end) === matchedText) {
-          view.dispatch({ changes: { from: start, to: end, insert: '' } });
-          return;
-        }
-      }
-
       setDeniedEntries((prev) => (prev.some((d) => deniedEntryKey(d) === deniedEntryKey(entry)) ? prev : [...prev, entry]));
       linkerService.addDeniedLink(path, kind, target, matchedText).catch((e) => {
         console.error('Failed to persist dismissal:', e);
@@ -927,6 +968,7 @@ export const Editor: React.FC<EditorProps> = ({
     const denied = new Set(deniedEntriesRef.current.map(deniedEntryKey));
     const knownPaths = new Set(allNotesRef.current.map((n) => n.path.toLowerCase()));
     const applied: LinkMention[] = [];
+    const appliedEdits: Array<{ start: number; end: number; delta: number }> = [];
     let next = contentRef.current;
     // Apply from the end backwards so earlier offsets stay valid.
     const sorted = [...mentions]
@@ -938,21 +980,31 @@ export const Editor: React.FC<EditorProps> = ({
       .sort((a, b) => b.start - a.start);
 
     for (const m of sorted) {
+      if (m.start < 0 || m.end > next.length) continue;
       if (next.slice(m.start, m.end) !== m.matchedText) continue; // stale offset
-      const title =
-        dictionaryRef.current.find(([id]) => id === m.targetNoteId)?.[1] ??
-        m.targetNoteId;
+      const title = resolveCanonicalTitle(m.targetNoteId);
       const replacement =
         m.matchedText === title
           ? `[[${title}]]`
           : `[[${title}|@${m.matchedText}]]`;
       next = next.slice(0, m.start) + replacement + next.slice(m.end);
       applied.push(m);
+      appliedEdits.push({ start: m.start, end: m.end, delta: replacement.length - (m.end - m.start) });
     }
     if (applied.length === 0 || next === contentRef.current) return null;
 
     updateContent(next);
-    setPendingMentions((prev) => prev.filter((m) => !applied.includes(m)));
+    setPendingMentions((prev) =>
+      prev
+        .filter((m) => !applied.includes(m))
+        .map((m) => {
+          let shift = 0;
+          for (const edit of appliedEdits) {
+            if (edit.end <= m.start && edit.start < m.start) shift += edit.delta;
+          }
+          return shift ? { ...m, start: m.start + shift, end: m.end + shift } : m;
+        })
+    );
     for (const m of applied) {
       restoreDenied({
         kind: 'keyword',
@@ -961,7 +1013,7 @@ export const Editor: React.FC<EditorProps> = ({
       });
     }
     return next;
-  }, [updateContent, restoreDenied]);
+  }, [updateContent, restoreDenied, resolveCanonicalTitle]);
   autoApplyMentionsRef.current = autoApplyMentions;
 
   // Visible suggestion counts (denied entries excluded) drive the Review badge.
@@ -1026,9 +1078,10 @@ export const Editor: React.FC<EditorProps> = ({
         ? [findSemanticRelatedNotes(note.path, 8), findSemanticBlockMatches(note.path, 8)]
         : [Promise.resolve(null), Promise.resolve(null)];
     try {
+      const activeDictionary = dictionaryRef.current;
       const keywordPromise =
-        dictionary.length > 0
-          ? linkerService.scanUnlinkedMentions(targetContent, note.path, dictionary)
+        activeDictionary.length > 0
+          ? linkerService.scanUnlinkedMentions(targetContent, note.path, activeDictionary)
           : Promise.resolve<LinkMention[]>([]);
 
       const [mentionsRes, backlinksRes, relatedRes, blocksRes] = await Promise.allSettled([
@@ -1100,6 +1153,14 @@ export const Editor: React.FC<EditorProps> = ({
 
   const runScanRef = useRef(runScan);
   runScanRef.current = runScan;
+
+  // A refreshed dictionary means new/renamed notes or aliases can now match;
+  // re-run keyword suggestions against the active note.
+  useEffect(() => {
+    if (!dictionary.length || !noteRef.current) return;
+    void runScanRef.current(undefined, true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dictionary]);
 
   // Immediate scan when the active note changes
   useEffect(() => {
@@ -1546,20 +1607,44 @@ export const Editor: React.FC<EditorProps> = ({
   };
 
   // Approve a keyword suggestion: turn the matched text into a [[wiki link]].
-  // Keyword suggestions carry the "@" prefix, so the alias keeps it.
+  // Offsets are UTF-16 code units (matching scan_unlinked_mentions), so emoji
+  // and other non-BMP text are safe. The live slice is validated first, and
+  // remaining mentions are shifted by the replacement delta so approving
+  // several mentions in a row never corrupts the note.
   const approveMention = (mention: LinkMention) => {
     if (!note) return;
-    const title =
-      dictionary.find(([id]) => id === mention.targetNoteId)?.[1] ?? mention.targetNoteId;
+    const current = contentRef.current;
+    const title = resolveCanonicalTitle(mention.targetNoteId);
+    if (
+      mention.start < 0 ||
+      mention.end < mention.start ||
+      mention.end > current.length ||
+      current.slice(mention.start, mention.end) !== mention.matchedText
+    ) {
+      // Stale offsets after another edit: re-scan instead of guessing.
+      void runScanRef.current(current, true);
+      return;
+    }
     const replacement =
       mention.matchedText === title
         ? `[[${title}]]`
         : `[[${title}|@${mention.matchedText}]]`;
+    const delta = replacement.length - (mention.end - mention.start);
     const nextContent =
-      content.slice(0, mention.start) + replacement + content.slice(mention.end);
+      current.slice(0, mention.start) + replacement + current.slice(mention.end);
     updateContent(nextContent);
-    onSaveContent(note.path, nextContent);
-    setPendingMentions((prev) => prev.filter((m) => m !== mention));
+    void onSaveContent(note.path, nextContent);
+    const key = mentionKey(mention);
+    setPendingMentions((prev) =>
+      prev
+        .filter((m) => !(
+          m === mention ||
+          (mentionKey(m) === key && m.start === mention.start && m.end === mention.end)
+        ))
+        .map((m) =>
+          m.start >= mention.end ? { ...m, start: m.start + delta, end: m.end + delta } : m
+        )
+    );
     restoreDenied({ kind: 'keyword', target: mention.targetNoteId, matched_text: mention.matchedText });
   };
 
@@ -2684,6 +2769,10 @@ const sidecarPath = (notePath: string): string => {
     const sharedExtensions = [
       lineNumbers(),
       highlightActiveLine(),
+      EditorView.contentAttributes.of({
+        'data-agent-id': 'editor-source',
+        'aria-label': 'Note source editor',
+      }),
       // Cap the undo history depth: CodeMirror keeps every undo group's doc
       // snapshots in memory, and on large notes 100+ groups of multi-MB docs
       // accumulate fast. 50 groups + the default 500ms grouping is plenty of
@@ -2845,6 +2934,27 @@ const sidecarPath = (notePath: string): string => {
     const insert = (event: Event) => { const detail = (event as CustomEvent<{ text: string; path: string }>).detail; if (detail.path === noteRef.current?.path) insertText(detail.text); };
     window.addEventListener('prism-insert-quote', insert); return () => window.removeEventListener('prism-insert-quote', insert);
   }, []);
+
+  const editorBridgeRef = useRef<EditorBridgeHandlers>({});
+  useEffect(() => appController.registerEditorBridge({
+    switchMode: (nextMode) => editorBridgeRef.current.switchMode?.(nextMode),
+    getMode: () => editorBridgeRef.current.getMode?.() ?? 'source',
+    typeText: (text, options) => editorBridgeRef.current.typeText?.(text, options),
+    getSelection: () => editorBridgeRef.current.getSelection?.() ?? null,
+    openModal: (modal, payload) => editorBridgeRef.current.openModal?.(modal, payload),
+    closeModal: (modal) => editorBridgeRef.current.closeModal?.(modal),
+    getState: () => editorBridgeRef.current.getState?.() ?? {},
+  }), []);
+  useEffect(() => appController.registerPanel('linkhub', {
+    open: () => editorBridgeRef.current.setLinkHubOpen?.(true),
+    close: () => editorBridgeRef.current.setLinkHubOpen?.(false),
+    isOpen: () => editorBridgeRef.current.isLinkHubOpen?.() ?? false,
+  }), []);
+  useEffect(() => appController.registerPanel('versionHistory', {
+    open: () => editorBridgeRef.current.setHistoryOpen?.(true),
+    close: () => editorBridgeRef.current.setHistoryOpen?.(false),
+    isOpen: () => editorBridgeRef.current.isHistoryOpen?.() ?? false,
+  }), []);
 
   // All React hooks are declared above this point: `note` may be null for the
   // rest of the render, but no hook is allowed after a conditional return.
@@ -3118,7 +3228,10 @@ const sidecarPath = (notePath: string): string => {
     });
   };
 
-  const openAiAction = (type: 'LINK_SUGGEST' | 'FORMAT' | 'AI_SCAN') => {
+  const openAiAction = async (type: 'LINK_SUGGEST' | 'FORMAT' | 'AI_SCAN') => {
+    // Persist unsaved edits first so the AI preview is generated against the
+    // saved file and never fails with a stale-content CONFLICT.
+    await forceSaveRef.current();
     aiReturnFocusRef.current = toolsRef.current?.querySelector<HTMLElement>('button') ?? null;
     setAiMenuAction({ type, nonce: Date.now() });
     setAiToolsOpen(true);
@@ -3209,17 +3322,17 @@ const sidecarPath = (notePath: string): string => {
         {
           label: 'AI link suggestions',
           icon: <Link2 className="w-3.5 h-3.5" />,
-          onSelect: () => openAiAction('LINK_SUGGEST'),
+          onSelect: () => { void openAiAction('LINK_SUGGEST'); },
         },
         {
           label: 'AI formatting',
           icon: <Wand2 className="w-3.5 h-3.5" />,
-          onSelect: () => openAiAction('FORMAT'),
+          onSelect: () => { void openAiAction('FORMAT'); },
         },
         {
           label: 'AI scan',
           icon: <Sparkles className="w-3.5 h-3.5" />,
-          onSelect: () => openAiAction('AI_SCAN'),
+          onSelect: () => { void openAiAction('AI_SCAN'); },
         },
       ],
     },
@@ -3256,6 +3369,72 @@ const sidecarPath = (notePath: string): string => {
       }),
     },
   ];
+
+  const cmSelection = mode !== 'preview' ? viewRef.current?.state.selection.main : null;
+  const aiSelectionStart = cmSelection && cmSelection.to > cmSelection.from ? cmSelection.from : null;
+  const aiSelectionEnd = cmSelection && cmSelection.to > cmSelection.from ? cmSelection.to : null;
+
+  editorBridgeRef.current = {
+    switchMode: (nextMode) => changeMode(nextMode === 'read' ? 'preview' : 'edit'),
+    getMode: () => (mode === 'preview' ? 'read' : 'source'),
+    typeText: (text, options) => {
+      const view = viewRef.current;
+      if (!view) throw new Error('The note editor is not open.');
+      if (options.clear) {
+        view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text } });
+      } else {
+        const sel = view.state.selection.main;
+        view.dispatch({
+          changes: { from: sel.from, to: sel.to, insert: text },
+          selection: { anchor: sel.from + text.length },
+        });
+      }
+      if (options.submit) {
+        const pos = view.state.selection.main.from;
+        view.dispatch({ changes: { from: pos, to: pos, insert: '\n' } });
+      }
+      view.focus();
+      return { value: view.state.doc.length };
+    },
+    getSelection: () => {
+      const view = viewRef.current;
+      if (!view) return null;
+      const sel = view.state.selection.main;
+      return { start: sel.from, end: sel.to };
+    },
+    openModal: (modal) => {
+      if (modal === 'format') openFormatPreview();
+      else openSplitPreview();
+    },
+    closeModal: (modal) => {
+      if (modal === 'format') closeFormatPreview();
+      else closeSplitPreview();
+    },
+    setLinkHubOpen: (open) => toggleLinkHub(open),
+    isLinkHubOpen: () => linkHubVisibleRef.current,
+    setHistoryOpen: (open) => {
+      if (open) {
+        if (!showHistoryRef.current) {
+          setShowHistory(true);
+          void loadHistory();
+        }
+      } else {
+        setShowHistory(false);
+      }
+    },
+    isHistoryOpen: () => showHistoryRef.current,
+    getState: () => ({
+      editorMode: mode === 'preview' ? 'read' : 'source',
+      panels: {
+        linkhub: linkHubVisibleRef.current,
+        versionHistory: showHistoryRef.current,
+      },
+      openModals: [
+        formatDialog ? 'format' : null,
+        splitDialog ? 'split' : null,
+      ].filter((value): value is string => !!value),
+    }),
+  };
 
   return (
     <div
@@ -3353,19 +3532,23 @@ const sidecarPath = (notePath: string): string => {
         toolsRef={toolsRef}
       />
       <AIEnhancements
-        key={note.path}
+        key={`ai-tools:${note.path}`}
         path={note.path}
         content={content}
         open={aiToolsOpen}
         onOpenChange={setAiToolsOpen}
         returnFocus={aiReturnFocusRef.current}
         initialAction={aiMenuAction}
+        selectionStart={aiSelectionStart}
+        selectionEnd={aiSelectionEnd}
         onChanged={async () => {
           const refreshed = await tauriAPI.readFile(note.path);
           updateContent(refreshed);
+          onVaultChanged?.();
+          await runScanRef.current(refreshed, true);
         }}
       />
-      <NoteProperties key={note.path} content={content} change={changeProperty} source={() => changeMode('edit')} />
+      <NoteProperties key={`note-properties:${note.path}`} content={content} change={changeProperty} source={() => changeMode('edit')} />
       {editorError && <p role="alert">{editorError}<button onClick={() => setEditorError('')}>Dismiss</button></p>}
       {/* Editor Body */}
       <div className="editor-body flex-1 overflow-hidden flex flex-col" onDragOver={e => { if (e.dataTransfer.types.includes('Files')) e.preventDefault(); }} onDrop={e => { if (e.dataTransfer.files.length) { e.preventDefault(); void insertAttachment(e.dataTransfer.files[0]); } }} onPaste={e => { const file = e.clipboardData.files[0]; if (file) { e.preventDefault(); void insertAttachment(file); } }}>

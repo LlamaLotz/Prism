@@ -16,6 +16,9 @@ const boot = async (page: Page, search: string, ready: Locator) => {
   page.on('pageerror', error => errors.push(error.message));
   await page.goto(`${url}${search}`);
   await expect(ready).toBeVisible({ timeout: 45000 });
+  // Wait for the startup splash reveal to settle so pointer events reach the
+  // live shell instead of the fading splash overlay.
+  await expect(page.locator('.app-shell-reveal[data-revealed="settled"]')).toBeVisible({ timeout: 20000 });
   return errors;
 };
 

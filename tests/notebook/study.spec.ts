@@ -76,7 +76,9 @@ test('Notebook Default model uses global Gemini without a saved provider profile
  expect(JSON.stringify([saved,requests])).not.toContain('fixture-only-key');
 });
 test('Agent preview requires approval and supports undo',async({page})=>{
- await page.goto(url);await page.getByRole('button',{name:'Open notebook',exact:true}).click();await toggleAgent(page);await page.getByLabel('Message',{exact:true}).fill('{"tool":"edit_note","input":{"noteId":"s1","operations":[]}}');await page.getByRole('button',{name:'Send',exact:true}).click();await page.getByRole('button',{name:/Agent history/}).click();await expect(page.getByRole('button',{name:'Approve',exact:true})).toBeVisible();
+ await page.goto(url);await page.getByRole('button',{name:'Open notebook',exact:true}).click();await toggleAgent(page);await page.getByLabel('Message',{exact:true}).fill('{"tool":"edit_note","input":{"noteId":"s1","operations":[]}}');await page.getByRole('button',{name:'Send',exact:true}).click();
+ // Pending approvals auto-expand Agent history.
+ const toggle=page.getByRole('button',{name:/Agent history/});await expect(toggle).toHaveAttribute('aria-expanded','true');await expect(page.getByRole('button',{name:'Approve',exact:true})).toBeVisible();
  expect(await page.evaluate(()=>(window as any).fixtureCalls.some((c:any)=>c.command==='agent_resolve_pending'))).toBe(false);await page.getByRole('button',{name:'Approve',exact:true}).click();await page.getByRole('button',{name:'Undo operation'}).click();await expect(page.getByText('Undid operation on Test.md.')).toBeVisible();
 });
 test('cancel and vault change prevent subsequent Agent tool calls',async({page})=>{
@@ -106,37 +108,34 @@ test('ordinary chat stays on its path and Agent duplicate sends and denial are s
  expect(await page.evaluate(()=>(window as any).fixtureCalls.filter((c:any)=>c.command==='study_chat').length)).toBe(1);
  await toggleAgent(page);await page.getByLabel('Message',{exact:true}).fill('Read the sources');await page.getByLabel('Message',{exact:true}).press('Enter');await page.getByLabel('Message',{exact:true}).fill('Do not send twice');await page.getByLabel('Message',{exact:true}).press('Enter');await expect(page.getByText('Agent answer using selected sources.',{exact:true})).toBeVisible();
  expect(await page.evaluate(()=>(window as any).fixtureCalls.filter((c:any)=>c.command==='append_chat_message'&&c.args.role==='user').length)).toBe(1);
- await page.getByLabel('Message',{exact:true}).fill('{"tool":"edit_note","input":{"noteId":"s1","operations":[]}}');await page.getByRole('button',{name:'Send',exact:true}).click();await page.getByRole('button',{name:/Agent history/}).click();await page.getByRole('button',{name:'Deny',exact:true}).click();await expect(page.getByRole('button',{name:'Undo operation'})).not.toBeVisible();expect(await page.evaluate(()=>(window as any).fixtureCalls.find((c:any)=>c.command==='agent_resolve_pending').args.approved)).toBe(false);
+ await page.getByLabel('Message',{exact:true}).fill('{"tool":"edit_note","input":{"noteId":"s1","operations":[]}}');await page.getByRole('button',{name:'Send',exact:true}).click();await page.getByRole('button',{name:'Deny',exact:true}).click();await expect(page.getByRole('button',{name:'Undo operation'})).not.toBeVisible();expect(await page.evaluate(()=>(window as any).fixtureCalls.find((c:any)=>c.command==='agent_resolve_pending').args.approved)).toBe(false);
  await expect(page.getByText(/The vault change was not applied: The proposed edit note change was denied\./)).toBeVisible();
 });
-test('agent history is a collapsible dropdown capped at half the chat view',async({page})=>{
+test('agent history auto-expands for pending approvals and stays a collapsible capped drawer',async({page})=>{
  await page.setViewportSize({width:1440,height:960});await page.goto(url+'?history');await page.getByRole('button',{name:'Open notebook',exact:true}).click();
  await toggleAgent(page);
  await page.getByLabel('Message',{exact:true}).fill('{"tool":"edit_note","input":{"noteId":"s1","operations":[]}}');
  await page.getByRole('button',{name:'Send',exact:true}).click();
  const toggle=page.getByRole('button',{name:/Agent history/});const drawer=page.locator('.agent-history');const chat=page.locator('.study-chat');
- await expect(toggle).toHaveAttribute('aria-expanded','false');
- await expect(page.locator('.star-glow')).toBeVisible();
- await expect(page.getByRole('button',{name:'Approve',exact:true})).toHaveCount(0);
- await expect(page.locator('.star-glow')).toHaveCount(0);
- await toggle.click();
+ // Pending approvals open the drawer automatically; no star glow while open.
  await expect(toggle).toHaveAttribute('aria-expanded','true');
  await expect(page.getByRole('button',{name:'Approve',exact:true})).toBeVisible();
+ await expect(page.locator('.agent-diff')).toBeVisible();
+ await expect(page.locator('.star-glow')).toHaveCount(0);
  const chatHeight=await chat.evaluate(el=>el.getBoundingClientRect().height);
  const drawerHeight=await drawer.evaluate(el=>el.getBoundingClientRect().height);
  expect(drawerHeight).toBeLessThanOrEqual(chatHeight*0.5+1);
  expect(await page.locator('.agent-history-body').evaluate(el=>el.scrollHeight>el.clientHeight)).toBe(true);
  await toggle.click();await expect(toggle).toHaveAttribute('aria-expanded','false');await expect(page.getByRole('button',{name:'Approve',exact:true})).not.toBeVisible();
- await toggle.click();await page.getByRole('button',{name:'Deny',exact:true}).click();
+ await toggle.click();await expect(toggle).toHaveAttribute('aria-expanded','true');
+ await page.getByRole('button',{name:'Deny',exact:true}).click();
+ await expect(page.getByRole('button',{name:'Approve',exact:true})).toHaveCount(0);
  await toggle.click();await expect(toggle).toHaveAttribute('aria-expanded','false');
  await page.getByLabel('Message',{exact:true}).fill('{"tool":"edit_note","input":{"noteId":"s1","operations":[]}}');
  await page.getByRole('button',{name:'Send',exact:true}).click();
- await expect(page.locator('.star-glow')).toBeVisible();
- await expect(toggle).toHaveAttribute('aria-expanded','false');
- await expect(page.getByRole('button',{name:'Approve',exact:true})).toHaveCount(0);
- await toggle.click();
- await expect(page.getByRole('button',{name:'Approve',exact:true})).toBeVisible();
+ // A fresh pending approval re-expands a collapsed drawer.
  await expect(toggle).toHaveAttribute('aria-expanded','true');
+ await expect(page.getByRole('button',{name:'Approve',exact:true})).toBeVisible();
 });
 for(const theme of ['industrial','gloss'])for(const mode of ['light','dark'])test(`agent history dropdown ${theme} ${mode}`,async({page})=>{
  await page.setViewportSize({width:1440,height:960});await page.goto(`${url}?theme=${theme}&mode=${mode}&history`);await page.getByRole('button',{name:'Open notebook',exact:true}).click();
@@ -144,12 +143,9 @@ for(const theme of ['industrial','gloss'])for(const mode of ['light','dark'])tes
  await page.getByLabel('Message',{exact:true}).fill('{"tool":"edit_note","input":{"noteId":"s1","operations":[]}}');
  await page.getByRole('button',{name:'Send',exact:true}).click();
  const toggle=page.getByRole('button',{name:/Agent history/});
- await expect(page.locator('.star-glow')).toBeVisible();
- await expect(toggle).toHaveAttribute('aria-expanded','false');
- await expect(page.locator('.star-glow')).toHaveCount(0);
- await toggle.click();
  await expect(toggle).toHaveAttribute('aria-expanded','true');
  await expect(page.getByRole('button',{name:'Approve',exact:true})).toBeVisible();
+ await expect(page.locator('.star-glow')).toHaveCount(0);
  const chatHeight=await page.locator('.study-chat').evaluate(el=>el.getBoundingClientRect().height);
  const drawerHeight=await page.locator('.agent-history').evaluate(el=>el.getBoundingClientRect().height);
  expect(drawerHeight).toBeLessThanOrEqual(chatHeight*0.5+1);

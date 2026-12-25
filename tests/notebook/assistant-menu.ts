@@ -5,7 +5,8 @@ import type { Page } from '@playwright/test';
  * before touching agent state.
  */
 export async function openConversationMenu(page: Page) {
-  await page.getByLabel('Conversation actions').click();
+  // The trigger is the summary; the open menu body shares the same aria-label.
+  await page.locator('summary[aria-label="Conversation actions"]').click();
 }
 
 /** Ensures Agent is enabled from the conversation menu (its only location now). */

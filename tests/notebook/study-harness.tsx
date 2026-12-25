@@ -11,7 +11,7 @@ const query=new URLSearchParams(location.search);
 document.documentElement.className=`theme-${query.get('theme')||'industrial'} mode-${query.get('mode')||'dark'}`;
 const glossActive=document.documentElement.classList.contains('theme-gloss');
 const glossMode=document.documentElement.classList.contains('mode-light')?'light':'dark';
-const calls:any[]=[],chats:any[]=[],messages:Record<string,any[]>={};let pending:any[]=[],operations:any[]=[];
+const calls:any[]=[],chats:any[]=query.has('reopen')?[{id:'chat-open',title:'Reopened chat',origin:'copilot',collectionId:null,messageCount:0,createdAt:1,updatedAt:1}]:[],messages:Record<string,any[]>={};if(query.has('reopen'))messages['chat-open']=[];let pending:any[]=[],operations:any[]=[];
 if(query.has('history'))operations=Array.from({length:12},(_,i)=>({id:`op${i}`,tool:'edit_note',notePath:`/vault/Note ${i}.md`,state:'applied',undoAvailable:true}));
 const sources=[{id:'s1',title:'திருக்குறள் · Virtue and learning',path:'Literature/திருக்குறள்.md',text:'Selected Tamil source. Learning is a lifelong practice.',hash:'h1',missing:false},{id:'s2',title:'Testing fundamentals and a deliberately long source title',path:'Computer Science/Testing.md',text:'Tests verify behavior.',hash:'h2',missing:false}];
 let collections:any[]=query.has('empty')?[]:[{id:'c1',title:'Learning across disciplines',sourceIds:['s1','s2'],revision:1}];
@@ -34,7 +34,6 @@ Object.defineProperty(window,'__TAURI_INTERNALS__',{value:{transformCallback:(ca
  if(command==='plugin:event|unlisten'){const {event,eventId}=args;eventHandlers[event]?.delete(eventId);return;}
  if(command.startsWith('plugin:'))return 1;
  if(command==='research_start'){
-  if(args.depth==='deep'&&!query.has('deepresearch'))throw new Error('NOT_AVAILABLE: Deep research requires the local research service.');
   researchSession={sessionId:'ses1',jobId:'job1',query:args.query,depth:args.depth,includeWeb:args.includeWeb,useSources:args.useSources,collectionId:args.collectionId??null,status:'running',phase:'planning',progress:0,candidates:[],addedKeys:[],error:null,created:1};
   return {jobId:'job1',sessionId:'ses1'};
  }
@@ -52,7 +51,24 @@ Object.defineProperty(window,'__TAURI_INTERNALS__',{value:{transformCallback:(ca
  }
  if(command==='research_add_url'){const collection=collections.find(c=>c.id===args.collectionId);if(!collection)throw new Error('Notebook not found');const id=`web:${collection.sourceIds.length+1}`;collection.sourceIds.push(id);sources.push({id,title:args.url,path:args.url,hash:id,text:'Imported web page.',missing:false,kind:'web',url:args.url});return structuredClone(collection);}
  if(command==='research_preview')return {title:`Preview ${args.key}`,text:`Extracted text for ${args.key}.`,url:'https://example.com/preview',chars:32};
-
+ if(command==='auth_start_oauth'){const provider=args.request?.provider??'openrouter';return {authMode:'oauth',provider,accountLabel:provider==='google'?'user@example.com':'openrouter-user',credentialRef:`oauth:${provider}:fixture`,expiresAt:null};}
+ if(command==='auth_disconnect')return {ok:true};
+ if(command==='provider_test_connection')return query.has('testfail')?{ok:false,latencyMs:0,detectedModel:null,error:'AUTHENTICATION: invalid key'}:{ok:true,latencyMs:42,detectedModel:args.request?.model??'gemma-4-31b-it',error:null};
+ if(command==='provider_list_models')return {models:[{id:'gemma-4-31b-it',label:'Gemma 4 31B',supportsVision:false,supportsTools:true},{id:'gemini-2.5-flash',label:'Gemini 2.5 Flash',supportsVision:true,supportsTools:true},{id:'gemini-2.5-pro',label:'Gemini 2.5 Pro',supportsVision:true,supportsTools:true}]};
+ if(command==='detect_local_providers')return {providers:[{id:'ollama',baseUrl:'http://127.0.0.1:11434',models:['qwen3.5:4b'],available:true},{id:'lmstudio',baseUrl:'http://127.0.0.1:1234/v1',models:[],available:false}]};
+ if(command==='local_llm_status')return query.has('qwen-ready')?{modelId:'Qwen3.5-4B-Q4_K_M',installed:true,mmprojInstalled:false,running:false,endpointUrl:null,downloading:false,progress:1,sizeBytes:2600000000,error:null}:{modelId:'Qwen3.5-4B-Q4_K_M',installed:false,mmprojInstalled:false,running:false,endpointUrl:null,downloading:false,progress:0,sizeBytes:0,error:null};
+ if(command==='local_llm_download')return {jobId:'qwen-job'};
+ if(command==='local_llm_cancel_download')return {ok:true};
+ if(command==='local_llm_delete')return {ok:true};
+ if(command==='local_llm_start')return {endpointUrl:'http://127.0.0.1:11434/v1',modelId:'Qwen3.5-4B-Q4_K_M'};
+ if(command==='local_llm_stop')return {ok:true};
+ if(command==='web_search_mcp_status')return {enabled:false,installed:false,running:false,nodeAvailable:true,browserPath:'/usr/bin/chromium',message:'Web search MCP is not installed.'};
+ if(command==='web_search_mcp_install')return {ok:true,message:'Installed mrkrsl/web-search-mcp.'};
+ if(command==='web_search_mcp_set_enabled')return {enabled:!!args.request?.enabled,running:!!args.request?.enabled};
+ if(command==='get_embedding_model_status')return {state:'ready',model:'embeddinggemma-300m',dimensions:768,contextTokens:2048,indexedNotes:2,indexedBlocks:4,message:'Embedding model is ready.'};
+ if(command==='rename_topic_tag')return {updatedNotes:2};
+ if(command==='get_topic_groups')return [['research',[['s1','திருக்குறள் · Virtue and learning']]],['testing',[['s2','Testing fundamentals']]]];
+ if(command==='search_knowledge'){const q=args.query??{};const tag=String(q.tag??'').replace(/^[@#]/,'').toLowerCase();const text=String(q.text??'').toLowerCase();const items=tag?[{noteId:'s2',blockId:null,path:'Computer Science/Testing.md',title:'Testing fundamentals',snippet:`@${tag}`,lexical:1,semantic:null,score:0.9}]:text?[{noteId:'s1',blockId:null,path:'Literature/திருக்குறள்.md',title:'திருக்குறள்',snippet:text,lexical:1,semantic:null,score:0.8}]:[];return {items,degraded:null,nextOffset:null};}
  if(command==='list_chat_sessions')return chats;
  if(command==='append_chat_message'){const row={id:`m${messages[args.sessionId].length}`,role:args.role,content:args.content,metadata:args.metadata};messages[args.sessionId].push(row);return row;}
  if(command==='rename_chat_session'){const c=chats.find(c=>c.id===args.id);c.title=args.title;return c;}
@@ -74,14 +90,14 @@ Object.defineProperty(window,'__TAURI_INTERNALS__',{value:{transformCallback:(ca
    case 'quizAttempt':attempts.push({score:p.answers.filter((v:number)=>v===0).length,total:2,created:1});return true;
    case 'newChat':{const c={id:`chat${chats.length}`,title:'Study conversation',origin:'copilot',collectionId:p.collectionId,messageCount:0};chats.push(c);messages[c.id]=[];return c;}
    case 'setChatProvider':{if(typeof p.providerId!=='string')throw new Error('Missing providerId; select Default model or a saved provider.');if(query.has('modelError'))throw new Error('Unable to save model');chats.find(c=>c.id===p.id).providerId=p.providerId;return true;}
-   case 'chat':{const c=chats.find(c=>c.id===p.id);return {session:c,collectionId:c.collectionId,managed:true,providerId:c.providerId,messages:structuredClone(messages[p.id])};}
+   case 'chat':{const c=chats.find(c=>c.id===p.id);return {session:c,collectionId:c.collectionId,managed:true,providerId:c.providerId,messages:structuredClone(messages[p.id]??[])};}
    case 'isManaged':return true;
    case 'adoptChat':chats.find(c=>c.id===p.id).collectionId=p.collectionId;return true;
    case 'audio':throw new Error('No audio saved');
    case 'cancelChat':return true;
   }
  }
- if(command==='study_chat'){messages[args.sessionId].push({id:'user'+Date.now(),role:'user',content:args.message},{id:'reply'+Date.now(),role:'assistant',content:'A grounded answer from your selected sources.'});return true;}
+ if(command==='study_chat'){messages[args.sessionId]??=[];messages[args.sessionId].push({id:'user'+Date.now(),role:'user',content:args.message},{id:'reply'+Date.now(),role:'assistant',content:'A grounded answer from your selected sources.'});return true;}
  if(command==='study_generate'){await new Promise(r=>setTimeout(r,query.has('slowTools')?2500:350));if(query.has('failure'))throw new Error('Generation failed. Please retry.');const a={...artifacts.find(a=>a.kind===args.kind)!,id:crypto.randomUUID(),collectionId:args.collectionId,title:'New learning material'};artifacts.push(a);return a;}
  if(command==='study_export')return true;
  if(command==='list_approvals')return [];

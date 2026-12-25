@@ -12,7 +12,7 @@ import {
 import './runtime.css';
 
 type ModelSettings = NonNullable<AppSettings['models']>;
-const FEATURES = { CHAT: 'Chat', SUMMARIZE: 'Summarize', TAG: 'Tag', CLASSIFY: 'Classify', LINK_SUGGEST: 'Link suggestions', FORMAT: 'AI formatting', AI_SCAN: 'AI scan' };
+const FEATURES = { CHAT: 'Chat', SUMMARIZE: 'Summarize', TAG: 'Tag', CLASSIFY: 'Classify', LINK_SUGGEST: 'Link suggestions', FORMAT: 'AI formatting', AI_SCAN: 'AI scan', RESEARCH: 'Research' };
 const DEFAULT_TIMEOUT_SECONDS = 180;
 const clampTimeout = (value: number) => Number.isFinite(value) ? Math.min(3600, Math.max(10, Math.round(value))) : DEFAULT_TIMEOUT_SECONDS;
 
@@ -96,6 +96,21 @@ export function AIRoutingSettings({ draft, setDraft }: {
             ? { requestTimeoutMode: 'custom', requestTimeoutSeconds: clampTimeout(timeoutSeconds) }
             : { requestTimeoutMode: 'until_failure' })}
         />
+        <label className="runtime-timeout-field">
+          <span>Timeout in seconds</span>
+          <input
+            className="runtime-timeout-input"
+            type="number"
+            aria-label="Custom timeout in seconds"
+            min={10}
+            max={3600}
+            step={1}
+            value={timeoutSeconds}
+            disabled={timeoutMode !== 'custom'}
+            onChange={e => update(() => ({ requestTimeoutSeconds: e.target.value === '' ? 0 : Number(e.target.value) }))}
+            onBlur={e => update(() => ({ requestTimeoutSeconds: clampTimeout(Number(e.target.value)) }))}
+          />
+        </label>
         <p className="runtime-helper">No application deadline. The provider or network decides when the request fails.</p>
         <p className="runtime-helper">10–3600 seconds.</p>
       </> : <>
@@ -156,7 +171,7 @@ export function AIRoutingSettings({ draft, setDraft }: {
       {(['model','baseUrl','apiKey'] as const).map(field=><label className="runtime-field" key={field}>{field==='model'?'Model':field==='baseUrl'?'API address':'API key'}
         {gloss && field !== 'apiKey'
           ? <PrismInput aria-label={field==='model'?'Model':'API address'} value={profile.config[field]} onValueChange={value=>update(current=>({providers:current.providers?.map(p=>p.id===profile.id?{...p,config:{...p.config,[field]:value}}:p)}))}/>
-          : <input type={field==='apiKey'?'password':'text'} autoComplete="off" value={profile.config[field]} placeholder={field==='apiKey'&&profile.config.credentialRef?'Saved securely — enter to replace':undefined} onChange={e=>update(current=>({providers:current.providers?.map(p=>p.id===profile.id?{...p,config:{...p.config,[field]:e.target.value}}:p)}))}/>}
+          : <input type={field==='apiKey'?'password':'text'} autoComplete="off" value={profile.config[field]} placeholder={field==='apiKey'&&profile.config.credentialRef?'Saved securely in system keychain — enter to replace':undefined} onChange={e=>update(current=>({providers:current.providers?.map(p=>p.id===profile.id?{...p,config:{...p.config,[field]:e.target.value}}:p)}))}/>}
       </label>)}
       {gloss ? <PrismMenu
         aria-label={`Actions for ${profile.name}`}
