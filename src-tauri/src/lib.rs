@@ -1545,6 +1545,8 @@ async fn run_builtin_extractor_async(
             saved_revision: None,
             ocr_mode: knowledge::documents::OcrMode::Adaptive,
             video_visual_analysis: knowledge::documents::VideoVisualMode::Ocr,
+            web_crawl_scope: None,
+            max_sublinks: None,
         },
     )
     .await?;
@@ -1785,6 +1787,8 @@ pub(crate) struct ExtractionEngineRequest<'a> {
     pub yt_method: &'a str,
     pub ocr_mode: knowledge::documents::OcrMode,
     pub video_visual_analysis: knowledge::documents::VideoVisualMode,
+    pub web_crawl_scope: &'a str,
+    pub max_sublinks: usize,
     pub authorization: serde_json::Value,
     pub vision_config: Option<String>,
 }
@@ -1930,6 +1934,8 @@ pub(crate) fn run_extraction_engine(
                 method: request.yt_method,
                 ocr_mode: request.ocr_mode.canonical(),
                 video_visual: request.video_visual_analysis.canonical(),
+                web_crawl_scope: request.web_crawl_scope,
+                max_sublinks: request.max_sublinks,
                 vision_config: vision_config.as_deref(),
             },
             || {
@@ -1994,12 +2000,16 @@ async fn extract_to_stage_async(
     yt_method: String,
     ocr_mode: knowledge::documents::OcrMode,
     video_visual_analysis: knowledge::documents::VideoVisualMode,
+    web_crawl_scope: String,
+    max_sublinks: usize,
 ) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let key = knowledge::blocks::hash(&format!(
-            "{ingest_type}:{value}:{yt_method}:{}:{}",
+            "{ingest_type}:{value}:{yt_method}:{}:{}:{}:{}",
             ocr_mode.canonical(),
-            video_visual_analysis.canonical()
+            video_visual_analysis.canonical(),
+            web_crawl_scope,
+            max_sublinks
         ));
         knowledge::jobs::run(
             &app,
@@ -2040,6 +2050,8 @@ async fn extract_to_stage_async(
                         yt_method: &yt_method,
                         ocr_mode,
                         video_visual_analysis,
+                        web_crawl_scope: &web_crawl_scope,
+                        max_sublinks,
                         authorization: serde_json::from_str(&authorization)
                             .map_err(|e| e.to_string())?,
                         vision_config: None,

@@ -462,6 +462,7 @@ pub fn sync_note_tags(conn: &Connection, note_id: &str, content: &str) -> Result
         )
         .map_err(|e| e.to_string())?;
     }
+    crate::knowledge::refresh_meta_fts(&tx, note_id)?;
     tx.commit().map_err(|e| e.to_string())
 }
 
@@ -592,6 +593,7 @@ pub fn upsert_note(
         .map_err(|e| e.to_string())?;
     }
 
+    crate::knowledge::refresh_meta_fts(&tx, path)?;
     tx.commit().map_err(|e| e.to_string())
 }
 

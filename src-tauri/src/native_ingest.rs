@@ -34,6 +34,8 @@ pub struct RunSpec<'a> {
     pub method: &'a str,
     pub ocr_mode: &'a str,
     pub video_visual: &'a str,
+    pub web_crawl_scope: &'a str,
+    pub max_sublinks: usize,
     pub vision_config: Option<&'a str>,
 }
 
@@ -94,6 +96,7 @@ pub fn run(
     if let Some(config) = spec.vision_config {
         command.env("PRISM_VISION_CONFIG", config);
     }
+    let max_sublinks = spec.max_sublinks.clamp(1, 30).to_string();
     command.args([
         "--supervised",
         "--vault",
@@ -102,6 +105,10 @@ pub fn run(
         spec.ocr_mode,
         "--video-visual",
         spec.video_visual,
+        "--web-crawl-scope",
+        spec.web_crawl_scope,
+        "--max-sublinks",
+        &max_sublinks,
         "--yt_method",
         spec.method,
         if spec.kind == "url" { "--urls" } else { "--files" },

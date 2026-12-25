@@ -1116,6 +1116,8 @@ fn search_vault_blocking(
                                 lexical: None,
                                 semantic: Some(m.score),
                                 score: 0.0,
+                                match_kind: None,
+                                heading: None,
                             });
                         }
                     }
@@ -1138,7 +1140,7 @@ fn search_vault_blocking(
     let lim = if q.limit == 0 { 50 } else { q.limit.min(100) };
     let next = (items.len() > start + lim).then_some(start + lim);
     let page_items: Vec<_> = items.into_iter().skip(start).take(lim).map(|h| serde_json::json!({
-        "noteId": h.note_id, "blockId": h.block_id, "path": h.path, "relativePath": vault_relative(&scope, &h.path), "title": h.title, "snippet": h.snippet, "lexical": h.lexical, "semantic": h.semantic, "score": h.score
+        "noteId": h.note_id, "blockId": h.block_id, "path": h.path, "relativePath": vault_relative(&scope, &h.path), "title": h.title, "snippet": h.snippet, "lexical": h.lexical, "semantic": h.semantic, "score": h.score, "matchKind": h.match_kind, "heading": h.heading
     })).collect();
     Ok(serde_json::json!({ "items": page_items, "degraded": degraded, "nextOffset": next }))
 }
@@ -3904,6 +3906,8 @@ fn discover_candidates_with_engine(
                         lexical: None,
                         semantic: Some(matched.score),
                         score: 0.0,
+                        match_kind: None,
+                        heading: None,
                     });
                 }
             }

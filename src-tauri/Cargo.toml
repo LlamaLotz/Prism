@@ -34,6 +34,9 @@ tauri-plugin-log = "2"
 # HTTP clients succeed — routing requests through reqwest here bypasses it.
 tauri-plugin-http = "2"
 scraper = "0.22"
+# HTML -> Markdown for the in-process web crawler (same converter as the
+# native ingest worker).
+html2md = "0.2"
 reqwest = { version = "0.12", features = ["rustls-tls", "json", "multipart", "stream", "blocking"] }
 keyring = { version = "3", features = ["apple-native", "windows-native", "linux-native-sync-persistent"] }
 uuid = { version = "1", features = ["v4"] }

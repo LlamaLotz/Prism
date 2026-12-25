@@ -76,6 +76,12 @@ pub struct Args {
     pub ocr: Ocr,
     #[arg(long = "video-visual", value_enum, default_value = "ocr")]
     pub video_visual: VideoVisual,
+    /// Webpage crawl scope: `single` or `sublinks`.
+    #[arg(long = "web-crawl-scope", default_value = "single")]
+    pub web_crawl_scope: String,
+    /// Maximum accepted same-host sub-links when `web-crawl-scope=sublinks`.
+    #[arg(long = "max-sublinks", default_value_t = 15)]
+    pub max_sublinks: usize,
     #[arg(long)]
     pub follow_links: bool,
     #[arg(long, default_value_t = 10)]
