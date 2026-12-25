@@ -1109,7 +1109,13 @@ fn is_local_model_url(url: &reqwest::Url, provider: &str) -> bool {
     }
     matches!(
         provider,
-        "ollama" | "lmstudio" | "omniroute" | "llamacpp" | "local-llm" | "local"
+        "ollama"
+            | "lmstudio"
+            | "omniroute"
+            | "llamacpp"
+            | "local-llm"
+            | "local"
+            | crate::local_llm::PROVIDER_ID
     ) || crate::local_llm::is_managed_endpoint(url.as_str())
 }
 
@@ -1374,6 +1380,111 @@ async fn google_native_exchange(
     Err(last_error)
 }
 
+// ---------------------------------------------------------------------------
+// OpenRouter attribution + 429 resilience
+// ---------------------------------------------------------------------------
+
+/// OpenRouter app attribution headers required for every request that targets
+/// OpenRouter (by provider ID or by `openrouter.ai` host).
+pub(crate) const OPENROUTER_HTTP_REFERER: &str = "https://prismnotes.app";
+pub(crate) const OPENROUTER_X_TITLE: &str = "Prism";
+/// OpenRouter's built-in auto-free router model.
+pub(crate) const OPENROUTER_AUTO_FREE_MODEL: &str = "openrouter/free";
+pub(crate) const OPENROUTER_DAILY_LIMIT_ERROR: &str = "RATE_LIMITED: OpenRouter daily free limit reached (50 free requests/day on accounts under $10 credit; resets at midnight UTC). Switch to local Qwen 3.5 or another provider in Settings → AI assistant.";
+pub(crate) const OPENROUTER_CONGESTED_ERROR: &str = "RATE_LIMITED: OpenRouter free models are temporarily congested upstream (429). Retry shortly, pick openrouter/free, or switch to local Qwen 3.5.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OpenRouter429Kind {
+    /// The account exhausted its daily free-model allowance; retrying today
+    /// cannot succeed.
+    DailyQuotaLimit,
+    /// A free upstream provider is temporarily rate-limiting; a short delay
+    /// and/or the `openrouter/free` router can succeed.
+    UpstreamCongested,
+}
+
+/// Distinguishes OpenRouter's daily free cap from transient upstream 429s.
+pub(crate) fn classify_openrouter_429(body: &str) -> OpenRouter429Kind {
+    let lower = body.to_ascii_lowercase();
+    const DAILY_MARKERS: [&str; 4] = [
+        "free-models-per-day",
+        "daily limit",
+        "credits",
+        "add 10 credits",
+    ];
+    if DAILY_MARKERS.iter().any(|needle| lower.contains(needle)) {
+        OpenRouter429Kind::DailyQuotaLimit
+    } else {
+        OpenRouter429Kind::UpstreamCongested
+    }
+}
+
+/// Parses `Retry-After` seconds, clamped to `1..=4` so a chat turn never
+/// stalls for an unbounded upstream backoff.
+pub(crate) fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(|seconds| seconds.clamp(1, 4))
+}
+
+/// True when a request targets OpenRouter either by provider ID or by URL host.
+pub(crate) fn is_openrouter_request(provider: &str, url: &str) -> bool {
+    provider.trim().eq_ignore_ascii_case("openrouter")
+        || reqwest::Url::parse(url)
+            .ok()
+            .and_then(|parsed| parsed.host_str().map(str::to_ascii_lowercase))
+            .is_some_and(|host| host.contains("openrouter.ai"))
+}
+
+/// True for OpenRouter's free routing models that support the fallback field
+/// and the smart 429 retry policy: `*:free` or `openrouter/free`.
+pub(crate) fn is_openrouter_free_model(model_name: &str) -> bool {
+    let trimmed = model_name.trim();
+    trimmed.ends_with(":free") || trimmed == OPENROUTER_AUTO_FREE_MODEL
+}
+
+/// Adds OpenRouter attribution headers to every OpenRouter request.
+pub(crate) fn apply_openrouter_headers(
+    request: reqwest::RequestBuilder,
+    provider: &str,
+    url: &str,
+) -> reqwest::RequestBuilder {
+    if is_openrouter_request(provider, url) {
+        request
+            .header("HTTP-Referer", OPENROUTER_HTTP_REFERER)
+            .header("X-Title", OPENROUTER_X_TITLE)
+    } else {
+        request
+    }
+}
+
+/// Adds OpenRouter's native fallback routing field for `:free` models so a
+/// rate-limited primary upstream transparently routes to `openrouter/free`.
+pub(crate) fn apply_openrouter_free_fallback(
+    payload: &mut serde_json::Value,
+    is_openrouter: bool,
+    model_name: &str,
+) {
+    if is_openrouter && model_name.ends_with(":free") {
+        payload["models"] = serde_json::json!([model_name, OPENROUTER_AUTO_FREE_MODEL]);
+    }
+}
+
+/// Waits for `total` while still observing job cancellation checkpoints.
+async fn wait_while_polling_checkpoint(total: Duration) -> Result<(), String> {
+    let started = Instant::now();
+    loop {
+        super::jobs::checkpoint()?;
+        let elapsed = started.elapsed();
+        if elapsed >= total {
+            return Ok(());
+        }
+        tokio::time::sleep((total - elapsed).min(Duration::from_millis(100))).await;
+    }
+}
+
 fn apply_model_auth(
     request: reqwest::RequestBuilder,
     is_anthropic: bool,
@@ -1412,13 +1523,22 @@ async fn execute_inner(app: &tauri::AppHandle, request: ModelRequest, callback: 
     let cancel = request_id.as_deref().map(CancelRegistration::register);
     let cfg = crate::config::load_runtime_config(app).ok_or("Configure an AI provider first")?;
     let model = resolve_model_config(request.provider_id.as_deref(), &task, &cfg.models, &cfg.omni_route)?;
+    let provider_lower = model.provider.trim().to_ascii_lowercase();
+    let base_url_lower = model.base_url.trim().to_ascii_lowercase();
+    let is_prism_local = provider_lower == crate::local_llm::PROVIDER_ID
+        || crate::local_llm::is_sentinel_base_url(&model.base_url);
+    // Legacy local Qwen configurations saved as an Ollama provider on a stale
+    // loopback port are transparently upgraded to the managed server.
+    let is_stale_ollama_qwen = provider_lower == "ollama"
+        && (base_url_lower.starts_with("http://127.0.0.1:")
+            || base_url_lower.starts_with("http://localhost:"))
+        && crate::local_llm::tier_for_model_or_id(&model.model)
+            .is_some_and(|tier| crate::local_llm::tier_is_installed(app, tier));
+    let uses_managed_local = is_prism_local || is_stale_ollama_qwen;
     let grant_scope = approval_scope_for_request(&request).or_else(|| {
         let provider = model.provider.trim();
         (!provider.is_empty()).then(|| format!("provider:{provider}"))
     });
-    if model.base_url.is_empty() || model.model.is_empty() {
-        return Err("Configure an AI provider and model first".into());
-    }
     let tools = request
         .tools
         .as_ref()
@@ -1440,12 +1560,37 @@ async fn execute_inner(app: &tauri::AppHandle, request: ModelRequest, callback: 
             },
         );
     }
-    let is_anthropic = model.provider == "anthropic";
-    let is_google = model.provider == "google";
-    let mut base = model.base_url.trim_end_matches('/').to_string();
-    if !base.ends_with("/v1") && is_anthropic {
-        base.push_str("/v1");
+    // First-class prism-local: resolve (and auto-start) the managed loopback
+    // endpoint before building the HTTP URL. The sentinel never reaches HTTP.
+    let mut resolved_model_name = model.model.clone();
+    let mut local_endpoint: Option<String> = None;
+    if uses_managed_local {
+        let requested = model.model.trim();
+        let requested = if requested.is_empty() {
+            None
+        } else {
+            Some(requested)
+        };
+        let (endpoint, model_id) =
+            crate::local_llm::ensure_started_for_tier(app, requested).await?;
+        resolved_model_name = model_id;
+        local_endpoint = Some(endpoint);
     }
+    if local_endpoint.is_none() && (model.base_url.is_empty() || model.model.is_empty()) {
+        return Err("Configure an AI provider and model first".into());
+    }
+    let is_anthropic = provider_lower == "anthropic";
+    let is_google = provider_lower == "google";
+    let base = match &local_endpoint {
+        Some(endpoint) => endpoint.trim_end_matches('/').to_string(),
+        None => {
+            let mut base = model.base_url.trim_end_matches('/').to_string();
+            if !base.ends_with("/v1") && is_anthropic {
+                base.push_str("/v1");
+            }
+            base
+        }
+    };
     let url = if is_anthropic {
         format!("{base}/messages")
     } else {
@@ -1467,9 +1612,10 @@ async fn execute_inner(app: &tauri::AppHandle, request: ModelRequest, callback: 
     let model_name = if is_google {
         google_model_name(&model.model)
     } else {
-        model.model.clone()
+        resolved_model_name
     };
-    let build_openai_payload = |with_tools: bool| -> serde_json::Value {
+    let is_openrouter = is_openrouter_request(&model.provider, &url);
+    let build_openai_payload = |model_name: &str, with_tools: bool| -> serde_json::Value {
         let mut payload = if is_anthropic {
             let system = messages
                 .iter()
@@ -1477,13 +1623,16 @@ async fn execute_inner(app: &tauri::AppHandle, request: ModelRequest, callback: 
                 .map(|m| m.content.as_str())
                 .collect::<Vec<_>>()
                 .join("\n\n");
-            serde_json::json!({"model":&model_name,"system":system,"messages":messages.iter().filter(|m|m.role!="system").collect::<Vec<_>>(),"max_tokens":4096,"temperature":model.temperature})
+            serde_json::json!({"model":model_name,"system":system,"messages":messages.iter().filter(|m|m.role!="system").collect::<Vec<_>>(),"max_tokens":4096,"temperature":model.temperature})
         } else {
-            serde_json::json!({"model":&model_name,"messages":&messages,"temperature":model.temperature})
+            serde_json::json!({"model":model_name,"messages":&messages,"temperature":model.temperature})
         };
         if callback.is_some() {
             payload["stream"] = serde_json::json!(true);
         }
+        // OpenRouter's native fallback routing: if the primary `:free` upstream
+        // is unavailable, route to another available free model.
+        apply_openrouter_free_fallback(&mut payload, is_openrouter, model_name);
         if with_tools && !tools.is_empty() {
             payload["tools"] = if is_anthropic {
                 anthropic_tools_payload(&tools)
@@ -1513,7 +1662,7 @@ async fn execute_inner(app: &tauri::AppHandle, request: ModelRequest, callback: 
     let auth_payload = google_payload
         .as_ref()
         .map(serde_json::Value::to_string)
-        .unwrap_or_else(|| build_openai_payload(!tools.is_empty()).to_string());
+        .unwrap_or_else(|| build_openai_payload(&model_name, !tools.is_empty()).to_string());
     authorize_async_granted(
         app,
         &destination,
@@ -1574,13 +1723,20 @@ async fn execute_inner(app: &tauri::AppHandle, request: ModelRequest, callback: 
             }
         }
         let mut with_tools = !tools.is_empty();
+        let mut active_model = model_name.clone();
+        let mut retried_openrouter_429 = false;
         loop {
-            let payload = build_openai_payload(with_tools);
-            let request = apply_model_auth(client.post(&url), is_anthropic, &model.provider, &key)
-                .json(&payload);
+            let payload = build_openai_payload(&active_model, with_tools);
+            let request = apply_openrouter_headers(
+                apply_model_auth(client.post(&url), is_anthropic, &model.provider, &key),
+                &model.provider,
+                &url,
+            )
+            .json(&payload);
             let mut response = polled(request.send()).await?;
             let status = response.status();
             if !status.is_success() {
+                let retry_after = parse_retry_after_secs(response.headers());
                 let detail = tokio::time::timeout(Duration::from_secs(10), response.text())
                     .await
                     .ok()
@@ -1591,6 +1747,30 @@ async fn execute_inner(app: &tauri::AppHandle, request: ModelRequest, callback: 
                     // the existing text protocol without re-sending an error.
                     with_tools = false;
                     continue;
+                }
+                if is_openrouter
+                    && status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                    && is_openrouter_free_model(&active_model)
+                {
+                    match classify_openrouter_429(&detail) {
+                        OpenRouter429Kind::DailyQuotaLimit => {
+                            return Err(OPENROUTER_DAILY_LIMIT_ERROR.into());
+                        }
+                        OpenRouter429Kind::UpstreamCongested => {
+                            if !retried_openrouter_429 {
+                                retried_openrouter_429 = true;
+                                let wait = retry_after
+                                    .map(Duration::from_secs)
+                                    .unwrap_or(Duration::from_millis(1500));
+                                wait_while_polling_checkpoint(wait).await?;
+                                if active_model != OPENROUTER_AUTO_FREE_MODEL {
+                                    active_model = OPENROUTER_AUTO_FREE_MODEL.to_string();
+                                }
+                                continue;
+                            }
+                            return Err(OPENROUTER_CONGESTED_ERROR.into());
+                        }
+                    }
                 }
                 return Err(status_error(status, &detail));
             }
@@ -2027,6 +2207,142 @@ mod tests {
         let remote = reqwest::Url::parse("https://api.openai.com/v1/chat/completions").unwrap();
         assert!(!is_local_model_url(&remote, "openai"));
     }
+
+    #[test]
+    fn r2_w1_m1_openrouter_requests_always_carry_attribution_headers() {
+        assert!(is_openrouter_request(
+            "openrouter",
+            "https://api.openai.com/v1/chat/completions"
+        ));
+        assert!(is_openrouter_request(
+            "custom-provider",
+            "https://openrouter.ai/api/v1/chat/completions"
+        ));
+        assert!(is_openrouter_request(
+            "openrouter",
+            "https://OPENROUTER.AI:443/api/v1/chat/completions"
+        ));
+        assert!(!is_openrouter_request(
+            "openai",
+            "https://api.openai.com/v1/chat/completions"
+        ));
+        assert!(!is_openrouter_request("openai", "not-a-url"));
+
+        let client = reqwest::Client::new();
+        let request = apply_openrouter_headers(
+            client.post("https://openrouter.ai/api/v1/chat/completions"),
+            "openrouter",
+            "https://openrouter.ai/api/v1/chat/completions",
+        )
+        .build()
+        .unwrap();
+        assert_eq!(
+            request
+                .headers()
+                .get("HTTP-Referer")
+                .and_then(|value| value.to_str().ok()),
+            Some("https://prismnotes.app")
+        );
+        assert_eq!(
+            request
+                .headers()
+                .get("X-Title")
+                .and_then(|value| value.to_str().ok()),
+            Some("Prism")
+        );
+
+        let request = apply_openrouter_headers(
+            client.post("https://api.openai.com/v1/chat/completions"),
+            "openai",
+            "https://api.openai.com/v1/chat/completions",
+        )
+        .build()
+        .unwrap();
+        assert!(request.headers().get("HTTP-Referer").is_none());
+        assert!(request.headers().get("X-Title").is_none());
+    }
+
+    #[test]
+    fn r2_w1_m1_classify_openrouter_429_separates_daily_cap_from_upstream_congestion() {
+        assert_eq!(
+            classify_openrouter_429(
+                r#"{"error":{"message":"Rate limit exceeded: free-models-per-day. Add 10 credits to unlock 1000 free model requests per day"}}"#
+            ),
+            OpenRouter429Kind::DailyQuotaLimit
+        );
+        assert_eq!(
+            classify_openrouter_429("You have hit your DAILY LIMIT for free models."),
+            OpenRouter429Kind::DailyQuotaLimit
+        );
+        assert_eq!(
+            classify_openrouter_429("Not enough credits for this request."),
+            OpenRouter429Kind::DailyQuotaLimit
+        );
+        assert_eq!(
+            classify_openrouter_429("Please add 10 credits to your account."),
+            OpenRouter429Kind::DailyQuotaLimit
+        );
+        assert_eq!(
+            classify_openrouter_429(
+                r#"{"error":{"message":"google/gemma-4-31b-it:free is temporarily rate-limited upstream"}}"#
+            ),
+            OpenRouter429Kind::UpstreamCongested
+        );
+        assert_eq!(
+            classify_openrouter_429("upstream provider overloaded"),
+            OpenRouter429Kind::UpstreamCongested
+        );
+        assert_eq!(classify_openrouter_429(""), OpenRouter429Kind::UpstreamCongested);
+    }
+
+    #[test]
+    fn r2_w1_m1_parse_retry_after_secs_clamps_between_one_and_four() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        assert_eq!(parse_retry_after_secs(&headers), None);
+        headers.insert(reqwest::header::RETRY_AFTER, "2".parse().unwrap());
+        assert_eq!(parse_retry_after_secs(&headers), Some(2));
+        headers.insert(reqwest::header::RETRY_AFTER, " 3 ".parse().unwrap());
+        assert_eq!(parse_retry_after_secs(&headers), Some(3));
+        headers.insert(reqwest::header::RETRY_AFTER, "0".parse().unwrap());
+        assert_eq!(parse_retry_after_secs(&headers), Some(1));
+        headers.insert(reqwest::header::RETRY_AFTER, "120".parse().unwrap());
+        assert_eq!(parse_retry_after_secs(&headers), Some(4));
+        headers.insert(reqwest::header::RETRY_AFTER, "soon".parse().unwrap());
+        assert_eq!(parse_retry_after_secs(&headers), None);
+    }
+
+    #[test]
+    fn r2_w1_m1_openrouter_free_models_use_native_fallback_field() {
+        let mut payload = serde_json::json!({"model": "google/gemma-4-31b-it:free"});
+        apply_openrouter_free_fallback(&mut payload, true, "google/gemma-4-31b-it:free");
+        assert_eq!(
+            payload["models"],
+            serde_json::json!(["google/gemma-4-31b-it:free", "openrouter/free"])
+        );
+
+        let mut auto = serde_json::json!({"model": "openrouter/free"});
+        apply_openrouter_free_fallback(&mut auto, true, "openrouter/free");
+        assert!(auto.get("models").is_none());
+        assert!(is_openrouter_free_model("openrouter/free"));
+        assert!(is_openrouter_free_model("z-ai/glm-5.3:free"));
+        assert!(!is_openrouter_free_model("openai/gpt-5.4"));
+
+        let mut paid = serde_json::json!({"model": "openai/gpt-5.4"});
+        apply_openrouter_free_fallback(&mut paid, true, "openai/gpt-5.4");
+        assert!(paid.get("models").is_none());
+
+        let mut non_openrouter = serde_json::json!({"model": "some/model:free"});
+        apply_openrouter_free_fallback(&mut non_openrouter, false, "some/model:free");
+        assert!(non_openrouter.get("models").is_none());
+    }
+
+    #[test]
+    fn r2_w1_m2_prism_local_endpoint_is_classified_as_local() {
+        let endpoint = reqwest::Url::parse("http://127.0.0.1:43210/v1/chat/completions").unwrap();
+        assert!(is_local_model_url(&endpoint, crate::local_llm::PROVIDER_ID));
+        assert!(is_local_model_url(&endpoint, "ollama"));
+        assert!(!is_local_model_url(&endpoint, "openrouter"));
+    }
 }
 
 /// The built-in formatter is deterministic and cannot send content externally.
@@ -2052,6 +2368,23 @@ pub async fn model_service_status(app: tauri::AppHandle, task: String) -> Result
         Some(id) => &cfg.models.providers.iter().find(|p| &p.id == id).ok_or("Selected provider unavailable")?.config,
         None => &cfg.omni_route,
     };
+    if model.provider.trim().eq_ignore_ascii_case(crate::local_llm::PROVIDER_ID)
+        || crate::local_llm::is_sentinel_base_url(&model.base_url)
+    {
+        let installed = match crate::local_llm::tier_for_model_or_id(&model.model) {
+            Some(tier) => crate::local_llm::tier_is_installed(&app, tier),
+            None => !crate::local_llm::installed_tier_models(&app).is_empty(),
+        };
+        return Ok(ServiceStatus {
+            state: if installed { "ready" } else { "unavailable" }.into(),
+            command: None,
+            message: if installed {
+                "Prism manages the local Qwen 3.5 server and starts it on demand. Retry your request.".into()
+            } else {
+                "No local Qwen 3.5 model is downloaded yet. Download one in Settings → AI assistant.".into()
+            },
+        });
+    }
     let url = reqwest::Url::parse(&model.base_url).map_err(|_| "Invalid provider URL")?;
     let local = url.host_str().is_some_and(|host| host == "localhost" || host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()));
     let command = match model.provider.as_str() {

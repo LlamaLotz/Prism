@@ -614,6 +614,38 @@ mod tests {
         assert_eq!(round_tripped.graph_3d_style, "neural");
         assert_eq!(round_tripped.brain_display, "static");
     }
+
+    #[test]
+    fn r2_w1_m2_prism_local_is_keyless_and_ignores_stale_credentials() {
+        let config = OmniRouteConfig {
+            provider: "prism-local".into(),
+            credential_ref: "missing-reference".into(),
+            api_key: "stale-key".into(),
+            ..Default::default()
+        };
+        assert_eq!(provider_key(&config).unwrap(), "");
+        assert_eq!(
+            provider_key_with(&config, |_| Err("credential store should not be consulted".into()))
+                .unwrap(),
+            ""
+        );
+        let async_config = OmniRouteConfig {
+            provider: "PRISM-LOCAL".into(),
+            credential_ref: "missing-reference".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            tauri::async_runtime::block_on(provider_key_async(&async_config)).unwrap(),
+            ""
+        );
+        // A cloud provider with a missing credential still fails loudly.
+        let cloud = OmniRouteConfig {
+            provider: "openrouter".into(),
+            credential_ref: "missing-reference".into(),
+            ..Default::default()
+        };
+        assert!(provider_key_with(&cloud, |_| Err("missing".into())).is_err());
+    }
 }
 
 pub fn provider_key(config: &OmniRouteConfig) -> Result<String, String> {
@@ -623,9 +655,22 @@ pub fn provider_key(config: &OmniRouteConfig) -> Result<String, String> {
     })
 }
 
+/// The built-in managed local Qwen provider never needs an API key, even if a
+/// legacy settings file still carries a stale key or credential reference.
+fn is_keyless_local_provider(config: &OmniRouteConfig) -> bool {
+    config
+        .provider
+        .trim()
+        .eq_ignore_ascii_case(crate::local_llm::PROVIDER_ID)
+        || crate::local_llm::is_sentinel_base_url(&config.base_url)
+}
+
 /// Async credential resolution used on Tokio workers: plain API keys pass
 /// through and OAuth references refresh before returning the bearer token.
 pub async fn provider_key_async(config: &OmniRouteConfig) -> Result<String, String> {
+    if is_keyless_local_provider(config) {
+        return Ok(String::new());
+    }
     if config.credential_ref.is_empty() {
         return Ok(config.api_key.clone());
     }
@@ -641,6 +686,9 @@ fn provider_key_with(
     config: &OmniRouteConfig,
     mut load_credential: impl FnMut(&str) -> Result<String, String>,
 ) -> Result<String, String> {
+    if is_keyless_local_provider(config) {
+        return Ok(String::new());
+    }
     if config.credential_ref.is_empty() {
         return Ok(config.api_key.clone());
     }
@@ -651,6 +699,10 @@ fn provider_key_with(
 }
 
 fn migrate_key(config: &mut OmniRouteConfig) -> Result<(), String> {
+    if is_keyless_local_provider(config) {
+        config.api_key.clear();
+        return Ok(());
+    }
     if config.api_key.is_empty() {
         return Ok(());
     }

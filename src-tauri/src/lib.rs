@@ -18,6 +18,7 @@ mod auth;
 mod config;
 mod db;
 mod engine;
+mod fonts;
 mod knowledge;
 mod local_llm;
 mod mcp_search;
@@ -2964,6 +2965,10 @@ pub fn run() {
             local_llm::local_llm_delete,
             local_llm::local_llm_start,
             local_llm::local_llm_stop,
+            fonts::list_custom_fonts,
+            fonts::import_custom_font,
+            fonts::read_custom_font_data,
+            fonts::delete_custom_font,
             mcp_search::web_search_mcp_status,
             mcp_search::web_search_mcp_install,
             mcp_search::web_search_mcp_set_enabled
