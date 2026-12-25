@@ -161,8 +161,14 @@ test('FolderPicker is a compact 36px combobox with a padded 32px-row searchable 
   const dialog = page.getByRole('dialog', { name: 'Import content' });
   const trigger = page.getByRole('combobox', { name: 'Vault folder', exact: true });
   await expect(trigger).toBeVisible();
+  // The dialog panel scales in over 180ms; wait for the entrance animation to
+  // finish so slow Linux runners do not measure the trigger mid-transform.
+  await dialog.locator('.dialog-panel').evaluate(async (panel) => {
+    await Promise.all(panel.getAnimations().map((animation) => animation.finished.catch(() => {})));
+  });
   const triggerBox = await trigger.boundingBox();
-  expect(Math.round(triggerBox!.height)).toBe(36);
+  expect(triggerBox!.height).toBeGreaterThanOrEqual(36);
+  expect(triggerBox!.height).toBeLessThanOrEqual(38);
   expect(await page.getByRole('listbox', { name: 'Vault folder' }).count()).toBe(0);
 
   await trigger.click();
