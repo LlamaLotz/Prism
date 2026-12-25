@@ -135,10 +135,8 @@ export const TitleBar: React.FC<TitleBarProps> = ({
       if (document.querySelector('dialog[open], [aria-modal="true"]')) return;
       const k = e.key.toLowerCase();
       if (k === ',' && !e.shiftKey) { e.preventDefault(); onSettings(); }
-      if (k === 'n' && !e.shiftKey) { e.preventDefault(); onNewNote(); }
       if (k === 'n' && e.shiftKey) { e.preventDefault(); onNewFolder(); }
       if (k === 'o' && !e.shiftKey) { e.preventDefault(); onOpenPrism(); }
-      if (k === 'i' && e.shiftKey) { e.preventDefault(); onIngestContent(); }
       if (k === '1') { e.preventDefault(); onLayoutChange('editor'); }
       if (k === '2') { e.preventDefault(); onLayoutChange('graph'); }
       if (k === '3') { e.preventDefault(); onLayoutChange('topics'); }
@@ -367,7 +365,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   ] as const;
 
   return (
-    <div className="titlebar-host">
+    <div className="titlebar-host" data-region="titlebar">
     <div ref={barRef} data-tauri-drag-region data-material="chrome" className="liquid-gloss-header relative flex items-center h-9 bg-base shrink-0 select-none z-40 rounded-none">
       {/* ── macOS: left-side traffic lights (in-app approximation until the
              Tauri window can opt into native macOS chrome). ── */}

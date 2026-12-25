@@ -37,6 +37,12 @@ let topicGroupsFixture: [string, [string, string][]][] = [
   ['research', [['/vault/A/Note.md', 'Note'], ['/vault/Loose.md', 'Loose']]],
   ['loose', [['/vault/Loose.md', 'Loose']]],
 ];
+if (query.has('longtopics')) {
+  topicGroupsFixture.push([
+    'a-really-long-topic-tag-that-should-truncate-inside-its-pill-without-overflowing-into-count',
+    [['/vault/Loose.md', 'Loose']],
+  ]);
+}
 if (query.has('empty')) { vaultFiles = []; vaultFolders = []; }
 if (query.has('source-chooser')) {
   sources.push(
@@ -56,7 +62,11 @@ const artifacts = query.has('empty') ? [] : [{
   id: 'a1', collectionId: 'c1', kind: 'flashcards' as const, title: 'Thirukkural structure', version: 1,
   parentId: null, snapshotId: 'snap', created: 1700000000,
   body: { cards: [{ id: 'f1', front: 'What are the three main sections?', back: 'Virtue, wealth, and love.', sourceIds: ['s1'] }] },
-}];
+}, ...(query.has('podcastartifact') ? [{
+  id: 'podcast-artifact', collectionId: 'c1', kind: 'podcast' as const, title: 'Learning podcast', version: 1,
+  parentId: null, snapshotId: 'snap', created: 1700000100,
+  body: { transcript: 'Host: Welcome to the learning show.' },
+}] : [])];
 const snapshot = { id: 'snap', sources, context: sources.map(s => s.text).join('\n'), excerpts: false, created: 1 };
 
 // Query drives the *settings* the app boots with, so the theme classes are
@@ -74,6 +84,8 @@ const settings = {
     startupView: query.get('view') || 'notebook',
     aiPanelOpenOnStart: true,
     sidebarCollapsedOnStart: false,
+    graph3dStyle: query.get('graph3d') || 'regular',
+    brainDisplay: query.get('braindisplay') || 'living',
   },
   linking: { backfillOnVaultOpen: false },
   system: { watchVault: false, syncH1OnStartup: false, versionRetentionDays: 0 },
@@ -638,21 +650,118 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
           const search = args.query ?? {};
           const tag = String(search.tag ?? '').replace(/^[@#]+/, '').toLowerCase();
           const text = String(search.text ?? '').toLowerCase();
-          const items = vaultFiles
-            .filter((file) => !tag || file.title.toLowerCase().includes(tag) || tag === 'research' || tag === 'loose')
-            .filter((file) => !text || file.title.toLowerCase().includes(text) || `${file.relativePath}`.toLowerCase().includes(text))
-            .map((file) => ({
+          const special = !tag && (
+            text.includes('heading') || text.includes('alias') || text.includes('block') || text.includes('content')
+          );
+          const baseFiles = vaultFiles.filter(
+            (file) => !tag || file.title.toLowerCase().includes(tag) || tag === 'research' || tag === 'loose',
+          );
+          let candidates = special ? baseFiles.slice(0, 1) : baseFiles;
+          if (text && !special) {
+            candidates = candidates.filter(
+              (file) => file.title.toLowerCase().includes(text) || `${file.relativePath}`.toLowerCase().includes(text),
+            );
+          }
+          if (special && text.includes('block') && baseFiles.length > 1) {
+            candidates = baseFiles.filter((file) => file.title.toLowerCase().includes('loose')).slice(0, 1);
+          }
+          const items = candidates.map((file) => {
+            let blockId: string | null = null;
+            let heading: string | null = null;
+            let matchKind: string | null = null;
+            let snippet = tag ? `@${tag}` : text;
+            if (tag) {
+              matchKind = 'tag';
+              snippet = `@${tag}`;
+            } else if (text.includes('alias')) {
+              matchKind = 'alias';
+              snippet = `${file.title} Alias`;
+            } else if (text.includes('heading')) {
+              matchKind = 'heading';
+              heading = 'Field notes > Methods';
+              blockId = 'b2';
+              snippet = 'Methods excerpt';
+            } else if (text.includes('block')) {
+              matchKind = 'block';
+              blockId = 'b1';
+              snippet = 'Block excerpt';
+            } else if (text.includes('content')) {
+              matchKind = 'content';
+              snippet = 'Content excerpt';
+            } else if (!text || file.title.toLowerCase().includes(text)) {
+              matchKind = 'title';
+              snippet = file.title;
+            } else {
+              matchKind = 'content';
+            }
+            return {
               noteId: file.path,
-              blockId: null,
+              blockId,
               path: file.path,
               title: file.title,
-              snippet: tag ? `@${tag}` : text,
+              snippet,
               lexical: 1,
               semantic: null,
               score: 0.9,
-            }));
+              matchKind,
+              heading,
+            };
+          });
           return { items, degraded: null, nextOffset: null };
         }
+        case 'prepare_document_import':
+          return { id: 'import-1', title: 'Fixture import', state: 'review', revision: 'rev-1', outputs: 1, needsRefresh: false, batchId: null, batchLabel: null };
+        case 'prepare_document_batch': {
+          const request = (args.request ?? {}) as { files?: string[]; folders?: string[]; urls?: string[] };
+          const sources = [...(request.urls ?? []), ...(request.files ?? []), ...(request.folders ?? [])];
+          const count = Math.max(1, sources.length);
+          return {
+            batchId: 'batch-1',
+            batchLabel: sources[0] ?? 'Fixture batch',
+            imports: Array.from({ length: count }, (_, index) => ({
+              id: `import-${index + 1}`,
+              title: `Import ${index + 1}`,
+              state: 'review',
+              revision: `rev-${index + 1}`,
+              outputs: 1,
+              needsRefresh: false,
+              batchId: 'batch-1',
+              batchLabel: sources[0] ?? 'Fixture batch',
+              source: sources[index] ?? `/fixtures/file-${index + 1}.pdf`,
+              destination: `Imports/Import ${index + 1}`,
+              cached: false,
+            })),
+            failures: [],
+            skipped: [],
+          };
+        }
+        case 'get_document_preview':
+          return {
+            id: args.id ?? 'import-1',
+            token: 'token-1',
+            options: { name: 'Fixture import', folder: '', splitLevel: null, keepSource: false, separateCopy: false, excludedOutputs: [] },
+            outputs: [{ key: 'root', name: 'Fixture import.md', path: '/vault/Fixture import.md', markdown: '# Fixture import\n\nPreview body.', totalChars: 32, conflict: null }],
+            conflicts: 0,
+            retainedTotal: 0,
+            skippedTotal: 0,
+            skipped: [],
+            offset: 0,
+            total: 1,
+            warnings: [],
+            retained: [],
+            needsRefresh: false,
+          };
+        case 'update_document_import':
+        case 'recover_document_import':
+          return null;
+        case 'commit_document_import':
+          return { operationId: 'operation-1', undoAvailable: true, paths: ['/vault/Fixture import.md'] };
+        case 'select_file':
+          return '/fixtures/document.pdf';
+        case 'select_files':
+          return query.has('multi') ? ['/fixtures/document.pdf', '/fixtures/clip.mp4'] : ['/fixtures/document.pdf'];
+        case 'select_ingest_folder':
+          return '/fixtures/folder';
         case 'rename_topic_tag': {
           const oldTag = String(args.request?.oldTag ?? '').replace(/^[@#]+/, '').toLowerCase();
           const newTag = String(args.request?.newTag ?? '').replace(/^[@#]+/, '');
@@ -805,6 +914,10 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
         // Full vault paths exercise withTopics' suffix resolution against the
         // vault-relative ids produced by noteGraph.
         case 'get_topic_groups': return structuredClone(topicGroupsFixture);
+        case 'list_chat_sessions':
+          return query.has('chats')
+            ? [{ id: 'chat-fixture', title: 'Fixture chat', origin: 'copilot', notebookSessionId: null, notebookId: null, sourceId: null, model: null, createdAt: 1, updatedAt: 1, messageCount: 2 }]
+            : [];
         // Agent surface: enabling Agent mounts AgentReview, which reads these.
         case 'agent_list_tools': return [{ name: 'read_note', description: 'Read a note', requiresApproval: false }];
         case 'agent_list_pending':
@@ -828,7 +941,18 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
               collections = collections.filter(c => c.id !== row.id).concat(row);
               return structuredClone(row);
             }
-            case 'chat': return { session: null, collectionId: payload.collectionId ?? null, managed: true, messages: [] };
+            case 'chat': return query.has('chats')
+              ? {
+                  session: { id: payload.id ?? 'chat-fixture', title: 'Fixture chat' },
+                  collectionId: payload.collectionId ?? null,
+                  managed: true,
+                  providerId: null,
+                  messages: [
+                    { id: 'msg-user', sessionId: payload.id ?? 'chat-fixture', role: 'user', content: 'Explain osmosis', metadata: null, createdAt: 1 },
+                    { id: 'msg-assistant', sessionId: payload.id ?? 'chat-fixture', role: 'assistant', content: 'Osmosis is diffusion of water.', metadata: null, createdAt: 2 },
+                  ],
+                }
+              : { session: null, collectionId: payload.collectionId ?? null, managed: true, messages: [] };
             case 'newChat': return { id: crypto.randomUUID(), title: 'New conversation', origin: 'copilot', collectionId: payload.collectionId ?? null, messageCount: 0 };
             case 'setChatProvider':
               if (typeof payload.providerId !== 'string') throw new Error('Missing providerId; select Default model or a saved provider.');

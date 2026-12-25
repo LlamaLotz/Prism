@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
-import { ArrowLeft, ArrowRight, BookOpen, Grid2X2, Layers, Plus, Search, MoreHorizontal, ImagePlus } from '../icons';
+import { ArrowLeft, ArrowRight, BookOpen, Grid2X2, Layers, Plus, Search, MoreHorizontal, ImagePlus, Pencil, Trash2 } from '../icons';
 import type { Artifact, Collection } from '../../services/study';
 import { PrismButton, PrismSearchField, PrismToolbar } from '../glisse';
 import { StudyMenu } from './StudyMenu';
+import { useContextMenu } from '../../services/contextMenuBus';
 import { PerspectiveBook, type PerspectiveBookCoverStyle } from './PerspectiveBook';
 import './notebook-library.css';
 
@@ -87,6 +88,24 @@ export function NotebookLibrary({ vaultPath, notebooks, materials, onOpen, onCre
   }, [selected, index, mode]);
   const changeMode = (value: LibraryMode) => { setMode(value); try { localStorage.setItem(key, value); } catch { /* in-memory preference still works */ } };
   const showCaption = mode === 'cards' || mode === 'books';
+  useContextMenu('notebook', (event, target) => {
+    if (!target) return null;
+    const card = target.closest?.('[data-notebook-id]') as HTMLElement | null;
+    if (!card) return null;
+    const notebook = notebooks.find((entry) => entry.id === card.dataset.notebookId);
+    if (!notebook) return 'suppress';
+    return {
+      ariaLabel: 'Notebook actions',
+      items: [
+        { kind: 'item', id: 'open-notebook', label: 'Open Notebook', icon: BookOpen, onSelect: () => onOpen(notebook.id) },
+        { kind: 'separator', id: 'sep-open' },
+        { kind: 'item', id: 'rename-notebook', label: 'Rename Notebook', icon: Pencil, onSelect: () => { void onRename(notebook); } },
+        { kind: 'item', id: 'change-cover', label: 'Change Cover…', icon: ImagePlus, onSelect: () => { setCoverFor(notebook); } },
+        { kind: 'separator', id: 'sep-danger' },
+        { kind: 'item', id: 'delete-notebook', label: 'Delete Notebook', icon: Trash2, danger: true, onSelect: () => { void onDelete(notebook); } },
+      ],
+    };
+  });
   return <section className="notebook-library" aria-label="Notebook library">
     <header className="notebook-library__header"><div><h1 className="ui-display">Notebooks</h1></div></header>
     <div className="notebook-library__controls"><label className="notebook-search">{!gloss && <Search size={17}/>}<PrismSearchField aria-label="Search notebooks" placeholder="Search notebooks…" value={query} onValueChange={setQuery}/></label><PrismToolbar aria-label="Library presentation" items={[[{label:'Books', icon:<BookOpen size={16} filled={mode === 'books'}/>, pressed:mode === 'books', onSelect:() => changeMode('books')},{label:'Cards', icon:<Layers size={16} filled={mode === 'cards'}/>, pressed:mode === 'cards', onSelect:() => changeMode('cards')},{label:'Grid', icon:<Grid2X2 size={16} filled={mode === 'grid'}/>, pressed:mode === 'grid', onSelect:() => changeMode('grid')}]]}/></div>
@@ -96,7 +115,7 @@ export function NotebookLibrary({ vaultPath, notebooks, materials, onOpen, onCre
         onPointerDown={e => { if ((e.target as HTMLElement).closest('details')) return; if (mode === 'cards') drag.current = { x: e.clientX, y: e.clientY, moved: false }; }}
         onPointerMove={e => { if (!drag.current) return; if (Math.abs(e.clientX - drag.current.x) > 12 && Math.abs(e.clientX - drag.current.x) > Math.abs(e.clientY - drag.current.y)) drag.current.moved = true; }}
         onPointerUp={e => { const start = drag.current; if (start?.moved) { select(index + Math.round((start.x - e.clientX) / 120 || (start.x > e.clientX ? 1 : -1))); e.preventDefault(); } setTimeout(() => { drag.current = null; }, 0); }} onPointerCancel={() => { drag.current = null; }}>
-        {rows.map((notebook, i) => { const distance = i - index; const count = materials.filter(a => a.collectionId === notebook.id).length; const cover = notebook.cover ?? 'accent'; const coverIsImage = /^data:image\/(webp|png);base64,/.test(cover); const offstage = !industrial && mode === 'cards' && Math.abs(distance) > 1; const hue = (i * 53 + 198) % 360; const coverStyle: PerspectiveBookCoverStyle = coverIsImage ? 'image' : cover === 'black' || cover === 'grey' ? cover : 'accent'; return <article key={notebook.id} className={`notebook-cover${mode === 'books' ? ' notebook-cover--book' : ''}`} data-selected={i === index} data-offstage={offstage || undefined} style={{ '--cover-distance': distance, '--cover-depth': Math.abs(distance), '--cover-hue': hue, zIndex: rows.length + 1 - Math.abs(distance) } as CSSProperties}>
+        {rows.map((notebook, i) => { const distance = i - index; const count = materials.filter(a => a.collectionId === notebook.id).length; const cover = notebook.cover ?? 'accent'; const coverIsImage = /^data:image\/(webp|png);base64,/.test(cover); const offstage = !industrial && mode === 'cards' && Math.abs(distance) > 1; const hue = (i * 53 + 198) % 360; const coverStyle: PerspectiveBookCoverStyle = coverIsImage ? 'image' : cover === 'black' || cover === 'grey' ? cover : 'accent'; return <article key={notebook.id} data-notebook-id={notebook.id} className={`notebook-cover${mode === 'books' ? ' notebook-cover--book' : ''}`} data-selected={i === index} data-offstage={offstage || undefined} style={{ '--cover-distance': distance, '--cover-depth': Math.abs(distance), '--cover-hue': hue, zIndex: rows.length + 1 - Math.abs(distance) } as CSSProperties}>
           {mode === 'books' ? <>
             <PerspectiveBook className="notebook-book" size="default" textured={!coverIsImage} coverStyle={coverStyle} coverImage={coverIsImage ? cover : undefined} hue={hue}>
               <span className="notebook-cover__art notebook-book__art" data-cover={coverIsImage ? 'image' : cover} aria-hidden="true">{!coverIsImage && <BookOpen size={18}/>}</span>

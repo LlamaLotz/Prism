@@ -1094,10 +1094,10 @@ html .prism-modal-title {
 
 /* Gloss controls: icon actions stay compact; text actions get a stable
    capsule with enough horizontal breathing room for their labels. */
-.theme-gloss button:not(.titlebar-menu):not(.titlebar-menu-dropdown):not(.titlebar-window-control):not(.titlebar-action):not(.settings-archetype-option):not(.settings-section-nav-item):not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *, .note-properties *, .gloss-dropdown-surface *, .sidebar-context-menu *, .study-menu-body *, .study-research-menu-body *, .model-picker__menu *, .pdf-menu-surface *, .graph-show-menu-popup *, .ai-search-menu *)):not(:where(.vault-branched *, [data-region="topics"] *, .ingestion-log-panel *, .editor-menu *, .document-import-review *)) {
+.theme-gloss button:not(.titlebar-menu):not(.titlebar-menu-dropdown):not(.titlebar-window-control):not(.titlebar-action):not(.settings-archetype-option):not(.settings-section-nav-item):not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *, .note-properties *, .gloss-dropdown-surface *, .sidebar-context-menu *, .study-menu-body *, .study-research-menu-body *, .model-picker__menu *, .pdf-menu-surface *, .graph-show-menu-popup *, .ai-search-menu *)):not(:where(.vault-branched *, [data-region="topics"] *, .ingestion-log-panel *, .editor-menu *, .document-import-review *, .ingest-modal *, .folder-picker *, .folder-picker-popover *)) {
   border-radius: var(--radius-button, 9999px) !important;
 }
-.theme-gloss button:not(.titlebar-menu):not(.titlebar-menu-dropdown):not(.titlebar-window-control):not(.titlebar-action):not(.settings-archetype-option):not(.settings-section-nav-item):not([data-glisse-control] *):has(span:not(.sr-only)):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *, .note-properties *, .gloss-dropdown-surface *, .sidebar-context-menu *, .study-menu-body *, .study-research-menu-body *, .model-picker__menu *, .pdf-menu-surface *, .graph-show-menu-popup *, .ai-search-menu *)):not(:where(.vault-branched *, [data-region="topics"] *, .ingestion-log-panel *, .editor-menu *, .document-import-review *)) {
+.theme-gloss button:not(.titlebar-menu):not(.titlebar-menu-dropdown):not(.titlebar-window-control):not(.titlebar-action):not(.settings-archetype-option):not(.settings-section-nav-item):not([data-glisse-control] *):has(span:not(.sr-only)):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *, .note-properties *, .gloss-dropdown-surface *, .sidebar-context-menu *, .study-menu-body *, .study-research-menu-body *, .model-picker__menu *, .pdf-menu-surface *, .graph-show-menu-popup *, .ai-search-menu *)):not(:where(.vault-branched *, [data-region="topics"] *, .ingestion-log-panel *, .editor-menu *, .document-import-review *, .ingest-modal *, .folder-picker *, .folder-picker-popover *)) {
   min-height: 32px;
   padding-inline: 16px;
   padding-block: 6px;
@@ -1508,8 +1508,11 @@ dialog.dialog-root::backdrop {
 .topics-tag {
   display: inline-flex;
   align-items: center;
+  flex: 0 1 auto;
   min-width: 0;
-  padding: 1px 6px;
+  max-width: 100%;
+  overflow: hidden;
+  padding: 2px 8px;
   border: 1px solid color-mix(in srgb, var(--color-brand-500) 34%, transparent);
   border-radius: 4px;
   background: color-mix(in srgb, var(--color-brand-500) 12%, transparent);
@@ -1517,6 +1520,16 @@ dialog.dialog-root::backdrop {
   font-size: 11px;
   font-weight: 700;
   line-height: 1.4;
+  white-space: nowrap;
+  box-sizing: border-box;
+}
+
+.topics-tag__text {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
@@ -1526,6 +1539,7 @@ dialog.dialog-root::backdrop {
   color: var(--color-text-muted);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .topics-notes {
@@ -1582,11 +1596,11 @@ dialog.dialog-root::backdrop {
 }
 
 /* Gloss: hover / active / focus states */
-.theme-gloss button:not(:disabled):not([data-glisse-control] *):hover:not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *, .note-properties *, .gloss-dropdown-surface *, .sidebar-context-menu *, .study-menu-body *, .study-research-menu-body *, .model-picker__menu *, .pdf-menu-surface *, .graph-show-menu-popup *, .ai-search-menu *, .vault-branched *, [data-region="topics"] *, .ingestion-log-panel *, .editor-menu *, .document-import-review *)) {
+.theme-gloss button:not(:disabled):not([data-glisse-control] *):hover:not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *, .note-properties *, .gloss-dropdown-surface *, .sidebar-context-menu *, .study-menu-body *, .study-research-menu-body *, .model-picker__menu *, .pdf-menu-surface *, .graph-show-menu-popup *, .ai-search-menu *, .vault-branched *, [data-region="topics"] *, .ingestion-log-panel *, .editor-menu *, .document-import-review *, .ingest-modal *, .folder-picker *, .folder-picker-popover *)) {
   box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.8), 0 2px 12px var(--accent-glow);
   border-color: var(--accent-border);
 }
-.theme-gloss button:not(:disabled):not([data-glisse-control] *):active:not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *, .note-properties *, .gloss-dropdown-surface *, .sidebar-context-menu *, .study-menu-body *, .study-research-menu-body *, .model-picker__menu *, .pdf-menu-surface *, .graph-show-menu-popup *, .ai-search-menu *, .vault-branched *, [data-region="topics"] *, .ingestion-log-panel *, .editor-menu *, .document-import-review *)) {
+.theme-gloss button:not(:disabled):not([data-glisse-control] *):active:not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *, .note-properties *, .gloss-dropdown-surface *, .sidebar-context-menu *, .study-menu-body *, .study-research-menu-body *, .model-picker__menu *, .pdf-menu-surface *, .graph-show-menu-popup *, .ai-search-menu *, .vault-branched *, [data-region="topics"] *, .ingestion-log-panel *, .editor-menu *, .document-import-review *, .ingest-modal *, .folder-picker *, .folder-picker-popover *)) {
   box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.06);
 }
 /* Gloss: hairline separators */
@@ -1694,8 +1708,8 @@ html.theme-gloss {
 /* Gloss capsules: neutral frosted tracks and dynamic accent states.
    :where() keeps this fallback at zero specificity so primary accent buttons
    and component-owned states always keep their computed fill + contrast ink. */
-:where(.theme-gloss .liquid-gloss-surface button:not(.linkhub-add):not(.titlebar-menu):not(.titlebar-menu-dropdown):not([data-glisse-control] *):not(.structure-button):not(.runtime-primary):not(.prism-button--filled):not(.prism-button--destructive):not(.seg-button):not(.editor-actions button[aria-pressed="true"]):not(.graph-icon-btn[aria-pressed="true"]):not(:where(.study-workspace *, .study-assistant *, .note-properties *, .vault-branched *, [data-region="topics"] *, .ingestion-log-panel *, .editor-menu *, .document-import-review *))),
-:where(.theme-gloss button.rounded-full:not(.linkhub-add):not([data-glisse-control] *):not(.structure-button):not(.runtime-primary):not(.prism-button--filled):not(.prism-button--destructive):not(.seg-button):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .note-properties *, .vault-branched *, [data-region="topics"] *, .ingestion-log-panel *, .editor-menu *, .document-import-review *))) {
+:where(.theme-gloss .liquid-gloss-surface button:not(.linkhub-add):not(.titlebar-menu):not(.titlebar-menu-dropdown):not([data-glisse-control] *):not(.structure-button):not(.runtime-primary):not(.prism-button--filled):not(.prism-button--destructive):not(.seg-button):not(.editor-actions button[aria-pressed="true"]):not(.graph-icon-btn[aria-pressed="true"]):not(:where(.study-workspace *, .study-assistant *, .note-properties *, .vault-branched *, [data-region="topics"] *, .ingestion-log-panel *, .editor-menu *, .document-import-review *, .ingest-modal *, .folder-picker *, .folder-picker-popover *))),
+:where(.theme-gloss button.rounded-full:not(.linkhub-add):not([data-glisse-control] *):not(.structure-button):not(.runtime-primary):not(.prism-button--filled):not(.prism-button--destructive):not(.seg-button):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .note-properties *, .vault-branched *, [data-region="topics"] *, .ingestion-log-panel *, .editor-menu *, .document-import-review *, .ingest-modal *, .folder-picker *, .folder-picker-popover *))) {
   background: rgba(255, 255, 255, 0.04);
   border-color: rgba(255, 255, 255, 0.12);
   box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.22);
@@ -2637,6 +2651,9 @@ html .gloss-dropdown-surface > [role="menuitem"] {
   border-color: var(--color-brand-400);
 }
 .topics-group-toggle {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
   border: 0;
   background: transparent;
   padding: 0;
@@ -2646,11 +2663,22 @@ html .gloss-dropdown-surface > [role="menuitem"] {
 }
 .topics-group-action {
   flex: none;
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  min-height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   border: 0;
   background: transparent;
-  padding: 2px 4px;
+  padding: 0;
+  border-radius: 6px;
   font: inherit;
   cursor: pointer;
+}
+html .topics-group-row .topics-group-action:hover:not(:disabled) {
+  background: var(--color-surface-hover);
 }
 .topics-rename-form {
   cursor: default;

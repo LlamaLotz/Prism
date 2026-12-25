@@ -124,10 +124,10 @@ html .sidebar .sidebar-note-search .lg-input input {
 }
 .sidebar-note-row { min-width: 0; transition-property: color, background-color; }
 .sidebar-tree > *, .sidebar-note-content { min-width: 0; max-width: 100%; }
-html .sidebar :is(button, input):not([data-glisse-control] *):not(.sidebar-tree *):not(.sidebar-tag-chip[aria-pressed='true']), html .sidebar-collapsed-rail button:not([data-glisse-control] *) {
+html .sidebar :is(button, input):not([data-glisse-control] *):not(.sidebar-tree *), html .sidebar-collapsed-rail button:not([data-glisse-control] *) {
   color: var(--nb-text) !important; background-color: var(--nb-card) !important; border-color: var(--nb-border) !important;
 }
-html .sidebar button:not([data-glisse-control] *):not(.sidebar-tree *):not(.sidebar-tag-chip[aria-pressed='true']):hover:not(:disabled), html .sidebar-collapsed-rail button:not([data-glisse-control] *):hover:not(:disabled) { background-color: var(--nb-selection) !important; color: var(--nb-text) !important; }
+html .sidebar button:not([data-glisse-control] *):not(.sidebar-tree *):hover:not(:disabled), html .sidebar-collapsed-rail button:not([data-glisse-control] *):hover:not(:disabled) { background-color: var(--nb-selection) !important; color: var(--nb-text) !important; }
 /* Vault-tree icon actions keep their quiet hover treatment instead of becoming
    heavy bordered boxes. */
 html .sidebar .sidebar-tree button:not([data-glisse-control] *) {
@@ -190,6 +190,19 @@ html body .sidebar-context-menu .context-menu-item {
   color: var(--nb-text);
   background: transparent !important;
 }
+html body .sidebar-context-menu .context-menu-item:disabled {
+  opacity: 0.45;
+}
+html body .sidebar-context-menu .context-menu-item .context-menu-icon-spacer {
+  display: inline-block;
+}
+html body .sidebar-context-menu .context-menu-item .context-menu-shortcut {
+  color: var(--nb-secondary);
+  font-variant-numeric: tabular-nums;
+}
+html body .sidebar-context-menu .context-menu-item .context-menu-check {
+  color: var(--nb-focus);
+}
 html body .sidebar-context-menu .context-menu-item svg { color: var(--nb-secondary); }
 html body .sidebar-context-menu .context-menu-item:not(.context-menu-danger):hover:not(:disabled) {
   background: var(--nb-selection) !important;
@@ -227,93 +240,44 @@ html body .sidebar-context-menu .context-menu-divider {
   border-bottom: 0;
 }
 
-/* Sidebar tag search chips + quick Show in Graph */
-.sidebar-tag-filters {
-  padding: 8px 12px;
+/* Conditional search-only "Show in graph" action. Hidden unless the live
+   search has finished with at least one matching note. */
+.sidebar-search-graph-row {
+  padding: 0 12px 12px;
   border-bottom: 1px solid var(--nb-border, var(--color-border));
   background: var(--nb-panel, var(--color-panel));
-  display: grid;
-  gap: 6px;
 }
-.sidebar-tag-filters__head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-.sidebar-tag-toggle,
-.sidebar-tag-graph {
+.sidebar-search-graph-action {
+  width: 100%;
+  height: 32px;
+  min-height: 32px;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  min-height: 24px;
-  padding: 2px 6px;
+  gap: 8px;
+  padding: 0 10px;
   font: inherit;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
-  color: var(--nb-secondary, var(--color-text-body));
-  background: transparent;
-  border: 1px solid transparent;
-  border-radius: 6px;
+  opacity: 1;
+  color: var(--nb-focus, var(--color-brand-400)) !important;
+  background: var(--nb-card, var(--color-surface)) !important;
+  border: 1px solid var(--nb-border, var(--color-border)) !important;
+  border-radius: var(--nb-radius-sm, 8px);
   cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
 }
-.sidebar-tag-toggle:hover,
-.sidebar-tag-graph:hover:not(:disabled) {
-  color: var(--nb-text, var(--color-text-hi));
-  background: var(--nb-card, var(--color-surface));
+html .sidebar .sidebar-search-graph-action:hover:not(:disabled) {
+  background: var(--nb-selection, var(--color-surface-hover)) !important;
+  border-color: var(--nb-focus, var(--color-brand-400)) !important;
+  color: var(--nb-focus, var(--color-brand-400)) !important;
 }
-.sidebar-tag-graph {
-  color: var(--nb-focus, var(--color-brand-400));
-}
-.sidebar-tag-graph:disabled {
-  color: var(--nb-secondary, var(--color-text-body));
-  opacity: 0.55;
-  cursor: not-allowed;
-}
-.sidebar-tag-toggle:focus-visible,
-.sidebar-tag-graph:focus-visible,
-.sidebar-tag-chip:focus-visible {
+.sidebar-search-graph-action:focus-visible {
   outline: 2px solid var(--nb-focus, var(--color-brand-400));
   outline-offset: 1px;
 }
-.sidebar-tag-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
-  max-height: 92px;
-  overflow-y: auto;
-}
-.sidebar-tag-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  min-height: 24px;
-  padding: 2px 7px;
-  font: inherit;
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--nb-text, var(--color-text-hi));
-  background: var(--nb-card, var(--color-surface));
-  border: 1px solid var(--nb-border, var(--color-border));
-  border-radius: 999px;
-  cursor: pointer;
-}
-.sidebar-tag-chip[aria-pressed='true'],
-html .sidebar .sidebar-tag-chip[aria-pressed='true'],
-html .sidebar .sidebar-tag-chip[aria-pressed='true']:hover {
-  color: var(--nb-text, var(--color-text-hi)) !important;
-  background: var(--nb-selection, var(--color-surface-hover)) !important;
-  border-color: var(--nb-focus, var(--color-brand-400)) !important;
-}
-.sidebar-tag-chip__count {
-  font-size: 10px;
-  font-weight: 500;
+.sidebar-search-result__context {
   color: var(--nb-secondary, var(--color-text-body));
-}
-.sidebar-tag-empty {
-  margin: 0;
-  font-size: 11px;
-  color: var(--nb-secondary, var(--color-text-body));
+  max-width: 100%;
 }
 
 /* Notebook source chooser checkboxes (notes, folders, and mixed folder state).

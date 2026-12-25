@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test';
 
-test('Sidebar parses @tag/#tag search and quick tag chips with Show in Graph', async ({ page }) => {
+test('Sidebar omnisearch parses @tag/#tag, runs lexical live search and conditional Show in graph', async ({ page }) => {
   test.setTimeout(120000);
   const errors: string[] = [];
   page.on('pageerror', (error) => errors.push(error.message));
@@ -25,17 +25,27 @@ test('Sidebar parses @tag/#tag search and quick tag chips with Show in Graph', a
   expect(parsed.build).toBe('@biology cell membrane');
   expect(parsed.normalized).toBe('c:/vaults/research');
 
-  // Tag filter chips populate from get_topic_groups and filter immediately.
-  await expect(page.locator('[data-sidebar-tag-filters]')).toBeVisible();
-  await page.locator('.sidebar-tag-chip').filter({ hasText: '@research' }).click();
-  await expect(page.getByLabel('Search notes')).toHaveValue('@research');
+  // The permanent # Tags pill/drawer is completely removed.
+  await expect(page.locator('[data-sidebar-tag-filters]')).toHaveCount(0);
+  await expect(page.locator('.sidebar-tag-chip')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Tags', exact: true })).toHaveCount(0);
+
+  // Show in graph is not rendered while the search box is empty.
+  const showInGraph = page.getByRole('button', { name: 'Show in graph', exact: true });
+  await expect(showInGraph).toHaveCount(0);
+
+  // Typing a tag token runs an instant lexical search (60ms debounce).
+  await page.getByLabel('Search notes').fill('@research');
   await expect.poll(async () =>
     page.evaluate(() => {
       const calls = (window as any).fixtureCalls.filter((call: any) => call.command === 'search_knowledge');
       const last = calls.at(-1)?.args?.query;
-      return last ? { text: last.text, tag: last.tag } : null;
+      return last ? { text: last.text, tag: last.tag, mode: last.mode, traceId: last.traceId } : null;
     })
-  ).toEqual({ text: '', tag: 'research' });
+  ).toEqual({ text: '', tag: 'research', mode: 'lexical', traceId: null });
+
+  // With >=1 match the full-contrast Show in graph action appears.
+  await expect(showInGraph).toBeVisible();
 
   // Typing @tag / #tag tokens passes tag + remaining text to search_knowledge.
   await page.getByLabel('Search notes').fill('#physics quantum');
@@ -43,14 +53,41 @@ test('Sidebar parses @tag/#tag search and quick tag chips with Show in Graph', a
     page.evaluate(() => {
       const calls = (window as any).fixtureCalls.filter((call: any) => call.command === 'search_knowledge');
       const last = calls.at(-1)?.args?.query;
-      return last ? { text: last.text, tag: last.tag } : null;
+      return last ? { text: last.text, tag: last.tag, mode: last.mode } : null;
     })
-  ).toEqual({ text: 'quantum', tag: 'physics' });
+  ).toEqual({ text: 'quantum', tag: 'physics', mode: 'lexical' });
 
-  // The active tag enables Show in Graph, which switches to graph with Topics on and focused.
+  // Zero matches hides Show in graph again.
+  await page.getByLabel('Search notes').fill('nothing-matches-this');
+  await expect(page.getByText('No notes match your search.')).toBeVisible();
+  await expect(showInGraph).toHaveCount(0);
+
+  // A plain keyword click triggers the hybrid trace search and opens the graph.
+  await page.getByLabel('Search notes').fill('loose');
+  await expect(showInGraph).toBeVisible();
+  await showInGraph.click();
+  await expect(page.locator('[data-region="graph"]')).toBeVisible();
+  await expect.poll(async () =>
+    page.evaluate(() => {
+      const calls = (window as any).fixtureCalls.filter((call: any) => call.command === 'search_knowledge');
+      const last = calls.at(-1)?.args?.query;
+      return last ? { text: last.text, mode: last.mode, traced: !!last.traceId } : null;
+    })
+  ).toEqual({ text: 'loose', mode: 'hybrid', traced: true });
+
+  // Enter triggers a hybrid search with a traceId, and @tag Show in graph focuses the topic cluster.
   await page.getByLabel('Search notes').fill('@research');
-  await expect(page.getByRole('button', { name: 'Show in Graph', exact: true })).toBeEnabled();
-  await page.getByRole('button', { name: 'Show in Graph', exact: true }).click();
+  await expect(showInGraph).toBeVisible();
+  await page.getByLabel('Search notes').press('Enter');
+  await expect.poll(async () =>
+    page.evaluate(() => {
+      const calls = (window as any).fixtureCalls.filter((call: any) => call.command === 'search_knowledge');
+      const last = calls.at(-1)?.args?.query;
+      return last ? { text: last.text, tag: last.tag, mode: last.mode, traced: !!last.traceId } : null;
+    })
+  ).toEqual({ text: '', tag: 'research', mode: 'hybrid', traced: true });
+
+  await showInGraph.click();
   await expect(page.locator('[data-region="graph"]')).toBeVisible();
   await page.locator('[data-region="graph"]').getByRole('button', { name: 'Show graph layers' }).click();
   await expect(page.locator('[data-region="graph"]').getByRole('checkbox', { name: 'Topics', exact: true })).toBeChecked();
@@ -88,7 +125,7 @@ test('TopicsView filters, sorts, renames/merges tags and jumps to Graph focus', 
   await expect(region.locator('.topics-group-toggle').filter({ hasText: '@loose-renamed' })).toBeVisible();
 
   // View in Graph enables the Topics layer and focuses the renamed topic hub.
-  await region.getByRole('button', { name: 'View loose-renamed in Graph' }).click();
+  await region.getByRole('button', { name: 'View @loose-renamed in Graph' }).click();
   await expect(page.locator('[data-region="graph"]')).toBeVisible();
   await page.locator('[data-region="graph"]').getByRole('button', { name: 'Show graph layers' }).click();
   await expect(page.locator('[data-region="graph"]').getByRole('checkbox', { name: 'Topics', exact: true })).toBeChecked();

@@ -3,6 +3,7 @@ import ForceGraph3D from 'react-force-graph-3d';
 import * as THREE from 'three';
 import { GraphNode, GraphLink, NoteFile } from '../types';
 import { focusColor, type GraphFocus } from '../services/graphFocus';
+import { useContextMenu, type ContextMenuEntry } from '../services/contextMenuBus';
 import { Network, Home, Orbit, X } from './icons';
 import { mixHex, hexToRgba } from '../utils/accentColor';
 import { usePrefersReducedMotion } from '../utils/usePrefersReducedMotion';
@@ -38,6 +39,8 @@ interface GraphView3DProps {
   traceGlow?: TraceGlow | null;
   /** Receives a screen-space projector for trace block satellites. */
   traceProjectorRef?: React.MutableRefObject<((id: string) => { x: number; y: number } | null) | null>;
+  buildNodeContextMenu?: (node: GraphNode | null) => ContextMenuEntry[];
+  buildEmptyContextMenu?: (options: { onReset: () => void; autoRotate?: boolean; onToggleAutoRotate?: () => void }) => ContextMenuEntry[];
 }
 
 interface TooltipState {
@@ -107,6 +110,8 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   traceOverlay,
   traceGlow,
   traceProjectorRef,
+  buildNodeContextMenu,
+  buildEmptyContextMenu,
 }) => {
   const graphRef = useRef<any>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -1038,6 +1043,50 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     const duration = reduceMotionRef.current ? 0 : 600;
     try { g.zoomToFit?.(duration, 40); } catch { frameCamera(duration); }
   };
+
+  const pickNodeAt = (clientX: number, clientY: number): GraphNode | null => {
+    const g = graphRef.current;
+    const rect = containerRef.current?.getBoundingClientRect();
+    const nodes = stableGraphRef.current?.nodes ?? [];
+    if (!g || !rect || !nodes.length) return null;
+    const px = clientX - rect.left;
+    const py = clientY - rect.top;
+    let best: GraphNode | null = null;
+    let bestDistance = Infinity;
+    for (const node of nodes) {
+      if (!Number.isFinite(node.x) || !Number.isFinite(node.y) || !Number.isFinite(node.z)) continue;
+      const projected = g.graph2ScreenCoords?.(node.x, node.y, node.z) as { x: number; y: number } | undefined;
+      if (!projected || !Number.isFinite(projected.x) || !Number.isFinite(projected.y)) continue;
+      const distance = Math.hypot(projected.x - px, projected.y - py);
+      const hit = Math.max(18, Math.min(32, 10 + (node.linksCount ?? 1) * 1.5));
+      if (distance <= hit && distance < bestDistance) {
+        bestDistance = distance;
+        best = node as GraphNode;
+      }
+    }
+    return best;
+  };
+
+  useContextMenu('graph', (event, target) => {
+    if (!target) return null;
+    if (!target.closest?.('.graph-canvas') || target.closest?.('button, a')) return 'suppress';
+    const mouse = event as MouseEvent;
+    const node = pickNodeAt(mouse.clientX, mouse.clientY);
+    if (node && buildNodeContextMenu) {
+      return { ariaLabel: 'Graph actions', items: buildNodeContextMenu(node) };
+    }
+    if (buildEmptyContextMenu) {
+      return {
+        ariaLabel: 'Graph actions',
+        items: buildEmptyContextMenu({
+          onReset: handleResetCamera,
+          autoRotate,
+          onToggleAutoRotate: () => setAutoRotate((value) => !value),
+        }),
+      };
+    }
+    return 'suppress';
+  });
 
   useEffect(() => {
     const el = containerRef.current; if (!el) return;

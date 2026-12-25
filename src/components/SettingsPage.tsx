@@ -1254,6 +1254,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       role="dialog"
       aria-modal="true"
       aria-labelledby="settings-title"
+      data-region="settings"
       data-closing={isClosing}
       tabIndex={-1}
       className="settings-page-overlay fixed inset-0 z-50 m-0 min-w-0 border-0 p-0 flex bg-neutral-950 text-neutral-100"

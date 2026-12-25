@@ -10,7 +10,8 @@ async function review(page:Page,query='') {
 for(const theme of ['industrial','gloss']) for(const mode of ['light','dark']) test(`document review ${theme} ${mode}`,async({page})=>{
  await review(page,`theme=${theme}&mode=${mode}&retained&collapsed`);
  const dialog=page.getByRole('dialog',{name:'Review document import'});
- await expect(page.getByRole('button',{name:'Cancel import',exact:true})).toBeFocused();
+ await expect(page.locator('#document-review-cancel')).not.toBeFocused();
+ await expect(await dialog.evaluate((el) => el === document.activeElement || el.contains(document.activeElement))).toBe(true);
  await expect(dialog.getByRole('button',{name:'Close import review'})).toHaveCount(0);
  await expect(dialog).toContainText('Advanced import settings');
  await expect(dialog).toContainText('Original excerpt 🦀');
@@ -57,7 +58,7 @@ test('conflicts, restart, stale approvals and cancellation never publish automat
  await page.getByText('Advanced import settings',{exact:true}).click();
  await expect(page.getByLabel('Note name',{exact:true})).toHaveValue('Separate import');
  await expect(page.getByRole('button',{name:/Confirm import/})).toBeDisabled();
- await page.getByRole('button',{name:'Cancel import',exact:true}).click();
+ await page.locator('#document-review-cancel').click();
  await expect(page.getByRole('dialog')).toHaveCount(0);
 });
 
@@ -71,7 +72,7 @@ test('output and text previews paginate and source details report missing origin
  await review(page,'paged&longpreview&missingsource');
  await page.getByRole('button',{name:'Next text'}).first().click();await expect(page.getByLabel(/Markdown preview:/).first()).toHaveText('Remaining source text');
  await page.getByRole('button',{name:'Next outputs',exact:true}).click();await expect(page.getByText(/101–101 of 101/)).toBeVisible();
- await page.getByRole('button',{name:'Cancel import',exact:true}).click();await page.keyboard.press('Escape');
+ await page.locator('#document-review-cancel').click();await page.keyboard.press('Escape');
  await page.getByRole('button',{name:'Sources',exact:true}).click();await page.getByRole('button',{name:'Source details',exact:true}).click();
  await expect(page.getByRole('dialog',{name:'Document source'})).toContainText('page: 2');
  await expect(page.getByRole('dialog',{name:'Document source'})).toContainText('Stored excerpt 日本 🦀');
@@ -89,7 +90,7 @@ test('importing indicator disables close and Escape until commit resolves',async
  await page.getByRole('button',{name:/Confirm import/}).click();
  await expect(dialog.getByRole('status')).toContainText(/Importing 1 note into the vault/);
  await expect(dialog).toHaveAttribute('aria-busy','true');
- await expect(page.getByRole('button',{name:'Cancel import',exact:true})).toBeDisabled();
+ await expect(page.locator('#document-review-cancel')).toBeDisabled();
  await expect(page.getByRole('button',{name:/Confirm import/})).toBeDisabled();
  await page.keyboard.press('Escape');
  await expect(dialog).toBeVisible();
@@ -110,7 +111,7 @@ test('import failure stays open for retry',async({page})=>{
  await page.getByRole('button',{name:/Confirm import/}).click();
  await expect(page.getByRole('alert')).toContainText('Publish failed');
  await expect(dialog).toBeVisible();
- await expect(page.getByRole('button',{name:'Cancel import',exact:true})).toBeEnabled();
+ await expect(page.locator('#document-review-cancel')).toBeEnabled();
  await expect(page.getByRole('button',{name:/Confirm import/})).toBeEnabled();
 });
 
@@ -119,14 +120,14 @@ test('batch success closes immediately',async({page})=>{
  const dialog=page.getByRole('dialog',{name:'Review batch import'});
  await expect(dialog).toBeVisible();
  await expect(dialog.getByRole('button',{name:'Close'})).toHaveCount(0);
- await page.getByRole('button',{name:'Commit all ready · 2',exact:true}).click();
+ await page.getByRole('button',{name:'Confirm all',exact:true}).click();
  await expect(dialog).not.toBeVisible({timeout:5000});
 });
 
 test('batch partial failure stays open with results',async({page})=>{
  await page.goto('/tests/notebook/runtime-harness.html?batch&batchpartial&noapproval');
  const dialog=page.getByRole('dialog',{name:'Review batch import'});
- await page.getByRole('button',{name:'Commit all ready · 2',exact:true}).click();
+ await page.getByRole('button',{name:'Confirm all',exact:true}).click();
  await expect(dialog).toBeVisible();
  await expect(dialog.getByRole('status')).toContainText(/Committed 1 import\b/);
  await expect(dialog).toContainText('Skipped.pdf');

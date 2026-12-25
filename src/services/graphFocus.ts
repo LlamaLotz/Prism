@@ -1,6 +1,6 @@
 import type { GraphNode, GraphLink } from '../types';
 
-export type GraphFocusKind = 'folder' | 'topic';
+export type GraphFocusKind = 'folder' | 'topic' | 'note';
 
 /** A folder subtree or topic hub plus the nodes it spotlights. */
 export interface GraphFocus {
@@ -39,11 +39,12 @@ export function buildGraphFocus(
   id: string,
 ): GraphFocus | null {
   const hub = graph.nodes.find((node) => node.id === id);
-  if (!hub || (hub.kind !== 'folder' && hub.kind !== 'topic')) return null;
+  if (!hub) return null;
+  const kind: GraphFocusKind = hub.kind === 'folder' ? 'folder' : hub.kind === 'topic' ? 'topic' : 'note';
 
   const ids = new Set<string>([hub.id]);
 
-  if (hub.kind === 'folder') {
+  if (kind === 'folder') {
     const children = new Map<string, string[]>();
     for (const link of graph.links) {
       if (link.kind !== 'contains') continue;
@@ -64,7 +65,7 @@ export function buildGraphFocus(
         stack.push(child);
       }
     }
-  } else {
+  } else if (kind === 'topic') {
     const byId = new Map(graph.nodes.map((node) => [node.id, node]));
     for (const link of graph.links) {
       if (link.kind !== 'topic') continue;
@@ -75,16 +76,33 @@ export function buildGraphFocus(
       // focus stays a tag set instead of becoming a subtree.
       if (other && byId.get(other)?.kind !== 'folder') ids.add(other);
     }
+  } else {
+    // Focus Neighbors: the note plus every directly linked note.
+    const byId = new Map(graph.nodes.map((node) => [node.id, node]));
+    for (const link of graph.links) {
+      if (link.kind === 'contains' || link.kind === 'topic') continue;
+      const source = endpointId(link.source);
+      const target = endpointId(link.target);
+      const other = source === hub.id ? target : target === hub.id ? source : '';
+      if (other && byId.get(other)?.kind !== 'folder' && byId.get(other)?.kind !== 'topic') {
+        ids.add(other);
+      }
+    }
   }
 
   return {
     hubId: hub.id,
-    kind: hub.kind,
-    label: hub.kind === 'folder' ? folderLabel(hub) : hub.title || `@${hub.tag ?? ''}`,
+    kind,
+    label:
+      kind === 'folder'
+        ? folderLabel(hub)
+        : kind === 'topic'
+          ? hub.title || `@${hub.tag ?? ''}`
+          : hub.title || hub.id,
     ids,
   };
 }
 
-/** Semantic accent for a hub kind, shared by the 2D ring and 3D halo. */
+/** Semantic accent for a hub kind, shared by the 2D ring, 3D halo and focus chip. */
 export const focusColor = (kind: GraphFocusKind): string =>
-  kind === 'folder' ? '#a78bfa' : '#2dd4bf';
+  kind === 'folder' ? '#a78bfa' : kind === 'topic' ? '#2dd4bf' : '#38BDF8';

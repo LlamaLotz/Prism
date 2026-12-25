@@ -4,7 +4,8 @@ import { buildGraphFocus, focusColor, type GraphFocus } from '../services/graphF
 import { linkerService } from '../services/linkerService';
 import { listen } from '@tauri-apps/api/event';
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
-import { Box, ChevronDown, Layers, Square, X } from './icons';
+import { Box, ChevronDown, Layers, Square, X, FileText, Columns2, Sparkles, BookOpen, Tags, Search, Home, FolderOpen, Orbit, Network } from './icons';
+import type { ContextMenuEntry } from '../services/contextMenuBus';
 import { GraphView, setGraphPalette as setPalette2D } from './GraphView';
 import { GraphView3D, setGraphPalette as setPalette3D } from './GraphView3D';
 import { GraphBrain3D, type BrainDisplay } from './graph/GraphBrain3D';
@@ -32,6 +33,16 @@ interface GraphViewContainerProps {
   onViewTopicView?:(tag:string)=>void;
   /** Quick jump from a focused topic to Sidebar tag search. */
   onSearchTag?:(tag:string)=>void;
+  /** Generic sidebar search request (folder hub "Search in Sidebar"). */
+  onSearchSidebar?:(query:string)=>void;
+  /** Open a graph note in split view. */
+  onOpenNoteInSplit?:(ref:string)=>void;
+  /** Find notes related to this graph note in the AI sidebar. */
+  onFindRelatedNotesInAI?:(ref:string)=>void;
+  /** True while a notebook is open; enables Add to Notebook. */
+  notebookActive?:boolean;
+  /** Add a graph note to the active notebook's sources. */
+  onAddNoteToNotebook?:(ref:string)=>void;
   /** External request to focus a topic in the graph (enables Topics layer). */
   focusTopic?:{tag:string;ts:number}|null;
   /** External request to switch 2D/3D mode. */
@@ -139,7 +150,7 @@ const GraphShowMenu: React.FC<{
  * self-contained.
  */
 export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
-  graphData, notes=[], folders=[], onSelectFolder, onSelectTopic, onViewTopicView, onSearchTag, focusTopic=null, modeRequest=null,
+  graphData, notes=[], folders=[], onSelectFolder, onSelectTopic, onViewTopicView, onSearchTag, onSearchSidebar, onOpenNoteInSplit, onFindRelatedNotesInAI, notebookActive=false, onAddNoteToNotebook, focusTopic=null, modeRequest=null,
   activeNote,
   onSelectNoteByTitle,
   onClose,
@@ -384,6 +395,53 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
     localStorage.setItem(GRAPH_MODE_KEY, mode);
   };
 
+  // Declarative panel-specific graph menus. Node/hub menus are shared by the
+  // 2D SVG graph, the regular 3D graph and the 3D Brain graph; each renderer
+  // contributes its own empty-canvas reset + auto-rotate actions.
+  const searchSidebarFor = (query: string) => {
+    if (onSearchSidebar) onSearchSidebar(query);
+    else onSearchTag?.(query.replace(/^@+/, ''));
+  };
+  const buildNodeMenu = (node: GraphNode | null): ContextMenuEntry[] => {
+    if (!node) return [];
+    if (node.kind === 'folder' || node.kind === 'topic') {
+      const tag = String(node.tag ?? node.title ?? '').replace(/^@+/, '').trim();
+      const folder = (node.folderPath ?? node.title.replace(/^[?\s]+/, '')).trim();
+      const items: ContextMenuEntry[] = [
+        { kind: 'item', id: 'focus-cluster', label: 'Focus Cluster', icon: Network, onSelect: () => { setPinnedFocusId(node.id); setHoverFocusId(null); } },
+        { kind: 'item', id: 'search-sidebar', label: 'Search in Sidebar', icon: Search, onSelect: () => { if (node.kind === 'topic') searchSidebarFor(`@${tag}`); else searchSidebarFor(folder); } },
+      ];
+      if (node.kind === 'topic') {
+        items.push({ kind: 'item', id: 'open-topics-view', label: 'Open in Topics View', icon: Tags, onSelect: () => onViewTopicView?.(tag) });
+      }
+      return items;
+    }
+    const items: ContextMenuEntry[] = [
+      { kind: 'item', id: 'open-note', label: 'Open Note', icon: FileText, onSelect: () => select(node.id) },
+      { kind: 'item', id: 'open-split', label: 'Open in Split View', icon: Columns2, onSelect: () => { if (onOpenNoteInSplit) onOpenNoteInSplit(node.id); else select(node.id); } },
+      { kind: 'item', id: 'focus-neighbors', label: 'Focus Neighbors', icon: Network, onSelect: () => { setPinnedFocusId(node.id); setHoverFocusId(null); } },
+      { kind: 'item', id: 'find-related-ai', label: 'Find Related Notes in AI', icon: Sparkles, onSelect: () => onFindRelatedNotesInAI?.(node.title || node.id) },
+    ];
+    if (notebookActive) {
+      items.push({ kind: 'item', id: 'add-notebook', label: 'Add to Notebook', icon: BookOpen, onSelect: () => onAddNoteToNotebook?.(node.id || node.title) });
+    }
+    return items;
+  };
+  const buildEmptyMenu = (options: { onReset: () => void; autoRotate?: boolean; onToggleAutoRotate?: () => void }): ContextMenuEntry[] => {
+    const items: ContextMenuEntry[] = [
+      { kind: 'item', id: 'reset-camera', label: 'Reset / Fit Camera', icon: Home, onSelect: options.onReset },
+      { kind: 'separator', id: 'sep-layers' },
+      { kind: 'item', id: 'toggle-folders-layer', label: 'Toggle Folders Layer', icon: FolderOpen, checked: showFolders, onSelect: () => toggleFolders(!showFolders) },
+      { kind: 'item', id: 'toggle-topics-layer', label: 'Toggle Topics Layer', icon: Tags, checked: showTopics, onSelect: () => toggleTopics(!showTopics) },
+      { kind: 'separator', id: 'sep-mode' },
+      { kind: 'item', id: 'switch-mode', label: graphMode === '2d' ? 'Switch to 3D' : 'Switch to 2D', icon: graphMode === '2d' ? Box : Square, onSelect: () => switchMode(graphMode === '2d' ? '3d' : '2d') },
+    ];
+    if (graphMode === '3d' && options.onToggleAutoRotate) {
+      items.push({ kind: 'item', id: 'toggle-auto-rotate', label: 'Toggle Auto-Rotate', icon: Orbit, checked: !!options.autoRotate, onSelect: options.onToggleAutoRotate });
+    }
+    return items;
+  };
+
   // External mode request from the agent controller (ui_navigate graph3d).
   useEffect(() => {
     if (!modeRequest?.ts) return;
@@ -472,6 +530,8 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
           focusOverlay={focusChip}
           traceGlow={traceGlow}
           traceProjectorRef={traceProjectorRef}
+          buildNodeContextMenu={buildNodeMenu}
+          buildEmptyContextMenu={buildEmptyMenu}
           traceOverlay={trace.active ? (
             <RetrievalTraceOverlay
               mode="2d"
@@ -507,6 +567,8 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
           focusOverlay={focusChip}
           traceGlow={traceGlow}
           traceProjectorRef={traceProjectorRef}
+          buildNodeContextMenu={buildNodeMenu}
+          buildEmptyContextMenu={buildEmptyMenu}
           traceOverlay={trace.active ? (
             <RetrievalTraceOverlay
               mode="3d"
@@ -543,6 +605,8 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
           focusOverlay={focusChip}
           traceGlow={traceGlow}
           traceProjectorRef={traceProjectorRef}
+          buildNodeContextMenu={buildNodeMenu}
+          buildEmptyContextMenu={buildEmptyMenu}
           traceOverlay={trace.active ? (
             <RetrievalTraceOverlay
               mode="3d"

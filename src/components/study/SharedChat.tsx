@@ -1,5 +1,7 @@
-import { Plus, MoreHorizontal, ShieldCheck, Info, X, Search, ChevronDown, Sparkles } from '../icons';
-import { type OmniRouteConfig, type ResearchDepth } from '../../types';
+import { Plus, MoreHorizontal, ShieldCheck, Info, X, Search, ChevronDown, Sparkles, Copy, FileText, RotateCcw, Settings as SettingsIcon } from '../icons';
+import { tauriAPI, type OmniRouteConfig, type ResearchDepth } from '../../types';
+import { useContextMenu, type ContextMenuEntry } from '../../services/contextMenuBus';
+import { copyText } from '../../utils/clipboard';
 import { AgentReview } from './AgentReview';
 import { useDialog } from '../DialogProvider';
 import { useEffect, useRef, useState } from 'react';
@@ -92,6 +94,67 @@ export function SharedChat({vaultPath,collectionId=null,onOpenSettings,onConfigC
  const linked=collections.find(c=>c.id===detail?.collectionId);
  const researchMode=researchDepth!==null;
  const running=!!(id&&shared.running[id]);
+ const newChat=()=>{setNoticeOpen(false);void run(async()=>{setDraftProvider(null);setDraftAgent(true);await createChat();});};
+ const resendMessage=(content:string)=>{
+  if(!content.trim()||!id)return;
+  void ((agent)
+   ?sharedStudy.sendAgent(vaultPath,id,content,config,provider,false,{webEnabled,readOnly:false})
+   :sharedStudy.send(vaultPath,id,content,provider,{webEnabled}));
+ };
+ const saveMessageAsNote=async(content:string)=>{
+  const firstLine=content.split('\n').map(line=>line.trim()).find(Boolean)??'Saved message';
+  const title=firstLine.replace(/^#+\s*/,'').replace(/[<>:"/\\|?*\u0000-\u001f]/g,'').replace(/[. ]+$/g,'').trim().slice(0,60)||'Saved message';
+  const relativePath=`${title}.md`;
+  try{
+   const result=await tauriAPI.createFile({vaultPath,relativePath,content});
+   if(!result.success)throw new Error(result.error||'Could not save note');
+   toast.success(`Saved “${title}” to the vault.`,{key:'chat-save-note'});
+   onVaultChanged?.();
+  }catch(e){
+   toast.error(String((e as Error)?.message??e),{key:'chat-error',title:'Save failed'});
+  }
+ };
+ useContextMenu('assistant',(event,target)=>{
+  if(!target)return null;
+  const bubble=target.closest?.('[data-chat-message-id]') as HTMLElement|null;
+  if(bubble){
+   const messageId=bubble.getAttribute('data-chat-message-id')||'';
+   const messages=detail?.messages??[];
+   const index=messages.findIndex(message=>message.id===messageId);
+   const message=index>=0?messages[index]:undefined;
+   const isStreaming=!message&&messageId===`stream-${id??''}`;
+   const content=message?.content??(isStreaming?shared.drafts[id??'']??'':'');
+   if(!message&&!isStreaming)return 'suppress';
+   const role=message?.role==='user'?'user':'assistant';
+   const items:ContextMenuEntry[]=[
+    {kind:'item',id:'copy-message',label:'Copy Message (Markdown)',icon:Copy,onSelect:()=>{void copyText(content);}},
+    {kind:'item',id:'save-as-note',label:'Save as New Note',icon:FileText,disabled:!content.trim(),onSelect:()=>{void saveMessageAsNote(content);}},
+   ];
+   if(role==='assistant'){
+    items.push({kind:'item',id:'retry-response',label:'Retry Response',icon:RotateCcw,onSelect:()=>{
+     const previous=messages.slice(0,Math.max(0,index)).filter(entry=>entry.role==='user').at(-1)?.content??retryText;
+     resendMessage(previous);
+    }});
+   }
+   items.push(
+    {kind:'separator',id:'sep-message'},
+    {kind:'item',id:'toggle-agent',label:'Toggle Agent Mode',icon:ShieldCheck,checked:agent,onSelect:()=>setAgentEnabled(!agent)},
+    {kind:'item',id:'toggle-web',label:'Toggle Web Search',icon:Search,checked:webEnabled,onSelect:()=>setWebEnabled(value=>!value)},
+    {kind:'item',id:'new-chat',label:'New Chat',icon:Plus,onSelect:newChat},
+   );
+   return {items,ariaLabel:'Message actions'};
+  }
+  if(target.closest?.('input, textarea, select, [contenteditable="true"], [contenteditable=""]'))return 'native';
+  if(target.closest?.('.study-chat')&&!target.closest?.('.study-chat-header, .prompt-bar, .ai-search-control, .study-menu, button, a, summary, [role="menu"]')){
+   return {ariaLabel:'Chat actions',items:[
+    {kind:'item',id:'new-chat',label:'New Chat',icon:Plus,onSelect:newChat},
+    {kind:'item',id:'toggle-agent',label:'Toggle Agent Mode',icon:ShieldCheck,checked:agent,onSelect:()=>setAgentEnabled(!agent)},
+    {kind:'item',id:'toggle-web',label:'Toggle Web Search',icon:Search,checked:webEnabled,onSelect:()=>setWebEnabled(value=>!value)},
+    {kind:'item',id:'open-ai-settings',label:'Open AI Settings',icon:SettingsIcon,disabled:!onOpenSettings,onSelect:()=>onOpenSettings?.()},
+   ]};
+  }
+  return 'suppress';
+ });
  const showFirstRunOnboarding=unconfigured||(!researchMode&&!id&&!!config.credentialRef&&config.credentialRef.startsWith('oauth:'));
  const researchPanelState=useRef({run:researchRun,depth:researchDepth});
  researchPanelState.current={run:researchRun,depth:researchDepth};
@@ -100,7 +163,7 @@ export function SharedChat({vaultPath,collectionId=null,onOpenSettings,onConfigC
   close:()=>{setResearchRun(null);setResearchDepth(null);},
   isOpen:()=>researchPanelState.current.run!==null,
  }),[]);
- return <section className="study-chat" aria-label="Shared conversation">
+ return <section className="study-chat" data-region="assistant" aria-label="Shared conversation">
   <div className="study-chat-header"><select aria-label="Conversation" value={id??''} onChange={e=>{const row=sessions.find(s=>s.id===e.target.value);if(row){setNoticeOpen(false);void run(async()=>{await study.adopt(vaultPath,row);await sharedStudy.open(vaultPath,row.id);});}}}><option value="">Choose a conversation</option>{sessions.map(s=><option key={s.id} value={s.id}>{s.title}</option>)}</select><PrismButton aria-label="New chat" title="New chat" onClick={()=>{setNoticeOpen(false);void run(async()=>{setDraftProvider(null);setDraftAgent(true);await createChat();});}} icon={<Plus size={17}/>} /><StudyMenu label="Conversation actions" icon={<MoreHorizontal size={18}/>}><PrismButton type="button" aria-pressed={agent} aria-label={`Agent ${agent?'ON':'OFF'}`} title={`Agent ${agent?'ON':'OFF'}`} onClick={()=>{setAgentEnabled(!agent);}}>Agent <span className="study-menu-state" data-on={agent?'':undefined}>{agent?'ON':'OFF'}</span></PrismButton><PrismButton type="button" disabled={!detail} onClick={()=>{void run(async()=>{const title=await dialogs.prompt('Conversation title',{initialValue:detail?.session.title});if(title?.trim()&&id){await knowledge.renameChat(id,title.trim());await sharedStudy.open(vaultPath,id);}});}}>Rename conversation</PrismButton></StudyMenu></div>
   {collectionId&&detail&&detail.collectionId!==collectionId&&<PrismButton className="study-scope-note" disabled={shared.running[id!]} onClick={()=>void run(async()=>{await study.request(vaultPath,'adoptChat',{id,collectionId});await sharedStudy.open(vaultPath,id!);})}>Use this collection for future messages</PrismButton>}
   <MessageScrollerProvider key={id??'draft'} autoScroll defaultScrollPosition="last-anchor" scrollPreviousItemPeek={64}>
@@ -111,7 +174,7 @@ export function SharedChat({vaultPath,collectionId=null,onOpenSettings,onConfigC
       {detail?.messages.map(m=>{
        const excerpt=excerptNotice(m.metadata);
        if(m.role==='user'){
-        return <MessageScrollerItem key={m.id} messageId={m.id} scrollAnchor animated data-role="user">
+        return <MessageScrollerItem key={m.id} messageId={m.id} data-chat-message-id={m.id} scrollAnchor animated data-role="user">
          <Message align="end">
           <MessageContent>
            <Bubble variant="secondary">
@@ -124,7 +187,7 @@ export function SharedChat({vaultPath,collectionId=null,onOpenSettings,onConfigC
          </Message>
         </MessageScrollerItem>;
        }
-       return <MessageScrollerItem key={m.id} messageId={m.id} data-role="assistant">
+       return <MessageScrollerItem key={m.id} messageId={m.id} data-chat-message-id={m.id} data-role="assistant">
         <Message align="start">
          <MessageAvatar><Sparkles size={15} filled /></MessageAvatar>
          <MessageContent>
@@ -139,7 +202,7 @@ export function SharedChat({vaultPath,collectionId=null,onOpenSettings,onConfigC
         </Message>
        </MessageScrollerItem>;
       })}
-      {running&&<MessageScrollerItem key={`stream-${id}`} messageId={`stream-${id}`} data-role="assistant">
+      {running&&<MessageScrollerItem key={`stream-${id}`} messageId={`stream-${id}`} data-chat-message-id={`stream-${id}`} data-role="assistant">
        <Message align="start">
         <MessageAvatar><Sparkles size={15} filled /></MessageAvatar>
         <MessageContent>

@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
-import type { RelatedNotesInput, RetrievalTraceEvent, SearchKnowledgeMode } from '../types';
-export interface SearchHit { noteId: string; blockId: string | null; path: string; title: string; snippet: string; score: number; lexical: number | null; semantic: number | null }
+import type { RelatedNotesInput, RetrievalTraceEvent, SearchHit, SearchKnowledgeMode, SearchMatchKind } from '../types';
+export type { SearchHit, SearchMatchKind };
 export interface SearchPage { items: SearchHit[]; degraded: string | null; nextOffset: number | null }
 export interface KnowledgeJob { id: string; kind: string; state: string; priority: number; progress: number; error: string | null }
 export interface CloudApproval { id: string; destination: string; task: string; scope: string; payloadHash: string; vaultId: string }

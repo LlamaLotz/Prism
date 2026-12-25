@@ -386,6 +386,23 @@ export interface RelatedNotesInput {
 
 export type SearchKnowledgeMode = '' | 'lexical' | 'semantic' | 'hybrid';
 
+export type SearchMatchKind = 'title' | 'alias' | 'tag' | 'heading' | 'block' | 'content';
+
+export interface SearchHit {
+  noteId: string;
+  blockId: string | null;
+  path: string;
+  title: string;
+  snippet: string;
+  score: number;
+  lexical: number | null;
+  semantic: number | null;
+  /** Highest-priority signal that matched the note (null for semantic-only hits). */
+  matchKind?: SearchMatchKind | null;
+  /** Matched heading breadcrumb path when the match is inside a heading/headed block. */
+  heading?: string | null;
+}
+
 export interface SearchKnowledgeRequest {
   text: string;
   mode?: SearchKnowledgeMode;
@@ -483,6 +500,8 @@ export type OcrMode = 'off' | 'adaptive' | 'on';
 
 export type VideoVisualAnalysis = 'off' | 'ocr' | 'ocr_and_vision';
 
+export type WebCrawlScope = 'single' | 'sublinks';
+
 export interface PrepareDocumentImportRequest {
   kind: 'file' | 'url';
   value: string;
@@ -491,6 +510,8 @@ export interface PrepareDocumentImportRequest {
   folder: string;
   ocrMode: OcrMode;
   videoVisualAnalysis: VideoVisualAnalysis;
+  webCrawlScope?: WebCrawlScope;
+  maxSublinks?: number;
 }
 
 export interface PrepareDocumentBatchRequest {
@@ -501,6 +522,9 @@ export interface PrepareDocumentBatchRequest {
   folder: string;
   ocrMode: OcrMode;
   videoVisualAnalysis: VideoVisualAnalysis;
+  urls?: string[];
+  webCrawlScope?: WebCrawlScope;
+  maxSublinks?: number;
 }
 
 // ---------------------------------------------------------------------------

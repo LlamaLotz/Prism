@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Tags, Link2, ChevronDown, ChevronRight, RefreshCw, Network, Pencil } from './icons';
+import { Tags, Link2, ChevronDown, ChevronRight, RefreshCw, Network, Pencil, Search, Copy, Columns2, FileText } from './icons';
 import { listen } from '@tauri-apps/api/event';
 import { linkerService } from '../services/linkerService';
 import { renameTopicTag } from '../services/topicService';
 import { toast } from '../services/toast';
+import { copyText } from '../utils/clipboard';
+import { useContextMenu } from '../services/contextMenuBus';
 
 interface TopicGroup {
   tag: string;
@@ -14,6 +16,10 @@ interface TopicsViewProps {
   onWikiLinkClick: (targetTitle: string, blockId?: string, line?: number) => void;
   /** Opens the Graph view with the Topics layer enabled and focused on a tag. */
   onViewInGraph?: (tag: string) => void;
+  /** Search the @tag in the Sidebar. */
+  onSearchTag?: (tag: string) => void;
+  /** Open a note in split view (note + graph). */
+  onOpenInSplit?: (title: string) => void;
   /** Called after a tag rename/merge mutates notes. */
   onVaultChanged?: () => void;
   /** External focus request (e.g. from Graph topic quick jump). */
@@ -23,7 +29,7 @@ interface TopicsViewProps {
 /** Vault-wide @topic groups: any note mentioning `@tag` (not glued to a
  *  preceding word char) joins that topic. Sorted by tag, expandable, with live
  *  filtering, sort toggle, inline rename/merge and View in Graph. */
-export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewInGraph, onVaultChanged, focusTag = null }) => {
+export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewInGraph, onSearchTag, onOpenInSplit, onVaultChanged, focusTag = null }) => {
   const [topicGroups, setTopicGroups] = useState<TopicGroup[]>([]);
   const [loading, setLoading] = useState(false);
   const [expandedTags, setExpandedTags] = useState<Set<string>>(new Set());
@@ -134,6 +140,39 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
 
   const totalNotes = topicGroups.reduce((sum, g) => sum + g.notes.length, 0);
 
+  useContextMenu('topics', (event, target) => {
+    if (!target) return null;
+    const noteRow = target.closest?.('.topics-note-row') as HTMLElement | null;
+    if (noteRow) {
+      const title = noteRow.dataset.noteTitle || noteRow.querySelector('.topics-note-title')?.textContent || '';
+      if (!title) return 'suppress';
+      return {
+        ariaLabel: 'Topic note actions',
+        items: [
+          { kind: 'item', id: 'open', label: 'Open Note', icon: FileText, onSelect: () => onWikiLinkClick(title) },
+          { kind: 'item', id: 'open-split', label: 'Open in Split View', icon: Columns2, onSelect: () => onOpenInSplit?.(title) },
+          { kind: 'item', id: 'copy-wikilink', label: 'Copy [[Wikilink]]', icon: Copy, onSelect: () => { void copyText(`[[${title}]]`); } },
+        ],
+      };
+    }
+    const group = target.closest?.('[data-topic-tag]') as HTMLElement | null;
+    if (group) {
+      const tag = group.dataset.topicTag || '';
+      if (!tag) return 'suppress';
+      return {
+        ariaLabel: 'Topic actions',
+        items: [
+          { kind: 'item', id: 'search-tag', label: `Search @${tag} in Sidebar`, icon: Search, onSelect: () => onSearchTag?.(tag) },
+          { kind: 'item', id: 'show-graph', label: 'Show in Graph', icon: Network, onSelect: () => onViewInGraph?.(tag) },
+          { kind: 'separator', id: 'sep-topic' },
+          { kind: 'item', id: 'rename-topic', label: 'Rename / Merge Topic', icon: Pencil, onSelect: () => beginRename(tag) },
+          { kind: 'item', id: 'copy-tag', label: `Copy @${tag}`, icon: Copy, onSelect: () => { void copyText(`@${tag}`); } },
+        ],
+      };
+    }
+    return 'suppress';
+  });
+
   return (
     <div
       data-region="topics"
@@ -221,6 +260,7 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
                 <div
                   key={g.tag}
                   className="topics-group"
+                  data-topic-tag={g.tag}
                 >
                   {isEditing ? (
                     <form
@@ -256,28 +296,28 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
                         ) : (
                           <ChevronRight className="w-3.5 h-3.5 text-neutral-500 shrink-0" />
                         )}
-                        <span className="topics-tag">
-                          @{g.tag}
+                        <span className="topics-tag" title={`@${g.tag}`}>
+                          <span className="topics-tag__text">@{g.tag}</span>
                         </span>
                         <span className="topics-count">{g.notes.length}</span>
                       </button>
                       <button
                         type="button"
-                        className="topics-group-action text-xs text-neutral-400 hover:text-teal-300 inline-flex items-center gap-1"
+                        className="topics-group-action text-neutral-400 hover:text-teal-300"
                         aria-label={`Rename or merge @${g.tag}`}
                         title="Rename or merge this tag"
                         onClick={() => beginRename(g.tag)}
                       >
-                        <Pencil className="w-3 h-3" aria-hidden="true" /> Rename / Merge
+                        <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
                       </button>
                       <button
                         type="button"
-                        className="topics-group-action topics-view-graph text-xs text-teal-400 hover:text-teal-300 inline-flex items-center gap-1"
-                        aria-label={`View ${g.tag} in Graph`}
+                        className="topics-group-action topics-view-graph text-teal-400 hover:text-teal-300"
+                        aria-label={`View @${g.tag} in Graph`}
                         title="View this topic in Graph"
                         onClick={() => onViewInGraph?.(g.tag)}
                       >
-                        <Network className="w-3 h-3" aria-hidden="true" /> View in Graph
+                        <Network className="w-3.5 h-3.5" aria-hidden="true" />
                       </button>
                     </div>
                   )}
@@ -286,6 +326,8 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
                       {g.notes.map((n) => (
                         <button
                           key={n.note_id}
+                          data-topic-note={n.note_id}
+                          data-note-title={n.title}
                           onClick={() => onWikiLinkClick(n.title)}
                           className="topics-note-row w-full flex items-center gap-2.5 text-left"
                         >
