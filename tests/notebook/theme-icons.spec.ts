@@ -101,11 +101,14 @@ for (const theme of ['gloss', 'industrial'] as const) {
     await expect(page.getByRole('heading', { name: 'Notebooks', exact: true })).toBeVisible();
     await expectIconsUsePack(page, pack);
 
-    // The active Cards view is filled: Solar Bold in Gloss, Pixelarticons
-    // Solid when available and Sharp otherwise in Industrial.
+    // The active Books view is filled: Solar Bold in Gloss, Pixelarticons
+    // Sharp in Industrial. Cards and Grid stay resting (Linear / Sharp).
+    await expect(
+      page.getByRole('button', { name: 'Books', exact: true }).locator('svg[data-icon-name]'),
+    ).toHaveAttribute('data-icon', theme === 'gloss' ? 'notebook-2-bold' : 'book-open-sharp');
     await expect(
       page.getByRole('button', { name: 'Cards', exact: true }).locator('svg[data-icon-name]'),
-    ).toHaveAttribute('data-icon', theme === 'gloss' ? 'layers-bold' : 'blocks-sharp');
+    ).toHaveAttribute('data-icon', theme === 'gloss' ? 'layers-linear' : 'blocks-sharp');
     await expect(
       page.getByRole('button', { name: 'Grid', exact: true }).locator('svg[data-icon-name]'),
     ).toHaveAttribute('data-icon', theme === 'gloss' ? 'grid-2x2-linear' : 'grid-2x2-2-sharp');
@@ -143,10 +146,13 @@ test('switching the root theme updates icons reactively with no runtime errors',
   await expectIconsUsePack(page, 'solar');
 
   // Filled/active controls resolve to Bold in Gloss and Sharp/Solid in
-  // Industrial: the selected Cards view is filled, the resting Grid is not.
+  // Industrial: the selected Books view is filled, Cards and Grid are resting.
+  await expect(
+    page.getByRole('button', { name: 'Books', exact: true }).locator('svg[data-icon-name]'),
+  ).toHaveAttribute('data-icon', 'notebook-2-bold');
   await expect(
     page.getByRole('button', { name: 'Cards', exact: true }).locator('svg[data-icon-name]'),
-  ).toHaveAttribute('data-icon', 'layers-bold');
+  ).toHaveAttribute('data-icon', 'layers-linear');
   await expect(
     page.getByRole('button', { name: 'Grid', exact: true }).locator('svg[data-icon-name]'),
   ).toHaveAttribute('data-icon', 'grid-2x2-linear');

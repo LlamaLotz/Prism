@@ -10,17 +10,28 @@ html .prompt-bar {
   position: relative;
   flex: none;
   min-width: 0;
-  padding: 12px !important;
+  padding: 12px 12px 14px !important;
   margin: 6px 0 0;
   display: flex !important;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   background-color: var(--nb-card) !important;
   background-image: var(--nb-sheen) !important;
   border: 1px solid var(--nb-border) !important;
   border-radius: var(--nb-radius) !important;
   box-shadow: var(--nb-shadow) !important;
   color: var(--nb-text);
+}
+
+/* InputGroup-inspired composer: clean input plate on top, action rail below
+   separated by a hairline. The radii stay concentric with the outer card
+   (0px Industrial, --nb-radius / --nb-radius-sm Gloss). */
+html .prompt-bar__input {
+  display: flex;
+  align-items: flex-start;
+  width: 100%;
+  min-width: 0;
+  padding: 2px 2px 0;
 }
 
 /* Focus: a 2px accent rule along the bottom edge, so the composer never turns
@@ -67,6 +78,8 @@ html .prompt-bar textarea:focus-visible {
   flex-wrap: nowrap;
   gap: 4px;
   min-width: 0;
+  padding-top: 8px;
+  border-top: 1px solid var(--nb-hairline);
 }
 .prompt-bar__context {
   font-size: 12px;
@@ -252,7 +265,17 @@ html .prompt-bar__controls button:disabled {
 
 /* Industrial precision: the composer is a flat ruled plate with no radius. */
 .theme-industrial .prompt-bar {
+  border-radius: 0 !important;
   box-shadow: none !important;
+}
+.theme-industrial .prompt-bar__controls {
+  border-top-color: var(--nb-border);
+}
+.theme-gloss .prompt-bar {
+  box-shadow: var(--nb-edge), var(--nb-shadow) !important;
+}
+.theme-gloss .prompt-bar__controls .prompt-bar__send {
+  box-shadow: var(--nb-edge) !important;
 }
 
 @media (prefers-reduced-motion: reduce) {

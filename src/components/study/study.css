@@ -675,6 +675,76 @@ html .study-workspace .study-material-row:hover:not(:disabled) {
 .study-chat-header select { flex: 1; min-width: 0; }
 .study-chat-header > button { padding: 7px !important; }
 
+/* --- Assistant header (HextaUI-style title + status rhythm) -------------- */
+.study-assistant__header {
+  align-items: center;
+  gap: 10px;
+  padding: 2px 0 8px;
+  margin-bottom: 2px;
+  border-bottom: 1px solid var(--nb-hairline);
+}
+.study-assistant__heading {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding-left: 14px;
+}
+.study-assistant__heading h2 {
+  flex: none;
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+  line-height: 1.2;
+  color: var(--nb-text);
+}
+.study-assistant__subtitle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--nb-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.study-assistant__status-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  background: var(--nb-focus);
+}
+.theme-gloss .study-assistant__status-dot {
+  border-radius: 9999px;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--nb-focus) 20%, transparent);
+}
+.theme-industrial .study-assistant__heading h2 {
+  font-family: var(--font-heading);
+  letter-spacing: 0.02em;
+}
+.theme-industrial .study-assistant__subtitle {
+  font-family: var(--font-accent);
+  font-size: 12px;
+  font-synthesis-weight: none;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+}
+.study-assistant__actions {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 3px;
+}
+html .study-assistant .study-assistant__actions button {
+  width: 30px;
+  height: 30px;
+  min-height: 30px;
+  padding: 0 !important;
+}
+
 .study-messages {
   flex: 1;
   min-height: 0;
@@ -1201,7 +1271,6 @@ html .study-workspace .study-podcast-generate { min-height: 34px; }
 .study-workspace .study-podcast-transcript p { margin: 6px 0 0; }
 .study-assistant { padding: 10px; }
 .study-assistant > .study-toolbar { flex-shrink: 0; }
-.study-assistant > .study-toolbar > h2 { margin-left: 14px; }
 .study-assistant > .study-toolbar > button { white-space: normal; }
 
 /* --- Agent review -------------------------------------------------------- */

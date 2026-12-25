@@ -29,6 +29,7 @@
     "@codemirror/view": "^6.43.8",
     "@google/genai": "^2.19.0",
     "@icons-d2/react": "^0.1.0",
+    "@shadcn/react": "^0.3.1",
     "@tauri-apps/api": "^2.11.1",
     "@tauri-apps/plugin-http": "^2.5.9",
     "@tauri-apps/plugin-updater": "^2.10.1",

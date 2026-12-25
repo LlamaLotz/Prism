@@ -1,4 +1,4 @@
-import { Plus, MoreHorizontal, ShieldCheck, Info, X, Search, ChevronDown } from '../icons';
+import { Plus, MoreHorizontal, ShieldCheck, Info, X, Search, ChevronDown, Sparkles } from '../icons';
 import { type OmniRouteConfig, type ResearchDepth } from '../../types';
 import { AgentReview } from './AgentReview';
 import { useDialog } from '../DialogProvider';
@@ -15,13 +15,24 @@ import { appController } from '../../services/appController';
 import { PrismButton } from '../glisse';
 import { useTrace } from '../trace/TraceProvider';
 import { StudyMenu } from './StudyMenu';
+import { MessageScrollerButton, MessageScrollerContent, MessageScrollerItem, MessageScrollerProvider, MessageScrollerViewport, MessageScroller } from '../ui/MessageScroller';
+import { Bubble, BubbleContent, ChatEmpty, Message, MessageAvatar, MessageContent } from '../ui/Message';
 import '../research/search-control.css';
 
 /** Shared model-chooser configuration for a prompt bar. */
 export interface ChatModelPicker { disabled?:boolean; value: string; options: ModelPickerOption[]; onChange: (value: string) => void | Promise<unknown> }
 
+const excerptNotice = (metadata?: string | null) => {
+  if (!metadata) return '';
+  try {
+    return JSON.parse(metadata).excerpts ? 'Uses selected excerpts rather than complete source coverage.' : '';
+  } catch {
+    return '';
+  }
+};
+
 export function SharedChat({vaultPath,collectionId=null,onOpenSettings,onConfigChange,config,modelPicker,onVaultChanged,onSources,onViewTraceInGraph}:{vaultPath:string;collectionId?:string|null;onOpenSettings?:()=>void;onConfigChange?:(patch:Partial<OmniRouteConfig>)=>void|Promise<unknown>;config:OmniRouteConfig;modelPicker?:ChatModelPicker;onVaultChanged?:()=>void;onSources?:()=>void;onViewTraceInGraph?:()=>void}){
- const dialogs=useDialog();const trace=useTrace();const [draftAgent,setDraftAgent]=useState(true);const sending=useRef(false);const scroll=useRef<HTMLDivElement>(null);const sticky=useRef(true);
+ const dialogs=useDialog();const trace=useTrace();const [draftAgent,setDraftAgent]=useState(true);const sending=useRef(false);
  const shared=useSharedStudy(vaultPath);const id=shared.active;const detail=id?shared.details[id]:null;
  const conversation=useRef<string|null>(id);const creating=useRef<Promise<string>|null>(null);
  useEffect(()=>{conversation.current=id;},[id]);
@@ -53,7 +64,7 @@ export function SharedChat({vaultPath,collectionId=null,onOpenSettings,onConfigC
  const send=async()=>{if(!input.trim()||sending.current||(id&&shared.running[id]))return;
   if(researchDepth){const query=input.trim();const depth=researchDepth;setInput('');setResearchDepth(null);setResearchRun({key:Date.now(),query,depth});return;}
   sending.current=true;try{const target=await ensureConversation(sharedStudyMode(conversation.current??id??'new'));const targetAgent=sharedStudyMode(target);if(unavailable)throw new Error('Choose an available model before sending.');
-  if(unconfigured)throw new Error('Configure an AI provider and model before sending.');if(shared.details[target]?.providerId==null)await sharedStudy.setProvider(vaultPath,target,provider);const text=input;setInput('');setRetryText(text);sticky.current=true;const accepted=await (targetAgent?sharedStudy.sendAgent(vaultPath,target,text,config,provider,false,{webEnabled,readOnly:false}):sharedStudy.send(vaultPath,target,text,provider,{webEnabled}));if(accepted===false)setInput(current=>current||text);}finally{sending.current=false;}};
+  if(unconfigured)throw new Error('Configure an AI provider and model before sending.');if(shared.details[target]?.providerId==null)await sharedStudy.setProvider(vaultPath,target,provider);const text=input;setInput('');setRetryText(text);const accepted=await (targetAgent?sharedStudy.sendAgent(vaultPath,target,text,config,provider,false,{webEnabled,readOnly:false}):sharedStudy.send(vaultPath,target,text,provider,{webEnabled}));if(accepted===false)setInput(current=>current||text);}finally{sending.current=false;}};
  const sharedStudyMode=(target:string)=>shared.agentModes[target]??draftAgent;
  // A conversation's own Agent flag wins when set; reopened/existing
  // conversations inherit the draft default consistently for both the menu
@@ -73,9 +84,9 @@ export function SharedChat({vaultPath,collectionId=null,onOpenSettings,onConfigC
  useEffect(()=>{if(!autoApprove)setNoticeOpen(false);},[autoApprove]);
  useEffect(()=>{if(!noticeOpen)return;const onDown=(event:PointerEvent)=>{const target=event.target as Element|null;if(!target)return;if(noticeRef.current?.contains(target)||target.closest?.('[data-approval-control]'))return;setNoticeOpen(false);};const onKey=(event:KeyboardEvent)=>{if(event.key!=='Escape')return;event.stopPropagation();setNoticeOpen(false);};document.addEventListener('pointerdown',onDown,true);document.addEventListener('keydown',onKey,true);return()=>{document.removeEventListener('pointerdown',onDown,true);document.removeEventListener('keydown',onKey,true);};},[noticeOpen]);
 
- useEffect(()=>{if(sticky.current&&scroll.current)scroll.current.scrollTop=scroll.current.scrollHeight;},[detail?.messages.length,id&&shared.drafts[id],id,researchRun]);
  const linked=collections.find(c=>c.id===detail?.collectionId);
  const researchMode=researchDepth!==null;
+ const running=!!(id&&shared.running[id]);
  const showFirstRunOnboarding=unconfigured||(!researchMode&&!id&&!!config.credentialRef&&config.credentialRef.startsWith('oauth:'));
  const researchPanelState=useRef({run:researchRun,depth:researchDepth});
  researchPanelState.current={run:researchRun,depth:researchDepth};
@@ -88,12 +99,66 @@ export function SharedChat({vaultPath,collectionId=null,onOpenSettings,onConfigC
   <div className="study-chat-header"><select aria-label="Conversation" value={id??''} onChange={e=>{const row=sessions.find(s=>s.id===e.target.value);if(row){setNoticeOpen(false);void run(async()=>{await study.adopt(vaultPath,row);await sharedStudy.open(vaultPath,row.id);});}}}><option value="">Choose a conversation</option>{sessions.map(s=><option key={s.id} value={s.id}>{s.title}</option>)}</select><PrismButton aria-label="New chat" title="New chat" onClick={()=>{setNoticeOpen(false);void run(async()=>{setDraftProvider(null);setDraftAgent(true);await createChat();});}} icon={<Plus size={17}/>} /><StudyMenu label="Conversation actions" icon={<MoreHorizontal size={18}/>}><PrismButton type="button" aria-pressed={agent} aria-label={`Agent ${agent?'ON':'OFF'}`} title={`Agent ${agent?'ON':'OFF'}`} onClick={()=>{setAgentEnabled(!agent);}}>Agent <span className="study-menu-state" data-on={agent?'':undefined}>{agent?'ON':'OFF'}</span></PrismButton><PrismButton type="button" disabled={!detail} onClick={()=>{void run(async()=>{const title=await dialogs.prompt('Conversation title',{initialValue:detail?.session.title});if(title?.trim()&&id){await knowledge.renameChat(id,title.trim());await sharedStudy.open(vaultPath,id);}});}}>Rename conversation</PrismButton></StudyMenu></div>
   {collectionId&&detail&&detail.collectionId!==collectionId&&<PrismButton className="study-scope-note" disabled={shared.running[id!]} onClick={()=>void run(async()=>{await study.request(vaultPath,'adoptChat',{id,collectionId});await sharedStudy.open(vaultPath,id!);})}>Use this collection for future messages</PrismButton>}
   {(error||(id&&shared.errors[id]))&&<div role="alert">{error||(id&&shared.errors[id])}<PrismButton onClick={onOpenSettings}>AI settings</PrismButton></div>}
-  <div ref={scroll} className="study-messages" aria-live="polite" onScroll={e=>{const el=e.currentTarget;sticky.current=el.scrollHeight-el.scrollTop-el.clientHeight<70;}}>{!detail?.messages.length&&<div className="study-empty"><ShieldCheck size={30}/><h3>Explore your sources</h3><p>Ask a question, find connections, or turn your notes into something new.</p></div>}{detail?.messages.map(m=><article data-role={m.role} key={m.id}><strong>{m.role==='user'?'You':'Prism'}</strong><ReactMarkdown>{m.content}</ReactMarkdown>{m.metadata&&(()=>{try{const meta=JSON.parse(m.metadata);return meta.excerpts?<small>Uses selected excerpts rather than complete source coverage.</small>:null;}catch{return null;}})()}</article>)}{id&&shared.running[id]&&<article data-role="assistant"><strong>Prism</strong>{shared.drafts[id]?<ReactMarkdown>{shared.drafts[id]}</ReactMarkdown>:null}</article>}{researchRun&&<ResearchPanel key={researchRun.key} vaultPath={vaultPath} collections={collections} collectionId={collectionId??undefined} initialQuery={researchRun.query} initialDepth={researchRun.depth} includeWebDefault useSourcesDefault={!!collectionId} autoStart onClose={()=>{setResearchRun(null);setResearchDepth(null);}} onVaultChanged={onVaultChanged} onAdded={collection=>setCollections(current=>current.some(c=>c.id===collection.id)?current.map(c=>c.id===collection.id?collection:c):[...current,collection])} />}</div>
+  <MessageScrollerProvider key={id??'draft'} autoScroll defaultScrollPosition="last-anchor" scrollPreviousItemPeek={64}>
+   <MessageScroller>
+    <MessageScrollerViewport aria-label="Conversation">
+     <MessageScrollerContent streaming={running}>
+      {!detail?.messages.length&&!researchRun&&!running&&<ChatEmpty title="Explore your sources" description="Ask a question, find connections, or turn your notes into something new." />}
+      {detail?.messages.map(m=>{
+       const excerpt=excerptNotice(m.metadata);
+       if(m.role==='user'){
+        return <MessageScrollerItem key={m.id} messageId={m.id} scrollAnchor animated data-role="user">
+         <Message align="end">
+          <MessageContent>
+           <Bubble variant="secondary">
+            <BubbleContent>
+             <ReactMarkdown>{m.content}</ReactMarkdown>
+             {excerpt&&<small className="study-message-excerpt">{excerpt}</small>}
+            </BubbleContent>
+           </Bubble>
+          </MessageContent>
+         </Message>
+        </MessageScrollerItem>;
+       }
+       return <MessageScrollerItem key={m.id} messageId={m.id} data-role="assistant">
+        <Message align="start">
+         <MessageAvatar><Sparkles size={15} filled /></MessageAvatar>
+         <MessageContent>
+          <span className="message__author">Prism</span>
+          <Bubble variant="ghost">
+           <BubbleContent>
+            <ReactMarkdown>{m.content}</ReactMarkdown>
+            {excerpt&&<small className="study-message-excerpt">{excerpt}</small>}
+           </BubbleContent>
+          </Bubble>
+         </MessageContent>
+        </Message>
+       </MessageScrollerItem>;
+      })}
+      {running&&<MessageScrollerItem key={`stream-${id}`} messageId={`stream-${id}`} data-role="assistant">
+       <Message align="start">
+        <MessageAvatar><Sparkles size={15} filled /></MessageAvatar>
+        <MessageContent>
+         <span className="message__author">Prism</span>
+         <Bubble variant="ghost">
+          <BubbleContent>
+           {shared.drafts[id!]?<ReactMarkdown>{shared.drafts[id!]}</ReactMarkdown>:<p className="study-thinking" role="status">Thinking…</p>}
+          </BubbleContent>
+         </Bubble>
+        </MessageContent>
+       </Message>
+      </MessageScrollerItem>}
+      {researchRun&&<div className="study-chat-research" key={`research-${researchRun.key}`}><ResearchPanel key={researchRun.key} vaultPath={vaultPath} collections={collections} collectionId={collectionId??undefined} initialQuery={researchRun.query} initialDepth={researchRun.depth} includeWebDefault useSourcesDefault={!!collectionId} autoStart onClose={()=>{setResearchRun(null);setResearchDepth(null);}} onVaultChanged={onVaultChanged} onAdded={collection=>setCollections(current=>current.some(c=>c.id===collection.id)?current.map(c=>c.id===collection.id?collection:c):[...current,collection])} /></div>}
+     </MessageScrollerContent>
+    </MessageScrollerViewport>
+    <MessageScrollerButton />
+   </MessageScroller>
+  </MessageScrollerProvider>
   {id&&shared.activity[id]&&<AiStatusLine activity={shared.activity[id]} phase={shared.phases[id]||''}/>}
   {showFirstRunOnboarding&&!researchMode&&<ProviderOnboarding variant="first-run" config={config} onChange={onConfigChange} onOpenSettings={onOpenSettings} />}
   {trace.active&&<div className="study-trace-actions"><PrismButton type="button" className="study-trace-button" aria-label="View retrieval trace in graph" title="View retrieval trace in graph" onClick={()=>{if(onViewTraceInGraph)onViewTraceInGraph();else trace.viewInGraph();}}>View in graph</PrismButton></div>}
   {agent&&id&&<AgentReview key={vaultPath} onVaultChanged={onVaultChanged} onMessage={async text=>{const row=await knowledge.appendChat(id,'assistant',text,JSON.stringify({agent:true}));await sharedStudy.refreshMessage(vaultPath,id,row);}}/>}
-  <PromptBar value={input} onChange={setInput} onSend={send} running={!!(id&&shared.running[id])} onStop={()=>id?sharedStudy.cancel(vaultPath,id):Promise.resolve()} model={conversationModel} disabled={!researchMode&&(unavailable||unconfigured)} placeholder={researchDepth==='deep'?'Deep research a topic…':researchDepth==='discover'?'Research a topic…':undefined} extra={<>
+  <PromptBar value={input} onChange={setInput} onSend={send} running={running} onStop={()=>id?sharedStudy.cancel(vaultPath,id):Promise.resolve()} model={conversationModel} disabled={!researchMode&&(unavailable||unconfigured)} placeholder={researchDepth==='deep'?'Deep research a topic…':researchDepth==='discover'?'Research a topic…':undefined} extra={<>
    {agent&&<>
    <span data-approval-control><PrismButton type="button" aria-pressed={autoApprove} aria-label={`Approve for me ${autoApprove?'ON':'OFF'}`} title={`Approve for me ${autoApprove?'ON':'OFF'}`} onClick={toggleAutoApprove} icon={<ShieldCheck size={14} aria-hidden="true" filled={autoApprove}/>} /></span>
    {autoApprove&&<span data-approval-control><PrismButton type="button" className="prompt-bar__info" aria-label="Approval details" title="Approval details" aria-expanded={noticeOpen} onClick={()=>setNoticeOpen(open=>!open)} icon={<Info size={14} aria-hidden="true"/>} /></span>}
