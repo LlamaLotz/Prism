@@ -673,12 +673,14 @@ html .study-workspace .study-material-row:hover:not(:disabled) {
   gap: 4px;
   padding: 6px 8px;
 }
-.study-chat-header select {
+html .study-workspace .study-chat-header select,
+html .study-assistant .study-chat-header select {
   flex: 1;
   min-width: 0;
   height: 30px;
   padding: 0 8px;
   font-size: 12px;
+  line-height: 28px;
 }
 .study-chat-header > button,
 .study-chat-header .prism-button,
