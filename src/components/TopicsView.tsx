@@ -178,12 +178,12 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
       data-region="topics"
       className="topics-view flex-1 h-full flex flex-col overflow-hidden"
     >
-      <div className="topics-header px-6 py-2.5 border-b border-neutral-900 flex items-center justify-between shrink-0 gap-3 flex-wrap">
+      <div className="topics-header px-6 py-2.5 border-b border-[var(--color-border)] flex items-center justify-between shrink-0 gap-3 flex-wrap">
         <div className="flex items-center gap-3 min-w-0">
-          <h3 className="ui-accent text-xs font-bold text-neutral-400 uppercase tracking-wider flex items-center gap-1.5 shrink-0">
-            <Tags className="w-3.5 h-3.5 text-teal-400" filled /> Topics
+          <h3 className="ui-accent text-xs font-bold text-[var(--color-text-secondary)] uppercase tracking-wider flex items-center gap-1.5 shrink-0">
+            <Tags className="w-3.5 h-3.5 text-[var(--color-accent-text)]" filled /> Topics
           </h3>
-          <span className="text-xs text-neutral-500">
+          <span className="text-xs text-[var(--color-text-secondary)]">
             {loading ? 'Loading…' : `${filteredGroups.length}/${topicGroups.length} topics · ${totalNotes} notes`}
           </span>
         </div>
@@ -197,7 +197,7 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
                     : new Set(filteredGroups.map((g) => g.tag))
                 )
               }
-              className="topics-action text-xs text-teal-400 hover:text-teal-300 font-semibold"
+              className="topics-action topics-action--accent text-xs font-semibold"
             >
               {expandedTags.size === filteredGroups.length && filteredGroups.length > 0 ? 'Collapse all' : 'Expand all'}
             </button>
@@ -206,32 +206,32 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
             onClick={loadTopics}
             disabled={loading}
             title="Refresh topic groups"
-            className="topics-action text-xs text-neutral-500 hover:text-teal-400 transition-colors flex items-center gap-1 disabled:opacity-50"
+            className="topics-action text-xs transition-colors flex items-center gap-1 disabled:opacity-50"
           >
             <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} /> Refresh
           </button>
         </div>
       </div>
 
-      <div className="topics-controls px-6 py-2 flex items-center gap-2 flex-wrap border-b border-neutral-900/60 shrink-0">
+      <div className="topics-controls px-6 py-2 flex items-center gap-2 flex-wrap border-b border-[var(--color-border)] shrink-0">
         <input
           type="search"
           aria-label="Filter topics"
           placeholder="Filter topics… (@tag)"
           value={filter}
           onChange={(event) => setFilter(event.target.value)}
-          className="topics-filter text-xs bg-slate-950 border border-slate-800 rounded-md px-2 py-1 text-slate-200 placeholder:text-slate-600 focus:outline-none focus:border-teal-500/60"
+          className="topics-filter text-xs bg-[var(--color-bg-tertiary)] border border-[var(--color-border)] rounded-md px-2 py-1 text-[var(--color-text-primary)] placeholder:text-[var(--color-text-muted)] focus:outline-none"
         />
         <div className="topics-sort inline-flex items-center gap-1" role="group" aria-label="Sort topics">
           <button
             type="button"
-            className="topics-sort-button text-xs px-2 py-1 rounded-md border border-slate-800"
+            className="topics-sort-button text-xs px-2 py-1 rounded-md border border-[var(--color-border)]"
             aria-pressed={sort === 'alpha'}
             onClick={() => setSort('alpha')}
           >Alphabetical</button>
           <button
             type="button"
-            className="topics-sort-button text-xs px-2 py-1 rounded-md border border-slate-800"
+            className="topics-sort-button text-xs px-2 py-1 rounded-md border border-[var(--color-border)]"
             aria-pressed={sort === 'notes'}
             onClick={() => setSort('notes')}
           >Most Notes</button>
@@ -240,17 +240,17 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
 
       <div className="topics-scroll flex-1 overflow-y-auto px-6 py-4">
         {loading && topicGroups.length === 0 ? (
-          <div className="text-xs text-neutral-500 italic">Loading topics…</div>
+          <div className="text-xs text-[var(--color-text-secondary)] italic">Loading topics…</div>
         ) : topicGroups.length === 0 ? (
-          <div className="text-xs text-neutral-500 flex items-center gap-1.5 py-1">
-            <Tags className="w-3.5 h-3.5 text-neutral-600 shrink-0" />
+          <div className="text-xs text-[var(--color-text-secondary)] flex items-center gap-1.5 py-1">
+            <Tags className="w-3.5 h-3.5 text-[var(--color-text-secondary)] shrink-0" />
             <span>
-              No @topic tags in the vault yet. Write <span className="text-teal-400">@topic</span>{' '}
+              No @topic tags in the vault yet. Write <span className="text-[var(--color-accent-text)]">@topic</span>{' '}
               anywhere in a note to group it.
             </span>
           </div>
         ) : filteredGroups.length === 0 ? (
-          <div className="text-xs text-neutral-500 py-1">No topics match “{filter}”.</div>
+          <div className="text-xs text-[var(--color-text-secondary)] py-1">No topics match “{filter}”.</div>
         ) : (
           <div className="topics-list">
             {filteredGroups.map((g) => {
@@ -275,12 +275,12 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
                         onChange={(event) => setRenameValue(event.target.value)}
                         disabled={renaming}
                         autoFocus
-                        className="topics-rename-input text-xs bg-slate-950 border border-slate-800 rounded px-2 py-1 text-slate-200"
+                        className="topics-rename-input text-xs bg-[var(--color-bg-tertiary)] border border-[var(--color-border)] rounded px-2 py-1 text-[var(--color-text-primary)]"
                       />
-                      <button type="submit" disabled={renaming} className="topics-action text-xs text-teal-300 font-semibold">
+                      <button type="submit" disabled={renaming} className="topics-action topics-action--accent text-xs font-semibold">
                         {renaming ? 'Saving…' : 'Save tag'}
                       </button>
-                      <button type="button" disabled={renaming} onClick={() => setEditingTag(null)} className="topics-action text-xs text-neutral-400">
+                      <button type="button" disabled={renaming} onClick={() => setEditingTag(null)} className="topics-action text-xs">
                         Cancel
                       </button>
                     </form>
@@ -292,9 +292,9 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
                         className="topics-group-toggle flex items-center gap-2.5 text-left flex-1 min-w-0"
                       >
                         {open ? (
-                          <ChevronDown className="w-3.5 h-3.5 text-teal-400 shrink-0" filled />
+                          <ChevronDown className="w-3.5 h-3.5 text-[var(--color-accent-text)] shrink-0" filled />
                         ) : (
-                          <ChevronRight className="w-3.5 h-3.5 text-neutral-500 shrink-0" />
+                          <ChevronRight className="w-3.5 h-3.5 text-[var(--color-text-secondary)] shrink-0" />
                         )}
                         <span className="topics-tag" title={`@${g.tag}`}>
                           <span className="topics-tag__text">@{g.tag}</span>
@@ -303,7 +303,7 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
                       </button>
                       <button
                         type="button"
-                        className="topics-group-action text-neutral-400 hover:text-teal-300"
+                        className="topics-group-action text-[var(--color-text-secondary)] hover:text-[var(--color-accent-text)]"
                         aria-label={`Rename or merge @${g.tag}`}
                         title="Rename or merge this tag"
                         onClick={() => beginRename(g.tag)}
@@ -312,7 +312,7 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
                       </button>
                       <button
                         type="button"
-                        className="topics-group-action topics-view-graph text-teal-400 hover:text-teal-300"
+                        className="topics-group-action topics-view-graph text-[var(--color-accent-text)] hover:text-[var(--color-text-primary)]"
                         aria-label={`View @${g.tag} in Graph`}
                         title="View this topic in Graph"
                         onClick={() => onViewInGraph?.(g.tag)}
@@ -331,7 +331,7 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
                           onClick={() => onWikiLinkClick(n.title)}
                           className="topics-note-row w-full flex items-center gap-2.5 text-left"
                         >
-                          <Link2 className="w-3 h-3 text-neutral-600 shrink-0" />
+                          <Link2 className="w-3 h-3 text-[var(--color-text-secondary)] shrink-0" />
                           <span className="topics-note-title">{n.title}</span>
                         </button>
                       ))}

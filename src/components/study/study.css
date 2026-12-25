@@ -675,6 +675,32 @@ html .study-workspace .study-material-row:hover:not(:disabled) {
 .study-chat-header select { flex: 1; min-width: 0; }
 .study-chat-header > button { padding: 7px !important; }
 
+/* Unconfigured assistant: the onboarding card takes the empty-state slot
+   (no duplicate "Ask your sources" hero above it) and scrolls cleanly inside
+   the conversation viewport so every setup button stays reachable on short
+   panes. */
+.study-chat__onboarding {
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  margin: auto 0;
+  padding: 2px 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.study-chat__onboarding > .provider-onboarding {
+  width: 100%;
+  min-width: 0;
+}
+.study-chat__onboarding--docked {
+  flex: 0 1 auto;
+  margin: 0;
+}
+.study-chat .message-scroller__content > .study-chat__onboarding {
+  flex: 0 0 auto;
+  margin-block: auto;
+}
+
 /* --- Assistant header (HextaUI-style title + status rhythm) -------------- */
 .study-assistant__header {
   align-items: center;

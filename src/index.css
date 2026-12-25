@@ -214,6 +214,20 @@ body {
    its options — in dark mode. */
 :root {
   color-scheme: dark;
+  /* Semantic surface/ink aliases consumed by embedded surfaces (CodeMirror
+     light theme, TopicsView, etc.). They resolve from the per-theme tokens
+     declared below on this same root element. */
+  --color-bg-primary: var(--color-base);
+  --color-bg-secondary: var(--color-panel);
+  --color-bg-tertiary: var(--color-surface);
+  --color-text-primary: var(--color-text-hi);
+  --color-text-secondary: var(--color-text-body);
+  /* Accent ink safe for text on the canvas: bright accent on dark canvas,
+     deep accent shade on light paper. */
+  --color-accent-text: var(--color-brand-400);
+}
+.mode-light {
+  --color-accent-text: var(--color-brand-900);
 }
 
 /* Startup surface: keep the first native/WebView frame and the React splash
@@ -1513,10 +1527,10 @@ dialog.dialog-root::backdrop {
   max-width: 100%;
   overflow: hidden;
   padding: 2px 8px;
-  border: 1px solid color-mix(in srgb, var(--color-brand-500) 34%, transparent);
+  border: 1px solid color-mix(in srgb, var(--color-accent-text) 36%, transparent);
   border-radius: 4px;
   background: color-mix(in srgb, var(--color-brand-500) 12%, transparent);
-  color: var(--color-brand-400);
+  color: var(--color-accent-text);
   font-size: 11px;
   font-weight: 700;
   line-height: 1.4;
@@ -1536,7 +1550,7 @@ dialog.dialog-root::backdrop {
 .topics-count {
   flex: none;
   margin-left: auto;
-  color: var(--color-text-muted);
+  color: var(--color-text-secondary);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -1579,7 +1593,22 @@ dialog.dialog-root::backdrop {
   border: 0;
   border-radius: 4px;
   background: transparent;
+  color: var(--color-text-secondary);
   box-shadow: none !important;
+  transition: color 120ms ease, background-color 120ms ease;
+}
+.topics-action:hover:not(:disabled) {
+  color: var(--color-text-primary);
+  background: var(--color-surface-hover);
+}
+.topics-action--accent {
+  color: var(--color-accent-text);
+}
+.topics-action--accent:hover:not(:disabled) {
+  color: var(--color-text-primary);
+}
+.topics-action:disabled {
+  cursor: not-allowed;
 }
 
 @media (max-width: 720px) {
@@ -1614,13 +1643,17 @@ dialog.dialog-root::backdrop {
   border-color: rgba(255, 255, 255, 0.06);
 }
 
-/* Gloss: pill inputs */
+/* Gloss: pill inputs (single-line controls only; multi-line textareas get a
+   rounded-rectangle rule below so their text is never clipped at the corners) */
 .theme-gloss input[type="text"]:not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *, .note-properties *)),
 .theme-gloss input[type="search"]:not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *, .note-properties *)),
 .theme-gloss input:not([type="range"]):not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="file"]):not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *, .note-properties *)),
-.theme-gloss textarea:not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *, .note-properties *)),
 .theme-gloss select:not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *, .note-properties *)) {
   border-radius: 9999px !important;
+}
+.theme-gloss textarea:not([data-glisse-control] *):not(:where(.study-workspace *, .study-assistant *, .prism-navigation-menu *, .pdf-reader *, .note-properties *)) {
+  border-radius: var(--control-radius, 12px) !important;
+  padding: 10px 14px;
 }
 
 /* Gloss: note tags use the configured accent */
@@ -2635,20 +2668,25 @@ html .gloss-dropdown-surface > [role="menuitem"] {
 .topics-group-action:focus-visible,
 .topics-group-toggle:focus-visible,
 .topics-rename-input:focus-visible {
-  outline: 2px solid var(--color-brand-400);
+  outline: 2px solid var(--color-accent-text);
   outline-offset: 1px;
 }
 .topics-sort-button {
   min-height: 28px;
-  color: var(--color-text-body);
+  color: var(--color-text-secondary);
   background: transparent;
   border-color: var(--color-border);
   cursor: pointer;
+  transition: color 120ms ease, background-color 120ms ease, border-color 120ms ease;
+}
+.topics-sort-button:hover:not(:disabled) {
+  color: var(--color-text-primary);
+  background: var(--color-surface-hover);
 }
 .topics-sort-button[aria-pressed='true'] {
-  color: var(--color-text-hi);
+  color: var(--color-text-primary);
   background: color-mix(in srgb, var(--color-brand-500) 18%, transparent);
-  border-color: var(--color-brand-400);
+  border-color: var(--color-accent-text);
 }
 .topics-group-toggle {
   flex: 1 1 0;
@@ -2689,8 +2727,24 @@ html .topics-group-row .topics-group-action:hover:not(:disabled) {
   min-height: 26px;
   min-width: 80px;
   flex: 1 1 110px;
+  color: var(--color-text-primary);
+  background: var(--color-bg-tertiary);
+  border-color: var(--color-border);
 }
 .topics-error { color: #fda4af; }
 .topics-notice { color: #5eead4; }
 html.mode-light .topics-error { color: #9f1239; }
 html.mode-light .topics-notice { color: #0f766e; }
+
+/* Light-mode inline note tags: deeper ink keeps @tags and keywords >= 4.5:1
+   on the light editor paper. */
+.mode-light .topic-tag {
+  color: var(--color-brand-900, #1b5b77);
+  background: color-mix(in srgb, var(--color-brand-500) 12%, transparent);
+  border-color: color-mix(in srgb, var(--color-brand-900, #1b5b77) 38%, transparent);
+}
+.mode-light .keyword-tag {
+  color: #92400e;
+  background: rgba(251, 191, 36, 0.14);
+  border-color: rgba(146, 64, 14, 0.38);
+}
