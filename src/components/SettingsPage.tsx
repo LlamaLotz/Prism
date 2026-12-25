@@ -28,7 +28,7 @@ import {
   Gauge,
   RotateCw,
   Download,
-} from 'lucide-react';
+} from './icons';
 import { AppSettings, SettingsApplyError, tauriAPI } from '../types';
 import { APP_VERSION } from '../version';
 import {
@@ -92,13 +92,13 @@ const ACCENT_PRESETS = [
   '#A3E635', // lime
 ];
 
-const SECTIONS: { id: SectionId; label: string; icon: React.ReactNode }[] = [
-  { id: 'general', label: 'Vault & Ingestion', icon: <FolderOpen className="w-4 h-4" /> },
-  { id: 'ai', label: 'AI assistant', icon: <Cpu className="w-4 h-4" /> },
-  { id: 'appearance', label: 'Appearance', icon: <Palette className="w-4 h-4" /> },
-  { id: 'editor', label: 'Editor', icon: <Gauge className="w-4 h-4" /> },
-  { id: 'linking', label: 'Linking & Search', icon: <Link2 className="w-4 h-4" /> },
-  { id: 'system', label: 'System', icon: <Settings2 className="w-4 h-4" /> },
+const SECTIONS: { id: SectionId; label: string; icon: React.ElementType }[] = [
+  { id: 'general', label: 'Vault & Ingestion', icon: FolderOpen },
+  { id: 'ai', label: 'AI assistant', icon: Cpu },
+  { id: 'appearance', label: 'Appearance', icon: Palette },
+  { id: 'editor', label: 'Editor', icon: Gauge },
+  { id: 'linking', label: 'Linking & Search', icon: Link2 },
+  { id: 'system', label: 'System', icon: Settings2 },
 ];
 
 /* ------------------------------------------------------------------ */
@@ -1214,7 +1214,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           </button>
         </div>
         <nav aria-label="Settings sections" className="flex-1 overflow-y-auto py-3 px-3 space-y-1">
-          {SECTIONS.map((s) => (
+          {SECTIONS.map((s) => {
+            const SectionIcon = s.icon;
+            return (
             <button
               key={s.id}
               type="button"
@@ -1226,10 +1228,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   : 'text-slate-300 hover:text-slate-200 hover:bg-slate-900 border border-transparent'
               }`}
             >
-              {s.icon}
+              <SectionIcon className="w-4 h-4" filled={section === s.id} />
               {s.label}
             </button>
-          ))}
+            );
+          })}
         </nav>
         <div className="shrink-0 px-5 py-3 border-t border-slate-900 text-[11px] font-mono tracking-[0.08em] text-[var(--color-text-muted)]">
           Prism v{APP_VERSION}
@@ -1292,7 +1295,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       {isInstallingEngine ? (
                         <Loader2 className="w-3.5 h-3.5 animate-spin text-current" />
                       ) : (
-                        <Wrench className="w-3.5 h-3.5" />
+                        <Wrench className="w-3.5 h-3.5" filled />
                       )}
                       {isInstallingEngine ? 'Installing Dependencies...' : 'Run Auto-Installer'}
                     </ActionButton>
@@ -1326,7 +1329,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   {installLogs && (
                     <div className="mt-3 p-3 bg-slate-950 border border-slate-800 rounded-lg text-xs font-mono text-slate-300 max-h-40 overflow-y-auto whitespace-pre-wrap select-text">
                       <div className="flex items-center gap-1.5 text-emerald-400 font-semibold mb-1">
-                        <CheckCircle2 className="w-4 h-4" /> Installer Output Logs
+                        <CheckCircle2 className="w-4 h-4" filled /> Installer Output Logs
                       </div>
                       {installLogs}
                     </div>
@@ -2243,7 +2246,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
                       {updateStatus.state === 'up-to-date' && (
                         <div className="flex items-center gap-1.5 text-xs text-emerald-400">
-                          <CheckCircle2 className="w-3.5 h-3.5" /> You're on the latest version.
+                          <CheckCircle2 className="w-3.5 h-3.5" filled /> You're on the latest version.
                         </div>
                       )}
 
@@ -2286,7 +2289,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
                       {updateStatus.state === 'installed' && (
                         <div className="flex items-center gap-1.5 text-xs text-emerald-400">
-                          <CheckCircle2 className="w-3.5 h-3.5" /> Prism {updateStatus.version}{' '}
+                          <CheckCircle2 className="w-3.5 h-3.5" filled /> Prism {updateStatus.version}{' '}
                           installed — restarting...
                         </div>
                       )}
@@ -2336,11 +2339,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 <><Loader2 className="w-4 h-4 animate-spin" /> Saving…</>
               ) : justSaved ? (
                 <>
-                  <CheckCircle2 className="w-4 h-4" /> Saved
+                  <CheckCircle2 className="w-4 h-4" filled /> Saved
                 </>
               ) : (
                 <>
-                  <Save className="w-4 h-4" /> Save Changes
+                  <Save className="w-4 h-4" filled /> Save Changes
                 </>
               )}
             </ActionButton>

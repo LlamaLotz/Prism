@@ -1,4 +1,4 @@
-import { MoreHorizontal, ChevronLeft, ChevronRight, RotateCcw, Play, Square } from 'lucide-react';
+import { MoreHorizontal, ChevronLeft, ChevronRight, RotateCcw, Play, Square } from '../icons';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { study, getPodcastTtsStatus, generatePodcastAudio, previewVoice, type Artifact, type ArtifactDetail } from '../../services/study';
 import { knowledge } from '../../services/knowledge';
@@ -262,7 +262,7 @@ function PodcastAudio({vaultPath,artifact:a,body}:{vaultPath:string;artifact:Art
       {voices.map(voice=><option key={voice.id} value={voice.id}>{voice.name}{voice.role?` · ${voice.role}`:''}</option>)}
      </select>
      <PrismButton type="button" className="study-voice-preview" aria-label={`Preview voice for ${speaker}`} title={profile?`Preview ${profile.name}`:'Preview voice'} disabled={!previewEnabled} onClick={()=>{if(previewSpeaker===speaker){stopPreview();return;}void playPreview(speaker,selectedVoice);}}>
-      {previewBusy===speaker?<PrismSpinner size="sm"/>:previewSpeaker===speaker?<Square size={12}/>:<Play size={12}/>}
+      {previewBusy===speaker?<PrismSpinner size="sm"/>:previewSpeaker===speaker?<Square size={12} filled/>:<Play size={12}/>}
       <span>{previewBusy===speaker?'Preparing…':previewSpeaker===speaker?'Playing…':'Preview'}</span>
      </PrismButton>
     </div>;
@@ -270,7 +270,7 @@ function PodcastAudio({vaultPath,artifact:a,body}:{vaultPath:string;artifact:Art
   </fieldset>
   <div className="study-podcast-action-row">
    <PrismButton type="button" className="study-podcast-generate" disabled={!canGenerate} onClick={()=>void generate()}>
-    {generating?<PrismSpinner size="sm"/>:<Play size={13}/>}
+    {generating?<PrismSpinner size="sm"/>:<Play size={13} filled/>}
     <span>{generating?'Generating audio…':hasAudio?'Regenerate Audio':'Generate Podcast Audio'}</span>
    </PrismButton>
    {generating&&<PrismButton type="button" className="study-podcast-cancel" onClick={()=>void cancelGeneration()}>Cancel</PrismButton>}

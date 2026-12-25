@@ -1,6 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Copy, Scissors, ClipboardPaste, Maximize2, FolderPlus, FolderMinus, FilePlus, Edit3, Trash2, Pencil } from 'lucide-react';
+import { Copy, Scissors, ClipboardPaste, Maximize2, FolderPlus, FolderMinus, FilePlus, Edit3, Trash2, Pencil } from './icons';
 
 interface ContextMenuProps {
   x: number;

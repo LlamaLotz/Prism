@@ -1,7 +1,7 @@
 import { rebindAgentApproval, resolveAgentApproval } from '../../services/agentApprovals';
 import './study.css';
 import { useEffect, useRef, useState } from 'react';
-import { ChevronDown, ChevronUp, History } from 'lucide-react';
+import { ChevronDown, ChevronUp, History } from '../icons';
 import { knowledge, type AgentPending, type AgentOperation } from '../../services/knowledge';
 import { traceRuntime } from '../../services/traceRuntime';
 import { StarGlow } from '../ui/StarGlow';
@@ -83,7 +83,7 @@ export function AgentReview({onMessage,onVaultChanged}:{onMessage:(text:string)=
   {glowing&&<div key={glowKey} className="agent-history-glow" aria-hidden="true"><StarGlow/></div>}
   <PrismButton type="button" className="agent-history-toggle" aria-expanded={open} onClick={()=>setOpen(value=>!value)}>
    <History size={14}/><span>Agent history</span><span className="agent-history-counts">{counts}</span>
-   {open?<ChevronDown size={14}/>:<ChevronUp size={14}/>}
+   {open?<ChevronDown size={14} filled/>:<ChevronUp size={14}/>}
   </PrismButton>
   {open&&<div className="study-agent-review agent-review agent-history-body" role="region" aria-label="Agent history panel">
    {error&&<p role="alert">{error}</p>}

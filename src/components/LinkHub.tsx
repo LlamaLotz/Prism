@@ -1,6 +1,6 @@
 import { NoteLink } from './editor/NoteLink';
 import React, { useMemo, useRef, useState } from 'react';
-import { Sparkles, Zap, Link2, RefreshCw, Info, Check, X, ExternalLink, EyeOff, Eye, ChevronDown, Anchor, Unlink } from 'lucide-react';
+import { Sparkles, Zap, Link2, RefreshCw, Info, Check, X, ExternalLink, EyeOff, Eye, ChevronDown, Anchor, Unlink } from './icons';
 import { NoteFile, WikiLink } from '../types';
 import { LinkMention, BacklinkInfo, DeniedLink } from '../services/linkerService';
 import { SemanticMatch, BlockMatch } from '../services/semantic';
@@ -44,27 +44,27 @@ const TAG_STYLES: Record<LinkKind, { label: string; cls: string; icon: React.Rea
   keyword: {
     label: 'Keyword',
     cls: 'bg-amber-500/10 text-amber-400 border-amber-500/30',
-    icon: <Zap className="w-2.5 h-2.5" />,
+    icon: <Zap className="w-2.5 h-2.5" filled />,
   },
   semantic: {
     label: 'Semantic',
     cls: 'bg-brand-500/10 text-brand-400 border-brand-500/30',
-    icon: <Sparkles className="w-2.5 h-2.5" />,
+    icon: <Sparkles className="w-2.5 h-2.5" filled />,
   },
   block: {
     label: 'Block',
     cls: 'bg-indigo-500/10 text-indigo-400 border-indigo-500/30',
-    icon: <Anchor className="w-2.5 h-2.5" />,
+    icon: <Anchor className="w-2.5 h-2.5" filled />,
   },
   backlink: {
     label: 'Backlink',
     cls: 'bg-sky-500/10 text-sky-400 border-sky-500/30',
-    icon: <Link2 className="w-2.5 h-2.5" />,
+    icon: <Link2 className="w-2.5 h-2.5" filled />,
   },
   outbound: {
     label: 'Applied',
     cls: 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30',
-    icon: <ExternalLink className="w-2.5 h-2.5" />,
+    icon: <ExternalLink className="w-2.5 h-2.5" filled />,
   },
 };
 
@@ -279,7 +279,7 @@ export const LinkHub: React.FC<LinkHubProps> = ({
           title="Approve: create the link"
           aria-label="Approve suggestion"
           className={APPROVE_CLS}
-          icon={<Check className="w-3 h-3" />}
+          icon={<Check className="w-3 h-3" filled />}
         >
           Approve
         </PrismButton>
@@ -302,7 +302,7 @@ export const LinkHub: React.FC<LinkHubProps> = ({
       <div className="linkhub-header px-6 py-2 border-b border-slate-900/40 flex items-center justify-between shrink-0">
         <div className="linkhub-header-left flex items-center gap-3 min-w-0">
           <h3 className="ui-accent text-xs font-bold text-slate-400 uppercase tracking-wider flex items-center gap-1.5 shrink-0">
-            <Link2 className="w-3.5 h-3.5 text-brand-400" /> Links
+            <Link2 className="w-3.5 h-3.5 text-brand-400" filled /> Links
           </h3>
           <div ref={tabsRef} className="seg-control linkhub-tabs flex items-center gap-1" role="tablist" aria-label="Link filters">
             <button
@@ -511,7 +511,7 @@ export const LinkHub: React.FC<LinkHubProps> = ({
         <div className="mb-4 pb-3 border-b border-slate-900/60">
           <div className="flex items-center justify-between mb-1.5">
             <span className="text-xs font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
-              <Zap className="w-3 h-3 text-amber-400" /> Keywords
+              <Zap className="w-3 h-3 text-amber-400" filled /> Keywords
             </span>
             <span className="text-xs text-slate-600 italic">hidden from the note</span>
           </div>
@@ -556,7 +556,7 @@ export const LinkHub: React.FC<LinkHubProps> = ({
               onClick={submitKeyword}
               title="Add a hidden local keyword to this note"
               className="linkhub-add flex items-center gap-1 px-2.5 py-1 text-xs font-bold rounded-md border transition-all"
-              icon={<Check className="w-3 h-3" />}
+              icon={<Check className="w-3 h-3" filled />}
             >
               Add
             </PrismButton>

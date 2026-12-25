@@ -15,7 +15,7 @@ import {
   X,
   ZoomIn,
   ZoomOut,
-} from "lucide-react";
+} from '../icons';
 import {
   useCallback,
   useEffect,
@@ -81,7 +81,7 @@ function ColorSwatches({
             className="pdf-color-swatch"
             style={{ backgroundColor: value }}
           >
-            {name === color && <Check size={14} color="#111" />}
+            {name === color && <Check size={14} color="#111" filled />}
           </span>
         </button>
       ))}
@@ -163,7 +163,7 @@ function ColorPicker({
                 className="pdf-color-swatch"
                 style={{ backgroundColor: value }}
               >
-                {name === color && <Check size={14} color="#111" />}
+                {name === color && <Check size={14} color="#111" filled />}
               </span>
             </button>
           ))}
@@ -1258,7 +1258,7 @@ export function PdfReader({
                 <PdfToolbarMenu
                   id="pdf-annotation-tools"
                   label="Annotation tools"
-                  icon={<PenLine size={18} aria-hidden="true" />}
+                  icon={<PenLine size={18} aria-hidden="true" filled={penOpen || pointMode} />}
                   triggerRef={penTrigger}
                   open={penOpen}
                   setOpen={setPenOpen}
@@ -1284,7 +1284,7 @@ export function PdfReader({
                       setPenOpen(false);
                     }}
                   >
-                    <MessageSquarePlus aria-hidden="true" />
+                    <MessageSquarePlus aria-hidden="true" filled={pointMode} />
                     Add point comment
                   </button>
                   <div className="pdf-menu-sep" />
@@ -1352,7 +1352,7 @@ export function PdfReader({
                   onClick={() => setAnnotationsOpen((value) => !value)}
                 >
                   {annotationsOpen ? (
-                    <PanelRightClose size={18} aria-hidden="true" />
+                    <PanelRightClose size={18} aria-hidden="true" filled />
                   ) : (
                     <PanelRightOpen size={18} aria-hidden="true" />
                   )}

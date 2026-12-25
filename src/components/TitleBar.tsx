@@ -2,7 +2,7 @@ import { openPdf } from '../services/research';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { Minus, Square, Copy, X, FileText, Sparkles } from 'lucide-react';
+import { Minus, Square, Copy, X, FileText, Sparkles } from './icons';
 import { NavigationMenu } from './NavigationMenu';
 import { getAppIcon } from '../services/appIcon';
 import { PrismButton } from './glisse';
@@ -479,7 +479,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
         <PrismButton onClick={() => onLayoutChange('editor')} aria-pressed={layout === 'editor' || layout === 'split'}
           size="sm"
           className={`titlebar-toggle flex items-center gap-1 rounded px-2 py-1 text-xs ${layout === 'editor' ? 'bg-surface text-brand-400' : 'text-text-body hover:text-offwhite hover:bg-surface-hover'}`}
-          icon={<FileText aria-hidden="true" className="w-3.5 h-3.5" />}>
+          icon={<FileText aria-hidden="true" className="w-3.5 h-3.5" filled={layout === 'editor' || layout === 'split'} />}>
           Notes
         </PrismButton>
         <NavigationMenu label="More" value={layout} items={secondaryViews}
@@ -500,7 +500,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           className={`titlebar-action mr-1 p-1.5 rounded transition-colors ${
             showAI ? 'text-brand-400 bg-brand-600/10' : 'text-text-body hover:text-offwhite hover:bg-surface-hover'
           }`}
-          icon={<Sparkles className="w-3.5 h-3.5" />}
+          icon={<Sparkles className="w-3.5 h-3.5" filled={showAI} />}
         />
       )}
 

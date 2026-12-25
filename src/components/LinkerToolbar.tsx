@@ -1,4 +1,4 @@
-import { FileSearch, ScanSearch, X } from 'lucide-react';
+import { FileSearch, ScanSearch, X } from './icons';
 import type { EditorToolAction } from './editor/EditorToolbar';
 
 export interface LinkerToolbarProps {

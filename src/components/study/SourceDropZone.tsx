@@ -1,5 +1,5 @@
 import { useRef, useState, type DragEvent } from 'react';
-import { Upload } from 'lucide-react';
+import { Upload } from '../icons';
 import { sourceDrag, useSourceDrag } from '../../services/sourceDrag';
 
 const SOURCE_MIME = 'application/x-prism-note-paths';

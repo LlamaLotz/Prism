@@ -53,7 +53,7 @@ import { DocumentImports } from './components/DocumentImports';
 import { RuntimeActivity, JobsButton } from './components/RuntimeActivity';
 import { SplashScreen } from './components/SplashScreen';
 import { UpdateBanner } from './components/UpdateBanner';
-import { FileText, Network, PanelLeftClose, PanelLeftOpen, SplitSquareVertical, Sparkles, Tags } from 'lucide-react';
+import { PanelLeftOpen } from './components/icons';
 
 const LOCAL_STORAGE_KEY = 'prism_app_settings';
 

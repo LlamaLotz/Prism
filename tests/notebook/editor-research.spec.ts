@@ -272,8 +272,9 @@ test("PDF find shortcut and compact menus keep every tool reachable", async ({
         (fieldBox!.y + fieldBox!.height / 2),
     ),
   ).toBeLessThan(2);
-  await expect(searchAction.locator("svg")).toHaveClass(
-    /lucide-corner-down-left/,
+  await expect(searchAction.locator("svg")).toHaveAttribute(
+    "data-icon-name",
+    "CornerDownLeft",
   );
   expect(fieldBox!.width).toBeGreaterThan(161);
   expect(fieldBox!.width).toBeLessThanOrEqual(420);
@@ -1136,7 +1137,7 @@ for (const theme of ["industrial", "gloss"])
             (fieldBox!.y + fieldBox!.height / 2),
         ),
       ).toBeLessThan(2);
-      await expect(searchAction.locator('svg')).toHaveClass(/lucide-corner-down-left/);
+      await expect(searchAction.locator('svg')).toHaveAttribute('data-icon-name', 'CornerDownLeft');
       await reader.getByRole('textbox', { name: 'Find in PDF' }).fill('Research');
       await searchAction.click();
       const status = reader.locator('.pdf-find-status');

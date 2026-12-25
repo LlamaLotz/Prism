@@ -3,7 +3,7 @@ import ForceGraph3D from 'react-force-graph-3d';
 import * as THREE from 'three';
 import { GraphNode, GraphLink, NoteFile } from '../types';
 import { focusColor, type GraphFocus } from '../services/graphFocus';
-import { Network, Home, Orbit, X } from 'lucide-react';
+import { Network, Home, Orbit, X } from './icons';
 import { mixHex, hexToRgba } from '../utils/accentColor';
 import { usePrefersReducedMotion } from '../utils/usePrefersReducedMotion';
 import type { TraceGlow } from '../services/traceGlow';
@@ -1061,7 +1061,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
           <span className="graph-hint">Drag to rotate • Scroll to zoom • Right-drag to pan</span>
           <button onClick={() => setAutoRotate((v) => !v)} title="Slowly rotate the camera around the graph" aria-pressed={autoRotate}
             className={`graph-icon-btn p-1.5 rounded-md border transition-colors flex items-center gap-1 ${autoRotate ? 'bg-brand-500/20 border-brand-500/50 text-brand-400' : 'bg-slate-900/60 border-slate-800/80 text-slate-400 hover:text-brand-400 hover:border-brand-500/50'}`}>
-            <Orbit className="w-3.5 h-3.5" />
+            <Orbit className="w-3.5 h-3.5" filled={autoRotate} />
           </button>
           <button onClick={handleResetCamera} title="Reset camera to fit all nodes in view"
             className="graph-icon-btn p-1.5 rounded-md bg-slate-900/60 border border-slate-800/80 text-slate-400 hover:text-brand-400 hover:border-brand-500/50 transition-colors flex items-center gap-1">

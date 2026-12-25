@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { CheckCircle2, Download, Loader2, RefreshCw, X } from 'lucide-react';
+import { CheckCircle2, Download, Loader2, RefreshCw, X } from './icons';
 import { tauriAPI } from '../types';
 import {
   checkForAppUpdate,
@@ -81,7 +81,7 @@ export const UpdateBanner: React.FC = () => {
   if (status.state === 'installed') {
     return (
       <div className="fixed right-4 top-12 z-[90] flex items-center gap-3 border border-emerald-400/30 bg-slate-950/95 px-4 py-3 text-xs text-slate-200 shadow-2xl backdrop-blur-md">
-        <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+        <CheckCircle2 className="h-4 w-4 text-emerald-400" filled />
         Prism {status.version} installed. Restarting...
       </div>
     );

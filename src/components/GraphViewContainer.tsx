@@ -4,7 +4,7 @@ import { buildGraphFocus, focusColor, type GraphFocus } from '../services/graphF
 import { linkerService } from '../services/linkerService';
 import { listen } from '@tauri-apps/api/event';
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
-import { Box, ChevronDown, Layers, Route, Square, X } from 'lucide-react';
+import { Box, ChevronDown, Layers, Route, Square, X } from './icons';
 import { GraphView, setGraphPalette as setPalette2D } from './GraphView';
 import { GraphView3D, setGraphPalette as setPalette3D } from './GraphView3D';
 import { RetrievalTraceOverlay } from './trace/RetrievalTraceOverlay';
@@ -97,9 +97,9 @@ const GraphShowMenu: React.FC<{
         aria-controls={open ? menuId : undefined}
         onClick={() => setOpen((value) => !value)}
       >
-        <Layers className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+        <Layers className="w-3.5 h-3.5 shrink-0" aria-hidden="true" filled={open || nonDefault} />
         <span className="graph-show-label">Show</span>
-        <ChevronDown className="graph-show-chevron w-3 h-3 shrink-0" aria-hidden="true" />
+        <ChevronDown className="graph-show-chevron w-3 h-3 shrink-0" aria-hidden="true" filled={open} />
         {nonDefault && <span className="graph-show-dot" aria-hidden="true" />}
       </button>
       {open && (
@@ -423,7 +423,7 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
           title={trace.active ? 'Replay the retrieval trace' : 'Trace how Prism retrieves evidence'}
           onClick={() => (trace.active ? trace.replay() : trace.startDemo())}
         >
-          <Route size={14} aria-hidden="true" />
+          <Route size={14} aria-hidden="true" filled={trace.active} />
           <span className="graph-trace-trigger__label">{trace.active ? 'Replay' : 'Trace'}</span>
         </button>
       )}
@@ -442,7 +442,7 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
           aria-pressed={graphMode === '2d'}
           onClick={() => switchMode('2d')}
         >
-          <Square size={16} aria-hidden="true" />
+          <Square size={16} aria-hidden="true" filled={graphMode === '2d'} />
         </button>
         <button
           type="button"
@@ -452,7 +452,7 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
           aria-pressed={graphMode === '3d'}
           onClick={() => switchMode('3d')}
         >
-          <Box size={16} aria-hidden="true" />
+          <Box size={16} aria-hidden="true" filled={graphMode === '3d'} />
         </button>
       </div>
     </div>

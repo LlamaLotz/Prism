@@ -7,7 +7,7 @@ import {
   Loader2,
   Copy,
   Check,
-} from 'lucide-react';
+} from './icons';
 import { useIngestion, LogEntry, IngestionProgress } from '../services/ingestionStore';
 
 type FilterLevel = 'all' | LogEntry['level'];
@@ -313,7 +313,7 @@ export const IngestionLogPanel: React.FC = () => {
             className="p-1.5 rounded-md text-slate-400 hover:text-slate-200 hover:bg-slate-900 transition-colors"
             title={copied ? 'Copied!' : 'Copy logs'}
           >
-            {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+            {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" filled /> : <Copy className="w-3.5 h-3.5" />}
           </button>
           <button
             onClick={clearLogs}
