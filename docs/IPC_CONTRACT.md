@@ -197,6 +197,48 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
 - TypeScript: `{ vaultPath: string; requestId: string | null; jobId: string; progress: number; stage?: string; currentSegment?: number; totalSegments?: number; collectionId?: string | null }`.
 - Generation jobs may also include an optional `collectionId: string | null`. Non-podcast jobs may omit `stage`, `currentSegment`, and `totalSegments`; the frontend must tolerate their absence or `null`.
 
+## AI Providers
+
+### Built-in `prism-local` provider
+
+- `prism-local` is a first-class built-in provider ID for the app-managed local Qwen 3.5 models.
+- baseUrl sentinel: `"local://prism-qwen"`. Callers may pass this sentinel (or `null`) as `baseUrl`; the backend resolves it to the managed `llama-server` loopback endpoint (for example `http://127.0.0.1:<port>/v1`) and never sends `local://prism-qwen` to an HTTP client.
+- model ID: a Qwen 3.5 tier ID (`"qwen3.5-4b" | "qwen3.5-9b" | "qwen3.5-35b-a3b"`) or a GGUF model ID (for example `"Qwen3.5-9B-Q4_K_M"`).
+- Transparent resolution: `execute_model`, `execute_model_stream`, `provider_test_connection`, and `provider_list_models` resolve `prism-local` transparently by auto-starting or reusing the managed `llama-server` loopback endpoint via `local_llm::ensure_started_for_tier`. Callers do not need to call `local_llm_start` first.
+- Zero cloud privacy prompts: requests routed to `prism-local` stay on the managed loopback endpoint and never trigger cloud privacy approval prompts, in any privacy mode, across all tasks: `CHAT`, `FORMAT`, `SUMMARIZE`, `TAG`, `CLASSIFY`, `LINK_SUGGEST`, `AI_SCAN`, and `RESEARCH`.
+- `prism-local` is keyless: it requires no `apiKey`, `credentialRef`, or OAuth sign-in.
+- Failures are reported with the local LLM error codes: `MODEL_MISSING: …`, `MODEL_INVALID: …`, `PORT_UNAVAILABLE: …`, `START_FAILED: …`.
+
+Example `provider_test_connection` request for the managed provider:
+
+```json
+{
+  "provider": "prism-local",
+  "baseUrl": "local://prism-qwen",
+  "apiKey": null,
+  "credentialRef": null,
+  "model": "qwen3.5-9b",
+  "authMode": "none"
+}
+```
+
+Example response:
+
+```json
+{
+  "ok": true,
+  "latencyMs": 24,
+  "detectedModel": "qwen3.5-9b",
+  "error": null
+}
+```
+
+### Provider authentication defaults
+
+- OpenRouter OAuth sign-in (`auth_start_oauth` with `provider: "openrouter"`) defaults to the `openrouter/free` model.
+- Google Gemini uses an API key directly via Google AI Studio; Google browser OAuth is not offered.
+- `auth_capabilities` returns `openrouterOauthAvailable: true` and `googleOauthAvailable: false`.
+
 ## Commands
 
 ### example_command
@@ -641,10 +683,11 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
 }
 ```
 
-- Reports whether browser OAuth sign-in is configured for each provider. Read-only; never starts OAuth or reads stored credentials.
-- `openrouterOauthAvailable`: always `true`; OpenRouter browser OAuth sign-in is always configured.
-- `googleOauthAvailable`: `true` only when a Google Desktop OAuth client ID is configured via compile-time or runtime environment; otherwise `false`.
+- Reports whether browser OAuth sign-in is available for each provider. Read-only; never starts OAuth or reads stored credentials.
+- `openrouterOauthAvailable`: always `true`; OpenRouter browser OAuth sign-in is always configured. OpenRouter OAuth sign-in defaults to the `openrouter/free` model.
+- `googleOauthAvailable`: always `false`; Google Gemini uses an API key directly via Google AI Studio instead of browser OAuth.
 - `googleAiStudioUrl`: URL to the Google AI Studio API key page (`"https://aistudio.google.com/apikey"`) for manual API key setup.
+- `prism-local` requires no OAuth sign-in or API key; see `AI Providers`.
 - Errors: none in normal operation.
 
 ### auth_start_oauth
@@ -659,7 +702,7 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
 }
 ```
 
-- `provider`: `"openrouter" | "google"`.
+- `provider`: `"openrouter" | "google"`. OpenRouter browser OAuth sign-in is always available and defaults to the `openrouter/free` model. Google Gemini uses an API key directly via Google AI Studio (`auth_capabilities.googleAiStudioUrl`); `googleOauthAvailable` is `false`.
 - Response:
 
 ```json
@@ -723,13 +766,14 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
 }
 ```
 
-- `provider`: required non-empty provider ID (for example `openrouter`, `google`, `ollama`, `lmstudio`, or an OpenAI-compatible provider ID).
-- `baseUrl`: optional override endpoint URL; `null` uses the provider default or the detected local provider URL.
+- `provider`: required non-empty provider ID (for example `openrouter`, `google`, `ollama`, `lmstudio`, `prism-local`, or an OpenAI-compatible provider ID).
+- `baseUrl`: optional override endpoint URL; `null` uses the provider default or the detected local provider URL. For `prism-local`, `null` or the sentinel `"local://prism-qwen"` resolves to the managed `llama-server` loopback endpoint via `local_llm::ensure_started_for_tier`.
 - `apiKey`: optional raw API key for an in-flight test; never persisted by this command. May be `null` when `credentialRef` or keyless/local auth is used.
 - `credentialRef`: optional keychain reference from `auth_start_oauth` or saved provider settings.
-- `model`: optional model ID to probe; `null` tests credentials/endpoint and reports the detected model when available.
+- `model`: optional model ID to probe; `null` tests credentials/endpoint and reports the detected model when available. For `prism-local`, may be a Qwen 3.5 tier ID (`"qwen3.5-4b" | "qwen3.5-9b" | "qwen3.5-35b-a3b"`) or a GGUF model ID.
 - `authMode`: optional `"apiKey" | "oauth" | "none"`; `null` infers from the supplied credential fields.
-- At least one of `apiKey`, `credentialRef`, or a keyless/local provider (`ollama`, `lmstudio`) is required.
+- At least one of `apiKey`, `credentialRef`, or a keyless/local provider (`ollama`, `lmstudio`, `prism-local`) is required.
+- When `provider` is `prism-local`, the command transparently auto-starts or reuses the managed `llama-server` loopback endpoint (via `local_llm::ensure_started_for_tier`) with zero cloud privacy prompts.
 - Response:
 
 ```json
@@ -745,7 +789,7 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
 - `latencyMs`: non-negative round-trip latency in milliseconds; `0` when no request could be made.
 - `detectedModel`: model ID reported by the provider or echoed from the request; otherwise `null`.
 - `error`: `null` when `ok` is `true`; otherwise a human-readable failure message (network, HTTP status, auth, or model unavailable). Reachability/auth failures are returned as `ok: false` with `error`, not as a rejected command.
-- Errors (rejected command): `INVALID_INPUT: …`, `MISSING_CREDENTIAL: …`, `UNSUPPORTED_PROVIDER: …`, `KEYCHAIN_ERROR: …`
+- Errors (rejected command): `INVALID_INPUT: …`, `MISSING_CREDENTIAL: …`, `UNSUPPORTED_PROVIDER: …`, `KEYCHAIN_ERROR: …`; for `prism-local`, local server start errors such as `MODEL_MISSING: …`, `MODEL_INVALID: …`, `PORT_UNAVAILABLE: …`, and `START_FAILED: …`
 
 ### provider_list_models
 
@@ -783,7 +827,8 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
 - `models[].label`: display label; falls back to `id`.
 - `models[].supportsVision`: `true` when the provider/model metadata advertises image input.
 - `models[].supportsTools`: `true` when the provider/model metadata advertises tool calling.
-- Errors: `INVALID_INPUT: …`, `MISSING_CREDENTIAL: …`, `UNSUPPORTED_PROVIDER: …`, `PROVIDER_ERROR: …`, `KEYCHAIN_ERROR: …`
+- When `provider` is `prism-local`, the command resolves transparently through the managed local Qwen 3.5 endpoint via `local_llm::ensure_started_for_tier` (accepting `baseUrl: null` or `"local://prism-qwen"` with no cloud credentials), returns the available Qwen 3.5 tier/GGUF model IDs, and shows zero cloud privacy prompts.
+- Errors: `INVALID_INPUT: …`, `MISSING_CREDENTIAL: …`, `UNSUPPORTED_PROVIDER: …`, `PROVIDER_ERROR: …`, `KEYCHAIN_ERROR: …`; for `prism-local`, local server start errors such as `MODEL_MISSING: …`, `MODEL_INVALID: …`, `PORT_UNAVAILABLE: …`, and `START_FAILED: …`
 
 ### detect_local_providers
 
@@ -815,6 +860,7 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
 - `baseUrl`: probed local OpenAI-compatible endpoint.
 - `models`: model IDs discovered on the local server; empty array when `available` is `false`.
 - `available`: `true` when the local server responded during this probe. Probe failures do not reject the command; they produce `available: false` with an empty `models` array.
+- `prism-local` is a first-class built-in managed provider and is not included in this probe response; see `AI Providers`.
 - Errors: `PROVIDER_ERROR: …` only for unexpected internal probe failures.
 
 ### local_llm_status
@@ -900,6 +946,7 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
     - `installed`: `true` when the tier's weights are present and verified on disk.
     - `mmprojInstalled`: `true` when the tier's `mmproj` vision projector is present and verified.
     - `recommended`: `true` only for the entry whose `id` equals `recommendedTier`.
+- The managed `llama-server` reported by `running` and `endpointUrl` is the same server transparently resolved for the built-in `prism-local` provider via `local_llm::ensure_started_for_tier`.
 - Errors: `STORAGE_ERROR: …` when the model directory cannot be inspected.
 
 ### local_llm_download
@@ -995,6 +1042,7 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
 - Starts the local OpenAI-compatible inference server for the installed tier's model using the pinned `llama-server` runtime (including the vision projector when `mmproj` is installed). Returns once the server accepts connections; if already running, returns the current endpoint.
 - `endpointUrl`: OpenAI-compatible base URL accepted by `provider_test_connection`, `provider_list_models`, and model execution.
 - `modelId`: model served at `endpointUrl` for the started tier.
+- Transparent `prism-local` resolution (`execute_model`, `execute_model_stream`, `provider_test_connection`, `provider_list_models`) auto-starts or reuses this same managed server through `local_llm::ensure_started_for_tier` using the requested Qwen 3.5 tier; callers do not need to call `local_llm_start` first. The `baseUrl` sentinel `"local://prism-qwen"` resolves to the returned `endpointUrl`.
 - Errors: `MODEL_MISSING: …`, `MODEL_INVALID: …`, `PORT_UNAVAILABLE: …`, `START_FAILED: …`
 
 ### local_llm_stop
@@ -1420,4 +1468,154 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
 - `failures` / `skipped`: arrays of `{ "source": "…", "error": "…" }` for sources that failed or were unsupported/excluded; these do not reject the batch.
 - Each accepted item is a staged review import; nothing is published until `commit_document_batch` / `commit_document_import`.
 - Errors: `CONFLICT: …` (destination folder invalid or vault changed), `"No supported files were selected"`, `"No files could be prepared: …"`, `"Batch extraction failed: …"`, `"Batch import failed: …"`, `LIMIT: …`
+
+## Custom Fonts
+
+Custom fonts extend the app-wide font picker with user-imported `.ttf`, `.otf`, and `.woff2` files. Imported font files are stored at `<appDataDir>/fonts/<id>.<ext>` and indexed in `<appDataDir>/fonts/manifest.json`. These commands are additive and do not alter existing font-setting commands.
+
+### CustomFontEntry
+
+Shared entry shape used by `list_custom_fonts` and returned by `import_custom_font`:
+
+```json
+{
+  "id": "font_a1b2c3d4",
+  "family": "IBM Plex Sans",
+  "fileName": "IBMPlexSans-Regular.woff2",
+  "format": "woff2",
+  "sizeBytes": 48210
+}
+```
+
+- `id`: stable custom font ID (for example `font_a1b2c3d4`) used by `read_custom_font_data` and `delete_custom_font`.
+- `family`: font family name parsed from the font metadata.
+- `fileName`: original file name at import time.
+- `format`: `"ttf" | "otf" | "woff2"`.
+- `sizeBytes`: stored font file size in bytes.
+
+### list_custom_fonts
+
+- Status: draft
+- Rust: `fn list_custom_fonts(app: AppHandle) -> Result<CustomFontListResponse, String>`
+- Request (no args; `invoke('list_custom_fonts')`):
+
+```json
+{}
+```
+
+- Response:
+
+```json
+{
+  "fonts": [
+    {
+      "id": "font_a1b2c3d4",
+      "family": "IBM Plex Sans",
+      "fileName": "IBMPlexSans-Regular.woff2",
+      "format": "woff2",
+      "sizeBytes": 48210
+    }
+  ]
+}
+```
+
+- `fonts`: array of `CustomFontEntry` objects from `<appDataDir>/fonts/manifest.json`; empty array when no custom fonts are imported.
+- Errors: `STORAGE_ERROR: …` when the fonts directory or manifest cannot be read.
+
+### import_custom_font
+
+- Status: draft
+- Rust: `fn import_custom_font(app: AppHandle, request: ImportCustomFontRequest) -> Result<Option<CustomFontEntry>, String>`
+- Request:
+
+```json
+{
+  "path": "C:/path/to/MyFont.ttf"
+}
+```
+
+- `path`: optional `string | null`. When omitted or `null`, the backend opens the native OS file picker filtered to `ttf`, `otf`, and `woff2`; the command returns `null` if the user cancels the picker.
+- Alternative request (opens the native OS file picker):
+
+```json
+{
+  "path": null
+}
+```
+
+- Validation:
+  - Extension must be `ttf | otf | woff2` (one of `.ttf`, `.otf`, `.woff2`).
+  - Binary magic header validated (`00 01 00 00` / `true`, `OTTO`, `wOF2`): TrueType `00 01 00 00` or `true`, OpenType `OTTO`, or WOFF2 `wOF2`.
+  - Maximum file size is 25 MB.
+  - The font is stored at `<appDataDir>/fonts/<id>.<ext>` and recorded in `<appDataDir>/fonts/manifest.json`.
+- Response (`CustomFontEntry | null`), imported:
+
+```json
+{
+  "id": "font_a1b2c3d4",
+  "family": "IBM Plex Sans",
+  "fileName": "IBMPlexSans-Regular.woff2",
+  "format": "woff2",
+  "sizeBytes": 48210
+}
+```
+
+- Response when the native file picker is cancelled:
+
+```json
+null
+```
+
+- Errors: `INVALID_INPUT: …` (missing/invalid path or unsupported extension), `INVALID_FONT: …` (binary magic header validation failed), `LIMIT: …` (file exceeds 25 MB), `STORAGE_ERROR: …` (copy or manifest write failed).
+
+### read_custom_font_data
+
+- Status: draft
+- Rust: `fn read_custom_font_data(app: AppHandle, request: ReadCustomFontDataRequest) -> Result<CustomFontData, String>`
+- Request:
+
+```json
+{
+  "id": "font_a1b2c3d4"
+}
+```
+
+- `id`: custom font ID from `list_custom_fonts` or `import_custom_font`.
+- Response:
+
+```json
+{
+  "id": "font_a1b2c3d4",
+  "family": "IBM Plex Sans",
+  "format": "woff2",
+  "dataBase64": "d09GMgABAAAAAA..."
+}
+```
+
+- `dataBase64`: standard base64-encoded bytes of the stored font file (`.ttf`, `.otf`, or `.woff2`).
+- Errors: `INVALID_INPUT: …` (empty id), `NOT_FOUND: …` (unknown id), `STORAGE_ERROR: …` (manifest or font file unreadable).
+
+### delete_custom_font
+
+- Status: draft
+- Rust: `fn delete_custom_font(app: AppHandle, request: DeleteCustomFontRequest) -> Result<CustomFontDeleteResponse, String>`
+- Request:
+
+```json
+{
+  "id": "font_a1b2c3d4"
+}
+```
+
+- `id`: custom font ID to remove.
+- Response:
+
+```json
+{
+  "ok": true
+}
+```
+
+- Removes `<appDataDir>/fonts/<id>.<ext>` and its entry from `<appDataDir>/fonts/manifest.json`. Idempotent: returns `{ "ok": true }` when the id is already absent.
+- Errors: `INVALID_INPUT: …` (empty id), `STORAGE_ERROR: …` (font file or manifest removal failed).
 
