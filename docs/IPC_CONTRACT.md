@@ -146,23 +146,28 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
 
 ```json
 {
-  "modelId": "Qwen3.5-4B-Q4_K_M",
+  "modelId": "Qwen3.5-9B-Q4_K_M",
+  "tierId": "qwen3.5-9b",
   "phase": "downloading",
+  "stage": "weights",
   "downloadedBytes": 1048576,
-  "totalBytes": 3155509248,
-  "progress": 0.0003,
+  "totalBytes": 5680522464,
+  "progress": 0.0002,
   "error": null
 }
 ```
 
-- `modelId`: local model identifier (`Qwen3.5-4B-Q4_K_M`).
+- `modelId`: local model identifier for the tier being downloaded (for example `Qwen3.5-9B-Q4_K_M`).
+- `tierId`: optional tier identifier being downloaded or updated (`"qwen3.5-4b" | "qwen3.5-9b" | "qwen3.5-35b-a3b"`).
 - `phase`: `"downloading" | "verifying" | "ready" | "cancelled" | "error"`.
-- `downloadedBytes`: bytes downloaded for the current artifact (`mmproj` vision projector included when requested); non-negative integer.
-- `totalBytes`: expected total bytes; `0` when the server did not report a size.
+- `stage`: optional current download stage: `"runtime"` (pinned `llama-server` runtime binary for the host OS/arch), `"weights"` (tier GGUF weights), `"vision"` (`mmproj` vision projector), `"verifying"` (on-disk verification), or `"ready"` (all requested components are ready).
+- `downloadedBytes`: bytes downloaded for the current artifact or stage; non-negative integer.
+- `totalBytes`: expected total bytes for the current artifact or stage; `0` when the server did not report a size.
 - `progress`: normalized `0..=1` download progress; may stay `0` while `totalBytes` is `0`.
 - `error`: `null` unless `phase` is `"error"`, in which case a human-readable failure message.
-- TypeScript: `{ modelId: string; phase: "downloading" | "verifying" | "ready" | "cancelled" | "error"; downloadedBytes: number; totalBytes: number; progress: number; error: string | null }`.
-- The final event has `phase` one of `ready`, `cancelled`, or `error`; `ready` is emitted only after the weights (and requested vision projector) are verified on disk.
+- TypeScript: `{ modelId: string; phase: "downloading" | "verifying" | "ready" | "cancelled" | "error"; downloadedBytes: number; totalBytes: number; progress: number; error: string | null; tierId?: string; stage?: "runtime" | "weights" | "vision" | "verifying" | "ready" }`.
+- The final event has `phase` one of `ready`, `cancelled`, or `error`; `ready` is emitted only after the runtime (when fetched), weights, and requested vision projector are verified on disk.
+- If the pinned on-demand `llama-server` runtime binary for the host OS/arch is not installed, the downloader fetches it first and emits `stage: "runtime"` progress before weights/vision stages.
 
 ### study-task-progress
 
@@ -615,6 +620,27 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
 - Streaming: emits `study-chat-delta` events `{ vaultPath, conversationId, delta, done }` with a normalized `vaultPath` (no `\\?\` prefix). The command response is authoritative.
 - Errors: `"Enter a message up to 64 KB"`, `"Conversation not found"`, `"This conversation already has a response in progress"`, `"Vault changed; reopen this workspace"`, provider/model errors, and storage errors.
 
+### auth_capabilities
+
+- Status: draft
+- Rust: `fn auth_capabilities() -> Result<AuthCapabilities, String>`
+- Request: none (`invoke('auth_capabilities')`)
+- Response:
+
+```json
+{
+  "openrouterOauthAvailable": true,
+  "googleOauthAvailable": false,
+  "googleAiStudioUrl": "https://aistudio.google.com/apikey"
+}
+```
+
+- Reports whether browser OAuth sign-in is configured for each provider. Read-only; never starts OAuth or reads stored credentials.
+- `openrouterOauthAvailable`: always `true`; OpenRouter browser OAuth sign-in is always configured.
+- `googleOauthAvailable`: `true` only when a Google Desktop OAuth client ID is configured via compile-time or runtime environment; otherwise `false`.
+- `googleAiStudioUrl`: URL to the Google AI Studio API key page (`"https://aistudio.google.com/apikey"`) for manual API key setup.
+- Errors: none in normal operation.
+
 ### auth_start_oauth
 
 - Status: draft
@@ -794,28 +820,80 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
 
 ```json
 {
-  "modelId": "Qwen3.5-4B-Q4_K_M",
-  "installed": true,
-  "mmprojInstalled": true,
+  "modelId": "Qwen3.5-9B-Q4_K_M",
+  "installed": false,
+  "mmprojInstalled": false,
+  "runtimeInstalled": false,
   "running": false,
   "endpointUrl": null,
   "downloading": false,
   "progress": 0.0,
-  "sizeBytes": 3155509248,
+  "sizeBytes": 0,
+  "systemRamGb": 16,
+  "recommendedTier": "qwen3.5-9b",
+  "selectedTier": "qwen3.5-9b",
+  "tiers": [
+    {
+      "id": "qwen3.5-4b",
+      "label": "Qwen 3.5 4B",
+      "minRamGb": 8,
+      "weightsSizeBytes": 2740937888,
+      "mmprojSizeBytes": 672423616,
+      "installed": false,
+      "mmprojInstalled": false,
+      "recommended": false
+    },
+    {
+      "id": "qwen3.5-9b",
+      "label": "Qwen 3.5 9B",
+      "minRamGb": 16,
+      "weightsSizeBytes": 5680522464,
+      "mmprojSizeBytes": 918166080,
+      "installed": false,
+      "mmprojInstalled": false,
+      "recommended": true
+    },
+    {
+      "id": "qwen3.5-35b-a3b",
+      "label": "Qwen 3.5 35B-A3B",
+      "minRamGb": 24,
+      "weightsSizeBytes": 22016023168,
+      "mmprojSizeBytes": 899283648,
+      "installed": false,
+      "mmprojInstalled": false,
+      "recommended": false
+    }
+  ],
   "error": null
 }
 ```
 
-- Reports the optional local `Qwen 3.5 4B` model (`Qwen3.5-4B-Q4_K_M` GGUF weights) plus the optional `mmproj` vision projector. Never downloads, starts, or deletes anything.
-- `modelId`: stable local model ID (`"Qwen3.5-4B-Q4_K_M"`).
-- `installed`: `true` when the Q4_K_M weights are present and verified on disk.
-- `mmprojInstalled`: `true` when the optional vision projector (`mmproj`) is present and verified; vision analysis requires it.
-- `running`: `true` when the local inference server process is up.
-- `endpointUrl`: OpenAI-compatible base URL while running (for example `http://127.0.0.1:11434/v1`), otherwise `null`.
-- `downloading`: `true` while a download job is active.
-- `progress`: `0..=1` download progress; `1.0` when installed and not downloading, `0.0` when missing.
-- `sizeBytes`: installed model size in bytes (weights plus installed `mmproj`); `0` when not installed.
-- `error`: `null` unless the last operation failed, in which case a human-readable message.
+- Reports available RAM-tiered local Qwen 3.5 models (`qwen3.5-4b`, `qwen3.5-9b`, `qwen3.5-35b-a3b`), the pinned on-demand `llama-server` runtime, and each tier's optional `mmproj` vision projector. Never downloads, starts, or deletes anything.
+- Top-level fields describe the currently selected tier:
+  - `modelId`: stable local model ID for `selectedTier` (for example `"Qwen3.5-9B-Q4_K_M"` for `qwen3.5-9b`).
+  - `installed`: `true` when the selected tier's Q4_K_M weights are present and verified on disk.
+  - `mmprojInstalled`: `true` when the selected tier's optional vision projector (`mmproj`) is present and verified; vision analysis requires it.
+  - `progress`: `0..=1` download progress for the selected tier; `1.0` when installed and not downloading, `0.0` when missing.
+  - `sizeBytes`: installed size in bytes for the selected tier (weights plus installed `mmproj`); `0` when not installed.
+- Shared fields:
+  - `runtimeInstalled`: `true` when the pinned on-demand `llama-server` runtime binary for the host OS/arch is present and verified.
+  - `running`: `true` when the local inference server process is up.
+  - `endpointUrl`: OpenAI-compatible base URL while running (for example `http://127.0.0.1:11434/v1`), otherwise `null`.
+  - `downloading`: `true` while a download job is active.
+  - `error`: `null` unless the last operation failed, in which case a human-readable message.
+- Tier recommendation:
+  - `systemRamGb`: total system RAM in whole gigabytes used for the recommendation.
+  - `recommendedTier`: tier ID recommended from RAM: `<= 12 GB` -> `"qwen3.5-4b"`, `13..=23 GB` -> `"qwen3.5-9b"`, `>= 24 GB` -> `"qwen3.5-35b-a3b"`.
+  - `selectedTier`: currently selected tier ID (`"qwen3.5-4b" | "qwen3.5-9b" | "qwen3.5-35b-a3b"`); defaults to `recommendedTier` when no selection is stored.
+  - `tiers`: all supported tiers, in ascending size order. Each entry has:
+    - `id`: `"qwen3.5-4b" | "qwen3.5-9b" | "qwen3.5-35b-a3b"`.
+    - `label`: display label (for example `"Qwen 3.5 9B"`).
+    - `minRamGb`: minimum recommended RAM in gigabytes for the tier.
+    - `weightsSizeBytes`: expected tier GGUF weights size in bytes.
+    - `mmprojSizeBytes`: expected `mmproj` vision projector size in bytes.
+    - `installed`: `true` when the tier's weights are present and verified on disk.
+    - `mmprojInstalled`: `true` when the tier's `mmproj` vision projector is present and verified.
+    - `recommended`: `true` only for the entry whose `id` equals `recommendedTier`.
 - Errors: `STORAGE_ERROR: …` when the model directory cannot be inspected.
 
 ### local_llm_download
@@ -826,11 +904,14 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
 
 ```json
 {
+  "tierId": "qwen3.5-9b",
   "includeVision": true
 }
 ```
 
-- `includeVision`: boolean. `true` downloads the Q4_K_M weights plus the matching `mmproj` vision projector; `false` downloads weights only.
+- `tierId`: optional `"qwen3.5-4b" | "qwen3.5-9b" | "qwen3.5-35b-a3b"`; defaults to `recommendedTier` when omitted or `null`.
+- `includeVision`: boolean. `true` downloads the tier's Q4_K_M weights plus the matching `mmproj` vision projector; `false` downloads weights only.
+- The download also fetches the pinned on-demand `llama-server` runtime binary for the host OS/arch if it is not yet installed (`runtimeInstalled: false`).
 - Response:
 
 ```json
@@ -839,8 +920,8 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
 }
 ```
 
-- Starts a background download and returns immediately. Progress is reported on `local-llm-download-progress` with `modelId`, `phase`, `downloadedBytes`, `totalBytes`, `progress`, and `error`.
-- If the requested components are already installed, returns a job ID and emits a single `ready` progress event. If a download is already active, rejects with `DOWNLOAD_IN_PROGRESS: …`.
+- Starts a background download and returns immediately. Progress is reported on `local-llm-download-progress` with `modelId`, `tierId`, `phase`, `stage`, `downloadedBytes`, `totalBytes`, `progress`, and `error`.
+- If the requested tier's components and the pinned runtime are already installed, returns a job ID and emits a single `ready` progress event. If a download is already active, rejects with `DOWNLOAD_IN_PROGRESS: …`.
 - Errors: `DOWNLOAD_IN_PROGRESS: …`, `DISK_SPACE: …`, `NETWORK_ERROR: …` (startup/preflight failures); download failures after acceptance are reported on the event with `phase: "error"`.
 
 ### local_llm_cancel_download
@@ -862,8 +943,16 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
 ### local_llm_delete
 
 - Status: draft
-- Rust: `fn local_llm_delete(app: AppHandle) -> Result<LocalLlmDeleteResponse, String>`
-- Request: none (`invoke('local_llm_delete')`)
+- Rust: `fn local_llm_delete(app: AppHandle, request: Option<LocalLlmDeleteRequest>) -> Result<LocalLlmDeleteResponse, String>`
+- Request (optional; omitted is equivalent to `{ "tierId": null }`):
+
+```json
+{
+  "tierId": "qwen3.5-9b"
+}
+```
+
+- `tierId`: optional `string | null`. Omitted or `null` deletes the currently selected/installed tier; otherwise deletes the specified tier (`"qwen3.5-4b" | "qwen3.5-9b" | "qwen3.5-35b-a3b"`).
 - Response:
 
 ```json
@@ -872,26 +961,34 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
 }
 ```
 
-- Stops the local server if running, then deletes the Qwen 3.5 4B weights and `mmproj` projector. Idempotent: returns `{ "ok": true }` when nothing is installed.
+- Stops the local server if running, then deletes the target tier's weights and `mmproj` projector. Idempotent: returns `{ "ok": true }` when nothing is installed for that tier.
 - Errors: `MODEL_IN_USE: …` (a running server could not be stopped), `STORAGE_ERROR: …`
 
 ### local_llm_start
 
 - Status: draft
-- Rust: `fn local_llm_start(app: AppHandle) -> Result<LocalLlmStartResponse, String>`
-- Request: none (`invoke('local_llm_start')`)
+- Rust: `fn local_llm_start(app: AppHandle, request: Option<LocalLlmStartRequest>) -> Result<LocalLlmStartResponse, String>`
+- Request (optional; omitted is equivalent to `{ "tierId": null }`):
+
+```json
+{
+  "tierId": "qwen3.5-9b"
+}
+```
+
+- `tierId`: optional `string | null`. Omitted or `null` starts the currently selected/installed tier; otherwise starts the specified tier (`"qwen3.5-4b" | "qwen3.5-9b" | "qwen3.5-35b-a3b"`).
 - Response:
 
 ```json
 {
   "endpointUrl": "http://127.0.0.1:11434/v1",
-  "modelId": "Qwen3.5-4B-Q4_K_M"
+  "modelId": "Qwen3.5-9B-Q4_K_M"
 }
 ```
 
-- Starts the local OpenAI-compatible inference server for the installed Qwen 3.5 4B model (including the vision projector when `mmproj` is installed). Returns once the server accepts connections; if already running, returns the current endpoint.
+- Starts the local OpenAI-compatible inference server for the installed tier's model using the pinned `llama-server` runtime (including the vision projector when `mmproj` is installed). Returns once the server accepts connections; if already running, returns the current endpoint.
 - `endpointUrl`: OpenAI-compatible base URL accepted by `provider_test_connection`, `provider_list_models`, and model execution.
-- `modelId`: model served at `endpointUrl`.
+- `modelId`: model served at `endpointUrl` for the started tier.
 - Errors: `MODEL_MISSING: …`, `MODEL_INVALID: …`, `PORT_UNAVAILABLE: …`, `START_FAILED: …`
 
 ### local_llm_stop
