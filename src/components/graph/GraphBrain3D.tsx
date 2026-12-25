@@ -24,6 +24,7 @@ import type { TraceGlow } from '../../services/traceGlow';
 import {
   buildCortexWebThreads,
   buildSynapticTracts,
+  computeBrainExposure,
   generateBrainScaffold,
   placeNotesInBrain,
   type BrainNotePlacement,
@@ -46,8 +47,10 @@ export interface GraphBrain3DProps {
   nodeColor?: string;
   themeStyle?: 'industrial' | 'gloss';
   themeMode?: 'dark' | 'light';
-  /** Dark-only palette variant (Default Dark / After Dark / Pure Black). */
-  darkVariant?: 'default' | 'after-dark' | 'pure-black';
+  /** Dark-only palette variant (Default Dark / Pure Black). */
+  darkVariant?: 'default' | 'pure-black';
+  /** Subtle bloom and luminous glow (default true). */
+  bioluminescence?: boolean;
   /** Folder/topic spotlight currently previewed or pinned by the container. */
   focus?: (GraphFocus & { pinned: boolean }) | null;
   /** Id of the sticky hub, used to suppress hover after a second click. */
@@ -85,6 +88,16 @@ const CAMERA_FOV = 42;
 const MAX_TRACTS = 1100;
 const TRACT_SEGMENTS = 14;
 const FRAME_SPHERE = new THREE.Sphere(new THREE.Vector3(0, -0.2, 0), 2.2);
+
+// Cortical dust stays clearly dimmer than note/folder/topic nodes, but lifted
+// enough in dark mode to read as a subtle slate-mist anatomy.
+const CORTEX_OPACITY = {
+  dark: { living: 0.36, nodes: 0.3 },
+  light: { living: 0.42, nodes: 0.34 },
+} as const;
+const CORTEX_THREAD_OPACITY = { dark: 0.075, light: 0.06 } as const;
+const CORTEX_COLOR_DEEP = { dark: '#6c80a0', light: '#6b7280' } as const;
+const CORTEX_COLOR_CREST = { dark: '#9fb5d6', light: '#9ca3af' } as const;
 
 const _matrix = new THREE.Matrix4();
 const _color = new THREE.Color();
@@ -244,6 +257,8 @@ uniform float uTime;
 uniform float uOpacity;
 uniform float uHdrScale;
 uniform float uWhiteHot;
+uniform float uEnergyScale;
+uniform float uHdrPeak;
 uniform vec3 uAccentLight;
 varying vec3 vColor;
 varying float vHdr;
@@ -268,6 +283,10 @@ void main() {
   col *= 0.86 + vGlow * 0.42 + vHalo * 0.2;
   col += vec3(1.0) * pow(core, 3.0) * (0.25 + vGlow * 0.45) * uHdrScale;
   col = mix(col, vec3(1.6, 1.7, 2.0) * uHdrScale, clamp(core * 0.65, 0.0, 1.0) * uWhiteHot);
+  // Density-compensated energy keeps 1,000,000-note vaults from washing out
+  // into a white cloud; the hard ceiling bounds every fragment's HDR output.
+  col *= uEnergyScale;
+  col = min(col, vec3(uHdrPeak));
   float alpha = core * 0.92 + glow * (0.42 + vGlow * 0.4) * vTwinkle;
   alpha += ring * vHalo * 0.5;
   alpha *= vVisibility * uOpacity;
@@ -390,6 +409,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
   themeStyle = 'industrial',
   themeMode = 'dark',
   darkVariant = 'default',
+  bioluminescence = true,
   focus = null,
   pinnedFocusId = null,
   onHoverFocus,
@@ -409,14 +429,18 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
   const composerRef = useRef<EffectComposer | null>(null);
+  const bloomPassRef = useRef<UnrealBloomPass | null>(null);
   const bloomFailedRef = useRef(false);
   const controlsRef = useRef<OrbitControls | null>(null);
   const contentGroupRef = useRef<THREE.Group | null>(null);
   const tractGroupRef = useRef<THREE.Group | null>(null);
   const cortexMaterialRef = useRef<THREE.ShaderMaterial | null>(null);
+  const threadMaterialRef = useRef<THREE.LineBasicMaterial | null>(null);
   const livingMaterialRef = useRef<THREE.ShaderMaterial | null>(null);
   const tractMaterialRef = useRef<THREE.ShaderMaterial | null>(null);
   const pulseMaterialRef = useRef<THREE.ShaderMaterial | null>(null);
+  const bioluminescenceRef = useRef(bioluminescence);
+  bioluminescenceRef.current = bioluminescence;
   const noteInstancesRef = useRef<THREE.InstancedMesh | null>(null);
   const noteStateAttrRef = useRef<THREE.BufferAttribute | null>(null);
   const instanceBaseColorsRef = useRef<Float32Array | null>(null);
@@ -476,9 +500,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
   const bgHex = isDark
     ? darkVariant === 'pure-black'
       ? '#000000'
-      : darkVariant === 'after-dark'
-        ? '#050507'
-        : '#030408'
+      : '#030408'
     : isGlass
       ? '#eef0f3'
       : '#EDEDF0';
@@ -496,6 +518,13 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     () => placeNotesInBrain(graphData.nodes, graphData.links, { nodeColor: accent, scaffold }),
     [graphData, accent, scaffold],
   );
+
+  const exposure = useMemo(
+    () => computeBrainExposure(placement.count, bioluminescence),
+    [placement.count, bioluminescence],
+  );
+  const exposureRef = useRef(exposure);
+  exposureRef.current = exposure;
 
   // Keep the placement ref fresh for callbacks that run outside effects.
   placementRef.current = placement;
@@ -558,7 +587,13 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     // working space, then push into HDR (> 1.0) so the nodes catch bloom.
     _color.setRGB(r, g, b, THREE.SRGBColorSpace);
     const hdrBoost = instanceBaseHdrRef.current?.[index] ?? 1.4;
-    _color.multiplyScalar(hdrBoost * (darkModeRef.current ? 1 : 0.45));
+    const exposureNow = exposureRef.current;
+    _color.multiplyScalar(
+      hdrBoost * (darkModeRef.current ? 1 : 0.45) * exposureNow.energyScale,
+    );
+    _color.r = Math.min(_color.r, exposureNow.hdrPeak);
+    _color.g = Math.min(_color.g, exposureNow.hdrPeak);
+    _color.b = Math.min(_color.b, exposureNow.hdrPeak);
     mesh.setColorAt(index, _color);
   }, []);
 
@@ -596,7 +631,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     renderer.setPixelRatio(pixelRatio);
     renderer.setClearColor(bgHexRef.current, 1);
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.05;
+    renderer.toneMappingExposure = exposureRef.current.toneMappingExposure;
     const canvas = renderer.domElement;
     canvas.style.width = '100%';
     canvas.style.height = '100%';
@@ -639,6 +674,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     // or when half-float render targets are unavailable (software WebGL).
     bloomFailedRef.current = false;
     composerRef.current = null;
+    bloomPassRef.current = null;
     try {
       const gl = renderer.getContext();
       const canRenderHalfFloat = !!(
@@ -646,14 +682,23 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
         gl.getExtension('EXT_color_buffer_half_float')
       );
       if (canRenderHalfFloat) {
+        const initialExposure = exposureRef.current;
         const composer = new EffectComposer(renderer);
         composer.addPass(new RenderPass(scene, camera));
-        composer.addPass(new UnrealBloomPass(new THREE.Vector2(1, 1), 1.15, 0.62, 0.22));
+        const bloomPass = new UnrealBloomPass(
+          new THREE.Vector2(1, 1),
+          initialExposure.bloomStrength,
+          initialExposure.bloomRadius,
+          initialExposure.bloomThreshold,
+        );
+        composer.addPass(bloomPass);
         composer.addPass(new OutputPass());
         composerRef.current = composer;
+        bloomPassRef.current = bloomPass;
       }
     } catch (error) {
       composerRef.current = null;
+      bloomPassRef.current = null;
       bloomFailedRef.current = true;
       console.warn('[brain] HDR bloom unavailable; rendering directly.', error);
     }
@@ -885,7 +930,12 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       }
 
       const activeComposer = composerRef.current;
-      if (darkModeRef.current && activeComposer && !bloomFailedRef.current) {
+      if (
+        darkModeRef.current &&
+        bioluminescenceRef.current &&
+        activeComposer &&
+        !bloomFailedRef.current
+      ) {
         try {
           activeComposer.render();
         } catch (error) {
@@ -895,6 +945,8 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
           renderer.render(scene, camera);
         }
       } else {
+        // Bioluminescence off (or Light mode): skip the bloom pipeline and
+        // render directly with crisp non-bloom alpha blending.
         renderer.render(scene, camera);
       }
     };
@@ -926,6 +978,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
         }
       }
       composerRef.current = null;
+      bloomPassRef.current = null;
       bloomFailedRef.current = false;
       if (canvas.parentElement === host) host.removeChild(canvas);
       sceneRef.current = null;
@@ -958,6 +1011,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     if (!group || webglFailed) return;
     clearGroup(group);
     cortexMaterialRef.current = null;
+    threadMaterialRef.current = null;
     livingMaterialRef.current = null;
     noteInstancesRef.current = null;
     noteStateAttrRef.current = null;
@@ -966,10 +1020,11 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     instanceBaseRadiiRef.current = null;
 
     const dark = themeMode === 'dark';
+    const glowBlend = dark && bioluminescenceRef.current;
     const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
 
-    // Faded bioluminescent cortical dust: ~16k micro-dots, low-saturation
-    // cool slate mist at subtle alpha. Never competes with real vault nodes.
+    // Subtle bioluminescent cortical dust: ~16k micro-dots, cool slate mist at
+    // clearly dimmer alpha than real vault nodes.
     const cortexGeo = new THREE.BufferGeometry();
     cortexGeo.setAttribute('position', new THREE.BufferAttribute(scaffold.positions, 3));
     cortexGeo.setAttribute('aNormal', new THREE.BufferAttribute(scaffold.normals, 3));
@@ -989,21 +1044,21 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
         uOpacity: {
           value: dark
             ? brainDisplay === 'living'
-              ? 0.19
-              : 0.16
+              ? CORTEX_OPACITY.dark.living
+              : CORTEX_OPACITY.dark.nodes
             : brainDisplay === 'living'
-              ? 0.42
-              : 0.34,
+              ? CORTEX_OPACITY.light.living
+              : CORTEX_OPACITY.light.nodes,
         },
-        uColorDeep: { value: rawColor(dark ? '#4f5b6e' : '#6b7280') },
-        uColorCrest: { value: rawColor(dark ? '#707f96' : '#9ca3af') },
+        uColorDeep: { value: rawColor(dark ? CORTEX_COLOR_DEEP.dark : CORTEX_COLOR_DEEP.light) },
+        uColorCrest: { value: rawColor(dark ? CORTEX_COLOR_CREST.dark : CORTEX_COLOR_CREST.light) },
       },
       vertexShader: CORTEX_VERTEX,
       fragmentShader: CORTEX_FRAGMENT,
       transparent: true,
       depthWrite: false,
       depthTest: true,
-      blending: dark ? THREE.AdditiveBlending : THREE.NormalBlending,
+      blending: glowBlend ? THREE.AdditiveBlending : THREE.NormalBlending,
     });
     const cortexPoints = new THREE.Points(cortexGeo, cortexMat);
     cortexPoints.frustumCulled = false;
@@ -1018,10 +1073,10 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       threadGeo.setAttribute('position', new THREE.BufferAttribute(threadPositions, 3));
       threadGeo.boundingSphere = FRAME_SPHERE;
       const threadMat = new THREE.LineBasicMaterial({
-        color: rawColor(dark ? '#7c8aa0' : '#9aa1ac'),
+        color: rawColor(dark ? '#8798b3' : '#9aa1ac'),
         transparent: true,
-        opacity: dark ? 0.045 : 0.06,
-        blending: dark ? THREE.AdditiveBlending : THREE.NormalBlending,
+        opacity: dark ? CORTEX_THREAD_OPACITY.dark : CORTEX_THREAD_OPACITY.light,
+        blending: glowBlend ? THREE.AdditiveBlending : THREE.NormalBlending,
         depthWrite: false,
         depthTest: true,
       });
@@ -1029,6 +1084,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       threads.frustumCulled = false;
       threads.renderOrder = 1;
       group.add(threads);
+      threadMaterialRef.current = threadMat;
     }
 
     if (brainDisplay === 'living' && placement.count > 0) {
@@ -1047,6 +1103,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       geo.setAttribute('aState', stateAttr);
       geo.boundingSphere = FRAME_SPHERE;
 
+      const currentExposure = exposureRef.current;
       const mat = new THREE.ShaderMaterial({
         uniforms: {
           uTime: { value: shaderTimeRef.current },
@@ -1056,15 +1113,19 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
           uHoverIndex: { value: -1 },
           uAccentLight: { value: rawColor(accentLightHex) },
           uOpacity: { value: dark ? 1 : 0.95 },
-          uHdrScale: { value: dark ? 1 : 0.45 },
-          uWhiteHot: { value: dark ? 1 : 0 },
+          // Bioluminescence off renders crisp non-HDR-boosted colour; light
+          // mode keeps its softer 0.45 HDR scale while glow is active.
+          uHdrScale: { value: dark || !bioluminescenceRef.current ? 1 : 0.45 },
+          uWhiteHot: { value: glowBlend ? currentExposure.whiteHot : 0 },
+          uEnergyScale: { value: currentExposure.energyScale },
+          uHdrPeak: { value: currentExposure.hdrPeak },
         },
         vertexShader: LIVING_VERTEX,
         fragmentShader: LIVING_FRAGMENT,
         transparent: true,
         depthWrite: false,
         depthTest: true,
-        blending: dark ? THREE.AdditiveBlending : THREE.NormalBlending,
+        blending: glowBlend ? THREE.AdditiveBlending : THREE.NormalBlending,
       });
       const points = new THREE.Points(geo, mat);
       points.frustumCulled = false;
@@ -1099,6 +1160,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     return () => {
       clearGroup(group);
       cortexMaterialRef.current = null;
+      threadMaterialRef.current = null;
       livingMaterialRef.current = null;
       noteInstancesRef.current = null;
       noteStateAttrRef.current = null;
@@ -1185,7 +1247,9 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       transparent: true,
       depthWrite: false,
       depthTest: true,
-      blending: living && dark ? THREE.AdditiveBlending : THREE.NormalBlending,
+      blending: living && dark && bioluminescenceRef.current
+        ? THREE.AdditiveBlending
+        : THREE.NormalBlending,
     });
     const lines = new THREE.LineSegments(lineGeo, lineMat);
     lines.frustumCulled = false;
@@ -1216,7 +1280,9 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
         transparent: true,
         depthWrite: false,
         depthTest: true,
-        blending: dark ? THREE.AdditiveBlending : THREE.NormalBlending,
+        blending: dark && bioluminescenceRef.current
+          ? THREE.AdditiveBlending
+          : THREE.NormalBlending,
       });
       const pulses = new THREE.Points(pulseGeo, pulseMat);
       pulses.frustumCulled = false;
@@ -1357,10 +1423,6 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     const dark = themeMode === 'dark';
     const livingMat = livingMaterialRef.current;
     if (livingMat) {
-      livingMat.uniforms.uAccentLight.value.set(accentLightHex);
-      livingMat.uniforms.uOpacity.value = dark ? 1 : 0.95;
-      livingMat.uniforms.uHdrScale.value = dark ? 1 : 0.45;
-      livingMat.uniforms.uWhiteHot.value = dark ? 1 : 0;
       livingMat.uniforms.uHoverIndex.value = hoveredIndexRef.current;
     }
 
@@ -1368,11 +1430,11 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     if (cortexMat) {
       const base = dark
         ? brainDisplay === 'living'
-          ? 0.19
-          : 0.16
+          ? CORTEX_OPACITY.dark.living
+          : CORTEX_OPACITY.dark.nodes
         : brainDisplay === 'living'
-          ? 0.42
-          : 0.34;
+          ? CORTEX_OPACITY.light.living
+          : CORTEX_OPACITY.light.nodes;
       const factor = traceGlow ? 0.34 : focus ? 0.58 : 1;
       cortexMat.uniforms.uOpacity.value = base * factor;
     }
@@ -1402,6 +1464,66 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     focus,
     traceGlow,
     accentLightHex,
+    webglFailed,
+    writeInstance,
+  ]);
+
+  // ── Density-compensated exposure + live bioluminescence toggle ────────────
+  // Runs after the content/tract effects so freshly built materials always
+  // pick up the current exposure. Toggling bioluminescence only mutates
+  // uniforms/blending and pass state — no GPU resources are recreated.
+  useEffect(() => {
+    const renderer = rendererRef.current;
+    if (!renderer) return;
+    const dark = themeMode === 'dark';
+    const glowOn = dark && bioluminescence;
+    renderer.toneMappingExposure = exposure.toneMappingExposure;
+
+    const bloom = bloomPassRef.current;
+    if (bloom) {
+      bloom.strength = exposure.bloomStrength;
+      bloom.radius = exposure.bloomRadius;
+      bloom.threshold = exposure.bloomThreshold;
+      bloom.enabled = glowOn;
+    }
+
+    const blendMode = glowOn ? THREE.AdditiveBlending : THREE.NormalBlending;
+    const applyBlend = (material: THREE.Material | null) => {
+      if (!material || material.blending === blendMode) return;
+      material.blending = blendMode;
+      material.needsUpdate = true;
+    };
+    applyBlend(cortexMaterialRef.current);
+    applyBlend(threadMaterialRef.current);
+
+    const livingMat = livingMaterialRef.current;
+    if (livingMat) {
+      livingMat.uniforms.uAccentLight.value.set(accentLightHex);
+      livingMat.uniforms.uOpacity.value = dark ? 1 : 0.95;
+      livingMat.uniforms.uHdrScale.value = dark || !bioluminescence ? 1 : 0.45;
+      livingMat.uniforms.uWhiteHot.value = glowOn ? exposure.whiteHot : 0;
+      livingMat.uniforms.uEnergyScale.value = exposure.energyScale;
+      livingMat.uniforms.uHdrPeak.value = exposure.hdrPeak;
+      livingMat.uniforms.uHoverIndex.value = hoveredIndexRef.current;
+      applyBlend(livingMat);
+    }
+
+    applyBlend(tractMaterialRef.current);
+    applyBlend(pulseMaterialRef.current);
+
+    const mesh = noteInstancesRef.current;
+    if (mesh && stateArraysRef.current) {
+      for (let i = 0; i < mesh.count; i += 1) writeInstance(i);
+      mesh.instanceMatrix.needsUpdate = true;
+      if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+    }
+  }, [
+    exposure,
+    bioluminescence,
+    themeMode,
+    accentLightHex,
+    placement,
+    graphData,
     webglFailed,
     writeInstance,
   ]);
@@ -1547,6 +1669,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
         ref={containerRef}
         data-brain-graph
         data-brain-display={brainDisplay}
+        data-bioluminescence={bioluminescence ? 'true' : 'false'}
         className="graph-canvas brain-canvas flex-1 overflow-hidden relative"
         style={{ backgroundColor: bgHex }}
         title="Drag to rotate • Scroll to zoom • Right-drag to pan"

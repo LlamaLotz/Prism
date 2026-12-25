@@ -71,7 +71,6 @@ const ROW_HEIGHT = 30;
 const INDENT = 18;
 const TRUNK = 3;
 const RADIUS = 7;
-const MARK = 16;
 
 function folderHasChildren(folder: VaultFolderNode): boolean {
   return folder.notes.length > 0 || folder.children.length > 0;
@@ -430,8 +429,24 @@ function BranchGroup({ depth, folder, rootNotes, rootFolders, ...handlers }: Bra
     measure();
     const observer = new ResizeObserver(schedule);
     observer.observe(group);
+    // `.vb-children` expands/collapses with a 300ms grid-template-rows
+    // transition. ResizeObserver can miss the final settled frame, so re-measure
+    // when that transition ends to keep the rail flush with the last curve.
+    const onTransitionEnd = (event: TransitionEvent) => {
+      const target = event.target;
+      if (
+        event.propertyName !== 'grid-template-rows' ||
+        !(target instanceof HTMLElement) ||
+        !target.classList.contains('vb-children')
+      ) {
+        return;
+      }
+      schedule();
+    };
+    group.addEventListener('transitionend', onTransitionEnd);
     return () => {
       observer.disconnect();
+      group.removeEventListener('transitionend', onTransitionEnd);
       if (frame) cancelAnimationFrame(frame);
     };
   }, [rows, handlers.collapsed]);
@@ -454,7 +469,12 @@ function BranchGroup({ depth, folder, rootNotes, rootFolders, ...handlers }: Bra
     <div ref={groupRef} className="vb-group">
       {rows.length > 0 && (
         <svg className="vb-lines" width={INDENT} height={Math.max(0, height)} aria-hidden="true">
-          <path className="vb-base" d={`M ${TRUNK} 0 V ${Math.max(0, lastCenter - radius)}`} />
+          {visibleCenters.length > 0 && lastCenter > radius && (
+            <path
+              className="vb-base"
+              d={`M ${TRUNK} 0 V ${Math.max(0, lastCenter - radius)}`}
+            />
+          )}
           {visibleCenters.map((center, index) => (
             <path key={`base-${rows[index].key}`} className="vb-base" d={branch(center)} />
           ))}
@@ -529,8 +549,6 @@ export const VaultBranchedTree: React.FC<VaultBranchedTreeProps> = ({
   folders,
   ...treeHandlers
 }) => {
-  const navRef = useRef<HTMLElement>(null);
-  const markerRef = useRef<HTMLSpanElement>(null);
   const activeFolderPaths = useMemo(
     () => ancestorFolders(treeHandlers.activeNote),
     [treeHandlers.activeNote?.relativePath],
@@ -538,52 +556,11 @@ export const VaultBranchedTree: React.FC<VaultBranchedTreeProps> = ({
 
   const handlers: TreeHandlers = { ...treeHandlers, activeFolderPaths };
 
-  useLayoutEffect(() => {
-    const nav = navRef.current;
-    const marker = markerRef.current;
-    if (!nav || !marker) return;
-    let frame = 0;
-
-    const place = (glide: boolean) => {
-      const row = nav.querySelector<HTMLElement>('[data-branch-root-active]');
-      if (!glide) marker.style.transition = 'none';
-      if (row) {
-        const navRect = nav.getBoundingClientRect();
-        const rowRect = row.getBoundingClientRect();
-        marker.style.top = `${rowRect.top - navRect.top + (rowRect.height - MARK) / 2}px`;
-        marker.setAttribute('data-on', '');
-      } else {
-        marker.removeAttribute('data-on');
-      }
-      if (!glide) {
-        void marker.offsetHeight;
-        marker.style.transition = '';
-      }
-    };
-
-    place(true);
-    let first = true;
-    const observer = new ResizeObserver(() => {
-      if (first) {
-        first = false;
-        return;
-      }
-      if (frame) return;
-      frame = requestAnimationFrame(() => {
-        frame = 0;
-        place(false);
-      });
-    });
-    observer.observe(nav);
-    return () => {
-      observer.disconnect();
-      if (frame) cancelAnimationFrame(frame);
-    };
-  }, [treeHandlers.activeNote?.path, rootNotes, folders, treeHandlers.collapsed]);
-
+  // The active row's `.vb-reach` SVG path highlights the exact vertical stem
+  // down to `center - radius` and curves cleanly into the row, so no separate
+  // vertical marker pill is rendered (it would overhang past the last curve).
   return (
-    <nav ref={navRef} className="vault-branched" aria-label="Vault files">
-      <span ref={markerRef} className="vb-marker" aria-hidden="true" />
+    <nav className="vault-branched" aria-label="Vault files">
       <BranchGroup {...handlers} rootNotes={rootNotes} rootFolders={folders} depth={0} />
     </nav>
   );

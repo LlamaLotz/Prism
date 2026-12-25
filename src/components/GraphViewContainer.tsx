@@ -60,12 +60,14 @@ interface GraphViewContainerProps {
   nodeColor: string;
   themeStyle: ThemeStyle;
   themeMode: ThemeMode;
-  /** Dark-only palette variant (After Dark / Pure Black) for the 3D brain. */
-  darkVariant?: 'default' | 'after-dark' | 'pure-black';
+  /** Dark-only palette variant (Default Dark / Pure Black) for the 3D brain. */
+  darkVariant?: 'default' | 'pure-black';
   /** 3D graph style configured in Settings -> Graph. */
   graph3dStyle?: 'regular' | 'brain';
   /** Brain display mode configured in Settings -> Graph (only used when graph3dStyle === 'brain'). */
   brainDisplay?: BrainDisplay;
+  /** Subtle bloom and luminous glow toggle shared by Regular 3D and Brain. */
+  graphBioluminescence?: boolean;
 }
 
 /** Layers dropdown in the graph toolbar. Rows use native checkboxes so the
@@ -168,6 +170,7 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
   darkVariant = 'default',
   graph3dStyle = 'regular',
   brainDisplay = 'living',
+  graphBioluminescence = true,
 }) => {
   // Re-theme both graph palettes synchronously during every render — the
   // module-level let assignments are cheap and this guarantees that the
@@ -586,6 +589,7 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
             />
           ) : null}
           brainDisplay={brainDisplay}
+          bioluminescence={graphBioluminescence}
         />
       ) : (
         <GraphView3D
@@ -601,6 +605,7 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
           nodeColor={nodeColor}
           themeStyle={themeStyle}
           themeMode={themeMode}
+          bioluminescence={graphBioluminescence}
           focus={focus}
           pinnedFocusId={pinnedFocusId}
           onHoverFocus={handleHoverFocus}

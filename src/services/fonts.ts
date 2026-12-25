@@ -222,9 +222,13 @@ export function applyTypographySettings(
   if (uiStack) {
     root.style.setProperty('--font-sans', uiStack);
     root.style.setProperty('--font-heading', uiStack);
+    root.style.setProperty('--font-display', uiStack);
   } else {
+    // Removing every inline override lets the active archetype's own
+    // --font-sans / --font-heading / --font-display voices restore cleanly.
     root.style.removeProperty('--font-sans');
     root.style.removeProperty('--font-heading');
+    root.style.removeProperty('--font-display');
   }
 
   const editorStack = resolveFontStack(prefs.editorFont, 'editor', customFonts);

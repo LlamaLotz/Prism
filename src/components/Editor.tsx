@@ -184,8 +184,7 @@ const flashField = StateField.define<{ line: number; cls: string }>({
 const cmTheme = EditorView.theme({
   '&': { height: '100%', fontSize: '13px' },
   '.cm-scroller': {
-    fontFamily:
-      "var(--font-editor, 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace)",
+    fontFamily: 'var(--font-editor, var(--font-sans))',
     lineHeight: '1.65',
   },
   '.cm-content': { padding: '28px 24px' },
@@ -200,8 +199,8 @@ const cmDarkTheme = EditorView.theme(
   {
     '&': {
       colorScheme: 'dark',
-      // Follow the active dark palette (Default Dark, After Dark, Pure Black)
-      // instead of oneDark's fixed #282c34 charcoal.
+      // Follow the active dark palette (Default Dark, Pure Black) instead of
+      // oneDark's fixed #282c34 charcoal.
       backgroundColor: 'var(--color-bg-primary, #0c0c0c)',
       color: 'var(--color-text-primary, #f5f2f2)',
     },

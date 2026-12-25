@@ -478,8 +478,8 @@ test.describe('Living 3D Brain particle graph', () => {
 
     // 1. Point size: bounded, monotonically shrinking, dense vaults clamp gracefully.
     for (const size of result.pointSizes) {
-      expect(size).toBeGreaterThanOrEqual(1.6);
-      expect(size).toBeLessThanOrEqual(11);
+      expect(size).toBeGreaterThanOrEqual(1.15);
+      expect(size).toBeLessThanOrEqual(10.5);
     }
     for (let i = 1; i < result.pointSizes.length; i += 1) {
       expect(result.pointSizes[i]).toBeLessThanOrEqual(result.pointSizes[i - 1] + 1e-9);
@@ -487,9 +487,9 @@ test.describe('Living 3D Brain particle graph', () => {
     expect(result.pointSizes[3]).toBeGreaterThan(result.pointSizes[8]);
     expect(result.pointSizes[4]).toBeLessThan(result.pointSizes[3]);
     expect(result.pointSizes[8]).toBeLessThan(3);
-    expect(result.pointSizes[9]).toBe(1.6);
-    expect(result.smallBase).toBeLessThanOrEqual(11);
-    expect(result.largeBase).toBeGreaterThanOrEqual(1.6);
+    expect(result.pointSizes[9]).toBe(1.15);
+    expect(result.smallBase).toBeLessThanOrEqual(10.5);
+    expect(result.largeBase).toBeGreaterThanOrEqual(1.15);
 
     // 2. Scaffold anatomy (bioluminescent dust cloud: ~16k cortical particles)
     expect(result.scaffold.count).toBeGreaterThanOrEqual(16000);

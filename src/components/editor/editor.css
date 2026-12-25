@@ -1663,7 +1663,7 @@ html body .pdf-reader .pdf-save-group .pdf-save-button[data-state="failed"]:hove
 }
 .structure-code {
   display: inline-block;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
   font-size: 10px;
   font-weight: 600;
   letter-spacing: 0.02em;
@@ -1775,7 +1775,7 @@ html body .pdf-reader .pdf-save-group .pdf-save-button[data-state="failed"]:hove
   flex-basis: 100%;
 }
 .structure-outline__level {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
   font-size: 9px;
   color: var(--nb-secondary);
   border: 1px solid var(--nb-hairline);
@@ -1804,7 +1804,7 @@ html body .pdf-reader .pdf-save-group .pdf-save-button[data-state="failed"]:hove
   border-radius: var(--nb-radius-sm);
   background: var(--nb-panel);
   color: var(--nb-text);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
   font-size: 12px;
   line-height: 1.55;
   white-space: pre-wrap;
@@ -1986,13 +1986,13 @@ html body .pdf-reader .pdf-save-group .pdf-save-button[data-state="failed"]:hove
 .structure-plan__file {
   display: block;
   margin-top: 2px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
   font-size: 10px;
   color: var(--nb-secondary);
 }
 .structure-plan__range,
 .structure-plan__size {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
   font-size: 11px;
   white-space: nowrap;
 }

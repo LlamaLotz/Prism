@@ -6,7 +6,7 @@ import { test, expect, type Page } from '@playwright/test';
  *  - Downloaded Qwen 3.5 as first-class Prism Local (picker + Settings).
  *  - Compact AI composer + unclipped full-height onboarding.
  *  - Bundled + custom typography picker.
- *  - After Dark & Pure Black palettes on both archetypes.
+ *  - Light, Dark & Pure Black palettes on both archetypes (no After Dark).
  *  - Bioluminescent cortical dust + HDR nodes + bloom 3D brain graph.
  */
 
@@ -335,10 +335,11 @@ test('Settings -> Appearance switches fonts and manages a custom font face', asy
     .toBe(savedFonts);
   await expect.poll(async () => (await rootFontToken(page, '--font-sans')).includes('Faustina')).toBe(true);
   await expect.poll(async () => (await rootFontToken(page, '--font-heading')).includes('Faustina')).toBe(true);
+  await expect.poll(async () => (await rootFontToken(page, '--font-display')).includes('Faustina')).toBe(true);
   await expect.poll(async () => (await rootFontToken(page, '--font-editor')).includes('Fira Code')).toBe(true);
   await expect.poll(async () => (await rootFontToken(page, '--font-mono')).includes('ui-monospace')).toBe(true);
 
-  // Returning UI font to Theme Default removes the inline override so the
+  // Returning UI font to Theme Default removes the inline overrides so the
   // Industrial archetype display/heading faces restore.
   await uiSelect.selectOption('theme-default');
   await saveSettings(overlay);
@@ -349,6 +350,7 @@ test('Settings -> Appearance switches fonts and manages a custom font face', asy
     })
     .toBe(true);
   await expect.poll(async () => (await rootFontToken(page, '--font-heading')).includes('Cal Sans')).toBe(true);
+  await expect.poll(async () => (await rootFontToken(page, '--font-display')).includes('Michroma')).toBe(true);
 
   // Upload a mocked custom font and register it with the FontFace API.
   await overlay.getByRole('button', { name: 'Upload font (.ttf, .otf, .woff2)', exact: true }).click();
@@ -386,7 +388,7 @@ test('Settings -> Appearance switches fonts and manages a custom font face', asy
 });
 
 // ---------------------------------------------------------------------------
-// 5. After Dark + Pure Black on both archetypes
+// 5. Light | Dark | Pure Black on both archetypes (After Dark removed)
 // ---------------------------------------------------------------------------
 
 const themeSnapshot = (page: Page) =>
@@ -460,13 +462,13 @@ const expectAchromatic = (value: string) => {
 };
 
 for (const theme of ['industrial', 'gloss'] as const) {
-  test(`After Dark and Pure Black palettes render in ${theme} with >= 4.5:1 text contrast`, async ({ page }) => {
+  test(`Light, Dark and Pure Black palettes render in ${theme} with >= 4.5:1 text contrast`, async ({ page }) => {
     test.setTimeout(150000);
     const errors = collectErrors(page);
     await page.setViewportSize({ width: 1440, height: 960 });
     await page.goto(`${appUrl}?view=editor&theme=${theme}&mode=dark`);
     await waitSettled(page);
-    // Open a note so the CodeMirror surface follows the dark palette too.
+    // Open a note so the CodeMirror surface follows the palette too.
     await page.locator('[data-note-path="/vault/Loose.md"]').click();
     await expect(page.locator('[data-region="editor"] .cm-content')).toBeVisible({ timeout: 45000 });
     const overlay = await openSettings(page, 'Appearance');
@@ -479,41 +481,20 @@ for (const theme of ['industrial', 'gloss'] as const) {
       await option.click();
     };
 
-    // ---- After Dark: #0c0c0c monochrome (accent is the only color) ----
-    await pickScheme('After Dark');
-    await saveSettings(overlay);
-    await expect
-      .poll(() =>
-        page.evaluate(() => {
-          const list = document.documentElement.classList;
-          return list.contains('dark-after-dark') && !list.contains('dark-pure-black');
-        }),
-      )
-      .toBe(true);
-    const afterDark = await themeSnapshot(page);
-    expect(afterDark.classes).toContain('mode-dark');
-    expect(afterDark.classes).toContain('dark-after-dark');
-    expect(afterDark.base).toBe('#0c0c0c');
-    expect(afterDark.panel).toBe('#141414');
-    expect(afterDark.editorBg).toBe('rgb(12, 12, 12)');
-    expect(afterDark.slate950).toBe('#0c0c0c');
-    expect(afterDark.slate800).toBe('#2e2e2e');
-    expect(afterDark.neutral800).toBe('#2e2e2e');
-    expect(afterDark.accentSecondary === 'var(--color-brand-500)' || afterDark.accentSecondary.startsWith('#')).toBe(true);
-    expect(afterDark.nbCanvas).toBe(theme === 'gloss' ? '#0a0a0a' : '#0c0c0c');
+    // Only Light | Dark | Pure Black — After Dark is retired.
+    await expect(overlay.getByText('After Dark', { exact: false })).toHaveCount(0);
     if (theme === 'gloss') {
-      expect(/^rgba?\(20[ ,]+20[ ,]+20/.test(afterDark.nbPanel), afterDark.nbPanel).toBe(true);
-      expect(afterDark.appBg.startsWith('rgba(12, 12, 12')).toBe(true);
+      await expect(scheme.getByRole('radio')).toHaveCount(3);
+      await expect(scheme.getByRole('radio', { name: 'Light', exact: true })).toBeVisible();
+      await expect(scheme.getByRole('radio', { name: 'Dark', exact: true })).toBeVisible();
+      await expect(scheme.getByRole('radio', { name: 'Pure Black', exact: true })).toBeVisible();
     } else {
-      expect(afterDark.nbPanel).toBe('#141414');
-      expect(afterDark.appBg).toBe('rgb(12, 12, 12)');
+      await expect(scheme.getByRole('button')).toHaveCount(3);
+      await expect(scheme.getByRole('button', { name: 'Light', exact: true })).toBeVisible();
+      await expect(scheme.getByRole('button', { name: 'Dark', exact: true })).toBeVisible();
+      await expect(scheme.getByRole('button', { name: 'Pure Black', exact: true })).toBeVisible();
     }
-    expect(afterDark.baseContrast).toBeGreaterThanOrEqual(4.5);
-    expect(afterDark.panelContrast).toBeGreaterThanOrEqual(4.5);
-    expect(afterDark.bodyContrast).toBeGreaterThanOrEqual(4.5);
-    for (const token of [afterDark.slate950, afterDark.slate900, afterDark.slate800, afterDark.slate700, afterDark.slate400, afterDark.neutral800]) {
-      expectAchromatic(token);
-    }
+    await expect(overlay.getByText('Pure Black uses a true OLED #000 canvas.', { exact: true })).toBeVisible();
 
     // ---- Pure Black: true OLED #000000 canvas ----
     await pickScheme('Pure Black');
@@ -527,6 +508,9 @@ for (const theme of ['industrial', 'gloss'] as const) {
       )
       .toBe(true);
     const pureBlack = await themeSnapshot(page);
+    expect(pureBlack.classes).toContain('mode-dark');
+    expect(pureBlack.classes).toContain('dark-pure-black');
+    expect(pureBlack.classes).not.toContain('dark-after-dark');
     expect(pureBlack.base).toBe('#000000');
     expect(pureBlack.panel).toBe('#000000');
     expect(pureBlack.editorBg).toBe('rgb(0, 0, 0)');
@@ -548,6 +532,44 @@ for (const theme of ['industrial', 'gloss'] as const) {
     for (const token of [pureBlack.slate950, pureBlack.slate900, pureBlack.slate800, pureBlack.slate700, pureBlack.slate400, pureBlack.neutral700]) {
       expectAchromatic(token);
     }
+
+    // ---- Dark: the archetype's own dark palette (no monochrome variant) ----
+    await pickScheme('Dark');
+    await saveSettings(overlay);
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const list = document.documentElement.classList;
+          return list.contains('mode-dark') && !list.contains('dark-pure-black') && !list.contains('dark-after-dark');
+        }),
+      )
+      .toBe(true);
+    const dark = await themeSnapshot(page);
+    expect(dark.base).toBe(theme === 'gloss' ? '#121212' : '#121214');
+    expect(dark.classes).not.toContain('dark-after-dark');
+    expect(dark.baseContrast).toBeGreaterThanOrEqual(4.5);
+    expect(dark.panelContrast).toBeGreaterThanOrEqual(4.5);
+    expect(dark.bodyContrast).toBeGreaterThanOrEqual(4.5);
+    if (theme === 'industrial') {
+      expect(dark.editorBg).toBe('rgb(18, 18, 20)');
+      expect(dark.nbCanvas).toBe('#0f1216');
+    }
+
+    // ---- Light: light mode clears any dark variant ----
+    await pickScheme('Light');
+    await saveSettings(overlay);
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const list = document.documentElement.classList;
+          return list.contains('mode-light') && !list.contains('mode-dark') && !list.contains('dark-pure-black');
+        }),
+      )
+      .toBe(true);
+    const light = await themeSnapshot(page);
+    expect(light.base).toBe(theme === 'gloss' ? '#e7e8eb' : '#EAEBED');
+    expect(light.baseContrast).toBeGreaterThanOrEqual(4.5);
+    expect(light.bodyContrast).toBeGreaterThanOrEqual(4.5);
     expect(errors).toEqual([]);
   });
 }
@@ -647,9 +669,10 @@ test('brain geometry provides 16k faded cortical dust, web threads and HDR note/
   expect(result.folderColor[0]).toBeGreaterThan(0.5);
   expect(result.topicColor[1]).toBeGreaterThan(0.75);
   expect(result.topicColor[2]).toBeGreaterThan(0.7);
-  // Hubs are anchored at their cluster centroid / linked-note centroid.
-  expect(result.folderDistance).toBeLessThan(0.08);
-  expect(result.topicDistance).toBeLessThan(0.08);
+  // Hubs are offset clearly off their cluster centroid / linked-note centroid
+  // so every folder/topic star is distinct and its tract arcs stay legible.
+  expect(result.folderDistance).toBeGreaterThanOrEqual(0.18);
+  expect(result.topicDistance).toBeGreaterThanOrEqual(0.18);
   // Notes keep a vivid domain color distinct from the neutral dust.
   expect(Math.max(...result.noteColor) - Math.min(...result.noteColor)).toBeGreaterThan(0.3);
   expect(errors).toEqual([]);
@@ -659,14 +682,12 @@ const BRAIN_MODES: Array<{
   name: string;
   theme: 'industrial' | 'gloss';
   mode: 'dark' | 'light';
-  variant: 'default' | 'after-dark' | 'pure-black';
+  variant: 'default' | 'pure-black';
   bg: string;
 }> = [
   { name: 'Industrial Default Dark', theme: 'industrial', mode: 'dark', variant: 'default', bg: 'rgb(3, 4, 8)' },
-  { name: 'Industrial After Dark', theme: 'industrial', mode: 'dark', variant: 'after-dark', bg: 'rgb(5, 5, 7)' },
   { name: 'Industrial Pure Black', theme: 'industrial', mode: 'dark', variant: 'pure-black', bg: 'rgb(0, 0, 0)' },
   { name: 'Gloss Default Dark', theme: 'gloss', mode: 'dark', variant: 'default', bg: 'rgb(3, 4, 8)' },
-  { name: 'Gloss After Dark', theme: 'gloss', mode: 'dark', variant: 'after-dark', bg: 'rgb(5, 5, 7)' },
   { name: 'Gloss Pure Black', theme: 'gloss', mode: 'dark', variant: 'pure-black', bg: 'rgb(0, 0, 0)' },
   { name: 'Gloss Light', theme: 'gloss', mode: 'light', variant: 'default', bg: 'rgb(238, 240, 243)' },
 ];
@@ -707,7 +728,7 @@ for (const config of BRAIN_MODES) {
       pureBlack: document.documentElement.classList.contains('dark-pure-black'),
     }));
     expect(framing.dark).toBe(config.mode === 'dark');
-    expect(framing.afterDark).toBe(config.mode === 'dark' && config.variant === 'after-dark');
+    expect(framing.afterDark).toBe(false);
     expect(framing.pureBlack).toBe(config.mode === 'dark' && config.variant === 'pure-black');
     expect(errors).toEqual([]);
   });
