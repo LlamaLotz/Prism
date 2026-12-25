@@ -14,18 +14,13 @@ use std::time::{Duration, Instant};
 
 const KEYCHAIN_SERVICE: &str = "com.prism.app.models";
 const OAUTH_TIMEOUT: Duration = Duration::from_secs(300);
-const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
+/// Token endpoint kept for legacy stored Google OAuth records that still
+/// refresh in the keychain; new Google connections use a Gemini API key.
 const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
-const GOOGLE_SCOPES: &str =
-    "openid email profile https://www.googleapis.com/auth/generative-language";
 const GOOGLE_AI_STUDIO_URL: &str = "https://aistudio.google.com/apikey";
 const OPENROUTER_AUTH_URL: &str = "https://openrouter.ai/auth";
 const OPENROUTER_EXCHANGE_URL: &str = "https://openrouter.ai/api/v1/auth/keys";
 const OPENROUTER_KEY_URL: &str = "https://openrouter.ai/api/v1/auth/key";
-/// Compile-time Google Desktop OAuth client overrides; runtime environment
-/// variables take precedence so packaged builds can be overridden per host.
-const BUILD_GOOGLE_CLIENT_ID: Option<&str> = option_env!("PRISM_GOOGLE_CLIENT_ID");
-const BUILD_GOOGLE_CLIENT_SECRET: Option<&str> = option_env!("PRISM_GOOGLE_CLIENT_SECRET");
 
 // ---------------------------------------------------------------------------
 // Wire types (docs/IPC_CONTRACT.md)
@@ -455,6 +450,11 @@ fn oauth_openrouter() -> Result<OAuthSession, String> {
         .map_err(|e| format!("OAUTH_FAILED: {e}"))?;
     let response = client
         .post(OPENROUTER_EXCHANGE_URL)
+        .header(
+            "HTTP-Referer",
+            crate::knowledge::models::OPENROUTER_HTTP_REFERER,
+        )
+        .header("X-Title", crate::knowledge::models::OPENROUTER_X_TITLE)
         .json(&serde_json::json!({
             "code": code,
             "code_verifier": verifier,
@@ -488,6 +488,11 @@ fn oauth_openrouter() -> Result<OAuthSession, String> {
     // Best-effort profile label; the API key is already valid.
     if let Ok(profile) = client
         .get(OPENROUTER_KEY_URL)
+        .header(
+            "HTTP-Referer",
+            crate::knowledge::models::OPENROUTER_HTTP_REFERER,
+        )
+        .header("X-Title", crate::knowledge::models::OPENROUTER_X_TITLE)
         .bearer_auth(&key)
         .timeout(Duration::from_secs(8))
         .send()
@@ -530,156 +535,19 @@ fn oauth_openrouter() -> Result<OAuthSession, String> {
     })
 }
 
-fn resolve_google_client_id(
-    runtime: Option<String>,
-    compile_time: Option<&'static str>,
-) -> Option<String> {
-    [runtime, compile_time.map(str::to_string)]
-        .into_iter()
-        .flatten()
-        .map(|value| value.trim().to_string())
-        .find(|value| !value.is_empty())
-}
-
-/// Google Desktop OAuth client ID from runtime environment or the
-/// compile-time `PRISM_GOOGLE_CLIENT_ID` build override.
-pub(crate) fn google_client_id() -> Option<String> {
-    let runtime = [
-        "PRISM_GOOGLE_CLIENT_ID",
-        "GOOGLE_OAUTH_CLIENT_ID",
-        "GOOGLE_CLIENT_ID",
-    ]
-    .iter()
-    .filter_map(|key| std::env::var(key).ok())
-    .find(|value| !value.trim().is_empty());
-    resolve_google_client_id(runtime, BUILD_GOOGLE_CLIENT_ID)
-}
-
-fn google_client_secret() -> Option<String> {
-    let runtime = [
-        "PRISM_GOOGLE_CLIENT_SECRET",
-        "GOOGLE_OAUTH_CLIENT_SECRET",
-        "GOOGLE_CLIENT_SECRET",
-    ]
-    .iter()
-    .filter_map(|key| std::env::var(key).ok())
-    .find(|value| !value.trim().is_empty());
-    [runtime, BUILD_GOOGLE_CLIENT_SECRET.map(str::to_string)]
-        .into_iter()
-        .flatten()
-        .map(|value| value.trim().to_string())
-        .find(|value| !value.is_empty())
-}
-
-fn oauth_google() -> Result<OAuthSession, String> {
-    let client_id = google_client_id().ok_or_else(|| {
-        "OAUTH_FAILED: Set PRISM_GOOGLE_CLIENT_ID to connect Google OAuth, or paste a Google AI Studio API key instead."
-            .to_string()
-    })?;
-    let client_secret = google_client_secret();
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .map_err(|e| format!("OAUTH_FAILED: Could not open the local callback port: {e}"))?;
-    let port = listener
-        .local_addr()
-        .map_err(|e| format!("OAUTH_FAILED: {e}"))?
-        .port();
-    let redirect_uri = format!("http://127.0.0.1:{port}/callback");
-    let verifier = generate_code_verifier();
-    let challenge = code_challenge_s256(&verifier);
-    let state = new_state();
-    let mut auth_url =
-        reqwest::Url::parse(GOOGLE_AUTH_URL).map_err(|e| format!("OAUTH_FAILED: {e}"))?;
-    auth_url
-        .query_pairs_mut()
-        .append_pair("client_id", &client_id)
-        .append_pair("redirect_uri", &redirect_uri)
-        .append_pair("response_type", "code")
-        .append_pair("scope", GOOGLE_SCOPES)
-        .append_pair("code_challenge", &challenge)
-        .append_pair("code_challenge_method", "S256")
-        .append_pair("access_type", "offline")
-        .append_pair("prompt", "consent")
-        .append_pair("state", &state);
-    open_system_browser(auth_url.as_str())?;
-    let code = wait_for_oauth_code(&listener, &state, true)?;
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|e| format!("OAUTH_FAILED: {e}"))?;
-    let mut form = vec![
-        ("client_id", client_id.clone()),
-        ("code", code),
-        ("code_verifier", verifier),
-        ("grant_type", "authorization_code".to_string()),
-        ("redirect_uri", redirect_uri),
-    ];
-    if let Some(secret) = &client_secret {
-        form.push(("client_secret", secret.clone()));
-    }
-    let response = client
-        .post(GOOGLE_TOKEN_URL)
-        .form(&form)
-        .send()
-        .map_err(|e| format!("OAUTH_FAILED: Could not reach Google: {e}"))?;
-    let status = response.status();
-    let body = response.text().unwrap_or_default();
-    if !status.is_success() {
-        return Err(format!(
-            "OAUTH_FAILED: Google rejected the sign-in ({}). If this persists, set PRISM_GOOGLE_CLIENT_SECRET or paste a Google AI Studio API key.",
-            status.as_u16()
-        ));
-    }
-    let value: serde_json::Value = serde_json::from_str(&body)
-        .map_err(|_| "OAUTH_FAILED: Google returned an invalid token response.".to_string())?;
-    let access_token = value
-        .get("access_token")
-        .and_then(|v| v.as_str())
-        .filter(|value| !value.is_empty())
-        .ok_or("OAUTH_FAILED: Google returned no access token.")?
-        .to_string();
-    let refresh_token = value
-        .get("refresh_token")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-    let expires_in = value
-        .get("expires_in")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(3600);
-    let expires_at = Some(now_ms() + expires_in * 1000);
-    let account_label = value
-        .get("id_token")
-        .and_then(|v| v.as_str())
-        .and_then(decode_jwt_email)
-        .unwrap_or_else(|| "Google account".to_string());
-    let credential_ref = format!("oauth:google:{}", uuid::Uuid::new_v4());
-    let record = StoredOAuth {
-        provider: "google".into(),
-        access_token,
-        refresh_token,
-        expires_at,
-        account_label: account_label.clone(),
-        client_id: Some(client_id),
-        client_secret,
-        token_endpoint: Some(GOOGLE_TOKEN_URL.into()),
-    };
-    store_keychain(
-        &credential_ref,
-        &serde_json::to_string(&record).map_err(|e| format!("OAUTH_FAILED: {e}"))?,
-    )?;
-    Ok(OAuthSession {
-        auth_mode: "oauth".into(),
-        provider: "google".into(),
-        account_label,
-        credential_ref,
-        expires_at,
-    })
+/// Clear message for legacy callers that still try Google browser OAuth:
+/// Google Gemini uses an API key from Google AI Studio instead.
+fn google_oauth_removed_message() -> String {
+    format!(
+        "INVALID_PROVIDER: Google OAuth sign-in is no longer available. Add a Google Gemini API key from Google AI Studio ({GOOGLE_AI_STUDIO_URL}) in Settings → AI assistant."
+    )
 }
 
 #[tauri::command]
 pub fn auth_capabilities() -> Result<AuthCapabilities, String> {
     Ok(AuthCapabilities {
         openrouter_oauth_available: true,
-        google_oauth_available: google_client_id().is_some(),
+        google_oauth_available: false,
         google_ai_studio_url: GOOGLE_AI_STUDIO_URL.to_string(),
     })
 }
@@ -690,18 +558,17 @@ pub async fn auth_start_oauth(
     request: AuthStartOAuthRequest,
 ) -> Result<OAuthSession, String> {
     let provider = request.provider.trim().to_lowercase();
-    if provider != "openrouter" && provider != "google" {
+    if provider == "google" {
+        return Err(google_oauth_removed_message());
+    }
+    if provider != "openrouter" {
         return Err(format!(
             "INVALID_PROVIDER: {provider} does not support OAuth sign-in."
         ));
     }
-    tauri::async_runtime::spawn_blocking(move || match provider.as_str() {
-        "openrouter" => oauth_openrouter(),
-        "google" => oauth_google(),
-        _ => Err("INVALID_PROVIDER: Unsupported OAuth provider.".into()),
-    })
-    .await
-    .map_err(|e| format!("OAUTH_FAILED: {e}"))?
+    tauri::async_runtime::spawn_blocking(oauth_openrouter)
+        .await
+        .map_err(|e| format!("OAUTH_FAILED: {e}"))?
 }
 
 #[tauri::command]
@@ -930,12 +797,73 @@ pub(crate) fn default_base_url(provider: &str) -> Option<&'static str> {
         "ollama" => Some("http://127.0.0.1:11434/v1"),
         "lmstudio" => Some("http://127.0.0.1:1234/v1"),
         "omniroute" => Some("http://localhost:20128/v1"),
+        crate::local_llm::PROVIDER_ID => Some(crate::local_llm::SENTINEL_BASE_URL),
         _ => None,
     }
 }
 
 pub(crate) fn provider_is_keyless(provider: &str) -> bool {
-    matches!(provider, "ollama" | "lmstudio" | "omniroute" | "pollinations")
+    matches!(
+        provider,
+        "ollama" | "lmstudio" | "omniroute" | "pollinations" | crate::local_llm::PROVIDER_ID
+    )
+}
+
+/// Verified live OpenRouter free models first, then paid favorites. Entries
+/// are `(id, label, supports_vision, supports_tools)`.
+const OPENROUTER_FREE_CATALOG: &[(&str, &str, bool, bool)] = &[
+    ("openrouter/free", "Auto Free Router (Recommended)", true, true),
+    (
+        "nvidia/nemotron-3.5-super-vl:free",
+        "NVIDIA Nemotron 3.5 Super VL (Free)",
+        true,
+        true,
+    ),
+    (
+        "nvidia/nemotron-3.5-lightning:free",
+        "NVIDIA Nemotron 3.5 Lightning (Free)",
+        false,
+        true,
+    ),
+    (
+        "nvidia/nemotron-3-ultra-550b-a55b:free",
+        "NVIDIA Nemotron 3 Ultra 550B (Free)",
+        false,
+        true,
+    ),
+    (
+        "google/gemma-4-31b-it:free",
+        "Google Gemma 4 31B (Free)",
+        true,
+        true,
+    ),
+    (
+        "google/gemma-4-26b-a4b-it:free",
+        "Google Gemma 4 26B A4B (Free)",
+        true,
+        true,
+    ),
+    ("z-ai/glm-5.3:free", "Z.ai GLM 5.3 (Free)", false, true),
+    ("~z-ai/glm-latest:free", "Z.ai GLM Latest (Free)", false, true),
+];
+
+const OPENROUTER_PAID_CATALOG: &[(&str, &str, bool, bool)] = &[
+    ("openai/gpt-5.4", "GPT-5.4", true, true),
+    ("anthropic/claude-sonnet-4-5", "Claude Sonnet 4.5", true, true),
+    ("google/gemini-2.5-flash", "Gemini 2.5 Flash", true, true),
+    ("deepseek/deepseek-chat", "DeepSeek Chat", false, true),
+];
+
+fn catalog_models(entries: &[(&str, &str, bool, bool)]) -> Vec<ModelInfo> {
+    entries
+        .iter()
+        .map(|(id, label, vision, tools)| ModelInfo {
+            id: (*id).into(),
+            label: (*label).into(),
+            supports_vision: *vision,
+            supports_tools: *tools,
+        })
+        .collect()
 }
 
 pub(crate) fn curated_models(provider: &str) -> Vec<ModelInfo> {
@@ -947,13 +875,11 @@ pub(crate) fn curated_models(provider: &str) -> Vec<ModelInfo> {
             ("gemma-4-31b-it", "Gemma 4 31B IT", true, true),
             ("gemma-3-27b-it", "Gemma 3 27B IT", true, true),
         ],
-        "openrouter" => &[
-            ("openai/gpt-4o-mini", "GPT-4o mini", true, true),
-            ("openai/gpt-4o", "GPT-4o", true, true),
-            ("anthropic/claude-3.5-sonnet", "Claude 3.5 Sonnet", true, true),
-            ("google/gemini-2.5-flash", "Gemini 2.5 Flash", true, true),
-            ("deepseek/deepseek-chat", "DeepSeek Chat", false, true),
-        ],
+        "openrouter" => {
+            let mut models = catalog_models(OPENROUTER_FREE_CATALOG);
+            models.extend(catalog_models(OPENROUTER_PAID_CATALOG));
+            return models;
+        }
         "openai" => &[
             ("gpt-4o-mini", "GPT-4o mini", true, true),
             ("gpt-4o", "GPT-4o", true, true),
@@ -967,17 +893,34 @@ pub(crate) fn curated_models(provider: &str) -> Vec<ModelInfo> {
         ],
         "deepseek" => &[("deepseek-chat", "DeepSeek Chat", false, true)],
         "ollama" => &[("qwen3.5:4b", "Qwen 3.5 4B (Ollama)", true, true)],
+        crate::local_llm::PROVIDER_ID => return crate::local_llm::tier_spec_models(),
         _ => &[],
     };
-    entries
-        .iter()
-        .map(|(id, label, vision, tools)| ModelInfo {
-            id: (*id).into(),
-            label: (*label).into(),
-            supports_vision: *vision,
-            supports_tools: *tools,
-        })
-        .collect()
+    catalog_models(entries)
+}
+
+/// Orders OpenRouter models so `openrouter/free` and every `:free` model lead
+/// (curated free order first, then live extras), ahead of paid models.
+fn order_openrouter_models(models: Vec<ModelInfo>, curated: &[ModelInfo]) -> Vec<ModelInfo> {
+    let is_free = |id: &str| id == "openrouter/free" || id.ends_with(":free");
+    let mut free = Vec::new();
+    let mut paid = Vec::new();
+    for model in models {
+        if is_free(&model.id) {
+            free.push(model);
+        } else {
+            paid.push(model);
+        }
+    }
+    let mut ordered_free = Vec::with_capacity(free.len());
+    for curated_model in curated.iter().filter(|model| is_free(&model.id)) {
+        if let Some(position) = free.iter().position(|model| model.id == curated_model.id) {
+            ordered_free.push(free.remove(position));
+        }
+    }
+    ordered_free.extend(free);
+    ordered_free.extend(paid);
+    ordered_free
 }
 
 fn model_capabilities(id: &str) -> (bool, bool) {
@@ -1191,7 +1134,12 @@ async fn fetch_live_models(
 ) -> Result<(Vec<ModelInfo>, Option<String>), (Option<u16>, String)> {
     let client = provider_http_client(15_000).map_err(|e| (None, e))?;
     if provider == "ollama" && base.trim_end_matches('/').ends_with(":11434") {
-        let request = apply_provider_auth(client.get(models_url(provider, base)), provider, key);
+        let url = models_url(provider, base);
+        let request = crate::knowledge::models::apply_openrouter_headers(
+            apply_provider_auth(client.get(&url), provider, key),
+            provider,
+            &url,
+        );
         let response = request
             .send()
             .await
@@ -1223,7 +1171,11 @@ async fn fetch_live_models(
         return Ok((models, detected));
     }
     let url = models_url(provider, base);
-    let request = apply_provider_auth(client.get(&url), provider, key);
+    let request = crate::knowledge::models::apply_openrouter_headers(
+        apply_provider_auth(client.get(&url), provider, key),
+        provider,
+        &url,
+    );
     let response = request
         .send()
         .await
@@ -1255,7 +1207,12 @@ async fn minimal_completion_probe(
         } else {
             format!("{trimmed}/v1/messages")
         };
-        let request = apply_provider_auth(client.post(url), provider, key).json(&serde_json::json!({
+        let request = crate::knowledge::models::apply_openrouter_headers(
+            apply_provider_auth(client.post(&url), provider, key),
+            provider,
+            &url,
+        )
+        .json(&serde_json::json!({
             "model": model,
             "max_tokens": 1,
             "messages": [{"role": "user", "content": "ping"}]
@@ -1267,7 +1224,12 @@ async fn minimal_completion_probe(
         return Err(format!("HTTP {}", response.status().as_u16()));
     }
     let url = format!("{trimmed}/chat/completions");
-    let request = apply_provider_auth(client.post(url), provider, key).json(&serde_json::json!({
+    let request = crate::knowledge::models::apply_openrouter_headers(
+        apply_provider_auth(client.post(&url), provider, key),
+        provider,
+        &url,
+    )
+    .json(&serde_json::json!({
         "model": model,
         "max_tokens": 1,
         "stream": false,
@@ -1281,14 +1243,71 @@ async fn minimal_completion_probe(
     }
 }
 
+fn local_provider_models(app: Option<&tauri::AppHandle>) -> Vec<ModelInfo> {
+    match app {
+        Some(app) => crate::local_llm::installed_tier_models(app),
+        None => crate::local_llm::tier_spec_models(),
+    }
+}
+
+fn local_health_url(endpoint_url: &str) -> String {
+    let trimmed = endpoint_url.trim_end_matches('/');
+    match trimmed.strip_suffix("/v1") {
+        Some(root) => format!("{root}/health"),
+        None => format!("{trimmed}/health"),
+    }
+}
+
+async fn test_prism_local(
+    app: &tauri::AppHandle,
+    request: &ProviderTestRequest,
+) -> Result<ProviderTestResult, String> {
+    let requested = request
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|model| !model.is_empty());
+    let (endpoint, model_id) = crate::local_llm::ensure_started_for_tier(app, requested).await?;
+    let detected_model = requested.unwrap_or(&model_id).to_string();
+    let started = Instant::now();
+    let client = provider_http_client(5_000)?;
+    let health_url = local_health_url(&endpoint);
+    match client.get(&health_url).send().await {
+        Ok(response) if response.status().is_success() => Ok(ProviderTestResult {
+            ok: true,
+            latency_ms: started.elapsed().as_millis() as u64,
+            detected_model: Some(detected_model),
+            error: None,
+        }),
+        Ok(response) => Ok(ProviderTestResult {
+            ok: false,
+            latency_ms: started.elapsed().as_millis() as u64,
+            detected_model: Some(detected_model),
+            error: Some(format!(
+                "Local model health check failed (HTTP {}).",
+                response.status().as_u16()
+            )),
+        }),
+        Err(error) => Ok(ProviderTestResult {
+            ok: false,
+            latency_ms: started.elapsed().as_millis() as u64,
+            detected_model: Some(detected_model),
+            error: Some(format!("Could not reach the local model server: {error}")),
+        }),
+    }
+}
+
 #[tauri::command]
 pub async fn provider_test_connection(
-    _app: tauri::AppHandle,
+    app: tauri::AppHandle,
     request: ProviderTestRequest,
 ) -> Result<ProviderTestResult, String> {
     let provider = request.provider.trim().to_lowercase();
     if provider.is_empty() {
         return Err("INVALID_INPUT: A provider is required.".into());
+    }
+    if provider == crate::local_llm::PROVIDER_ID {
+        return test_prism_local(&app, &request).await;
     }
     let base = request
         .base_url
@@ -1362,12 +1381,17 @@ pub async fn provider_test_connection(
 
 #[tauri::command]
 pub async fn provider_list_models(
-    _app: tauri::AppHandle,
+    app: tauri::AppHandle,
     request: ProviderListModelsRequest,
 ) -> Result<ProviderModelsResponse, String> {
     let provider = request.provider.trim().to_lowercase();
     if provider.is_empty() {
         return Err("INVALID_INPUT: A provider is required.".into());
+    }
+    if provider == crate::local_llm::PROVIDER_ID {
+        return Ok(ProviderModelsResponse {
+            models: local_provider_models(Some(&app)),
+        });
     }
     let base = request
         .base_url
@@ -1390,7 +1414,11 @@ pub async fn provider_list_models(
     let curated = curated_models(&provider);
     match fetch_live_models(&provider, &base, key.as_deref()).await {
         Ok((live, _)) => Ok(ProviderModelsResponse {
-            models: merge_models(live, curated),
+            models: if provider == "openrouter" {
+                order_openrouter_models(merge_models(live, curated.clone()), &curated)
+            } else {
+                merge_models(live, curated)
+            },
         }),
         Err((Some(404), _)) | Err((Some(405), _)) | Err((Some(501), _)) => {
             Ok(ProviderModelsResponse { models: curated })
@@ -1398,6 +1426,12 @@ pub async fn provider_list_models(
         Err((Some(status), detail)) if status == 401 || status == 403 => Err(format!(
             "PROVIDER_ERROR: Authentication failed ({detail})."
         )),
+        Err((_, _)) if provider == "openrouter" => {
+            // OpenRouter's /models endpoint can fail when an account has no
+            // credits or is temporarily rate limited; the verified free
+            // catalog still populates the picker.
+            Ok(ProviderModelsResponse { models: curated })
+        }
         Err((_, detail)) => Err(format!("PROVIDER_ERROR: {detail}")),
     }
 }
@@ -1555,8 +1589,13 @@ mod tests {
         assert_eq!(default_base_url("google"), Some(GOOGLE_DEFAULT_BASE));
         assert_eq!(default_base_url("ollama"), Some("http://127.0.0.1:11434/v1"));
         assert_eq!(default_base_url("lmstudio"), Some("http://127.0.0.1:1234/v1"));
+        assert_eq!(
+            default_base_url(crate::local_llm::PROVIDER_ID),
+            Some(crate::local_llm::SENTINEL_BASE_URL)
+        );
         assert_eq!(default_base_url("unknown-provider"), None);
         assert!(provider_is_keyless("ollama"));
+        assert!(provider_is_keyless(crate::local_llm::PROVIDER_ID));
         assert!(!provider_is_keyless("openrouter"));
     }
 
@@ -1697,53 +1736,184 @@ mod tests {
     }
 
     #[test]
-    fn google_scopes_request_full_generative_language_access() {
-        assert_eq!(
-            GOOGLE_SCOPES,
-            "openid email profile https://www.googleapis.com/auth/generative-language"
-        );
-        assert!(!GOOGLE_SCOPES.contains(".retriever"));
-        assert!(GOOGLE_SCOPES.contains("https://www.googleapis.com/auth/generative-language"));
-    }
-
-    #[test]
-    fn google_client_resolution_prefers_runtime_then_compile_time() {
-        assert_eq!(
-            resolve_google_client_id(Some(" runtime-id ".into()), Some("build-id")).as_deref(),
-            Some("runtime-id")
-        );
-        assert_eq!(
-            resolve_google_client_id(Some("   ".into()), Some(" build-id ")).as_deref(),
-            Some("build-id")
-        );
-        assert_eq!(
-            resolve_google_client_id(None, Some("build-id")).as_deref(),
-            Some("build-id")
-        );
-        assert_eq!(resolve_google_client_id(None, None), None);
-        assert_eq!(resolve_google_client_id(Some(String::new()), Some("  ")), None);
-    }
-
-    #[test]
     fn auth_capabilities_matches_contract_shape() {
         let capabilities = auth_capabilities().unwrap();
         assert!(capabilities.openrouter_oauth_available);
-        assert_eq!(
-            capabilities.google_oauth_available,
-            google_client_id().is_some()
-        );
+        assert!(!capabilities.google_oauth_available);
         assert_eq!(
             capabilities.google_ai_studio_url,
             "https://aistudio.google.com/apikey"
         );
         let value = serde_json::to_value(&capabilities).unwrap();
         assert_eq!(value["openrouterOauthAvailable"], true);
-        assert_eq!(
-            value["googleOauthAvailable"],
-            google_client_id().is_some()
-        );
+        assert_eq!(value["googleOauthAvailable"], false);
         assert_eq!(value["googleAiStudioUrl"], "https://aistudio.google.com/apikey");
         assert!(value.get("openrouterOauthAvailable").is_some());
+    }
+
+    #[test]
+    fn r2_w1_m1_google_oauth_is_deprecated_with_api_key_guidance() {
+        let capabilities = auth_capabilities().unwrap();
+        assert!(!capabilities.google_oauth_available);
+        let message = google_oauth_removed_message();
+        assert!(message.starts_with("INVALID_PROVIDER:"));
+        assert!(message.contains("Google OAuth"));
+        assert!(message.contains("aistudio.google.com/apikey"));
+        assert!(message.contains("Gemini API key"));
+    }
+
+    #[test]
+    fn r2_w1_m1_openrouter_curated_catalog_leads_with_verified_free_models() {
+        let curated = curated_models("openrouter");
+        let expected_free = [
+            ("openrouter/free", "Auto Free Router (Recommended)", true, true),
+            (
+                "nvidia/nemotron-3.5-super-vl:free",
+                "NVIDIA Nemotron 3.5 Super VL (Free)",
+                true,
+                true,
+            ),
+            (
+                "nvidia/nemotron-3.5-lightning:free",
+                "NVIDIA Nemotron 3.5 Lightning (Free)",
+                false,
+                true,
+            ),
+            (
+                "nvidia/nemotron-3-ultra-550b-a55b:free",
+                "NVIDIA Nemotron 3 Ultra 550B (Free)",
+                false,
+                true,
+            ),
+            (
+                "google/gemma-4-31b-it:free",
+                "Google Gemma 4 31B (Free)",
+                true,
+                true,
+            ),
+            (
+                "google/gemma-4-26b-a4b-it:free",
+                "Google Gemma 4 26B A4B (Free)",
+                true,
+                true,
+            ),
+            ("z-ai/glm-5.3:free", "Z.ai GLM 5.3 (Free)", false, true),
+            ("~z-ai/glm-latest:free", "Z.ai GLM Latest (Free)", false, true),
+        ];
+        let expected_paid = [
+            "openai/gpt-5.4",
+            "anthropic/claude-sonnet-4-5",
+            "google/gemini-2.5-flash",
+            "deepseek/deepseek-chat",
+        ];
+        assert_eq!(curated.len(), expected_free.len() + expected_paid.len());
+        for (index, (id, label, vision, tools)) in expected_free.iter().enumerate() {
+            let model = &curated[index];
+            assert_eq!(model.id, *id);
+            assert_eq!(model.label, *label);
+            assert_eq!(model.supports_vision, *vision, "{id} vision");
+            assert_eq!(model.supports_tools, *tools, "{id} tools");
+        }
+        let paid_ids: Vec<&str> = curated[expected_free.len()..]
+            .iter()
+            .map(|model| model.id.as_str())
+            .collect();
+        assert_eq!(paid_ids, expected_paid);
+    }
+
+    #[test]
+    fn r2_w1_m1_openrouter_models_sort_free_ahead_of_paid_after_live_merge() {
+        let curated = curated_models("openrouter");
+        let live = vec![
+            ModelInfo {
+                id: "openai/gpt-5.4".into(),
+                label: "Live GPT".into(),
+                supports_vision: true,
+                supports_tools: true,
+            },
+            ModelInfo {
+                id: "anthropic/claude-sonnet-4-5".into(),
+                label: "Live Sonnet".into(),
+                supports_vision: true,
+                supports_tools: true,
+            },
+            ModelInfo {
+                id: "z-ai/glm-5.3:free".into(),
+                label: "Live GLM".into(),
+                supports_vision: false,
+                supports_tools: true,
+            },
+            ModelInfo {
+                id: "google/gemma-4-31b-it:free".into(),
+                label: "Live Gemma".into(),
+                supports_vision: true,
+                supports_tools: true,
+            },
+            ModelInfo {
+                id: "openrouter/free".into(),
+                label: "Live Router".into(),
+                supports_vision: true,
+                supports_tools: true,
+            },
+            ModelInfo {
+                id: "custom/paid-extra".into(),
+                label: "Paid Extra".into(),
+                supports_vision: false,
+                supports_tools: true,
+            },
+        ];
+        let merged = merge_models(live, curated.clone());
+        let ordered = order_openrouter_models(merged, &curated);
+        assert_eq!(ordered[0].id, "openrouter/free");
+        assert_eq!(ordered[0].label, "Live Router");
+        let curated_free_ids: Vec<&str> = curated
+            .iter()
+            .filter(|model| model.id == "openrouter/free" || model.id.ends_with(":free"))
+            .map(|model| model.id.as_str())
+            .collect();
+        let ordered_free_ids: Vec<&str> = ordered
+            .iter()
+            .filter(|model| model.id == "openrouter/free" || model.id.ends_with(":free"))
+            .map(|model| model.id.as_str())
+            .collect();
+        assert_eq!(ordered_free_ids, curated_free_ids);
+        let first_paid = ordered
+            .iter()
+            .position(|model| model.id == "custom/paid-extra")
+            .unwrap();
+        assert!(first_paid >= curated_free_ids.len());
+        for paid_id in ["custom/paid-extra", "google/gemini-2.5-flash", "deepseek/deepseek-chat"] {
+            let position = ordered.iter().position(|model| model.id == paid_id).unwrap();
+            assert!(position >= curated_free_ids.len(), "{paid_id} must trail free models");
+        }
+        // Live entries win over curated duplicates without duplicates.
+        assert_eq!(
+            ordered.iter().filter(|model| model.id == "openrouter/free").count(),
+            1
+        );
+    }
+
+    #[test]
+    fn r2_w1_m2_prism_local_catalog_and_health_url_helpers() {
+        let specs = local_provider_models(None);
+        assert_eq!(specs.len(), 3);
+        let ids: Vec<&str> = specs.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids, vec!["qwen3.5-4b", "qwen3.5-9b", "qwen3.5-35b-a3b"]);
+        assert_eq!(specs[1].label, "Qwen 3.5 9B (Local)");
+        assert!(specs.iter().all(|model| model.supports_tools));
+        assert_eq!(curated_models("prism-local"), specs);
+        assert_eq!(
+            local_health_url("http://127.0.0.1:11434/v1"),
+            "http://127.0.0.1:11434/health"
+        );
+        assert_eq!(
+            local_health_url("http://127.0.0.1:11434/v1/"),
+            "http://127.0.0.1:11434/health"
+        );
+        assert_eq!(
+            local_health_url("http://127.0.0.1:11434"),
+            "http://127.0.0.1:11434/health"
+        );
     }
 
     #[test]

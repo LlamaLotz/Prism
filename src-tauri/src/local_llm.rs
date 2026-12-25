@@ -35,6 +35,12 @@ pub const MMPROJ_FILE: &str = "mmproj-F16.gguf";
 pub const WEIGHTS_SIZE_BYTES: u64 = 2_740_937_888;
 #[allow(dead_code)]
 pub const MMPROJ_SIZE_BYTES: u64 = 672_423_616;
+/// First-class built-in provider ID for the app-managed local Qwen 3.5 models.
+pub const PROVIDER_ID: &str = "prism-local";
+/// Sentinel base URL callers may store or send instead of a live loopback
+/// endpoint. It is resolved through [`ensure_started_for_tier`] and never
+/// reaches an HTTP client.
+pub const SENTINEL_BASE_URL: &str = "local://prism-qwen";
 const MANIFEST_FILE: &str = "installed.json";
 const SELECTED_FILE: &str = "selected.json";
 const DOWNLOAD_USER_AGENT: &str = "Prism/1.0 (local-llm downloader)";
@@ -116,6 +122,42 @@ pub const TIERS: [TierSpec; 3] = [
 pub fn tier_by_id(id: &str) -> Option<&'static TierSpec> {
     let id = id.trim().to_ascii_lowercase();
     TIERS.iter().find(|tier| tier.id == id)
+}
+
+/// Matches a Qwen 3.5 tier from a tier ID (`qwen3.5-9b`), a GGUF model ID
+/// (`Qwen3.5-9B-Q4_K_M` or a prefix such as `Qwen3.5-9B-Q4_K_M.gguf`), or a
+/// provider-prefixed form (`prism-local:qwen3.5-9b`). Matching is
+/// case-insensitive so persisted provider configs resolve regardless of case.
+pub fn tier_for_model_or_id(value: &str) -> Option<&'static TierSpec> {
+    let raw = value.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    let prefixed = format!("{PROVIDER_ID}:");
+    let candidate = lower
+        .strip_prefix(&prefixed)
+        .unwrap_or(lower.as_str())
+        .trim();
+    if candidate.is_empty() {
+        return None;
+    }
+    if let Some(tier) = tier_by_id(candidate) {
+        return Some(tier);
+    }
+    TIERS.iter().find(|tier| {
+        let model_id = tier.model_id.to_ascii_lowercase();
+        candidate == model_id || candidate.starts_with(&model_id)
+    })
+}
+
+/// True when `base_url` holds the managed sentinel rather than a live HTTP
+/// endpoint.
+pub fn is_sentinel_base_url(base_url: &str) -> bool {
+    base_url
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with(SENTINEL_BASE_URL)
 }
 
 /// RAM-tier recommendation: `<= 12 GB` → 4B, `13..=23 GB` → 9B, `>= 24 GB` → 35B-A3B.
@@ -467,6 +509,60 @@ fn persist_selected_tier(app: &tauri::AppHandle, tier: &TierSpec) {
     if let Ok(root) = cache_root_for_app(app) {
         let _ = write_selected_tier_at(&root, tier.id);
     }
+}
+
+/// True when the tier's weights are present and verified on disk.
+pub fn tier_is_installed(app: &tauri::AppHandle, tier: &TierSpec) -> bool {
+    tier_dir_for_app(app, tier)
+        .map(|dir| inspect_install(&dir, tier).installed)
+        .unwrap_or(false)
+}
+
+/// The selected tier when installed, otherwise the first installed tier,
+/// falling back to the selected/recommended tier when nothing is downloaded.
+fn selected_or_installed_tier(app: &tauri::AppHandle) -> &'static TierSpec {
+    let selected = selected_tier_for_app(app);
+    if tier_is_installed(app, selected) {
+        return selected;
+    }
+    for candidate in &TIERS {
+        if tier_is_installed(app, candidate) {
+            return candidate;
+        }
+    }
+    selected
+}
+
+/// Every downloaded Qwen 3.5 tier as a provider model entry for the built-in
+/// `prism-local` provider.
+pub fn installed_tier_models(app: &tauri::AppHandle) -> Vec<crate::auth::ModelInfo> {
+    TIERS
+        .iter()
+        .filter_map(|tier| {
+            let dir = tier_dir_for_app(app, tier).ok()?;
+            let install = inspect_install(&dir, tier);
+            install.installed.then(|| crate::auth::ModelInfo {
+                id: tier.id.to_string(),
+                label: format!("{} (Local)", tier.label),
+                supports_vision: install.mmproj_installed,
+                supports_tools: true,
+            })
+        })
+        .collect()
+}
+
+/// Tier catalog fallback used when no app handle is available (for example
+/// unit tests of the provider catalog helpers).
+pub fn tier_spec_models() -> Vec<crate::auth::ModelInfo> {
+    TIERS
+        .iter()
+        .map(|tier| crate::auth::ModelInfo {
+            id: tier.id.to_string(),
+            label: format!("{} (Local)", tier.label),
+            supports_vision: false,
+            supports_tools: true,
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1704,6 +1800,108 @@ fn healthy_running(guard: &mut LlmState) -> Option<(String, String)> {
     None
 }
 
+/// Starts the managed `llama-server` for a verified tier. Callers must have
+/// already checked that the tier is installed and resolved its cache dir.
+async fn start_tier_server(
+    app: &tauri::AppHandle,
+    tier: &'static TierSpec,
+    dir: &Path,
+) -> Result<LocalLlmStartResponse, String> {
+    let binary = find_llama_server(app).ok_or_else(|| {
+        "START_FAILED: llama-server runtime not installed. Run local_llm_download to fetch it."
+            .to_string()
+    })?;
+    if STARTING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("START_FAILED: The local model is already starting.".into());
+    }
+    struct StartingGuard;
+    impl Drop for StartingGuard {
+        fn drop(&mut self) {
+            STARTING.store(false, Ordering::SeqCst);
+        }
+    }
+    let _starting = StartingGuard;
+
+    let port = {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| format!("PORT_UNAVAILABLE: {e}"))?;
+        listener
+            .local_addr()
+            .map_err(|e| format!("PORT_UNAVAILABLE: {e}"))?
+            .port()
+    };
+    // Primary attempt lets llama.cpp offload layers to the GPU; a failed or
+    // timed-out attempt transparently retries on CPU.
+    let mut last_error = String::new();
+    let mut ready: Option<(Child, String)> = None;
+    for (attempt, gpu) in [("gpu", true), ("cpu", false)] {
+        let (mut child, endpoint) = match spawn_llama_server(&binary, dir, tier, port, gpu) {
+            Ok(spawned) => spawned,
+            Err(error) => {
+                last_error = error;
+                if gpu {
+                    continue;
+                }
+                break;
+            }
+        };
+        match wait_for_server(&mut child, &endpoint, Duration::from_secs(75)).await {
+            Ok(()) => {
+                ready = Some((child, endpoint));
+                break;
+            }
+            Err(reason) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let details = log_tail(dir, attempt);
+                last_error = if details.is_empty() {
+                    format!("START_FAILED: {reason}")
+                } else {
+                    format!("START_FAILED: {reason} ({details})")
+                };
+            }
+        }
+    }
+    let Some((child, endpoint)) = ready else {
+        if let Ok(mut guard) = state().lock() {
+            guard.last_error = Some(last_error.clone());
+        }
+        return Err(if last_error.is_empty() {
+            "START_FAILED: The local model server did not start.".into()
+        } else {
+            last_error
+        });
+    };
+    persist_selected_tier(app, tier);
+    {
+        let mut guard = state()
+            .lock()
+            .map_err(|_| "START_FAILED: local model state unavailable")?;
+        if let Some((endpoint, model_id)) = healthy_running(&mut guard) {
+            let mut child = child;
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(LocalLlmStartResponse {
+                endpoint_url: endpoint,
+                model_id,
+            });
+        }
+        guard.server = Some(ServerState {
+            child,
+            endpoint_url: endpoint.clone(),
+            model_id: tier.model_id.to_string(),
+        });
+        guard.last_error = None;
+    }
+    Ok(LocalLlmStartResponse {
+        endpoint_url: endpoint,
+        model_id: tier.model_id.to_string(),
+    })
+}
+
 #[tauri::command]
 pub async fn local_llm_start(
     app: tauri::AppHandle,
@@ -1749,99 +1947,82 @@ pub async fn local_llm_start(
             tier.label
         ));
     }
-    let binary = find_llama_server(&app).ok_or_else(|| {
-        "START_FAILED: llama-server runtime not installed. Run local_llm_download to fetch it."
-            .to_string()
-    })?;
-    if STARTING
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return Err("START_FAILED: The local model is already starting.".into());
-    }
-    struct StartingGuard;
-    impl Drop for StartingGuard {
-        fn drop(&mut self) {
-            STARTING.store(false, Ordering::SeqCst);
-        }
-    }
-    let _starting = StartingGuard;
+    start_tier_server(&app, tier, &dir).await
+}
 
-    let port = {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .map_err(|e| format!("PORT_UNAVAILABLE: {e}"))?;
-        listener
-            .local_addr()
-            .map_err(|e| format!("PORT_UNAVAILABLE: {e}"))?
-            .port()
+/// Resolves, verifies, and (re)starts the managed `llama-server` for a Qwen
+/// 3.5 tier, returning `(endpoint_url, model_id)` ready for OpenAI-compatible
+/// requests. A blank `tier_or_model` uses the selected or installed tier.
+/// Reuses a healthy server already serving the requested tier without restart.
+pub async fn ensure_started_for_tier(
+    app: &tauri::AppHandle,
+    tier_or_model: Option<&str>,
+) -> Result<(String, String), String> {
+    let requested = tier_or_model
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let tier = match requested {
+        Some(value) => tier_for_model_or_id(value)
+            .ok_or_else(|| format!("INVALID_INPUT: Unknown local model tier: {value}"))?,
+        None => selected_or_installed_tier(app),
     };
-    // Primary attempt lets llama.cpp offload layers to the GPU; a failed or
-    // timed-out attempt transparently retries on CPU.
-    let mut last_error = String::new();
-    let mut ready: Option<(Child, String)> = None;
-    for (attempt, gpu) in [("gpu", true), ("cpu", false)] {
-        let (mut child, endpoint) = match spawn_llama_server(&binary, &dir, tier, port, gpu) {
-            Ok(spawned) => spawned,
-            Err(error) => {
-                last_error = error;
-                if gpu {
-                    continue;
+    let dir = tier_dir_for_app(app, tier)?;
+    let install = inspect_install(&dir, tier);
+    if !install.installed {
+        if dir.join(tier.weights_file).exists() {
+            return Err(
+                "MODEL_INVALID: Local model files failed verification; delete and download again."
+                    .into(),
+            );
+        }
+        return Err(format!(
+            "MODEL_MISSING: Qwen 3.5 tier '{}' is not downloaded yet. Download it in Settings → AI assistant.",
+            tier.id
+        ));
+    }
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let mut attempts = 0usize;
+    loop {
+        {
+            let mut guard = state()
+                .lock()
+                .map_err(|_| "START_FAILED: local model state unavailable")?;
+            if let Some((endpoint, model_id)) = healthy_running(&mut guard) {
+                if model_id == tier.model_id {
+                    return Ok((endpoint, model_id));
                 }
-                break;
             }
-        };
-        match wait_for_server(&mut child, &endpoint, Duration::from_secs(75)).await {
-            Ok(()) => {
-                ready = Some((child, endpoint));
-                break;
+        }
+        if STARTING.load(Ordering::SeqCst) {
+            if Instant::now() >= deadline {
+                return Err(
+                    "START_FAILED: Timed out waiting for the local model to start.".into(),
+                );
             }
-            Err(reason) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let details = log_tail(&dir, attempt);
-                last_error = if details.is_empty() {
-                    format!("START_FAILED: {reason}")
-                } else {
-                    format!("START_FAILED: {reason} ({details})")
-                };
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            continue;
+        }
+        attempts += 1;
+        if attempts > 3 {
+            return Err("START_FAILED: The requested local model could not be started.".into());
+        }
+        // Switching tiers: stop the server currently serving a different tier.
+        if let Err(error) = stop_server_internal() {
+            return Err(format!("START_FAILED: {error}"));
+        }
+        match start_tier_server(app, tier, &dir).await {
+            Ok(response) if response.model_id == tier.model_id => {
+                return Ok((response.endpoint_url, response.model_id));
             }
+            Ok(_) => {
+                // Another tier won a concurrent start race; stop it and retry.
+                let _ = stop_server_internal();
+                continue;
+            }
+            Err(error) if error.contains("already starting") => continue,
+            Err(error) => return Err(error),
         }
     }
-    let Some((child, endpoint)) = ready else {
-        if let Ok(mut guard) = state().lock() {
-            guard.last_error = Some(last_error.clone());
-        }
-        return Err(if last_error.is_empty() {
-            "START_FAILED: The local model server did not start.".into()
-        } else {
-            last_error
-        });
-    };
-    persist_selected_tier(&app, tier);
-    {
-        let mut guard = state()
-            .lock()
-            .map_err(|_| "START_FAILED: local model state unavailable")?;
-        if let Some((endpoint, model_id)) = healthy_running(&mut guard) {
-            let mut child = child;
-            let _ = child.kill();
-            let _ = child.wait();
-            return Ok(LocalLlmStartResponse {
-                endpoint_url: endpoint,
-                model_id,
-            });
-        }
-        guard.server = Some(ServerState {
-            child,
-            endpoint_url: endpoint.clone(),
-            model_id: tier.model_id.to_string(),
-        });
-        guard.last_error = None;
-    }
-    Ok(LocalLlmStartResponse {
-        endpoint_url: endpoint,
-        model_id: tier.model_id.to_string(),
-    })
 }
 
 fn stop_server_internal() -> Result<(), String> {
@@ -2241,5 +2422,58 @@ mod tests {
         assert!(!extracted.iter().any(|name| name == "llama-cli.exe"));
         assert!(is_nonempty_file(&bin_dir.join("llama-server.exe")));
         assert!(is_nonempty_file(&bin_dir.join("ggml-base.dll")));
+    }
+
+    #[test]
+    fn r2_w1_m2_tier_for_model_or_id_matches_tier_model_and_prefixed_forms() {
+        for tier in &TIERS {
+            assert_eq!(tier_for_model_or_id(tier.id).map(|t| t.id), Some(tier.id));
+            assert_eq!(
+                tier_for_model_or_id(&tier.id.to_ascii_uppercase()).map(|t| t.id),
+                Some(tier.id)
+            );
+            assert_eq!(
+                tier_for_model_or_id(tier.model_id).map(|t| t.id),
+                Some(tier.id)
+            );
+            assert_eq!(
+                tier_for_model_or_id(&tier.model_id.to_ascii_lowercase()).map(|t| t.id),
+                Some(tier.id)
+            );
+            assert_eq!(
+                tier_for_model_or_id(&format!("{PROVIDER_ID}:{}", tier.id)).map(|t| t.id),
+                Some(tier.id)
+            );
+        }
+        assert_eq!(
+            tier_for_model_or_id("Qwen3.5-9B-Q4_K_M.gguf").map(|t| t.id),
+            Some("qwen3.5-9b")
+        );
+        assert_eq!(
+            tier_for_model_or_id("prism-local:Qwen3.5-35B-A3B-Q4_K_M").map(|t| t.id),
+            Some("qwen3.5-35b-a3b")
+        );
+        assert!(tier_for_model_or_id("").is_none());
+        assert!(tier_for_model_or_id("   ").is_none());
+        assert!(tier_for_model_or_id("prism-local:").is_none());
+        assert!(tier_for_model_or_id("qwen3.5:9b").is_none());
+        assert!(tier_for_model_or_id("openai/gpt-4o-mini").is_none());
+    }
+
+    #[test]
+    fn r2_w1_m2_provider_constants_and_tier_spec_models() {
+        assert_eq!(PROVIDER_ID, "prism-local");
+        assert_eq!(SENTINEL_BASE_URL, "local://prism-qwen");
+        assert!(is_sentinel_base_url("local://prism-qwen"));
+        assert!(is_sentinel_base_url(" LOCAL://PRISM-QWEN "));
+        assert!(!is_sentinel_base_url("http://127.0.0.1:11434/v1"));
+        let specs = tier_spec_models();
+        assert_eq!(specs.len(), TIERS.len());
+        for (spec, tier) in specs.iter().zip(TIERS.iter()) {
+            assert_eq!(spec.id, tier.id);
+            assert_eq!(spec.label, format!("{} (Local)", tier.label));
+            assert!(spec.supports_tools);
+            assert!(!spec.supports_vision);
+        }
     }
 }
