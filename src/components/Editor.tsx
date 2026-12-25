@@ -20,7 +20,9 @@ import { AIEnhancements } from './AIEnhancements';
 import { useDocumentImports } from './DocumentImports';
 import type { WorkspacePaneControls } from './NoteGraphWorkspace';
 import React, { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback } from 'react';
-import { Eye, Edit2, FileText, Calendar, Link2, ChevronUp, ChevronDown, X, Search, Anchor, Wand2, Info, Copy, Check, Scissors, History as HistoryIcon, RotateCcw, Sparkles, Paperclip } from './icons';
+import { Eye, Edit2, Edit3, FileText, Calendar, Link2, ChevronUp, ChevronDown, X, Search, Anchor, Wand2, Info, Copy, Check, Scissors, History as HistoryIcon, RotateCcw, Sparkles, Paperclip, ClipboardPaste, Hash, ScanSearch } from './icons';
+import { useContextMenu, type ContextMenuEntry, type ContextMenuResolution } from '../services/contextMenuBus';
+import { copyText } from '../utils/clipboard';
 import { NoteFile, WikiLink, ReconstructedVersion, AppSettings } from '../types';
 import { segmentContent, extractWikiLinks, findBlockLine, findLinkAtOffset } from '../utils/markdownParser';
 import { formatNote } from '../utils/formatter';
@@ -1363,7 +1365,10 @@ export const Editor: React.FC<EditorProps> = ({
     if (scrollRequest.line && scrollRequest.line <= lineCount) {
       lineNo = scrollRequest.line;
     } else if (scrollRequest.blockId) {
-      const idx = findBlockLine(doc, scrollRequest.blockId);
+      const requested = scrollRequest.blockId;
+      const idx =
+        findBlockLine(doc, requested) ??
+        (requested.startsWith('^') ? null : findBlockLine(doc, `^${requested}`));
       if (idx !== null) lineNo = idx + 1;
     }
     // Content not loaded yet: wait for the lazy load to arrive (the `content`
@@ -3003,6 +3008,12 @@ const sidecarPath = (notePath: string): string => {
     isOpen: () => editorBridgeRef.current.isHistoryOpen?.() ?? false,
   }), []);
 
+  // Panel-specific editor context menu (source vs read mode). The resolver is
+  // assigned after the mode-aware helpers exist; the hook itself must stay
+  // above the conditional return.
+  const editorMenuResolverRef = useRef<(target: Element | null) => ContextMenuResolution>(() => 'suppress');
+  useContextMenu('editor', (_event, target) => editorMenuResolverRef.current(target));
+
   // All React hooks are declared above this point: `note` may be null for the
   // rest of the render, but no hook is allowed after a conditional return.
   if (!note) {
@@ -3282,6 +3293,206 @@ const sidecarPath = (notePath: string): string => {
     aiReturnFocusRef.current = toolsRef.current?.querySelector<HTMLElement>('button') ?? null;
     setAiMenuAction({ type, nonce: Date.now() });
     setAiToolsOpen(true);
+  };
+
+  editorMenuResolverRef.current = (target) => {
+    const inCodeMirror = !!target?.closest?.('.cm-editor');
+    const formField = target?.closest?.('input, textarea, select') as HTMLElement | null;
+    if (formField && !inCodeMirror) return 'native';
+    const view = viewRef.current;
+    const insertAtCursor = (text: string, selectAnchor?: number, selectHead?: number) => {
+      if (!view) return;
+      const selection = view.state.selection.main;
+      const from = selection.from;
+      const to = selection.to;
+      const anchor = from + (selectAnchor ?? text.length);
+      const head = from + (selectHead ?? selectAnchor ?? text.length);
+      view.dispatch({
+        changes: { from, to, insert: text },
+        selection: { anchor, head },
+        userEvent: 'input',
+      });
+      view.focus();
+    };
+    const copy = (text: string) => { void copyText(text); };
+    const selectionText = mode === 'edit'
+      ? (view && view.state.selection.main.to > view.state.selection.main.from
+          ? view.state.sliceDoc(view.state.selection.main.from, view.state.selection.main.to)
+          : '')
+      : (typeof window !== 'undefined' ? window.getSelection()?.toString() ?? '' : '');
+    const hasSelection = selectionText.length > 0;
+    const copyWikiLink = () => copy(`[[${note.title}]]`);
+    if (mode === 'edit') {
+      const items: ContextMenuEntry[] = [];
+      if (hasSelection) {
+        items.push(
+          {
+            kind: 'item',
+            id: 'cut',
+            label: 'Cut',
+            icon: Scissors,
+            shortcut: 'Ctrl+X',
+            onSelect: () => {
+              copy(selectionText);
+              insertAtCursor('');
+            },
+          },
+          {
+            kind: 'item',
+            id: 'copy',
+            label: 'Copy',
+            icon: Copy,
+            shortcut: 'Ctrl+C',
+            onSelect: () => copy(selectionText),
+          },
+        );
+      }
+      items.push(
+        {
+          kind: 'item',
+          id: 'paste',
+          label: 'Paste',
+          icon: ClipboardPaste,
+          shortcut: 'Ctrl+V',
+          onSelect: () => {
+            void navigator.clipboard?.readText?.().then((text) => {
+              if (text) insertAtCursor(text);
+            }).catch(() => {});
+          },
+        },
+        { kind: 'separator', id: 'sep-clip' },
+        {
+          kind: 'item',
+          id: 'insert-wikilink',
+          label: 'Insert [[Wikilink]]',
+          icon: Link2,
+          onSelect: () => {
+            if (hasSelection) insertAtCursor(`[[${selectionText}]]`);
+            else insertAtCursor('[[]]', 2, 2);
+          },
+        },
+        {
+          kind: 'item',
+          id: 'insert-topic',
+          label: 'Insert @topic',
+          icon: Hash,
+          onSelect: () => insertAtCursor('@'),
+        },
+        {
+          kind: 'item',
+          id: 'copy-block-link',
+          label: 'Copy Block Link',
+          icon: Anchor,
+          onSelect: () => {
+            const line = view ? view.state.doc.lineAt(view.state.selection.main.head).text : '';
+            const anchor = line.match(/\s\^([\w-]+)\s*$/);
+            copy(anchor ? `[[${note.title}#^${anchor[1]}]]` : `[[${note.title}]]`);
+          },
+        },
+        { kind: 'separator', id: 'sep-format' },
+        {
+          kind: 'item',
+          id: 'format-preview',
+          label: 'Safe Format Preview',
+          icon: Wand2,
+          onSelect: openFormatPreview,
+        },
+        {
+          kind: 'item',
+          id: 'split-preview',
+          label: 'Split Note Preview',
+          icon: Scissors,
+          onSelect: openSplitPreview,
+        },
+        {
+          kind: 'item',
+          id: 'ai-link-suggest',
+          label: 'AI Link Suggest',
+          icon: Sparkles,
+          onSelect: () => { void openAiAction('LINK_SUGGEST'); },
+        },
+        {
+          kind: 'item',
+          id: 'ai-scan',
+          label: 'AI Scan',
+          icon: ScanSearch,
+          onSelect: () => { void openAiAction('AI_SCAN'); },
+        },
+        { kind: 'separator', id: 'sep-view' },
+        {
+          kind: 'item',
+          id: 'switch-read',
+          label: 'Switch to Read View',
+          icon: Eye,
+          onSelect: () => changeMode('preview'),
+        },
+        {
+          kind: 'item',
+          id: 'version-history',
+          label: 'Version History',
+          icon: HistoryIcon,
+          onSelect: openHistory,
+        },
+      );
+      return { items, ariaLabel: 'Editor actions' };
+    }
+
+    const items: ContextMenuEntry[] = [];
+    if (hasSelection) {
+      items.push({
+        kind: 'item',
+        id: 'copy-selection',
+        label: 'Copy Selection',
+        icon: Copy,
+        onSelect: () => copy(selectionText),
+      });
+    }
+    items.push(
+      {
+        kind: 'item',
+        id: 'copy-markdown',
+        label: 'Copy Note Markdown',
+        icon: FileText,
+        onSelect: () => copy(content),
+      },
+      {
+        kind: 'item',
+        id: 'copy-wikilink',
+        label: 'Copy [[Wikilink]]',
+        icon: Link2,
+        onSelect: copyWikiLink,
+      },
+      { kind: 'separator', id: 'sep-view' },
+      {
+        kind: 'item',
+        id: 'switch-source',
+        label: 'Switch to Source View',
+        icon: Edit3,
+        onSelect: () => changeMode('edit'),
+      },
+      {
+        kind: 'item',
+        id: 'format-preview',
+        label: 'Safe Format Preview',
+        icon: Wand2,
+        onSelect: openFormatPreview,
+      },
+      {
+        kind: 'item',
+        id: 'split-preview',
+        label: 'Split Note Preview',
+        icon: Scissors,
+        onSelect: openSplitPreview,
+      },
+      {
+        kind: 'item',
+        id: 'version-history',
+        label: 'Version History',
+        icon: HistoryIcon,
+        onSelect: openHistory,
+      },
+    );
+    return { items, ariaLabel: 'Editor actions' };
   };
 
   const editorTools: EditorToolAction[] = [

@@ -225,9 +225,9 @@ test.describe('full application composition', () => {
     test.setTimeout(90000);
     const errors = await boot(page, '?view=editor', page.locator('[data-folder-path="Research"]'));
 
-    // "Create note here" writes the note inside the clicked folder.
+    // "New Note Here" writes the note inside the clicked folder.
     await page.locator('[data-folder-path="Research"]').click({ button: 'right' });
-    await page.getByRole('menuitem', { name: 'Create note here', exact: true }).click();
+    await page.getByRole('menuitem', { name: 'New Note Here', exact: true }).click();
     await page.getByRole('dialog').getByRole('textbox').fill('Field notes 2');
     await page.getByRole('dialog').getByRole('button', { name: 'OK', exact: true }).click();
     await expect.poll(() => page.evaluate(() =>
@@ -235,24 +235,26 @@ test.describe('full application composition', () => {
 
     // Moving into a folder that already holds that note is rejected and the dialog stays open.
     await page.locator('[data-note-path$="Drafts/Field notes.md"]').click({ button: 'right' });
-    await page.getByRole('menuitem', { name: 'Move to folder…', exact: true }).click();
+    await page.getByRole('menuitem', { name: 'Move to Folder…', exact: true }).click();
     const move = page.getByRole('dialog', { name: 'Move note to folder' });
-    const folders = move.getByLabel('Vault folder', { exact: true });
-    await folders.getByRole('option', { name: 'Research', exact: true }).click();
+    const folderCombo = move.getByRole('combobox', { name: 'Vault folder', exact: true });
+    await folderCombo.click();
+    const folderSearch = page.getByLabel('Search vault folder', { exact: true });
+    await expect(folderSearch).toBeFocused();
+    await page.getByRole('option', { name: 'Research', exact: true }).click();
+    await expect(folderCombo).toContainText('Research');
     await move.getByRole('button', { name: 'Move note', exact: true }).click();
     await expect(move.getByRole('alert')).toContainText('already exists in that folder');
     await expect(move).toBeVisible();
 
     // Keyboard navigation starts from the current selection and wraps to the root.
-    const search = move.getByLabel('Search vault folder', { exact: true });
-    await search.focus();
-    await search.press('ArrowDown');
-    await search.press('Enter');
-    await expect(folders.getByRole('option', { name: 'Vault root', exact: true })).toHaveAttribute('aria-selected', 'true');
-    await expect(folders.getByRole('option', { name: 'Research', exact: true })).toHaveAttribute('aria-selected', 'false');
+    await folderCombo.click();
+    await expect(folderSearch).toBeFocused();
+    await folderSearch.press('ArrowDown');
+    await folderSearch.press('Enter');
+    await expect(folderCombo).toContainText('Vault root');
 
     // Moving to the vault root succeeds.
-    await folders.getByRole('option', { name: 'Vault root', exact: true }).click();
     await move.getByRole('button', { name: 'Move note', exact: true }).click();
     await expect.poll(() => page.evaluate(() =>
       (window as any).fixtureCalls.find((c: any) => c.command === 'rename_file')?.args.newPath)).toBe('/vault/Field notes.md');

@@ -30,6 +30,10 @@ export const BatchImportReview: React.FC<BatchImportReviewProps> = ({
   onPublished,
 }) => {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const actionsRef = useRef<HTMLDivElement | null>(null);
+  const commitRef = useRef<() => Promise<void>>(async () => {});
+  const canCommitRef = useRef(false);
   const gloss = useGlisseTheme().active;
   const [phase, setPhase] = useState<BatchPhase>('idle');
   const [progress, setProgress] = useState<DocumentImportProgress | null>(null);
@@ -46,16 +50,42 @@ export const BatchImportReview: React.FC<BatchImportReviewProps> = ({
     setImported([]);
     const dialog = dialogRef.current;
     if (dialog && !dialog.open) dialog.showModal();
+    if (dialog?.open) dialog.focus();
+    else bodyRef.current?.focus();
     return () => {
       if (dialog?.isConnected && dialog.open) dialog.close();
     };
   }, [batch]);
 
+  // Enter commits when the review surface has focus (outside inputs and
+  // secondary controls); Ctrl/Cmd+Enter commits from anywhere in the modal.
   useEffect(() => {
-    if (!batch || !gloss) return undefined;
-    const timer = window.setTimeout(() => document.getElementById('batch-review-cancel')?.focus(), 40);
-    return () => window.clearTimeout(timer);
-  }, [batch, gloss]);
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Enter') return;
+      if (event.defaultPrevented || !canCommitRef.current) return;
+      const target = event.target as HTMLElement | null;
+      const surface = bodyRef.current?.closest('dialog, [role="dialog"][aria-modal="true"]') ?? null;
+      const mine =
+        target === surface ||
+        target === bodyRef.current ||
+        !!bodyRef.current?.contains(target) ||
+        !!actionsRef.current?.contains(target);
+      if (!mine) return;
+      const mod = event.ctrlKey || event.metaKey;
+      const editable = target?.closest?.('input, textarea, select, [contenteditable="true"], [contenteditable=""]');
+      const secondary = target?.closest?.('button, a, summary');
+      if (mod) {
+        event.preventDefault();
+        void commitRef.current();
+        return;
+      }
+      if (editable || secondary) return;
+      event.preventDefault();
+      void commitRef.current();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
 
   useEffect(() => {
     if (!batch || phase !== 'committing') return;
@@ -66,14 +96,22 @@ export const BatchImportReview: React.FC<BatchImportReviewProps> = ({
     return () => { unlisten?.(); };
   }, [batch, phase]);
 
-  if (!batch) return null;
+  if (!batch) {
+    canCommitRef.current = false;
+    commitRef.current = async () => {};
+    return null;
+  }
 
   const committing = phase === 'committing';
   const committed = phase === 'committed';
   const ready = batch.imports.filter((item) => !imported.includes(item.id)).length;
   const canCommitAll = !committing && ready > 0;
+  const metaLine = `${ready} ${ready === 1 ? 'note' : 'notes'} ready` +
+    (batch.skipped.length ? ` · ${batch.skipped.length} skipped` : '') +
+    (batch.failures.length ? ` · ${batch.failures.length} failed` : '');
 
   const commitAll = async () => {
+    if (committing) return;
     const readyCount = ready;
     setPhase('committing');
     setProgress(null);
@@ -99,17 +137,12 @@ export const BatchImportReview: React.FC<BatchImportReviewProps> = ({
       setPhase('error');
     }
   };
+  commitRef.current = commitAll;
+  canCommitRef.current = canCommitAll;
 
-  const body = <>
-      <p id="batch-review-description">
-        {batch.batchLabel} · {batch.imports.length} {batch.imports.length === 1 ? 'import' : 'imports'}
-        {batch.failures.length ? ` · ${batch.failures.length} failed` : ''}
-        {batch.skipped.length ? ` · ${batch.skipped.length} skipped` : ''}
-      </p>
-      <p>
-        Each file is its own note. Review individually or commit every clean import at once.
-        Conflicts must be resolved in the individual review.
-      </p>
+  const body = (
+    <div ref={bodyRef} tabIndex={-1} data-review-surface className="document-import-review-body batch-import-review-body">
+      <p id="batch-review-description" className="import-review-meta">{metaLine}</p>
 
       {committing && (
         <p role="status" aria-live="polite" className="runtime-local">
@@ -121,7 +154,7 @@ export const BatchImportReview: React.FC<BatchImportReviewProps> = ({
       {error && <p className="runtime-error" role="alert">{error}</p>}
 
       {batch.failures.length > 0 && (
-        <details open>
+        <details className="batch-import-details" open>
           <summary>Files that could not be prepared ({batch.failures.length})</summary>
           <ul>
             {batch.failures.map((failure) => (
@@ -134,7 +167,7 @@ export const BatchImportReview: React.FC<BatchImportReviewProps> = ({
       )}
 
       {batch.skipped.length > 0 && (
-        <details>
+        <details className="batch-import-details">
           <summary>Skipped files ({batch.skipped.length})</summary>
           <ul>
             {batch.skipped.map((failure) => (
@@ -153,9 +186,9 @@ export const BatchImportReview: React.FC<BatchImportReviewProps> = ({
             <article className="runtime-job" key={item.id}>
               <div className="batch-import-row">
                 {item.source.includes('/') || item.source.includes('\\') ? (
-                  <FolderOpen className="w-4 h-4 text-brand-400 shrink-0" />
+                  <FolderOpen className="w-4 h-4 batch-import-icon shrink-0" aria-hidden="true" />
                 ) : (
-                  <File className="w-4 h-4 text-slate-400 shrink-0" />
+                  <File className="w-4 h-4 batch-import-icon shrink-0" aria-hidden="true" />
                 )}
                 <div className="min-w-0 flex-1">
                   <strong>{item.title}</strong>
@@ -222,23 +255,20 @@ export const BatchImportReview: React.FC<BatchImportReviewProps> = ({
           )}
         </div>
       )}
+    </div>
+  );
 
-      {batch.failures.length > 0 && !result && (
-        <p className="batch-import-note">
-          <AlertTriangle className="w-4 h-4" />
-          Failed files do not block the rest of the batch. They remain listed here for retry.
-        </p>
-      )}
+  const actions = (
+    <div ref={actionsRef} className="runtime-actions document-dialog-actions document-import-review-footer">
+      {gloss
+        ? <PrismButton id="batch-review-cancel" disabled={committing} onClick={onClose}>Cancel</PrismButton>
+        : <button id="batch-review-cancel" className="runtime-button" disabled={committing} onClick={onClose}>Cancel</button>}
+      {gloss
+        ? <PrismButton variant="filled" disabled={!canCommitAll} onClick={() => void commitAll()}>{committing ? 'Committing…' : 'Confirm all'} <kbd aria-hidden="true" className="import-keycap">↵</kbd></PrismButton>
+        : <button className="runtime-button runtime-primary" disabled={!canCommitAll} onClick={() => void commitAll()}>{committing ? 'Committing…' : 'Confirm all'} <kbd aria-hidden="true" className="import-keycap">↵</kbd></button>}
+    </div>
+  );
 
-  </>;
-  const actions = <div className="runtime-actions document-dialog-actions">
-    {gloss
-      ? <PrismButton id="batch-review-cancel" disabled={committing} onClick={onClose}>Cancel</PrismButton>
-      : <button id="batch-review-cancel" data-autofocus className="runtime-button" disabled={committing} onClick={onClose}>Cancel</button>}
-    {gloss
-      ? <PrismButton variant="filled" disabled={!canCommitAll} onClick={() => void commitAll()}>{committing ? 'Committing…' : `Commit all ready · ${ready}`}</PrismButton>
-      : <button className="runtime-button runtime-primary" disabled={!canCommitAll} onClick={() => void commitAll()}>{committing ? 'Committing…' : `Commit all ready · ${ready}`}</button>}
-  </div>;
   if (gloss) {
     return <PrismModal
       open
@@ -254,6 +284,7 @@ export const BatchImportReview: React.FC<BatchImportReviewProps> = ({
   return (
     <dialog
       ref={dialogRef}
+      tabIndex={-1}
       className="runtime-dialog runtime-surface document-dialog batch-import-dialog document-import-review"
       aria-labelledby="batch-review-title"
       aria-describedby="batch-review-description"

@@ -12,6 +12,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { GraphNode, GraphLink, NoteFile } from '../../types';
 import type { GraphFocus } from '../../services/graphFocus';
+import { useContextMenu, type ContextMenuEntry } from '../../services/contextMenuBus';
 import { Network, Home, Orbit, X } from '../icons';
 import { mixHex, normalizeAccent } from '../../utils/accentColor';
 import { usePrefersReducedMotion } from '../../utils/usePrefersReducedMotion';
@@ -58,6 +59,8 @@ export interface GraphBrain3DProps {
   traceProjectorRef?: React.MutableRefObject<((id: string) => { x: number; y: number } | null) | null>;
   /** Brain render mode: living particle neurons or explicit note-node spheres. */
   brainDisplay?: BrainDisplay;
+  buildNodeContextMenu?: (node: GraphNode | null) => ContextMenuEntry[];
+  buildEmptyContextMenu?: (options: { onReset: () => void; autoRotate?: boolean; onToggleAutoRotate?: () => void }) => ContextMenuEntry[];
 }
 
 interface TooltipState {
@@ -352,6 +355,8 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
   traceGlow,
   traceProjectorRef,
   brainDisplay = 'living',
+  buildNodeContextMenu,
+  buildEmptyContextMenu,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -386,6 +391,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     fromTarget: THREE.Vector3;
   } | null>(null);
   const sizeRef = useRef({ width: 0, height: 0 });
+  const pickAtRef = useRef<((clientX: number, clientY: number) => number) | null>(null);
   const lastTooltipKeyRef = useRef('');
   const shaderTimeRef = useRef(0);
 
@@ -627,6 +633,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       }
       return best;
     };
+    pickAtRef.current = pickAt;
 
     const setHoveredIndex = (index: number) => {
       const prev = hoveredIndexRef.current;
@@ -807,6 +814,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       controlsRef.current = null;
       contentGroupRef.current = null;
       tractGroupRef.current = null;
+      pickAtRef.current = null;
       resetAnimRef.current = null;
       hoveredIndexRef.current = -1;
       renderer.dispose();
@@ -1310,6 +1318,28 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       fromTarget: controls.target.clone(),
     };
   }, []);
+
+  useContextMenu('graph', (event, target) => {
+    if (!target) return null;
+    if (!target.closest?.('.graph-canvas') || target.closest?.('button, a')) return 'suppress';
+    const mouse = event as MouseEvent;
+    const index = pickAtRef.current?.(mouse.clientX, mouse.clientY) ?? -1;
+    const node = index >= 0 ? nodesByIndexRef.current[index] : undefined;
+    if (node && buildNodeContextMenu) {
+      return { ariaLabel: 'Graph actions', items: buildNodeContextMenu(node) };
+    }
+    if (buildEmptyContextMenu) {
+      return {
+        ariaLabel: 'Graph actions',
+        items: buildEmptyContextMenu({
+          onReset: handleResetCamera,
+          autoRotate,
+          onToggleAutoRotate: () => setAutoRotate((value) => !value),
+        }),
+      };
+    }
+    return 'suppress';
+  });
 
   return (
     <div

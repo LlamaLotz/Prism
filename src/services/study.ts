@@ -98,6 +98,8 @@ function resolveVaultKey(vault:string){if(stores.has(vault))return vault;const n
 function change(vault:string,fn:(s:SharedState)=>SharedState){stores.set(vault,fn(state(vault)));watchers.forEach(fn=>fn());}
 function ensureListener(){listener??=listen<StudyChatDeltaEvent>('study-chat-delta',({payload:p})=>{if(!p||typeof p!=='object')return;const vault=resolveVaultKey(p.vaultPath);const id=p.conversationId;if(!id)return;const current=state(vault);if(!current.running[id])return;const delta=typeof p.delta==='string'?p.delta:'';if(delta){change(vault,s=>({...s,drafts:{...s.drafts,[id]:(s.drafts[id]??'')+delta}}));}}).catch(()=>()=>{});return listener;}
 export function useSharedStudy(vault:string){return useSyncExternalStore(fn=>{watchers.add(fn);ensureListener();return()=>{watchers.delete(fn);};},()=>state(vault));}
+/** Current shared-conversation id for a vault (null when no chat is open). */
+export function activeSharedChat(vault:string):string|null{return state(vault).active;}
 const checkpoints=new Map<string,AgentMessage[]>();
 const vaultContext=new Map<string,{activeNote:string|null;folder:string}>();
 const agentRuns = new Map<string, AbortController>();

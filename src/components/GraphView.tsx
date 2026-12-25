@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef } from 'react';
 import * as d3 from 'd3';
 import { NoteFile, GraphNode, GraphLink } from '../types';
 import { focusColor, type GraphFocus } from '../services/graphFocus';
+import { useContextMenu, type ContextMenuEntry } from '../services/contextMenuBus';
 import { Network, Home, RotateCw, X } from './icons';
 import { mixHex, hexToRgba } from '../utils/accentColor';
 import { usePrefersReducedMotion } from '../utils/usePrefersReducedMotion';
@@ -96,6 +97,9 @@ interface GraphViewProps {
   traceGlow?: TraceGlow | null;
   /** Receives a screen-space projector for trace block satellites. */
   traceProjectorRef?: React.MutableRefObject<((id: string) => { x: number; y: number } | null) | null>;
+  /** Declarative node/hub context menu builder supplied by the container. */
+  buildNodeContextMenu?: (node: GraphNode | null) => ContextMenuEntry[];
+  buildEmptyContextMenu?: (options: { onReset: () => void; autoRotate?: boolean; onToggleAutoRotate?: () => void }) => ContextMenuEntry[];
 }
 
 export const GraphView: React.FC<GraphViewProps> = ({
@@ -117,6 +121,8 @@ export const GraphView: React.FC<GraphViewProps> = ({
   traceOverlay,
   traceGlow,
   traceProjectorRef,
+  buildNodeContextMenu,
+  buildEmptyContextMenu,
 }) => {
   const svgRef = useRef<SVGSVGElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -1022,6 +1028,48 @@ export const GraphView: React.FC<GraphViewProps> = ({
       traceFlowSelectionRef.current = null;
     }
   }, [traceGlow, graphData, activeNote]);
+
+  useContextMenu('graph', (event, target) => {
+    if (!target) return null;
+    if (!target.closest?.('.graph-canvas')) return 'suppress';
+    const nodeElement = target.closest?.('g[data-node-id]') as SVGGElement | null;
+    let node: GraphNode | null = null;
+    if (nodeElement) {
+      const nodeId = nodeElement.getAttribute('data-node-id') || '';
+      node = graphData.nodes.find((entry) => entry.id === nodeId) ?? null;
+    } else {
+      // Fallback for right-clicks on a node's label gap or a synthetic click
+      // on the <g> bounding box: pick the closest node circle within reach.
+      const mouse = event as MouseEvent;
+      let bestId = '';
+      let bestDistance = Infinity;
+      svgRef.current?.querySelectorAll<SVGGElement>('.nodes > g[data-node-id]').forEach((group) => {
+        const circle = group.querySelector<SVGCircleElement>('circle.node-circle');
+        if (!circle) return;
+        const rect = circle.getBoundingClientRect();
+        const cx = rect.left + rect.width / 2;
+        const cy = rect.top + rect.height / 2;
+        const distance = Math.hypot(mouse.clientX - cx, mouse.clientY - cy);
+        if (distance < bestDistance) {
+          bestDistance = distance;
+          bestId = group.getAttribute('data-node-id') || '';
+        }
+      });
+      if (bestId && bestDistance <= 24) {
+        node = graphData.nodes.find((entry) => entry.id === bestId) ?? null;
+      }
+    }
+    if (node) {
+      if (buildNodeContextMenu) {
+        return { ariaLabel: 'Graph actions', items: buildNodeContextMenu(node) };
+      }
+      return 'suppress';
+    }
+    if (buildEmptyContextMenu) {
+      return { ariaLabel: 'Graph actions', items: buildEmptyContextMenu({ onReset: handleResetGraph }) };
+    }
+    return 'suppress';
+  });
 
   return (
     <div

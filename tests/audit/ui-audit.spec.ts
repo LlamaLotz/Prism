@@ -183,7 +183,7 @@ for (const theme of THEMES) {
       await page.setViewportSize({ width: 1440, height: 900 });
       // The compact review keeps the job open and uses Cancel import as its
       // dismissal; the old header close control no longer exists.
-      await page.getByRole('button', { name: 'Cancel import', exact: true }).click();
+      await page.locator('#document-review-cancel').click();
       await expect(page.getByRole('dialog', { name: 'Review document import' })).toHaveCount(0);
       await page.getByRole('button', { name: 'Sources', exact: true }).click();
       const sources = page.getByRole('dialog', { name: 'Original document sources' });
@@ -293,7 +293,7 @@ for (const theme of THEMES) {
       expect(geometry.footerVisible).toBe(true);
 
       const tabs = page.getByRole('tablist', { name: 'Import source' });
-      const urlTab = tabs.getByRole('tab', { name: /YouTube/ });
+      const urlTab = tabs.getByRole('tab', { name: /Web/ });
       const filesTab = tabs.getByRole('tab', { name: /Files/ });
       await expect(urlTab).toHaveAttribute('aria-selected', 'true');
       await urlTab.focus();
@@ -309,7 +309,7 @@ for (const theme of THEMES) {
       await expect(page.getByRole('button', { name: 'Review import', exact: true })).toBeEnabled();
 
       await filesTab.click();
-      await page.getByRole('button', { name: 'Add files' }).click();
+      await page.getByRole('button', { name: 'Choose a file' }).click();
       await expect(page.getByText('1 file · 0 folders')).toBeVisible();
 
       await page.setViewportSize({ width: 390, height: 760 });

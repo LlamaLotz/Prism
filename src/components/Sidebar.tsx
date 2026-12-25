@@ -3,16 +3,15 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 're
 import { createPortal } from 'react-dom';
 import {
   Folder, FolderOpen, FolderPlus, FolderMinus, Plus, Search, FileText, Trash2, Edit3,
-  RefreshCw, Terminal, Settings, ChevronRight, ChevronDown, Play, PanelLeftClose,
-  ArrowUp, ArrowDown, TerminalSquare, Pencil, MoreHorizontal, Hash
+  RefreshCw, Settings, ChevronRight, Play, PanelLeftClose,
+  TerminalSquare, Pencil, MoreHorizontal, Network, Columns2, BookOpen, Copy, Link2, FilePlus,
 } from './icons';
-import { parseTagSearch, withTagSearch } from '../utils/tagSearch';
-import { linkerService } from '../services/linkerService';
+import { parseTagSearch } from '../utils/tagSearch';
+import { copyText } from '../utils/clipboard';
 import { appController } from '../services/appController';
 import { NoteFile, tauriAPI } from '../types';
-import { listen } from '@tauri-apps/api/event';
 import { useIngestion } from '../services/ingestionStore';
-import { knowledge, type SearchPage } from '../services/knowledge';
+import { knowledge, type SearchHit, type SearchPage } from '../services/knowledge';
 import { getAppIcon } from '../services/appIcon';
 import { VaultBranchedTree } from './VaultBranchedTree';
 import { SourceChooserCheckbox } from './SourceChooserCheckbox';
@@ -20,6 +19,7 @@ import { traceRuntime } from '../services/traceRuntime';
 import { sourceDrag } from '../services/sourceDrag';
 import { normalizeSourcePath } from '../utils/sourcePaths';
 import { PrismButton, PrismInput, PrismSpinner, useGlisseTheme } from './glisse';
+import { openContextMenu, useContextMenu, type ContextMenuEntry } from '../services/contextMenuBus';
 
 interface SidebarProps {
   notes: NoteFile[];
@@ -29,10 +29,19 @@ interface SidebarProps {
   reveal?:{path:string;ts:number}|null;
   onSelectFolder?:(path:string)=>void;
   activeNote: NoteFile | null;
-  onSelectNote: (note: NoteFile) => void;
+  onSelectNote: (note: NoteFile, blockId?: string | null) => void;
   /** Double-click a note to open it in the full editor panel. */
   onOpenNote: (note: NoteFile) => void;
-  onNoteMenu: (note: NoteFile, trigger: HTMLButtonElement) => void;
+  /** Open a note beside the graph in split view. */
+  onOpenNoteInSplit?: (note: NoteFile) => void;
+  /** Add a note to the active notebook's sources. */
+  onAddNoteToNotebook?: (note: NoteFile) => void;
+  /** True while a notebook is open (drives Add to Notebook). */
+  notebookActive?: boolean;
+  /** Duplicate a note in the same folder. */
+  onDuplicateNote?: (note: NoteFile) => void;
+  /** Open the move-to-folder dialog for a note. */
+  onMoveNoteDialog?: (note: NoteFile) => void;
   /** Free-form status line beside the logo; {date}/{time} tokens supported. */
   statusText?: string;
   /** Custom app icon id from the rainbow logo registry (empty = default). */
@@ -41,11 +50,12 @@ interface SidebarProps {
   themeMode?: 'dark' | 'light';
   /** Liquid Gloss gets the branched vault tree; Industrial keeps the classic list. */
   themeStyle?: 'industrial' | 'gloss';
-  onNewNote: () => void;
-  onNewFolder: () => void;
+  onNewNote: (folder?: string) => void;
+  onNewFolder: (parent?: string) => void;
   /** Delete a folder (and everything inside it). Receives the folder's
    *  POSIX-style relative path (e.g. `Projects/Book`). */
   onDeleteFolder: (folderPath: string) => void;
+  onRenameFolder?: (folderPath: string) => void;
   onDeleteNote: (note: NoteFile) => void;
   onRenameNote: (note: NoteFile) => void;
   onMoveNote: (note: NoteFile, direction: 'up' | 'down') => void;
@@ -64,6 +74,8 @@ interface SidebarProps {
   searchRequest?: { query: string; ts: number } | null;
   /** Opens the graph with the Topics layer focused on a tag. */
   onShowTagInGraph?: (tag: string) => void;
+  /** Opens graph view spotlighting the matching notes for a plain-text search. */
+  onShowSearchInGraph?: (query: string) => void;
   /** Notebook source chooser: checkboxes beside every note/folder + drop drag. */
   sourceChooserMode?: boolean;
   selectedSourceIds?: ReadonlySet<string>;
@@ -152,7 +164,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
   folders: foldersProp, reveal, onSelectFolder,
   activeNote,
   onSelectNote,
-  onOpenNote, onNoteMenu,
+  onOpenNote,
+  onOpenNoteInSplit,
+  onAddNoteToNotebook,
+  notebookActive = false,
+  onDuplicateNote,
+  onMoveNoteDialog,
   statusText = '',
   appIcon = '',
   themeMode = 'dark',
@@ -160,6 +177,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onNewNote,
   onNewFolder,
   onDeleteFolder,
+  onRenameFolder,
   onDeleteNote,
   onRenameNote,
   onMoveNote,
@@ -174,6 +192,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onCollapse,
   searchRequest = null,
   onShowTagInGraph,
+  onShowSearchInGraph,
   sourceChooserMode = false,
   selectedSourceIds,
   sourceIdByPath,
@@ -183,11 +202,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
 }) => {
   const gloss = useGlisseTheme().active;
   const [search, setSearch] = useState('');
-  const [topicGroups, setTopicGroups] = useState<[string, [string, string][]][]>([]);
-  const [tagsCollapsed, setTagsCollapsed] = useState(false);
   const parsedSearch = useMemo(() => parseTagSearch(search), [search]);
   const hasSearch = parsedSearch.text.length > 0 || !!parsedSearch.tag;
   const activeTag = parsedSearch.tag;
+  const searchKey = `${parsedSearch.text}\u0000${parsedSearch.tag ?? ''}`;
   useEffect(() => {
     if (!searchRequest?.ts) return;
     setSearch(searchRequest.query);
@@ -196,19 +214,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
     appController.updateState({ search });
   }, [search]);
   useEffect(() => () => { appController.updateState({ search: '' }); }, []);
-  useEffect(() => {
-    if (!vaultPath) { setTopicGroups([]); return; }
-    let alive = true;
-    let unlisten: (() => void) | undefined;
-    const load = () => {
-      linkerService.getTopicGroups()
-        .then((groups) => { if (alive) setTopicGroups(Array.isArray(groups) ? groups : []); })
-        .catch(() => { if (alive) setTopicGroups([]); });
-    };
-    load();
-    listen('vault-changed', load).then((fn) => { if (alive) unlisten = fn; }).catch(() => {});
-    return () => { alive = false; unlisten?.(); };
-  }, [vaultPath]);
   const { isMinimized, setMinimized, isHidden, setHidden, progress } = useIngestion();
 
   // Live status line beside the logo ({date}/{time} tokens). Only ticks when
@@ -301,49 +306,120 @@ export const Sidebar: React.FC<SidebarProps> = ({
     }
   };
 
-  const [searchResult, setSearchResult] = useState<SearchPage | null>(null);
-  const [searchError, setSearchError] = useState('');
+  const [searchResponse, setSearchResponse] = useState<{ key: string; page: SearchPage } | null>(null);
+  const [searchError, setSearchError] = useState<{ key: string; message: string } | null>(null);
   const searchRevision = useRef(0);
   const searchTraceId = useRef<string | null>(null);
+  const searchModeRef = useRef<'lexical' | 'hybrid'>('lexical');
   const [loadingMore, setLoadingMore] = useState(false);
   const parsedSearchRef = useRef(parsedSearch);
   parsedSearchRef.current = parsedSearch;
+  const activeSearchResult = searchResponse?.key === searchKey ? searchResponse.page : null;
+  const activeSearchError = searchError?.key === searchKey ? searchError.message : '';
   useEffect(() => {
     let cancelled = false;
-    ++searchRevision.current; setLoadingMore(false);
-    setSearchResult(null); setSearchError('');
+    const revision = ++searchRevision.current;
+    setLoadingMore(false);
+    setSearchError(null);
     const parsed = parseTagSearch(search);
-    if (!parsed.text && !parsed.tag) return;
+    if (!parsed.text && !parsed.tag) {
+      setSearchResponse(null);
+      return;
+    }
+    const key = `${parsed.text}\u0000${parsed.tag ?? ''}`;
     const timer = window.setTimeout(() => {
-      void knowledge.search(parsed.text, 0, null, { tag: parsed.tag })
-        .then(result => { if (!cancelled) setSearchResult(result); })
-        .catch(error => { if (!cancelled) setSearchError(String(error)); });
-    }, 180);
+      searchModeRef.current = 'lexical';
+      searchTraceId.current = null;
+      void knowledge.search(parsed.text, 0, null, { tag: parsed.tag, mode: 'lexical' })
+        .then(result => {
+          if (!cancelled && revision === searchRevision.current) setSearchResponse({ key, page: result });
+        })
+        .catch(error => {
+          if (!cancelled && revision === searchRevision.current) setSearchError({ key, message: String(error) });
+        });
+    }, 60);
     return () => { cancelled = true; clearTimeout(timer); };
   }, [search, notes]);
-  const runTraceSearch = () => {
+  const runTraceSearch = (): Promise<SearchPage | null> => {
     const parsed = parseTagSearch(search.trim());
-    if (!parsed.text && !parsed.tag) return;
+    if (!parsed.text && !parsed.tag) return Promise.resolve(null);
+    const key = `${parsed.text}\u0000${parsed.tag ?? ''}`;
+    const revision = ++searchRevision.current;
+    setSearchError(null);
+    searchModeRef.current = 'hybrid';
     const traceId = traceRuntime.begin('search');
     searchTraceId.current = traceId;
-    void knowledge.search(parsed.text, 0, traceId, { tag: parsed.tag })
-      .then(result => setSearchResult(result))
-      .catch(error => setSearchError(String(error)));
+    return knowledge.search(parsed.text, 0, traceId, { tag: parsed.tag, mode: 'hybrid' })
+      .then(result => {
+        if (revision === searchRevision.current) setSearchResponse({ key, page: result });
+        return result;
+      })
+      .catch(error => {
+        if (revision === searchRevision.current) setSearchError({ key, message: String(error) });
+        return null;
+      });
   };
-  const filteredNotes = useMemo(() => {
-    if (!hasSearch) return notes;
+  const searchResults = useMemo(() => {
+    if (!hasSearch) return [];
     const byPath = new Map(notes.map(note => [note.path, note]));
     const byRelative = new Map(notes.map(note => [note.relativePath.replace(/\\/g, '/').toLowerCase(), note]));
-    return (searchResult?.items ?? []).flatMap(hit => {
+    return (activeSearchResult?.items ?? []).flatMap((hit, index) => {
       const note = byPath.get(hit.path) ?? byRelative.get(String(hit.path).replace(/\\/g, '/').toLowerCase());
-      return note ? [note] : [];
+      return note ? [{ note, hit, index }] : [];
     });
-  }, [notes, hasSearch, searchResult]);
+  }, [notes, hasSearch, activeSearchResult]);
+  const matchContextFor = (hit: SearchHit): string => {
+    const snippet = String(hit.snippet ?? '').replace(/\s+/g, ' ').trim();
+    switch (hit.matchKind) {
+      case 'alias':
+        return snippet ? `Alias: ${snippet}` : 'Alias match';
+      case 'tag': {
+        if (activeTag) return `@${activeTag}`;
+        const tagged = snippet.match(/@[\p{L}\p{N}_/-]+/u)?.[0];
+        return tagged ?? (snippet ? `@${snippet.replace(/^[@#]+/, '')}` : 'Tag match');
+      }
+      case 'heading':
+        return `§ ${hit.heading?.trim() || snippet || hit.title}`;
+      case 'block': {
+        const id = hit.blockId ? `^${hit.blockId}` : '';
+        return [id, snippet].filter(Boolean).join(' · ') || 'Block match';
+      }
+      case 'content':
+        return snippet;
+      case 'title':
+        return snippet && snippet.toLowerCase() !== hit.title.toLowerCase() ? snippet : '';
+      default:
+        return hit.heading?.trim() ? `§ ${hit.heading.trim()}` : snippet;
+    }
+  };
+  const showGraphAction = hasSearch && !activeSearchError && !!activeSearchResult && searchResults.length > 0;
+  const handleShowInGraph = () => {
+    if (!showGraphAction) return;
+    if (activeTag) {
+      onShowTagInGraph?.(activeTag);
+      return;
+    }
+    onShowSearchInGraph?.(parsedSearch.text);
+    // Let the graph layout mount before the trace starts so the live trace
+    // playback is allowed to spotlight matching nodes in the Graph panel.
+    requestAnimationFrame(() => requestAnimationFrame(() => { void runTraceSearch(); }));
+  };
 
   const { rootNotes, folders } = useMemo(
     () => buildFolderTree(notes, foldersProp),
     [notes, foldersProp]
   );
+  const allFolderPaths = useMemo(() => {
+    const paths: string[] = [];
+    const walk = (nodes: FolderNode[]) => {
+      for (const node of nodes) {
+        paths.push(node.relativePath);
+        walk(node.children);
+      }
+    };
+    walk(folders);
+    return paths;
+  }, [folders]);
 
   // Pointer-based in-app dragging is used instead of HTML5 drag events. It
   // works consistently in Tauri's WebView and supports dropping onto folders
@@ -542,13 +618,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
     };
   }, []);
 
-  const renderNote = (note: NoteFile, depth: number) => {
+  const renderNote = (note: NoteFile, depth: number, hit?: SearchHit) => {
     const isActive = activeNote?.path === note.path;
     const sourceSelected = isNoteSourceSelected(note);
+    const secondary = hit ? matchContextFor(hit) : '';
+    const searchRowKey = hit ? `${note.path}:${hit.blockId ?? 'note'}:${hit.matchKind ?? 'match'}` : note.path;
     return (
       <div
-        key={note.path}
+        key={searchRowKey}
         data-note-path={note.path}
+        data-match-kind={hit?.matchKind ?? undefined}
+        data-search-result={hit ? 'true' : undefined}
         data-source-checked={sourceChooserMode ? (sourceSelected ? 'true' : 'false') : undefined}
         draggable={sourceChooserMode || undefined}
         className={`sidebar-note-row group flex items-center justify-between text-xs px-3 py-2.5 rounded-lg transition-all ${
@@ -565,7 +645,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
             suppressClickRef.current = false;
             return;
           }
-          onSelectNote(note);
+          if (hit) onSelectNote(note, hit.blockId ?? undefined);
+          else onSelectNote(note);
         }}
         onDoubleClick={() => onOpenNote(note)}
         onPointerDown={(e) => startPointerDrag(e, { type: 'note', path: note.path }, note)}
@@ -583,7 +664,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
         )}
         <div className="sidebar-note-content flex items-center gap-2 truncate flex-1 pr-2">
           <FileText filled={isActive} className={`sidebar-note-icon w-4 h-4 shrink-0 ${isActive ? 'text-[var(--color-brand-500)]' : 'text-[var(--nb-secondary)]'}`} />
-          <span className="truncate">{note.title}</span>
+          <div className="sidebar-note-copy min-w-0 flex-1 flex flex-col">
+            <span className="truncate">{note.title}</span>
+            {secondary && (
+              <span className="sidebar-search-result__context block truncate text-[11px] font-normal leading-4 text-[var(--nb-secondary)]" title={secondary}>
+                {secondary}
+              </span>
+            )}
+          </div>
         </div>
 
         {/* Note Hover Actions */}
@@ -622,7 +710,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <Trash2 className="w-3.5 h-3.5" />
           </button>
           <button className="sidebar-compact-actions p-1 rounded" aria-label={`Actions for ${note.title}`} title="Note actions" aria-haspopup="menu"
-            onClick={e => { e.stopPropagation(); onNoteMenu(note, e.currentTarget); }}><MoreHorizontal className="w-3.5 h-3.5" /></button>
+            onClick={e => { e.stopPropagation(); openNoteMenu(note, e.currentTarget); }}><MoreHorizontal className="w-3.5 h-3.5" /></button>
         </div>}
       </div>
     );
@@ -716,6 +804,90 @@ export const Sidebar: React.FC<SidebarProps> = ({
       </div>
     );
   };
+
+  const saveCollapsed = (next: Set<string>) => {
+    setCollapsed(next);
+    try {
+      localStorage.setItem(EXPANDED_KEY, JSON.stringify(Array.from(next)));
+    } catch {
+      // Storage unavailable — collapse state just won't persist this time.
+    }
+  };
+  const buildNoteMenu = (note: NoteFile): ContextMenuEntry[] => {
+    const items: ContextMenuEntry[] = [
+      { kind: 'item', id: 'open', label: 'Open Note', icon: FileText, onSelect: () => onOpenNote(note) },
+      { kind: 'item', id: 'open-split', label: 'Open in Split View', icon: Columns2, onSelect: () => onOpenNoteInSplit?.(note) },
+    ];
+    if (notebookActive) {
+      items.push({
+        kind: 'item',
+        id: 'add-to-notebook',
+        label: 'Add to Notebook',
+        icon: BookOpen,
+        onSelect: () => onAddNoteToNotebook?.(note),
+      });
+    }
+    items.push(
+      { kind: 'separator', id: 'sep-actions' },
+      { kind: 'item', id: 'rename', label: 'Rename', icon: Edit3, onSelect: () => onRenameNote(note) },
+      { kind: 'item', id: 'duplicate', label: 'Duplicate Note', icon: Copy, onSelect: () => onDuplicateNote?.(note) },
+      { kind: 'item', id: 'move', label: 'Move to Folder…', icon: FolderOpen, onSelect: () => onMoveNoteDialog?.(note) },
+      { kind: 'item', id: 'copy-wikilink', label: 'Copy [[Wikilink]]', icon: Link2, onSelect: () => { void copyText(`[[${note.title}]]`); } },
+      { kind: 'separator', id: 'sep-danger' },
+      { kind: 'item', id: 'delete', label: 'Delete Note', icon: Trash2, danger: true, onSelect: () => onDeleteNote(note) },
+    );
+    return items;
+  };
+  const buildFolderMenu = (folderPath: string): ContextMenuEntry[] => [
+    { kind: 'item', id: 'new-note-here', label: 'New Note Here', icon: FilePlus, onSelect: () => onNewNote(folderPath) },
+    { kind: 'item', id: 'new-folder-here', label: 'New Folder Here', icon: FolderPlus, onSelect: () => onNewFolder(folderPath) },
+    { kind: 'separator', id: 'sep-create' },
+    { kind: 'item', id: 'rename-folder', label: 'Rename Folder', icon: Pencil, onSelect: () => onRenameFolder?.(folderPath) },
+    { kind: 'separator', id: 'sep-danger' },
+    { kind: 'item', id: 'delete-folder', label: 'Delete Folder…', icon: FolderMinus, danger: true, onSelect: () => onDeleteFolder(folderPath) },
+  ];
+  const buildVaultMenu = (): ContextMenuEntry[] => [
+    { kind: 'item', id: 'new-note', label: 'New Note', icon: FilePlus, onSelect: () => onNewNote('') },
+    { kind: 'item', id: 'new-folder', label: 'New Folder', icon: FolderPlus, onSelect: () => onNewFolder() },
+    { kind: 'item', id: 'import-content', label: 'Import Content…', icon: Play, onSelect: onRunIngest },
+    { kind: 'separator', id: 'sep-vault' },
+    { kind: 'item', id: 'refresh-vault', label: 'Refresh Vault', icon: RefreshCw, onSelect: onRefresh },
+    {
+      kind: 'item',
+      id: 'toggle-folders',
+      label: collapsed.size > 0 ? 'Expand All Folders' : 'Collapse All Folders',
+      icon: FolderOpen,
+      onSelect: () => saveCollapsed(collapsed.size > 0 ? new Set() : new Set(allFolderPaths)),
+    },
+  ];
+  const openNoteMenu = (note: NoteFile, trigger: HTMLButtonElement) => {
+    const rect = trigger.getBoundingClientRect();
+    openContextMenu({
+      x: rect.right - 176,
+      y: rect.bottom,
+      items: buildNoteMenu(note),
+      ariaLabel: 'Vault actions',
+      trigger,
+    });
+  };
+  useContextMenu('sidebar', (_event, target) => {
+    if (!target) return null;
+    const noteRow = target.closest?.('[data-note-path]') as HTMLElement | null;
+    if (noteRow) {
+      const path = noteRow.dataset.notePath || '';
+      const note = notes.find((entry) => entry.path === path) ?? notes.find((entry) => entry.relativePath === path);
+      return note ? { ariaLabel: 'Vault actions', items: buildNoteMenu(note) } : 'suppress';
+    }
+    const folderRow = target.closest?.('[data-folder-path]') as HTMLElement | null;
+    if (folderRow) {
+      const path = folderRow.dataset.folderPath || '';
+      return path ? { ariaLabel: 'Vault actions', items: buildFolderMenu(path) } : 'suppress';
+    }
+    if (target.closest?.('.sidebar-tree')) {
+      return { ariaLabel: 'Vault actions', items: buildVaultMenu() };
+    }
+    return 'suppress';
+  });
 
   const showTree = !hasSearch;
 
@@ -846,10 +1018,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
       </div>
 
       {/* Note Search & Creation */}
-      <div className="p-3 flex gap-2 border-b border-[var(--nb-border)]">
+      <div className={`p-3 flex gap-2 ${showGraphAction ? '' : 'border-b'} border-[var(--nb-border)]`}>
         <div
           className="sidebar-note-search relative flex-1 min-w-0"
-          onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); runTraceSearch(); } }}
+          onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); void runTraceSearch(); } }}
         >
           <Search className="sidebar-note-search__icon w-4 h-4 text-[var(--nb-secondary)] absolute left-2.5 top-1/2 -translate-y-1/2 z-10" />
           <PrismInput
@@ -913,52 +1085,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
       </div>
 
-      {/* Quick @tag filter chips + Show in Graph shortcut */}
-      <div className="sidebar-tag-filters" data-sidebar-tag-filters>
-        <div className="sidebar-tag-filters__head">
+      {showGraphAction && (
+        <div className="sidebar-search-graph-row">
           <button
             type="button"
-            className="sidebar-tag-toggle"
-            aria-expanded={!tagsCollapsed}
-            onClick={() => setTagsCollapsed(value => !value)}
+            className="sidebar-search-graph-action"
+            onClick={handleShowInGraph}
           >
-            <Hash className="w-3 h-3" aria-hidden="true" />
-            <span>Tags</span>
-            <ChevronDown className={`w-3 h-3 transition-transform ${tagsCollapsed ? '-rotate-90' : ''}`} aria-hidden="true" filled={!tagsCollapsed} />
-          </button>
-          <button
-            type="button"
-            className="sidebar-tag-graph"
-            disabled={!activeTag}
-            onClick={() => activeTag && onShowTagInGraph?.(activeTag)}
-          >
-            Show in Graph
+            <Network className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Show in graph</span>
           </button>
         </div>
-        {!tagsCollapsed && (
-          topicGroups.length > 0 ? (
-            <div className="sidebar-tag-chips" role="group" aria-label="Topic tags">
-              {topicGroups.map(([tag]) => {
-                const active = activeTag?.toLowerCase() === tag.toLowerCase();
-                return (
-                  <button
-                    key={tag}
-                    type="button"
-                    className="sidebar-tag-chip"
-                    aria-pressed={active}
-                    onClick={() => setSearch(withTagSearch(active ? null : tag, parsedSearch.text))}
-                  >
-                    @{tag}
-                    <span className="sidebar-tag-chip__count">{topicGroups.find(([name]) => name === tag)?.[1]?.length ?? 0}</span>
-                  </button>
-                );
-              })}
-            </div>
-          ) : (
-            <p className="sidebar-tag-empty">No @topic tags yet</p>
-          )
-        )}
-      </div>
+      )}
 
       {/* Notes List */}
       <div className="sidebar-tree flex-1 min-h-0 overflow-y-auto overflow-x-hidden p-2 space-y-1">
@@ -984,7 +1122,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               onSelectFolder={onSelectFolder}
               onSelectNote={onSelectNote}
               onOpenNote={onOpenNote}
-              onNoteMenu={onNoteMenu}
+              onNoteMenu={openNoteMenu}
               onDeleteFolder={onDeleteFolder}
               onDeleteNote={onDeleteNote}
               onRenameNote={onRenameNote}
@@ -1008,20 +1146,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
               {folders.map((folder) => renderFolder(folder, 0))}
             </>
           )
-        ) : filteredNotes.length === 0 ? (
+        ) : searchResults.length === 0 ? (
           <div className="text-center text-xs text-[var(--nb-secondary)] py-8">
-            {searchError || searchResult?.degraded || (!searchResult ? 'Searching…' : 'No notes match your search.')}
+            {activeSearchError || activeSearchResult?.degraded || (!activeSearchResult ? 'Searching…' : 'No notes match your search.')}
           </div>
         ) : (
           <>
-            {searchResult?.degraded && <p className="px-2 py-1 text-xs text-amber-300" role="status">{searchResult.degraded}</p>}
-            {filteredNotes.map((note) => renderNote(note, 0))}
-            {searchResult?.nextOffset != null && <button disabled={loadingMore} className="w-full p-2 text-xs underline" onClick={() => {
+            {activeSearchResult?.degraded && <p className="px-2 py-1 text-xs text-amber-300" role="status">{activeSearchResult.degraded}</p>}
+            {searchResults.map(({ note, hit }) => renderNote(note, 0, hit))}
+            {activeSearchResult?.nextOffset != null && <button disabled={loadingMore} className="w-full p-2 text-xs underline" onClick={() => {
               const parsed = parsedSearchRef.current;
-              const revision = searchRevision.current; setLoadingMore(true);
-              void knowledge.search(parsed.text, searchResult.nextOffset!, searchTraceId.current, { tag: parsed.tag }).then(page => {
-                if (revision === searchRevision.current) setSearchResult(previous => previous ? { ...page, items: [...previous.items, ...page.items] } : page);
-              }).catch(e => {if (revision === searchRevision.current) setSearchError(String(e));}).finally(() => {if (revision === searchRevision.current) setLoadingMore(false);});
+              const revision = searchRevision.current;
+              const key = `${parsed.text}\u0000${parsed.tag ?? ''}`;
+              setLoadingMore(true);
+              void knowledge.search(parsed.text, activeSearchResult.nextOffset!, searchTraceId.current, { tag: parsed.tag, mode: searchModeRef.current }).then(page => {
+                if (revision === searchRevision.current) setSearchResponse(previous => previous && previous.key === key ? { key, page: { ...page, items: [...previous.page.items, ...page.items] } } : { key, page });
+              }).catch(e => {if (revision === searchRevision.current) setSearchError({ key, message: String(e) });}).finally(() => {if (revision === searchRevision.current) setLoadingMore(false);});
             }}>Load more results</button>}
           </>
         )}

@@ -78,7 +78,7 @@ for (const theme of ['industrial', 'gloss']) for (const mode of ['light', 'dark'
     await actions.click();
     const menu = page.getByRole('menu', { name: 'Vault actions' });
     await expect(menu).toBeVisible();
-    await expect(menu.getByRole('menuitem', { name: 'Rename Note', exact: true })).toBeVisible();
+    await expect(menu.getByRole('menuitem', { name: 'Rename', exact: true })).toBeVisible();
     await page.keyboard.press('Escape');
     await expect(actions).toBeFocused();
     await page.screenshot({ path: `output/playwright/sidebar-narrow-${theme}-${mode}.png` });

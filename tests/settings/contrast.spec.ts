@@ -158,9 +158,9 @@ test.describe('ingest rendered contrast', () => {
       const urlFailures: Failure[] = await page.evaluate<Failure[]>(AUDIT);
       expect(report(`ingest url ${theme} ${mode}`, urlFailures)).toBe('');
 
-      await page.getByRole('tab', { name: 'Files / Folder' }).click();
-      await page.getByRole('button', { name: 'Add files' }).click();
-      await page.getByLabel('OCR parsing mode').selectOption('off');
+      await page.getByRole('tab', { name: 'Files' }).click();
+      await page.getByRole('button', { name: 'Choose a file' }).click();
+      await page.getByRole('group', { name: 'OCR' }).getByRole('button', { name: 'Off', exact: true }).click();
       await page.waitForTimeout(200);
       const fileFailures: Failure[] = await page.evaluate<Failure[]>(AUDIT);
       expect(report(`ingest files ${theme} ${mode}`, fileFailures)).toBe('');

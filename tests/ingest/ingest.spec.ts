@@ -1,10 +1,13 @@
 import { test, expect } from '@playwright/test';
+
 test('URL method stays compatible with native adapter', async ({ page }) => {
-  await page.goto('/tests/ingest/harness.html');
+  await page.goto('/tests/ingest/harness.html?vision');
   await page.getByPlaceholder('https://www.youtube.com/watch?v=...').fill('https://youtu.be/example');
-  await page.getByLabel('Vault folder', { exact: true }).getByRole('option', { name: 'Notes/Deep', exact: true }).click();
+  const folderCombo = page.getByRole('combobox', { name: 'Vault folder', exact: true });
+  await folderCombo.click();
+  await page.getByRole('option', { name: 'Notes/Deep', exact: true }).click();
   await page.getByRole('button', { name: 'Whisper', exact: true }).click();
-  await page.getByLabel('Video visual analysis').selectOption('ocr_and_vision');
+  await page.getByLabel('AI vision').check();
   await page.getByRole('button', { name: 'Review import' }).click();
   expect(await page.evaluate(() => (window as any).ingestFixture.calls)).toEqual([
     [
@@ -14,22 +17,26 @@ test('URL method stays compatible with native adapter', async ({ page }) => {
         method: 'whisper',
         ocrMode: 'adaptive',
         videoVisualAnalysis: 'ocr_and_vision',
+        webCrawlScope: 'single',
+        maxSublinks: 15,
       },
       'Notes/Deep',
     ],
   ]);
 });
+
 test('multi-file OCR choice carries every selected file', async ({ page }) => {
-  await page.goto('/tests/ingest/harness.html');
-  await page.getByRole('tab', { name: 'Files / Folder' }).click();
-  await page.getByRole('button', { name: 'Add files' }).click();
-  await page.getByLabel('OCR parsing mode').selectOption('off');
+  await page.goto('/tests/ingest/harness.html?select=two');
+  await page.getByRole('tab', { name: 'Files', exact: true }).click();
+  await page.getByRole('button', { name: 'Multiple', exact: true }).click();
+  await page.getByRole('button', { name: 'Choose files' }).click();
+  await page.getByRole('group', { name: 'OCR' }).getByRole('button', { name: 'Off', exact: true }).click();
   await page.getByRole('button', { name: 'Review import' }).click();
   expect(await page.evaluate(() => (window as any).ingestFixture.calls)).toEqual([
     [
       {
         type: 'files',
-        files: ['/fixtures/document.pdf'],
+        files: ['/fixtures/a.pdf', '/fixtures/b.pdf'],
         folders: [],
         includeSubfolders: true,
         ocrMode: 'off',
@@ -39,10 +46,11 @@ test('multi-file OCR choice carries every selected file', async ({ page }) => {
     ],
   ]);
 });
+
 test('folder ingestion carries the folder and subfolder preference', async ({ page }) => {
   await page.goto('/tests/ingest/harness.html');
-  await page.getByRole('tab', { name: 'Files / Folder' }).click();
-  await page.getByRole('button', { name: 'Add folder' }).click();
+  await page.getByRole('tab', { name: 'Files', exact: true }).click();
+  await page.getByRole('button', { name: 'or select a folder' }).click();
   await page.getByRole('button', { name: 'Review import' }).click();
   expect(await page.evaluate(() => (window as any).ingestFixture.calls)).toEqual([
     [
@@ -58,36 +66,32 @@ test('folder ingestion carries the folder and subfolder preference', async ({ pa
     ],
   ]);
 });
-test('OCR and video visual analysis selectors expose clarified labels and send contract values', async ({ page }) => {
-  await page.goto('/tests/ingest/harness.html');
-  await page.getByRole('tab', { name: 'Files / Folder' }).click();
-  await page.getByRole('button', { name: 'Add files' }).click();
-  expect(await page.getByLabel('OCR parsing mode').locator('option').allTextContents()).toEqual([
-    'Adaptive (Fast)',
-    'Full OCR',
-    'Off',
-  ]);
-  expect(await page.getByLabel('Video visual analysis').locator('option').allTextContents()).toEqual([
-    'Off',
-    'On-Screen OCR',
-    'OCR + Vision',
-  ]);
-  await page.getByLabel('OCR parsing mode').selectOption('on');
-  await page.getByLabel('Video visual analysis').selectOption('ocr_and_vision');
+
+test('dynamic OCR and video analysis controls expose clarified labels and send contract values', async ({ page }) => {
+  await page.goto('/tests/ingest/harness.html?select=mixed');
+  await page.getByRole('tab', { name: 'Files', exact: true }).click();
+  await page.getByRole('button', { name: 'Multiple', exact: true }).click();
+  await page.getByRole('button', { name: 'Choose files' }).click();
+
+  const ocr = page.getByRole('group', { name: 'OCR' });
+  expect(await ocr.getByRole('button').allTextContents()).toEqual(['Adaptive', 'On', 'Off']);
+  const video = page.getByRole('group', { name: 'Video analysis' });
+  expect(await video.getByRole('button').allTextContents()).toEqual(['Video & audio', 'Audio only']);
+  await ocr.getByRole('button', { name: 'On', exact: true }).click();
   // Controls stay rounded-square, never pill-shaped.
   expect(
-    await page.getByLabel('Video visual analysis').evaluate(el => parseFloat(getComputedStyle(el).borderTopLeftRadius)),
+    await ocr.getByRole('button', { name: 'On', exact: true }).evaluate(el => parseFloat(getComputedStyle(el).borderTopLeftRadius)),
   ).toBeLessThanOrEqual(12);
   await page.getByRole('button', { name: 'Review import' }).click();
   expect(await page.evaluate(() => (window as any).ingestFixture.calls)).toEqual([
     [
       {
         type: 'files',
-        files: ['/fixtures/document.pdf'],
+        files: ['/fixtures/document.pdf', '/fixtures/interview.mp4'],
         folders: [],
         includeSubfolders: true,
         ocrMode: 'on',
-        videoVisualAnalysis: 'ocr_and_vision',
+        videoVisualAnalysis: 'ocr',
       },
       '',
     ],

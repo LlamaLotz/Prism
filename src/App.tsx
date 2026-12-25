@@ -4,7 +4,7 @@ import { MoveNoteDialog } from './components/FolderPicker';
 import { relocateNote } from './services/editorRelocation';
 import { StudyWorkspace } from './components/study/StudyWorkspace';
 import { AssistantWorkspace } from './components/study/AssistantWorkspace';
-import { sharedStudy, study } from './services/study';
+import { activeSharedChat, sharedStudy, study } from './services/study';
 import { ModelServiceRecovery } from './components/ModelServiceRecovery';
 import { TraceProvider } from './components/trace/TraceProvider';
 import { AgentHud } from './components/AgentHud';
@@ -16,6 +16,13 @@ import {
 } from './defaultSettings';
 import { migrateEditorMode, migrateGlossEffects, migrateLegacyGoogleModel, migrateSimilarityThreshold } from './services/settingsMigration';
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import {
+  closeContextMenu,
+  openContextMenu,
+  resolveContextMenu,
+  useContextMenuState,
+  wasContextMenuEventHandled,
+} from './services/contextMenuBus';
 import { APP_PAGES, EMPTY_SOURCE_CHOOSER_STATE, type AppPage, type NotebookSourceChooserActions, type NotebookSourceChooserState } from './types';
 import { Sidebar } from './components/Sidebar';
 import { Editor } from './components/Editor';
@@ -78,6 +85,20 @@ function graphSignature(g: { nodes: GraphNode[]; links: GraphLink[] }): string {
     .sort()
     .join(';');
   return `${g.nodes.length}#${nodes}||${g.links.length}#${links}`;
+}
+
+/** True when the configured route or a saved provider looks vision-capable. */
+function hasConfiguredVisionModel(settings: AppSettings): boolean {
+  const vision = /(gemini|gpt-4o|gpt-4\.1|gpt-5|claude|vision|pixtral|llava|qwen.*vl|qwen.*vision|omni|o[34](?:-|$))/i;
+  const candidates = [
+    settings.omniRoute?.model ?? '',
+    ...(settings.models?.providers ?? []).flatMap((provider) =>
+      provider.capabilities.some((capability) => capability === 'vision' || capability === 'image')
+        ? ['vision', provider.config?.model ?? '']
+        : [provider.config?.model ?? ''],
+    ),
+  ];
+  return candidates.some((model) => !!model && vision.test(model));
 }
 
 function setsEqual<T>(a: ReadonlySet<T>, b: ReadonlySet<T>): boolean {
@@ -177,6 +198,22 @@ export default function App() {
     setSettingsInitialSection(section ?? 'general');
     setIsSettingsOpen(true);
   };
+  const focusOmnisearch = () => {
+    setSidebarCollapsed(false);
+    try {
+      localStorage.setItem('prism_sidebar_collapsed', 'false');
+    } catch {
+      // Storage unavailable — expansion still works for this session.
+    }
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      const input =
+        document.querySelector<HTMLInputElement>('input[aria-label="Search notes"], [role="combobox"][aria-label="Search notes"]') ??
+        document.querySelector<HTMLInputElement>('.sidebar-note-search input, .sidebar-note-search textarea');
+      if (!input) return;
+      input.focus();
+      input.select?.();
+    }));
+  };
   const showTopicInGraph = (tag: string) => {
     setSelectedFolder('');
     setLayout('graph');
@@ -186,10 +223,23 @@ export default function App() {
     setTopicsFocusTag({ tag, ts: Date.now() });
     setLayout('topics');
   };
-  const searchTopicInSidebar = (tag: string) => {
-    setSidebarSearchRequest({ query: `@${tag}`, ts: Date.now() });
+  const searchSidebar = (query: string) => {
+    setSidebarSearchRequest({ query, ts: Date.now() });
     setSidebarCollapsed(false);
     setSelectedFolder('');
+  };
+  const searchTopicInSidebar = (tag: string) => searchSidebar(`@${tag}`);
+  const findRelatedNotesInAI = (ref: string) => {
+    const prompt = `Find notes related to "${ref}".`;
+    setShowAICoPilot(true);
+    if (layout === 'notebook') setLayout('editor');
+    const target = activeSharedChat(settings.vaultPath);
+    sharedStudy.setInput(settings.vaultPath, target ?? 'new', prompt);
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      const input = document.querySelector<HTMLTextAreaElement>('.ai-shell textarea, .ai-sidebar textarea');
+      input?.focus();
+      input?.select?.();
+    }));
   };
   const handleGraphSelectTopic = (tag: string) => {
     setSelectedFolder('');
@@ -390,20 +440,9 @@ export default function App() {
     requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('.titlebar-action[aria-label="AI assistant"]')?.focus());
   };
 
-  // Custom dark context menu position (null = hidden). The default
-  // WebView2/Edge right-click menu is disabled app-wide; see the effect below.
-  // Right-click menu: position + which region it opened in. `region` decides
-  // the menu contents (sidebar = folder actions, editor = text actions) and
-  // whether a menu shows at all (graph/topics = none). When the right-click
-  // lands on a specific note/folder row (`target`), the menu shows that
-  // item's rename/delete actions instead of the generic folder actions.
-  const [ctxMenu, setCtxMenu] = useState<{
-    x: number;
-    y: number;
-    region: 'sidebar' | 'editor' | 'none';
-    trigger?: HTMLButtonElement;
-    target?: { type: 'note' | 'folder'; path: string };
-  } | null>(null);
+  // Shared panel-scoped context menu state. Panels register their own menu
+  // resolvers through contextMenuBus; there is no generic editor fallback.
+  const contextMenu = useContextMenuState();
   const toggleSidebar = () => {
     const restoreFocus = !!document.activeElement?.closest('.vault-shell');
     const opening = panels.rail;
@@ -563,54 +602,77 @@ export default function App() {
     }, 1000);
   }, [activeNote, notes]);
 
-  // Disable the default browser/WebView2 right-click menu app-wide and show
-  // the custom dark context menu only where it makes sense: the sidebar gets
-  // folder actions, the editor keeps the text actions, and the graph/topics
-  // panes get no menu at all. Regions are marked with `data-region` on the
-  // root of each pane.
+  // Right-click policy: the custom panel-scoped menu replaces the default
+  // WebView2 menu. Settings chrome is suppressed (native paste stays in text
+  // inputs), the titlebar and modal surfaces are suppressed, the PDF reader
+  // owns its own menu, and every other panel resolves through contextMenuBus.
   useEffect(() => {
     const handleContextMenu = (e: MouseEvent) => {
-      e.preventDefault(); // Disables Edge / WKWebView default right-click menu
+      if (wasContextMenuEventHandled(e)) return;
       const el = e.target as Element | null;
-      const region = el?.closest('[data-region]')?.getAttribute('data-region');
-      if (region === 'graph' || region === 'topics' || region === 'pdf') {
-        // No app-level menu on the graph / tags panes or inside the PDF reader;
-        // the reader owns its own text/annotation context menu.
-        setCtxMenu(null);
+
+      // Settings: allow the native OS edit menu only in editable text fields
+      // (so right-click Paste works for API keys); suppress everywhere else.
+      if (el?.closest('[data-region="settings"]')) {
+        const editable = el.closest('input, textarea, [contenteditable="true"], [contenteditable=""]') as HTMLElement | null;
+        if (
+          editable &&
+          (editable.tagName === 'INPUT' ||
+            editable.tagName === 'TEXTAREA' ||
+            editable.isContentEditable)
+        ) {
+          closeContextMenu();
+          return;
+        }
+        e.preventDefault();
+        closeContextMenu();
         return;
       }
-      // Right-clicking a note/folder row targets that item: rename/delete
-      // actions on the item itself (the sidebar rows carry data-note-path /
-      // data-folder-path so the menu knows which entry was hovered).
-      const noteRow = el?.closest('[data-note-path]') as HTMLElement | null;
-      if (noteRow) {
-        setCtxMenu({
-          x: e.clientX,
-          y: e.clientY,
-          region: 'sidebar',
-          target: { type: 'note', path: noteRow.dataset.notePath || '' },
-        });
+
+      // Titlebar chrome and modal surfaces never get a generic app menu.
+      if (
+        el?.closest('[data-region="titlebar"]') ||
+        el?.closest('dialog[open], [role="dialog"][aria-modal="true"], [data-modal-backdrop], .dialog-root')
+      ) {
+        e.preventDefault();
+        closeContextMenu();
         return;
       }
-      const folderRow = el?.closest('[data-folder-path]') as HTMLElement | null;
-      if (folderRow) {
-        setCtxMenu({
-          x: e.clientX,
-          y: e.clientY,
-          region: 'sidebar',
-          target: { type: 'folder', path: folderRow.dataset.folderPath || '' },
-        });
+
+      const region = el?.closest('[data-region]')?.getAttribute('data-region') ?? null;
+      if (region === 'pdf') {
+        // The PDF reader owns its own text/annotation context menu.
+        e.preventDefault();
+        closeContextMenu();
         return;
       }
-      setCtxMenu({
-        x: e.clientX,
-        y: e.clientY,
-        region: region === 'sidebar' ? 'sidebar' : 'editor',
-      });
+
+      if (region) {
+        const resolution = resolveContextMenu(region, e, el);
+        if (resolution === 'native') {
+          closeContextMenu();
+          return;
+        }
+        e.preventDefault();
+        if (resolution && resolution !== 'suppress') {
+          openContextMenu({
+            x: e.clientX,
+            y: e.clientY,
+            items: resolution.items,
+            ariaLabel: resolution.ariaLabel,
+          });
+        } else {
+          closeContextMenu();
+        }
+        return;
+      }
+
+      e.preventDefault();
+      closeContextMenu();
     };
-    const closeMenu = () => setCtxMenu(null);
+    const closeMenu = () => closeContextMenu();
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') closeMenu();
+      if (e.key === 'Escape') closeContextMenu();
     };
     window.addEventListener('contextmenu', handleContextMenu);
     window.addEventListener('click', closeMenu);
@@ -667,6 +729,54 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
+  // App-wide keyboard shortcuts: Omnisearch, Import and New Note.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const mod = (e.ctrlKey || e.metaKey) && !e.altKey;
+      if (!mod) return;
+      const key = e.key.toLowerCase();
+      const target = e.target as HTMLElement | null;
+      const modalOpen =
+        shortcutHandlersRef.current.settingsOpen ||
+        !!document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]');
+      if (key === 'k' && !e.shiftKey) {
+        if (modalOpen) return;
+        e.preventDefault();
+        e.stopPropagation();
+        shortcutHandlersRef.current.focusSearch();
+        return;
+      }
+      if (key === 'f' && e.shiftKey) {
+        if (modalOpen) return;
+        e.preventDefault();
+        e.stopPropagation();
+        shortcutHandlersRef.current.focusSearch();
+        return;
+      }
+      if (key === 'i') {
+        if (modalOpen) return;
+        const inCodeMirror = !!target?.closest?.('.cm-editor');
+        const editable = !!target?.closest?.(
+          'input, textarea, select, [contenteditable="true"], [contenteditable=""]',
+        );
+        if (e.shiftKey || (!inCodeMirror && !editable)) {
+          e.preventDefault();
+          e.stopPropagation();
+          setIsIngestModalOpen(true);
+        }
+        return;
+      }
+      if (key === 'n' && !e.shiftKey) {
+        if (modalOpen) return;
+        e.preventDefault();
+        e.stopPropagation();
+        shortcutHandlersRef.current.newNote('');
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
   useEffect(() => {
     return () => {
       if (graphDebounceRef.current) clearTimeout(graphDebounceRef.current);
@@ -678,6 +788,12 @@ export default function App() {
   // when user-triggered handler functions change identity on every render).
   const isIngestionHiddenRef = useRef(isIngestionHidden);
   isIngestionHiddenRef.current = isIngestionHidden;
+  const shortcutHandlersRef = useRef({
+    focusSearch: () => {},
+    newNote: (_folder?: string) => {},
+    settingsOpen: false,
+  });
+  shortcutHandlersRef.current.settingsOpen = isSettingsOpen;
   const menuHandlersRef = useRef({
     handleNewNote: null as (() => void) | null,
     handleNewFolder: null as (() => void) | null,
@@ -1228,7 +1344,9 @@ export default function App() {
     const label =
       request.type === 'url'
         ? `url (${request.value.slice(0, 120)})`
-        : `${request.files.length} file${request.files.length === 1 ? '' : 's'}, ${request.folders.length} folder${request.folders.length === 1 ? '' : 's'}`;
+        : request.type === 'urls'
+          ? `${request.urls.length} link${request.urls.length === 1 ? '' : 's'}`
+          : `${request.files.length} file${request.files.length === 1 ? '' : 's'}, ${request.folders.length} folder${request.folders.length === 1 ? '' : 's'}`;
     appLogger.info(`Ingestion started: ${label}`);
     addLog({ level: 'info', message: 'Initializing ingestion pipeline...' });
     updateProgress({ status: 'ingesting', current: 0, total: 0, currentFileName: '' });
@@ -1240,6 +1358,8 @@ export default function App() {
         const prepared = await documents.prepare('url', request.value, request.method, null, folder, {
           ocrMode: request.ocrMode,
           videoVisualAnalysis: request.videoVisualAnalysis,
+          webCrawlScope: request.webCrawlScope,
+          maxSublinks: request.maxSublinks,
         });
         setDocumentReviewRequest({ id: prepared.id, ts: Date.now(), vault: settings.vaultPath });
         addLog({
@@ -1252,15 +1372,30 @@ export default function App() {
         });
         appLogger.info(`Extraction ready for review: ${label}`);
       } else {
-        const prepared = await documents.prepareBatch({
-          files: request.files,
-          folders: request.folders,
-          includeSubfolders: request.includeSubfolders,
-          ocrMode: request.ocrMode,
-          videoVisualAnalysis: request.videoVisualAnalysis,
-          method: 'yt-dlp',
-          folder,
-        });
+        const prepared = await documents.prepareBatch(
+          request.type === 'urls'
+            ? {
+                files: [],
+                folders: [],
+                urls: request.urls,
+                includeSubfolders: true,
+                ocrMode: request.ocrMode,
+                videoVisualAnalysis: request.videoVisualAnalysis,
+                method: request.method,
+                folder,
+                webCrawlScope: request.webCrawlScope,
+                maxSublinks: request.maxSublinks,
+              }
+            : {
+                files: request.files,
+                folders: request.folders,
+                includeSubfolders: request.includeSubfolders,
+                ocrMode: request.ocrMode,
+                videoVisualAnalysis: request.videoVisualAnalysis,
+                method: 'yt-dlp',
+                folder,
+              },
+        );
         setBatchReview(prepared);
         const failed = prepared.failures.slice(0, 5).map((failure) => `- ${failure.source}: ${failure.error}`).join('\n');
         addLog({
@@ -1367,15 +1502,21 @@ export default function App() {
 
   // Create a folder in the vault. Nested paths are supported up to five
   // folder levels (for example: Projects/Books/2026/Research/Archive).
-  const handleNewFolder = async () => {
+  const handleNewFolder = async (parent = '') => {
     if (!settings.vaultPath) return;
+    const parentPath = parent.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
     const name = await prompt(
-      'Enter folder path (up to 5 nested levels, e.g. Projects/Books/2026):',
-      { title: 'New folder' }
+      parentPath
+        ? `New folder in ${parentPath}:`
+        : 'Enter folder path (up to 5 nested levels, e.g. Projects/Books/2026):',
+      { title: 'New folder', initialValue: parentPath ? `${parentPath}/` : undefined }
     );
     if (!name?.trim()) return;
 
-    const relativePath = name.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    let relativePath = name.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    if (parentPath && relativePath !== parentPath && !relativePath.startsWith(`${parentPath}/`)) {
+      relativePath = `${parentPath}/${relativePath}`;
+    }
     const parts = relativePath.split('/').filter(Boolean);
     if (
       parts.length === 0 ||
@@ -1410,6 +1551,8 @@ export default function App() {
   menuHandlersRef.current.handleSelectVault = handleSelectVault;
   menuHandlersRef.current.toggleSidebar = toggleSidebar;
   menuHandlersRef.current.navigate = navigateWorkspace;
+  shortcutHandlersRef.current.focusSearch = focusOmnisearch;
+  shortcutHandlersRef.current.newNote = handleNewNote;
 
   // Delete a folder and EVERYTHING inside it. Double-gated: a name prompt
   // (so typos can't nuke a folder by accident) followed by a warning that
@@ -1695,10 +1838,15 @@ export default function App() {
   // Plain note selection (sidebar/new/delete): never a block jump, so clear
   // any stale scrollRequest from a previous wiki-link traversal — otherwise
   // the Editor's jump effect would re-fire against the newly opened note.
-  const handleSelectNote = (note: NoteFile) => {
+  // Search results pass a blockId to jump directly to the matching block.
+  const handleSelectNote = (note: NoteFile, blockId?: string | null) => {
     setScrollRequest(null);
     setActiveNote(note);
     navigateWorkspace('editor', true);
+    if (blockId) {
+      setScrollRequest({ blockId, ts: Date.now() });
+      appLogger.info(`Search result jump: ${note.title} #${blockId}`);
+    }
     // At narrow widths the AI panel auto-expands and fills the workspace. Opening
     // a note should reveal it, not leave a 24px editor strip behind the chat.
     if (windowWidth < 1000 && showAICoPilot) {
@@ -1712,6 +1860,72 @@ export default function App() {
   // Both single and double clicks preserve an open graph.
   const handleOpenNote = (note: NoteFile) => {
     handleSelectNote(note);
+  };
+
+  const handleOpenNoteInSplit = (note: NoteFile) => {
+    setScrollRequest(null);
+    setActiveNote(note);
+    setLayout('split');
+    requestAnimationFrame(() => focusPane('editor'));
+    appLogger.info(`Note opened in split view: ${note.title}`);
+  };
+
+  const findNoteByRef = (ref: string): NoteFile | null => {
+    const wanted = ref.trim().replace(/\.md$/i, '');
+    if (!wanted) return null;
+    const lower = wanted.toLowerCase();
+    const normalized = lower.replace(/\\/g, '/');
+    return (
+      notes.find((note) => note.path.toLowerCase() === lower) ??
+      notes.find((note) => note.relativePath.toLowerCase() === lower) ??
+      notes.find((note) => note.relativePath.replace(/\\/g, '/').replace(/\.md$/i, '').toLowerCase() === normalized) ??
+      notes.find((note) => note.title.toLowerCase() === lower) ??
+      notes.find((note) => note.relativePath.replace(/\\/g, '/').split('/').pop()?.replace(/\.md$/i, '').toLowerCase() === normalized) ??
+      null
+    );
+  };
+
+  const handleOpenTitleInSplit = (ref: string) => {
+    const note = findNoteByRef(ref);
+    if (note) {
+      handleOpenNoteInSplit(note);
+      return;
+    }
+    void handleWikiLinkClick(ref);
+  };
+
+  const handleDuplicateNote = async (note: NoteFile) => {
+    if (!settings.vaultPath) return;
+    try {
+      const content = note.content ?? (await tauriAPI.readFile(note.path));
+      const folder = note.relativePath.replace(/\\/g, '/').split('/').slice(0, -1).join('/');
+      const baseTitle = note.title.replace(/\.md$/i, '');
+      let candidate = `${baseTitle} copy`;
+      let suffix = 2;
+      const pathTaken = (title: string) => {
+        const relative = `${folder ? `${folder}/` : ''}${title}.md`.toLowerCase();
+        return notes.some((entry) => entry.relativePath.replace(/\\/g, '/').toLowerCase() === relative);
+      };
+      while (pathTaken(candidate)) candidate = `${baseTitle} copy ${suffix++}`;
+      const relativePath = `${folder ? `${folder}/` : ''}${candidate}.md`;
+      const result = await tauriAPI.createFile({
+        vaultPath: settings.vaultPath,
+        relativePath,
+        content,
+      });
+      if (!result.success) {
+        await alert(errorDialogMessage(createRawErrorDetails(result.error ?? 'unknown error', 'Could not duplicate the note.')), { title: 'Could not duplicate note' });
+        return;
+      }
+      await fetchNotes();
+      appLogger.info(`Note duplicated: ${note.title} -> ${relativePath}`);
+    } catch (error) {
+      await alert(errorDialogMessage(createRawErrorDetails(error, 'Could not duplicate the note.')), { title: 'Could not duplicate note' });
+    }
+  };
+
+  const handleAddNoteToNotebook = (note: NoteFile) => {
+    handleAddDroppedSources([note.relativePath || note.path]);
   };
 
   // 10. Wiki link traversal & automatic connection note creation
@@ -2026,6 +2240,7 @@ export default function App() {
             onNewNote={handleNewNote}
             onNewFolder={handleNewFolder}
             onDeleteFolder={handleDeleteFolder}
+            onRenameFolder={handleRenameFolder}
             onDeleteNote={handleDeleteNote}
             onRenameNote={handleRenameNote}
             onMoveNote={handleMoveNote}
@@ -2039,13 +2254,18 @@ export default function App() {
             onOpenSettings={() => openSettings()}
             onCollapse={toggleSidebar}
             onOpenNote={handleOpenNote}
-            onNoteMenu={(note, trigger) => { const rect = trigger.getBoundingClientRect(); setCtxMenu({ x: rect.right - 176, y: rect.bottom, region: 'sidebar', target: { type: 'note', path: note.path }, trigger }); }}
+            onOpenNoteInSplit={handleOpenNoteInSplit}
+            onAddNoteToNotebook={handleAddNoteToNotebook}
+            notebookActive={!!notebookSourceChooser.notebookId}
+            onDuplicateNote={handleDuplicateNote}
+            onMoveNoteDialog={setMoveTarget}
             statusText={settings.appearance.sidebarStatusText}
             appIcon={settings.appearance.appIcon}
             themeMode={settings.appearance.themeMode}
             themeStyle={settings.appearance.themeStyle}
             searchRequest={sidebarSearchRequest}
             onShowTagInGraph={showTopicInGraph}
+            onShowSearchInGraph={() => { setSelectedFolder(''); setLayout('graph'); }}
             sourceChooserMode={layout === 'notebook' && notebookSourceChooser.enabled}
             selectedSourceIds={notebookSourceChooser.selectedSourceIds}
             sourceIdByPath={notebookSourceChooser.sourceIdByPath}
@@ -2110,6 +2330,11 @@ export default function App() {
               onSelectTopic={handleGraphSelectTopic}
               onViewTopicView={showTopicView}
               onSearchTag={searchTopicInSidebar}
+              onSearchSidebar={searchSidebar}
+              onOpenNoteInSplit={handleOpenTitleInSplit}
+              onFindRelatedNotesInAI={findRelatedNotesInAI}
+              notebookActive={!!notebookSourceChooser.notebookId}
+              onAddNoteToNotebook={(ref) => handleAddDroppedSources([ref])}
               focusTopic={graphTopicFocus}
               modeRequest={graphModeRequest}
               activeNote={graphActiveNote}
@@ -2142,7 +2367,7 @@ export default function App() {
             </div>
           )}
           {/* Vault-wide @topic groups Pane */}
-          {layout === 'topics' && <TopicsView onWikiLinkClick={handleWikiLinkClick} onViewInGraph={showTopicInGraph} onVaultChanged={() => { void fetchNotes(); void loadGraph(); }} focusTag={topicsFocusTag} />}
+          {layout === 'topics' && <TopicsView onWikiLinkClick={handleWikiLinkClick} onViewInGraph={showTopicInGraph} onSearchTag={searchTopicInSidebar} onOpenInSplit={handleOpenTitleInSplit} onVaultChanged={() => { void fetchNotes(); void loadGraph(); }} focusTag={topicsFocusTag} />}
 
         </div>
       </div>
@@ -2189,6 +2414,7 @@ export default function App() {
         isOpen={isIngestModalOpen}
         onClose={() => setIsIngestModalOpen(false)}
         onIngest={handleRunIngest}
+        visionConfigured={hasConfiguredVisionModel(settings)}
       />
 
       <BatchImportReview
@@ -2205,49 +2431,16 @@ export default function App() {
       {/* Persistent, reopenable ingestion log (minimizable badge + drawer) */}
       <IngestionLogPanel />
 
-      {/* Custom dark context menu (replaces the WebView2 default) — only the
-          sidebar and editor regions get one; graph/topics get nothing. */}
+      {/* Panel-scoped context menus (declarative items on contextMenuBus). */}
       {moveTarget&&<MoveNoteDialog key={settings.vaultPath} folders={folders} initial={moveTarget.relativePath.split('/').slice(0,-1).join('/')} onClose={()=>setMoveTarget(null)} onMove={folder=>handleMoveNoteToFolder(moveTarget,folder,true)}/>}
-      {ctxMenu && (
+      {contextMenu && (
         <ContextMenu
-          x={ctxMenu.x}
-          y={ctxMenu.y}
-          trigger={ctxMenu.trigger}
-          onClose={() => setCtxMenu(null)}
-          variant={
-            ctxMenu.target
-              ? ctxMenu.target.type === 'note'
-                ? 'note'
-                : 'folder'
-              : ctxMenu.region === 'sidebar'
-                ? 'sidebar'
-                : 'editor'
-          }
-          onNewFolder={handleNewFolder}
-          onNewNote={()=>handleNewNote(ctxMenu.target?.type==='folder'?ctxMenu.target.path:'')}
-          onMoveNote={()=>{const note=notes.find(n=>n.path===ctxMenu.target?.path);if(note)setMoveTarget(note);}}
-          // Generic sidebar background (no target): prompt for the folder. The
-          // 'folder' variant passes '__current__' so the hovered path is used.
-          onDeleteFolder={(folderPath) =>
-            folderPath === '__current__'
-              ? ctxMenu.target?.type === 'folder' && handleDeleteFolder(ctxMenu.target.path)
-              : handleDeleteFolder()
-          }
-          // Right-clicked a specific folder: use its path directly.
-          onRenameFolder={() =>
-            ctxMenu.target?.type === 'folder' && handleRenameFolder(ctxMenu.target.path)
-          }
-          // Right-clicked a specific note: resolve it and run its handlers.
-          onRenameNote={() => {
-            if (ctxMenu.target?.type !== 'note') return;
-            const n = notes.find((x) => x.path === ctxMenu.target!.path);
-            if (n) handleRenameNote(n);
-          }}
-          onDeleteNote={() => {
-            if (ctxMenu.target?.type !== 'note') return;
-            const n = notes.find((x) => x.path === ctxMenu.target!.path);
-            if (n) handleDeleteNote(n);
-          }}
+          x={contextMenu.x}
+          y={contextMenu.y}
+          items={contextMenu.items}
+          ariaLabel={contextMenu.ariaLabel}
+          trigger={contextMenu.trigger ?? undefined}
+          onClose={closeContextMenu}
         />
       )}
         </div>

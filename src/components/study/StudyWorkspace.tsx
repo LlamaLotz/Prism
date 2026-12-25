@@ -13,7 +13,8 @@ import '../ui/notebook-tokens.css';
 import { NotebookLibrary } from './NotebookLibrary';
 import { StudyPanels, type StudyPane } from './StudyPanels';
 import { StatusMark, type StatusState } from '../ui/StatusMark';
-import { Plus, ArrowLeft, FileText, MoreHorizontal, Table2, ListChecks, Layers, Headphones, Presentation, Network, SlidersHorizontal, ChevronDown, Search, Telescope, Globe } from '../icons';
+import { Plus, ArrowLeft, FileText, MoreHorizontal, Table2, ListChecks, Layers, Headphones, Presentation, Network, SlidersHorizontal, ChevronDown, Search, Telescope, Globe, ArrowUp, ArrowDown, RotateCcw, Download, Trash2, Eye, Upload } from '../icons';
+import { useContextMenu, type ContextMenuEntry } from '../../services/contextMenuBus';
 import type { NotebookSourceChooserActions, NotebookSourceChooserState, OmniRouteConfig, ResearchDepth } from '../../types';
 import { ResearchPanel } from '../research/ResearchPanel';
 import { PrismButton, PrismInput } from '../glisse';
@@ -292,9 +293,66 @@ export function StudyWorkspace({vaultPath,onImport,onOpenNote,onOpenSettings,uns
   close:()=>setResearch(null),
   isOpen:()=>researchRef.current!==null,
  }),[]);
- if(!vaultPath)return <div className="study-workspace"><p>Open a vault to use Notebook.</p></div>;
+ const deleteArtifact=async(artifact:Artifact)=>{
+  const ok=await dialogs.confirm(`Delete “${artifact.title}”? This removes the saved material from this notebook.`,{title:'Delete material',confirmLabel:'Delete material',danger:true});
+  if(!ok)return;
+  await study.request<boolean>(vaultPath,'deleteArtifact',{id:artifact.id,collectionId:artifact.collectionId});
+  if(!alive.current)return;
+  setAllMaterials(rows=>rows.filter(row=>row.id!==artifact.id));
+  setArtifacts(rows=>rows.filter(row=>row.id!==artifact.id));
+  setViewers(rows=>Object.fromEntries(Object.entries(rows).filter(([id])=>id!==artifact.id)));
+  if(detail?.artifact.id===artifact.id)setDetail(null);
+  toast.success('Material deleted.',{key:'study-material'});
+ };
+ useContextMenu('notebook',(event,target)=>{
+  if(!target)return null;
+  const sourceEl=target.closest?.('[data-source-id]') as HTMLElement|null;
+  if(sourceEl){
+   const sourceId=sourceEl.dataset.sourceId||'';
+   const source=sources.find(entry=>entry.id===sourceId)??notes.find(entry=>entry.id===sourceId);
+   if(!source)return 'suppress';
+   const index=sources.findIndex(entry=>entry.id===source.id);
+   const items:ContextMenuEntry[]=[
+    {kind:'item',id:'preview-source',label:'Preview Source',icon:Eye,onSelect:()=>{void run(()=>previewSource(source.id));}},
+   ];
+   if(!isWebSource(source))items.push({kind:'item',id:'open-note',label:'Open in Notes',icon:FileText,disabled:source.missing,onSelect:()=>onOpenNote(source.path)});
+   items.push(
+    {kind:'separator',id:'sep-order'},
+    {kind:'item',id:'move-up',label:'Move Up',icon:ArrowUp,disabled:index<=0,onSelect:()=>move(index,-1)},
+    {kind:'item',id:'move-down',label:'Move Down',icon:ArrowDown,disabled:index<0||index>=sources.length-1,onSelect:()=>move(index,1)},
+    {kind:'separator',id:'sep-remove'},
+    {kind:'item',id:'remove-source',label:'Remove from Notebook',icon:Trash2,danger:true,onSelect:()=>{if(active)void run(()=>saveCollection(active.sourceIds.filter(id=>id!==source.id)));}},
+   );
+   return {items,ariaLabel:'Source actions'};
+  }
+  const artifactEl=target.closest?.('[data-artifact-id]') as HTMLElement|null;
+  if(artifactEl){
+   const artifactId=artifactEl.dataset.artifactId||'';
+   const artifact=allMaterials.find(entry=>entry.id===artifactId)??artifacts.find(entry=>entry.id===artifactId)??(detail?.artifact.id===artifactId?detail.artifact:undefined);
+   if(!artifact)return 'suppress';
+   const items:ContextMenuEntry[]=[
+    {kind:'item',id:'open-material',label:'Open Material',icon:Eye,onSelect:()=>{void run(async()=>{await openArtifact(artifact.id);});}},
+    {kind:'item',id:'regenerate-material',label:'Regenerate',icon:RotateCcw,onSelect:()=>{void generate(artifact.kind,artifact.id,artifact.collectionId);}},
+   ];
+   if(artifact.kind==='podcast')items.push({kind:'item',id:'export-mp3',label:'Export MP3',icon:Download,onSelect:()=>{void run(async()=>{const saved=await study.export(vaultPath,artifact.id,'mp3');toast.success(saved?'Export saved.':'Export cancelled; saved material is unchanged.',{key:'study-material'});});}});
+   items.push(
+    {kind:'separator',id:'sep-delete-material'},
+    {kind:'item',id:'delete-material',label:'Delete Material',icon:Trash2,danger:true,onSelect:()=>{void run(()=>deleteArtifact(artifact));}},
+   );
+   return {items,ariaLabel:'Material actions'};
+  }
+  if(target.closest?.('.study-sources')&&!target.closest?.('button, input, select, textarea, a, label, summary')){
+   return {ariaLabel:'Sources actions',items:[
+    {kind:'item',id:'import-content',label:'Import Content…',icon:Upload,onSelect:onImport},
+    {kind:'item',id:'discover-sources',label:'Discover Sources',icon:Search,onSelect:()=>openResearchRun('discover')},
+    {kind:'item',id:'deep-research',label:'Deep Research',icon:Telescope,onSelect:()=>openResearchRun('deep')},
+   ]};
+  }
+  return null;
+ });
+ if(!vaultPath)return <div className="study-workspace" data-region="notebook"><p>Open a vault to use Notebook.</p></div>;
  const icons = {table:Table2,quiz:ListChecks,flashcards:Layers,podcast:Headphones,slides:Presentation,mindmap:Network};
- return <section className="study-workspace" aria-label="Study Notebook">
+ return <section className="study-workspace" data-region="notebook" aria-label="Study Notebook">
   <div className="study-workspace__body" hidden={!library}><NotebookLibrary vaultPath={vaultPath} notebooks={collections} materials={allMaterials} onOpen={id=>{setSelected(id);setLibrary(false);}} onCreate={()=>void create()} onRename={renameNotebook} onDelete={deleteNotebook} onCover={coverNotebook} busy={busy}/></div>
   <div className="study-workspace__body" hidden={library}>
   <header className="study-header"><div className="study-toolbar"><PrismButton onClick={()=>setLibrary(true)} icon={<ArrowLeft size={15}/>}>Back to notebooks</PrismButton><div className="study-heading"><span className="study-eyebrow">NOTEBOOK</span><select aria-label="Collection" value={selected} onChange={e=>setSelected(e.target.value)}><option value="">Select collection</option>{collections.map(c=><option key={c.id} value={c.id}>{c.title}</option>)}</select></div><PrismButton disabled={busy} onClick={()=>void create()} icon={<Plus size={15}/>}>New notebook</PrismButton><StudyMenu label="Notebook actions" icon={<MoreHorizontal size={18}/>}><PrismButton onClick={onImport}>Import content</PrismButton><PrismButton disabled={!active} onClick={()=>void run(async()=>{const title=await dialogs.prompt('Collection name',{initialValue:active?.title});if(title?.trim()&&active)await saveCollection(active.sourceIds,title.trim());})}>Rename collection</PrismButton></StudyMenu></div></header>
@@ -315,14 +373,14 @@ export function StudyWorkspace({vaultPath,onImport,onOpenNote,onOpenSettings,uns
     {research&&<ResearchPanel key={research.key} vaultPath={vaultPath} collectionId={selected||null} collections={collections} initialQuery={research.query} initialDepth={research.depth} includeWebDefault useSourcesDefault autoStart={research.autoStart === true} onClose={()=>setResearch(null)} onAdded={async collection=>{setCollections(rows=>rows.map(c=>c.id===collection.id?collection:c));await refreshSelection();}} onVaultChanged={onVaultChanged}/>}
     {adding?<div className="study-source-picker"><label className="study-field">Find vault notes<PrismInput aria-label="Find vault notes" value={query} onValueChange={value=>{setQuery(value);setOffset(0);}} placeholder="Search your vault…"/></label><PrismButton onClick={onImport}>Import content</PrismButton>{notes.map(note=><label className="study-source" key={note.id}><input type="checkbox" disabled={!active||busy} checked={active?.sourceIds.includes(note.id)??false} onChange={e=>{if(active)void run(()=>saveCollection(e.target.checked?[...active.sourceIds,note.id]:active.sourceIds.filter(id=>id!==note.id)));}}/><span>{note.title}<small>{note.path}</small></span></label>)}<div className="study-toolbar"><PrismButton disabled={offset===0} onClick={()=>setOffset(o=>Math.max(0,o-100))}>Previous</PrismButton><PrismButton disabled={next===null} onClick={()=>setOffset(next!)}>Next</PrismButton></div></div>:<>
     <p className="study-muted">{sources.length} selected source{sources.length===1?'':'s'}</p>
-    {active?sources.length?sources.map((source,i)=><div className="study-source" key={source.id}>{isWebSource(source)?<><Globe size={17} aria-hidden="true"/><span className="study-source-badge" title="Web source">Web</span></>:<FileText size={17}/>}<button className="study-source-title" onClick={()=>void run(()=>previewSource(source.id))}>{source.title}<small title={source.path}>{source.path}</small>{source.missing&&<strong>Unavailable</strong>}{unsavedPaths.some(p=>p===source.path||p.endsWith('/'+source.path))&&<strong>Unsaved edits excluded</strong>}</button><StudyMenu label={`Actions for ${source.title}`} icon={<MoreHorizontal size={16}/>}><PrismButton disabled={busy||i===0} onClick={()=>move(i,-1)}>Move up</PrismButton><PrismButton disabled={busy||i===sources.length-1} onClick={()=>move(i,1)}>Move down</PrismButton><PrismButton disabled={busy} onClick={()=>void run(()=>saveCollection(active.sourceIds.filter(id=>id!==source.id)))}>Remove source</PrismButton></StudyMenu></div>):<div className="study-empty"><FileText size={28}/><h3>Add your first source</h3><p>Pick notes from your vault.</p></div>:<div className="study-empty"><h3>Create a collection</h3><p>Group notes into a notebook.</p></div>}
+    {active?sources.length?sources.map((source,i)=><div className="study-source" data-source-id={source.id} key={source.id}>{isWebSource(source)?<><Globe size={17} aria-hidden="true"/><span className="study-source-badge" title="Web source">Web</span></>:<FileText size={17}/>}<button className="study-source-title" onClick={()=>void run(()=>previewSource(source.id))}>{source.title}<small title={source.path}>{source.path}</small>{source.missing&&<strong>Unavailable</strong>}{unsavedPaths.some(p=>p===source.path||p.endsWith('/'+source.path))&&<strong>Unsaved edits excluded</strong>}</button><StudyMenu label={`Actions for ${source.title}`} icon={<MoreHorizontal size={16}/>}><PrismButton disabled={busy||i===0} onClick={()=>move(i,-1)}>Move up</PrismButton><PrismButton disabled={busy||i===sources.length-1} onClick={()=>move(i,1)}>Move down</PrismButton><PrismButton disabled={busy} onClick={()=>void run(()=>saveCollection(active.sourceIds.filter(id=>id!==source.id)))}>Remove source</PrismButton></StudyMenu></div>):<div className="study-empty"><FileText size={28}/><h3>Add your first source</h3><p>Pick notes from your vault.</p></div>:<div className="study-empty"><h3>Create a collection</h3><p>Group notes into a notebook.</p></div>}
     </>}
     </>}
    </div>}
    chat={<><SharedChat onSources={()=>{setAdding(true);setPane('sources');setRevealRevision(r=>r+1);}} vaultPath={vaultPath} collectionId={selected||null} config={config} modelPicker={modelPicker} onVaultChanged={onVaultChanged} onOpenSettings={onOpenSettings} onConfigChange={onConfigChange}/>{shared.active&&shared.details[shared.active]?.collectionId!==selected&&selected&&<p className="study-scope-note">This chat keeps its own sources.</p>}</>}
    tools={<>{!!tasks.length&&<div className="study-task-status" aria-label="Tool activity">{tasks.map(task=>{const label=STUDY_TOOLS.find(t=>t.kind===task.kind)?.label??task.kind;const running=task.status==='preparing'||task.status==='generating';return <div key={task.id} className="study-task-row" data-status={task.status}><StatusMark progress={task.progress} status={TASK_STATUS[task.status]} label={task.status==='preparing'?`Preparing ${label}…`:task.status==='generating'?`Generating ${label}…`:task.status==='failed'?`${label} failed`:task.status==='cancelled'?`${label} cancelled`:label}/><span className="study-task-actions">{running&&<PrismButton onClick={()=>void cancelTask(task)}>Cancel</PrismButton>}{task.artifactId&&<PrismButton onClick={()=>{setSelected(task.collectionId);setLibrary(false);setPendingArtifact(task.artifactId!);}}>Open material</PrismButton>}{(task.status==='failed'||task.status==='cancelled')&&<PrismButton type="button" onClick={()=>void generate(task.kind,task.parentId,task.collectionId,task.instructions)}>Retry</PrismButton>}{!running&&<PrismButton type="button" aria-label={`Dismiss ${label} status`} onClick={()=>setTasks(rows=>rows.filter(t=>t.id!==task.id))}>Dismiss</PrismButton>}</span></div>;})}</div>}{detail?<><div className="study-viewer-back"><PrismButton onClick={()=>{setDetail(null);setArtifactByNotebook(rows=>({...rows,[selected]:''}));}} icon={<ArrowLeft size={15}/>}>Tools</PrismButton></div></>:<div className="study-studio-home"><div className="study-tools">{STUDY_TOOLS.map(tool=>{const Icon=icons[tool.kind];return <PrismButton disabled={!canGenerate} key={tool.kind} onClick={()=>setConfigure(tool.kind)} icon={<Icon size={20}/>}><span>{tool.label}</span></PrismButton>;})}</div>{!active?.sourceIds.length&&<p className="study-muted">Add sources to create materials.</p>}
 
-   <h3 className="study-list-heading">Saved materials <span>{artifacts.length}</span></h3><div className="study-material-list">{artifacts.map(a=>{const Icon=icons[a.kind];return <button className="study-material-row" key={a.id} onClick={()=>void run(()=>openArtifact(a.id))}><Icon size={22}/><span><strong>{a.title}</strong><small>{STUDY_TOOLS.find(t=>t.kind===a.kind)?.label} · {new Date(a.created*1000).toLocaleDateString()}{a.parentId?' · new version':''}</small></span></button>;})}{!artifacts.length&&<div className="study-empty"><Layers size={28}/><h3>No materials yet</h3><p>Saved materials appear here.</p></div>}</div></div>}{Object.values(viewers).map(saved=><div className="study-workspace__body" hidden={detail?.artifact.id!==saved.artifact.id} key={saved.artifact.id}><ArtifactView vaultPath={vaultPath} detail={saved} onRefresh={async()=>{const updated=await study.request<ArtifactDetail>(vaultPath,'artifact',{id:saved.artifact.id});if(alive.current){setViewers(rows=>({...rows,[updated.artifact.id]:updated}));if(current.current===updated.artifact.collectionId){setDetail(updated);await refreshSelection();}}}} onRegenerate={()=>void generate(saved.artifact.kind,saved.artifact.id,saved.artifact.collectionId)} onSource={id=>void run(()=>previewSource(id))}/></div>)}</>}
+   <h3 className="study-list-heading">Saved materials <span>{artifacts.length}</span></h3><div className="study-material-list">{artifacts.map(a=>{const Icon=icons[a.kind];return <button className="study-material-row" data-artifact-id={a.id} key={a.id} onClick={()=>void run(()=>openArtifact(a.id))}><Icon size={22}/><span><strong>{a.title}</strong><small>{STUDY_TOOLS.find(t=>t.kind===a.kind)?.label} · {new Date(a.created*1000).toLocaleDateString()}{a.parentId?' · new version':''}</small></span></button>;})}{!artifacts.length&&<div className="study-empty"><Layers size={28}/><h3>No materials yet</h3><p>Saved materials appear here.</p></div>}</div></div>}{Object.values(viewers).map(saved=><div className="study-workspace__body" data-artifact-id={saved.artifact.id} hidden={detail?.artifact.id!==saved.artifact.id} key={saved.artifact.id}><ArtifactView vaultPath={vaultPath} detail={saved} onRefresh={async()=>{const updated=await study.request<ArtifactDetail>(vaultPath,'artifact',{id:saved.artifact.id});if(alive.current){setViewers(rows=>({...rows,[updated.artifact.id]:updated}));if(current.current===updated.artifact.collectionId){setDetail(updated);await refreshSelection();}}}} onRegenerate={()=>void generate(saved.artifact.kind,saved.artifact.id,saved.artifact.collectionId)} onSource={id=>void run(()=>previewSource(id))}/></div>)}</>}
   />
   </div>
   <dialog ref={generationDialog} className="study-generation-dialog" onCancel={()=>setConfigure(null)}><form onSubmit={e=>{e.preventDefault();const kind=configure;setConfigure(null);if(kind)void generate(kind);}}><h2><SlidersHorizontal size={20}/> Create {STUDY_TOOLS.find(t=>t.kind===configure)?.label}</h2><p className="study-muted">Based on {sources.length} selected sources</p><label className="study-field">Optional instructions<textarea autoFocus value={instructions} onChange={e=>setInstructions(e.target.value)} placeholder="Audience, topics, or learning goals…"/></label><div className="study-toolbar"><PrismButton type="button" onClick={()=>setConfigure(null)}>Cancel</PrismButton><PrismButton type="submit" disabled={!canGenerate}>Generate</PrismButton></div></form></dialog>

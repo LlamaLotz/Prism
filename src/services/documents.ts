@@ -1,8 +1,8 @@
 import { invoke } from '@tauri-apps/api/core';
-import type { OcrMode, PrepareDocumentBatchRequest, PrepareDocumentImportRequest, VideoVisualAnalysis } from '../types';
+import type { OcrMode, PrepareDocumentBatchRequest, PrepareDocumentImportRequest, VideoVisualAnalysis, WebCrawlScope } from '../types';
 export interface ImportOptions { requireExistingFolder?:boolean; name: string; folder: string; splitLevel: number | null; keepSource: boolean; separateCopy: boolean; excludedOutputs: string[] }
 export interface ImportSummary { id: string; title: string; state: string; revision: string; outputs: number; needsRefresh: boolean; batchId?: string | null; batchLabel?: string | null }
-export interface PrepareOptions { ocrMode?: OcrMode; videoVisualAnalysis?: VideoVisualAnalysis }
+export interface PrepareOptions { ocrMode?: OcrMode; videoVisualAnalysis?: VideoVisualAnalysis; webCrawlScope?: WebCrawlScope; maxSublinks?: number }
 export type BatchPrepareRequest = PrepareDocumentBatchRequest;
 export interface BatchFailure { source: string; error: string }
 export interface BatchImportItem extends ImportSummary { source: string; destination: string; cached: boolean; warnings?: string[] | null }
@@ -21,6 +21,8 @@ export const documents = {
       folder,
       ocrMode: options.ocrMode ?? 'adaptive',
       videoVisualAnalysis: options.videoVisualAnalysis ?? 'ocr',
+      webCrawlScope: options.webCrawlScope ?? 'single',
+      maxSublinks: options.maxSublinks ?? 15,
     } satisfies PrepareDocumentImportRequest,
   }),
   prepareBatch: (request: BatchPrepareRequest) => invoke<BatchPrepareResult>('prepare_document_batch', { request }),
