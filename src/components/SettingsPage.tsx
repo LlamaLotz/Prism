@@ -58,6 +58,7 @@ import {
 import { providerListModels } from '../services/providerRuntime';
 import { localLlmStatus } from '../services/localLlm';
 import {
+  applyTypographySettings,
   customFontStack,
   deleteCustomFont,
   fontOptionsFor,
@@ -1146,6 +1147,27 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, isDirty, showUnsaved, showIconPreview]);
 
+  // Typography previews live across the whole app while Settings is open, so
+  // picking a face updates the chrome, editor and preview immediately. Cancel
+  // or closing without saving restores the saved typography choices.
+  const savedAppearanceRef = useRef(settings.appearance);
+  savedAppearanceRef.current = settings.appearance;
+  const customFontsRef = useRef(customFonts);
+  customFontsRef.current = customFonts;
+  useEffect(() => {
+    if (!isOpen) return;
+    applyTypographySettings(draft.appearance, customFonts);
+    return () => {
+      applyTypographySettings(savedAppearanceRef.current, customFontsRef.current);
+    };
+  }, [
+    isOpen,
+    customFonts,
+    draft.appearance.uiFont,
+    draft.appearance.editorFont,
+    draft.appearance.monoFont,
+  ]);
+
   if (!isOpen) return null;
 
   // Active AI provider from the registry (drives key placeholder + format hint).
@@ -1421,11 +1443,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const colorSchemeValue =
     draft.appearance.themeMode === 'light'
       ? 'light'
-      : draft.appearance.darkVariant === 'after-dark'
-        ? 'after-dark'
-        : draft.appearance.darkVariant === 'pure-black'
-          ? 'pure-black'
-          : 'dark';
+      : draft.appearance.darkVariant === 'pure-black'
+        ? 'pure-black'
+        : 'dark';
 
   return (
     <GlisseTheme active={glossActive} theme={glossTheme}>
@@ -2002,7 +2022,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       <div className="min-w-0">
                         <div className="text-[13px] font-medium text-slate-300">Color Scheme</div>
                         <div className="text-xs text-slate-500 mt-0.5 leading-relaxed">
-                          After Dark is monochrome black &amp; white with your accent only. Pure Black uses a true OLED #000 canvas.
+                          Pure Black uses a true OLED #000 canvas.
                         </div>
                       </div>
                       <Segmented
@@ -2011,7 +2031,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                         options={[
                           { value: 'light', label: 'Light' },
                           { value: 'dark', label: 'Dark' },
-                          { value: 'after-dark', label: 'After Dark' },
                           { value: 'pure-black', label: 'Pure Black' },
                         ]}
                         value={colorSchemeValue}
@@ -2019,8 +2038,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                           patchNested('appearance', {
                             ...draft.appearance,
                             themeMode: v === 'light' ? 'light' : 'dark',
-                            darkVariant:
-                              v === 'after-dark' ? 'after-dark' : v === 'pure-black' ? 'pure-black' : 'default',
+                            darkVariant: v === 'pure-black' ? 'pure-black' : 'default',
                           })
                         }
                       />
@@ -2427,6 +2445,22 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       />
                     </Field>
                   )}
+                  <Field
+                    label="Bioluminescence"
+                    hint="Subtle bloom and luminous glow in Regular 3D and Brain graphs."
+                  >
+                    <Toggle
+                      themeStyle={draft.appearance.themeStyle}
+                      ariaLabel="Bioluminescence"
+                      checked={draft.appearance.graphBioluminescence ?? true}
+                      onChange={(v) =>
+                        patchNested('appearance', {
+                          ...draft.appearance,
+                          graphBioluminescence: v,
+                        })
+                      }
+                    />
+                  </Field>
                   <Field label="Graph background pattern" hint="Backdrop behind the graph.">
                     <Segmented
                       themeStyle={draft.appearance.themeStyle}

@@ -4,7 +4,8 @@ import { test, expect, type Page } from '@playwright/test';
  * Theme typography contract:
  * - Industrial owns Michroma (display), Cal Sans (headings), Geo (accents).
  * - Liquid Gloss owns Momo Trust Display (display), Faustina (headings).
- * - Inter stays the body/control face; mono stays on code/editor surfaces.
+ * - Inter stays the body/control face; note writing/reading follows
+ *   --font-editor (falling back to --font-sans), code stays on --font-mono.
  * - Note content never inherits theme display or heading faces.
  */
 
@@ -110,7 +111,7 @@ test.describe('theme typography', () => {
   });
 
   for (const theme of ['industrial', 'gloss']) {
-    test(`${theme} leaves note content and editor monospace untouched`, async ({ page }) => {
+    test(`${theme} note writing and reading follow the editor/UI face without theme display faces`, async ({ page }) => {
       test.setTimeout(90000);
       await page.goto(
         `/tests/notebook/app-harness.html?theme=${theme}&mode=dark&view=editor`,
@@ -121,7 +122,10 @@ test.describe('theme typography', () => {
       await expect(editor.locator('.cm-content')).toContainText('Loose');
 
       const scroller = await style(page, '.cm-scroller');
-      expect(scroller.font).toContain('JetBrains Mono');
+      expect(scroller.font).toContain('Inter');
+      for (const themeFace of ['Michroma', 'Momo Trust Display', 'Cal Sans', 'Faustina']) {
+        expect(scroller.font).not.toContain(themeFace);
+      }
 
       // Industrial renders native mode buttons; Gloss routes them through
       // the segmented radio control.

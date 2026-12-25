@@ -33,6 +33,9 @@
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
+  /* Reserve the scrollbar gutter so streaming/autoscroll state changes can
+     never re-wrap text or shift viewport clientWidth. */
+  scrollbar-gutter: stable;
   scrollbar-width: thin;
   scrollbar-color: var(--nb-border) transparent;
   scroll-padding-block: 16px;
@@ -52,12 +55,13 @@
 .message-scroller__viewport[data-scrollable~='end'] {
   --scroller-fade-end: 26px;
 }
+/* While auto-scrolling, hide only the thumb — the scrollbar track keeps its
+   constant 6px width and stable gutter so the viewport never changes width. */
 .message-scroller__viewport[data-autoscrolling] {
-  scrollbar-width: none;
+  scrollbar-color: transparent transparent;
 }
-.message-scroller__viewport[data-autoscrolling]::-webkit-scrollbar {
-  width: 0;
-  height: 0;
+.message-scroller__viewport[data-autoscrolling]::-webkit-scrollbar-thumb {
+  background: transparent;
 }
 .message-scroller__viewport::-webkit-scrollbar {
   width: 6px;

@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import ForceGraph3D from 'react-force-graph-3d';
 import * as THREE from 'three';
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { GraphNode, GraphLink, NoteFile } from '../types';
 import { focusColor, type GraphFocus } from '../services/graphFocus';
 import { useContextMenu, type ContextMenuEntry } from '../services/contextMenuBus';
@@ -8,6 +10,7 @@ import { Network, Home, Orbit, X } from './icons';
 import { mixHex, hexToRgba } from '../utils/accentColor';
 import { usePrefersReducedMotion } from '../utils/usePrefersReducedMotion';
 import type { TraceGlow } from '../services/traceGlow';
+import { computeBrainExposure } from './graph/brainGeometry';
 
 interface GraphView3DProps {
   graphData: { nodes: GraphNode[]; links: GraphLink[] };
@@ -23,6 +26,8 @@ interface GraphView3DProps {
   nodeColor?: string;
   themeStyle?: 'industrial' | 'gloss';
   themeMode?: 'dark' | 'light';
+  /** Subtle bloom and luminous glow (default true). */
+  bioluminescence?: boolean;
   /** Folder/topic spotlight currently previewed or pinned by the container. */
   focus?: (GraphFocus & { pinned: boolean }) | null;
   /** Id of the sticky hub, used to suppress hover after a second click. */
@@ -78,15 +83,47 @@ const LABEL_HEIGHT = 6;
 // that keeps the resting layout tidy fights a drag just as hard, so it is
 // relaxed at the same time.
 const DRAG_LINK_STRENGTH = 0.6;
-const CENTER_STRENGTH = 0.8;
+const CENTER_STRENGTH = 0.28;
 const DRAG_CENTER_STRENGTH = 0.05;
+const CHARGE_STRENGTH = -320;
+const CHARGE_DISTANCE_MAX = 560;
+const LINK_DISTANCE_NOTE = 105;
+const LINK_DISTANCE_HUB = 125;
+const FIBONACCI_GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5));
 
 const applyForceTuning = (g: any) => {
-  g.d3Force?.('charge')?.strength?.(-180);
-  g.d3Force?.('link')?.distance?.(70);
+  const charge = g.d3Force?.('charge');
+  charge?.strength?.(CHARGE_STRENGTH);
+  charge?.distanceMax?.(CHARGE_DISTANCE_MAX);
+  const link = g.d3Force?.('link');
+  link?.distance?.((l: any) =>
+    l?.kind === 'contains' || l?.kind === 'topic' ? LINK_DISTANCE_HUB : LINK_DISTANCE_NOTE,
+  );
   g.d3Force?.('center')?.strength?.(CENTER_STRENGTH);
   g.numDimensions?.(3);
 };
+
+/** Seed any node without coordinates on a deterministic Fibonacci sphere. */
+function seedUnpositionedFibonacci(nodes: any[]): void {
+  const count = nodes.length;
+  if (count === 0) return;
+  const radius = Math.max(65, Math.min(220, 45 + Math.cbrt(count) * 28));
+  for (let i = 0; i < count; i += 1) {
+    const node = nodes[i];
+    if (
+      !node ||
+      (Number.isFinite(node.x) && Number.isFinite(node.y) && Number.isFinite(node.z))
+    ) {
+      continue;
+    }
+    const y = 1 - ((i + 0.5) * 2) / count;
+    const ring = Math.sqrt(Math.max(0, 1 - y * y));
+    const theta = i * FIBONACCI_GOLDEN_ANGLE;
+    node.x = Math.cos(theta) * ring * radius;
+    node.y = y * radius;
+    node.z = Math.sin(theta) * ring * radius;
+  }
+}
 
 export const GraphView3D: React.FC<GraphView3DProps> = ({
   graphData,
@@ -101,6 +138,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   nodeColor = '#38BDF8',
   themeStyle = 'industrial',
   themeMode = 'dark',
+  bioluminescence = true,
   focus = null,
   pinnedFocusId = null,
   onHoverFocus,
@@ -126,7 +164,12 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   const nodeMeshesRef = useRef<Map<string, THREE.Mesh>>(new Map());
   const nodeSpritesRef = useRef<Map<string, THREE.Sprite>>(new Map());
   const nodeRingsRef = useRef<Map<string, THREE.Sprite>>(new Map());
+  const nodeHalosRef = useRef<Map<string, THREE.Sprite>>(new Map());
   const ringTextureRef = useRef<THREE.CanvasTexture | null>(null);
+  const glowTextureRef = useRef<THREE.CanvasTexture | null>(null);
+  const bloomPassRef = useRef<UnrealBloomPass | null>(null);
+  const outputPassRef = useRef<OutputPass | null>(null);
+  const bloomComposerRef = useRef<any>(null);
   const labelCacheRef = useRef<Map<string, THREE.Sprite>>(new Map());
   const nodeGroupsRef = useRef<Set<THREE.Group>>(new Set());
   const focusRafRef = useRef<number | null>(null);
@@ -159,6 +202,26 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   activeTitleRef.current = activeTitle;
   const themeModeRef = useRef(themeMode);
   themeModeRef.current = themeMode;
+  const bioluminescenceRef = useRef(bioluminescence);
+  bioluminescenceRef.current = bioluminescence;
+  const detachBloomPass = useCallback(() => {
+    const composer = bloomComposerRef.current;
+    const bloom = bloomPassRef.current;
+    const output = outputPassRef.current;
+    if (composer) {
+      if (bloom) {
+        try { composer.removePass(bloom); } catch { /* composer already disposed */ }
+      }
+      if (output) {
+        try { composer.removePass(output); } catch { /* composer already disposed */ }
+      }
+    }
+    try { bloom?.dispose?.(); } catch { /* pass already disposed */ }
+    try { output?.dispose?.(); } catch { /* pass already disposed */ }
+    bloomPassRef.current = null;
+    outputPassRef.current = null;
+    bloomComposerRef.current = null;
+  }, []);
   const onSelectNoteByTitleRef = useRef(onSelectNoteByTitle);
   onSelectNoteByTitleRef.current = onSelectNoteByTitle;
   const pinnedFocusIdRef = useRef(pinnedFocusId);
@@ -229,12 +292,17 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
         if (s && s.c > 0) { n.x = s.x / s.c; n.y = s.y / s.c; n.z = s.z / s.c; }
       }
     }
+    // Spread brand-new or isolated nodes across a deterministic Fibonacci
+    // sphere before the force engine starts, so the graph opens spacious
+    // instead of crowding around the origin.
+    seedUnpositionedFibonacci(nodes);
     stableGraphRef.current = { nodes, links };
     return { nodes, links };
   }, [graphData]);
 
   const isGlassTheme = themeStyle === 'gloss';
   const isDarkMode = themeMode === 'dark';
+  const bioluminescenceActive = bioluminescence && isDarkMode;
   const configuredNodeColor = /^#[0-9a-f]{6}$/i.test(nodeColor) ? nodeColor : COLOR_ACTIVE;
   const configuredExistsColor = mixHex(configuredNodeColor, '#ffffff', 0.22);
   const configuredHoverColor = mixHex(configuredNodeColor, '#ffffff', 0.35);
@@ -257,22 +325,24 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     scene.add(amb); lightsRef.current.push(amb);
   }, [configuredNodeColor, isGlassTheme]);
 
-  // Rebuild shared base materials when theme/mode change. Node meshes own
+  // Rebuild shared base materials when theme/mode/glow change. Node meshes own
   // per-node clones (needed for focus opacity), so they copy from these bases.
   useEffect(() => {
     for (const m of matCacheRef.current.values()) m.dispose();
     matCacheRef.current.clear();
-  }, [backgroundPattern, configuredNodeColor, isGlassTheme, isDarkMode]);
+  }, [backgroundPattern, configuredNodeColor, isGlassTheme, isDarkMode, bioluminescenceActive]);
 
   const materialFor = (color: string, isActive: boolean) => {
-    const key = `${color}|${isActive ? 'a' : 'n'}${themeCacheKey}`;
+    const key = `${color}|${isActive ? 'a' : 'n'}${themeCacheKey}|${bioluminescenceActive ? 'bio' : 'plain'}`;
     let m = matCacheRef.current.get(key);
     if (!m) {
       if (isGlassTheme) {
         m = new THREE.MeshPhysicalMaterial({
           color: new THREE.Color(color),
           emissive: new THREE.Color(color),
-          emissiveIntensity: isActive ? 0.65 : 0.15,
+          emissiveIntensity: bioluminescenceActive
+            ? (isActive ? 1.1 : 0.62)
+            : (isActive ? 0.65 : 0.15),
           roughness: 0.05,
           metalness: 0.1,
           transmission: 0,
@@ -285,7 +355,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
         m = new THREE.MeshStandardMaterial({
           color,
           emissive: color,
-          emissiveIntensity: 0.35,
+          emissiveIntensity: bioluminescenceActive ? (isActive ? 0.95 : 0.64) : 0.35,
           roughness: 0.45,
           metalness: 0.2,
         });
@@ -466,6 +536,26 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     return texture;
   };
 
+  // Soft radial halo used for bioluminescent note/folder/topic glow.
+  const glowTexture = () => {
+    if (glowTextureRef.current) return glowTextureRef.current;
+    const size = 128;
+    const canvas = document.createElement('canvas');
+    canvas.width = size; canvas.height = size;
+    const ctx = canvas.getContext('2d')!;
+    const gradient = ctx.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+    gradient.addColorStop(0, 'rgba(255, 255, 255, 0.92)');
+    gradient.addColorStop(0.26, 'rgba(255, 255, 255, 0.46)');
+    gradient.addColorStop(0.6, 'rgba(255, 255, 255, 0.12)');
+    gradient.addColorStop(1, 'rgba(255, 255, 255, 0)');
+    ctx.fillStyle = gradient;
+    ctx.fillRect(0, 0, size, size);
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.colorSpace = THREE.SRGBColorSpace;
+    glowTextureRef.current = texture;
+    return texture;
+  };
+
   // Copy only the visual properties from a shared base material; per-node
   // opacity/transparency belong to the node and must survive hover/focus.
   const copyMaterial = (target: THREE.Material, base: THREE.Material) => {
@@ -501,8 +591,29 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     nodeSpritesRef.current.set(node.id, label);
 
     const group = new THREE.Group();
+    // Soft glow halo on every note, folder and topic node. It stays mounted so
+    // the bioluminescence toggle updates it live without rebuilding objects.
+    const isHub = node.kind === 'folder' || node.kind === 'topic';
+    const haloBaseOpacity = isHub ? 0.5 : 0.34;
+    const haloMaterial = new THREE.SpriteMaterial({
+      map: glowTexture(),
+      color: new THREE.Color(col),
+      transparent: true,
+      opacity: bioluminescenceActive ? haloBaseOpacity : 0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      depthTest: true,
+    });
+    const halo = new THREE.Sprite(haloMaterial);
+    const haloScale = r * (isHub ? 5.2 : 4.2);
+    halo.scale.set(haloScale, haloScale, 1);
+    halo.visible = bioluminescenceActive;
+    halo.userData.baseOpacity = haloBaseOpacity;
+    nodeHalosRef.current.set(node.id, halo);
+    group.add(halo);
+
     let ring: THREE.Sprite | null = null;
-    if (node.kind === 'folder' || node.kind === 'topic') {
+    if (isHub) {
       const ringMaterial = new THREE.SpriteMaterial({
         map: ringTexture(),
         color: new THREE.Color(focusColor(node.kind)),
@@ -530,6 +641,8 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       material.opacity = opacity;
       label.material.transparent = true;
       label.material.opacity = opacity;
+      halo.material.opacity = bioluminescenceActive ? haloBaseOpacity * opacity : 0;
+      halo.visible = halo.material.opacity > 0.01;
       if (ring) {
         ring.visible = currentFocus.hubId === node.id;
         ring.material.opacity = ring.visible ? 1 : 0;
@@ -537,13 +650,15 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       }
     }
     return group;
-  }, [activeTitle, configuredNodeColor, configuredExistsColor, labelQuality, themeCacheKey]);
+  }, [activeTitle, bioluminescenceActive, configuredNodeColor, configuredExistsColor, labelQuality, themeCacheKey]);
 
   const applyNodeColor = (mesh: THREE.Mesh) => {
     const title = mesh.userData.title as string | undefined;
     const isTopic = mesh.userData.kind === 'topic';
     const isActive = activeTitleRef.current && title && title.toLowerCase() === activeTitleRef.current;
     const col = isTopic ? TOPIC_COLOR : mesh.userData.kind==='folder' ? '#a78bfa' : isActive ? configuredNodeColor : mesh.userData.exists ? configuredExistsColor : COLOR_MISSING;
+    const halo = nodeHalosRef.current.get(String(mesh.userData.traceId ?? ''));
+    if (halo) halo.material.color.set(col);
     const base = materialFor(col, !!isActive);
     const current = mesh.material as THREE.Material;
     if ((current as any).type !== (base as any).type) {
@@ -571,10 +686,10 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       next.emissive?.set('#000000');
       next.emissiveIntensity = 0;
     } else {
+      // Restore the base material glow (copyMaterial above), which carries
+      // the bioluminescent emissive boost when enabled.
       next.opacity = 1;
       next.transparent = false;
-      next.emissive?.set('#000000');
-      next.emissiveIntensity = 0;
     }
   };
 
@@ -668,19 +783,24 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
 
   const applyTraceGlow = () => {
     const glow = traceGlowRef.current;
+    const glowOn = bioluminescenceRef.current && themeModeRef.current === 'dark';
     for (const [id, mesh] of nodeMeshesRef.current) {
       applyNodeColor(mesh);
       const state = glow?.nodes.get(id);
       const material = mesh.material as any;
       const label = nodeSpritesRef.current.get(id);
+      const halo = nodeHalosRef.current.get(id);
+      const haloBase = Number(halo?.userData.baseOpacity ?? 0.34);
       const base = mesh.userData.baseScale as number;
       if (!glow) {
         material.opacity = 1;
         material.transparent = false;
-        material.emissive?.set('#000000');
-        material.emissiveIntensity = 0;
         mesh.scale.set(base, base, base);
         if (label) { label.material.opacity = 1; label.material.transparent = false; }
+        if (halo) {
+          halo.material.opacity = glowOn ? haloBase : 0;
+          halo.visible = halo.material.opacity > 0.01;
+        }
         continue;
       }
       if (!state) {
@@ -690,7 +810,16 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
         material.emissiveIntensity = 0;
         mesh.scale.set(base, base, base);
         if (label) { label.material.opacity = 0.18; label.material.transparent = true; }
+        if (halo) {
+          halo.material.opacity = glowOn ? haloBase * 0.12 : 0;
+          halo.visible = halo.material.opacity > 0.01;
+        }
         continue;
+      }
+      if (halo) {
+        const haloScale = state.pruned ? 0.25 : state.origin ? 1.6 : state.firing ? 1.35 : 1.15;
+        halo.material.opacity = glowOn ? haloBase * haloScale : 0;
+        halo.visible = halo.material.opacity > 0.01;
       }
       const score = Math.max(0, Math.min(1, state.score ?? 0));
       const scale = state.pruned
@@ -912,7 +1041,23 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     pendingFrameRef.current = true;
   }, [graphData.nodes.length]);
 
-  useEffect(() => { for (const [, mesh] of nodeMeshesRef.current) applyNodeColor(mesh); }, [activeTitle, configuredNodeColor, configuredExistsColor]);
+  useEffect(() => {
+    const ids = focusRef.current?.ids ?? null;
+    const traceGlowNow = traceGlowRef.current;
+    for (const [id, halo] of nodeHalosRef.current) {
+      const base = Number(halo.userData.baseOpacity ?? 0.34);
+      let opacity = bioluminescenceActive ? base : 0;
+      if (traceGlowNow) {
+        const state = traceGlowNow.nodes.get(id);
+        opacity *= !state ? 0.12 : state.pruned ? 0.25 : state.origin ? 1.6 : 1.15;
+      } else if (ids && !ids.has(id)) {
+        opacity *= 0.2;
+      }
+      halo.material.opacity = opacity;
+      halo.visible = opacity > 0.01;
+    }
+    for (const [, mesh] of nodeMeshesRef.current) applyNodeColor(mesh);
+  }, [activeTitle, bioluminescenceActive, configuredNodeColor, configuredExistsColor]);
 
   // Dim non-focused nodes and fade the hub halo. Materials are per-node, so
   // this never mutates the shared cache or re-heats the simulation.
@@ -926,6 +1071,12 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     for (const [id, sprite] of nodeSpritesRef.current) {
       const material = sprite.material;
       targets.push({ material, from: material.opacity ?? 1, to: !ids || ids.has(id) ? 1 : 0.2 });
+    }
+    for (const [id, halo] of nodeHalosRef.current) {
+      const baseOpacity = Number(halo.userData.baseOpacity ?? 0.34);
+      const to = !bioluminescenceActive ? 0 : !ids || ids.has(id) ? baseOpacity : baseOpacity * 0.2;
+      halo.visible = true;
+      targets.push({ material: halo.material, from: halo.material.opacity, to, sprite: halo });
     }
     for (const [id, ring] of nodeRingsRef.current) {
       const isHub = !!focus && id === focus.hubId;
@@ -969,13 +1120,13 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       else focusRafRef.current = null;
     };
     focusRafRef.current = requestAnimationFrame(tick);
-  }, [focus]);
+  }, [focus, bioluminescenceActive]);
 
   // Trace glow is applied after focus so the retrieval path wins over the
   // transient folder/topic spotlight.
   useEffect(() => {
     applyTraceGlow();
-  }, [traceGlow, configuredNodeColor]);
+  }, [traceGlow, configuredNodeColor, bioluminescenceActive]);
 
   useEffect(() => {
     const g = graphRef.current, controls = g?.controls?.();
@@ -991,8 +1142,14 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     setupLighting(scene, COLOR_ACTIVE);
     const renderer = g.renderer?.();
     if (renderer) {
-      renderer.toneMapping = isGlassTheme ? THREE.ACESFilmicToneMapping : THREE.NoToneMapping;
-      renderer.toneMappingExposure = 1.0;
+      renderer.toneMapping = bioluminescenceActive
+        ? THREE.ACESFilmicToneMapping
+        : isGlassTheme
+          ? THREE.ACESFilmicToneMapping
+          : THREE.NoToneMapping;
+      renderer.toneMappingExposure = bioluminescenceActive
+        ? computeBrainExposure(graphData.nodes.length, true).toneMappingExposure
+        : 1.0;
     }
     if (bgObjectRef.current) { scene.remove(bgObjectRef.current); disposeBackground(bgObjectRef.current); bgObjectRef.current = null; }
     if (backgroundPattern === 'solid') return;
@@ -1003,7 +1160,82 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       lightsRef.current = [];
       if (bgObjectRef.current) { scene.remove(bgObjectRef.current); disposeBackground(bgObjectRef.current); bgObjectRef.current = null; }
     };
-  }, [backgroundPattern, configuredNodeColor, isGlassTheme, isDarkMode]);
+  }, [backgroundPattern, configuredNodeColor, isGlassTheme, isDarkMode, bioluminescenceActive, graphData.nodes.length]);
+
+  // Attach / detach the UnrealBloomPass + OutputPass on ForceGraph3D's
+  // postProcessingComposer. The composer always starts with a RenderPass; a
+  // disabled bioluminescence toggle or Light mode leaves that chain untouched
+  // so rendering stays crisp with zero bloom bloom glow.
+  useEffect(() => {
+    const g = graphRef.current;
+    if (!g) return;
+    const renderer = g.renderer?.();
+    const composer = g.postProcessingComposer?.();
+    detachBloomPass();
+    if (!renderer || !composer) return;
+    if (!bioluminescenceActive) {
+      renderer.toneMapping = isGlassTheme ? THREE.ACESFilmicToneMapping : THREE.NoToneMapping;
+      renderer.toneMappingExposure = 1.0;
+      return;
+    }
+    const exposure = computeBrainExposure(graphData.nodes.length, true);
+    let bloom: UnrealBloomPass;
+    let output: OutputPass;
+    try {
+      const gl = renderer.getContext();
+      const canRenderHalfFloat = !!(
+        gl.getExtension('EXT_color_buffer_float') ||
+        gl.getExtension('EXT_color_buffer_half_float')
+      );
+      if (!canRenderHalfFloat) {
+        renderer.toneMapping = isGlassTheme ? THREE.ACESFilmicToneMapping : THREE.NoToneMapping;
+        renderer.toneMappingExposure = 1.0;
+        return;
+      }
+      const resolution = renderer.getSize(new THREE.Vector2());
+      bloom = new UnrealBloomPass(
+        new THREE.Vector2(Math.max(1, resolution.x), Math.max(1, resolution.y)),
+        exposure.bloomStrength * 0.85,
+        exposure.bloomRadius,
+        Math.max(0.30, exposure.bloomThreshold),
+      );
+      output = new OutputPass();
+      const passes = composer.passes as any[];
+      const renderPassIndex = passes.findIndex((pass) => pass?.isRenderPass === true);
+      if (renderPassIndex >= 0) {
+        composer.insertPass(bloom, renderPassIndex + 1);
+        composer.insertPass(output, renderPassIndex + 2);
+      } else {
+        composer.addPass(bloom);
+        composer.addPass(output);
+      }
+    } catch (error) {
+      detachBloomPass();
+      console.warn('[graph3d] HDR bloom unavailable; rendering without bloom.', error);
+      return;
+    }
+    bloomPassRef.current = bloom;
+    outputPassRef.current = output;
+    bloomComposerRef.current = composer;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = exposure.toneMappingExposure;
+    return () => {
+      detachBloomPass();
+      const liveRenderer = graphRef.current?.renderer?.();
+      if (liveRenderer) {
+        liveRenderer.toneMapping = isGlassTheme
+          ? THREE.ACESFilmicToneMapping
+          : THREE.NoToneMapping;
+        liveRenderer.toneMappingExposure = 1.0;
+      }
+    };
+  }, [
+    bioluminescenceActive,
+    isDarkMode,
+    isGlassTheme,
+    graphData.nodes.length,
+    detachBloomPass,
+  ]);
 
   useEffect(() => {
     const titles = new Set<string>();
@@ -1012,6 +1244,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     for (const id of nodeMeshesRef.current.keys()) { if (!nodeIds.has(id)) nodeMeshesRef.current.delete(id); }
     for (const id of nodeSpritesRef.current.keys()) { if (!nodeIds.has(id)) nodeSpritesRef.current.delete(id); }
     for (const id of nodeRingsRef.current.keys()) { if (!nodeIds.has(id)) nodeRingsRef.current.delete(id); }
+    for (const id of nodeHalosRef.current.keys()) { if (!nodeIds.has(id)) nodeHalosRef.current.delete(id); }
     for (const [title, sprite] of labelCacheRef.current) {
       if (titles.has(title)) continue;
       sprite.userData.texture?.dispose?.(); sprite.material?.dispose?.();
@@ -1021,6 +1254,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
 
   useEffect(() => {
     return () => {
+      detachBloomPass();
       stopTooltipPoll();
       if (graphRef.current) { const controls = graphRef.current.controls?.(); if (controls) controls.dispose?.(); }
       if (focusRafRef.current !== null) cancelAnimationFrame(focusRafRef.current);
@@ -1031,12 +1265,14 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       for (const m of matCacheRef.current.values()) m.dispose();
       for (const sprite of labelCacheRef.current.values()) { sprite.userData.texture?.dispose?.(); sprite.material?.dispose?.(); }
       ringTextureRef.current?.dispose();
+      glowTextureRef.current?.dispose();
       nodeMeshesRef.current.clear();
       nodeSpritesRef.current.clear();
       nodeRingsRef.current.clear();
+      nodeHalosRef.current.clear();
       labelCacheRef.current.clear();
     };
-  }, []);
+  }, [detachBloomPass]);
 
   const handleResetCamera = () => {
     const g = graphRef.current; if (!g) return;
@@ -1124,7 +1360,13 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
           )}
         </div>
       </div>
-      <div ref={containerRef} className="graph-canvas flex-1 overflow-hidden relative bg-[var(--color-base)]" title="Drag to rotate • Scroll to zoom • Right-drag to pan" onPointerLeave={handlePointerLeave}>
+      <div
+        ref={containerRef}
+        data-bioluminescence={bioluminescence ? 'true' : 'false'}
+        className="graph-canvas flex-1 overflow-hidden relative bg-[var(--color-base)]"
+        title="Drag to rotate • Scroll to zoom • Right-drag to pan"
+        onPointerLeave={handlePointerLeave}
+      >
         <ForceGraph3D
           ref={graphRef} graphData={stableData} width={size.width} height={size.height}
           controlType="orbit"

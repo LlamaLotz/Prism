@@ -371,8 +371,8 @@ export interface CustomFontDeleteResponse {
   ok: boolean;
 }
 
-/** Monochrome dark variants layered over the active archetype. */
-export type DarkVariant = 'default' | 'after-dark' | 'pure-black';
+/** Dark palette variants layered over the active archetype. */
+export type DarkVariant = 'default' | 'pure-black';
 
 export interface WebSearchMcpStatus {
   enabled: boolean;
@@ -684,7 +684,6 @@ export interface AppSettings {
     themeMode: 'dark' | 'light';
     /**
      * Dark-only palette variant: 'default' keeps the archetype's dark palette,
-     * 'after-dark' is strict monochrome black & white (accent only),
      * 'pure-black' uses a true OLED #000000 canvas.
      */
     darkVariant?: DarkVariant;
@@ -728,6 +727,8 @@ export interface AppSettings {
     graph3dStyle: 'regular' | 'brain';
     /** 3D Brain display mode: living particle brain or explicit note nodes. */
     brainDisplay: 'living' | 'nodes';
+    /** Subtle bloom and luminous glow in Regular 3D and Brain graphs (default true). */
+    graphBioluminescence?: boolean;
   };
   editor: {
     defaultMode?: 'edit' | 'preview';

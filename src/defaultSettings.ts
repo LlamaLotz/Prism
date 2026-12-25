@@ -50,6 +50,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     backgroundEnvironment: 'none',
     graph3dStyle: 'regular',
     brainDisplay: 'living',
+    graphBioluminescence: true,
   },
   models: {
     privacy: 'ask_before_cloud',

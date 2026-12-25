@@ -24,8 +24,8 @@ export type BrainRegion = (typeof BRAIN_REGIONS)[number];
 /** Lobe regions notes and hubs are placed in (cerebellum/brainstem stay structural). */
 export const CORTICAL_REGIONS = ['frontal', 'parietal', 'temporal', 'occipital'] as const;
 
-export const MIN_BRAIN_POINT_SIZE = 1.6;
-export const MAX_BRAIN_POINT_SIZE = 11.0;
+export const MIN_BRAIN_POINT_SIZE = 1.15;
+export const MAX_BRAIN_POINT_SIZE = 10.5;
 export const DEFAULT_BRAIN_BASE_POINT_SIZE = 10;
 
 // Radial base dimensions (world units). Length ≈ 2.45, width ≈ 1.85, height ≈ 1.75.
@@ -601,6 +601,59 @@ export function computeBrainPointSize(
   return clamp(size, MIN_BRAIN_POINT_SIZE, MAX_BRAIN_POINT_SIZE);
 }
 
+export interface BrainExposure {
+  /** 0 at <= 10 notes -> 1 at 1,000,000+ notes. */
+  densityLog: number;
+  /** 1.0 -> 0.07: scales additive energy down to prevent whiteout. */
+  energyScale: number;
+  /** 0.48 -> 0.10: keeps domain hues colourful instead of blowing out white. */
+  whiteHot: number;
+  /** 1.38 hard per-fragment ceiling. */
+  hdrPeak: number;
+  /** 0.82 -> 0.32 (0 when bioluminescence is off). */
+  bloomStrength: number;
+  /** 0.52 -> 0.36. */
+  bloomRadius: number;
+  /** 0.28 -> 0.62. */
+  bloomThreshold: number;
+  /** 1.0 -> 0.78. */
+  toneMappingExposure: number;
+}
+
+/**
+ * Density-compensated exposure model for the 3D brain (and Regular 3D bloom).
+ * Small vaults keep lush HDR glow and bloom; as note counts climb toward
+ * 1,000,000 the additive energy, white-hot cores and bloom strength fall so
+ * the cortex never washes out into a flat white cloud.
+ */
+export function computeBrainExposure(
+  noteCount: number,
+  bioluminescence: boolean,
+): BrainExposure {
+  const safeCount = Number.isFinite(noteCount) ? Math.max(0, noteCount) : 0;
+  const densityLog = clamp(
+    Math.log10(Math.max(10, safeCount) / 10) / Math.log10(1_000_000 / 10),
+    0,
+    1,
+  );
+  const energyScale = lerp(1.0, 0.07, densityLog);
+  const whiteHot = lerp(0.48, 0.1, densityLog);
+  const bloomStrength = bioluminescence ? lerp(0.82, 0.32, densityLog) : 0;
+  const bloomRadius = lerp(0.52, 0.36, densityLog);
+  const bloomThreshold = lerp(0.28, 0.62, densityLog);
+  const toneMappingExposure = lerp(1.0, 0.78, densityLog);
+  return {
+    densityLog,
+    energyScale,
+    whiteHot,
+    hdrPeak: 1.38,
+    bloomStrength,
+    bloomRadius,
+    bloomThreshold,
+    toneMappingExposure,
+  };
+}
+
 export interface BrainNodeInput {
   id: string;
   title?: string;
@@ -628,6 +681,8 @@ export interface BrainNotePlacement {
   count: number;
   /** Node id per placement index. */
   ids: string[];
+  /** Node kind per placement index ('note' | 'folder' | 'topic' | ...). */
+  kinds: string[];
   /** xyz per note. */
   positions: Float32Array;
   /** Linear rgb (0..1) sRGB base color per note/hub. */
@@ -714,6 +769,124 @@ function firstWordOfNode(node: BrainNodeInput): string {
   return significant ?? words[0] ?? '';
 }
 
+function cellKey(ix: number, iy: number, iz: number): number {
+  // Cell coordinates stay tiny (roughly -20..20), so offsetting by 1024 gives
+  // a collision-free integer key inside the safe JS integer range.
+  return (ix + 1024) * 4194304 + (iy + 1024) * 2048 + (iz + 1024);
+}
+
+/**
+ * Fast deterministic 3D separation relaxation for small vaults. A spatial hash
+ * keeps each iteration near O(n) (checking only adjacent cells), capped at 12
+ * iterations, while every moved note stays inside its hemisphere, the
+ * longitudinal fissure exclusion zone and the brain envelope.
+ */
+function relaxNoteSpacing(
+  positions: Float32Array,
+  hemispheres: Uint8Array,
+  indices: number[],
+  minSep: number,
+  minSide: number,
+): void {
+  const n = indices.length;
+  if (n < 2 || !(minSep > 0)) return;
+  const minSep2 = minSep * minSep;
+  const cellSize = minSep;
+  const deltas = new Float32Array(n * 3);
+  const maxIterations = 12;
+
+  for (let iter = 0; iter < maxIterations; iter += 1) {
+    const grid = new Map<number, number[]>();
+    for (let k = 0; k < n; k += 1) {
+      const i = indices[k];
+      const ix = Math.floor(positions[i * 3] / cellSize);
+      const iy = Math.floor(positions[i * 3 + 1] / cellSize);
+      const iz = Math.floor(positions[i * 3 + 2] / cellSize);
+      const key = cellKey(ix, iy, iz);
+      const bucket = grid.get(key);
+      if (bucket) bucket.push(k);
+      else grid.set(key, [k]);
+    }
+
+    deltas.fill(0);
+    let overlapped = false;
+
+    for (let k = 0; k < n; k += 1) {
+      const i = indices[k];
+      const px = positions[i * 3];
+      const py = positions[i * 3 + 1];
+      const pz = positions[i * 3 + 2];
+      const ix = Math.floor(px / cellSize);
+      const iy = Math.floor(py / cellSize);
+      const iz = Math.floor(pz / cellSize);
+      // Visit only the positive half of the 27-cell neighbourhood plus the
+      // current cell (so every unordered pair is handled exactly once).
+      for (let ox = 0; ox <= 1; ox += 1) {
+        for (let oy = ox === 0 ? 0 : -1; oy <= 1; oy += 1) {
+          for (let oz = ox === 0 && oy === 0 ? 0 : -1; oz <= 1; oz += 1) {
+            const bucket = grid.get(cellKey(ix + ox, iy + oy, iz + oz));
+            if (!bucket) continue;
+            for (let b = 0; b < bucket.length; b += 1) {
+              const jk = bucket[b];
+              if (jk === k) continue;
+              if (ox === 0 && oy === 0 && oz === 0 && jk < k) continue;
+              const j = indices[jk];
+              let dx = positions[j * 3] - px;
+              let dy = positions[j * 3 + 1] - py;
+              let dz = positions[j * 3 + 2] - pz;
+              let d2 = dx * dx + dy * dy + dz * dz;
+              if (d2 >= minSep2) continue;
+              overlapped = true;
+              let dist = Math.sqrt(d2);
+              if (dist < 1e-5) {
+                // Deterministic escape direction for coincident points.
+                dx = hash01(i + 1, j + 101) - 0.5;
+                dy = hash01(i + 7, j + 211) - 0.5;
+                dz = hash01(i + 13, j + 307) - 0.5;
+                dist = Math.hypot(dx, dy, dz);
+                if (dist < 1e-5) {
+                  dx = 1;
+                  dy = 0.37;
+                  dz = -0.23;
+                  dist = Math.hypot(dx, dy, dz);
+                }
+              }
+              const push = (minSep - Math.min(Math.sqrt(d2), minSep)) * 0.5;
+              const nx = dx / dist;
+              const ny = dy / dist;
+              const nz = dz / dist;
+              deltas[k * 3] -= nx * push;
+              deltas[k * 3 + 1] -= ny * push;
+              deltas[k * 3 + 2] -= nz * push;
+              deltas[jk * 3] += nx * push;
+              deltas[jk * 3 + 1] += ny * push;
+              deltas[jk * 3 + 2] += nz * push;
+            }
+          }
+        }
+      }
+    }
+
+    if (!overlapped) break;
+
+    for (let k = 0; k < n; k += 1) {
+      const i = indices[k];
+      let x = positions[i * 3] + deltas[k * 3];
+      let y = positions[i * 3 + 1] + deltas[k * 3 + 1];
+      let z = positions[i * 3 + 2] + deltas[k * 3 + 2];
+      x =
+        hemispheres[i] === 1
+          ? clamp(x, minSide, 1.12)
+          : clamp(x, -1.12, -minSide);
+      y = clamp(y, -1.36, 0.98);
+      z = clamp(z, -1.28, 1.28);
+      positions[i * 3] = x;
+      positions[i * 3 + 1] = y;
+      positions[i * 3 + 2] = z;
+    }
+  }
+}
+
 /**
  * Deterministically places every graph node (notes, folder hubs, topic hubs)
  * inside the cortical lobes.
@@ -773,6 +946,7 @@ export function placeNotesInBrain(
   const emptyResult = (): BrainNotePlacement => ({
     count: 0,
     ids: [],
+    kinds: [],
     positions: new Float32Array(0),
     colors: new Float32Array(0),
     hdr: new Float32Array(0),
@@ -932,6 +1106,11 @@ export function placeNotesInBrain(
   const hemispheres = new Uint8Array(count);
   const domains = new Uint32Array(count);
   const domainCounters = new Uint32Array(domainCount);
+  const domainTotals = new Uint32Array(domainCount);
+  for (let i = 0; i < count; i += 1) {
+    const dIdx = domainIndexByKey.get(domainKeyByIndex[i]) ?? 0;
+    domainTotals[dIdx] += 1;
+  }
 
   const density = clamp(count / 6000, 0, 1);
   const jitterAmp = 0.022 + 0.055 * density;
@@ -957,7 +1136,11 @@ export function placeNotesInBrain(
     let ny = 0;
     let nz = 0;
     if (pool.length > 0) {
-      const sequence = (domainSeeds[dIdx] + localSeq * GOLDEN_CONJUGATE) % 1;
+      // Stratify each domain's notes across the whole lobe pool (wider
+      // coverage instead of a tiny slice), rotated by the domain seed so
+      // domains sharing a lobe slot interleave without clumping.
+      const domainSize = Math.max(1, domainTotals[dIdx]);
+      const sequence = (domainSeeds[dIdx] + (localSeq + 0.5) / domainSize) % 1;
       const pick = pool[Math.min(pool.length - 1, Math.floor(sequence * pool.length))];
       bx = sPos[pick * 3];
       by = sPos[pick * 3 + 1];
@@ -1032,30 +1215,46 @@ export function placeNotesInBrain(
     domains[i] = dIdx;
   }
 
+  // ── Small-vault separation relaxation ─────────────────────────────────────
+  // Small/medium vaults get a fast deterministic local 3D separation pass so
+  // notes open cleanly spread across their lobes instead of clumping.
+  if (count <= 600 && count > 1) {
+    const noteIndices: number[] = [];
+    for (let i = 0; i < count; i += 1) {
+      const kind = kinds[i];
+      if (kind !== 'folder' && kind !== 'topic') noteIndices.push(i);
+    }
+    const minSep = clamp(0.42 / Math.cbrt(Math.max(1, count / 12)), 0.08, 0.42);
+    relaxNoteSpacing(positions, hemispheres, noteIndices, minSep, minSide);
+  }
+
   // ── Hub anchoring ─────────────────────────────────────────────────────────
-  // Folder hubs sit at their cortical cluster centroid; topic hubs sit beside
-  // the notes they tag. Both stay inside the brain envelope and on their
-  // assigned hemisphere side of the longitudinal fissure.
-  const centroidByDomain = new Map<number, { x: number; y: number; z: number; n: number }>();
+  // Folder hubs belong to their domain cluster; topic hubs belong to the notes
+  // they tag (falling back to their domain cluster). Each hub is offset
+  // 0.24..0.38 units along the local cortical normal + a deterministic
+  // golden-angle tangent so every folder/topic star is visibly distinct from
+  // its child notes and every connecting tract arc is legible.
+  const domainMembers: number[][] = Array.from({ length: domainCount }, () => []);
   for (let i = 0; i < count; i += 1) {
     if (kinds[i] !== 'note') continue;
-    const d = domains[i];
-    const acc = centroidByDomain.get(d);
-    if (acc) {
-      acc.x += positions[i * 3];
-      acc.y += positions[i * 3 + 1];
-      acc.z += positions[i * 3 + 2];
-      acc.n += 1;
-    } else {
-      centroidByDomain.set(d, {
-        x: positions[i * 3],
-        y: positions[i * 3 + 1],
-        z: positions[i * 3 + 2],
-        n: 1,
-      });
-    }
+    domainMembers[domains[i]].push(i);
   }
-  const topicCentroids = new Map<number, { x: number; y: number; z: number; n: number }>();
+  const centroidOf = (members: number[] | undefined) => {
+    if (!members || members.length === 0) return null;
+    let x = 0;
+    let y = 0;
+    let z = 0;
+    for (let m = 0; m < members.length; m += 1) {
+      const idx = members[m];
+      x += positions[idx * 3];
+      y += positions[idx * 3 + 1];
+      z += positions[idx * 3 + 2];
+    }
+    return { x, y, z, n: members.length };
+  };
+  const domainCentroids = domainMembers.map((members) => centroidOf(members));
+  const topicMembers = new Map<number, number[]>();
+  const topicMemberSeen = new Set<string>();
   for (let l = 0; l < linkList.length; l += 1) {
     const link = linkList[l];
     if (!link) continue;
@@ -1066,51 +1265,184 @@ export function placeNotesInBrain(
     if (topicIdx < 0) continue;
     const noteIdx = topicIdx === a ? b : a;
     if (kinds[noteIdx] === 'topic' || kinds[noteIdx] === 'folder') continue;
-    const acc = topicCentroids.get(topicIdx);
-    if (acc) {
-      acc.x += positions[noteIdx * 3];
-      acc.y += positions[noteIdx * 3 + 1];
-      acc.z += positions[noteIdx * 3 + 2];
-      acc.n += 1;
-    } else {
-      topicCentroids.set(topicIdx, {
-        x: positions[noteIdx * 3],
-        y: positions[noteIdx * 3 + 1],
-        z: positions[noteIdx * 3 + 2],
-        n: 1,
-      });
-    }
+    const seenKey = `${topicIdx}:${noteIdx}`;
+    if (topicMemberSeen.has(seenKey)) continue;
+    topicMemberSeen.add(seenKey);
+    const list = topicMembers.get(topicIdx);
+    if (list) list.push(noteIdx);
+    else topicMembers.set(topicIdx, [noteIdx]);
   }
-  const clampHub = (i: number, centroid: { x: number; y: number; z: number; n: number }) => {
-    if (!centroid || centroid.n <= 0) return;
-    const minEdge = scaffold.fissureWidth * 0.85;
-    let x = centroid.x / centroid.n + (hash01(i, 811) - 0.5) * 0.032;
-    let y = centroid.y / centroid.n + (hash01(i, 823) - 0.5) * 0.032;
-    let z = centroid.z / centroid.n + (hash01(i, 827) - 0.5) * 0.032;
-    // Stay on the centroid's side of the longitudinal fissure, never inside it.
-    if (Math.abs(x) < minEdge) x = (x < 0 ? -1 : 1) * minEdge;
-    x = clamp(x, -1.12, 1.12);
-    y = clamp(y, -1.36, 0.98);
-    z = clamp(z, -1.28, 1.28);
-    positions[i * 3] = x;
-    positions[i * 3 + 1] = y;
-    positions[i * 3 + 2] = z;
+
+  const minFissureEdge = scaffold.fissureWidth;
+  const clampHubCoords = (
+    x: number,
+    y: number,
+    z: number,
+    sideX: number,
+  ): [number, number, number] => {
+    let hx = clamp(x, -1.12, 1.12);
+    if (Math.abs(hx) < minFissureEdge) {
+      hx = (sideX < 0 ? -1 : 1) * minFissureEdge;
+    }
+    return [hx, clamp(y, -1.36, 0.98), clamp(z, -1.28, 1.28)];
   };
+  const membersMinDistance = (x: number, y: number, z: number, members: number[]): number => {
+    let minD = Infinity;
+    for (let m = 0; m < members.length; m += 1) {
+      const idx = members[m];
+      const d = Math.hypot(
+        positions[idx * 3] - x,
+        positions[idx * 3 + 1] - y,
+        positions[idx * 3 + 2] - z,
+      );
+      if (d < minD) minD = d;
+    }
+    return minD;
+  };
+  const placedHubs: Array<{ x: number; y: number; z: number }> = [];
+  const previousHubsMinDistance = (x: number, y: number, z: number): number => {
+    let minD = Infinity;
+    for (let h = 0; h < placedHubs.length; h += 1) {
+      const p = placedHubs[h];
+      const d = Math.hypot(p.x - x, p.y - y, p.z - z);
+      if (d < minD) minD = d;
+    }
+    return minD;
+  };
+  const offsetHub = (
+    i: number,
+    centroid: { x: number; y: number; z: number; n: number },
+    members: number[],
+  ) => {
+    if (!centroid || centroid.n <= 0) return;
+    const cx = centroid.x / centroid.n;
+    const cy = centroid.y / centroid.n;
+    const cz = centroid.z / centroid.n;
+
+    // Local cortical normal: ellipsoid gradient at the cluster centroid.
+    let nx = cx / (RX * RX);
+    let ny = cy / (RY * RY);
+    let nz = cz / (RZ * RZ);
+    let nLen = Math.hypot(nx, ny, nz);
+    if (nLen < 1e-6) {
+      nx = 0;
+      ny = 1;
+      nz = 0;
+      nLen = 1;
+    }
+    nx /= nLen;
+    ny /= nLen;
+    nz /= nLen;
+
+    // Orthonormal tangent basis around the normal.
+    let ax = 0;
+    let ay = 1;
+    let az = 0;
+    if (Math.abs(ny) > 0.9) {
+      ax = 1;
+      ay = 0;
+      az = 0;
+    }
+    let t1x = ny * az - nz * ay;
+    let t1y = nz * ax - nx * az;
+    let t1z = nx * ay - ny * ax;
+    let t1Len = Math.hypot(t1x, t1y, t1z);
+    if (t1Len < 1e-6) {
+      t1x = 1;
+      t1y = 0;
+      t1z = 0;
+      t1Len = 1;
+    }
+    t1x /= t1Len;
+    t1y /= t1Len;
+    t1z /= t1Len;
+    const t2x = ny * t1z - nz * t1y;
+    const t2y = nz * t1x - nx * t1z;
+    const t2z = nx * t1y - ny * t1x;
+
+    const offsetDist = 0.24 + 0.14 * hash01(i, 907);
+    const baseTheta =
+      (hash01(hashString(ids[i] || String(i)), 31) * GOLDEN_CONJUGATE +
+        i * GOLDEN_CONJUGATE) *
+      TWO_PI;
+    const normalShare = 0.62 + 0.18 * hash01(i, 911);
+    const tangentShare = Math.sqrt(Math.max(0, 1 - normalShare * normalShare));
+
+    let chosen: [number, number, number] | null = null;
+    let bestCandidate: [number, number, number] | null = null;
+    let bestScore = -Infinity;
+    for (let signPass = 0; signPass < 2 && !chosen; signPass += 1) {
+      const normalSign = signPass === 0 ? 1 : -1;
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        const theta = baseTheta + attempt * (TWO_PI / 5) + signPass * Math.PI * 0.37;
+        const ct = Math.cos(theta);
+        const st = Math.sin(theta);
+        let dx = nx * normalShare * normalSign + (t1x * ct + t2x * st) * tangentShare;
+        let dy = ny * normalShare * normalSign + (t1y * ct + t2y * st) * tangentShare;
+        let dz = nz * normalShare * normalSign + (t1z * ct + t2z * st) * tangentShare;
+        const dLen = Math.hypot(dx, dy, dz) || 1;
+        dx /= dLen;
+        dy /= dLen;
+        dz /= dLen;
+        const cand = clampHubCoords(
+          cx + dx * offsetDist,
+          cy + dy * offsetDist,
+          cz + dz * offsetDist,
+          cx,
+        );
+        const childMin =
+          members.length > 0 ? membersMinDistance(cand[0], cand[1], cand[2], members) : Infinity;
+        const hubMin = previousHubsMinDistance(cand[0], cand[1], cand[2]);
+        if (childMin >= 0.18 && hubMin >= 0.1) {
+          chosen = cand;
+          break;
+        }
+        const score = Math.min(childMin, hubMin * 2 + 0.05);
+        if (score > bestScore) {
+          bestScore = score;
+          bestCandidate = cand;
+        }
+      }
+    }
+    const finalPos = chosen ?? bestCandidate;
+    if (!finalPos) return;
+    positions[i * 3] = finalPos[0];
+    positions[i * 3 + 1] = finalPos[1];
+    positions[i * 3 + 2] = finalPos[2];
+    placedHubs.push({ x: finalPos[0], y: finalPos[1], z: finalPos[2] });
+  };
+
   for (let i = 0; i < count; i += 1) {
     const kind = kinds[i];
-    if (kind === 'folder') {
-      const acc = centroidByDomain.get(domains[i]);
-      if (acc) clampHub(i, acc);
-    } else if (kind === 'topic') {
-      const linked = topicCentroids.get(i);
-      const acc = linked ?? centroidByDomain.get(domains[i]);
-      if (acc) clampHub(i, acc);
+    if (kind !== 'folder' && kind !== 'topic') continue;
+    let members: number[] | undefined;
+    if (kind === 'topic') {
+      const linked = topicMembers.get(i);
+      if (linked && linked.length > 0) members = linked;
     }
+    if (!members || members.length === 0) members = domainMembers[domains[i]];
+    const centroid = centroidOf(members) ?? domainCentroids[domains[i]];
+    if (!centroid) {
+      const side = hemispheres[i] === 1 ? 1 : -1;
+      const [x, y, z] = clampHubCoords(
+        positions[i * 3],
+        positions[i * 3 + 1],
+        positions[i * 3 + 2],
+        side,
+      );
+      positions[i * 3] = x;
+      positions[i * 3 + 1] = y;
+      positions[i * 3 + 2] = z;
+      placedHubs.push({ x, y, z });
+      continue;
+    }
+    offsetHub(i, centroid, members ?? []);
   }
 
   return {
     count,
     ids,
+    kinds,
     positions,
     colors,
     hdr,
@@ -1150,9 +1482,9 @@ export interface BrainSynapticTracts {
   progresses: Float32Array;
   /** Per-tract phase (0..1) per line vertex, for travelling GLSL pulses. */
   phases: Float32Array;
-  /** 1 = priority tract, ~0.45 = ambient tract, per line vertex. */
+  /** 1 = priority; ambient ~0.48 wiki / ~0.52 folder / ~0.58 topic. */
   intensities: Float32Array;
-  /** rgb per line vertex, blended from endpoint domain colors. */
+  /** rgb per line vertex: blended domain colors, or folder/topic tints. */
   colors: Float32Array;
   /** Quadratic Bezier control triplets for travelling pulse packets. */
   pulseStarts: Float32Array;
@@ -1167,6 +1499,11 @@ export interface BrainSynapticTracts {
   segmentCount: number;
 }
 
+type TractKind = 'wiki' | 'contains' | 'topic';
+
+const TRACT_FOLDER_TINTS = [hexToRgb01('#a855f7'), hexToRgb01('#8b5cf6')] as const;
+const TRACT_TOPIC_TINTS = [hexToRgb01('#2dd4bf'), hexToRgb01('#00e5ff')] as const;
+
 interface TractCandidate {
   a: number;
   b: number;
@@ -1174,6 +1511,7 @@ interface TractCandidate {
   active: boolean;
   both: boolean;
   hash: number;
+  kind: TractKind;
 }
 
 function emptyTracts(segmentCount: number): BrainSynapticTracts {
@@ -1198,10 +1536,11 @@ function emptyTracts(segmentCount: number): BrainSynapticTracts {
 
 /**
  * Builds curved sub-cortical arcs (quadratic Beziers arched toward the brain
- * center / corpus callosum) between linked nodes. Tracts are capped for the
- * GPU budget; priority, active and traced links are always considered first,
- * then ambient links are sampled evenly across the remaining list so giant
- * vaults stay well distributed and O(links) in time.
+ * center / corpus callosum) between linked nodes, including note wikilinks,
+ * folder (contains) edges and topic edges. Tracts are capped for the GPU
+ * budget; priority, active and traced links are always considered first, then
+ * ambient slots are filled with a balanced sample across all three edge kinds
+ * so giant vaults stay well distributed and O(links) in time.
  */
 export function buildSynapticTracts(
   placement: BrainNotePlacement,
@@ -1253,17 +1592,26 @@ export function buildSynapticTracts(
     return { priority: pa || pb || active, active, both: pa && pb };
   };
 
+  const kinds = placement.kinds;
+  const tractKindFor = (link: BrainLinkInput, lo: number, hi: number): TractKind => {
+    const ka = kinds?.[lo];
+    const kb = kinds?.[hi];
+    if (link.kind === 'contains' || ka === 'folder' || kb === 'folder') return 'contains';
+    if (link.kind === 'topic' || ka === 'topic' || kb === 'topic') return 'topic';
+    return 'wiki';
+  };
+
   const pairHash = (a: number, b: number): number =>
     hash01(Math.min(a, b) + 1, Math.max(a, b) * 31 + 7);
 
-  // Pass 1: collect priority links and count ambient links.
+  // Pass 1: collect priority links and count ambient links per kind.
   const seenPrimary = new Set<string>();
   const priorityCandidates: TractCandidate[] = [];
   const priorityCap = maxTracts * 4;
-  let ambientTotal = 0;
+  const ambientCounts: Record<TractKind, number> = { wiki: 0, contains: 0, topic: 0 };
   for (let l = 0; l < linkList.length; l += 1) {
     const link = linkList[l];
-    if (!link || link.kind === 'contains') continue;
+    if (!link) continue;
     const rawA = resolve(link.source);
     const rawB = resolve(link.target);
     if (rawA < 0 || rawB < 0 || rawA === rawB) continue;
@@ -1272,6 +1620,7 @@ export function buildSynapticTracts(
     const key = `${lo}|${hi}`;
     if (seenPrimary.has(key)) continue;
     seenPrimary.add(key);
+    const kind = tractKindFor(link, lo, hi);
     const state = prioritize(lo, hi);
     if (state.priority) {
       if (priorityCandidates.length < priorityCap) {
@@ -1282,10 +1631,11 @@ export function buildSynapticTracts(
           active: state.active,
           both: state.both,
           hash: pairHash(lo, hi),
+          kind,
         });
       }
     } else {
-      ambientTotal += 1;
+      ambientCounts[kind] += 1;
     }
   }
 
@@ -1300,20 +1650,58 @@ export function buildSynapticTracts(
   // Pass 1 is complete; release its dedupe table before scanning again.
   seenPrimary.clear();
 
-  // Pass 2: fill remaining slots with an evenly strided ambient sample.
+  // Pass 2: fill remaining slots with a balanced ambient sample across
+  // wikilinks, folder (contains) links and topic links. Each present category
+  // gets an equal share (water-filled, redistributing unused quota from small
+  // categories), so folder and topic connections always render clearly when
+  // those layers are shown.
   const remainingSlots = maxTracts - chosen.length;
-  if (remainingSlots > 0 && ambientTotal > 0) {
-    const targets: number[] = [];
-    const take = Math.min(remainingSlots, ambientTotal);
-    for (let k = 0; k < take; k += 1) {
-      targets.push(Math.floor(((k + 0.5) * ambientTotal) / take));
+  const ambientKinds: TractKind[] = ['wiki', 'contains', 'topic'];
+  const quotas: Record<TractKind, number> = { wiki: 0, contains: 0, topic: 0 };
+  const targetsByKind: Record<TractKind, number[]> = { wiki: [], contains: [], topic: [] };
+  if (remainingSlots > 0) {
+    let slotsLeft = remainingSlots;
+    const pendingKinds = ambientKinds.filter((kind) => ambientCounts[kind] > 0);
+    while (slotsLeft > 0 && pendingKinds.length > 0) {
+      const share = Math.max(1, Math.floor(slotsLeft / pendingKinds.length));
+      let grantedAny = false;
+      for (let idx = 0; idx < pendingKinds.length && slotsLeft > 0; idx += 1) {
+        const kind = pendingKinds[idx];
+        const cap = ambientCounts[kind] - quotas[kind];
+        const grant = Math.min(cap, share, slotsLeft);
+        if (grant > 0) {
+          quotas[kind] += grant;
+          slotsLeft -= grant;
+          grantedAny = true;
+        }
+      }
+      for (let idx = pendingKinds.length - 1; idx >= 0; idx -= 1) {
+        if (quotas[pendingKinds[idx]] >= ambientCounts[pendingKinds[idx]]) {
+          pendingKinds.splice(idx, 1);
+        }
+      }
+      if (!grantedAny) break;
     }
-    let targetIdx = 0;
-    let ambientSeen = 0;
+    for (const kind of ambientKinds) {
+      const total = ambientCounts[kind];
+      const take = quotas[kind];
+      if (take <= 0 || total <= 0) continue;
+      for (let k = 0; k < take; k += 1) {
+        targetsByKind[kind].push(Math.floor(((k + 0.5) * total) / take));
+      }
+    }
+  }
+
+  const remainingTargets =
+    targetsByKind.wiki.length + targetsByKind.contains.length + targetsByKind.topic.length;
+  if (remainingTargets > 0) {
     const seenSecondary = new Set<string>();
-    for (let l = 0; l < linkList.length && targetIdx < targets.length; l += 1) {
+    const ambientSeenByKind: Record<TractKind, number> = { wiki: 0, contains: 0, topic: 0 };
+    const targetIdxByKind: Record<TractKind, number> = { wiki: 0, contains: 0, topic: 0 };
+    let targetsLeft = remainingTargets;
+    for (let l = 0; l < linkList.length && targetsLeft > 0; l += 1) {
       const link = linkList[l];
-      if (!link || link.kind === 'contains') continue;
+      if (!link) continue;
       const rawA = resolve(link.source);
       const rawB = resolve(link.target);
       if (rawA < 0 || rawB < 0 || rawA === rawB) continue;
@@ -1323,7 +1711,11 @@ export function buildSynapticTracts(
       if (seenSecondary.has(key)) continue;
       seenSecondary.add(key);
       if (prioritize(lo, hi).priority) continue;
-      while (targetIdx < targets.length && targets[targetIdx] === ambientSeen) {
+      const kind = tractKindFor(link, lo, hi);
+      const seenCount = ambientSeenByKind[kind];
+      const targets = targetsByKind[kind];
+      let targetIdx = targetIdxByKind[kind];
+      while (targetIdx < targets.length && targets[targetIdx] === seenCount) {
         chosen.push({
           a: lo,
           b: hi,
@@ -1331,10 +1723,13 @@ export function buildSynapticTracts(
           active: false,
           both: false,
           hash: pairHash(lo, hi),
+          kind,
         });
         targetIdx += 1;
+        targetsLeft -= 1;
       }
-      ambientSeen += 1;
+      targetIdxByKind[kind] = targetIdx;
+      ambientSeenByKind[kind] = seenCount + 1;
     }
   }
 
@@ -1382,16 +1777,54 @@ export function buildSynapticTracts(
     const cz = mz + (0 - mz) * arch + (hash01(t, 587) - 0.5) * wobble;
 
     const phase = hash01(tract.a + 17, tract.b * 3 + 11);
-    const intensity = tract.priority
-      ? 1.0
-      : 0.42 + 0.1 * hash01(tract.a, tract.b + 29);
+    let intensity: number;
+    if (tract.priority) {
+      intensity = 1.0;
+    } else if (tract.kind === 'contains') {
+      intensity = 0.48 + 0.08 * hash01(tract.a, tract.b + 29); // ~0.52
+    } else if (tract.kind === 'topic') {
+      intensity = 0.54 + 0.08 * hash01(tract.a, tract.b + 29); // ~0.58
+    } else {
+      intensity = 0.44 + 0.08 * hash01(tract.a, tract.b + 29); // ~0.48
+    }
 
-    const ar = c[ai];
-    const ag = c[ai + 1];
-    const ab = c[ai + 2];
-    const br = c[bi];
-    const bg = c[bi + 1];
-    const bb = c[bi + 2];
+    let ar = c[ai];
+    let ag = c[ai + 1];
+    let ab = c[ai + 2];
+    let br = c[bi];
+    let bg = c[bi + 1];
+    let bb = c[bi + 2];
+    if (tract.kind === 'contains') {
+      // Folder (contains) edges carry the violet/indigo folder tint.
+      const folderIdx =
+        kinds?.[tract.a] === 'folder' ? tract.a : kinds?.[tract.b] === 'folder' ? tract.b : -1;
+      if (folderIdx >= 0) {
+        const fi = folderIdx * 3;
+        ar = br = c[fi];
+        ag = bg = c[fi + 1];
+        ab = bb = c[fi + 2];
+      } else {
+        const tint = TRACT_FOLDER_TINTS[hash01(tract.a, tract.b + 41) < 0.5 ? 0 : 1];
+        ar = br = tint[0];
+        ag = bg = tint[1];
+        ab = bb = tint[2];
+      }
+    } else if (tract.kind === 'topic') {
+      // Topic edges carry the emerald/cyan topic tint.
+      const topicIdx =
+        kinds?.[tract.a] === 'topic' ? tract.a : kinds?.[tract.b] === 'topic' ? tract.b : -1;
+      if (topicIdx >= 0) {
+        const ti = topicIdx * 3;
+        ar = br = c[ti];
+        ag = bg = c[ti + 1];
+        ab = bb = c[ti + 2];
+      } else {
+        const tint = TRACT_TOPIC_TINTS[hash01(tract.a, tract.b + 43) < 0.5 ? 0 : 1];
+        ar = br = tint[0];
+        ag = bg = tint[1];
+        ab = bb = tint[2];
+      }
+    }
 
     for (let j = 0; j < segments; j += 1) {
       const t0 = j / segments;

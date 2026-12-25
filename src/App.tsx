@@ -333,8 +333,8 @@ export default function App() {
   }, [settings.appearance.accentColor, settings.appearance.hoverGlowColor]);
 
   // Apply theme classes to the root element: .theme-industrial or .theme-gloss
-  // combined with .mode-dark or .mode-light, plus the optional monochrome
-  // dark variants (.dark-after-dark, .dark-pure-black). CSS tokens swap instantly.
+  // combined with .mode-dark or .mode-light, plus the optional OLED variant
+  // (.dark-pure-black). CSS tokens swap instantly.
   useEffect(() => {
     const root = document.documentElement;
     // Clear all theme/mode classes first.
@@ -343,17 +343,14 @@ export default function App() {
       'theme-gloss',
       'mode-dark',
       'mode-light',
-      'dark-after-dark',
       'dark-pure-black',
     );
     // Mount the active combination.
     const style = settings.appearance.themeStyle;
     const mode = settings.appearance.themeMode;
     root.classList.add(`theme-${style}`, `mode-${mode}`);
-    if (mode === 'dark') {
-      const variant = settings.appearance.darkVariant ?? 'default';
-      if (variant === 'after-dark') root.classList.add('dark-after-dark');
-      else if (variant === 'pure-black') root.classList.add('dark-pure-black');
+    if (mode === 'dark' && settings.appearance.darkVariant === 'pure-black') {
+      root.classList.add('dark-pure-black');
     }
 
     // Gloss optical budget. Full keeps Glisse's live per-control refraction;
@@ -1090,11 +1087,13 @@ export default function App() {
       const hadGraphStyleMigration =
         rawGraph3dStyle !== graph3dStyle || rawBrainDisplay !== brainDisplay;
       const rawDarkVariant = cleanAppearance.darkVariant as string | undefined;
+      // Legacy 'after-dark' (and any other unknown value) migrates safely to
+      // the standard Dark palette; only Pure Black remains as a dark variant.
       const darkVariant: AppSettings['appearance']['darkVariant'] =
         cleanAppearance.themeMode === 'light'
           ? 'default'
-          : rawDarkVariant === 'after-dark' || rawDarkVariant === 'pure-black'
-            ? rawDarkVariant
+          : rawDarkVariant === 'pure-black'
+            ? 'pure-black'
             : 'default';
       const hadDarkVariantMigration = rawDarkVariant !== darkVariant;
       const migratedAppearance = {
@@ -1412,15 +1411,18 @@ export default function App() {
     // Older backends did not serialize the Gloss effects field. Keep the
     // in-memory value so switching effects does not silently snap back.
     const rawAppearance = rawSaved.appearance as Partial<AppSettings['appearance']>;
+    const rawSavedVariant =
+      rawAppearance.darkVariant ?? newSettings.appearance.darkVariant ?? 'default';
     const saved: AppSettings = {
       ...rawSaved,
       appearance: {
         ...rawSaved.appearance,
         glossEffects: rawAppearance.glossEffects ?? newSettings.appearance.glossEffects ?? 'balanced',
-        darkVariant:
-          rawAppearance.darkVariant ??
-          newSettings.appearance.darkVariant ??
-          'default',
+        darkVariant: rawSavedVariant === 'pure-black' ? 'pure-black' : 'default',
+        graphBioluminescence:
+          rawAppearance.graphBioluminescence ??
+          newSettings.appearance.graphBioluminescence ??
+          true,
       },
     };
     setSettings(saved);
@@ -2565,6 +2567,7 @@ export default function App() {
               darkVariant={settings.appearance.darkVariant ?? 'default'}
               graph3dStyle={settings.appearance.graph3dStyle}
               brainDisplay={settings.appearance.brainDisplay}
+              graphBioluminescence={settings.appearance.graphBioluminescence ?? true}
             />
             )}
           />

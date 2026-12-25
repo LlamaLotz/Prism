@@ -20,26 +20,6 @@
   line-height: 1.2;
 }
 
-.vb-marker {
-  position: absolute;
-  top: -1px;
-  left: calc(var(--vb-trunk) - 1px);
-  z-index: 2;
-  width: 2px;
-  height: 16px;
-  border-radius: 1px;
-  background: var(--vb-accent);
-  opacity: 0;
-  pointer-events: none;
-  transition:
-    top 220ms var(--vb-ease-out),
-    opacity 150ms ease;
-}
-
-.vb-marker[data-on] {
-  opacity: 1;
-}
-
 .vb-group {
   position: relative;
   min-width: 0;
@@ -293,10 +273,6 @@ html .sidebar .vault-branched .vb-action--danger:hover {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .vb-marker {
-    transition: opacity 150ms ease;
-  }
-
   .vb-reach,
   .vb-children,
   .vb-chevron {
