@@ -6,7 +6,9 @@ Frontend is read-only here. Every change ships through main.
 ## Conventions
 
 - Registered in `src-tauri/src/lib.rs` with `#[tauri::command]`; command names are `snake_case`.
-- Args: single `request: <Type>` object unless noted. Errors: `Result<T, String>`.
+- Args: single `request: <Type>` object unless noted (some commands take flat Tauri arguments, such as `study_chat`, `research_start`, and `scan_unlinked_mentions`). Errors: `Result<T, String>`; stable codes are prefixed as `CODE: message`.
+- JSON request, response, and event payload keys are `camelCase` unless a legacy command explicitly documents snake_case fields (for example `scan_unlinked_mentions`).
+- Vault paths in event payloads and command responses are normalized absolute paths without Windows `\\?\` verbatim prefixes.
 - TypeScript mirrors live in `src/types/index.ts`.
 
 ## Events
@@ -90,11 +92,11 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
 - `phase`: `query` | `lexical` | `semantic` | `graph` | `tool_search` | `tool_related` | `tool_read` | `rank` | `select` | `done` | `error`.
 - `atMs`: milliseconds since the trace started. Informational; the frontend may replay at its own pace.
 - `level`: `note` | `block` — the deepest granularity represented by this event.
-- `queryAnchor`: active note path, or the synthetic query node ID. `null` when neither is available.
+- `queryAnchor`: MUST be an existing real note path (the active note or the top seed note) whenever available; do NOT emit a synthetic `query:<traceId>` node when real graph nodes exist. `null` only when no real note exists.
 - `nodes`: at most 20 entries per event; `counts` carries the totals for the rest. Node IDs:
   - note: the note path (the same ID used by the graph);
   - block: `${notePath}#${blockId}`;
-  - query: `query:${traceId}`;
+  - query: `query:${traceId}`; last-resort placeholder only when no real note node exists, never when real graph nodes exist;
   - external: the external URL or provider ID.
 - `node.kind`: `note` | `block` | `query` | `external`.
 - `node.title`: human label for the graph. Never include note text in events.
@@ -105,12 +107,90 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
 - `edges[].source` / `edges[].target`: node IDs.
 - `edges[].kind`: `lexical` | `semantic` | `explicit` | `backlink` | `tag` | `folder` | `read` | `contains` | `pending-link`.
 - `selected`: node IDs that survived ranking. The frontend keeps their path lit.
+- Frontend animation rule: the graph neuron-firing animation plays ONLY when the user is in the Graph panel alone or has no note open. It must never hijack an open note panel.
 - `counts`: optional per-phase totals (`lexical`, `semantic`, `graph`, `pruned`, `tool`, etc.).
 - `summary`: optional human-readable phase label (for the HUD).
 - `done`: `true` on the final event. `error` carries a best-effort message on failure.
 - A `pending-link` edge represents an `add_wikilink` suggestion. A later event marks the target `selected` on approval or `pruned` on rejection.
 - Block nodes may be absent while only note-level retrieval is available; the frontend must handle note-only traces. When block indexing lands, the same event shape carries block nodes.
 - Emission is best-effort. The command response remains authoritative. Emission failures must not fail retrieval, search, or a tool call.
+
+### study-chat-delta
+
+- Emitted by: `study_chat` while the assistant response streams.
+- Channel: `study-chat-delta`
+- Payload (`camelCase`):
+
+```json
+{
+  "vaultPath": "C:\\Vaults\\Research",
+  "conversationId": "conversation-id",
+  "delta": "Osmosis is the movement",
+  "done": false
+}
+```
+
+- `vaultPath`: active vault path, always normalized without Windows `\\?\` verbatim prefixes (for example `C:\Vaults\Research`, never `\\?\C:\Vaults\Research`).
+- `conversationId`: study conversation ID (the `sessionId` supplied to `study_chat`).
+- `delta`: incremental assistant text chunk in stream order. May be an empty string on a terminal `done: true` event.
+- `done`: `false` for intermediate chunks; `true` once on the final event for the request. The frontend appends `delta` values while `done` is `false` and finalizes on `done: true`.
+- TypeScript: `{ vaultPath: string; conversationId: string; delta: string; done: boolean }`.
+- Deltas for one `conversationId` are emitted in order; a new `study_chat` request cancels the previous stream for that conversation.
+- Events are best-effort telemetry; the `study_chat` command response carries the persisted final assistant message.
+
+### local-llm-download-progress
+
+- Emitted by: `local_llm_download`, `local_llm_cancel_download`, and the background local model downloader.
+- Channel: `local-llm-download-progress`
+- Payload (`camelCase`):
+
+```json
+{
+  "modelId": "Qwen3.5-4B-Q4_K_M",
+  "phase": "downloading",
+  "downloadedBytes": 1048576,
+  "totalBytes": 3155509248,
+  "progress": 0.0003,
+  "error": null
+}
+```
+
+- `modelId`: local model identifier (`Qwen3.5-4B-Q4_K_M`).
+- `phase`: `"downloading" | "verifying" | "ready" | "cancelled" | "error"`.
+- `downloadedBytes`: bytes downloaded for the current artifact (`mmproj` vision projector included when requested); non-negative integer.
+- `totalBytes`: expected total bytes; `0` when the server did not report a size.
+- `progress`: normalized `0..=1` download progress; may stay `0` while `totalBytes` is `0`.
+- `error`: `null` unless `phase` is `"error"`, in which case a human-readable failure message.
+- TypeScript: `{ modelId: string; phase: "downloading" | "verifying" | "ready" | "cancelled" | "error"; downloadedBytes: number; totalBytes: number; progress: number; error: string | null }`.
+- The final event has `phase` one of `ready`, `cancelled`, or `error`; `ready` is emitted only after the weights (and requested vision projector) are verified on disk.
+
+### study-task-progress
+
+- Emitted by: `study_generate`, `study_generate_podcast_audio`, and other study artifact jobs.
+- Channel: `study-task-progress`
+- Payload (`camelCase`):
+
+```json
+{
+  "vaultPath": "/vault",
+  "requestId": "client-request-id-or-null",
+  "jobId": "job-id",
+  "progress": 0.25,
+  "stage": "Synthesizing podcast segment 2 of 8",
+  "currentSegment": 2,
+  "totalSegments": 8
+}
+```
+
+- `vaultPath`: active vault path, normalized without Windows `\\?\` prefixes.
+- `requestId`: client request ID echoed from the command; `null` when the caller did not supply one.
+- `jobId`: knowledge job ID; the frontend may pass it to `cancel_knowledge_job`.
+- `progress`: `0..=1` completion fraction.
+- `stage`: optional human-readable label for the current work; used by multi-speaker podcast synthesis to describe the current stage/segment.
+- `currentSegment`: optional 1-based index of the segment currently being synthesized (multi-speaker podcast synthesis).
+- `totalSegments`: optional total number of synthesis segments (multi-speaker podcast synthesis).
+- TypeScript: `{ vaultPath: string; requestId: string | null; jobId: string; progress: number; stage?: string; currentSegment?: number; totalSegments?: number; collectionId?: string | null }`.
+- Generation jobs may also include an optional `collectionId: string | null`. Non-podcast jobs may omit `stage`, `currentSegment`, and `totalSegments`; the frontend must tolerate their absence or `null`.
 
 ## Commands
 
@@ -131,18 +211,21 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
 ```json
 {
   "state": "ready",
-  "model": "LFM2.5-1.2B-Instruct-Q4_K_M",
-  "modelPath": "/…/models/LFM2.5-1.2B-Instruct-Q4_K_M.gguf",
+  "model": "embeddinggemma-300m",
+  "modelPath": "/…/models/embeddinggemma-300m",
   "memoryLimitMb": 2048,
-  "contextTokens": 8192,
+  "contextTokens": 2048,
   "threads": 2,
-  "message": "Local structure model is ready."
+  "message": "Semantic boundary segmentation model is ready."
 }
 ```
 
 - `state`: `ready` | `missing` | `invalid` | `unavailable`
-- `modelPath`: `string | null`
-- Never loads the model. Reports only whether the bundled model and runtime resolve and verify.
+- `model`: defaults to `"embeddinggemma-300m"` and identifies the shared EmbeddingGemma model used for semantic boundary segmentation.
+- `modelPath`: `string | null`; path to the shared EmbeddingGemma model cache when installed.
+- Topic split boundary segmentation uses the shared EmbeddingGemma embedding model. This replaces the previously mandatory 731 MB `LFM2.5` GGUF, which is no longer required or downloaded.
+- `memoryLimitMb`, `contextTokens`, and `threads` report the embedding/segmentation worker budget and are retained for wire compatibility.
+- Never loads the model. Reports only whether the shared model and runtime resolve and verify.
 - Errors: `MODEL_UNAVAILABLE: …`, `MODEL_INVALID: …`
 
 ### inspect_note_structure
@@ -270,8 +353,8 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
 - `mode`: `auto` | `headings` | `paragraph` | `topics` | `semantic`
 - `level`: required only for `headings`; `1..=6`; ignored otherwise.
 - `targetChars`: optional paragraph/topic/semantic target, clamped `500..=50000`; default `6000`.
-- `allowModel`: optional, default `true`. `topics` uses the local model only when the note has no usable outline. If the note already has at least two headings at a usable level, `topics` returns the deterministic heading split without starting the model. When the model is unavailable or unusable, `topics` falls back to deterministic auto and reports a warning.
-- `allowEmbeddings`: optional, default `true`. `semantic` uses the local embedding stack only when the note has no usable outline. Existing headings remain authoritative. EmbeddingGemma 300M q8 is the primary model; the existing BGE engine is the fallback. When both are unavailable or unusable, `semantic` falls back to deterministic auto and reports a warning.
+- `allowModel`: optional, default `true`. `topics` uses the shared local EmbeddingGemma (`embeddinggemma-300m`) semantic boundary segmentation only when the note has no usable outline (no mandatory LFM2.5 GGUF required). If the note already has at least two headings at a usable level, `topics` returns the deterministic heading split without starting the model. When unavailable or unusable, `topics` falls back to deterministic auto and reports a warning.
+- `allowEmbeddings`: optional, default `true`. `semantic` uses the local embedding stack (`embeddinggemma-300m` primary) only when the note has no usable outline. Existing headings remain authoritative. When unavailable or unusable, `semantic` falls back to deterministic auto and reports a warning.
 - Response:
 
 ```json
@@ -410,8 +493,10 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
 }
 ```
 
+- `text`: may be empty when `tag` is supplied; an empty `text` with a non-empty `tag` performs a tag-only lookup.
 - `mode`: `""` | `lexical` | `semantic` | `hybrid`. An empty mode is treated as lexical by the existing callers; the UI sends `hybrid`.
 - `folder` and `tag` are optional filters; `null` means no filter.
+- `tag`: filtering works even when `text` is empty (tag-only lookup). Matching is case-insensitively compared with any leading `@` or `#` stripped, so `"@Biology"`, `"#biology"`, and `"biology"` match the same tag.
 - `offset` and `limit` are clamped server-side (`limit` to `100`).
 - `traceId` is optional. When present, the command emits `retrieval-trace` events for lexical hits, semantic hits, ranking, and final selection.
 - Response:
@@ -458,6 +543,14 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
 ```
 
 - `input` is tool-specific; its schema is published by `agent_list_tools`.
+- `get_related_notes` accepts the upgraded input `{ "noteId": "optional note ID or path", "query": "optional related-note query", "topic": "optional topic or tag", "limit": 20 }`:
+  - TypeScript: `{ noteId?: string; query?: string; topic?: string; limit?: number }`.
+  - `noteId`: optional note reference; when omitted and neither `query` nor `topic` is supplied, the active note is used.
+  - `query`: optional free-text query; finds notes related to the query even when no note is open.
+  - `topic`: optional topic/tag; finds notes related to that topic.
+  - `limit`: optional maximum number of related notes returned; server-clamped.
+  - Any combination is allowed; the agent can search notes related to any note, the active note, or a topic/query.
+- `resolve_note` accepts stable note IDs, canonical absolute paths, and vault-relative paths (for example `notes/transport.md`), and the same note-reference forms are accepted by tool inputs. Resolution is vault-scoped and rejects paths outside the active vault.
 - `webEnabled` defaults to `true`; `readOnly` defaults to `false`.
 - `traceId` is optional. When present, read tools emit `retrieval-trace` events:
   - `search_vault` → `tool_search`;
@@ -481,4 +574,737 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
 - `result` is tool-specific (`null` for pending writes).
 - `error` is `string | null`; tool-level failures are returned here rather than as a command error when the tool bus can recover.
 - Errors: `READ_ONLY: write tools are disabled in this mode`, `WEB_DISABLED: web access is disabled for this turn`, unknown tool, and storage/permission errors.
+
+### study_chat
+
+- Status: draft
+- Rust: `fn study_chat(app: AppHandle, vault_path: String, session_id: String, message: String, request_id: Option<String>, provider_id: Option<String>, web_enabled: Option<bool>) -> Result<ChatMessage, String>`
+- Request (flat Tauri arguments):
+
+```json
+{
+  "vaultPath": "/vault",
+  "sessionId": "conversation-id",
+  "message": "Explain osmosis using the selected sources.",
+  "requestId": "client-request-id-or-null",
+  "providerId": "provider-id-or-null",
+  "webEnabled": false
+}
+```
+
+- `vaultPath`: active vault path, normalized without Windows `\\?\` prefixes.
+- `sessionId`: study conversation ID; this is the `conversationId` echoed by `study-chat-delta`.
+- `message`: non-empty user message, at most 64 KB (`64000` bytes).
+- `requestId`: optional client request ID used for cancellation and job correlation.
+- `providerId`: optional provider ID; omitted or `null` uses the conversation/global default; empty string `""` explicitly selects the default model.
+- `webEnabled`: optional boolean, default `false`. When `webEnabled` is `false` (or omitted), the backend MUST NOT run web search or call `web::evidence`; only selected notebook sources / vault context are used. When `true`, the backend may run MCP-backed web search and include `web::evidence` in the prompt.
+- Response:
+
+```json
+{
+  "id": "message-uuid",
+  "sessionId": "conversation-id",
+  "role": "assistant",
+  "content": "Osmosis is …",
+  "metadata": "{\"snapshotId\":\"snapshot-id\",\"excerpts\":false}",
+  "createdAt": 1798159524
+}
+```
+
+- Response is the persisted assistant `ChatMessage`.
+- Streaming: emits `study-chat-delta` events `{ vaultPath, conversationId, delta, done }` with a normalized `vaultPath` (no `\\?\` prefix). The command response is authoritative.
+- Errors: `"Enter a message up to 64 KB"`, `"Conversation not found"`, `"This conversation already has a response in progress"`, `"Vault changed; reopen this workspace"`, provider/model errors, and storage errors.
+
+### auth_start_oauth
+
+- Status: draft
+- Rust: `fn auth_start_oauth(app: AppHandle, request: AuthStartOAuthRequest) -> Result<OAuthSession, String>`
+- Request:
+
+```json
+{
+  "provider": "openrouter"
+}
+```
+
+- `provider`: `"openrouter" | "google"`.
+- Response:
+
+```json
+{
+  "authMode": "oauth",
+  "provider": "openrouter",
+  "accountLabel": "user@example.com",
+  "credentialRef": "oauth:openrouter:9f1c…",
+  "expiresAt": 1798761600000
+}
+```
+
+- Starts the system-browser OAuth 2.0 Authorization Code + PKCE flow. Neither the client secret nor raw tokens are exposed to the frontend. Resolves after the browser callback completes and the token is stored in the OS keychain.
+- `authMode`: always `"oauth"`.
+- `provider`: echoes the requested provider.
+- `accountLabel`: human-readable account label from the provider profile (for example email or account name).
+- `credentialRef`: opaque keychain reference usable by `provider_test_connection`, `provider_list_models`, and model execution. It is never a raw access or refresh token.
+- `expiresAt`: Unix epoch milliseconds when the access token expires, or `null` when the provider does not issue an expiry.
+- Errors: `INVALID_PROVIDER: …`, `OAUTH_CANCELLED: …`, `OAUTH_TIMEOUT: …`, `OAUTH_FAILED: …`, `KEYCHAIN_ERROR: …`
+
+### auth_disconnect
+
+- Status: draft
+- Rust: `fn auth_disconnect(app: AppHandle, request: AuthDisconnectRequest) -> Result<AuthDisconnectResponse, String>`
+- Request:
+
+```json
+{
+  "provider": "openrouter",
+  "credentialRef": "oauth:openrouter:9f1c…"
+}
+```
+
+- `provider`: provider ID string matching the stored credential.
+- `credentialRef`: opaque reference returned by `auth_start_oauth` or stored in saved provider settings.
+- Response:
+
+```json
+{
+  "ok": true
+}
+```
+
+- Removes the credential from the OS keychain and clears local OAuth state for that reference. Idempotent: disconnecting an already-absent credential returns `{ "ok": true }`.
+- Errors: `INVALID_PROVIDER: …`, `KEYCHAIN_ERROR: …`
+
+### provider_test_connection
+
+- Status: draft
+- Rust: `fn provider_test_connection(app: AppHandle, request: ProviderTestRequest) -> Result<ProviderTestResult, String>`
+- Request:
+
+```json
+{
+  "provider": "openrouter",
+  "baseUrl": null,
+  "apiKey": null,
+  "credentialRef": "oauth:openrouter:9f1c…",
+  "model": "openai/gpt-4o-mini",
+  "authMode": "oauth"
+}
+```
+
+- `provider`: required non-empty provider ID (for example `openrouter`, `google`, `ollama`, `lmstudio`, or an OpenAI-compatible provider ID).
+- `baseUrl`: optional override endpoint URL; `null` uses the provider default or the detected local provider URL.
+- `apiKey`: optional raw API key for an in-flight test; never persisted by this command. May be `null` when `credentialRef` or keyless/local auth is used.
+- `credentialRef`: optional keychain reference from `auth_start_oauth` or saved provider settings.
+- `model`: optional model ID to probe; `null` tests credentials/endpoint and reports the detected model when available.
+- `authMode`: optional `"apiKey" | "oauth" | "none"`; `null` infers from the supplied credential fields.
+- At least one of `apiKey`, `credentialRef`, or a keyless/local provider (`ollama`, `lmstudio`) is required.
+- Response:
+
+```json
+{
+  "ok": true,
+  "latencyMs": 412,
+  "detectedModel": "openai/gpt-4o-mini",
+  "error": null
+}
+```
+
+- `ok`: `true` when the endpoint answered and authentication (if any) succeeded.
+- `latencyMs`: non-negative round-trip latency in milliseconds; `0` when no request could be made.
+- `detectedModel`: model ID reported by the provider or echoed from the request; otherwise `null`.
+- `error`: `null` when `ok` is `true`; otherwise a human-readable failure message (network, HTTP status, auth, or model unavailable). Reachability/auth failures are returned as `ok: false` with `error`, not as a rejected command.
+- Errors (rejected command): `INVALID_INPUT: …`, `MISSING_CREDENTIAL: …`, `UNSUPPORTED_PROVIDER: …`, `KEYCHAIN_ERROR: …`
+
+### provider_list_models
+
+- Status: draft
+- Rust: `fn provider_list_models(app: AppHandle, request: ProviderListModelsRequest) -> Result<ProviderModelsResponse, String>`
+- Request (same credential/endpoint fields as `provider_test_connection`, without `model`):
+
+```json
+{
+  "provider": "openrouter",
+  "baseUrl": null,
+  "apiKey": null,
+  "credentialRef": "oauth:openrouter:9f1c…",
+  "authMode": "oauth"
+}
+```
+
+- Response:
+
+```json
+{
+  "models": [
+    {
+      "id": "openai/gpt-4o-mini",
+      "label": "GPT-4o mini",
+      "supportsVision": true,
+      "supportsTools": true
+    }
+  ]
+}
+```
+
+- `models`: provider model catalog; empty array when the provider exposes no list.
+- `models[].id`: model ID sent on chat/generation requests.
+- `models[].label`: display label; falls back to `id`.
+- `models[].supportsVision`: `true` when the provider/model metadata advertises image input.
+- `models[].supportsTools`: `true` when the provider/model metadata advertises tool calling.
+- Errors: `INVALID_INPUT: …`, `MISSING_CREDENTIAL: …`, `UNSUPPORTED_PROVIDER: …`, `PROVIDER_ERROR: …`, `KEYCHAIN_ERROR: …`
+
+### detect_local_providers
+
+- Status: draft
+- Rust: `fn detect_local_providers() -> Result<DetectLocalProvidersResponse, String>`
+- Request: none (`invoke('detect_local_providers')`)
+- Response:
+
+```json
+{
+  "providers": [
+    {
+      "id": "ollama",
+      "baseUrl": "http://127.0.0.1:11434",
+      "models": ["qwen3.5:4b"],
+      "available": true
+    },
+    {
+      "id": "lmstudio",
+      "baseUrl": "http://127.0.0.1:1234/v1",
+      "models": [],
+      "available": false
+    }
+  ]
+}
+```
+
+- Always returns one entry per supported local provider: `id` is `"ollama" | "lmstudio"`.
+- `baseUrl`: probed local OpenAI-compatible endpoint.
+- `models`: model IDs discovered on the local server; empty array when `available` is `false`.
+- `available`: `true` when the local server responded during this probe. Probe failures do not reject the command; they produce `available: false` with an empty `models` array.
+- Errors: `PROVIDER_ERROR: …` only for unexpected internal probe failures.
+
+### local_llm_status
+
+- Status: draft
+- Rust: `fn local_llm_status(app: AppHandle) -> Result<LocalLlmStatus, String>`
+- Request: none (`invoke('local_llm_status')`)
+- Response:
+
+```json
+{
+  "modelId": "Qwen3.5-4B-Q4_K_M",
+  "installed": true,
+  "mmprojInstalled": true,
+  "running": false,
+  "endpointUrl": null,
+  "downloading": false,
+  "progress": 0.0,
+  "sizeBytes": 3155509248,
+  "error": null
+}
+```
+
+- Reports the optional local `Qwen 3.5 4B` model (`Qwen3.5-4B-Q4_K_M` GGUF weights) plus the optional `mmproj` vision projector. Never downloads, starts, or deletes anything.
+- `modelId`: stable local model ID (`"Qwen3.5-4B-Q4_K_M"`).
+- `installed`: `true` when the Q4_K_M weights are present and verified on disk.
+- `mmprojInstalled`: `true` when the optional vision projector (`mmproj`) is present and verified; vision analysis requires it.
+- `running`: `true` when the local inference server process is up.
+- `endpointUrl`: OpenAI-compatible base URL while running (for example `http://127.0.0.1:11434/v1`), otherwise `null`.
+- `downloading`: `true` while a download job is active.
+- `progress`: `0..=1` download progress; `1.0` when installed and not downloading, `0.0` when missing.
+- `sizeBytes`: installed model size in bytes (weights plus installed `mmproj`); `0` when not installed.
+- `error`: `null` unless the last operation failed, in which case a human-readable message.
+- Errors: `STORAGE_ERROR: …` when the model directory cannot be inspected.
+
+### local_llm_download
+
+- Status: draft
+- Rust: `fn local_llm_download(app: AppHandle, request: LocalLlmDownloadRequest) -> Result<LocalLlmDownloadResponse, String>`
+- Request:
+
+```json
+{
+  "includeVision": true
+}
+```
+
+- `includeVision`: boolean. `true` downloads the Q4_K_M weights plus the matching `mmproj` vision projector; `false` downloads weights only.
+- Response:
+
+```json
+{
+  "jobId": "download-job-uuid"
+}
+```
+
+- Starts a background download and returns immediately. Progress is reported on `local-llm-download-progress` with `modelId`, `phase`, `downloadedBytes`, `totalBytes`, `progress`, and `error`.
+- If the requested components are already installed, returns a job ID and emits a single `ready` progress event. If a download is already active, rejects with `DOWNLOAD_IN_PROGRESS: …`.
+- Errors: `DOWNLOAD_IN_PROGRESS: …`, `DISK_SPACE: …`, `NETWORK_ERROR: …` (startup/preflight failures); download failures after acceptance are reported on the event with `phase: "error"`.
+
+### local_llm_cancel_download
+
+- Status: draft
+- Rust: `fn local_llm_cancel_download(app: AppHandle) -> Result<LocalLlmCancelDownloadResponse, String>`
+- Request: none (`invoke('local_llm_cancel_download')`)
+- Response:
+
+```json
+{
+  "ok": true
+}
+```
+
+- Cancels an active download and emits a final `local-llm-download-progress` event with `phase: "cancelled"`. Idempotent: returns `{ "ok": true }` when no download is active.
+- Errors: `STORAGE_ERROR: …`
+
+### local_llm_delete
+
+- Status: draft
+- Rust: `fn local_llm_delete(app: AppHandle) -> Result<LocalLlmDeleteResponse, String>`
+- Request: none (`invoke('local_llm_delete')`)
+- Response:
+
+```json
+{
+  "ok": true
+}
+```
+
+- Stops the local server if running, then deletes the Qwen 3.5 4B weights and `mmproj` projector. Idempotent: returns `{ "ok": true }` when nothing is installed.
+- Errors: `MODEL_IN_USE: …` (a running server could not be stopped), `STORAGE_ERROR: …`
+
+### local_llm_start
+
+- Status: draft
+- Rust: `fn local_llm_start(app: AppHandle) -> Result<LocalLlmStartResponse, String>`
+- Request: none (`invoke('local_llm_start')`)
+- Response:
+
+```json
+{
+  "endpointUrl": "http://127.0.0.1:11434/v1",
+  "modelId": "Qwen3.5-4B-Q4_K_M"
+}
+```
+
+- Starts the local OpenAI-compatible inference server for the installed Qwen 3.5 4B model (including the vision projector when `mmproj` is installed). Returns once the server accepts connections; if already running, returns the current endpoint.
+- `endpointUrl`: OpenAI-compatible base URL accepted by `provider_test_connection`, `provider_list_models`, and model execution.
+- `modelId`: model served at `endpointUrl`.
+- Errors: `MODEL_MISSING: …`, `MODEL_INVALID: …`, `PORT_UNAVAILABLE: …`, `START_FAILED: …`
+
+### local_llm_stop
+
+- Status: draft
+- Rust: `fn local_llm_stop(app: AppHandle) -> Result<LocalLlmStopResponse, String>`
+- Request: none (`invoke('local_llm_stop')`)
+- Response:
+
+```json
+{
+  "ok": true
+}
+```
+
+- Stops the local inference server. Idempotent: returns `{ "ok": true }` when not running.
+- Errors: `STOP_FAILED: …`
+
+### web_search_mcp_status
+
+- Status: draft
+- Rust: `fn web_search_mcp_status(app: AppHandle) -> Result<WebSearchMcpStatus, String>`
+- Request: none (`invoke('web_search_mcp_status')`)
+- Response:
+
+```json
+{
+  "enabled": true,
+  "installed": true,
+  "running": true,
+  "nodeAvailable": true,
+  "browserPath": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+  "message": "Web search MCP is ready."
+}
+```
+
+- `enabled`: whether the user has enabled `mrkrsl/web-search-mcp`.
+- `installed`: whether the pinned `mrkrsl/web-search-mcp` package is installed in the app-managed runtime.
+- `running`: whether the MCP server process is currently running.
+- `nodeAvailable`: whether a usable Node.js runtime was detected.
+- `browserPath`: path to the detected Chromium/Chrome browser executable used for search, or `null`.
+- `message`: human-readable status or next-step hint.
+- Read-only; never installs or starts the server.
+- Errors: `STATUS_ERROR: …` only for unexpected internal failures; normal states are reported in the response.
+
+### web_search_mcp_install
+
+- Status: draft
+- Rust: `fn web_search_mcp_install(app: AppHandle) -> Result<WebSearchMcpInstallResult, String>`
+- Request: none (`invoke('web_search_mcp_install')`)
+- Response:
+
+```json
+{
+  "ok": true,
+  "message": "Installed mrkrsl/web-search-mcp."
+}
+```
+
+- Installs the pinned `mrkrsl/web-search-mcp` package into the app-managed runtime. Does not change the `enabled` setting.
+- Recoverable failures (missing Node.js, download/install error) return `{ "ok": false, "message": "…" }` rather than rejecting.
+- Errors (rejected command): `INSTALL_ERROR: …` only for unexpected internal failures.
+
+### web_search_mcp_set_enabled
+
+- Status: draft
+- Rust: `fn web_search_mcp_set_enabled(app: AppHandle, request: WebSearchMcpSetEnabledRequest) -> Result<WebSearchMcpEnabledResult, String>`
+- Request:
+
+```json
+{
+  "enabled": true
+}
+```
+
+- Response:
+
+```json
+{
+  "enabled": true,
+  "running": true
+}
+```
+
+- Persists the `enabled` setting. Enabling starts the MCP server when the package is installed and Node.js is available; otherwise it returns `running: false` without error. Disabling stops the server and returns `{ "enabled": false, "running": false }`.
+- Errors: `CONFIG_WRITE_FAILED: …`, `SERVER_START_FAILED: …`
+
+### research_start
+
+- Status: draft
+- Rust: `fn research_start(app: AppHandle, vault_path: String, collection_id: Option<String>, query: String, depth: String, include_web: bool, use_sources: bool, request_id: Option<String>) -> Result<ResearchStart, String>`
+- Request (flat Tauri arguments):
+
+```json
+{
+  "vaultPath": "/vault",
+  "collectionId": "collection-id-or-null",
+  "query": "What causes osmosis?",
+  "depth": "discover",
+  "includeWeb": true,
+  "useSources": true,
+  "requestId": "client-request-id-or-null"
+}
+```
+
+- `vaultPath`: active vault path, normalized without Windows `\\?\` prefixes.
+- `collectionId`: optional notebook/collection ID; required to use selected sources.
+- `query`: non-empty research question.
+- `depth`: `"discover" | "deep"`. Both values are supported; `"deep"` MUST NOT return `NOT_AVAILABLE` or be rejected as unavailable. `"deep"` runs the extended multi-step read/rank pipeline; `"discover"` runs the bounded candidate-discovery pipeline.
+- `includeWeb`: boolean. May be `false` when `useSources` is `true` (source-only research over the selected notebook); the backend MUST NOT require web access in that mode. At least one of `includeWeb` or `useSources` must be `true`.
+- `useSources`: boolean; when `true`, selected notebook sources seed query terms, dedupe, and ranking context.
+- `requestId`: optional client request ID echoed on research progress events.
+- Response:
+
+```json
+{
+  "jobId": "research-job-uuid",
+  "sessionId": "research-session-uuid"
+}
+```
+
+- Returns immediately after persisting the session and starting a detached worker. Subscribe to `research-phase` (`{ jobId, sessionId, phase, progress }`) and `research-candidates` (`{ jobId, sessionId, candidates }`) for this job. `research_get` reads the authoritative session state.
+- Errors: `"Enter a research question."`, `INVALID_INPUT: Enable web scanning or selected sources.`, `"Notebook not found"`, `"Invalid research depth"`, vault/storage errors. `NOT_AVAILABLE` is never returned for `depth: "deep"`.
+
+### get_embedding_model_status
+
+- Status: draft
+- Rust: `fn get_embedding_model_status(app: AppHandle) -> Result<EmbeddingModelStatus, String>`
+- Request: none (`invoke('get_embedding_model_status')`)
+- Response:
+
+```json
+{
+  "state": "ready",
+  "model": "embeddinggemma-300m",
+  "dimensions": 768,
+  "contextTokens": 2048,
+  "indexedNotes": 124,
+  "indexedBlocks": 890,
+  "message": "Embedding model is ready."
+}
+```
+
+- `state`: `"ready" | "downloading" | "missing" | "error"`.
+- `model`: embedding model ID (`"embeddinggemma-300m"`), shared with semantic boundary segmentation and `get_structure_model_status`.
+- `dimensions`: embedding vector dimension; `0` when unknown or missing.
+- `contextTokens`: maximum input context in tokens; `0` when unknown or missing.
+- `indexedNotes`: number of notes with stored embeddings in the active vault.
+- `indexedBlocks`: number of blocks with stored embeddings in the active vault.
+- `message`: human-readable status or error detail.
+- Never starts a download or loads the model.
+- Errors: `STORAGE_ERROR: …` when vault/embedding state cannot be read; model conditions are reported via `state` and `message`.
+
+### scan_unlinked_mentions
+
+- Status: draft
+- Rust: `fn scan_unlinked_mentions(state: State<AppState>, app_handle: AppHandle, content: String, current_note_id: String, dictionary: Vec<(String, String)>) -> Vec<LinkMention>`
+- Request (flat Tauri arguments):
+
+```json
+{
+  "content": "Osmosis moves water across membranes. 🧪",
+  "currentNoteId": "note-uuid",
+  "dictionary": [["target-note-uuid", "Osmosis"], ["other-note-uuid", "Diffusion"]]
+}
+```
+
+- `content`: note body to scan.
+- `currentNoteId`: ID of the note being edited; mentions targeting this note are excluded.
+- `dictionary`: array of `[targetNoteId, titleOrAlias]` pairs from `get_vault_dictionary`.
+- Response:
+
+```json
+[
+  {
+    "target_note_id": "target-note-uuid",
+    "matched_text": "Osmosis",
+    "start": 0,
+    "end": 7
+  }
+]
+```
+
+- Field names are legacy snake_case: `target_note_id`, `matched_text`, `start`, `end`.
+- `start` is inclusive and `end` is exclusive. Both are UTF-16 code-unit indices into `content`, so JavaScript `content.slice(start, end)` and CodeMirror positions are safe for emoji and other non-BMP Unicode text.
+- Mentions are ordered by `start` ascending and capped at 500 per note.
+- The scan is infallible; backlink/graph resynchronization is best-effort and never fails the scan (returns `[]` when the dictionary has no match).
+
+### rename_topic_tag
+
+- Status: draft
+- Rust: `fn rename_topic_tag(app: AppHandle, request: RenameTopicTagRequest) -> Result<RenameTopicTagResponse, String>`
+- Request:
+
+```json
+{
+  "oldTag": "biology",
+  "newTag": "life-sciences"
+}
+```
+
+- `oldTag`: existing topic tag to rename; non-empty after trimming. A leading `@` or `#` is stripped before matching; matching existing tags is case-insensitive.
+- `newTag`: replacement tag; non-empty after trimming, with a leading `@` or `#` stripped. If `newTag` already exists, notes carrying `oldTag` are merged into it; duplicate tags on the same note collapse to one.
+- Response:
+
+```json
+{
+  "updatedNotes": 3
+}
+```
+
+- `updatedNotes`: number of notes modified in the active vault.
+- Errors: `INVALID_INPUT: …`, `VAULT_CHANGED: …`, storage/write errors.
+
+### get_podcast_tts_status
+
+- Status: draft
+- Rust: `fn get_podcast_tts_status(app: AppHandle) -> Result<PodcastTtsStatus, String>`
+- Request: none (`invoke('get_podcast_tts_status')`)
+- Response:
+
+```json
+{
+  "state": "ready",
+  "model": "chatterbox-nano-110m-onnx",
+  "voices": [
+    {
+      "id": "narrator-us",
+      "name": "Narrator",
+      "role": "host",
+      "sampleAvailable": true
+    }
+  ],
+  "message": "Podcast TTS is ready."
+}
+```
+
+- `state`: `"ready" | "missing" | "downloading" | "error"`.
+- `model`: always `"chatterbox-nano-110m-onnx"` for Chatterbox-Nano multi-speaker podcast synthesis.
+- `voices`: available voice profiles; `id` is sent as `voiceId` to `study_generate_podcast_audio` and `study_preview_voice`; `role` is the intended podcast role (for example `host`, `guest`, or `narrator`); `sampleAvailable` indicates whether `study_preview_voice` can synthesize a preview.
+- `message`: human-readable status or error detail.
+- Never downloads the model or generates audio.
+- Errors: `STORAGE_ERROR: …`; model conditions are reported via `state` and `message`.
+
+### study_generate_podcast_audio
+
+- Status: draft
+- Rust: `fn study_generate_podcast_audio(app: AppHandle, request: StudyGeneratePodcastAudioRequest) -> Result<PodcastAudioResult, String>`
+- Request:
+
+```json
+{
+  "vaultPath": "/vault",
+  "artifactId": "podcast-artifact-id",
+  "speakers": [
+    { "speakerId": "Host", "voiceId": "narrator-us" },
+    { "speakerId": "Guest", "voiceId": "guest-uk" }
+  ],
+  "requestId": "client-request-id"
+}
+```
+
+- `vaultPath`: active vault path, normalized without Windows `\\?\` prefixes.
+- `artifactId`: podcast artifact ID in the vault's study library; its transcript is synthesized.
+- `speakers`: non-empty list mapping transcript `speakerId` values to TTS `voiceId` values. Every speaker in the transcript must have a mapping; duplicate `speakerId` entries or unknown `voiceId` values are rejected.
+- `requestId`: client request ID echoed on `study-task-progress` events.
+- Response:
+
+```json
+{
+  "artifactId": "podcast-artifact-id",
+  "audioPath": "C:\\Vaults\\Research\\.prism\\study\\media\\podcast-artifact-id.mp3",
+  "durationSec": 312.4,
+  "sizeBytes": 4997120
+}
+```
+
+- `audioPath`: normalized absolute path to the generated MP3 under `<vault>/.prism/study/media/`; Windows `\\?\` verbatim prefixes are stripped.
+- `durationSec`: duration of the generated audio in seconds.
+- `sizeBytes`: generated MP3 size in bytes.
+- Emits `study-task-progress` events with `progress` and optional `stage`, `currentSegment`, and `totalSegments` while synthesizing multi-speaker segments.
+- Errors: `TTS_NOT_READY: …`, `INVALID_INPUT: …`, `NOT_FOUND: …`, `VAULT_CHANGED: …`, `GENERATION_FAILED: …`, `"Operation cancelled"`.
+
+### study_preview_voice
+
+- Status: draft
+- Rust: `fn study_preview_voice(app: AppHandle, request: StudyPreviewVoiceRequest) -> Result<Vec<u8>, String>`
+- Request:
+
+```json
+{
+  "voiceId": "narrator-us"
+}
+```
+
+- `voiceId`: voice profile ID from `get_podcast_tts_status`.
+- Response: `number[]` — a JSON array of unsigned bytes (`0..=255`) forming a complete WAV preview clip (16-bit PCM) for the voice:
+
+```json
+[82, 73, 70, 70, 36, 0, 0, 0, 87, 65, 86, 69]
+```
+
+- Errors: `TTS_NOT_READY: …`, `INVALID_INPUT: …` (unknown or unavailable voice), `TTS_FAILED: …`
+
+### prepare_document_import
+
+- Status: draft
+- Rust: `fn prepare_document_import(app: AppHandle, window: Window, request: PrepareRequest) -> Result<ImportSummary, String>`
+- Request:
+
+```json
+{
+  "kind": "file",
+  "value": "C:\\Docs\\paper.pdf",
+  "method": "yt-dlp",
+  "savedRevision": null,
+  "folder": "Imports",
+  "ocrMode": "adaptive",
+  "videoVisualAnalysis": "ocr"
+}
+```
+
+- `kind`: `"file" | "url"`.
+- `value`: absolute file path or URL; for `"file"` it may include a trailing `|<source id>` locator suffix.
+- `method`: extractor method (for example `"yt-dlp"` or the installed document extractor).
+- `savedRevision`: optional cached document revision ID to reuse instead of re-extracting; `null` when not reusing.
+- `folder`: vault-relative destination folder; `""` means vault root. The folder must already exist.
+- `ocrMode`: `"off" | "adaptive" | "on"`, default `"adaptive"`.
+  - `off`: disables optional OCR for text-bearing documents.
+  - `adaptive`: runs OCR only where needed (scanned pages, image-only content).
+  - `on`: runs OCR on all supported pages/images.
+  - In every mode, image files and image-only PDF pages always run OCR via the fast ONNX RapidOCR runtime because they have no text layer.
+- `videoVisualAnalysis`: `"off" | "ocr" | "ocr_and_vision"`, default `"ocr"`.
+  - `off`: no video frame analysis.
+  - `ocr`: extracts scene-change keyframes and runs batched on-frame OCR only.
+  - `ocr_and_vision`: extracts scene-change keyframes, runs batched on-frame OCR, and summarizes non-text visual frames using the configured cloud vision model or the local Qwen 3.5 4B vision model (`mmproj` installed). When no vision model is available, it degrades to `ocr` behavior and reports a warning in the preview.
+- Response:
+
+```json
+{
+  "id": "import-id",
+  "title": "paper",
+  "state": "review",
+  "revision": "revision-id",
+  "outputs": 1,
+  "needsRefresh": false,
+  "batchId": null,
+  "batchLabel": null
+}
+```
+
+- Creates a staged review import; never publishes notes directly. Use `get_document_preview` and `commit_document_import` to review and approve.
+- `state`: staged import state (`"review"` for a new plan).
+- `outputs`: number of planned output notes.
+- `needsRefresh`: `true` when the vault changed since the plan was created.
+- `batchId` / `batchLabel`: `null` for a single import; batch identifiers when created by a single-item batch.
+- Errors: `"Unsupported source kind"`, `INVALID_INPUT: …`, `CONFLICT: …` (destination/source changed or invalid folder), `LIMIT: …`, extraction errors.
+
+### prepare_document_batch
+
+- Status: draft
+- Rust: `fn prepare_document_batch(app: AppHandle, window: Window, request: BatchPrepareRequest) -> Result<BatchPrepareResult, String>`
+- Request:
+
+```json
+{
+  "files": ["C:\\Docs\\paper.pdf"],
+  "folders": ["C:\\Docs\\videos"],
+  "includeSubfolders": true,
+  "method": "yt-dlp",
+  "folder": "Imports",
+  "ocrMode": "adaptive",
+  "videoVisualAnalysis": "ocr"
+}
+```
+
+- `files`: absolute file paths to import; may be empty when `folders` is non-empty.
+- `folders`: absolute folders to scan; may be empty when `files` is non-empty.
+- `includeSubfolders`: boolean, default `true`; recursively scans each folder when `true`.
+- `method`: extractor method applied to every source.
+- `folder`: vault-relative destination folder for all imports; must already exist.
+- `ocrMode`: `"off" | "adaptive" | "on"`, default `"adaptive"`; same semantics as `prepare_document_import` (image files and image-only PDF pages always run OCR via fast ONNX RapidOCR). Legacy `ocr: "A" | "O" | "N"` is accepted when `ocrMode` is absent and maps to `"adaptive"`, `"on"`, and `"off"` respectively; new callers send `ocrMode`.
+- `videoVisualAnalysis`: `"off" | "ocr" | "ocr_and_vision"`, default `"ocr"`; same semantics as `prepare_document_import` (scene-change keyframes, batched on-frame OCR, optional cloud/local Qwen 3.5 4B vision summary).
+- Response:
+
+```json
+{
+  "batchId": "batch-id",
+  "batchLabel": "paper",
+  "imports": [
+    {
+      "id": "import-id",
+      "title": "paper",
+      "state": "review",
+      "revision": "revision-id",
+      "outputs": 1,
+      "needsRefresh": false,
+      "batchId": "batch-id",
+      "batchLabel": "paper",
+      "source": "C:\\Docs\\paper.pdf",
+      "destination": "Imports/paper.md",
+      "cached": false
+    }
+  ],
+  "failures": [],
+  "skipped": []
+}
+```
+
+- `imports[].source`: original absolute source path.
+- `imports[].destination`: vault-relative planned destination of the primary output.
+- `imports[].cached`: `true` when the import plan reused a cached extraction/revision.
+- `failures` / `skipped`: arrays of `{ "source": "…", "error": "…" }` for sources that failed or were unsupported/excluded; these do not reject the batch.
+- Each accepted item is a staged review import; nothing is published until `commit_document_batch` / `commit_document_import`.
+- Errors: `CONFLICT: …` (destination folder invalid or vault changed), `"No supported files were selected"`, `"No files could be prepared: …"`, `"Batch extraction failed: …"`, `"Batch import failed: …"`, `LIMIT: …`
 
