@@ -25,3 +25,9 @@ src-tauri/ingest-runtime/
 
 # Windows Mark-of-the-Web alternate data stream artifacts.
 *:Zone.Identifier
+
+# Staged Chatterbox-Nano ONNX weights (populated in CI before tauri build)
+src-tauri/resources/models/chatterbox-nano/*.onnx
+src-tauri/resources/models/chatterbox-nano/*.onnx_data
+src-tauri/resources/models/chatterbox-nano/tokenizer.json
+src-tauri/resources/models/chatterbox-nano/tokenizer_config.json
