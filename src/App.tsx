@@ -4,7 +4,7 @@ import { MoveNoteDialog } from './components/FolderPicker';
 import { relocateNote } from './services/editorRelocation';
 import { StudyWorkspace } from './components/study/StudyWorkspace';
 import { AssistantWorkspace } from './components/study/AssistantWorkspace';
-import { activeSharedChat, sharedStudy, study } from './services/study';
+import { activeSharedChat, sharedStudy, study, type Collection } from './services/study';
 import { ModelServiceRecovery } from './components/ModelServiceRecovery';
 import { TraceProvider } from './components/trace/TraceProvider';
 import { traceRuntime } from './services/traceRuntime';
@@ -24,7 +24,9 @@ import {
   useContextMenuState,
   wasContextMenuEventHandled,
 } from './services/contextMenuBus';
-import { APP_PAGES, EMPTY_SOURCE_CHOOSER_STATE, type AppPage, type NotebookSourceChooserActions, type NotebookSourceChooserState } from './types';
+import { APP_PAGES, EMPTY_SOURCE_CHOOSER_STATE, normalizeVaultPath, vaultPathsEqual, type AppPage, type NotebookResearchRequest, type NotebookSourceChooserActions, type NotebookSourceChooserState, type StudyMissingSourcesEvent } from './types';
+import { normalizeSourcePath } from './utils/sourcePaths';
+import { isTauriRuntime } from './utils/runtime';
 import { Sidebar } from './components/Sidebar';
 import { Editor } from './components/Editor';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -205,9 +207,26 @@ function sameSourceChooserState(a: NotebookSourceChooserState, b: NotebookSource
     a.notebookTitle === b.notebookTitle &&
     setsEqual(a.selectedSourceIds, b.selectedSourceIds) &&
     setsEqual(a.selectedSourcePaths, b.selectedSourcePaths) &&
-    mapsEqual(a.sourceIdByPath, b.sourceIdByPath)
+    mapsEqual(a.sourceIdByPath, b.sourceIdByPath) &&
+    a.webSources.length === b.webSources.length &&
+    a.webSources.every((entry, index) => {
+      const other = b.webSources[index];
+      return other && entry.id === other.id && entry.title === other.title && entry.url === other.url;
+    })
   );
 }
+
+/** Minimal shape returned by the `notes` study action for source resolution. */
+interface StudyNoteIndexItem {
+  id: string;
+  title: string;
+  path: string;
+}
+
+const normalizeSourceKey = (key: string): string => {
+  const trimmed = String(key ?? '').trim();
+  return /^(note|web|doc):/.test(trimmed) ? trimmed : `note:${trimmed}`;
+};
 
 // Deep-merges persisted settings over the defaults so a config file written by
 // an older version (missing newly-added fields) never leaves the app with
@@ -264,6 +283,15 @@ export default function App() {
   // notebook selection; Sidebar renders checkboxes and drag sources from it.
   const [notebookSourceChooser, setNotebookSourceChooser] = useState<NotebookSourceChooserState>(EMPTY_SOURCE_CHOOSER_STATE);
   const sourceChooserActions = useRef<NotebookSourceChooserActions | null>(null);
+  // Notebooks + vault note index for the Add to Notebook submenu (sidebar &
+  // graph) and cross-view Research requests from the Sidebar action.
+  const [notebooks, setNotebooks] = useState<Collection[]>([]);
+  const [vaultStudyNotes, setVaultStudyNotes] = useState<StudyNoteIndexItem[]>([]);
+  const [highlightedSources, setHighlightedSources] = useState<{ collectionId: string; paths: Set<string> } | null>(null);
+  const [notebookResearchRequest, setNotebookResearchRequest] = useState<NotebookResearchRequest | null>(null);
+  const [sourcesReveal, setSourcesReveal] = useState<number | null>(null);
+  const notebooksRef = useRef(notebooks); notebooksRef.current = notebooks;
+
   const handleSourceChooserState = useCallback((next: NotebookSourceChooserState) => {
     setNotebookSourceChooser(previous => (sameSourceChooserState(previous, next) ? previous : next));
   }, []);
@@ -271,11 +299,232 @@ export default function App() {
     sourceChooserActions.current = actions;
   }, []);
   const handleToggleNoteSource = useCallback((notePathOrId: string, checked: boolean) => {
+    if (checked) {
+      const norm = normalizeSourcePath(notePathOrId);
+      setHighlightedSources(previous => {
+        if (!previous || !previous.paths.has(norm)) return previous;
+        const next = new Set(previous.paths);
+        next.delete(norm);
+        return next.size ? { ...previous, paths: next } : null;
+      });
+    }
     sourceChooserActions.current?.toggleNoteSource(notePathOrId, checked);
   }, []);
   const handleAddDroppedSources = useCallback((notePathsOrIds: string[]) => {
+    if (notePathsOrIds.length) {
+      const norms = new Set(notePathsOrIds.map(entry => normalizeSourcePath(entry)));
+      setHighlightedSources(previous => {
+        if (!previous) return previous;
+        const next = new Set(previous.paths);
+        let changed = false;
+        for (const entry of norms) if (next.delete(entry)) changed = true;
+        if (!changed) return previous;
+        return next.size ? { ...previous, paths: next } : null;
+      });
+    }
     sourceChooserActions.current?.addDroppedSources(notePathsOrIds);
   }, []);
+  const resolveNoteRecord = useCallback((ref: string) => {
+    const clean = String(ref ?? '').trim();
+    if (!clean) return null;
+    const vaultNorm = normalizeSourcePath(settings.vaultPath);
+    const stripVault = (value: string) => {
+      const norm = normalizeSourcePath(value);
+      return vaultNorm && norm.startsWith(`${vaultNorm}/`) ? norm.slice(vaultNorm.length + 1) : norm;
+    };
+    const targetRel = stripVault(clean);
+    const file =
+      notes.find(note => note.path === clean || normalizeSourcePath(note.relativePath) === targetRel) ??
+      notes.find(note => normalizeSourcePath(note.path) === targetRel) ??
+      notes.find(note => note.title.toLowerCase() === clean.toLowerCase());
+    const relativePath = file ? file.relativePath.replace(/\\/g, '/') : clean.replace(/\\/g, '/').replace(/^\/+/, '');
+    const relNorm = normalizeSourcePath(relativePath);
+    const studyNote =
+      vaultStudyNotes.find(entry => normalizeSourcePath(entry.path) === relNorm) ??
+      vaultStudyNotes.find(entry => normalizeSourcePath(entry.id) === relNorm || normalizeSourcePath(entry.id) === targetRel) ??
+      vaultStudyNotes.find(entry => entry.title.toLowerCase() === (file?.title ?? clean).toLowerCase());
+    const sourceId = studyNote?.id ?? (targetRel || relativePath);
+    return { relativePath, sourceId, sourceKey: normalizeSourceKey(sourceId), title: studyNote?.title ?? file?.title ?? clean };
+  }, [notes, vaultStudyNotes, settings.vaultPath]);
+  const resolveNoteRecordRef = useRef(resolveNoteRecord); resolveNoteRecordRef.current = resolveNoteRecord;
+  const persistNotebookUpdate = useCallback(async (row: Collection) => {
+    setNotebooks(rows => rows.some(c => c.id === row.id) ? rows.map(c => c.id === row.id ? row : c) : [...rows, row]);
+    try {
+      window.dispatchEvent(new CustomEvent('study-collections-changed', { detail: { vaultPath: settings.vaultPath, fromApp: true } }));
+    } catch {
+      // CustomEvent unavailable — StudyWorkspace catches up on next open.
+    }
+  }, [settings.vaultPath]);
+  const handleToggleNoteInNotebook = useCallback(async (noteRef: string, notebookId: string) => {
+    const collection = notebooksRef.current.find(c => c.id === notebookId);
+    if (!collection) {
+      toast.error('That notebook is no longer available.', { key: 'notebook-toggle', title: 'Notebook error' });
+      return;
+    }
+    const record = resolveNoteRecordRef.current(noteRef);
+    if (!record) {
+      toast.error('Could not match that note in the vault index.', { key: 'notebook-toggle', title: 'Notebook error' });
+      return;
+    }
+    if (!settings.vaultPath) return;
+    const has = collection.sourceIds.some(id => normalizeSourceKey(id) === record.sourceKey);
+    const sourceIds = has
+      ? collection.sourceIds.filter(id => normalizeSourceKey(id) !== record.sourceKey)
+      : [...collection.sourceIds, record.sourceId];
+    try {
+      const row = await study.request<Collection>(settings.vaultPath, 'saveCollection', { ...collection, sourceIds });
+      await persistNotebookUpdate(row);
+      const title = row?.title ?? collection.title;
+      toast.success(has ? `Removed from “${title}”.` : `Added to “${title}”.`, { key: 'notebook-toggle' });
+    } catch (error) {
+      toast.error(String((error as Error)?.message ?? error), { key: 'notebook-toggle', title: 'Notebook error' });
+    }
+  }, [persistNotebookUpdate, settings.vaultPath]);
+  const handleCreateNotebookWithNote = useCallback(async (noteRef: string) => {
+    const record = resolveNoteRecordRef.current(noteRef);
+    const title = await prompt('Notebook name', { title: 'New notebook', confirmLabel: 'Create' });
+    if (!title?.trim() || !settings.vaultPath) return;
+    try {
+      const row = await study.request<Collection>(settings.vaultPath, 'saveCollection', {
+        title: title.trim(),
+        sourceIds: record ? [record.sourceId] : [],
+      });
+      await persistNotebookUpdate(row);
+      toast.success(`Created “${row?.title ?? title.trim()}”.`, { key: 'notebook-toggle' });
+    } catch (error) {
+      toast.error(String((error as Error)?.message ?? error), { key: 'notebook-toggle', title: 'Notebook error' });
+    }
+  }, [persistNotebookUpdate, prompt, settings.vaultPath]);
+  const isNoteInNotebook = useCallback((noteRef: string, notebookId: string) => {
+    const collection = notebooks.find(c => c.id === notebookId);
+    if (!collection) return false;
+    const record = resolveNoteRecord(noteRef);
+    if (!record) return false;
+    return collection.sourceIds.some(id => normalizeSourceKey(id) === record.sourceKey);
+  }, [notebooks, resolveNoteRecord]);
+  const previewNotebookSource = useCallback((sourceId: string) => {
+    return sourceChooserActions.current?.previewSource(sourceId) ?? Promise.resolve(null);
+  }, []);
+  const removeNotebookSource = useCallback((sourceId: string) => {
+    sourceChooserActions.current?.removeSource(sourceId);
+  }, []);
+  const activeHighlightedPaths = useMemo(() => {
+    if (!highlightedSources) return new Set<string>();
+    if (
+      notebookSourceChooser.notebookId &&
+      highlightedSources.collectionId &&
+      highlightedSources.collectionId !== notebookSourceChooser.notebookId
+    ) {
+      return new Set<string>();
+    }
+    return highlightedSources.paths;
+  }, [highlightedSources, notebookSourceChooser.notebookId]);
+
+  // Notebook list + vault note index for the sidebar/graph Add to Notebook
+  // submenu. Refreshes on vault change and whenever notebooks or the vault
+  // knowledge index change.
+  const loadNotebookIndex = useCallback(async () => {
+    const vault = settings.vaultPath;
+    if (!vault) {
+      setNotebooks([]);
+      setVaultStudyNotes([]);
+      return;
+    }
+    try {
+      const rows = await study.request<Collection[]>(vault, 'collections');
+      setNotebooks(Array.isArray(rows) ? rows : []);
+    } catch {
+      // Keep the previous notebook list when the vault is still indexing.
+    }
+    try {
+      const page = await study.request<{ items: StudyNoteIndexItem[] }>(vault, 'notes', { query: '', offset: 0 });
+      setVaultStudyNotes(Array.isArray(page?.items) ? page.items : []);
+    } catch {
+      // The note index may not be ready yet; membership checkmarks fall back
+      // to path/title matching and refresh on the next knowledge-event.
+    }
+  }, [settings.vaultPath]);
+  useEffect(() => { void loadNotebookIndex(); }, [loadNotebookIndex]);
+  useEffect(() => {
+    const onChanged = () => { void loadNotebookIndex(); };
+    window.addEventListener('study-collections-changed', onChanged);
+    let stop: (() => void) | undefined;
+    let disposed = false;
+    listen('knowledge-event', onChanged).then(off => {
+      if (disposed) off();
+      else stop = off;
+    }).catch(() => {});
+    return () => {
+      disposed = true;
+      window.removeEventListener('study-collections-changed', onChanged);
+      stop?.();
+    };
+  }, [loadNotebookIndex]);
+
+  // Highlight cited notes outside the notebook selection in the Vault Sidebar
+  // (`study-missing-sources`), tolerating a browser CustomEvent fallback.
+  useEffect(() => {
+    let disposed = false;
+    let stop: (() => void) | undefined;
+    const applyMissingSources = (payload: StudyMissingSourcesEvent | null | undefined) => {
+      if (!payload || !Array.isArray(payload.notes)) return;
+      if (!vaultPathsEqual(payload.vaultPath, settings.vaultPath)) return;
+      const paths = new Set(
+        payload.notes.map(note => normalizeSourcePath(note?.path)).filter(Boolean),
+      );
+      if (!paths.size) return;
+      setHighlightedSources({ collectionId: String(payload.collectionId ?? ''), paths });
+    };
+    listen<StudyMissingSourcesEvent>('study-missing-sources', ({ payload }) => applyMissingSources(payload))
+      .then(off => {
+        if (disposed) off();
+        else stop = off;
+      })
+      .catch(() => {});
+    const onCustom = (event: Event) => {
+      const detail = (event as CustomEvent<StudyMissingSourcesEvent | { payload?: StudyMissingSourcesEvent }>).detail;
+      const payload = (detail as { payload?: StudyMissingSourcesEvent } | null)?.payload ?? (detail as StudyMissingSourcesEvent | null);
+      applyMissingSources(payload);
+    };
+    window.addEventListener('study-missing-sources', onCustom);
+    return () => {
+      disposed = true;
+      stop?.();
+      window.removeEventListener('study-missing-sources', onCustom);
+    };
+  }, [settings.vaultPath]);
+  // Switching notebooks (or leaving the notebook workspace) clears highlights.
+  useEffect(() => {
+    setHighlightedSources(null);
+  }, [notebookSourceChooser.notebookId]);
+  useEffect(() => {
+    setNotebookResearchRequest(null);
+    setHighlightedSources(null);
+  }, [settings.vaultPath]);
+
+  // Cache appearance so the detached Ingestion Log OS window can apply the
+  // same theme/accent immediately before reading the saved runtime config.
+  useEffect(() => {
+    try {
+      localStorage.setItem('prism_appearance_cache', JSON.stringify({
+        themeStyle: settings.appearance.themeStyle,
+        themeMode: settings.appearance.themeMode,
+        darkVariant: settings.appearance.darkVariant ?? 'default',
+        accentColor: settings.appearance.accentColor,
+        hoverGlowColor: settings.appearance.hoverGlowColor,
+        glossEffects: settings.appearance.glossEffects ?? 'balanced',
+      }));
+    } catch {
+      // Storage unavailable — the OS window falls back to defaults.
+    }
+  }, [
+    settings.appearance.themeStyle,
+    settings.appearance.themeMode,
+    settings.appearance.darkVariant,
+    settings.appearance.accentColor,
+    settings.appearance.hoverGlowColor,
+    settings.appearance.glossEffects,
+  ]);
 
   const openSettings = (section?: SectionId) => {
     setSettingsInitialSection(section ?? 'general');
@@ -569,6 +818,19 @@ export default function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(
     () => localStorage.getItem('prism_sidebar_collapsed') === 'true'
   );
+  const revealSourcesSidebar = useCallback(() => {
+    setSidebarCollapsed(false);
+    try {
+      localStorage.setItem('prism_sidebar_collapsed', 'false');
+    } catch {
+      // Storage unavailable — expansion still works for this session.
+    }
+    setSourcesReveal(Date.now());
+  }, []);
+  const handleSidebarResearch = useCallback((depth: 'discover' | 'deep') => {
+    setNotebookResearchRequest({ key: Date.now(), depth });
+    if (layout !== 'notebook') setLayout('notebook');
+  }, [layout]);
 
   const [layoutElement, setLayoutElement] = useState<HTMLDivElement | null>(null);
   const [layoutSize, setLayoutSize] = useState({ width: window.innerWidth, gap: 0 });
@@ -854,16 +1116,23 @@ export default function App() {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') closeContextMenu();
     };
+    // Scrolling inside a long portaled submenu (e.g. the Add to Notebook
+    // list) must keep the menu open; any other scroll dismisses it.
+    const closeMenuOnScroll = (e: Event) => {
+      const target = e.target;
+      if (target instanceof Element && target.closest('.context-menu-surface, .context-menu-submenu')) return;
+      closeContextMenu();
+    };
     window.addEventListener('contextmenu', handleContextMenu);
     window.addEventListener('click', closeMenu);
-    window.addEventListener('scroll', closeMenu, true);
+    window.addEventListener('scroll', closeMenuOnScroll, true);
     window.addEventListener('resize', closeMenu);
     window.addEventListener('keydown', onKey);
     window.addEventListener('blur', closeMenu);
     return () => {
       window.removeEventListener('contextmenu', handleContextMenu);
       window.removeEventListener('click', closeMenu);
-      window.removeEventListener('scroll', closeMenu, true);
+      window.removeEventListener('scroll', closeMenuOnScroll, true);
       window.removeEventListener('resize', closeMenu);
       window.removeEventListener('keydown', onKey);
       window.removeEventListener('blur', closeMenu);
@@ -1026,6 +1295,10 @@ export default function App() {
 
     unlisteners.push(
       listen('menu://toggle-ingestion-logs', () => {
+        if (isTauriRuntime()) {
+          void tauriAPI.openIngestionLogWindow().catch(() => {});
+          return;
+        }
         setIngestionHidden(!isIngestionHiddenRef.current);
         isIngestionHiddenRef.current = !isIngestionHiddenRef.current;
       })
@@ -1457,8 +1730,11 @@ export default function App() {
     const rawAppearance = rawSaved.appearance as Partial<AppSettings['appearance']>;
     const rawSavedVariant =
       rawAppearance.darkVariant ?? newSettings.appearance.darkVariant ?? 'default';
+    const savedStudyMin = Math.min(8, Math.max(1, Math.round(rawSaved.study?.minWorkers ?? newSettings.study?.minWorkers ?? 1)));
+    const savedStudyMax = Math.min(8, Math.max(savedStudyMin, Math.round(rawSaved.study?.maxWorkers ?? newSettings.study?.maxWorkers ?? 4)));
     const saved: AppSettings = {
       ...rawSaved,
+      study: { minWorkers: savedStudyMin, maxWorkers: savedStudyMax },
       appearance: {
         ...rawSaved.appearance,
         glossEffects: rawAppearance.glossEffects ?? newSettings.appearance.glossEffects ?? 'balanced',
@@ -2465,6 +2741,10 @@ export default function App() {
             onSettings={() => openSettings()}
             onReload={() => tauriAPI.relaunchApp()}
             onToggleIngestionLogs={() => {
+              if (isTauriRuntime()) {
+                void tauriAPI.openIngestionLogWindow().catch(() => {});
+                return;
+              }
               setIngestionHidden(!isIngestionHidden);
             }}
             onToggleSidebar={toggleSidebar}
@@ -2516,8 +2796,11 @@ export default function App() {
             onCollapse={toggleSidebar}
             onOpenNote={handleOpenNote}
             onOpenNoteInSplit={handleOpenNoteInSplit}
-            onAddNoteToNotebook={handleAddNoteToNotebook}
-            notebookActive={!!notebookSourceChooser.notebookId}
+            notebooks={notebooks}
+            isNoteInNotebook={isNoteInNotebook}
+            onToggleNoteInNotebook={handleToggleNoteInNotebook}
+            onCreateNotebookWithNote={handleCreateNotebookWithNote}
+            onResearch={handleSidebarResearch}
             onDuplicateNote={handleDuplicateNote}
             onMoveNoteDialog={setMoveTarget}
             statusText={settings.appearance.sidebarStatusText}
@@ -2528,11 +2811,18 @@ export default function App() {
             onShowTagInGraph={showTopicInGraph}
             onShowSearchInGraph={() => { setSelectedFolder(''); setLayout('graph'); }}
             sourceChooserMode={layout === 'notebook' && notebookSourceChooser.enabled}
+            notebookTitle={notebookSourceChooser.notebookTitle}
+            notebookSourceCount={notebookSourceChooser.selectedSourceIds.size}
             selectedSourceIds={notebookSourceChooser.selectedSourceIds}
             sourceIdByPath={notebookSourceChooser.sourceIdByPath}
             selectedSourcePaths={notebookSourceChooser.selectedSourcePaths}
             onToggleNoteSource={handleToggleNoteSource}
             onAddDroppedSources={handleAddDroppedSources}
+            webSources={notebookSourceChooser.webSources}
+            onPreviewNotebookSource={previewNotebookSource}
+            onRemoveNotebookSource={removeNotebookSource}
+            highlightedSourcePaths={activeHighlightedPaths}
+            sourcesReveal={sourcesReveal}
           />
           </MaterialSurface>
         </div>
@@ -2597,6 +2887,10 @@ export default function App() {
               onSearchSidebar={searchSidebar}
               onOpenNoteInSplit={handleOpenTitleInSplit}
               onFindRelatedNotesInAI={findRelatedNotesInAI}
+              notebooks={notebooks}
+              isNoteInNotebook={isNoteInNotebook}
+              onToggleNoteInNotebook={handleToggleNoteInNotebook}
+              onCreateNotebookWithNote={handleCreateNotebookWithNote}
               notebookActive={!!notebookSourceChooser.notebookId}
               onAddNoteToNotebook={(ref) => handleAddDroppedSources([ref])}
               focusTopic={graphTopicFocus}
@@ -2641,6 +2935,8 @@ export default function App() {
                   onImport={() => setIsIngestModalOpen(true)} onOpenSettings={() => openSettings('ai')}
                   onSourceChooserStateChange={handleSourceChooserState}
                   registerSourceChooserActions={registerSourceChooserActions}
+                  onRevealSourcesSidebar={revealSourcesSidebar}
+                  researchRequest={notebookResearchRequest}
                   onOpenNote={path => { const found = notes.find(n => n.relativePath === path); if (found) handleSelectNote(found); }} />
               </ErrorBoundary>
             </div>

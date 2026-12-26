@@ -12,6 +12,7 @@ import {
 } from './icons';
 import type { NoteFile } from '../types';
 import { SourceChooserCheckbox } from './SourceChooserCheckbox';
+import { normalizeSourcePath } from '../utils/sourcePaths';
 import './VaultBranchedTree.css';
 
 /** The folder shape built by Sidebar's `buildFolderTree`. */
@@ -60,6 +61,8 @@ interface TreeHandlers {
   onNativeSourceDragStart?: (event: React.DragEvent, note: NoteFile) => void;
   onNativeSourceDragEnd?: () => void;
   sourceDragPathsFor?: (note: NoteFile) => string[];
+  /** Normalized vault-relative paths of notes cited outside the selection. */
+  highlightedSourcePaths?: ReadonlySet<string>;
 }
 
 interface VaultBranchedTreeProps extends Omit<TreeHandlers, 'activeFolderPaths'> {
@@ -118,15 +121,19 @@ function NoteRow({
   const isDragging = handlers.draggingPath === note.path;
   const sourceMode = handlers.sourceChooserMode === true;
   const sourceSelected = sourceMode && !!handlers.isNoteSourceSelected?.(note);
+  const sourceNeeded =
+    !!handlers.highlightedSourcePaths?.size &&
+    handlers.highlightedSourcePaths.has(normalizeSourcePath(note.relativePath || note.path));
   return (
     <div
       className={`vb-row vb-note sidebar-note-row${active ? ' sidebar-note-row-active' : ''}${
-        isDragging ? ' vb-row--dragging' : ''
-      }`}
+        sourceNeeded ? ' vb-row--needed sidebar-note-row--needed' : ''
+      }${isDragging ? ' vb-row--dragging' : ''}`}
       data-note-path={note.path}
       data-active={active ? '' : undefined}
       data-branch-root-active={rootActive ? '' : undefined}
       data-source-checked={sourceMode ? (sourceSelected ? 'true' : 'false') : undefined}
+      data-source-needed={sourceNeeded ? 'true' : undefined}
       draggable={sourceMode || undefined}
       aria-current={active ? 'page' : undefined}
       tabIndex={0}
@@ -165,6 +172,8 @@ function NoteRow({
       <span className="vb-label" title={note.title}>
         {note.title}
       </span>
+
+      {sourceNeeded && <span className="sidebar-needed-pill">Needed</span>}
 
       {!sourceMode && <div className="vb-actions">
         <button

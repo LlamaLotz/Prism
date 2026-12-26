@@ -314,12 +314,13 @@ export const IngestionLogPanel: React.FC = () => {
         title="Drag to move"
       >
         <div className="flex items-center gap-2.5">
-          <div className="p-1.5 rounded-md bg-brand-500/10 border border-brand-500/20 text-brand-400">
+          <div className="p-1.5 rounded-md bg-brand-500/10 border border-brand-500/20 text-brand-400" aria-hidden="true">
             <TerminalSquare className="w-4 h-4" />
           </div>
           <div>
             <h3 className="text-xs font-bold text-slate-100 flex items-center gap-2">
-              Ingestion Log
+              <TerminalSquare className="w-3.5 h-3.5 text-brand-400" aria-hidden="true" />
+              <span>Ingestion log</span>
               <span className="flex items-center gap-1.5 text-xs font-semibold text-slate-400">
                 <span className={`w-1.5 h-1.5 rounded-full ${statusMeta.dot}`} />
                 {statusMeta.label}

@@ -17,7 +17,11 @@ export type ContextMenuEntry =
       danger?: boolean;
       disabled?: boolean;
       checked?: boolean;
-      onSelect: () => void;
+      /** Nested menu opened on hover, click or ArrowRight. */
+      submenu?: ContextMenuEntry[];
+      /** Scroll long submenus (e.g. every notebook in the vault) inside the viewport. */
+      scrollable?: boolean;
+      onSelect?: () => void;
     }
   | { kind: 'separator'; id: string };
 

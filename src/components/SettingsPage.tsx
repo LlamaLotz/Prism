@@ -1057,6 +1057,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       appearance: { ...DEFAULT_SETTINGS.appearance, ...settings.appearance },
       linking: { ...DEFAULT_SETTINGS.linking, ...settings.linking },
       omniRoute: { ...DEFAULT_SETTINGS.omniRoute, ...settings.omniRoute },
+      study: { minWorkers: 1, maxWorkers: 4, ...settings.study },
     });
     setInstallLogs(null);
     setEngineStatus(null);
@@ -1180,7 +1181,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     setIsDirty(true);
     setDraft((d) => ({ ...d, [key]: value }));
   };
-  const patchNested = <K extends 'omniRoute' | 'appearance' | 'editor' | 'linking' | 'system'>(
+  const patchNested = <K extends 'omniRoute' | 'appearance' | 'editor' | 'linking' | 'system' | 'study'>(
     key: K,
     value: AppSettings[K]
   ) => {
@@ -1206,7 +1207,18 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   // Providers with a fixed endpoint (canEditBaseUrl unset) always save their
   // registry default, never a stale/custom URL from an older config.
   const normalizeDraft = (d: AppSettings): AppSettings => {
-    const withEngine = { ...d, ingestionEngine: d.ingestionEngine ?? 'python' as const };
+    const rawStudy = d.study ?? { minWorkers: 1, maxWorkers: 4 };
+    const clampWorkers = (value: unknown, fallback: number) => {
+      const numeric = typeof value === 'number' && Number.isFinite(value) ? Math.round(value) : fallback;
+      return Math.min(8, Math.max(1, numeric));
+    };
+    const minWorkers = clampWorkers(rawStudy.minWorkers, 1);
+    const maxWorkers = Math.max(minWorkers, clampWorkers(rawStudy.maxWorkers, 4));
+    const withEngine = {
+      ...d,
+      ingestionEngine: d.ingestionEngine ?? ('python' as const),
+      study: { minWorkers, maxWorkers },
+    };
     const provider = getApiProvider(withEngine.omniRoute.provider);
     if (provider && !provider.canEditBaseUrl && withEngine.omniRoute.baseUrl !== provider.baseUrl) {
       return { ...withEngine, omniRoute: { ...withEngine.omniRoute, baseUrl: provider.baseUrl } };
@@ -2726,6 +2738,40 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       suffix="days"
                     />
                   </Field>
+                  <div className="settings-workers-group" data-settings-workers="">
+                    <div className="settings-workers-group__head">
+                      <h4>Background Task Workers</h4>
+                      <p>Quick materials run alongside slow tasks like Podcasts.</p>
+                    </div>
+                    <Field label="Min workers" hint="Always-available workers for study tasks (1–8).">
+                      <NumberField
+                        label="Min workers"
+                        value={draft.study?.minWorkers ?? 1}
+                        onChange={(v) => {
+                          const minWorkers = Math.min(8, Math.max(1, Math.round(v)));
+                          const maxWorkers = Math.min(8, Math.max(minWorkers, draft.study?.maxWorkers ?? 4));
+                          patchNested('study', { minWorkers, maxWorkers });
+                        }}
+                        min={1}
+                        max={8}
+                        suffix="workers"
+                      />
+                    </Field>
+                    <Field label="Max workers" hint="Upper limit for concurrent study tasks (1–8).">
+                      <NumberField
+                        label="Max workers"
+                        value={draft.study?.maxWorkers ?? 4}
+                        onChange={(v) => {
+                          const minWorkers = Math.min(8, Math.max(1, draft.study?.minWorkers ?? 1));
+                          const maxWorkers = Math.min(8, Math.max(minWorkers, Math.round(v)));
+                          patchNested('study', { minWorkers, maxWorkers });
+                        }}
+                        min={1}
+                        max={8}
+                        suffix="workers"
+                      />
+                    </Field>
+                  </div>
                   <Field
                     label="Refresh app"
                   >

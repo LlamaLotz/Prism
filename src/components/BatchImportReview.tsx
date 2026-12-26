@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { CheckCircle2, FolderOpen, File, AlertTriangle } from './icons';
+import { CheckCircle2, FolderOpen, File, AlertTriangle, Layers } from './icons';
 import { listen } from '@tauri-apps/api/event';
 import { documents, type BatchCommitResult, type BatchPrepareResult } from '../services/documents';
 import { toast } from '../services/toast';
@@ -274,7 +274,8 @@ export const BatchImportReview: React.FC<BatchImportReviewProps> = ({
       open
       onOpenChange={open => { if (!open && !committing) onClose(); }}
       dismissible={!committing}
-      title="Review batch import"
+      aria-label="Review batch import"
+      title={<><Layers size={16} aria-hidden="true" /> <span>Review batch import</span></>}
       className="batch-import-dialog"
       footer={actions}
     >
@@ -295,7 +296,7 @@ export const BatchImportReview: React.FC<BatchImportReviewProps> = ({
       }}
     >
       <header className="runtime-heading">
-        <h2 id="batch-review-title">Review batch import</h2>
+        <h2 id="batch-review-title"><Layers size={16} aria-hidden="true" /> <span>Review batch import</span></h2>
       </header>
       {body}
       {actions}

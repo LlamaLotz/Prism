@@ -79,5 +79,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
     syncH1OnStartup: true,
     versionRetentionDays: 0,
   },
+  study: {
+    minWorkers: 1,
+    maxWorkers: 4,
+  },
 };
 

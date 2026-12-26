@@ -841,9 +841,10 @@ export const PrismModal = ({
   }
 
   if (!shown) return null;
+  const ariaLabel = (rest as Record<string, unknown>)['aria-label'];
   return (
     <div className={`dialog-root prism-modal ${className}`.trim()} role="presentation" onClick={() => dismissible && set(false)}>
-      <div className="dialog-panel prism-modal-panel" role="dialog" aria-modal="true" aria-label={typeof title === 'string' ? title : 'Dialog'} onClick={(event) => event.stopPropagation()}>
+      <div className="dialog-panel prism-modal-panel" role="dialog" aria-modal="true" aria-label={typeof ariaLabel === 'string' ? ariaLabel : typeof title === 'string' ? title : 'Dialog'} onClick={(event) => event.stopPropagation()}>
         {title ? <h2 className="prism-modal-title">{title}</h2> : null}
         <div className="prism-modal-body">{children}</div>
         {footer ? <div className="prism-modal-footer">{footer}</div> : null}

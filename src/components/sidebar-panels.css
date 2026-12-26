@@ -338,3 +338,304 @@ html .sidebar-tree .source-choice:focus-visible {
 .sidebar-tree .sidebar-note-row[data-source-checked='true'] .sidebar-note-content span {
   color: var(--nb-text);
 }
+
+/* --- Notebook Sources in Vault Sidebar ----------------------------------- */
+html .sidebar-notebook-sources {
+  display: grid;
+  gap: 8px;
+  flex: none;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--nb-border);
+  background: var(--nb-card);
+}
+html .sidebar-notebook-sources:focus-visible {
+  outline: 2px solid var(--nb-focus);
+  outline-offset: -2px;
+}
+.sidebar-notebook-sources__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--nb-text);
+}
+.sidebar-notebook-sources__head svg {
+  flex: none;
+  color: var(--nb-focus);
+}
+.sidebar-notebook-sources__label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+html .sidebar .study-source-dropzone--compact {
+  margin: 0;
+  padding: 6px 8px;
+  gap: 8px;
+  min-height: 32px;
+}
+html .sidebar .study-source-dropzone--compact .study-source-dropzone__icon {
+  width: 24px;
+  height: 24px;
+}
+html .sidebar .study-source-dropzone--compact .study-source-dropzone__copy strong {
+  font-size: 11.5px;
+}
+
+/* --- Web Sources section (Discover / Deep Research) ---------------------- */
+html .sidebar-web-sources {
+  flex: none;
+  max-height: 38%;
+  padding: 6px 8px 8px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--nb-panel);
+  border-top: 1px solid var(--nb-border);
+}
+.sidebar-web-sources__toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 28px;
+  padding: 4px 6px;
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--nb-text);
+  text-align: left;
+  background: transparent;
+  border: 0;
+  border-radius: var(--nb-radius-sm);
+  cursor: pointer;
+}
+.sidebar-web-sources__toggle:hover {
+  background: var(--nb-selection);
+}
+.sidebar-web-sources__toggle:focus-visible {
+  outline: 2px solid var(--nb-focus);
+  outline-offset: -2px;
+}
+.sidebar-web-sources__chevron {
+  flex: none;
+  color: var(--nb-secondary);
+  transition: transform 160ms ease;
+}
+.sidebar-web-sources__icon {
+  flex: none;
+  color: var(--nb-focus);
+}
+.sidebar-web-sources__list {
+  display: grid;
+  gap: 4px;
+  margin: 4px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.sidebar-web-source {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.sidebar-web-source__open {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  min-height: 30px;
+  padding: 4px 6px;
+  font: inherit;
+  font-size: 12px;
+  color: var(--nb-text);
+  text-align: left;
+  background: var(--nb-card);
+  border: 1px solid var(--nb-border);
+  border-radius: var(--nb-radius-sm);
+  cursor: pointer;
+}
+.sidebar-web-source__open:hover:not(:disabled) {
+  background: var(--nb-selection);
+  border-color: var(--nb-focus);
+}
+.sidebar-web-source__open:focus-visible,
+.sidebar-web-source__remove:focus-visible {
+  outline: 2px solid var(--nb-focus);
+  outline-offset: 2px;
+}
+.sidebar-web-source__open svg {
+  color: var(--nb-focus);
+}
+.sidebar-web-source__title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sidebar-web-source__remove {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  color: var(--nb-secondary);
+  background: var(--nb-card);
+  border: 1px solid var(--nb-border);
+  border-radius: var(--nb-radius-sm);
+  cursor: pointer;
+}
+.sidebar-web-source__remove:hover {
+  color: var(--nb-text);
+  background: color-mix(in srgb, #e11d48 14%, var(--nb-card));
+  border-color: #e11d48;
+}
+
+/* --- Web source preview dialog ------------------------------------------- */
+html .sidebar-web-preview-dialog {
+  width: min(560px, calc(100vw - 32px));
+  max-height: min(560px, calc(100vh - 32px));
+  margin: auto;
+  padding: 18px;
+  color: var(--nb-text);
+  background: var(--nb-overlay);
+  border: 1px solid var(--nb-border);
+  border-radius: var(--nb-radius);
+  box-shadow: var(--nb-edge), var(--nb-shadow);
+}
+html .sidebar-web-preview-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+html .sidebar-web-preview-dialog::backdrop {
+  background: rgb(0 0 0 / 0.55);
+}
+.sidebar-web-preview-dialog__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+.sidebar-web-preview-dialog__head h2 {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--nb-text);
+  overflow-wrap: anywhere;
+}
+.sidebar-web-preview-dialog__head h2 svg {
+  flex: none;
+  color: var(--nb-focus);
+}
+.sidebar-web-preview-dialog__close {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  color: var(--nb-secondary);
+  background: var(--nb-card);
+  border: 1px solid var(--nb-border);
+  border-radius: var(--nb-radius-sm);
+  cursor: pointer;
+}
+.sidebar-web-preview-dialog__close:hover {
+  color: var(--nb-text);
+  background: var(--nb-selection);
+}
+.sidebar-web-preview-dialog__close:focus-visible {
+  outline: 2px solid var(--nb-focus);
+  outline-offset: 2px;
+}
+.sidebar-web-preview-dialog__url {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--nb-focus);
+  overflow-wrap: anywhere;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.sidebar-web-preview-dialog__body {
+  flex: 1;
+  min-height: 0;
+  max-height: 50vh;
+  margin: 0;
+  padding: 12px;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--nb-text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--nb-card);
+  border: 1px solid var(--nb-border);
+  border-radius: var(--nb-radius-sm);
+}
+
+/* --- Highlighted outside-selection cited notes --------------------------- */
+html .sidebar [data-source-needed='true'],
+html .sidebar .sidebar-note-row--needed {
+  color: var(--nb-text) !important;
+  background-color: color-mix(in srgb, var(--nb-focus) 14%, var(--nb-card)) !important;
+  box-shadow: inset 0 0 0 1px var(--nb-focus);
+  animation: sidebar-source-needed 1.8s ease-in-out infinite;
+}
+@keyframes sidebar-source-needed {
+  0%, 100% {
+    box-shadow: inset 0 0 0 1px var(--nb-focus);
+  }
+  50% {
+    box-shadow:
+      inset 0 0 0 2px var(--nb-focus),
+      0 0 0 1px color-mix(in srgb, var(--nb-focus) 30%, transparent);
+  }
+}
+.sidebar-needed-pill {
+  flex: none;
+  margin-left: auto;
+  padding: 1px 6px;
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.5;
+  color: var(--nb-text);
+  white-space: nowrap;
+  background: color-mix(in srgb, var(--nb-focus) 22%, var(--nb-card));
+  border: 1px solid var(--nb-focus);
+  border-radius: 999px;
+}
+@media (prefers-reduced-motion: reduce) {
+  html .sidebar [data-source-needed='true'],
+  html .sidebar .sidebar-note-row--needed {
+    animation: none;
+  }
+}
+
+/* --- Context menu submenu (Add to Notebook -> all notebooks) ------------- */
+html body .sidebar-context-menu.context-menu-submenu {
+  min-width: 200px;
+  max-width: min(320px, calc(100vw - 16px));
+}
+html body .sidebar-context-menu .context-menu-chevron {
+  flex: none;
+  margin-left: auto;
+  color: var(--nb-secondary) !important;
+}
+html body .sidebar-context-menu .context-menu-item[aria-expanded='true'] {
+  background: var(--nb-selection) !important;
+  color: var(--nb-text) !important;
+}

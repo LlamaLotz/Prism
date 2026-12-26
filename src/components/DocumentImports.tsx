@@ -1,7 +1,7 @@
 import { openPdf } from '../services/research';
 import { toast } from '../services/toast';
 import { FolderPicker } from './FolderPicker';
-import { AlertTriangle } from './icons';
+import { AlertTriangle, FileText } from './icons';
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { documents, type ImportOptions, type ImportSummary, type ImportPreview, type PreviewOutput, type DocumentSource } from '../services/documents';
@@ -273,7 +273,8 @@ export function ImportReview({folders=[], id, state, close, published, onImporte
       open
       onOpenChange={open => { if (!open) { if (!busy) close(); } }}
       dismissible={!busy}
-      title="Review document import"
+      aria-label="Review document import"
+      title={<><FileText size={16} aria-hidden="true" /> <span>Review document import</span></>}
       className="document-import-review"
       footer={actions}
     >
@@ -281,7 +282,7 @@ export function ImportReview({folders=[], id, state, close, published, onImporte
     </PrismModal>;
   }
   return <dialog {...modal} tabIndex={-1} className="runtime-dialog runtime-surface document-dialog document-import-review" aria-labelledby="document-review-title" aria-describedby={descriptionId} aria-busy={importing || undefined}>
-    <header className="runtime-heading"><h2 id="document-review-title">Review document import</h2></header>
+    <header className="runtime-heading"><h2 id="document-review-title"><FileText size={16} aria-hidden="true" /> <span>Review document import</span></h2></header>
     {body}
     {actions}
   </dialog>;

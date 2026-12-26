@@ -171,15 +171,10 @@ test.describe('rendered contrast', () => {
       const failures: Failure[] = await audit(page);
 
       await page.getByRole('button', { name: /Open notebook/ }).first().click();
-      await expect(page.locator('.study-panel')).toHaveCount(3);
+      await expect(page.locator('.study-panel')).toHaveCount(2);
       failures.push(...(await audit(page)));
 
-      // Sources: picker rows and search chrome.
-      await page.getByRole('button', { name: 'Add sources', exact: true }).click();
-      failures.push(...(await audit(page)));
-      await page.getByRole('button', { name: 'Done adding sources' }).click();
-
-      // Material viewers: quiz, table, mind map, podcast, flashcards.
+      // Materials browse inside the Tools pane.
       for (const material of ['Thirukkural Structure', 'Learning check', 'Learning comparison', 'Connected ideas', 'A conversation about learning']) {
         await page.getByRole('button', { name: new RegExp(material) }).first().click();
         await expect(page.locator('.study-artifact:visible').first()).toBeVisible();
@@ -218,12 +213,8 @@ test.describe('rendered contrast', () => {
       const failures: Failure[] = await audit(page);
 
       await page.getByRole('button', { name: /Open notebook/ }).first().click();
-      await expect(page.locator('.study-panel')).toHaveCount(3);
+      await expect(page.locator('.study-panel')).toHaveCount(2);
       failures.push(...(await audit(page)));
-
-      await page.getByRole('button', { name: 'Add sources', exact: true }).click();
-      failures.push(...(await audit(page)));
-      await page.getByRole('button', { name: 'Done adding sources' }).click();
 
       for (const material of ['Thirukkural Structure', 'Learning check', 'Learning comparison', 'Connected ideas', 'A conversation about learning']) {
         await page.getByRole('button', { name: new RegExp(material) }).first().click();
