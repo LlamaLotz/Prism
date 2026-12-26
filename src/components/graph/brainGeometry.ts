@@ -1357,7 +1357,7 @@ export function placeNotesInBrain(
   // ── Hub anchoring ─────────────────────────────────────────────────────────
   // Folder hubs belong to their domain cluster; topic hubs belong to the notes
   // they tag (falling back to their domain cluster). Each hub is offset
-  // 0.24..0.38 units along the local cortical normal + a deterministic
+  // 0.22..0.30 units along the local cortical normal + a deterministic
   // golden-angle tangent so every folder/topic star is visibly distinct from
   // its child notes and every connecting tract arc is legible.
   const domainMembers: number[][] = Array.from({ length: domainCount }, () => []);
@@ -1406,7 +1406,7 @@ export function placeNotesInBrain(
     z: number,
     hemisphere: number,
   ): [number, number, number] =>
-    clampInsideBrainShell(x, y, z, hemisphere, minFissureEdge, 0.90);
+    clampInsideBrainShell(x, y, z, hemisphere, minFissureEdge, 0.94);
   const membersMinDistance = (x: number, y: number, z: number, members: number[]): number => {
     let minD = Infinity;
     for (let m = 0; m < members.length; m += 1) {
@@ -1481,28 +1481,37 @@ export function placeNotesInBrain(
     const t2y = nz * t1x - nx * t1z;
     const t2z = nx * t1y - ny * t1x;
 
-    const offsetDist = 0.12 + 0.10 * hash01(i, 907);
+    const offsetDist = 0.22 + 0.08 * hash01(i, 907);
     const baseTheta =
       (hash01(hashString(ids[i] || String(i)), 31) * GOLDEN_CONJUGATE +
         i * GOLDEN_CONJUGATE) *
       TWO_PI;
     const normalShare = 0.62 + 0.18 * hash01(i, 911);
-    const tangentShare = Math.sqrt(Math.max(0, 1 - normalShare * normalShare));
+    const minCentroidDistance = 0.185;
+
+    // Offset hubs inward first so folder/topic stars sit inside the
+    // sub-cortical white matter instead of floating outside the cortex. The
+    // final tangent-dominant pass recovers the centroid offset when an inward
+    // radial move is compressed by the fissure wall or cortical shell clamp.
+    const passes: Array<{ normalSign: number; share: number; thetaOffset: number; count: number }> = [
+      { normalSign: -1, share: normalShare, thetaOffset: 0, count: 5 },
+      { normalSign: -0.35, share: normalShare, thetaOffset: Math.PI * 0.37, count: 5 },
+      { normalSign: -0.6, share: Math.min(normalShare, 0.3), thetaOffset: Math.PI * 0.61, count: 8 },
+    ];
 
     let chosen: [number, number, number] | null = null;
     let bestCandidate: [number, number, number] | null = null;
     let bestScore = -Infinity;
-    for (let signPass = 0; signPass < 2 && !chosen; signPass += 1) {
-      // Offset hubs inward first so folder/topic stars sit inside the
-      // sub-cortical white matter instead of floating outside the cortex.
-      const normalSign = signPass === 0 ? -1 : -0.35;
-      for (let attempt = 0; attempt < 5; attempt += 1) {
-        const theta = baseTheta + attempt * (TWO_PI / 5) + signPass * Math.PI * 0.37;
+    for (let passIndex = 0; passIndex < passes.length && !chosen; passIndex += 1) {
+      const pass = passes[passIndex];
+      const tangentShare = Math.sqrt(Math.max(0, 1 - pass.share * pass.share));
+      for (let attempt = 0; attempt < pass.count && !chosen; attempt += 1) {
+        const theta = baseTheta + attempt * (TWO_PI / pass.count) + pass.thetaOffset;
         const ct = Math.cos(theta);
         const st = Math.sin(theta);
-        let dx = nx * normalShare * normalSign + (t1x * ct + t2x * st) * tangentShare;
-        let dy = ny * normalShare * normalSign + (t1y * ct + t2y * st) * tangentShare;
-        let dz = nz * normalShare * normalSign + (t1z * ct + t2z * st) * tangentShare;
+        let dx = nx * pass.share * pass.normalSign + (t1x * ct + t2x * st) * tangentShare;
+        let dy = ny * pass.share * pass.normalSign + (t1y * ct + t2y * st) * tangentShare;
+        let dz = nz * pass.share * pass.normalSign + (t1z * ct + t2z * st) * tangentShare;
         const dLen = Math.hypot(dx, dy, dz) || 1;
         dx /= dLen;
         dy /= dLen;
@@ -1516,11 +1525,18 @@ export function placeNotesInBrain(
         const childMin =
           members.length > 0 ? membersMinDistance(cand[0], cand[1], cand[2], members) : Infinity;
         const hubMin = previousHubsMinDistance(cand[0], cand[1], cand[2]);
-        if (childMin >= 0.18 && hubMin >= 0.1) {
+        const centroidDist = Math.hypot(cand[0] - cx, cand[1] - cy, cand[2] - cz);
+        if (centroidDist >= minCentroidDistance && childMin >= 0.18 && hubMin >= 0.1) {
           chosen = cand;
           break;
         }
-        const score = Math.min(childMin, hubMin * 2 + 0.05);
+        // Prefer candidates that meet the hub-centroid offset target, then
+        // maximize the smaller of centroid and child clearance so each hub
+        // stays distinct from its cluster and its notes.
+        const score =
+          Math.min(centroidDist, childMin) +
+          (centroidDist >= minCentroidDistance ? 1 : 0) +
+          Math.min(hubMin, 0.25) * 0.001;
         if (score > bestScore) {
           bestScore = score;
           bestCandidate = cand;

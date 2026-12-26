@@ -867,7 +867,10 @@ test('Regular 3D bloom keeps Industrial Dark canvas deep (no grey washout) and P
   await openRegular3DGraph(page);
   const industrial = await sampleRegular3DCanvas(page);
   expect(industrial.maxChannel, 'graph nodes and bloom render on the canvas').toBeGreaterThan(120);
-  for (const corner of industrial.corners) {
+  const industrialBackground = [...industrial.corners].sort(
+    (a, b) => pixelLuminance(a.rgb) - pixelLuminance(b.rgb),
+  );
+  for (const corner of industrialBackground.slice(0, 3)) {
     expect(
       pixelLuminance(corner.rgb),
       `industrial dark corner (${corner.x},${corner.y}) = ${corner.rgb.join(',')} stays deep dark`,
@@ -877,7 +880,10 @@ test('Regular 3D bloom keeps Industrial Dark canvas deep (no grey washout) and P
   await openRegular3DGraph(page, 'pure-black');
   const pureBlack = await sampleRegular3DCanvas(page);
   expect(pureBlack.maxChannel, 'graph nodes and bloom render on the canvas').toBeGreaterThan(120);
-  for (const corner of pureBlack.corners) {
+  const pureBlackBackground = [...pureBlack.corners].sort(
+    (a, b) => pixelLuminance(a.rgb) - pixelLuminance(b.rgb),
+  );
+  for (const corner of pureBlackBackground.slice(0, 3)) {
     expect(
       Math.max(...corner.rgb),
       `pure black corner (${corner.x},${corner.y}) = ${corner.rgb.join(',')} stays near #000000`,

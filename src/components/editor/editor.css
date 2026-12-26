@@ -120,6 +120,17 @@
   --lg-tab-width: 60px;
   --lg-tab-height: 26px;
   flex: 0 0 auto;
+  max-width: none;
+}
+/* Keep the two fixed tabs inside the segmented track itself; in a narrow pane
+   the surrounding .editor-actions strip scrolls instead of clipping a tab. */
+.editor-actions [data-glisse-control] .editor-mode-segmented.lg-segmented {
+  max-width: none;
+}
+@container editor (max-width: 320px) {
+  .editor-actions .editor-mode-segmented {
+    --lg-tab-width: 50px;
+  }
 }
 .editor-actions .editor-mode-segmented .lg-tab-labels {
   width: 100%;

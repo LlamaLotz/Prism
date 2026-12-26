@@ -1572,10 +1572,17 @@ dialog.dialog-root::backdrop {
   background-color: transparent;
 }
 
-/* Topics panel: flat rows fill the workspace width instead of a narrow band. */
+/* Topics panel: flat rows fill the workspace width instead of a narrow band.
+   Horizontal padding follows the pane width so a side-by-side split at narrow
+   viewports never turns the list into a thin column. */
+.topics-header,
+.topics-controls,
+.topics-scroll {
+  padding-inline: clamp(8px, 3.5%, 24px);
+}
 .topics-list {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr));
   align-items: start;
   gap: 8px;
   width: 100%;
