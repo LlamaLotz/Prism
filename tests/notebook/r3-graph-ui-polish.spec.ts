@@ -799,3 +799,90 @@ test('Settings -> Graph -> Bioluminescence persists and works in Regular 3D and 
   await page.waitForTimeout(600);
   expect(errors).toEqual([]);
 });
+
+// ---------------------------------------------------------------------------
+// 7. Regular 3D bloom background stays deep dark (no OutputPass double-gamma)
+// ---------------------------------------------------------------------------
+
+const pixelLuminance = (rgb: number[]) => 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+
+const openRegular3DGraph = async (page: Page, variant?: 'pure-black') => {
+  const variantParam = variant ? `&variant=${variant}` : '';
+  await page.goto(`${appUrl}?view=graph&theme=industrial&mode=dark${variantParam}&graph3d=regular`);
+  await waitSettled(page);
+  const canvasHost = page.locator('[data-region="graph"] .graph-canvas');
+  await expect(canvasHost).toBeVisible({ timeout: 30000 });
+  await expect(canvasHost).toHaveAttribute('data-bioluminescence', 'true');
+  await expect(canvasHost.locator('canvas').first()).toBeVisible({ timeout: 15000 });
+};
+
+const sampleRegular3DCanvas = async (page: Page) => {
+  const canvas = page.locator('[data-region="graph"] .graph-canvas canvas').first();
+  await page.waitForTimeout(1500);
+  const png = await canvas.screenshot();
+  return page.evaluate(async (data) => {
+    const img = new Image();
+    img.src = `data:image/png;base64,${data}`;
+    await img.decode();
+    const surface = document.createElement('canvas');
+    surface.width = img.width;
+    surface.height = img.height;
+    const ctx = surface.getContext('2d')!;
+    ctx.drawImage(img, 0, 0);
+    const inset = 12;
+    const corners = [
+      { x: inset, y: inset },
+      { x: img.width - 1 - inset, y: inset },
+      { x: inset, y: img.height - 1 - inset },
+      { x: img.width - 1 - inset, y: img.height - 1 - inset },
+    ].map(({ x, y }) => ({
+      x,
+      y,
+      rgb: Array.from(ctx.getImageData(x, y, 1, 1).data).slice(0, 3),
+    }));
+    const pixels = ctx.getImageData(0, 0, img.width, img.height).data;
+    let maxChannel = 0;
+    for (let i = 0; i < pixels.length; i += 4) {
+      const channelMax = Math.max(pixels[i], pixels[i + 1], pixels[i + 2]);
+      if (channelMax > maxChannel) maxChannel = channelMax;
+    }
+    return { corners, maxChannel };
+  }, png.toString('base64'));
+};
+
+test('Regular 3D bloom keeps Industrial Dark canvas deep (no grey washout) and Pure Black near #000000', async ({ page }) => {
+  test.setTimeout(150000);
+  const errors = collectErrors(page);
+  await page.setViewportSize({ width: 1440, height: 960 });
+  await page.addInitScript(() => {
+    try {
+      localStorage.setItem('prism_graph_mode', '3d');
+      localStorage.setItem('prism_graph_folders', 'true');
+      localStorage.setItem('prism_graph_topics', 'true');
+    } catch {
+      /* ignore */
+    }
+  });
+
+  await openRegular3DGraph(page);
+  const industrial = await sampleRegular3DCanvas(page);
+  expect(industrial.maxChannel, 'graph nodes and bloom render on the canvas').toBeGreaterThan(120);
+  for (const corner of industrial.corners) {
+    expect(
+      pixelLuminance(corner.rgb),
+      `industrial dark corner (${corner.x},${corner.y}) = ${corner.rgb.join(',')} stays deep dark`,
+    ).toBeLessThan(30);
+  }
+
+  await openRegular3DGraph(page, 'pure-black');
+  const pureBlack = await sampleRegular3DCanvas(page);
+  expect(pureBlack.maxChannel, 'graph nodes and bloom render on the canvas').toBeGreaterThan(120);
+  for (const corner of pureBlack.corners) {
+    expect(
+      Math.max(...corner.rgb),
+      `pure black corner (${corner.x},${corner.y}) = ${corner.rgb.join(',')} stays near #000000`,
+    ).toBeLessThanOrEqual(6);
+    expect(pixelLuminance(corner.rgb)).toBeLessThanOrEqual(4);
+  }
+  expect(errors).toEqual([]);
+});

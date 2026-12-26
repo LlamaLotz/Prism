@@ -2,8 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import ForceGraph3D from 'react-force-graph-3d';
 import * as THREE from 'three';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
-import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
-import { GraphNode, GraphLink, NoteFile } from '../types';
+import { GraphNode, GraphLink, NoteFile, DarkVariant } from '../types';
 import { focusColor, type GraphFocus } from '../services/graphFocus';
 import { useContextMenu, type ContextMenuEntry } from '../services/contextMenuBus';
 import { Network, Home, Orbit, X } from './icons';
@@ -26,6 +25,8 @@ interface GraphView3DProps {
   nodeColor?: string;
   themeStyle?: 'industrial' | 'gloss';
   themeMode?: 'dark' | 'light';
+  /** Dark-only palette variant (Default Dark / Pure Black) for the 3D canvas. */
+  darkVariant?: DarkVariant;
   /** Subtle bloom and luminous glow (default true). */
   bioluminescence?: boolean;
   /** Folder/topic spotlight currently previewed or pinned by the container. */
@@ -138,6 +139,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   nodeColor = '#38BDF8',
   themeStyle = 'industrial',
   themeMode = 'dark',
+  darkVariant = 'default',
   bioluminescence = true,
   focus = null,
   pinnedFocusId = null,
@@ -168,7 +170,6 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   const ringTextureRef = useRef<THREE.CanvasTexture | null>(null);
   const glowTextureRef = useRef<THREE.CanvasTexture | null>(null);
   const bloomPassRef = useRef<UnrealBloomPass | null>(null);
-  const outputPassRef = useRef<OutputPass | null>(null);
   const bloomComposerRef = useRef<any>(null);
   const labelCacheRef = useRef<Map<string, THREE.Sprite>>(new Map());
   const nodeGroupsRef = useRef<Set<THREE.Group>>(new Set());
@@ -207,19 +208,11 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   const detachBloomPass = useCallback(() => {
     const composer = bloomComposerRef.current;
     const bloom = bloomPassRef.current;
-    const output = outputPassRef.current;
-    if (composer) {
-      if (bloom) {
-        try { composer.removePass(bloom); } catch { /* composer already disposed */ }
-      }
-      if (output) {
-        try { composer.removePass(output); } catch { /* composer already disposed */ }
-      }
+    if (composer && bloom) {
+      try { composer.removePass(bloom); } catch { /* composer already disposed */ }
     }
     try { bloom?.dispose?.(); } catch { /* pass already disposed */ }
-    try { output?.dispose?.(); } catch { /* pass already disposed */ }
     bloomPassRef.current = null;
-    outputPassRef.current = null;
     bloomComposerRef.current = null;
   }, []);
   const onSelectNoteByTitleRef = useRef(onSelectNoteByTitle);
@@ -303,6 +296,14 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   const isGlassTheme = themeStyle === 'gloss';
   const isDarkMode = themeMode === 'dark';
   const bioluminescenceActive = bioluminescence && isDarkMode;
+  const canvasBackgroundColor =
+    isDarkMode && darkVariant === 'pure-black'
+      ? '#000000'
+      : themeStyle === 'gloss'
+        ? (isDarkMode ? '#111318' : '#eef0f3')
+        : isGlassTheme
+          ? (isDarkMode ? '#060608' : '#E2E5EB')
+          : (isDarkMode ? '#0D0E12' : '#EDEDF0');
   const configuredNodeColor = /^#[0-9a-f]{6}$/i.test(nodeColor) ? nodeColor : COLOR_ACTIVE;
   const configuredExistsColor = mixHex(configuredNodeColor, '#ffffff', 0.22);
   const configuredHoverColor = mixHex(configuredNodeColor, '#ffffff', 0.35);
@@ -1139,17 +1140,22 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   useEffect(() => {
     const g = graphRef.current; if (!g) return;
     const scene = g.scene?.(); if (!scene) return;
+    // Paint the canvas background through the scene so three clears the HDR
+    // composer buffer in linear working space (the renderer clear colour is
+    // stored in output sRGB and would otherwise double-encode to grey when the
+    // last composer pass copies the buffer to the sRGB canvas).
+    scene.background = new THREE.Color(canvasBackgroundColor);
     setupLighting(scene, COLOR_ACTIVE);
     const renderer = g.renderer?.();
     if (renderer) {
-      renderer.toneMapping = bioluminescenceActive
-        ? THREE.ACESFilmicToneMapping
-        : isGlassTheme
-          ? THREE.ACESFilmicToneMapping
-          : THREE.NoToneMapping;
-      renderer.toneMappingExposure = bioluminescenceActive
-        ? computeBrainExposure(graphData.nodes.length, true).toneMappingExposure
-        : 1.0;
+      // Never force ACES filmic without a dedicated HDR output pass: the
+      // composer writes directly to the sRGB canvas, so tone mapping here
+      // would lift the deep dark background into washed-out grey.
+      renderer.toneMapping = isGlassTheme ? THREE.ACESFilmicToneMapping : THREE.NoToneMapping;
+      renderer.toneMappingExposure =
+        isGlassTheme && bioluminescenceActive
+          ? computeBrainExposure(graphData.nodes.length, true).toneMappingExposure
+          : 1.0;
     }
     if (bgObjectRef.current) { scene.remove(bgObjectRef.current); disposeBackground(bgObjectRef.current); bgObjectRef.current = null; }
     if (backgroundPattern === 'solid') return;
@@ -1160,12 +1166,15 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       lightsRef.current = [];
       if (bgObjectRef.current) { scene.remove(bgObjectRef.current); disposeBackground(bgObjectRef.current); bgObjectRef.current = null; }
     };
-  }, [backgroundPattern, configuredNodeColor, isGlassTheme, isDarkMode, bioluminescenceActive, graphData.nodes.length]);
+  }, [backgroundPattern, configuredNodeColor, isGlassTheme, isDarkMode, darkVariant, canvasBackgroundColor, bioluminescenceActive, graphData.nodes.length]);
 
-  // Attach / detach the UnrealBloomPass + OutputPass on ForceGraph3D's
+  // Attach / detach ONLY the UnrealBloomPass on ForceGraph3D's
   // postProcessingComposer. The composer always starts with a RenderPass; a
   // disabled bioluminescence toggle or Light mode leaves that chain untouched
-  // so rendering stays crisp with zero bloom bloom glow.
+  // so rendering stays crisp with zero bloom glow. We deliberately do not add
+  // an OutputPass: three-render-objects supplies its clear colour already in
+  // output space, so a final sRGB output pass would double-encode the
+  // background into washed-out grey (#0D0E12 -> #42444C).
   useEffect(() => {
     const g = graphRef.current;
     if (!g) return;
@@ -1180,7 +1189,6 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     }
     const exposure = computeBrainExposure(graphData.nodes.length, true);
     let bloom: UnrealBloomPass;
-    let output: OutputPass;
     try {
       const gl = renderer.getContext();
       const canRenderHalfFloat = !!(
@@ -1195,19 +1203,16 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       const resolution = renderer.getSize(new THREE.Vector2());
       bloom = new UnrealBloomPass(
         new THREE.Vector2(Math.max(1, resolution.x), Math.max(1, resolution.y)),
-        exposure.bloomStrength * 0.85,
+        exposure.bloomStrength * 0.78,
         exposure.bloomRadius,
-        Math.max(0.30, exposure.bloomThreshold),
+        Math.max(0.24, exposure.bloomThreshold),
       );
-      output = new OutputPass();
       const passes = composer.passes as any[];
       const renderPassIndex = passes.findIndex((pass) => pass?.isRenderPass === true);
       if (renderPassIndex >= 0) {
         composer.insertPass(bloom, renderPassIndex + 1);
-        composer.insertPass(output, renderPassIndex + 2);
       } else {
         composer.addPass(bloom);
-        composer.addPass(output);
       }
     } catch (error) {
       detachBloomPass();
@@ -1215,10 +1220,9 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       return;
     }
     bloomPassRef.current = bloom;
-    outputPassRef.current = output;
     bloomComposerRef.current = composer;
-    renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = exposure.toneMappingExposure;
+    renderer.toneMapping = isGlassTheme ? THREE.ACESFilmicToneMapping : THREE.NoToneMapping;
+    renderer.toneMappingExposure = isGlassTheme ? exposure.toneMappingExposure : 1.0;
     return () => {
       detachBloomPass();
       const liveRenderer = graphRef.current?.renderer?.();
@@ -1370,13 +1374,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
         <ForceGraph3D
           ref={graphRef} graphData={stableData} width={size.width} height={size.height}
           controlType="orbit"
-          backgroundColor={
-            themeStyle === 'gloss'
-              ? (isDarkMode ? '#111318' : '#eef0f3')
-              : isGlassTheme
-                ? (isDarkMode ? '#060608' : '#E2E5EB')
-                : (isDarkMode ? '#0D0E12' : '#EDEDF0')
-          }
+          backgroundColor={canvasBackgroundColor}
           nodeThreeObject={nodeThreeObject} linkColor={linkColor}
           linkWidth={linkWidth} linkDirectionalParticles={particleCount} linkDirectionalParticleSpeed={0.006}
           linkDirectionalParticleWidth={1.7} linkDirectionalParticleColor={particleColor}
