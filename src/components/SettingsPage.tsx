@@ -32,6 +32,7 @@ import {
   Network,
   Trash2,
   Upload,
+  ShieldCheck,
 } from './icons';
 import {
   AppSettings,
@@ -54,6 +55,8 @@ import {
   getApiProvider,
   injectTokenValue,
   isValidKeyForProvider,
+  KILO_FREE_SUGGESTIONS,
+  OPENAI_CHATGPT_SUGGESTIONS,
 } from '../services/apiProviders';
 import { providerListModels } from '../services/providerRuntime';
 import { localLlmStatus } from '../services/localLlm';
@@ -70,6 +73,7 @@ import {
   type FontOptionDefinition,
 } from '../services/fonts';
 import { OpenRouterFreeModels } from './OpenRouterFreeModels';
+import { ProviderModelChips, isKiloFreeModel } from './ProviderModelChips';
 import { APP_ICON_GROUPS, getAppIcon } from '../services/appIcon';
 import { createErrorDetails } from '../utils/errors';
 import { useDialogFocus } from '../utils/useDialogFocus';
@@ -1173,6 +1177,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
   // Active AI provider from the registry (drives key placeholder + format hint).
   const aiProvider = getApiProvider(draft.omniRoute.provider);
+  const oauthSignedIn =
+    (aiProvider?.id === 'kilo' || aiProvider?.id === 'openai') &&
+    draft.omniRoute.authMode === 'oauth';
+  const oauthSignedInLabel =
+    aiProvider?.id === 'kilo' ? 'Signed in with Kilo AI Gateway' : 'Signed in with ChatGPT';
 
   const patch = <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => {
     if (savingRef.current) return;
@@ -1623,7 +1632,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   onChange={applyProviderPatch}
                   onAutoSave={autoSaveProviderPatch}
                 />
-                <div className="rounded-xl border border-slate-800 bg-slate-900/40 p-5 space-y-4">
+                <div className="rounded-xl border border-slate-800 bg-slate-900/40 p-5 space-y-4" data-settings-provider-card>
                   <div className="space-y-1.5">
                     <label className="text-xs font-medium text-slate-400">Provider</label>
                     <SelectField
@@ -1710,7 +1719,46 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     </div>
                   ))}
 
-                  {aiProvider && aiProvider.needsKey ? (
+                  {aiProvider && aiProvider.needsKey && oauthSignedIn ? (
+                    <div className="space-y-1.5" data-oauth-auth={aiProvider.id}>
+                      <label className="text-xs font-medium text-slate-400">Authentication</label>
+                      <div className="flex flex-wrap items-center gap-2.5">
+                        <span
+                          className="settings-oauth-pill"
+                          role="status"
+                          data-oauth-pill={aiProvider.id}
+                        >
+                          <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
+                          {oauthSignedInLabel}
+                        </span>
+                        {draft.omniRoute.accountLabel && (
+                          <span className="text-xs text-slate-500">
+                            {draft.omniRoute.accountLabel}
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          className="settings-oauth-switch"
+                          onClick={() =>
+                            patchNested('omniRoute', {
+                              ...draft.omniRoute,
+                              authMode: 'api_key',
+                              apiKey: '',
+                              credentialRef: undefined,
+                              accountLabel: undefined,
+                              oauthProvider: undefined,
+                              tokenExpiresAt: undefined,
+                            })
+                          }
+                        >
+                          Use API key instead
+                        </button>
+                      </div>
+                      <p className="text-xs text-slate-500 leading-relaxed">
+                        Signed in through the browser; access token stored in the system keychain.
+                      </p>
+                    </div>
+                  ) : aiProvider && aiProvider.needsKey ? (
                     <div className="space-y-1.5">
                       <label className="text-xs font-medium text-slate-400">API Key</label>
                       <TextField
@@ -1868,6 +1916,48 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                               });
                               return Array.isArray(response?.models) ? response.models : [];
                             }}
+                          />
+                        </div>
+                      )}
+                      {draft.omniRoute.provider === 'kilo' && (
+                        <div className="pt-1.5">
+                          <ProviderModelChips
+                            groupLabel="Kilo free models"
+                            title="Free models"
+                            suggestions={KILO_FREE_SUGGESTIONS}
+                            selected={draft.omniRoute.model}
+                            disabled={isSaving}
+                            onSelect={(modelId) =>
+                              patchNested('omniRoute', { ...draft.omniRoute, model: modelId })
+                            }
+                            loadModels={async () => {
+                              const response = await providerListModels({
+                                provider: 'kilo',
+                                baseUrl: draft.omniRoute.baseUrl.trim() || null,
+                                apiKey: draft.omniRoute.apiKey.trim() || null,
+                                credentialRef: draft.omniRoute.credentialRef ?? null,
+                                authMode:
+                                  draft.omniRoute.credentialRef && !draft.omniRoute.apiKey.trim()
+                                    ? 'oauth'
+                                    : 'apiKey',
+                              });
+                              return Array.isArray(response?.models) ? response.models : [];
+                            }}
+                            filterLive={(model) => isKiloFreeModel(model.id)}
+                          />
+                        </div>
+                      )}
+                      {draft.omniRoute.provider === 'openai' && (
+                        <div className="pt-1.5">
+                          <ProviderModelChips
+                            groupLabel="ChatGPT model suggestions"
+                            title="Model suggestions"
+                            suggestions={OPENAI_CHATGPT_SUGGESTIONS}
+                            selected={draft.omniRoute.model}
+                            disabled={isSaving}
+                            onSelect={(modelId) =>
+                              patchNested('omniRoute', { ...draft.omniRoute, model: modelId })
+                            }
                           />
                         </div>
                       )}

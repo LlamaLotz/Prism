@@ -147,6 +147,50 @@
   border-color: var(--color-border) !important;
 }
 
+/* OAuth status pill + quiet switch in the AI provider section. */
+.settings-oauth-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--color-text-hi);
+  background: color-mix(in srgb, #10b981 12%, var(--color-surface));
+  border: 1px solid color-mix(in srgb, #10b981 45%, var(--color-border));
+  border-radius: 999px;
+}
+
+.settings-oauth-pill svg {
+  flex: none;
+  color: #10b981;
+}
+
+.settings-oauth-switch {
+  margin: 0;
+  padding: 0;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--color-text-muted);
+  background: transparent;
+  border: 0;
+  border-radius: 4px;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.settings-oauth-switch:hover {
+  color: var(--color-text-hi);
+}
+
+.settings-oauth-switch:focus-visible {
+  outline: 2px solid var(--color-brand-400, #38bdf8);
+  outline-offset: 2px;
+}
+
 /* Compact Settings below the desktop breakpoint: horizontal section tabs,
    fluid content padding and a footer that never clips its actions. */
 @media (max-width: 940px) {

@@ -184,7 +184,12 @@ export type WebSearchResult = {
 // web-search MCP, embeddings, tag rename and the upgraded related-notes tool.
 // ---------------------------------------------------------------------------
 
-export type OAuthProvider = 'openrouter' | 'google';
+/**
+ * Providers that can complete browser OAuth sign-in. `'google'` is retained
+ * only so legacy saved credentials can be read safely; Google Gemini uses an
+ * API key and is never offered as a sign-in button.
+ */
+export type OAuthProvider = 'openrouter' | 'kilo' | 'openai' | 'google';
 export type ProviderAuthMode = 'apiKey' | 'oauth' | 'none';
 
 export interface AuthStartOAuthRequest {
@@ -197,6 +202,17 @@ export interface OAuthSession {
   accountLabel: string;
   credentialRef: string;
   expiresAt: number | null;
+}
+
+/**
+ * Emitted by `auth_start_oauth` while a browser device-code flow (for example
+ * Kilo AI Gateway) is waiting for approval; mirrors docs/IPC_CONTRACT.md.
+ */
+export interface OAuthDeviceCodeEvent {
+  provider: string;
+  code: string;
+  verificationUrl: string;
+  expiresIn?: number;
 }
 
 export interface AuthDisconnectRequest {
@@ -328,6 +344,8 @@ export interface LocalLlmDownloadProgressEvent {
 
 export interface AuthCapabilities {
   openrouterOauthAvailable: boolean;
+  kiloOauthAvailable?: boolean;
+  openaiOauthAvailable?: boolean;
   googleOauthAvailable: boolean;
   googleAiStudioUrl: string;
 }

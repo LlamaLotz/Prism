@@ -822,13 +822,39 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
         case 'auth_capabilities':
           return {
             openrouterOauthAvailable: true,
+            kiloOauthAvailable: true,
+            openaiOauthAvailable: true,
             googleOauthAvailable: query.has('google-oauth'),
             googleAiStudioUrl: 'https://aistudio.google.com/apikey',
           };
         case 'auth_start_oauth': {
-          const provider = args.request?.provider ?? 'openrouter';
+          const requested = String(args.request?.provider ?? 'openrouter');
+          const provider = requested === 'kilocode' ? 'kilo' : requested === 'chatgpt' ? 'openai' : requested;
           if (query.has('oauthfail')) throw new Error('OAUTH_CANCELLED: Sign in was cancelled.');
-          return { authMode: 'oauth', provider, accountLabel: provider === 'google' ? 'user@example.com' : 'openrouter-user', credentialRef: `oauth:${provider}:fixture`, expiresAt: null };
+          const accountLabel =
+            provider === 'google'
+              ? 'user@example.com'
+              : provider === 'kilo'
+                ? 'kilo-user'
+                : provider === 'openai'
+                  ? 'chatgpt-user'
+                  : 'openrouter-user';
+          const session = {
+            authMode: 'oauth',
+            provider,
+            accountLabel,
+            credentialRef: `oauth:${provider}:fixture`,
+            expiresAt: null,
+          };
+          if (provider === 'kilo') {
+            const code = 'ABCD-1234';
+            const verificationUrl = `https://app.kilo.ai/device?code=${code}`;
+            if (!query.has('devicecustom')) {
+              setTimeout(() => emitEvent('oauth-device-code', { provider: 'kilo', code, verificationUrl, expiresIn: 300 }), 80);
+            }
+            await new Promise((resolve) => setTimeout(resolve, 1500));
+          }
+          return session;
         }
         case 'auth_disconnect': return { ok: true };
         case 'provider_test_connection':
@@ -845,6 +871,26 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
               { id: 'z-ai/glm-5.3:free', label: 'GLM 5.3 (Free)', supportsVision: false, supportsTools: true },
               { id: 'deepseek/deepseek-r1:free', label: 'DeepSeek R1 (Free)', supportsVision: false, supportsTools: true },
               { id: 'openai/gpt-5.4', label: 'GPT-5.4', supportsVision: true, supportsTools: true },
+            ] };
+          }
+          if (args.request?.provider === 'kilo') {
+            return { models: [
+              { id: 'kilo-auto/free', label: 'Kilo Auto (Free)', supportsVision: false, supportsTools: true },
+              { id: 'nvidia/nemotron-3.5-super-vl:free', label: 'Nemotron 3.5 Super VL (Free)', supportsVision: true, supportsTools: true },
+              { id: 'nvidia/nemotron-3.5-lightning:free', label: 'Nemotron 3.5 Lightning (Free)', supportsVision: false, supportsTools: true },
+              { id: 'google/gemma-4-31b-it:free', label: 'Gemma 4 31B (Free)', supportsVision: false, supportsTools: true },
+              { id: 'z-ai/glm-5.3:free', label: 'GLM 5.3 (Free)', supportsVision: false, supportsTools: true },
+              { id: 'upstage/solar-mini-4-5-free', label: 'Solar Mini 4.5', supportsVision: false, supportsTools: true },
+              { id: 'moonshot/kimi-k2.5:free', label: 'Kimi K2.5 (Free)', supportsVision: false, supportsTools: true },
+              { id: 'anthropic/claude-sonnet-4-5', label: 'Claude Sonnet 4.5', supportsVision: true, supportsTools: true },
+            ] };
+          }
+          if (args.request?.provider === 'openai') {
+            return { models: [
+              { id: 'gpt-5.4-mini', label: 'GPT-5.4 Mini', supportsVision: true, supportsTools: true },
+              { id: 'gpt-5.4', label: 'GPT-5.4', supportsVision: true, supportsTools: true },
+              { id: 'gpt-4.1', label: 'GPT-4.1', supportsVision: true, supportsTools: true },
+              { id: 'o4-mini', label: 'o4-mini', supportsVision: true, supportsTools: true },
             ] };
           }
           return { models: [

@@ -67,7 +67,7 @@ test('OpenRouter onboarding removes Google sign-in and applies free-model chips'
   await expect(onboarding).toBeVisible();
 
   // Short first-run tabs, OpenRouter-only sign-in.
-  await expect(onboarding.getByRole('tab', { name: 'OpenRouter', exact: true })).toHaveAttribute('aria-selected', 'true');
+  await expect(onboarding.getByRole('tab', { name: 'Sign in', exact: true })).toHaveAttribute('aria-selected', 'true');
   await expect(onboarding.getByRole('tab', { name: 'API Key', exact: true })).toBeVisible();
   await expect(onboarding.getByRole('tab', { name: 'Local AI', exact: true })).toBeVisible();
   await expect(onboarding.getByRole('button', { name: 'Sign in with Google' })).toHaveCount(0);

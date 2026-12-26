@@ -1,20 +1,27 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import type {
   LocalLlmDownloadProgressEvent,
   LocalLlmStatus,
   LocalLlmTierId,
+  OAuthDeviceCodeEvent,
   OAuthProvider,
   OAuthSession,
   OmniRouteConfig,
   ProviderModel,
 } from '../types';
-import { API_PROVIDERS, getApiProvider } from '../services/apiProviders';
+import {
+  API_PROVIDERS,
+  getApiProvider,
+  KILO_FREE_SUGGESTIONS,
+  OPENAI_CHATGPT_SUGGESTIONS,
+} from '../services/apiProviders';
 import {
   authDisconnect,
   authStartOAuth,
   detectLocalProviders,
   providerListModels,
   providerTestConnection,
+  subscribeOAuthDeviceCode,
 } from '../services/providerRuntime';
 import {
   LOCAL_QWEN_MODEL_ID,
@@ -26,14 +33,65 @@ import {
   localLlmStop,
   subscribeLocalLlmDownloadProgress,
 } from '../services/localLlm';
+import { copyText } from '../utils/clipboard';
+import { Check, Copy, ExternalLink, Loader2 } from './icons';
 import { OpenRouterFreeModels } from './OpenRouterFreeModels';
+import { ProviderModelChips, isKiloFreeModel } from './ProviderModelChips';
 import './provider-onboarding.css';
 
 type OnboardingTab = 'signin' | 'apiKey' | 'local';
+type SignInProvider = Exclude<OAuthProvider, 'google'>;
 
 const PRISM_LOCAL_PROVIDER = 'prism-local';
 const PRISM_LOCAL_BASE_URL = 'local://prism-qwen';
 const OPENROUTER_DEFAULT_MODEL = 'openrouter/free';
+
+interface SignInOption {
+  id: SignInProvider;
+  title: string;
+  subtitle: string;
+  busySubtitle: string;
+}
+
+/** Locked sign-in order: OpenRouter -> Kilo AI Gateway -> ChatGPT. */
+const SIGN_IN_OPTIONS: SignInOption[] = [
+  {
+    id: 'openrouter',
+    title: 'Sign in with OpenRouter',
+    subtitle: 'Free & multi-model router',
+    busySubtitle: 'Waiting for browser sign-in…',
+  },
+  {
+    id: 'kilo',
+    title: 'Sign in with Kilo AI Gateway',
+    subtitle: 'Free auto-routed models',
+    busySubtitle: 'Waiting for browser approval…',
+  },
+  {
+    id: 'openai',
+    title: 'Sign in with ChatGPT',
+    subtitle: 'Plus, Pro, Go & Business',
+    busySubtitle: 'Waiting for ChatGPT sign-in…',
+  },
+];
+
+const SIGN_IN_PRESETS: Record<SignInProvider, { provider: SignInProvider; baseUrl: string; model: string }> = {
+  openrouter: {
+    provider: 'openrouter',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    model: OPENROUTER_DEFAULT_MODEL,
+  },
+  kilo: {
+    provider: 'kilo',
+    baseUrl: 'https://ai-gateway.kilo.ai/api/v1',
+    model: 'kilo-auto/free',
+  },
+  openai: {
+    provider: 'openai',
+    baseUrl: 'https://api.openai.com/v1',
+    model: 'gpt-5.4-mini',
+  },
+};
 /** Lightweight bus event so App refreshes `local_llm_status()` immediately. */
 export const LOCAL_LLM_CHANGED_EVENT = 'prism:local-llm-changed';
 
@@ -78,8 +136,22 @@ export interface ProviderOnboardingProps {
 
 function oauthProviderFromRef(credentialRef?: string): OAuthProvider | null {
   if (!credentialRef) return null;
-  const match = /^oauth:(openrouter|google):/.exec(credentialRef);
+  const match = /^oauth:(openrouter|kilo|openai|google):/.exec(credentialRef);
   return match ? (match[1] as OAuthProvider) : null;
+}
+
+function oauthProviderDisplayName(provider: OAuthProvider): string {
+  if (provider === 'kilo') return 'Kilo AI Gateway';
+  if (provider === 'openai') return 'ChatGPT';
+  if (provider === 'google') return 'Google';
+  return 'OpenRouter';
+}
+
+function normalizeDeviceProvider(provider: unknown): string {
+  const value = String(provider ?? '').trim().toLowerCase();
+  if (value === 'kilocode') return 'kilo';
+  if (value === 'chatgpt') return 'openai';
+  return value;
 }
 
 function connectedLabel(
@@ -91,6 +163,8 @@ function connectedLabel(
   if (accountLabel) return accountLabel;
   const provider = oauthProviderFromRef(credentialRef);
   if (!provider) return '';
+  if (provider === 'kilo') return 'Kilo AI Gateway account';
+  if (provider === 'openai') return 'ChatGPT account';
   return provider === 'google' ? 'Google account' : 'OpenRouter account';
 }
 
@@ -119,18 +193,51 @@ export function ProviderOnboarding({
   const applyConfigRef = useRef(applyConfig);
   applyConfigRef.current = applyConfig;
 
-  // ── Path 1: OpenRouter OAuth PKCE ─────────────────────────────────────
+  // ── Path 1: Browser OAuth (OpenRouter, Kilo AI Gateway, ChatGPT) ──────
   const [oauthBusy, setOauthBusy] = useState<OAuthProvider | null>(null);
   const [oauthSession, setOauthSession] = useState<OAuthSession | null>(null);
   const [oauthError, setOauthError] = useState('');
+  const [deviceCode, setDeviceCode] = useState<OAuthDeviceCodeEvent | null>(null);
+  const [deviceCopied, setDeviceCopied] = useState(false);
+  const copyResetTimer = useRef<number | null>(null);
+  const oauthDescriptionId = useId();
   const configuredOAuthProvider =
     oauthProviderFromRef(config.credentialRef) ??
-    (config.oauthProvider === 'google' || config.oauthProvider === 'openrouter'
+    (config.oauthProvider === 'google' ||
+    config.oauthProvider === 'openrouter' ||
+    config.oauthProvider === 'kilo' ||
+    config.oauthProvider === 'openai'
       ? config.oauthProvider
       : null);
   const connectedProvider = oauthSession?.provider ?? configuredOAuthProvider;
   const isConnected =
     (!!config.credentialRef && !!configuredOAuthProvider) || !!oauthSession;
+
+  useEffect(() => {
+    const unsubscribe = subscribeOAuthDeviceCode((event) => {
+      if (!event || typeof event !== 'object') return;
+      if (normalizeDeviceProvider(event.provider) !== 'kilo') return;
+      const code = typeof event.code === 'string' ? event.code.trim() : '';
+      if (!code) return;
+      setDeviceCode({
+        provider: 'kilo',
+        code,
+        verificationUrl: typeof event.verificationUrl === 'string' ? event.verificationUrl.trim() : '',
+        ...(typeof event.expiresIn === 'number' && Number.isFinite(event.expiresIn)
+          ? { expiresIn: event.expiresIn }
+          : {}),
+      });
+      setDeviceCopied(false);
+    });
+    return unsubscribe;
+  }, []);
+
+  useEffect(
+    () => () => {
+      if (copyResetTimer.current) window.clearTimeout(copyResetTimer.current);
+    },
+    [],
+  );
 
   // ── Path 2: API key / cloud / local server ────────────────────────────
   const [providerId, setProviderId] = useState(() => {
@@ -273,7 +380,7 @@ export function ProviderOnboarding({
       if (!providerId) throw new Error('Choose a provider first.');
       const local = providerId === PRISM_LOCAL_PROVIDER;
       if (provider?.needsKey && !apiKey.trim() && !credentialRef) {
-        throw new Error(`Enter a ${provider.name} API key or sign in with OpenRouter.`);
+        throw new Error(`Enter a ${provider.name} API key or sign in on the Sign in tab.`);
       }
       if (!model.trim()) throw new Error('Choose or enter a model first.');
       const keepOAuth =
@@ -330,9 +437,15 @@ export function ProviderOnboarding({
       }
     }
     setOauthSession(null);
+    setDeviceCode(null);
+    setDeviceCopied(false);
+    const clearsActiveProvider =
+      config.provider === oauthProvider ||
+      config.oauthProvider === oauthProvider ||
+      oauthProviderFromRef(config.credentialRef) === oauthProvider;
     await applyConfig(
       {
-        ...(config.provider === oauthProvider ? { provider: '', baseUrl: '', model: '' } : {}),
+        ...(clearsActiveProvider ? { provider: '', baseUrl: '', model: '' } : {}),
         apiKey: '',
         credentialRef: undefined,
         authMode: 'api_key',
@@ -342,36 +455,75 @@ export function ProviderOnboarding({
       },
       { autoSave: true },
     );
+    if (clearsActiveProvider) {
+      const fallback = getApiProvider('openrouter');
+      setProviderId('openrouter');
+      setBaseUrl(fallback?.baseUrl ?? '');
+      setModel('');
+      setApiKey('');
+      setModels([]);
+      setModelsError('');
+      setTestResult(null);
+    }
     setOauthBusy(null);
   };
 
+  const copyDeviceCode = async () => {
+    if (!deviceCode) return;
+    const copied = await copyText(deviceCode.code);
+    if (!copied) return;
+    if (copyResetTimer.current) window.clearTimeout(copyResetTimer.current);
+    setDeviceCopied(true);
+    copyResetTimer.current = window.setTimeout(() => {
+      setDeviceCopied(false);
+      copyResetTimer.current = null;
+    }, 4000);
+  };
+
   const signIn = async (oauthProvider: OAuthProvider) => {
-    if (oauthBusy || oauthProvider !== 'openrouter') return;
+    if (oauthBusy || oauthProvider === 'google') return;
+    const preset = SIGN_IN_PRESETS[oauthProvider];
     setOauthBusy(oauthProvider);
     setOauthError('');
+    setDeviceCode(null);
+    setDeviceCopied(false);
     try {
       const session = await authStartOAuth(oauthProvider);
-      setOauthSession(session);
-      const entry = getApiProvider('openrouter');
+      const canonical: SignInProvider =
+        session.provider === 'openrouter' ||
+        session.provider === 'kilo' ||
+        session.provider === 'openai'
+          ? session.provider
+          : (oauthProvider as SignInProvider);
+      const entry = getApiProvider(canonical);
+      const nextBaseUrl = entry?.baseUrl ?? preset.baseUrl;
+      const nextModel = entry?.defaultModel ?? preset.model;
       await applyConfig(
         {
-          provider: 'openrouter',
-          baseUrl: entry?.baseUrl ?? config.baseUrl,
-          model: OPENROUTER_DEFAULT_MODEL,
+          provider: canonical,
+          baseUrl: nextBaseUrl,
+          model: nextModel,
           apiKey: '',
           credentialRef: session.credentialRef,
           authMode: 'oauth',
           accountLabel: session.accountLabel,
-          oauthProvider: session.provider ?? 'openrouter',
+          oauthProvider: canonical,
           tokenExpiresAt: session.expiresAt ?? null,
         },
         { autoSave: true },
       );
+      setOauthSession(session);
+      setProviderId(canonical);
+      setBaseUrl(nextBaseUrl);
+      setModel(nextModel);
+      setApiKey('');
     } catch (error) {
       const message = String((error as Error)?.message ?? error);
       setOauthError(/OAUTH_CANCELLED/.test(message) ? 'Sign in was cancelled.' : message);
     } finally {
       setOauthBusy(null);
+      setDeviceCode(null);
+      setDeviceCopied(false);
     }
   };
 
@@ -664,7 +816,7 @@ export function ProviderOnboarding({
     () =>
       compact
         ? [
-            { id: 'signin', label: 'OpenRouter' },
+            { id: 'signin', label: 'Sign in' },
             { id: 'apiKey', label: 'API Key' },
             { id: 'local', label: 'Local AI' },
           ]
@@ -675,7 +827,7 @@ export function ProviderOnboarding({
           ],
     [compact],
   );
-  const signInPanelLabel = compact ? 'OpenRouter' : 'Sign in with Account';
+  const signInPanelLabel = compact ? 'Sign in' : 'Sign in with Account';
   const apiKeyPanelLabel = compact ? 'API Key' : 'API Key / Local Server';
   const localPanelLabel = compact ? 'Local AI' : 'Qwen 3.5 (Optional)';
 
@@ -684,6 +836,18 @@ export function ProviderOnboarding({
     const response = await providerListModels({
       provider: 'openrouter',
       baseUrl: config.baseUrl || getApiProvider('openrouter')?.baseUrl || null,
+      apiKey: null,
+      credentialRef: config.credentialRef ?? oauthSession?.credentialRef ?? null,
+      authMode: 'oauth',
+    });
+    return Array.isArray(response?.models) ? response.models : [];
+  }, [config.baseUrl, config.credentialRef, oauthSession?.credentialRef]);
+
+  // Live `:free` catalog loader for a signed-in Kilo AI Gateway session.
+  const loadSignedInKiloModels = useCallback(async (): Promise<ProviderModel[]> => {
+    const response = await providerListModels({
+      provider: 'kilo',
+      baseUrl: config.baseUrl || getApiProvider('kilo')?.baseUrl || null,
       apiKey: null,
       credentialRef: config.credentialRef ?? oauthSession?.credentialRef ?? null,
       authMode: 'oauth',
@@ -702,16 +866,20 @@ export function ProviderOnboarding({
     return Array.isArray(response?.models) ? response.models : [];
   }, [apiKey, baseUrl, config.provider, credentialRef]);
 
-  const applySignedInFreeModel = async (modelId: string) => {
+  const applySignedInModel = async (providerId: SignInProvider, modelId: string) => {
+    const entry = getApiProvider(providerId);
+    const session = oauthSession?.provider === providerId ? oauthSession : null;
     await applyConfig(
       {
-        ...config,
-        provider: 'openrouter',
-        baseUrl: config.baseUrl || getApiProvider('openrouter')?.baseUrl || '',
+        provider: providerId,
+        baseUrl: entry?.baseUrl ?? SIGN_IN_PRESETS[providerId].baseUrl,
         model: modelId,
         apiKey: '',
         authMode: 'oauth',
-        oauthProvider: 'openrouter',
+        oauthProvider: providerId,
+        credentialRef: config.credentialRef ?? session?.credentialRef,
+        accountLabel: config.accountLabel ?? session?.accountLabel,
+        tokenExpiresAt: config.tokenExpiresAt ?? session?.expiresAt ?? null,
       },
       { autoSave: true },
     );
@@ -762,9 +930,7 @@ export function ProviderOnboarding({
                 <strong>
                   {connectedLabel(oauthSession, config.credentialRef, config.accountLabel)}
                 </strong>
-                <small>
-                  {connectedProvider === 'google' ? 'Google' : 'OpenRouter'} · system keychain
-                </small>
+                <small>{oauthProviderDisplayName(connectedProvider)} · system keychain</small>
               </span>
               <button
                 type="button"
@@ -777,14 +943,82 @@ export function ProviderOnboarding({
             </div>
           ) : (
             <div className="provider-onboarding__oauth-buttons">
-              <button
-                type="button"
-                className="provider-onboarding__primary"
-                disabled={oauthBusy !== null}
-                onClick={() => void signIn('openrouter')}
-              >
-                {oauthBusy === 'openrouter' ? 'Waiting for browser sign-in…' : 'Sign in with OpenRouter'}
-              </button>
+              {SIGN_IN_OPTIONS.map((option) => {
+                const busy = oauthBusy === option.id;
+                const subtitleId = `${oauthDescriptionId}-${option.id}`;
+                return (
+                  <button
+                    key={option.id}
+                    type="button"
+                    className="provider-onboarding__oauth-button"
+                    data-provider={option.id}
+                    data-busy={busy ? 'true' : undefined}
+                    aria-label={option.title}
+                    aria-describedby={subtitleId}
+                    aria-busy={busy || undefined}
+                    disabled={oauthBusy !== null}
+                    onClick={() => void signIn(option.id)}
+                  >
+                    <span className="provider-onboarding__oauth-label">{option.title}</span>
+                    <span className="provider-onboarding__oauth-sub" id={subtitleId}>
+                      {busy ? option.busySubtitle : option.subtitle}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          {oauthBusy === 'kilo' && deviceCode && (
+            <div
+              className="provider-onboarding__device"
+              role="group"
+              aria-label="Kilo device verification"
+              aria-live="polite"
+              data-device-code={deviceCode.code}
+            >
+              <div className="provider-onboarding__device-head">
+                <span className="provider-onboarding__device-title">
+                  Kilo AI Gateway device code
+                </span>
+                <span className="provider-onboarding__device-wait">
+                  <Loader2
+                    className="provider-onboarding__device-spinner"
+                    size={13}
+                    aria-hidden="true"
+                  />
+                  Waiting for browser approval…
+                </span>
+              </div>
+              <div className="provider-onboarding__device-code-row">
+                <code className="provider-onboarding__device-code">Code: {deviceCode.code}</code>
+                <button
+                  type="button"
+                  className="provider-onboarding__secondary provider-onboarding__device-copy"
+                  data-copied={deviceCopied ? 'true' : 'false'}
+                  title={deviceCopied ? 'Copied' : 'Copy code'}
+                  onClick={() => void copyDeviceCode()}
+                >
+                  {deviceCopied ? (
+                    <Check size={14} aria-hidden="true" />
+                  ) : (
+                    <Copy size={14} aria-hidden="true" />
+                  )}
+                  <span>{deviceCopied ? 'Copied' : 'Copy'}</span>
+                </button>
+              </div>
+              {deviceCode.verificationUrl && (
+                <a
+                  className="provider-onboarding__device-link"
+                  href={deviceCode.verificationUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  <span className="provider-onboarding__device-url">
+                    {deviceCode.verificationUrl}
+                  </span>
+                  <ExternalLink size={12} aria-hidden="true" />
+                </a>
+              )}
             </div>
           )}
           {isConnected && connectedProvider === 'openrouter' && (
@@ -792,8 +1026,32 @@ export function ProviderOnboarding({
               compact={compact}
               selected={config.model}
               disabled={oauthBusy !== null}
-              onSelect={applySignedInFreeModel}
+              onSelect={(modelId) => applySignedInModel('openrouter', modelId)}
               loadModels={loadSignedInOpenRouterModels}
+            />
+          )}
+          {isConnected && connectedProvider === 'kilo' && (
+            <ProviderModelChips
+              compact={compact}
+              groupLabel="Kilo free models"
+              title="Free models"
+              suggestions={KILO_FREE_SUGGESTIONS}
+              selected={config.model}
+              disabled={oauthBusy !== null}
+              onSelect={(modelId) => applySignedInModel('kilo', modelId)}
+              loadModels={loadSignedInKiloModels}
+              filterLive={(model) => isKiloFreeModel(model.id)}
+            />
+          )}
+          {isConnected && connectedProvider === 'openai' && (
+            <ProviderModelChips
+              compact={compact}
+              groupLabel="ChatGPT model suggestions"
+              title="Model suggestions"
+              suggestions={OPENAI_CHATGPT_SUGGESTIONS}
+              selected={config.model}
+              disabled={oauthBusy !== null}
+              onSelect={(modelId) => applySignedInModel('openai', modelId)}
             />
           )}
           {oauthError && (
