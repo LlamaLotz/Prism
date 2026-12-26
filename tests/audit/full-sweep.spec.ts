@@ -1011,22 +1011,26 @@ async function sweepDetachedLog(page: Page, cfg: ThemeCfg) {
 }
 
 /* ------------------------------------------------------------------------- */
-/* Full sweep matrix: one test per theme mode, all 4 viewports               */
+/* Full sweep matrix: two parallelizable tests per theme, all 4 viewports    */
 /* ------------------------------------------------------------------------- */
 
+async function primeSweepPage(page: Page) {
+  page.setDefaultTimeout(15000);
+  await page.addInitScript(() => {
+    try {
+      const brain = location.search.includes('graph3d=brain');
+      localStorage.setItem('prism_graph_mode', brain ? '3d' : '2d');
+      if (brain) localStorage.removeItem('prism_graph_topics');
+    } catch {
+      /* ignore */
+    }
+  });
+}
+
 for (const cfg of THEME_CFGS) {
-  test(`full sweep ${cfg.theme} ${cfg.id}`, async ({ page }) => {
-    test.setTimeout(285000);
-    page.setDefaultTimeout(15000);
-    await page.addInitScript(() => {
-      try {
-        const brain = location.search.includes('graph3d=brain');
-        localStorage.setItem('prism_graph_mode', brain ? '3d' : '2d');
-        if (brain) localStorage.removeItem('prism_graph_topics');
-      } catch {
-        /* ignore */
-      }
-    });
+  test(`full sweep workspace ${cfg.theme} ${cfg.id}`, async ({ page }) => {
+    test.setTimeout(240000);
+    await primeSweepPage(page);
 
     // 1) Main app surfaces (one boot, resized through all viewports).
     await page.setViewportSize(VIEWPORTS[0]);
@@ -1117,6 +1121,11 @@ for (const cfg of THEME_CFGS) {
         await page.keyboard.press('Escape');
       }
     }
+  });
+
+  test(`full sweep notebook and settings ${cfg.theme} ${cfg.id}`, async ({ page }) => {
+    test.setTimeout(240000);
+    await primeSweepPage(page);
 
     // 5) Notebook library, Chat | Tools, all study materials.
     await sweepNotebook(page, cfg);

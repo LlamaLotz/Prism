@@ -132,7 +132,7 @@ const settings = {
   appearance: {
     themeStyle: query.get('theme') || 'industrial',
     themeMode: query.get('mode') || 'dark',
-    darkVariant: query.get('darkVariant') === 'pure-black' || query.get('variant') === 'pure-black' || query.has('pure-black') ? 'pure-black' : 'default',
+    darkVariant: query.has('pure-black') ? 'pure-black' : (query.get('darkVariant') || query.get('variant') || 'default'),
     liquidGlassOpacity: 0.93,
     glossEffects: query.get('effects') || 'balanced',
     backgroundEnvironment: query.get('bg') || 'none',
