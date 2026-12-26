@@ -35,10 +35,17 @@
   gap: 16px;
 }
 .notebook-library h1 {
+  display: flex;
+  align-items: center;
+  gap: 10px;
   font-size: 28px;
   line-height: 1.16;
   margin: 5px 0;
   color: var(--nb-text);
+}
+.notebook-library h1 svg {
+  flex: none;
+  color: var(--nb-focus);
 }
 
 /* --- Search + presentation toggle ---------------------------------------- */
@@ -593,13 +600,25 @@ html .study-workspace .notebook-covers--books .notebook-cover {
 html .study-workspace .notebook-covers--books .notebook-cover:hover {
   border-color: transparent;
 }
+/* Books selection is animation-only: the tactile 3D rotation + sheen carry
+   selection/hover; never paint a static accent outline or border box around
+   the hardcover. Keyboard focus stays visible via :focus-visible only. */
 html .study-workspace .notebook-covers--books .notebook-cover[data-selected='true'] {
   outline: none;
+  outline-width: 0;
+  outline-offset: 0;
   border-color: transparent;
 }
 html .study-workspace .notebook-covers--books .notebook-cover[data-selected='true'] .perspective-book {
-  outline: 2px solid var(--nb-focus);
-  outline-offset: 5px;
+  outline: none;
+  outline-width: 0;
+  outline-offset: 0;
+}
+html .study-workspace .notebook-covers--books .notebook-cover[data-selected='true'] .perspective-book__body {
+  transform: rotateY(-15deg) translateX(2px);
+}
+html .study-workspace .notebook-covers--books .notebook-cover[data-selected='true'] .perspective-book__sheen {
+  opacity: 1;
 }
 
 html .study-workspace .notebook-covers--books .notebook-book {
@@ -805,6 +824,13 @@ html.theme-gloss .study-workspace .notebook-covers--books .notebook-add-card:hov
   background-color: var(--nb-selection);
 }
 html .study-workspace .notebook-covers--books .notebook-add-card[data-selected='true'] {
+  outline: none;
+  outline-width: 0;
+  outline-offset: 0;
+  border-color: transparent;
+}
+html .study-workspace .notebook-covers--books .notebook-add-card:focus-visible,
+html .study-workspace .notebook-covers--books .notebook-add-card[data-selected='true']:focus-visible {
   outline: 2px solid var(--nb-focus);
   outline-offset: 4px;
 }
@@ -815,7 +841,8 @@ html .study-workspace .notebook-covers--books .notebook-add-card span {
 
 @media (prefers-reduced-motion: reduce) {
   html .study-workspace .notebook-covers--books .notebook-cover:hover .perspective-book__body,
-  html .study-workspace .notebook-covers--books .notebook-cover:focus-within .perspective-book__body {
+  html .study-workspace .notebook-covers--books .notebook-cover:focus-within .perspective-book__body,
+  html .study-workspace .notebook-covers--books .notebook-cover[data-selected='true'] .perspective-book__body {
     transform: rotateY(0deg) translateX(0) !important;
   }
 }

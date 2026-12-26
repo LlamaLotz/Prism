@@ -38,9 +38,12 @@ function acceptsNoteDrag(event: DragEvent): boolean {
 export function SourceDropZone({
   onAddSources,
   disabled = false,
+  compact = false,
 }: {
   onAddSources: (paths: string[]) => void;
   disabled?: boolean;
+  /** Single-line density for the compact Vault Sidebar notebook section. */
+  compact?: boolean;
 }) {
   const drag = useSourceDrag();
   const [nativeOver, setNativeOver] = useState(false);
@@ -50,8 +53,9 @@ export function SourceDropZone({
 
   return (
     <div
-      className="study-source-dropzone"
+      className={`study-source-dropzone${compact ? ' study-source-dropzone--compact' : ''}`}
       data-source-drop-zone=""
+      data-compact={compact ? 'true' : undefined}
       data-dragging={dragging ? 'true' : undefined}
       data-over={over ? 'true' : undefined}
       role="region"
@@ -89,7 +93,7 @@ export function SourceDropZone({
       </span>
       <span className="study-source-dropzone__copy">
         <strong>{over ? 'Release to add sources' : 'Drop notes here to add as sources'}</strong>
-        <small>Drag notes from the sidebar — checked notes travel together.</small>
+        {!compact && <small>Drag notes from the sidebar — checked notes travel together.</small>}
       </span>
     </div>
   );

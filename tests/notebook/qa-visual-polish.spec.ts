@@ -387,8 +387,10 @@ for (const t of ALL_THEMES) {
     await expect(page.locator('button[title="Open ingestion log (drag to move)"]')).toHaveCount(0);
     expect(await page.evaluate(() => document.documentElement.dataset.ingestionLog ?? null)).toBeNull();
 
-    // The AI assistant footer copy remains untouched (no pill parked on it).
-    await expect(page.locator('.study-scope-note')).toContainText('Vault changes wait for your approval.');
+    // The AI assistant footer copy remains untouched (no pill parked on it);
+    // the approval explanation lives on the shield tooltip/aria-description
+    // instead of stealing a permanent footer row from the conversation.
+    await expect(page.getByRole('button', { name: 'Approve for me OFF', exact: true }).first()).toHaveAttribute('aria-description', 'Vault changes wait for your approval.');
 
     // Explicit reveal via View -> Ingestion Logs still works and shows the badge.
     await page.locator('.titlebar-menu').filter({ hasText: 'View' }).click();

@@ -158,28 +158,12 @@ test('Notebook library, source, empty sources and artifact menus are panel-speci
   await closeMenu(page);
 
   await page.getByRole('button', { name: 'Open notebook', exact: true }).click();
-  const sourceRow = page.locator('[data-source-id="s1"]');
-  await expect(sourceRow).toBeVisible({ timeout: 15000 });
-  await sourceRow.click({ button: 'right' });
-  const sourceMenu = page.getByRole('menu', { name: 'Source actions' });
-  await expect(sourceMenu).toBeVisible();
-  for (const label of ['Preview Source', 'Open in Notes', 'Move Up', 'Move Down', 'Remove from Notebook']) {
-    await expect(sourceMenu.getByRole('menuitem', { name: label, exact: true })).toBeVisible();
-  }
-  await expectNoGenericEditorMenu(page);
-  await closeMenu(page);
-
-  // Empty sources pane (dispatch on the pane itself).
-  await page.locator('.study-sources').evaluate((el) => {
-    el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2, clientX: 220, clientY: 300 }));
-  });
-  const sourcesMenu = page.getByRole('menu', { name: 'Sources actions' });
-  await expect(sourcesMenu).toBeVisible();
-  for (const label of ['Import Content…', 'Discover Sources', 'Deep Research']) {
-    await expect(sourcesMenu.getByRole('menuitem', { name: label, exact: true })).toBeVisible();
-  }
-  await expectNoGenericEditorMenu(page);
-  await closeMenu(page);
+  // Notebook sources now live in the Vault Sidebar; the workspace keeps a
+  // clean 2-pane Chat | Tools split.
+  await expect(page.locator('.study-panel')).toHaveCount(2);
+  await expect(page.locator('.study-sources')).toHaveCount(0);
+  await expect(page.locator('[data-panel="chat"]')).toBeVisible();
+  await expect(page.locator('[data-panel="tools"]')).toBeVisible();
 
   // Studio artifact (flashcards: not exportable; podcast: Export MP3).
   const artifacts = page.locator('.study-material-row');

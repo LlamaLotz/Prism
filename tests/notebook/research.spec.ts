@@ -95,7 +95,6 @@ test('Notebook Discover renders candidates, disables duplicates, and files a web
   await panel.getByRole('checkbox', { name: 'Select Deep learning overview' }).check();
   await panel.getByRole('button', { name: 'Save to notebook' }).click();
   await expect(panel.getByText(/Added 1 source to/)).toBeVisible();
-  await expect(page.locator('.study-source-badge')).toContainText('Web');
 
   const calls = await page.evaluate(() => (window as any).fixtureCalls);
   const start = calls.find((call: any) => call.command === 'research_start');
@@ -220,7 +219,7 @@ test('Deep Research is enabled from the notebook and starts with the deep depth'
   await panel.getByRole('button', { name: 'Start research' }).click();
   await waitForResearchListener(page);
   await expect(page.getByText('Deep Research is coming in a later update', { exact: false })).toHaveCount(0);
-  await expect(page.getByRole('button', { name: 'Add sources', exact: true })).toBeVisible();
+  await expect(panel.getByRole('button', { name: 'Cancel' })).toBeVisible();
 
   const calls = await page.evaluate(() => (window as any).fixtureCalls);
   expect(calls.find((call: any) => call.command === 'research_start').args.depth).toBe('deep');
@@ -270,8 +269,12 @@ test('Deep Research candidates can be saved as notes', async ({ page }) => {
 });
 
 test('StudyWorkspace web-source preview has no Open page link', async ({ page }) => {
-  await openNotebook(page, '?websource');
-  await page.getByRole('button', { name: /Saved web page/ }).click();
+  await page.setViewportSize({ width: 1440, height: 960 });
+  await page.goto('/tests/notebook/app-harness.html?view=notebook&source-chooser&websource&theme=industrial&mode=dark');
+  await expect(page.locator('.app-shell-reveal[data-revealed="settled"]')).toBeVisible({ timeout: 45000 });
+  await page.getByRole('button', { name: 'Open notebook', exact: true }).click();
+  await page.getByRole('button', { name: 'Web Sources (1)', exact: true }).click();
+  await page.locator('.sidebar-web-source__open').click();
 
   await expect(page.getByText('Captured web page text.')).toBeVisible();
   await expect(page.getByRole('link', { name: 'Open page' })).toHaveCount(0);

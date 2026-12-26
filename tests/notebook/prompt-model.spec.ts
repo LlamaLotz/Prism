@@ -27,7 +27,7 @@ for (const target of ['unrelated panel', 'menu', 'ancestor', 'document'] as cons
       const eventTarget = target === 'document' ? document
         : target === 'ancestor' ? trigger.parentElement!
         : target === 'menu' ? document.querySelector('.model-picker__menu')!
-        : document.querySelector('[data-panel="sources"]')!;
+        : document.querySelector('[data-panel="tools"]')!;
       if (!eventTarget) throw new Error(`Missing scroll target: ${target}`);
       eventTarget.dispatchEvent(new Event('scroll'));
       // Allow React to commit dismissal before asserting the menu stays open.
@@ -55,7 +55,7 @@ for (const action of ['resize', 'outside click', 'Escape'] as const) {
     await picker.click();
     await expect(menu).toBeVisible();
     if (action === 'resize') await page.setViewportSize({ width: 1400, height: 900 });
-    else if (action === 'outside click') await page.getByRole('heading', { name: 'Sources', exact: true }).click();
+    else if (action === 'outside click') await page.getByRole('heading', { name: 'Tools', exact: true }).click();
     else await page.keyboard.press('Escape');
     await expect(picker).toHaveAttribute('aria-expanded', 'false');
     await expect(menu).toBeHidden();

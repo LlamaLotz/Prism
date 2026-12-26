@@ -111,7 +111,7 @@ export function NotebookLibrary({ vaultPath, notebooks, materials, onOpen, onCre
     };
   });
   return <section className="notebook-library" aria-label="Notebook library">
-    <header className="notebook-library__header"><div><h1 className="ui-display">Notebooks</h1></div></header>
+    <header className="notebook-library__header"><div><h1 className="ui-display"><BookOpen size={24} aria-hidden="true" /> <span>Notebooks</span></h1></div></header>
     <div className="notebook-library__controls"><label className="notebook-search">{!gloss && <Search size={17}/>}<PrismSearchField aria-label="Search notebooks" placeholder="Search notebooks…" value={query} onValueChange={setQuery}/></label><PrismToolbar aria-label="Library presentation" items={[[{label:'Books', icon:<BookOpen size={16} filled={mode === 'books'}/>, pressed:mode === 'books', onSelect:() => changeMode('books')},{label:'Cards', icon:<Layers size={16} filled={mode === 'cards'}/>, pressed:mode === 'cards', onSelect:() => changeMode('cards')},{label:'Grid', icon:<Grid2X2 size={16} filled={mode === 'grid'}/>, pressed:mode === 'grid', onSelect:() => changeMode('grid')}]]}/></div>
     {!rows.length && (query ? <p className="study-muted">No matching notebooks.</p> : <div className="study-empty"><h2 className="ui-display">Start your first notebook</h2><p className="study-muted">Add notes to begin.</p></div>)}
       <div ref={track} className={`notebook-covers notebook-covers--${mode}`} data-mode={mode} data-industrial={industrial} role="group" aria-label="Notebook covers" tabIndex={mode === 'grid' ? -1 : 0}

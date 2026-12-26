@@ -22,9 +22,9 @@ for(const theme of ['industrial','gloss'])for(const mode of ['light','dark'])tes
 });
 test('layout resizing, persistence and container responsive tabs preserve drafts',async({page})=>{
  await page.goto(url);await page.getByRole('button',{name:'Open notebook',exact:true}).click();await page.getByLabel('Message',{exact:true}).fill('Keep this draft');
- const source=page.locator('[data-panel=sources]');const width=await source.evaluate(e=>e.getBoundingClientRect().width);
- const divider=page.getByRole('separator').first();await divider.focus();await divider.press('ArrowRight');expect(await source.evaluate(e=>e.getBoundingClientRect().width)).toBeGreaterThan(width);
- await page.getByRole('button',{name:'Collapse Sources'}).click();await page.reload();await page.getByRole('button',{name:'Open notebook',exact:true}).click();await expect(page.getByRole('button',{name:'Expand Sources'})).toBeVisible();await page.getByRole('button',{name:'Expand Sources'}).click();
+ const tools=page.locator('[data-panel=tools]');const width=await tools.evaluate(e=>e.getBoundingClientRect().width);
+ const divider=page.getByRole('separator').first();await divider.focus();await divider.press('ArrowRight');expect(await tools.evaluate(e=>e.getBoundingClientRect().width)).toBeLessThan(width);
+ await page.getByRole('button',{name:'Collapse Tools'}).click();await page.reload();await page.getByRole('button',{name:'Open notebook',exact:true}).click();await expect(page.getByRole('button',{name:'Expand Tools'})).toBeVisible();await page.getByRole('button',{name:'Expand Tools'}).click();
  await page.getByLabel('Message',{exact:true}).fill('Keep this draft');await page.setViewportSize({width:700,height:850});await expect(page.getByRole('navigation',{name:'Notebook areas'})).toBeVisible();
  await page.getByRole('button',{name:'Tools',exact:true}).click();await page.getByRole('button',{name:'Chat',exact:true}).click();await expect(page.getByLabel('Message',{exact:true})).toHaveValue('Keep this draft');
  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
@@ -97,10 +97,11 @@ for(const theme of ['industrial','gloss'])for(const mode of ['light','dark'])tes
  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);expect(await viewer.evaluate(el=>el.getBoundingClientRect().bottom<=innerHeight)).toBe(true);
  await page.screenshot({path:`output/playwright/narrow-${theme}-${mode}.png`});
 });
-test('source picker, preview, independent scroll and collapsed panel restoration',async({page})=>{
- await page.goto(url);await page.getByRole('button',{name:'Open notebook',exact:true}).click();await page.getByRole('button',{name:'Add sources',exact:true}).click();await page.getByRole('checkbox').last().uncheck();await page.getByRole('button',{name:'Done adding sources'}).click();await expect(page.getByText('1 selected source',{exact:true})).toBeVisible();
- await page.getByRole('button',{name:'திருக்குறள் · Virtue and learning Literature',exact:false}).click();await expect(page.getByText('Selected Tamil source. Learning is a lifelong practice.',{exact:true})).toBeVisible();await page.getByRole('button',{name:'Sources',exact:true}).click();
- await page.getByRole('button',{name:'Collapse Chat'}).click();await page.getByRole('button',{name:'Collapse Sources'}).click();await expect(page.getByRole('button',{name:'Collapse Tools'})).toBeDisabled();await page.reload();await page.getByRole('button',{name:'Open notebook',exact:true}).click();await expect(page.getByRole('button',{name:'Expand Chat'})).toBeVisible();await expect(page.getByRole('button',{name:'Expand Sources'})).toBeVisible();
+test('two-pane collapse restoration and narrow notebook tabs',async({page})=>{
+ await page.goto(url);await page.getByRole('button',{name:'Open notebook',exact:true}).click();await expect(page.locator('.study-panel')).toHaveCount(2);
+ await page.getByRole('button',{name:'Collapse Chat'}).click();await expect(page.getByRole('button',{name:'Collapse Tools'})).toBeDisabled();
+ await page.reload();await page.getByRole('button',{name:'Open notebook',exact:true}).click();await expect(page.getByRole('button',{name:'Expand Chat'})).toBeVisible();await page.getByRole('button',{name:'Expand Chat'}).click();
+ await page.getByRole('button',{name:'Collapse Tools'}).click();await page.reload();await page.getByRole('button',{name:'Open notebook',exact:true}).click();await expect(page.getByRole('button',{name:'Expand Tools'})).toBeVisible();await page.getByRole('button',{name:'Expand Tools'}).click();
  await page.goto(url+'?narrow');await page.getByRole('button',{name:'Open notebook',exact:true}).click();await expect(page.getByRole('navigation',{name:'Notebook areas'})).toBeVisible();
 });
 test('ordinary chat stays on its path and Agent duplicate sends and denial are safe',async({page})=>{

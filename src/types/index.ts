@@ -523,6 +523,9 @@ export interface StudyPreviewVoiceRequest {
   voiceId: string;
 }
 
+export type StudyTaskProgressState = 'queued' | 'running' | 'done' | 'failed' | 'cancelled';
+export type StudyTaskTier = 'quick' | 'standard' | 'heavy';
+
 export interface StudyTaskProgressEvent {
   vaultPath: string;
   requestId: string | null;
@@ -532,6 +535,25 @@ export interface StudyTaskProgressEvent {
   currentSegment?: number | null;
   totalSegments?: number | null;
   collectionId?: string | null;
+  state?: StudyTaskProgressState | null;
+  tier?: StudyTaskTier | null;
+  activeWorkers?: number | null;
+  maxWorkers?: number | null;
+}
+
+/** Emitted by study_generate when material cites notes outside the notebook sources. */
+export interface StudyMissingSourcesNote {
+  id: string;
+  title: string;
+  path: string;
+}
+
+export interface StudyMissingSourcesEvent {
+  vaultPath: string;
+  collectionId: string;
+  requestId: string | null;
+  kind: string;
+  notes: StudyMissingSourcesNote[];
 }
 
 // ---------------------------------------------------------------------------
@@ -573,6 +595,20 @@ export interface PrepareDocumentBatchRequest {
 // Notebook sidebar source chooser bridge (App <-> StudyWorkspace <-> Sidebar).
 // ---------------------------------------------------------------------------
 
+export interface NotebookWebSource {
+  id: string;
+  title: string;
+  url?: string;
+}
+
+export interface NotebookWebSourcePreview {
+  id: string;
+  title: string;
+  url?: string;
+  text: string;
+  missing?: boolean;
+}
+
 export interface NotebookSourceChooserState {
   enabled: boolean;
   notebookId: string | null;
@@ -580,11 +616,15 @@ export interface NotebookSourceChooserState {
   selectedSourceIds: Set<string>;
   sourceIdByPath: Map<string, string>;
   selectedSourcePaths: Set<string>;
+  /** Web sources (Discover / Deep Research) attached to the active notebook. */
+  webSources: NotebookWebSource[];
 }
 
 export interface NotebookSourceChooserActions {
   toggleNoteSource: (notePathOrId: string, checked: boolean) => void;
   addDroppedSources: (notePathsOrIds: string[]) => void;
+  removeSource: (sourceId: string) => void;
+  previewSource: (sourceId: string) => Promise<NotebookWebSourcePreview | null>;
 }
 
 export const EMPTY_SOURCE_CHOOSER_STATE: NotebookSourceChooserState = {
@@ -594,6 +634,7 @@ export const EMPTY_SOURCE_CHOOSER_STATE: NotebookSourceChooserState = {
   selectedSourceIds: new Set(),
   sourceIdByPath: new Map(),
   selectedSourcePaths: new Set(),
+  webSources: [],
 };
 
 /**
@@ -749,6 +790,14 @@ export interface AppSettings {
     watchVault: boolean;
     syncH1OnStartup: boolean;
     versionRetentionDays: number;
+  };
+  /**
+   * Concurrent background study task workers (`RuntimeConfig.study`).
+   * Optional for backward compatibility; defaults `{ minWorkers: 1, maxWorkers: 4 }`.
+   */
+  study?: {
+    minWorkers: number;
+    maxWorkers: number;
   };
 }
 
@@ -920,6 +969,14 @@ export const tauriAPI = {
       console.error('Failed to append ingestion log file entry:', err);
     }
   },
+  /** Opens (or focuses) the detached native OS ingestion log window. */
+  openIngestionLogWindow: async (): Promise<boolean> => {
+    return await invoke<boolean>('open_ingestion_log_window');
+  },
+  /** Closes the detached native OS ingestion log window if open. */
+  closeIngestionLogWindow: async (): Promise<boolean> => {
+    return await invoke<boolean>('close_ingestion_log_window');
+  },
   // --- Rust runtime config bridge ------------------------------------------
   // Settings are persisted by Rust to ~/.prism/settings.json (single source
   // of truth), with localStorage kept only as a legacy migration source.
@@ -1027,6 +1084,13 @@ export interface ResearchPhaseEvent {
   sessionId: string;
   phase: string;
   progress: number;
+}
+
+/** Opens the notebook Research panel from the Vault Sidebar action. */
+export interface NotebookResearchRequest {
+  key: number;
+  depth: ResearchDepth;
+  query?: string;
 }
 
 export interface ResearchCandidatesEvent {

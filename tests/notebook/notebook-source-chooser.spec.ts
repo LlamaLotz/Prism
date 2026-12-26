@@ -64,7 +64,7 @@ for (const [theme, mode] of [
     // Checking a single note adds only that note.
     await thiruvalluvar.check();
     await expect.poll(() => savedSourceIds(page)).toEqual(['s1', 's3']);
-    await expect(page.getByText('2 selected sources', { exact: true })).toBeVisible();
+    await expect(page.getByText('Learning across disciplines · 2 sources', { exact: true })).toBeVisible();
     await expect(literature).toBeChecked();
     expect(await literature.evaluate((el: HTMLInputElement) => el.indeterminate)).toBe(false);
 
@@ -75,7 +75,7 @@ for (const [theme, mode] of [
     await expect(thirukkural).not.toBeChecked();
     await expect(thiruvalluvar).not.toBeChecked();
     await expect(folderRow).toHaveAttribute('aria-expanded', 'true');
-    await expect(page.getByText('0 selected sources', { exact: true })).toBeVisible();
+    await expect(page.getByText('Learning across disciplines · 0 sources', { exact: true })).toBeVisible();
 
     // Search/tag filtering stays usable while picking sources.
     await page.getByLabel('Search notes').fill('Thiruvalluvar');
@@ -116,7 +116,7 @@ test('dropping notes and checked selections onto the Sources drop zone', async (
   await expect.poll(() => savedSourceIds(page)).toEqual(['s1', 's4']);
   await expect(page.getByText('Added 1 source to “Learning across disciplines”.', { exact: true })).toBeVisible();
   await expect(page.getByRole('checkbox', { name: 'Include Loose as notebook source' })).toBeChecked();
-  await expect(page.getByText('2 selected sources', { exact: true })).toBeVisible();
+  await expect(page.getByText('Learning across disciplines · 2 sources', { exact: true })).toBeVisible();
 
   // Dragging a checked note carries the whole checked selection.
   await page.getByRole('checkbox', { name: 'Include Testing fundamentals as notebook source' }).check();

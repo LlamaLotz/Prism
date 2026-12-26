@@ -138,6 +138,7 @@ export const ListChecks = createThemedIcon('ListChecks', definitions.ListChecks)
 export const Loader2 = createThemedIcon('Loader2', definitions.Loader2);
 export const Maximize2 = createThemedIcon('Maximize2', definitions.Maximize2);
 export const MessageCircle = createThemedIcon('MessageCircle', definitions.MessageCircle);
+export const MessageSquare = createThemedIcon('MessageSquare', definitions.MessageSquare);
 export const MessageSquarePlus = createThemedIcon('MessageSquarePlus', definitions.MessageSquarePlus);
 export const Minimize2 = createThemedIcon('Minimize2', definitions.Minimize2);
 export const Minus = createThemedIcon('Minus', definitions.Minus);

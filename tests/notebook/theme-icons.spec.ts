@@ -115,7 +115,7 @@ for (const theme of ['gloss', 'industrial'] as const) {
 
     // Open a notebook so panels, chat controls and material tools also render.
     await page.getByRole('button', { name: 'Open notebook', exact: true }).first().click();
-    await expect(page.locator('.study-panel')).toHaveCount(3);
+    await expect(page.locator('.study-panel')).toHaveCount(2);
     await expect(page.getByRole('button', { name: 'Back to notebooks' })).toBeVisible();
     await waitForEveryIconPack(page, pack);
     await expectIconsUsePack(page, pack);

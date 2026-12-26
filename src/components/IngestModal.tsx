@@ -1,6 +1,6 @@
 import { FolderPicker } from './FolderPicker';
 import React, { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
-import { X, File, FolderOpen, Trash2, Upload } from './icons';
+import { X, File, FolderOpen, Trash2, Upload, Globe } from './icons';
 import { tauriAPI, type OcrMode, type VideoVisualAnalysis, type WebCrawlScope } from '../types';
 import {
   formatUrlSummary,
@@ -380,6 +380,9 @@ export const IngestModal: React.FC<IngestModalProps> = ({
             className="ingest-url-input"
           />
           {singleUrl && !singleValid && <p role="alert" className="ingest-error">Enter a full http(s) URL.</p>}
+          <p className="ingest-field-hint">
+            Paste a web page or YouTube link — YouTube videos extract captions, audio and on-screen visuals.
+          </p>
         </div>
       ) : (
         <div className="ingest-field">
@@ -407,6 +410,9 @@ export const IngestModal: React.FC<IngestModalProps> = ({
               </span>
             )}
           </div>
+          <p className="ingest-field-hint">
+            Paste one link per line — YouTube videos extract captions, audio and on-screen visuals.
+          </p>
         </div>
       )}
 
@@ -423,6 +429,9 @@ export const IngestModal: React.FC<IngestModalProps> = ({
               <OptionRow label="Video analysis">
                 {videoControls}
               </OptionRow>
+              <p className="ingest-youtube-hint">
+                YouTube videos are analysed visually: Video &amp; audio extracts frames plus audio, Audio only keeps speech/transcript. AI vision describes keyframes when a vision model is configured.
+              </p>
             </>
           )}
           {hasWebpages && (
@@ -580,7 +589,8 @@ export const IngestModal: React.FC<IngestModalProps> = ({
       <div className="dialog-panel ingest-modal w-full max-w-xl max-h-[calc(100dvh-2rem)] bg-[var(--color-base)] border border-[var(--color-border)] rounded-xl shadow-2xl flex flex-col">
         <div className="ingest-modal-header flex items-center justify-between gap-3 px-6 h-14 border-b border-[var(--color-border)] shrink-0">
           <h2 id={titleId} className="text-[15px] font-semibold text-[var(--color-text-hi)] flex items-center gap-2">
-            Import content
+            <Upload size={16} aria-hidden="true" />
+            <span>Import content</span>
           </h2>
           <button
             type="button"
@@ -615,7 +625,8 @@ export const IngestModal: React.FC<IngestModalProps> = ({
               onClick={() => setIngestType('web')}
               className="ingest-tab"
             >
-              Web
+              <Globe size={15} aria-hidden="true" />
+              <span>Web</span>
             </button>
             <button
               type="button"
@@ -627,7 +638,8 @@ export const IngestModal: React.FC<IngestModalProps> = ({
               onClick={() => setIngestType('files')}
               className="ingest-tab"
             >
-              Files
+              <FolderOpen size={15} aria-hidden="true" />
+              <span>Files</span>
             </button>
           </div>
 

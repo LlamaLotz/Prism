@@ -1,0 +1,260 @@
+/* Standalone native-window Ingestion Log viewer (`?window=ingestion-log`).
+   Fills its own OS window; tokens follow the saved theme + accent. */
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+.ingestion-log-window {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  height: 100dvh;
+  min-height: 0;
+  overflow: hidden;
+  font-size: 13px;
+  color: var(--nb-text);
+  background: var(--nb-canvas);
+}
+
+.ingestion-log-window *,
+.ingestion-log-window *::before,
+.ingestion-log-window *::after {
+  box-sizing: border-box;
+}
+
+.ingestion-log-window__header {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  background: var(--nb-panel);
+  border-bottom: 1px solid var(--nb-border);
+}
+
+.ingestion-log-window__title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.ingestion-log-window__emblem {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  color: var(--nb-focus);
+  background: color-mix(in srgb, var(--nb-focus) 12%, var(--nb-card));
+  border: 1px solid color-mix(in srgb, var(--nb-focus) 35%, var(--nb-border));
+  border-radius: var(--nb-radius-sm);
+}
+
+.ingestion-log-window__title h1 {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--nb-text);
+}
+
+.ingestion-log-window__title h1 svg {
+  color: var(--nb-focus);
+}
+
+.ingestion-log-window__status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--nb-secondary);
+  background: var(--nb-card);
+  border: 1px solid var(--nb-border);
+  border-radius: var(--nb-radius-sm);
+}
+
+.ingestion-log-window__actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.ingestion-log-window__button,
+.ingestion-log-window__filters button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 4px 10px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--nb-text);
+  background: var(--nb-card);
+  border: 1px solid var(--nb-border);
+  border-radius: var(--nb-radius-sm);
+  cursor: pointer;
+}
+
+.ingestion-log-window__button:hover,
+.ingestion-log-window__filters button:hover {
+  background: var(--nb-selection);
+  border-color: var(--nb-focus);
+}
+
+.ingestion-log-window__button:focus-visible,
+.ingestion-log-window__filters button:focus-visible {
+  outline: 2px solid var(--nb-focus);
+  outline-offset: 2px;
+}
+
+.ingestion-log-window__filters {
+  display: flex;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--nb-hairline);
+}
+
+.ingestion-log-window__filters button {
+  min-height: 28px;
+  padding: 3px 9px;
+  font-size: 11.5px;
+}
+
+.ingestion-log-window__filters button[aria-pressed='true'] {
+  color: var(--nb-text);
+  background: var(--nb-selection);
+  border-color: var(--nb-focus);
+}
+
+.ingestion-log-window__count {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--nb-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.ingestion-log-window__list {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  user-select: text;
+}
+
+.ingestion-log-window__empty {
+  margin: 0;
+  padding: 40px 16px;
+  font-family: var(--font-sans);
+  text-align: center;
+  color: var(--nb-secondary);
+}
+
+.ingestion-log-window__entry {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 16px;
+  line-height: 1.5;
+  border-bottom: 1px solid var(--nb-hairline);
+}
+
+.ingestion-log-window__entry:hover {
+  background: color-mix(in srgb, var(--nb-card) 60%, transparent);
+}
+
+.ingestion-log-window__dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin-top: 6px;
+  border-radius: 50%;
+}
+
+.ingestion-log-window__time {
+  flex: none;
+  color: var(--nb-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.ingestion-log-window__level {
+  flex: none;
+  min-width: 58px;
+  font-weight: 700;
+}
+
+.ingestion-log-window__message {
+  min-width: 0;
+  color: var(--nb-text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.ingestion-log-window__footer {
+  flex-shrink: 0;
+  padding: 12px 16px 14px;
+  background: var(--nb-panel);
+  border-top: 1px solid var(--nb-border);
+}
+
+.ingestion-log-window__progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: 12px;
+  color: var(--nb-secondary);
+}
+
+.ingestion-log-window__progress-head > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ingestion-log-window__ratio {
+  flex: none;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.ingestion-log-window__progress {
+  height: 6px;
+  overflow: hidden;
+  background: var(--nb-card);
+  border-radius: var(--nb-radius-sm);
+}
+
+.ingestion-log-window__progress > span {
+  display: block;
+  height: 100%;
+  transition: width 240ms ease;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ingestion-log-window__progress > span {
+    transition: none;
+  }
+}

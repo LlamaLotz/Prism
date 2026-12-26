@@ -988,6 +988,10 @@
   border-radius: 10px;
 }
 .ingest-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
   height: 32px;
   min-height: 32px;
   padding: 0 12px;
@@ -1362,4 +1366,34 @@
   font-size: 10px;
   line-height: 1;
   opacity: 0.72;
+}
+
+/* Titles paired with Prism icons (document / batch import review). */
+.runtime-heading h2,
+.prism-modal-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.runtime-heading h2 > svg,
+.prism-modal-title > svg {
+  flex: none;
+  color: var(--color-brand-400, #38bdf8);
+}
+
+/* Import dialog helper copy (YouTube video & audio extraction support). */
+.ingest-field-hint,
+.ingest-youtube-hint {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--color-text-muted);
+}
+
+.ingest-youtube-hint {
+  padding: 8px 10px;
+  color: var(--color-text-body);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
 }

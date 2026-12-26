@@ -118,6 +118,8 @@ import MaximizeLinear from '@icons-d2/react/icons/maximize-linear';
 import MaximizeBold from '@icons-d2/react/icons/maximize-bold';
 import ChatRoundLinear from '@icons-d2/react/icons/chat-round-linear';
 import ChatRoundBold from '@icons-d2/react/icons/chat-round-bold';
+import ChatSquareLinear from '@icons-d2/react/icons/chat-square-linear';
+import ChatSquareBold from '@icons-d2/react/icons/chat-square-bold';
 import ChatSquareAddLinear from '@icons-d2/react/icons/chat-square-add-linear';
 import ChatSquareAddBold from '@icons-d2/react/icons/chat-square-add-bold';
 import MinimizeLinear from '@icons-d2/react/icons/minimize-linear';
@@ -599,6 +601,10 @@ export const iconMap = {
   },
   MessageCircle: {
     solar: { linear: ChatRoundLinear, bold: ChatRoundBold },
+    pixelart: { regular: Message, sharp: MessageSharp },
+  },
+  MessageSquare: {
+    solar: { linear: ChatSquareLinear, bold: ChatSquareBold },
     pixelart: { regular: Message, sharp: MessageSharp },
   },
   MessageSquarePlus: {

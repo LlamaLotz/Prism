@@ -15,6 +15,10 @@ import '../../src/index.css';
 
 const query = new URLSearchParams(location.search);
 const calls: Array<{ command: string; args: any }> = [];
+// Browser/Playwright harnesses fake `__TAURI_INTERNALS__`, but must keep the
+// web fallbacks (e.g. in-app ingestion log panel). `?native` simulates the
+// real Tauri desktop runtime for native-window wiring assertions.
+if (!query.has('native')) Object.defineProperty(window, '__PRISM_WEB_HARNESS__', { value: true, configurable: true });
 
 const sources = [
   { id: 's1', title: 'திருக்குறள் · Virtue and learning', path: 'Literature/திருக்குறள்.md', text: 'Selected Tamil source.', hash: 'h1', missing: false },
@@ -57,6 +61,32 @@ if (query.has('source-chooser')) {
     { path: '/vault/Loose.md', relativePath: 'Loose.md', name: 'Loose.md', title: 'Loose', updatedAt: 1 },
   ];
   vaultFolders = ['Literature', 'Computer Science'];
+}
+if (query.has('websource')) {
+  const webSource = {
+    id: 'web:1',
+    title: 'Saved web page',
+    path: 'https://example.com/page',
+    text: 'Captured web page text.',
+    hash: 'hweb',
+    missing: false,
+    kind: 'web',
+    url: 'https://example.com/page',
+  };
+  sources.push(webSource);
+  const target = collections.find(collection => collection.id === 'c1');
+  if (target && !target.sourceIds.includes('web:1')) target.sourceIds.push('web:1');
+}
+if (query.has('manynotebooks')) {
+  collections = [
+    ...collections,
+    ...Array.from({ length: 12 }, (_, index) => ({
+      id: `nb${index + 3}`,
+      title: `Study notebook ${String(index + 3).padStart(2, '0')}`,
+      sourceIds: [],
+      revision: 1,
+    })),
+  ];
 }
 const artifacts = query.has('empty') ? [] : [{
   id: 'a1', collectionId: 'c1', kind: 'flashcards' as const, title: 'Thirukkural structure', version: 1,
@@ -961,6 +991,8 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
         case 'agent_list_pending':
         case 'agent_list_operations': return [];
         case 'get_ingestion_engine_status': return { engine: 'rust', rustAvailable: true };
+        case 'open_ingestion_log_window': return true;
+        case 'close_ingestion_log_window': return true;
         case 'model_service_status': return { state: 'ready', command: '', message: 'Ready' };
         case 'study_chat': return true;
         case 'agent_list_tools': return [{ name: 'read_note', description: 'Read a note', requiresApproval: false }];
@@ -970,6 +1002,7 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
             case 'collections': return structuredClone(collections);
             case 'artifacts': return structuredClone(artifacts.filter(a => !payload.collectionId || a.collectionId === payload.collectionId));
             case 'sources': return structuredClone(sources.filter(s => collections.find(c => c.id === payload.collectionId)?.sourceIds.includes(s.id)));
+            case 'previewSource': return structuredClone(sources.find(s => s.id === payload.id) ?? null);
             case 'notes': return { items: structuredClone(sources), nextOffset: null };
             case 'saveCollection': {
               if (collections.some(c => c.id !== payload.id && c.title.trim().toLowerCase() === String(payload.title).trim().toLowerCase())) {

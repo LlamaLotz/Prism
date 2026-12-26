@@ -4,8 +4,9 @@ import { buildGraphFocus, focusColor, type GraphFocus } from '../services/graphF
 import { linkerService } from '../services/linkerService';
 import { listen } from '@tauri-apps/api/event';
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
-import { Box, ChevronDown, Layers, Square, X, FileText, Columns2, Sparkles, BookOpen, Tags, Search, Home, FolderOpen, Orbit, Network } from './icons';
+import { Box, ChevronDown, Layers, Square, X, FileText, Columns2, Sparkles, BookOpen, Plus, Tags, Search, Home, FolderOpen, Orbit, Network } from './icons';
 import type { ContextMenuEntry } from '../services/contextMenuBus';
+import type { Collection } from '../services/study';
 import { GraphView, setGraphPalette as setPalette2D } from './GraphView';
 import { GraphView3D, setGraphPalette as setPalette3D } from './GraphView3D';
 import { GraphBrain3D, type BrainDisplay } from './graph/GraphBrain3D';
@@ -39,10 +40,18 @@ interface GraphViewContainerProps {
   onOpenNoteInSplit?:(ref:string)=>void;
   /** Find notes related to this graph note in the AI sidebar. */
   onFindRelatedNotesInAI?:(ref:string)=>void;
-  /** True while a notebook is open; enables Add to Notebook. */
-  notebookActive?:boolean;
-  /** Add a graph note to the active notebook's sources. */
-  onAddNoteToNotebook?:(ref:string)=>void;
+  /** Every notebook in the vault, listed in the right-click Add to Notebook submenu. */
+  notebooks?: Collection[];
+  /** True while a notebook is open (legacy flag; Add to Notebook is always offered). */
+  notebookActive?: boolean;
+  /** True when the note already belongs to the notebook's sources. */
+  isNoteInNotebook?: (noteRef: string, notebookId: string) => boolean;
+  /** Toggle a note's membership in any notebook from its context menu. */
+  onToggleNoteInNotebook?: (noteRef: string, notebookId: string) => void;
+  /** Create a new notebook seeded with the right-clicked note. */
+  onCreateNotebookWithNote?: (noteRef: string) => void;
+  /** Add a graph note to the active notebook's sources (legacy handler). */
+  onAddNoteToNotebook?: (ref: string) => void;
   /** External request to focus a topic in the graph (enables Topics layer). */
   focusTopic?:{tag:string;ts:number}|null;
   /** External request to switch 2D/3D mode. */
@@ -156,7 +165,7 @@ const GraphShowMenu: React.FC<{
  * self-contained.
  */
 export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
-  graphData, notes=[], folders=[], onSelectFolder, onSelectTopic, onViewTopicView, onSearchTag, onSearchSidebar, onOpenNoteInSplit, onFindRelatedNotesInAI, notebookActive=false, onAddNoteToNotebook, focusTopic=null, modeRequest=null,
+  graphData, notes=[], folders=[], onSelectFolder, onSelectTopic, onViewTopicView, onSearchTag, onSearchSidebar, onOpenNoteInSplit, onFindRelatedNotesInAI, notebooks=[], notebookActive=false, isNoteInNotebook, onToggleNoteInNotebook, onCreateNotebookWithNote, onAddNoteToNotebook, focusTopic=null, modeRequest=null,
   activeNote,
   onSelectNoteByTitle,
   onClose,
@@ -432,8 +441,32 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
       { kind: 'item', id: 'find-related-ai', label: 'Find Related Notes in AI', icon: Sparkles, onSelect: () => onFindRelatedNotesInAI?.(node.title || node.id) },
     ];
     if (notebookActive) {
-      items.push({ kind: 'item', id: 'add-notebook', label: 'Add to Notebook', icon: BookOpen, onSelect: () => onAddNoteToNotebook?.(node.id || node.title) });
+      // Legacy callers keep their single active-notebook action.
     }
+    const noteRef = node.id || node.title;
+    const notebookEntries: ContextMenuEntry[] = notebooks.map(notebook => ({
+      kind: 'item',
+      id: `notebook-${notebook.id}`,
+      label: notebook.title,
+      checked: isNoteInNotebook?.(noteRef, notebook.id) ?? false,
+      onSelect: () => onToggleNoteInNotebook?.(noteRef, notebook.id),
+    }));
+    if (notebookEntries.length) notebookEntries.push({ kind: 'separator', id: 'sep-new-notebook' });
+    notebookEntries.push({
+      kind: 'item',
+      id: 'new-notebook',
+      label: 'New notebook…',
+      icon: Plus,
+      onSelect: () => onCreateNotebookWithNote?.(noteRef),
+    });
+    items.push({
+      kind: 'item',
+      id: 'add-notebook',
+      label: 'Add to Notebook',
+      icon: BookOpen,
+      submenu: notebookEntries,
+      scrollable: true,
+    });
     return items;
   };
   const buildEmptyMenu = (options: { onReset: () => void; autoRotate?: boolean; onToggleAutoRotate?: () => void }): ContextMenuEntry[] => {

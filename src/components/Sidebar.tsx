@@ -5,19 +5,23 @@ import {
   Folder, FolderOpen, FolderPlus, FolderMinus, Plus, Search, FileText, Trash2, Edit3,
   RefreshCw, Settings, ChevronRight, Play, PanelLeftClose,
   TerminalSquare, Pencil, MoreHorizontal, Network, Columns2, BookOpen, Copy, Link2, FilePlus,
+  Globe, Telescope, X,
 } from './icons';
 import { parseTagSearch } from '../utils/tagSearch';
 import { copyText } from '../utils/clipboard';
 import { appController } from '../services/appController';
-import { NoteFile, tauriAPI } from '../types';
+import { NoteFile, tauriAPI, type NotebookWebSource, type NotebookWebSourcePreview } from '../types';
 import { useIngestion } from '../services/ingestionStore';
 import { knowledge, type SearchHit, type SearchPage } from '../services/knowledge';
+import type { Collection } from '../services/study';
 import { getAppIcon } from '../services/appIcon';
 import { VaultBranchedTree } from './VaultBranchedTree';
 import { SourceChooserCheckbox } from './SourceChooserCheckbox';
+import { SourceDropZone } from './study/SourceDropZone';
 import { traceRuntime } from '../services/traceRuntime';
 import { sourceDrag } from '../services/sourceDrag';
 import { normalizeSourcePath } from '../utils/sourcePaths';
+import { isTauriRuntime } from '../utils/runtime';
 import { PrismButton, PrismInput, PrismSpinner, useGlisseTheme } from './glisse';
 import { openContextMenu, useContextMenu, type ContextMenuEntry } from '../services/contextMenuBus';
 
@@ -34,10 +38,14 @@ interface SidebarProps {
   onOpenNote: (note: NoteFile) => void;
   /** Open a note beside the graph in split view. */
   onOpenNoteInSplit?: (note: NoteFile) => void;
-  /** Add a note to the active notebook's sources. */
-  onAddNoteToNotebook?: (note: NoteFile) => void;
-  /** True while a notebook is open (drives Add to Notebook). */
-  notebookActive?: boolean;
+  /** Every notebook in the vault, listed in the right-click Add to Notebook submenu. */
+  notebooks?: Collection[];
+  /** True when the note already belongs to the notebook's sources. */
+  isNoteInNotebook?: (noteRef: string, notebookId: string) => boolean;
+  /** Toggle a note's membership in any notebook from its context menu. */
+  onToggleNoteInNotebook?: (noteRef: string, notebookId: string) => void;
+  /** Create a new notebook seeded with the right-clicked note. */
+  onCreateNotebookWithNote?: (noteRef: string) => void;
   /** Duplicate a note in the same folder. */
   onDuplicateNote?: (note: NoteFile) => void;
   /** Open the move-to-folder dialog for a note. */
@@ -76,13 +84,27 @@ interface SidebarProps {
   onShowTagInGraph?: (tag: string) => void;
   /** Opens graph view spotlighting the matching notes for a plain-text search. */
   onShowSearchInGraph?: (query: string) => void;
+  /** Opens the Notebook Research panel from the top toolbar (Discover / Deep Research). */
+  onResearch?: (depth: 'discover' | 'deep') => void;
   /** Notebook source chooser: checkboxes beside every note/folder + drop drag. */
   sourceChooserMode?: boolean;
+  notebookTitle?: string;
+  notebookSourceCount?: number;
   selectedSourceIds?: ReadonlySet<string>;
   sourceIdByPath?: ReadonlyMap<string, string>;
   selectedSourcePaths?: ReadonlySet<string>;
   onToggleNoteSource?: (notePathOrId: string, checked: boolean) => void;
   onAddDroppedSources?: (notePathsOrIds: string[]) => void;
+  /** Web sources attached to the active notebook (Discover / Deep Research). */
+  webSources?: NotebookWebSource[];
+  onPreviewNotebookSource?: (
+    sourceId: string,
+  ) => Promise<NotebookWebSourcePreview | null> | NotebookWebSourcePreview | null;
+  onRemoveNotebookSource?: (sourceId: string) => void;
+  /** Notes cited outside the notebook selection; highlighted until checked. */
+  highlightedSourcePaths?: ReadonlySet<string>;
+  /** Increment to expand the sidebar and focus the Notebook Sources bar. */
+  sourcesReveal?: number | null;
 }
 
 /** A single folder in the sidebar tree. */
@@ -166,8 +188,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onSelectNote,
   onOpenNote,
   onOpenNoteInSplit,
-  onAddNoteToNotebook,
-  notebookActive = false,
+  notebooks = [],
+  isNoteInNotebook,
+  onToggleNoteInNotebook,
+  onCreateNotebookWithNote,
   onDuplicateNote,
   onMoveNoteDialog,
   statusText = '',
@@ -193,12 +217,20 @@ export const Sidebar: React.FC<SidebarProps> = ({
   searchRequest = null,
   onShowTagInGraph,
   onShowSearchInGraph,
+  onResearch,
   sourceChooserMode = false,
+  notebookTitle = '',
+  notebookSourceCount = 0,
   selectedSourceIds,
   sourceIdByPath,
   selectedSourcePaths,
   onToggleNoteSource,
   onAddDroppedSources,
+  webSources = [],
+  onPreviewNotebookSource,
+  onRemoveNotebookSource,
+  highlightedSourcePaths,
+  sourcesReveal = null,
 }) => {
   const gloss = useGlisseTheme().active;
   const [search, setSearch] = useState('');
@@ -293,9 +325,61 @@ export const Sidebar: React.FC<SidebarProps> = ({
     };
   }, [createMenuOpen]);
 
+  // Research action menu (top toolbar): Discover Sources / Deep Research.
+  const [researchMenuOpen, setResearchMenuOpen] = useState(false);
+  const researchMenuRef = useRef<HTMLDivElement | null>(null);
+  const researchMenuBodyRef = useRef<HTMLDivElement | null>(null);
+  const [researchMenuPos, setResearchMenuPos] = useState({ left: 0, top: 0 });
+  useLayoutEffect(() => {
+    if (!researchMenuOpen) return;
+    const rect = researchMenuRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const width = researchMenuBodyRef.current?.offsetWidth ?? 184;
+    const height = researchMenuBodyRef.current?.offsetHeight ?? 0;
+    const margin = 8;
+    const left = Math.max(margin, Math.min(rect.right - width, window.innerWidth - width - margin));
+    let top = rect.bottom + 4;
+    if (top + height > window.innerHeight - margin) top = Math.max(margin, rect.top - height - 4);
+    setResearchMenuPos({ left, top });
+  }, [researchMenuOpen]);
+  useEffect(() => {
+    if (!researchMenuOpen) return;
+    const close = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (!researchMenuRef.current?.contains(target) && !researchMenuBodyRef.current?.contains(target)) {
+        setResearchMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setResearchMenuOpen(false);
+    };
+    window.addEventListener('mousedown', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [researchMenuOpen]);
+
+  // Notebook Sources bar focus request (e.g. SharedChat "N sources" chip).
+  useEffect(() => {
+    if (!sourcesReveal) return;
+    const timer = window.setTimeout(() => {
+      const target = document.querySelector<HTMLElement>('[data-region="sidebar"] [data-notebook-sources]');
+      target?.scrollIntoView({ block: 'nearest' });
+      target?.focus({ preventScroll: true });
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [sourcesReveal]);
+
   // Toggle the log window: hidden → open expanded; minimized (badge) → expand;
-  // fully expanded → vanish.
+  // fully expanded → vanish. Inside Tauri the Sidebar button opens the
+  // detached native OS log window instead of the in-app floating drawer.
   const toggleLogs = () => {
+    if (isTauriRuntime()) {
+      void tauriAPI.openIngestionLogWindow().catch(() => {});
+      return;
+    }
     if (isHidden) {
       setHidden(false);
       setMinimized(false);
@@ -420,6 +504,95 @@ export const Sidebar: React.FC<SidebarProps> = ({
     walk(folders);
     return paths;
   }, [folders]);
+
+  // Notes cited outside the notebook selection stay highlighted until checked.
+  const normalizedHighlighted = useMemo(
+    () => new Set(Array.from(highlightedSourcePaths ?? [], entry => normalizeSourcePath(entry)).filter(Boolean)),
+    [highlightedSourcePaths],
+  );
+  // Map normalized folder paths back to the tree's real casing so parent
+  // folders auto-expand reliably on case-sensitive Set lookups.
+  const folderPathByNormalized = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const path of allFolderPaths) map.set(normalizeSourcePath(path), path);
+    return map;
+  }, [allFolderPaths]);
+  useEffect(() => {
+    if (!normalizedHighlighted.size) return;
+    const parents = new Set<string>();
+    for (const rel of normalizedHighlighted) {
+      const parts = rel.split('/').filter(Boolean);
+      parts.pop();
+      let acc = '';
+      for (const part of parts) {
+        acc = acc ? `${acc}/${part}` : part;
+        parents.add(folderPathByNormalized.get(acc) ?? acc);
+      }
+    }
+    if (parents.size) {
+      setCollapsed(previous => {
+        let changed = false;
+        const next = new Set(previous);
+        for (const parent of parents) {
+          if (next.delete(parent)) changed = true;
+        }
+        if (!changed) return previous;
+        try {
+          localStorage.setItem(EXPANDED_KEY, JSON.stringify(Array.from(next)));
+        } catch {
+          // Storage unavailable — expansion still applies this session.
+        }
+        return next;
+      });
+    }
+    const reveal = window.setTimeout(() => {
+      const first = document.querySelector<HTMLElement>(
+        '[data-region="sidebar"] [data-source-needed="true"]',
+      );
+      first?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    }, 80);
+    return () => window.clearTimeout(reveal);
+  }, [normalizedHighlighted, folderPathByNormalized]);
+
+  // Web source preview dialog (click a Web Sources row in the notebook section).
+  const [webSourcesOpen, setWebSourcesOpen] = useState(false);
+  const [webPreview, setWebPreview] = useState<NotebookWebSourcePreview | null>(null);
+  const [webPreviewBusy, setWebPreviewBusy] = useState<string | null>(null);
+  const webPreviewDialog = useRef<HTMLDialogElement | null>(null);
+  useEffect(() => {
+    const dialog = webPreviewDialog.current;
+    if (!webPreview) {
+      if (dialog?.open) dialog.close();
+      return;
+    }
+    if (dialog && !dialog.open) dialog.showModal();
+  }, [webPreview]);
+  useEffect(() => {
+    if (!webSources.length) setWebSourcesOpen(false);
+  }, [webSources.length]);
+  const openWebSourcePreview = async (source: NotebookWebSource) => {
+    setWebPreviewBusy(source.id);
+    try {
+      const preview = await onPreviewNotebookSource?.(source.id);
+      setWebPreview(
+        preview ?? {
+          id: source.id,
+          title: source.title,
+          url: source.url,
+          text: 'Preview is unavailable.',
+        },
+      );
+    } catch {
+      setWebPreview({
+        id: source.id,
+        title: source.title,
+        url: source.url,
+        text: 'Preview is unavailable.',
+      });
+    } finally {
+      setWebPreviewBusy(null);
+    }
+  };
 
   // Pointer-based in-app dragging is used instead of HTML5 drag events. It
   // works consistently in Tauri's WebView and supports dropping onto folders
@@ -621,6 +794,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const renderNote = (note: NoteFile, depth: number, hit?: SearchHit) => {
     const isActive = activeNote?.path === note.path;
     const sourceSelected = isNoteSourceSelected(note);
+    const sourceNeeded = normalizedHighlighted.has(normalizeSourcePath(note.relativePath || note.path));
     const secondary = hit ? matchContextFor(hit) : '';
     const searchRowKey = hit ? `${note.path}:${hit.blockId ?? 'note'}:${hit.matchKind ?? 'match'}` : note.path;
     return (
@@ -630,10 +804,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
         data-match-kind={hit?.matchKind ?? undefined}
         data-search-result={hit ? 'true' : undefined}
         data-source-checked={sourceChooserMode ? (sourceSelected ? 'true' : 'false') : undefined}
+        data-source-needed={sourceNeeded ? 'true' : undefined}
         draggable={sourceChooserMode || undefined}
         className={`sidebar-note-row group flex items-center justify-between text-xs px-3 py-2.5 rounded-lg transition-all ${
           draggingPath === note.path ? 'cursor-grabbing' : 'cursor-default'
-        } ${
+        } ${sourceNeeded ? 'sidebar-note-row--needed' : ''} ${
           isActive
             ? 'sidebar-note-row-active font-medium hover:bg-brand-500/10'
             : 'text-[var(--nb-secondary)] hover:text-[var(--nb-secondary)] hover:bg-brand-500/10'
@@ -673,6 +848,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             )}
           </div>
         </div>
+        {sourceNeeded && <span className="sidebar-needed-pill">Needed</span>}
 
         {/* Note Hover Actions */}
         {!sourceChooserMode && <div className="flex items-center gap-1.5 shrink-0 opacity-100 transition-opacity">
@@ -813,20 +989,38 @@ export const Sidebar: React.FC<SidebarProps> = ({
       // Storage unavailable — collapse state just won't persist this time.
     }
   };
+  const buildNotebookSubmenu = (noteRef: string): ContextMenuEntry[] => {
+    const entries: ContextMenuEntry[] = notebooks.map(notebook => ({
+      kind: 'item',
+      id: `notebook-${notebook.id}`,
+      label: notebook.title,
+      checked: isNoteInNotebook?.(noteRef, notebook.id) ?? false,
+      onSelect: () => onToggleNoteInNotebook?.(noteRef, notebook.id),
+    }));
+    if (entries.length) entries.push({ kind: 'separator', id: 'sep-new-notebook' });
+    entries.push({
+      kind: 'item',
+      id: 'new-notebook',
+      label: 'New notebook…',
+      icon: Plus,
+      onSelect: () => onCreateNotebookWithNote?.(noteRef),
+    });
+    return entries;
+  };
   const buildNoteMenu = (note: NoteFile): ContextMenuEntry[] => {
+    const noteRef = note.relativePath || note.path;
     const items: ContextMenuEntry[] = [
       { kind: 'item', id: 'open', label: 'Open Note', icon: FileText, onSelect: () => onOpenNote(note) },
       { kind: 'item', id: 'open-split', label: 'Open in Split View', icon: Columns2, onSelect: () => onOpenNoteInSplit?.(note) },
-    ];
-    if (notebookActive) {
-      items.push({
+      {
         kind: 'item',
         id: 'add-to-notebook',
         label: 'Add to Notebook',
         icon: BookOpen,
-        onSelect: () => onAddNoteToNotebook?.(note),
-      });
-    }
+        submenu: buildNotebookSubmenu(noteRef),
+        scrollable: true,
+      },
+    ];
     items.push(
       { kind: 'separator', id: 'sep-actions' },
       { kind: 'item', id: 'rename', label: 'Rename', icon: Edit3, onSelect: () => onRenameNote(note) },
@@ -1013,6 +1207,54 @@ export const Sidebar: React.FC<SidebarProps> = ({
               aria-label={isIngesting ? "Importing content" : "Import content"}
               icon={isIngesting ? <PrismSpinner size="sm" /> : <Play className="w-4 h-4 fill-current text-text-body" filled />}
             />
+            <div className="relative flex-1 flex" ref={researchMenuRef}>
+              <PrismButton
+                onClick={() => setResearchMenuOpen((open) => !open)}
+                size="sm"
+                className="sidebar-toolbar-button flex-1 bg-[var(--nb-card)] hover:bg-[var(--nb-card)] text-[var(--nb-secondary)] hover:text-[var(--nb-focus)] border border-[var(--nb-border)] rounded p-1.5 flex items-center justify-center transition-colors"
+                style={{ flex: 1, width: '100%' }}
+                title="Research (Discover & Deep Research)"
+                aria-label="Research"
+                aria-haspopup="menu"
+                aria-expanded={researchMenuOpen}
+                icon={<Telescope className="w-4 h-4" />}
+              />
+              {researchMenuOpen && createPortal(
+                <div
+                  ref={researchMenuBodyRef}
+                  className="gloss-dropdown-surface"
+                  role="menu"
+                  aria-label="Research options"
+                  style={{ position: 'fixed', left: researchMenuPos.left, top: researchMenuPos.top, zIndex: 400 }}
+                >
+                  <PrismButton
+                    role="menuitem"
+                    onClick={() => {
+                      setResearchMenuOpen(false);
+                      onResearch?.('discover');
+                    }}
+                    className="w-full min-h-[32px] flex items-center gap-2 px-2.5 py-1.5 text-left text-xs font-medium text-[var(--nb-secondary)] transition-colors"
+                    style={{ width: '100%', justifyContent: 'flex-start' }}
+                    icon={<Search className="w-3.5 h-3.5 text-[var(--nb-secondary)]" aria-hidden="true" />}
+                  >
+                    Discover Sources
+                  </PrismButton>
+                  <PrismButton
+                    role="menuitem"
+                    onClick={() => {
+                      setResearchMenuOpen(false);
+                      onResearch?.('deep');
+                    }}
+                    className="w-full min-h-[32px] flex items-center gap-2 px-2.5 py-1.5 text-left text-xs font-medium text-[var(--nb-secondary)] transition-colors"
+                    style={{ width: '100%', justifyContent: 'flex-start' }}
+                    icon={<Telescope className="w-3.5 h-3.5 text-[var(--nb-secondary)]" aria-hidden="true" />}
+                  >
+                    Deep Research
+                  </PrismButton>
+                </div>,
+                document.body,
+              )}
+            </div>
           </div>
         )}
       </div>
@@ -1098,6 +1340,24 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
       )}
 
+      {/* Notebook Sources: active notebook summary + drop zone beside the tree */}
+      {sourceChooserMode && (
+        <section
+          className="sidebar-notebook-sources"
+          data-notebook-sources=""
+          tabIndex={-1}
+          aria-label="Notebook sources"
+        >
+          <div className="sidebar-notebook-sources__head">
+            <BookOpen size={14} aria-hidden="true" />
+            <span className="sidebar-notebook-sources__label">
+              {notebookTitle || 'Notebook'} · {notebookSourceCount} {notebookSourceCount === 1 ? 'source' : 'sources'}
+            </span>
+          </div>
+          <SourceDropZone compact onAddSources={(paths) => onAddDroppedSources?.(paths)} />
+        </section>
+      )}
+
       {/* Notes List */}
       <div className="sidebar-tree flex-1 min-h-0 overflow-y-auto overflow-x-hidden p-2 space-y-1">
         {notes.length === 0 && folders.length === 0 ? (
@@ -1139,6 +1399,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               onNativeSourceDragStart={startNativeSourceDrag}
               onNativeSourceDragEnd={endNativeSourceDrag}
               sourceDragPathsFor={sourceDragPathsFor}
+              highlightedSourcePaths={normalizedHighlighted}
             />
           ) : (
             <>
@@ -1166,6 +1427,91 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </>
         )}
       </div>
+
+      {/* Web Sources attached to the active notebook (Discover / Deep Research) */}
+      {sourceChooserMode && webSources.length > 0 && (
+        <section className="sidebar-web-sources" data-web-sources="" aria-label="Web sources">
+          <button
+            type="button"
+            className="sidebar-web-sources__toggle"
+            aria-expanded={webSourcesOpen}
+            onClick={() => setWebSourcesOpen(open => !open)}
+          >
+            <ChevronRight
+              className={`sidebar-web-sources__chevron ${webSourcesOpen ? 'rotate-90' : ''}`}
+              size={13}
+              aria-hidden="true"
+            />
+            <Globe className="sidebar-web-sources__icon" size={14} aria-hidden="true" />
+            <span>Web Sources ({webSources.length})</span>
+          </button>
+          {webSourcesOpen && (
+            <ul className="sidebar-web-sources__list">
+              {webSources.map(source => (
+                <li key={source.id} className="sidebar-web-source" data-web-source-id={source.id}>
+                  <button
+                    type="button"
+                    className="sidebar-web-source__open"
+                    onClick={() => void openWebSourcePreview(source)}
+                    disabled={webPreviewBusy === source.id}
+                    title={source.url ?? source.title}
+                  >
+                    <Globe className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span className="sidebar-web-source__title">{source.title}</span>
+                    <span className="study-source-badge">Web</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="sidebar-web-source__remove"
+                    aria-label={`Remove ${source.title} from notebook`}
+                    title="Remove from notebook"
+                    onClick={() => onRemoveNotebookSource?.(source.id)}
+                  >
+                    <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      )}
+
+      <dialog
+        ref={webPreviewDialog}
+        className="sidebar-web-preview-dialog"
+        aria-labelledby="sidebar-web-preview-title"
+        onCancel={(event) => {
+          event.preventDefault();
+          setWebPreview(null);
+        }}
+        onClose={() => setWebPreview(null)}
+      >
+        {webPreview && (
+          <>
+            <header className="sidebar-web-preview-dialog__head">
+              <h2 id="sidebar-web-preview-title">
+                <Globe size={16} aria-hidden="true" />
+                <span>{webPreview.title}</span>
+              </h2>
+              <button
+                type="button"
+                className="sidebar-web-preview-dialog__close"
+                aria-label="Close web source preview"
+                title="Close"
+                onClick={() => setWebPreview(null)}
+              >
+                <X size={15} aria-hidden="true" />
+              </button>
+            </header>
+            {webPreview.url && (
+              <a className="sidebar-web-preview-dialog__url" href={webPreview.url} target="_blank" rel="noreferrer noopener">
+                {webPreview.url}
+              </a>
+            )}
+            <pre className="sidebar-web-preview-dialog__body">{webPreview.text || 'Preview is unavailable.'}</pre>
+          </>
+        )}
+      </dialog>
     </div>
   );
 };

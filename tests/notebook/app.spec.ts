@@ -204,7 +204,7 @@ test.describe('full application composition', () => {
     test.setTimeout(90000);
     const errors = await boot(page, '', page.getByRole('heading', { name: 'Notebooks', exact: true }));
     await page.getByRole('button', { name: /Learning across disciplines/ }).first().click();
-    await expect(page.locator('.study-panel')).toHaveCount(3);
+    await expect(page.locator('.study-panel')).toHaveCount(2);
     await expect(page.getByRole('button', { name: 'Back to notebooks' })).toBeVisible();
     await expect(page.locator('[data-panel="chat"]').getByRole('combobox', { name: 'Chat model' })).toBeVisible();
     await page.getByRole('button', { name: 'Back to notebooks' }).click();

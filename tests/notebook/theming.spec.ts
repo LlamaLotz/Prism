@@ -35,7 +35,7 @@ const probe = (page: Page) => page.evaluate(() => {
 const open = async (page: Page, theme: string, mode = 'dark') => {
   await page.goto(`/tests/notebook/study-harness.html?theme=${theme}&mode=${mode}&library`);
   await page.getByRole('button', { name: /Open notebook/ }).first().click();
-  await expect(page.locator('.study-panel')).toHaveCount(3);
+  await expect(page.locator('.study-panel')).toHaveCount(2);
 };
 
 test.describe('archetype differentiation', () => {
