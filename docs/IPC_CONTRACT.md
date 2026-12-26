@@ -191,6 +191,33 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
 - The final event has `phase` one of `ready`, `cancelled`, or `error`; `ready` is emitted only after the runtime (when fetched), weights, and requested vision projector are verified on disk.
 - If the pinned on-demand `llama-server` runtime binary for the host OS/arch is not installed, the downloader fetches it first and emits `stage: "runtime"` progress before weights/vision stages.
 
+### podcast-tts-progress
+
+- Emitted by: on-demand Chatterbox-Nano model download triggered by `study_preview_voice` / `study_generate_podcast_audio` in unbundled (dev) builds. Bundled builds with complete weights never download and emit no progress events.
+- Channel: `podcast-tts-progress`
+- Emission: globally via `app.emit(...)`.
+- Payload (`camelCase`):
+
+```json
+{
+  "state": "downloading",
+  "downloadedBytes": 184549376,
+  "totalBytes": 412323273,
+  "fileIndex": 4,
+  "totalFiles": 10,
+  "message": "Downloading Chatterbox-Nano voice model (4/10)…"
+}
+```
+
+- `state`: `"downloading" | "ready" | "error"`.
+- `downloadedBytes`: cumulative bytes downloaded across the model files; equals `totalBytes` on `"ready"`.
+- `totalBytes`: total expected bytes for all 10 Chatterbox-Nano model files.
+- `fileIndex`: 1-based index of the model file currently downloading; equals `totalFiles` on `"ready"`.
+- `totalFiles`: total number of model files (`10`).
+- `message`: human-readable progress or error detail; download progress updates are throttled (about every 256 KB and at file boundaries).
+- Terminal event: `state: "ready"` at 100% on success, or `state: "error"` with the failure detail on download/verification failure.
+- TypeScript: `{ state: "downloading" | "ready" | "error"; downloadedBytes: number; totalBytes: number; fileIndex: number; totalFiles: number; message: string }`.
+
 ### study-task-progress
 
 - Emitted by: `study_generate`, `study_generate_podcast_audio`, and other study artifact jobs.
@@ -711,6 +738,10 @@ Example response:
   - `limit`: optional maximum number of related notes returned; server-clamped.
   - Any combination is allowed; the agent can search notes related to any note, the active note, or a topic/query.
 - `resolve_note` accepts stable note IDs, canonical absolute paths, and vault-relative paths (for example `notes/transport.md`), and the same note-reference forms are accepted by tool inputs. Resolution is vault-scoped and rejects paths outside the active vault.
+- `create_note` input aliases:
+  - Target path accepts `path` | `relativePath` | `relative_path` | `file` | `filePath` | `file_path` (first non-empty string wins), OR `title` / `name` combined with optional `folder` / `directory` / `dir` to form `<folder>/<title>` (or `<title>` when no folder is given). Paths without a Markdown extension receive `.md`, and missing intermediate folders are created when the pending edit is approved.
+  - Note body accepts `content` | `text` | `body` | `markdown` and defaults to `""`.
+  - When a file already exists at the resolved destination, the tool returns an actionable error: `A file already exists at <relativePath>. Use edit_note (with replaceAll or append) to update it, or choose a different path.`
 - `webEnabled` defaults to `true`; `readOnly` defaults to `false`.
 - `traceId` is optional. When present, read tools emit `retrieval-trace` events:
   - `search_vault` → `tool_search`;
@@ -734,6 +765,11 @@ Example response:
 - `result` is tool-specific (`null` for pending writes).
 - `error` is `string | null`; tool-level failures are returned here rather than as a command error when the tool bus can recover.
 - Errors: `READ_ONLY: write tools are disabled in this mode`, `WEB_DISABLED: web access is disabled for this turn`, unknown tool, and storage/permission errors.
+
+### study_generate
+
+- Status: draft
+- Mind-map validation (`kind: "mindmap"`): the generated `nodes` must form a single-root acyclic tree (exactly one node with `parentId: null`) at most six levels deep. Five-level and six-level trees are accepted; deeper trees, cycles, duplicate or missing node IDs, and missing parents are rejected. Validation error for depth/cycles: `Mind map must be acyclic and at most six levels deep`.
 
 ### study_chat
 
@@ -1376,6 +1412,19 @@ Example response:
 - `updatedNotes`: number of notes modified in the active vault.
 - Errors: `INVALID_INPUT: …`, `VAULT_CHANGED: …`, storage/write errors.
 
+### Bundled Chatterbox-Nano model resolution
+
+Applies to `get_podcast_tts_status`, `study_preview_voice`, and `study_generate_podcast_audio`.
+
+- Read-only model weights resolve from the first candidate that contains all 10 Chatterbox-Nano model files at their expected sizes, in order:
+  1. `PRISM_CHATTERBOX_DIR` (development/test override)
+  2. `<resource_dir>/resources/models/chatterbox-nano`
+  3. `<resource_dir>/models/chatterbox-nano`
+  4. `<executable-dir>/resources/models/chatterbox-nano`
+  5. `<app_cache>/tts/chatterbox-nano` (fallback, downloaded on demand in unbundled/dev builds)
+- Writable cache is always `<app_cache>/tts/chatterbox-nano`. Synthesized voice references (`voices/<voiceId>.wav`) and preview samples (`previews/<voiceId>.wav`) always read and write there, never inside the read-only bundled weights directory (installed app bundles may be read-only).
+- When complete bundled weights are present, no network request is made. Otherwise missing model files are downloaded into `<app_cache>/tts/chatterbox-nano` while emitting `podcast-tts-progress` events.
+
 ### get_podcast_tts_status
 
 - Status: draft
@@ -1399,9 +1448,9 @@ Example response:
 }
 ```
 
-- `state`: `"ready" | "missing" | "downloading" | "error"`.
+- `state`: `"ready" | "missing" | "downloading" | "error"`. `"ready"` when complete weights resolve from a bundled candidate or the writable cache.
 - `model`: always `"chatterbox-nano-110m-onnx"` for Chatterbox-Nano multi-speaker podcast synthesis.
-- `voices`: available voice profiles; `id` is sent as `voiceId` to `study_generate_podcast_audio` and `study_preview_voice`; `role` is the intended podcast role (for example `host`, `guest`, or `narrator`); `sampleAvailable` indicates whether `study_preview_voice` can synthesize a preview.
+- `voices`: available voice profiles; `id` is sent as `voiceId` to `study_generate_podcast_audio` and `study_preview_voice`; `role` is the intended podcast role (for example `host`, `guest`, or `narrator`); `sampleAvailable` is `true` in `ready`, `missing`, and `downloading` states (voice previews trigger automatic model download/synthesis) and `false` only in `error`.
 - `message`: human-readable status or error detail.
 - Never downloads the model or generates audio.
 - Errors: `STORAGE_ERROR: …`; model conditions are reported via `state` and `message`.
@@ -1443,6 +1492,7 @@ Example response:
 - `durationSec`: duration of the generated audio in seconds.
 - `sizeBytes`: generated MP3 size in bytes.
 - Emits `study-task-progress` events with `progress` and optional `stage`, `currentSegment`, and `totalSegments` while synthesizing multi-speaker segments.
+- Uses bundled read-only weights when available; otherwise downloads on demand into the writable cache and emits `podcast-tts-progress` events. Voice reference WAVs are always read/written under `<app_cache>/tts/chatterbox-nano/voices/`.
 - Errors: `TTS_NOT_READY: …`, `INVALID_INPUT: …`, `NOT_FOUND: …`, `VAULT_CHANGED: …`, `GENERATION_FAILED: …`, `"Operation cancelled"`.
 
 ### study_preview_voice
@@ -1464,6 +1514,7 @@ Example response:
 [82, 73, 70, 70, 36, 0, 0, 0, 87, 65, 86, 69]
 ```
 
+- Preview samples are cached at `<app_cache>/tts/chatterbox-nano/previews/<voiceId>.wav` (always writable cache, never the read-only bundled weights directory). Missing models are downloaded on demand in dev builds, emitting `podcast-tts-progress`.
 - Errors: `TTS_NOT_READY: …`, `INVALID_INPUT: …` (unknown or unavailable voice), `TTS_FAILED: …`
 
 ### prepare_document_import
@@ -1599,7 +1650,8 @@ Example response:
 true
 ```
 
-- Opens the native detached OS window with label `"ingestion-log"` loading the URL `index.html?window=ingestion-log`. The window is resizable (`680×520`), independent of the main Prism window, and unconstrained by the main Prism window bounds.
+- Opens the native detached OS window with label `"ingestion-log"` loading `index.html` with the initialization script `window.__PRISM_WINDOW__ = 'ingestion-log';` (the window identity is set by the initialization script rather than a query string on the app asset URL, so release Windows WebView2 builds render the app instead of a blank page). The window is resizable (`680×520`), independent of the main Prism window, and unconstrained by the main Prism window bounds.
+- On non-macOS platforms the inherited native application menu bar is removed from this utility window immediately after creation.
 - If the `"ingestion-log"` window is already open, focuses and unminimizes it instead of opening a duplicate.
 - Returns `true` when the window is open or focused.
 - `ingestion-progress` and `ingestion-error` events are emitted globally via `app.emit(...)`, so both the `"main"` and `"ingestion-log"` windows receive them in live sync.

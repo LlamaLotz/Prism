@@ -1,0 +1,57 @@
+{
+  "model": "chatterbox-nano-110m-onnx",
+  "source": "Masterx/chatterbox-nano-ONNX",
+  "revision": "dd54e272a5706eebebcd781d69cfb47463441218",
+  "files": [
+    {
+      "local": "embed_tokens_q4.onnx",
+      "remote": "onnx/embed_tokens_q4.onnx",
+      "size": 3197
+    },
+    {
+      "local": "embed_tokens_q4.onnx_data",
+      "remote": "onnx/embed_tokens_q4.onnx_data",
+      "size": 27964788
+    },
+    {
+      "local": "speech_encoder_q4.onnx",
+      "remote": "onnx/speech_encoder_q4.onnx",
+      "size": 1105930
+    },
+    {
+      "local": "speech_encoder_q4.onnx_data",
+      "remote": "onnx/speech_encoder_q4.onnx_data",
+      "size": 130857924
+    },
+    {
+      "local": "language_model_q4.onnx",
+      "remote": "onnx/language_model_q4.onnx",
+      "size": 108402
+    },
+    {
+      "local": "language_model_q4.onnx_data",
+      "remote": "onnx/language_model_q4.onnx_data",
+      "size": 83330000
+    },
+    {
+      "local": "conditional_decoder_q4f16.onnx",
+      "remote": "onnx/conditional_decoder_q4f16.onnx",
+      "size": 2394210
+    },
+    {
+      "local": "conditional_decoder_q4f16.onnx_data",
+      "remote": "onnx/conditional_decoder_q4f16.onnx_data",
+      "size": 162996136
+    },
+    {
+      "local": "tokenizer.json",
+      "remote": "tokenizer.json",
+      "size": 3562272
+    },
+    {
+      "local": "tokenizer_config.json",
+      "remote": "tokenizer_config.json",
+      "size": 414
+    }
+  ]
+}

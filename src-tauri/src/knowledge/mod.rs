@@ -56,12 +56,52 @@ pub fn activate(app: &tauri::AppHandle, root: &Path) -> Result<Scope, String> {
     };
     operations::recover(&conn, &scope)?;
     documents::recover_batches(&conn, &scope)?;
+    reconcile_tags(&conn, &scope.vault_id)?;
     *active = Some(scope.clone());
     drop(active);
     *state.embeddings.lock().unwrap() = None;
     state.approvals.lock().unwrap().clear();
     Ok(scope)
 }
+/// Re-synchronizes topic tags for existing vault notes from disk.
+///
+/// Runs on vault activation so inline-tag parser/filter improvements heal
+/// stale tag rows automatically (for example tags previously extracted from
+/// script, HTML, or URL noise), and prunes orphan tags whose notes are gone.
+pub fn reconcile_tags(conn: &Connection, vault_id: &str) -> Result<usize, String> {
+    if !table_exists(conn, "tags") || !table_exists(conn, "notes") {
+        return Ok(0);
+    }
+    let paths: Vec<String> = {
+        let mut stmt = conn
+            .prepare("SELECT path FROM knowledge_notes WHERE vault_id=?1 AND deleted=0 ORDER BY path")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([vault_id], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+    };
+    let mut synced = 0usize;
+    for path in paths {
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let title = Path::new(&path)
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let aliases = crate::note_properties::list(&content, "aliases");
+        let _ = crate::db::upsert_note(conn, &path, &title, &path, &aliases);
+        if crate::db::sync_note_tags(conn, &path, &content).is_ok() {
+            synced += 1;
+        }
+    }
+    conn.execute("DELETE FROM tags WHERE note_id NOT IN (SELECT id FROM notes)", [])
+        .map_err(|e| e.to_string())?;
+    Ok(synced)
+}
+
 pub fn current(app: &tauri::AppHandle) -> Result<Scope, String> {
     app.state::<KnowledgeRuntime>()
         .active
@@ -1122,5 +1162,44 @@ mod incremental_tests {
                 .unwrap(),
             80
         );
+    }
+}
+
+#[cfg(test)]
+mod tag_reconcile_tests {
+    use super::*;
+
+    #[test]
+    fn reconcile_tags_heals_previously_polluted_vault_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let db = crate::db::Database::open(":memory:").unwrap();
+        let vault_id = vault(&db.conn, &root).unwrap();
+        let path = crate::path_util::path_id(&root.join("video.md"));
+        let content = "https://www.youtube.com/@kencarson\n@keyframes spin\nBody @Physics and (@research)\n";
+        std::fs::write(&path, content).unwrap();
+        sync(&db.conn, &vault_id, &path, content).unwrap();
+        crate::db::upsert_note(&db.conn, &path, "video", &path, &[]).unwrap();
+        // Simulate stale tag pollution written by the old parser.
+        db.conn
+            .execute(
+                "INSERT INTO tags(note_id, tag_name) VALUES (?1, 'kencarson'), (?1, 'keyframes')",
+                [&path],
+            )
+            .unwrap();
+
+        let synced = reconcile_tags(&db.conn, &vault_id).unwrap();
+        assert_eq!(synced, 1);
+
+        let mut stmt = db
+            .conn
+            .prepare("SELECT tag_name FROM tags WHERE note_id=?1 ORDER BY lower(tag_name)")
+            .unwrap();
+        let tags: Vec<String> = stmt
+            .query_map([&path], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(tags, vec!["Physics".to_string(), "research".to_string()]);
     }
 }

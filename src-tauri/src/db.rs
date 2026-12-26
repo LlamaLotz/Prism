@@ -408,14 +408,216 @@ fn inline_tag_regex() -> &'static regex::Regex {
     RE.get_or_init(|| regex::Regex::new(r"@([A-Za-z][\w-]*)").expect("valid inline tag regex"))
 }
 
+fn mask_range(mask: &mut [bool], start: usize, end: usize) {
+    let start = start.min(mask.len());
+    let end = end.min(mask.len());
+    if start < end {
+        mask[start..end].fill(true);
+    }
+}
+
+fn mask_regex_matches(regex: &regex::Regex, content: &str, mask: &mut [bool]) {
+    for matched in regex.find_iter(content) {
+        mask_range(mask, matched.start(), matched.end());
+    }
+}
+
+fn mask_markdown_link_targets(content: &str, mask: &mut [bool]) {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(r"(\[[^\]\n]*\])\([^)\n]*\)").expect("valid markdown link regex")
+    });
+    for cap in re.captures_iter(content) {
+        if let (Some(label), Some(whole)) = (cap.get(1), cap.get(0)) {
+            // Keep the visible label; blank only `(destination)`.
+            mask_range(mask, label.end(), whole.end());
+        }
+    }
+}
+
+fn mask_fenced_code_blocks(content: &str, mask: &mut [bool]) {
+    let mut fence: Option<(u8, usize)> = None;
+    let mut offset = 0usize;
+    for segment in content.split_inclusive('\n') {
+        let start = offset;
+        offset += segment.len();
+        let line = segment.trim_end_matches(['\r', '\n']);
+        let trimmed = line.trim_start_matches(' ');
+        let code_line = line.len() - trimmed.len() <= 3;
+        if let Some((marker, len)) = fence {
+            mask_range(mask, start, offset);
+            if code_line {
+                let run = trimmed.bytes().take_while(|&b| b == marker).count();
+                if run >= len && trimmed[run..].trim_matches([' ', '\t']).is_empty() {
+                    fence = None;
+                }
+            }
+            continue;
+        }
+        if !code_line {
+            continue;
+        }
+        let bytes = trimmed.as_bytes();
+        if let Some(&first) = bytes.first() {
+            if first == b'`' || first == b'~' {
+                let run = bytes.iter().take_while(|&&b| b == first).count();
+                if run >= 3 {
+                    fence = Some((first, run));
+                    mask_range(mask, start, offset);
+                }
+            }
+        }
+    }
+}
+
+fn mask_inline_code_spans(content: &str, mask: &mut [bool]) {
+    let bytes = content.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] == b'`' && !mask[i] {
+            let mut run = 1usize;
+            while i + run < len && bytes[i + run] == b'`' {
+                run += 1;
+            }
+            let mut j = i + run;
+            let mut close: Option<usize> = None;
+            while j < len {
+                if bytes[j] == b'`' && !mask[j] {
+                    let mut close_run = 1usize;
+                    while j + close_run < len && bytes[j + close_run] == b'`' {
+                        close_run += 1;
+                    }
+                    if close_run == run {
+                        close = Some(j + close_run);
+                        break;
+                    }
+                    j += close_run;
+                } else {
+                    j += 1;
+                }
+            }
+            if let Some(end) = close {
+                mask_range(mask, i, end);
+                i = end;
+                continue;
+            }
+            i += run;
+            continue;
+        }
+        i += 1;
+    }
+}
+
+/// Blanks non-prose regions before inline `@tag` scanning while preserving
+/// character/line boundaries: frontmatter, fenced/inline code, HTML
+/// script/style blocks, Markdown link/image destinations, autolinks, bare
+/// URLs, and quoted `@`-prefixed JSON/JS string tokens.
+fn strip_non_tag_regions(content: &str) -> String {
+    let mut mask = vec![false; content.len()];
+    if let Some(end) = frontmatter_end_bytes(content) {
+        mask_range(&mut mask, 0, end);
+    }
+    mask_fenced_code_blocks(content, &mut mask);
+    mask_inline_code_spans(content, &mut mask);
+    static SCRIPT_STYLE_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let script_style = SCRIPT_STYLE_RE.get_or_init(|| {
+        regex::Regex::new(r"(?is)<script\b[^>]*>.*?</script\s*>|<style\b[^>]*>.*?</style\s*>")
+            .expect("valid script/style regex")
+    });
+    mask_regex_matches(script_style, content, &mut mask);
+    mask_markdown_link_targets(content, &mut mask);
+    static AUTOLINK_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let autolink = AUTOLINK_RE.get_or_init(|| {
+        regex::Regex::new(r"(?i)<(?:https?://|mailto:)[^>\s]+>").expect("valid autolink regex")
+    });
+    mask_regex_matches(autolink, content, &mut mask);
+    static BARE_URL_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let bare_url = BARE_URL_RE.get_or_init(|| {
+        regex::Regex::new(r"(?i)(?:https?://|www\.)\S+").expect("valid bare URL regex")
+    });
+    mask_regex_matches(bare_url, content, &mut mask);
+    static QUOTED_AT_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let quoted_at = QUOTED_AT_RE.get_or_init(|| {
+        regex::Regex::new(r#""@[^"\n]*"|'@[^'\n]*'"#).expect("valid quoted at-token regex")
+    });
+    mask_regex_matches(quoted_at, content, &mut mask);
+    let bytes = content.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    for (index, &byte) in bytes.iter().enumerate() {
+        if mask[index] && byte != b'\n' && byte != b'\r' {
+            out.push(b' ');
+        } else {
+            out.push(byte);
+        }
+    }
+    String::from_utf8(out).expect("masked content preserves UTF-8 boundaries")
+}
+
+fn is_inline_tag_boundary(text: &str, at: usize) -> bool {
+    let mut before = text[..at].chars().rev();
+    match before.next() {
+        None => true,
+        Some(' ' | '\t' | '\n' | '\r') => true,
+        Some('(' | '[') => before.next().map_or(true, |prev| prev != ']'),
+        _ => false,
+    }
+}
+
+/// CSS/JS/JSDoc at-keywords that are never user topic tags when they appear as
+/// inline `@keyword` body text. YAML frontmatter `tags:` still honors them.
+fn is_reserved_inline_at_keyword(tag: &str) -> bool {
+    matches!(
+        tag.to_ascii_lowercase().as_str(),
+        "media"
+            | "keyframes"
+            | "import"
+            | "charset"
+            | "supports"
+            | "layer"
+            | "page"
+            | "property"
+            | "font-face"
+            | "namespace"
+            | "starting-style"
+            | "container"
+            | "scope"
+            | "tailwind"
+            | "apply"
+            | "custom-variant"
+            | "plugin"
+            | "source"
+            | "theme"
+            | "utility"
+            | "variant"
+            | "param"
+            | "returns"
+            | "return"
+            | "throws"
+            | "deprecated"
+            | "override"
+            | "see"
+            | "example"
+            | "type"
+            | "typedef"
+            | "template"
+            | "context"
+            | "id"
+            | "graph"
+    )
+}
+
 /// Replaces the topic-tag rows for `note_id` from its content. Tags come from
 /// both YAML frontmatter `tags:` and inline `@topic` mentions. Every tag is
 /// trimmed, leading `@`/`#` stripped, and deduplicated case-insensitively
 /// (first spelling wins as the canonical casing). Called on every save/rename
 /// so groups stay live.
 ///
-/// Boundary rule: the `@` must not be glued to a preceding word character —
-/// `text@topic` is an email-ish token, not a tag; `text @topic` is a tag.
+/// Inline boundary rule: `@` must start the text, follow whitespace, or follow
+/// `(`/`[` (when that delimiter is not itself preceded by `]`). URLs, emails,
+/// slash-prefixed handles, punctuation-glued tokens, and quoted/code/HTML
+/// content are never treated as tags. Reserved CSS/JS/JSDoc at-keywords are
+/// filtered out.
 pub fn sync_note_tags(conn: &Connection, note_id: &str, content: &str) -> Result<(), String> {
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     tx.execute("DELETE FROM tags WHERE note_id = ?1", params![note_id])
@@ -440,18 +642,17 @@ pub fn sync_note_tags(conn: &Connection, note_id: &str, content: &str) -> Result
     for tag in yaml_tags {
         add(&tag);
     }
+    let sanitized = strip_non_tag_regions(content);
     let re = inline_tag_regex();
-    for cap in re.captures_iter(content) {
+    for cap in re.captures_iter(&sanitized) {
         let m = cap.get(0).expect("whole match");
-        let preceded_by_word_char = content[..m.start()]
-            .chars()
-            .next_back()
-            .map(|c| c.is_alphanumeric() || c == '_')
-            .unwrap_or(false);
-        if preceded_by_word_char {
+        if !is_inline_tag_boundary(&sanitized, m.start()) {
             continue;
         }
         if let Some(tag) = cap.get(1) {
+            if is_reserved_inline_at_keyword(tag.as_str()) {
+                continue;
+            }
             add(tag.as_str());
         }
     }
@@ -794,6 +995,11 @@ pub fn purge_stale_notes(conn: &Connection, existing: &HashSet<String>) -> Resul
             }
         }
     }
+
+    // Orphan tag rows can survive legacy schemas or manual DB edits; prune any
+    // tag whose note is no longer indexed.
+    tx.execute("DELETE FROM tags WHERE note_id NOT IN (SELECT id FROM notes)", [])
+        .map_err(|e| e.to_string())?;
 
     tx.commit().map_err(|e| e.to_string())
 }
@@ -2665,6 +2871,67 @@ mod tests {
                 .unwrap();
         assert!(updated.contains("tags: [physics]"), "{updated}");
         assert!(updated.ends_with("@physics\n"), "{updated}");
+    }
+
+    #[test]
+    fn sync_note_tags_ignores_scripts_urls_code_and_reserved_at_keywords() {
+        let db = Database::open(":memory:").unwrap();
+        upsert_note(&db.conn, "note", "Note", "/vault/note.md", &[]).unwrap();
+        let content = r#"window.WIZ_global_data = {"@context":"http://schema.org","@type":"MusicVideoObject"};
+https://www.youtube.com/@kencarson
+@keyframes spin { from { opacity: 0; } }
+```js
+// @faketag
+```
+Also `@inlinefake`, <script>let x = "@bad";</script>, <style>@media screen {}</style>,
+[link](https://example.com/@linktag), www.example.com/@wwwtag, <https://example.com/@autolink>,
+email@physics.com, foo/@bar, :@colon, =@equals, [x](@paren)
+"#;
+        sync_note_tags(&db.conn, "note", content).unwrap();
+        let mut stmt = db
+            .conn
+            .prepare("SELECT tag_name FROM tags WHERE note_id='note' ORDER BY tag_name")
+            .unwrap();
+        let tags: Vec<String> = stmt
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(tags.is_empty(), "expected no inline tags, got {tags:?}");
+    }
+
+    #[test]
+    fn sync_note_tags_keeps_legitimate_inline_and_yaml_tags() {
+        let db = Database::open(":memory:").unwrap();
+        upsert_note(&db.conn, "note", "Note", "/vault/note.md", &[]).unwrap();
+        sync_note_tags(
+            &db.conn,
+            "note",
+            "---\ntags: [@Physics, #PHYSICS, \"Computer Science\"]\n---\nBody @physics and @physics-lab and (@research) and [@linked] and email@example.com and foo/@blocked and :@blocked and =@blocked and [x](@blocked)\n",
+        )
+        .unwrap();
+        let mut stmt = db
+            .conn
+            .prepare("SELECT tag_name FROM tags WHERE note_id='note' ORDER BY lower(tag_name)")
+            .unwrap();
+        let tags: Vec<String> = stmt
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let lowered: Vec<String> = tags.iter().map(|tag| tag.to_lowercase()).collect();
+        assert_eq!(
+            lowered,
+            vec![
+                "computer science".to_string(),
+                "linked".to_string(),
+                "physics".to_string(),
+                "physics-lab".to_string(),
+                "research".to_string(),
+            ],
+            "{tags:?}"
+        );
+        assert!(!lowered.iter().any(|tag| tag == "blocked"));
     }
 
     #[test]

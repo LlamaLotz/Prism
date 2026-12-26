@@ -1774,16 +1774,15 @@ fn get_backlinks_blocking(
 // Write tool preview creators (return PendingEdit)
 // ---------------------------------------------------------------------------
 
-fn create_pending(
-    app: &tauri::AppHandle,
+fn create_pending_in_scope(
+    scope: &super::Scope,
     tool: &str,
     note_path: String,
     note_id: Option<String>,
     old_content: String,
     new_content: String,
     input: serde_json::Value,
-) -> Result<PendingEdit, String> {
-    let scope = super::current(app)?;
+) -> PendingEdit {
     let patch = crate::db::history::generate_patch(&old_content, &new_content);
     let preview = if patch.is_empty() {
         if old_content.is_empty() && !new_content.is_empty() {
@@ -1802,11 +1801,11 @@ fn create_pending(
     // Log agent pending creation for audit (actor = AI)
     println!(
         "[agent] pending {tool} for {} ({} bytes → {} bytes)",
-        vault_relative(&scope, &note_path),
+        vault_relative(scope, &note_path),
         old_content.len(),
         new_content.len()
     );
-    Ok(PendingEdit {
+    PendingEdit {
         mutation: None,
         id: uuid::Uuid::new_v4().to_string(),
         tool: tool.into(),
@@ -1823,7 +1822,28 @@ fn create_pending(
             .unwrap_or_default()
             .as_secs() as i64,
         input,
-    })
+    }
+}
+
+fn create_pending(
+    app: &tauri::AppHandle,
+    tool: &str,
+    note_path: String,
+    note_id: Option<String>,
+    old_content: String,
+    new_content: String,
+    input: serde_json::Value,
+) -> Result<PendingEdit, String> {
+    let scope = super::current(app)?;
+    Ok(create_pending_in_scope(
+        &scope,
+        tool,
+        note_path,
+        note_id,
+        old_content,
+        new_content,
+        input,
+    ))
 }
 
 /// Identity used to collapse repeated write previews for the same pending work.
@@ -1933,43 +1953,84 @@ fn preview_edit_note(
     )
 }
 
+fn first_non_empty_string(input: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .filter_map(|key| input.get(*key).and_then(|value| value.as_str()))
+        .map(str::trim)
+        .find(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn create_note_target(input: &serde_json::Value) -> Result<String, String> {
+    if let Some(path) = first_non_empty_string(
+        input,
+        &[
+            "path",
+            "relativePath",
+            "relative_path",
+            "file",
+            "filePath",
+            "file_path",
+        ],
+    ) {
+        return Ok(path);
+    }
+    if let Some(title) = first_non_empty_string(input, &["title", "name"]) {
+        let folder = first_non_empty_string(input, &["folder", "directory", "dir"])
+            .unwrap_or_default();
+        let folder = folder.trim_matches(['/', '\\']);
+        return Ok(if folder.is_empty() {
+            title
+        } else {
+            format!("{folder}/{title}")
+        });
+    }
+    Err("create_note requires path (or title/name with optional folder)".into())
+}
+
+fn create_note_body(input: &serde_json::Value) -> &str {
+    ["content", "text", "body", "markdown"]
+        .iter()
+        .find_map(|key| input.get(*key).and_then(|value| value.as_str()))
+        .unwrap_or("")
+}
+
 fn preview_create_note(
     app: tauri::AppHandle,
     input: serde_json::Value,
 ) -> Result<PendingEdit, String> {
     let scope = super::current(&app)?;
-    let rel = input
-        .get("path")
-        .or_else(|| input.get("relativePath"))
-        .and_then(|v| v.as_str())
-        .ok_or("create_note requires path")?;
-    let content = input
-        .get("content")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
+    preview_create_note_in_scope(&scope, input)
+}
+
+fn preview_create_note_in_scope(
+    scope: &super::Scope,
+    input: serde_json::Value,
+) -> Result<PendingEdit, String> {
+    let rel = create_note_target(&input)?;
+    let content = create_note_body(&input).to_string();
     if content.len() as u64 > super::note_io::MAX_NOTE_BYTES {
         return Err("NOTE_TOO_LARGE: Notes are limited to 50 MiB.".into());
     }
     // Agent input may include one leading slash; everything else follows the
     // same Markdown/depth rules as frontend-created files so it is indexable.
-    let relative = crate::path_util::normalize_note_path(rel, true)?;
-    let abs = ensure_inside_vault(&scope, &relative)?;
+    let relative = crate::path_util::normalize_note_path(&rel, true)?;
+    let abs = ensure_inside_vault(scope, &relative)?;
     if abs.exists() {
         return Err(format!(
-            "A file already exists at {}",
-            vault_relative(&scope, &abs.to_string_lossy())
+            "A file already exists at {}. Use edit_note (with replaceAll or append) to update it, or choose a different path.",
+            vault_relative(scope, &abs.to_string_lossy())
         ));
     }
-    create_pending(
-        &app,
+    Ok(create_pending_in_scope(
+        scope,
         "create_note",
         abs.to_string_lossy().to_string(),
         None,
         String::new(),
         content,
         input,
-    )
+    ))
 }
 
 fn preview_delete_note(
@@ -2311,32 +2372,49 @@ fn verify_indexed(
     Ok(())
 }
 
+fn apply_pending_in_scope(
+    conn: &rusqlite::Connection,
+    scope: &super::Scope,
+    pending: &PendingEdit,
+) -> Result<(String, serde_json::Value), String> {
+    validate_approval(
+        &pending.generation,
+        &pending.vault_id,
+        pending.expires,
+        scope,
+        Instant::now(),
+    )?;
+    let mutation = pending
+        .mutation
+        .clone()
+        .ok_or("CONFLICT: Generate a fresh preview")?;
+    let id = super::operations::apply(conn, scope, &mutation)?;
+    let target = mutation.destination.as_deref().unwrap_or(&mutation.source);
+    verify_indexed(conn, scope, &mutation, target)?;
+    let result = serde_json::json!({
+        "operationId": id,
+        "undoAvailable": true,
+        "indexed": true,
+        "notePath": target,
+        "newPath": mutation.destination,
+        "relativePath": vault_relative(scope, target),
+        "preview": pending.preview
+    });
+    Ok((id, result))
+}
+
 fn apply_pending(
     app: &tauri::AppHandle,
     pending: PendingEdit,
 ) -> Result<serde_json::Value, String> {
     let _guard = super::operations::lock()?;
     let scope = super::current(app)?;
-    validate_approval(
-        &pending.generation,
-        &pending.vault_id,
-        pending.expires,
-        &scope,
-        Instant::now(),
-    )?;
-    let mutation = pending
-        .mutation
-        .ok_or("CONFLICT: Generate a fresh preview")?;
     let conn = crate::db::init_db(app)?;
-    let id = super::operations::apply(&conn, &scope, &mutation)?;
-    let target = mutation.destination.as_deref().unwrap_or(&mutation.source);
-    verify_indexed(&conn, &scope, &mutation, target)?;
+    let (id, result) = apply_pending_in_scope(&conn, &scope, &pending)?;
     super::emit(app, &conn, &scope.vault_id, "agent_applied", &id).map_err(|e| {
         format!("PERSISTENCE: Operation {id} applied but its event could not be saved: {e}")
     })?;
-    Ok(
-        serde_json::json!({"operationId":id,"undoAvailable":true,"indexed":true,"notePath":target,"newPath":mutation.destination,"relativePath":vault_relative(&scope,target),"preview":pending.preview}),
-    )
+    Ok(result)
 }
 
 // ---------------------------------------------------------------------------
@@ -3500,6 +3578,110 @@ mod tests {
             "win-1"
         );
         assert!(resolve_note(&conn, &scope, r"C:\Other\Note.md").is_err());
+    }
+
+    fn create_note_fixture() -> (tempfile::TempDir, crate::db::Database, super::super::Scope) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let db = crate::db::Database::open(":memory:").unwrap();
+        let vault_id = crate::knowledge::vault(&db.conn, &root).unwrap();
+        let scope = super::super::Scope {
+            vault_id,
+            root,
+            generation: "gen-create".into(),
+        };
+        (dir, db, scope)
+    }
+
+    fn capture_pending(
+        conn: &rusqlite::Connection,
+        scope: &super::super::Scope,
+        mut pending: PendingEdit,
+    ) -> PendingEdit {
+        pending.mutation = Some(
+            super::super::operations::capture(
+                conn,
+                scope,
+                &pending.tool,
+                &pending.note_path,
+                None,
+                &pending.old_content,
+                &pending.new_content,
+            )
+            .unwrap(),
+        );
+        pending
+    }
+
+    #[test]
+    fn create_note_creates_nested_parent_directories_on_apply() {
+        let (_dir, db, scope) = create_note_fixture();
+        let pending = preview_create_note_in_scope(
+            &scope,
+            serde_json::json!({"path": "yo/sub/Folder Summary.md", "content": "# Summary"}),
+        )
+        .unwrap();
+        assert_eq!(pending.tool, "create_note");
+        assert_eq!(pending.new_content, "# Summary");
+        assert!(
+            !scope.root.join("yo").exists(),
+            "parent folders must not exist before approval"
+        );
+        let pending = capture_pending(&db.conn, &scope, pending);
+        let (operation_id, result) = apply_pending_in_scope(&db.conn, &scope, &pending).unwrap();
+        assert_eq!(result["operationId"], operation_id);
+        assert_eq!(result["indexed"], true);
+        assert_eq!(
+            result["relativePath"].as_str().unwrap().replace('\\', "/"),
+            "yo/sub/Folder Summary.md"
+        );
+        let path = scope.root.join("yo").join("sub").join("Folder Summary.md");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "# Summary");
+    }
+
+    #[test]
+    fn create_note_accepts_folder_title_and_body_aliases() {
+        let (_dir, db, scope) = create_note_fixture();
+        let pending = preview_create_note_in_scope(
+            &scope,
+            serde_json::json!({"folder": "yo", "title": "Folder Summary", "content": "# Summary"}),
+        )
+        .unwrap();
+        assert_eq!(pending.new_content, "# Summary");
+        assert!(pending
+            .note_path
+            .replace('\\', "/")
+            .ends_with("yo/Folder Summary.md"));
+        let pending = capture_pending(&db.conn, &scope, pending);
+        apply_pending_in_scope(&db.conn, &scope, &pending).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(scope.root.join("yo").join("Folder Summary.md")).unwrap(),
+            "# Summary"
+        );
+
+        let aliases = preview_create_note_in_scope(
+            &scope,
+            serde_json::json!({"filePath": "alias-note", "markdown": "# Alias"}),
+        )
+        .unwrap();
+        assert!(aliases
+            .note_path
+            .replace('\\', "/")
+            .ends_with("alias-note.md"));
+        assert_eq!(aliases.new_content, "# Alias");
+
+        let duplicate = preview_create_note_in_scope(
+            &scope,
+            serde_json::json!({"path": "yo/Folder Summary.md", "content": "replacement"}),
+        )
+        .unwrap_err();
+        assert!(duplicate.contains("A file already exists at"), "{duplicate}");
+        assert!(
+            duplicate.contains(
+                "Use edit_note (with replaceAll or append) to update it, or choose a different path."
+            ),
+            "{duplicate}"
+        );
     }
 }
 

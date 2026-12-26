@@ -2,10 +2,13 @@
 //! (110M ONNX, quantized) running on Prism's shared `ort` ONNX Runtime.
 //!
 //! The four-graph ONNX package (text embeddings, reference speech encoder,
-//! autoregressive speech-token model, conditional decoder/vocoder) is
-//! downloaded on demand into `<app_cache>/tts/chatterbox-nano/` and runs
-//! fully offline once installed. Multi-speaker scripts are parsed from the
-//! structured artifact body or from legacy `Speaker: ...` transcripts.
+//! autoregressive speech-token model, conditional decoder/vocoder) can be
+//! bundled as read-only resources under `resources/models/chatterbox-nano` or
+//! downloaded on demand into the writable `<app_cache>/tts/chatterbox-nano/`
+//! cache in unbundled development builds. Voice references and preview samples
+//! always live in the writable cache, never in a read-only app bundle.
+//! Multi-speaker scripts are parsed from the structured artifact body or from
+//! legacy `Speaker: ...` transcripts.
 use ndarray::{Array2, Array4, ArrayD, Axis, Ix2};
 use ort::{DynValue, GraphOptimizationLevel, Session, SessionInputs, Value};
 use serde::{Deserialize, Serialize};
@@ -153,10 +156,17 @@ pub struct PodcastScript {
     pub segments: Vec<ScriptSegment>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ModelPaths {
+    weights_dir: PathBuf,
+    cache_dir: PathBuf,
+}
+
 static DOWNLOADING: AtomicBool = AtomicBool::new(false);
 static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
 static MODEL_LOCK: Mutex<()> = Mutex::new(());
-static ENGINE_CACHE: OnceLock<Mutex<Option<(PathBuf, Arc<ChatterboxEngine>)>>> = OnceLock::new();
+static ENGINE_CACHE: OnceLock<Mutex<Option<(ModelPaths, Arc<ChatterboxEngine>)>>> =
+    OnceLock::new();
 
 struct DownloadFlag;
 impl Drop for DownloadFlag {
@@ -173,7 +183,9 @@ fn voice_spec(voice_id: &str) -> Option<VoiceSpec> {
     VOICE_SPECS.iter().find(|voice| voice.id == voice_id).copied()
 }
 
-pub fn model_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+/// Writable cache directory for fallback model downloads, voice references and
+/// preview samples. Bundled model weights may live in a read-only directory.
+pub fn cache_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     if let Some(dir) = std::env::var_os("PRISM_CHATTERBOX_MODEL_DIR") {
         return Ok(PathBuf::from(dir));
     }
@@ -182,6 +194,54 @@ pub fn model_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
         .app_cache_dir()
         .map_err(|e| format!("STORAGE_ERROR: {e}"))?
         .join(MODEL_SUBDIR))
+}
+
+/// Candidate read-only locations for bundled Chatterbox-Nano model weights.
+fn bundled_weights_candidates(app: &tauri::AppHandle) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = std::env::var_os("PRISM_CHATTERBOX_DIR") {
+        if !dir.is_empty() {
+            candidates.push(PathBuf::from(dir));
+        }
+    }
+    if let Ok(resource_dir) = app.path().resource_dir() {
+        candidates.push(resource_dir.join("resources/models/chatterbox-nano"));
+        candidates.push(resource_dir.join("models/chatterbox-nano"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            candidates.push(parent.join("resources/models/chatterbox-nano"));
+        }
+    }
+    candidates
+}
+
+fn choose_ready_weights_dir(
+    candidates: &[PathBuf],
+    cache_dir: &Path,
+    ready: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    candidates
+        .iter()
+        .find(|candidate| ready(candidate))
+        .cloned()
+        .or_else(|| ready(cache_dir).then(|| cache_dir.to_path_buf()))
+}
+
+/// First complete weights directory: bundled candidates take priority over the
+/// writable cache fallback.
+fn resolve_ready_weights_dir(app: &tauri::AppHandle) -> Option<PathBuf> {
+    let candidates = bundled_weights_candidates(app);
+    match cache_dir(app) {
+        Ok(cache) => choose_ready_weights_dir(&candidates, &cache, model_ready),
+        Err(_) => candidates
+            .into_iter()
+            .find(|candidate| model_ready(candidate)),
+    }
+}
+
+fn total_model_bytes() -> u64 {
+    MODEL_FILES.iter().map(|spec| spec.size).sum()
 }
 
 fn file_has_expected_size(path: &Path, size: u64) -> bool {
@@ -200,7 +260,33 @@ fn preview_path(dir: &Path, voice_id: &str) -> PathBuf {
     dir.join("previews").join(format!("{voice_id}.wav"))
 }
 
-fn download_model_file(url: &str, destination: &Path, expected_size: u64) -> Result<(), String> {
+fn emit_tts_progress(
+    app: &tauri::AppHandle,
+    state: &str,
+    downloaded_bytes: u64,
+    total_bytes: u64,
+    file_index: usize,
+    message: impl Into<String>,
+) {
+    let _ = app.emit(
+        "podcast-tts-progress",
+        json!({
+            "state": state,
+            "downloadedBytes": downloaded_bytes,
+            "totalBytes": total_bytes,
+            "fileIndex": file_index,
+            "totalFiles": MODEL_FILES.len(),
+            "message": message.into(),
+        }),
+    );
+}
+
+fn download_model_file(
+    url: &str,
+    destination: &Path,
+    expected_size: u64,
+    mut on_progress: impl FnMut(u64),
+) -> Result<(), String> {
     let parent = destination
         .parent()
         .ok_or_else(|| "STORAGE_ERROR: model directory missing".to_string())?;
@@ -224,6 +310,8 @@ fn download_model_file(url: &str, destination: &Path, expected_size: u64) -> Res
     let mut temp = tempfile::NamedTempFile::new_in(parent)
         .map_err(|e| format!("STORAGE_ERROR: {e}"))?;
     let mut total = 0u64;
+    let mut reported = 0u64;
+    let progress_step = 256 * 1024;
     let mut buffer = [0u8; 64 * 1024];
     loop {
         use std::io::Read;
@@ -239,6 +327,10 @@ fn download_model_file(url: &str, destination: &Path, expected_size: u64) -> Res
         }
         temp.write_all(&buffer[..read])
             .map_err(|e| format!("STORAGE_ERROR: {e}"))?;
+        if total.saturating_sub(reported) >= progress_step {
+            reported = total;
+            on_progress(total);
+        }
     }
     temp.flush().map_err(|e| format!("STORAGE_ERROR: {e}"))?;
     if total != expected_size {
@@ -251,6 +343,7 @@ fn download_model_file(url: &str, destination: &Path, expected_size: u64) -> Res
     }
     temp.persist(destination)
         .map_err(|e| format!("STORAGE_ERROR: {}", e.error))?;
+    on_progress(total);
     Ok(())
 }
 
@@ -261,58 +354,144 @@ fn ensure_voice_references(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Ensures the model files are present, downloading missing files on demand.
-fn ensure_model(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    let dir = model_dir(app)?;
-    if model_ready(&dir) {
-        ensure_voice_references(&dir)?;
-        return Ok(dir);
+fn prepare_model_paths(cache_dir: &Path, weights_dir: PathBuf) -> Result<ModelPaths, String> {
+    std::fs::create_dir_all(cache_dir).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
+    ensure_voice_references(cache_dir)?;
+    Ok(ModelPaths {
+        weights_dir,
+        cache_dir: cache_dir.to_path_buf(),
+    })
+}
+
+/// Ensures weights and writable cache artifacts are ready.
+///
+/// Bundled read-only weights are preferred and require zero network calls;
+/// unbundled development builds download missing files into the writable
+/// cache while emitting `podcast-tts-progress`. Voice references are always
+/// written to the writable cache, never to a bundled weights directory.
+fn ensure_model(app: &tauri::AppHandle) -> Result<ModelPaths, String> {
+    let cache_dir = cache_dir(app)?;
+    if let Some(weights_dir) = resolve_ready_weights_dir(app) {
+        return prepare_model_paths(&cache_dir, weights_dir);
     }
+    std::fs::create_dir_all(&cache_dir).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
+    ensure_voice_references(&cache_dir)?;
     let _lock = MODEL_LOCK
         .lock()
         .map_err(|_| "STORAGE_ERROR: model lock poisoned".to_string())?;
-    if model_ready(&dir) {
-        return Ok(dir);
+    if let Some(weights_dir) = resolve_ready_weights_dir(app) {
+        return Ok(ModelPaths {
+            weights_dir,
+            cache_dir,
+        });
     }
     DOWNLOADING.store(true, Ordering::SeqCst);
     let _flag = DownloadFlag;
     if let Ok(mut error) = LAST_ERROR.lock() {
         *error = None;
     }
-    std::fs::create_dir_all(&dir).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
-    for spec in &MODEL_FILES {
-        let destination = dir.join(spec.local);
+    let total_bytes = total_model_bytes();
+    let total_files = MODEL_FILES.len();
+    let mut completed_bytes = 0u64;
+    for (index, spec) in MODEL_FILES.iter().enumerate() {
+        let destination = cache_dir.join(spec.local);
         if file_has_expected_size(&destination, spec.size) {
+            completed_bytes = completed_bytes.saturating_add(spec.size).min(total_bytes);
             continue;
         }
-        if let Err(error) = download_model_file(
+        let message = format!(
+            "Downloading Chatterbox-Nano voice model ({}/{})…",
+            index + 1,
+            total_files
+        );
+        emit_tts_progress(
+            app,
+            "downloading",
+            completed_bytes,
+            total_bytes,
+            index + 1,
+            message.clone(),
+        );
+        let base_bytes = completed_bytes;
+        let result = download_model_file(
             &format!("{REPO_BASE}{REPO_REVISION}/{}", spec.remote),
             &destination,
             spec.size,
-        ) {
+            |file_bytes| {
+                emit_tts_progress(
+                    app,
+                    "downloading",
+                    base_bytes.saturating_add(file_bytes).min(total_bytes),
+                    total_bytes,
+                    index + 1,
+                    message.clone(),
+                );
+            },
+        );
+        if let Err(error) = result {
             if let Ok(mut slot) = LAST_ERROR.lock() {
                 *slot = Some(error.clone());
             }
+            emit_tts_progress(app, "error", base_bytes, total_bytes, index + 1, error.clone());
             return Err(error);
         }
+        completed_bytes = completed_bytes.saturating_add(spec.size).min(total_bytes);
+        emit_tts_progress(
+            app,
+            "downloading",
+            completed_bytes,
+            total_bytes,
+            index + 1,
+            message,
+        );
     }
-    if !model_ready(&dir) {
+    if !model_ready(&cache_dir) {
         let error = "STORAGE_ERROR: Chatterbox-Nano files failed verification after download"
             .to_string();
         if let Ok(mut slot) = LAST_ERROR.lock() {
             *slot = Some(error.clone());
         }
+        emit_tts_progress(
+            app,
+            "error",
+            completed_bytes,
+            total_bytes,
+            total_files,
+            error.clone(),
+        );
         return Err(error);
     }
     if let Ok(mut slot) = LAST_ERROR.lock() {
         *slot = None;
     }
-    ensure_voice_references(&dir)?;
-    Ok(dir)
+    emit_tts_progress(
+        app,
+        "ready",
+        total_bytes,
+        total_bytes,
+        total_files,
+        "Chatterbox-Nano voice model is ready.",
+    );
+    Ok(ModelPaths {
+        weights_dir: cache_dir.clone(),
+        cache_dir,
+    })
+}
+
+fn voice_statuses(state: &str) -> Vec<PodcastVoiceStatus> {
+    let available = state != "error";
+    VOICE_SPECS
+        .iter()
+        .map(|voice| PodcastVoiceStatus {
+            id: voice.id.to_string(),
+            name: voice.name.to_string(),
+            role: voice.role.to_string(),
+            sample_available: available,
+        })
+        .collect()
 }
 
 fn status_inner(app: &tauri::AppHandle) -> Result<PodcastTtsStatus, String> {
-    let dir = model_dir(app)?;
     let last_error = LAST_ERROR
         .lock()
         .ok()
@@ -322,7 +501,7 @@ fn status_inner(app: &tauri::AppHandle) -> Result<PodcastTtsStatus, String> {
             "downloading",
             "Downloading Chatterbox-Nano ONNX model…".to_string(),
         )
-    } else if model_ready(&dir) {
+    } else if resolve_ready_weights_dir(app).is_some() {
         ("ready", "Podcast TTS is ready.".to_string())
     } else if let Some(error) = last_error {
         ("error", error)
@@ -333,19 +512,10 @@ fn status_inner(app: &tauri::AppHandle) -> Result<PodcastTtsStatus, String> {
                 .to_string(),
         )
     };
-    let voices = VOICE_SPECS
-        .iter()
-        .map(|voice| PodcastVoiceStatus {
-            id: voice.id.to_string(),
-            name: voice.name.to_string(),
-            role: voice.role.to_string(),
-            sample_available: state == "ready" || preview_path(&dir, voice.id).is_file(),
-        })
-        .collect();
     Ok(PodcastTtsStatus {
         state: state.to_string(),
         model: MODEL_ID.to_string(),
-        voices,
+        voices: voice_statuses(state),
         message,
     })
 }
@@ -974,7 +1144,7 @@ fn output_tensor_i64<'a>(
 }
 
 struct ChatterboxEngine {
-    dir: PathBuf,
+    cache_dir: PathBuf,
     embed_tokens: Session,
     speech_encoder: Session,
     language_model: Session,
@@ -984,22 +1154,28 @@ struct ChatterboxEngine {
 }
 
 impl ChatterboxEngine {
-    fn load(dir: &Path) -> Result<Self, String> {
+    fn load(weights_dir: &Path, cache_dir: &Path) -> Result<Self, String> {
         #[cfg(target_os = "windows")]
         crate::engine::embeddings::initialize_windows_runtime()?;
-        let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))
+        let tokenizer = Tokenizer::from_file(weights_dir.join("tokenizer.json"))
             .map_err(|e| format!("MODEL_INVALID: tokenizer: {e}"))?;
         let threads = std::thread::available_parallelism()
             .map(|n| n.get() / 2)
             .unwrap_or(2)
             .clamp(1, 4);
         Ok(Self {
-            dir: dir.to_path_buf(),
-            embed_tokens: load_onnx_session(&dir.join("embed_tokens_q4.onnx"), threads)?,
-            speech_encoder: load_onnx_session(&dir.join("speech_encoder_q4.onnx"), threads)?,
-            language_model: load_onnx_session(&dir.join("language_model_q4.onnx"), threads)?,
+            cache_dir: cache_dir.to_path_buf(),
+            embed_tokens: load_onnx_session(&weights_dir.join("embed_tokens_q4.onnx"), threads)?,
+            speech_encoder: load_onnx_session(
+                &weights_dir.join("speech_encoder_q4.onnx"),
+                threads,
+            )?,
+            language_model: load_onnx_session(
+                &weights_dir.join("language_model_q4.onnx"),
+                threads,
+            )?,
             conditional_decoder: load_onnx_session(
-                &dir.join("conditional_decoder_q4f16.onnx"),
+                &weights_dir.join("conditional_decoder_q4f16.onnx"),
                 threads,
             )?,
             tokenizer,
@@ -1048,7 +1224,7 @@ impl ChatterboxEngine {
         if text_ids.is_empty() {
             return Err("tokenizer produced no input tokens".into());
         }
-        let reference_wav = ensure_voice_reference(&self.dir, voice)?;
+        let reference_wav = ensure_voice_reference(&self.cache_dir, voice)?;
         let reference_bytes = std::fs::read(&reference_wav).map_err(|e| e.to_string())?;
         let reference = decode_wav_mono(&reference_bytes, SAMPLE_RATE)?;
         let reference_array = Array2::from_shape_vec((1, reference.len()), reference)
@@ -1233,18 +1409,21 @@ impl ChatterboxEngine {
 }
 
 fn ensure_engine(app: &tauri::AppHandle) -> Result<Arc<ChatterboxEngine>, String> {
-    let dir = ensure_model(app)?;
+    let paths = ensure_model(app)?;
     let cell = ENGINE_CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = cell.lock() {
-        if let Some((cached_dir, engine)) = guard.as_ref() {
-            if cached_dir == &dir {
+        if let Some((cached_paths, engine)) = guard.as_ref() {
+            if cached_paths == &paths {
                 return Ok(engine.clone());
             }
         }
     }
-    let engine = Arc::new(ChatterboxEngine::load(&dir)?);
+    let engine = Arc::new(ChatterboxEngine::load(
+        &paths.weights_dir,
+        &paths.cache_dir,
+    )?);
     if let Ok(mut guard) = cell.lock() {
-        *guard = Some((dir, engine.clone()));
+        *guard = Some((paths, engine.clone()));
     }
     Ok(engine)
 }
@@ -1369,14 +1548,14 @@ fn preview_voice_inner(app: &tauri::AppHandle, voice_id: &str) -> Result<Vec<u8>
             voice_id
         )
     })?;
-    let dir = model_dir(app)?;
-    let cached = preview_path(&dir, voice.id);
+    let cache_dir = cache_dir(app)?;
+    let cached = preview_path(&cache_dir, voice.id);
     if let Ok(bytes) = std::fs::read(&cached) {
         if bytes.len() > 44 && bytes.starts_with(b"RIFF") {
             return Ok(bytes);
         }
     }
-    let dir = ensure_model(app).map_err(|error| format!("TTS_NOT_READY: {error}"))?;
+    let paths = ensure_model(app).map_err(|error| format!("TTS_NOT_READY: {error}"))?;
     let engine = ensure_engine(app).map_err(|error| format!("TTS_NOT_READY: {error}"))?;
     let sample_text = format!(
         "Hi, I'm {}. This is how I sound on your podcast.",
@@ -1389,7 +1568,7 @@ fn preview_voice_inner(app: &tauri::AppHandle, voice_id: &str) -> Result<Vec<u8>
         return Err("TTS_FAILED: Preview synthesis produced no audio".into());
     }
     let bytes = wav_bytes(&samples, SAMPLE_RATE);
-    let cached = preview_path(&dir, voice.id);
+    let cached = preview_path(&paths.cache_dir, voice.id);
     if let Some(parent) = cached.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
         if let Ok(mut temp) = tempfile::NamedTempFile::new_in(parent) {
@@ -1793,5 +1972,97 @@ mod tests {
             sample_speech_token(&logits, &[], &mut rng, 0.8, 4, 0.95, 1.0)
         };
         assert_eq!(seeded(7), seeded(7));
+    }
+
+    #[test]
+    fn voice_references_write_only_to_writable_cache_not_readonly_weights() {
+        let root = tempfile::tempdir().unwrap();
+        let weights = root.path().join("bundled-weights");
+        let cache = root.path().join("cache");
+        std::fs::create_dir_all(&weights).unwrap();
+        std::fs::write(weights.join("tokenizer.json"), b"read-only").unwrap();
+        let before: Vec<_> = std::fs::read_dir(&weights)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+
+        let paths = prepare_model_paths(&cache, weights.clone()).unwrap();
+        assert_eq!(paths.weights_dir, weights);
+        assert_eq!(paths.cache_dir, cache);
+
+        for spec in &VOICE_SPECS {
+            let wav = cache.join("voices").join(format!("{}.wav", spec.id));
+            assert!(wav.is_file(), "missing voice reference {}", wav.display());
+            assert!(std::fs::metadata(&wav).unwrap().len() > 44);
+        }
+        let after: Vec<_> = std::fs::read_dir(&weights)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(before, after, "weights directory must stay untouched");
+        assert!(!weights.join("voices").exists());
+        assert!(!weights.join("previews").exists());
+        assert!(preview_path(&cache, "narrator-us").starts_with(&cache));
+
+        // Bundled candidates win over the cache fallback when both are ready.
+        let chosen = choose_ready_weights_dir(
+            &[weights.clone(), root.path().join("other")],
+            &cache,
+            |path| path == weights || path == cache,
+        )
+        .unwrap();
+        assert_eq!(chosen, weights);
+        let fallback = choose_ready_weights_dir(
+            &[root.path().join("missing")],
+            &cache,
+            |path| path == cache,
+        )
+        .unwrap();
+        assert_eq!(fallback, cache);
+    }
+
+    #[test]
+    fn voice_samples_available_in_every_state_except_error() {
+        for state in ["ready", "missing", "downloading"] {
+            let voices = voice_statuses(state);
+            assert_eq!(voices.len(), VOICE_SPECS.len());
+            assert!(
+                voices.iter().all(|voice| voice.sample_available),
+                "state {state} should expose preview availability"
+            );
+        }
+        let error_voices = voice_statuses("error");
+        assert!(error_voices.iter().all(|voice| !voice.sample_available));
+    }
+
+    #[test]
+    fn bundled_manifest_and_tauri_resources_match_model_files() {
+        let manifest: JsonValue = serde_json::from_str(include_str!(
+            "../../resources/models/chatterbox-nano/manifest.json"
+        ))
+        .unwrap();
+        assert_eq!(manifest["model"], MODEL_ID);
+        assert_eq!(manifest["source"], "Masterx/chatterbox-nano-ONNX");
+        assert_eq!(manifest["revision"], REPO_REVISION);
+        let files = manifest["files"].as_array().unwrap();
+        assert_eq!(files.len(), MODEL_FILES.len());
+        for (entry, spec) in files.iter().zip(MODEL_FILES.iter()) {
+            assert_eq!(entry["local"], spec.local);
+            assert_eq!(entry["remote"], spec.remote);
+            assert_eq!(entry["size"].as_u64(), Some(spec.size));
+        }
+        for config in [
+            include_str!("../../tauri.conf.json"),
+            include_str!("../../tauri.windows.conf.json"),
+        ] {
+            let parsed: JsonValue = serde_json::from_str(config).unwrap();
+            let resources = parsed["bundle"]["resources"].as_array().unwrap();
+            assert!(
+                resources
+                    .iter()
+                    .any(|entry| entry == "resources/models/chatterbox-nano"),
+                "bundle.resources must include bundled Chatterbox-Nano weights"
+            );
+        }
     }
 }
