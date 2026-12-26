@@ -850,19 +850,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
         {sourceNeeded && <span className="sidebar-needed-pill">Needed</span>}
 
-        {/* Note Hover Actions */}
+        {/* Note Hover Actions — clicking the row already opens the note, so
+            only Rename, Delete and the compact menu render here. */}
         {!sourceChooserMode && <div className="flex items-center gap-1.5 shrink-0 opacity-100 transition-opacity">
-          <button
-            onClick={(e) => {
-              e.stopPropagation();
-              onOpenNote(note);
-            }}
-            className="p-1 hover:bg-[var(--nb-card)] text-[var(--nb-secondary)] hover:text-[var(--nb-focus)] rounded transition-colors"
-            title="Edit note (open in editor)"
-            aria-label={`Edit ${note.title}`}
-          >
-            <Pencil className="w-3.5 h-3.5" />
-          </button>
           <button
             onClick={(e) => {
               e.stopPropagation();

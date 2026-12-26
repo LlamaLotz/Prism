@@ -1,8 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Copy, Loader2, TerminalSquare, Trash2 } from './icons';
 import { useIngestion, type IngestionProgress, type LogEntry } from '../services/ingestionStore';
-import { tauriAPI, type AppSettings } from '../types';
+import { tauriAPI, type AppSettings, type CustomFontEntry } from '../types';
 import { applyAccentColor } from '../utils/accentColor';
+import {
+  applyTypographySettings,
+  listCustomFonts,
+  loadCustomFontsIntoDocument,
+} from '../services/fonts';
 import './ui/notebook-tokens.css';
 import './ingestion-log-window.css';
 
@@ -36,8 +41,11 @@ const LEGACY_SETTINGS_KEY = 'prism_app_settings';
 
 type AppearanceLike = Partial<AppSettings['appearance']>;
 
-/** Applies the saved theme, mode, dark variant and accent to this window. */
-export function applyWindowAppearance(appearance: AppearanceLike | null | undefined): void {
+/** Applies the saved theme, mode, dark variant, accent and typography to this window. */
+export function applyWindowAppearance(
+  appearance: AppearanceLike | null | undefined,
+  customFonts: CustomFontEntry[] = [],
+): void {
   if (typeof document === 'undefined' || !appearance) return;
   const root = document.documentElement;
   const style = appearance.themeStyle === 'gloss' ? 'gloss' : 'industrial';
@@ -60,6 +68,8 @@ export function applyWindowAppearance(appearance: AppearanceLike | null | undefi
       // Invalid saved accent — keep the CSS defaults.
     }
   }
+  // Match the main window's UI/editor/mono font stacks (bundled or custom).
+  applyTypographySettings(appearance, customFonts);
 }
 
 function readCachedAppearance(): AppearanceLike | null {
@@ -91,22 +101,42 @@ export function IngestionLogWindow() {
   const listRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
 
-  // Theme/accent: cached appearance first (no flash), then the saved runtime
-  // config when running inside real Tauri.
+  // Theme/accent/typography: cached appearance first (no flash), then imported
+  // custom fonts, then the saved runtime config when running inside real Tauri.
+  const appearanceRef = useRef<AppearanceLike | null>(readCachedAppearance());
+  const customFontsRef = useRef<CustomFontEntry[]>([]);
   useEffect(() => {
-    applyWindowAppearance(readCachedAppearance());
+    let alive = true;
+    const applyCached = () => {
+      appearanceRef.current = readCachedAppearance();
+      applyWindowAppearance(appearanceRef.current, customFontsRef.current);
+    };
+    applyCached();
     const onStorage = (event: StorageEvent) => {
       if (event.key === APPEARANCE_CACHE_KEY || event.key === LEGACY_SETTINGS_KEY) {
-        applyWindowAppearance(readCachedAppearance());
+        applyCached();
       }
     };
     window.addEventListener('storage', onStorage);
-    let alive = true;
+    // Custom fonts are loaded from the desktop font store so imported faces
+    // render exactly like the main window once the CSS stacks are applied.
+    void listCustomFonts()
+      .then(async fonts => {
+        if (!alive || !fonts.length) return;
+        customFontsRef.current = fonts;
+        await loadCustomFontsIntoDocument(fonts);
+        if (!alive) return;
+        applyWindowAppearance(appearanceRef.current, customFontsRef.current);
+      })
+      .catch(() => {});
     if ('__TAURI_INTERNALS__' in window && !('__PRISM_WEB_HARNESS__' in window)) {
       tauriAPI
         .getRuntimeConfig()
         .then(config => {
-          if (alive && config?.appearance) applyWindowAppearance(config.appearance);
+          if (alive && config?.appearance) {
+            appearanceRef.current = config.appearance;
+            applyWindowAppearance(config.appearance, customFontsRef.current);
+          }
         })
         .catch(() => {});
     }

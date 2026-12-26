@@ -139,7 +139,10 @@ function writeLogSnapshot(snapshot: IngestionLogSnapshot): void {
   }
 }
 
-export const IngestionProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
+export const IngestionProvider: React.FC<{ children: ReactNode; follower?: boolean }> = ({
+  children,
+  follower = false,
+}) => {
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [progress, setProgress] = useState<IngestionProgress>(EMPTY_INGESTION_PROGRESS);
   const [isMinimized, setIsMinimized] = useState(true);
@@ -362,8 +365,14 @@ export const IngestionProvider: React.FC<{ children: ReactNode }> = ({ children 
   // a listener that resolves after cleanup survives and every line is displayed
   // twice on the next ingestion run.
   useEffect(() => {
-    // Browser previews / the standalone OS log window outside Tauri have no
-    // native event bridge; BroadcastChannel + localStorage still mirror logs.
+    // A follower window (the detached OS log window) mirrors the primary
+    // window through BroadcastChannel/localStorage only. Tauri broadcasts
+    // app.emit() to every window, so also listening to the native events here
+    // would duplicate every log line 2x (with different ids) and write every
+    // warning/error twice to ~/.prism/ingestion.log.
+    if (follower) return undefined;
+    // Browser previews outside Tauri have no native event bridge;
+    // BroadcastChannel + localStorage still mirror logs.
     if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return undefined;
     let disposed = false;
     let disposeProgress: (() => void) | undefined;
@@ -398,7 +407,7 @@ export const IngestionProvider: React.FC<{ children: ReactNode }> = ({ children 
       disposeProgress?.();
       disposeError?.();
     };
-  }, [addLog, handleProgressLine]);
+  }, [addLog, handleProgressLine, follower]);
 
   const value = useMemo<IngestionContextValue>(
     () => ({

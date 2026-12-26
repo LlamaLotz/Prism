@@ -513,6 +513,9 @@ export default function App() {
         accentColor: settings.appearance.accentColor,
         hoverGlowColor: settings.appearance.hoverGlowColor,
         glossEffects: settings.appearance.glossEffects ?? 'balanced',
+        uiFont: settings.appearance.uiFont,
+        editorFont: settings.appearance.editorFont,
+        monoFont: settings.appearance.monoFont,
       }));
     } catch {
       // Storage unavailable — the OS window falls back to defaults.
@@ -524,6 +527,9 @@ export default function App() {
     settings.appearance.accentColor,
     settings.appearance.hoverGlowColor,
     settings.appearance.glossEffects,
+    settings.appearance.uiFont,
+    settings.appearance.editorFont,
+    settings.appearance.monoFont,
   ]);
 
   const openSettings = (section?: SectionId) => {
@@ -548,12 +554,23 @@ export default function App() {
   };
   const showTopicInGraph = (tag: string) => {
     setSelectedFolder('');
-    setLayout('graph');
     setGraphTopicFocus({ tag, ts: Date.now() });
+    // From a Topics split, keep Topics visible and bring Graph in beside it
+    // (editor+topics -> graph+topics). Every other layout uses the same
+    // symmetric navigation rules as the toolbar buttons.
+    if (
+      layoutStateRef.current === 'split' &&
+      (splitPairRef.current === 'editor+topics' || splitPairRef.current === 'graph+topics')
+    ) {
+      syncWorkspaceState('split', 'graph+topics');
+      focusPane('graph');
+      return;
+    }
+    navigateWorkspace('graph');
   };
   const showTopicView = (tag: string) => {
     setTopicsFocusTag({ tag, ts: Date.now() });
-    setLayout('topics');
+    navigateWorkspace('topics');
   };
   const searchSidebar = (query: string) => {
     setSidebarSearchRequest({ query, ts: Date.now() });
@@ -744,18 +761,132 @@ export default function App() {
     DEFAULT_SETTINGS.appearance.startupView
   );
   const [splitPair, setSplitPair] = useState<SplitPair>('editor+graph');
-  const focusPane = (pane: 'editor' | 'graph') => requestAnimationFrame(() => {
-    const target = document.querySelector<HTMLElement>(`[data-workspace-pane="${pane}"]`);
-    (pane === 'editor' ? target?.querySelector<HTMLElement>('.cm-content, textarea') ?? target : target)?.focus({ preventScroll: true });
+  // Refs mirror layout + splitPair synchronously so one navigation call can
+  // compute the next pair and layout together without stale closures.
+  const layoutStateRef = useRef(layout);
+  layoutStateRef.current = layout;
+  const splitPairRef = useRef(splitPair);
+  splitPairRef.current = splitPair;
+  const syncWorkspaceState = (nextLayout: AppPage, nextPair?: SplitPair) => {
+    if (nextPair) {
+      splitPairRef.current = nextPair;
+      setSplitPair(nextPair);
+    }
+    layoutStateRef.current = nextLayout;
+    setLayout(nextLayout);
+  };
+  const focusPane = (pane: 'editor' | 'graph' | 'topics') => requestAnimationFrame(() => {
+    const target =
+      pane === 'topics'
+        ? document.querySelector<HTMLElement>('[data-workspace-pane="topics"]') ??
+          document.querySelector<HTMLElement>('[data-region="topics"]')
+        : document.querySelector<HTMLElement>(`[data-workspace-pane="${pane}"]`);
+    if (!target) return;
+    if (pane === 'editor') {
+      (target.querySelector<HTMLElement>('.cm-content, textarea') ?? target).focus({ preventScroll: true });
+      return;
+    }
+    target.focus({ preventScroll: true });
   });
   const navigateWorkspace = (view: AppPage, openingNote = false) => {
-    if (view === 'split') setSplitPair('editor+graph');
-    setLayout(current => {
-      if (view === 'editor' && (current === 'split' || (current === 'graph' && (openingNote || activeNote)))) return 'split';
-      if (view === 'graph' && (current === 'split' || (current === 'editor' && activeNote))) return 'split';
-      return view;
-    });
-    if (view === 'editor' || view === 'graph') focusPane(view);
+    const currentLayout = layoutStateRef.current;
+    const currentPair = splitPairRef.current;
+
+    if (view === 'notebook') {
+      syncWorkspaceState('notebook');
+      return;
+    }
+    if (view === 'split') {
+      syncWorkspaceState('split', 'editor+graph');
+      return;
+    }
+    if (view !== 'editor' && view !== 'graph' && view !== 'topics') {
+      syncWorkspaceState(view);
+      return;
+    }
+
+    const hasNote = Boolean(activeNote || openingNote);
+
+    if (currentLayout === 'notebook') {
+      // Notebook is a standalone workspace: returning to a workspace view
+      // always lands on that single pane.
+      syncWorkspaceState(view);
+      focusPane(view);
+      return;
+    }
+
+    if (currentLayout === 'editor') {
+      if (view === 'editor') {
+        syncWorkspaceState('editor');
+        focusPane('editor');
+        return;
+      }
+      // With a note open, Notes splits with Graph or Topics. With no note
+      // open, never split an empty "Select a note" placeholder.
+      if (hasNote) {
+        syncWorkspaceState('split', view === 'graph' ? 'editor+graph' : 'editor+topics');
+      } else {
+        syncWorkspaceState(view);
+      }
+      focusPane(view);
+      return;
+    }
+
+    if (currentLayout === 'graph') {
+      if (view === 'graph') {
+        syncWorkspaceState('graph');
+        focusPane('graph');
+        return;
+      }
+      if (view === 'topics') {
+        syncWorkspaceState('split', 'graph+topics');
+        focusPane('topics');
+        return;
+      }
+      // Notes clicked from Graph: split beside the graph whenever a note is
+      // selected (or the vault has notes to choose from); an empty vault
+      // lands on the single Notes view.
+      if (hasNote || notes.length > 0) {
+        syncWorkspaceState('split', 'editor+graph');
+      } else {
+        syncWorkspaceState('editor');
+      }
+      focusPane('editor');
+      return;
+    }
+
+    if (currentLayout === 'topics') {
+      if (view === 'topics') {
+        syncWorkspaceState('topics');
+        focusPane('topics');
+        return;
+      }
+      syncWorkspaceState('split', view === 'graph' ? 'graph+topics' : 'editor+topics');
+      focusPane(view);
+      return;
+    }
+
+    // currentLayout === 'split': keep the existing split when the clicked view
+    // is already visible, otherwise swap the 3rd pane into the workspace.
+    if (currentPair === 'editor+graph' || currentPair === 'editor+topics' || currentPair === 'graph+topics') {
+      const visible = currentPair.split('+') as Array<'editor' | 'graph' | 'topics'>;
+      if (visible.includes(view)) {
+        syncWorkspaceState('split');
+        focusPane(view);
+        return;
+      }
+    }
+    if (currentPair === 'editor+topics' && view === 'graph') {
+      syncWorkspaceState('split', 'editor+graph');
+    } else if (currentPair === 'graph+topics' && view === 'editor') {
+      syncWorkspaceState('split', 'editor+graph');
+    } else if (currentPair === 'editor+graph' && view === 'topics') {
+      syncWorkspaceState('split', activeNote ? 'editor+topics' : 'graph+topics');
+    } else {
+      // Defensive fallback for an unknown pair value.
+      syncWorkspaceState('split', view === 'topics' ? 'editor+topics' : 'editor+graph');
+    }
+    focusPane(view);
   };
   const showEditorPane =
     layout === 'editor' ||
@@ -767,24 +898,18 @@ export default function App() {
     layout === 'topics' ||
     (layout === 'split' && (splitPair === 'editor+topics' || splitPair === 'graph+topics'));
   const openTopicsInSplit = (target: 'editor' | 'graph') => {
-    setSplitPair(target === 'editor' ? 'editor+topics' : 'graph+topics');
-    setLayout('split');
+    syncWorkspaceState('split', target === 'editor' ? 'editor+topics' : 'graph+topics');
     focusPane(target === 'editor' ? 'editor' : 'graph');
   };
   const handleClosePane = (pane: 'editor' | 'graph' | 'topics') => {
-    if (layout !== 'split') return;
+    if (layoutStateRef.current !== 'split') return;
+    const currentPair = splitPairRef.current;
     let remaining: 'editor' | 'graph' | 'topics';
-    if (splitPair === 'editor+graph') remaining = pane === 'editor' ? 'graph' : 'editor';
-    else if (splitPair === 'editor+topics') remaining = pane === 'editor' ? 'topics' : 'editor';
+    if (currentPair === 'editor+graph') remaining = pane === 'editor' ? 'graph' : 'editor';
+    else if (currentPair === 'editor+topics') remaining = pane === 'editor' ? 'topics' : 'editor';
     else remaining = pane === 'graph' ? 'topics' : 'graph';
-    setLayout(remaining);
-    if (remaining === 'editor' || remaining === 'graph') {
-      focusPane(remaining);
-    } else {
-      requestAnimationFrame(() =>
-        document.querySelector<HTMLElement>('[data-workspace-pane="topics"]')?.focus({ preventScroll: true }),
-      );
-    }
+    syncWorkspaceState(remaining);
+    focusPane(remaining);
   };
   const [notebookVisited, setNotebookVisited] = useState(false);
   const [studyUnsavedPaths,setStudyUnsavedPaths]=useState<string[]>([]);
@@ -2400,9 +2525,8 @@ export default function App() {
   const handleOpenNoteInSplit = (note: NoteFile) => {
     setScrollRequest(null);
     setActiveNote(note);
-    setSplitPair('editor+graph');
-    setLayout('split');
-    requestAnimationFrame(() => focusPane('editor'));
+    syncWorkspaceState('split', 'editor+graph');
+    focusPane('editor');
     appLogger.info(`Note opened in split view: ${note.title}`);
   };
 

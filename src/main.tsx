@@ -16,7 +16,10 @@ quantum.register();
 lineSpinner.register();
 
 // Detached native OS ingestion log window opened via `open_ingestion_log_window`.
+// Packaged Tauri builds inject `__PRISM_WINDOW__`; browser/query harnesses use
+// the `?window=ingestion-log` query parameter.
 const isIngestionLogWindow =
+  (window as unknown as { __PRISM_WINDOW__?: string }).__PRISM_WINDOW__ === 'ingestion-log' ||
   new URLSearchParams(window.location.search).get('window') === 'ingestion-log';
 
 // The linker smoke-test module uses Node builtins and is only for the main app.
@@ -27,7 +30,7 @@ createRoot(document.getElementById('root')!).render(
     <GlisseTheme>
       <SquircleFilter />
       <ErrorBoundary fallbackTitle="Application Error">
-        <IngestionProvider>
+        <IngestionProvider follower={isIngestionLogWindow}>
           {isIngestionLogWindow ? (
             <IngestionLogWindow />
           ) : (

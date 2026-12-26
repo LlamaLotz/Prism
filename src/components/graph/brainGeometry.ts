@@ -203,6 +203,173 @@ function classifyCortexRegion(ax: number, ay: number, az: number): 0 | 1 | 2 | 3
   return 1;
 }
 
+/**
+ * Pure anatomical lobe envelope for one hemisphere-local unit direction.
+ * Returns the signed cortical surface point `[x, y, z]` (x already includes
+ * the longitudinal fissure medial wall) without gyri/sulci displacement or
+ * micro-jitter. Shared by scaffold generation and the containment clamp so
+ * notes and hubs always stay inside the exact cortical silhouette.
+ */
+export function corticalEnvelopePoint(
+  ux: number,
+  uy: number,
+  uz: number,
+): [number, number, number] {
+  const sx = ux >= 0 ? 1 : -1;
+  const ax = Math.abs(ux);
+  const ay = uy;
+  const az = uz;
+
+  let px = ax * RX;
+  let py = ay * RY;
+  let pz = az * RZ;
+
+  // Frontal lobe: extend the anterior lobe, slope the forehead down from the
+  // parietal crown, narrow the frontal pole, flatten the orbital underside.
+  const frontal = smoothstep(0.18, 0.82, az);
+  const superior = smoothstep(-0.2, 0.6, ay);
+  pz += 0.11 * frontal * (0.45 + 0.55 * superior);
+  py -= 0.09 * smoothstep(0.02, 0.9, az) * smoothstep(0.02, 0.85, ay);
+  px *= 1 - 0.17 * smoothstep(0.35, 1.0, az) * (0.6 + 0.4 * superior);
+  if (az > 0.05 && ay < -0.2) {
+    const orbit = smoothstep(0.05, 0.55, az) * smoothstep(-0.2, -0.75, ay);
+    py = lerp(py, Math.max(py, -0.4), 0.55 * orbit);
+  }
+
+  // Parietal dome: broad superior-posterior crown (highest point of the brain).
+  const parietal =
+    smoothstep(0.2, 0.8, ay) *
+    (1 - smoothstep(0.18, 0.62, az)) *
+    smoothstep(-0.62, -0.25, az);
+  px *= 1 + 0.075 * parietal;
+  py += 0.075 * parietal;
+
+  // Temporal lobe: inferolateral bulge below the Sylvian line, with a
+  // forward-projecting temporal pole.
+  const temporal =
+    smoothstep(-0.08, -0.55, ay) *
+    smoothstep(-0.42, -0.08, az) *
+    (1 - smoothstep(0.62, 0.92, az));
+  px *= 1 + 0.17 * temporal;
+  py -= 0.125 * temporal;
+  pz +=
+    0.08 * temporal * smoothstep(-0.12, 0.35, az) -
+    0.03 * temporal * (1 - smoothstep(-0.12, 0.35, az));
+
+  // Occipital lobe: full rounded posterior pole that overhangs the
+  // cerebellum, sloping slightly down.
+  const occipital = smoothstep(-0.32, -1.0, az);
+  px *= 1 - 0.22 * occipital;
+  py = py * (1 - 0.13 * occipital) - 0.055 * occipital;
+  pz *= 1 + 0.035 * occipital;
+
+  // Sylvian fissure: lateral crease separating temporal from frontal/parietal.
+  const sylvianLine = -0.13 + 0.17 * az;
+  const sylvianBand =
+    Math.exp(-Math.pow((ay - sylvianLine) / 0.085, 2)) *
+    smoothstep(-0.5, -0.22, az) *
+    (1 - smoothstep(0.62, 0.86, az)) *
+    smoothstep(0.08, 0.4, ax);
+  px *= 1 - 0.075 * sylvianBand;
+  py *= 1 - 0.03 * sylvianBand;
+
+  // Longitudinal fissure with organic medial curvature.
+  const medial = FISSURE_HALF + medialCurve(py, pz);
+  let x = sx * (medial + Math.max(0, px));
+  x = sx > 0 ? Math.max(x, FISSURE_HALF) : Math.min(x, -FISSURE_HALF);
+  return [x, py, pz];
+}
+
+/** Medial-wall half-width at (y, z): fissure minimum + organic curvature. */
+export function corticalMedialWall(y: number, z: number): number {
+  return FISSURE_HALF + medialCurve(y, z);
+}
+
+/**
+ * Measures how far a coordinate sits from the local medial wall relative to
+ * the anatomical cortical envelope. A contained note/hub has `radialDist` at
+ * or below `maxRadialScale * envelopeDist` (0.95 notes, 0.90 hubs).
+ */
+export function measureCorticalContainment(
+  x: number,
+  y: number,
+  z: number,
+  hemisphere: number,
+): { radialDist: number; envelopeDist: number; ratio: number } {
+  const sx = hemisphere === 1 ? 1 : -1;
+  const medial = corticalMedialWall(y, z);
+  const lx = Math.max(0, Math.abs(x) - medial);
+  const dx = (sx * lx) / RX;
+  const dy = y / RY;
+  const dz = z / RZ;
+  const dirLength = Math.hypot(dx, dy, dz) || 1;
+  const [ex, ey, ez] = corticalEnvelopePoint(dx / dirLength, dy / dirLength, dz / dirLength);
+  const radialDist = Math.hypot(lx, y, z);
+  const envelopeDist = Math.hypot(Math.abs(ex) - medial, ey, ez);
+  return {
+    radialDist,
+    envelopeDist,
+    ratio: envelopeDist > 0 ? radialDist / envelopeDist : Infinity,
+  };
+}
+
+/**
+ * Clamps an arbitrary note/hub coordinate inside the anatomical cortical
+ * shell (hemisphere side + medial fissure clearance + radial envelope). The
+ * radial vector is measured from the local medial wall origin `(sx*medial,0,0)`
+ * and smoothly scaled to `maxRadialScale` of the cortical envelope.
+ */
+export function clampInsideBrainShell(
+  x: number,
+  y: number,
+  z: number,
+  hemisphere: number,
+  minSide: number,
+  maxRadialScale = 0.95,
+): [number, number, number] {
+  const sx = hemisphere === 1 ? 1 : -1;
+  let px = sx * Math.abs(x);
+  let py = y;
+  let pz = z;
+
+  // Enforce hemisphere sign and medial fissure clearance up front.
+  const startMedial = corticalMedialWall(py, pz);
+  const startWall = Math.max(minSide, FISSURE_HALF, startMedial);
+  if (Math.abs(px) < startWall) px = sx * startWall;
+
+  for (let pass = 0; pass < 4; pass += 1) {
+    const medial = corticalMedialWall(py, pz);
+    const wall = Math.max(minSide, FISSURE_HALF, medial);
+    let absX = Math.abs(px);
+    if (absX < wall) absX = wall;
+    let lx = Math.max(0, absX - medial);
+    if (lx < 1e-6) {
+      lx = 1e-6;
+      absX = medial + lx;
+    }
+    px = sx * absX;
+
+    const dx = (sx * lx) / RX;
+    const dy = py / RY;
+    const dz = pz / RZ;
+    const dirLength = Math.hypot(dx, dy, dz) || 1;
+    const [ex, ey, ez] = corticalEnvelopePoint(dx / dirLength, dy / dirLength, dz / dirLength);
+    const envelopeRadius = Math.hypot(Math.abs(ex) - medial, ey, ez);
+    const radius = Math.hypot(lx, py, pz);
+    if (!(envelopeRadius > 0) || radius <= maxRadialScale * envelopeRadius + 1e-9) break;
+
+    const scale = (maxRadialScale * envelopeRadius) / radius;
+    const nextLx = lx * scale;
+    py *= scale;
+    pz *= scale;
+    const nextMedial = corticalMedialWall(py, pz);
+    const nextWall = Math.max(minSide, FISSURE_HALF, nextMedial);
+    px = sx * Math.max(nextMedial + nextLx, nextWall);
+  }
+
+  return [px, py, pz];
+}
+
 export function generateBrainScaffold(options: BrainScaffoldOptions = {}): BrainScaffold {
   const seed = (options.seed ?? 0x5eed1a7) | 0;
   const cerebralCount = Math.max(0, Math.floor(options.cerebralCount ?? 16000));
@@ -262,58 +429,12 @@ export function generateBrainScaffold(options: BrainScaffoldOptions = {}): Brain
     const ay = uy;
     const az = uz;
 
-    let px = ax * RX;
-    let py = ay * RY;
-    let pz = az * RZ;
-
-    // Frontal lobe: extend the anterior lobe, slope the forehead down from the
-    // parietal crown, narrow the frontal pole, flatten the orbital underside.
-    const frontal = smoothstep(0.18, 0.82, az);
-    const superior = smoothstep(-0.2, 0.6, ay);
-    pz += 0.11 * frontal * (0.45 + 0.55 * superior);
-    py -= 0.09 * smoothstep(0.02, 0.9, az) * smoothstep(0.02, 0.85, ay);
-    px *= 1 - 0.17 * smoothstep(0.35, 1.0, az) * (0.6 + 0.4 * superior);
-    if (az > 0.05 && ay < -0.2) {
-      const orbit = smoothstep(0.05, 0.55, az) * smoothstep(-0.2, -0.75, ay);
-      py = lerp(py, Math.max(py, -0.4), 0.55 * orbit);
-    }
-
-    // Parietal dome: broad superior-posterior crown (highest point of the brain).
-    const parietal =
-      smoothstep(0.2, 0.8, ay) *
-      (1 - smoothstep(0.18, 0.62, az)) *
-      smoothstep(-0.62, -0.25, az);
-    px *= 1 + 0.075 * parietal;
-    py += 0.075 * parietal;
-
-    // Temporal lobe: inferolateral bulge below the Sylvian line, with a
-    // forward-projecting temporal pole.
-    const temporal =
-      smoothstep(-0.08, -0.55, ay) *
-      smoothstep(-0.42, -0.08, az) *
-      (1 - smoothstep(0.62, 0.92, az));
-    px *= 1 + 0.17 * temporal;
-    py -= 0.125 * temporal;
-    pz +=
-      0.08 * temporal * smoothstep(-0.12, 0.35, az) -
-      0.03 * temporal * (1 - smoothstep(-0.12, 0.35, az));
-
-    // Occipital lobe: full rounded posterior pole that overhangs the
-    // cerebellum, sloping slightly down.
-    const occipital = smoothstep(-0.32, -1.0, az);
-    px *= 1 - 0.22 * occipital;
-    py = py * (1 - 0.13 * occipital) - 0.055 * occipital;
-    pz *= 1 + 0.035 * occipital;
-
-    // Sylvian fissure: lateral crease separating temporal from frontal/parietal.
-    const sylvianLine = -0.13 + 0.17 * az;
-    const sylvianBand =
-      Math.exp(-Math.pow((ay - sylvianLine) / 0.085, 2)) *
-      smoothstep(-0.5, -0.22, az) *
-      (1 - smoothstep(0.62, 0.86, az)) *
-      smoothstep(0.08, 0.4, ax);
-    px *= 1 - 0.075 * sylvianBand;
-    py *= 1 - 0.03 * sylvianBand;
+    // Pure anatomical lobe envelope (shared with the containment clamp).
+    const [envelopeX, envelopeY, envelopeZ] = corticalEnvelopePoint(ux, uy, uz);
+    const envelopeMedial = FISSURE_HALF + medialCurve(envelopeY, envelopeZ);
+    let px = Math.max(0, Math.abs(envelopeX) - envelopeMedial);
+    let py = envelopeY;
+    let pz = envelopeZ;
 
     // Ellipsoid-facing normal.
     let nx = (sx * ax) / RX;
@@ -873,15 +994,14 @@ function relaxNoteSpacing(
 
     for (let k = 0; k < n; k += 1) {
       const i = indices[k];
-      let x = positions[i * 3] + deltas[k * 3];
-      let y = positions[i * 3 + 1] + deltas[k * 3 + 1];
-      let z = positions[i * 3 + 2] + deltas[k * 3 + 2];
-      x =
-        hemispheres[i] === 1
-          ? clamp(x, minSide, 1.12)
-          : clamp(x, -1.12, -minSide);
-      y = clamp(y, -1.36, 0.98);
-      z = clamp(z, -1.28, 1.28);
+      const [x, y, z] = clampInsideBrainShell(
+        positions[i * 3] + deltas[k * 3],
+        positions[i * 3 + 1] + deltas[k * 3 + 1],
+        positions[i * 3 + 2] + deltas[k * 3 + 2],
+        hemispheres[i],
+        minSide,
+        0.95,
+      );
       positions[i * 3] = x;
       positions[i * 3 + 1] = y;
       positions[i * 3 + 2] = z;
@@ -1163,10 +1283,11 @@ export function placeNotesInBrain(
     let y = by - ny * depth + j2 * jitterAmp;
     let z = bz - nz * depth + j3 * jitterAmp;
 
-    // Never cross the longitudinal fissure or leave the brain envelope.
-    x = hemi === 1 ? clamp(x, minSide, 1.12) : clamp(x, -1.12, -minSide);
-    y = clamp(y, -1.36, 0.98);
-    z = clamp(z, -1.28, 1.28);
+    // Never cross the longitudinal fissure or leave the anatomical brain shell.
+    const [shellX, shellY, shellZ] = clampInsideBrainShell(x, y, z, hemi, minSide, 0.95);
+    x = shellX;
+    y = shellY;
+    z = shellZ;
 
     positions[i * 3] = x;
     positions[i * 3 + 1] = y;
@@ -1283,14 +1404,9 @@ export function placeNotesInBrain(
     x: number,
     y: number,
     z: number,
-    sideX: number,
-  ): [number, number, number] => {
-    let hx = clamp(x, -1.12, 1.12);
-    if (Math.abs(hx) < minFissureEdge) {
-      hx = (sideX < 0 ? -1 : 1) * minFissureEdge;
-    }
-    return [hx, clamp(y, -1.36, 0.98), clamp(z, -1.28, 1.28)];
-  };
+    hemisphere: number,
+  ): [number, number, number] =>
+    clampInsideBrainShell(x, y, z, hemisphere, minFissureEdge, 0.90);
   const membersMinDistance = (x: number, y: number, z: number, members: number[]): number => {
     let minD = Infinity;
     for (let m = 0; m < members.length; m += 1) {
@@ -1365,7 +1481,7 @@ export function placeNotesInBrain(
     const t2y = nz * t1x - nx * t1z;
     const t2z = nx * t1y - ny * t1x;
 
-    const offsetDist = 0.24 + 0.14 * hash01(i, 907);
+    const offsetDist = 0.12 + 0.10 * hash01(i, 907);
     const baseTheta =
       (hash01(hashString(ids[i] || String(i)), 31) * GOLDEN_CONJUGATE +
         i * GOLDEN_CONJUGATE) *
@@ -1377,7 +1493,9 @@ export function placeNotesInBrain(
     let bestCandidate: [number, number, number] | null = null;
     let bestScore = -Infinity;
     for (let signPass = 0; signPass < 2 && !chosen; signPass += 1) {
-      const normalSign = signPass === 0 ? 1 : -1;
+      // Offset hubs inward first so folder/topic stars sit inside the
+      // sub-cortical white matter instead of floating outside the cortex.
+      const normalSign = signPass === 0 ? -1 : -0.35;
       for (let attempt = 0; attempt < 5; attempt += 1) {
         const theta = baseTheta + attempt * (TWO_PI / 5) + signPass * Math.PI * 0.37;
         const ct = Math.cos(theta);
@@ -1393,7 +1511,7 @@ export function placeNotesInBrain(
           cx + dx * offsetDist,
           cy + dy * offsetDist,
           cz + dz * offsetDist,
-          cx,
+          hemispheres[i],
         );
         const childMin =
           members.length > 0 ? membersMinDistance(cand[0], cand[1], cand[2], members) : Infinity;
@@ -1428,12 +1546,11 @@ export function placeNotesInBrain(
     if (!members || members.length === 0) members = domainMembers[domains[i]];
     const centroid = centroidOf(members) ?? domainCentroids[domains[i]];
     if (!centroid) {
-      const side = hemispheres[i] === 1 ? 1 : -1;
       const [x, y, z] = clampHubCoords(
         positions[i * 3],
         positions[i * 3 + 1],
         positions[i * 3 + 2],
-        side,
+        hemispheres[i],
       );
       positions[i * 3] = x;
       positions[i * 3 + 1] = y;
