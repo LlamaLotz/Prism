@@ -256,7 +256,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Windows build failed' }
           python scripts/verify-onnxruntime.py src-tauri/target/release/onnxruntime/onnxruntime.dll
           if ($LASTEXITCODE -ne 0) { throw 'Staged runtime validation failed' }
-          python scripts/stage-chatterbox-nano.py --verify src-tauri/target/release/resources/models/chatterbox-nano
+          python scripts/stage-chatterbox-nano.py --verify src-tauri/resources/models/chatterbox-nano
           if ($LASTEXITCODE -ne 0) { throw 'Staged Chatterbox-Nano ONNX weights failed verification' }
           # A conflicting runtime on PATH and in ORT_DYLIB_PATH must be ignored.
           # v1.17.1 no longer has a GitHub release asset either, so use NuGet.
@@ -330,3 +330,30 @@ jobs:
             echo "Chatterbox-Nano ONNX weights failed verification in $models_dir" >&2
             exit 1
           }
+
+      - name: Verify bundled Chatterbox-Nano ONNX weights on Windows
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Path 'src-tauri/target/release/bundle/nsis' -Filter '*.exe' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $exe) { throw 'NSIS installer .exe was not found in src-tauri/target/release/bundle/nsis' }
+          $listing = & 7z l $exe.FullName | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "7z listing failed for $($exe.FullName)" }
+          $required = @(
+            'embed_tokens_q4.onnx',
+            'embed_tokens_q4.onnx_data',
+            'speech_encoder_q4.onnx',
+            'speech_encoder_q4.onnx_data',
+            'language_model_q4.onnx',
+            'language_model_q4.onnx_data',
+            'conditional_decoder_q4f16.onnx',
+            'conditional_decoder_q4f16.onnx_data',
+            'tokenizer.json',
+            'tokenizer_config.json'
+          )
+          foreach ($name in $required) {
+            if ($listing -notmatch [regex]::Escape("chatterbox-nano\$name") -and $listing -notmatch [regex]::Escape("chatterbox-nano/$name")) {
+              throw "Chatterbox-Nano file '$name' missing from NSIS installer $($exe.Name)"
+            }
+          }
+          Write-Host "Verified all $($required.Count) Chatterbox-Nano ONNX files inside $($exe.Name)"
