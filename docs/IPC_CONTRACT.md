@@ -259,6 +259,29 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
 - TypeScript: `{ vaultPath: string; collectionId: string; requestId: string | null; kind: string; notes: Array<{ id: string; title: string; path: string }> }`.
 - Additive event: the frontend must tolerate unknown `kind` values and additional fields. Emission is best-effort; the command response remains authoritative.
 
+### oauth-device-code
+
+- Emitted by: `auth_start_oauth` when a browser device-code authorization flow (such as Kilo AI Gateway) begins, before polling for approval.
+- Channel: `oauth-device-code`
+- Emission: globally via `app.emit(...)`, so every app window receives the event.
+- Payload (`camelCase`):
+
+```json
+{
+  "provider": "kilo",
+  "code": "ABCD-1234",
+  "verificationUrl": "https://app.kilo.ai/device?code=ABCD-1234",
+  "expiresIn": 300
+}
+```
+
+- `provider`: normalized device-auth provider ID (for example `"kilo"`).
+- `code`: short human-entered verification code the UI should display with a copy button.
+- `verificationUrl`: HTTPS URL to open for device approval; it may already include the code.
+- `expiresIn`: number of seconds until the code and verification URL expire (for example `300`).
+- The event lets the UI display the short verification code and copy button while `auth_start_oauth` continues polling for approval; the pending `auth_start_oauth` command response remains authoritative for success, account label, and `credentialRef`.
+- Additive event: frontends that do not listen for it are unaffected. Emission is best-effort telemetry; emission failures must not fail or cancel the OAuth flow.
+
 ## AI Providers
 
 ### Built-in `prism-local` provider
@@ -295,11 +318,33 @@ Example response:
 }
 ```
 
+### Kilo AI Gateway provider
+
+- `kilo` is a first-class built-in provider ID for the Kilo AI Gateway.
+- `baseUrl`: defaults to `"https://ai-gateway.kilo.ai/api/v1"`.
+- Default model: `"kilo-auto/free"`.
+- Supported auth modes: `"oauth"` and `"apiKey"` (authentication defaults are documented below).
+- API keys may be Kilo personal access tokens (`kilo_pat_...`) or Kilo bot keys (`kilo_bot_...`).
+- Kilo OAuth sign-in uses a browser device-authorization flow with code polling and requires zero client secret. When the flow begins, `auth_start_oauth` emits the global `oauth-device-code` event so the UI can display the verification code while approval is pending; the command resolves once the token is stored in the OS keychain.
+- `provider_list_models` pins `kilo-auto/free` as the first returned model (`models[0].id`).
+
+### OpenAI provider (Sign in with ChatGPT)
+
+- `openai` is the provider ID for OpenAI models and supports both `"oauth"` (Sign in with ChatGPT) and `"apiKey"`.
+- `baseUrl`: defaults to `"https://api.openai.com/v1"`.
+- Default model for OAuth sign-in: `"gpt-5.4-mini"`.
+- OpenAI Sign in with ChatGPT (SIWC) uses OAuth 2.0 Authorization Code + PKCE with dynamic local-app registration, requiring zero hardcoded client secret.
+- SIWC requests the `chatgpt.tokens.use.direct` scope for eligible ChatGPT Plus, Pro, Go, and Business plans.
+- Refresh tokens rotate on each refresh; the rolling refresh-token rotation is persisted in the OS keychain.
+- OAuth-authenticated OpenAI requests automatically refresh expired tokens and recover from a single `401` response with one token-refresh retry before reporting failure.
+
 ### Provider authentication defaults
 
 - OpenRouter OAuth sign-in (`auth_start_oauth` with `provider: "openrouter"`) defaults to the `openrouter/free` model.
+- Kilo AI Gateway OAuth sign-in (`auth_start_oauth` with `provider: "kilo"`, alias `"kilocode"`) defaults to `baseUrl: "https://ai-gateway.kilo.ai/api/v1"` and model `"kilo-auto/free"`; it uses the browser device-authorization code-polling flow and requires zero client secret.
+- OpenAI Sign in with ChatGPT (`auth_start_oauth` with `provider: "openai"`, alias `"chatgpt"`) defaults to `baseUrl: "https://api.openai.com/v1"` and model `"gpt-5.4-mini"`; it uses OAuth 2.0 + PKCE with dynamic local-app registration and zero hardcoded client secret.
 - Google Gemini uses an API key directly via Google AI Studio; Google browser OAuth is not offered.
-- `auth_capabilities` returns `openrouterOauthAvailable: true` and `googleOauthAvailable: false`.
+- `auth_capabilities` returns `openrouterOauthAvailable: true`, `kiloOauthAvailable: true`, `openaiOauthAvailable: true`, `googleOauthAvailable: false`, and `googleAiStudioUrl: "https://aistudio.google.com/apikey"`.
 
 ## Commands
 
@@ -740,6 +785,8 @@ Example response:
 ```json
 {
   "openrouterOauthAvailable": true,
+  "kiloOauthAvailable": true,
+  "openaiOauthAvailable": true,
   "googleOauthAvailable": false,
   "googleAiStudioUrl": "https://aistudio.google.com/apikey"
 }
@@ -747,9 +794,12 @@ Example response:
 
 - Reports whether browser OAuth sign-in is available for each provider. Read-only; never starts OAuth or reads stored credentials.
 - `openrouterOauthAvailable`: always `true`; OpenRouter browser OAuth sign-in is always configured. OpenRouter OAuth sign-in defaults to the `openrouter/free` model.
+- `kiloOauthAvailable`: always `true`; Kilo AI Gateway browser device-authorization sign-in is always configured and requires zero client secret. See `oauth-device-code` and the Kilo AI Gateway provider in `AI Providers`.
+- `openaiOauthAvailable`: always `true`; OpenAI Sign in with ChatGPT (SIWC) OAuth 2.0 + PKCE sign-in with dynamic local-app registration is always configured and requires zero hardcoded client secret. See the OpenAI provider in `AI Providers`.
 - `googleOauthAvailable`: always `false`; Google Gemini uses an API key directly via Google AI Studio instead of browser OAuth.
 - `googleAiStudioUrl`: URL to the Google AI Studio API key page (`"https://aistudio.google.com/apikey"`) for manual API key setup.
 - `prism-local` requires no OAuth sign-in or API key; see `AI Providers`.
+- Additive fields: `kiloOauthAvailable` and `openaiOauthAvailable` are backward-compatible additions; existing fields are unchanged and frontends that ignore unknown fields remain compatible.
 - Errors: none in normal operation.
 
 ### auth_start_oauth
@@ -764,7 +814,10 @@ Example response:
 }
 ```
 
-- `provider`: `"openrouter" | "google"`. OpenRouter browser OAuth sign-in is always available and defaults to the `openrouter/free` model. Google Gemini uses an API key directly via Google AI Studio (`auth_capabilities.googleAiStudioUrl`); `googleOauthAvailable` is `false`.
+- `provider`: `"openrouter" | "kilo" | "openai"`. Provider IDs are trimmed and matched case-insensitively; backward-compatible aliases normalize `"kilocode"` -> `"kilo"` and `"chatgpt"` -> `"openai"`. Google Gemini uses an API key directly via Google AI Studio (`auth_capabilities.googleAiStudioUrl`); `googleOauthAvailable` is `false` and `"google"` is rejected with `INVALID_PROVIDER: …`.
+  - `"openrouter"`: system-browser OAuth 2.0 Authorization Code + PKCE flow; defaults to the `openrouter/free` model.
+  - `"kilo"`: browser device-authorization flow with code polling and zero client secret required; defaults to `baseUrl: "https://ai-gateway.kilo.ai/api/v1"` and model `"kilo-auto/free"`. Emits the global `oauth-device-code` event when the flow begins so the UI can display the verification code while polling for approval.
+  - `"openai"`: OpenAI Sign in with ChatGPT (SIWC) OAuth 2.0 + PKCE with dynamic local-app registration and zero hardcoded client secret; defaults to `baseUrl: "https://api.openai.com/v1"` and model `"gpt-5.4-mini"`. Requests the `chatgpt.tokens.use.direct` scope for eligible ChatGPT Plus, Pro, Go, and Business plans; refresh tokens use rolling rotation persisted in the OS keychain.
 - Response:
 
 ```json
@@ -777,11 +830,11 @@ Example response:
 }
 ```
 
-- Starts the system-browser OAuth 2.0 Authorization Code + PKCE flow. Neither the client secret nor raw tokens are exposed to the frontend. Resolves after the browser callback completes and the token is stored in the OS keychain.
+- Starts the provider's system-browser sign-in flow. Neither the client secret nor raw tokens are exposed to the frontend. Resolves after browser approval completes (callback for OpenRouter/OpenAI, device-code polling for Kilo) and the token is stored in the OS keychain.
 - `authMode`: always `"oauth"`.
-- `provider`: echoes the requested provider.
+- `provider`: echoes the normalized canonical provider ID (`"openrouter"`, `"kilo"`, or `"openai"`), including when the request used an alias.
 - `accountLabel`: human-readable account label from the provider profile (for example email or account name).
-- `credentialRef`: opaque keychain reference usable by `provider_test_connection`, `provider_list_models`, and model execution. It is never a raw access or refresh token.
+- `credentialRef`: opaque keychain reference in the form `oauth:<provider>:<uuid>` (for example `"oauth:kilo:..."` or `"oauth:openai:..."`), usable by `provider_test_connection`, `provider_list_models`, and model execution. It is never a raw access or refresh token.
 - `expiresAt`: Unix epoch milliseconds when the access token expires, or `null` when the provider does not issue an expiry.
 - Errors: `INVALID_PROVIDER: …`, `OAUTH_CANCELLED: …`, `OAUTH_TIMEOUT: …`, `OAUTH_FAILED: …`, `KEYCHAIN_ERROR: …`
 
@@ -828,12 +881,14 @@ Example response:
 }
 ```
 
-- `provider`: required non-empty provider ID (for example `openrouter`, `google`, `ollama`, `lmstudio`, `prism-local`, or an OpenAI-compatible provider ID).
+- `provider`: required non-empty provider ID (for example `openrouter`, `kilo`, `openai`, `google`, `ollama`, `lmstudio`, `prism-local`, or an OpenAI-compatible provider ID).
 - `baseUrl`: optional override endpoint URL; `null` uses the provider default or the detected local provider URL. For `prism-local`, `null` or the sentinel `"local://prism-qwen"` resolves to the managed `llama-server` loopback endpoint via `local_llm::ensure_started_for_tier`.
 - `apiKey`: optional raw API key for an in-flight test; never persisted by this command. May be `null` when `credentialRef` or keyless/local auth is used.
 - `credentialRef`: optional keychain reference from `auth_start_oauth` or saved provider settings.
 - `model`: optional model ID to probe; `null` tests credentials/endpoint and reports the detected model when available. For `prism-local`, may be a Qwen 3.5 tier ID (`"qwen3.5-4b" | "qwen3.5-9b" | "qwen3.5-35b-a3b"`) or a GGUF model ID.
 - `authMode`: optional `"apiKey" | "oauth" | "none"`; `null` infers from the supplied credential fields.
+- `kilo` defaults to `baseUrl: "https://ai-gateway.kilo.ai/api/v1"` and model `"kilo-auto/free"`; it supports both `"oauth"` (Kilo AI Gateway device-authorization `credentialRef`) and `"apiKey"` with `kilo_pat_...` or `kilo_bot_...` keys.
+- `openai` defaults to `baseUrl: "https://api.openai.com/v1"` and supports both `"oauth"` (Sign in with ChatGPT `credentialRef`) and `"apiKey"`. OAuth requests refresh expired tokens automatically and recover from a single `401` response with one token-refresh retry.
 - At least one of `apiKey`, `credentialRef`, or a keyless/local provider (`ollama`, `lmstudio`, `prism-local`) is required.
 - When `provider` is `prism-local`, the command transparently auto-starts or reuses the managed `llama-server` loopback endpoint (via `local_llm::ensure_started_for_tier`) with zero cloud privacy prompts.
 - Response:
@@ -889,6 +944,8 @@ Example response:
 - `models[].label`: display label; falls back to `id`.
 - `models[].supportsVision`: `true` when the provider/model metadata advertises image input.
 - `models[].supportsTools`: `true` when the provider/model metadata advertises tool calling.
+- When `provider` is `kilo`, the command defaults to `baseUrl: "https://ai-gateway.kilo.ai/api/v1"`, supports both `"oauth"` and `"apiKey"` (`kilo_pat_...` / `kilo_bot_...` keys), and pins `kilo-auto/free` as the first returned model (`models[0].id`).
+- When `provider` is `openai`, the command defaults to `baseUrl: "https://api.openai.com/v1"` and supports both `"oauth"` (Sign in with ChatGPT) and `"apiKey"`. OAuth requests refresh expired tokens automatically and recover from a single `401` response with one token-refresh retry.
 - When `provider` is `prism-local`, the command resolves transparently through the managed local Qwen 3.5 endpoint via `local_llm::ensure_started_for_tier` (accepting `baseUrl: null` or `"local://prism-qwen"` with no cloud credentials), returns the available Qwen 3.5 tier/GGUF model IDs, and shows zero cloud privacy prompts.
 - Errors: `INVALID_INPUT: …`, `MISSING_CREDENTIAL: …`, `UNSUPPORTED_PROVIDER: …`, `PROVIDER_ERROR: …`, `KEYCHAIN_ERROR: …`; for `prism-local`, local server start errors such as `MODEL_MISSING: …`, `MODEL_INVALID: …`, `PORT_UNAVAILABLE: …`, and `START_FAILED: …`
 
