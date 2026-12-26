@@ -350,19 +350,31 @@ test.describe('Wave 2 notebook UX', () => {
     await expect.poll(() => savedSourceIds(page)).toEqual(['s1', 's4']);
   });
 
-  test('multiple study tools generate concurrently with tier/worker badges and generous error spacing', async ({ page }) => {
+  test('multiple study tools generate concurrently inside Saved materials with shimmer rows, tier/worker badges and generous error spacing', async ({ page }) => {
     test.setTimeout(120000);
     await openNotebook(page, '?slowTools');
+    // No standalone Background tasks card above the Tools pane.
+    await expect(page.locator('.study-task-status')).toHaveCount(0);
+    await expect(page.getByText('Background tasks', { exact: true })).toHaveCount(0);
+    const materialList = page.locator('.study-material-list');
+    const taskRows = materialList.locator('.study-task-item');
+
     await page.getByRole('button', { name: 'Flashcards', exact: true }).click();
     await page.getByRole('button', { name: 'Generate', exact: true }).click();
-    await expect(page.locator('.study-task-item')).toHaveCount(1);
+    await expect(taskRows).toHaveCount(1);
+    await expect(taskRows.first()).toHaveAttribute('data-shimmer', 'true');
+    await expect(taskRows.first()).toContainText('Generating Flashcards');
     // Generation lock removed: another tool stays clickable while one runs.
     const quizTool = page.getByRole('button', { name: 'Quiz', exact: true });
     await expect(quizTool).toBeEnabled();
     await quizTool.click();
     await page.getByRole('button', { name: 'Generate', exact: true }).click();
-    await expect(page.locator('.study-task-item')).toHaveCount(2);
+    await expect(taskRows).toHaveCount(2);
     expect(await page.evaluate(() => (window as any).fixtureCalls.filter((call: any) => call.command === 'study_generate').length)).toBe(2);
+
+    const heading = page.locator('.study-list-heading');
+    await expect(heading).toContainText('Saved materials');
+    await expect(heading.locator('.study-task-workers')).toHaveCount(1);
 
     const ids = await page.evaluate(() =>
       (window as any).fixtureCalls
@@ -380,27 +392,38 @@ test.describe('Wave 2 notebook UX', () => {
         state: 'queued', tier: 'heavy', activeWorkers: 2, maxWorkers: 4,
       });
     }, ids);
-    await expect(page.locator('.study-task-workers')).toHaveText('2 / 4 workers');
-    await expect(page.locator('.study-task-item').first()).toContainText('Generating · Quick');
-    await expect(page.locator('.study-task-item').nth(1)).toContainText('Queued · Heavy');
+    await expect(heading.locator('.study-task-workers')).toHaveText('2 / 4 workers');
+    await expect(taskRows.first()).toContainText('Generating · Quick');
+    await expect(taskRows.nth(1)).toContainText('Queued · Heavy');
+    await expect(taskRows.first()).toHaveAttribute('data-shimmer', 'true');
     await page.evaluate((second) => {
       (window as any).fixtureEmit('study-task-progress', {
         vaultPath: '/vault', requestId: second, collectionId: 'c1', jobId: 'job-b', progress: 0.4,
         state: 'running', tier: 'heavy', activeWorkers: 2, maxWorkers: 4,
       });
     }, ids[1]);
-    await expect(page.locator('.study-task-item').nth(1)).toContainText('Generating · Heavy');
-    await expect(page.locator('.study-task-item[data-status="done"]')).toHaveCount(2, { timeout: 10000 });
-    await expect(page.locator('.study-task-item[data-status="done"]').first()).toContainText('Done · Quick');
-    await expect(page.locator('.study-task-item[data-status="done"]').nth(1)).toContainText('Done · Heavy');
+    await expect(taskRows.nth(1)).toContainText('Generating · Heavy');
+
+    // Completion swaps the shimmer rows for real saved materials with zero
+    // duplicate rows (no lingering done task row beside the saved artifact).
+    await expect(taskRows).toHaveCount(0, { timeout: 10000 });
+    await expect(page.locator('.study-task-item[data-status="done"]')).toHaveCount(0);
+    const savedRows = materialList.locator('.study-material-row:not(.study-task-item)');
+    await expect(savedRows).toHaveCount(8);
+    await expect(page.locator('.study-material-row[data-just-created="true"]')).toHaveCount(2);
 
     // Failed task inline error and ToastCenter error notice spacing.
     await page.goto(`${STUDY}?failure`);
     await page.getByRole('button', { name: 'Open notebook', exact: true }).click();
     await page.getByRole('button', { name: 'Quiz', exact: true }).click();
     await page.getByRole('button', { name: 'Generate', exact: true }).click();
-    const taskError = page.locator('.study-task-error');
+    const failedRow = page.locator('.study-material-list .study-task-item[data-status="failed"]');
+    await expect(failedRow).toBeVisible({ timeout: 5000 });
+    await expect(failedRow.getByRole('button', { name: 'Retry', exact: true })).toBeVisible();
+    await expect(failedRow.getByRole('button', { name: 'Dismiss Quiz status', exact: true })).toBeVisible();
+    const taskError = failedRow.locator('.study-task-error');
     await expect(taskError).toBeVisible({ timeout: 5000 });
+    await expect(taskError).toHaveAttribute('role', 'alert');
     await expect(taskError).toContainText('Generation failed');
     const errorSpacing = await taskError.evaluate((el) => {
       const style = getComputedStyle(el);

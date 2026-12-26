@@ -13,27 +13,44 @@ function truncateForPrompt(content: string): string {
 /** Correlates a model call with the conversation activity that can cancel it. */
 export type ModelProgress = { requestId: string; vaultPath: string; sessionId: string };
 
-async function executeModel(request: { providerId?:string; task: string; messages: Array<{ role: string; content: string }>; requestId?:string; vaultPath?:string; sessionId?:string }): Promise<string> {
-  try {
-    const result = await invoke<unknown>('execute_model', { request });
-    // Native tool-call responses can arrive as structured objects; preserve
-    // them as a JSON envelope that the agent runner understands.
-    if (result && typeof result === 'object') {
-      const record = result as { content?: unknown; toolCalls?: unknown; tool_calls?: unknown };
-      if (record.toolCalls !== undefined || record.tool_calls !== undefined) {
-        return JSON.stringify({
-          content: typeof record.content === 'string' ? stripReasoningTags(record.content) : '',
-          toolCalls: record.toolCalls ?? record.tool_calls,
-        });
-      }
-      return completionText(result);
+type ExecuteModelRequest = {
+  providerId?: string;
+  task: string;
+  messages: Array<{ role: string; content: string }>;
+  requestId?: string;
+  vaultPath?: string;
+  sessionId?: string;
+  /** Optional native function/tool schemas for OpenAI-compatible providers. */
+  tools?: unknown;
+};
+
+function modelResultText(value: unknown): string {
+  // Native tool-call responses can arrive as structured objects; preserve
+  // them as a JSON envelope that the agent runner understands.
+  if (value && typeof value === 'object') {
+    const record = value as { content?: unknown; toolCalls?: unknown; tool_calls?: unknown };
+    if (record.toolCalls !== undefined || record.tool_calls !== undefined) {
+      return JSON.stringify({
+        content: typeof record.content === 'string' ? stripReasoningTags(record.content) : '',
+        toolCalls: record.toolCalls ?? record.tool_calls,
+      });
     }
-    return stripReasoningTags(String(result ?? ''));
+    return completionText(value);
+  }
+  return stripReasoningTags(String(value ?? ''));
+}
+
+async function executeModel(request: ExecuteModelRequest): Promise<string> {
+  const { tools, ...base } = request;
+  // Forward `tools` only when a caller actually supplies schemas.
+  const payload = tools !== undefined ? { ...base, tools } : base;
+  try {
+    const result = await invoke<unknown>('execute_model', { request: payload });
+    return modelResultText(result);
   } catch (error) {
     if (String(error).includes('SERVICE_UNAVAILABLE:') && await requestServiceRecovery(request.task)) {
-      const retried = await invoke<unknown>('execute_model', { request });
-      if (retried && typeof retried === 'object') return completionText(retried);
-      return stripReasoningTags(String(retried ?? ''));
+      const retried = await invoke<unknown>('execute_model', { request: payload });
+      return modelResultText(retried);
     }
     throw error;
   }
@@ -44,8 +61,15 @@ export async function sendChatMessage(
   task = 'CHAT',
   providerId?:string,
   progress?: ModelProgress,
+  tools?: unknown,
 ): Promise<string> {
-  const result = await executeModel({ task, messages, providerId, ...progress });
+  const result = await executeModel({
+    task,
+    messages,
+    providerId,
+    ...progress,
+    ...(tools !== undefined ? { tools } : {}),
+  });
   return stripReasoningTags(result).trim();
 }
 

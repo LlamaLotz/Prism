@@ -140,8 +140,60 @@ test('podcast generation can be cancelled and returns to an idle studio', async 
   await expect(page.locator('.study-podcast-player audio')).toHaveCount(0);
 });
 
-test('podcast studio surfaces the download-needed TTS state', async ({ page }) => {
+test('podcast studio unlocks controls in the download-needed TTS state and synthesizes on demand', async ({ page }) => {
   await openPodcast(page, 'podcastStudio&ttsMissing');
   await expect(page.getByText('Download needed on first run', { exact: true })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Generate Podcast Audio' })).toBeDisabled();
+
+  // Controls stay usable while the model auto-downloads on first use.
+  const hostVoice = page.getByLabel('Voice for Host', { exact: true });
+  const guestVoice = page.getByLabel('Voice for Guest', { exact: true });
+  await expect(hostVoice).toBeEnabled();
+  await expect(guestVoice).toBeEnabled();
+  await expect(hostVoice).toHaveValue('narrator-us');
+  await expect(guestVoice).toHaveValue('guest-uk');
+  await expect(page.getByRole('button', { name: 'Preview voice for Host' })).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Preview voice for Guest' })).toBeEnabled();
+
+  const generate = page.getByRole('button', { name: 'Generate Podcast Audio' });
+  await expect(generate).toBeEnabled();
+  await generate.click();
+  await expect.poll(() => page.evaluate(() =>
+    (window as any).fixtureCalls.filter((call: any) => call.command === 'study_generate_podcast_audio').length,
+  )).toBe(1);
+  const request = await page.evaluate(() =>
+    (window as any).fixtureCalls.filter((call: any) => call.command === 'study_generate_podcast_audio').at(-1)?.args.request,
+  );
+  expect(request.artifactId).toBe('podcast');
+  expect(request.speakers).toEqual([
+    { speakerId: 'Host', voiceId: 'narrator-us' },
+    { speakerId: 'Guest', voiceId: 'guest-uk' },
+  ]);
+  await expect(page.getByText(/Podcast audio ready/).first()).toBeVisible({ timeout: 10000 });
+});
+
+test('podcast studio shows on-demand voice download progress and refreshes status when ready', async ({ page }) => {
+  await openPodcast(page, 'podcastStudio');
+  await expect(page.getByText('Ready · Chatterbox-Nano 110M (Local)', { exact: true })).toBeVisible();
+  const before = await page.evaluate(() =>
+    (window as any).fixtureCalls.filter((call: any) => call.command === 'get_podcast_tts_status').length,
+  );
+  await page.evaluate(() => {
+    (window as any).fixtureEmit('podcast-tts-progress', {
+      state: 'downloading', downloadedBytes: 45, totalBytes: 100, fileIndex: 1, totalFiles: 3,
+      message: 'Downloading voice model',
+    });
+  });
+  await expect(page.locator('.study-tts-badge')).toHaveText('Downloading voice model… 45%');
+  const progress = page.getByRole('progressbar', { name: 'Voice model download progress' });
+  await expect(progress).toBeVisible();
+  await expect(progress).toHaveAttribute('aria-valuenow', '45');
+  await expect(page.getByRole('button', { name: 'Generate Podcast Audio' })).toBeEnabled();
+
+  await page.evaluate(() => {
+    (window as any).fixtureEmit('podcast-tts-progress', { state: 'ready' });
+  });
+  await expect.poll(() => page.evaluate(() =>
+    (window as any).fixtureCalls.filter((call: any) => call.command === 'get_podcast_tts_status').length,
+  )).toBeGreaterThan(before);
+  await expect(page.locator('.study-tts-badge')).toHaveText('Ready · Chatterbox-Nano 110M (Local)');
 });

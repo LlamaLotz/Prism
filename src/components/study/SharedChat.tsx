@@ -55,6 +55,24 @@ export function SharedChat({vaultPath,collectionId=null,onOpenSettings,onConfigC
  // has both an endpoint and a model. Nothing is filled in automatically.
  const configuredDefault=!!(config.baseUrl?.trim()&&config.model?.trim());
  const unconfigured=!provider&&!configuredDefault;
+ // A first-run onboarding session stays open after OAuth sign-in so the user
+ // can pick a free model or disconnect. Returning OAuth users (mounted while
+ // already configured) never get trapped in onboarding.
+ const sawUnconfiguredRef=useRef(unconfigured);
+ const latchedCredentialRef=useRef<string|null>(null);
+ const [oauthOnboardingLatch,setOauthOnboardingLatch]=useState(false);
+ if(unconfigured){
+  sawUnconfiguredRef.current=true;
+  latchedCredentialRef.current=null;
+  if(oauthOnboardingLatch)setOauthOnboardingLatch(false);
+ }else if(
+  sawUnconfiguredRef.current&&
+  config.credentialRef?.startsWith('oauth:')&&
+  latchedCredentialRef.current!==config.credentialRef
+ ){
+  latchedCredentialRef.current=config.credentialRef;
+  if(!oauthOnboardingLatch)setOauthOnboardingLatch(true);
+ }
  const autoApprove=!!(id&&shared.autoApprove[id]);
  // Choosing a model persists it for this conversation only: the conversation is
  // materialised on demand (like Approve for me), and a failed save propagates to
@@ -101,7 +119,7 @@ export function SharedChat({vaultPath,collectionId=null,onOpenSettings,onConfigC
  const linked=collections.find(c=>c.id===detail?.collectionId);
  const researchMode=researchDepth!==null;
  const running=!!(id&&shared.running[id]);
- const showFirstRunOnboarding=unconfigured||(!researchMode&&!id&&!!config.credentialRef&&config.credentialRef.startsWith('oauth:'));
+ const showFirstRunOnboarding=unconfigured||oauthOnboardingLatch;
  const emptyConversation=!detail?.messages.length&&!researchRun&&!running;
  const showOnboarding=showFirstRunOnboarding&&!researchMode;
  const onboardingInEmpty=showOnboarding&&emptyConversation;
@@ -181,6 +199,7 @@ export function SharedChat({vaultPath,collectionId=null,onOpenSettings,onConfigC
   {onboardingInEmpty ? (
    <div className="study-chat__onboarding study-chat__onboarding--full">
     <ProviderOnboarding variant="first-run" config={config} onChange={onConfigChange} onOpenSettings={onOpenSettings} />
+    {oauthOnboardingLatch&&!unconfigured&&<PrismButton type="button" className="study-chat__start-chatting" onClick={()=>setOauthOnboardingLatch(false)}>Start chatting</PrismButton>}
    </div>
   ) : (
   <MessageScrollerProvider key={id??'draft'} autoScroll defaultScrollPosition="last-anchor" scrollPreviousItemPeek={64}>
@@ -244,7 +263,10 @@ export function SharedChat({vaultPath,collectionId=null,onOpenSettings,onConfigC
    {trace.active&&<PrismButton type="button" className="study-trace-button study-chat__view-graph" aria-label="View retrieval trace in graph" title="View retrieval trace in graph" onClick={()=>{if(onViewTraceInGraph)onViewTraceInGraph();else trace.viewInGraph();}}>View in graph</PrismButton>}
   </div>}
   {!hideComposerForOnboarding&&id&&shared.errors[id]&&<div className="study-chat__error-row"><PrismButton type="button" className="study-chat__retry" onClick={retryLastResponse}>Retry response</PrismButton></div>}
-  {showOnboarding&&!onboardingInEmpty&&<div className="study-chat__onboarding study-chat__onboarding--docked"><ProviderOnboarding variant="first-run" config={config} onChange={onConfigChange} onOpenSettings={onOpenSettings} /></div>}
+  {!emptyConversation&&unconfigured&&!researchMode&&<div className="study-chat__config-callout" role="alert">
+   <span>No AI model is configured yet.</span>
+   {onOpenSettings&&<PrismButton type="button" onClick={onOpenSettings}>AI settings</PrismButton>}
+  </div>}
   {agent&&id&&<AgentReview key={vaultPath} onVaultChanged={onVaultChanged} onMessage={async text=>{const row=await knowledge.appendChat(id,'assistant',text,JSON.stringify({agent:true}));await sharedStudy.refreshMessage(vaultPath,id,row);}}/>}
   {!hideComposerForOnboarding&&<PromptBar value={input} onChange={setInput} onSend={send} running={running} onStop={()=>id?sharedStudy.cancel(vaultPath,id):Promise.resolve()} model={conversationModel} disabled={!researchMode&&(unavailable||unconfigured)} placeholder={researchDepth==='deep'?'Deep research a topic…':researchDepth==='discover'?'Research a topic…':undefined} extra={<>
    {agent&&<>
@@ -258,7 +280,6 @@ export function SharedChat({vaultPath,collectionId=null,onOpenSettings,onConfigC
    <div className="ai-search-control" ref={searchMenuRoot}><PrismButton type="button" title="Let the AI search the web" aria-label="Web search" aria-pressed={webEnabled} onClick={()=>setWebEnabled(value=>!value)} icon={<Search size={14} aria-hidden="true" filled={webEnabled}/>}/><span ref={searchMenuTrigger}><PrismButton type="button" className="ai-search-caret" aria-label="Search options" aria-haspopup="menu" aria-expanded={searchMenu} aria-controls={searchMenu?'ai-search-menu':undefined} onClick={()=>setSearchMenu(value=>!value)} icon={<ChevronDown size={13} aria-hidden="true"/>}/></span>{searchMenu&&<div id="ai-search-menu" ref={searchMenuBody} className="ai-search-menu" role="menu" aria-label="Search options"><PrismButton type="button" role="menuitemcheckbox" aria-checked={webEnabled} tabIndex={-1} onClick={()=>chooseSearchOption(()=>setWebEnabled(value=>!value))}>Web search<span className="ai-search-menu__state">{webEnabled?'On':'Off'}</span></PrismButton><PrismButton type="button" role="menuitemcheckbox" aria-checked={researchDepth==='discover'} tabIndex={-1} onClick={()=>chooseSearchOption(()=>setResearchDepth(depth=>depth==='discover'?null:'discover'))}>Discover sources<span className="ai-search-menu__state">{researchDepth==='discover'?'On':'Off'}</span></PrismButton><PrismButton type="button" role="menuitemcheckbox" aria-checked={researchDepth==='deep'} tabIndex={-1} onClick={()=>chooseSearchOption(()=>setResearchDepth(depth=>depth==='deep'?null:'deep'))}>Deep Research<span className="ai-search-menu__state">{researchDepth==='deep'?'On':'Off'}</span></PrismButton></div>}</div>
   </>} onContext={onSources} context={linked?`${linked.sourceIds.length} sources`:collectionId&&!detail?`${collections.find(c=>c.id===collectionId)?.sourceIds.length??0} sources`:undefined}/>}
   {!hideComposerForOnboarding&&unavailable&&!researchMode&&<p role="alert">This model was removed. Choose another.</p>}
-  {!showOnboarding&&unconfigured&&!researchMode&&<div role="alert">No AI model is configured yet.{onOpenSettings&&<PrismButton type="button" onClick={onOpenSettings}>AI settings</PrismButton>}</div>}
   {!hideComposerForOnboarding&&id&&shared.paused[id]&&<PrismButton disabled={shared.running[id]} onClick={()=>void sharedStudy.sendAgent(vaultPath,id,'Continue the paused task',config,provider,true,{webEnabled,readOnly:!agent})}>Continue agent</PrismButton>}
  </section>;
 }

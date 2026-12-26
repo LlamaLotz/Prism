@@ -107,9 +107,91 @@ function toolCallsFromValue(value: unknown): ToolCall[] {
   return calls;
 }
 
+interface JsonRange {
+  start: number;
+  end: number;
+  value: string;
+}
+
+/**
+ * Walks candidate JSON and repairs the two mistakes models make most often in
+ * tool envelopes without corrupting intentional escapes:
+ * - raw control characters inside JSON string literals (literal newlines in
+ *   Markdown note content) become escaped `\n`, `\r`, `\t`;
+ * - trailing commas outside string literals before `}` or `]` are removed.
+ */
+export function repairToolJson(candidate: string): string {
+  const source = String(candidate ?? '');
+  let normalized = '';
+  let inString = false;
+  let escaped = false;
+  for (let index = 0; index < source.length; index++) {
+    const char = source[index];
+    if (inString) {
+      if (escaped) {
+        normalized += char;
+        escaped = false;
+        continue;
+      }
+      if (char === '\\') {
+        normalized += char;
+        escaped = true;
+        continue;
+      }
+      if (char === '"') {
+        normalized += char;
+        inString = false;
+        continue;
+      }
+      if (char === '\n') {
+        normalized += '\\n';
+        continue;
+      }
+      if (char === '\r') {
+        normalized += '\\r';
+        continue;
+      }
+      if (char === '\t') {
+        normalized += '\\t';
+        continue;
+      }
+      normalized += char;
+      continue;
+    }
+    if (char === '"') inString = true;
+    normalized += char;
+  }
+
+  let output = '';
+  inString = false;
+  escaped = false;
+  for (let index = 0; index < normalized.length; index++) {
+    const char = normalized[index];
+    if (inString) {
+      output += char;
+      if (escaped) escaped = false;
+      else if (char === '\\') escaped = true;
+      else if (char === '"') inString = false;
+      continue;
+    }
+    if (char === '"') {
+      inString = true;
+      output += char;
+      continue;
+    }
+    if (char === ',') {
+      let lookahead = index + 1;
+      while (lookahead < normalized.length && /\s/.test(normalized[lookahead])) lookahead++;
+      if (normalized[lookahead] === '}' || normalized[lookahead] === ']') continue;
+    }
+    output += char;
+  }
+  return output;
+}
+
 /** Finds balanced top-level JSON objects/arrays in arbitrary prose. */
-function scanJsonValues(text: string): string[] {
-  const found: string[] = [];
+function scanJsonValueRanges(text: string): JsonRange[] {
+  const found: JsonRange[] = [];
   let index = 0;
   while (index < text.length) {
     const char = text[index];
@@ -148,17 +230,129 @@ function scanJsonValues(text: string): string[] {
       index++;
       continue;
     }
-    found.push(text.slice(index, end + 1));
+    found.push({ start: index, end: end + 1, value: text.slice(index, end + 1) });
     index = end + 1;
   }
   return found;
 }
 
+interface FenceRange {
+  start: number;
+  end: number;
+  content: string;
+}
+
+/**
+ * Finds fenced blocks whose closing ``` is outside JSON string literals.
+ * `create_note` Markdown often contains its own ``` fences inside `"content"`,
+ * and a non-greedy fence regex would truncate the JSON envelope there.
+ */
+function findFencedRanges(input: string): FenceRange[] {
+  const fences: FenceRange[] = [];
+  let index = 0;
+  while (index < input.length) {
+    const open = input.indexOf('```', index);
+    if (open < 0) break;
+    const rest = input.slice(open + 3);
+    const langMatch = rest.match(/^[ \t]*([A-Za-z0-9_+-]*)[ \t]*(?:\r?\n)?/);
+    const lang = (langMatch?.[1] ?? '').toLowerCase();
+    const jsonLike = lang === '' || lang === 'json' || lang === 'jsonc';
+    const contentStart = open + 3 + (langMatch?.[0]?.length ?? 0);
+    let close = -1;
+    if (jsonLike) {
+      let inString = false;
+      let escaped = false;
+      for (let cursor = contentStart; cursor <= input.length - 3; cursor++) {
+        const char = input[cursor];
+        if (inString) {
+          if (escaped) escaped = false;
+          else if (char === '\\') escaped = true;
+          else if (char === '"') inString = false;
+          continue;
+        }
+        if (char === '"') {
+          inString = true;
+          continue;
+        }
+        if (char === '`' && input[cursor + 1] === '`' && input[cursor + 2] === '`') {
+          close = cursor;
+          break;
+        }
+      }
+    } else {
+      close = input.indexOf('```', contentStart);
+    }
+    if (close < 0) {
+      if (jsonLike) fences.push({ start: open, end: input.length, content: input.slice(contentStart) });
+      break;
+    }
+    fences.push({ start: open, end: close + 3, content: input.slice(contentStart, close) });
+    index = close + 3;
+  }
+  return fences;
+}
+
+function parseToolCandidate(candidate: string): ToolCall[] {
+  const trimmed = candidate.trim();
+  if (!trimmed) return [];
+  const attempts = [trimmed];
+  const repaired = repairToolJson(trimmed);
+  if (repaired !== trimmed) attempts.push(repaired);
+  for (const attempt of attempts) {
+    try {
+      const calls = toolCallsFromValue(JSON.parse(attempt));
+      if (calls.length) return calls;
+    } catch {
+      /* Try the repaired candidate next. */
+    }
+  }
+  return [];
+}
+
+function parseNdjsonBlock(block: string): ToolCall[] {
+  const lines = block.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  if (lines.length <= 1) return [];
+  const calls: ToolCall[] = [];
+  for (const line of lines) {
+    const parsed = parseToolCandidate(line);
+    if (!parsed.length) return [];
+    calls.push(...parsed);
+  }
+  return calls;
+}
+
+function blankRanges(text: string, ranges: Array<[number, number]>): string {
+  if (!ranges.length) return text;
+  let output = '';
+  let cursor = 0;
+  for (const [start, end] of ranges.sort((a, b) => a[0] - b[0])) {
+    if (start < cursor) {
+      cursor = Math.max(cursor, end);
+      continue;
+    }
+    output += text.slice(cursor, start);
+    output += ' ';
+    cursor = end;
+  }
+  return output + text.slice(cursor);
+}
+
+function mergeRanges(ranges: Array<[number, number]>): Array<[number, number]> {
+  const sorted = ranges.filter(([start, end]) => end > start).sort((a, b) => a[0] - b[0]);
+  const merged: Array<[number, number]> = [];
+  for (const [start, end] of sorted) {
+    const last = merged.at(-1);
+    if (last && start <= last[1]) last[1] = Math.max(last[1], end);
+    else merged.push([start, end]);
+  }
+  return merged;
+}
+
 /**
  * Robust tool-call extraction:
  * - native tool-call envelopes from the backend (`toolCalls` / `tool_calls`)
- * - whole-message JSON (object or array)
- * - one or multiple fenced ```json blocks
+ * - whole-message JSON (object or array), including raw newlines/trailing commas
+ * - one or multiple fenced ```json blocks, quote-aware for nested ``` content
  * - NDJSON lines
  * - JSON objects embedded in prose or mixed with natural language
  */
@@ -168,68 +362,83 @@ export function extractToolCalls(text: string): ToolCall[] {
   const calls: ToolCall[] = [];
 
   // 1. Whole message JSON (preserves duplicates in an intentional array).
-  try {
-    const whole = toolCallsFromValue(JSON.parse(input.trim()));
-    if (whole.length) return whole;
-  } catch {
-    /* Natural language or multiple values. */
-  }
+  const whole = parseToolCandidate(input.trim());
+  if (whole.length) return whole;
 
   // 2. Fenced blocks first: preserve explicit protocol order.
-  const fenced: string[] = [];
-  for (const match of input.matchAll(/```(?:json|jsonc)?\s*([\s\S]*?)```/gi)) fenced.push(match[1].trim());
-  for (const block of fenced) {
-    if (!block) continue;
-    let parsedAny = false;
-    try {
-      calls.push(...toolCallsFromValue(JSON.parse(block)));
-      parsedAny = true;
-    } catch {
-      /* Try NDJSON below. */
-    }
-    if (!parsedAny) {
-      for (const line of block.split(/\r?\n/)) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        try {
-          calls.push(...toolCallsFromValue(JSON.parse(trimmed)));
-        } catch {
-          /* Not JSON. */
-        }
-      }
+  const fences = findFencedRanges(input);
+  const consumed: Array<[number, number]> = [];
+  for (const fence of fences) {
+    let blockCalls = parseToolCandidate(fence.content);
+    if (!blockCalls.length) blockCalls = parseNdjsonBlock(fence.content);
+    if (blockCalls.length) {
+      calls.push(...blockCalls);
+      consumed.push([fence.start, fence.end]);
     }
   }
 
-  // 3. NDJSON from lines outside fenced blocks.
-  const prose = input.replace(/```(?:json|jsonc)?\s*[\s\S]*?```/gi, ' ');
+  // 3. NDJSON lines outside fences.
+  const prose = blankRanges(input, fences.map((fence) => [fence.start, fence.end] as [number, number]));
   const lines = prose.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   if (lines.length > 1) {
     const ndjsonCalls: ToolCall[] = [];
-    let okLines = 0;
+    let allLines = true;
     for (const line of lines) {
-      try {
-        const parsed = JSON.parse(line);
-        okLines++;
-        ndjsonCalls.push(...toolCallsFromValue(parsed));
-      } catch {
-        /* Prose line. */
+      const parsed = parseToolCandidate(line);
+      if (!parsed.length) {
+        allLines = false;
+        break;
       }
+      ndjsonCalls.push(...parsed);
     }
-    if (ndjsonCalls.length && okLines === lines.length) {
+    if (allLines && ndjsonCalls.length) {
       calls.push(...ndjsonCalls);
       return calls;
     }
   }
 
-  // 4. Balanced JSON values embedded in the remaining prose.
-  for (const candidate of scanJsonValues(prose)) {
-    try {
-      calls.push(...toolCallsFromValue(JSON.parse(candidate)));
-    } catch {
-      /* Not valid JSON. */
-    }
+  // 4. Balanced JSON values embedded in the full text (skipping envelopes
+  // already parsed from their fences).
+  for (const candidate of scanJsonValueRanges(input)) {
+    if (consumed.some(([start, end]) => candidate.start >= start && candidate.end <= end)) continue;
+    const parsed = parseToolCandidate(candidate.value);
+    if (parsed.length) calls.push(...parsed);
   }
   return calls;
+}
+
+/** True when a reply looks like it tried to emit a tool envelope but failed. */
+export function looksLikeUnparsedToolAttempt(text: string): boolean {
+  const value = String(text ?? '');
+  return (
+    /"tool"\s*:\s*"[a-z0-9_]+"/i.test(value) ||
+    /"tool(?:Calls|_calls|Call|_call)"\s*:/i.test(value)
+  );
+}
+
+/**
+ * Removes raw tool-call JSON envelopes (fenced or inline) from prose so a
+ * malformed attempt never leaks into a user-visible assistant bubble.
+ */
+export function stripToolJsonBlocks(text: string): string {
+  let output = String(text ?? '');
+  if (!output.trim()) return output;
+  const fenceRanges = findFencedRanges(output)
+    .filter((fence) => looksLikeUnparsedToolAttempt(fence.content))
+    .map((fence) => [fence.start, fence.end] as [number, number]);
+  for (const [start, end] of mergeRanges(fenceRanges).sort((a, b) => b[0] - a[0])) {
+    output = output.slice(0, start) + output.slice(end);
+  }
+  const jsonRanges = scanJsonValueRanges(output)
+    .filter((candidate) => looksLikeUnparsedToolAttempt(candidate.value))
+    .map((candidate) => [candidate.start, candidate.end] as [number, number]);
+  for (const [start, end] of mergeRanges(jsonRanges).sort((a, b) => b[0] - a[0])) {
+    output = output.slice(0, start) + output.slice(end);
+  }
+  // Any remaining unbalanced/truncated raw tool fragment is removed through
+  // its opening envelope to the end of the reply.
+  output = output.replace(/\s*\{\s*"(?:tool|toolCalls|tool_calls|toolCall|tool_call)"\s*:[\s\S]*$/i, '');
+  return output.replace(/\n{3,}/g, '\n\n').replace(/[ \t]+\n/g, '\n').trim();
 }
 
 function canonical(value: unknown): string {
@@ -303,6 +512,22 @@ interface NormalizedCompletion {
 function normalizeCompletion(value: AgentCompletion): NormalizedCompletion {
   if (typeof value === 'string') {
     const text = stripReasoningTags(value);
+    // Native tool-call envelopes can be stringified by the API adapter:
+    // `{"content":"...","toolCalls":[...]}`. Preserve both the prose and calls.
+    const trimmed = text.trim();
+    if (trimmed.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (
+          isRecord(parsed) &&
+          ('toolCalls' in parsed || 'tool_calls' in parsed || 'toolCall' in parsed || 'tool_call' in parsed)
+        ) {
+          return normalizeCompletion(parsed as AgentCompletion);
+        }
+      } catch {
+        /* Plain prose that happens to start with a brace. */
+      }
+    }
     return { text, calls: null };
   }
   if (isRecord(value)) {
@@ -415,16 +640,22 @@ export async function runAgentTurn({
       work.push({ role: 'assistant', content: text });
 
       if (!calls.length) {
-        if (malformed < 2 && /^\s*(?:\{\s*"tool(?:Calls|_calls)?"\s*:|\[\s*\{\s*"tool"\s*:)/.test(text)) {
+        if (malformed < 2 && looksLikeUnparsedToolAttempt(text)) {
           malformed++;
           work.push({
             role: 'user',
             content:
-              'That reply looked like a tool call but could not be parsed. Re-emit it as {"tool":"<name>","input":{...}} with every argument nested under "input". Do not place arguments beside "tool".',
+              'Your reply included a malformed JSON tool call that could not be parsed (ensure all quotes and newlines inside "content" are valid JSON). Re-emit ONLY a valid ```json {"tool":"<name>","input":{...}} ``` block.',
           });
           continue;
         }
-        const final = failedWrite ? `${text}\n\n> The vault change was not applied: ${failedWrite}` : text;
+        const cleaned = stripToolJsonBlocks(text);
+        const base = cleaned.trim()
+          ? cleaned
+          : looksLikeUnparsedToolAttempt(text)
+            ? 'I could not parse that tool call. Please try again.'
+            : text;
+        const final = failedWrite ? `${base}\n\n> The vault change was not applied: ${failedWrite}` : base;
         await post(final);
         return;
       }
