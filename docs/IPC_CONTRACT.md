@@ -850,8 +850,8 @@ Example response:
 ### study_save_as_note
 
 - Status: draft
-- Rust: `async fn study_save_as_note(app: AppHandle, request: StudySaveAsNoteRequest) -> Result<StudySaveAsNoteResponse, String>`
-- Request:
+- Rust: `async fn study_save_as_note(app: AppHandle, vault_path: String, id: String, folder: Option<String>) -> Result<StudySaveAsNoteResponse, String>`
+- Request (flat Tauri arguments):
 
 ```json
 {
