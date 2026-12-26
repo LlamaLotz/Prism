@@ -6,13 +6,19 @@
 //! existing BGE engine is the fallback. The segmenter only proposes starts for
 //! whole blocks. It never splits a block and never writes note text.
 
-use super::{candidate_heading, heading_text, timestamp_heading, SelectedSection, StructureBlock};
+use super::{
+    candidate_heading, gemma::mean_pool_l2_normalized, heading_text, timestamp_heading,
+    SelectedSection, StructureBlock,
+};
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-/// Hard cap on the dynamic-programming input. Larger notes fall back to the
-/// deterministic paragraph/auto split instead of paying quadratic-ish cost.
+/// Upper bound on dynamic-programming units. Larger notes are compressed into
+/// macro-units instead of failing with a hard `LIMIT` error.
 const MAX_UNITS: usize = 400;
+/// Target characters per compressed macro-unit (same scale as the 1,800-char
+/// embedding chunk size).
+const MACRO_UNIT_TARGET_CHARS: usize = 1_800;
 /// Characters per left/right comparison window. Windows include whole blocks.
 const WINDOW_CHARS: usize = 700;
 /// Stop growing a comparison window once it holds this much text. Without a
@@ -30,6 +36,12 @@ const MIN_TITLE_WORDS: usize = 3;
 const BOUNDARY_PENALTY: f32 = 0.30;
 /// Headings are stronger evidence than raw cosine: raise their boundary score.
 const HEADING_BONUS: f32 = 0.15;
+/// Oversized windows/blocks are split into overlapping chunks of at most this
+/// many characters before embedding and L2-normalized mean pooling.
+const WINDOW_CHUNK_CHARS: usize = 1_800;
+const WINDOW_CHUNK_OVERLAP: usize = 200;
+/// Adjacent proposed sections at or above this averaged-topic cosine merge.
+const SECTION_COHERENCE_MERGE_THRESHOLD: f32 = 0.88;
 
 pub(crate) trait Embedder {
     fn name(&self) -> &'static str;
@@ -68,12 +80,6 @@ pub(crate) fn split(
 ) -> Result<SemanticOutcome, String> {
     if blocks.len() < 2 {
         return Err("INVALID_INPUT: not enough content blocks for a semantic split".into());
-    }
-    if blocks.len() > MAX_UNITS {
-        return Err(format!(
-            "LIMIT: {} blocks exceeds the {MAX_UNITS}-block semantic split cap",
-            blocks.len()
-        ));
     }
     let mut failures = Vec::new();
 
@@ -171,13 +177,159 @@ fn leading_title_h1(blocks: &[StructureBlock], title: &str) -> bool {
     !first_key.is_empty() && first_key == title_key
 }
 
-fn window(blocks: &[StructureBlock], boundary: usize, left: bool) -> String {
+/// One DP unit: either a single original block or a compressed macro-unit
+/// spanning a contiguous run of original `StructureBlock` indices.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MacroUnit {
+    /// Inclusive index of the first original block in this unit.
+    pub start: usize,
+    /// Inclusive index of the last original block in this unit.
+    pub end: usize,
+    pub text: String,
+    /// True when the unit starts on a heading-like/timestamp original block.
+    pub heading_start: bool,
+    /// True when the unit's last original block is an explicit Markdown heading
+    /// (cuts immediately after it are suppressed).
+    pub ends_level_heading: bool,
+    /// True when the unit starts on an explicit heading tier (Markdown heading
+    /// or transcript timestamp) that coherence merging must never cross.
+    pub explicit_heading_start: bool,
+}
+
+fn unit_from_block(index: usize, block: &StructureBlock) -> MacroUnit {
+    MacroUnit {
+        start: index,
+        end: index,
+        text: block.text.clone(),
+        heading_start: candidate_heading(block) || timestamp_heading(block),
+        ends_level_heading: block.level.is_some(),
+        explicit_heading_start: block.level.is_some() || timestamp_heading(block),
+    }
+}
+
+fn is_heading_like(block: &StructureBlock) -> bool {
+    candidate_heading(block) || timestamp_heading(block)
+}
+
+fn group_blocks_into_units(blocks: &[StructureBlock], target_chars: usize) -> Vec<MacroUnit> {
+    let target = target_chars.max(1);
+    let mut units = Vec::new();
+    let mut index = 0usize;
+    while index < blocks.len() {
+        let block = &blocks[index];
+        if is_heading_like(block) {
+            units.push(unit_from_block(index, block));
+            index += 1;
+            continue;
+        }
+        let start = index;
+        let mut end = index;
+        let mut chars = block.text.chars().count();
+        index += 1;
+        while index < blocks.len() {
+            let next = &blocks[index];
+            if is_heading_like(next) {
+                break;
+            }
+            let next_chars = next.text.chars().count();
+            if chars > target || chars + 2 + next_chars > target {
+                break;
+            }
+            chars += 2 + next_chars;
+            end = index;
+            index += 1;
+        }
+        let text = blocks[start..=end]
+            .iter()
+            .map(|block| block.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        units.push(MacroUnit {
+            start,
+            end,
+            text,
+            heading_start: false,
+            ends_level_heading: false,
+            explicit_heading_start: false,
+        });
+    }
+    units
+}
+
+fn coalesce_units_to_fit(mut units: Vec<MacroUnit>, max_units: usize) -> Vec<MacroUnit> {
+    let max_units = max_units.max(1);
+    while units.len() > max_units && units.len() > 1 {
+        // Keep unit 0 intact when possible so a leading title H1 stays mapped
+        // to its own original block; merge the shortest adjacent pair among
+        // the remaining units.
+        let first_candidate = if units.len() > 2 { 1 } else { 0 };
+        let mut best = first_candidate;
+        let mut best_len = usize::MAX;
+        for index in first_candidate..units.len() - 1 {
+            let combined = units[index].text.chars().count()
+                + 2
+                + units[index + 1].text.chars().count();
+            if combined < best_len {
+                best_len = combined;
+                best = index;
+            }
+        }
+        let right = units.remove(best + 1);
+        let left = &mut units[best];
+        left.end = right.end;
+        left.text.push_str("\n\n");
+        left.text.push_str(&right.text);
+        left.ends_level_heading = right.ends_level_heading;
+        // `heading_start` / `explicit_heading_start` remain those of the
+        // merged unit's first original block; block-index mapping stays exact.
+    }
+    units
+}
+
+/// Compresses a note with more than `max_units` blocks into macro-units
+/// targeting ~1,800 characters, scaling the target smoothly until the unit
+/// count fits. Heading/timestamp starts remain clean unit boundaries, and each
+/// unit records the exact original block range it covers so DP boundaries map
+/// back without losing or corrupting content.
+pub(crate) fn compress_blocks_into_macro_units(
+    blocks: &[StructureBlock],
+    max_units: usize,
+) -> Vec<MacroUnit> {
+    if blocks.is_empty() {
+        return Vec::new();
+    }
+    let max_units = max_units.max(1);
+    let total_chars: usize = blocks.iter().map(|block| block.text.chars().count().max(1)).sum();
+    let mut target = MACRO_UNIT_TARGET_CHARS;
+    let mut units = group_blocks_into_units(blocks, target);
+    let mut attempts = 0usize;
+    while units.len() > max_units
+        && attempts < 48
+        && target < total_chars.saturating_mul(2).max(MACRO_UNIT_TARGET_CHARS)
+    {
+        let ratio = units.len() as f64 / max_units as f64;
+        let next = ((target as f64) * ratio.max(1.2)).ceil() as usize;
+        let next = next.max(target + 1);
+        if next == target {
+            break;
+        }
+        target = next;
+        units = group_blocks_into_units(blocks, target);
+        attempts += 1;
+    }
+    if units.len() > max_units {
+        units = coalesce_units_to_fit(units, max_units);
+    }
+    units
+}
+
+fn window(units: &[MacroUnit], boundary: usize, left: bool) -> String {
     let mut parts: Vec<&str> = Vec::new();
     let mut chars = 0usize;
     if left {
         let mut j = boundary;
         while j > 0 {
-            let text = &blocks[j - 1].text;
+            let text = &units[j - 1].text;
             let len = text.chars().count();
             if !parts.is_empty() && chars + len > WINDOW_CHARS {
                 break;
@@ -192,8 +344,8 @@ fn window(blocks: &[StructureBlock], boundary: usize, left: bool) -> String {
         parts.reverse();
     } else {
         let mut j = boundary;
-        while j < blocks.len() {
-            let text = &blocks[j].text;
+        while j < units.len() {
+            let text = &units[j].text;
             let len = text.chars().count();
             if !parts.is_empty() && chars + len > WINDOW_CHARS {
                 break;
@@ -207,6 +359,84 @@ fn window(blocks: &[StructureBlock], boundary: usize, left: bool) -> String {
         }
     }
     parts.join("\n\n")
+}
+
+/// Splits an oversized window/block into overlapping chunks of at most
+/// `max_chars` characters.
+fn split_window_chunks(text: &str, max_chars: usize, overlap: usize) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return vec![String::new()];
+    }
+    let max_chars = max_chars.max(1);
+    if chars.len() <= max_chars {
+        return vec![text.to_string()];
+    }
+    let overlap = overlap.min(max_chars.saturating_sub(1));
+    let step = (max_chars - overlap).max(1);
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    while start < chars.len() {
+        let end = (start + max_chars).min(chars.len());
+        chunks.push(chars[start..end].iter().collect());
+        if end >= chars.len() {
+            break;
+        }
+        start += step;
+    }
+    chunks
+}
+
+/// Embeds all items in one batched `embedder.embed(...)` call, chunking any
+/// item over `WINDOW_CHUNK_CHARS` into overlapping sub-chunks and returning
+/// both each item's L2-normalized averaged vector and its chunk vectors.
+fn embed_chunked_batch(
+    embedder: &dyn Embedder,
+    texts: &[String],
+) -> Result<(Vec<Vec<f32>>, Vec<Vec<Vec<f32>>>), String> {
+    if texts.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut all_chunks: Vec<String> = Vec::new();
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(texts.len());
+    for text in texts {
+        let start = all_chunks.len();
+        all_chunks.extend(split_window_chunks(
+            text,
+            WINDOW_CHUNK_CHARS,
+            WINDOW_CHUNK_OVERLAP,
+        ));
+        ranges.push((start, all_chunks.len()));
+    }
+    let vectors = embedder.embed(&all_chunks)?;
+    if vectors.len() != all_chunks.len() {
+        return Err(format!(
+            "embedder returned {} vectors for {} windows",
+            vectors.len(),
+            all_chunks.len()
+        ));
+    }
+    let mut averaged = Vec::with_capacity(texts.len());
+    let mut per_item_chunks = Vec::with_capacity(texts.len());
+    for (start, end) in ranges {
+        let chunk_vectors = vectors[start..end].to_vec();
+        let averaged_vector = mean_pool_l2_normalized(&chunk_vectors)
+            .ok_or_else(|| "embedder returned an empty window vector".to_string())?;
+        averaged.push(averaged_vector);
+        per_item_chunks.push(chunk_vectors);
+    }
+    Ok((averaged, per_item_chunks))
+}
+
+/// Embeds comparison windows in one batched call. Windows (or single long
+/// blocks) over 1,800 characters are split into overlapping 1,800-char chunks
+/// (200-char overlap) and L2-normalized mean-pooled so late text is never
+/// truncated.
+fn embed_window_chunked_average(
+    embedder: &dyn Embedder,
+    windows: &[String],
+) -> Result<Vec<Vec<f32>>, String> {
+    embed_chunked_batch(embedder, windows).map(|(averaged, _)| averaged)
 }
 
 fn truncate_heading(value: &str) -> String {
@@ -437,7 +667,78 @@ fn section_title(
     unique_title(base, used, parent)
 }
 
-/// Pure segmenter: embeds candidate windows and picks the best block
+#[derive(Clone, Debug)]
+struct CoherentSection {
+    start_unit: usize,
+    end_unit: usize,
+    embedding: Option<Vec<f32>>,
+}
+
+fn section_chunk_embedding(
+    unit_chunks: &[Vec<Vec<f32>>],
+    start_unit: usize,
+    end_unit: usize,
+) -> Option<Vec<f32>> {
+    let mut vectors: Vec<Vec<f32>> = Vec::new();
+    for chunks in &unit_chunks[start_unit..=end_unit] {
+        for vector in chunks {
+            vectors.push(vector.clone());
+        }
+    }
+    mean_pool_l2_normalized(&vectors)
+}
+
+/// Merges adjacent micro-sections whose chunk-averaged topic embeddings are at
+/// least 0.88 cosine-similar, while never crossing an explicit heading and
+/// while keeping the merged character size within `maximum_chars`.
+fn merge_coherent_sections(
+    mut sections: Vec<CoherentSection>,
+    char_prefix: &[usize],
+    units: &[MacroUnit],
+    unit_chunks: &[Vec<Vec<f32>>],
+    maximum_chars: usize,
+) -> Vec<CoherentSection> {
+    loop {
+        let mut merged_any = false;
+        let mut index = 0usize;
+        while index + 1 < sections.len() {
+            let right_start = sections[index + 1].start_unit;
+            let crosses_explicit_heading = units
+                .get(right_start)
+                .is_some_and(|unit| unit.explicit_heading_start);
+            let left_start = sections[index].start_unit;
+            let merged_end = sections[index + 1].end_unit;
+            let merged_chars = char_prefix
+                .get(merged_end + 1)
+                .copied()
+                .unwrap_or(0)
+                .saturating_sub(char_prefix.get(left_start).copied().unwrap_or(0));
+            let within_bounds = merged_chars <= maximum_chars;
+            let coherent = match (&sections[index].embedding, &sections[index + 1].embedding) {
+                (Some(left), Some(right)) => {
+                    cosine(left, right) >= SECTION_COHERENCE_MERGE_THRESHOLD
+                }
+                _ => false,
+            };
+            if !crosses_explicit_heading && within_bounds && coherent {
+                let combined = section_chunk_embedding(unit_chunks, left_start, merged_end)
+                    .or_else(|| sections[index].embedding.clone());
+                sections[index].end_unit = merged_end;
+                sections[index].embedding = combined;
+                sections.remove(index + 1);
+                merged_any = true;
+            } else {
+                index += 1;
+            }
+        }
+        if !merged_any {
+            break;
+        }
+    }
+    sections
+}
+
+/// Pure segmenter: embeds candidate windows and picks the best (macro-)unit
 /// partition. Exposed to tests with a fake embedder.
 pub(crate) fn segment_blocks(
     blocks: &[StructureBlock],
@@ -445,34 +746,41 @@ pub(crate) fn segment_blocks(
     target: usize,
     embedder: &dyn Embedder,
 ) -> Result<Vec<SelectedSection>, String> {
-    let n = blocks.len();
-    if n < 2 {
+    let block_count = blocks.len();
+    if block_count < 2 {
         return Err("not enough blocks".into());
     }
-    if n > MAX_UNITS {
-        return Err(format!(
-            "{} blocks exceeds the {MAX_UNITS}-block semantic split cap",
-            n
-        ));
+    let units: Vec<MacroUnit> = if block_count > MAX_UNITS {
+        compress_blocks_into_macro_units(blocks, MAX_UNITS)
+    } else {
+        blocks
+            .iter()
+            .enumerate()
+            .map(|(index, block)| unit_from_block(index, block))
+            .collect()
+    };
+    let unit_count = units.len();
+    if unit_count < 2 {
+        return Err("not enough content blocks after macro-unit compression".into());
     }
     let first_start = if leading_title_h1(blocks, title) {
         1
     } else {
         0
     };
-    if n - first_start < 2 {
+    if unit_count.saturating_sub(first_start) < 2 {
         return Err("not enough content blocks after the note title".into());
     }
 
-    // Candidate boundaries: every block start after the first section start.
-    let boundaries: Vec<usize> = (first_start + 1..n).collect();
+    // Candidate boundaries: every unit start after the first section start.
+    let boundaries: Vec<usize> = (first_start + 1..unit_count).collect();
 
     let mut texts = Vec::with_capacity(boundaries.len() * 2);
     for &boundary in &boundaries {
-        texts.push(window(blocks, boundary, true));
-        texts.push(window(blocks, boundary, false));
+        texts.push(window(&units, boundary, true));
+        texts.push(window(&units, boundary, false));
     }
-    let vectors = embedder.embed(&texts)?;
+    let vectors = embed_window_chunked_average(embedder, &texts)?;
     if vectors.len() != texts.len() {
         return Err(format!(
             "embedder returned {} vectors for {} windows",
@@ -483,12 +791,12 @@ pub(crate) fn segment_blocks(
 
     // Dissimilarity at boundary i compares the text before i with the text at
     // and after i. A bonus lowers the cut cost for genuine heading-like blocks.
-    let mut raw = vec![0f32; n];
+    let mut raw = vec![0f32; unit_count];
     for (index, &boundary) in boundaries.iter().enumerate() {
         // Never cut immediately after a heading: the heading and the content
         // it introduces belong to the same section. Without this an embedding
         // window that straddles the heading can look like a second topic shift.
-        if blocks[boundary - 1].level.is_some() {
+        if units[boundary - 1].ends_level_heading {
             continue;
         }
         let left = &vectors[2 * index];
@@ -497,7 +805,7 @@ pub(crate) fn segment_blocks(
         if !dissimilarity.is_finite() {
             dissimilarity = 0.0;
         }
-        if candidate_heading(&blocks[boundary]) || timestamp_heading(&blocks[boundary]) {
+        if units[boundary].heading_start {
             dissimilarity += HEADING_BONUS;
         }
         raw[boundary] = dissimilarity.clamp(0.0, 2.0);
@@ -505,14 +813,14 @@ pub(crate) fn segment_blocks(
 
     // Smooth across adjacent candidate boundaries to suppress single-block
     // embedding noise.
-    let mut cost = vec![0f32; n];
-    for boundary in first_start + 1..n {
+    let mut cost = vec![0f32; unit_count];
+    for boundary in first_start + 1..unit_count {
         let previous = if boundary > first_start + 1 {
             raw[boundary - 1]
         } else {
             raw[boundary]
         };
-        let next = if boundary + 1 < n {
+        let next = if boundary + 1 < unit_count {
             raw[boundary + 1]
         } else {
             raw[boundary]
@@ -520,27 +828,34 @@ pub(crate) fn segment_blocks(
         cost[boundary] = 0.25 * previous + 0.5 * raw[boundary] + 0.25 * next;
         // Keep the "never cut after a heading" rule hard: smoothing must not
         // re-introduce a cut that would orphan a heading from its content.
-        if blocks[boundary - 1].level.is_some() {
+        if units[boundary - 1].ends_level_heading {
             cost[boundary] = 0.0;
         }
     }
 
     // Prefix sums: cost prefix and character prefix.
-    let mut cost_prefix = vec![0f32; n + 1];
-    let mut char_prefix = vec![0usize; n + 1];
-    for i in 0..n {
+    let mut cost_prefix = vec![0f32; unit_count + 1];
+    let mut char_prefix = vec![0usize; unit_count + 1];
+    for i in 0..unit_count {
         cost_prefix[i + 1] = cost_prefix[i] + cost[i];
-        char_prefix[i + 1] = char_prefix[i] + blocks[i].text.chars().count().max(1);
+        char_prefix[i + 1] = char_prefix[i] + units[i].text.chars().count().max(1);
     }
-    let total_chars = char_prefix[n] - char_prefix[first_start];
+    let total_chars = char_prefix[unit_count] - char_prefix[first_start];
+    let max_unit_chars = units
+        .iter()
+        .map(|unit| unit.text.chars().count().max(1))
+        .max()
+        .unwrap_or(1);
     let effective_target = target.min(total_chars * 3 / 5).max(200);
     let minimum = (effective_target / 6).clamp(120, 800).min(total_chars / 2);
-    let maximum = (effective_target * 3 / 2).max(minimum * 2);
+    let maximum = (effective_target * 3 / 2)
+        .max(minimum * 2)
+        .max(max_unit_chars);
 
-    let mut best = vec![f32::INFINITY; n + 1];
-    let mut previous = vec![usize::MAX; n + 1];
+    let mut best = vec![f32::INFINITY; unit_count + 1];
+    let mut previous = vec![usize::MAX; unit_count + 1];
     best[first_start] = 0.0;
-    for end in first_start + 1..=n {
+    for end in first_start + 1..=unit_count {
         for start in first_start..end {
             if !best[start].is_finite() {
                 continue;
@@ -564,11 +879,11 @@ pub(crate) fn segment_blocks(
         }
     }
 
-    if !best[n].is_finite() {
+    if !best[unit_count].is_finite() {
         return Err("no valid semantic partition within the size limits".into());
     }
     let mut starts = Vec::new();
-    let mut cursor = n;
+    let mut cursor = unit_count;
     while cursor != first_start {
         let start = previous[cursor];
         if start == usize::MAX {
@@ -582,19 +897,52 @@ pub(crate) fn segment_blocks(
         return Err("semantic split produced fewer than two sections".into());
     }
 
+    // Per-unit chunk embeddings are computed once and reused both for each
+    // proposed section's chunk-averaged topic vector and for coherent merges.
+    let unit_texts: Vec<String> = units.iter().map(|unit| unit.text.clone()).collect();
+    let (_, unit_chunks) = embed_chunked_batch(embedder, &unit_texts)?;
+    let proposed: Vec<CoherentSection> = starts
+        .iter()
+        .enumerate()
+        .map(|(index, &start)| {
+            let end = starts
+                .get(index + 1)
+                .map(|next| next.saturating_sub(1))
+                .unwrap_or(unit_count - 1);
+            CoherentSection {
+                start_unit: start,
+                end_unit: end,
+                embedding: section_chunk_embedding(&unit_chunks, start, end),
+            }
+        })
+        .collect();
+    let merged_sections = merge_coherent_sections(
+        proposed,
+        &char_prefix,
+        &units,
+        &unit_chunks,
+        maximum,
+    );
+
     let idf = build_idf(blocks);
     let mut used = HashSet::new();
-    let mut sections = Vec::with_capacity(starts.len());
-    for (index, &start) in starts.iter().enumerate() {
-        let end = starts
-            .get(index + 1)
-            .map(|next| next.saturating_sub(1))
-            .unwrap_or(n - 1);
-        let section = section_title(blocks, start, end, index + 1, &mut used, title, &idf);
+    let mut sections = Vec::with_capacity(merged_sections.len());
+    for (index, section) in merged_sections.iter().enumerate() {
+        let start_block = units[section.start_unit].start;
+        let end_block = units[section.end_unit].end;
+        let title = section_title(
+            blocks,
+            start_block,
+            end_block,
+            index + 1,
+            &mut used,
+            title,
+            &idf,
+        );
         sections.push(SelectedSection {
-            start,
-            end,
-            title: section,
+            start: start_block,
+            end: end_block,
+            title,
         });
     }
     Ok(sections)
@@ -768,13 +1116,322 @@ mod tests {
         assert_eq!(parent, "Parent (2)");
     }
 
+    struct RecordingTopicEmbedder {
+        calls: std::sync::Mutex<usize>,
+        inputs: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl RecordingTopicEmbedder {
+        fn new() -> Self {
+            Self {
+                calls: std::sync::Mutex::new(0),
+                inputs: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Embedder for RecordingTopicEmbedder {
+        fn name(&self) -> &'static str {
+            "recording-topics"
+        }
+
+        fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
+            *self.calls.lock().unwrap() += 1;
+            self.inputs.lock().unwrap().extend(texts.iter().cloned());
+            Ok(texts
+                .iter()
+                .map(|text| {
+                    let lower = text.to_ascii_lowercase();
+                    if lower.contains("photosynthesis") {
+                        vec![1.0, 0.0, 0.0]
+                    } else if lower.contains("sourdough") {
+                        vec![0.0, 1.0, 0.0]
+                    } else if lower.contains("roman") {
+                        vec![0.0, 0.0, 1.0]
+                    } else {
+                        vec![0.5, 0.5, 0.0]
+                    }
+                })
+                .collect())
+        }
+    }
+
     #[test]
-    fn too_many_blocks_is_rejected() {
-        let content = (0..MAX_UNITS + 2)
-            .map(|i| format!("paragraph {i}"))
+    fn compresses_many_blocks_into_contiguous_macro_units() {
+        let content = (0..900)
+            .map(|i| {
+                format!(
+                    "Paragraph number {i} explains a stable factual topic in ordinary prose."
+                )
+            })
             .collect::<Vec<_>>()
             .join("\n\n");
         let parsed = blocks(&content);
-        assert!(segment_blocks(&parsed, "Notes", 6000, &FakeEmbedder).is_err());
+        assert!(
+            parsed.len() > MAX_UNITS,
+            "fixture must exceed {MAX_UNITS} blocks, got {}",
+            parsed.len()
+        );
+        let units = compress_blocks_into_macro_units(&parsed, MAX_UNITS);
+        assert!(!units.is_empty());
+        assert!(
+            units.len() <= MAX_UNITS,
+            "expected <= {MAX_UNITS} macro units, got {}",
+            units.len()
+        );
+        assert_eq!(units[0].start, 0);
+        assert_eq!(units.last().unwrap().end, parsed.len() - 1);
+        assert!(units.iter().any(|unit| unit.end > unit.start));
+        for unit in &units {
+            assert!(unit.start <= unit.end);
+            assert!(unit.end < parsed.len());
+            assert!(!unit.text.trim().is_empty());
+        }
+        for pair in units.windows(2) {
+            assert_eq!(pair[0].end + 1, pair[1].start);
+        }
+    }
+
+    #[test]
+    fn large_note_over_500_blocks_splits_without_limit_error() {
+        let mut paragraphs = Vec::new();
+        for i in 0..190 {
+            paragraphs.push(format!(
+                "Photosynthesis chlorophyll detail {i} converts light energy inside the chloroplast."
+            ));
+        }
+        for i in 0..190 {
+            paragraphs.push(format!(
+                "Roman empire detail {i} expanded across the Mediterranean and built roads."
+            ));
+        }
+        for i in 0..190 {
+            paragraphs.push(format!(
+                "Recipe flour detail {i} kneads dough for sourdough bread in the kitchen."
+            ));
+        }
+        let parsed = blocks(&paragraphs.join("\n\n"));
+        assert!(
+            parsed.len() > 500,
+            "fixture must exceed 500 blocks, got {}",
+            parsed.len()
+        );
+        let sections = segment_blocks(&parsed, "Big Notes", 6000, &FakeEmbedder)
+            .expect("macro-unit compression must remove the 400-block hard failure");
+        assert!(sections.len() >= 2);
+        assert_eq!(sections.first().unwrap().start, 0);
+        assert_eq!(sections.last().unwrap().end, parsed.len() - 1);
+        for section in &sections {
+            assert!(section.start <= section.end);
+            assert!(section.end < parsed.len());
+        }
+        for pair in sections.windows(2) {
+            assert_eq!(pair[0].end + 1, pair[1].start);
+        }
+    }
+
+    #[test]
+    fn oversized_windows_and_giant_blocks_chunk_and_average_without_truncation() {
+        let text = format!(
+            "{} {}",
+            "photosynthesis ".repeat(700),
+            "sourdough ".repeat(700)
+        );
+        assert!(text.chars().count() > 8_000);
+        let embedder = RecordingTopicEmbedder::new();
+        let averaged = embed_window_chunked_average(&embedder, &[text.clone()]).unwrap();
+        assert_eq!(averaged.len(), 1);
+        assert_eq!(
+            *embedder.calls.lock().unwrap(),
+            1,
+            "all sub-chunks must be embedded in one batched call"
+        );
+        {
+            let recorded = embedder.inputs.lock().unwrap();
+            assert!(
+                recorded.len() > 4,
+                "expected multiple chunks, got {}",
+                recorded.len()
+            );
+            assert!(recorded
+                .iter()
+                .all(|chunk| chunk.chars().count() <= WINDOW_CHUNK_CHARS));
+            assert!(recorded.iter().any(|chunk| chunk.contains("photosynthesis")));
+            assert!(recorded.iter().any(|chunk| chunk.contains("sourdough")));
+        }
+        let pooled = &averaged[0];
+        assert!(
+            pooled[0] > 0.3 && pooled[1] > 0.3,
+            "both early and late content must influence the averaged window: {pooled:?}"
+        );
+        let norm = pooled.iter().map(|value| value * value).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-5);
+
+        let unique_text = (0..1500)
+            .map(|index| format!("word{index:04} "))
+            .collect::<String>();
+        let chunks = split_window_chunks(
+            &unique_text,
+            WINDOW_CHUNK_CHARS,
+            WINDOW_CHUNK_OVERLAP,
+        );
+        assert!(chunks.len() > 1);
+        assert!(chunks
+            .iter()
+            .all(|chunk| chunk.chars().count() <= WINDOW_CHUNK_CHARS));
+        fn overlap_chars(a: &str, b: &str) -> usize {
+            let a: Vec<char> = a.chars().collect();
+            let b: Vec<char> = b.chars().collect();
+            for len in (1..=a.len().min(b.len())).rev() {
+                if a[a.len() - len..] == b[..len] {
+                    return len;
+                }
+            }
+            0
+        }
+        for pair in chunks.windows(2) {
+            let overlap = overlap_chars(&pair[0], &pair[1]);
+            assert!(
+                overlap > 0 && overlap <= WINDOW_CHUNK_OVERLAP,
+                "expected bounded overlap, got {overlap}"
+            );
+        }
+
+        let giant = format!(
+            "{} {}",
+            "photosynthesis ".repeat(420),
+            "sourdough ".repeat(250)
+        );
+        assert!(giant.chars().count() > 8_000);
+        let roman = "Roman empire detail expanded across the Mediterranean and built durable roads everywhere. ".repeat(12);
+        let parsed = blocks(&format!("{giant}\n\n{roman}"));
+        assert_eq!(parsed.len(), 2);
+        let embedder = RecordingTopicEmbedder::new();
+        let sections = segment_blocks(&parsed, "Giant", 6000, &embedder).unwrap();
+        assert_eq!(sections.len(), 2);
+        assert_eq!(sections[0].start, 0);
+        assert_eq!(sections[0].end, 0);
+        assert_eq!(sections[1].start, 1);
+        assert_eq!(sections[1].end, 1);
+    }
+
+    #[test]
+    fn adjacent_identical_topic_micro_sections_merge_with_bounds_and_heading_barrier() {
+        let make_unit = |start: usize, end: usize, text: &str, explicit: bool| MacroUnit {
+            start,
+            end,
+            text: text.to_string(),
+            heading_start: explicit,
+            ends_level_heading: false,
+            explicit_heading_start: explicit,
+        };
+        let units = vec![
+            make_unit(0, 0, "topic a", false),
+            make_unit(1, 1, "topic a more", false),
+            make_unit(2, 2, "## Heading", true),
+            make_unit(3, 3, "topic a after heading", false),
+        ];
+        let mut char_prefix = vec![0usize];
+        for unit in &units {
+            char_prefix.push(
+                char_prefix.last().copied().unwrap_or(0) + unit.text.chars().count().max(1),
+            );
+        }
+        let unit_chunks: Vec<Vec<Vec<f32>>> = vec![
+            vec![vec![1.0, 0.0]],
+            vec![vec![1.0, 0.0]],
+            vec![vec![1.0, 0.0]],
+            vec![vec![1.0, 0.0]],
+        ];
+        let sections = vec![
+            CoherentSection {
+                start_unit: 0,
+                end_unit: 0,
+                embedding: Some(vec![1.0, 0.0]),
+            },
+            CoherentSection {
+                start_unit: 1,
+                end_unit: 1,
+                embedding: Some(vec![1.0, 0.0]),
+            },
+            CoherentSection {
+                start_unit: 2,
+                end_unit: 2,
+                embedding: Some(vec![1.0, 0.0]),
+            },
+            CoherentSection {
+                start_unit: 3,
+                end_unit: 3,
+                embedding: Some(vec![1.0, 0.0]),
+            },
+        ];
+
+        let merged = merge_coherent_sections(
+            sections.clone(),
+            &char_prefix,
+            &units,
+            &unit_chunks,
+            1_000,
+        );
+        assert_eq!(merged.len(), 2, "expected heading barrier to keep two groups");
+        assert_eq!((merged[0].start_unit, merged[0].end_unit), (0, 1));
+        assert_eq!((merged[1].start_unit, merged[1].end_unit), (2, 3));
+
+        // A small maximum section size blocks both merges.
+        let size_blocked = merge_coherent_sections(
+            sections.clone(),
+            &char_prefix,
+            &units,
+            &unit_chunks,
+            15,
+        );
+        assert_eq!(size_blocked.len(), 4);
+
+        // Similarity just below/above 0.88 controls merging.
+        let close = |cos_value: f32| -> Vec<f32> {
+            vec![
+                cos_value,
+                (1.0 - cos_value * cos_value).max(0.0).sqrt(),
+            ]
+        };
+        let pair_units = vec![
+            make_unit(0, 0, "alpha", false),
+            make_unit(1, 1, "alpha again", false),
+        ];
+        let pair_prefix = vec![0, 5, 16];
+        let unit_chunks = vec![
+            vec![vec![1.0, 0.0]],
+            vec![close(0.90)],
+        ];
+        let pair_sections = |similarity: f32| {
+            vec![
+                CoherentSection {
+                    start_unit: 0,
+                    end_unit: 0,
+                    embedding: Some(vec![1.0, 0.0]),
+                },
+                CoherentSection {
+                    start_unit: 1,
+                    end_unit: 1,
+                    embedding: Some(close(similarity)),
+                },
+            ]
+        };
+        let above = merge_coherent_sections(
+            pair_sections(0.89),
+            &pair_prefix,
+            &pair_units,
+            &unit_chunks,
+            1_000,
+        );
+        assert_eq!(above.len(), 1);
+        let below = merge_coherent_sections(
+            pair_sections(0.85),
+            &pair_prefix,
+            &pair_units,
+            &unit_chunks,
+            1_000,
+        );
+        assert_eq!(below.len(), 2);
     }
 }

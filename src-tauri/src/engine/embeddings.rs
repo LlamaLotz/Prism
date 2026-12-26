@@ -69,10 +69,8 @@ const MAX_BM25_CANDIDATES: usize = 32;
 /// truncate to the model context, and blocks handle everything else.
 pub const MAX_EMBED_CHARS: usize = 200_000;
 
-/// Maximum characters of a note passed to the whole-note embedding. The
-/// EmbeddingGemma context is 2048 tokens; anything beyond the opening section
-/// is represented by block embeddings.
-const NOTE_EMBED_TRUNCATE_CHARS: usize = 16_000;
+/// Whole-note embeddings chunk and average the full note; no front truncation
+/// constant is used.
 
 /// Computes cosine similarity between two vectors, normalized to 0.0..=1.0.
 #[allow(dead_code)] // public compatibility helper used by tests/callers
@@ -94,6 +92,36 @@ pub fn cosine_similarity(vec_a: &[f32], vec_b: &[f32]) -> f32 {
         return 0.0;
     }
     (dot / (norm_a * norm_b).sqrt()) as f32
+}
+
+/// Mean-pools embedding vectors element-wise in f64, then L2-normalizes the
+/// averaged vector to unit length. Empty input, empty/mismatched vectors, or a
+/// zero-norm mean return `None`.
+pub fn mean_pool_l2_normalized(vectors: &[Vec<f32>]) -> Option<Vec<f32>> {
+    let dimension = vectors.iter().find(|vector| !vector.is_empty())?.len();
+    let mut sum = vec![0.0f64; dimension];
+    let mut count = 0usize;
+    for vector in vectors {
+        if vector.len() != dimension {
+            continue;
+        }
+        for (accumulator, value) in sum.iter_mut().zip(vector.iter()) {
+            *accumulator += *value as f64;
+        }
+        count += 1;
+    }
+    if count == 0 {
+        return None;
+    }
+    let mut mean: Vec<f64> = sum.into_iter().map(|value| value / count as f64).collect();
+    let norm = mean.iter().map(|value| value * value).sum::<f64>().sqrt();
+    if !norm.is_finite() || norm <= f64::EPSILON {
+        return None;
+    }
+    for value in &mut mean {
+        *value /= norm;
+    }
+    Some(mean.into_iter().map(|value| value as f32).collect())
 }
 
 fn next_pow2(n: usize) -> usize {
@@ -584,12 +612,52 @@ fn excluded_note_ids(
     Ok(excluded)
 }
 
-fn truncate_chars(text: &str, limit: usize) -> String {
-    if text.chars().count() <= limit {
-        text.to_string()
-    } else {
-        text.chars().take(limit).collect()
+/// Evenly samples items across the whole slice, always retaining the first and
+/// last entries so late sections are never dropped or truncated away.
+fn select_evenly<T: Clone>(items: &[T], limit: usize) -> Vec<T> {
+    if limit == 0 {
+        return Vec::new();
     }
+    if items.len() <= limit {
+        return items.to_vec();
+    }
+    if limit == 1 {
+        return vec![items[0].clone()];
+    }
+    let last = items.len() - 1;
+    (0..limit)
+        .map(|step| items[step * last / (limit - 1)].clone())
+        .collect()
+}
+
+/// Title-anchored, evenly capped embedding inputs for a whole note. Every
+/// section is represented (including the tail of very large notes), never
+/// replaced by a front slice.
+fn note_embedding_inputs(content: &str, title: &str) -> Vec<String> {
+    let chunks = split_into_sections(content, title);
+    select_evenly(&chunks, MAX_BLOCKS_PER_NOTE)
+        .iter()
+        .map(|chunk| gemma::document_input(title, &chunk.heading_path, &chunk.text))
+        .collect()
+}
+
+/// When up-to-date block embeddings already exist in SQLite for this
+/// note/content/signature, average them into the whole-note vector without any
+/// duplicate ONNX inference.
+fn note_vector_from_stored_blocks(
+    conn: &Connection,
+    note_id: &str,
+    content: &str,
+    signature: &str,
+) -> Result<Option<Vec<f32>>, String> {
+    if !input_matches(conn, note_id, "block", content, signature) {
+        return Ok(None);
+    }
+    let vectors: Vec<Vec<f32>> = load_block_embeddings_for_note(conn, note_id)?
+        .into_iter()
+        .map(|(_, _, vector)| vector)
+        .collect();
+    Ok(mean_pool_l2_normalized(&vectors))
 }
 
 /// Which EmbeddingGemma prompt a free-text relatedness search uses.
@@ -853,14 +921,39 @@ impl EmbeddingEngine {
         self.embed_inputs_serial(inputs)
     }
 
+    /// Chunk-and-average whole-note embedding: splits the full cleaned note
+    /// into title-anchored ~1,800-char chunks, embeds them in batches, and
+    /// returns the L2-normalized mean vector. Late sections always contribute.
+    fn embed_note_chunk_average(&self, title: &str, content: &str) -> Result<Vec<f32>, String> {
+        let inputs = note_embedding_inputs(content, title);
+        if inputs.is_empty() {
+            let cleaned = clean_markdown_for_embedding(content);
+            return self.embed_document(title, &cleaned);
+        }
+        let vectors = self.embed_inputs_serial(inputs)?;
+        mean_pool_l2_normalized(&vectors)
+            .ok_or_else(|| "Embedding model returned no note vectors.".to_string())
+    }
+
     pub fn generate_embedding(&self, text: &str) -> Result<Vec<f32>, String> {
         let cleaned = clean_markdown_for_embedding(text);
-        self.embed_document("", &cleaned)
+        if cleaned.chars().count() <= TARGET_CHUNK_CHARS {
+            return self.embed_document("", &cleaned);
+        }
+        let inputs = note_embedding_inputs(text, "");
+        if inputs.is_empty() {
+            return self.embed_document("", &cleaned);
+        }
+        let vectors = self.embed_inputs_serial(inputs)?;
+        mean_pool_l2_normalized(&vectors)
+            .ok_or_else(|| "Embedding model returned no note vectors.".to_string())
     }
 
     /// Embeds `content` (whole-note document embedding) and persists it to
     /// SQLite + the in-memory note HNSW graph. Markdown/web chrome is cleaned
-    /// first so clipper boilerplate never pollutes the embedding.
+    /// first; the full note is chunked and mean-pooled so late sections are not
+    /// front-truncated, and already-current block embeddings are reused with
+    /// zero duplicate inference.
     pub fn generate_and_store(
         &self,
         conn: &Connection,
@@ -887,8 +980,15 @@ impl EmbeddingEngine {
         }
 
         let title = note_title(conn, note_id);
-        let inference_text = truncate_chars(&cleaned, NOTE_EMBED_TRUNCATE_CHARS);
-        let vector = self.embed_document(&title, &inference_text)?;
+        let vector = match note_vector_from_stored_blocks(
+            conn,
+            note_id,
+            content,
+            &self.model_signature,
+        )? {
+            Some(vector) => vector,
+            None => self.embed_note_chunk_average(&title, content)?,
+        };
         crate::knowledge::jobs::checkpoint()?;
         ensure_current(note_id, content)?;
         save_note_embedding(conn, note_id, &vector)?;
@@ -1335,22 +1435,25 @@ impl EmbeddingEngine {
             .filter(|(_, content)| is_embeddable_content(content))
             .collect();
         for chunk in eligible.chunks(batch_size.max(1)) {
-            let inputs: Vec<String> = chunk
-                .iter()
-                .map(|(id, content)| {
-                    let title = note_title(conn, id);
-                    let cleaned = clean_markdown_for_embedding(content);
-                    gemma::document_input(
-                        &title,
-                        &[],
-                        &truncate_chars(&cleaned, NOTE_EMBED_TRUNCATE_CHARS),
-                    )
-                })
-                .collect();
-            let embeddings = self.embed_inputs_serial(inputs)?;
+            let mut inputs: Vec<String> = Vec::new();
+            let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(chunk.len());
+            for (id, content) in chunk.iter().copied() {
+                let title = note_title(conn, id);
+                let start = inputs.len();
+                inputs.extend(note_embedding_inputs(content, &title));
+                ranges.push((start, inputs.len()));
+            }
+            let embeddings = if inputs.is_empty() {
+                Vec::new()
+            } else {
+                self.embed_inputs_serial(inputs)?
+            };
             let mut index = self.index.lock().unwrap();
             let mut memo = self.last_embedded_hash.lock().unwrap();
-            for ((id, content), vector) in chunk.iter().zip(embeddings) {
+            for ((id, content), (start, end)) in chunk.iter().copied().zip(ranges) {
+                let Some(vector) = mean_pool_l2_normalized(&embeddings[start..end]) else {
+                    continue;
+                };
                 save_note_embedding(conn, id, &vector)?;
                 provenance(conn, id, "note", content, &self.model_signature)?;
                 index.upsert(id, vector);
@@ -3722,7 +3825,7 @@ mod tests {
 
     #[test]
     fn model_signature_is_versioned_embeddinggemma() {
-        assert_eq!(gemma::MODEL_SIGNATURE, "embeddinggemma-300m:v2-clean");
+        assert_eq!(gemma::MODEL_SIGNATURE, "embeddinggemma-300m:v3-chunk-avg");
         assert_eq!(MIN_SIMILARITY_SCORE, 0.48);
     }
 
@@ -4465,5 +4568,150 @@ mod tests {
                 matches[0]
             );
         }
+    }
+
+    #[test]
+    fn mean_pool_l2_normalized_handles_average_norm_and_invalid_inputs() {
+        assert!(mean_pool_l2_normalized(&[]).is_none());
+        assert!(mean_pool_l2_normalized(&[vec![], vec![]]).is_none());
+        assert!(mean_pool_l2_normalized(&[vec![0.0, 0.0]]).is_none());
+        assert!(mean_pool_l2_normalized(&[vec![1.0, 0.0], vec![0.0, 0.0]]).is_some());
+
+        let pooled = mean_pool_l2_normalized(&[
+            vec![1.0, 0.0, 0.0],
+            vec![0.0, 1.0, 0.0],
+            vec![0.0, 1.0, 0.0],
+        ])
+        .unwrap();
+        assert!((pooled.iter().map(|v| v * v).sum::<f32>().sqrt() - 1.0).abs() < 1e-5);
+        let expected_x = 1.0 / 3.0f32;
+        let expected_y = 2.0 / 3.0f32;
+        let norm = (expected_x * expected_x + expected_y * expected_y).sqrt();
+        assert!((pooled[0] - expected_x / norm).abs() < 1e-5);
+        assert!((pooled[1] - expected_y / norm).abs() < 1e-5);
+        assert!(pooled[2].abs() < 1e-6);
+
+        // Mismatched dimensions and empty vectors are ignored; only matching
+        // non-empty vectors contribute to the mean.
+        let filtered = mean_pool_l2_normalized(&[
+            vec![1.0, 1.0],
+            vec![],
+            vec![1.0, 0.0, 0.0],
+            vec![1.0, 1.0],
+        ])
+        .unwrap();
+        assert!((filtered[0] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5);
+        assert!((filtered[1] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5);
+    }
+
+    #[test]
+    fn select_evenly_spans_start_middle_and_end_for_ultra_large_notes() {
+        let items: Vec<usize> = (0..1_000).collect();
+        let sampled = select_evenly(&items, 5);
+        assert_eq!(sampled.len(), 5);
+        assert_eq!(sampled[0], 0);
+        assert_eq!(sampled[2], 499);
+        assert_eq!(*sampled.last().unwrap(), 999);
+        assert_eq!(select_evenly(&items, 0).len(), 0);
+        assert_eq!(select_evenly(&items, 1), vec![0]);
+        assert_eq!(select_evenly(&[1, 2, 3], 10), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn large_note_chunk_and_average_keeps_late_topic_influence() {
+        let mut content = String::from("# Big Note\n\n## Long Body\n\n");
+        let repeated = "Photosynthesis converts light energy into chemical energy inside chloroplasts. "
+            .repeat(13);
+        let body = (0..26)
+            .map(|_| repeated.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        content.push_str(&body);
+        content.push_str(
+            "\n\n## Sourdough Starter\n\nSourdough fermentation uses wild yeast and lactic acid bacteria to leaven flour and water.\n",
+        );
+        assert!(
+            content.chars().count() > 25_000,
+            "fixture must exceed 25,000 chars, got {}",
+            content.chars().count()
+        );
+
+        let inputs = note_embedding_inputs(&content, "Big Note");
+        assert!(inputs.len() > 10, "expected many chunks, got {}", inputs.len());
+        assert!(
+            inputs.iter().filter(|input| input.contains("Photosynthesis")).count() > 1
+        );
+        assert!(
+            inputs.iter().any(|input| input.contains("Sourdough")),
+            "late-note topic was truncated out of whole-note embedding inputs"
+        );
+
+        // Deterministic stand-in for EmbeddingGemma: front chunks map to axis
+        // 0, the late sourdough chunk maps to axis 1.
+        let vectors: Vec<Vec<f32>> = inputs
+            .iter()
+            .map(|input| {
+                if input.contains("Sourdough") {
+                    vec![0.0, 1.0]
+                } else {
+                    vec![1.0, 0.0]
+                }
+            })
+            .collect();
+        let pooled = mean_pool_l2_normalized(&vectors).unwrap();
+        let front_only = mean_pool_l2_normalized(&[vec![1.0, 0.0]]).unwrap();
+        assert!(
+            pooled[1] > 0.02,
+            "late topic must carry real weight in the averaged vector: {pooled:?}"
+        );
+        assert!(
+            cosine_similarity(&pooled, &front_only) < 0.9995,
+            "averaged vector must differ from front-only truncation"
+        );
+    }
+
+    #[test]
+    fn stored_block_embeddings_are_reused_for_whole_note_vector() {
+        let db = crate::db::Database::open(":memory:").unwrap();
+        let note_id = "/vault/note.md";
+        let content = "Fresh note content";
+        db.conn
+            .execute(
+                "INSERT INTO notes (id, title, path, updated_at) VALUES (?1, 'Note', ?1, 0)",
+                params![note_id],
+            )
+            .unwrap();
+        save_block_embedding(&db.conn, note_id, "b1", "one", &[3.0, 0.0, 0.0]).unwrap();
+        save_block_embedding(&db.conn, note_id, "b2", "two", &[0.0, 4.0, 0.0]).unwrap();
+        provenance(&db.conn, note_id, "block", content, gemma::MODEL_SIGNATURE).unwrap();
+
+        let reused = note_vector_from_stored_blocks(
+            &db.conn,
+            note_id,
+            content,
+            gemma::MODEL_SIGNATURE,
+        )
+        .unwrap()
+        .expect("current block embeddings should be reusable");
+        assert!((reused[0] - 0.6).abs() < 1e-5);
+        assert!((reused[1] - 0.8).abs() < 1e-5);
+        assert!(reused[2].abs() < 1e-6);
+
+        assert!(note_vector_from_stored_blocks(
+            &db.conn,
+            note_id,
+            "Different content",
+            gemma::MODEL_SIGNATURE
+        )
+        .unwrap()
+        .is_none());
+        assert!(note_vector_from_stored_blocks(
+            &db.conn,
+            note_id,
+            content,
+            "embeddinggemma-300m:v2-clean"
+        )
+        .unwrap()
+        .is_none());
     }
 }

@@ -9,8 +9,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+use tauri::{Emitter, Manager};
 
 const KEYCHAIN_SERVICE: &str = "com.prism.app.models";
 const OAUTH_TIMEOUT: Duration = Duration::from_secs(300);
@@ -21,6 +23,20 @@ const GOOGLE_AI_STUDIO_URL: &str = "https://aistudio.google.com/apikey";
 const OPENROUTER_AUTH_URL: &str = "https://openrouter.ai/auth";
 const OPENROUTER_EXCHANGE_URL: &str = "https://openrouter.ai/api/v1/auth/keys";
 const OPENROUTER_KEY_URL: &str = "https://openrouter.ai/api/v1/auth/key";
+// Kilo AI Gateway
+const KILO_DEVICE_AUTH_CODES_URL: &str = "https://api.kilo.ai/api/device-auth/codes";
+const KILO_DEFAULT_BASE: &str = "https://ai-gateway.kilo.ai/api/v1";
+const KILO_DEVICE_CODE_DEFAULT_EXPIRES_IN: u64 = 300;
+const KILO_DEVICE_POLL_INTERVAL: Duration = Duration::from_secs(2);
+// OpenAI Sign in with ChatGPT (SIWC)
+const OPENAI_AUTH_URL: &str = "https://auth.openai.com/api/accounts/authorize";
+const OPENAI_TOKEN_URL: &str = "https://auth.openai.com/api/accounts/oauth/token";
+const OPENAI_DYNAMIC_CLIENT_ID: &str = "dynamic_agent_client";
+const OPENAI_SCOPES: &str =
+    "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
+const OPENAI_RESOURCE: &str = "https://api.openai.com/v1";
+const BUILD_OPENAI_CLIENT_ID: Option<&str> = option_env!("PRISM_OPENAI_CLIENT_ID");
+const OPENAI_HOST_METADATA_FILE: &str = "openai-oauth-host.json";
 
 // ---------------------------------------------------------------------------
 // Wire types (docs/IPC_CONTRACT.md)
@@ -61,6 +77,8 @@ pub struct AuthDisconnectResponse {
 #[serde(rename_all = "camelCase")]
 pub struct AuthCapabilities {
     pub openrouter_oauth_available: bool,
+    pub kilo_oauth_available: bool,
+    pub openai_oauth_available: bool,
     pub google_oauth_available: bool,
     pub google_ai_studio_url: String,
 }
@@ -284,12 +302,28 @@ fn parse_callback_target(target: &str) -> Option<(&str, &str)> {
     }
 }
 
-/// Blocks until the loopback callback delivers `code`, or the timeout expires.
-fn wait_for_oauth_code(
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OAuthCallback {
+    code: String,
+    client_id: Option<String>,
+}
+
+fn parse_oauth_callback_query(query: &str) -> Option<OAuthCallback> {
+    let code = query_param(query, "code").filter(|code| !code.is_empty())?;
+    let client_id = query_param(query, "client_id")
+        .map(|client_id| client_id.trim().to_string())
+        .filter(|client_id| !client_id.is_empty());
+    Some(OAuthCallback { code, client_id })
+}
+
+/// Blocks until the loopback callback delivers `code` (and, for dynamic
+/// local-app registration such as OpenAI SIWC, the issued `client_id`), or the
+/// timeout expires.
+fn wait_for_oauth_callback(
     listener: &TcpListener,
     expected_state: &str,
     require_state: bool,
-) -> Result<String, String> {
+) -> Result<OAuthCallback, String> {
     listener
         .set_nonblocking(true)
         .map_err(|e| format!("OAUTH_FAILED: {e}"))?;
@@ -354,7 +388,7 @@ fn wait_for_oauth_code(
                     );
                     return Err("OAUTH_FAILED: OAuth state mismatch.".into());
                 }
-                let Some(code) = query_param(query, "code").filter(|code| !code.is_empty()) else {
+                let Some(callback) = parse_oauth_callback_query(query) else {
                     respond(
                         &mut socket,
                         "<html><body><p>Missing authorization code. Return to Prism and try again.</p></body></html>",
@@ -365,7 +399,7 @@ fn wait_for_oauth_code(
                     &mut socket,
                     "<html><body style=\"font-family:system-ui;padding:2rem\"><h2>Prism is connected</h2><p>You can close this window and return to Prism.</p></body></html>",
                 );
-                return Ok(code);
+                return Ok(callback);
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(40));
@@ -407,20 +441,480 @@ fn keychain_value(reference: &str) -> Result<String, String> {
 // OAuth flows
 // ---------------------------------------------------------------------------
 
-fn decode_jwt_email(id_token: &str) -> Option<String> {
+fn decode_jwt_email(id_token: &str, fallback_prefix: &str) -> Option<String> {
     let payload = id_token.split('.').nth(1)?;
     let bytes = URL_SAFE_NO_PAD.decode(payload).ok()?;
     let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     value
         .get("email")
         .and_then(|v| v.as_str())
+        .filter(|email| !email.trim().is_empty())
         .map(str::to_string)
         .or_else(|| {
             value
                 .get("sub")
                 .and_then(|v| v.as_str())
-                .map(|sub| format!("Google account {sub}"))
+                .filter(|sub| !sub.trim().is_empty())
+                .map(|sub| format!("{fallback_prefix} {sub}"))
         })
+}
+
+// ---------------------------------------------------------------------------
+// Kilo AI Gateway device authorization flow
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct KiloDeviceCode {
+    code: String,
+    verification_url: String,
+    expires_in: u64,
+}
+
+fn json_string_field(value: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(text) = value.get(*key).and_then(|v| v.as_str()) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn json_u64_field(value: &serde_json::Value, keys: &[&str]) -> Option<u64> {
+    for key in keys {
+        let Some(field) = value.get(*key) else {
+            continue;
+        };
+        if let Some(number) = field.as_u64() {
+            return Some(number);
+        }
+        if let Some(number) = field.as_i64() {
+            if number >= 0 {
+                return Some(number as u64);
+            }
+        }
+        if let Some(text) = field.as_str() {
+            if let Ok(number) = text.trim().parse::<u64>() {
+                return Some(number);
+            }
+        }
+    }
+    None
+}
+
+fn parse_kilo_device_code_response(value: &serde_json::Value) -> Result<KiloDeviceCode, String> {
+    let code = json_string_field(value, &["code", "user_code", "device_code"])
+        .ok_or_else(|| "OAUTH_FAILED: Kilo AI Gateway returned no device code.".to_string())?;
+    let verification_url = json_string_field(value, &["verificationUrl", "verification_url"])
+        .unwrap_or_else(|| {
+            format!(
+                "https://app.kilo.ai/device?code={}",
+                urlencoding::encode(&code)
+            )
+        });
+    let expires_in = json_u64_field(value, &["expiresIn", "expires_in"])
+        .unwrap_or(KILO_DEVICE_CODE_DEFAULT_EXPIRES_IN)
+        .clamp(30, KILO_DEVICE_CODE_DEFAULT_EXPIRES_IN);
+    Ok(KiloDeviceCode {
+        code,
+        verification_url,
+        expires_in,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct KiloDeviceToken {
+    token: String,
+    account_label: String,
+}
+
+fn parse_kilo_device_token_response(value: &serde_json::Value) -> Result<KiloDeviceToken, String> {
+    let token = json_string_field(value, &["token", "access_token", "apiKey"])
+        .ok_or_else(|| "OAUTH_FAILED: Kilo AI Gateway approved the code but returned no token.".to_string())?;
+    let account_label = json_string_field(value, &["userEmail", "email"])
+        .or_else(|| {
+            value
+                .get("user")
+                .and_then(|user| user.get("email"))
+                .and_then(|email| email.as_str())
+                .map(str::trim)
+                .filter(|email| !email.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "Kilo account".to_string());
+    Ok(KiloDeviceToken {
+        token,
+        account_label,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum KiloDevicePoll {
+    Pending,
+    Approved(KiloDeviceToken),
+}
+
+fn classify_kilo_poll_response(status: u16, body: &str) -> Result<KiloDevicePoll, String> {
+    match status {
+        202 => Ok(KiloDevicePoll::Pending),
+        403 => Err("OAUTH_CANCELLED: Kilo AI Gateway sign-in was denied.".into()),
+        410 => Err("OAUTH_TIMEOUT: Kilo sign-in code expired. Try again.".into()),
+        200 => {
+            let value: serde_json::Value = serde_json::from_str(body).map_err(|_| {
+                "OAUTH_FAILED: Kilo AI Gateway returned an invalid token response.".to_string()
+            })?;
+            Ok(KiloDevicePoll::Approved(parse_kilo_device_token_response(
+                &value,
+            )?))
+        }
+        // Transient upstream hiccups keep polling until the code expires.
+        429 | 500..=599 => Ok(KiloDevicePoll::Pending),
+        other => Err(format!(
+            "OAUTH_FAILED: Kilo AI Gateway device authorization failed (HTTP {other})."
+        )),
+    }
+}
+
+fn oauth_kilo(app: &tauri::AppHandle) -> Result<OAuthSession, String> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| format!("OAUTH_FAILED: {e}"))?;
+    let response = client
+        .post(KILO_DEVICE_AUTH_CODES_URL)
+        .header("Accept", "application/json")
+        .json(&serde_json::json!({}))
+        .send()
+        .map_err(|e| format!("OAUTH_FAILED: Could not reach Kilo AI Gateway: {e}"))?;
+    let status = response.status();
+    let body = response.text().unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!(
+            "OAUTH_FAILED: Kilo AI Gateway rejected device authorization ({}).",
+            status.as_u16()
+        ));
+    }
+    let value: serde_json::Value = serde_json::from_str(&body).map_err(|_| {
+        "OAUTH_FAILED: Kilo AI Gateway returned an invalid device authorization response."
+            .to_string()
+    })?;
+    let device = parse_kilo_device_code_response(&value)?;
+
+    // Best-effort telemetry: a failed event emission must never cancel sign-in.
+    let _ = app.emit(
+        "oauth-device-code",
+        serde_json::json!({
+            "provider": "kilo",
+            "code": device.code,
+            "verificationUrl": device.verification_url,
+            "expiresIn": device.expires_in,
+        }),
+    );
+    open_system_browser(&device.verification_url)?;
+
+    let poll_url = format!(
+        "{}/{}",
+        KILO_DEVICE_AUTH_CODES_URL,
+        urlencoding::encode(&device.code)
+    );
+    let deadline = Instant::now() + Duration::from_secs(device.expires_in);
+    loop {
+        if Instant::now() >= deadline {
+            return Err("OAUTH_TIMEOUT: Kilo sign-in code expired. Try again.".into());
+        }
+        let response = client
+            .get(&poll_url)
+            .header("Accept", "application/json")
+            .send()
+            .map_err(|e| format!("OAUTH_FAILED: Could not poll Kilo AI Gateway: {e}"))?;
+        let status = response.status().as_u16();
+        let body = response.text().unwrap_or_default();
+        match classify_kilo_poll_response(status, &body)? {
+            KiloDevicePoll::Pending => {}
+            KiloDevicePoll::Approved(token) => {
+                let credential_ref = format!("oauth:kilo:{}", uuid::Uuid::new_v4());
+                let record = StoredOAuth {
+                    provider: "kilo".into(),
+                    access_token: token.token,
+                    refresh_token: None,
+                    expires_at: None,
+                    account_label: token.account_label.clone(),
+                    client_id: None,
+                    client_secret: None,
+                    token_endpoint: None,
+                };
+                store_keychain(
+                    &credential_ref,
+                    &serde_json::to_string(&record)
+                        .map_err(|e| format!("OAUTH_FAILED: {e}"))?,
+                )?;
+                return Ok(OAuthSession {
+                    auth_mode: "oauth".into(),
+                    provider: "kilo".into(),
+                    account_label: token.account_label,
+                    credential_ref,
+                    expires_at: None,
+                });
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err("OAUTH_TIMEOUT: Kilo sign-in code expired. Try again.".into());
+        }
+        std::thread::sleep(KILO_DEVICE_POLL_INTERVAL.min(deadline - now));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OpenAI Sign in with ChatGPT (SIWC) dynamic local-app OAuth flow
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+struct OpenAiHostMetadata {
+    #[serde(default)]
+    ext_agent_host_id: String,
+    #[serde(default)]
+    issued_client_id: Option<String>,
+}
+
+fn openai_host_metadata_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("OAUTH_FAILED: Could not resolve the app data directory: {e}"))?;
+    Ok(dir.join(OPENAI_HOST_METADATA_FILE))
+}
+
+fn save_openai_host_metadata(path: &Path, metadata: &OpenAiHostMetadata) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("OAUTH_FAILED: Could not create the OAuth metadata directory: {e}"))?;
+    }
+    let raw = serde_json::to_string_pretty(metadata)
+        .map_err(|e| format!("OAUTH_FAILED: {e}"))?;
+    std::fs::write(path, raw)
+        .map_err(|e| format!("OAUTH_FAILED: Could not save OAuth host metadata: {e}"))
+}
+
+fn load_or_init_openai_host_metadata(path: &Path) -> Result<OpenAiHostMetadata, String> {
+    let mut metadata = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<OpenAiHostMetadata>(&raw).ok())
+        .unwrap_or_default();
+    let mut changed = false;
+    if metadata.ext_agent_host_id.trim().is_empty() {
+        metadata.ext_agent_host_id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
+        changed = true;
+    }
+    if metadata
+        .issued_client_id
+        .as_deref()
+        .is_some_and(|client_id| client_id.trim().is_empty())
+    {
+        metadata.issued_client_id = None;
+        changed = true;
+    }
+    if changed {
+        save_openai_host_metadata(path, &metadata)?;
+    }
+    Ok(metadata)
+}
+
+fn resolve_openai_client_id(
+    env_client_id: Option<&str>,
+    build_client_id: Option<&str>,
+    issued_client_id: Option<&str>,
+) -> String {
+    [env_client_id, build_client_id, issued_client_id]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|client_id| !client_id.is_empty())
+        .unwrap_or(OPENAI_DYNAMIC_CLIENT_ID)
+        .to_string()
+}
+
+fn build_openai_authorize_url(
+    client_id: &str,
+    redirect_uri: &str,
+    state: &str,
+    nonce: &str,
+    code_challenge: &str,
+    ext_agent_host_id: &str,
+) -> Result<String, String> {
+    let mut url =
+        reqwest::Url::parse(OPENAI_AUTH_URL).map_err(|e| format!("OAUTH_FAILED: {e}"))?;
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.append_pair("response_type", "code");
+        pairs.append_pair("client_id", client_id);
+        pairs.append_pair("redirect_uri", redirect_uri);
+        pairs.append_pair("scope", OPENAI_SCOPES);
+        pairs.append_pair("resource", OPENAI_RESOURCE);
+        pairs.append_pair("code_challenge", code_challenge);
+        pairs.append_pair("code_challenge_method", "S256");
+        pairs.append_pair("state", state);
+        pairs.append_pair("nonce", nonce);
+        pairs.append_pair("ext_agent_host_id", ext_agent_host_id);
+        if client_id == OPENAI_DYNAMIC_CLIENT_ID {
+            pairs.append_pair("agent_name_hint", "Prism");
+        }
+    }
+    Ok(url.to_string())
+}
+
+fn openai_token_form<'a>(
+    code: &'a str,
+    redirect_uri: &'a str,
+    client_id: &'a str,
+    code_verifier: &'a str,
+) -> Vec<(&'a str, &'a str)> {
+    vec![
+        ("grant_type", "authorization_code"),
+        ("code", code),
+        ("redirect_uri", redirect_uri),
+        ("client_id", client_id),
+        ("code_verifier", code_verifier),
+    ]
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OpenAiToken {
+    access_token: String,
+    refresh_token: Option<String>,
+    expires_at: Option<i64>,
+    account_label: String,
+}
+
+fn parse_openai_token_response(
+    value: &serde_json::Value,
+    issued_at_ms: i64,
+) -> Result<OpenAiToken, String> {
+    let access_token = json_string_field(value, &["access_token"])
+        .ok_or_else(|| "OAUTH_FAILED: OpenAI returned no access token.".to_string())?;
+    let refresh_token = value
+        .get("refresh_token")
+        .and_then(|token| token.as_str())
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_string);
+    let expires_at = json_u64_field(value, &["expires_in"])
+        .map(|seconds| issued_at_ms + (seconds as i64) * 1000);
+    let account_label = value
+        .get("id_token")
+        .and_then(|token| token.as_str())
+        .and_then(|token| decode_jwt_email(token, "ChatGPT account"))
+        .or_else(|| json_string_field(value, &["email"]))
+        .or_else(|| {
+            value
+                .get("user")
+                .and_then(|user| user.get("email"))
+                .and_then(|email| email.as_str())
+                .map(str::trim)
+                .filter(|email| !email.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "ChatGPT account".to_string());
+    Ok(OpenAiToken {
+        access_token,
+        refresh_token,
+        expires_at,
+        account_label,
+    })
+}
+
+fn oauth_openai(app: &tauri::AppHandle) -> Result<OAuthSession, String> {
+    let metadata_path = openai_host_metadata_path(app)?;
+    let mut metadata = load_or_init_openai_host_metadata(&metadata_path)?;
+    let runtime_env = std::env::var("PRISM_OPENAI_CLIENT_ID").ok();
+    let client_id = resolve_openai_client_id(
+        runtime_env.as_deref(),
+        BUILD_OPENAI_CLIENT_ID,
+        metadata.issued_client_id.as_deref(),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("OAUTH_FAILED: Could not open the local callback port: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("OAUTH_FAILED: {e}"))?
+        .port();
+    let redirect_uri = format!("http://127.0.0.1:{port}/callback");
+    let verifier = generate_code_verifier();
+    let challenge = code_challenge_s256(&verifier);
+    let state = new_state();
+    let nonce = new_state();
+    let authorize_url = build_openai_authorize_url(
+        &client_id,
+        &redirect_uri,
+        &state,
+        &nonce,
+        &challenge,
+        &metadata.ext_agent_host_id,
+    )?;
+    open_system_browser(&authorize_url)?;
+    let callback = wait_for_oauth_callback(&listener, &state, true)?;
+    let token_client_id = match callback
+        .client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|issued| !issued.is_empty())
+    {
+        Some(issued) => {
+            if metadata.issued_client_id.as_deref() != Some(issued) {
+                metadata.issued_client_id = Some(issued.to_string());
+                save_openai_host_metadata(&metadata_path, &metadata)?;
+            }
+            issued.to_string()
+        }
+        None => client_id,
+    };
+
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| format!("OAUTH_FAILED: {e}"))?;
+    let form = openai_token_form(&callback.code, &redirect_uri, &token_client_id, &verifier);
+    let response = client
+        .post(OPENAI_TOKEN_URL)
+        .form(&form)
+        .send()
+        .map_err(|e| format!("OAUTH_FAILED: Could not reach OpenAI: {e}"))?;
+    let status = response.status();
+    let body = response.text().unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!(
+            "OAUTH_FAILED: OpenAI rejected the sign-in ({}).",
+            status.as_u16()
+        ));
+    }
+    let value: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|_| "OAUTH_FAILED: OpenAI returned an invalid token response.".to_string())?;
+    let token = parse_openai_token_response(&value, now_ms())?;
+    let credential_ref = format!("oauth:openai:{}", uuid::Uuid::new_v4());
+    let record = StoredOAuth {
+        provider: "openai".into(),
+        access_token: token.access_token,
+        refresh_token: token.refresh_token,
+        expires_at: token.expires_at,
+        account_label: token.account_label.clone(),
+        client_id: Some(token_client_id),
+        client_secret: None,
+        token_endpoint: Some(OPENAI_TOKEN_URL.to_string()),
+    };
+    store_keychain(
+        &credential_ref,
+        &serde_json::to_string(&record).map_err(|e| format!("OAUTH_FAILED: {e}"))?,
+    )?;
+    Ok(OAuthSession {
+        auth_mode: "oauth".into(),
+        provider: "openai".into(),
+        account_label: token.account_label,
+        credential_ref,
+        expires_at: token.expires_at,
+    })
 }
 
 fn oauth_openrouter() -> Result<OAuthSession, String> {
@@ -443,7 +937,7 @@ fn oauth_openrouter() -> Result<OAuthSession, String> {
         .append_pair("code_challenge_method", "S256")
         .append_pair("state", &state);
     open_system_browser(auth_url.as_str())?;
-    let code = wait_for_oauth_code(&listener, &state, false)?;
+    let code = wait_for_oauth_callback(&listener, &state, false)?.code;
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()
@@ -547,28 +1041,41 @@ fn google_oauth_removed_message() -> String {
 pub fn auth_capabilities() -> Result<AuthCapabilities, String> {
     Ok(AuthCapabilities {
         openrouter_oauth_available: true,
+        kilo_oauth_available: true,
+        openai_oauth_available: true,
         google_oauth_available: false,
         google_ai_studio_url: GOOGLE_AI_STUDIO_URL.to_string(),
     })
 }
 
+fn normalize_oauth_provider(provider: &str) -> Result<&'static str, String> {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "openrouter" => Ok("openrouter"),
+        "kilo" | "kilocode" => Ok("kilo"),
+        "openai" | "chatgpt" => Ok("openai"),
+        "google" => Err(google_oauth_removed_message()),
+        other => Err(format!(
+            "INVALID_PROVIDER: {other} does not support OAuth sign-in."
+        )),
+    }
+}
+
 #[tauri::command]
 pub async fn auth_start_oauth(
-    _app: tauri::AppHandle,
+    app: tauri::AppHandle,
     request: AuthStartOAuthRequest,
 ) -> Result<OAuthSession, String> {
-    let provider = request.provider.trim().to_lowercase();
-    if provider == "google" {
-        return Err(google_oauth_removed_message());
-    }
-    if provider != "openrouter" {
-        return Err(format!(
+    let provider = normalize_oauth_provider(&request.provider)?;
+    tauri::async_runtime::spawn_blocking(move || match provider {
+        "openrouter" => oauth_openrouter(),
+        "kilo" => oauth_kilo(&app),
+        "openai" => oauth_openai(&app),
+        _ => Err(format!(
             "INVALID_PROVIDER: {provider} does not support OAuth sign-in."
-        ));
-    }
-    tauri::async_runtime::spawn_blocking(oauth_openrouter)
-        .await
-        .map_err(|e| format!("OAUTH_FAILED: {e}"))?
+        )),
+    })
+    .await
+    .map_err(|e| format!("OAUTH_FAILED: {e}"))?
 }
 
 #[tauri::command]
@@ -667,10 +1174,19 @@ fn apply_refresh_response(record: &mut StoredOAuth, value: &serde_json::Value) -
         .unwrap_or(3600);
     record.expires_at = Some(now_ms() + expires_in * 1000);
     if record.account_label.trim().is_empty() {
+        let fallback_prefix = if record.provider.eq_ignore_ascii_case("openai")
+            || record.provider.eq_ignore_ascii_case("chatgpt")
+        {
+            "ChatGPT account"
+        } else if record.provider.eq_ignore_ascii_case("google") {
+            "Google account"
+        } else {
+            "Account"
+        };
         if let Some(label) = value
             .get("id_token")
             .and_then(|v| v.as_str())
-            .and_then(decode_jwt_email)
+            .and_then(|token| decode_jwt_email(token, fallback_prefix))
         {
             record.account_label = label;
         }
@@ -781,6 +1297,21 @@ pub async fn resolve_credential_async(reference: &str) -> Result<String, String>
     Ok(refreshed.access_token)
 }
 
+/// Forces a token refresh using the stored refresh token + token endpoint +
+/// client id, rotates the keychain record (including any newly issued rolling
+/// refresh token), and returns the fresh access token. Used after a provider
+/// rejects an otherwise unexpired bearer token with HTTP 401.
+pub async fn force_refresh_credential_async(reference: &str) -> Result<String, String> {
+    let lock = REFRESH_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
+    let _guard = lock.lock().await;
+    let raw = keychain_value(reference)?;
+    let Some(record) = parse_oauth_record(&raw) else {
+        return Err("OAUTH_FAILED: Stored credential cannot be refreshed.".into());
+    };
+    let refreshed = refresh_record_async(reference, &record).await?;
+    Ok(refreshed.access_token)
+}
+
 // ---------------------------------------------------------------------------
 // Provider catalog + probes
 // ---------------------------------------------------------------------------
@@ -790,6 +1321,7 @@ const GOOGLE_DEFAULT_BASE: &str = "https://generativelanguage.googleapis.com/v1b
 pub(crate) fn default_base_url(provider: &str) -> Option<&'static str> {
     match provider {
         "openrouter" => Some("https://openrouter.ai/api/v1"),
+        "kilo" | "kilocode" => Some(KILO_DEFAULT_BASE),
         "google" => Some(GOOGLE_DEFAULT_BASE),
         "openai" => Some("https://api.openai.com/v1"),
         "anthropic" => Some("https://api.anthropic.com/v1"),
@@ -854,6 +1386,36 @@ const OPENROUTER_PAID_CATALOG: &[(&str, &str, bool, bool)] = &[
     ("deepseek/deepseek-chat", "DeepSeek Chat", false, true),
 ];
 
+/// Kilo AI Gateway free models, with the auto-free router always pinned first.
+const KILO_FREE_CATALOG: &[(&str, &str, bool, bool)] = &[
+    ("kilo-auto/free", "Auto Free", true, true),
+    (
+        "nvidia/nemotron-3.5-super-vl:free",
+        "Nemotron 3.5 Super VL",
+        true,
+        true,
+    ),
+    (
+        "nvidia/nemotron-3.5-lightning:free",
+        "Nemotron 3.5 Lightning",
+        false,
+        true,
+    ),
+    (
+        "google/gemma-4-31b-it:free",
+        "Gemma 4 31B",
+        true,
+        true,
+    ),
+    ("z-ai/glm-5.3:free", "GLM 5.3", false, true),
+    (
+        "upstage/solar-mini-4-5-free",
+        "Solar Mini 4.5",
+        false,
+        true,
+    ),
+];
+
 fn catalog_models(entries: &[(&str, &str, bool, bool)]) -> Vec<ModelInfo> {
     entries
         .iter()
@@ -880,11 +1442,13 @@ pub(crate) fn curated_models(provider: &str) -> Vec<ModelInfo> {
             models.extend(catalog_models(OPENROUTER_PAID_CATALOG));
             return models;
         }
+        "kilo" | "kilocode" => return catalog_models(KILO_FREE_CATALOG),
         "openai" => &[
-            ("gpt-4o-mini", "GPT-4o mini", true, true),
+            ("gpt-5.4-mini", "GPT-5.4 mini", true, true),
+            ("gpt-5.4", "GPT-5.4", true, true),
+            ("gpt-4.1", "GPT-4.1", true, true),
+            ("o4-mini", "o4-mini", false, true),
             ("gpt-4o", "GPT-4o", true, true),
-            ("gpt-4.1-mini", "GPT-4.1 mini", true, true),
-            ("o3-mini", "o3-mini", false, true),
         ],
         "anthropic" => &[
             ("claude-3-5-sonnet-latest", "Claude 3.5 Sonnet", true, true),
@@ -897,6 +1461,32 @@ pub(crate) fn curated_models(provider: &str) -> Vec<ModelInfo> {
         _ => &[],
     };
     catalog_models(entries)
+}
+
+/// Orders Kilo AI Gateway models with the verified free catalog first and
+/// `kilo-auto/free` pinned as `models[0]`, then remaining live entries.
+fn order_kilo_models(models: Vec<ModelInfo>, curated: &[ModelInfo]) -> Vec<ModelInfo> {
+    let mut live = models;
+    let mut ordered = Vec::with_capacity(live.len() + curated.len());
+    for curated_model in curated {
+        if let Some(position) = live.iter().position(|model| model.id == curated_model.id) {
+            let model = live.remove(position);
+            if !ordered.iter().any(|existing: &ModelInfo| existing.id == model.id) {
+                ordered.push(model);
+            }
+        } else if !ordered
+            .iter()
+            .any(|existing: &ModelInfo| existing.id == curated_model.id)
+        {
+            ordered.push(curated_model.clone());
+        }
+    }
+    for model in live {
+        if !ordered.iter().any(|existing| existing.id == model.id) {
+            ordered.push(model);
+        }
+    }
+    ordered
 }
 
 /// Orders OpenRouter models so `openrouter/free` and every `:free` model lead
@@ -1097,6 +1687,38 @@ async fn resolve_credential_for_request(
     ))
 }
 
+fn openai_oauth_refresh_reference<'a>(
+    provider: &str,
+    auth_mode: Option<&str>,
+    credential_ref: Option<&'a str>,
+) -> Option<&'a str> {
+    if !provider.eq_ignore_ascii_case("openai") {
+        return None;
+    }
+    if !auth_mode.is_some_and(|mode| mode.trim().eq_ignore_ascii_case("oauth")) {
+        return None;
+    }
+    credential_ref
+        .map(str::trim)
+        .filter(|reference| !reference.is_empty())
+}
+
+async fn fetch_live_models_for_request(
+    provider: &str,
+    base: &str,
+    key: &mut Option<String>,
+    openai_oauth_ref: Option<&str>,
+) -> Result<(Vec<ModelInfo>, Option<String>), (Option<u16>, String)> {
+    let mut result = fetch_live_models(provider, base, key.as_deref()).await;
+    if let (Err((Some(401), _)), Some(reference)) = (&result, openai_oauth_ref) {
+        if let Ok(refreshed) = force_refresh_credential_async(reference).await {
+            *key = Some(refreshed);
+            result = fetch_live_models(provider, base, key.as_deref()).await;
+        }
+    }
+    result
+}
+
 fn apply_provider_auth(
     mut request: reqwest::RequestBuilder,
     provider: &str,
@@ -1135,7 +1757,7 @@ async fn fetch_live_models(
     let client = provider_http_client(15_000).map_err(|e| (None, e))?;
     if provider == "ollama" && base.trim_end_matches('/').ends_with(":11434") {
         let url = models_url(provider, base);
-        let request = crate::knowledge::models::apply_openrouter_headers(
+        let request = crate::knowledge::models::apply_provider_attribution_headers(
             apply_provider_auth(client.get(&url), provider, key),
             provider,
             &url,
@@ -1171,7 +1793,7 @@ async fn fetch_live_models(
         return Ok((models, detected));
     }
     let url = models_url(provider, base);
-    let request = crate::knowledge::models::apply_openrouter_headers(
+    let request = crate::knowledge::models::apply_provider_attribution_headers(
         apply_provider_auth(client.get(&url), provider, key),
         provider,
         &url,
@@ -1207,7 +1829,7 @@ async fn minimal_completion_probe(
         } else {
             format!("{trimmed}/v1/messages")
         };
-        let request = crate::knowledge::models::apply_openrouter_headers(
+        let request = crate::knowledge::models::apply_provider_attribution_headers(
             apply_provider_auth(client.post(&url), provider, key),
             provider,
             &url,
@@ -1224,7 +1846,7 @@ async fn minimal_completion_probe(
         return Err(format!("HTTP {}", response.status().as_u16()));
     }
     let url = format!("{trimmed}/chat/completions");
-    let request = crate::knowledge::models::apply_openrouter_headers(
+    let request = crate::knowledge::models::apply_provider_attribution_headers(
         apply_provider_auth(client.post(&url), provider, key),
         provider,
         &url,
@@ -1320,15 +1942,20 @@ pub async fn provider_test_connection(
     if reqwest::Url::parse(&base).is_err() {
         return Err("INVALID_INPUT: The base URL is not a valid URL.".into());
     }
-    let key = resolve_credential_for_request(
+    let mut key = resolve_credential_for_request(
         &provider,
         request.api_key.as_deref(),
         request.credential_ref.as_deref(),
         request.auth_mode.as_deref(),
     )
     .await?;
+    let openai_oauth_ref = openai_oauth_refresh_reference(
+        &provider,
+        request.auth_mode.as_deref(),
+        request.credential_ref.as_deref(),
+    );
     let started = Instant::now();
-    let result = fetch_live_models(&provider, &base, key.as_deref()).await;
+    let result = fetch_live_models_for_request(&provider, &base, &mut key, openai_oauth_ref).await;
     match result {
         Ok((models, detected)) => Ok(ProviderTestResult {
             ok: true,
@@ -1404,18 +2031,25 @@ pub async fn provider_list_models(
     if reqwest::Url::parse(&base).is_err() {
         return Err("INVALID_INPUT: The base URL is not a valid URL.".into());
     }
-    let key = resolve_credential_for_request(
+    let mut key = resolve_credential_for_request(
         &provider,
         request.api_key.as_deref(),
         request.credential_ref.as_deref(),
         request.auth_mode.as_deref(),
     )
     .await?;
+    let openai_oauth_ref = openai_oauth_refresh_reference(
+        &provider,
+        request.auth_mode.as_deref(),
+        request.credential_ref.as_deref(),
+    );
     let curated = curated_models(&provider);
-    match fetch_live_models(&provider, &base, key.as_deref()).await {
+    match fetch_live_models_for_request(&provider, &base, &mut key, openai_oauth_ref).await {
         Ok((live, _)) => Ok(ProviderModelsResponse {
             models: if provider == "openrouter" {
                 order_openrouter_models(merge_models(live, curated.clone()), &curated)
+            } else if provider == "kilo" || provider == "kilocode" {
+                order_kilo_models(merge_models(live, curated.clone()), &curated)
             } else {
                 merge_models(live, curated)
             },
@@ -1426,10 +2060,9 @@ pub async fn provider_list_models(
         Err((Some(status), detail)) if status == 401 || status == 403 => Err(format!(
             "PROVIDER_ERROR: Authentication failed ({detail})."
         )),
-        Err((_, _)) if provider == "openrouter" => {
-            // OpenRouter's /models endpoint can fail when an account has no
-            // credits or is temporarily rate limited; the verified free
-            // catalog still populates the picker.
+        Err((_, _)) if provider == "openrouter" || provider == "kilo" || provider == "kilocode" => {
+            // The verified curated catalog still populates the picker when the
+            // live /models endpoint is unavailable or rate limited.
             Ok(ProviderModelsResponse { models: curated })
         }
         Err((_, detail)) => Err(format!("PROVIDER_ERROR: {detail}")),
@@ -1934,5 +2567,447 @@ mod tests {
         assert!(url.contains("code_challenge_method=S256"));
         assert!(allowed_browser_url(&url));
         assert_eq!(OPENROUTER_EXCHANGE_URL, "https://openrouter.ai/api/v1/auth/keys");
+    }
+
+    #[test]
+    fn kilo_device_code_response_parses_variants_and_clamps_expiry() {
+        let parsed = parse_kilo_device_code_response(&serde_json::json!({
+            "user_code": "ABCD-1234",
+            "verification_url": "https://app.kilo.ai/device?code=ABCD-1234",
+            "expires_in": 9999
+        }))
+        .unwrap();
+        assert_eq!(parsed.code, "ABCD-1234");
+        assert_eq!(
+            parsed.verification_url,
+            "https://app.kilo.ai/device?code=ABCD-1234"
+        );
+        assert_eq!(parsed.expires_in, 300);
+
+        let fallback = parse_kilo_device_code_response(&serde_json::json!({
+            "device_code": "DEV-9",
+            "expiresIn": 10
+        }))
+        .unwrap();
+        assert_eq!(fallback.code, "DEV-9");
+        assert_eq!(fallback.expires_in, 30);
+        assert_eq!(
+            fallback.verification_url,
+            "https://app.kilo.ai/device?code=DEV-9"
+        );
+
+        let defaulted = parse_kilo_device_code_response(&serde_json::json!({
+            "code": "X Y"
+        }))
+        .unwrap();
+        assert_eq!(defaulted.code, "X Y");
+        assert_eq!(defaulted.expires_in, 300);
+        assert_eq!(
+            defaulted.verification_url,
+            "https://app.kilo.ai/device?code=X%20Y"
+        );
+
+        let missing = parse_kilo_device_code_response(&serde_json::json!({})).unwrap_err();
+        assert!(missing.starts_with("OAUTH_FAILED:"));
+    }
+
+    #[test]
+    fn kilo_device_poll_handles_pending_approved_denied_and_expired() {
+        assert_eq!(
+            classify_kilo_poll_response(202, "").unwrap(),
+            KiloDevicePoll::Pending
+        );
+        assert_eq!(
+            classify_kilo_poll_response(429, "slow down").unwrap(),
+            KiloDevicePoll::Pending
+        );
+        match classify_kilo_poll_response(
+            200,
+            r#"{"token":"kilo-token","userEmail":"user@example.com"}"#,
+        )
+        .unwrap()
+        {
+            KiloDevicePoll::Approved(token) => {
+                assert_eq!(token.token, "kilo-token");
+                assert_eq!(token.account_label, "user@example.com");
+            }
+            other => panic!("expected approval, got {other:?}"),
+        }
+        match classify_kilo_poll_response(
+            200,
+            r#"{"access_token":"tok-2","user":{"email":"nested@example.com"}}"#,
+        )
+        .unwrap()
+        {
+            KiloDevicePoll::Approved(token) => {
+                assert_eq!(token.token, "tok-2");
+                assert_eq!(token.account_label, "nested@example.com");
+            }
+            other => panic!("expected approval, got {other:?}"),
+        }
+        match classify_kilo_poll_response(200, r#"{"apiKey":"kilo-bot"}"#).unwrap() {
+            KiloDevicePoll::Approved(token) => {
+                assert_eq!(token.token, "kilo-bot");
+                assert_eq!(token.account_label, "Kilo account");
+            }
+            other => panic!("expected approval, got {other:?}"),
+        }
+        let denied = classify_kilo_poll_response(403, "").unwrap_err();
+        assert!(denied.starts_with("OAUTH_CANCELLED:"));
+        let expired = classify_kilo_poll_response(410, "").unwrap_err();
+        assert!(expired.starts_with("OAUTH_TIMEOUT:"));
+        let missing = classify_kilo_poll_response(200, "{}").unwrap_err();
+        assert!(missing.starts_with("OAUTH_FAILED:"));
+    }
+
+    #[test]
+    fn kilo_catalog_pins_auto_free_first_and_orders_live_models_after_curated() {
+        let curated = curated_models("kilo");
+        let expected_ids = [
+            "kilo-auto/free",
+            "nvidia/nemotron-3.5-super-vl:free",
+            "nvidia/nemotron-3.5-lightning:free",
+            "google/gemma-4-31b-it:free",
+            "z-ai/glm-5.3:free",
+            "upstage/solar-mini-4-5-free",
+        ];
+        let ids: Vec<&str> = curated.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids, expected_ids);
+        assert_eq!(curated[0].label, "Auto Free");
+        assert_eq!(curated_models("kilocode"), curated);
+
+        let live = vec![
+            ModelInfo {
+                id: "openai/gpt-5.4".into(),
+                label: "Live Paid".into(),
+                supports_vision: true,
+                supports_tools: true,
+            },
+            ModelInfo {
+                id: "kilo-auto/free".into(),
+                label: "Live Auto Free".into(),
+                supports_vision: true,
+                supports_tools: true,
+            },
+            ModelInfo {
+                id: "z-ai/glm-5.3:free".into(),
+                label: "Live GLM".into(),
+                supports_vision: false,
+                supports_tools: true,
+            },
+        ];
+        let ordered = order_kilo_models(merge_models(live, curated.clone()), &curated);
+        assert_eq!(ordered[0].id, "kilo-auto/free");
+        assert_eq!(ordered[0].label, "Live Auto Free");
+        assert_eq!(
+            ordered
+                .iter()
+                .take(expected_ids.len())
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>(),
+            expected_ids
+        );
+        assert_eq!(ordered.last().map(|model| model.id.as_str()), Some("openai/gpt-5.4"));
+        assert_eq!(
+            ordered.iter().filter(|model| model.id == "kilo-auto/free").count(),
+            1
+        );
+    }
+
+    #[test]
+    fn openai_catalog_and_kilo_defaults_match_contract() {
+        let ids: Vec<String> = curated_models("openai")
+            .into_iter()
+            .map(|model| model.id)
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["gpt-5.4-mini", "gpt-5.4", "gpt-4.1", "o4-mini", "gpt-4o"]
+        );
+        assert_eq!(default_base_url("kilo"), Some(KILO_DEFAULT_BASE));
+        assert_eq!(default_base_url("kilocode"), Some(KILO_DEFAULT_BASE));
+        assert_eq!(
+            KILO_DEFAULT_BASE,
+            "https://ai-gateway.kilo.ai/api/v1"
+        );
+    }
+
+    #[test]
+    fn auth_capabilities_advertise_kilo_and_openai_oauth() {
+        let capabilities = auth_capabilities().unwrap();
+        assert!(capabilities.openrouter_oauth_available);
+        assert!(capabilities.kilo_oauth_available);
+        assert!(capabilities.openai_oauth_available);
+        assert!(!capabilities.google_oauth_available);
+        let value = serde_json::to_value(&capabilities).unwrap();
+        assert_eq!(value["openrouterOauthAvailable"], true);
+        assert_eq!(value["kiloOauthAvailable"], true);
+        assert_eq!(value["openaiOauthAvailable"], true);
+        assert_eq!(value["googleOauthAvailable"], false);
+        assert_eq!(
+            value["googleAiStudioUrl"],
+            "https://aistudio.google.com/apikey"
+        );
+    }
+
+    #[test]
+    fn oauth_provider_aliases_normalize_to_canonical_ids() {
+        assert_eq!(normalize_oauth_provider(" openrouter ").unwrap(), "openrouter");
+        assert_eq!(normalize_oauth_provider("Kilo").unwrap(), "kilo");
+        assert_eq!(normalize_oauth_provider("kilocode").unwrap(), "kilo");
+        assert_eq!(normalize_oauth_provider("chatgpt").unwrap(), "openai");
+        assert_eq!(normalize_oauth_provider("OPENAI").unwrap(), "openai");
+        let google = normalize_oauth_provider("google").unwrap_err();
+        assert!(google.starts_with("INVALID_PROVIDER:"));
+        let unknown = normalize_oauth_provider("unknown").unwrap_err();
+        assert!(unknown.starts_with("INVALID_PROVIDER:"));
+    }
+
+    #[test]
+    fn openai_siwc_client_id_resolution_and_authorize_url() {
+        assert_eq!(
+            resolve_openai_client_id(None, None, None),
+            OPENAI_DYNAMIC_CLIENT_ID
+        );
+        assert_eq!(
+            resolve_openai_client_id(Some("   "), None, Some("oaiapp_cached")),
+            "oaiapp_cached"
+        );
+        assert_eq!(
+            resolve_openai_client_id(None, Some("build_id"), Some("oaiapp_cached")),
+            "build_id"
+        );
+        assert_eq!(
+            resolve_openai_client_id(Some("env_id"), Some("build_id"), Some("oaiapp_cached")),
+            "env_id"
+        );
+
+        let redirect = "http://127.0.0.1:45678/callback";
+        let url = build_openai_authorize_url(
+            OPENAI_DYNAMIC_CLIENT_ID,
+            redirect,
+            "state-1",
+            "nonce-1",
+            "challenge-1",
+            "urn:uuid:host-1",
+        )
+        .unwrap();
+        assert!(url.starts_with("https://auth.openai.com/api/accounts/authorize?"));
+        let params: std::collections::HashMap<String, String> = reqwest::Url::parse(&url)
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect();
+        assert_eq!(params.get("response_type").map(String::as_str), Some("code"));
+        assert_eq!(
+            params.get("client_id").map(String::as_str),
+            Some(OPENAI_DYNAMIC_CLIENT_ID)
+        );
+        assert_eq!(params.get("redirect_uri").map(String::as_str), Some(redirect));
+        assert_eq!(params.get("scope").map(String::as_str), Some(OPENAI_SCOPES));
+        assert!(params["scope"].contains("chatgpt.tokens.use.direct"));
+        assert!(params["scope"].contains("resource.invoke"));
+        assert_eq!(
+            params.get("resource").map(String::as_str),
+            Some(OPENAI_RESOURCE)
+        );
+        assert_eq!(
+            params.get("code_challenge").map(String::as_str),
+            Some("challenge-1")
+        );
+        assert_eq!(
+            params.get("code_challenge_method").map(String::as_str),
+            Some("S256")
+        );
+        assert_eq!(params.get("state").map(String::as_str), Some("state-1"));
+        assert_eq!(params.get("nonce").map(String::as_str), Some("nonce-1"));
+        assert_eq!(
+            params.get("ext_agent_host_id").map(String::as_str),
+            Some("urn:uuid:host-1")
+        );
+        assert_eq!(
+            params.get("agent_name_hint").map(String::as_str),
+            Some("Prism")
+        );
+
+        let repeat = build_openai_authorize_url(
+            "oaiapp_123",
+            redirect,
+            "state-2",
+            "nonce-2",
+            "challenge-2",
+            "urn:uuid:host-1",
+        )
+        .unwrap();
+        let repeat_params: std::collections::HashMap<String, String> = reqwest::Url::parse(&repeat)
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect();
+        assert_eq!(
+            repeat_params.get("client_id").map(String::as_str),
+            Some("oaiapp_123")
+        );
+        assert!(repeat_params.get("agent_name_hint").is_none());
+        assert_eq!(
+            repeat_params.get("ext_agent_host_id").map(String::as_str),
+            Some("urn:uuid:host-1")
+        );
+    }
+
+    #[test]
+    fn openai_host_metadata_generates_persistent_host_id_and_issued_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("openai-oauth-host.json");
+        let first = load_or_init_openai_host_metadata(&path).unwrap();
+        assert!(first.ext_agent_host_id.starts_with("urn:uuid:"));
+        assert!(first.issued_client_id.is_none());
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            value["ext_agent_host_id"].as_str(),
+            Some(first.ext_agent_host_id.as_str())
+        );
+        assert!(value.get("issued_client_id").is_some());
+
+        let second = load_or_init_openai_host_metadata(&path).unwrap();
+        assert_eq!(second.ext_agent_host_id, first.ext_agent_host_id);
+
+        let updated = OpenAiHostMetadata {
+            issued_client_id: Some("oaiapp_xyz".into()),
+            ..first.clone()
+        };
+        save_openai_host_metadata(&path, &updated).unwrap();
+        let third = load_or_init_openai_host_metadata(&path).unwrap();
+        assert_eq!(third.ext_agent_host_id, first.ext_agent_host_id);
+        assert_eq!(third.issued_client_id.as_deref(), Some("oaiapp_xyz"));
+    }
+
+    #[test]
+    fn oauth_callback_query_parses_code_and_issued_client_id() {
+        assert_eq!(
+            parse_oauth_callback_query("code=abc%2F123&state=s1&client_id=oaiapp_123"),
+            Some(OAuthCallback {
+                code: "abc/123".into(),
+                client_id: Some("oaiapp_123".into()),
+            })
+        );
+        assert_eq!(
+            parse_oauth_callback_query("code=abc&state=s1"),
+            Some(OAuthCallback {
+                code: "abc".into(),
+                client_id: None,
+            })
+        );
+        assert_eq!(
+            parse_oauth_callback_query("code=abc&client_id="),
+            Some(OAuthCallback {
+                code: "abc".into(),
+                client_id: None,
+            })
+        );
+        assert!(parse_oauth_callback_query("state=s1").is_none());
+        assert!(parse_oauth_callback_query("code=").is_none());
+    }
+
+    #[test]
+    fn openai_token_form_and_jwt_decode_fallback_label() {
+        let form = openai_token_form("code-1", "http://127.0.0.1/cb", "oaiapp_1", "verifier-1");
+        assert_eq!(
+            form,
+            vec![
+                ("grant_type", "authorization_code"),
+                ("code", "code-1"),
+                ("redirect_uri", "http://127.0.0.1/cb"),
+                ("client_id", "oaiapp_1"),
+                ("code_verifier", "verifier-1"),
+            ]
+        );
+
+        let payload = serde_json::json!({"sub": "user-123"});
+        let token = format!(
+            "e30.{}.sig",
+            URL_SAFE_NO_PAD.encode(payload.to_string())
+        );
+        assert_eq!(
+            decode_jwt_email(&token, "ChatGPT account").as_deref(),
+            Some("ChatGPT account user-123")
+        );
+        assert_eq!(
+            decode_jwt_email(&token, "Google account").as_deref(),
+            Some("Google account user-123")
+        );
+        let with_email = format!(
+            "e30.{}.sig",
+            URL_SAFE_NO_PAD.encode(
+                serde_json::json!({"email": "chatgpt@example.com", "sub": "user-123"}).to_string()
+            )
+        );
+        assert_eq!(
+            decode_jwt_email(&with_email, "ChatGPT account").as_deref(),
+            Some("chatgpt@example.com")
+        );
+        let parsed = parse_openai_token_response(
+            &serde_json::json!({
+                "access_token": "access-1",
+                "refresh_token": "refresh-1",
+                "expires_in": 3600,
+                "id_token": token,
+            }),
+            1_000_000,
+        )
+        .unwrap();
+        assert_eq!(parsed.access_token, "access-1");
+        assert_eq!(parsed.refresh_token.as_deref(), Some("refresh-1"));
+        assert_eq!(parsed.expires_at, Some(1_000_000 + 3_600_000));
+        assert_eq!(parsed.account_label, "ChatGPT account user-123");
+    }
+
+    #[test]
+    fn openai_refresh_form_and_rolling_refresh_token_rotation() {
+        let mut record = StoredOAuth {
+            provider: "openai".into(),
+            access_token: "old-access".into(),
+            refresh_token: Some("refresh-1".into()),
+            expires_at: Some(1),
+            account_label: String::new(),
+            client_id: Some("oaiapp_123".into()),
+            client_secret: None,
+            token_endpoint: Some(OPENAI_TOKEN_URL.into()),
+        };
+        let form = refresh_form(&record).unwrap();
+        assert!(form.contains(&("grant_type".to_string(), "refresh_token".to_string())));
+        assert!(form.contains(&("refresh_token".to_string(), "refresh-1".to_string())));
+        assert!(form.contains(&("client_id".to_string(), "oaiapp_123".to_string())));
+        assert!(!form.iter().any(|(key, _)| key == "client_secret"));
+
+        let jwt = format!(
+            "e30.{}.sig",
+            URL_SAFE_NO_PAD.encode(serde_json::json!({"sub": "acct-9"}).to_string())
+        );
+        apply_refresh_response(
+            &mut record,
+            &serde_json::json!({
+                "access_token": "access-2",
+                "refresh_token": "refresh-2",
+                "expires_in": 3600,
+                "id_token": jwt,
+            }),
+        )
+        .unwrap();
+        assert_eq!(record.access_token, "access-2");
+        assert_eq!(record.refresh_token.as_deref(), Some("refresh-2"));
+        assert_eq!(record.account_label, "ChatGPT account acct-9");
+        assert_eq!(record.client_id.as_deref(), Some("oaiapp_123"));
+        assert_eq!(record.token_endpoint.as_deref(), Some(OPENAI_TOKEN_URL));
+
+        // A refresh response that omits the rotated token keeps the stored one.
+        apply_refresh_response(
+            &mut record,
+            &serde_json::json!({"access_token": "access-3", "expires_in": 3600}),
+        )
+        .unwrap();
+        assert_eq!(record.access_token, "access-3");
+        assert_eq!(record.refresh_token.as_deref(), Some("refresh-2"));
     }
 }
