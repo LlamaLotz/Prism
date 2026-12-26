@@ -106,7 +106,7 @@ const settings = {
   appearance: {
     themeStyle: query.get('theme') || 'industrial',
     themeMode: query.get('mode') || 'dark',
-    darkVariant: query.get('variant') || 'default',
+    darkVariant: query.get('darkVariant') === 'pure-black' || query.get('variant') === 'pure-black' || query.has('pure-black') ? 'pure-black' : 'default',
     liquidGlassOpacity: 0.93,
     glossEffects: query.get('effects') || 'balanced',
     backgroundEnvironment: query.get('bg') || 'none',
@@ -1041,6 +1041,8 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
         case 'close_ingestion_log_window': return true;
         case 'model_service_status': return { state: 'ready', command: '', message: 'Ready' };
         case 'study_chat': return true;
+        case 'study_export': return true;
+        case 'study_save_as_note': return { relativePath: 'Notebook/Learning/Saved Material.md' };
         case 'agent_list_tools': return [{ name: 'read_note', description: 'Read a note', requiresApproval: false }];
         case 'study_request': {
           const payload = args.payload ?? {};
