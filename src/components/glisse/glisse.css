@@ -74,6 +74,19 @@ html.theme-gloss [data-glisse-surface] > .glisse-squircle-bg {
   display: contents;
 }
 
+/* Dense panels (e.g. Research options): the switch never shrinks and its
+   checked thumb stays contained inside the track instead of protruding over
+   the adjacent label. */
+[data-glisse-control] .lg-switch {
+  flex: none;
+  max-width: 100%;
+  overflow: hidden;
+}
+.prism-switch.switch-track {
+  flex: none;
+  overflow: hidden !important;
+}
+
 /* Segmented controls consume glisse's own --lg-tab-width on the real
    .lg-segmented. Consumers set the variable through a forwarded style; the
    tabs stay fixed rather than flexing or being measured by a lens hack. */
@@ -123,12 +136,14 @@ html.theme-gloss [data-glisse-surface] > .glisse-squircle-bg {
   position: relative;
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
   width: 44px;
   min-width: 44px;
   height: 24px;
   min-height: 24px;
   padding: 2px;
   border-radius: 9999px;
+  overflow: hidden;
 }
 
 .prism-switch .switch-thumb {

@@ -518,6 +518,16 @@ export interface PodcastTtsStatus {
   message: string;
 }
 
+/** Best-effort progress events while the local podcast TTS model downloads on demand. */
+export interface PodcastTtsProgressEvent {
+  state: 'downloading' | 'ready' | 'error';
+  downloadedBytes?: number;
+  totalBytes?: number;
+  fileIndex?: number;
+  totalFiles?: number;
+  message?: string;
+}
+
 export interface PodcastSpeakerMapping {
   speakerId: string;
   voiceId: string;

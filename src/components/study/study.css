@@ -1147,12 +1147,10 @@ html .study-workspace .study-flashcard {
   display: flex;
   flex-shrink: 0;
   flex-wrap: wrap;
+  align-items: center;
   gap: 4px;
+  margin-top: 6px;
   font-size: 12px;
-}
-.study-citations button {
-  padding: 3px 6px !important;
-  font-size: 12px !important;
 }
 
 /* --- Slides -------------------------------------------------------------- */
@@ -1932,4 +1930,423 @@ html .study-source-preview-card .study-source-preview {
   background: var(--nb-card);
   border: 1px solid var(--nb-border);
   border-radius: var(--nb-radius-sm);
+}
+
+/* ==========================================================================
+   Round 6 — Saved materials shimmer rows, interactive mind map, citation
+   pills, truthful assistant status and unclipped callout
+   ========================================================================== */
+
+/* Saved materials header: count follows the title; workers sit on the right. */
+html .study-workspace .study-list-heading {
+  justify-content: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+html .study-workspace .study-list-heading .study-task-workers {
+  flex: none;
+  margin-left: auto;
+  padding: 1px 7px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.6;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--nb-text);
+  background: var(--nb-card);
+  border: 1px solid var(--nb-border);
+  border-radius: 999px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Generation tasks live inside the Saved materials list as shimmer rows. */
+html .study-workspace .study-material-row.study-task-item {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 12px;
+  row-gap: 6px;
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+  padding: 12px 8px;
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+  text-align: left;
+  color: var(--nb-text);
+  background: var(--nb-card);
+  border: 1px solid var(--nb-border);
+  border-radius: var(--nb-radius-sm);
+  box-shadow: var(--nb-edge);
+}
+html .study-workspace .study-task-item > svg {
+  color: var(--nb-focus);
+  flex: none;
+}
+.study-task-item__body {
+  display: block;
+  min-width: 0;
+}
+html .study-workspace .study-material-row .study-task-item__meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  margin-top: 4px;
+  min-width: 0;
+}
+html .study-workspace .study-task-item .study-task-stage {
+  display: inline;
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--nb-secondary);
+  overflow-wrap: anywhere;
+}
+html .study-workspace .study-task-item .study-task-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+html .study-workspace .study-task-item .study-task-actions button {
+  min-height: 24px;
+  padding: 3px 8px !important;
+  font-size: 11px !important;
+  line-height: 1.2;
+}
+html .study-workspace .study-material-row .study-task-error {
+  grid-column: 1 / -1;
+  width: 100%;
+  margin: 0;
+  padding: 12px 14px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--nb-text);
+  background: var(--nb-card);
+  border: 1px solid var(--nb-border);
+  border-left: 3px solid var(--status-error, #ef4444);
+  border-radius: var(--nb-radius-sm);
+  max-height: 150px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+/* Smooth diagonal shimmer sweep for running task rows and viewer pill. */
+.study-task-item[data-shimmer='true']::before,
+.study-viewer-running[data-shimmer='true']::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background: linear-gradient(
+    115deg,
+    transparent 20%,
+    color-mix(in srgb, var(--nb-focus) 16%, transparent) 40%,
+    color-mix(in srgb, var(--nb-text) 14%, transparent) 50%,
+    transparent 68%
+  );
+  transform: translateX(-100%);
+  animation: study-material-shimmer 1.5s ease-in-out infinite;
+}
+@keyframes study-material-shimmer {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(100%); }
+}
+html .study-workspace .study-material-row[data-just-created='true'] {
+  background: color-mix(in srgb, var(--nb-focus) 12%, var(--nb-card));
+  animation: study-material-created 1.2s ease-out;
+}
+@keyframes study-material-created {
+  0% { background: color-mix(in srgb, var(--nb-focus) 26%, var(--nb-card)); }
+  100% { background: transparent; }
+}
+.study-viewer-back {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.study-viewer-running {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  height: 24px;
+  padding: 0 8px;
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  color: var(--nb-text);
+  background: var(--nb-card);
+  border: 1px solid var(--nb-border);
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+/* Discrete numbered citation pills; raw UUIDs never render as visible text. */
+html .study-workspace .study-citations .study-citation-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  height: 18px;
+  min-height: 18px;
+  min-width: 18px;
+  padding: 0 6px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  color: var(--nb-secondary);
+  background: var(--nb-card);
+  border: 1px solid var(--nb-border);
+  border-radius: 999px;
+  box-shadow: none;
+  cursor: pointer;
+  transition: color 140ms ease, border-color 140ms ease, background-color 140ms ease;
+}
+html .study-workspace .study-citations .study-citation-chip:hover:not(:disabled) {
+  color: var(--nb-text);
+  border-color: var(--nb-focus);
+  background: var(--nb-selection);
+}
+html .study-workspace .study-citations .study-citation-chip[data-missing='true'] {
+  border-style: dashed;
+}
+html .study-workspace .study-citations .study-citation-chip--ref {
+  color: var(--nb-secondary);
+  font-weight: 500;
+  cursor: default;
+}
+html .study-workspace .study-citations .study-citation-chip--ref:hover {
+  color: var(--nb-secondary);
+  border-color: var(--nb-border);
+  background: var(--nb-card);
+}
+
+/* Interactive curved-connector mind map. */
+.mindmap-toolbar {
+  flex-shrink: 0;
+  gap: 6px;
+  margin: 0;
+  padding: 0 0 4px !important;
+}
+html .study-workspace .mindmap-zoom-button {
+  min-height: 28px;
+  padding: 4px 9px !important;
+  font-size: 12px;
+}
+.mindmap-zoom-readout {
+  margin-left: auto;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--nb-secondary);
+}
+html .study-workspace .study-map.mindmap-canvas {
+  position: relative;
+  flex: 1 1 0;
+  min-height: 200px;
+  padding: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  cursor: grab;
+  touch-action: none;
+  background: color-mix(in srgb, var(--nb-card) 40%, transparent);
+  border: 1px solid var(--nb-border);
+  border-radius: var(--nb-radius-sm);
+}
+html .study-workspace .study-map.mindmap-canvas[data-panning='true'] {
+  cursor: grabbing;
+}
+.mindmap-stage {
+  position: relative;
+  min-width: 100%;
+  min-height: 100%;
+}
+.mindmap-world {
+  position: relative;
+}
+.mindmap-connectors {
+  position: absolute;
+  inset: 0;
+  overflow: visible;
+  pointer-events: none;
+}
+.mindmap-connector {
+  fill: none;
+  stroke: var(--nb-focus);
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  opacity: 0.62;
+  transition: opacity 160ms ease;
+}
+.mindmap-node {
+  position: absolute;
+  transition: left 180ms ease, top 180ms ease, opacity 160ms ease;
+  animation: mindmap-node-in 160ms ease both;
+}
+@keyframes mindmap-node-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.mindmap-node__card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 10px 12px;
+  color: var(--nb-text);
+  background: var(--nb-card);
+  border: 1px solid var(--nb-border);
+  border-radius: var(--nb-radius-sm);
+  box-shadow: var(--nb-edge);
+  overflow-wrap: anywhere;
+}
+.mindmap-node[data-root='true'] .mindmap-node__card {
+  background: color-mix(in srgb, var(--nb-focus) 10%, var(--nb-card));
+  border-color: color-mix(in srgb, var(--nb-focus) 55%, var(--nb-border));
+}
+.mindmap-node__head {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+.mindmap-node__label {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--nb-text);
+  overflow-wrap: anywhere;
+}
+html .study-workspace .mindmap-node__input {
+  flex: 1;
+  width: 100%;
+  min-width: 0;
+  height: 26px;
+  padding: 2px 6px !important;
+  font-size: 12px !important;
+}
+html .study-workspace .mindmap-node__toggle {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 20px;
+  min-height: 20px;
+  padding: 0 5px !important;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  color: var(--nb-text);
+  background: var(--nb-panel);
+  border: 1px solid var(--nb-border);
+  border-radius: 999px;
+}
+html .study-workspace .mindmap-node__toggle:hover:not(:disabled) {
+  border-color: var(--nb-focus);
+  background: var(--nb-selection);
+}
+.mindmap-node .study-citations {
+  margin-top: 6px;
+}
+
+/* Podcast TTS model download progress bar. */
+.study-podcast-tts-progress {
+  flex: 1 1 140px;
+  min-width: 80px;
+  height: 6px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--nb-border) 45%, transparent);
+  border-radius: 999px;
+}
+.study-podcast-tts-progress > span {
+  display: block;
+  height: 100%;
+  background: var(--nb-focus);
+  border-radius: inherit;
+  transition: width 180ms ease;
+}
+
+/* Truthful assistant status states. */
+html .theme-gloss .study-assistant__status-dot[data-status='unconfigured'] {
+  background: var(--nb-secondary);
+  opacity: 0.65;
+  box-shadow: none;
+}
+.study-assistant__status-dot[data-status='unconfigured'] {
+  background: var(--nb-secondary);
+  opacity: 0.65;
+}
+.study-assistant__status-dot[data-status='error'] {
+  background: var(--status-error, #ef4444);
+}
+.study-assistant__status-dot[data-status='running'] {
+  background: var(--nb-focus);
+}
+
+/* Compact unconfigured callout for existing conversations (never clipped). */
+html .study-assistant .study-chat .study-chat__config-callout {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  max-height: none;
+  margin: 2px 0;
+  padding: 8px 10px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--nb-text);
+  background: var(--nb-card);
+  border: 1px solid var(--nb-border);
+  border-left: 3px solid var(--nb-focus);
+  border-radius: var(--nb-radius-sm);
+  overflow: visible;
+  overflow-wrap: anywhere;
+}
+html .study-assistant .study-chat .study-chat__config-callout button {
+  flex: none;
+  min-height: 24px;
+  padding: 3px 8px !important;
+  font-size: 11.5px !important;
+}
+.study-chat__onboarding--full .study-chat__start-chatting {
+  align-self: flex-start;
+  margin-top: 8px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .study-task-item[data-shimmer='true']::before,
+  .study-viewer-running[data-shimmer='true']::before {
+    animation: none;
+    display: none;
+  }
+  html .study-workspace .study-material-row[data-just-created='true'] {
+    animation: none;
+  }
+  .mindmap-node,
+  .mindmap-connector {
+    animation: none;
+    transition: none;
+  }
+  .study-podcast-tts-progress > span {
+    transition: none;
+  }
+  html .study-workspace .study-citations .study-citation-chip {
+    transition: none;
+  }
 }

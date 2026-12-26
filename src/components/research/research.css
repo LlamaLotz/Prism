@@ -6,6 +6,8 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
+  width: 100%;
+  max-width: 100%;
   min-width: 0;
   padding: 12px;
   font-size: 12px;
@@ -13,6 +15,7 @@
   background: var(--nb-panel);
   border: 1px solid var(--nb-border);
   border-radius: var(--nb-radius-sm);
+  overflow-x: clip;
 }
 
 .research-panel *,
@@ -23,23 +26,34 @@
 
 .research-panel__head {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
+  min-height: 28px;
 }
 
 .research-panel__head h3 {
+  flex: 0 1 auto;
+  min-width: 0;
   margin: 0;
   font-size: 13px;
   font-weight: 600;
   line-height: 1.4;
   color: var(--nb-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 html .research-panel .research-panel__close {
+  flex: none;
+  min-width: auto;
   padding: 3px 8px;
   font-size: 12px;
+  line-height: 1.4;
+  white-space: nowrap;
   color: var(--nb-secondary);
   background: transparent;
   border: 1px solid transparent;
@@ -82,7 +96,7 @@ html .research-panel .research-panel__close:hover {
 .research-panel__options {
   display: flex;
   flex-wrap: wrap;
-  gap: 10px 16px;
+  gap: 12px 18px;
   font-size: 12px;
   color: var(--nb-text);
 }
@@ -90,7 +104,7 @@ html .research-panel .research-panel__close:hover {
 .research-panel__options label {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 10px;
   cursor: pointer;
 }
 
