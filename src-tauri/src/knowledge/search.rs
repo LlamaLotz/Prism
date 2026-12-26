@@ -433,20 +433,37 @@ pub fn lexical(c: &Connection, vault: &str, q: &SearchQuery) -> Result<Vec<Searc
 
     // 2. Fast exact/prefix alias lookup.
     if super::table_exists(c, "aliases") {
+        // Necessary substring prefilter in SQL so the Rust matcher only sees
+        // candidate aliases; non-ASCII tokens keep the in-memory Unicode fold.
+        let mut alias_filters = String::new();
+        let mut alias_params: Vec<String> = Vec::new();
+        for token in &tokens {
+            if token.is_ascii() {
+                alias_filters.push_str(&format!(
+                    " AND instr(lower(a.alias), ?{}) > 0",
+                    3 + alias_params.len()
+                ));
+                alias_params.push(token.to_ascii_lowercase());
+            }
+        }
+        let tag_placeholder = 3 + alias_params.len();
         let clause = if tag_normalized.is_some() {
-            tag_clause("n", 3)
+            tag_clause("n", tag_placeholder)
         } else {
             String::new()
         };
         let sql = format!(
             "SELECT n.id,n.path,n.title,a.alias
-             FROM aliases a JOIN knowledge_notes n ON n.path=a.note_id
+             FROM aliases a CROSS JOIN knowledge_notes n ON n.path=a.note_id
              WHERE n.vault_id=?1 AND n.deleted=0
-               AND (?2 IS NULL OR instr(n.path,rtrim(?2,'/')||'/')=1){clause}
+               AND (?2 IS NULL OR instr(n.path,rtrim(?2,'/')||'/')=1){alias_filters}{clause}
              ORDER BY n.id, a.alias COLLATE NOCASE"
         );
         let mut stmt = c.prepare(&sql).map_err(|e| e.to_string())?;
         let mut params_vec: Vec<&dyn rusqlite::ToSql> = vec![&vault, &q.folder];
+        for token in &alias_params {
+            params_vec.push(token);
+        }
         if let Some(tag) = &tag_normalized {
             params_vec.push(tag);
         }
@@ -463,6 +480,12 @@ pub fn lexical(c: &Connection, vault: &str, q: &SearchQuery) -> Result<Vec<Searc
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
         for (note_id, path, title, alias) in rows {
+            if candidates
+                .get(&note_id)
+                .is_some_and(|existing| existing.weight >= WEIGHT_ALIAS)
+            {
+                continue;
+            }
             if matches_all_tokens(&alias, &tokens) {
                 merge_hit(
                     &mut candidates,
@@ -484,20 +507,35 @@ pub fn lexical(c: &Connection, vault: &str, q: &SearchQuery) -> Result<Vec<Searc
 
     // 3. Fast tag lookup (without requiring an `@` prefix in the query).
     if super::table_exists(c, "tags") {
+        let mut tag_filters = String::new();
+        let mut tag_params: Vec<String> = Vec::new();
+        for token in &tokens {
+            if token.is_ascii() {
+                tag_filters.push_str(&format!(
+                    " AND instr(lower(t.tag_name), ?{}) > 0",
+                    3 + tag_params.len()
+                ));
+                tag_params.push(token.to_ascii_lowercase());
+            }
+        }
+        let tag_placeholder = 3 + tag_params.len();
         let clause = if tag_normalized.is_some() {
-            tag_clause("n", 3)
+            tag_clause("n", tag_placeholder)
         } else {
             String::new()
         };
         let sql = format!(
             "SELECT n.id,n.path,n.title,t.tag_name
-             FROM tags t JOIN knowledge_notes n ON n.path=t.note_id
+             FROM tags t CROSS JOIN knowledge_notes n ON n.path=t.note_id
              WHERE n.vault_id=?1 AND n.deleted=0
-               AND (?2 IS NULL OR instr(n.path,rtrim(?2,'/')||'/')=1){clause}
+               AND (?2 IS NULL OR instr(n.path,rtrim(?2,'/')||'/')=1){tag_filters}{clause}
              ORDER BY n.id, t.tag_name COLLATE NOCASE"
         );
         let mut stmt = c.prepare(&sql).map_err(|e| e.to_string())?;
         let mut params_vec: Vec<&dyn rusqlite::ToSql> = vec![&vault, &q.folder];
+        for token in &tag_params {
+            params_vec.push(token);
+        }
         if let Some(tag) = &tag_normalized {
             params_vec.push(tag);
         }
@@ -514,6 +552,12 @@ pub fn lexical(c: &Connection, vault: &str, q: &SearchQuery) -> Result<Vec<Searc
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
         for (note_id, path, title, raw_tag) in rows {
+            if candidates
+                .get(&note_id)
+                .is_some_and(|existing| existing.weight >= WEIGHT_TAG)
+            {
+                continue;
+            }
             let Some(clean) = crate::db::normalize_tag(&raw_tag) else {
                 continue;
             };
@@ -537,28 +581,51 @@ pub fn lexical(c: &Connection, vault: &str, q: &SearchQuery) -> Result<Vec<Searc
     }
 
     // Heading and anchor queries only need to inspect notes already surfaced by
-    // FTS/alias/tag; this keeps full-vault heading scans out of the hot path.
-    let candidate_ids: Vec<String> = candidates.keys().cloned().collect();
+    // FTS/alias/tag that are not already outranked by a stronger match; this
+    // keeps full-vault heading scans out of the hot path.
+    let candidate_ids: Vec<String> = candidates
+        .iter()
+        .filter(|(_, ranked)| ranked.weight < WEIGHT_HEADING)
+        .map(|(note_id, _)| note_id.clone())
+        .collect();
     if !candidate_ids.is_empty() {
         let ids_json = serde_json::to_string(&candidate_ids).map_err(|e| e.to_string())?;
 
         // 4. Heading match: heading block breadcrumb/text contains all tokens.
         {
+            // A heading can only match when every token occurs in its heading
+            // path or text; filter in SQL before the Rust token check.
+            let mut heading_filters = String::new();
+            let mut heading_params: Vec<String> = Vec::new();
+            for token in &tokens {
+                if token.is_ascii() {
+                    heading_filters.push_str(&format!(
+                        " AND instr(lower(coalesce(b.heading_path,'') || ' ' || b.text), ?{}) > 0",
+                        4 + heading_params.len()
+                    ));
+                    heading_params.push(token.to_ascii_lowercase());
+                }
+            }
+            let tag_placeholder = 4 + heading_params.len();
             let clause = if tag_normalized.is_some() {
-                tag_clause("n", 4)
+                tag_clause("n", tag_placeholder)
             } else {
                 String::new()
             };
             let sql = format!(
                 "SELECT n.id,n.path,n.title,b.id,b.text,b.heading_path
-                 FROM knowledge_blocks b JOIN knowledge_notes n ON n.id=b.note_id
+                 FROM json_each(?2) AS ids
+                 CROSS JOIN knowledge_blocks b ON b.note_id=ids.value
+                 CROSS JOIN knowledge_notes n ON n.id=b.note_id
                  WHERE n.vault_id=?1 AND n.deleted=0 AND b.deleted=0 AND b.kind='heading'
-                   AND b.note_id IN (SELECT value FROM json_each(?2))
-                   AND (?3 IS NULL OR instr(n.path,rtrim(?3,'/')||'/')=1){clause}
+                   AND (?3 IS NULL OR instr(n.path,rtrim(?3,'/')||'/')=1){heading_filters}{clause}
                  ORDER BY n.id, b.ordinal"
             );
             let mut stmt = c.prepare(&sql).map_err(|e| e.to_string())?;
             let mut params_vec: Vec<&dyn rusqlite::ToSql> = vec![&vault, &ids_json, &q.folder];
+            for token in &heading_params {
+                params_vec.push(token);
+            }
             if let Some(tag) = &tag_normalized {
                 params_vec.push(tag);
             }
@@ -606,22 +673,44 @@ pub fn lexical(c: &Connection, vault: &str, q: &SearchQuery) -> Result<Vec<Searc
 
         // 5. Explicit block anchor match (`^anchor` queries and plain anchors).
         {
+            let caret_tokens: Vec<&String> =
+                tokens.iter().filter(|token| token.starts_with('^')).collect();
+            // Without caret tokens an anchor must contain every query token;
+            // filter in SQL before the Rust check.
+            let mut anchor_filters = String::new();
+            let mut anchor_params: Vec<String> = Vec::new();
+            if caret_tokens.is_empty() {
+                for token in &tokens {
+                    if token.is_ascii() {
+                        anchor_filters.push_str(&format!(
+                            " AND instr(lower(b.anchor), ?{}) > 0",
+                            4 + anchor_params.len()
+                        ));
+                        anchor_params.push(token.to_ascii_lowercase());
+                    }
+                }
+            }
+            let tag_placeholder = 4 + anchor_params.len();
             let clause = if tag_normalized.is_some() {
-                tag_clause("n", 4)
+                tag_clause("n", tag_placeholder)
             } else {
                 String::new()
             };
             let sql = format!(
                 "SELECT n.id,n.path,n.title,b.id,b.text,b.heading_path,b.anchor
-                 FROM knowledge_blocks b JOIN knowledge_notes n ON n.id=b.note_id
+                 FROM json_each(?2) AS ids
+                 CROSS JOIN knowledge_blocks b ON b.note_id=ids.value
+                 CROSS JOIN knowledge_notes n ON n.id=b.note_id
                  WHERE n.vault_id=?1 AND n.deleted=0 AND b.deleted=0
                    AND b.anchor IS NOT NULL AND trim(b.anchor)!=''
-                   AND b.note_id IN (SELECT value FROM json_each(?2))
-                   AND (?3 IS NULL OR instr(n.path,rtrim(?3,'/')||'/')=1){clause}
+                   AND (?3 IS NULL OR instr(n.path,rtrim(?3,'/')||'/')=1){anchor_filters}{clause}
                  ORDER BY n.id, b.ordinal"
             );
             let mut stmt = c.prepare(&sql).map_err(|e| e.to_string())?;
             let mut params_vec: Vec<&dyn rusqlite::ToSql> = vec![&vault, &ids_json, &q.folder];
+            for token in &anchor_params {
+                params_vec.push(token);
+            }
             if let Some(tag) = &tag_normalized {
                 params_vec.push(tag);
             }
@@ -640,8 +729,6 @@ pub fn lexical(c: &Connection, vault: &str, q: &SearchQuery) -> Result<Vec<Searc
                 .map_err(|e| e.to_string())?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| e.to_string())?;
-            let caret_tokens: Vec<&String> =
-                tokens.iter().filter(|token| token.starts_with('^')).collect();
             for (note_id, path, title, block_id, body, heading_path, anchor) in rows {
                 let breadcrumb = super::heading_breadcrumb(&heading_path);
                 let indexed = super::indexed_block_text(&heading_path, &body);

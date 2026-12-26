@@ -78,6 +78,15 @@ pub struct Database {
     pub conn: Connection,
 }
 
+fn configure_connection(conn: &Connection) -> Result<(), String> {
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(|e| e.to_string())?;
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;",
+    )
+    .map_err(|e| e.to_string())
+}
+
 impl Database {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, String> {
         if let Some(parent) = path.as_ref().parent() {
@@ -86,7 +95,10 @@ impl Database {
             }
         }
 
-        let conn = Connection::open(path).map_err(|e| e.to_string())?;
+        let conn = Connection::open(&path).map_err(|e| e.to_string())?;
+        if path.as_ref() != Path::new(":memory:") {
+            configure_connection(&conn)?;
+        }
         init_schema(&conn)?;
         Ok(Database { conn })
     }
@@ -157,6 +169,7 @@ pub fn init_db(app_handle: &AppHandle) -> Result<Connection, String> {
     std::fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
 
     let conn = Connection::open(data_dir.join(DB_FILENAME)).map_err(|e| e.to_string())?;
+    configure_connection(&conn)?;
     init_schema(&conn)?;
     Ok(conn)
 }

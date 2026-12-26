@@ -33,6 +33,7 @@
     "targets": ["app", "nsis", "msi", "dmg"],
     "resources": [
       "../Extractor Final",
+      "resources/models/embeddinggemma",
       "resources/models/embeddinggemma.json",
       "resources/models/manifest.json",
       "resources/models/chatterbox-nano",
