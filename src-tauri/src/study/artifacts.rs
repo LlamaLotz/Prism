@@ -30,7 +30,7 @@ pub fn validate(kind:&str,v:&Value)->Result<(),String>{
         "quiz"=>for q in array(v,"questions")?{text(q,"question")?;text(q,"explanation")?;let opts=array(q,"options")?;if !(2..=6).contains(&opts.len())||opts.iter().any(|x|!x.is_string())||q["answer"].as_u64().is_none_or(|n|n>=opts.len() as u64){return Err("Invalid quiz options or answer".into());}},
         "flashcards"=>for c in array(v,"cards")?{text(c,"front")?;text(c,"back")?;},
         "slides"=>for s in array(v,"slides")?{text(s,"title")?;if !s["bullets"].as_array().is_some_and(|a|a.len()<=12&&a.iter().all(Value::is_string))||!s["notes"].is_string(){return Err("Invalid slide bullets or speaker notes".into());}},
-        "mindmap"=>{let nodes=array(v,"nodes")?;let mut ids=HashSet::new();for n in nodes{text(n,"id")?;text(n,"label")?;if !ids.insert(n["id"].as_str().unwrap()){return Err("Duplicate mind-map node".into());}}if nodes.iter().filter(|n|n["parentId"].is_null()).count()!=1{return Err("Mind map must have one root".into());}for n in nodes{let mut parent=&n["parentId"];let mut depth=1;while !parent.is_null(){let next=nodes.iter().find(|p|p["id"]==*parent).ok_or("Missing parent node")?;depth+=1;if depth>3{return Err("Mind map must be acyclic and at most three levels deep".into());}parent=&next["parentId"];}}},
+        "mindmap"=>{let nodes=array(v,"nodes")?;let mut ids=HashSet::new();for n in nodes{text(n,"id")?;text(n,"label")?;if !ids.insert(n["id"].as_str().unwrap()){return Err("Duplicate mind-map node".into());}}if nodes.iter().filter(|n|n["parentId"].is_null()).count()!=1{return Err("Mind map must have one root".into());}for n in nodes{let mut parent=&n["parentId"];let mut depth=1;while !parent.is_null(){let next=nodes.iter().find(|p|p["id"]==*parent).ok_or("Missing parent node")?;depth+=1;if depth>6{return Err("Mind map must be acyclic and at most six levels deep".into());}parent=&next["parentId"];}}},
         "podcast"=>{
             let transcript_ok=v["transcript"].as_str().is_some_and(|s|!s.trim().is_empty()&&s.len()<=50_000);
             let segments_ok=v.get("segments").is_some_and(|s|s.as_array().is_some_and(|a|!a.is_empty()));
@@ -102,7 +102,7 @@ pub fn prompt(kind:&str)->Result<&'static str,String>{Ok(match kind{
 "quiz"=>r#"Schema: {"title":"...","shortfall":"","questions":[{"question":"...","options":["...","...","...","..."],"answer":0,"explanation":"...","sourceIds":["..."]}]}. Target 10 single-answer questions; answer is the zero-based correct option."#,
 "flashcards"=>r#"Schema: {"title":"...","shortfall":"","cards":[{"front":"...","back":"...","sourceIds":["..."]}]}. Target 20 concise cards."#,
 "slides"=>r#"Schema: {"title":"...","shortfall":"","slides":[{"title":"...","bullets":["..."],"notes":"Speaker notes","sourceIds":["..."]}]}. Target 10 slides, maximum 6 bullets each."#,
-"mindmap"=>r#"Schema: {"title":"...","shortfall":"","nodes":[{"id":"root","parentId":null,"label":"...","sourceIds":["..."]},{"id":"child","parentId":"root","label":"...","sourceIds":["..."]}]}. One root, unique IDs, no cycles, at most 3 levels."#,
+"mindmap"=>r#"Schema: {"title":"...","shortfall":"","nodes":[{"id":"root","parentId":null,"label":"...","sourceIds":["..."]},{"id":"child","parentId":"root","label":"...","sourceIds":["..."]}]}. One root, unique IDs, no cycles, at most 6 levels."#,
 "podcast"=>r#"Schema: {"title":"...","shortfall":"","speakers":[{"id":"host","name":"Alex Host","role":"host"},{"id":"guest","name":"Maya Co-Host","role":"guest"}],"segments":[{"speakerId":"host","text":"...","pauseMs":220},{"speakerId":"guest","text":"..."}],"transcript":"Host: ...\nGuest: ...","sourceIds":["..."]}. Write approximately 650 words across natural multi-speaker turns (2-4 speakers), fewer if sources are insufficient. Keep transcript populated with the same turns as "Speaker: text" lines for compatibility. Audio is synthesized separately by the built-in Chatterbox-Nano multi-speaker engine."#,
 _=>return Err("Unknown tool".into())})}
 pub fn schedule(previous:i64,rating:&str,at:i64)->Result<(i64,i64),String>{let days=match rating{"again"=>0,"hard"=>1,"good"=>if previous==0{1}else{previous.saturating_mul(2).min(365)},"easy"=>if previous==0{4}else{previous.saturating_mul(3).min(365)},_=>return Err("Invalid review rating".into())};let due=if days==0{at.saturating_add(600)}else{at.saturating_add(days.saturating_mul(86400))};Ok((days,due))}
@@ -113,6 +113,31 @@ pub fn attempts(c:&Connection,id:&str)->Result<Value,String>{let mut q=c.prepare
 #[cfg(test)]mod tests{use super::*;
 #[test]fn scheduling_is_deterministic(){assert_eq!(schedule(0,"again",100).unwrap(),(0,700));assert_eq!(schedule(0,"good",100).unwrap(),(1,86500));assert_eq!(schedule(4,"good",0).unwrap().0,8);assert_eq!(schedule(0,"easy",0).unwrap().0,4);assert_eq!(schedule(200,"easy",0).unwrap().0,365);assert_eq!(schedule(100,"hard",0).unwrap().0,1);}
 #[test]fn reject_invalid_quiz_and_cycles(){assert!(validate("quiz",&json!({"title":"Quiz","questions":[{"question":"q","explanation":"e","options":["a","b"],"answer":2}]})).is_err());assert!(validate("mindmap",&json!({"title":"Map","nodes":[{"id":"a","label":"a","parentId":"b"},{"id":"b","label":"b","parentId":"a"}]})).is_err());}
+#[test]fn mindmap_accepts_five_levels_and_rejects_deeper_or_cyclic_trees(){
+    let tree = |levels: usize| {
+        let mut nodes = vec![json!({"id":"n1","label":"Level 1","parentId":null,"sourceIds":[]})];
+        for level in 2..=levels {
+            nodes.push(json!({
+                "id": format!("n{level}"),
+                "label": format!("Level {level}"),
+                "parentId": format!("n{}", level - 1),
+                "sourceIds": []
+            }));
+        }
+        json!({"title":"Map","nodes":nodes})
+    };
+    validate("mindmap", &tree(5)).expect("5-level mind map must pass");
+    validate("mindmap", &tree(6)).expect("6-level mind map must pass");
+    let deep = validate("mindmap", &tree(7)).unwrap_err();
+    assert!(deep.contains("at most six levels deep"), "{deep}");
+    let cycle = json!({"title":"Map","nodes":[
+        {"id":"root","label":"Root","parentId":null},
+        {"id":"a","label":"A","parentId":"b"},
+        {"id":"b","label":"B","parentId":"a"}
+    ]});
+    let err = validate("mindmap", &cycle).unwrap_err();
+    assert!(err.contains("acyclic"), "{err}");
+}
 #[test]fn find_outside_sources_extracts_exact_offending_ids_in_order(){
     let snap=Snapshot{id:"snap".into(),sources:vec![Source{id:"note:selected".into(),title:"Selected".into(),path:"Selected.md".into(),hash:String::new(),text:String::new(),missing:false,kind:"note".into(),url:None,retrieved_at:None}],context:String::new(),excerpts:false,created:0};
     let body=json!({

@@ -2771,11 +2771,12 @@ fn open_ingestion_log_window(app: tauri::AppHandle) -> Result<bool, String> {
         let _ = win.set_focus();
         return Ok(true);
     }
-    let _window = tauri::WebviewWindowBuilder::new(
+    let window = tauri::WebviewWindowBuilder::new(
         &app,
         "ingestion-log",
-        tauri::WebviewUrl::App("index.html?window=ingestion-log".into()),
+        tauri::WebviewUrl::App("index.html".into()),
     )
+    .initialization_script("window.__PRISM_WINDOW__ = 'ingestion-log';")
     .title("Prism — Ingestion Log")
     .inner_size(680.0, 520.0)
     .min_inner_size(420.0, 320.0)
@@ -2783,6 +2784,10 @@ fn open_ingestion_log_window(app: tauri::AppHandle) -> Result<bool, String> {
     .decorations(true)
     .build()
     .map_err(|e| e.to_string())?;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window.remove_menu();
+    }
     Ok(true)
 }
 

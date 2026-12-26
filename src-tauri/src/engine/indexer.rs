@@ -309,17 +309,20 @@ pub fn index_vault(
                 .unwrap_or_default();
             let aliases = crate::watcher::extract_aliases(&content);
             if db::upsert_note(conn, &path_str, &title, &path_str, &aliases).is_ok() {
-                if let Err(error) =
-                    crate::knowledge::sync(conn, &scope.vault_id, &path_str, &content)
-                {
-                    errors.lock().unwrap().push(error);
-                    return;
+                match crate::knowledge::sync(conn, &scope.vault_id, &path_str, &content) {
+                    Ok((_, changed)) => {
+                        // Unchanged notes were already tag-reconciled when the
+                        // vault activated; only new/changed content needs a
+                        // fresh tag scan here.
+                        if changed {
+                            let _ = db::sync_note_tags(conn, &path_str, &content);
+                        }
+                    }
+                    Err(error) => {
+                        errors.lock().unwrap().push(error);
+                        return;
+                    }
                 }
-                // Reconcile topic tags with disk on every full scan: renamed or
-                // moved notes get a fresh id (path) here, and their tag rows
-                // would otherwise point at the old id until the next write or
-                // app restart (see `get_topic_groups` JOIN).
-                let _ = db::sync_note_tags(conn, &path_str, &content);
                 existing.lock().unwrap().insert(path_str.clone());
                 if let Some(meta) = file_metadata(&vault_root, path) {
                     results.lock().unwrap().push(meta);

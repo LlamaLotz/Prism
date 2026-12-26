@@ -35,6 +35,7 @@
       "../Extractor Final",
       "resources/models/embeddinggemma.json",
       "resources/models/manifest.json",
+      "resources/models/chatterbox-nano",
       "resources/licenses"
     ],
     "windows": {
