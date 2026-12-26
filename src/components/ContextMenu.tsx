@@ -128,6 +128,12 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
       else onClose();
       return;
     }
+    if (event.key === 'ArrowLeft' && submenu) {
+      event.preventDefault();
+      event.stopPropagation();
+      closeSubmenu(true);
+      return;
+    }
     if (event.key === 'Tab') {
       event.preventDefault();
       onClose();
