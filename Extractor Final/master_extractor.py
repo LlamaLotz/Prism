@@ -783,6 +783,7 @@ if "--bootstrap-only" in sys.argv:
     raise SystemExit(0)
 
 import re
+import html
 import json
 import time
 import gc
@@ -1468,12 +1469,76 @@ def sanitize_web_markdown(content: str) -> str:
     return text.strip()
 
 
+_HTML_JS_PREFIX_LIMIT = 32 * 1024
+_HTML_JS_MARKERS = (
+    "<!doctype html",
+    "<html",
+    "<head",
+    "<body",
+    "window.wiz_global_data",
+    "ytcfg.set",
+    "var ytcfg",
+    "ytinitialdata",
+    "ytinitialplayerresponse",
+    "emergency_base_url",
+    "client_canary_state",
+    "polymer.legacyoptimizations",
+    "window.yterr",
+)
+
+
+def _contains_html_or_js_markers(text: str) -> bool:
+    """Check the first 32 KB and then the rest for HTML/JS runtime markers."""
+    if not text:
+        return False
+    prefix = text[:_HTML_JS_PREFIX_LIMIT].lower()
+    if any(marker in prefix for marker in _HTML_JS_MARKERS):
+        return True
+    if len(text) > _HTML_JS_PREFIX_LIMIT:
+        remainder = text[_HTML_JS_PREFIX_LIMIT:].lower()
+        if any(marker in remainder for marker in _HTML_JS_MARKERS):
+            return True
+    return False
+
+
+def is_html_or_js_garbage(text: str) -> bool:
+    """Return True for HTML documents, YouTube JS dumps, or JS-dense blobs."""
+    if not text:
+        return False
+    if _contains_html_or_js_markers(text):
+        return True
+    brace_semicolon_count = text.count("{") + text.count("}") + text.count(";")
+    word_count = len(text.split())
+    return brace_semicolon_count > max(40, word_count * 0.35)
+
+
 def clean_vtt_text(vtt_text: str) -> str:
     """Cleans VTT/SRT/TTML caption files by removing timestamps, tags, and metadata."""
-    if not vtt_text:
+    if not vtt_text or is_html_or_js_garbage(vtt_text):
         return ""
-    # Strip HTML/XML tags
-    text = re.sub(r'<[^>]+>', ' ', vtt_text)
+    # Remove script/style/noscript blocks before generic tag stripping so their
+    # bodies can never leak into the final caption text.
+    text = re.sub(
+        r'<script\b[^>]*>[\s\S]*?</script>', ' ', vtt_text, flags=re.IGNORECASE
+    )
+    text = re.sub(
+        r'<style\b[^>]*>[\s\S]*?</style>', ' ', text, flags=re.IGNORECASE
+    )
+    text = re.sub(
+        r'<noscript\b[^>]*>[\s\S]*?</noscript>', ' ', text, flags=re.IGNORECASE
+    )
+    # Remove inline caption styling tags without introducing spaces around the
+    # styled word (e.g. <i>cue</i> -> cue), then replace any remaining XML/HTML
+    # tags with a separator so adjacent cues never merge.
+    text = re.sub(
+        r'</?(?:c|i|b|u|s|em|strong|span|font|v|lang|ruby|rt)(?:\.[^>\s]+)?(?:\s[^>]*)?>',
+        '',
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(r'<[^>]+>', ' ', text)
+    # Unescape basic HTML entities left in caption text
+    text = html.unescape(text)
     # Strip WebVTT headers / metadata
     text = re.sub(r'WEBVTT.*?\n', '\n', text, flags=re.IGNORECASE)
     text = re.sub(r'Kind:.*?\n', '\n', text, flags=re.IGNORECASE)
@@ -1489,14 +1554,229 @@ def clean_vtt_text(vtt_text: str) -> str:
     clean_lines = []
     last_line = ""
     for line in lines:
-        line = line.strip()
+        line = re.sub(r"\s+", " ", line).strip()
         if not line or line.isdigit():
             continue
         if line != last_line:
             clean_lines.append(line)
             last_line = line
-    
-    return " ".join(clean_lines).strip()
+
+    result = " ".join(clean_lines).strip()
+    if is_html_or_js_garbage(result):
+        return ""
+    return result
+
+
+_BROWSER_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+)
+_CAPTION_FORMAT_PRIORITY = ("json3", "vtt", "srt", "ttml", "srv3", "srv2", "srv1", "srv")
+
+
+def _response_content_type(response) -> str:
+    """Read a Content-Type header from urllib or simple test doubles."""
+    headers = getattr(response, "headers", None)
+    if headers is not None:
+        try:
+            value = headers.get("Content-Type") or headers.get("content-type")
+        except Exception:
+            value = None
+        if value:
+            return str(value)
+    getter = getattr(response, "getheader", None)
+    if callable(getter):
+        try:
+            value = getter("Content-Type")
+        except Exception:
+            value = None
+        if value:
+            return str(value)
+    info = getattr(response, "info", None)
+    if callable(info):
+        try:
+            headers = info()
+            value = headers.get("Content-Type") or headers.get("content-type")
+        except Exception:
+            value = None
+        if value:
+            return str(value)
+    return ""
+
+
+def _fetch_caption_url_text(url: str) -> str:
+    """Fetch a caption URL with browser headers and reject HTML/JS responses."""
+    request = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": _BROWSER_USER_AGENT,
+            "Accept": "text/vtt,application/json,text/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+        },
+    )
+    try:
+        response = urllib.request.urlopen(request, timeout=30)
+    except TypeError:
+        # Compatibility with simple urlopen test doubles that only accept the
+        # request argument.
+        response = urllib.request.urlopen(request)
+    try:
+        content_type = _response_content_type(response).lower()
+        if "text/html" in content_type or "javascript" in content_type:
+            raise ValueError(
+                f"Caption URL returned non-caption Content-Type: {content_type}"
+            )
+        payload = response.read()
+    finally:
+        close = getattr(response, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
+    if isinstance(payload, bytes):
+        return payload.decode("utf-8", errors="ignore")
+    return str(payload)
+
+
+def _parse_json3_caption_text(raw_json: str) -> str:
+    """Parse YouTube json3 captions, rejecting HTML/JS garbage payloads."""
+    if not raw_json or not raw_json.strip():
+        return ""
+    stripped = raw_json.lstrip()
+    if _contains_html_or_js_markers(raw_json):
+        raise ValueError("json3 caption response contains HTML/JS markers")
+    raw_is_garbage = is_html_or_js_garbage(raw_json)
+    if raw_is_garbage and (
+        not stripped.startswith(("{", "[")) or _contains_html_or_js_markers(raw_json)
+    ):
+        raise ValueError("json3 caption response is HTML/JS garbage, not JSON3")
+    if not stripped.startswith(("{", "[")):
+        raise ValueError("json3 caption response is not a JSON object")
+    data = json.loads(raw_json)
+    if not isinstance(data, dict):
+        return ""
+    parts = [
+        seg.get("utf8", "")
+        for event in data.get("events", [])
+        if isinstance(event, dict) and "segs" in event
+        for seg in event.get("segs", [])
+        if isinstance(seg, dict)
+    ]
+    text = re.sub(r"\s+", " ", " ".join(parts)).strip()
+    if is_html_or_js_garbage(text):
+        raise ValueError("Extracted json3 caption text looks like HTML/JS garbage")
+    return text
+
+
+def _caption_format_priority(path: Path) -> tuple[int, str]:
+    extension = path.suffix.lower().lstrip(".")
+    if extension in _CAPTION_FORMAT_PRIORITY:
+        return (_CAPTION_FORMAT_PRIORITY.index(extension), path.name)
+    return (len(_CAPTION_FORMAT_PRIORITY), path.name)
+
+
+def _downloaded_caption_files(item_raw_folder: Path) -> list[Path]:
+    candidates = []
+    for path in item_raw_folder.glob("yt_sub.*"):
+        if not path.is_file():
+            continue
+        lowered = path.name.lower()
+        if lowered.endswith((".part", ".ytdl")):
+            continue
+        candidates.append(path)
+    return sorted(candidates, key=_caption_format_priority)
+
+
+def _cleanup_downloaded_caption_files(item_raw_folder: Path) -> None:
+    for path in item_raw_folder.glob("yt_sub.*"):
+        try:
+            if path.is_file():
+                path.unlink()
+        except OSError:
+            pass
+
+
+def _parse_downloaded_caption_files(item_raw_folder: Path) -> str:
+    """Parse subtitle files written by yt-dlp, preferring json3 over vtt/srt."""
+    for path in _downloaded_caption_files(item_raw_folder):
+        try:
+            raw_text = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError as exc:
+            print(f"DEBUG: Could not read downloaded subtitle {path.name}: {exc}")
+            continue
+        if not raw_text:
+            continue
+        extension = path.suffix.lower().lstrip(".")
+        if extension == "json3" or (
+            raw_text.lstrip().startswith("{")
+            and extension not in ("vtt", "srt", "ttml")
+        ):
+            try:
+                parsed = _parse_json3_caption_text(raw_text)
+            except Exception as exc:
+                print(f"DEBUG: Rejected downloaded json3 subtitle {path.name}: {exc}")
+                continue
+        else:
+            if is_html_or_js_garbage(raw_text):
+                print(
+                    f"DEBUG: Rejected downloaded subtitle {path.name}: HTML/JS garbage"
+                )
+                continue
+            parsed = clean_vtt_text(raw_text)
+        if parsed and not is_html_or_js_garbage(parsed):
+            return parsed
+    return ""
+
+
+def _fetch_native_captions_from_info_urls(target_sub: list[dict]) -> str:
+    """Fallback: fetch caption URLs with browser headers, json3 first."""
+    if not target_sub:
+        return ""
+
+    ordered = sorted(
+        (
+            (index, fmt)
+            for index, fmt in enumerate(target_sub)
+            if isinstance(fmt, dict)
+        ),
+        key=lambda pair: (
+            0
+            if (
+                str(pair[1].get("ext", "")).lower() == "json3"
+                or "json3" in str(pair[1].get("url", ""))
+            )
+            else 1,
+            pair[0],
+        ),
+    )
+    for _, fmt in ordered:
+        fmt_url = fmt.get("url")
+        fmt_ext = str(fmt.get("ext") or "unknown").lower()
+        if not fmt_url:
+            continue
+        try:
+            print(f"DEBUG: Attempting caption fallback format ({fmt_ext})...")
+            raw_sub_data = _fetch_caption_url_text(str(fmt_url))
+            stripped = raw_sub_data.lstrip()
+            if is_html_or_js_garbage(raw_sub_data):
+                looks_like_json = stripped.startswith(("{", "[")) and not _contains_html_or_js_markers(
+                    raw_sub_data
+                )
+                if not looks_like_json:
+                    raise ValueError("Caption response is HTML/JS garbage")
+            if fmt_ext == "json3" or stripped.startswith(("{", "[")):
+                cleaned = _parse_json3_caption_text(raw_sub_data)
+            else:
+                cleaned = clean_vtt_text(raw_sub_data)
+            if cleaned and not is_html_or_js_garbage(cleaned):
+                return cleaned
+        except Exception as fmt_err:
+            print(f"DEBUG: Failed downloading format {fmt_ext}: {fmt_err}")
+    return ""
+
+
+
 
 
 # ==========================================
@@ -1707,6 +1987,8 @@ def process_web_url(url: str, item_raw_folder: Path, main_extractions_folder: Pa
 
         if not content or not content.strip():
             raise ValueError("Crawl4AI returned empty content.")
+        if is_html_or_js_garbage(content):
+            raise ValueError("Crawl4AI returned HTML/JS garbage instead of readable content.")
 
         # Sanitize once so both the raw copy and the final note are free of
         # wikilink-style citation anchors and unsafe URL schemes.
@@ -1726,13 +2008,23 @@ def process_web_url(url: str, item_raw_folder: Path, main_extractions_folder: Pa
         try:
             print("Falling back to simple text extraction...")
             req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req) as response:
-                html = response.read().decode("utf-8", errors="ignore")
+            response = urllib.request.urlopen(req)
+            try:
+                html_text = response.read().decode("utf-8", errors="ignore")
+            finally:
+                close = getattr(response, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:
+                        pass
             # Remove non-content elements before stripping tags. A response
             # containing only scripts/styles is not a valid extracted note.
-            html = re.sub(r"<(script|style|noscript)[^>]*>.*?</(?:script|style|noscript)>", " ", html, flags=re.IGNORECASE | re.DOTALL)
-            text = re.sub(r"<[^>]*>", " ", html)
+            html_text = re.sub(r"<(script|style|noscript)[^>]*>.*?</(?:script|style|noscript)>", " ", html_text, flags=re.IGNORECASE | re.DOTALL)
+            text = re.sub(r"<[^>]*>", " ", html_text)
             content = " ".join(text.split())
+            if is_html_or_js_garbage(content):
+                raise ValueError("Fallback response looks like HTML/JS garbage.")
             if len(content) < 80:
                 raise ValueError("Fallback returned too little readable text.")
             master_out_file = main_extractions_folder / f"fallback_{int(time.time())}.md"
@@ -1894,32 +2186,57 @@ def process_youtube_url(video_url: str, item_raw_folder: Path, main_extractions_
     # "whisper": whisper (primary), native (fallback)
     
     # Step A: Fetch Native Captions via yt-dlp
+    # First let yt-dlp itself write subtitle files into item_raw_folder so its
+    # cookies/headers/client session fetch captions instead of a bare urllib
+    # request that YouTube can answer with a bot-challenge HTML page.
     ydl_opts_subs = {
         "skip_download": True,
         "writesubtitles": True,
         "writeautomaticsub": True,
-        # Explicitly include common English variants
-        "subtitleslangs": ["en.*", "en", "en-US", "en-GB", "en-orig", "en-ca"], 
+        "subtitleslangs": ["all"],
+        "subtitlesformat": "json3/vtt/srv1/ttml/best",
+        "outtmpl": str(item_raw_folder / "yt_sub.%(ext)s"),
         "quiet": True,
     }
-    
+
     should_try_native = (preferred_method == "auto" or preferred_method == "captions")
-    
+
     if should_try_native:
+        info = None
         try:
             with tqdm(total=1, desc="[Fetching Subtitle Stream]", leave=False) as pbar:
-                with yt_dlp.YoutubeDL(ydl_opts_subs) as ydl:
-                    info = ydl.extract_info(video_url, download=False)
-                    video_title = info.get("title", "YouTube Video")
+                try:
+                    with yt_dlp.YoutubeDL(ydl_opts_subs) as ydl:
+                        info = ydl.extract_info(video_url, download=True)
+                except Exception as dl_err:
+                    print(
+                        "WARNING: yt-dlp subtitle download failed; trying caption metadata: "
+                        f"{dl_err}"
+                    )
+                    info = None
+
+                if not info:
+                    try:
+                        with yt_dlp.YoutubeDL(ydl_opts_subs) as ydl:
+                            info = ydl.extract_info(video_url, download=False)
+                    except Exception as meta_err:
+                        print(f"WARNING: Native caption metadata unavailable: {meta_err}")
+                        info = None
+
+                if info:
+                    video_title = info.get("title") or video_title
                     raw_duration = info.get("duration")
                     if isinstance(raw_duration, (int, float)):
                         video_duration = float(raw_duration)
-                    
+
+                    # Priority 1: subtitle files downloaded by yt-dlp itself.
+                    native_text = _parse_downloaded_caption_files(item_raw_folder)
+
                     # Combine manual subtitles and auto-generated ones
                     manual_subs = info.get("subtitles") or {}
                     auto_subs = info.get("automatic_captions") or {}
                     all_subs = {**auto_subs, **manual_subs}
-                    
+
                     # Log available captions for debugging
                     available_keys = list(all_subs.keys())
                     if available_keys:
@@ -1935,45 +2252,21 @@ def process_youtube_url(video_url: str, item_raw_folder: Path, main_extractions_
                         (next(iter(auto_subs.keys()), None) if auto_subs else None)
                     )
                     target_sub = all_subs.get(target_sub_key) if target_sub_key else None
-                    
-                    if target_sub:
-                        # Priority 1: json3 format for cleaner parsing
-                        json3_url = next((fmt.get("url") for fmt in target_sub if fmt.get("ext") == "json3"), None)
-                        if json3_url:
-                            try:
-                                req = urllib.request.urlopen(json3_url)
-                                data = json.loads(req.read().decode("utf-8"))
-                                parts = [
-                                    seg.get("utf8", "")
-                                    for event in data.get("events", []) if "segs" in event
-                                    for seg in event["segs"]
-                                ]
-                                native_text = " ".join(parts).strip()
-                            except Exception as json_err:
-                                print(f"DEBUG: Failed parsing json3 captions: {json_err}")
-                                native_text = ""
 
-                        # Fallback: try vtt/srv1/ttml/srt or any available format if json3 missing or empty
-                        if not native_text:
-                            for fmt in target_sub:
-                                fmt_url = fmt.get("url")
-                                fmt_ext = fmt.get("ext", "unknown")
-                                if not fmt_url:
-                                    continue
-                                try:
-                                    print(f"DEBUG: Attempting caption fallback format ({fmt_ext})...")
-                                    req = urllib.request.urlopen(fmt_url)
-                                    raw_sub_data = req.read().decode("utf-8", errors="ignore")
-                                    cleaned = clean_vtt_text(raw_sub_data)
-                                    if cleaned:
-                                        native_text = cleaned
-                                        break
-                                except Exception as fmt_err:
-                                    print(f"DEBUG: Failed downloading format {fmt_ext}: {fmt_err}")
+                    # Fallback: fetch caption URLs with browser headers and
+                    # strict content-type / HTML-JS rejection.
+                    if not native_text and target_sub:
+                        native_text = _fetch_native_captions_from_info_urls(target_sub)
 
                 pbar.update(1)
         except Exception as e:
             print(f"WARNING: Native caption stream skipped: {e}")
+        finally:
+            _cleanup_downloaded_caption_files(item_raw_folder)
+
+        if is_html_or_js_garbage(native_text):
+            print("WARNING: Rejected HTML/JS content returned for native captions.")
+            native_text = ""
 
     # In auto mode, avoid downloading the full audio track and running Whisper
     # redundantly when native captions already meet the quality threshold.
@@ -2103,17 +2396,43 @@ def process_youtube_url(video_url: str, item_raw_folder: Path, main_extractions_
         reason = f"Invalid preference method '{preferred_method}', defaulted to Auto selection."
 
     print(f"[Local Decision]: Chosen Winner -> {winner_name} ({reason})")
-    
+
+    visual_content = _extract_youtube_visual_text(video_url, item_raw_folder, video_visual)
+
+    if is_html_or_js_garbage(winner_text):
+        print("WARNING: Rejected HTML/JS content selected as transcript.")
+        winner_text = ""
+    winner_text = winner_text.strip() if isinstance(winner_text, str) else ""
+    visual_content = visual_content.strip() if isinstance(visual_content, str) else ""
+
+    if winner_text and visual_content:
+        note_body = (
+            f"{winner_text}\n\n---\n\n"
+            f"## On-screen Visual Text\n\n{visual_content}"
+        )
+    elif visual_content:
+        # Instrumental/music videos may have no speech transcript at all, but
+        # on-screen lyrics or titles are still valuable note content.
+        note_body = f"## On-screen Visual Text\n\n{visual_content}"
+    elif winner_text:
+        note_body = winner_text
+    else:
+        print(
+            "ERROR: No transcript or on-screen visual text could be extracted from "
+            f"YouTube video: {video_url}"
+        )
+        return False
+
     # Save outputs (identical to original)
     is_native_selected = "[SELECTED]" if winner_name == "yt-dlp Native" else "[NOT SELECTED]"
     is_whisper_selected = "[SELECTED]" if winner_name == "Whisper ASR" else "[NOT SELECTED]"
-    
+
     native_out_file = item_raw_folder / f"yt_dlp_native_{is_native_selected.lower().strip('[]')}.md"
     safe_write_file(native_out_file, f"# {video_title} (yt-dlp Native Captions) {is_native_selected}\n\n{native_text or 'No native captions available.'}")
-    
+
     whisper_out_file = item_raw_folder / f"whisper_asr_{is_whisper_selected.lower().strip('[]')}.md"
     safe_write_file(whisper_out_file, f"# {video_title} (Faster-Whisper ASR) {is_whisper_selected}\n\n{whisper_text or 'No Whisper transcript available.'}")
-    
+
     meta_file = item_raw_folder / "extraction_meta.json"
     safe_write_file(meta_file, json.dumps({
         "title": video_title,
@@ -2122,14 +2441,6 @@ def process_youtube_url(video_url: str, item_raw_folder: Path, main_extractions_
         "reason": reason,
         "timestamp": time.time()
     }, indent=2), encoding="utf-8")
-
-    visual_content = _extract_youtube_visual_text(video_url, item_raw_folder, video_visual)
-    note_body = winner_text or "No content extracted."
-    if visual_content:
-        note_body = (
-            f"{note_body}\n\n---\n\n"
-            f"## On-screen Visual Text\n\n{visual_content}"
-        )
 
     sanitized_title = sanitize_filename(video_title)
     master_out_file = main_extractions_folder / f"{sanitized_title}.md"
@@ -2148,6 +2459,7 @@ def process_youtube_url(video_url: str, item_raw_folder: Path, main_extractions_
         "source": video_url,
         "engine": winner_name
     }, indent=2), encoding="utf-8")
+    return True
 
 
 def _extract_video_keyframes(

@@ -1,4 +1,5 @@
 import ast
+import html
 import re
 from pathlib import Path
 
@@ -59,12 +60,68 @@ def sanitize_web_markdown(content: str) -> str:
     )
 
 
+_HTML_JS_PREFIX_LIMIT = 32 * 1024
+_HTML_JS_MARKERS = (
+    "<!doctype html",
+    "<html",
+    "<head",
+    "<body",
+    "window.wiz_global_data",
+    "ytcfg.set",
+    "var ytcfg",
+    "ytinitialdata",
+    "ytinitialplayerresponse",
+    "emergency_base_url",
+    "client_canary_state",
+    "polymer.legacyoptimizations",
+    "window.yterr",
+)
+
+
+def _contains_html_or_js_markers(text: str) -> bool:
+    if not text:
+        return False
+    prefix = text[:_HTML_JS_PREFIX_LIMIT].lower()
+    if any(marker in prefix for marker in _HTML_JS_MARKERS):
+        return True
+    if len(text) > _HTML_JS_PREFIX_LIMIT:
+        remainder = text[_HTML_JS_PREFIX_LIMIT:].lower()
+        if any(marker in remainder for marker in _HTML_JS_MARKERS):
+            return True
+    return False
+
+
+def is_html_or_js_garbage(text: str) -> bool:
+    if not text:
+        return False
+    if _contains_html_or_js_markers(text):
+        return True
+    brace_semicolon_count = text.count("{") + text.count("}") + text.count(";")
+    word_count = len(text.split())
+    return brace_semicolon_count > max(40, word_count * 0.35)
+
+
 def clean_vtt_text(vtt_text: str) -> str:
     """Cleans VTT/SRT/TTML caption files by removing timestamps, tags, and metadata."""
-    if not vtt_text:
+    if not vtt_text or is_html_or_js_garbage(vtt_text):
         return ""
-    # Strip HTML/XML tags
-    text = re.sub(r'<[^>]+>', ' ', vtt_text)
+    text = re.sub(
+        r'<script\b[^>]*>[\s\S]*?</script>', ' ', vtt_text, flags=re.IGNORECASE
+    )
+    text = re.sub(
+        r'<style\b[^>]*>[\s\S]*?</style>', ' ', text, flags=re.IGNORECASE
+    )
+    text = re.sub(
+        r'<noscript\b[^>]*>[\s\S]*?</noscript>', ' ', text, flags=re.IGNORECASE
+    )
+    text = re.sub(
+        r'</?(?:c|i|b|u|s|em|strong|span|font|v|lang|ruby|rt)(?:\.[^>\s]+)?(?:\s[^>]*)?>',
+        '',
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(r'<[^>]+>', ' ', text)
+    text = html.unescape(text)
     # Strip WebVTT headers / metadata
     text = re.sub(r'WEBVTT.*?\n', '\n', text, flags=re.IGNORECASE)
     text = re.sub(r'Kind:.*?\n', '\n', text, flags=re.IGNORECASE)
@@ -80,14 +137,17 @@ def clean_vtt_text(vtt_text: str) -> str:
     clean_lines = []
     last_line = ""
     for line in lines:
-        line = line.strip()
+        line = re.sub(r'\s+', ' ', line).strip()
         if not line or line.isdigit():
             continue
         if line != last_line:
             clean_lines.append(line)
             last_line = line
-    
-    return " ".join(clean_lines).strip()
+
+    result = " ".join(clean_lines).strip()
+    if is_html_or_js_garbage(result):
+        return ""
+    return result
 
 # --- Tests ---
 print("Testing headless extractor startup...")
@@ -119,9 +179,10 @@ assert "PyMuPDF" in _extractor_source
 assert "PyMuPDF extracted text from" in _extractor_source
 assert "page.get_text(\"blocks\")" in _extractor_source
 assert "No selectable text could be decoded from this PDF" in _extractor_source
-assert "if ocr_preference.lower() in [\"off\", \"n\", \"no\"]:" in _extractor_source
-assert "if ocr_preference.lower() in [\"on\", \"o\"]:" in _extractor_source
-assert "Extracting the PDF's selectable text layer directly..." in _extractor_source
+assert "ocr_mode = (ocr_preference or \"adaptive\").lower().strip()" in _extractor_source
+assert "ocr_disabled = ocr_mode in [\"off\", \"n\", \"no\"]" in _extractor_source
+assert "(ocr_preference or \"adaptive\").lower().strip() in [\"on\", \"o\"]" in _extractor_source
+assert "OCR disabled. Extracting the PDF's selectable text layer directly..." in _extractor_source
 assert "Selectable text extraction recovered" in _extractor_source
 
 print("Testing Python version compatibility...")
@@ -159,6 +220,22 @@ This is a test.
 cleaned = clean_vtt_text(raw_vtt)
 print(f"  Raw VTT:\n{raw_vtt.strip()}\n")
 print(f"  Cleaned Output: '{cleaned}'")
+assert cleaned == "Hello world. This is a test."
+
+wiz_payload = (
+    "<!DOCTYPE html><html><head><title>YouTube</title></head><body>"
+    "<script>window.WIZ_global_data = {}; var ytcfg = {}; "
+    "ytcfg.set('key', {});</script></body></html>"
+)
+assert "def is_html_or_js_garbage(text: str) -> bool:" in _extractor_source
+assert "def _contains_html_or_js_markers(text: str) -> bool:" in _extractor_source
+assert '<script\\b[^>]*>[\\s\\S]*?</script>' in _extractor_source
+assert is_html_or_js_garbage(wiz_payload) is True
+assert clean_vtt_text(wiz_payload) == ""
+assert "window.wiz_global_data" in _extractor_source
+assert "No content extracted." not in _extractor_source
+assert "tags:" not in _extractor_source
+assert "@tags" not in _extractor_source
 
 print("\nTesting sanitize_web_markdown...")
 wiki_citation = "Fact.[[1]](https://x#cite_note-1)"
