@@ -1,5 +1,10 @@
 import { test, expect, type Page } from '@playwright/test';
 
+// Every test in this file boots its own fresh page and only mutates its own
+// localStorage/query params, so the shuffled theme shards can run concurrently
+// across workers instead of serializing on one.
+test.describe.configure({ mode: 'parallel' });
+
 /**
  * Round 7 full visual / interaction sweep.
  *
