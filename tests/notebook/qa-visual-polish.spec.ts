@@ -164,11 +164,17 @@ test('CodeMirror reconfigures live on a mode switch without losing focus, scroll
 
   expect((await editorSurface(page)).luminance).toBeGreaterThan(0.7);
 
-  // Mark the editor instance, place the cursor, and scroll away from the top
-  // before switching modes.
   await page.locator('[data-region="editor"] .cm-content').click({ position: { x: 120, y: 80 } });
   await page.keyboard.press('End');
-  const before = await page.evaluate(() => {
+  // Mark the editor instance, place the cursor, and scroll away from the top
+  // before switching modes. `End` schedules CodeMirror's own deferred
+  // requestMeasure / caret scroll on the next animation frame; let two frames
+  // elapse first so its trailing scroll cannot snap scrollTop back to the
+  // caret after we pin it below.
+  const before = await page.evaluate(async () => {
+    await new Promise<void>((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+    );
     const node = document.querySelector<HTMLElement>('[data-region="editor"] .cm-editor')!;
     node.dataset.qaEditorInstance = 'original';
     const scroller = node.querySelector<HTMLElement>('.cm-scroller')!;
@@ -176,6 +182,13 @@ test('CodeMirror reconfigures live on a mode switch without losing focus, scroll
     return { scrollTop: scroller.scrollTop };
   });
   expect(before.scrollTop).toBeGreaterThan(100);
+  // Confirm the pinned scroll survives one more frame before toggling the
+  // theme, so this test measures scroll preservation rather than a caret snap.
+  const pinnedScrollTop = await page.evaluate(async () => {
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    return document.querySelector<HTMLElement>('[data-region="editor"] .cm-editor .cm-scroller')!.scrollTop;
+  });
+  expect(pinnedScrollTop).toBeGreaterThan(100);
 
   await page.evaluate(() => {
     document.documentElement.classList.remove('mode-light');
