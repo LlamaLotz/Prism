@@ -134,22 +134,12 @@ export function TraceProvider({ children, notes, activeNote, layout = 'editor', 
   /**
    * Strict panel-open rule (docs/IPC_CONTRACT.md § retrieval-trace):
    * The neuron-firing graph animation plays ONLY when the user is in the
-   * Graph panel alone (layout === 'graph') OR has no note open. When a note is
-   * open in Notes/Split/Topics/Notebook, the trace must neither auto-switch
-   * layout nor play the graph animation.
+   * Graph panel alone (layout === 'graph'). Querying the AI in Notes, Split,
+   * Topics, or Notebook never hijacks the layout and never animates the graph,
+   * regardless of whether a note is open. Explicit user clicks on
+   * "View in graph" still request navigation through `viewInGraph`.
    */
-  const canPlayGraphTrace = () =>
-    layoutRef.current === 'graph' || activeNoteRef.current === null;
-  const autoOpenTargetForTrace = (): 'split' | 'graph' => {
-    if (layoutRef.current === 'graph') return 'graph';
-    return activeNoteRef.current ? 'split' : 'graph';
-  };
-  const shouldAutoOpenLayout = () => {
-    if (!canPlayGraphTrace()) return false;
-    // Already in the graph-only panel: stay there (never switch to split).
-    if (layoutRef.current === 'graph') return false;
-    return true;
-  };
+  const canPlayGraphTrace = () => layoutRef.current === 'graph';
 
   // The services own the real traceId and the Tauri channel. Mirror their
   // snapshot into React state; live events are already paced by the backend,
@@ -202,7 +192,6 @@ export function TraceProvider({ children, notes, activeNote, layout = 'editor', 
         cursorRef.current = reducedRef.current ? last : 0;
         playingRef.current = !reducedRef.current;
         activeRef.current = true;
-        if (shouldAutoOpenLayout()) onAutoOpenRef.current(autoOpenTargetForTrace());
       } else {
         if (!canPlayGraphTrace()) {
           if (activeRef.current) {
@@ -280,8 +269,8 @@ export function TraceProvider({ children, notes, activeNote, layout = 'editor', 
   }, [reducedMotion, active, events.length, cursor]);
 
   const startDemo = useCallback(() => {
-    // Strict panel-open rule: do not generate or play a trace while a note is
-    // open outside the Graph-only panel.
+    // Strict panel-open rule: do not generate or play a trace outside the
+    // Graph-only panel.
     if (!canPlayGraphTrace()) return;
     traceRuntime.clear();
     lastRuntimeTraceRef.current = null;
@@ -305,7 +294,6 @@ export function TraceProvider({ children, notes, activeNote, layout = 'editor', 
     cursorRef.current = reducedRef.current ? Math.max(0, next.length - 1) : 0;
     playingRef.current = !reducedRef.current;
     activeRef.current = true;
-    if (shouldAutoOpenLayout()) onAutoOpenRef.current(autoOpenTargetForTrace());
   }, []);
 
   const skip = useCallback(() => {
@@ -379,8 +367,8 @@ export function TraceProvider({ children, notes, activeNote, layout = 'editor', 
   }, [active, clear]);
 
   const viewInGraph = useCallback(() => {
-    // Explicit user navigation only; automatic trace playback never gets here
-    // while a note is open outside the Graph panel.
+    // Explicit user navigation only; automatic trace playback never switches
+    // layouts on its own.
     onAutoOpenRef.current(activeNoteRef.current ? 'split' : 'graph');
   }, []);
 
