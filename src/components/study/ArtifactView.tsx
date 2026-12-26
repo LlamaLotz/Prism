@@ -1,8 +1,9 @@
-import { MoreHorizontal, ChevronLeft, ChevronRight, RotateCcw, Play, Square } from '../icons';
+import { MoreHorizontal, ChevronLeft, ChevronRight, RotateCcw, Play, Square, Maximize2, Minimize2, Presentation } from '../icons';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { study, getPodcastTtsStatus, generatePodcastAudio, previewVoice, type Artifact, type ArtifactDetail, type StudySource } from '../../services/study';
 import { knowledge } from '../../services/knowledge';
 import { listen } from '@tauri-apps/api/event';
+import { toast } from '../../services/toast';
 import { vaultPathsEqual, type PodcastAudioResult, type PodcastTtsProgressEvent, type PodcastTtsStatus, type PodcastVoiceProfile, type StudyTaskProgressEvent } from '../../types';
 import { buildPodcastTranscript, reconcileVoiceAssignments, formatPodcastDuration, formatPodcastSize } from '../../utils/podcast';
 import { FlipCard } from '../ui/FlipCard';
@@ -11,24 +12,149 @@ import { StudyMenu } from './StudyMenu';
 import { CitationChips } from './CitationChips';
 import { MindMapCanvas } from './MindMapCanvas';
 
-export function ArtifactView({vaultPath,detail,onRefresh,onRegenerate,onSource}:{vaultPath:string;detail:ArtifactDetail;onRefresh:()=>Promise<void>;onRegenerate:()=>void;onSource:(id:string)=>void}){
+/** Pure-Rust export matrix supported by `study_export`. */
+export const STUDY_EXPORT_FORMATS: Record<string, string[]> = {
+ table: ['csv', 'md'],
+ quiz: ['md'],
+ flashcards: ['apkg', 'csv', 'md'],
+ mindmap: ['svg', 'md'],
+ slides: ['pptx', 'md'],
+ podcast: ['mp3', 'md'],
+};
+
+/** Friendly export action label; `Export MP3` stays exact for existing tests. */
+export const studyExportLabel = (format: string): string =>
+ format === 'apkg' ? 'Export Anki (.apkg)' : `Export ${format.toUpperCase()}`;
+
+export function ArtifactView({vaultPath,detail,onRefresh,onRegenerate,onSource,onOpenNote,onVaultChanged}:{vaultPath:string;detail:ArtifactDetail;onRefresh:()=>Promise<void>;onRegenerate:()=>void;onSource:(id:string)=>void;onOpenNote?:(path:string)=>void;onVaultChanged?:()=>void}){
  const a=detail.artifact;const [body,setBody]=useState(()=>structuredClone(a.body));const [title,setTitle]=useState(a.title);const [editing,setEditing]=useState(false);const [error,setError]=useState('');const [notice,setNotice]=useState('');const [busy,setBusy]=useState(false);
  const [questionIndex,setQuestionIndex]=useState(0);
  const [filter,setFilter]=useState('');const [sort,setSort]=useState<number|null>(null);const [answers,setAnswers]=useState<Record<number,number>>({});const [submitted,setSubmitted]=useState(false); const [cardIndex,setCardIndex]=useState(0);const [flipped,setFlipped]=useState(false);const [practice,setPractice]=useState(false);const [slide,setSlide]=useState(0);
+ const [speakerNotesOpen,setSpeakerNotesOpen]=useState<Record<string,boolean>>({});
+ const playerRef=useRef<HTMLDivElement|null>(null);
+ const slideToolbarRef=useRef<HTMLDivElement|null>(null);
+ const [fullscreenMode,setFullscreenMode]=useState<'off'|'native'|'fallback'>('off');
+ const fullscreenModeRef=useRef(fullscreenMode);fullscreenModeRef.current=fullscreenMode;
  const viewer=useRef<HTMLElement>(null);
  useEffect(()=>{viewer.current?.focus({preventScroll:true});},[a.id]);
- useEffect(()=>{setBody(structuredClone(a.body));setTitle(a.title);setEditing(false);setAnswers({});setSubmitted(false);setFlipped(false);},[a.id,a.version]);
+ useEffect(()=>{setBody(structuredClone(a.body));setTitle(a.title);setEditing(false);setAnswers({});setSubmitted(false);setFlipped(false);setSlide(0);},[a.id,a.version]);
+ const restoreFullscreenFocus=useCallback(()=>{
+  const trigger=slideToolbarRef.current?.querySelector<HTMLButtonElement>('[data-slide-fullscreen]');
+  if(trigger&&!trigger.disabled)trigger.focus();
+ },[]);
+ const exitSlideFullscreen=useCallback((restoreFocus=true)=>{
+  if(fullscreenModeRef.current==='native'&&document.fullscreenElement){
+   void document.exitFullscreen?.().catch(()=>{});
+  }
+  setFullscreenMode('off');
+  if(restoreFocus)window.setTimeout(restoreFullscreenFocus,0);
+ },[restoreFullscreenFocus]);
+ const enterSlideFullscreen=useCallback(()=>{
+  const target=playerRef.current;
+  if(!target)return;
+  const canNative=typeof target.requestFullscreen==='function'&&document.fullscreenEnabled!==false;
+  if(canNative){
+   try{
+    const pending=target.requestFullscreen();
+    if(pending&&typeof pending.then==='function'){
+     pending.then(()=>setFullscreenMode('native')).catch(()=>setFullscreenMode('fallback'));
+    }else{
+     setFullscreenMode('native');
+    }
+   }catch{setFullscreenMode('fallback');}
+   return;
+  }
+  setFullscreenMode('fallback');
+ },[]);
+ const toggleSlideFullscreen=useCallback(()=>{
+  if(fullscreenModeRef.current!=='off')exitSlideFullscreen(true);
+  else enterSlideFullscreen();
+ },[enterSlideFullscreen,exitSlideFullscreen]);
+ useEffect(()=>{
+  const onChange=()=>{
+   if(document.fullscreenElement&&document.fullscreenElement===playerRef.current){
+    setFullscreenMode('native');
+   }else if(!document.fullscreenElement){
+    setFullscreenMode(prev=>{
+     if(prev==='native'){window.setTimeout(restoreFullscreenFocus,0);return 'off';}
+     return prev;
+    });
+   }
+  };
+  document.addEventListener('fullscreenchange',onChange);
+  return ()=>document.removeEventListener('fullscreenchange',onChange);
+ },[restoreFullscreenFocus]);
+ useEffect(()=>{
+  if(fullscreenMode!=='fallback')return;
+  const onKey=(event:KeyboardEvent)=>{
+   if(event.key==='Escape'){event.preventDefault();exitSlideFullscreen(true);}
+  };
+  window.addEventListener('keydown',onKey);
+  return ()=>window.removeEventListener('keydown',onKey);
+ },[fullscreenMode,exitSlideFullscreen]);
+ useEffect(()=>{
+  if(editing&&fullscreenModeRef.current!=='off')exitSlideFullscreen(true);
+ },[editing,exitSlideFullscreen]);
+ useEffect(()=>()=>{
+  if(document.fullscreenElement&&document.fullscreenElement===playerRef.current){
+   void document.exitFullscreen?.().catch(()=>{});
+  }
+ },[]);
  const run=async(fn:()=>Promise<unknown>)=>{setBusy(true);setError('');setNotice('');try{await fn();}catch(e){setError(String(e));}finally{setBusy(false);}};
  const update=(key:string,index:number,field:string,value:unknown)=>setBody(b=>({...b,[key]:b[key].map((row:any,i:number)=>i===index?{...row,[field]:value}:row)}));
  const refs=(row:any)=><CitationChips sourceIds={row?.sourceIds} sources={detail.snapshot.sources} onSource={onSource}/>;
  const save=()=>run(async()=>{await study.request(vaultPath,'saveArtifact',{id:a.id,version:a.version,title,body});await onRefresh();});
- // Only the pure-Rust podcast audio export survives; every other format was
- // produced by the retired Notebook runtime's bundled Python.
- const formats:Record<string,string[]>={podcast:['mp3']};
+ const saveAsNote=()=>run(async()=>{
+  const res=await study.saveAsNote(vaultPath,a.id);
+  toast.success(`Saved "${res.relativePath}" to vault.`,{key:'study-save-note',action:onOpenNote?{label:'Open',onClick:()=>onOpenNote(res.relativePath)}:undefined});
+  onVaultChanged?.();
+ });
+ const formats=STUDY_EXPORT_FORMATS;
  const due=body.cards?.filter((c:any)=>{const r=detail.reviews.find(r=>r.cardId===c.id);return !r||r.due<=Date.now()/1000;})??[];const cards=practice?body.cards:due;const card=cards?.[cardIndex%Math.max(cards.length,1)];
- const showSlide=(item:any)=><div className="study-slide"><h2>{item.title}</h2><ul>{item.bullets.map((v:string,i:number)=><li key={i}>{v}</li>)}</ul>{refs(item)}</div>;
- return <section ref={viewer} tabIndex={-1} className="study-artifact" data-kind={a.kind} aria-label="Saved study material" onKeyDown={event=>{if(editing||(event.target as HTMLElement).closest('input,textarea,select,button,summary,dialog'))return;if(a.kind==='flashcards'&&event.key===' '){event.preventDefault();setFlipped(v=>!v);}if(a.kind==='flashcards'&&practice&&(event.key==='ArrowRight'||event.key==='ArrowLeft')){event.preventDefault();setCardIndex(i=>Math.max(0,Math.min(cards.length-1,i+(event.key==='ArrowRight'?1:-1))));setFlipped(false);}if(a.kind==='slides'&&(event.key==='ArrowRight'||event.key==='ArrowLeft')){event.preventDefault();setSlide(i=>Math.max(0,Math.min(body.slides.length-1,i+(event.key==='ArrowRight'?1:-1))));}}}>
-  <header className="study-artifact-header"><h2>{a.title}</h2><StudyMenu label="Material actions" icon={<MoreHorizontal size={20}/>}><PrismButton type="button" disabled={busy} onClick={()=>{setEditing(!editing);setBody(structuredClone(a.body));setTitle(a.title);}}>{editing?'Discard edits':'Edit'}</PrismButton><PrismButton type="button" disabled={busy||editing} onClick={onRegenerate}>Regenerate as new version</PrismButton>{(formats[a.kind]??[]).map(format=><PrismButton type="button" key={format} disabled={busy||editing} onClick={()=>void run(async()=>{const saved=await study.export(vaultPath,a.id,format);setNotice(saved?'Export saved.':'Export cancelled; saved material is unchanged.');})}>Export {format.toUpperCase()}</PrismButton>)}</StudyMenu></header>
+ const slides:any[]=Array.isArray(body.slides)?body.slides:[];
+ const slideCount=slides.length;
+ const safeSlide=Math.max(0,Math.min(Math.max(0,slideCount-1),slide));
+ const activeSlide=slides[safeSlide]??{title:'',bullets:[],notes:'',sourceIds:[]};
+ useEffect(()=>{if(slideCount>0&&slide>slideCount-1)setSlide(slideCount-1);},[slide,slideCount]);
+ const speakerKey=`${a.id}:${safeSlide}`;
+ const defaultNotesOpen=typeof activeSlide.notes==='string'&&activeSlide.notes.trim().length>0;
+ const showingNotes=speakerNotesOpen[speakerKey]??defaultNotesOpen;
+ const addSlide=(afterIndex:number)=>setBody((b:any)=>{
+  const list=Array.isArray(b.slides)?[...b.slides]:[];
+  const id=typeof crypto!=='undefined'&&typeof crypto.randomUUID==='function'?crypto.randomUUID():`slide-${Date.now()}-${list.length}`;
+  list.splice(afterIndex+1,0,{id,title:`Slide ${afterIndex+2}`,bullets:[],notes:''});
+  return {...b,slides:list};
+ });
+ const removeSlide=(index:number)=>setBody((b:any)=>{
+  const list=Array.isArray(b.slides)?[...b.slides]:[];
+  if(list.length<=1)return b;
+  list.splice(index,1);
+  return {...b,slides:list};
+ });
+ const moveSlide=(index:number,delta:number)=>setBody((b:any)=>{
+  const list=Array.isArray(b.slides)?[...b.slides]:[];
+  const target=index+delta;
+  if(target<0||target>=list.length)return b;
+  [list[index],list[target]]=[list[target],list[index]];
+  return {...b,slides:list};
+ });
+ const navigateSlide=(next:number)=>setSlide(Math.max(0,Math.min(Math.max(0,slideCount-1),next)));
+ const showSlide=(item:any,index:number)=>(
+  <div className="study-slide" data-slide-variant={index===0?'title':'content'} data-slide-index={index} data-has-bullets={(Array.isArray(item.bullets)&&item.bullets.some((v:unknown)=>typeof v==='string'&&v.trim()))?'true':'false'} aria-label={`Slide ${index+1} of ${slideCount}`}>
+   <div className="study-slide__top">
+    {index===0?<span className="study-slide__eyebrow">SLIDE 1 / {slideCount}</span>:<span className="study-slide__pill">Slide {index+1} / {slideCount}</span>}
+    {refs(item)}
+   </div>
+   <div className="study-slide__body">
+    <h2>{item.title}</h2>
+    {Array.isArray(item.bullets)&&item.bullets.filter((v:unknown)=>typeof v==='string'&&v.trim()).length>0&&(
+     <ul className="study-slide__bullets">{item.bullets.filter((v:unknown)=>typeof v==='string'&&v.trim()).map((v:string,i:number)=><li key={i}>{v}</li>)}</ul>
+    )}
+   </div>
+  </div>
+ );
+ return <section ref={viewer} tabIndex={-1} className="study-artifact" data-kind={a.kind} aria-label="Saved study material" onKeyDown={event=>{const target=event.target as HTMLElement;if(editing)return;if(a.kind==='slides'){if(target.closest('input,textarea,select,[contenteditable="true"],[role="menu"],dialog'))return;if(event.key==='ArrowRight'){event.preventDefault();navigateSlide(safeSlide+1);}else if(event.key==='ArrowLeft'){event.preventDefault();navigateSlide(safeSlide-1);}else if(event.key==='Home'){event.preventDefault();navigateSlide(0);}else if(event.key==='End'){event.preventDefault();navigateSlide(slideCount-1);}return;}if(target.closest('input,textarea,select,button,summary,dialog'))return;if(a.kind==='flashcards'&&event.key===' '){event.preventDefault();setFlipped(v=>!v);}if(a.kind==='flashcards'&&practice&&(event.key==='ArrowRight'||event.key==='ArrowLeft')){event.preventDefault();setCardIndex(i=>Math.max(0,Math.min(cards.length-1,i+(event.key==='ArrowRight'?1:-1))));setFlipped(false);}}}>
+  <header className="study-artifact-header"><h2>{a.title}</h2><StudyMenu label="Material actions" icon={<MoreHorizontal size={20}/>}><PrismButton type="button" disabled={busy} onClick={()=>{setEditing(!editing);setBody(structuredClone(a.body));setTitle(a.title);}}>{editing?'Discard edits':'Edit'}</PrismButton><PrismButton type="button" disabled={busy||editing} onClick={onRegenerate}>Regenerate as new version</PrismButton><PrismButton type="button" disabled={busy||editing} onClick={()=>void saveAsNote()}>Save as note</PrismButton>{(formats[a.kind]??[]).map(format=><PrismButton type="button" key={format} disabled={busy||editing} onClick={()=>void run(async()=>{const saved=await study.export(vaultPath,a.id,format);setNotice(saved?'Export saved.':'Export cancelled; saved material is unchanged.');})}>{studyExportLabel(format)}</PrismButton>)}</StudyMenu></header>
   <details className="study-material-details"><summary>{detail.snapshot.sources.length} sources · Revision {a.version}{detail.sourcesChanged?' · Sources changed':''}{detail.snapshot.excerpts||body.shortfall?' · Limited coverage':''}</summary><p className="study-muted">Saved locally{detail.snapshot.excerpts?' · selected excerpts, not complete coverage':''}</p>{detail.sourcesChanged&&<p>Sources changed. This material keeps its original source versions.</p>}{body.shortfall&&<p>{body.shortfall}</p>}{detail.snapshot.sources.map(source=><details key={source.id}><summary>{source.path}</summary><pre>{source.text}</pre><PrismButton type="button" onClick={()=>onSource(source.id)}>Open current note</PrismButton></details>)}</details>
   {error&&<p role="alert">{error}</p>}{notice&&<p role="status">{notice}</p>}
   {editing&&<div className="study-edit-bar"><label className="study-field">Title<input value={title} onChange={e=>setTitle(e.target.value)}/></label><PrismButton type="button" disabled={busy} onClick={()=>void save()}>Save changes</PrismButton></div>}
@@ -40,7 +166,46 @@ export function ArtifactView({vaultPath,detail,onRefresh,onRegenerate,onSource}:
    {!editing&&<footer className="study-player-controls">{!submitted?<><PrismButton type="button" disabled={questionIndex===0} onClick={()=>setQuestionIndex(i=>i-1)}><ChevronLeft size={16}/> Previous</PrismButton>{questionIndex<body.questions.length-1?<PrismButton key="next-question" type="button" className="study-primary" onClick={event=>{event.preventDefault();setQuestionIndex(i=>i+1);}}>Next <ChevronRight size={16}/></PrismButton>:<PrismButton key="score-quiz" type="submit" className="study-primary" disabled={busy}>Score quiz</PrismButton>}</>:<><strong>{body.questions.filter((q:any,i:number)=>q.answer===answers[i]).length} / {body.questions.length} correct</strong><PrismButton type="button" onClick={()=>{setAnswers({});setSubmitted(false);setQuestionIndex(0);}}>Retry quiz</PrismButton></>}</footer>}
    </form>{submitted&&<details><summary>Attempt history</summary>{detail.attempts.map((attempt,i)=><p key={i}>{attempt.score}/{attempt.total} · {new Date(attempt.created*1000).toLocaleString()}</p>)}</details>}</>}
   {a.kind==='flashcards'&&(editing?<div>{body.cards.map((c:any,i:number)=><fieldset key={c.id}><label>Front<textarea value={c.front} onChange={e=>update('cards',i,'front',e.target.value)}/></label><label>Back<textarea value={c.back} onChange={e=>update('cards',i,'back',e.target.value)}/></label>{refs(c)}</fieldset>)}</div>:<div className="study-flashcards"><div className="study-progress"><span>{due.length} due · {body.cards.length} cards</span><label><input type="checkbox" checked={practice} onChange={e=>{setPractice(e.target.checked);setCardIndex(0);setFlipped(false);}}/> Browse all cards</label></div>{card?<><FlipCard className="study-flashcard" flipped={flipped} onFlip={()=>setFlipped(v=>!v)} frontLabel="Show answer" backLabel="Show question" header={<span className="study-card-count">{cardIndex%cards.length+1} / {cards.length}</span>} front={<span className="study-card-text">{card.front}</span>} back={<span className="study-card-text">{card.back}</span>} footer={<span className="study-card-hint">{flipped?'See question':'See answer'} · Space to flip</span>}/>{flipped&&refs(card)}<footer className="study-player-controls">{practice?<><PrismButton type="button" aria-label="Previous card" disabled={cardIndex===0} onClick={()=>{setCardIndex(i=>i-1);setFlipped(false);}}><ChevronLeft size={20}/></PrismButton><span className="study-muted">Browsing does not change progress</span><PrismButton type="button" aria-label="Next card" disabled={cardIndex>=cards.length-1} onClick={()=>{setCardIndex(i=>i+1);setFlipped(false);}}><ChevronRight size={20}/></PrismButton></>:flipped?['again','hard','good','easy'].map(rating=><PrismButton type="button" key={rating} disabled={busy} onClick={()=>void run(async()=>{await study.request(vaultPath,'review',{id:a.id,cardId:card.id,rating});setFlipped(false);await onRefresh();})}>{rating[0].toUpperCase()+rating.slice(1)}</PrismButton>):<span className="study-muted">Flip the card to rate your recall</span>}</footer></>:<div className="study-empty"><RotateCcw size={28}/><h3>No cards due</h3><p>Your progress is saved. Browse all cards to keep practicing.</p></div>}</div>)}
-  {a.kind==='slides'&&<>{editing?body.slides.map((s:any,i:number)=><fieldset key={s.id}><input aria-label={`Slide ${i+1} title`} value={s.title} onChange={e=>update('slides',i,'title',e.target.value)}/><textarea aria-label={`Slide ${i+1} bullets`} value={s.bullets.join('\n')} onChange={e=>update('slides',i,'bullets',e.target.value.split('\n'))}/><textarea aria-label={`Slide ${i+1} speaker notes`} value={s.notes} onChange={e=>update('slides',i,'notes',e.target.value)}/><PrismButton type="button" disabled={i===0} onClick={()=>setBody(b=>{const slides=[...b.slides];[slides[i-1],slides[i]]=[slides[i],slides[i-1]];return {...b,slides};})}>Move up</PrismButton>{refs(s)}</fieldset>):<div className="study-slide-player"><div className="study-slide-stage">{showSlide(body.slides[slide])}</div><details className="study-speaker-notes"><summary>Speaker notes</summary><p>{body.slides[slide].notes}</p></details><div className="study-player-controls"><PrismButton type="button" disabled={slide===0} onClick={()=>setSlide(s=>s-1)}>Previous slide</PrismButton><span>{slide+1}/{body.slides.length}</span><PrismButton type="button" disabled={slide===body.slides.length-1} onClick={()=>setSlide(s=>s+1)}>Next slide</PrismButton></div></div>}</>}
+  {a.kind==='slides'&&<>{editing?(
+   <div className="study-slide-editor">
+    {slides.length===0&&<div className="study-empty"><Presentation size={28}/><h3>No slides yet</h3><p>Add a slide to start building this deck.</p><PrismButton type="button" onClick={()=>setBody(b=>({...b,slides:[{id:typeof crypto!=='undefined'&&typeof crypto.randomUUID==='function'?crypto.randomUUID():`slide-${Date.now()}`,title:'New slide',bullets:[],notes:''}]}))}>Add slide</PrismButton></div>}
+    {slides.map((s:any,i:number)=><fieldset className="study-slide-edit-card" key={s.id??i} data-slide-index={i}>
+     <legend>Slide {i+1}</legend>
+     <label className="study-field">Slide title<input aria-label={`Slide ${i+1} title`} value={s.title??''} onChange={e=>update('slides',i,'title',e.target.value)}/></label>
+     <label className="study-field">Bullets<textarea aria-label={`Slide ${i+1} bullets`} value={Array.isArray(s.bullets)?s.bullets.join('\n'):''} onChange={e=>update('slides',i,'bullets',e.target.value.split('\n'))}/></label>
+     <label className="study-field">Speaker notes<textarea aria-label={`Slide ${i+1} speaker notes`} value={s.notes??''} onChange={e=>update('slides',i,'notes',e.target.value)}/></label>
+     <div className="study-slide-edit-actions">
+      <PrismButton type="button" disabled={i===0} onClick={()=>moveSlide(i,-1)}>Move up</PrismButton>
+      <PrismButton type="button" disabled={i>=slides.length-1} onClick={()=>moveSlide(i,1)}>Move down</PrismButton>
+      <PrismButton type="button" onClick={()=>addSlide(i)}>Add slide</PrismButton>
+      <PrismButton type="button" disabled={slides.length<=1} onClick={()=>removeSlide(i)}>Delete slide</PrismButton>
+     </div>
+     {refs(s)}
+    </fieldset>)}
+   </div>
+  ):(
+   <div className="study-slide-player" ref={playerRef} data-fullscreen-mode={fullscreenMode} data-fullscreen={fullscreenMode==='fallback'?'true':undefined}>
+    {slideCount===0?<div className="study-empty"><Presentation size={28}/><h3>No slides yet</h3><p>Edit this deck to add a slide.</p></div>:<>
+     <div className="study-slide-stage">{showSlide(activeSlide,safeSlide)}</div>
+     <div className="study-slide-thumbs" role="group" aria-label="Slide thumbnails">
+      {slides.map((s:any,i:number)=><PrismButton type="button" key={s.id??i} className="study-slide-thumb" data-active={i===safeSlide?'true':undefined} aria-label={`Slide ${i+1}: ${s.title??''}`} aria-current={i===safeSlide?'step':undefined} onClick={()=>navigateSlide(i)}>
+       <span className="study-slide-thumb__num">{i+1}</span>
+       <span className="study-slide-thumb__title">{s.title||'Untitled slide'}</span>
+      </PrismButton>)}
+     </div>
+     <details className="study-speaker-notes" open={showingNotes} onToggle={event=>{const open=event.currentTarget.open;setSpeakerNotesOpen(prev=>prev[speakerKey]===open?prev:{...prev,[speakerKey]:open});}}>
+      <summary>Speaker notes</summary>
+      <p>{typeof activeSlide.notes==='string'&&activeSlide.notes.trim()?activeSlide.notes:'No speaker notes for this slide.'}</p>
+     </details>
+     <div className="study-player-controls" ref={slideToolbarRef}>
+      <PrismButton type="button" disabled={safeSlide===0} onClick={()=>navigateSlide(safeSlide-1)}>Previous slide</PrismButton>
+      <span className="study-slide-counter" aria-live="polite">{safeSlide+1} / {slideCount}</span>
+      <PrismButton type="button" disabled={safeSlide>=slideCount-1} onClick={()=>navigateSlide(safeSlide+1)}>Next slide</PrismButton>
+      <PrismButton type="button" data-slide-fullscreen="true" aria-pressed={fullscreenMode!=='off'} onClick={toggleSlideFullscreen} icon={fullscreenMode==='off'?<Maximize2 size={14}/>:<Minimize2 size={14}/>}>{fullscreenMode==='off'?'Fullscreen':'Exit fullscreen'}</PrismButton>
+     </div>
+    </>}
+   </div>
+  )}</>}
   {a.kind==='mindmap'&&<MindMapCanvas key={a.id} nodes={body.nodes??[]} sources={detail.snapshot.sources} editing={editing} onLabelChange={(id,label)=>{const index=Array.isArray(body.nodes)?body.nodes.findIndex((n:any)=>n.id===id):-1;if(index>=0)update('nodes',index,'label',label);}} onSource={onSource}/>}
   {a.kind==='podcast'&&<>{editing?<textarea aria-label="Podcast transcript" value={typeof body.transcript==='string'?body.transcript:''} onChange={e=>setBody(b=>({...b,transcript:e.target.value}))}/>:<PodcastAudio vaultPath={vaultPath} artifact={a} body={body} sources={detail.snapshot.sources} onSource={onSource}/>}{editing&&Array.isArray(body.sourceIds)&&body.sourceIds.length>0&&<CitationChips sourceIds={body.sourceIds} sources={detail.snapshot.sources} onSource={onSource}/>}</>}
   </div>

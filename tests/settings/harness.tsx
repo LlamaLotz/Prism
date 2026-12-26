@@ -8,7 +8,9 @@ import { ToastCenter } from '../../src/components/ui/ToastCenter';
 import '../../src/index.css';
 
 const query = new URLSearchParams(location.search);
-document.documentElement.className = `theme-${query.get('theme') || 'industrial'} mode-${query.get('mode') || 'dark'}`;
+const themeMode = query.get('mode') || 'dark';
+const pureBlackVariant = query.get('darkVariant') === 'pure-black' || query.get('variant') === 'pure-black' || query.has('pure-black');
+document.documentElement.className = `theme-${query.get('theme') || 'industrial'} mode-${themeMode}${themeMode === 'dark' && pureBlackVariant ? ' dark-pure-black' : ''}`;
 
 const fixture = { calls: [] as AppSettings[], resolve: (_: AppSettings) => {}, reject: (_: Error) => {} };
 Object.assign(window, { settingsFixture: fixture });

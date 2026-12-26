@@ -146,8 +146,8 @@
   --nb-overlay: #050505;
   --nb-text: #ffffff;
   --nb-secondary: #c8c8c8;
-  --nb-border: #262626;
-  --nb-hairline: #1c1c1c;
+  --nb-border: #666666;
+  --nb-hairline: #2e2e2e;
   --nb-focus: var(--color-brand-400);
   --nb-selection: color-mix(in srgb, var(--color-brand-500) 16%, var(--nb-panel));
   --nb-radius: 0px;
@@ -164,8 +164,8 @@
   --nb-overlay: #050505;
   --nb-text: #ffffff;
   --nb-secondary: #c8c8c8;
-  --nb-border: rgb(255 255 255 / 0.24);
-  --nb-hairline: rgb(255 255 255 / 0.12);
+  --nb-border: rgb(255 255 255 / 0.42);
+  --nb-hairline: rgb(255 255 255 / 0.18);
   --nb-focus: var(--color-brand-400);
   --nb-selection: color-mix(in srgb, var(--color-brand-500) 16%, var(--nb-panel));
   --nb-radius: 20px;
@@ -199,6 +199,11 @@ html :is(.study-workspace, .study-assistant, .ai-sidebar) :is(button, input, sel
   color: var(--nb-secondary);
   border-color: color-mix(in srgb, var(--nb-border) 70%, transparent);
   cursor: not-allowed;
+}
+/* Fields keep the full boundary token while disabled: a 70% hairline on dark
+   glass drops the (still visible) select/input edge below 3:1. */
+html :is(.study-workspace, .study-assistant, .ai-sidebar) :is(input, select, textarea):disabled {
+  border-color: var(--nb-border);
 }
 html :is(.study-workspace, .study-assistant, .ai-sidebar) :is(input, textarea)::placeholder {
   color: var(--nb-secondary);

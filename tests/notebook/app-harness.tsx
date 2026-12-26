@@ -47,6 +47,32 @@ if (query.has('longtopics')) {
     [['/vault/Loose.md', 'Loose']],
   ]);
 }
+if (query.has('stress-titles')) {
+  const longAscii = 'Supercalifragilisticexpialidocious'.repeat(2) + 'X'.repeat(12);
+  const longArabic = 'العربيةالطويلةجدامنأجلاختبارالتخطيط'.repeat(2);
+  const longCjk = '日本語のとても長いタイトル'.repeat(4) + '漢字'.repeat(16);
+  const longTamil = 'தமிழ்மிகநீளமானதலைப்பு'.repeat(4);
+  const longNames = [longAscii, longArabic, longCjk, longTamil];
+  const stressNotes = longNames.map((title, index) => {
+    const folder = index % 2 === 0 ? 'Research' : 'Drafts';
+    return {
+      path: `/vault/${folder}/${title}.md`,
+      relativePath: `${folder}/${title}.md`,
+      name: `${title}.md`,
+      title,
+      updatedAt: 1,
+    };
+  });
+  vaultFiles = [...stressNotes, ...vaultFiles];
+  vaultFolders = [...vaultFolders, longAscii];
+  topicGroupsFixture = [
+    ...longNames.map(
+      (tag, index) => [tag, [[stressNotes[index].path, tag]]] as [string, [string, string][]],
+    ),
+    ...topicGroupsFixture,
+  ];
+  collections = [{ ...collections[0], title: `${longArabic} · ${longAscii}` }, ...collections.slice(1)];
+}
 if (query.has('empty')) { vaultFiles = []; vaultFolders = []; }
 if (query.has('source-chooser')) {
   sources.push(
@@ -106,7 +132,7 @@ const settings = {
   appearance: {
     themeStyle: query.get('theme') || 'industrial',
     themeMode: query.get('mode') || 'dark',
-    darkVariant: query.get('variant') || 'default',
+    darkVariant: query.get('darkVariant') === 'pure-black' || query.get('variant') === 'pure-black' || query.has('pure-black') ? 'pure-black' : 'default',
     liquidGlassOpacity: 0.93,
     glossEffects: query.get('effects') || 'balanced',
     backgroundEnvironment: query.get('bg') || 'none',
@@ -1041,6 +1067,8 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
         case 'close_ingestion_log_window': return true;
         case 'model_service_status': return { state: 'ready', command: '', message: 'Ready' };
         case 'study_chat': return true;
+        case 'study_export': return true;
+        case 'study_save_as_note': return { relativePath: 'Notebook/Learning/Saved Material.md' };
         case 'agent_list_tools': return [{ name: 'read_note', description: 'Read a note', requiresApproval: false }];
         case 'study_request': {
           const payload = args.payload ?? {};

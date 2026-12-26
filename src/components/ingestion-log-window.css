@@ -201,6 +201,10 @@ body,
   min-width: 58px;
   font-weight: 700;
 }
+.mode-light .ingestion-log-window__level.text-emerald-400 { color: #047857 !important; }
+.mode-light .ingestion-log-window__level.text-sky-400 { color: #0369a1 !important; }
+.mode-light .ingestion-log-window__level.text-amber-400 { color: #92400e !important; }
+.mode-light .ingestion-log-window__level.text-rose-400 { color: #be123c !important; }
 
 .ingestion-log-window__message {
   min-width: 0;

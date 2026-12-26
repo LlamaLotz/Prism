@@ -11,7 +11,7 @@ import { resolve } from 'node:path';
  */
 
 type Viewport = { width: number; height: number };
-type Theme = { theme: 'gloss' | 'industrial'; mode: 'light' | 'dark' };
+type Theme = { theme: 'gloss' | 'industrial'; mode: 'light' | 'dark'; variant?: 'pure-black' };
 
 const VIEWPORTS: Viewport[] = [
   { width: 1440, height: 960 },
@@ -24,19 +24,27 @@ const GLOSS: Theme[] = [
   { theme: 'gloss', mode: 'dark' },
 ];
 
+const PURE_BLACK: Theme[] = [
+  { theme: 'gloss', mode: 'dark', variant: 'pure-black' },
+  { theme: 'industrial', mode: 'dark', variant: 'pure-black' },
+];
+
 const ALL_THEMES: Theme[] = [
   ...GLOSS,
   { theme: 'industrial', mode: 'light' },
   { theme: 'industrial', mode: 'dark' },
+  ...PURE_BLACK,
 ];
 
-const label = (theme: Theme) => `${theme.theme}/${theme.mode}`;
+const label = (theme: Theme) => `${theme.theme}/${theme.mode}${theme.variant ? `-${theme.variant}` : ''}`;
+const themeQuery = (theme: Theme) =>
+  `theme=${theme.theme}&mode=${theme.mode}${theme.variant === 'pure-black' ? '&darkVariant=pure-black' : ''}`;
 
 const LAYOUT_OUT = resolve(fileURLToPath(new URL('../..', import.meta.url)), 'test-results', 'layout');
 
 async function shot(page: Page, viewport: Viewport, theme: Theme, state: string) {
   await page.screenshot({
-    path: resolve(LAYOUT_OUT, `${viewport.width}x${viewport.height}`, `${theme.theme}-${theme.mode}-${state}.png`),
+    path: resolve(LAYOUT_OUT, `${viewport.width}x${viewport.height}`, `${theme.theme}-${theme.mode}${theme.variant ? `-${theme.variant}` : ''}-${state}.png`),
   });
 }
 
@@ -61,7 +69,7 @@ async function setAiVisible(page: Page, visible: boolean) {
 
 async function bootEditor(page: Page, theme: Theme) {
   await page.setViewportSize({ width: 1440, height: 960 });
-  await page.goto(`/tests/notebook/app-harness.html?theme=${theme.theme}&mode=${theme.mode}&view=editor`);
+  await page.goto(`/tests/notebook/app-harness.html?${themeQuery(theme)}&view=editor`);
   await expect(page.locator('.sidebar-note-row').first()).toBeVisible({ timeout: 45000 });
   await page.locator('[data-note-path="/vault/Loose.md"]').click();
   await expect(page.locator('.editor-toolbar')).toBeVisible({ timeout: 45000 });
@@ -89,7 +97,7 @@ for (const theme of ALL_THEMES) {
     test.setTimeout(150000);
     for (const viewport of VIEWPORTS) {
       await page.setViewportSize({ width: viewport.width, height: viewport.height });
-      await page.goto(`/tests/settings/harness.html?theme=${theme.theme}&mode=${theme.mode}`);
+      await page.goto(`/tests/settings/harness.html?${themeQuery(theme)}`);
       await expect(page.getByRole('heading', { name: 'Settings', exact: true })).toBeVisible();
       await page.locator('.settings-page-nav').getByRole('button', { name: 'Appearance', exact: true }).click();
       if (theme.theme === 'gloss') {
@@ -166,7 +174,7 @@ for (const theme of ALL_THEMES) {
     test.setTimeout(120000);
     for (const viewport of VIEWPORTS) {
       await page.setViewportSize({ width: viewport.width, height: viewport.height });
-      await page.goto(`/tests/notebook/study-harness.html?theme=${theme.theme}&mode=${theme.mode}&library`);
+      await page.goto(`/tests/notebook/study-harness.html?${themeQuery(theme)}&library`);
       await expect(page.getByRole('heading', { name: 'Notebooks', exact: true })).toBeVisible({ timeout: 45000 });
       const search = page.locator('.notebook-search');
       await expect(search).toBeVisible();
@@ -322,7 +330,7 @@ for (const theme of ALL_THEMES) {
     test.setTimeout(90000);
     for (const viewport of VIEWPORTS) {
       await page.setViewportSize({ width: viewport.width, height: viewport.height });
-      await page.goto(`/tests/notebook/runtime-harness.html?theme=${theme.theme}&mode=${theme.mode}`);
+      await page.goto(`/tests/notebook/runtime-harness.html?${themeQuery(theme)}`);
       const nav = page.locator('nav[aria-label="Navigation"]');
       const trigger = nav.locator('.runtime-trigger:visible').first();
       await expect(trigger).toBeVisible({ timeout: 45000 });
@@ -647,7 +655,7 @@ for (const theme of [{ theme: 'gloss', mode: 'light' }, { theme: 'gloss', mode: 
     test.setTimeout(150000);
     for (const viewport of VIEWPORTS) {
       await page.setViewportSize({ width: viewport.width, height: viewport.height });
-      await page.goto(`/tests/notebook/app-harness.html?theme=${theme.theme}&mode=${theme.mode}&view=editor`);
+      await page.goto(`/tests/notebook/app-harness.html?${themeQuery(theme)}&view=editor`);
       await expect(page.locator('.titlebar-host')).toBeVisible({ timeout: 45000 });
       const badge = page.locator('button[title="Open ingestion log (drag to move)"]');
       const panel = page.locator('.ingestion-log-panel');
@@ -702,7 +710,7 @@ for (const theme of ALL_THEMES) {
     test.setTimeout(150000);
     for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 760 }] ) {
       await page.setViewportSize(viewport);
-      await page.goto(`/tests/notebook/runtime-harness.html?documents&noapproval&theme=${theme.theme}&mode=${theme.mode}`);
+      await page.goto(`/tests/notebook/runtime-harness.html?documents&noapproval&${themeQuery(theme)}`);
       await page.getByRole('button', { name: /Jobs/ }).click();
       await page.getByRole('button', { name: 'Review import', exact: true }).click();
       const dialog = page.getByRole('dialog', { name: 'Review document import' });

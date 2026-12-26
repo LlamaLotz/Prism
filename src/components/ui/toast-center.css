@@ -217,6 +217,14 @@ html.theme-gloss .toast-center__more {
   backdrop-filter: blur(18px) saturate(150%);
 }
 
+/* Dark Gloss toasts sit over unknown app canvas content; an opaque rim keeps
+   the card boundary at >= 3:1 instead of a translucent white edge that
+   dissolves over light regions. */
+html.theme-gloss.mode-dark .toast,
+html.theme-gloss.mode-dark .toast-center__more {
+  border-color: #7f808a;
+}
+
 html.theme-gloss .toast__action,
 html.theme-gloss .toast__close,
 html.theme-gloss .toast-center__more button {

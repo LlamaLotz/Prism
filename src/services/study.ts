@@ -82,9 +82,7 @@ function nativeAgentToolSchemas(registry: AgentToolDefinition[]) {
   });
 }
 export type ToolKind = 'table'|'quiz'|'flashcards'|'podcast'|'slides'|'mindmap';
-// Slideshows ('slides') stay in ToolKind so saved decks keep opening and export,
-// but the tool is not offered for generation until it has a proper implementation.
-export const STUDY_TOOLS: {kind:ToolKind;label:string}[] = [{kind:'table',label:'Data tables'},{kind:'quiz',label:'Quiz'},{kind:'flashcards',label:'Flashcards'},{kind:'podcast',label:'Podcast'},{kind:'mindmap',label:'Mind map'}];
+export const STUDY_TOOLS: {kind:ToolKind;label:string}[] = [{kind:'table',label:'Data tables'},{kind:'quiz',label:'Quiz'},{kind:'flashcards',label:'Flashcards'},{kind:'podcast',label:'Podcast'},{kind:'slides',label:'Slides'},{kind:'mindmap',label:'Mind map'}];
 /** High-level AI processing phases surfaced by the thinking indicator. */
 export type AiPhase = '' | 'Thinking…' | 'Reading context…' | 'Waiting for model…' | 'Generating…' | 'Using tool…' | 'Finalizing…' | 'Searching…';
 export interface Collection {id:string;title:string;sourceIds:string[];revision:number;cover?:string}
@@ -107,6 +105,7 @@ export const study = {
  previewVoice,
  generate:(vaultPath:string,collectionId:string,kind:ToolKind,instructions:string,parentId:string|null=null,requestId?:string)=>invoke<Artifact>('study_generate',{vaultPath,collectionId,kind,instructions,parentId,requestId}),
  export:(vaultPath:string,id:string,format:string)=>invoke<boolean>('study_export',{vaultPath,id,format}),
+ saveAsNote:(vaultPath:string,id:string,folder?:string|null)=>invoke<{relativePath:string}>('study_save_as_note',{vaultPath,id,folder:folder??null}),
  /** Make a chat-library conversation writable by the notebook. Sessions that
   * came from the retired Advanced Notebook have no retrievable transcript, so
   * they are adopted with whatever Prism already stored locally. */

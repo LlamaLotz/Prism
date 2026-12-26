@@ -473,6 +473,22 @@ html .research-preview-dialog {
 }
 
 /* --- Glisse adapter sizing ------------------------------------------------ */
+/* Glisse draws the field ring on the .lg-input glass shell; the native input
+   inside must stay borderless so it does not draw a second low-contrast box. */
+html .research-panel .research-panel__field [data-glisse-control] .lg-input {
+  width: 100%;
+  max-width: 100%;
+  height: auto;
+  min-height: 34px;
+  padding: 0 9px;
+}
+html .research-panel .research-panel__field [data-glisse-control] .lg-input input {
+  border: 0 !important;
+  background: transparent !important;
+  padding: 0 !important;
+  min-height: 0;
+  height: 100%;
+}
 .research-panel [data-glisse-control] .lg-button,
 .research-preview-dialog [data-glisse-control] .lg-button {
   height: 30px;

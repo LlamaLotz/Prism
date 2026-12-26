@@ -10,7 +10,9 @@ import '../../src/index.css';
 import { GlisseTheme } from '../../src/components/glisse';
 import { ToastCenter } from '../../src/components/ui/ToastCenter';
 const query=new URLSearchParams(location.search);
-document.documentElement.className=`theme-${query.get('theme')||'industrial'} mode-${query.get('mode')||'dark'}`;
+const themeMode=query.get('mode')||'dark';
+const pureBlackVariant=query.get('darkVariant')==='pure-black'||query.get('variant')==='pure-black'||query.has('pure-black');
+document.documentElement.className=`theme-${query.get('theme')||'industrial'} mode-${themeMode}${themeMode==='dark'&&pureBlackVariant?' dark-pure-black':''}`;
 const glossActive=document.documentElement.classList.contains('theme-gloss');
 const glossMode=document.documentElement.classList.contains('mode-light')?'light':'dark';
 const calls:any[]=[],chats:any[]=query.has('reopen')?[{id:'chat-open',title:'Reopened chat',origin:'copilot',collectionId:null,messageCount:0,createdAt:1,updatedAt:1}]:[],messages:Record<string,any[]>={};if(query.has('reopen'))messages['chat-open']=[];if(query.has('longchat')){const longMessages=Array.from({length:26},(_,i)=>({id:`long-${i}`,role:i%2===0?'user':'assistant',content:i%2===0?`Question ${i+1}: ${'Explain the selected source in detail. '.repeat(3)}`:`Answer ${i+1}: ${'This grounded response references the selected sources with careful explanation. '.repeat(4)}`}));messages['chat-long']=longMessages;chats.push({id:'chat-long',title:'Long study conversation',origin:'copilot',collectionId:null,messageCount:longMessages.length,createdAt:1,updatedAt:1});}let pending:any[]=[],operations:any[]=JSON.parse(localStorage.getItem('fixture-operations')||'[]');
@@ -130,7 +132,8 @@ Object.defineProperty(window,'__TAURI_INTERNALS__',{value:{transformCallback:(ca
   messages[args.sessionId].push({id:'user'+Date.now(),role:'user',content:args.message},{id:'reply'+Date.now(),role:'assistant',content:'A grounded answer from your selected sources.'});return true;
  }
  if(command==='study_generate'){await new Promise(r=>setTimeout(r,query.has('slowTools')?2500:350));if(query.has('failure'))throw new Error('Generation failed. Please retry.');const a={...artifacts.find(a=>a.kind===args.kind)!,id:crypto.randomUUID(),collectionId:args.collectionId,title:'New learning material'};artifacts.push(a);return a;}
- if(command==='study_export')return true;
+ if(command==='study_export'){const format=String(args.format??'');if(!['csv','md','apkg','svg','pptx','mp3'].includes(format))throw new Error(`UNSUPPORTED_FORMAT: ${format}`);return true;}
+ if(command==='study_save_as_note')return {relativePath:'Notebook/Learning/Saved Material.md'};
  if(command==='list_approvals')return [];
  if(command==='plan_retrieval')return {query:args.request?.query??'fixture',blocks:[],contextText:'Source material',citations:[],contextCitations:[],degraded:null};
  if(command==='web_search')return [{title:'Example result',url:'https://example.com/result',snippet:'A result snippet.'}];

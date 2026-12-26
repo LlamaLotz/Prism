@@ -3,7 +3,7 @@
 .vault-branched {
   --vb-ink: var(--nb-text);
   --vb-muted: var(--nb-secondary);
-  --vb-accent: var(--nb-focus);
+  --vb-accent: var(--color-accent-text, var(--nb-focus));
   --vb-line: color-mix(in srgb, var(--nb-border) 52%, transparent);
   --vb-row: 30px;
   --vb-indent: 18px;
@@ -154,9 +154,9 @@
 /* Source chooser keeps the native checkbox compact and aligned with the row
    rail without shifting the branch geometry. */
 .vault-branched .source-choice {
-  width: 14px;
-  height: 14px;
-  min-width: 14px;
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
   margin-right: 1px;
 }
 

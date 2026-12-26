@@ -571,3 +571,41 @@
   line-height: 1.5;
   color: var(--color-text-body);
 }
+
+/* Settings controls keep a 24px minimum target. */
+html .settings-page-overlay input.slider-range {
+  height: 24px;
+  min-height: 24px;
+  padding: 10px 0;
+  box-sizing: border-box;
+  border-radius: 9999px;
+  background-repeat: no-repeat !important;
+  background-position: center !important;
+  background-size: 100% 4px !important;
+}
+html .settings-page-overlay input.slider-range::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 9999px;
+  background: transparent;
+}
+html .settings-page-overlay input.slider-range::-webkit-slider-thumb {
+  margin-top: -6px;
+}
+html .settings-page-overlay button[title='Click to type a value'] {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 24px;
+}
+html .settings-page-overlay label:has(> input[type='checkbox'], > input[type='radio']) {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+}
+/* Settings helper copy resolves to the theme's readable secondary ink in
+   every mode; raw slate-500/600 utilities fall under 4.5:1 on dark cards. */
+.settings-page-overlay :is(.text-slate-500, .text-slate-600),
+.settings-page-overlay .settings-savebar-hint {
+  color: var(--color-text-muted) !important;
+}

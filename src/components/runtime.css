@@ -31,14 +31,33 @@
 .runtime-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 20px; }
 .runtime-settings { padding: 20px; margin-bottom: 24px; }
 .runtime-settings label { display: grid; gap: 8px; margin: 16px 0; font-size: 13px; }
-.runtime-settings :is(select,input) { width: 100%; min-width: 0; background: var(--color-surface); color: var(--color-text-hi); border: 1px solid var(--color-border); border-radius: 8px; padding: 9px; }
+.runtime-settings :is(select, input:not([type='radio']):not([type='checkbox'])) { width: 100%; min-width: 0; background: var(--color-surface); color: var(--color-text-hi); border: 1px solid var(--color-border); border-radius: 8px; padding: 9px; }
+/* Glisse radio labels own their compact 20px control; the generic field rule
+   above must not stretch the radio to full width and push its label outside
+   the row. */
+.runtime-settings label.lg-radio {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 0;
+  min-height: 24px;
+}
+.runtime-settings label.lg-radio input[type='radio'] {
+  flex: none;
+  width: 20px;
+  min-width: 20px;
+  height: 20px;
+  min-height: 20px;
+  padding: 0;
+}
 
 /* Native timeout radios (industrial / glass): inline 16px control with the
    label, helper copy indented to the text column, compact seconds field. */
 .runtime-settings .runtime-radio {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 10px;
+  min-height: 24px;
   margin: 12px 0 4px;
   font-size: 13px;
   line-height: 1.45;
@@ -50,7 +69,7 @@
   min-width: 16px;
   height: 16px;
   min-height: 16px;
-  margin: 2px 0 0;
+  margin: 0;
   padding: 0;
   accent-color: var(--color-brand-500);
 }
@@ -943,6 +962,17 @@
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
+/* Light-mode settings warnings: amber-500 is unreadable on light panels. */
+.mode-light :is(.settings-page-overlay, .runtime-settings, .research-panel)
+  [class*='text-amber-500'] {
+  color: #92400e !important;
+}
+
+/* Dialog panels sit over a dark scrim; keep their outer edge >= 3:1 against it. */
+html .dialog-panel.ingest-modal {
+  border-color: #94a3b8 !important;
+}
+
 /* IngestModal: 4px-grid tab switch, fields, detection rows and dropzone. */
 .ingest-modal {
   --ingest-active: var(--color-brand-400);
@@ -1222,14 +1252,20 @@
   color: var(--color-text-muted);
 }
 .ingest-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   justify-self: center;
-  padding: 2px 6px;
+  box-sizing: border-box;
+  min-height: 28px;
+  padding: 4px 8px;
   border: 0;
   border-radius: 4px;
   background: transparent;
   color: var(--color-text-body);
   font: inherit;
   font-size: 11px;
+  line-height: 1.4;
   text-decoration: underline;
   text-underline-offset: 2px;
   cursor: pointer;

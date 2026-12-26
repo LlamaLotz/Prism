@@ -386,7 +386,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
       {/* ── Icon + app name ── */}
       <div
         data-tauri-drag-region
-        className={`flex items-center h-full gap-1.5 cursor-default ${isMacOS ? 'pl-1' : 'pl-3'}`}
+        className={`titlebar-brand flex items-center h-full gap-1.5 cursor-default ${isMacOS ? 'pl-1' : 'pl-3'}`}
       >
         <img src={getAppIcon(appIcon, themeMode)} alt="" className="w-6 h-6 shrink-0 pointer-events-none object-contain" />
 
@@ -422,7 +422,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
                     className={`h-9 px-2 flex items-center text-[12px] transition-colors border-none bg-transparent titlebar-menu focus-visible:bg-surface-hover ${
                       openMenu === key
                         ? 'text-offwhite'
-                        : 'text-text-muted hover:text-offwhite'
+                        : 'text-text-body hover:text-offwhite'
                     }`}
                   >
                     {label}
