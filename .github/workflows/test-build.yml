@@ -293,12 +293,30 @@ jobs:
         if: matrix.platform == 'windows-latest'
         shell: pwsh
         run: |
-          $models = 'src-tauri/target/release/resources/models/chatterbox-nano'
-          if (-not (Test-Path -LiteralPath $models -PathType Container)) {
-            throw "Chatterbox-Nano ONNX weights missing from $models"
+          python scripts/stage-chatterbox-nano.py --verify src-tauri/resources/models/chatterbox-nano
+          if ($LASTEXITCODE -ne 0) { throw 'Staged Chatterbox-Nano ONNX weights failed verification' }
+          $exe = Get-ChildItem -Path 'src-tauri/target/release/bundle/nsis' -Filter '*.exe' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $exe) { throw 'NSIS installer .exe was not found in src-tauri/target/release/bundle/nsis' }
+          $listing = & 7z l $exe.FullName | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "7z listing failed for $($exe.FullName)" }
+          $required = @(
+            'embed_tokens_q4.onnx',
+            'embed_tokens_q4.onnx_data',
+            'speech_encoder_q4.onnx',
+            'speech_encoder_q4.onnx_data',
+            'language_model_q4.onnx',
+            'language_model_q4.onnx_data',
+            'conditional_decoder_q4f16.onnx',
+            'conditional_decoder_q4f16.onnx_data',
+            'tokenizer.json',
+            'tokenizer_config.json'
+          )
+          foreach ($name in $required) {
+            if ($listing -notmatch [regex]::Escape("chatterbox-nano\$name") -and $listing -notmatch [regex]::Escape("chatterbox-nano/$name")) {
+              throw "Chatterbox-Nano file '$name' missing from NSIS installer $($exe.Name)"
+            }
           }
-          python scripts/stage-chatterbox-nano.py --verify $models
-          if ($LASTEXITCODE -ne 0) { throw 'Bundled Chatterbox-Nano ONNX weights failed verification' }
+          Write-Host "Verified all $($required.Count) Chatterbox-Nano ONNX files inside $($exe.Name)"
 
       - name: Upload test installers
         uses: actions/upload-artifact@v4
