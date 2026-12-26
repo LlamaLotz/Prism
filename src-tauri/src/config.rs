@@ -154,6 +154,81 @@ pub struct SystemConfig {
     pub version_retention_days: u64,
 }
 
+/// Concurrency bounds for Notebook study material generation.
+///
+/// Persisted values are clamped on load/save and again at scheduling time so
+/// hand-edited settings can never deadlock or oversubscribe the worker pool.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StudyConfig {
+    /// Minimum worker budget offered to the study scheduler (`1..=8`).
+    pub min_workers: usize,
+    /// Maximum concurrent study materials (`1..=8`, never below `min_workers`).
+    pub max_workers: usize,
+}
+
+impl<'de> Deserialize<'de> for StudyConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", default)]
+        struct Wire {
+            min_workers: usize,
+            max_workers: usize,
+        }
+        impl Default for Wire {
+            fn default() -> Self {
+                let defaults = StudyConfig::default();
+                Self {
+                    min_workers: defaults.min_workers,
+                    max_workers: defaults.max_workers,
+                }
+            }
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        let mut config = Self {
+            min_workers: wire.min_workers,
+            max_workers: wire.max_workers,
+        };
+        config.normalize();
+        Ok(config)
+    }
+}
+
+pub const STUDY_WORKERS_MIN: usize = 1;
+pub const STUDY_WORKERS_MAX: usize = 8;
+
+impl Default for StudyConfig {
+    fn default() -> Self {
+        Self {
+            min_workers: 1,
+            max_workers: 4,
+        }
+    }
+}
+
+impl StudyConfig {
+    /// Returns normalized `(min, max)` worker bounds with
+    /// `1 <= min <= max <= 8`.
+    pub fn normalized_bounds(&self) -> (usize, usize) {
+        let min = self.min_workers.clamp(STUDY_WORKERS_MIN, STUDY_WORKERS_MAX);
+        let max = self
+            .max_workers
+            .clamp(STUDY_WORKERS_MIN, STUDY_WORKERS_MAX)
+            .max(min);
+        (min, max)
+    }
+
+    /// Clamps the stored fields in place to match [`normalized_bounds`].
+    pub fn normalize(&mut self) {
+        let (min, max) = self.normalized_bounds();
+        self.min_workers = min;
+        self.max_workers = max;
+    }
+}
+
 /// Built-in ingestion engine selector (production runtime switch).
 /// Python is the stable default; Rust is experimental and opt-in.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -189,6 +264,8 @@ pub struct RuntimeConfig {
     pub editor: EditorConfig,
     pub linking: LinkingConfig,
     pub system: SystemConfig,
+    #[serde(default)]
+    pub study: StudyConfig,
 }
 
 impl Default for OmniRouteConfig {
@@ -302,6 +379,7 @@ impl Default for RuntimeConfig {
             editor: EditorConfig::default(),
             linking: LinkingConfig::default(),
             system: SystemConfig::default(),
+            study: StudyConfig::default(),
         }
     }
 }
@@ -323,7 +401,9 @@ pub fn config_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 pub fn load_runtime_config(app: &tauri::AppHandle) -> Option<RuntimeConfig> {
     let path = config_path(app).ok()?;
     let raw = std::fs::read_to_string(&path).ok()?;
-    serde_json::from_str(&raw).ok()
+    let mut config: RuntimeConfig = serde_json::from_str(&raw).ok()?;
+    config.study.normalize();
+    Some(config)
 }
 
 /// Persists the config to disk (pretty-printed JSON for debuggability).
@@ -350,6 +430,7 @@ fn save_config_at(
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let mut config = config.clone();
+    config.study.normalize();
     if config.omni_route.api_key.is_empty() && config.omni_route.credential_ref.is_empty() {
         if let Some(previous) = std::fs::read_to_string(path)
             .ok()
@@ -752,6 +833,83 @@ mod tests {
             ..Default::default()
         };
         assert!(provider_key_with(&cloud, |_| Err("missing".into())).is_err());
+    }
+
+    #[test]
+    fn study_config_round_trips_camel_case() {
+        let mut config = RuntimeConfig::default();
+        config.study = StudyConfig {
+            min_workers: 2,
+            max_workers: 6,
+        };
+        let raw = serde_json::to_string(&config).unwrap();
+        assert!(raw.contains("\"study\":{\"minWorkers\":2,\"maxWorkers\":6}"), "{raw}");
+        let reopened: RuntimeConfig = serde_json::from_str(&raw).unwrap();
+        assert_eq!(reopened.study.min_workers, 2);
+        assert_eq!(reopened.study.max_workers, 6);
+    }
+
+    #[test]
+    fn study_config_defaults_for_legacy_settings() {
+        let legacy: RuntimeConfig = serde_json::from_value(serde_json::json!({
+            "appearance": {"themeStyle": "glass"}
+        }))
+        .unwrap();
+        assert_eq!(legacy.study, StudyConfig::default());
+        assert_eq!(legacy.study.normalized_bounds(), (1, 4));
+
+        let empty: StudyConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(empty, StudyConfig::default());
+        let partial: StudyConfig =
+            serde_json::from_value(serde_json::json!({"minWorkers": 3})).unwrap();
+        assert_eq!(partial.normalized_bounds(), (3, 4));
+        assert_eq!((partial.min_workers, partial.max_workers), (3, 4));
+        let clamped: StudyConfig =
+            serde_json::from_value(serde_json::json!({"minWorkers": 0, "maxWorkers": 99}))
+                .unwrap();
+        assert_eq!((clamped.min_workers, clamped.max_workers), (1, 8));
+        let raised: StudyConfig =
+            serde_json::from_value(serde_json::json!({"minWorkers": 6, "maxWorkers": 2}))
+                .unwrap();
+        assert_eq!((raised.min_workers, raised.max_workers), (6, 6));
+        let serialized = serde_json::to_value(RuntimeConfig::default()).unwrap();
+        assert_eq!(serialized["study"]["minWorkers"], 1);
+        assert_eq!(serialized["study"]["maxWorkers"], 4);
+    }
+
+    #[test]
+    fn study_config_clamps_worker_bounds() {
+        let bounds = |min, max| {
+            StudyConfig {
+                min_workers: min,
+                max_workers: max,
+            }
+            .normalized_bounds()
+        };
+        assert_eq!(bounds(0, 0), (1, 1));
+        assert_eq!(bounds(0, 99), (1, 8));
+        assert_eq!(bounds(99, 0), (8, 8));
+        assert_eq!(bounds(6, 2), (6, 6));
+        assert_eq!(bounds(2, 6), (2, 6));
+        assert_eq!(bounds(8, 8), (8, 8));
+        assert_eq!(bounds(usize::MAX, usize::MAX), (8, 8));
+    }
+
+    #[test]
+    fn save_config_at_normalizes_study_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut config = RuntimeConfig::default();
+        config.study = StudyConfig {
+            min_workers: 6,
+            max_workers: 2,
+        };
+        let saved = save_config_at(&path, &config, |_| Ok(())).unwrap();
+        assert_eq!(saved.study.normalized_bounds(), (6, 6));
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let loaded: RuntimeConfig = serde_json::from_str(&raw).unwrap();
+        assert_eq!(loaded.study.min_workers, 6);
+        assert_eq!(loaded.study.max_workers, 6);
     }
 }
 

@@ -1925,9 +1925,9 @@ pub async fn prepare_document_import(
     tx.commit().map_err(err)?;
     evict(&c, &s)?;
     super::emit(&app, &c, &s.vault_id, "document_review_required", &id)?;
-    let _ = window.emit(
+    let _ = app.emit(
         "ingestion-progress",
-        "Extraction ready — review before importing notes.",
+        "Extraction ready - review before importing notes.",
     );
     Ok(summary(&plan, "review", &s))
 }
@@ -2765,7 +2765,7 @@ fn prepare_document_batch_inner(
         if source.was_cached || source.is_url || source.document.is_some() {
             continue;
         }
-        let _ = window.emit(
+        let _ = app.emit(
             "ingestion-progress",
             format!(
                 "[Prism] Staging {}/{}: {}",
@@ -3016,7 +3016,7 @@ fn prepare_document_batch_inner(
         return Err(format!("Batch import failed: {detail}"));
     }
     evict(&c, &s)?;
-    let _ = window.emit(
+    let _ = app.emit(
         "ingestion-progress",
         format!(
             "Batch prepared: {} import(s), {} failed, {} skipped.",
@@ -3074,6 +3074,7 @@ pub async fn commit_document_batch(
     window: tauri::Window,
     batch_id: String,
 ) -> Result<BatchCommitResult, String> {
+    let _ = &window;
     tauri::async_runtime::spawn_blocking(move || {
         let batch_started = std::time::Instant::now();
         let s = super::current(&app)?;
@@ -3172,7 +3173,7 @@ pub async fn commit_document_batch(
                 });
                 continue;
             }
-            let _ = window.emit(
+            let _ = app.emit(
                 "ingestion-progress",
                 format!("[Prism] Committing {}/{}: {}", completed, total, plan.options.name),
             );

@@ -1604,7 +1604,10 @@ pub(crate) fn run_python_extractor(
     ocr_mode: &str,
     job: &knowledge::jobs::JobContext,
     files_from: Option<&Path>,
+    video_visual_analysis: knowledge::documents::VideoVisualMode,
+    vision_config: Option<&str>,
 ) -> Result<PythonRun, String> {
+    let _ = window;
     let authorization = serde_json::json!({
         "sources": values,
         "method": yt_method,
@@ -1634,12 +1637,12 @@ pub(crate) fn run_python_extractor(
     if needs_installer {
         let installer_output = run_extractor_installer(app.clone())?;
         for line in installer_output.lines() {
-            let _ = window.emit("ingestion-progress", format!("[Prism Installer] {line}"));
+            let _ = app.emit("ingestion-progress", format!("[Prism Installer] {line}"));
         }
     }
 
     let python_cmd = find_prism_python(app);
-    let _ = window.emit(
+    let _ = app.emit(
         "ingestion-progress",
         format!("[Prism] Python interpreter: {python_cmd}"),
     );
@@ -1668,8 +1671,20 @@ pub(crate) fn run_python_extractor(
     cmd.arg(vault_path);
     cmd.arg("--ocr");
     cmd.arg(ocr_mode);
+    cmd.arg("--video-visual");
+    cmd.arg(video_visual_analysis.canonical());
     cmd.arg("--yt_method");
     cmd.arg(yt_method);
+    let resolved_vision_config = if video_visual_analysis.wants_vision() {
+        vision_config
+            .map(str::to_owned)
+            .or_else(|| resolve_vision_config(app, video_visual_analysis))
+    } else {
+        None
+    };
+    if let Some(vision_config) = resolved_vision_config {
+        cmd.env("PRISM_VISION_CONFIG", vision_config);
+    }
 
     if let Some(manifest) = files_from {
         cmd.arg("--files-from");
@@ -1720,18 +1735,18 @@ pub(crate) fn run_python_extractor(
     // "no output" error.
     let stderr_tail = Arc::new(Mutex::new(Vec::<String>::new()));
 
-    let window_clone = window.clone();
+    let app_clone = app.clone();
     std::thread::spawn(move || {
         stream_child_lines(stdout, |line| {
-            let _ = window_clone.emit("ingestion-progress", line);
+            let _ = app_clone.emit("ingestion-progress", line);
         });
     });
 
-    let window_clone_err = window.clone();
+    let app_clone_err = app.clone();
     let tail_clone = Arc::clone(&stderr_tail);
     std::thread::spawn(move || {
         stream_child_lines(stderr, |line| {
-            let _ = window_clone_err.emit("ingestion-error", &line);
+            let _ = app_clone_err.emit("ingestion-error", &line);
             if let Ok(mut tail) = tail_clone.lock() {
                 tail.push(line);
                 if tail.len() > 40 {
@@ -1964,7 +1979,7 @@ pub(crate) fn run_extraction_engine(
             }
             Err(error) if error.starts_with("FALLBACK_ATTEMPTED:") => return Err(error),
             Err(error) => {
-                let _ = window.emit(
+                let _ = app.emit(
                     "ingestion-progress",
                     format!(
                         "[Prism] Rust engine failed ({error}); retrying once with Python."
@@ -1985,6 +2000,8 @@ pub(crate) fn run_extraction_engine(
         request.ocr_mode.canonical(),
         job,
         request.manifest,
+        request.video_visual_analysis,
+        request.vision_config.as_deref(),
     )?;
     Ok(ExtractionRun {
         success: run.success,
@@ -2170,9 +2187,10 @@ async fn prepare_extractor_environment(
         if current.state != "needs_setup" {
             return Ok(current);
         }
+        let _ = &window;
         let script = resolve_resource_file(&app, "Extractor Final/master_extractor.py");
         let python = find_prism_python(&app);
-        let _ = window.emit(
+        let _ = app.emit(
             "ingestion-progress",
             format!("[Prism Setup] Preparing document extractor with {python}"),
         );
@@ -2193,17 +2211,17 @@ async fn prepare_extractor_environment(
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
         let tail = Arc::new(Mutex::new(Vec::<String>::new()));
-        let out_window = window.clone();
+        let out_app = app.clone();
         std::thread::spawn(move || {
             stream_child_lines(stdout, |line| {
-                let _ = out_window.emit("ingestion-progress", format!("[Prism Setup] {line}"));
+                let _ = out_app.emit("ingestion-progress", format!("[Prism Setup] {line}"));
             });
         });
-        let err_window = window.clone();
+        let err_app = app.clone();
         let err_tail = Arc::clone(&tail);
         std::thread::spawn(move || {
             stream_child_lines(stderr, |line| {
-                let _ = err_window.emit("ingestion-error", format!("[Prism Setup] {line}"));
+                let _ = err_app.emit("ingestion-error", format!("[Prism Setup] {line}"));
                 if let Ok(mut lines) = err_tail.lock() {
                     lines.push(line);
                     if lines.len() > 40 {
@@ -2222,7 +2240,7 @@ async fn prepare_extractor_environment(
             .unwrap_or_default();
         let after = extractor_env_status_inner(&app);
         if after.state == "ready" {
-            let _ = window.emit(
+            let _ = app.emit(
                 "ingestion-progress",
                 "[Prism Setup] Extractor environment ready.",
             );
@@ -2744,6 +2762,39 @@ async fn web_search(app: tauri::AppHandle, query: String) -> Result<Vec<WebSearc
     search::run(app, query).await
 }
 
+/// Opens (or focuses) the detached native ingestion log window.
+#[tauri::command]
+fn open_ingestion_log_window(app: tauri::AppHandle) -> Result<bool, String> {
+    if let Some(win) = app.get_webview_window("ingestion-log") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+        return Ok(true);
+    }
+    let _window = tauri::WebviewWindowBuilder::new(
+        &app,
+        "ingestion-log",
+        tauri::WebviewUrl::App("index.html?window=ingestion-log".into()),
+    )
+    .title("Prism — Ingestion Log")
+    .inner_size(680.0, 520.0)
+    .min_inner_size(420.0, 320.0)
+    .resizable(true)
+    .decorations(true)
+    .build()
+    .map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+/// Closes the detached ingestion log window if it is open. Idempotent.
+#[tauri::command]
+fn close_ingestion_log_window(app: tauri::AppHandle) -> Result<bool, String> {
+    if let Some(win) = app.get_webview_window("ingestion-log") {
+        win.close().map_err(|e| e.to_string())?;
+    }
+    Ok(true)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[cfg(target_os = "windows")]
@@ -2916,6 +2967,8 @@ pub fn run() {
             prepare_extractor_environment,
             append_ingestion_log,
             append_app_log,
+            open_ingestion_log_window,
+            close_ingestion_log_window,
             generate_and_store_embedding,
             generate_and_store_block_embeddings,
             find_block_related_notes,

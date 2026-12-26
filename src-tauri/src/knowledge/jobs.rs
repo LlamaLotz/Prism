@@ -245,7 +245,11 @@ pub fn cancel_knowledge_job(app: tauri::AppHandle, id: String) -> Result<(), Str
 fn claim(c: &Connection, id: &str, priority: i64) -> Result<bool, String> {
     // Failed dependencies are terminal; missing/uncompleted dependencies cannot run.
     c.execute("UPDATE knowledge_jobs AS candidate SET state='failed',error='Dependency failed' WHERE state='queued' AND EXISTS(SELECT 1 FROM json_each(candidate.dependencies) d JOIN knowledge_jobs parent ON parent.id=d.value WHERE parent.state IN ('failed','cancelled','interrupted'))",[]).map_err(|e|e.to_string())?;
-    let n=c.execute("UPDATE knowledge_jobs SET state='running',updated_at=unixepoch() WHERE id=?1 AND state='queued' AND NOT EXISTS(SELECT 1 FROM knowledge_jobs WHERE state='running' AND (priority>=50)=?2) AND id=(SELECT candidate.id FROM knowledge_jobs candidate WHERE state='queued' AND (priority>=50)=?2 AND NOT EXISTS(SELECT 1 FROM json_each(candidate.dependencies) dep LEFT JOIN knowledge_jobs parent ON parent.id=dep.value WHERE parent.state IS NULL OR parent.state!='succeeded') ORDER BY priority DESC,created_at,id LIMIT 1)",params![id,priority>=50]).map_err(|e|e.to_string())?;
+    // STUDY_GENERATE jobs coordinate their own concurrency through the tiered
+    // study scheduler; they neither consume nor wait on the single foreground
+    // or background job slot used by extraction/indexing work.
+    let study: i64 = c.query_row("SELECT CASE WHEN kind='STUDY_GENERATE' THEN 1 ELSE 0 END FROM knowledge_jobs WHERE id=?1",[id],|r|r.get(0)).optional().map_err(|e|e.to_string())?.unwrap_or(0);
+    let n=c.execute("UPDATE knowledge_jobs SET state='running',updated_at=unixepoch() WHERE id=?1 AND state='queued' AND (?3=1 OR NOT EXISTS(SELECT 1 FROM knowledge_jobs running WHERE running.state='running' AND (running.priority>=50)=?2 AND running.kind<>'STUDY_GENERATE')) AND id=(SELECT candidate.id FROM knowledge_jobs candidate WHERE candidate.state='queued' AND (candidate.priority>=50)=?2 AND (candidate.kind='STUDY_GENERATE' OR NOT EXISTS(SELECT 1 FROM knowledge_jobs running WHERE running.state='running' AND (running.priority>=50)=?2 AND running.kind<>'STUDY_GENERATE')) AND NOT EXISTS(SELECT 1 FROM json_each(candidate.dependencies) dep LEFT JOIN knowledge_jobs parent ON parent.id=dep.value WHERE parent.state IS NULL OR parent.state!='succeeded') ORDER BY priority DESC,created_at,id LIMIT 1)",params![id,priority>=50,study]).map_err(|e|e.to_string())?;
     Ok(n == 1)
 }
 pub fn resume_embeddings(app: tauri::AppHandle) {
@@ -313,6 +317,20 @@ mod tests {
         )
         .unwrap();
         assert!(claim(&c, "dependent", 90).unwrap());
+    }
+    #[test]
+    fn study_generate_jobs_run_concurrently_and_do_not_hold_the_foreground_slot() {
+        let c = db();
+        c.execute("INSERT INTO knowledge_jobs(id,vault_id,kind,dedup,priority,state,payload,dependencies) VALUES ('s1','v','STUDY_GENERATE','s1',60,'queued','{}','[]'),('s2','v','STUDY_GENERATE','s2',60,'queued','{}','[]')", []).unwrap();
+        // Both study generations can be claimed while the other is running.
+        let first = claim(&c, "s1", 60).unwrap() || claim(&c, "s2", 60).unwrap();
+        let second = if first { claim(&c, "s2", 60).unwrap() || claim(&c, "s1", 60).unwrap() } else { false };
+        assert!(first && second, "two STUDY_GENERATE jobs must run concurrently");
+        assert_eq!(state(&c, "s1").unwrap(), "running");
+        assert_eq!(state(&c, "s2").unwrap(), "running");
+        // Running study jobs do not block foreground extraction work.
+        c.execute("INSERT INTO knowledge_jobs(id,vault_id,kind,dedup,priority,state,payload,dependencies) VALUES ('extract','v','EXTRACT','extract',80,'queued','{}','[]')", []).unwrap();
+        assert!(claim(&c, "extract", 80).unwrap());
     }
     #[test]
     fn cancellation_failure_and_crash_recovery() {
