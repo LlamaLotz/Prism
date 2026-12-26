@@ -255,7 +255,7 @@ export const IngestionLogPanel: React.FC = () => {
           if (justDraggedRef.current) return;
           setMinimized(false);
         }}
-        className="fixed z-40 flex items-center gap-2.5 pl-3 pr-3.5 py-2 rounded-xl bg-slate-950/95 border border-slate-800 shadow-2xl shadow-black/50 backdrop-blur hover:border-brand-500/40 transition-colors group cursor-grab active:cursor-grabbing touch-none select-none"
+        className="ingestion-log-badge fixed z-40 flex items-center gap-2.5 pl-3 pr-3.5 py-2 rounded-xl bg-slate-950/95 border border-slate-800 shadow-2xl shadow-black/50 backdrop-blur hover:border-brand-500/40 transition-colors group cursor-grab active:cursor-grabbing touch-none select-none"
         style={{
           left: pos ? Math.min(pos.x, window.innerWidth - bw) : window.innerWidth - bw - 16,
           top: pos ? Math.min(pos.y, window.innerHeight - bh) : window.innerHeight - bh - 16,

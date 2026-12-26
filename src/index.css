@@ -222,12 +222,13 @@ body {
   --color-bg-tertiary: var(--color-surface);
   --color-text-primary: var(--color-text-hi);
   --color-text-secondary: var(--color-text-body);
-  /* Accent ink safe for text on the canvas: bright accent on dark canvas,
-     deep accent shade on light paper. */
-  --color-accent-text: var(--color-brand-400);
+  /* Accent ink safe for text on the canvas: the 400/900 steps are the
+     defaults, while applyAccentColor supplies contrast-corrected per-mode
+     inks so extreme custom accents stay >=4.5:1 on raised cards. */
+  --color-accent-text: var(--color-accent-ink-dark, var(--color-brand-400));
 }
 .mode-light {
-  --color-accent-text: var(--color-brand-900);
+  --color-accent-text: var(--color-accent-ink-light, var(--color-brand-900));
 }
 
 /* Startup surface: keep the first native/WebView frame and the React splash
@@ -693,7 +694,9 @@ html .cm-editor .cm-scroller {
   --color-panel: #1c1c1e;
   --color-surface: #2B2A2A;
   --color-surface-hover: #3A3939;
-  --color-border: #383737;
+  /* Field and control edges sit on raised cards in dark mode; #808C9E keeps
+     the boundary at or above 3:1 on both panel and surface fills. */
+  --color-border: #808C9E;
   --color-text-hi: #F5F2F2;
   --color-text-body: #C2C0C0;
   --color-text-muted: #a1a1aa;
@@ -732,10 +735,10 @@ html .cm-editor .cm-scroller {
   --color-panel: #F4F5F7;
   --color-surface: #FFFFFF;
   --color-surface-hover: #E2E4E9;
-  --color-border: #D1D5DB;
+  --color-border: #64748B;
   --color-text-hi: #0F172A;
   --color-text-body: #334155;
-  --color-text-muted: #64748B;
+  --color-text-muted: #475569;
   --color-offwhite: #0F172A;
 
   /* Inverted ramp: low numbers = dark text, high numbers = light bg */
@@ -743,8 +746,8 @@ html .cm-editor .cm-scroller {
   --color-slate-100: #1e293b;
   --color-slate-200: #334155;
   --color-slate-300: #475569;
-  --color-slate-400: #64748b;
-  --color-slate-500: #94a3b8;
+  --color-slate-400: #475569;
+  --color-slate-500: #475569;
   --color-slate-600: #cbd5e1;
   --color-slate-700: #e2e8f0;
   --color-slate-800: #f1f5f9;
@@ -772,7 +775,7 @@ html .cm-editor .cm-scroller {
   --color-panel: rgba(15, 15, 15, var(--liquid-glass-panel-opacity, 0.7));
   --color-surface: rgba(255, 255, 255, 0.03);
   --color-surface-hover: rgba(255, 255, 255, 0.08);
-  --color-border: rgba(255, 255, 255, 0.32);
+  --color-border: rgba(255, 255, 255, 0.42);
   --color-text-hi: #ffffff;
   --color-text-body: #cbd5e1;
   --color-text-muted: #94a3b8;
@@ -835,7 +838,7 @@ html .cm-editor .cm-scroller {
   --color-panel: rgba(255, 255, 255, 0.62);
   --color-surface: rgba(255, 255, 255, 0.04);
   --color-surface-hover: rgba(255, 255, 255, 0.08);
-  --color-border: rgba(15, 23, 42, 0.28);
+  --color-border: rgba(15, 23, 42, 0.55);
   --color-text-hi: #0f172a;
   --color-text-body: #1e293b;
   --color-text-muted: #475569;
@@ -844,8 +847,8 @@ html .cm-editor .cm-scroller {
   --color-slate-100: #262626;
   --color-slate-200: #404040;
   --color-slate-300: #525252;
-  --color-slate-400: #737373;
-  --color-slate-500: #a3a3a3;
+  --color-slate-400: #475569;
+  --color-slate-500: #475569;
   --color-slate-600: #d4d4d4;
   --color-slate-700: #e5e5e5;
   --color-slate-800: #f5f5f5;
@@ -901,7 +904,7 @@ html .cm-editor .cm-scroller {
   --color-panel: #000000;
   --color-surface: #0a0a0a;
   --color-surface-hover: #141414;
-  --color-border: #262626;
+  --color-border: #7a7a7a;
   --color-text-hi: #ffffff;
   --color-text-body: #c8c8c8;
   --color-text-muted: #8e8e8e;
@@ -1705,6 +1708,31 @@ dialog.dialog-root::backdrop {
   cursor: not-allowed;
 }
 
+.topics-view {
+  container-type: inline-size;
+  container-name: topics;
+}
+@container topics (max-width: 240px) {
+  .topics-group-row {
+    gap: 4px;
+    padding-inline: 6px;
+  }
+  .topics-group-toggle {
+    gap: 4px;
+  }
+  .topics-group-toggle .topics-count {
+    display: none;
+  }
+  .topics-group-action {
+    width: 24px;
+    height: 24px;
+    min-width: 24px;
+    min-height: 24px;
+  }
+  .topics-tag {
+    padding-inline: 5px;
+  }
+}
 @media (max-width: 720px) {
   .topics-list {
     grid-template-columns: minmax(0, 1fr);
@@ -1895,7 +1923,7 @@ html.theme-gloss {
 .mode-light .linkhub-panel .text-slate-500,
 .mode-light [data-region="editor"] .text-slate-600,
 .mode-light [data-region="editor"] .text-slate-500 {
-  color: #64748b !important;
+  color: #475569 !important;
 }
 .mode-light .linkhub-panel .text-slate-400,
 .mode-light [data-region="editor"] .text-slate-400 {
@@ -1911,7 +1939,12 @@ html.theme-gloss {
 }
 .mode-light .linkhub-panel .placeholder\:text-slate-600,
 .mode-light [data-region="editor"] .placeholder\:text-slate-600 {
-  color: rgba(15, 23, 42, 0.45) !important;
+  color: #475569 !important;
+}
+.mode-light :is(.linkhub-panel, [data-region="editor"], .note-properties)
+  :is(input, textarea)::placeholder {
+  color: #475569 !important;
+  opacity: 1 !important;
 }
 .mode-light .linkhub-panel .border-slate-900\/40,
 .mode-light .linkhub-panel .border-slate-900\/60,
@@ -1921,7 +1954,7 @@ html.theme-gloss {
 .mode-light [data-region="editor"] .border-slate-900\/60,
 .mode-light [data-region="editor"] .border-slate-800,
 .mode-light [data-region="editor"] .border-slate-800\/60 {
-  border-color: rgba(0, 0, 0, 0.1) !important;
+  border-color: #64748b !important;
 }
 .mode-light .linkhub-panel .bg-slate-800,
 .mode-light .linkhub-panel .bg-slate-800\/50,
@@ -1935,6 +1968,28 @@ html.theme-gloss {
 .mode-light [data-region="editor"] .bg-slate-900 {
   background: rgba(241, 245, 249, 0.95) !important;
   color: #334155 !important;
+}
+
+/* LinkHub dark-mode legibility: muted slate utilities drop under 4.5:1 on
+   dark panels (industrial maps slate-500/600 to #71717a/#52525b, gloss to
+   #737373/#525252); resolve them to the theme's readable secondary ink. */
+.mode-dark .linkhub-panel .text-slate-500,
+.mode-dark .linkhub-panel .text-slate-600,
+.mode-dark [data-region="editor"] .text-slate-500,
+.mode-dark [data-region="editor"] .text-slate-600 {
+  color: var(--color-text-muted) !important;
+}
+.mode-dark .linkhub-panel :is(input, textarea)::placeholder,
+.mode-dark [data-region="editor"] :is(input, textarea)::placeholder {
+  color: var(--color-text-muted) !important;
+  opacity: 1 !important;
+}
+.mode-dark .linkhub-panel .border-slate-800,
+.mode-dark .linkhub-panel .border-slate-900\/40,
+.mode-dark .linkhub-panel .border-slate-900\/60,
+.mode-dark [data-region="editor"] .border-slate-900\/40,
+.mode-dark [data-region="editor"] .border-slate-900\/60 {
+  border-color: var(--color-border) !important;
 }
 
 /* Final light-mode control geometry overrides. */
@@ -2785,6 +2840,9 @@ html .gloss-dropdown-surface > [role="menuitem"] {
 .topics-group-toggle {
   flex: 1 1 0;
   min-width: 0;
+  min-height: 24px;
+  display: inline-flex;
+  align-items: center;
   overflow: hidden;
   border: 0;
   background: transparent;
@@ -2792,6 +2850,13 @@ html .gloss-dropdown-surface > [role="menuitem"] {
   color: inherit;
   font: inherit;
   cursor: pointer;
+}
+/* react-force-graph's nav hint ships slategrey at 70% opacity; keep it quiet
+   but readable against both light and dark graph canvases. */
+.scene-nav-info {
+  color: var(--color-text-body) !important;
+  opacity: 1 !important;
+  font-size: 11px !important;
 }
 .topics-group-action {
   flex: none;
@@ -2841,4 +2906,25 @@ html.mode-light .topics-notice { color: #0f766e; }
   color: #92400e;
   background: rgba(251, 191, 36, 0.14);
   border-color: rgba(146, 64, 14, 0.38);
+}
+
+/* Narrow windows: keep every titlebar target on screen without hiding the
+   application menu. The decorative logo yields, paddings tighten, and window
+   controls keep a 32px-wide hit target so View/Notes/More remain clickable. */
+@media (max-width: 560px) {
+  .titlebar-host .titlebar-brand {
+    display: none;
+  }
+  .titlebar-host .titlebar-menu,
+  .titlebar-host .titlebar-toggle {
+    padding-left: 4px !important;
+    padding-right: 4px !important;
+  }
+  .titlebar-host .titlebar-window-control,
+  .titlebar-host .titlebar-window-control.lg-button {
+    width: 32px !important;
+    min-width: 32px !important;
+    padding-left: 0 !important;
+    padding-right: 0 !important;
+  }
 }

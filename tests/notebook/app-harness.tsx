@@ -47,6 +47,32 @@ if (query.has('longtopics')) {
     [['/vault/Loose.md', 'Loose']],
   ]);
 }
+if (query.has('stress-titles')) {
+  const longAscii = 'Supercalifragilisticexpialidocious'.repeat(2) + 'X'.repeat(12);
+  const longArabic = 'العربيةالطويلةجدامنأجلاختبارالتخطيط'.repeat(2);
+  const longCjk = '日本語のとても長いタイトル'.repeat(4) + '漢字'.repeat(16);
+  const longTamil = 'தமிழ்மிகநீளமானதலைப்பு'.repeat(4);
+  const longNames = [longAscii, longArabic, longCjk, longTamil];
+  const stressNotes = longNames.map((title, index) => {
+    const folder = index % 2 === 0 ? 'Research' : 'Drafts';
+    return {
+      path: `/vault/${folder}/${title}.md`,
+      relativePath: `${folder}/${title}.md`,
+      name: `${title}.md`,
+      title,
+      updatedAt: 1,
+    };
+  });
+  vaultFiles = [...stressNotes, ...vaultFiles];
+  vaultFolders = [...vaultFolders, longAscii];
+  topicGroupsFixture = [
+    ...longNames.map(
+      (tag, index) => [tag, [[stressNotes[index].path, tag]]] as [string, [string, string][]],
+    ),
+    ...topicGroupsFixture,
+  ];
+  collections = [{ ...collections[0], title: `${longArabic} · ${longAscii}` }, ...collections.slice(1)];
+}
 if (query.has('empty')) { vaultFiles = []; vaultFolders = []; }
 if (query.has('source-chooser')) {
   sources.push(

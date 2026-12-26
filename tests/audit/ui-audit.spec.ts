@@ -7,19 +7,25 @@ import { test, expect, type Page } from '@playwright/test';
  */
 
 const THEMES = ['industrial', 'gloss'] as const;
-const MODES = ['light', 'dark'] as const;
+const MODES = ['light', 'dark', 'dark-pure-black'] as const;
+type AuditMode = (typeof MODES)[number];
+
+const isPureBlack = (mode: string) => mode.includes('pure-black');
+const modeParams = (mode: string) => (isPureBlack(mode) ? 'mode=dark&darkVariant=pure-black' : `mode=${mode}`);
+const modeClasses = (mode: string) => (isPureBlack(mode) ? 'mode-dark dark-pure-black' : `mode-${mode}`);
 
 const SECTIONS = [
   { id: 'general', label: 'Vault & Ingestion' },
   { id: 'ai', label: 'AI assistant' },
   { id: 'appearance', label: 'Appearance' },
+  { id: 'graph', label: 'Graph' },
   { id: 'editor', label: 'Editor' },
   { id: 'linking', label: 'Linking & Search' },
   { id: 'system', label: 'System' },
 ];
 
-async function auditSettings(page: Page, theme: string, mode: string) {
-  await page.goto(`/tests/settings/harness.html?theme=${theme}&mode=${mode}`);
+async function auditSettings(page: Page, theme: string, mode: AuditMode) {
+  await page.goto(`/tests/settings/harness.html?theme=${theme}&${modeParams(mode)}`);
   const overlay = page.locator('.settings-page-overlay');
   await expect(overlay).toBeVisible();
 
@@ -163,7 +169,7 @@ for (const theme of THEMES) {
     test(`import audit ${theme} ${mode}`, async ({ page }) => {
       test.setTimeout(120000);
       await page.setViewportSize({ width: 1440, height: 900 });
-      await page.goto(`/tests/notebook/runtime-harness.html?documents&noapproval&theme=${theme}&mode=${mode}`);
+      await page.goto(`/tests/notebook/runtime-harness.html?documents&noapproval&theme=${theme}&${modeParams(mode)}`);
       await page.getByRole('button', { name: /Jobs/ }).click();
       await page.getByRole('button', { name: 'Review import', exact: true }).click();
       await page.screenshot({ path: `test-results/audit/import-${theme}-${mode}-review-desktop.png` });
@@ -199,7 +205,7 @@ for (const theme of THEMES) {
     test(`batch import audit ${theme} ${mode}`, async ({ page }) => {
       test.setTimeout(120000);
       await page.setViewportSize({ width: 1440, height: 900 });
-      await page.goto(`/tests/notebook/runtime-harness.html?batch&noapproval&theme=${theme}&mode=${mode}`);
+      await page.goto(`/tests/notebook/runtime-harness.html?batch&noapproval&theme=${theme}&${modeParams(mode)}`);
       await page.screenshot({ path: `test-results/audit/import-${theme}-${mode}-batch-desktop.png` });
       const desktop = await dialogGeometry(page, 'Review batch import');
       expect(desktop.fits).toBe(true);
@@ -215,8 +221,8 @@ for (const theme of THEMES) {
   }
 }
 
-async function bootApp(page: Page, theme: string, mode: string, view: string) {
-  await page.goto(`/tests/notebook/app-harness.html?theme=${theme}&mode=${mode}&view=${view}`);
+async function bootApp(page: Page, theme: string, mode: AuditMode, view: string) {
+  await page.goto(`/tests/notebook/app-harness.html?theme=${theme}&${modeParams(mode)}&view=${view}`);
   await expect(page.locator('.sidebar')).toBeVisible({ timeout: 45000 });
 }
 
@@ -271,8 +277,8 @@ for (const theme of THEMES) {
       await page.setViewportSize({ width: 1440, height: 900 });
       await page.goto('/tests/ingest/harness.html');
       await page.evaluate(({ theme, mode }) => {
-        document.documentElement.className = `theme-${theme} mode-${mode}`;
-      }, { theme, mode });
+        document.documentElement.className = `theme-${theme} ${mode}`;
+      }, { theme, mode: modeClasses(mode) });
       const dialog = page.getByRole('dialog', { name: 'Import content' });
       await expect(dialog).toBeVisible();
       await page.screenshot({ path: `test-results/audit/ingest-${theme}-${mode}-desktop.png` });

@@ -151,6 +151,43 @@ export function mixHex(hex: string, target: string, ratio: number): string {
 }
 
 /**
+ * Luminance/contrast helpers for deriving accent ink that stays readable on
+ * the raised card fills actual UI text sits on (not just the canvas).
+ */
+const relativeLuminance = ({ r, g, b }: { r: number; g: number; b: number }): number => {
+  const linear = (v: number) => {
+    const c = v / 255;
+    return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b);
+};
+
+/**
+ * Mixes a base accent shade toward white (for dark surfaces) or black (for
+ * light surfaces) only as far as needed to clear ~4.8:1 against the worst
+ * raised surface of that mode. Brand accents that already pass are returned
+ * untouched, so the default accent keeps its exact hue/tone.
+ */
+const accessibleAccentInk = (
+  base: string,
+  direction: 'lighten' | 'darken',
+): string => {
+  const target = direction === 'lighten' ? '#ffffff' : '#000000';
+  const passes = (candidate: string) => {
+    const l = relativeLuminance(hexToRgb(candidate));
+    // Dark text/surface bound: >= 4.8:1 over a raised dark card (~L 0.03).
+    // Light text/surface bound: >= 4.8:1 over near-white paper (~L 0.96).
+    return direction === 'lighten' ? l >= 0.334 : l <= 0.15;
+  };
+  if (passes(base)) return base;
+  for (let step = 1; step <= 20; step += 1) {
+    const mixed = mixHex(base, target, step / 20);
+    if (passes(mixed)) return mixed;
+  }
+  return direction === 'lighten' ? '#ffffff' : '#000000';
+};
+
+/**
  * Overrides the full brand ramp on :root so every `brand-*` utility follows
  * the selected accent. Lighter shades mix toward white, darker toward black.
  * `hoverGlow` optionally re-tints the button-hover underglow separately.
@@ -164,14 +201,22 @@ export function applyAccentColor(hex: string, opts?: { hoverGlow?: string }): vo
   // Solid accent buttons need a foreground derived from the selected color.
   // Choosing the better of black/white guarantees at least 4.5:1 contrast.
   const rgb = hexToRgb(accent);
-  const luminanceOf = ({ r, g, b }: { r: number; g: number; b: number }) => {
-    const linear = (v: number) => { const c = v / 255; return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; };
-    return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b);
-  };
+  const luminanceOf = relativeLuminance;
   const contrastInk = (color: { r: number; g: number; b: number }) => luminanceOf(color) > 0.179 ? '#000000' : '#ffffff';
   root.setProperty('--color-brand-contrast', contrastInk(rgb));
   root.setProperty('--accent-color', accent);
   root.setProperty('--color-brand-400', `color-mix(in srgb, ${accent} 85%, white)`);
+  // Accessible accent text ink for each mode. Derived from the 400/900 ramp
+  // steps, then nudged only when extreme accents (white/yellow/black/neon)
+  // would fall under 4.5:1 on raised light or dark cards.
+  root.setProperty(
+    '--color-accent-ink-dark',
+    accessibleAccentInk(mixHex(accent, '#ffffff', 0.15), 'lighten'),
+  );
+  root.setProperty(
+    '--color-accent-ink-light',
+    accessibleAccentInk(mixHex(accent, '#000000', 0.52), 'darken'),
+  );
   // Notebook primary actions fill with brand-400 (the lighter mix), not the
   // raw accent. Derive their ink from that actual fill so a dark custom accent
   // still gets white text instead of inheriting the default dark ink.

@@ -46,7 +46,7 @@ html .prompt-bar:focus-within {
 html .prompt-bar textarea {
   display: block;
   width: 100%;
-  min-height: 20px !important;
+  min-height: 24px !important;
   max-height: 96px;
   line-height: 20px !important;
   padding: 0 !important;
@@ -218,8 +218,8 @@ html .prompt-bar__controls .ai-search-control .glisse-control-root:first-child b
 html .prompt-bar__controls .ai-search-control button.ai-search-caret,
 html .prompt-bar__controls .ai-search-control .glisse-control-root:last-child button {
   justify-content: center;
-  min-width: 22px;
-  width: 22px;
+  min-width: 24px;
+  width: 24px;
   height: 28px;
   min-height: 28px;
   padding: 0 3px;

@@ -447,6 +447,13 @@
   width: 14px;
   height: 14px;
 }
+/* Glisse icon actions keep their 32px square target even when the pane
+   container is narrow; flex-shrink must never squeeze them below 24px. */
+.editor-actions [data-glisse-control] .lg-button {
+  flex: 0 0 auto;
+  min-width: var(--nb-control-min-height, 32px);
+  min-height: var(--nb-control-min-height, 32px);
+}
 /* Gloss renders the action cluster through the Glisse toolbar adapter. */
 .editor-toolbar .prism-toolbar {
   display: flex;
@@ -667,11 +674,21 @@ html .theme-gloss .note-properties :is(input, textarea, button, summary) {
   flex-shrink: 1;
   min-width: 0;
   max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
 }
 .linkhub-tabs .seg-button {
+  flex: 1 0 auto;
   min-width: 0;
   padding: 4px 10px;
   font-size: 12px;
+  white-space: nowrap;
+}
+.linkhub-header-actions button {
+  min-width: 28px;
+  min-height: 28px;
+  justify-content: center;
 }
 .linkhub-count {
   display: inline-flex;
@@ -687,7 +704,9 @@ html .theme-gloss .note-properties :is(input, textarea, button, summary) {
   color: var(--nb-secondary);
 }
 .seg-button:is([aria-pressed="true"], [aria-selected="true"]) .linkhub-count {
-  background: color-mix(in srgb, var(--nb-selected-ink) 22%, transparent);
+  /* No translucent ink wash behind the count: it darkened the accent fill
+     and dropped black/white count ink under 4.5:1 for bright accents. */
+  background: transparent;
   color: var(--nb-selected-ink);
 }
 .linkhub-header-actions {
@@ -723,7 +742,7 @@ html .theme-gloss .note-properties :is(input, textarea, button, summary) {
     overflow-x: auto;
   }
   .linkhub-tabs .seg-button {
-    flex: 1 1 0;
+    flex: 1 0 auto;
   }
 }
 @container editor (max-width: 420px) {
