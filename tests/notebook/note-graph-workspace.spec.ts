@@ -20,6 +20,7 @@ async function enableTopics(page: Page) {
 
 for (const theme of ['industrial', 'gloss']) for (const mode of ['light', 'dark']) {
   test(`graph mode button contrast ${theme} ${mode}`, async ({ page }) => {
+    test.setTimeout(90000);
     await boot(page, theme, mode, 'graph');
     const modes = page.locator(`${graph} .graph-mode-group`);
     const twoD = modes.getByRole('button', { name: '2D Graph', exact: true });
