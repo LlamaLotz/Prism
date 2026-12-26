@@ -31,7 +31,7 @@ pub const MODEL_ID: &str = "embeddinggemma-300m";
 /// SQLite embedding provenance signature. Bumping the trailing `:vN` marks a
 /// model/index upgrade: rows from older signatures are detected on load and
 /// re-indexed in the background without touching notes.
-pub const MODEL_SIGNATURE: &str = "embeddinggemma-300m:v2-clean";
+pub const MODEL_SIGNATURE: &str = "embeddinggemma-300m:v3-chunk-avg";
 pub const DIMENSIONS: usize = 768;
 pub const CONTEXT_TOKENS: u32 = 2_048;
 pub const MEMORY_LIMIT_MB: u64 = 2_048;
@@ -399,6 +399,10 @@ fn l2_normalize(vector: &mut [f32]) {
         }
     }
 }
+
+/// Re-export of the shared L2-normalized mean-pooling helper so both the
+/// structure layer and embedding engine can use the same implementation.
+pub use crate::engine::embeddings::mean_pool_l2_normalized;
 
 /// Builds the document/block embedding input EmbeddingGemma expects:
 /// `title: {note_title} > {heading_breadcrumb} | text: {block_text}`

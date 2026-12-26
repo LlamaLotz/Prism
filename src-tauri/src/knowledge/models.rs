@@ -1472,6 +1472,110 @@ pub(crate) fn apply_openrouter_free_fallback(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Kilo AI Gateway free routing + attribution hygiene
+// ---------------------------------------------------------------------------
+
+/// Kilo AI Gateway's built-in auto-free router model.
+pub(crate) const KILO_AUTO_FREE_MODEL: &str = "kilo-auto/free";
+pub(crate) const KILO_CONGESTED_ERROR: &str = "RATE_LIMITED: Kilo AI Gateway free models are temporarily congested upstream (429). Retry shortly, pick kilo-auto/free, or switch to local Qwen 3.5.";
+pub(crate) const KILO_QUOTA_ERROR: &str = "RATE_LIMITED: Kilo AI Gateway free-model limit reached (429). Retry later, pick kilo-auto/free, or switch to local Qwen 3.5.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kilo429Action {
+    /// Transient upstream congestion: wait briefly and retry through
+    /// `kilo-auto/free` (one retry only).
+    RetryAutoFree,
+    /// The single fallback retry also hit upstream congestion.
+    Congested,
+    /// Hard quota/credit/allowance limit; retrying cannot succeed.
+    QuotaLimit,
+    /// Not a Kilo free-eligible model.
+    NoFallback,
+}
+
+/// True when a request targets Kilo AI Gateway by provider ID (including the
+/// legacy `kilocode` alias) or by `kilo.ai` host.
+pub(crate) fn is_kilo_request(provider: &str, url: &str) -> bool {
+    provider.trim().eq_ignore_ascii_case("kilo")
+        || provider.trim().eq_ignore_ascii_case("kilocode")
+        || reqwest::Url::parse(url)
+            .ok()
+            .and_then(|parsed| parsed.host_str().map(str::to_ascii_lowercase))
+            .is_some_and(|host| host == "kilo.ai" || host.ends_with(".kilo.ai"))
+}
+
+/// Kilo free-eligible models are `*:free` and `kilo-auto/free` itself.
+pub(crate) fn is_kilo_free_model(model_name: &str) -> bool {
+    let trimmed = model_name.trim();
+    trimmed.ends_with(":free") || trimmed == KILO_AUTO_FREE_MODEL
+}
+
+/// Classifies a Kilo AI Gateway HTTP 429 for free models, mirroring the
+/// OpenRouter free-router policy. Transient upstream congestion gets exactly
+/// one retry via `kilo-auto/free`; hard allowance limits fail immediately.
+pub(crate) fn classify_kilo_429(
+    model_name: &str,
+    already_retried: bool,
+    body: &str,
+) -> Kilo429Action {
+    if !is_kilo_free_model(model_name) {
+        return Kilo429Action::NoFallback;
+    }
+    match classify_openrouter_429(body) {
+        OpenRouter429Kind::DailyQuotaLimit => Kilo429Action::QuotaLimit,
+        OpenRouter429Kind::UpstreamCongested => {
+            if already_retried {
+                Kilo429Action::Congested
+            } else {
+                Kilo429Action::RetryAutoFree
+            }
+        }
+    }
+}
+
+/// Applies provider-specific attribution headers. Kilo AI Gateway requests
+/// never carry OpenRouter attribution headers, even if a custom base URL
+/// overlaps an OpenRouter host; fresh request builders are used on every retry
+/// so no stale attribution headers leak onto the fallback request.
+pub(crate) fn apply_provider_attribution_headers(
+    request: reqwest::RequestBuilder,
+    provider: &str,
+    url: &str,
+) -> reqwest::RequestBuilder {
+    if is_kilo_request(provider, url) {
+        request
+    } else {
+        apply_openrouter_headers(request, provider, url)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OpenAI (Sign in with ChatGPT) OAuth error handling
+// ---------------------------------------------------------------------------
+
+/// True for OpenAI requests authenticated with Sign in with ChatGPT OAuth.
+pub(crate) fn is_openai_oauth_request(provider: &str, auth_mode: &str) -> bool {
+    provider.trim().eq_ignore_ascii_case("openai")
+        && auth_mode.trim().eq_ignore_ascii_case("oauth")
+}
+
+/// HTTP statuses OpenAI uses for ChatGPT plan/usage/allowance restrictions.
+pub(crate) fn is_openai_plan_limit_status(status: u16) -> bool {
+    matches!(status, 402 | 403 | 429)
+}
+
+/// Actionable error for OpenAI plan/allowance rejections, naming the eligible
+/// ChatGPT plans and the keyless/free alternatives.
+pub(crate) fn openai_plan_limit_error(status: u16, body: &str) -> String {
+    let detail = provider_detail(body);
+    let guidance = "The connected ChatGPT Plus, Pro, Go, or Business plan or usage allowance does not cover this request. Switch to Kilo AI Gateway (kilo-auto/free), OpenRouter (openrouter/free), or local Qwen 3.5.";
+    match detail {
+        Some(detail) => format!("RATE_LIMITED: OpenAI rejected this request ({status}): {detail}. {guidance}"),
+        None => format!("RATE_LIMITED: OpenAI rejected this request ({status}). {guidance}"),
+    }
+}
+
 /// Waits for `total` while still observing job cancellation checkpoints.
 async fn wait_while_polling_checkpoint(total: Duration) -> Result<(), String> {
     let started = Instant::now();
@@ -1603,7 +1707,7 @@ async fn execute_inner(app: &tauri::AppHandle, request: ModelRequest, callback: 
     {
         return Err("Invalid provider URL".into());
     }
-    let key = crate::config::provider_key_async(model).await?;
+    let mut key = crate::config::provider_key_async(model).await?;
     let google_key_is_aq = is_google && key.starts_with("AQ.");
     let google_native = is_google
         && (!tools.is_empty()
@@ -1615,6 +1719,9 @@ async fn execute_inner(app: &tauri::AppHandle, request: ModelRequest, callback: 
         resolved_model_name
     };
     let is_openrouter = is_openrouter_request(&model.provider, &url);
+    let is_kilo = is_kilo_request(&model.provider, &url);
+    let is_openai_oauth = is_openai_oauth_request(&model.provider, &model.auth_mode)
+        && !model.credential_ref.trim().is_empty();
     let build_openai_payload = |model_name: &str, with_tools: bool| -> serde_json::Value {
         let mut payload = if is_anthropic {
             let system = messages
@@ -1725,9 +1832,11 @@ async fn execute_inner(app: &tauri::AppHandle, request: ModelRequest, callback: 
         let mut with_tools = !tools.is_empty();
         let mut active_model = model_name.clone();
         let mut retried_openrouter_429 = false;
+        let mut retried_kilo_429 = false;
+        let mut retried_openai_auth = false;
         loop {
             let payload = build_openai_payload(&active_model, with_tools);
-            let request = apply_openrouter_headers(
+            let request = apply_provider_attribution_headers(
                 apply_model_auth(client.post(&url), is_anthropic, &model.provider, &key),
                 &model.provider,
                 &url,
@@ -1742,6 +1851,26 @@ async fn execute_inner(app: &tauri::AppHandle, request: ModelRequest, callback: 
                     .ok()
                     .and_then(Result::ok)
                     .unwrap_or_default();
+                if is_openai_oauth
+                    && status == reqwest::StatusCode::UNAUTHORIZED
+                    && !retried_openai_auth
+                {
+                    retried_openai_auth = true;
+                    match crate::auth::force_refresh_credential_async(&model.credential_ref).await {
+                        Ok(refreshed) => {
+                            key = refreshed;
+                            continue;
+                        }
+                        Err(refresh_error) => {
+                            return Err(format!(
+                                "AUTHENTICATION: OpenAI rejected the ChatGPT sign-in token and it could not be refreshed ({refresh_error}). Sign in with ChatGPT again or switch to Kilo AI Gateway (kilo-auto/free), OpenRouter (openrouter/free), or local Qwen 3.5."
+                            ));
+                        }
+                    }
+                }
+                if is_openai_oauth && is_openai_plan_limit_status(status.as_u16()) {
+                    return Err(openai_plan_limit_error(status.as_u16(), &detail));
+                }
                 if with_tools && tools_unsupported(status, &detail) {
                     // Provider/model does not accept native tools; fall back to
                     // the existing text protocol without re-sending an error.
@@ -1770,6 +1899,26 @@ async fn execute_inner(app: &tauri::AppHandle, request: ModelRequest, callback: 
                             }
                             return Err(OPENROUTER_CONGESTED_ERROR.into());
                         }
+                    }
+                }
+                if is_kilo && status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                    match classify_kilo_429(&active_model, retried_kilo_429, &detail) {
+                        Kilo429Action::RetryAutoFree => {
+                            retried_kilo_429 = true;
+                            let wait = retry_after
+                                .map(Duration::from_secs)
+                                .unwrap_or(Duration::from_millis(1500));
+                            wait_while_polling_checkpoint(wait).await?;
+                            active_model = KILO_AUTO_FREE_MODEL.to_string();
+                            continue;
+                        }
+                        Kilo429Action::Congested => {
+                            return Err(KILO_CONGESTED_ERROR.into());
+                        }
+                        Kilo429Action::QuotaLimit => {
+                            return Err(KILO_QUOTA_ERROR.into());
+                        }
+                        Kilo429Action::NoFallback => {}
                     }
                 }
                 return Err(status_error(status, &detail));
@@ -2342,6 +2491,146 @@ mod tests {
         assert!(is_local_model_url(&endpoint, crate::local_llm::PROVIDER_ID));
         assert!(is_local_model_url(&endpoint, "ollama"));
         assert!(!is_local_model_url(&endpoint, "openrouter"));
+    }
+
+    #[test]
+    fn kilo_429_policy_routes_transient_free_limits_to_auto_free_once() {
+        assert_eq!(KILO_AUTO_FREE_MODEL, "kilo-auto/free");
+        assert!(is_kilo_request(
+            "kilo",
+            "https://ai-gateway.kilo.ai/api/v1/chat/completions"
+        ));
+        assert!(is_kilo_request(
+            "kilocode",
+            "https://example.invalid/chat/completions"
+        ));
+        assert!(is_kilo_request(
+            "custom-provider",
+            "https://ai-gateway.kilo.ai/api/v1/chat/completions"
+        ));
+        assert!(!is_kilo_request(
+            "openai",
+            "https://api.openai.com/v1/chat/completions"
+        ));
+        assert!(is_kilo_free_model("google/gemma-4-31b-it:free"));
+        assert!(is_kilo_free_model("kilo-auto/free"));
+        assert!(!is_kilo_free_model("openai/gpt-5.4"));
+
+        assert_eq!(
+            classify_kilo_429(
+                "google/gemma-4-31b-it:free",
+                false,
+                r#"{"error":{"message":"upstream provider overloaded"}}"#
+            ),
+            Kilo429Action::RetryAutoFree
+        );
+        assert_eq!(
+            classify_kilo_429(
+                "kilo-auto/free",
+                false,
+                r#"{"error":{"message":"upstream provider rate limited"}}"#
+            ),
+            Kilo429Action::RetryAutoFree
+        );
+        assert_eq!(
+            classify_kilo_429(
+                "kilo-auto/free",
+                true,
+                r#"{"error":{"message":"upstream provider overloaded"}}"#
+            ),
+            Kilo429Action::Congested
+        );
+        assert_eq!(
+            classify_kilo_429(
+                "z-ai/glm-5.3:free",
+                false,
+                "You have hit your daily limit for free models."
+            ),
+            Kilo429Action::QuotaLimit
+        );
+        assert_eq!(
+            classify_kilo_429("openai/gpt-5.4", false, "upstream overloaded"),
+            Kilo429Action::NoFallback
+        );
+    }
+
+    #[test]
+    fn kilo_requests_clear_openrouter_attribution_headers_on_fallback() {
+        let client = reqwest::Client::new();
+        for (provider, url) in [
+            (
+                "kilo",
+                "https://ai-gateway.kilo.ai/api/v1/chat/completions",
+            ),
+            (
+                "kilo",
+                "https://openrouter.ai/api/v1/chat/completions",
+            ),
+            (
+                "custom-provider",
+                "https://ai-gateway.kilo.ai/api/v1/chat/completions",
+            ),
+        ] {
+            let request = apply_provider_attribution_headers(client.post(url), provider, url)
+                .build()
+                .unwrap();
+            assert!(
+                request.headers().get("HTTP-Referer").is_none(),
+                "kilo request leaked HTTP-Referer for {provider} {url}"
+            );
+            assert!(
+                request.headers().get("X-Title").is_none(),
+                "kilo request leaked X-Title for {provider} {url}"
+            );
+        }
+        let openrouter = "https://openrouter.ai/api/v1/chat/completions";
+        let request =
+            apply_provider_attribution_headers(client.post(openrouter), "openrouter", openrouter)
+                .build()
+                .unwrap();
+        assert_eq!(
+            request
+                .headers()
+                .get("HTTP-Referer")
+                .and_then(|value| value.to_str().ok()),
+            Some("https://prismnotes.app")
+        );
+        assert_eq!(
+            request
+                .headers()
+                .get("X-Title")
+                .and_then(|value| value.to_str().ok()),
+            Some("Prism")
+        );
+    }
+
+    #[test]
+    fn openai_oauth_plan_limits_return_actionable_guidance() {
+        assert!(is_openai_oauth_request("openai", "oauth"));
+        assert!(is_openai_oauth_request(" OpenAI ", " OAuth "));
+        assert!(!is_openai_oauth_request("openai", "api_key"));
+        assert!(!is_openai_oauth_request("openrouter", "oauth"));
+        assert!(is_openai_plan_limit_status(402));
+        assert!(is_openai_plan_limit_status(403));
+        assert!(is_openai_plan_limit_status(429));
+        assert!(!is_openai_plan_limit_status(401));
+        assert!(!is_openai_plan_limit_status(400));
+
+        let limited = openai_plan_limit_error(
+            403,
+            r#"{"error":{"message":"Your ChatGPT plan does not include this model."}}"#,
+        );
+        assert!(limited.starts_with("RATE_LIMITED:"));
+        assert!(limited.contains("ChatGPT Plus, Pro, Go, or Business"));
+        assert!(limited.contains("kilo-auto/free"));
+        assert!(limited.contains("openrouter/free"));
+        assert!(limited.contains("Qwen 3.5"));
+        assert!(limited.contains("Your ChatGPT plan does not include this model"));
+
+        let quota = openai_plan_limit_error(429, "");
+        assert!(quota.starts_with("RATE_LIMITED:"));
+        assert!(quota.contains("ChatGPT Plus, Pro, Go, or Business"));
+        assert!(quota.contains("(429)"));
     }
 }
 
