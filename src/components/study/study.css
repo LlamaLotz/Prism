@@ -602,7 +602,7 @@ html .study-workspace .study-material-row:hover:not(:disabled) {
   font-size: 12px;
   color: var(--nb-secondary);
 }
-.study-material-row svg { color: var(--color-brand-400); }
+.study-material-row > svg { color: var(--color-brand-400); }
 
 .study-empty {
   display: flex;
@@ -1984,6 +1984,9 @@ html .study-workspace .study-material-row.study-task-item {
 }
 html .study-workspace .study-task-item > svg {
   color: var(--nb-focus);
+  flex: none;
+}
+html .study-workspace .study-task-item > .status-mark {
   flex: none;
 }
 .study-task-item__body {
