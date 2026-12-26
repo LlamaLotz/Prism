@@ -605,6 +605,7 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
           nodeColor={nodeColor}
           themeStyle={themeStyle}
           themeMode={themeMode}
+          darkVariant={darkVariant}
           bioluminescence={graphBioluminescence}
           focus={focus}
           pinnedFocusId={pinnedFocusId}
