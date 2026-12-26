@@ -1,11 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Tags, Link2, ChevronDown, ChevronRight, RefreshCw, Network, Pencil, Search, Copy, Columns2, FileText } from './icons';
+import { Tags, Link2, ChevronDown, ChevronRight, RefreshCw, Network, Pencil, Search, Copy, Columns2, Rows2, FileText, X } from './icons';
 import { listen } from '@tauri-apps/api/event';
 import { linkerService } from '../services/linkerService';
 import { renameTopicTag } from '../services/topicService';
 import { toast } from '../services/toast';
 import { copyText } from '../utils/clipboard';
-import { useContextMenu } from '../services/contextMenuBus';
+import { useContextMenu, type ContextMenuEntry } from '../services/contextMenuBus';
+import type { WorkspacePaneControls } from './NoteGraphWorkspace';
 
 interface TopicGroup {
   tag: string;
@@ -18,18 +19,22 @@ interface TopicsViewProps {
   onViewInGraph?: (tag: string) => void;
   /** Search the @tag in the Sidebar. */
   onSearchTag?: (tag: string) => void;
+  /** Put Topics into Split View alongside Notes ('editor') or Graph ('graph'). */
+  onOpenInSplit?: (target: 'editor' | 'graph') => void;
   /** Open a note in split view (note + graph). */
-  onOpenInSplit?: (title: string) => void;
+  onOpenNoteInSplit?: (title: string) => void;
   /** Called after a tag rename/merge mutates notes. */
   onVaultChanged?: () => void;
   /** External focus request (e.g. from Graph topic quick jump). */
   focusTag?: { tag: string; ts: number } | null;
+  /** Split layout controls when Topics shares the workspace with another pane. */
+  splitControls?: WorkspacePaneControls;
 }
 
 /** Vault-wide @topic groups: any note mentioning `@tag` (not glued to a
  *  preceding word char) joins that topic. Sorted by tag, expandable, with live
  *  filtering, sort toggle, inline rename/merge and View in Graph. */
-export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewInGraph, onSearchTag, onOpenInSplit, onVaultChanged, focusTag = null }) => {
+export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewInGraph, onSearchTag, onOpenInSplit, onOpenNoteInSplit, onVaultChanged, focusTag = null, splitControls }) => {
   const [topicGroups, setTopicGroups] = useState<TopicGroup[]>([]);
   const [loading, setLoading] = useState(false);
   const [expandedTags, setExpandedTags] = useState<Set<string>>(new Set());
@@ -140,18 +145,44 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
 
   const totalNotes = topicGroups.reduce((sum, g) => sum + g.notes.length, 0);
 
-  useContextMenu('topics', (event, target) => {
+  const splitMenuItems = (): ContextMenuEntry[] => {
+    const items: ContextMenuEntry[] = [];
+    if (onOpenInSplit) {
+      items.push(
+        { kind: 'item', id: 'split-with-notes', label: 'Split with Notes', icon: Columns2, onSelect: () => onOpenInSplit('editor') },
+        { kind: 'item', id: 'split-with-graph', label: 'Split with Graph', icon: Network, onSelect: () => onOpenInSplit('graph') },
+      );
+    }
+    if (splitControls?.split) {
+      if (items.length) items.push({ kind: 'separator', id: 'sep-close-topics-pane' });
+      items.push({ kind: 'item', id: 'close-topics-pane', label: 'Close Topics Pane', icon: X, onSelect: splitControls.close });
+    }
+    return items;
+  };
+
+  useContextMenu('topics', (_event, target) => {
     if (!target) return null;
     const noteRow = target.closest?.('.topics-note-row') as HTMLElement | null;
     if (noteRow) {
       const title = noteRow.dataset.noteTitle || noteRow.querySelector('.topics-note-title')?.textContent || '';
       if (!title) return 'suppress';
+      const extra = splitMenuItems();
       return {
         ariaLabel: 'Topic note actions',
         items: [
           { kind: 'item', id: 'open', label: 'Open Note', icon: FileText, onSelect: () => onWikiLinkClick(title) },
-          { kind: 'item', id: 'open-split', label: 'Open in Split View', icon: Columns2, onSelect: () => onOpenInSplit?.(title) },
+          {
+            kind: 'item',
+            id: 'open-split',
+            label: 'Open in Split View',
+            icon: Columns2,
+            onSelect: () => {
+              if (onOpenNoteInSplit) onOpenNoteInSplit(title);
+              else onOpenInSplit?.('editor');
+            },
+          },
           { kind: 'item', id: 'copy-wikilink', label: 'Copy [[Wikilink]]', icon: Copy, onSelect: () => { void copyText(`[[${title}]]`); } },
+          ...(extra.length ? [{ kind: 'separator' as const, id: 'sep-topic-note-extra' }, ...extra] : []),
         ],
       };
     }
@@ -159,6 +190,7 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
     if (group) {
       const tag = group.dataset.topicTag || '';
       if (!tag) return 'suppress';
+      const extra = splitMenuItems();
       return {
         ariaLabel: 'Topic actions',
         items: [
@@ -167,10 +199,14 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
           { kind: 'separator', id: 'sep-topic' },
           { kind: 'item', id: 'rename-topic', label: 'Rename / Merge Topic', icon: Pencil, onSelect: () => beginRename(tag) },
           { kind: 'item', id: 'copy-tag', label: `Copy @${tag}`, icon: Copy, onSelect: () => { void copyText(`@${tag}`); } },
+          ...(extra.length ? [{ kind: 'separator' as const, id: 'sep-topic-extra' }, ...extra] : []),
         ],
       };
     }
-    return 'suppress';
+    if (target.closest?.('input, textarea, [contenteditable="true"], [contenteditable=""]')) return 'suppress';
+    const extra = splitMenuItems();
+    if (!extra.length) return 'suppress';
+    return { ariaLabel: 'Topics actions', items: extra };
   });
 
   return (
@@ -187,7 +223,50 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
             {loading ? 'Loading…' : `${filteredGroups.length}/${topicGroups.length} topics · ${totalNotes} notes`}
           </span>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap justify-end">
+          {splitControls?.split ? (
+            <>
+              <button
+                type="button"
+                onClick={splitControls.toggleArrangement}
+                aria-label={splitControls.stacked ? 'Arrange Topics side by side' : 'Stack Topics vertically'}
+                title={splitControls.stacked ? 'Arrange Topics side by side' : 'Stack Topics vertically'}
+                className="topics-action text-xs inline-flex items-center"
+              >
+                {splitControls.stacked
+                  ? <Columns2 className="w-3.5 h-3.5" aria-hidden="true" />
+                  : <Rows2 className="w-3.5 h-3.5" aria-hidden="true" />}
+              </button>
+              <button
+                type="button"
+                onClick={splitControls.close}
+                aria-label="Close topics pane"
+                title="Close topics pane"
+                className="topics-action text-xs inline-flex items-center"
+              >
+                <X className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+            </>
+          ) : onOpenInSplit && (
+            <>
+              <button
+                type="button"
+                onClick={() => onOpenInSplit('editor')}
+                className="topics-action topics-action--accent text-xs font-semibold inline-flex items-center gap-1"
+                title="Split Topics with Notes"
+              >
+                <Columns2 className="w-3.5 h-3.5" aria-hidden="true" /> Split with Notes
+              </button>
+              <button
+                type="button"
+                onClick={() => onOpenInSplit('graph')}
+                className="topics-action topics-action--accent text-xs font-semibold inline-flex items-center gap-1"
+                title="Split Topics with Graph"
+              >
+                <Network className="w-3.5 h-3.5" aria-hidden="true" /> Split with Graph
+              </button>
+            </>
+          )}
           {topicGroups.length > 0 && (
             <button
               onClick={() =>

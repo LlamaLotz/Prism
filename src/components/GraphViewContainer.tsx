@@ -58,6 +58,8 @@ interface GraphViewContainerProps {
   autoRotateSpeed: number;
   labelQuality: 'standard' | 'high';
   nodeColor: string;
+  /** App-wide accent color; Brain Graph notes/links follow it unless graphNodeColor is customized. */
+  accentColor?: string;
   themeStyle: ThemeStyle;
   themeMode: ThemeMode;
   /** Dark-only palette variant (Default Dark / Pure Black) for the 3D brain. */
@@ -165,6 +167,7 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
   autoRotateSpeed = 0.67,
   labelQuality = 'high',
   nodeColor = '#38BDF8',
+  accentColor = '#38BDF8',
   themeStyle = 'industrial',
   themeMode = 'dark',
   darkVariant = 'default',
@@ -563,6 +566,7 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
           autoRotateSpeed={autoRotateSpeed}
           labelQuality={labelQuality}
           nodeColor={nodeColor}
+          accentColor={accentColor}
           themeStyle={themeStyle}
           themeMode={themeMode}
           darkVariant={darkVariant}
@@ -573,21 +577,8 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
           onClearTrace={trace.clear}
           focusOverlay={focusChip}
           traceGlow={traceGlow}
-          traceProjectorRef={traceProjectorRef}
           buildNodeContextMenu={buildNodeMenu}
           buildEmptyContextMenu={buildEmptyMenu}
-          traceOverlay={trace.active ? (
-            <RetrievalTraceOverlay
-              mode="3d"
-              overlayNodes={traceGlow?.overlayNodes ?? []}
-              overlayEdges={traceGlow?.overlayEdges ?? []}
-              projectTraceNode={projectTraceNode}
-              projectGraphIds={traceGlow?.projectGraphIds ?? []}
-              originId={traceGlow?.originId ?? null}
-              firingIds={traceGlow?.firingIds ?? []}
-              matchedIds={traceGlow?.matchedIds ?? []}
-            />
-          ) : null}
           brainDisplay={brainDisplay}
           bioluminescence={graphBioluminescence}
         />
@@ -614,21 +605,8 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
           onClearTrace={trace.clear}
           focusOverlay={focusChip}
           traceGlow={traceGlow}
-          traceProjectorRef={traceProjectorRef}
           buildNodeContextMenu={buildNodeMenu}
           buildEmptyContextMenu={buildEmptyMenu}
-          traceOverlay={trace.active ? (
-            <RetrievalTraceOverlay
-              mode="3d"
-              overlayNodes={traceGlow?.overlayNodes ?? []}
-              overlayEdges={traceGlow?.overlayEdges ?? []}
-              projectTraceNode={projectTraceNode}
-              projectGraphIds={traceGlow?.projectGraphIds ?? []}
-              originId={traceGlow?.originId ?? null}
-              firingIds={traceGlow?.firingIds ?? []}
-              matchedIds={traceGlow?.matchedIds ?? []}
-            />
-          ) : null}
         />
       )}
       {/* Persistent live region: hover previews stay silent, while pinning or

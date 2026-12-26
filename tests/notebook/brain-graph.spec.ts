@@ -156,7 +156,7 @@ test.describe('Living 3D Brain particle graph', () => {
     expect(errors).toEqual([]);
   });
 
-  test('retrieval trace glows the living brain and projects its 3D trace overlay cleanly', async ({ page }) => {
+  test('retrieval trace glows the living brain natively with zero synthetic 3D overlay dots', async ({ page }) => {
     test.setTimeout(120000);
     const errors = await bootGraph(page);
     await configureBrain(page, 'living');
@@ -192,17 +192,20 @@ test.describe('Living 3D Brain particle graph', () => {
       });
     });
 
-    // The trace overlay projects through the brain's traceProjectorRef.
-    await expect(page.locator(`${graph} [data-trace-layer="3d"]`)).toBeVisible({ timeout: 8000 });
+    // The brain glow is native to the real nodes/fibers: no synthetic SVG
+    // overlay dots, halos, or dashed lines are layered over the canvas.
     await expect(page.locator(`${graph} [data-brain-graph] canvas`)).toBeVisible();
-    // Trace overlay only; no brain stat HUD was introduced.
+    await expect(page.locator('[data-region="graph"] [data-trace-layer]')).toHaveCount(0);
+    await expect(page.locator('[data-region="graph"] .trace-node, [data-region="graph"] .trace-halo')).toHaveCount(0);
+    // No brain stat HUD was introduced either.
     await expect(page.locator('[data-brain-graph] [data-brain-hud], [data-brain-graph] [data-brain-stat]')).toHaveCount(0);
+    await expect(page.locator('[data-trace-announcement]')).toContainText('Following connections', { timeout: 8000 });
 
     await page.evaluate(async () => {
       const { traceRuntime } = await import('/src/services/traceRuntime.ts');
       traceRuntime.clear();
     });
-    await expect(page.locator(`${graph} [data-trace-layer="3d"]`)).toHaveCount(0, { timeout: 5000 });
+    await expect(page.locator('[data-region="graph"] [data-trace-layer]')).toHaveCount(0, { timeout: 5000 });
     expect(errors).toEqual([]);
   });
 
