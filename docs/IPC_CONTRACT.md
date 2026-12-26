@@ -394,6 +394,7 @@ Example response:
   "state": "ready",
   "model": "embeddinggemma-300m",
   "modelPath": "/…/models/embeddinggemma-300m",
+  "source": "bundled",
   "memoryLimitMb": 2048,
   "contextTokens": 2048,
   "threads": 2,
@@ -403,7 +404,12 @@ Example response:
 
 - `state`: `ready` | `missing` | `invalid` | `unavailable`
 - `model`: defaults to `"embeddinggemma-300m"` and identifies the shared EmbeddingGemma model used for semantic boundary segmentation.
-- `modelPath`: `string | null`; path to the shared EmbeddingGemma model cache when installed.
+- `modelPath`: `string | null`; resolved path to the shared EmbeddingGemma model directory when available (see `source`).
+- `source`: optional additive `"bundled" | "cache" | "env"`; indicates where the EmbeddingGemma 300M ONNX files were resolved from:
+  - `"env"`: `PRISM_GEMMA_MODEL_DIR` override;
+  - `"bundled"`: read-only `<resource_dir>/resources/models/embeddinggemma`;
+  - `"cache"`: `<app_cache>/embeddinggemma` (writable on-demand download cache).
+  - Resolution order is `env`, then `bundled`, then `cache`. When no model directory resolves (for example `state` is `missing` or `unavailable`), `source` may be omitted or `null`; frontends must tolerate its absence.
 - Topic split boundary segmentation uses the shared EmbeddingGemma embedding model. This replaces the previously mandatory 731 MB `LFM2.5` GGUF, which is no longer required or downloaded.
 - `memoryLimitMb`, `contextTokens`, and `threads` report the embedding/segmentation worker budget and are retained for wire compatibility.
 - Never loads the model. Reports only whether the shared model and runtime resolve and verify.
@@ -810,6 +816,68 @@ Example response:
 - Response is the persisted assistant `ChatMessage`.
 - Streaming: emits `study-chat-delta` events `{ vaultPath, conversationId, delta, done }` with a normalized `vaultPath` (no `\\?\` prefix). The command response is authoritative.
 - Errors: `"Enter a message up to 64 KB"`, `"Conversation not found"`, `"This conversation already has a response in progress"`, `"Vault changed; reopen this workspace"`, provider/model errors, and storage errors.
+
+### study_export
+
+- Status: draft
+- Rust: `async fn study_export(app: AppHandle, vault_path: String, id: String, format: String) -> Result<bool, String>`
+- Request (flat Tauri arguments):
+
+```json
+{
+  "vaultPath": "/vault",
+  "id": "artifact-id",
+  "format": "md"
+}
+```
+
+- `vaultPath`: active vault path, normalized without Windows `\\?\` prefixes.
+- `id`: saved study artifact ID in the active vault's study library.
+- `format`: export format for the artifact kind. All formats listed below are generated offline by pure-Rust exporters; no Python interpreter or external Notebook runtime is required.
+- Supported pure-Rust export matrix:
+  - `table`: `"csv"` | `"md"`
+  - `quiz`: `"md"`
+  - `flashcards`: `"apkg"` | `"csv"` | `"md"`
+  - `mindmap`: `"svg"` | `"md"`
+  - `slides`: `"pptx"` | `"md"`
+  - `podcast`: `"mp3"` | `"md"`
+- Response:
+  - `true` when the export was saved through the native save dialog.
+  - `false` when the user cancelled the native save dialog; nothing is written.
+- For `podcast` with `"mp3"`, the existing generated audio at `<vault>/.prism/study/media/<id>.mp3` is exported; if audio has not been generated, the command returns an error.
+- Errors: `Err(String)` on an unsupported format for the artifact kind, missing podcast audio, invalid artifact body that cannot be rendered in the requested format, vault mismatch, or dialog/storage/write failure.
+
+### study_save_as_note
+
+- Status: draft
+- Rust: `async fn study_save_as_note(app: AppHandle, request: StudySaveAsNoteRequest) -> Result<StudySaveAsNoteResponse, String>`
+- Request:
+
+```json
+{
+  "vaultPath": "/vault",
+  "id": "artifact-id",
+  "folder": null
+}
+```
+
+- `vaultPath`: active vault path, normalized without Windows `\\?\` prefixes.
+- `id`: saved study artifact ID.
+- `folder`: optional `string | null`. When omitted or `null`, the note is created in `Notebook/<sanitized notebook title>/`, where `<sanitized notebook title>` is derived from the artifact's notebook/collection title with filesystem-unsafe characters removed. When provided, it is a vault-relative folder path (for example `"Notebook/Biology 101"`), validated against the active vault.
+- Response:
+
+```json
+{
+  "relativePath": "Notebook/Biology 101/Photosynthesis.md"
+}
+```
+
+- `relativePath`: vault-relative path of the newly created Markdown note using `/` separators (never an absolute path, leading slash, or drive prefix).
+- Renders the saved study artifact `id` as clean Markdown and creates a new vault note through `knowledge::operations` using the `create_note` mutation path.
+- The `create_note` mutation path validates the destination against symlink and vault-boundary rules, immediately indexes the new note in SQLite and FTS5, records an undoable mutation, and emits `knowledge-event` (best-effort telemetry; the returned `relativePath` is authoritative).
+- Missing intermediate folders inside the vault are created as needed.
+- Never overwrites an existing note: on filename collision the filename stem receives ` (2)`, ` (3)`, … until unused (for example `Photosynthesis.md`, `Photosynthesis (2).md`, `Photosynthesis (3).md`).
+- Errors: `Err(String)` on vault mismatch, missing artifact or parent collection/notebook, invalid folder path (absolute path, `..` traversal, symlink escape, or path outside the active vault), or persistence failure.
 
 ### auth_capabilities
 
@@ -1333,6 +1401,7 @@ Example response:
 {
   "state": "ready",
   "model": "embeddinggemma-300m",
+  "source": "bundled",
   "dimensions": 768,
   "contextTokens": 2048,
   "indexedNotes": 124,
@@ -1343,6 +1412,11 @@ Example response:
 
 - `state`: `"ready" | "downloading" | "missing" | "error"`.
 - `model`: embedding model ID (`"embeddinggemma-300m"`), shared with semantic boundary segmentation and `get_structure_model_status`.
+- `source`: optional additive `"bundled" | "cache" | "env"`; indicates where the EmbeddingGemma 300M ONNX files were resolved from:
+  - `"env"`: `PRISM_GEMMA_MODEL_DIR` override;
+  - `"bundled"`: read-only `<resource_dir>/resources/models/embeddinggemma`;
+  - `"cache"`: `<app_cache>/embeddinggemma` (writable on-demand download cache).
+  - Resolution order is `env`, then `bundled`, then `cache`. When no model directory resolves (for example `state` is `missing` or `error`), `source` may be omitted or `null`; frontends must tolerate its absence.
 - `dimensions`: embedding vector dimension; `0` when unknown or missing.
 - `contextTokens`: maximum input context in tokens; `0` when unknown or missing.
 - `indexedNotes`: number of notes with stored embeddings in the active vault.
