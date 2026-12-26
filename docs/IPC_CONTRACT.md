@@ -11,6 +11,28 @@ Frontend is read-only here. Every change ships through main.
 - Vault paths in event payloads and command responses are normalized absolute paths without Windows `\\?\` verbatim prefixes.
 - TypeScript mirrors live in `src/types/index.ts`.
 
+## RuntimeConfig
+
+`RuntimeConfig` is the persisted runtime settings schema at `~/.prism/settings.json` (wire-compatible `camelCase` mirror of TypeScript `AppSettings`), loaded by `get_runtime_config` and saved by `save_runtime_config`. New sections are additive and optional: persisted configs and callers that omit them remain valid and fall back to defaults.
+
+### study
+
+Optional `study` section controlling concurrent background execution of Notebook study material generation tasks. Backward-compatible: omitting `study` or either field uses the defaults below.
+
+```json
+{
+  "study": {
+    "minWorkers": 1,
+    "maxWorkers": 4
+  }
+}
+```
+
+- `study`: optional object; omitting it is equivalent to `{ "minWorkers": 1, "maxWorkers": 4 }`.
+- `study.minWorkers`: integer `1..=8`, default `1`; server-clamped to `1..=8`.
+- `study.maxWorkers`: integer `1..=8`, default `4`; server-clamped to `1..=8`, then clamped so `maxWorkers >= minWorkers` (a value below `minWorkers` is raised to `minWorkers`).
+- TypeScript: `study?: { minWorkers: number; maxWorkers: number }` on `AppSettings`.
+
 ## Events
 
 Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads are best-effort telemetry and are not a commit acknowledgement; command responses remain authoritative.
@@ -179,11 +201,16 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
 {
   "vaultPath": "/vault",
   "requestId": "client-request-id-or-null",
+  "collectionId": "collection-id",
   "jobId": "job-id",
   "progress": 0.25,
   "stage": "Synthesizing podcast segment 2 of 8",
   "currentSegment": 2,
-  "totalSegments": 8
+  "totalSegments": 8,
+  "state": "running",
+  "tier": "heavy",
+  "activeWorkers": 2,
+  "maxWorkers": 4
 }
 ```
 
@@ -194,8 +221,43 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
 - `stage`: optional human-readable label for the current work; used by multi-speaker podcast synthesis to describe the current stage/segment.
 - `currentSegment`: optional 1-based index of the segment currently being synthesized (multi-speaker podcast synthesis).
 - `totalSegments`: optional total number of synthesis segments (multi-speaker podcast synthesis).
-- TypeScript: `{ vaultPath: string; requestId: string | null; jobId: string; progress: number; stage?: string; currentSegment?: number; totalSegments?: number; collectionId?: string | null }`.
+- `state`: optional additive lifecycle state: `"queued" | "running" | "done" | "failed" | "cancelled"`.
+- `tier`: optional additive scheduling tier: `"quick" | "standard" | "heavy"`. Derived from the material kind: `flashcards`, `quiz`, `table`, and `mindmap` → `"quick"`; `slides` → `"standard"`; `podcast` → `"heavy"`.
+- `activeWorkers`: optional additive integer count of study tasks currently running when the event was emitted.
+- `maxWorkers`: optional additive integer configured maximum concurrent study workers (`RuntimeConfig.study.maxWorkers`).
+- Concurrency guarantee: multiple materials can generate simultaneously in the same notebook or in different notebooks. When `maxWorkers >= 2`, `heavy` tasks leave at least one fast-lane slot for `quick` tasks whenever a `quick` task is queued or active (heavy tasks do not occupy every worker slot while a quick task is waiting or running).
+- New fields (`state`, `tier`, `activeWorkers`, `maxWorkers`) are additive and optional for backward compatibility; older emitters may omit them and the frontend must tolerate their absence or `null`.
+- TypeScript: `{ vaultPath: string; requestId: string | null; jobId: string; progress: number; stage?: string; currentSegment?: number; totalSegments?: number; collectionId?: string | null; state?: "queued" | "running" | "done" | "failed" | "cancelled"; tier?: "quick" | "standard" | "heavy"; activeWorkers?: number; maxWorkers?: number }`.
 - Generation jobs may also include an optional `collectionId: string | null`. Non-podcast jobs may omit `stage`, `currentSegment`, and `totalSegments`; the frontend must tolerate their absence or `null`.
+
+### study-missing-sources
+
+- Emitted by: `study_generate` (and source validation paths) when generated material cites or requires one or more vault notes outside the notebook's currently selected sources.
+- Channel: `study-missing-sources`
+- Payload (`camelCase`):
+
+```json
+{
+  "vaultPath": "/vault",
+  "collectionId": "notebook-uuid",
+  "requestId": "client-request-id-or-null",
+  "kind": "quiz",
+  "notes": [
+    { "id": "note-id", "title": "Johann Sebastian Bach", "path": "yo/Johann Sebastian Bach.md" }
+  ]
+}
+```
+
+- `vaultPath`: active vault path, normalized without Windows `\\?\` prefixes.
+- `collectionId`: notebook/collection ID whose currently selected sources do not include the cited or required notes.
+- `requestId`: client request ID echoed from the command; `null` when the caller did not supply one.
+- `kind`: generated study material kind (`flashcards` | `quiz` | `table` | `mindmap` | `slides` | `podcast`).
+- `notes`: one or more vault notes cited or required by the generated material but outside the notebook's currently selected sources.
+  - `id`: note ID.
+  - `title`: note title.
+  - `path`: vault-relative path with `/` separators (never an absolute path).
+- TypeScript: `{ vaultPath: string; collectionId: string; requestId: string | null; kind: string; notes: Array<{ id: string; title: string; path: string }> }`.
+- Additive event: the frontend must tolerate unknown `kind` values and additional fields. Emission is best-effort; the command response remains authoritative.
 
 ## AI Providers
 
@@ -1468,6 +1530,38 @@ Example response:
 - `failures` / `skipped`: arrays of `{ "source": "…", "error": "…" }` for sources that failed or were unsupported/excluded; these do not reject the batch.
 - Each accepted item is a staged review import; nothing is published until `commit_document_batch` / `commit_document_import`.
 - Errors: `CONFLICT: …` (destination folder invalid or vault changed), `"No supported files were selected"`, `"No files could be prepared: …"`, `"Batch extraction failed: …"`, `"Batch import failed: …"`, `LIMIT: …`
+
+### open_ingestion_log_window
+
+- Status: draft
+- Rust: `fn open_ingestion_log_window(app: AppHandle) -> Result<bool, String>`
+- Request: none (`invoke('open_ingestion_log_window')`)
+- Response:
+
+```json
+true
+```
+
+- Opens the native detached OS window with label `"ingestion-log"` loading the URL `index.html?window=ingestion-log`. The window is resizable (`680×520`), independent of the main Prism window, and unconstrained by the main Prism window bounds.
+- If the `"ingestion-log"` window is already open, focuses and unminimizes it instead of opening a duplicate.
+- Returns `true` when the window is open or focused.
+- `ingestion-progress` and `ingestion-error` events are emitted globally via `app.emit(...)`, so both the `"main"` and `"ingestion-log"` windows receive them in live sync.
+- Errors: Tauri/OS window creation or focus failures.
+
+### close_ingestion_log_window
+
+- Status: draft
+- Rust: `fn close_ingestion_log_window(app: AppHandle) -> Result<bool, String>`
+- Request: none (`invoke('close_ingestion_log_window')`)
+- Response:
+
+```json
+true
+```
+
+- Closes the native `"ingestion-log"` window if it is open.
+- Idempotent: returns `true` when the window is already closed or absent; closing never fails because no ingestion log window exists.
+- Errors: Tauri/OS window close failures.
 
 ## Custom Fonts
 
