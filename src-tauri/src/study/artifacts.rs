@@ -101,7 +101,7 @@ pub fn prompt(kind:&str)->Result<&'static str,String>{Ok(match kind{
 "table"=>r#"Schema: {"title":"...","shortfall":"","columns":["..."],"rows":[{"cells":["..."],"sourceIds":["..."]}]}. Choose 4–8 useful columns. Unknown facts must be null; never invent data."#,
 "quiz"=>r#"Schema: {"title":"...","shortfall":"","questions":[{"question":"...","options":["...","...","...","..."],"answer":0,"explanation":"...","sourceIds":["..."]}]}. Target 10 single-answer questions; answer is the zero-based correct option."#,
 "flashcards"=>r#"Schema: {"title":"...","shortfall":"","cards":[{"front":"...","back":"...","sourceIds":["..."]}]}. Target 20 concise cards."#,
-"slides"=>r#"Schema: {"title":"...","shortfall":"","slides":[{"title":"...","bullets":["..."],"notes":"Speaker notes","sourceIds":["..."]}]}. Target 10 slides, maximum 6 bullets each."#,
+"slides"=>r#"Schema: {"title":"...","shortfall":"","slides":[{"title":"...","bullets":["..."],"notes":"Speaker notes","sourceIds":["..."]}]}. Produce 6–12 slides; slide 1 is a crisp title/overview slide; at most 6 bullets per slide, at most 18 words per bullet, and speaker notes at most 80 words per slide."#,
 "mindmap"=>r#"Schema: {"title":"...","shortfall":"","nodes":[{"id":"root","parentId":null,"label":"...","sourceIds":["..."]},{"id":"child","parentId":"root","label":"...","sourceIds":["..."]}]}. One root, unique IDs, no cycles, at most 6 levels."#,
 "podcast"=>r#"Schema: {"title":"...","shortfall":"","speakers":[{"id":"host","name":"Alex Host","role":"host"},{"id":"guest","name":"Maya Co-Host","role":"guest"}],"segments":[{"speakerId":"host","text":"...","pauseMs":220},{"speakerId":"guest","text":"..."}],"transcript":"Host: ...\nGuest: ...","sourceIds":["..."]}. Write approximately 650 words across natural multi-speaker turns (2-4 speakers), fewer if sources are insufficient. Keep transcript populated with the same turns as "Speaker: text" lines for compatibility. Audio is synthesized separately by the built-in Chatterbox-Nano multi-speaker engine."#,
 _=>return Err("Unknown tool".into())})}
@@ -128,6 +128,10 @@ pub fn attempts(c:&Connection,id:&str)->Result<Value,String>{let mut q=c.prepare
     };
     validate("mindmap", &tree(5)).expect("5-level mind map must pass");
     validate("mindmap", &tree(6)).expect("6-level mind map must pass");
+    let slides_prompt = prompt("slides").unwrap();
+    assert!(slides_prompt.contains("Produce 6–12 slides"));
+    assert!(slides_prompt.contains("at most 6 bullets per slide, at most 18 words per bullet"));
+    assert!(slides_prompt.contains("speaker notes at most 80 words per slide"));
     let deep = validate("mindmap", &tree(7)).unwrap_err();
     assert!(deep.contains("at most six levels deep"), "{deep}");
     let cycle = json!({"title":"Map","nodes":[

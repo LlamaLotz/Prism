@@ -5,6 +5,8 @@ pub mod podcast_tts;
 pub mod scheduler;
 mod library;
 mod web;
+#[cfg(test)]
+mod stress_tests;
 use crate::knowledge::{self, operations, Scope};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -44,12 +46,17 @@ pub fn db(s: &Scope) -> Result<Connection,String> {
     let path=dir.join("library.sqlite"); operations::validate(&s.root,&path)?;
     let c=Connection::open(path).map_err(error)?;
     c.busy_timeout(std::time::Duration::from_secs(5)).map_err(error)?;
+    c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;").map_err(error)?;
     migrate(&c)?; Ok(c)
 }
 fn migrate(c:&Connection)->Result<(),String>{
     let v:i64=c.query_row("PRAGMA user_version",[],|r|r.get(0)).map_err(error)?;
     if v>1{return Err("Study library requires a newer Prism version".into());}
-    c.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS collections(id TEXT PRIMARY KEY,title TEXT NOT NULL,sources TEXT NOT NULL DEFAULT '[]',revision INTEGER NOT NULL DEFAULT 1); CREATE TABLE IF NOT EXISTS collection_covers(id TEXT PRIMARY KEY,cover TEXT NOT NULL); CREATE TABLE IF NOT EXISTS snapshots(id TEXT PRIMARY KEY,body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS artifacts(id TEXT PRIMARY KEY,collection_id TEXT NOT NULL,kind TEXT NOT NULL,title TEXT NOT NULL,version INTEGER NOT NULL,parent_id TEXT,snapshot_id TEXT NOT NULL,body TEXT NOT NULL,created INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS chat_preferences(id TEXT PRIMARY KEY,provider_id TEXT NOT NULL); CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,collection_id TEXT); CREATE TABLE IF NOT EXISTS reviews(artifact_id TEXT NOT NULL,card_id TEXT NOT NULL,interval_days INTEGER NOT NULL,due INTEGER NOT NULL,PRIMARY KEY(artifact_id,card_id)); CREATE TABLE IF NOT EXISTS review_events(id TEXT PRIMARY KEY,artifact_id TEXT NOT NULL,card_id TEXT NOT NULL,rating TEXT NOT NULL,reviewed INTEGER NOT NULL,due INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS attempts(id TEXT PRIMARY KEY,artifact_id TEXT NOT NULL,answers TEXT NOT NULL,score INTEGER NOT NULL,total INTEGER NOT NULL,created INTEGER NOT NULL); PRAGMA user_version=1;").map_err(error)
+    // Read connections must never open a write transaction once the schema
+    // exists: concurrent workers, the 1.5s chat poll and background jobs all
+    // share library.sqlite.
+    if v==1{return Ok(());}
+    c.execute_batch("BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS collections(id TEXT PRIMARY KEY,title TEXT NOT NULL,sources TEXT NOT NULL DEFAULT '[]',revision INTEGER NOT NULL DEFAULT 1); CREATE TABLE IF NOT EXISTS collection_covers(id TEXT PRIMARY KEY,cover TEXT NOT NULL); CREATE TABLE IF NOT EXISTS snapshots(id TEXT PRIMARY KEY,body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS artifacts(id TEXT PRIMARY KEY,collection_id TEXT NOT NULL,kind TEXT NOT NULL,title TEXT NOT NULL,version INTEGER NOT NULL,parent_id TEXT,snapshot_id TEXT NOT NULL,body TEXT NOT NULL,created INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS chat_preferences(id TEXT PRIMARY KEY,provider_id TEXT NOT NULL); CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,collection_id TEXT); CREATE TABLE IF NOT EXISTS reviews(artifact_id TEXT NOT NULL,card_id TEXT NOT NULL,interval_days INTEGER NOT NULL,due INTEGER NOT NULL,PRIMARY KEY(artifact_id,card_id)); CREATE TABLE IF NOT EXISTS review_events(id TEXT PRIMARY KEY,artifact_id TEXT NOT NULL,card_id TEXT NOT NULL,rating TEXT NOT NULL,reviewed INTEGER NOT NULL,due INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS attempts(id TEXT PRIMARY KEY,artifact_id TEXT NOT NULL,answers TEXT NOT NULL,score INTEGER NOT NULL,total INTEGER NOT NULL,created INTEGER NOT NULL); PRAGMA user_version=1; COMMIT;").map_err(error)
 }
 fn default_kind()->String{"note".into()}
 #[derive(Clone,Serialize,Deserialize,Debug)]

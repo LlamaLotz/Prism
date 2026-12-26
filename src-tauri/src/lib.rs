@@ -2893,6 +2893,7 @@ pub fn run() {
             study::study_generate,
             study::study_chat,
             study::exports::study_export,
+            study::exports::study_save_as_note,
             study::podcast_tts::get_podcast_tts_status,
             study::podcast_tts::study_preview_voice,
             study::podcast_tts::study_generate_podcast_audio,

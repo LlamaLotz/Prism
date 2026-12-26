@@ -4,6 +4,7 @@
     "resources": [
       "../Extractor Final",
       "onnxruntime/*.dll",
+      "resources/models/embeddinggemma",
       "resources/models/embeddinggemma.json",
       "resources/models/manifest.json",
       "resources/models/chatterbox-nano",

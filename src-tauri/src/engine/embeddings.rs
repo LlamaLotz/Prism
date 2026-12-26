@@ -3423,6 +3423,8 @@ pub fn bge_fallback_embed(
 pub struct EmbeddingModelStatus {
     pub state: String,
     pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<&'static str>,
     pub dimensions: u32,
     pub context_tokens: u32,
     pub indexed_notes: u64,
@@ -3438,6 +3440,7 @@ pub fn get_embedding_model_status(
 ) -> Result<EmbeddingModelStatus, String> {
     let availability =
         gemma::availability(&app).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
+    let source = availability.path.as_ref().map(|_| availability.source);
     let (state, dimensions, context_tokens, message) = match availability.state {
         "ready" => (
             "ready",
@@ -3482,6 +3485,7 @@ pub fn get_embedding_model_status(
     Ok(EmbeddingModelStatus {
         state: state.into(),
         model: gemma::MODEL_ID.into(),
+        source,
         dimensions,
         context_tokens,
         indexed_notes,
@@ -3894,6 +3898,7 @@ mod tests {
         let status = EmbeddingModelStatus {
             state: "ready".into(),
             model: gemma::MODEL_ID.into(),
+            source: Some("bundled"),
             dimensions: gemma::DIMENSIONS as u32,
             context_tokens: gemma::CONTEXT_TOKENS,
             indexed_notes: 3,
@@ -3902,6 +3907,7 @@ mod tests {
         };
         let value = serde_json::to_value(&status).unwrap();
         assert_eq!(value["model"], "embeddinggemma-300m");
+        assert_eq!(value["source"], "bundled");
         assert_eq!(value["dimensions"], 768);
         assert_eq!(value["contextTokens"], 2_048);
         assert_eq!(value["indexedNotes"], 3);
