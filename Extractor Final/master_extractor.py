@@ -1781,7 +1781,93 @@ def transcribe_audio_whisper(audio_path: str) -> str:
         return ""
 
 
-def process_youtube_url(video_url: str, item_raw_folder: Path, main_extractions_folder: Path, preferred_method: str = "auto"):
+def _download_youtube_visual_video(video_url: str, target_path: Path) -> bool:
+    """Download a compact low-res mp4 for on-screen OCR. Never raises."""
+    try:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print(f"WARNING: Could not prepare YouTube visual download folder: {exc}")
+        return False
+
+    yt_dlp_bin = shutil.which("yt-dlp")
+    if not yt_dlp_bin:
+        sibling = Path(sys.executable).with_name(
+            "yt-dlp.exe" if sys.platform == "win32" else "yt-dlp"
+        )
+        if sibling.exists():
+            yt_dlp_bin = str(sibling)
+    cmd = [yt_dlp_bin] if yt_dlp_bin else [sys.executable, "-m", "yt_dlp"]
+    cmd.extend([
+        "-f",
+        "bestvideo[height<=480]+bestaudio/best[height<=480]/worst",
+        "--merge-output-format",
+        "mp4",
+        "--no-playlist",
+        "-o",
+        str(target_path),
+        video_url,
+    ])
+    try:
+        print("[YouTube Visual] Downloading low-res video for on-screen text analysis...")
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=240, check=False
+        )
+    except Exception as exc:
+        print(f"WARNING: YouTube visual video download failed; continuing with transcript only: {exc}")
+        return False
+
+    if result.returncode != 0 or not target_path.exists():
+        detail = (result.stderr or result.stdout or "").strip().splitlines()
+        reason = detail[-1] if detail else f"exit code {result.returncode}"
+        print(
+            "WARNING: YouTube visual video download unavailable; continuing with transcript only. "
+            f"{reason}"
+        )
+        try:
+            if target_path.exists():
+                target_path.unlink()
+        except OSError:
+            pass
+        return False
+    return True
+
+
+def _extract_youtube_visual_text(
+    video_url: str, item_raw_folder: Path, video_visual: str
+) -> str:
+    """Download and OCR/vision-analyze a YouTube video, degrading gracefully."""
+    mode = (video_visual or "off").lower().strip().replace("-", "_")
+    if mode not in ("ocr", "ocr_and_vision", "ocr_vision", "vision"):
+        return ""
+    visual_path = item_raw_folder / "youtube_visual.mp4"
+    if visual_path.exists():
+        try:
+            visual_path.unlink()
+        except OSError:
+            pass
+    if not _download_youtube_visual_video(video_url, visual_path):
+        return ""
+
+    visual_content = ""
+    try:
+        visual_content = analyze_video_visual(visual_path, item_raw_folder, video_visual)
+    except Exception as exc:
+        print(f"WARNING: YouTube visual analysis failed; continuing with transcript only: {exc}")
+    finally:
+        try:
+            if visual_path.exists():
+                visual_path.unlink()
+        except OSError:
+            pass
+    if visual_content:
+        print(
+            "YouTube visual analysis extracted "
+            f"{len(visual_content)} characters of on-screen text."
+        )
+    return visual_content or ""
+
+
+def process_youtube_url(video_url: str, item_raw_folder: Path, main_extractions_folder: Path, preferred_method: str = "auto", video_visual: str = "off"):
     """Fetches native captions and Whisper ASR transcripts, respecting user preference with fallback."""
     # Only process if it's actually a YouTube URL
     if "youtube.com" not in video_url.lower() and "youtu.be" not in video_url.lower():
@@ -2037,11 +2123,19 @@ def process_youtube_url(video_url: str, item_raw_folder: Path, main_extractions_
         "timestamp": time.time()
     }, indent=2), encoding="utf-8")
 
+    visual_content = _extract_youtube_visual_text(video_url, item_raw_folder, video_visual)
+    note_body = winner_text or "No content extracted."
+    if visual_content:
+        note_body = (
+            f"{note_body}\n\n---\n\n"
+            f"## On-screen Visual Text\n\n{visual_content}"
+        )
+
     sanitized_title = sanitize_filename(video_title)
     master_out_file = main_extractions_folder / f"{sanitized_title}.md"
     safe_write_file(master_out_file,
         f"# {video_title}\n\n"
-        f"{winner_text or 'No content extracted.'}"
+        f"{note_body}"
     )
 
     # Sidecar metadata: keeps extraction info out of the note body so it can
@@ -2552,7 +2646,7 @@ def run_prism():
 
             # Route Logic
             if source.startswith("http://") or source.startswith("https://"):
-                item_succeeded = process_youtube_url(source, item_raw_folder, main_extractions_folder, preferred_method=args.yt_method if args.yt_method else "auto")
+                item_succeeded = process_youtube_url(source, item_raw_folder, main_extractions_folder, preferred_method=args.yt_method if args.yt_method else "auto", video_visual=args.video_visual)
             else:
                 process_local_file(
                     source,

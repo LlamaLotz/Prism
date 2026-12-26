@@ -62,9 +62,40 @@ pub fn validate(kind:&str,v:&Value)->Result<(),String>{
         _=>return Err("Unknown study tool".into())
     }Ok(())
 }
+pub fn find_outside_sources(v:&Value,snap:&Snapshot)->Result<Vec<String>,String>{
+    fn walk(v:&Value,selected:&HashSet<String>,order:&mut Vec<String>,seen:&mut HashSet<String>)->Result<(),String>{
+        match v{
+            Value::Object(o)=>{
+                if let Some(sources)=o.get("sourceIds"){
+                    let a=sources.as_array().ok_or("Invalid source references")?;
+                    for id in a {
+                        let id=id.as_str().ok_or("Invalid source references")?;
+                        let normalized=normalize_key(id);
+                        if !selected.contains(id) && !selected.contains(&normalized) && seen.insert(id.to_string()) {
+                            order.push(id.to_string());
+                        }
+                    }
+                }
+                for value in o.values(){walk(value,selected,order,seen)?;}
+            }
+            Value::Array(a)=>for value in a{walk(value,selected,order,seen)?;},
+            _=>()
+        }
+        Ok(())
+    }
+    let mut selected=HashSet::new();
+    for s in &snap.sources {
+        selected.insert(s.id.clone());
+        selected.insert(normalize_key(&s.id));
+    }
+    let mut order=Vec::new();
+    let mut seen=HashSet::new();
+    walk(v,&selected,&mut order,&mut seen)?;
+    Ok(order)
+}
 pub fn validate_sources(v:&Value,snap:&Snapshot)->Result<(),String>{
-    fn walk(v:&Value,ids:&HashSet<&str>)->Result<(),String>{match v{Value::Object(o)=>{if let Some(sources)=o.get("sourceIds"){let a=sources.as_array().ok_or("Invalid source references")?;if a.iter().any(|id|id.as_str().is_none_or(|s|!ids.contains(s))){return Err("Generated material cites a source outside this selection".into());}}for value in o.values(){walk(value,ids)?;}},Value::Array(a)=>for value in a{walk(value,ids)?;},_=>()}Ok(())}
-    walk(v,&snap.sources.iter().map(|s|s.id.as_str()).collect())
+    if find_outside_sources(v,snap)?.is_empty(){Ok(())}
+    else{Err("Generated material cites a source outside this selection".into())}
 }
 pub fn prompt(kind:&str)->Result<&'static str,String>{Ok(match kind{
 "table"=>r#"Schema: {"title":"...","shortfall":"","columns":["..."],"rows":[{"cells":["..."],"sourceIds":["..."]}]}. Choose 4–8 useful columns. Unknown facts must be null; never invent data."#,
@@ -82,6 +113,24 @@ pub fn attempts(c:&Connection,id:&str)->Result<Value,String>{let mut q=c.prepare
 #[cfg(test)]mod tests{use super::*;
 #[test]fn scheduling_is_deterministic(){assert_eq!(schedule(0,"again",100).unwrap(),(0,700));assert_eq!(schedule(0,"good",100).unwrap(),(1,86500));assert_eq!(schedule(4,"good",0).unwrap().0,8);assert_eq!(schedule(0,"easy",0).unwrap().0,4);assert_eq!(schedule(200,"easy",0).unwrap().0,365);assert_eq!(schedule(100,"hard",0).unwrap().0,1);}
 #[test]fn reject_invalid_quiz_and_cycles(){assert!(validate("quiz",&json!({"title":"Quiz","questions":[{"question":"q","explanation":"e","options":["a","b"],"answer":2}]})).is_err());assert!(validate("mindmap",&json!({"title":"Map","nodes":[{"id":"a","label":"a","parentId":"b"},{"id":"b","label":"b","parentId":"a"}]})).is_err());}
+#[test]fn find_outside_sources_extracts_exact_offending_ids_in_order(){
+    let snap=Snapshot{id:"snap".into(),sources:vec![Source{id:"note:selected".into(),title:"Selected".into(),path:"Selected.md".into(),hash:String::new(),text:String::new(),missing:false,kind:"note".into(),url:None,retrieved_at:None}],context:String::new(),excerpts:false,created:0};
+    let body=json!({
+        "title":"Quiz",
+        "shortfall":"Needs [[Johann Sebastian Bach]]",
+        "questions":[
+            {"question":"Q1","sourceIds":["note:selected","note:ghost"]},
+            {"question":"Q2","sourceIds":["note:ghost","ghost2","note:selected"]}
+        ]
+    });
+    assert_eq!(find_outside_sources(&body,&snap).unwrap(),vec!["note:ghost".to_string(),"ghost2".to_string()]);
+    assert!(validate_sources(&body,&snap).is_err());
+    assert!(validate_sources(&json!({"title":"Cards","cards":[{"front":"F","back":"B","sourceIds":["note:selected"]}]}),&snap).is_ok());
+    assert!(find_outside_sources(&json!({"sourceIds":"not-an-array"}),&snap).is_err());
+    // Legacy bare IDs resolve against the normalized snapshot source ID.
+    let bare=json!({"title":"Cards","cards":[{"front":"F","back":"B","sourceIds":["selected"]}]});
+    assert!(find_outside_sources(&bare,&snap).unwrap().is_empty());
+}
 }
 #[cfg(test)]mod persistence_tests{
  use super::*;

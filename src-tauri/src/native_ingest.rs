@@ -73,6 +73,7 @@ pub fn run(
     spec: RunSpec<'_>,
     check: impl Fn() -> Result<(), String>,
 ) -> Result<String, String> {
+    let _ = window;
     check()?;
     let exe = executable(app).ok_or(
         "Native ingestor is not installed; build the ingest runtime or disable ingest-rust",
@@ -180,11 +181,11 @@ pub fn run(
             match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok((stderr, line)) => {
                     if stderr {
-                        let _ = window.emit("ingestion-error", line);
+                        let _ = app.emit("ingestion-error", line);
                         continue;
                     }
                     let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line) else {
-                        let _ = window.emit("ingestion-progress", line);
+                        let _ = app.emit("ingestion-progress", line);
                         continue;
                     };
                     if msg["version"] != 1 {
@@ -210,7 +211,7 @@ pub fn run(
                         "result" => {
                             publication_guard.take();
                             completed_sources += 1;
-                            let _ = window.emit("ingestion-progress", message);
+                            let _ = app.emit("ingestion-progress", message);
                         }
                         "python_required" => {
                             fallback_attempted = true;
@@ -240,10 +241,10 @@ pub fn run(
                                 .map_err(|e| e.to_string())?;
                         }
                         "error" => {
-                            let _ = window.emit("ingestion-error", message);
+                            let _ = app.emit("ingestion-error", message);
                         }
                         _ => {
-                            let _ = window.emit("ingestion-progress", message);
+                            let _ = app.emit("ingestion-progress", message);
                         }
                     }
                 }
