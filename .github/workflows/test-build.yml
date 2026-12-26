@@ -239,8 +239,17 @@ jobs:
           path: ${{ runner.temp }}/chatterbox-nano-cache
           key: chatterbox-nano-dd54e272a5706eebebcd781d69cfb47463441218
 
+      - name: Cache EmbeddingGemma ONNX weights
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/embeddinggemma-cache
+          key: embeddinggemma-5090578d9565bb06545b4552f76e6bc2c93e4a66
+
       - name: Stage Chatterbox-Nano ONNX weights
         run: python scripts/stage-chatterbox-nano.py --cache-dir "${{ runner.temp }}/chatterbox-nano-cache" --dest src-tauri/resources/models/chatterbox-nano
+
+      - name: Stage EmbeddingGemma ONNX weights
+        run: python scripts/stage-embeddinggemma.py --cache-dir "${{ runner.temp }}/embeddinggemma-cache" --dest src-tauri/resources/models/embeddinggemma
 
       # Test builds must not require the updater signing secrets, so turn the
       # updater artifacts off for this build only.
@@ -317,6 +326,28 @@ jobs:
             }
           }
           Write-Host "Verified all $($required.Count) Chatterbox-Nano ONNX files inside $($exe.Name)"
+
+      - name: Verify bundled application resources (macOS)
+        if: matrix.platform == 'macos-15-intel'
+        shell: bash
+        run: |
+          app="$(find src-tauri/target -maxdepth 8 -name 'Prism.app' -type d | head -1)"
+          if [ -z "$app" ]; then
+            echo 'Prism.app not found - cannot verify bundle' >&2
+            exit 1
+          fi
+          python scripts/verify-bundle.py --platform macos --root "$app"
+
+      - name: Verify bundled application resources (Windows)
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          python scripts/verify-bundle.py --platform windows --root src-tauri/target/release --src-tauri src-tauri --require-installers
+          if ($LASTEXITCODE -ne 0) { throw 'Windows bundle verification failed' }
+
+      - name: Run backend concurrency and 10k-vault stress tests
+        if: matrix.platform == 'windows-latest'
+        run: cargo test --manifest-path src-tauri/Cargo.toml --release -- --ignored stress_
 
       - name: Upload test installers
         uses: actions/upload-artifact@v4

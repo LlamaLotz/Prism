@@ -31,3 +31,8 @@ src-tauri/resources/models/chatterbox-nano/*.onnx
 src-tauri/resources/models/chatterbox-nano/*.onnx_data
 src-tauri/resources/models/chatterbox-nano/tokenizer.json
 src-tauri/resources/models/chatterbox-nano/tokenizer_config.json
+
+# Staged EmbeddingGemma ONNX weights (populated in CI before tauri build)
+src-tauri/resources/models/embeddinggemma/*.onnx
+src-tauri/resources/models/embeddinggemma/*.onnx_data
+src-tauri/resources/models/embeddinggemma/tokenizer.json
