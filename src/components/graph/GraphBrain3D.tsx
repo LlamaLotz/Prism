@@ -45,6 +45,8 @@ export interface GraphBrain3DProps {
   autoRotateSpeed?: number;
   labelQuality?: 'standard' | 'high';
   nodeColor?: string;
+  /** App-wide accent color; Brain notes/links follow it while graphNodeColor is legacy default. */
+  accentColor?: string;
   themeStyle?: 'industrial' | 'gloss';
   themeMode?: 'dark' | 'light';
   /** Dark-only palette variant (Default Dark / Pure Black). */
@@ -61,12 +63,8 @@ export interface GraphBrain3DProps {
   onClearTrace?: () => void;
   /** Focus chip rendered above the canvas by the container. */
   focusOverlay?: React.ReactNode;
-  /** Retrieval-trace layer rendered above the canvas by the container. */
-  traceOverlay?: React.ReactNode;
-  /** Trace glow applied to the real graph notes and fibers. */
+  /** Trace glow applied natively to the real graph notes and fibers. */
   traceGlow?: TraceGlow | null;
-  /** Receives a screen-space projector for trace block satellites. */
-  traceProjectorRef?: React.MutableRefObject<((id: string) => { x: number; y: number } | null) | null>;
   /** Brain render mode: living particle neurons or explicit note-node spheres. */
   brainDisplay?: BrainDisplay;
   buildNodeContextMenu?: (node: GraphNode | null) => ContextMenuEntry[];
@@ -98,6 +96,74 @@ const CORTEX_OPACITY = {
 const CORTEX_THREAD_OPACITY = { dark: 0.075, light: 0.06 } as const;
 const CORTEX_COLOR_DEEP = { dark: '#6c80a0', light: '#6b7280' } as const;
 const CORTEX_COLOR_CREST = { dark: '#9fb5d6', light: '#9ca3af' } as const;
+
+// Dark mode with bioluminescence OFF skips additive blending + bloom, so the
+// cortical dust and neural web switch to a boosted, strictly neutral silver
+// grey (no blue/cyan cast) that stays visible on Dark and Pure Black.
+const CORTEX_CLEAN_OPACITY = { living: 0.60, nodes: 0.52 } as const;
+const CORTEX_CLEAN_THREAD_OPACITY = 0.14;
+const CORTEX_CLEAN_COLOR_DEEP = '#8b929c';
+const CORTEX_CLEAN_COLOR_CREST = '#c4cad2';
+const CORTEX_CLEAN_THREAD_COLOR = '#9ca3af';
+const CORTEX_CLEAN_SIZE = 4.8;
+const CORTEX_DEFAULT_SIZE_MAX = 4.2;
+const CORTEX_CLEAN_SIZE_MAX = 6.0;
+const CORTEX_THREAD_COLOR = { dark: '#8798b3', light: '#9aa1ac' } as const;
+
+interface CortexLook {
+  deep: string;
+  crest: string;
+  opacity: number;
+  size: number;
+  sizeMax: number;
+  threadColor: string;
+  threadOpacity: number;
+}
+
+function cortexLook(dark: boolean, bioluminescence: boolean, display: BrainDisplay): CortexLook {
+  if (dark && !bioluminescence) {
+    return {
+      deep: CORTEX_CLEAN_COLOR_DEEP,
+      crest: CORTEX_CLEAN_COLOR_CREST,
+      opacity: display === 'living' ? CORTEX_CLEAN_OPACITY.living : CORTEX_CLEAN_OPACITY.nodes,
+      size: CORTEX_CLEAN_SIZE,
+      sizeMax: CORTEX_CLEAN_SIZE_MAX,
+      threadColor: CORTEX_CLEAN_THREAD_COLOR,
+      threadOpacity: CORTEX_CLEAN_THREAD_OPACITY,
+    };
+  }
+  return {
+    deep: dark ? CORTEX_COLOR_DEEP.dark : CORTEX_COLOR_DEEP.light,
+    crest: dark ? CORTEX_COLOR_CREST.dark : CORTEX_COLOR_CREST.light,
+    opacity: dark
+      ? display === 'living'
+        ? CORTEX_OPACITY.dark.living
+        : CORTEX_OPACITY.dark.nodes
+      : display === 'living'
+        ? CORTEX_OPACITY.light.living
+        : CORTEX_OPACITY.light.nodes,
+    size: display === 'living' ? 4.0 : 3.6,
+    sizeMax: CORTEX_DEFAULT_SIZE_MAX,
+    threadColor: dark ? CORTEX_THREAD_COLOR.dark : CORTEX_THREAD_COLOR.light,
+    threadOpacity: dark ? CORTEX_THREAD_OPACITY.dark : CORTEX_THREAD_OPACITY.light,
+  };
+}
+
+interface BrainStateArrays {
+  vis: Float32Array;
+  glow: Float32Array;
+  pending: Float32Array;
+  halo: Float32Array;
+}
+
+function cloneStateArrays(source: BrainStateArrays): BrainStateArrays {
+  return {
+    vis: new Float32Array(source.vis),
+    glow: new Float32Array(source.glow),
+    pending: new Float32Array(source.pending),
+    halo: new Float32Array(source.halo),
+  };
+}
 
 const _matrix = new THREE.Matrix4();
 const _color = new THREE.Color();
@@ -149,6 +215,7 @@ const CORTEX_VERTEX = /* glsl */ `
 uniform float uTime;
 uniform float uPixelRatio;
 uniform float uSize;
+uniform float uSizeMax;
 uniform float uRefDist;
 uniform float uDepthFloor;
 attribute vec3 aNormal;
@@ -166,8 +233,8 @@ void main() {
   vec3 drifted = position + aNormal * (0.0045 * sin(phase));
   vec4 mv = modelViewMatrix * vec4(drifted, 1.0);
   float dist = max(0.6, -mv.z);
-  // tiny crisp screen dots: 1.5px..4.2px
-  float screenSize = clamp(uSize * aScale * breathe * (uRefDist / dist), 1.5, 4.2);
+  // tiny crisp screen dots: 1.5px..uSizeMax
+  float screenSize = clamp(uSize * aScale * breathe * (uRefDist / dist), 1.5, uSizeMax);
   gl_PointSize = screenSize * uPixelRatio;
   vec3 n = normalize(normalMatrix * aNormal);
   vec3 viewDir = normalize(-mv.xyz);
@@ -218,12 +285,12 @@ uniform float uTime;
 uniform float uPixelRatio;
 uniform float uRefDist;
 uniform float uPointScale;
-uniform float uHoverIndex;
 attribute vec3 aColor;
 attribute float aHdr;
 attribute float aSize;
 attribute float aPhase;
 attribute float aIndex;
+attribute float aHover;
 attribute vec4 aState;
 varying vec3 vColor;
 varying float vHdr;
@@ -235,7 +302,7 @@ varying float vTwinkle;
 void main() {
   vec4 mv = modelViewMatrix * vec4(position, 1.0);
   float dist = max(0.5, -mv.z);
-  float hover = 1.0 - step(0.5, abs(aIndex - uHoverIndex));
+  float hover = aHover;
   float breathe = 0.9 + 0.1 * sin(uTime * 1.15 + aPhase);
   float boost = aState.y + hover * 0.55;
   float halo = max(aState.w, hover * 0.6);
@@ -282,7 +349,9 @@ void main() {
   col = mix(col, vec3(1.0, 0.74, 0.26) * mix(1.0, 1.5, uWhiteHot), clamp(vPending, 0.0, 1.0) * 0.75);
   col *= 0.86 + vGlow * 0.42 + vHalo * 0.2;
   col += vec3(1.0) * pow(core, 3.0) * (0.25 + vGlow * 0.45) * uHdrScale;
-  col = mix(col, vec3(1.6, 1.7, 2.0) * uHdrScale, clamp(core * 0.65, 0.0, 1.0) * uWhiteHot);
+  // Neutral warm-white core: never shifts coral/rose/amber/emerald/purple
+  // accents toward cyan/blue when the center saturates.
+  col = mix(col, vec3(1.55, 1.55, 1.55) * uHdrScale, clamp(core * 0.65, 0.0, 1.0) * uWhiteHot);
   // Density-compensated energy keeps 1,000,000-note vaults from washing out
   // into a white cloud; the hard ceiling bounds every fragment's HDR output.
   col *= uEnergyScale;
@@ -343,7 +412,7 @@ void main() {
   float pulse = (band + trail) * inten * uPulseBoost;
   vec3 colBase = pow(max(vColor, vec3(0.0)), vec3(2.2));
   vec3 col = mix(colBase * 1.35, uFiberColor * 1.25, uFiberMix);
-  col = mix(col, vec3(1.6, 1.7, 2.0), clamp(band * inten * 0.55, 0.0, 0.6));
+  col = mix(col, vec3(1.55, 1.55, 1.55), clamp(band * inten * 0.55, 0.0, 0.6));
   float alpha = (uBaseAlpha * inten + pulse) * uOpacity;
   if (alpha < 0.004) discard;
   gl_FragColor = vec4(col, clamp(alpha, 0.0, 1.0));
@@ -388,7 +457,7 @@ void main() {
   float core = smoothstep(0.55, 0.0, d);
   float halo = pow(max(0.0, 1.0 - d), 2.2);
   vec3 base = pow(max(vColor, vec3(0.0)), vec3(2.2)) * 1.8;
-  vec3 col = mix(base, vec3(1.6, 1.7, 2.0), 0.55) + vec3(1.0) * core * 0.6;
+  vec3 col = mix(base, vec3(1.55, 1.55, 1.55), 0.55) + vec3(1.0) * core * 0.6;
   float alpha = (core + halo * 0.55) * clamp(vIntensity, 0.0, 1.4) * uOpacity;
   if (alpha < 0.006) discard;
   gl_FragColor = vec4(col, clamp(alpha, 0.0, 1.0));
@@ -406,6 +475,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
   autoRotateOnLoad = false,
   autoRotateSpeed = 0.67,
   nodeColor = '#38BDF8',
+  accentColor = '#38BDF8',
   themeStyle = 'industrial',
   themeMode = 'dark',
   darkVariant = 'default',
@@ -416,9 +486,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
   onClearFocus,
   onClearTrace,
   focusOverlay,
-  traceOverlay,
   traceGlow,
-  traceProjectorRef,
   brainDisplay = 'living',
   buildNodeContextMenu,
   buildEmptyContextMenu,
@@ -443,17 +511,38 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
   bioluminescenceRef.current = bioluminescence;
   const noteInstancesRef = useRef<THREE.InstancedMesh | null>(null);
   const noteStateAttrRef = useRef<THREE.BufferAttribute | null>(null);
+  const noteHoverAttrRef = useRef<THREE.BufferAttribute | null>(null);
   const instanceBaseColorsRef = useRef<Float32Array | null>(null);
   const instanceBaseHdrRef = useRef<Float32Array | null>(null);
   const instanceBaseRadiiRef = useRef<Float32Array | null>(null);
   const placementRef = useRef<BrainNotePlacement | null>(null);
   const nodesByIndexRef = useRef<Array<GraphNode | undefined>>([]);
-  const stateArraysRef = useRef<{
-    vis: Float32Array;
-    glow: Float32Array;
-    pending: Float32Array;
-    halo: Float32Array;
-  } | null>(null);
+  /** Current smoothed aState arrays (lerped toward the active target). */
+  const stateArraysRef = useRef<BrainStateArrays | null>(null);
+  /** Target state without trace glow; trace targets blend over it by traceFade. */
+  const baseTargetsRef = useRef<BrainStateArrays | null>(null);
+  const traceTargetsRef = useRef<BrainStateArrays | null>(null);
+  const statePlacementRef = useRef<BrainNotePlacement | null>(null);
+  const stateAnimatingRef = useRef(false);
+  const lastTraceGlowRef = useRef<TraceGlow | null>(null);
+  const traceGlowRef = useRef<TraceGlow | null>(traceGlow ?? null);
+  traceGlowRef.current = traceGlow ?? null;
+  const traceFadeRef = useRef(0);
+  /** Per-node eased hover weight (shared with the living shader aHover attribute). */
+  const hoverWeightsRef = useRef<Float32Array | null>(null);
+  const hoverAnimIndicesRef = useRef<Set<number>>(new Set());
+  const highlightScalarsRef = useRef({
+    cortexFactor: 1,
+    tractContrast: 1,
+    tractPulse: 0.9,
+    pulseOpacity: 0.9,
+  });
+  const highlightTargetsRef = useRef({
+    cortexFactor: 1,
+    tractContrast: 1,
+    tractPulse: 0.9,
+    pulseOpacity: 0.9,
+  });
   const hoveredIndexRef = useRef(-1);
   const suppressedHubRef = useRef<string | null>(null);
   const resetAnimRef = useRef<{
@@ -504,7 +593,14 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     : isGlass
       ? '#eef0f3'
       : '#EDEDF0';
-  const accent = normalizeAccent(nodeColor);
+  // Brain notes, note-to-note tracts and trace pulses follow the user's accent
+  // color unless Graph node color was explicitly customized away from the
+  // legacy sky default.
+  const LEGACY_NODE_COLOR = '#38bdf8';
+  const normalizedNodeColor = normalizeAccent(nodeColor).toLowerCase();
+  const accent = normalizedNodeColor === LEGACY_NODE_COLOR
+    ? normalizeAccent(accentColor)
+    : normalizedNodeColor;
   const accentLightHex = mixHex(accent, '#ffffff', 0.35);
   const bgRgbRef = useRef({ r: 0, g: 0, b: 0 });
   bgRgbRef.current = hexToRgb01(bgHex);
@@ -553,11 +649,11 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       return;
     }
     const vis = states.vis[index] ?? 1;
-    const hovered = hoveredIndexRef.current === index;
-    const glow = (states.glow[index] ?? 0) + (hovered ? 0.6 : 0);
+    const hover = hoverWeightsRef.current?.[index] ?? 0;
+    const glow = (states.glow[index] ?? 0) + hover * 0.6;
     const pending = Math.min(1, states.pending[index] ?? 0);
     const radius =
-      radii[index] * (1 + glow * 0.4 + (hovered ? 0.35 : 0)) * (0.72 + 0.28 * vis);
+      radii[index] * (1 + glow * 0.4 + hover * 0.35) * (0.72 + 0.28 * vis);
     _matrix.makeScale(radius, radius, radius);
     _matrix.setPosition(positions[index * 3], positions[index * 3 + 1], positions[index * 3 + 2]);
     mesh.setMatrixAt(index, _matrix);
@@ -775,13 +871,10 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       const prev = hoveredIndexRef.current;
       if (prev === index) return;
       hoveredIndexRef.current = index;
-      if (livingMaterialRef.current) {
-        livingMaterialRef.current.uniforms.uHoverIndex.value = index;
-      }
-      if (noteInstancesRef.current) {
-        applyInstanceAt(prev);
-        applyInstanceAt(index);
-      }
+      // Hover boost/halo/scale ease over ~100ms in the RAF loop instead of
+      // snapping in one frame.
+      if (prev >= 0) hoverAnimIndicesRef.current.add(prev);
+      if (index >= 0) hoverAnimIndicesRef.current.add(index);
       const prevNode = prev >= 0 ? nodesByIndexRef.current[prev] : undefined;
       const nextNode = index >= 0 ? nodesByIndexRef.current[index] : undefined;
       if (
@@ -885,6 +978,147 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       if (tractMat) tractMat.uniforms.uTime.value = time;
       const pulseMat = pulseMaterialRef.current;
       if (pulseMat) pulseMat.uniforms.uTime.value = time;
+
+      // Frame-rate-independent exponential damping (~100 ms time constant;
+      // instantaneous under reduced motion).
+      const alpha = reduceMotionRef.current ? 1 : 1 - Math.exp(-dt / 0.1);
+
+      // Hover weights: boost/halo/scale for the hovered node.
+      const hoverWeights = hoverWeightsRef.current;
+      const hoverAttr = noteHoverAttrRef.current;
+      const hoverAnim = hoverAnimIndicesRef.current;
+      if (hoverWeights && hoverAnim.size) {
+        let attrChanged = false;
+        const attrArray = hoverAttr?.array as Float32Array | undefined;
+        for (const idx of Array.from(hoverAnim)) {
+          if (idx < 0 || idx >= hoverWeights.length) {
+            hoverAnim.delete(idx);
+            continue;
+          }
+          const target = idx === hoveredIndexRef.current ? 1 : 0;
+          const current = hoverWeights[idx];
+          let next = current + (target - current) * alpha;
+          if (Math.abs(target - next) < 0.001) {
+            next = target;
+            hoverAnim.delete(idx);
+          }
+          if (next !== current) {
+            hoverWeights[idx] = next;
+            if (attrArray && idx < attrArray.length) {
+              attrArray[idx] = next;
+              attrChanged = true;
+            }
+            if (noteInstancesRef.current) applyInstanceAt(idx);
+          }
+        }
+        if (attrChanged && hoverAttr) hoverAttr.needsUpdate = true;
+      }
+
+      // Trace glow fades in/out smoothly; the last trace remains available
+      // while it decays so clearing an AI trace never snaps.
+      const traceTarget = traceGlowRef.current ? 1 : 0;
+      if (Math.abs(traceFadeRef.current - traceTarget) > 0.0005) {
+        let next = traceFadeRef.current + (traceTarget - traceFadeRef.current) * alpha;
+        if (Math.abs(traceTarget - next) < 0.001) next = traceTarget;
+        traceFadeRef.current = next;
+        stateAnimatingRef.current = true;
+      }
+
+      // Lerp the real node state (visibility, glow, pending, halo) toward the
+      // blended base/trace target.
+      const baseTargets = baseTargetsRef.current;
+      const currentStates = stateArraysRef.current;
+      if (stateAnimatingRef.current && baseTargets && currentStates) {
+        // Keep the last trace targets only after a trace has actually existed,
+        // so clearing an AI trace decays smoothly instead of snapping.
+        const traceTargets = lastTraceGlowRef.current ? traceTargetsRef.current : null;
+        const traceF = traceFadeRef.current;
+        const count = currentStates.vis.length;
+        const stateAttr = noteStateAttrRef.current;
+        const stateArray = stateAttr?.array as Float32Array | undefined;
+        const mesh = noteInstancesRef.current;
+        let pendingAnim = false;
+        let attrUpdated = false;
+        for (let i = 0; i < count; i += 1) {
+          const bVis = baseTargets.vis[i];
+          const bGlow = baseTargets.glow[i];
+          const bPending = baseTargets.pending[i];
+          const bHalo = baseTargets.halo[i];
+          const tVis = traceTargets ? bVis + (traceTargets.vis[i] - bVis) * traceF : bVis;
+          const tGlow = traceTargets ? bGlow + (traceTargets.glow[i] - bGlow) * traceF : bGlow;
+          const tPending = traceTargets
+            ? bPending + (traceTargets.pending[i] - bPending) * traceF
+            : bPending;
+          const tHalo = traceTargets ? bHalo + (traceTargets.halo[i] - bHalo) * traceF : bHalo;
+          let settled = true;
+          const stepValue = (current: number, target: number) => {
+            let next = current + (target - current) * alpha;
+            if (Math.abs(target - next) < 0.001) next = target;
+            else settled = false;
+            return next;
+          };
+          const nVis = stepValue(currentStates.vis[i], tVis);
+          const nGlow = stepValue(currentStates.glow[i], tGlow);
+          const nPending = stepValue(currentStates.pending[i], tPending);
+          const nHalo = stepValue(currentStates.halo[i], tHalo);
+          if (
+            nVis !== currentStates.vis[i] ||
+            nGlow !== currentStates.glow[i] ||
+            nPending !== currentStates.pending[i] ||
+            nHalo !== currentStates.halo[i]
+          ) {
+            currentStates.vis[i] = nVis;
+            currentStates.glow[i] = nGlow;
+            currentStates.pending[i] = nPending;
+            currentStates.halo[i] = nHalo;
+            if (stateArray && i * 4 + 3 < stateArray.length) {
+              const offset = i * 4;
+              stateArray[offset] = nVis;
+              stateArray[offset + 1] = nGlow;
+              stateArray[offset + 2] = nPending;
+              stateArray[offset + 3] = nHalo;
+              attrUpdated = true;
+            }
+            if (mesh) applyInstanceAt(i);
+          }
+          if (!settled) pendingAnim = true;
+        }
+        if (attrUpdated && stateAttr) stateAttr.needsUpdate = true;
+        if (!pendingAnim) stateAnimatingRef.current = false;
+      }
+
+      // Smoothly ease focus/trace highlight intensity on the cortex and fibers.
+      const ht = highlightTargetsRef.current;
+      const hs = highlightScalarsRef.current;
+      const dampScalar = (
+        key: 'cortexFactor' | 'tractContrast' | 'tractPulse' | 'pulseOpacity',
+      ) => {
+        const current = hs[key];
+        const target = ht[key];
+        if (Math.abs(target - current) < 0.0005) {
+          hs[key] = target;
+          return;
+        }
+        let next = current + (target - current) * alpha;
+        if (Math.abs(target - next) < 0.001) next = target;
+        hs[key] = next;
+      };
+      dampScalar('cortexFactor');
+      dampScalar('tractContrast');
+      dampScalar('tractPulse');
+      dampScalar('pulseOpacity');
+      const look = cortexLook(
+        darkModeRef.current,
+        bioluminescenceRef.current,
+        brainDisplayRef.current,
+      );
+      if (cortexMat) cortexMat.uniforms.uOpacity.value = look.opacity * hs.cortexFactor;
+      if (tractMat) {
+        tractMat.uniforms.uContrast.value = hs.tractContrast;
+        tractMat.uniforms.uPulseBoost.value =
+          brainDisplayRef.current === 'living' ? hs.tractPulse : 0;
+      }
+      if (pulseMat) pulseMat.uniforms.uOpacity.value = hs.pulseOpacity;
 
       const resetAnim = resetAnimRef.current;
       if (resetAnim) {
@@ -1015,16 +1249,29 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     livingMaterialRef.current = null;
     noteInstancesRef.current = null;
     noteStateAttrRef.current = null;
+    noteHoverAttrRef.current = null;
     instanceBaseColorsRef.current = null;
     instanceBaseHdrRef.current = null;
     instanceBaseRadiiRef.current = null;
+    hoverWeightsRef.current = null;
+    hoverAnimIndicesRef.current.clear();
+    stateArraysRef.current = null;
+    baseTargetsRef.current = null;
+    traceTargetsRef.current = null;
+    traceFadeRef.current = 0;
+    stateAnimatingRef.current = false;
+    statePlacementRef.current = null;
 
     const dark = themeMode === 'dark';
     const glowBlend = dark && bioluminescenceRef.current;
     const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+    const look = cortexLook(dark, bioluminescenceRef.current, brainDisplay);
+    const hoverWeights = new Float32Array(placement.count);
+    hoverWeightsRef.current = hoverWeights;
 
-    // Subtle bioluminescent cortical dust: ~16k micro-dots, cool slate mist at
-    // clearly dimmer alpha than real vault nodes.
+    // Subtle cortical dust: ~16k micro-dots. With bioluminescence ON it is a
+    // cool slate mist; with it OFF in dark mode it becomes a boosted neutral
+    // silver-grey silhouette that stays visible without additive blending.
     const cortexGeo = new THREE.BufferGeometry();
     cortexGeo.setAttribute('position', new THREE.BufferAttribute(scaffold.positions, 3));
     cortexGeo.setAttribute('aNormal', new THREE.BufferAttribute(scaffold.normals, 3));
@@ -1036,22 +1283,13 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       uniforms: {
         uTime: { value: shaderTimeRef.current },
         uPixelRatio: { value: pixelRatio },
-        uSize: {
-          value: brainDisplay === 'living' ? 4.0 : 3.6,
-        },
+        uSize: { value: look.size },
+        uSizeMax: { value: look.sizeMax },
         uRefDist: { value: REF_DISTANCE },
         uDepthFloor: { value: dark ? 0.28 : 0.8 },
-        uOpacity: {
-          value: dark
-            ? brainDisplay === 'living'
-              ? CORTEX_OPACITY.dark.living
-              : CORTEX_OPACITY.dark.nodes
-            : brainDisplay === 'living'
-              ? CORTEX_OPACITY.light.living
-              : CORTEX_OPACITY.light.nodes,
-        },
-        uColorDeep: { value: rawColor(dark ? CORTEX_COLOR_DEEP.dark : CORTEX_COLOR_DEEP.light) },
-        uColorCrest: { value: rawColor(dark ? CORTEX_COLOR_CREST.dark : CORTEX_COLOR_CREST.light) },
+        uOpacity: { value: look.opacity },
+        uColorDeep: { value: rawColor(look.deep) },
+        uColorCrest: { value: rawColor(look.crest) },
       },
       vertexShader: CORTEX_VERTEX,
       fragmentShader: CORTEX_FRAGMENT,
@@ -1073,9 +1311,9 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       threadGeo.setAttribute('position', new THREE.BufferAttribute(threadPositions, 3));
       threadGeo.boundingSphere = FRAME_SPHERE;
       const threadMat = new THREE.LineBasicMaterial({
-        color: rawColor(dark ? '#8798b3' : '#9aa1ac'),
+        color: rawColor(look.threadColor),
         transparent: true,
-        opacity: dark ? CORTEX_THREAD_OPACITY.dark : CORTEX_THREAD_OPACITY.light,
+        opacity: look.threadOpacity,
         blending: glowBlend ? THREE.AdditiveBlending : THREE.NormalBlending,
         depthWrite: false,
         depthTest: true,
@@ -1097,6 +1335,10 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       const indices = new Float32Array(placement.count);
       for (let i = 0; i < placement.count; i += 1) indices[i] = i;
       geo.setAttribute('aIndex', new THREE.BufferAttribute(indices, 1));
+      const hoverAttr = new THREE.BufferAttribute(hoverWeights, 1);
+      hoverAttr.setUsage(THREE.DynamicDrawUsage);
+      geo.setAttribute('aHover', hoverAttr);
+      noteHoverAttrRef.current = hoverAttr;
       const stateArray = new Float32Array(placement.count * 4);
       const stateAttr = new THREE.BufferAttribute(stateArray, 4);
       stateAttr.setUsage(THREE.DynamicDrawUsage);
@@ -1110,7 +1352,6 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
           uPixelRatio: { value: pixelRatio },
           uRefDist: { value: REF_DISTANCE },
           uPointScale: { value: 1 },
-          uHoverIndex: { value: -1 },
           uAccentLight: { value: rawColor(accentLightHex) },
           uOpacity: { value: dark ? 1 : 0.95 },
           // Bioluminescence off renders crisp non-HDR-boosted colour; light
@@ -1164,9 +1405,17 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       livingMaterialRef.current = null;
       noteInstancesRef.current = null;
       noteStateAttrRef.current = null;
+      noteHoverAttrRef.current = null;
       instanceBaseColorsRef.current = null;
       instanceBaseHdrRef.current = null;
       instanceBaseRadiiRef.current = null;
+      hoverWeightsRef.current = null;
+      hoverAnimIndicesRef.current.clear();
+      stateArraysRef.current = null;
+      baseTargetsRef.current = null;
+      traceTargetsRef.current = null;
+      stateAnimatingRef.current = false;
+      statePlacementRef.current = null;
     };
   }, [
     placement,
@@ -1190,10 +1439,14 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
 
     const priorityIds = new Set<string>();
     if (focus) for (const id of focus.ids) priorityIds.add(id);
+    let priorityPairs: string[] | null = null;
     if (traceGlow) {
       for (const [id, state] of traceGlow.nodes) {
         if (!state.pruned) priorityIds.add(id);
       }
+      // Real trace links are promoted ahead of ambient tracts so they carry
+      // the active pulse energy natively in the brain.
+      priorityPairs = [...traceGlow.links.keys()];
     }
     let activeId: string | null = null;
     if (activeTitleLower) {
@@ -1212,6 +1465,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       maxTracts: MAX_TRACTS,
       segments: TRACT_SEGMENTS,
       priorityIds,
+      priorityPairs,
       activeId,
     });
     if (tracts.tractCount === 0) return;
@@ -1309,21 +1563,21 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     webglFailed,
   ]);
 
-  // ── Highlight / focus / traceGlow state (uniform + attribute updates) ─────
+  // ── Highlight / focus / traceGlow state (targets; RAF eases them ~100ms) ──
   useEffect(() => {
     const p = placementRef.current;
     if (!p) return;
     const count = p.count;
     const nodeByIndex = nodesByIndexRef.current;
-    const vis = new Float32Array(count);
-    vis.fill(1);
-    const glow = new Float32Array(count);
-    const pending = new Float32Array(count);
-    const halo = new Float32Array(count);
+    const baseVis = new Float32Array(count);
+    baseVis.fill(1);
+    const baseGlow = new Float32Array(count);
+    const basePending = new Float32Array(count);
+    const baseHalo = new Float32Array(count);
 
     for (let i = 0; i < count; i += 1) {
       const node = nodeByIndex[i];
-      if (node && (node.kind === 'folder' || node.kind === 'topic')) halo[i] = 0.26;
+      if (node && (node.kind === 'folder' || node.kind === 'topic')) baseHalo[i] = 0.26;
     }
 
     const activeLower = activeTitleRef.current;
@@ -1342,118 +1596,143 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       }
     }
     if (activeIndex >= 0) {
-      glow[activeIndex] += 0.55;
-      halo[activeIndex] = Math.max(halo[activeIndex], 0.45);
+      baseGlow[activeIndex] += 0.55;
+      baseHalo[activeIndex] = Math.max(baseHalo[activeIndex], 0.45);
     }
 
-    let dimmed = false;
     if (focus) {
-      dimmed = true;
       for (let i = 0; i < count; i += 1) {
         const node = nodeByIndex[i];
         if (!node) continue;
         if (focus.ids.has(node.id)) {
           const isHub = node.id === focus.hubId;
-          glow[i] += isHub ? 0.75 : 0.26;
-          halo[i] = Math.max(halo[i], isHub ? 1.0 : 0.3);
+          baseGlow[i] += isHub ? 0.75 : 0.26;
+          baseHalo[i] = Math.max(baseHalo[i], isHub ? 1.0 : 0.3);
         } else {
-          vis[i] *= 0.2;
+          baseVis[i] *= 0.2;
         }
       }
     }
+    const base: BrainStateArrays = {
+      vis: baseVis,
+      glow: baseGlow,
+      pending: basePending,
+      halo: baseHalo,
+    };
+    baseTargetsRef.current = base;
 
     if (traceGlow) {
-      dimmed = true;
+      lastTraceGlowRef.current = traceGlow;
+      const trace = cloneStateArrays(base);
       for (let i = 0; i < count; i += 1) {
         const node = nodeByIndex[i];
         if (!node) continue;
         const state = traceGlow.nodes.get(node.id);
         if (!state) {
-          vis[i] = Math.min(vis[i], 0.12);
-          glow[i] = 0;
-          pending[i] = 0;
-          halo[i] = 0;
+          trace.vis[i] = Math.min(trace.vis[i], 0.12);
+          trace.glow[i] = 0;
+          trace.pending[i] = 0;
+          trace.halo[i] = 0;
           continue;
         }
         const score = Math.max(0, Math.min(1, state.score ?? 0));
         if (state.pruned) {
-          vis[i] = 0.22;
-          glow[i] = 0.04;
-          pending[i] = 0;
-          halo[i] = 0;
+          trace.vis[i] = 0.22;
+          trace.glow[i] = 0.04;
+          trace.pending[i] = 0;
+          trace.halo[i] = 0;
           continue;
         }
-        vis[i] = 1;
+        trace.vis[i] = 1;
         if (state.pending) {
-          pending[i] = 1;
-          glow[i] = 0.45 + score * 0.25;
-          halo[i] = Math.max(halo[i], 0.25);
+          trace.pending[i] = 1;
+          trace.glow[i] = 0.45 + score * 0.25;
+          trace.halo[i] = Math.max(trace.halo[i], 0.25);
         } else if (state.origin) {
-          glow[i] = 1.15 + score * 0.35;
-          halo[i] = 1.0;
+          trace.glow[i] = 1.15 + score * 0.35;
+          trace.halo[i] = 1.0;
         } else if (state.firing) {
-          glow[i] = 0.85 + score * 0.35;
-          halo[i] = Math.max(halo[i], 0.6);
+          trace.glow[i] = 0.85 + score * 0.35;
+          trace.halo[i] = Math.max(trace.halo[i], 0.6);
         } else if (state.selected) {
-          glow[i] = 0.8 + score * 0.3;
-          halo[i] = Math.max(halo[i], 0.45);
+          trace.glow[i] = 0.8 + score * 0.3;
+          trace.halo[i] = Math.max(trace.halo[i], 0.45);
         } else {
-          glow[i] = 0.5 + score * 0.3;
-          halo[i] = Math.max(halo[i], 0.25);
+          trace.glow[i] = 0.5 + score * 0.3;
+          trace.halo[i] = Math.max(trace.halo[i], 0.25);
         }
       }
-    }
-    stateArraysRef.current = { vis, glow, pending, halo };
-
-    const stateAttr = noteStateAttrRef.current;
-    if (stateAttr) {
-      const array = stateAttr.array as Float32Array;
-      if (array.length >= count * 4) {
-        for (let i = 0; i < count; i += 1) {
-          const offset = i * 4;
-          array[offset] = vis[i];
-          array[offset + 1] = glow[i];
-          array[offset + 2] = pending[i];
-          array[offset + 3] = halo[i];
-        }
-        stateAttr.needsUpdate = true;
-      }
+      traceTargetsRef.current = trace;
+    } else if (
+      traceTargetsRef.current &&
+      traceTargetsRef.current.vis.length !== count
+    ) {
+      traceTargetsRef.current = null;
     }
 
     const dark = themeMode === 'dark';
-    const livingMat = livingMaterialRef.current;
-    if (livingMat) {
-      livingMat.uniforms.uHoverIndex.value = hoveredIndexRef.current;
-    }
+    const dimmed = !!traceGlow || !!focus;
+    highlightTargetsRef.current = {
+      cortexFactor: traceGlow ? 0.34 : focus ? 0.58 : 1,
+      tractContrast: dimmed ? 2.4 : 1,
+      tractPulse: brainDisplay === 'living' ? (dimmed ? 1.25 : 0.9) : 0,
+      pulseOpacity: dimmed ? (dark ? 1 : 0.95) : dark ? 0.9 : 0.7,
+    };
 
-    const cortexMat = cortexMaterialRef.current;
-    if (cortexMat) {
-      const base = dark
-        ? brainDisplay === 'living'
-          ? CORTEX_OPACITY.dark.living
-          : CORTEX_OPACITY.dark.nodes
-        : brainDisplay === 'living'
-          ? CORTEX_OPACITY.light.living
-          : CORTEX_OPACITY.light.nodes;
-      const factor = traceGlow ? 0.34 : focus ? 0.58 : 1;
-      cortexMat.uniforms.uOpacity.value = base * factor;
-    }
+    const placementChanged = statePlacementRef.current !== placement;
+    statePlacementRef.current = placement;
+    const existing = stateArraysRef.current;
+    const needsSnap = placementChanged || !existing || existing.vis.length !== count;
+    if (needsSnap) {
+      if (placementChanged) traceFadeRef.current = traceGlow ? 1 : 0;
+      const traceTargets = traceTargetsRef.current;
+      const traceF = traceFadeRef.current;
+      const current: BrainStateArrays = {
+        vis: new Float32Array(count),
+        glow: new Float32Array(count),
+        pending: new Float32Array(count),
+        halo: new Float32Array(count),
+      };
+      for (let i = 0; i < count; i += 1) {
+        current.vis[i] = traceTargets
+          ? base.vis[i] + (traceTargets.vis[i] - base.vis[i]) * traceF
+          : base.vis[i];
+        current.glow[i] = traceTargets
+          ? base.glow[i] + (traceTargets.glow[i] - base.glow[i]) * traceF
+          : base.glow[i];
+        current.pending[i] = traceTargets
+          ? base.pending[i] + (traceTargets.pending[i] - base.pending[i]) * traceF
+          : base.pending[i];
+        current.halo[i] = traceTargets
+          ? base.halo[i] + (traceTargets.halo[i] - base.halo[i]) * traceF
+          : base.halo[i];
+      }
+      stateArraysRef.current = current;
+      stateAnimatingRef.current = false;
 
-    const tractMat = tractMaterialRef.current;
-    if (tractMat) {
-      tractMat.uniforms.uContrast.value = dimmed ? 2.4 : 1;
-      tractMat.uniforms.uPulseBoost.value = brainDisplay === 'living' ? (dimmed ? 1.25 : 0.9) : 0;
-    }
-    const pulseMat = pulseMaterialRef.current;
-    if (pulseMat) {
-      pulseMat.uniforms.uOpacity.value = dimmed ? (dark ? 1 : 0.95) : dark ? 0.9 : 0.7;
-    }
-
-    const mesh = noteInstancesRef.current;
-    if (mesh) {
-      for (let i = 0; i < mesh.count; i += 1) writeInstance(i);
-      mesh.instanceMatrix.needsUpdate = true;
-      if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+      const stateAttr = noteStateAttrRef.current;
+      if (stateAttr) {
+        const array = stateAttr.array as Float32Array;
+        if (array.length >= count * 4) {
+          for (let i = 0; i < count; i += 1) {
+            const offset = i * 4;
+            array[offset] = current.vis[i];
+            array[offset + 1] = current.glow[i];
+            array[offset + 2] = current.pending[i];
+            array[offset + 3] = current.halo[i];
+          }
+          stateAttr.needsUpdate = true;
+        }
+      }
+      const mesh = noteInstancesRef.current;
+      if (mesh) {
+        for (let i = 0; i < mesh.count; i += 1) writeInstance(i);
+        mesh.instanceMatrix.needsUpdate = true;
+        if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+      }
+    } else {
+      // RAF eases the current arrays toward the new base/trace targets.
+      stateAnimatingRef.current = true;
     }
   }, [
     placement,
@@ -1496,6 +1775,25 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     applyBlend(cortexMaterialRef.current);
     applyBlend(threadMaterialRef.current);
 
+    // Live bioluminescence toggle: update the cortical dust/thread look in
+    // place (no geometry rebuild) so OFF stays visible and unsaturated on
+    // Dark and Pure Black while ON keeps the cool bioluminescent mist.
+    const look = cortexLook(dark, bioluminescence, brainDisplay);
+    const cortexMat = cortexMaterialRef.current;
+    if (cortexMat) {
+      cortexMat.uniforms.uColorDeep.value.set(look.deep);
+      cortexMat.uniforms.uColorCrest.value.set(look.crest);
+      cortexMat.uniforms.uSize.value = look.size;
+      cortexMat.uniforms.uSizeMax.value = look.sizeMax;
+      cortexMat.uniforms.uOpacity.value =
+        look.opacity * highlightScalarsRef.current.cortexFactor;
+    }
+    const threadMat = threadMaterialRef.current;
+    if (threadMat) {
+      threadMat.color.set(look.threadColor);
+      threadMat.opacity = look.threadOpacity;
+    }
+
     const livingMat = livingMaterialRef.current;
     if (livingMat) {
       livingMat.uniforms.uAccentLight.value.set(accentLightHex);
@@ -1504,7 +1802,6 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       livingMat.uniforms.uWhiteHot.value = glowOn ? exposure.whiteHot : 0;
       livingMat.uniforms.uEnergyScale.value = exposure.energyScale;
       livingMat.uniforms.uHdrPeak.value = exposure.hdrPeak;
-      livingMat.uniforms.uHoverIndex.value = hoveredIndexRef.current;
       applyBlend(livingMat);
     }
 
@@ -1522,40 +1819,12 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     bioluminescence,
     themeMode,
     accentLightHex,
+    brainDisplay,
     placement,
     graphData,
     webglFailed,
     writeInstance,
   ]);
-
-  // ── Trace satellite projector (canvas-relative screen coordinates) ────────
-  useEffect(() => {
-    if (!traceProjectorRef) return;
-    const project = (id: string): { x: number; y: number } | null => {
-      const p = placementRef.current;
-      if (!p) return null;
-      let index = p.indexById.get(id);
-      if (index === undefined) {
-        const lower = String(id ?? '').toLowerCase();
-        for (let i = 0; i < p.count; i += 1) {
-          const node = nodesByIndexRef.current[i];
-          if (
-            node &&
-            ((node.title ?? node.id).toLowerCase() === lower || node.id.toLowerCase() === lower)
-          ) {
-            index = i;
-            break;
-          }
-        }
-      }
-      if (index === undefined) return null;
-      return projectPlacementIndex(index);
-    };
-    traceProjectorRef.current = project;
-    return () => {
-      if (traceProjectorRef.current === project) traceProjectorRef.current = null;
-    };
-  }, [traceProjectorRef, placement, projectPlacementIndex]);
 
   // ── Theme clear color / auto-rotate controls ──────────────────────────────
   useEffect(() => {
@@ -1594,6 +1863,15 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     };
   }, []);
 
+  const withPaneClose = (items: ContextMenuEntry[]): ContextMenuEntry[] => {
+    if (!onClose) return items;
+    return [
+      ...items,
+      { kind: 'separator', id: 'sep-close-graph-pane' },
+      { kind: 'item', id: 'close-graph-pane', label: 'Close Graph Pane', icon: X, onSelect: onClose },
+    ];
+  };
+
   useContextMenu('graph', (event, target) => {
     if (!target) return null;
     if (!target.closest?.('.graph-canvas') || target.closest?.('button, a')) return 'suppress';
@@ -1601,16 +1879,18 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     const index = pickAtRef.current?.(mouse.clientX, mouse.clientY) ?? -1;
     const node = index >= 0 ? nodesByIndexRef.current[index] : undefined;
     if (node && buildNodeContextMenu) {
-      return { ariaLabel: 'Graph actions', items: buildNodeContextMenu(node) };
+      return { ariaLabel: 'Graph actions', items: withPaneClose(buildNodeContextMenu(node)) };
     }
     if (buildEmptyContextMenu) {
       return {
         ariaLabel: 'Graph actions',
-        items: buildEmptyContextMenu({
-          onReset: handleResetCamera,
-          autoRotate,
-          onToggleAutoRotate: () => setAutoRotate((value) => !value),
-        }),
+        items: withPaneClose(
+          buildEmptyContextMenu({
+            onReset: handleResetCamera,
+            autoRotate,
+            onToggleAutoRotate: () => setAutoRotate((value) => !value),
+          }),
+        ),
       };
     }
     return 'suppress';
@@ -1669,6 +1949,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
         ref={containerRef}
         data-brain-graph
         data-brain-display={brainDisplay}
+        data-node-color={accent}
         data-bioluminescence={bioluminescence ? 'true' : 'false'}
         className="graph-canvas brain-canvas flex-1 overflow-hidden relative"
         style={{ backgroundColor: bgHex }}
@@ -1676,7 +1957,6 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       >
         <div ref={hostRef} className="absolute inset-0 overflow-hidden" />
         {focusOverlay}
-        {traceOverlay}
         {tooltip && (
           <div
             className="absolute z-10 pointer-events-none bg-slate-900/95 border border-slate-700/80 rounded-lg px-3 py-2 shadow-2xl backdrop-blur-sm"

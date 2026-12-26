@@ -204,6 +204,8 @@ export const GraphView: React.FC<GraphViewProps> = ({
   const linkSelectionRef = useRef<any>(null);
   const traceFlowGroupRef = useRef<any>(null);
   const traceFlowSelectionRef = useRef<any>(null);
+  const ringRafRef = useRef<number | null>(null);
+  const ringAlphaRef = useRef<Map<string, number>>(new Map());
 
   const getDimensions = () => {
     const w = containerRef.current?.clientWidth || 0;
@@ -373,6 +375,10 @@ export const GraphView: React.FC<GraphViewProps> = ({
     bgRectRef.current = bgRect;
 
     const zoom = d3.zoom<SVGSVGElement, unknown>()
+      .extent((): [[number, number], [number, number]] => {
+        const { width: extentWidth, height: extentHeight } = getDimensions();
+        return [[0, 0], [extentWidth, extentHeight]];
+      })
       .scaleExtent([0.15, 3.5])
       .on('zoom', (event: d3.D3ZoomEvent<SVGSVGElement, unknown>) => {
         gContainer.attr('transform', event.transform.toString());
@@ -615,20 +621,20 @@ export const GraphView: React.FC<GraphViewProps> = ({
 
       d3.select(this).select('circle.node-circle')
         .transition()
-        .duration(motionDuration(150))
+        .duration(motionDuration(100))
         .attr('r', Math.max(10, Math.min(24, (d.linksCount || 1) * 1.8 + 10)))
         .attr('fill', (d: any) => (d.kind === 'topic' ? TOPIC_HOVER : COLOR_HOVER));
 
       d3.select(this).select('text')
         .transition()
-        .duration(motionDuration(150))
+        .duration(motionDuration(100))
         .attr('font-size', '10px')
         .attr('fill', isLight ? '#0f172a' : '#ffffff');
 
       // Brighten pill background on hover
       d3.select(this).select('rect.node-label-bg')
         .transition()
-        .duration(motionDuration(150))
+        .duration(motionDuration(100))
         .attr('fill', isLight ? 'rgba(255, 255, 255, 0.96)' : 'rgba(45, 45, 55, 0.92)')
         .attr('stroke', isLight ? 'rgba(148, 163, 184, 0.5)' : 'rgba(255, 255, 255, 0.25)');
     })
@@ -643,20 +649,20 @@ export const GraphView: React.FC<GraphViewProps> = ({
 
       d3.select(this).select('circle.node-circle')
         .transition()
-        .duration(motionDuration(150))
+        .duration(motionDuration(100))
         .attr('r', Math.max(7, Math.min(20, (d.linksCount || 1) * 1.8 + 6)))
         .attr('fill', d.kind==='topic' ? TOPIC_COLOR : d.kind==='folder' ? '#a78bfa' : isCurrent ? COLOR_ACTIVE : (d.exists !== false ? COLOR_EXISTS : COLOR_MISSING));
 
       d3.select(this).select('text')
         .transition()
-        .duration(motionDuration(150))
+        .duration(motionDuration(100))
         .attr('font-size', '10px')
         .attr('fill', isCurrent ? textActive : textColor);
 
       // Restore pill background
       d3.select(this).select('rect.node-label-bg')
         .transition()
-        .duration(motionDuration(150))
+        .duration(motionDuration(100))
         .attr('fill', isLight ? 'rgba(241, 245, 249, 0.92)' : 'rgba(30, 30, 36, 0.88)')
         .attr('stroke', isLight ? 'rgba(148, 163, 184, 0.35)' : 'rgba(185, 182, 179, 0.2)');
     });
@@ -715,7 +721,21 @@ export const GraphView: React.FC<GraphViewProps> = ({
     // whole graph is always visible at once.
     const fitAllNodes = () => {
       const { width, height } = getDimensions();
-      if (d3Nodes.length === 0) return;
+      // The pane can be hidden (split pane closed / layout switched) while the
+      // debounced fit timer or transition is in flight; never zoom a 0-sized SVG.
+      const container = containerRef.current;
+      const svgNode = svgRef.current;
+      if (
+        d3Nodes.length === 0 ||
+        !container ||
+        !svgNode ||
+        container.clientWidth < 2 ||
+        container.clientHeight < 2 ||
+        svgNode.getBoundingClientRect().width < 2 ||
+        svgNode.getBoundingClientRect().height < 2
+      ) {
+        return;
+      }
       const xs = d3Nodes.map((d: any) => d.x).filter(Number.isFinite);
       const ys = d3Nodes.map((d: any) => d.y).filter(Number.isFinite);
       if (xs.length === 0 || ys.length === 0) return;
@@ -763,7 +783,13 @@ export const GraphView: React.FC<GraphViewProps> = ({
     let previousSize = getDimensions();
     const resize = new ResizeObserver(([entry]) => {
       const { width, height } = entry.contentRect;
-      if (width <= 0 || height <= 0 || !svgRef.current) return;
+      if (!svgRef.current) return;
+      if (width <= 0 || height <= 0) {
+        // Hide/collapse cancels any in-flight fit transition before it can
+        // query a relative SVG length on a display:none element.
+        svg.interrupt();
+        return;
+      }
       const transform = d3.zoomTransform(svgRef.current);
       svg.interrupt().call(zoom.transform, d3.zoomIdentity
         .translate(transform.x + (width - previousSize.width) / 2, transform.y + (height - previousSize.height) / 2)
@@ -776,6 +802,11 @@ export const GraphView: React.FC<GraphViewProps> = ({
       resize.disconnect();
       clearTimeout(fitTimer);
       simulation.stop();
+      if (ringRafRef.current !== null) {
+        cancelAnimationFrame(ringRafRef.current);
+        ringRafRef.current = null;
+      }
+      ringAlphaRef.current.clear();
     };
   }, [graphData, activeNote]);
 
@@ -838,7 +869,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
     if (!nodeSel || !linkSel) return;
 
     const ids = focus?.ids ?? null;
-    const duration = motionDuration(180);
+    const duration = motionDuration(100);
     const endpoint = (value: any) => (value && typeof value === 'object' ? value.id : value);
     const nodeOpacity = (d: any) => (!ids || ids.has(d.id) ? 1 : 0.2);
     const linkOpacity = (d: any) =>
@@ -858,17 +889,60 @@ export const GraphView: React.FC<GraphViewProps> = ({
           ? `drop-shadow(0 0 5px ${focusColor(d.kind)})`
           : null
       );
-    const ringOpacity = (d: any) => (focus && d.id === focus.hubId ? 1 : 0);
-    ring.interrupt();
+    const ringTargets = new Map<string, number>();
+    nodeSel.each(function (this: SVGGElement, d: any) {
+      ringTargets.set(d.id, focus && d.id === focus.hubId ? 1 : 0);
+    });
+
+    if (ringRafRef.current !== null) {
+      cancelAnimationFrame(ringRafRef.current);
+      ringRafRef.current = null;
+    }
+
     if (duration === 0) {
       nodeSel.style('opacity', nodeOpacity);
       linkSel.style('opacity', linkOpacity);
-      ring.attr('opacity', ringOpacity);
-    } else {
-      nodeSel.transition().duration(duration).style('opacity', nodeOpacity);
-      linkSel.transition().duration(duration).style('opacity', linkOpacity);
-      ring.transition().duration(duration).attr('opacity', ringOpacity);
+      nodeSel.each(function (this: SVGGElement, d: any) {
+        const target = ringTargets.get(d.id) ?? 0;
+        ringAlphaRef.current.set(d.id, target);
+        d3.select(this).select('circle.node-focus-ring').attr('opacity', target);
+      });
+      return;
     }
+
+    nodeSel.transition().duration(duration).style('opacity', nodeOpacity);
+    linkSel.transition().duration(duration).style('opacity', linkOpacity);
+
+    // Smoothly lerp the hover/highlight ring alpha (~100 ms exponential damping)
+    // in a RAF loop instead of snapping the ring opacity.
+    let last = performance.now();
+    const step = (now: number) => {
+      const dt = Math.min(0.05, Math.max(0, (now - last) / 1000));
+      last = now;
+      const alpha = reduceMotionRef.current ? 1 : 1 - Math.exp(-dt / 0.1);
+      let settled = true;
+      nodeSel.each(function (this: SVGGElement, d: any) {
+        const target = ringTargets.get(d.id) ?? 0;
+        let current = ringAlphaRef.current.get(d.id);
+        if (current === undefined) {
+          const attr = Number(d3.select(this).select('circle.node-focus-ring').attr('opacity'));
+          current = Number.isFinite(attr) ? attr : 0;
+        }
+        let next = current + (target - current) * alpha;
+        if (Math.abs(target - next) < 0.001) next = target;
+        else settled = false;
+        if (next !== current) {
+          ringAlphaRef.current.set(d.id, next);
+          d3.select(this).select('circle.node-focus-ring').attr('opacity', next);
+        }
+      });
+      if (settled) {
+        ringRafRef.current = null;
+      } else {
+        ringRafRef.current = requestAnimationFrame(step);
+      }
+    };
+    ringRafRef.current = requestAnimationFrame(step);
   }, [focus]);
 
   // Header Manual Reset Button
@@ -1029,6 +1103,15 @@ export const GraphView: React.FC<GraphViewProps> = ({
     }
   }, [traceGlow, graphData, activeNote]);
 
+  const withPaneClose = (items: ContextMenuEntry[]): ContextMenuEntry[] => {
+    if (!onClose) return items;
+    return [
+      ...items,
+      { kind: 'separator', id: 'sep-close-graph-pane' },
+      { kind: 'item', id: 'close-graph-pane', label: 'Close Graph Pane', icon: X, onSelect: onClose },
+    ];
+  };
+
   useContextMenu('graph', (event, target) => {
     if (!target) return null;
     if (!target.closest?.('.graph-canvas')) return 'suppress';
@@ -1061,12 +1144,15 @@ export const GraphView: React.FC<GraphViewProps> = ({
     }
     if (node) {
       if (buildNodeContextMenu) {
-        return { ariaLabel: 'Graph actions', items: buildNodeContextMenu(node) };
+        return { ariaLabel: 'Graph actions', items: withPaneClose(buildNodeContextMenu(node)) };
       }
       return 'suppress';
     }
     if (buildEmptyContextMenu) {
-      return { ariaLabel: 'Graph actions', items: buildEmptyContextMenu({ onReset: handleResetGraph }) };
+      return {
+        ariaLabel: 'Graph actions',
+        items: withPaneClose(buildEmptyContextMenu({ onReset: handleResetGraph })),
+      };
     }
     return 'suppress';
   });

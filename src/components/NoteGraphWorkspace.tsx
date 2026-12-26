@@ -3,6 +3,7 @@ import { ResizeHandle } from './ResizeHandle';
 import './note-graph-workspace.css';
 
 export type Arrangement = 'side-by-side' | 'stacked';
+export type WorkspacePane = 'editor' | 'graph' | 'topics';
 interface Preferences { arrangement: Arrangement; ratios: Record<Arrangement, number> }
 export const NOTE_GRAPH_LAYOUT_KEY = 'prism_note_graph_layout';
 export function readWorkspacePreferences(raw: string | null): Preferences {
@@ -26,11 +27,35 @@ export interface WorkspacePaneControls {
   close: () => void;
 }
 
-export function NoteGraphWorkspace({ editor, graph, showEditor, showGraph, onClose }: {
+const PANE_LABELS: Record<WorkspacePane, string> = {
+  editor: 'Note pane',
+  graph: 'Graph pane',
+  topics: 'Topics pane',
+};
+
+const RESIZE_LABELS: Record<string, string> = {
+  'editor+graph': 'Resize note and graph',
+  'editor+topics': 'Resize note and topics',
+  'graph+topics': 'Resize graph and topics',
+};
+
+export function NoteGraphWorkspace({
+  editor,
+  graph,
+  topics,
+  showEditor,
+  showGraph,
+  showTopics = false,
+  onClose,
+}: {
   editor: (controls: WorkspacePaneControls) => ReactNode;
   graph: (controls: WorkspacePaneControls) => ReactNode;
-  showEditor: boolean; showGraph: boolean;
-  onClose: (pane: 'editor' | 'graph') => void;
+  /** Optional third pane so Topics can share the workspace with Notes or Graph. */
+  topics?: (controls: WorkspacePaneControls) => ReactNode;
+  showEditor: boolean;
+  showGraph: boolean;
+  showTopics?: boolean;
+  onClose: (pane: WorkspacePane) => void;
 }) {
   const root = useRef<HTMLDivElement>(null);
   const [preferences, setPreferences] = useState(() => {
@@ -39,7 +64,13 @@ export function NoteGraphWorkspace({ editor, graph, showEditor, showGraph, onClo
   });
   const [size, setSize] = useState({ width: 0, height: 0 });
   const [dragging, setDragging] = useState(false);
-  const split = showEditor && showGraph;
+  const visible = [
+    ...(showEditor ? ['editor' as const] : []),
+    ...(showGraph ? ['graph' as const] : []),
+    ...(showTopics ? ['topics' as const] : []),
+  ];
+  const split = visible.length > 1;
+  const firstPane = visible[0];
   const stacked = preferences.arrangement === 'stacked';
   useLayoutEffect(() => {
     const el = root.current;
@@ -61,27 +92,42 @@ export function NoteGraphWorkspace({ editor, graph, showEditor, showGraph, onClo
   const resized = (value: number): Preferences => ({ ...preferences, ratios: { ...preferences.ratios, [preferences.arrangement]: available ? value / available : 0.5 } });
   const reset = () => save({ ...preferences, ratios: { ...preferences.ratios, [preferences.arrangement]: 0.5 } });
   const toggleArrangement = () => save({ ...preferences, arrangement: stacked ? 'side-by-side' : 'stacked' });
-  const editorControls: WorkspacePaneControls = {
+  const controlsFor = (pane: WorkspacePane): WorkspacePaneControls => ({
     split,
     stacked,
     toggleArrangement,
-    close: () => onClose('editor'),
-  };
-  const graphControls: WorkspacePaneControls = {
-    ...editorControls,
-    close: () => onClose('graph'),
-  };
-  return <div ref={root} className="note-graph-workspace" hidden={!showEditor && !showGraph}
-    data-arrangement={preferences.arrangement} data-split={split || undefined} data-resizing={dragging || undefined}>
-    <section key="editor" className="workspace-pane" data-workspace-pane="editor" aria-label="Note pane" tabIndex={-1} hidden={!showEditor}
-      style={{ flex: split ? `0 0 ${first}px` : '1 1 0' }}>
-      <div className="workspace-pane-content">{editor(editorControls)}</div>
+    close: () => onClose(pane),
+  });
+  const editorControls = controlsFor('editor');
+  const graphControls = controlsFor('graph');
+  const topicsControls = controlsFor('topics');
+  const resizeLabel = RESIZE_LABELS[visible.join('+')] ?? 'Resize panes';
+  return <div ref={root} className="note-graph-workspace" hidden={visible.length === 0}
+    data-arrangement={preferences.arrangement} data-split={split || undefined} data-resizing={dragging || undefined}
+    data-panes={visible.join('+') || undefined}>
+    <section key="editor" className="workspace-pane" data-workspace-pane="editor" aria-label={PANE_LABELS.editor} tabIndex={-1} hidden={!showEditor}
+      style={{ flex: split && firstPane === 'editor' ? `0 0 ${first}px` : '1 1 0' }}>
+      <div className="workspace-pane-content">{showEditor ? editor(editorControls) : null}</div>
     </section>
-    {split && <ResizeHandle direction={stacked ? 'vertical' : 'horizontal'} label="Resize note and graph" value={first} min={minimum} max={available - minimum}
-      onResize={() => {}} onValueChange={value => { if (value !== first && available > minimum * 2) setPreferences(resized(value)); }} onResizeStart={() => setDragging(true)}
-      onResizeEnd={(value, changed) => { setDragging(false); if (changed && available > minimum * 2) save(resized(value)); }} onReset={reset} />}
-    <section key="graph" className="workspace-pane" data-workspace-pane="graph" aria-label="Graph pane" tabIndex={-1} hidden={!showGraph} style={{ flex: '1 1 0' }}>
-      <div className="workspace-pane-content">{graph(graphControls)}</div>
+    {split && firstPane === 'editor' && (
+      <ResizeHandle direction={stacked ? 'vertical' : 'horizontal'} label={resizeLabel} value={first} min={minimum} max={available - minimum}
+        onResize={() => {}} onValueChange={value => { if (value !== first && available > minimum * 2) setPreferences(resized(value)); }} onResizeStart={() => setDragging(true)}
+        onResizeEnd={(value, changed) => { setDragging(false); if (changed && available > minimum * 2) save(resized(value)); }} onReset={reset} />
+    )}
+    <section key="graph" className="workspace-pane" data-workspace-pane="graph" aria-label={PANE_LABELS.graph} tabIndex={-1} hidden={!showGraph}
+      style={{ flex: split && firstPane === 'graph' ? `0 0 ${first}px` : '1 1 0' }}>
+      <div className="workspace-pane-content">{showGraph ? graph(graphControls) : null}</div>
     </section>
+    {split && firstPane === 'graph' && (
+      <ResizeHandle direction={stacked ? 'vertical' : 'horizontal'} label={resizeLabel} value={first} min={minimum} max={available - minimum}
+        onResize={() => {}} onValueChange={value => { if (value !== first && available > minimum * 2) setPreferences(resized(value)); }} onResizeStart={() => setDragging(true)}
+        onResizeEnd={(value, changed) => { setDragging(false); if (changed && available > minimum * 2) save(resized(value)); }} onReset={reset} />
+    )}
+    {topics && (
+      <section key="topics" className="workspace-pane" data-workspace-pane="topics" aria-label={PANE_LABELS.topics} tabIndex={-1} hidden={!showTopics}
+        style={{ flex: '1 1 0' }}>
+        <div className="workspace-pane-content">{showTopics ? topics(topicsControls) : null}</div>
+      </section>
+    )}
   </div>;
 }

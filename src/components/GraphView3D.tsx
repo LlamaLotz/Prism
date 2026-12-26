@@ -39,12 +39,8 @@ interface GraphView3DProps {
   onClearTrace?: () => void;
   /** Focus chip rendered above the canvas by the container. */
   focusOverlay?: React.ReactNode;
-  /** Retrieval-trace layer rendered above the canvas by the container. */
-  traceOverlay?: React.ReactNode;
-  /** Trace glow applied to the real graph nodes and links. */
+  /** Trace glow applied natively to the real graph nodes and links. */
   traceGlow?: TraceGlow | null;
-  /** Receives a screen-space projector for trace block satellites. */
-  traceProjectorRef?: React.MutableRefObject<((id: string) => { x: number; y: number } | null) | null>;
   buildNodeContextMenu?: (node: GraphNode | null) => ContextMenuEntry[];
   buildEmptyContextMenu?: (options: { onReset: () => void; autoRotate?: boolean; onToggleAutoRotate?: () => void }) => ContextMenuEntry[];
 }
@@ -68,6 +64,13 @@ const LINK_COLOR_DARK = 'rgba(245, 242, 242, 0.08)';
 const TOPIC_COLOR = '#2dd4bf';
 const TOPIC_HOVER_COLOR = '#5eead4';
 const TOPIC_LINK_COLOR = 'rgba(45, 212, 191, 0.4)';
+
+// Scratch colors for the ~100ms visual tween loop (single-threaded render).
+const _baseColorTmp = new THREE.Color();
+const _hoverColorTmp = new THREE.Color();
+const _blendColorTmp = new THREE.Color();
+const _emissiveColorTmp = new THREE.Color();
+const _traceColorTmp = new THREE.Color();
 
 export function setGraphPalette(nodeColor: string): void {
   const base = /^#[0-9a-f]{6}$/i.test(nodeColor) ? nodeColor.toLowerCase() : '#38BDF8';
@@ -147,9 +150,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   onClearFocus,
   onClearTrace,
   focusOverlay,
-  traceOverlay,
   traceGlow,
-  traceProjectorRef,
   buildNodeContextMenu,
   buildEmptyContextMenu,
 }) => {
@@ -308,6 +309,247 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   const configuredExistsColor = mixHex(configuredNodeColor, '#ffffff', 0.22);
   const configuredHoverColor = mixHex(configuredNodeColor, '#ffffff', 0.35);
   const themeCacheKey = `|${themeStyle}|${themeMode}`;
+
+  // ── ~100 ms visual tween state (hover glow, focus dim, trace fade) ────────
+  const hoverWeightsRef = useRef<Map<string, number>>(new Map());
+  const focusOpacityRef = useRef<Map<string, number>>(new Map());
+  const traceFadeRef = useRef(0);
+  const lastTraceGlowRef = useRef<TraceGlow | null>(traceGlow ?? null);
+  if (traceGlow) lastTraceGlowRef.current = traceGlow;
+  const visualRafRef = useRef<number | null>(null);
+  const visualLastRef = useRef(0);
+  const tracePulseBoostRef = useRef(0);
+  const hoveredIdRef = useRef<string | null>(null);
+  const configuredColorsRef = useRef({
+    active: configuredNodeColor,
+    exists: configuredExistsColor,
+    hover: configuredHoverColor,
+  });
+  configuredColorsRef.current = {
+    active: configuredNodeColor,
+    exists: configuredExistsColor,
+    hover: configuredHoverColor,
+  };
+  const isGlassRef = useRef(isGlassTheme);
+  isGlassRef.current = isGlassTheme;
+  const applyNodeVisualsRef = useRef<() => void>(() => {});
+
+  const applyNodeVisuals = () => {
+    const glowOn = bioluminescenceRef.current && themeModeRef.current === 'dark';
+    const isGlass = isGlassRef.current;
+    const colors = configuredColorsRef.current;
+    const activeTitle = activeTitleRef.current;
+    const focusIds = focusRef.current?.ids ?? null;
+    const traceFade = traceFadeRef.current;
+    const lastTrace = lastTraceGlowRef.current;
+    const traceActive = traceFade > 0.001 && !!lastTrace;
+    const pulseBoost = tracePulseBoostRef.current;
+
+    for (const [id, mesh] of nodeMeshesRef.current) {
+      const kind = mesh.userData.kind as string | undefined;
+      const title = String(mesh.userData.title ?? '');
+      const isActive = !!activeTitle && title.toLowerCase() === activeTitle;
+      const focusTarget = !focusIds || focusIds.has(id) ? 1 : 0.2;
+      const focusCurrent = focusOpacityRef.current.get(id) ?? focusTarget;
+      const hover = hoverWeightsRef.current.get(id) ?? 0;
+
+      const normalHex =
+        kind === 'topic'
+          ? TOPIC_COLOR
+          : isActive
+            ? colors.active
+            : kind === 'folder'
+              ? '#a78bfa'
+              : mesh.userData.exists
+                ? colors.exists
+                : COLOR_MISSING;
+      const hoverHex = kind === 'topic' ? TOPIC_HOVER_COLOR : colors.hover;
+      _baseColorTmp.set(normalHex);
+      _hoverColorTmp.set(hoverHex);
+      _blendColorTmp.copy(_baseColorTmp).lerp(_hoverColorTmp, hover);
+
+      const state = traceActive ? lastTrace!.nodes.get(id) : undefined;
+      const score = Math.max(0, Math.min(1, state?.score ?? 0));
+      const traceOpacity = !traceActive ? 1 : state ? (state.pruned ? 0.16 : 1) : 0.14;
+      const opacity = focusCurrent + (traceOpacity - focusCurrent) * traceFade;
+      const traceLabelOpacity = !traceActive ? 1 : state ? (state.pruned ? 0.18 : 1) : 0.18;
+      const labelOpacity = focusCurrent + (traceLabelOpacity - focusCurrent) * traceFade;
+
+      const baseScale = Number(mesh.userData.baseScale ?? 1);
+      let traceScale = 1;
+      if (traceActive && state) {
+        traceScale = state.pruned
+          ? 0.88 - score * 0.05
+          : state.origin
+            ? 1.5 + score * 0.25
+            : state.firing
+              ? 1.32 + score * 0.22
+              : state.selected
+                ? 1.25 + score * 0.25
+                : state.visited
+                  ? 1.02 + score * 0.22
+                  : 1;
+      }
+      const combinedScale =
+        baseScale * (1 + 0.3 * hover) * (1 + (traceScale - 1) * traceFade);
+
+      const baseEmissive = isGlass
+        ? glowOn
+          ? isActive
+            ? 1.1
+            : 0.62
+          : isActive
+            ? 0.65
+            : 0.15
+        : glowOn
+          ? isActive
+            ? 0.95
+            : 0.64
+          : 0.35;
+      _emissiveColorTmp.copy(_blendColorTmp);
+      let traceIntensity = 0;
+      if (traceActive) {
+        const traceHex = state
+          ? state.pending
+            ? '#fbbf24'
+            : state.selected ||
+                state.visited ||
+                state.origin ||
+                state.firing ||
+                state.matched
+              ? colors.active
+              : '#000000'
+          : '#000000';
+        _traceColorTmp.set(traceHex);
+        _emissiveColorTmp.lerp(_traceColorTmp, traceFade);
+        if (state && !state.pruned) {
+          traceIntensity = state.pending
+            ? 0.42 + score * 0.22
+            : state.origin
+              ? 0.95 + score * 0.45
+              : state.firing
+                ? 0.52 + score * 0.32
+                : state.selected
+                  ? 0.55 + score * 0.4
+                  : 0.3 + score * 0.32;
+          traceIntensity += pulseBoost;
+        }
+      }
+      const baseIntensity = baseEmissive * (1 + 0.45 * hover);
+      const emissiveIntensity = baseIntensity + (traceIntensity - baseIntensity) * traceFade;
+
+      const material = mesh.material as any;
+      material.color?.copy(_blendColorTmp);
+      material.emissive?.copy(_emissiveColorTmp);
+      if (typeof material.emissiveIntensity === 'number') material.emissiveIntensity = emissiveIntensity;
+      material.opacity = opacity;
+      const transparent = opacity < 0.999;
+      if (material.transparent !== transparent) {
+        material.transparent = transparent;
+        material.needsUpdate = true;
+      }
+      mesh.scale.set(combinedScale, combinedScale, combinedScale);
+
+      const label = nodeSpritesRef.current.get(id);
+      if (label) {
+        label.material.opacity = labelOpacity;
+        const labelTransparent = labelOpacity < 0.999;
+        if (label.material.transparent !== labelTransparent) {
+          label.material.transparent = labelTransparent;
+          label.material.needsUpdate = true;
+        }
+      }
+
+      const halo = nodeHalosRef.current.get(id);
+      if (halo) {
+        const baseOpacity = Number(halo.userData.baseOpacity ?? 0.34);
+        const baseHaloOpacity = glowOn ? baseOpacity * focusCurrent : 0;
+        let traceHaloOpacity = baseHaloOpacity;
+        if (traceActive) {
+          if (!state) {
+            traceHaloOpacity = glowOn ? baseOpacity * 0.12 : 0;
+          } else {
+            const factor = state.pruned
+              ? 0.25
+              : state.origin
+                ? 1.6
+                : state.firing
+                  ? 1.35
+                  : 1.15;
+            traceHaloOpacity = glowOn ? baseOpacity * factor : 0;
+          }
+        }
+        const haloOpacity = Math.min(
+          1,
+          (baseHaloOpacity + (traceHaloOpacity - baseHaloOpacity) * traceFade) *
+            (1 + 0.5 * hover),
+        );
+        const baseHaloScale = Number(halo.userData.baseScale ?? halo.scale.x);
+        const haloScale = baseHaloScale * (1 + 0.35 * hover);
+        halo.material.opacity = haloOpacity;
+        halo.material.color.copy(_blendColorTmp);
+        halo.scale.set(haloScale, haloScale, 1);
+        halo.visible = haloOpacity > 0.01;
+      }
+    }
+  };
+  applyNodeVisualsRef.current = applyNodeVisuals;
+
+  const kickVisualLoop = useCallback(() => {
+    if (typeof window === 'undefined' || visualRafRef.current !== null) return;
+    visualLastRef.current = performance.now();
+    const run = () => {
+      const now = performance.now();
+      const dt = Math.min(0.05, Math.max(0, (now - visualLastRef.current) / 1000));
+      visualLastRef.current = now;
+      const alpha = reduceMotionRef.current ? 1 : 1 - Math.exp(-dt / 0.1);
+      let settled = true;
+
+      const traceTarget = traceGlowRef.current ? 1 : 0;
+      if (traceFadeRef.current !== traceTarget) {
+        const current = traceFadeRef.current;
+        let next = current + (traceTarget - current) * alpha;
+        if (Math.abs(traceTarget - next) < 0.001) next = traceTarget;
+        else settled = false;
+        traceFadeRef.current = next;
+      }
+
+      const hoveredId = hoveredIdRef.current;
+      const hoverMap = hoverWeightsRef.current;
+      for (const [id, current] of Array.from(hoverMap)) {
+        const target = id === hoveredId ? 1 : 0;
+        if (current === target) continue;
+        let next = current + (target - current) * alpha;
+        if (Math.abs(target - next) < 0.001) next = target;
+        else settled = false;
+        hoverMap.set(id, next);
+      }
+
+      const focusIds = focusRef.current?.ids ?? null;
+      for (const id of nodeMeshesRef.current.keys()) {
+        const target = !focusIds || focusIds.has(id) ? 1 : 0.2;
+        const current = focusOpacityRef.current.get(id);
+        if (current === undefined) {
+          focusOpacityRef.current.set(id, target);
+          continue;
+        }
+        if (current === target) continue;
+        let next = current + (target - current) * alpha;
+        if (Math.abs(target - next) < 0.001) next = target;
+        else settled = false;
+        focusOpacityRef.current.set(id, next);
+      }
+
+      applyNodeVisualsRef.current();
+      if (settled) {
+        visualRafRef.current = null;
+        visualLastRef.current = 0;
+      } else {
+        visualRafRef.current = requestAnimationFrame(run);
+      }
+    };
+    visualRafRef.current = requestAnimationFrame(run);
+  }, [reduceMotionRef]);
 
   // ── Scene lighting for glass materials ──────────────────────────────
   // MeshPhysicalMaterial with transmission needs lights + tone mapping to
@@ -610,6 +852,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     halo.scale.set(haloScale, haloScale, 1);
     halo.visible = bioluminescenceActive;
     halo.userData.baseOpacity = haloBaseOpacity;
+    halo.userData.baseScale = haloScale;
     nodeHalosRef.current.set(node.id, halo);
     group.add(halo);
 
@@ -650,103 +893,9 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
         ring.material.color.set(focusColor(currentFocus.kind));
       }
     }
+    if (typeof window !== 'undefined') kickVisualLoop();
     return group;
-  }, [activeTitle, bioluminescenceActive, configuredNodeColor, configuredExistsColor, labelQuality, themeCacheKey]);
-
-  const applyNodeColor = (mesh: THREE.Mesh) => {
-    const title = mesh.userData.title as string | undefined;
-    const isTopic = mesh.userData.kind === 'topic';
-    const isActive = activeTitleRef.current && title && title.toLowerCase() === activeTitleRef.current;
-    const col = isTopic ? TOPIC_COLOR : mesh.userData.kind==='folder' ? '#a78bfa' : isActive ? configuredNodeColor : mesh.userData.exists ? configuredExistsColor : COLOR_MISSING;
-    const halo = nodeHalosRef.current.get(String(mesh.userData.traceId ?? ''));
-    if (halo) halo.material.color.set(col);
-    const base = materialFor(col, !!isActive);
-    const current = mesh.material as THREE.Material;
-    if ((current as any).type !== (base as any).type) {
-      const next = base.clone();
-      (next as any).opacity = (current as any).opacity ?? 1;
-      (next as any).transparent = (current as any).transparent ?? false;
-      mesh.material = next;
-      current.dispose();
-      return;
-    }
-    copyMaterial(current, base);
-    const glow = traceGlowRef.current;
-    const trace = glow?.nodes.get(String(mesh.userData.traceId ?? ''));
-    const next = mesh.material as any;
-    if (trace) {
-      next.opacity = trace.pruned ? 0.16 : 1;
-      next.transparent = trace.pruned;
-      const emissive = trace.pending ? '#fbbf24' : trace.selected || trace.visited || trace.origin || trace.firing || trace.matched ? configuredNodeColor : '#000000';
-      next.emissive?.set(emissive);
-      next.emissiveIntensity = trace.pruned ? 0 : trace.origin ? 1.05 : trace.firing ? 0.72 : trace.selected ? 0.65 : trace.visited ? 0.38 : trace.pending ? 0.42 : 0;
-    } else if (glow) {
-      // Everything outside the retrieval path recedes while the trace runs.
-      next.opacity = 0.14;
-      next.transparent = true;
-      next.emissive?.set('#000000');
-      next.emissiveIntensity = 0;
-    } else {
-      // Restore the base material glow (copyMaterial above), which carries
-      // the bioluminescent emissive boost when enabled.
-      next.opacity = 1;
-      next.transparent = false;
-    }
-  };
-
-  const projectTraceNode = useCallback((id: string) => {
-    const graph = graphRef.current;
-    if (!graph) return null;
-
-    // Prefer the rendered mesh so a block satellite follows the actual parent
-    // mark through camera orbit and layout motion, not a stale data position.
-    const mesh = nodeMeshesRef.current.get(id);
-    if (mesh) {
-      try {
-        const camera = graph.camera?.();
-        const renderer = graph.renderer?.();
-        if (camera && renderer) {
-          const size = renderer.getSize(new THREE.Vector2());
-          if (!size.x || !size.y) throw new Error('renderer not sized');
-          const world = new THREE.Vector3();
-          mesh.getWorldPosition(world);
-          world.project(camera);
-          return {
-            x: (world.x + 1) / 2 * size.x,
-            y: (-world.y + 1) / 2 * size.y,
-          };
-        }
-      } catch {
-        // Fall through to the data-position projection.
-      }
-    }
-
-    if (typeof graph.graph2ScreenCoords !== 'function') return null;
-    const data = typeof graph.graphData === 'function' ? graph.graphData() : stableData;
-    const node = (data?.nodes ?? stableData.nodes).find((candidate: any) => String(candidate.id) === id);
-    if (!node || !Number.isFinite(node.x) || !Number.isFinite(node.y)) return null;
-    const screen = graph.graph2ScreenCoords(node.x, node.y, node.z);
-    if (!Number.isFinite(screen?.x) || !Number.isFinite(screen?.y)) return null;
-    return { x: screen.x, y: screen.y };
-  }, [stableData]);
-
-  useEffect(() => {
-    if (!traceProjectorRef) return;
-    traceProjectorRef.current = projectTraceNode;
-    return () => {
-      if (traceProjectorRef.current === projectTraceNode) traceProjectorRef.current = null;
-    };
-  }, [projectTraceNode, traceProjectorRef]);
-
-  const traceEmissive = (state: { selected: boolean; visited: boolean; pending: boolean; pruned: boolean; score?: number; origin?: boolean; firing?: boolean; matched?: boolean }) => {
-    const score = Math.max(0, Math.min(1, state.score ?? 0));
-    if (state.pruned) return 0;
-    if (state.pending) return 0.42 + score * 0.22;
-    if (state.origin) return 0.95 + score * 0.45;
-    if (state.firing) return 0.52 + score * 0.32;
-    if (state.selected) return 0.55 + score * 0.4;
-    return 0.3 + score * 0.32;
-  };
+  }, [activeTitle, bioluminescenceActive, configuredNodeColor, configuredExistsColor, labelQuality, themeCacheKey, kickVisualLoop]);
 
   const startTracePulse = () => {
     if (reduceMotionRef.current) return;
@@ -755,112 +904,17 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     const duration = 620;
     const tick = (now: number) => {
       const progress = Math.min(1, (now - started) / duration);
-      const boost = Math.sin(Math.PI * progress) * 0.45;
-      for (const [id, mesh] of nodeMeshesRef.current) {
-        const state = traceGlowRef.current?.nodes.get(id);
-        if (!state || state.pruned) continue;
-        const material = mesh.material as any;
-        if (typeof material.emissiveIntensity === 'number') {
-          material.emissiveIntensity = traceEmissive(state) + boost;
-        }
-      }
+      tracePulseBoostRef.current = Math.sin(Math.PI * progress) * 0.45;
+      applyNodeVisualsRef.current();
       if (progress < 1) {
         tracePulseRef.current = requestAnimationFrame(tick);
       } else {
-        // Leave the loop at the steady emissive level for the current state.
-        for (const [id, mesh] of nodeMeshesRef.current) {
-          const state = traceGlowRef.current?.nodes.get(id);
-          if (!state || state.pruned) continue;
-          const material = mesh.material as any;
-          if (typeof material.emissiveIntensity === 'number') {
-            material.emissiveIntensity = traceEmissive(state);
-          }
-        }
+        tracePulseBoostRef.current = 0;
+        applyNodeVisualsRef.current();
         tracePulseRef.current = null;
       }
     };
     tracePulseRef.current = requestAnimationFrame(tick);
-  };
-
-  const applyTraceGlow = () => {
-    const glow = traceGlowRef.current;
-    const glowOn = bioluminescenceRef.current && themeModeRef.current === 'dark';
-    for (const [id, mesh] of nodeMeshesRef.current) {
-      applyNodeColor(mesh);
-      const state = glow?.nodes.get(id);
-      const material = mesh.material as any;
-      const label = nodeSpritesRef.current.get(id);
-      const halo = nodeHalosRef.current.get(id);
-      const haloBase = Number(halo?.userData.baseOpacity ?? 0.34);
-      const base = mesh.userData.baseScale as number;
-      if (!glow) {
-        material.opacity = 1;
-        material.transparent = false;
-        mesh.scale.set(base, base, base);
-        if (label) { label.material.opacity = 1; label.material.transparent = false; }
-        if (halo) {
-          halo.material.opacity = glowOn ? haloBase : 0;
-          halo.visible = halo.material.opacity > 0.01;
-        }
-        continue;
-      }
-      if (!state) {
-        material.opacity = 0.14;
-        material.transparent = true;
-        material.emissive?.set('#000000');
-        material.emissiveIntensity = 0;
-        mesh.scale.set(base, base, base);
-        if (label) { label.material.opacity = 0.18; label.material.transparent = true; }
-        if (halo) {
-          halo.material.opacity = glowOn ? haloBase * 0.12 : 0;
-          halo.visible = halo.material.opacity > 0.01;
-        }
-        continue;
-      }
-      if (halo) {
-        const haloScale = state.pruned ? 0.25 : state.origin ? 1.6 : state.firing ? 1.35 : 1.15;
-        halo.material.opacity = glowOn ? haloBase * haloScale : 0;
-        halo.visible = halo.material.opacity > 0.01;
-      }
-      const score = Math.max(0, Math.min(1, state.score ?? 0));
-      const scale = state.pruned
-        ? base * (0.88 - score * 0.05)
-        : state.origin
-          ? base * (1.5 + score * 0.25)
-          : state.firing
-            ? base * (1.32 + score * 0.22)
-            : state.selected
-              ? base * (1.25 + score * 0.25)
-              : state.visited
-                ? base * (1.02 + score * 0.22)
-                : base;
-      mesh.scale.set(scale, scale, scale);
-      material.opacity = state.pruned ? 0.16 : 1;
-      material.transparent = state.pruned;
-      const emissive = state.pending ? '#fbbf24' : state.origin || state.firing || state.selected || state.visited || state.matched ? configuredNodeColor : '#000000';
-      material.emissive?.set(emissive);
-      material.emissiveIntensity = traceEmissive(state);
-      if (label) {
-        label.material.opacity = state.pruned ? 0.18 : 1;
-        label.material.transparent = state.pruned;
-      }
-    }
-    if (glow) startTracePulse();
-  };
-
-  const applyHover = (node: any | null) => {
-    for (const [, mesh] of nodeMeshesRef.current) { mesh.scale.set(mesh.userData.baseScale, mesh.userData.baseScale, mesh.userData.baseScale); applyNodeColor(mesh); }
-    if (node) {
-      const mesh = nodeMeshesRef.current.get(node.id);
-      if (mesh) {
-        const s = mesh.userData.baseScale * 1.3;
-        mesh.scale.set(s, s, s);
-        // Topics keep their teal identity when hovered instead of borrowing the
-        // accent-colored hover shade.
-        const hoverColor = node.kind === 'topic' ? TOPIC_HOVER_COLOR : configuredHoverColor;
-        copyMaterial(mesh.material as THREE.Material, materialFor(hoverColor, false));
-      }
-    }
   };
 
   const updateTooltip = (node: any) => {
@@ -890,6 +944,11 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       suppressedHubRef.current = null;
     }
     lastHoveredIdRef.current = nextId;
+    hoveredIdRef.current = nextId;
+    if (nextId !== null && !hoverWeightsRef.current.has(nextId)) {
+      hoverWeightsRef.current.set(nextId, 0);
+    }
+    kickVisualLoop();
 
     const isHub = node && (node.kind === 'folder' || node.kind === 'topic');
     if (isHub) {
@@ -898,19 +957,20 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       hoverFocusRef.current?.(null);
     }
 
-    applyHover(node ?? null);
     if (!node) { stopTooltipPoll(); setTooltip(null); return; }
     updateTooltip(node);
     startTooltipPoll(node);
-  }, [activeTitle, configuredNodeColor, configuredExistsColor, configuredHoverColor]);
+  }, [activeTitle, configuredNodeColor, configuredExistsColor, configuredHoverColor, kickVisualLoop]);
 
   const handlePointerLeave = useCallback(() => {
     stopTooltipPoll();
     setTooltip(null);
     lastHoveredIdRef.current = null;
+    hoveredIdRef.current = null;
     suppressedHubRef.current = null;
     hoverFocusRef.current?.(null);
-  }, []);
+    kickVisualLoop();
+  }, [kickVisualLoop]);
 
   const traceLink = useCallback((link?: any) => {
     if (!link) return undefined;
@@ -1042,47 +1102,28 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     pendingFrameRef.current = true;
   }, [graphData.nodes.length]);
 
+  // Any visual target change (hover, focus, accent, data, bioluminescence)
+  // kicks the ~100ms tween loop; it runs once even when already settled.
   useEffect(() => {
-    const ids = focusRef.current?.ids ?? null;
-    const traceGlowNow = traceGlowRef.current;
-    for (const [id, halo] of nodeHalosRef.current) {
-      const base = Number(halo.userData.baseOpacity ?? 0.34);
-      let opacity = bioluminescenceActive ? base : 0;
-      if (traceGlowNow) {
-        const state = traceGlowNow.nodes.get(id);
-        opacity *= !state ? 0.12 : state.pruned ? 0.25 : state.origin ? 1.6 : 1.15;
-      } else if (ids && !ids.has(id)) {
-        opacity *= 0.2;
-      }
-      halo.material.opacity = opacity;
-      halo.visible = opacity > 0.01;
-    }
-    for (const [, mesh] of nodeMeshesRef.current) applyNodeColor(mesh);
-  }, [activeTitle, bioluminescenceActive, configuredNodeColor, configuredExistsColor]);
+    kickVisualLoop();
+  }, [
+    activeTitle,
+    bioluminescenceActive,
+    configuredNodeColor,
+    configuredExistsColor,
+    focus,
+    graphData,
+    kickVisualLoop,
+  ]);
 
-  // Dim non-focused nodes and fade the hub halo. Materials are per-node, so
-  // this never mutates the shared cache or re-heats the simulation.
+  // Focus rings (hub spotlight) fade smoothly over ~100ms; node opacity/halo
+  // dimming is blended by the visual tween loop above.
   useEffect(() => {
-    const targets: Array<{ material: THREE.Material; from: number; to: number; sprite?: THREE.Sprite }> = [];
-    const ids = focus?.ids ?? null;
-    for (const [id, mesh] of nodeMeshesRef.current) {
-      const material = mesh.material as THREE.Material;
-      targets.push({ material, from: material.opacity ?? 1, to: !ids || ids.has(id) ? 1 : 0.2 });
-    }
-    for (const [id, sprite] of nodeSpritesRef.current) {
-      const material = sprite.material;
-      targets.push({ material, from: material.opacity ?? 1, to: !ids || ids.has(id) ? 1 : 0.2 });
-    }
-    for (const [id, halo] of nodeHalosRef.current) {
-      const baseOpacity = Number(halo.userData.baseOpacity ?? 0.34);
-      const to = !bioluminescenceActive ? 0 : !ids || ids.has(id) ? baseOpacity : baseOpacity * 0.2;
-      halo.visible = true;
-      targets.push({ material: halo.material, from: halo.material.opacity, to, sprite: halo });
-    }
+    const targets: Array<{ material: THREE.Material; from: number; to: number; sprite: THREE.Sprite }> = [];
     for (const [id, ring] of nodeRingsRef.current) {
       const isHub = !!focus && id === focus.hubId;
       if (isHub && focus) ring.material.color.set(focusColor(focus.kind));
-      // Keep every halo visible while its opacity fades; the apply step hides
+      // Keep every ring visible while its opacity fades; the apply step hides
       // fully transparent sprites so no ring pops out of existence.
       ring.visible = true;
       targets.push({ material: ring.material, from: ring.material.opacity, to: isHub ? 1 : 0, sprite: ring });
@@ -1113,7 +1154,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     }
 
     const started = performance.now();
-    const duration = 180;
+    const duration = 100;
     const tick = (now: number) => {
       const progress = Math.min(1, (now - started) / duration);
       apply(progress);
@@ -1123,11 +1164,19 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     focusRafRef.current = requestAnimationFrame(tick);
   }, [focus, bioluminescenceActive]);
 
-  // Trace glow is applied after focus so the retrieval path wins over the
-  // transient folder/topic spotlight.
+  // Trace glow fades in/out natively on the real nodes; clearing the trace
+  // keeps the last trace available while traceFade decays over ~100ms.
   useEffect(() => {
-    applyTraceGlow();
-  }, [traceGlow, configuredNodeColor, bioluminescenceActive]);
+    if (traceGlow) {
+      lastTraceGlowRef.current = traceGlow;
+      startTracePulse();
+    } else if (tracePulseRef.current !== null) {
+      cancelAnimationFrame(tracePulseRef.current);
+      tracePulseRef.current = null;
+      tracePulseBoostRef.current = 0;
+    }
+    kickVisualLoop();
+  }, [traceGlow, configuredNodeColor, bioluminescenceActive, kickVisualLoop]);
 
   useEffect(() => {
     const g = graphRef.current, controls = g?.controls?.();
@@ -1263,6 +1312,13 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       if (graphRef.current) { const controls = graphRef.current.controls?.(); if (controls) controls.dispose?.(); }
       if (focusRafRef.current !== null) cancelAnimationFrame(focusRafRef.current);
       if (tracePulseRef.current !== null) cancelAnimationFrame(tracePulseRef.current);
+      if (visualRafRef.current !== null) cancelAnimationFrame(visualRafRef.current);
+      visualRafRef.current = null;
+      focusRafRef.current = null;
+      tracePulseRef.current = null;
+      tracePulseBoostRef.current = 0;
+      hoverWeightsRef.current.clear();
+      focusOpacityRef.current.clear();
       for (const group of nodeGroupsRef.current) disposeNodeGroup(group);
       nodeGroupsRef.current.clear();
       sphereGeoRef.current?.dispose();
@@ -1307,22 +1363,33 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     return best;
   };
 
+  const withPaneClose = (items: ContextMenuEntry[]): ContextMenuEntry[] => {
+    if (!onClose) return items;
+    return [
+      ...items,
+      { kind: 'separator', id: 'sep-close-graph-pane' },
+      { kind: 'item', id: 'close-graph-pane', label: 'Close Graph Pane', icon: X, onSelect: onClose },
+    ];
+  };
+
   useContextMenu('graph', (event, target) => {
     if (!target) return null;
     if (!target.closest?.('.graph-canvas') || target.closest?.('button, a')) return 'suppress';
     const mouse = event as MouseEvent;
     const node = pickNodeAt(mouse.clientX, mouse.clientY);
     if (node && buildNodeContextMenu) {
-      return { ariaLabel: 'Graph actions', items: buildNodeContextMenu(node) };
+      return { ariaLabel: 'Graph actions', items: withPaneClose(buildNodeContextMenu(node)) };
     }
     if (buildEmptyContextMenu) {
       return {
         ariaLabel: 'Graph actions',
-        items: buildEmptyContextMenu({
-          onReset: handleResetCamera,
-          autoRotate,
-          onToggleAutoRotate: () => setAutoRotate((value) => !value),
-        }),
+        items: withPaneClose(
+          buildEmptyContextMenu({
+            onReset: handleResetCamera,
+            autoRotate,
+            onToggleAutoRotate: () => setAutoRotate((value) => !value),
+          }),
+        ),
       };
     }
     return 'suppress';
@@ -1387,7 +1454,6 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
           cooldownTime={prefersReducedMotion && !dragging ? 0 : 1200}
         />
         {focusOverlay}
-        {traceOverlay}
         {tooltip && (
           <div className="absolute z-10 pointer-events-none bg-slate-900/95 border border-slate-700/80 rounded-lg px-3 py-2 shadow-2xl backdrop-blur-sm"
             style={{ left: tooltip.x + 14, top: tooltip.y - 8, transform: 'translateY(-100%)' }}>

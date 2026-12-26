@@ -705,6 +705,8 @@ export interface BrainNotePlacement {
   domainHemispheres: Uint8Array;
   /** Result of computeBrainPointSize(count, basePointSize). */
   pointSize: number;
+  /** Normalized effective accent color used for notes, note links and pulses. */
+  accentColor: string;
   indexById: Map<string, number>;
   scaffold: BrainScaffold;
 }
@@ -960,6 +962,7 @@ export function placeNotesInBrain(
     domainRegions: new Uint8Array(0),
     domainHemispheres: new Uint8Array(0),
     pointSize,
+    accentColor: accent,
     indexById,
     scaffold,
   });
@@ -1079,7 +1082,9 @@ export function placeNotesInBrain(
     domainHemispheres[d] = slot & 1;
     const hash = hashString(domainLabels[d]);
     domainSeeds[d] = hash01(hash, 9);
-    const hue = (baseHsv.h + (hash01(hash, 3) - 0.5) * 46 + 360) % 360;
+    // Keep the domain hue tightly clustered around the effective accent (±18°)
+    // so the brain visibly matches the user's chosen accent color.
+    const hue = (baseHsv.h + (hash01(hash, 3) - 0.5) * 36 + 360) % 360;
     const sat = clamp(baseHsv.s * (0.82 + hash01(hash, 5) * 0.32), 0.42, 1);
     const val = clamp(baseHsv.v * (0.86 + hash01(hash, 7) * 0.24), 0.58, 1);
     const [r, g, b] = hexToRgb01(hsvToHex(hue, sat, val));
@@ -1183,9 +1188,9 @@ export function placeNotesInBrain(
       cb = fb;
       boost = 1.85;
     } else if (kind === 'topic') {
-      const cyan =
+      const emerald =
         hash01(hashString(ids[i] || String(node.tag ?? node.title ?? 'topic')), 23) >= 0.5;
-      const [tr, tg, tb] = hexToRgb01(cyan ? '#00e5ff' : '#2dd4bf');
+      const [tr, tg, tb] = hexToRgb01(emerald ? '#10b981' : '#2dd4bf');
       cr = tr;
       cg = tg;
       cb = tb;
@@ -1456,6 +1461,7 @@ export function placeNotesInBrain(
     domainRegions,
     domainHemispheres,
     pointSize,
+    accentColor: accent,
     indexById,
     scaffold,
   };
@@ -1472,6 +1478,8 @@ export interface BrainTractOptions {
   segments?: number;
   /** Active/focused/traced node ids whose links must be represented first. */
   priorityIds?: Iterable<string> | null;
+  /** Canonical normalized endpoint-pair keys (a|b) for active trace links. */
+  priorityPairs?: Iterable<string> | null;
   activeId?: string | null;
 }
 
@@ -1502,7 +1510,14 @@ export interface BrainSynapticTracts {
 type TractKind = 'wiki' | 'contains' | 'topic';
 
 const TRACT_FOLDER_TINTS = [hexToRgb01('#a855f7'), hexToRgb01('#8b5cf6')] as const;
-const TRACT_TOPIC_TINTS = [hexToRgb01('#2dd4bf'), hexToRgb01('#00e5ff')] as const;
+const TRACT_TOPIC_TINTS = [hexToRgb01('#2dd4bf'), hexToRgb01('#10b981')] as const;
+
+/** Canonical normalized pair key matching traceGlow link keys. */
+function normalizedPairKey(a: string, b: string): string {
+  const left = String(a ?? '').toLowerCase().replace(/\\/g, '/').replace(/\.md$/, '').trim();
+  const right = String(b ?? '').toLowerCase().replace(/\\/g, '/').replace(/\.md$/, '').trim();
+  return left < right ? `${left}|${right}` : `${right}|${left}`;
+}
 
 interface TractCandidate {
   a: number;
@@ -1581,6 +1596,10 @@ export function buildSynapticTracts(
   if (options.priorityIds) {
     for (const id of options.priorityIds) prioritySet.add(String(id));
   }
+  const priorityPairSet = new Set<string>();
+  if (options.priorityPairs) {
+    for (const pair of options.priorityPairs) priorityPairSet.add(String(pair));
+  }
   const activeId = options.activeId ? String(options.activeId) : null;
 
   const prioritize = (a: number, b: number): { priority: boolean; active: boolean; both: boolean } => {
@@ -1589,7 +1608,9 @@ export function buildSynapticTracts(
     const pa = prioritySet.has(idA);
     const pb = prioritySet.has(idB);
     const active = activeId !== null && (activeId === idA || activeId === idB);
-    return { priority: pa || pb || active, active, both: pa && pb };
+    const tracedLink =
+      priorityPairSet.size > 0 && priorityPairSet.has(normalizedPairKey(idA, idB));
+    return { priority: pa || pb || active || tracedLink, active, both: pa && pb };
   };
 
   const kinds = placement.kinds;
@@ -1752,6 +1773,9 @@ export function buildSynapticTracts(
 
   const p = placement.positions;
   const c = placement.colors;
+  const [accentR, accentG, accentB] = hexToRgb01(
+    normalizeAccent(placement.accentColor ?? '#38BDF8'),
+  );
   let v = 0;
 
   for (let t = 0; t < tractCount; t += 1) {
@@ -1810,7 +1834,7 @@ export function buildSynapticTracts(
         ab = bb = tint[2];
       }
     } else if (tract.kind === 'topic') {
-      // Topic edges carry the emerald/cyan topic tint.
+      // Topic edges carry the teal/emerald topic tint.
       const topicIdx =
         kinds?.[tract.a] === 'topic' ? tract.a : kinds?.[tract.b] === 'topic' ? tract.b : -1;
       if (topicIdx >= 0) {
@@ -1824,6 +1848,12 @@ export function buildSynapticTracts(
         ag = bg = tint[1];
         ab = bb = tint[2];
       }
+    } else {
+      // Note-to-note synaptic tracts and their pulse sparks follow the
+      // effective user accent directly so links read as the chosen hue.
+      ar = br = accentR;
+      ag = bg = accentG;
+      ab = bb = accentB;
     }
 
     for (let j = 0; j < segments; j += 1) {

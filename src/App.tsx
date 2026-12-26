@@ -7,6 +7,7 @@ import { AssistantWorkspace } from './components/study/AssistantWorkspace';
 import { activeSharedChat, sharedStudy, study } from './services/study';
 import { ModelServiceRecovery } from './components/ModelServiceRecovery';
 import { TraceProvider } from './components/trace/TraceProvider';
+import { traceRuntime } from './services/traceRuntime';
 import { AgentHud } from './components/AgentHud';
 import { appController } from './services/appController';
 import {
@@ -68,6 +69,9 @@ import { ToastCenter } from './components/ui/ToastCenter';
 import { toast } from './services/toast';
 
 const LOCAL_STORAGE_KEY = 'prism_app_settings';
+
+/** Which two panes share the workspace while layout === 'split'. */
+type SplitPair = 'editor+graph' | 'editor+topics' | 'graph+topics';
 
 // Reconstructs the D3 graph from the SQLite-served snapshot, adding uncreated
 // nodes for any linked-but-missing titles (same semantics as buildGraphData).
@@ -490,17 +494,48 @@ export default function App() {
   const [layout, setLayout] = useState<AppPage>(
     DEFAULT_SETTINGS.appearance.startupView
   );
+  const [splitPair, setSplitPair] = useState<SplitPair>('editor+graph');
   const focusPane = (pane: 'editor' | 'graph') => requestAnimationFrame(() => {
     const target = document.querySelector<HTMLElement>(`[data-workspace-pane="${pane}"]`);
     (pane === 'editor' ? target?.querySelector<HTMLElement>('.cm-content, textarea') ?? target : target)?.focus({ preventScroll: true });
   });
   const navigateWorkspace = (view: AppPage, openingNote = false) => {
+    if (view === 'split') setSplitPair('editor+graph');
     setLayout(current => {
       if (view === 'editor' && (current === 'split' || (current === 'graph' && (openingNote || activeNote)))) return 'split';
       if (view === 'graph' && (current === 'split' || (current === 'editor' && activeNote))) return 'split';
       return view;
     });
     if (view === 'editor' || view === 'graph') focusPane(view);
+  };
+  const showEditorPane =
+    layout === 'editor' ||
+    (layout === 'split' && (splitPair === 'editor+graph' || splitPair === 'editor+topics'));
+  const showGraphPane =
+    layout === 'graph' ||
+    (layout === 'split' && (splitPair === 'editor+graph' || splitPair === 'graph+topics'));
+  const showTopicsPane =
+    layout === 'topics' ||
+    (layout === 'split' && (splitPair === 'editor+topics' || splitPair === 'graph+topics'));
+  const openTopicsInSplit = (target: 'editor' | 'graph') => {
+    setSplitPair(target === 'editor' ? 'editor+topics' : 'graph+topics');
+    setLayout('split');
+    focusPane(target === 'editor' ? 'editor' : 'graph');
+  };
+  const handleClosePane = (pane: 'editor' | 'graph' | 'topics') => {
+    if (layout !== 'split') return;
+    let remaining: 'editor' | 'graph' | 'topics';
+    if (splitPair === 'editor+graph') remaining = pane === 'editor' ? 'graph' : 'editor';
+    else if (splitPair === 'editor+topics') remaining = pane === 'editor' ? 'topics' : 'editor';
+    else remaining = pane === 'graph' ? 'topics' : 'graph';
+    setLayout(remaining);
+    if (remaining === 'editor' || remaining === 'graph') {
+      focusPane(remaining);
+    } else {
+      requestAnimationFrame(() =>
+        document.querySelector<HTMLElement>('[data-workspace-pane="topics"]')?.focus({ preventScroll: true }),
+      );
+    }
   };
   const [notebookVisited, setNotebookVisited] = useState(false);
   const [studyUnsavedPaths,setStudyUnsavedPaths]=useState<string[]>([]);
@@ -512,6 +547,15 @@ export default function App() {
   useEffect(()=>{const resize=()=>setWindowWidth(window.innerWidth);window.addEventListener('resize',resize);return()=>window.removeEventListener('resize',resize);},[]);
 
   const [showAICoPilot, setShowAICoPilot] = useState(DEFAULT_SETTINGS.appearance.aiPanelOpenOnStart);
+  // Closing the AI Assistant clears any active retrieval trace so AI-driven
+  // graph highlights fade away instead of remaining lit.
+  const previousShowAssistantRef = useRef(showAICoPilot);
+  useEffect(() => {
+    if (previousShowAssistantRef.current && !showAICoPilot) {
+      traceRuntime.clear();
+    }
+    previousShowAssistantRef.current = showAICoPilot;
+  }, [showAICoPilot]);
   // Requested block scroll (blockId or 1-based line + timestamp), passed to the Editor.
   const [scrollRequest, setScrollRequest] = useState<{ blockId?: string; line?: number; ts: number } | null>(null);
 
@@ -2080,6 +2124,7 @@ export default function App() {
   const handleOpenNoteInSplit = (note: NoteFile) => {
     setScrollRequest(null);
     setActiveNote(note);
+    setSplitPair('editor+graph');
     setLayout('split');
     requestAnimationFrame(() => focusPane('editor'));
     appLogger.info(`Note opened in split view: ${note.title}`);
@@ -2267,6 +2312,7 @@ export default function App() {
     isIngestModalOpen,
     settingsInitialSection,
     setLayout,
+    setSplitPair,
     setActiveNote,
     setScrollRequest,
     setSidebarCollapsed,
@@ -2293,7 +2339,7 @@ export default function App() {
       if (page === 'notes') live.setLayout('editor');
       else if (page === 'graph') live.setLayout('graph');
       else if (page === 'graph3d') { live.setLayout('graph'); live.setGraphModeRequest({ mode: '3d', ts: Date.now() }); }
-      else if (page === 'split') live.setLayout('split');
+      else if (page === 'split') { live.setSplitPair('editor+graph'); live.setLayout('split'); }
       else if (page === 'notebook') live.setLayout('notebook');
       else if (page === 'topics') live.setLayout('topics');
     },
@@ -2505,9 +2551,12 @@ export default function App() {
         <div className="workspace-panels relative flex-1 flex min-w-0 min-h-0 overflow-hidden">
           <PdfWorkspace vaultPath={settings.vaultPath} notePath={activeNote?.path} />
           
-          <NoteGraphWorkspace showEditor={layout === 'editor' || layout === 'split'} showGraph={layout === 'graph' || layout === 'split'}
-            onClose={pane => { const remaining = pane === 'editor' ? 'graph' : 'editor'; setLayout(remaining); focusPane(remaining); }}
-            editor={paneControls => (layout === 'editor' || layout === 'split') && (
+          <NoteGraphWorkspace
+            showEditor={showEditorPane}
+            showGraph={showGraphPane}
+            showTopics={showTopicsPane}
+            onClose={handleClosePane}
+            editor={paneControls => showEditorPane && (
             <ErrorBoundary fallbackTitle="Editor Component Crashed">
               <Editor
                 note={activeNote}
@@ -2538,7 +2587,7 @@ export default function App() {
               />
             </ErrorBoundary>
             )}
-            graph={paneControls => (layout === 'graph' || layout === 'split') && (
+            graph={paneControls => showGraphPane && (
             <GraphViewContainer
               key={`${settings.appearance.themeStyle}|${settings.appearance.themeMode}|${settings.appearance.darkVariant ?? 'default'}`}
               graphData={graphData} notes={notes} folders={folders} onSelectFolder={revealFolder}
@@ -2562,6 +2611,7 @@ export default function App() {
               autoRotateSpeed={settings.appearance.autoRotateSpeed}
               labelQuality={settings.appearance.labelQuality}
               nodeColor={settings.appearance.graphNodeColor}
+              accentColor={settings.appearance.accentColor}
               themeStyle={settings.appearance.themeStyle}
               themeMode={settings.appearance.themeMode}
               darkVariant={settings.appearance.darkVariant ?? 'default'}
@@ -2569,6 +2619,18 @@ export default function App() {
               brainDisplay={settings.appearance.brainDisplay}
               graphBioluminescence={settings.appearance.graphBioluminescence ?? true}
             />
+            )}
+            topics={paneControls => showTopicsPane && (
+              <TopicsView
+                onWikiLinkClick={handleWikiLinkClick}
+                onViewInGraph={showTopicInGraph}
+                onSearchTag={searchTopicInSidebar}
+                onOpenInSplit={openTopicsInSplit}
+                onOpenNoteInSplit={handleOpenTitleInSplit}
+                onVaultChanged={() => { void fetchNotes(); void loadGraph(); }}
+                focusTag={topicsFocusTag}
+                splitControls={paneControls}
+              />
             )}
           />
 
@@ -2583,9 +2645,6 @@ export default function App() {
               </ErrorBoundary>
             </div>
           )}
-          {/* Vault-wide @topic groups Pane */}
-          {layout === 'topics' && <TopicsView onWikiLinkClick={handleWikiLinkClick} onViewInGraph={showTopicInGraph} onSearchTag={searchTopicInSidebar} onOpenInSplit={handleOpenTitleInSplit} onVaultChanged={() => { void fetchNotes(); void loadGraph(); }} focusTag={topicsFocusTag} />}
-
         </div>
       </div>
       </MaterialSurface>

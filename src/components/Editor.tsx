@@ -3586,6 +3586,18 @@ const sidecarPath = (notePath: string): string => {
           onSelect: openHistory,
         },
       );
+      if (paneControls?.split) {
+        items.push(
+          { kind: 'separator', id: 'sep-close-pane' },
+          {
+            kind: 'item',
+            id: 'close-note-pane',
+            label: 'Close Note Pane',
+            icon: X,
+            onSelect: paneControls.close,
+          },
+        );
+      }
       return { items, ariaLabel: 'Editor actions' };
     }
 
@@ -3644,6 +3656,18 @@ const sidecarPath = (notePath: string): string => {
         onSelect: openHistory,
       },
     );
+    if (paneControls?.split) {
+      items.push(
+        { kind: 'separator', id: 'sep-close-pane' },
+        {
+          kind: 'item',
+          id: 'close-note-pane',
+          label: 'Close Note Pane',
+          icon: X,
+          onSelect: paneControls.close,
+        },
+      );
+    }
     return { items, ariaLabel: 'Editor actions' };
   };
 
