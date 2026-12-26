@@ -18,7 +18,7 @@ test('First-run onboarding signs in with OpenRouter OAuth, shows account label a
   await expect(assistant).toBeVisible({ timeout: 45000 });
   const onboarding = assistant.getByRole('region', { name: 'AI provider setup' });
   await expect(onboarding).toBeVisible();
-  await onboarding.getByRole('tab', { name: 'OpenRouter', exact: true }).click();
+  await onboarding.getByRole('tab', { name: 'Sign in', exact: true }).click();
   await onboarding.getByRole('button', { name: 'Sign in with OpenRouter' }).click();
   await expect(onboarding.getByText(/Connected as/)).toBeVisible();
   await expect(onboarding.getByText('openrouter-user')).toBeVisible();

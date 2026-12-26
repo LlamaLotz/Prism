@@ -83,6 +83,7 @@ const CONSOLE_URLS: Record<string, string> = {
   google: 'https://aistudio.google.com/app/apikey',
   groq: 'https://console.groq.com/keys',
   huggingface: 'https://huggingface.co/settings/tokens',
+  kilo: 'https://app.kilo.ai/',
   lmstudio: 'https://lmstudio.ai/',
   meta: 'https://llama.com/',
   minimax: 'https://platform.minimax.io/',
@@ -235,6 +236,26 @@ const PROVIDER_SEEDS: ApiProviderSeed[] = [
     note: 'Free Inference API for thousands of models. Keys from huggingface.co/settings/tokens.',
   },
   {
+    id: 'kilo',
+    name: 'Kilo AI Gateway',
+    baseUrl: 'https://ai-gateway.kilo.ai/api/v1',
+    canEditBaseUrl: true,
+    keyPrefixes: ['kilo_pat_', 'kilo_bot_', 'kilo_'],
+    keyPlaceholder: 'kilo_pat_...',
+    needsKey: true,
+    defaultModel: 'kilo-auto/free',
+    authModes: ['oauth', 'apiKey'],
+    note: 'Unified AI gateway with free auto-routed models (kilo-auto/free). Sign in with Kilo or paste a Kilo API key.',
+    suggestedModels: [
+      'kilo-auto/free',
+      'nvidia/nemotron-3.5-super-vl:free',
+      'nvidia/nemotron-3.5-lightning:free',
+      'google/gemma-4-31b-it:free',
+      'z-ai/glm-5.3:free',
+      'upstage/solar-mini-4-5-free',
+    ],
+  },
+  {
     id: 'lmstudio',
     name: 'LM Studio (local)',
     baseUrl: 'http://localhost:1234/v1',
@@ -317,9 +338,10 @@ const PROVIDER_SEEDS: ApiProviderSeed[] = [
     keyPrefixes: ['sk-'],
     keyPlaceholder: 'sk-...',
     needsKey: true,
-    defaultModel: 'gpt-5.4',
-    note: 'Paid API. Keys from platform.openai.com/api-keys.',
-    suggestedModels: ['gpt-5.4', 'gpt-5.4-mini', 'gpt-4.1', 'o4-mini'],
+    defaultModel: 'gpt-5.4-mini',
+    authModes: ['oauth', 'apiKey'],
+    note: 'Sign in with ChatGPT (Plus, Pro, Go, or Business) or paste an OpenAI API key from platform.openai.com/api-keys.',
+    suggestedModels: ['gpt-5.4-mini', 'gpt-5.4', 'gpt-4.1', 'o4-mini'],
   },
   {
     id: 'openrouter',
@@ -436,11 +458,13 @@ const PROVIDER_SEEDS: ApiProviderSeed[] = [
   },
 ];
 
-export interface OpenRouterFreeSuggestion {
+export interface ProviderModelSuggestion {
   id: string;
   label: string;
   badge?: string;
 }
+
+export interface OpenRouterFreeSuggestion extends ProviderModelSuggestion {}
 
 /**
  * One-click OpenRouter free-model picks shown in onboarding and Settings → AI.
@@ -452,6 +476,27 @@ export const OPENROUTER_FREE_SUGGESTIONS: OpenRouterFreeSuggestion[] = [
   { id: 'nvidia/nemotron-3.5-lightning:free', label: 'Nemotron 3.5 Lightning' },
   { id: 'google/gemma-4-31b-it:free', label: 'Gemma 4 31B' },
   { id: 'z-ai/glm-5.3:free', label: 'GLM 5.3' },
+];
+
+/**
+ * One-click Kilo AI Gateway free-model picks. `kilo-auto/free` is the Kilo
+ * OAuth default (auto-routes across free models).
+ */
+export const KILO_FREE_SUGGESTIONS: ProviderModelSuggestion[] = [
+  { id: 'kilo-auto/free', label: 'Auto Free' },
+  { id: 'nvidia/nemotron-3.5-super-vl:free', label: 'Nemotron 3.5 Super VL' },
+  { id: 'nvidia/nemotron-3.5-lightning:free', label: 'Nemotron 3.5 Lightning' },
+  { id: 'google/gemma-4-31b-it:free', label: 'Gemma 4 31B' },
+  { id: 'z-ai/glm-5.3:free', label: 'GLM 5.3' },
+  { id: 'upstage/solar-mini-4-5-free', label: 'Solar Mini 4.5' },
+];
+
+/** One-click model picks for OpenAI ChatGPT OAuth sign-in. */
+export const OPENAI_CHATGPT_SUGGESTIONS: ProviderModelSuggestion[] = [
+  { id: 'gpt-5.4-mini', label: 'GPT-5.4 Mini' },
+  { id: 'gpt-5.4', label: 'GPT-5.4' },
+  { id: 'gpt-4.1', label: 'GPT-4.1' },
+  { id: 'o4-mini', label: 'o4-mini' },
 ];
 
 export const API_PROVIDERS: ApiProvider[] = PROVIDER_SEEDS.map((seed) => {
