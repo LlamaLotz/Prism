@@ -7,7 +7,7 @@
 //!
 //! The ONNX graph and its external weight file are downloaded once into the
 //! app cache, verified by size and SHA-256, and then executed fully offline.
-//! Execution uses the pinned ONNX Runtime 1.18.1 that the rest of the app
+//! Execution uses the pinned ONNX Runtime 1.23.2 that the rest of the app
 //! already links.
 //!
 //! The model is only ever used to produce embeddings. It never generates note
