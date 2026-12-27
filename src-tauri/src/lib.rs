@@ -1991,7 +1991,8 @@ fn looks_vision_capable(model: &str) -> bool {
     let model = model.to_ascii_lowercase();
     [
         "gemini", "gemma-4", "gemma4", "gpt-4o", "gpt-4.1", "gpt-5", "claude", "qwen3-vl",
-        "qwen3.5", "qwen2.5-vl", "llava", "pixtral", "vision", "-vl",
+        "qwen3.5", "qwen2.5-vl", "llava", "pixtral", "vision", "-vl", "deepseek-vl",
+        "deepseek_vl", "kimi-vl", "glm-4v", "glm-4.1v", "omni", "o3", "o4",
     ]
     .iter()
     .any(|needle| model.contains(needle))
@@ -2017,9 +2018,130 @@ fn is_local_provider_url(url: &str) -> bool {
         .is_some_and(|host| matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1"))
 }
 
-/// Resolves an optional vision-capable provider for `ocr_and_vision` video
-/// analysis. Prefers a running local Qwen 3.5 4B server with the vision
-/// projector; cloud providers are skipped under Strict Local privacy.
+fn vision_config_json(provider: &str, base_url: &str, model: &str, api_key: &str) -> String {
+    serde_json::json!({
+        "provider": provider,
+        "baseUrl": base_url,
+        "model": model,
+        "apiKey": api_key
+    })
+    .to_string()
+}
+
+fn resolve_local_vision_tier_from_status(
+    app: &tauri::AppHandle,
+    status: &crate::local_llm::LocalLlmStatus,
+    requested: Option<&str>,
+) -> Option<String> {
+    let requested = requested.map(str::trim).filter(|value| !value.is_empty());
+    let tier = match requested {
+        Some(value) => crate::local_llm::tier_for_model_or_id(value)?,
+        None => crate::local_llm::tier_for_model_or_id(&status.selected_tier)?,
+    };
+    let mmproj_installed = status
+        .tiers
+        .iter()
+        .find(|candidate| candidate.id == tier.id)
+        .map(|candidate| candidate.mmproj_installed)
+        .unwrap_or_else(|| {
+            status.selected_tier.eq_ignore_ascii_case(tier.id) && status.mmproj_installed
+        });
+    if !mmproj_installed {
+        return None;
+    }
+    let is_active = status.selected_tier.eq_ignore_ascii_case(tier.id);
+    if status.running && is_active {
+        if let Some(endpoint) = status
+            .endpoint_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|endpoint| !endpoint.is_empty())
+        {
+            return Some(vision_config_json(
+                "openai-compatible",
+                endpoint,
+                tier.model_id,
+                "",
+            ));
+        }
+    }
+    match tauri::async_runtime::block_on(crate::local_llm::ensure_started_for_tier(
+        app,
+        Some(tier.id),
+    )) {
+        Ok((endpoint, model_id)) => {
+            let endpoint = endpoint.trim();
+            if endpoint.is_empty() {
+                return None;
+            }
+            let model = if model_id.trim().is_empty() {
+                tier.model_id
+            } else {
+                model_id.as_str()
+            };
+            Some(vision_config_json(
+                "openai-compatible",
+                endpoint,
+                model,
+                "",
+            ))
+        }
+        Err(_) if status.running => status
+            .endpoint_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|endpoint| !endpoint.is_empty())
+            .map(|endpoint| {
+                vision_config_json("openai-compatible", endpoint, tier.model_id, "")
+            }),
+        Err(_) => None,
+    }
+}
+
+fn resolve_local_vision_tier(app: &tauri::AppHandle, requested: Option<&str>) -> Option<String> {
+    let status = crate::local_llm::local_llm_status(app.clone()).ok()?;
+    resolve_local_vision_tier_from_status(app, &status, requested)
+}
+
+fn resolve_configured_vision_route(
+    app: &tauri::AppHandle,
+    route: &config::OmniRouteConfig,
+    strict_local: bool,
+) -> Option<String> {
+    let provider = route.provider.trim();
+    let base_url = route.base_url.trim();
+    let model = route.model.trim();
+    let managed_local = provider.eq_ignore_ascii_case(crate::local_llm::PROVIDER_ID)
+        || crate::local_llm::is_sentinel_base_url(base_url);
+    if managed_local {
+        let requested = if model.is_empty() { None } else { Some(model) };
+        return resolve_local_vision_tier(app, requested);
+    }
+    if base_url.is_empty() || model.is_empty() {
+        return None;
+    }
+    let local_http = is_local_provider_url(base_url);
+    if strict_local && !local_http {
+        return None;
+    }
+    let Ok(key) = tauri::async_runtime::block_on(config::provider_key_async(route)) else {
+        return None;
+    };
+    let provider_lower = provider.to_ascii_lowercase();
+    if key.is_empty()
+        && !local_http
+        && !matches!(provider_lower.as_str(), "ollama" | "lmstudio" | "llamacpp")
+    {
+        return None;
+    }
+    Some(vision_config_json(provider, base_url, model, &key))
+}
+
+/// Resolves an optional vision-capable provider for `vision` /
+/// `ocr_and_vision` video analysis. Prefers the explicit `VIDEO_VISION` route,
+/// then an installed managed local Qwen 3.5 tier with the vision projector,
+/// then any vision-capable configured provider (cloud providers are skipped
+/// under Strict Local privacy).
 pub(crate) fn resolve_vision_config(
     app: &tauri::AppHandle,
     video_visual: knowledge::documents::VideoVisualMode,
@@ -2027,63 +2149,54 @@ pub(crate) fn resolve_vision_config(
     if !video_visual.wants_vision() {
         return None;
     }
-    if let Ok(status) = crate::local_llm::local_llm_status(app.clone()) {
-        if status.mmproj_installed && status.running {
-            if let Some(endpoint) = status.endpoint_url {
-                return Some(
-                    serde_json::json!({
-                        "provider": "openai-compatible",
-                        "baseUrl": endpoint,
-                        "model": status.model_id,
-                        "apiKey": ""
-                    })
-                    .to_string(),
-                );
+    let cfg = config::load_runtime_config(app).unwrap_or_default();
+    let strict_local = cfg.models.privacy == knowledge::models::PrivacyMode::StrictLocal;
+    if let Some(route_id) = cfg.models.routes.get("VIDEO_VISION") {
+        let route_id = route_id.trim();
+        if !route_id.is_empty() {
+            if let Some(profile) = cfg
+                .models
+                .providers
+                .iter()
+                .find(|profile| profile.id == route_id)
+            {
+                if let Some(resolved) =
+                    resolve_configured_vision_route(app, &profile.config, strict_local)
+                {
+                    return Some(resolved);
+                }
             }
         }
     }
-    let cfg = config::load_runtime_config(app)?;
-    if cfg.models.privacy == knowledge::models::PrivacyMode::StrictLocal {
+    if let Ok(status) = crate::local_llm::local_llm_status(app.clone()) {
+        if status.mmproj_installed {
+            if let Some(resolved) = resolve_local_vision_tier_from_status(app, &status, None) {
+                return Some(resolved);
+            }
+        }
+    }
+    if strict_local {
         return None;
     }
-    let mut candidates: Vec<&config::OmniRouteConfig> = cfg
-        .models
-        .providers
-        .iter()
-        .filter(|profile| {
-            profile.capabilities.iter().any(|capability| capability == "generation")
-                && provider_supports_vision(profile)
-        })
-        .map(|profile| &profile.config)
-        .collect();
-    if looks_vision_capable(&cfg.omni_route.model) {
-        candidates.push(&cfg.omni_route);
-    }
-    for route in candidates {
-        let provider = route.provider.trim();
-        let base_url = route.base_url.trim();
-        let model = route.model.trim();
-        if base_url.is_empty() || model.is_empty() {
-            continue;
-        }
-        let Ok(key) = tauri::async_runtime::block_on(config::provider_key_async(route)) else {
-            continue;
-        };
-        if key.is_empty()
-            && !is_local_provider_url(base_url)
-            && !matches!(provider, "ollama" | "lmstudio" | "llamacpp")
+    for profile in cfg.models.providers.iter().filter(|profile| {
+        profile
+            .capabilities
+            .iter()
+            .any(|capability| capability.eq_ignore_ascii_case("generation"))
+            && provider_supports_vision(profile)
+    }) {
+        if let Some(resolved) =
+            resolve_configured_vision_route(app, &profile.config, strict_local)
         {
-            continue;
+            return Some(resolved);
         }
-        return Some(
-            serde_json::json!({
-                "provider": provider,
-                "baseUrl": base_url,
-                "model": model,
-                "apiKey": key
-            })
-            .to_string(),
-        );
+    }
+    if looks_vision_capable(&cfg.omni_route.model) {
+        if let Some(resolved) =
+            resolve_configured_vision_route(app, &cfg.omni_route, strict_local)
+        {
+            return Some(resolved);
+        }
     }
     None
 }

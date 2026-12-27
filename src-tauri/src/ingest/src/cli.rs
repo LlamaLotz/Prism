@@ -31,7 +31,9 @@ pub enum VideoVisual {
     Off,
     #[value(name = "ocr")]
     Ocr,
-    #[value(name = "ocr_and_vision", alias = "ocr-and-vision")]
+    #[value(name = "vision", alias = "ai_vision", alias = "ai-vision")]
+    Vision,
+    #[value(name = "ocr_and_vision", alias = "ocr-and-vision", alias = "ocr_vision")]
     OcrAndVision,
 }
 impl VideoVisual {
@@ -39,7 +41,8 @@ impl VideoVisual {
         match s.to_ascii_lowercase().replace('-', "_").as_str() {
             "off" | "none" | "disabled" => Ok(Self::Off),
             "ocr" => Ok(Self::Ocr),
-            "ocr_and_vision" | "ocr_vision" | "vision" => Ok(Self::OcrAndVision),
+            "vision" | "ai_vision" => Ok(Self::Vision),
+            "ocr_and_vision" | "ocr_vision" => Ok(Self::OcrAndVision),
             _ => Err(crate::Error::new("input", "Invalid video visual analysis mode")),
         }
     }
@@ -47,14 +50,18 @@ impl VideoVisual {
         match self {
             Self::Off => "off",
             Self::Ocr => "ocr",
+            Self::Vision => "vision",
             Self::OcrAndVision => "ocr_and_vision",
         }
     }
     pub fn enabled(self) -> bool {
         self != Self::Off
     }
+    pub fn wants_ocr(self) -> bool {
+        matches!(self, Self::Ocr | Self::OcrAndVision)
+    }
     pub fn wants_vision(self) -> bool {
-        self == Self::OcrAndVision
+        matches!(self, Self::Vision | Self::OcrAndVision)
     }
 }
 #[derive(Debug, Parser)]
