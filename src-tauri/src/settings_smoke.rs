@@ -49,6 +49,7 @@ pub fn run() {
             watcher_path: Mutex::new(None),
             watcher_stop: Mutex::new(None),
             embeddings: Arc::new(Mutex::new(None)),
+            embeddings_init: Arc::new(Mutex::new(())),
             embed_lock: Arc::new(Mutex::new(())),
             linker_cache: Mutex::new(None),
         })

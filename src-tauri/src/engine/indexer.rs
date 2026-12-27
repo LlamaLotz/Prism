@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use walkdir::WalkDir;
 
 use crate::db;
-use crate::linker::NoteLinker;
+use crate::linker::{LinkMention, NoteLinker};
 
 /// Maximum number of files indexed concurrently. Kept small: every worker owns
 /// its own SQLite connection and holds its current file in memory, so more
@@ -200,57 +200,199 @@ fn file_metadata(vault_path: &Path, path: &Path) -> Option<IndexedFile> {
     })
 }
 
-/// Runs `work` over `paths` with at most [`MAX_INDEX_WORKERS`] concurrent
-/// workers, back-pressuring the producer through a bounded channel so only a
-/// handful of paths are ever in flight. Every worker owns a single SQLite
-/// connection reused across all the files it processes.
-fn run_pool_with_conn<F>(paths: &[PathBuf], app_handle: &tauri::AppHandle, work: F)
+/// Notes read from disk per worker before a single batched writer transaction.
+const WRITE_BATCH_SIZE: usize = 16;
+
+/// Disk-reader concurrency is capped at two workers even if `MAX_INDEX_WORKERS`
+/// grows: reading files is cheap and parallel, while SQLite writes are
+/// serialized through a single writer connection (one transaction per batch).
+fn run_reader_writer_pool<T, P, W>(paths: &[PathBuf], prepare: P, mut write_batch: W) -> Result<(), String>
 where
-    F: Fn(&rusqlite::Connection, &Path) + Send + Sync + 'static,
+    T: Send + 'static,
+    P: Fn(&Path) -> Option<T> + Send + Sync + 'static,
+    W: FnMut(Vec<T>) -> Result<(), String>,
 {
     if paths.is_empty() {
-        return;
+        return Ok(());
     }
 
-    let (tx, rx) = std::sync::mpsc::sync_channel::<PathBuf>(MAX_INDEX_WORKERS);
-    // std receivers are not Clone; a shared mutex lets every worker pull from
-    // the same bounded queue (back-pressure still applies via the channel).
-    let rx = Arc::new(Mutex::new(rx));
-    let work = Arc::new(work);
-    let workers = MAX_INDEX_WORKERS.min(paths.len());
+    let workers = MAX_INDEX_WORKERS.min(2).min(paths.len());
+    // Bounded batch queue: readers back-pressure when the writer is busy, so
+    // only a handful of note bodies are ever held in memory.
+    let (batch_tx, batch_rx) = std::sync::mpsc::sync_channel::<Vec<T>>(2);
+    let queue = Arc::new(paths.to_vec());
+    let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let prepare = Arc::new(prepare);
 
-    let mut handles = Vec::with_capacity(workers);
+    let mut readers = Vec::with_capacity(workers);
     for _ in 0..workers {
-        let rx = rx.clone();
-        let work = work.clone();
-        let app_handle = app_handle.clone();
-        handles.push(std::thread::spawn(move || {
-            let Ok(conn) = db::init_db(&app_handle) else {
-                return;
-            };
+        let batch_tx = batch_tx.clone();
+        let queue = Arc::clone(&queue);
+        let next = Arc::clone(&next);
+        let prepare = Arc::clone(&prepare);
+        readers.push(std::thread::spawn(move || {
+            let mut batch = Vec::with_capacity(WRITE_BATCH_SIZE);
             loop {
-                let path = match rx.lock().unwrap().recv() {
-                    Ok(path) => path,
-                    Err(_) => break, // sender(s) dropped: no more work
+                let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(path) = queue.get(index) else {
+                    break;
                 };
-                work(&conn, &path);
+                if let Some(item) = prepare(path) {
+                    batch.push(item);
+                    if batch.len() >= WRITE_BATCH_SIZE {
+                        let full =
+                            std::mem::replace(&mut batch, Vec::with_capacity(WRITE_BATCH_SIZE));
+                        if batch_tx.send(full).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+            if !batch.is_empty() {
+                let _ = batch_tx.send(batch);
             }
         }));
     }
-    drop(rx); // drop our own Arc so workers own the only strong refs
+    drop(batch_tx);
 
-    for path in paths {
-        let _ = tx.send(path.clone());
+    let mut result = Ok(());
+    for batch in batch_rx {
+        if let Err(error) = write_batch(batch) {
+            result = Err(error);
+            break;
+        }
     }
-    drop(tx);
+    for reader in readers {
+        let _ = reader.join();
+    }
+    result
+}
 
-    for h in handles {
-        let _ = h.join();
+struct PreparedNote {
+    path_str: String,
+    title: String,
+    aliases: Vec<String>,
+    content: String,
+    meta: Option<IndexedFile>,
+}
+
+/// Applies one batch of note upserts/syncs in a single write transaction. Each
+/// note runs inside a savepoint so a single corrupt/failed note cannot abort
+/// the whole batch.
+fn write_index_batch(
+    conn: &rusqlite::Connection,
+    scope: &crate::knowledge::Scope,
+    batch: Vec<PreparedNote>,
+    results: &mut Vec<IndexedFile>,
+    existing: &mut HashSet<String>,
+    errors: &mut Vec<String>,
+) -> Result<(), String> {
+    let mut tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let mut completed = Vec::with_capacity(batch.len());
+    for note in batch {
+        let outcome: Result<Option<bool>, String> = {
+            let mut savepoint = tx.savepoint().map_err(|e| e.to_string())?;
+            let step = (|| -> Result<Option<bool>, String> {
+                if db::upsert_note_in_tx(
+                    &savepoint,
+                    &note.path_str,
+                    &note.title,
+                    &note.path_str,
+                    &note.aliases,
+                )
+                .is_err()
+                {
+                    return Ok(None);
+                }
+                let (_, changed) = crate::knowledge::sync_in_tx(
+                    &savepoint,
+                    &scope.vault_id,
+                    &note.path_str,
+                    &note.content,
+                )?;
+                // Unchanged notes were already tag-reconciled when the vault
+                // activated; only new/changed content needs a fresh tag scan.
+                if changed {
+                    let _ = db::sync_note_tags_in_tx(&savepoint, &note.path_str, &note.content);
+                }
+                Ok(Some(changed))
+            })();
+            match step {
+                Ok(Some(changed)) => {
+                    savepoint.commit().map_err(|e| e.to_string())?;
+                    Ok(Some(changed))
+                }
+                Ok(None) => {
+                    let _ = savepoint.rollback();
+                    Ok(None)
+                }
+                Err(error) => {
+                    let _ = savepoint.rollback();
+                    Err(error)
+                }
+            }
+        };
+        match outcome {
+            Ok(Some(_)) => completed.push(note),
+            Ok(None) => {}
+            Err(error) => errors.push(error),
+        }
     }
+    tx.commit().map_err(|e| e.to_string())?;
+    for note in completed {
+        existing.insert(note.path_str);
+        if let Some(meta) = note.meta {
+            results.push(meta);
+        }
+    }
+    Ok(())
+}
+
+struct PreparedLink {
+    path_str: String,
+    content: String,
+    mentions: Vec<LinkMention>,
+    targets: Vec<String>,
+}
+
+fn write_link_batch(conn: &rusqlite::Connection, batch: Vec<PreparedLink>) -> Result<(), String> {
+    let mut tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    for item in batch {
+        let backlinks_ok = {
+            let mut savepoint = tx.savepoint().map_err(|e| e.to_string())?;
+            let ok = db::update_backlinks_in_tx(
+                &savepoint,
+                &item.path_str,
+                &item.mentions,
+                &item.content,
+            )
+            .is_ok();
+            if ok {
+                let _ = savepoint.commit();
+            } else {
+                let _ = savepoint.rollback();
+            }
+            ok
+        };
+        if !backlinks_ok {
+            continue;
+        }
+        if let Ok(mut savepoint) = tx.savepoint() {
+            if db::update_links_flat_in_tx(&savepoint, &item.path_str, &item.targets).is_ok() {
+                let _ = savepoint.commit();
+            } else {
+                let _ = savepoint.rollback();
+            }
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())
 }
 
 /// Indexes every markdown file under `vault_path` with a bounded worker pool:
-///  - Phase 1: upsert each note (+aliases) inside a single transaction.
+///  - Phase 1: at most two readers stream files; a single writer upserts notes,
+///    aliases and knowledge blocks in one transaction per batch.
 ///  - Phase 2: purge index rows for files that no longer exist on disk
 ///    (deleted notes would otherwise linger as "ghosts" in the graph, the
 ///    backlink panel and the mention dictionary).
@@ -273,65 +415,63 @@ pub fn index_vault(
     // variant, and the native path. Those are three SQLite rows (the unique
     // constraint compares exact strings) and therefore three graph nodes.
     // Phase 1 recreates one canonical row for every file on disk.
-    {
-        let conn = db::init_db(&app_handle)?;
-        crate::knowledge::reconcile_paths(&conn, &scope.vault_id)?;
-    }
+    let conn = db::init_db(&app_handle)?;
+    crate::knowledge::reconcile_paths(&conn, &scope.vault_id)?;
 
     let paths = collect_markdown_paths(&vault_root);
     let folders = collect_folder_paths(&vault_root);
 
-    // ---- Phase 1: upsert notes + aliases (bounded pool, transactional) ----
-    let results: Arc<Mutex<Vec<IndexedFile>>> = Arc::new(Mutex::new(Vec::new()));
-    let existing: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
-    let errors = Arc::new(Mutex::new(Vec::<String>::new()));
-    run_pool_with_conn(&paths, &app_handle, {
-        let job = job.cloned();
-        let errors = errors.clone();
-        let scope = scope.clone();
-        let results = results.clone();
-        let existing = existing.clone();
-        let vault_root = vault_root.clone();
-        move |conn, path| {
-            if job.as_ref().is_some_and(|j| j.check().is_err()) {
-                return;
-            }
-            let Ok(content) = std::fs::read_to_string(path) else {
-                return;
-            };
-            // Single canonical spelling for every DB write. `sync` normalizes
-            // too, but the legacy `notes`/tags/backlink tables below use this
-            // value directly.
-            let path_str = crate::path_util::path_id(path);
-            let title = path
-                .file_stem()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let aliases = crate::watcher::extract_aliases(&content);
-            if db::upsert_note(conn, &path_str, &title, &path_str, &aliases).is_ok() {
-                match crate::knowledge::sync(conn, &scope.vault_id, &path_str, &content) {
-                    Ok((_, changed)) => {
-                        // Unchanged notes were already tag-reconciled when the
-                        // vault activated; only new/changed content needs a
-                        // fresh tag scan here.
-                        if changed {
-                            let _ = db::sync_note_tags(conn, &path_str, &content);
-                        }
-                    }
-                    Err(error) => {
-                        errors.lock().unwrap().push(error);
-                        return;
-                    }
+    // ---- Phase 1: upsert notes + aliases (2 disk readers, 1 batch writer) ----
+    let mut results: Vec<IndexedFile> = Vec::new();
+    let mut existing: HashSet<String> = HashSet::new();
+    let mut errors: Vec<String> = Vec::new();
+    {
+        let job_read = job.cloned();
+        let job_write = job.cloned();
+        let scope_write = scope.clone();
+        let vault_root_read = vault_root.clone();
+        run_reader_writer_pool(
+            &paths,
+            move |path: &Path| {
+                if job_read.as_ref().is_some_and(|j| j.check().is_err()) {
+                    return None;
                 }
-                existing.lock().unwrap().insert(path_str.clone());
-                if let Some(meta) = file_metadata(&vault_root, path) {
-                    results.lock().unwrap().push(meta);
+                let content = std::fs::read_to_string(path).ok()?;
+                // Single canonical spelling for every DB write. `sync` normalizes
+                // too, but the legacy `notes`/tags/backlink tables below use this
+                // value directly.
+                let path_str = crate::path_util::path_id(path);
+                let title = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let aliases = crate::watcher::extract_aliases(&content);
+                let meta = file_metadata(&vault_root_read, path);
+                Some(PreparedNote {
+                    path_str,
+                    title,
+                    aliases,
+                    content,
+                    meta,
+                })
+            },
+            |batch| {
+                if let Some(job) = job_write.as_ref() {
+                    job.check()?;
                 }
-            }
-        }
-    });
+                write_index_batch(
+                    &conn,
+                    &scope_write,
+                    batch,
+                    &mut results,
+                    &mut existing,
+                    &mut errors,
+                )
+            },
+        )?;
+    }
 
-    if let Some(error) = errors.lock().unwrap().first() {
+    if let Some(error) = errors.first() {
         return Err(error.clone());
     }
     if let Some(job) = job {
@@ -340,8 +480,7 @@ pub fn index_vault(
     }
     // ---- Phase 2: purge index rows for notes missing from disk ----
     {
-        let conn = db::init_db(&app_handle)?;
-        let mut set = existing.lock().unwrap().clone();
+        let mut set = existing.clone();
         let paths: Vec<String> = {
             let mut stmt = conn
                 .prepare("SELECT path FROM notes")
@@ -364,43 +503,48 @@ pub fn index_vault(
         db::purge_stale_notes(&conn, &set)?;
     }
 
-    // ---- Phase 3: rebuild the link graph (bounded pool, batched writes) ----
+    // ---- Phase 3: rebuild the link graph (2 disk readers, 1 batch writer) ----
     {
-        let dictionary = db::init_db(&app_handle)
-            .ok()
-            .and_then(|conn| crate::knowledge::dictionary(&conn, &scope.vault_id).ok())
-            .unwrap_or_default();
+        let dictionary = crate::knowledge::dictionary(&conn, &scope.vault_id).unwrap_or_default();
         let linker = Arc::new(NoteLinker::new(dictionary));
-
-        run_pool_with_conn(&paths, &app_handle, {
-            let linker = linker.clone();
-            move |conn, path| {
-                let Ok(content) = std::fs::read_to_string(path) else {
-                    return;
-                };
-                let path_str = crate::path_util::path_id(path);
-
-                let mentions = linker.find_mentions(&content, Some(&path_str));
-                if db::update_backlinks(conn, &path_str, &mentions, &content).is_err() {
-                    return;
+        let linker_read = linker.clone();
+        let job_read = job.cloned();
+        let job_write = job.cloned();
+        run_reader_writer_pool(
+            &paths,
+            move |path: &Path| {
+                if job_read.as_ref().is_some_and(|j| j.check().is_err()) {
+                    return None;
                 }
-
+                let content = std::fs::read_to_string(path).ok()?;
+                let path_str = crate::path_util::path_id(path);
+                let mentions = linker_read.find_mentions(&content, Some(&path_str));
                 // Applied [[wikilinks]] drive the graph; store their target
                 // titles so the D3 graph can be served from SQLite (zero-IPC).
                 let targets = db::extract_applied_links(&content);
-                let _ = db::update_links_flat(conn, &path_str, &targets);
-            }
-        });
+                Some(PreparedLink {
+                    path_str,
+                    content,
+                    mentions,
+                    targets,
+                })
+            },
+            |batch| {
+                if let Some(job) = job_write.as_ref() {
+                    job.check()?;
+                }
+                write_link_batch(&conn, batch)
+            },
+        )?;
     }
 
     if let Some(job) = job {
         job.check()?;
         job.progress(1.0)?;
     }
-    let mut out = results.lock().unwrap();
-    out.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+    results.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
     Ok(IndexedVault {
-        files: out.clone(),
+        files: results,
         folders,
     })
 }

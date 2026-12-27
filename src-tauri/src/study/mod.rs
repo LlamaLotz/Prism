@@ -167,54 +167,260 @@ fn chat_provider_id(v:&Value)->Result<&str,String>{
     v["providerId"].as_str().ok_or_else(||"Missing providerId; select Default model or a saved provider.".into())
 }
 
+/// Only mutating notebook actions serialize on the global vault mutation lock.
+/// Read-only actions must stay responsive while indexing/saving/ingesting holds it.
+fn study_action_requires_lock(action: &str) -> bool {
+    matches!(
+        action,
+        "setCollectionCover"
+            | "deleteCollection"
+            | "saveCollection"
+            | "saveArtifact"
+            | "review"
+            | "quizAttempt"
+            | "newChat"
+            | "adoptChat"
+            | "setChatProvider"
+            | "storeAudio"
+    )
+}
+
+fn with_study_action_lock<T>(
+    action: &str,
+    work: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let _lock = if study_action_requires_lock(action) {
+        Some(operations::lock()?)
+    } else {
+        None
+    };
+    work()
+}
+
+fn collections_page(c: &Connection) -> Result<Value, String> {
+    let mut q = c
+        .prepare("SELECT id FROM collections ORDER BY rowid")
+        .map_err(error)?;
+    let ids = q
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(error)?;
+    Ok(json!(ids
+        .iter()
+        .map(|id| collection(c, id))
+        .collect::<Result<Vec<_>, _>>()?))
+}
+
+fn sources_page(
+    c: &Connection,
+    index: &Connection,
+    s: &Scope,
+    payload: &Value,
+) -> Result<Value, String> {
+    let ids = source_ids(c, string(payload, "collectionId")?)?;
+    let mut rows = Vec::new();
+    for id in ids {
+        let mut source = resolve(index, s, &id)?;
+        source.text.clear();
+        rows.push(source);
+    }
+    Ok(json!(rows))
+}
+
+fn note_index_item(id: &str, title: &str, stored_path: &str, root: &Path) -> Value {
+    json!({
+        "id": normalize_key(id),
+        "title": title,
+        "path": vault_relative_display(root, stored_path),
+    })
+}
+
+/// Exact vault-relative path lookup (plus paginated search over indexed notes).
+/// Path lookup returns at most one item and does not scan the 100-row page, so
+/// any note in a large vault resolves in `< 1 ms`.
+fn notes_page(index: &Connection, s: &Scope, payload: &Value) -> Result<Value, String> {
+    if let Some(requested) = payload["path"]
+        .as_str()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        let normalized = requested.replace('\\', "/");
+        let mut relative = normalized.as_str();
+        while let Some(rest) = relative.strip_prefix("./") {
+            relative = rest;
+        }
+        let relative = relative.trim_start_matches('/');
+        let found: Option<(String, String, String)> = if relative.is_empty()
+            || relative
+                .split('/')
+                .any(|part| part == ".." || part == ".")
+        {
+            None
+        } else {
+            let absolute = crate::path_util::path_id(&s.root.join(relative));
+            let exact: Option<(String, String, String)> = index
+                .query_row(
+                    "SELECT id,title,path FROM knowledge_notes WHERE vault_id=?1 AND deleted=0 AND path=?2 LIMIT 1",
+                    params![s.vault_id, absolute],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(error)?;
+            if exact.is_some() {
+                exact
+            } else {
+                // Windows paths are case-insensitive; retry with a folded match
+                // only when the exact spelling misses.
+                #[cfg(windows)]
+                {
+                    index
+                        .query_row(
+                            "SELECT id,title,path FROM knowledge_notes WHERE vault_id=?1 AND deleted=0 AND lower(path)=lower(?2) LIMIT 1",
+                            params![s.vault_id, absolute],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .optional()
+                        .map_err(error)?
+                }
+                #[cfg(not(windows))]
+                {
+                    None
+                }
+            }
+        };
+        let items: Vec<Value> = found
+            .iter()
+            .map(|(id, title, path)| note_index_item(id, title, path, &s.root))
+            .collect();
+        return Ok(json!({"items": items, "nextOffset": Value::Null}));
+    }
+
+    let query = payload["query"].as_str().unwrap_or("").to_lowercase();
+    let offset = payload["offset"].as_i64().unwrap_or(0).max(0);
+    let mut q = index
+        .prepare("SELECT id,title,path FROM knowledge_notes WHERE vault_id=?1 AND deleted=0 AND (instr(lower(title),?2)>0 OR instr(lower(path),?2)>0) ORDER BY lower(title),id LIMIT 101 OFFSET ?3")
+        .map_err(error)?;
+    let mut rows = q
+        .query_map(params![s.vault_id, query, offset], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(error)?;
+    let more = rows.len() > 100;
+    rows.truncate(100);
+    let items: Vec<Value> = rows
+        .iter()
+        .map(|(id, title, path)| note_index_item(id, title, path, &s.root))
+        .collect();
+    Ok(json!({"items": items, "nextOffset": if more { Some(offset + 100) } else { None }}))
+}
+
+fn save_collection(
+    c: &Connection,
+    index: &Connection,
+    s: &Scope,
+    payload: &Value,
+) -> Result<Value, String> {
+    let title = string(payload, "title")?.trim();
+    if title.len() > 200 {
+        return Err("Collection title is too long".into());
+    }
+    let id = payload["id"]
+        .as_str()
+        .map(String::from)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    if !id.starts_with("legacy-chat:") && id.parse::<uuid::Uuid>().is_err() {
+        return Err("Invalid collection ID".into());
+    }
+    library::unique_title(c, &id, title)?;
+    let raw: Vec<String> =
+        serde_json::from_value::<Vec<String>>(payload["sourceIds"].clone()).map_err(error)?;
+    // Deduplicate after normalizing legacy bare ids and `note:` ids so callers
+    // passing both "uuid" and "note:uuid" resolve to one source, preserving order.
+    let mut ids = Vec::with_capacity(raw.len());
+    let mut seen = HashSet::with_capacity(raw.len());
+    for key in raw {
+        let normalized = normalize_key(&key);
+        if seen.insert(normalized.clone()) {
+            ids.push(normalized);
+        }
+    }
+    if ids.len() > 500 {
+        return Err("Select up to 500 distinct notes".into());
+    }
+    let old = collection(c, &id).ok();
+    if payload["id"].is_string() && old.is_none() {
+        return Err("Notebook no longer exists".into());
+    }
+    for note in &ids {
+        if old.as_ref().is_some_and(|v| {
+            v["sourceIds"].as_array().is_some_and(|a| {
+                a.iter().any(|prior| {
+                    prior
+                        .as_str()
+                        .is_some_and(|prior| normalize_key(prior) == *note)
+                })
+            })
+        }) {
+            continue;
+        }
+        if resolve(index, s, note)?.missing {
+            return Err("Cannot add an unavailable note".into());
+        }
+    }
+    if let Some(old) = old {
+        if payload["revision"].as_i64() != old["revision"].as_i64() {
+            return Err("Collection changed; refresh before saving".into());
+        }
+    }
+    c.execute(
+        "INSERT INTO collections(id,title,sources) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET title=excluded.title,sources=excluded.sources,revision=revision+1",
+        params![id, title, json!(ids).to_string()],
+    )
+    .map_err(error)?;
+    collection(c, &id)
+}
+
 #[tauri::command]
 pub async fn study_request(app:tauri::AppHandle,vault_path:String,action:String,mut payload:Value)->Result<Value,String>{
     let s=scope(&app,&vault_path)?;
     tauri::async_runtime::spawn_blocking(move||{
-        let _lock=operations::lock()?;check(&app,&s)?;
-        let c=db(&s)?;let index=crate::db::init_db(&app)?;
-        match action.as_str(){
-            "collections"=>{let mut q=c.prepare("SELECT id FROM collections ORDER BY rowid").map_err(error)?;let ids=q.query_map([],|r|r.get::<_,String>(0)).map_err(error)?.collect::<Result<Vec<_>,_>>().map_err(error)?;Ok(json!(ids.iter().map(|id|collection(&c,id)).collect::<Result<Vec<_>,_>>()?))},
-            "setCollectionCover"=>library::cover(&c,&payload),
-            "deleteCollection"=>library::delete(&c,&payload),
-            "saveCollection"=>{
-                let title=string(&payload,"title")?.trim();if title.len()>200{return Err("Collection title is too long".into());}
-                let id=payload["id"].as_str().map(String::from).unwrap_or_else(||uuid::Uuid::new_v4().to_string());
-                if !id.starts_with("legacy-chat:") && id.parse::<uuid::Uuid>().is_err(){return Err("Invalid collection ID".into());}
-                library::unique_title(&c,&id,title)?;
-                let ids:Vec<String>=serde_json::from_value::<Vec<String>>(payload["sourceIds"].clone()).map_err(error)?.into_iter().map(|key|normalize_key(&key)).collect();
-                if ids.len()>500 || ids.iter().collect::<HashSet<_>>().len()!=ids.len(){return Err("Select up to 500 distinct notes".into());}
-                let old=collection(&c,&id).ok();
-                if payload["id"].is_string() && old.is_none(){return Err("Notebook no longer exists".into());}
-                for note in &ids {if old.as_ref().is_some_and(|v|v["sourceIds"].as_array().is_some_and(|a|a.iter().any(|prior|prior.as_str().is_some_and(|prior|normalize_key(prior)==*note)))){continue;} if resolve(&index,&s,note)?.missing{return Err("Cannot add an unavailable note".into());}}
-                if let Some(old)=old {if payload["revision"].as_i64()!=old["revision"].as_i64(){return Err("Collection changed; refresh before saving".into());}}
-                c.execute("INSERT INTO collections(id,title,sources) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET title=excluded.title,sources=excluded.sources,revision=revision+1",params![id,title,json!(ids).to_string()]).map_err(error)?;Ok(collection(&c,&id)?)
-            },            "notes"=>{
-                let query=payload["query"].as_str().unwrap_or("").to_lowercase();let offset=payload["offset"].as_i64().unwrap_or(0).max(0);
-                let mut q=index.prepare("SELECT id,title,path FROM knowledge_notes WHERE vault_id=?1 AND deleted=0 AND (instr(lower(title),?2)>0 OR instr(lower(path),?2)>0) ORDER BY lower(title),id LIMIT 101 OFFSET ?3").map_err(error)?;
-                let mut rows=q.query_map(params![s.vault_id,query,offset],|r|Ok(json!({"id":r.get::<_,String>(0)? ,"title":r.get::<_,String>(1)? ,"path":r.get::<_,String>(2)?}))).map_err(error)?.collect::<Result<Vec<_>,_>>().map_err(error)?;
-                let more=rows.len()>100;rows.truncate(100);for row in &mut rows{row["path"]=json!(crate::path_util::relative_to(&s.root,Path::new(row["path"].as_str().unwrap())).ok_or("Source is outside vault")?.to_string_lossy());}Ok(json!({"items":rows,"nextOffset":if more{Some(offset+100)}else{None}}))
-            },
-            "importedPaths"=>{let paths:Vec<String>=serde_json::from_value(payload["paths"].clone()).map_err(error)?;if paths.len()>100{return Err("An import can publish at most 100 notes at once".into());}let mut out=Vec::new();for relative in paths{let path=s.root.join(&relative);operations::validate(&s.root,&path)?;let absolute=std::fs::canonicalize(&path).map_err(error)?;if crate::path_util::relative_to(&s.root,&absolute).is_none(){return Err("Imported path is outside the vault".into());}let identity=crate::path_util::path_id(&absolute);let found:Option<(String,String,String)>=index.query_row("SELECT id,title,path FROM knowledge_notes WHERE vault_id=?1 AND path=?2 AND deleted=0",params![s.vault_id,identity],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(error)?;if let Some((id,title,absolute))=found{let relative=crate::path_util::relative_to(&s.root,Path::new(&absolute)).ok_or("Source is outside vault")?.to_string_lossy().to_string();out.push(json!({"id":id,"title":title,"path":relative,"hash":"","text":"","missing":false}));}}Ok(json!(out))},
-            "sources"=>{let ids=source_ids(&c,string(&payload,"collectionId")?)?;let mut rows=Vec::new();for id in ids{let mut source=resolve(&index,&s,&id)?;source.text.clear();rows.push(source);}Ok(json!(rows))},
-            "previewSource"=>{let source=resolve(&index,&s,string(&payload,"id")?)?;Ok(json!(source))},
-            "snapshot"=>Ok(json!(snapshot(&app,&s,string(&payload,"collectionId")?,payload["query"].as_str().unwrap_or(""))?)),
-            "artifacts"=>artifacts::list(&c,payload["collectionId"].as_str()),
-            "artifact"=>{let artifact=artifacts::get(&c,string(&payload,"id")?)?;let snap=load_snapshot(&c,&artifact.snapshot_id)?;let changed=snap.sources.iter().any(|old|resolve(&index,&s,&old.id).map_or(true,|new|new.missing||old.hash!=new.hash));Ok(json!({"artifact":artifact,"snapshot":snap,"sourcesChanged":changed,"reviews":artifacts::reviews(&c,string(&payload,"id")?)?,"attempts":artifacts::attempts(&c,string(&payload,"id")?)?}))},
-            "saveArtifact"=>{let old=artifacts::get(&c,string(&payload,"id")?)?;if old.kind=="flashcards" && old.body["cards"]!=payload["body"]["cards"]{for card in payload["body"]["cards"].as_array_mut().ok_or("Invalid cards")?{let current=old.body["cards"].as_array().unwrap().iter().find(|prior|prior["id"]==card["id"]);if current.is_none_or(|prior|prior["front"]!=card["front"]||prior["back"]!=card["back"]){card["id"]=json!(uuid::Uuid::new_v4().to_string());}}}let mut next=old.clone();next.body=payload["body"].clone();next.title=string(&payload,"title")?.into();artifacts::validate(&next.kind,&next.body)?;artifacts::validate_sources(&next.body,&load_snapshot(&c,&old.snapshot_id)?)?;if payload["version"].as_i64()!=Some(old.version){return Err("Artifact changed; refresh before editing".into());}next.version+=1;artifacts::update(&c,&old,&next)?;Ok(json!(next))},
-            "review"=>artifacts::review(&c,string(&payload,"id")?,string(&payload,"cardId")?,string(&payload,"rating")?,now()),
-            "quizAttempt"=>artifacts::attempt(&c,string(&payload,"id")?,payload["answers"].clone()),
-            "newChat"=>{let id=payload["collectionId"].as_str();if let Some(id)=id{collection(&c,id)?;}let row=crate::db::chat::create_session(&index,&s.vault_id,payload["title"].as_str().unwrap_or("Study conversation"),"copilot")?;c.execute("INSERT INTO sessions(id,collection_id) VALUES(?1,?2)",params![row.id,id]).map_err(error)?;Ok(json!(row))},
-            "adoptChat"=>{let id=string(&payload,"id")?;let row=crate::db::chat::get_session(&index,&s.vault_id,id)?.ok_or("Conversation not found")?;if let Some(cid)=payload["collectionId"].as_str(){collection(&c,cid)?;}
-                c.execute("INSERT INTO sessions(id,collection_id) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET collection_id=COALESCE(excluded.collection_id,collection_id)",params![id,payload["collectionId"].as_str()]).map_err(error)?;Ok(json!(row))},
-            "setChatProvider"=>{let id=string(&payload,"id")?;crate::db::chat::get_session(&index,&s.vault_id,id)?.ok_or("Conversation not found")?;let provider=chat_provider_id(&payload)?;if !provider.is_empty(){let cfg=crate::config::load_runtime_config(&app).ok_or("Configure a provider first")?;if !cfg.models.providers.iter().any(|p|p.id==provider && p.capabilities.iter().any(|c|c=="generation")){return Err("Selected provider unavailable".into());}}c.execute("INSERT INTO chat_preferences(id,provider_id) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET provider_id=excluded.provider_id",params![id,provider]).map_err(error)?;Ok(json!(true))},
-            "chat"=>{let id=string(&payload,"id")?;let session=crate::db::chat::get_session(&index,&s.vault_id,id)?.ok_or("Conversation not found")?;let link:Option<Option<String>>=c.query_row("SELECT collection_id FROM sessions WHERE id=?1",[id],|r|r.get(0)).optional().map_err(error)?;let messages=crate::db::chat::get_messages(&index,&s.vault_id,id,500,payload["offset"].as_i64().unwrap_or(0))?;Ok(json!({"session":session,"collectionId":link.clone().flatten(),"managed":link.is_some(),"providerId":c.query_row("SELECT provider_id FROM chat_preferences WHERE id=?1",[id],|r|r.get::<_,String>(0)).optional().map_err(error)?,"messages":messages}))},
-            "cancelChat"=>{let id=string(&payload,"id")?;let job:Option<String>=index.query_row("SELECT id FROM knowledge_jobs WHERE vault_id=?1 AND dedup=?2 AND state IN ('queued','running','waiting_for_approval') ORDER BY created_at DESC LIMIT 1",params![s.vault_id,format!("study-chat:{id}")],|r|r.get(0)).optional().map_err(error)?;if let Some(job)=job{knowledge::jobs::cancel_knowledge_job(app.clone(),job)?;}Ok(json!(true))},
-            "storeAudio"=>{let id=string(&payload,"id")?;let a=artifacts::get(&c,id)?;if a.kind!="podcast"{return Err("Not a podcast".into());}let bytes:Vec<u8>=serde_json::from_value(payload["bytes"].clone()).map_err(error)?;if bytes.len()>100*1024*1024||bytes.len()<3{return Err("Invalid audio size".into());}if !bytes.starts_with(b"ID3") && !(bytes[0]==0xff&&bytes[1]&0xe0==0xe0){return Err("Expected MP3 audio".into());}let dir=s.root.join(".prism/study/media");operations::validate(&s.root,&dir)?;std::fs::create_dir_all(&dir).map_err(error)?;let path=dir.join(format!("{}.mp3",a.id));operations::validate(&s.root,&path)?;operations::atomic_write(&path,&bytes,false)?;Ok(json!(true))},
-            "audio"=>{let a=artifacts::get(&c,string(&payload,"id")?)?;let path=s.root.join(".prism/study/media").join(format!("{}.mp3",a.id));operations::validate(&s.root,&path)?;Ok(json!(std::fs::read(path).map_err(error)?))},
-            "isManaged"=>{let found:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)",[string(&payload,"id")?],|r|r.get(0)).map_err(error)?;Ok(json!(found))},
-            _=>Err("Unknown study action".into())
-        }
+        with_study_action_lock(&action, || {
+            check(&app,&s)?;
+            let c=db(&s)?;let index=crate::db::init_db(&app)?;
+            match action.as_str(){
+                "collections"=>collections_page(&c),
+                "setCollectionCover"=>library::cover(&c,&payload),
+                "deleteCollection"=>library::delete(&c,&payload),
+                "saveCollection"=>save_collection(&c,&index,&s,&payload),
+                "notes"=>notes_page(&index,&s,&payload),
+                "importedPaths"=>{let paths:Vec<String>=serde_json::from_value(payload["paths"].clone()).map_err(error)?;if paths.len()>100{return Err("An import can publish at most 100 notes at once".into());}let mut out=Vec::new();for relative in paths{let path=s.root.join(&relative);operations::validate(&s.root,&path)?;let absolute=std::fs::canonicalize(&path).map_err(error)?;if crate::path_util::relative_to(&s.root,&absolute).is_none(){return Err("Imported path is outside the vault".into());}let identity=crate::path_util::path_id(&absolute);let found:Option<(String,String,String)>=index.query_row("SELECT id,title,path FROM knowledge_notes WHERE vault_id=?1 AND path=?2 AND deleted=0",params![s.vault_id,identity],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(error)?;if let Some((id,title,absolute))=found{let relative=crate::path_util::relative_to(&s.root,Path::new(&absolute)).ok_or("Source is outside vault")?.to_string_lossy().to_string();out.push(json!({"id":id,"title":title,"path":relative,"hash":"","text":"","missing":false}));}}Ok(json!(out))},
+                "sources"=>sources_page(&c,&index,&s,&payload),
+                "previewSource"=>{let source=resolve(&index,&s,string(&payload,"id")?)?;Ok(json!(source))},
+                "snapshot"=>Ok(json!(snapshot(&app,&s,string(&payload,"collectionId")?,payload["query"].as_str().unwrap_or(""))?)),
+                "artifacts"=>artifacts::list(&c,payload["collectionId"].as_str()),
+                "artifact"=>{let artifact=artifacts::get(&c,string(&payload,"id")?)?;let snap=load_snapshot(&c,&artifact.snapshot_id)?;let changed=snap.sources.iter().any(|old|resolve(&index,&s,&old.id).map_or(true,|new|new.missing||old.hash!=new.hash));Ok(json!({"artifact":artifact,"snapshot":snap,"sourcesChanged":changed,"reviews":artifacts::reviews(&c,string(&payload,"id")?)?,"attempts":artifacts::attempts(&c,string(&payload,"id")?)?}))},
+                "saveArtifact"=>{let old=artifacts::get(&c,string(&payload,"id")?)?;if old.kind=="flashcards" && old.body["cards"]!=payload["body"]["cards"]{for card in payload["body"]["cards"].as_array_mut().ok_or("Invalid cards")?{let current=old.body["cards"].as_array().unwrap().iter().find(|prior|prior["id"]==card["id"]);if current.is_none_or(|prior|prior["front"]!=card["front"]||prior["back"]!=card["back"]){card["id"]=json!(uuid::Uuid::new_v4().to_string());}}}let mut next=old.clone();next.body=payload["body"].clone();next.title=string(&payload,"title")?.into();artifacts::validate(&next.kind,&next.body)?;artifacts::validate_sources(&next.body,&load_snapshot(&c,&old.snapshot_id)?)?;if payload["version"].as_i64()!=Some(old.version){return Err("Artifact changed; refresh before editing".into());}next.version+=1;artifacts::update(&c,&old,&next)?;Ok(json!(next))},
+                "review"=>artifacts::review(&c,string(&payload,"id")?,string(&payload,"cardId")?,string(&payload,"rating")?,now()),
+                "quizAttempt"=>artifacts::attempt(&c,string(&payload,"id")?,payload["answers"].clone()),
+                "newChat"=>{let id=payload["collectionId"].as_str();if let Some(id)=id{collection(&c,id)?;}let row=crate::db::chat::create_session(&index,&s.vault_id,payload["title"].as_str().unwrap_or("Study conversation"),"copilot")?;c.execute("INSERT INTO sessions(id,collection_id) VALUES(?1,?2)",params![row.id,id]).map_err(error)?;Ok(json!(row))},
+                "adoptChat"=>{let id=string(&payload,"id")?;let row=crate::db::chat::get_session(&index,&s.vault_id,id)?.ok_or("Conversation not found")?;if let Some(cid)=payload["collectionId"].as_str(){collection(&c,cid)?;}
+                    c.execute("INSERT INTO sessions(id,collection_id) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET collection_id=COALESCE(excluded.collection_id,collection_id)",params![id,payload["collectionId"].as_str()]).map_err(error)?;Ok(json!(row))},
+                "setChatProvider"=>{let id=string(&payload,"id")?;crate::db::chat::get_session(&index,&s.vault_id,id)?.ok_or("Conversation not found")?;let provider=chat_provider_id(&payload)?;if !provider.is_empty(){let cfg=crate::config::load_runtime_config(&app).ok_or("Configure a provider first")?;if !cfg.models.providers.iter().any(|p|p.id==provider && p.capabilities.iter().any(|c|c=="generation")){return Err("Selected provider unavailable".into());}}c.execute("INSERT INTO chat_preferences(id,provider_id) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET provider_id=excluded.provider_id",params![id,provider]).map_err(error)?;Ok(json!(true))},
+                "chat"=>{let id=string(&payload,"id")?;let session=crate::db::chat::get_session(&index,&s.vault_id,id)?.ok_or("Conversation not found")?;let link:Option<Option<String>>=c.query_row("SELECT collection_id FROM sessions WHERE id=?1",[id],|r|r.get(0)).optional().map_err(error)?;let messages=crate::db::chat::get_messages(&index,&s.vault_id,id,500,payload["offset"].as_i64().unwrap_or(0))?;Ok(json!({"session":session,"collectionId":link.clone().flatten(),"managed":link.is_some(),"providerId":c.query_row("SELECT provider_id FROM chat_preferences WHERE id=?1",[id],|r|r.get::<_,String>(0)).optional().map_err(error)?,"messages":messages}))},
+                "cancelChat"=>{let id=string(&payload,"id")?;let job:Option<String>=index.query_row("SELECT id FROM knowledge_jobs WHERE vault_id=?1 AND dedup=?2 AND state IN ('queued','running','waiting_for_approval') ORDER BY created_at DESC LIMIT 1",params![s.vault_id,format!("study-chat:{id}")],|r|r.get(0)).optional().map_err(error)?;if let Some(job)=job{let _=knowledge::jobs::cancel_knowledge_job_sync(&app,&job)?;}Ok(json!(true))},
+                "storeAudio"=>{let id=string(&payload,"id")?;let a=artifacts::get(&c,id)?;if a.kind!="podcast"{return Err("Not a podcast".into());}let bytes:Vec<u8>=serde_json::from_value(payload["bytes"].clone()).map_err(error)?;if bytes.len()>100*1024*1024||bytes.len()<3{return Err("Invalid audio size".into());}if !bytes.starts_with(b"ID3") && !(bytes[0]==0xff&&bytes[1]&0xe0==0xe0){return Err("Expected MP3 audio".into());}let dir=s.root.join(".prism/study/media");operations::validate(&s.root,&dir)?;std::fs::create_dir_all(&dir).map_err(error)?;let path=dir.join(format!("{}.mp3",a.id));operations::validate(&s.root,&path)?;operations::atomic_write(&path,&bytes,false)?;Ok(json!(true))},
+                "audio"=>{let a=artifacts::get(&c,string(&payload,"id")?)?;let path=s.root.join(".prism/study/media").join(format!("{}.mp3",a.id));operations::validate(&s.root,&path)?;Ok(json!(std::fs::read(path).map_err(error)?))},
+                "isManaged"=>{let found:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)",[string(&payload,"id")?],|r|r.get(0)).map_err(error)?;Ok(json!(found))},
+                _=>Err("Unknown study action".into())
+            }
+        })
     }).await.map_err(error)?
 }
 
@@ -692,5 +898,82 @@ pub fn managed(s:&Scope,id:&str)->Result<bool,String>{db(s)?.query_row("SELECT E
   let snap=Snapshot{id:"snap".into(),sources:vec![Source{id:"note:selected".into(),title:"Selected".into(),path:"Selected.md".into(),hash:String::new(),text:String::new(),missing:false,kind:"note".into(),url:None,retrieved_at:None}],context:String::new(),excerpts:false,created:0};
   assert!(!is_selected_reference("Johann Sebastian Bach",&snap));
   assert!(is_selected_reference("Selected",&snap));
+ }
+
+ #[test]
+ fn read_only_study_actions_do_not_wait_for_the_operations_lock() {
+  for action in ["collections","notes","sources","previewSource","snapshot","artifacts","artifact","chat","audio","isManaged","importedPaths","cancelChat"] {
+   assert!(!study_action_requires_lock(action), "{action} must stay lock-free");
+  }
+  for action in ["setCollectionCover","deleteCollection","saveCollection","saveArtifact","review","quizAttempt","newChat","adoptChat","setChatProvider","storeAudio"] {
+   assert!(study_action_requires_lock(action), "{action} must serialize");
+  }
+  let (_dir,s,index)=setup();
+  let path=s.root.join("First.md");std::fs::write(&path,"first note body").unwrap();
+  let identity=crate::path_util::path_id(&path);
+  index.execute("INSERT INTO knowledge_notes(id,vault_id,title,path,hash,deleted) VALUES('n','vault','First',?1,'',0)",[&identity]).unwrap();
+  let c=db(&s).unwrap();
+  c.execute("INSERT INTO collections(id,title,sources) VALUES('col','Col','[\"n\"]')",[]).unwrap();
+  let (locked_tx,locked_rx)=std::sync::mpsc::channel();
+  let (release_tx,release_rx)=std::sync::mpsc::channel::<()>();
+  let holder=std::thread::spawn(move||{let _guard=operations::lock().unwrap();locked_tx.send(()).unwrap();let _=release_rx.recv();});
+  locked_rx.recv().unwrap();
+  let (done_tx,done_rx)=std::sync::mpsc::channel();
+  let scope=s.clone();
+  std::thread::spawn(move||{
+   let outcome=with_study_action_lock("notes",||notes_page(&index,&scope,&json!({"query":"","offset":0})))
+    .and_then(|_|with_study_action_lock("collections",||collections_page(&c)))
+    .and_then(|_|with_study_action_lock("sources",||sources_page(&c,&index,&scope,&json!({"collectionId":"col"}))));
+   let _=done_tx.send(outcome);
+  });
+  let outcome=done_rx.recv_timeout(std::time::Duration::from_secs(5));
+  let _=release_tx.send(());
+  let _=holder.join();
+  outcome.expect("read-only study actions must not wait for operations::lock").unwrap();
+ }
+
+ #[test]
+ fn notes_path_lookup_finds_notes_beyond_the_page_window_with_forward_slashes() {
+  let (_dir,s,index)=setup();
+  for i in 0..150 {
+   let relative=if i==149{format!("Folder/Sub/Note {i:03}.md")}else{format!("Folder/Note {i:03}.md")};
+   let absolute=crate::path_util::path_id(&s.root.join(&relative));
+   index.execute("INSERT INTO knowledge_notes(id,vault_id,title,path,hash,deleted) VALUES(?1,'vault',?2,?3,'',0)",params![format!("n{i:03}"),format!("Note {i:03}"),absolute]).unwrap();
+  }
+  let first_page=notes_page(&index,&s,&json!({"query":"","offset":0})).unwrap();
+  let items=first_page["items"].as_array().unwrap();
+  assert_eq!(items.len(),100);
+  assert!(!items.iter().any(|item|item["id"]=="note:n149"));
+  assert_eq!(items[0]["path"],"Folder/Note 000.md");
+  let found=notes_page(&index,&s,&json!({"path":"Folder/Sub/Note 149.md"})).unwrap();
+  let found_items=found["items"].as_array().unwrap();
+  assert_eq!(found_items.len(),1);
+  assert_eq!(found_items[0]["id"],"note:n149");
+  assert_eq!(found_items[0]["path"],"Folder/Sub/Note 149.md");
+  let backslash=notes_page(&index,&s,&json!({"path":"Folder\\Sub\\Note 149.md"})).unwrap();
+  assert_eq!(backslash["items"][0]["id"],"note:n149");
+  #[cfg(windows)]
+  {
+   let folded=notes_page(&index,&s,&json!({"path":"folder/sub/note 149.md"})).unwrap();
+   assert_eq!(folded["items"][0]["id"],"note:n149");
+  }
+ }
+
+ #[test]
+ fn save_collection_deduplicates_mixed_bare_and_prefixed_source_ids() {
+  let (_dir,s,index)=setup();
+  for (id,title) in [("n1","First"),("n2","Second")] {
+   let path=s.root.join(format!("{title}.md"));std::fs::write(&path,"body").unwrap();
+   let identity=crate::path_util::path_id(&path);
+   index.execute("INSERT INTO knowledge_notes(id,vault_id,title,path,hash,deleted) VALUES(?1,'vault',?2,?3,'',0)",params![id,title,identity]).unwrap();
+  }
+  let c=db(&s).unwrap();
+  let saved=save_collection(&c,&index,&s,&json!({"title":"Dedup","sourceIds":["n1","note:n1","n2","note:n2","n1"]})).unwrap();
+  assert_eq!(saved["sourceIds"],json!(["note:n1","note:n2"]));
+  assert_eq!(saved["revision"],1);
+  let repeated:Vec<String>=(0..600).map(|i|if i%2==0{"n1".to_string()}else{"note:n2".to_string()}).collect();
+  let again=save_collection(&c,&index,&s,&json!({"id":saved["id"],"revision":saved["revision"],"title":"Dedup","sourceIds":repeated})).unwrap();
+  assert_eq!(again["sourceIds"],json!(["note:n1","note:n2"]));
+  assert_eq!(again["revision"],2);
  }
 }

@@ -1,6 +1,8 @@
 //! Durable bounded scheduler. Foreground and background have separate slots.
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Condvar, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 thread_local! {static ACTIVE: std::cell::RefCell<Option<JobContext>> = const {std::cell::RefCell::new(None)};}
 struct ActiveGuard(Option<JobContext>);
@@ -9,6 +11,103 @@ impl Drop for ActiveGuard {
         ACTIVE.with(|a| *a.borrow_mut() = self.0.take());
     }
 }
+
+// ---------------------------------------------------------------------------
+// In-memory fast path for job checkpoints.
+//
+// `JobContext::check` runs on hot loops (indexing, embedding, extraction waits,
+// polling). Checking SQLite on every tick opened the database dozens of times
+// per second; these registries answer cancellation and vault-generation checks
+// in memory with zero database access. The SQLite state remains authoritative
+// for persistence and is updated alongside every in-memory transition.
+// ---------------------------------------------------------------------------
+static CANCELLED_JOBS: OnceLock<RwLock<HashSet<String>>> = OnceLock::new();
+static VAULT_GENERATIONS: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
+static JOB_RELEASE: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
+
+fn cancelled_jobs() -> &'static RwLock<HashSet<String>> {
+    CANCELLED_JOBS.get_or_init(|| RwLock::new(HashSet::new()))
+}
+fn vault_generations() -> &'static RwLock<HashMap<String, String>> {
+    VAULT_GENERATIONS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+fn release_signal() -> &'static (Mutex<u64>, Condvar) {
+    JOB_RELEASE.get_or_init(|| (Mutex::new(0), Condvar::new()))
+}
+fn release_generation() -> u64 {
+    *release_signal()
+        .0
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+/// Wakes threads waiting for a job slot; they re-check their opportunity to
+/// claim immediately instead of sleeping on a 40 ms timer.
+pub(crate) fn notify_job_released() {
+    let (lock, condvar) = release_signal();
+    let mut generation = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    *generation = generation.wrapping_add(1);
+    condvar.notify_all();
+}
+fn wait_for_job_release(observed: u64) {
+    let (lock, condvar) = release_signal();
+    let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _ = condvar.wait_timeout_while(guard, Duration::from_millis(150), |generation| {
+        *generation == observed
+    });
+}
+/// Marks a job cancelled in memory immediately (also wakes waiting schedulers).
+pub(crate) fn mark_job_cancelled(id: &str) {
+    cancelled_jobs()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(id.to_string());
+    notify_job_released();
+}
+fn is_job_cancelled(id: &str) -> bool {
+    cancelled_jobs()
+        .read()
+        .map(|cancelled| cancelled.contains(id))
+        .unwrap_or(false)
+}
+/// Seeds/updates one vault's active generation (called on job creation and by
+/// the database fallback path).
+pub(crate) fn record_vault_generation(scope: &super::Scope) {
+    if let Ok(mut generations) = vault_generations().write() {
+        generations.insert(scope.vault_id.clone(), scope.generation.clone());
+    }
+}
+/// Called when the active vault changes: every previously recorded generation
+/// is stale, so only the newly activated vault remains current.
+pub(crate) fn vault_generation_changed(scope: &super::Scope) {
+    if let Ok(mut generations) = vault_generations().write() {
+        generations.clear();
+        generations.insert(scope.vault_id.clone(), scope.generation.clone());
+    }
+}
+fn recorded_vault_generation(vault_id: &str) -> Option<String> {
+    vault_generations()
+        .read()
+        .ok()
+        .and_then(|generations| generations.get(vault_id).cloned())
+}
+/// In-memory job checkpoint used first by `JobContext::check`.
+///
+/// Returns `None` only when the vault generation has not been seeded yet; the
+/// caller then performs a one-time database fallback. In steady state this
+/// never opens SQLite.
+pub(crate) fn check_job_memory(id: &str, scope: &super::Scope) -> Option<Result<(), String>> {
+    if is_job_cancelled(id) {
+        return Some(Err("Operation cancelled".into()));
+    }
+    let generation = recorded_vault_generation(&scope.vault_id)?;
+    if generation != scope.generation {
+        mark_job_cancelled(id);
+        return Some(Err("Vault changed".into()));
+    }
+    Some(Ok(()))
+}
+
+/// Runs at checkpoints inside work done under a job.
 pub fn checkpoint() -> Result<(), String> {
     ACTIVE.with(|a| {
         if let Some(job) = a.borrow().as_ref() {
@@ -22,18 +121,23 @@ pub fn approval_wait(waiting: bool) -> Result<(), String> {
         if let Some(job) = a.borrow().as_ref() {
             let c = crate::db::init_db(&job.app)?;
             job.check()?;
-            c.execute(
-                "UPDATE knowledge_jobs SET state=?2 WHERE id=?1",
-                params![
-                    job.id,
-                    if waiting {
-                        "waiting_for_approval"
-                    } else {
-                        "queued"
-                    }
-                ],
-            )
-            .map_err(|e| e.to_string())?;
+            let updated = c
+                .execute(
+                    "UPDATE knowledge_jobs SET state=?2 WHERE id=?1 AND state NOT IN ('cancelled','failed','interrupted')",
+                    params![
+                        job.id,
+                        if waiting {
+                            "waiting_for_approval"
+                        } else {
+                            "queued"
+                        }
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            if updated == 0 {
+                return Err("Operation cancelled".into());
+            }
+            notify_job_released();
             if !waiting {
                 let priority = c
                     .query_row(
@@ -42,9 +146,13 @@ pub fn approval_wait(waiting: bool) -> Result<(), String> {
                         |r| r.get(0),
                     )
                     .map_err(|e| e.to_string())?;
-                while !claim(&c, &job.id, priority)? {
+                loop {
                     job.check()?;
-                    std::thread::sleep(Duration::from_millis(40));
+                    let observed = release_generation();
+                    if claim(&c, &job.id, priority)? {
+                        break;
+                    }
+                    wait_for_job_release(observed);
                 }
             }
             super::emit(&job.app, &c, &job.scope.vault_id, "job_changed", &job.id)?;
@@ -103,6 +211,8 @@ pub fn run_with_id<T>(
     work: impl FnOnce(&JobContext) -> Result<T, String>,
 ) -> Result<T, String> {
     let scope = super::current(app)?;
+    // Seed the in-memory generation before any checkpoint can run.
+    record_vault_generation(&scope);
     let c = crate::db::init_db(app)?;
     let existing: Option<String> = c
         .query_row(
@@ -132,13 +242,22 @@ pub fn run_with_id<T>(
     };
     loop {
         context.check()?;
-        // One slot reserved for foreground, one for background. Claim atomically.
-        let claimed = claim(&c, id, priority)?;
-        if claimed {
+        // Slot classes are claimed atomically by `claim`; wait on a Condvar
+        // (150 ms bounded) instead of polling SQLite every 40 ms.
+        let observed = release_generation();
+        if claim(&c, id, priority)? {
             break;
         }
-        std::thread::sleep(Duration::from_millis(40));
+        wait_for_job_release(observed);
     }
+    struct NotifyReleaseOnDrop;
+    impl Drop for NotifyReleaseOnDrop {
+        fn drop(&mut self) {
+            notify_job_released();
+        }
+    }
+    // Wakes queued jobs on every exit path (including cancellation errors).
+    let _release = NotifyReleaseOnDrop;
     super::emit(app, &c, &scope.vault_id, "job_changed", id)?;
     let _active = ActiveGuard(ACTIVE.with(|a| a.replace(Some(context.clone()))));
     let result = work(&context).and_then(|value| {
@@ -163,9 +282,23 @@ pub struct JobContext {
     pub scope: super::Scope,
 }
 impl JobContext {
-    pub fn check(&self) -> Result<(), String> {
+    fn record_vault_change(&self) -> Result<(), String> {
         let c = crate::db::init_db(&self.app)?;
-        if super::current(&self.app)?.generation != self.scope.generation {
+        c.execute(
+            "UPDATE knowledge_jobs SET state='cancelled',error='Vault changed' WHERE id=?1",
+            [&self.id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    /// Database fallback used only when the vault generation has not been
+    /// seeded in memory (e.g. a job from a previous vault generation).
+    fn check_from_db(&self) -> Result<(), String> {
+        let c = crate::db::init_db(&self.app)?;
+        let current = super::current(&self.app)?;
+        record_vault_generation(&current);
+        if current.generation != self.scope.generation {
+            mark_job_cancelled(&self.id);
             c.execute(
                 "UPDATE knowledge_jobs SET state='cancelled',error='Vault changed' WHERE id=?1",
                 [&self.id],
@@ -174,9 +307,22 @@ impl JobContext {
             return Err("Vault changed".into());
         }
         if ["cancelled", "failed", "interrupted"].contains(&state(&c, &self.id)?.as_str()) {
+            mark_job_cancelled(&self.id);
             return Err("Operation cancelled".into());
         }
         Ok(())
+    }
+    pub fn check(&self) -> Result<(), String> {
+        match check_job_memory(&self.id, &self.scope) {
+            Some(Ok(())) => Ok(()),
+            Some(Err(error)) => {
+                if error == "Vault changed" {
+                    self.record_vault_change()?;
+                }
+                Err(error)
+            }
+            None => self.check_from_db(),
+        }
     }
     pub fn yield_background(&self) -> Result<(), String> {
         self.check()?;
@@ -196,9 +342,14 @@ impl JobContext {
             [&self.id],
         )
         .map_err(|e| e.to_string())?;
-        while !claim(&c, &self.id, priority)? {
+        notify_job_released();
+        loop {
             self.check()?;
-            std::thread::sleep(Duration::from_millis(40));
+            let observed = release_generation();
+            if claim(&c, &self.id, priority)? {
+                break;
+            }
+            wait_for_job_release(observed);
         }
         Ok(())
     }
@@ -213,10 +364,9 @@ impl JobContext {
         super::emit(&self.app, &c, &self.scope.vault_id, "job_changed", &self.id)
     }
 }
-#[tauri::command]
-pub fn list_knowledge_jobs(app: tauri::AppHandle) -> Result<Vec<Job>, String> {
-    let scope = super::current(&app)?;
-    let c = crate::db::init_db(&app)?;
+fn list_knowledge_jobs_sync(app: &tauri::AppHandle) -> Result<Vec<Job>, String> {
+    let scope = super::current(app)?;
+    let c = crate::db::init_db(app)?;
     let mut stmt=c.prepare("SELECT id,kind,state,priority,progress,error FROM knowledge_jobs WHERE vault_id=?1 ORDER BY created_at DESC,id LIMIT 500").map_err(|e|e.to_string())?;
     let out = stmt
         .query_map([scope.vault_id], |r| {
@@ -235,21 +385,110 @@ pub fn list_knowledge_jobs(app: tauri::AppHandle) -> Result<Vec<Job>, String> {
     Ok(out)
 }
 #[tauri::command]
-pub fn cancel_knowledge_job(app: tauri::AppHandle, id: String) -> Result<(), String> {
-    let scope = super::current(&app)?;
-    let c = crate::db::init_db(&app)?;
-    c.execute("UPDATE knowledge_jobs SET state='cancelled',updated_at=unixepoch() WHERE id=?1 AND vault_id=?2 AND state IN ('queued','running','waiting_for_approval')",params![id,scope.vault_id]).map_err(|e|e.to_string())?;
-    super::emit(&app, &c, &scope.vault_id, "job_changed", &id)
+pub async fn list_knowledge_jobs(app: tauri::AppHandle) -> Result<Vec<Job>, String> {
+    tauri::async_runtime::spawn_blocking(move || list_knowledge_jobs_sync(&app))
+        .await
+        .map_err(|e| e.to_string())?
+}
+/// Cancels a queued/running job synchronously and updates the in-memory
+/// cancellation registry immediately. Returns whether an active job was
+/// transitioned to cancelled.
+pub fn cancel_knowledge_job_sync(app: &tauri::AppHandle, id: &str) -> Result<bool, String> {
+    let scope = super::current(app)?;
+    let c = crate::db::init_db(app)?;
+    let updated = c
+        .execute(
+            "UPDATE knowledge_jobs SET state='cancelled',updated_at=unixepoch() WHERE id=?1 AND vault_id=?2 AND state IN ('queued','running','waiting_for_approval')",
+            params![id, scope.vault_id],
+        )
+        .map_err(|e| e.to_string())?;
+    if updated > 0 {
+        mark_job_cancelled(id);
+    }
+    super::emit(app, &c, &scope.vault_id, "job_changed", id)?;
+    Ok(updated > 0)
+}
+#[tauri::command]
+pub async fn cancel_knowledge_job(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        cancel_knowledge_job_sync(&app, &id).map(|_| ())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn slot_for(kind: &str, priority: i64) -> &'static str {
+    if kind == "STUDY_GENERATE" {
+        "study"
+    } else if matches!(kind, "EXTRACT" | "DOCUMENT_IMPORT") {
+        // Ingestion owns its own slot so long YouTube/file imports never
+        // starve vault indexing or embedding (and vice versa).
+        "ingest"
+    } else if priority >= 50 {
+        "foreground"
+    } else {
+        "background"
+    }
 }
 
 fn claim(c: &Connection, id: &str, priority: i64) -> Result<bool, String> {
     // Failed dependencies are terminal; missing/uncompleted dependencies cannot run.
     c.execute("UPDATE knowledge_jobs AS candidate SET state='failed',error='Dependency failed' WHERE state='queued' AND EXISTS(SELECT 1 FROM json_each(candidate.dependencies) d JOIN knowledge_jobs parent ON parent.id=d.value WHERE parent.state IN ('failed','cancelled','interrupted'))",[]).map_err(|e|e.to_string())?;
-    // STUDY_GENERATE jobs coordinate their own concurrency through the tiered
-    // study scheduler; they neither consume nor wait on the single foreground
-    // or background job slot used by extraction/indexing work.
-    let study: i64 = c.query_row("SELECT CASE WHEN kind='STUDY_GENERATE' THEN 1 ELSE 0 END FROM knowledge_jobs WHERE id=?1",[id],|r|r.get(0)).optional().map_err(|e|e.to_string())?.unwrap_or(0);
-    let n=c.execute("UPDATE knowledge_jobs SET state='running',updated_at=unixepoch() WHERE id=?1 AND state='queued' AND (?3=1 OR NOT EXISTS(SELECT 1 FROM knowledge_jobs running WHERE running.state='running' AND (running.priority>=50)=?2 AND running.kind<>'STUDY_GENERATE')) AND id=(SELECT candidate.id FROM knowledge_jobs candidate WHERE candidate.state='queued' AND (candidate.priority>=50)=?2 AND (candidate.kind='STUDY_GENERATE' OR NOT EXISTS(SELECT 1 FROM knowledge_jobs running WHERE running.state='running' AND (running.priority>=50)=?2 AND running.kind<>'STUDY_GENERATE')) AND NOT EXISTS(SELECT 1 FROM json_each(candidate.dependencies) dep LEFT JOIN knowledge_jobs parent ON parent.id=dep.value WHERE parent.state IS NULL OR parent.state!='succeeded') ORDER BY priority DESC,created_at,id LIMIT 1)",params![id,priority>=50,study]).map_err(|e|e.to_string())?;
+    let kind: Option<String> = c
+        .query_row(
+            "SELECT kind FROM knowledge_jobs WHERE id=?1 AND state='queued'",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some(kind) = kind else {
+        return Ok(false);
+    };
+    if kind == "STUDY_GENERATE" {
+        // STUDY_GENERATE jobs coordinate their own concurrency through the
+        // tiered study scheduler; they neither consume nor wait on the
+        // foreground, background, or ingestion slots.
+        let n = c
+            .execute(
+                "UPDATE knowledge_jobs AS target SET state='running',updated_at=unixepoch()
+                 WHERE target.id=?1 AND target.state='queued'
+                   AND NOT EXISTS(SELECT 1 FROM json_each(target.dependencies) dep LEFT JOIN knowledge_jobs parent ON parent.id=dep.value WHERE parent.state IS NULL OR parent.state!='succeeded')",
+                [id],
+            )
+            .map_err(|e| e.to_string())?;
+        return Ok(n == 1);
+    }
+    let slot = slot_for(&kind, priority);
+    let slot_sql = "(CASE WHEN %s.kind IN ('EXTRACT','DOCUMENT_IMPORT') THEN 'ingest' WHEN %s.priority>=50 THEN 'foreground' ELSE 'background' END)";
+    let running_sql = slot_sql.replace("%s", "running");
+    let candidate_sql = slot_sql.replace("%s", "candidate");
+    let sql = format!(
+        "UPDATE knowledge_jobs SET state='running',updated_at=unixepoch()
+         WHERE id=?1 AND state='queued'
+           AND NOT EXISTS (
+             SELECT 1 FROM knowledge_jobs running
+             WHERE running.state='running'
+               AND running.kind<>'STUDY_GENERATE'
+               AND {running_sql}=?2
+           )
+           AND id=(
+             SELECT candidate.id FROM knowledge_jobs candidate
+             WHERE candidate.state='queued'
+               AND candidate.kind<>'STUDY_GENERATE'
+               AND {candidate_sql}=?2
+               AND NOT EXISTS (
+                 SELECT 1 FROM json_each(candidate.dependencies) dep
+                 LEFT JOIN knowledge_jobs parent ON parent.id=dep.value
+                 WHERE parent.state IS NULL OR parent.state!='succeeded'
+               )
+             ORDER BY candidate.priority DESC, candidate.created_at, candidate.id
+             LIMIT 1
+           )"
+    );
+    let n = c
+        .execute(&sql, params![id, slot])
+        .map_err(|e| e.to_string())?;
     Ok(n == 1)
 }
 pub fn resume_embeddings(app: tauri::AppHandle) {
@@ -286,6 +525,7 @@ pub fn resume_embeddings(app: tauri::AppHandle) {
             if let Ok(c) = crate::db::init_db(&app) {
                 let _=c.execute("UPDATE knowledge_jobs SET state=?2,error=?3 WHERE id=?1 AND state='interrupted'",params![id,if result.is_ok(){"succeeded"}else{"failed"},result.err()]);
             }
+            crate::knowledge::jobs::notify_job_released();
         }
     });
 }
@@ -331,6 +571,55 @@ mod tests {
         // Running study jobs do not block foreground extraction work.
         c.execute("INSERT INTO knowledge_jobs(id,vault_id,kind,dedup,priority,state,payload,dependencies) VALUES ('extract','v','EXTRACT','extract',80,'queued','{}','[]')", []).unwrap();
         assert!(claim(&c, "extract", 80).unwrap());
+    }
+    #[test]
+    fn ingestion_slot_is_independent_of_index_and_embed_slots() {
+        let c = db();
+        c.execute("INSERT INTO knowledge_jobs(id,vault_id,kind,dedup,priority,state,payload,dependencies) VALUES ('extract','v','EXTRACT','extract',10,'queued','{}','[]'),('index','v','INDEX','index',80,'queued','{}','[]'),('embed','v','EMBED','embed',10,'queued','{}','[]')", []).unwrap();
+        // EXTRACT (ingestion slot) can run while INDEX (foreground) and EMBED
+        // (background) also run independently.
+        assert!(claim(&c, "extract", 10).unwrap());
+        assert!(claim(&c, "index", 80).unwrap());
+        assert!(claim(&c, "embed", 10).unwrap());
+        // A DOCUMENT_IMPORT shares the ingestion slot with EXTRACT, so it waits.
+        c.execute("INSERT INTO knowledge_jobs(id,vault_id,kind,dedup,priority,state,payload,dependencies) VALUES ('doc','v','DOCUMENT_IMPORT','doc',10,'queued','{}','[]')", []).unwrap();
+        assert!(!claim(&c, "doc", 10).unwrap());
+        // Ending the ingestion job frees only the ingestion slot.
+        c.execute("UPDATE knowledge_jobs SET state='succeeded' WHERE id='extract'", [])
+            .unwrap();
+        assert!(claim(&c, "doc", 10).unwrap());
+        assert_eq!(state(&c, "index").unwrap(), "running");
+        assert_eq!(state(&c, "embed").unwrap(), "running");
+    }
+    #[test]
+    fn job_check_cancels_immediately_via_in_memory_registry() {
+        let scope = super::super::Scope {
+            vault_id: "jobs-memory-test-vault".into(),
+            root: std::path::PathBuf::from("/tmp/jobs-memory-test"),
+            generation: "generation-current".into(),
+        };
+        record_vault_generation(&scope);
+        assert!(matches!(
+            check_job_memory("jobs-memory-ok", &scope),
+            Some(Ok(()))
+        ));
+        mark_job_cancelled("jobs-memory-cancelled");
+        assert_eq!(
+            check_job_memory("jobs-memory-cancelled", &scope)
+                .unwrap()
+                .unwrap_err(),
+            "Operation cancelled"
+        );
+        let stale = super::super::Scope {
+            generation: "generation-old".into(),
+            ..scope
+        };
+        assert_eq!(
+            check_job_memory("jobs-memory-stale", &stale)
+                .unwrap()
+                .unwrap_err(),
+            "Vault changed"
+        );
     }
     #[test]
     fn cancellation_failure_and_crash_recovery() {

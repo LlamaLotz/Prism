@@ -45,6 +45,7 @@ pub fn activate(app: &tauri::AppHandle, root: &Path) -> Result<Scope, String> {
     let state = app.state::<KnowledgeRuntime>();
     let mut active = state.active.lock().map_err(|_| "Runtime unavailable")?;
     if let Some(s) = active.as_ref().filter(|s| s.root == root) {
+        jobs::record_vault_generation(s);
         return Ok(s.clone());
     }
     let conn = crate::db::init_db(app)?;
@@ -59,6 +60,7 @@ pub fn activate(app: &tauri::AppHandle, root: &Path) -> Result<Scope, String> {
     reconcile_tags(&conn, &scope.vault_id)?;
     *active = Some(scope.clone());
     drop(active);
+    jobs::vault_generation_changed(&scope);
     *state.embeddings.lock().unwrap() = None;
     state.approvals.lock().unwrap().clear();
     Ok(scope)
@@ -430,13 +432,27 @@ pub fn sync(
     path: &str,
     content: &str,
 ) -> Result<(String, bool), String> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let result = sync_in_tx(&tx, vault_id, path, content)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(result)
+}
+
+/// Applies `sync` inside the caller's write transaction (batch writers reuse
+/// one transaction across many notes).
+pub(crate) fn sync_in_tx(
+    conn: &Connection,
+    vault_id: &str,
+    path: &str,
+    content: &str,
+) -> Result<(String, bool), String> {
     // Every caller uses this as the SQLite identity, so normalize here as the
     // single choke point. This is what stops a save/move from inserting a
     // mixed-separator or `\\?\` row alongside the indexed path.
     let path = crate::path_util::path_id(Path::new(path));
     let path = path.as_str();
-    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
-        .map_err(|e| e.to_string())?;
+    let tx = conn;
     let digest = blocks::hash(content);
     let title = Path::new(path)
         .file_stem()
@@ -462,7 +478,6 @@ pub fn sync(
                 .unwrap_or(false);
             if !has_meta {
                 refresh_meta_fts(&tx, path)?;
-                tx.commit().map_err(|e| e.to_string())?;
             }
             return Ok((id, false));
         }
@@ -640,7 +655,6 @@ pub fn sync(
         [vault_id],
     )
     .map_err(|e| e.to_string())?;
-    tx.commit().map_err(|e| e.to_string())?;
     Ok((id, true))
 }
 // Record invalidation in the same transaction as a path mutation so snapshots

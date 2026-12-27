@@ -6,6 +6,7 @@ mod document_model;
 mod native_ingest;
 use rusqlite::params;
 use std::fs;
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -52,6 +53,10 @@ pub struct AppState {
     /// are memoized so a broken model isn't re-initialized (and doesn't
     /// re-attempt network downloads) on every scan.
     pub embeddings: Arc<Mutex<Option<Result<Arc<EmbeddingEngine>, String>>>>,
+    /// Serializes slow model/HNSW initialization across concurrent callers
+    /// without holding `embeddings` — settings saves can lock the slot while a
+    /// model is loading.
+    pub embeddings_init: Arc<Mutex<()>>,
     /// Serializes all ONNX inference (backfill + per-save embeds). fastembed's
     /// onnxruntime fans out across every core per session, so two concurrent
     /// sessions double the all-core spike; this lock guarantees exactly one
@@ -95,67 +100,75 @@ pub struct RenameTopicTagResponse {
 /// `tags:` and inline `@oldTag` mentions are rewritten atomically, SQLite tag
 /// rows re-synced, and `vault-changed` emitted for each modified note.
 #[tauri::command]
-fn rename_topic_tag(
+async fn rename_topic_tag(
     app_handle: tauri::AppHandle,
     request: RenameTopicTagRequest,
 ) -> Result<RenameTopicTagResponse, String> {
-    let _mutation = knowledge::operations::lock()?;
-    let scope = knowledge::current(&app_handle)
-        .map_err(|_| "VAULT_CHANGED: Open a vault before renaming a topic tag.".to_string())?;
-    let old_tag = db::normalize_tag(&request.old_tag)
-        .ok_or_else(|| "INVALID_INPUT: oldTag must not be empty".to_string())?;
-    let new_tag = db::normalize_tag(&request.new_tag)
-        .ok_or_else(|| "INVALID_INPUT: newTag must not be empty".to_string())?;
-    let conn = db::init_db(&app_handle)?;
-    let updated =
-        db::rename_topic_tag_in_vault(&conn, &scope.vault_id, &scope.root, &old_tag, &new_tag)?;
-    if knowledge::current(&app_handle)
-        .map(|current| current.generation != scope.generation)
-        .unwrap_or(true)
-    {
-        return Err(
-            "VAULT_CHANGED: The active vault changed while renaming the tag. Reopen the vault and retry."
-                .into(),
-        );
-    }
-    for path in &updated {
-        let _ = app_handle.emit(
-            "vault-changed",
-            watcher::VaultChangePayload {
-                path: path.clone(),
-                kind: "modified".into(),
-            },
-        );
-    }
-    Ok(RenameTopicTagResponse {
-        updated_notes: updated.len(),
+    tauri::async_runtime::spawn_blocking(move || {
+        let _mutation = knowledge::operations::lock()?;
+        let scope = knowledge::current(&app_handle)
+            .map_err(|_| "VAULT_CHANGED: Open a vault before renaming a topic tag.".to_string())?;
+        let old_tag = db::normalize_tag(&request.old_tag)
+            .ok_or_else(|| "INVALID_INPUT: oldTag must not be empty".to_string())?;
+        let new_tag = db::normalize_tag(&request.new_tag)
+            .ok_or_else(|| "INVALID_INPUT: newTag must not be empty".to_string())?;
+        let conn = db::init_db(&app_handle)?;
+        let updated =
+            db::rename_topic_tag_in_vault(&conn, &scope.vault_id, &scope.root, &old_tag, &new_tag)?;
+        if knowledge::current(&app_handle)
+            .map(|current| current.generation != scope.generation)
+            .unwrap_or(true)
+        {
+            return Err(
+                "VAULT_CHANGED: The active vault changed while renaming the tag. Reopen the vault and retry."
+                    .into(),
+            );
+        }
+        for path in &updated {
+            let _ = app_handle.emit(
+                "vault-changed",
+                watcher::VaultChangePayload {
+                    path: path.clone(),
+                    kind: "modified".into(),
+                },
+            );
+        }
+        Ok(RenameTopicTagResponse {
+            updated_notes: updated.len(),
+        })
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn scan_unlinked_mentions(
-    state: tauri::State<'_, AppState>,
+async fn scan_unlinked_mentions(
     app_handle: tauri::AppHandle,
     content: String,
     current_note_id: String,
     dictionary: Vec<(String, String)>,
 ) -> Vec<LinkMention> {
-    let linker = cached_linker(&state, dictionary);
-    let mut mentions = linker.find_mentions(&content, Some(&current_note_id));
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_handle.state::<AppState>();
+        let linker = cached_linker(&state, dictionary);
+        let mut mentions = linker.find_mentions(&content, Some(&current_note_id));
 
-    // Keep the backlink graph in sync with each scan. DB line lookups use the
-    // byte offsets the scanner produced, so conversion to UTF-16 happens only
-    // after persistence, on the IPC payload returned to the webview.
-    if let Ok(conn) = db::init_db(&app_handle) {
-        let _ = db::update_backlinks(&conn, &current_note_id, &mentions, &content);
-        // Applied [[wikilinks]] drive the graph tab; resync them here too so
-        // links removed from the note body never linger as ghost edges.
-        let targets = db::extract_applied_links(&content);
-        let _ = db::update_links_flat(&conn, &current_note_id, &targets);
-    }
-    linker::auto_linker::convert_mentions_to_utf16(&content, &mut mentions);
+        // Keep the backlink graph in sync with each scan. DB line lookups use the
+        // byte offsets the scanner produced, so conversion to UTF-16 happens only
+        // after persistence, on the IPC payload returned to the webview.
+        if let Ok(conn) = db::init_db(&app_handle) {
+            let _ = db::update_backlinks(&conn, &current_note_id, &mentions, &content);
+            // Applied [[wikilinks]] drive the graph tab; resync them here too so
+            // links removed from the note body never linger as ghost edges.
+            let targets = db::extract_applied_links(&content);
+            let _ = db::update_links_flat(&conn, &current_note_id, &targets);
+        }
+        linker::auto_linker::convert_mentions_to_utf16(&content, &mut mentions);
 
-    mentions
+        mentions
+    })
+    .await
+    .unwrap_or_default()
 }
 
 #[tauri::command]
@@ -180,25 +193,35 @@ fn init_linker(
 }
 
 #[tauri::command]
-fn get_vault_dictionary(app_handle: tauri::AppHandle) -> Result<Vec<(String, String)>, String> {
-    let conn = db::init_db(&app_handle)?;
-    knowledge::dictionary(&conn, &knowledge::current(&app_handle)?.vault_id)
+async fn get_vault_dictionary(
+    app_handle: tauri::AppHandle,
+) -> Result<Vec<(String, String)>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db::init_db(&app_handle)?;
+        knowledge::dictionary(&conn, &knowledge::current(&app_handle)?.vault_id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn get_topic_groups(
+async fn get_topic_groups(
     app_handle: tauri::AppHandle,
 ) -> Result<Vec<(String, Vec<(String, String)>)>, String> {
-    let conn = db::init_db(&app_handle)?;
-    let scope = knowledge::current(&app_handle)?;
-    let mut groups = db::get_topic_groups(&conn)?;
-    for (_, notes) in &mut groups {
-        notes.retain(|(path, _)| {
-            crate::path_util::relative_to(&scope.root, Path::new(path)).is_some()
-        });
-    }
-    groups.retain(|(_, notes)| !notes.is_empty());
-    Ok(groups)
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db::init_db(&app_handle)?;
+        let scope = knowledge::current(&app_handle)?;
+        let mut groups = db::get_topic_groups(&conn)?;
+        for (_, notes) in &mut groups {
+            notes.retain(|(path, _)| {
+                crate::path_util::relative_to(&scope.root, Path::new(path)).is_some()
+            });
+        }
+        groups.retain(|(_, notes)| !notes.is_empty());
+        Ok(groups)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Model repo + files required by `fastembed` for `bge-base-en-v1.5`
@@ -317,27 +340,45 @@ fn sanitize_embedding_error(raw: String) -> String {
 }
 
 /// Lazily initializes the semantic embedding engine (model load + HNSW rebuild).
+///
+/// The `embeddings` slot is only locked for microseconds to read/write the
+/// cached result. Model loading and HNSW building happen under the separate
+/// `embeddings_init` lock so `save_runtime_config` never waits on initialization.
 pub(crate) fn get_embedding_engine(
     state: &tauri::State<'_, AppState>,
     app_handle: &tauri::AppHandle,
 ) -> Result<Arc<EmbeddingEngine>, String> {
-    let mut guard = state
-        .embeddings
+    {
+        let guard = state
+            .embeddings
+            .lock()
+            .map_err(|_| "Embedding engine is unavailable; restart Prism")?;
+        if let Some(result) = guard.as_ref() {
+            return result.clone();
+        }
+    }
+
+    let _initializing = state
+        .embeddings_init
         .lock()
         .map_err(|_| "Embedding engine is unavailable; restart Prism")?;
-    if let Some(result) = guard.as_ref() {
-        return result.clone();
+    {
+        let guard = state
+            .embeddings
+            .lock()
+            .map_err(|_| "Embedding engine is unavailable; restart Prism")?;
+        if let Some(result) = guard.as_ref() {
+            return result.clone();
+        }
     }
 
     let conn = db::init_db(app_handle)?;
 
     // Runtime-tunable embedding parameters (similarity threshold, threads,
     // batch size) come from the persisted config.
+    let initial_scope = knowledge::current(app_handle)?;
     let mut runtime_config = config::load_runtime_config(app_handle).unwrap_or_default();
-    runtime_config.vault_path = knowledge::current(app_handle)?
-        .root
-        .to_string_lossy()
-        .to_string();
+    runtime_config.vault_path = initial_scope.root.to_string_lossy().to_string();
     // ort can panic when a bundled library is missing or unloadable. Catch it
     // inside the mutex lifetime so a model failure cannot poison app state.
     // The embedder is the process-wide shared EmbeddingGemma instance (also
@@ -357,6 +398,25 @@ pub(crate) fn get_embedding_engine(
     // survives, so a handled degradation is never mistaken for a crash.
     if let Err(e) = result.as_ref() {
         println!("[embeddings] continuing without the semantic engine (lexical search only): {e}");
+    }
+
+    let mut guard = state
+        .embeddings
+        .lock()
+        .map_err(|_| "Embedding engine is unavailable; restart Prism")?;
+    // The vault may have changed while the model was loading. Never publish an
+    // engine built for the previous vault generation.
+    let current_scope = knowledge::current(app_handle)?;
+    if current_scope.generation != initial_scope.generation {
+        return Err("Vault changed while loading the embedding engine".into());
+    }
+    // Settings may have changed while the model was loading: apply the latest
+    // persisted runtime config before publishing the engine to the slot.
+    if let Ok(engine) = result.as_ref() {
+        if let Some(mut latest) = config::load_runtime_config(app_handle) {
+            latest.vault_path = current_scope.root.to_string_lossy().to_string();
+            let _ = engine.apply_runtime_config(&latest);
+        }
     }
     *guard = Some(result.clone());
     result
@@ -494,17 +554,39 @@ async fn backfill_embeddings(app_handle: tauri::AppHandle) -> Result<usize, Stri
             let conn = db::init_db(&app_handle)?;
             let state = app_handle.state::<AppState>();
             let engine = get_embedding_engine(&state, &app_handle)?;
-            let mut offset = 0; let mut total = 0;
+            // Keyset pagination over note ids: notes drop out of the result set
+            // once embedded, so OFFSET would skip rows; an id cursor cannot.
+            let mut last_id: Option<String> = None;
+            let mut total = 0;
             loop {
                 job.check()?;
-                let entries: Vec<String> = {
-                    let mut stmt = conn.prepare("SELECT path FROM knowledge_notes WHERE vault_id=?1 AND deleted=0 ORDER BY id LIMIT 32 OFFSET ?2").map_err(|e|e.to_string())?;
-                    let rows = stmt.query_map(params![job.scope.vault_id, offset], |r|r.get(0)).map_err(|e|e.to_string())?;
+                // Select only notes with missing or stale provenance before
+                // touching the filesystem: an already-embedded vault performs
+                // zero unnecessary disk reads on startup. `knowledge_notes.hash`
+                // is the same content hash stored in the provenance table.
+                let entries: Vec<(String, String)> = {
+                    let mut stmt = conn.prepare(
+                        "SELECT n.id, n.path FROM knowledge_notes n
+                         WHERE n.vault_id=?1 AND n.deleted=0
+                           AND (?3 IS NULL OR n.id > ?3)
+                           AND (
+                             NOT EXISTS (
+                               SELECT 1 FROM knowledge_embedding_provenance p
+                               WHERE p.path=n.path AND p.kind='note' AND p.model=?2 AND p.hash=n.hash
+                             )
+                             OR NOT EXISTS (
+                               SELECT 1 FROM knowledge_embedding_provenance p
+                               WHERE p.path=n.path AND p.kind='block' AND p.model=?2 AND p.hash=n.hash
+                             )
+                           )
+                         ORDER BY n.id LIMIT 32",
+                    ).map_err(|e|e.to_string())?;
+                    let rows = stmt.query_map(params![job.scope.vault_id, crate::structure::gemma::MODEL_SIGNATURE, last_id], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e|e.to_string())?;
                     rows.collect::<Result<_,_>>().map_err(|e|e.to_string())?
                 };
                 if entries.is_empty() {break;}
-                offset += entries.len();
-                for path in entries {
+                last_id = entries.last().map(|(id, _)| id.clone());
+                for (_, path) in entries {
                     job.check()?;
                     let content = fs::read_to_string(&path).map_err(|e|e.to_string())?;
                     // Each note and inference batch releases the shared model lease.
@@ -515,6 +597,9 @@ async fn backfill_embeddings(app_handle: tauri::AppHandle) -> Result<usize, Stri
                     engine.generate_and_store_blocks(&conn, &path, &content)?;
                     total += 1;
                     job.yield_background()?;
+                    // Gentle pacing keeps background backfill from spiking
+                    // CPU thermals/fans on large vaults.
+                    std::thread::sleep(std::time::Duration::from_millis(25));
                 }
             }
             Ok(total)
@@ -523,24 +608,32 @@ async fn backfill_embeddings(app_handle: tauri::AppHandle) -> Result<usize, Stri
 }
 
 #[tauri::command]
-fn index_note(
+async fn index_note(
     app_handle: tauri::AppHandle,
     id: String,
     title: String,
     path: String,
     aliases: Vec<String>,
 ) -> Result<(), String> {
-    let conn = db::init_db(&app_handle)?;
-    db::upsert_note(&conn, &id, &title, &path, &aliases)
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db::init_db(&app_handle)?;
+        db::upsert_note(&conn, &id, &title, &path, &aliases)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn get_incoming_backlinks(
+async fn get_incoming_backlinks(
     app_handle: tauri::AppHandle,
     target_id: String,
 ) -> Result<Vec<db::BacklinkInfo>, String> {
-    let conn = db::init_db(&app_handle)?;
-    db::get_incoming_backlinks(&conn, &target_id)
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db::init_db(&app_handle)?;
+        db::get_incoming_backlinks(&conn, &target_id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -669,46 +762,58 @@ fn apply_approved_links(
 }
 
 #[tauri::command]
-fn add_denied_link(
+async fn add_denied_link(
     app_handle: tauri::AppHandle,
     note_path: String,
     kind: String,
     target: String,
     matched_text: Option<String>,
 ) -> Result<(), String> {
-    let conn = db::init_db(&app_handle)?;
-    db::add_denied_link(&conn, &note_path, &kind, &target, matched_text.as_deref())
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db::init_db(&app_handle)?;
+        db::add_denied_link(&conn, &note_path, &kind, &target, matched_text.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn get_denied_links(
+async fn get_denied_links(
     app_handle: tauri::AppHandle,
     note_path: String,
 ) -> Result<Vec<db::DeniedLink>, String> {
-    let conn = db::init_db(&app_handle)?;
-    // Drop ghost entries (formatted/unlinked text, deleted blocks) before
-    // returning, so the Denied/Hidden tabs only show live links.
-    let content = std::fs::read_to_string(&note_path).ok();
-    db::prune_stale_denied_links(&conn, &note_path, content.as_deref())?;
-    db::get_denied_links(&conn, &note_path)
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db::init_db(&app_handle)?;
+        // Drop ghost entries (formatted/unlinked text, deleted blocks) before
+        // returning, so the Denied/Hidden tabs only show live links.
+        let content = std::fs::read_to_string(&note_path).ok();
+        db::prune_stale_denied_links(&conn, &note_path, content.as_deref())?;
+        db::get_denied_links(&conn, &note_path)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn remove_denied_link(
+async fn remove_denied_link(
     app_handle: tauri::AppHandle,
     note_path: String,
     kind: Option<String>,
     target: Option<String>,
     matched_text: Option<String>,
 ) -> Result<(), String> {
-    let conn = db::init_db(&app_handle)?;
-    db::remove_denied_link(
-        &conn,
-        &note_path,
-        kind.as_deref(),
-        target.as_deref(),
-        matched_text.as_deref(),
-    )
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db::init_db(&app_handle)?;
+        db::remove_denied_link(
+            &conn,
+            &note_path,
+            kind.as_deref(),
+            target.as_deref(),
+            matched_text.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -804,98 +909,114 @@ async fn index_vault(
 /// Fetches the incoming backlinks (with source line ranges) for the currently
 /// active note only. The whole graph never crosses the IPC boundary.
 #[tauri::command]
-fn get_backlinks_for_note(
+async fn get_backlinks_for_note(
     app_handle: tauri::AppHandle,
     note_path: String,
 ) -> Result<Vec<db::BacklinkInfo>, String> {
-    let conn = db::init_db(&app_handle)?;
-    let scope = knowledge::current(&app_handle)?;
-    knowledge::search::backlinks(&conn, &scope.vault_id, &note_path)
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db::init_db(&app_handle)?;
+        let scope = knowledge::current(&app_handle)?;
+        knowledge::search::backlinks(&conn, &scope.vault_id, &note_path)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Serves the content-free knowledge graph (nodes + edges) from SQLite so the
 /// D3 force-graph never holds the full vault contents in React state.
 #[tauri::command]
-fn get_graph(app_handle: tauri::AppHandle) -> Result<db::GraphPayload, String> {
-    let conn = db::init_db(&app_handle)?;
-    let scope = knowledge::current(&app_handle)?;
-    knowledge::search::graph(&conn, &scope.vault_id)
+async fn get_graph(app_handle: tauri::AppHandle) -> Result<db::GraphPayload, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db::init_db(&app_handle)?;
+        let scope = knowledge::current(&app_handle)?;
+        knowledge::search::graph(&conn, &scope.vault_id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn write_file(
-    state: tauri::State<'_, AppState>,
+async fn write_file(
     app_handle: tauri::AppHandle,
     file_path: String,
     content: String,
 ) -> Result<(), String> {
-    let _mutation = knowledge::operations::lock()?;
-    let path = Path::new(&file_path);
-    // Canonical SQLite identity: the caller may pass `C:/...` or a verbatim
-    // `\\?\C:\...` path, which SQLite treats as distinct from the indexed path.
-    let file_id = path_util::path_id(path);
-    knowledge::validate_path(&app_handle, path)?;
-    if content.len() as u64 > knowledge::note_io::MAX_NOTE_BYTES {
-        return Err("NOTE_TOO_LARGE: Notes are limited to 50 MiB.".into());
-    }
-    if !path_util::is_markdown_path(path) {
-        return Err("Unsupported note file type".into());
-    }
-    if path.is_file() && fs::metadata(path).map_err(|e| e.to_string())?.len() > 1024 * 1024 {
-        return Err("NOTE_TOO_LARGE: This note requires the streamed save interface.".into());
-    }
-    if let Some(parent) = path.parent() {
-        if !parent.exists() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _mutation = knowledge::operations::lock()?;
+        let path = Path::new(&file_path);
+        // Canonical SQLite identity: the caller may pass `C:/...` or a verbatim
+        // `\\?\C:\...` path, which SQLite treats as distinct from the indexed path.
+        let file_id = path_util::path_id(path);
+        knowledge::validate_path(&app_handle, path)?;
+        if content.len() as u64 > knowledge::note_io::MAX_NOTE_BYTES {
+            return Err("NOTE_TOO_LARGE: Notes are limited to 50 MiB.".into());
         }
-    }
-    // Mask the write from the vault watcher. The frontend already refreshed
-    // its own state after saving, so letting the watcher re-index here would
-    // burn CPU (full dictionary rebuild + mention scan per autosave) and
-    // cause a `vault-changed` echo back into the webview on every keystroke.
-    suppress_self_write(path, SELF_WRITE_MASK_MS);
-    fs::write(path, &content).map_err(|e| e.to_string())?;
-
-    knowledge::sync_file(&app_handle, path, &content)?;
-
-    // The watcher is masked for app-initiated writes, so the applied-link
-    // graph (which the D3 graph tab reads from) would otherwise go stale —
-    // links removed from the note body would linger as "ghost" edges until a
-    // full re-index. Keep the SQLite graph in sync right here, every save:
-    // notes row + applied [[wikilinks]] + mention backlinks. This is cheap
-    // (regex + Aho-Corasick) and makes the graph 1:1 with the vault.
-    if let Ok(conn) = db::init_db(&app_handle) {
-        let title = path
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let aliases = watcher::extract_aliases(&content);
-        let _ = db::upsert_note(&conn, &file_id, &title, &file_id, &aliases);
-        let _ = db::sync_note_tags(&conn, &file_id, &content);
-
-        let targets = db::extract_applied_links(&content);
-        let _ = db::update_links_flat(&conn, &file_id, &targets);
-
-        // Oversized notes skip the per-save mention/backlink rescan (the full
-        // vault index on open still rebuilds them). Note-level metadata, tags,
-        // applied links and block chunking always stay in sync.
-        if content.len() <= engine::embeddings::MAX_EMBED_CHARS {
-            if let Ok(dictionary) = knowledge::current(&app_handle)
-                .and_then(|s| knowledge::dictionary(&conn, &s.vault_id))
-            {
-                let linker = cached_linker(&state, dictionary);
-                let mentions = linker.find_mentions(&content, Some(&file_id));
-                let _ = db::update_backlinks(&conn, &file_id, &mentions, &content);
+        if !path_util::is_markdown_path(path) {
+            return Err("Unsupported note file type".into());
+        }
+        if path.is_file() && fs::metadata(path).map_err(|e| e.to_string())?.len() > 1024 * 1024 {
+            return Err("NOTE_TOO_LARGE: This note requires the streamed save interface.".into());
+        }
+        if let Some(parent) = path.parent() {
+            if !parent.exists() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
         }
-    }
-    Ok(())
+        // Mask the write from the vault watcher. The frontend already refreshed
+        // its own state after saving, so letting the watcher re-index here would
+        // burn CPU (full dictionary rebuild + mention scan per autosave) and
+        // cause a `vault-changed` echo back into the webview on every keystroke.
+        suppress_self_write(path, SELF_WRITE_MASK_MS);
+        fs::write(path, &content).map_err(|e| e.to_string())?;
+
+        knowledge::sync_file(&app_handle, path, &content)?;
+
+        // The watcher is masked for app-initiated writes, so the applied-link
+        // graph (which the D3 graph tab reads from) would otherwise go stale —
+        // links removed from the note body would linger as "ghost" edges until a
+        // full re-index. Keep the SQLite graph in sync right here, every save:
+        // notes row + applied [[wikilinks]] + mention backlinks. This is cheap
+        // (regex + Aho-Corasick) and makes the graph 1:1 with the vault.
+        if let Ok(conn) = db::init_db(&app_handle) {
+            let title = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let aliases = watcher::extract_aliases(&content);
+            let _ = db::upsert_note(&conn, &file_id, &title, &file_id, &aliases);
+            let _ = db::sync_note_tags(&conn, &file_id, &content);
+
+            let targets = db::extract_applied_links(&content);
+            let _ = db::update_links_flat(&conn, &file_id, &targets);
+
+            // Oversized notes skip the per-save mention/backlink rescan (the full
+            // vault index on open still rebuilds them). Note-level metadata, tags,
+            // applied links and block chunking always stay in sync.
+            if content.len() <= engine::embeddings::MAX_EMBED_CHARS {
+                if let Ok(dictionary) = knowledge::current(&app_handle)
+                    .and_then(|s| knowledge::dictionary(&conn, &s.vault_id))
+                {
+                    let state = app_handle.state::<AppState>();
+                    let linker = cached_linker(&state, dictionary);
+                    let mentions = linker.find_mentions(&content, Some(&file_id));
+                    let _ = db::update_backlinks(&conn, &file_id, &mentions, &content);
+                }
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn read_file(file_path: String) -> Result<String, String> {
-    knowledge::note_io::revision(Path::new(&file_path))?;
-    fs::read_to_string(&file_path).map_err(|e| e.to_string())
+async fn read_file(file_path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        knowledge::note_io::revision(Path::new(&file_path))?;
+        fs::read_to_string(&file_path).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 const MAX_VAULT_FOLDER_DEPTH: usize = 5;
@@ -1285,6 +1406,30 @@ fn stop_ingestion_child(child: &mut std::process::Child) {
     }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// Joins a pipe-reader thread only if it finished before `deadline`. A
+/// grandchild process that inherited the pipe can keep the reader blocked
+/// after the extractor exits; detaching at the deadline prevents Rust from
+/// hanging forever while still draining all normal completions.
+fn join_reader_until(handle: std::thread::JoinHandle<()>, deadline: std::time::Instant) {
+    while !handle.is_finished() {
+        if std::time::Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let _ = handle.join();
+}
+
+/// Bounded drain of the extractor's stdout/stderr reader threads.
+fn drain_extractor_pipes(
+    stdout: std::thread::JoinHandle<()>,
+    stderr: std::thread::JoinHandle<()>,
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    join_reader_until(stdout, deadline);
+    join_reader_until(stderr, deadline);
 }
 
 const MIN_SUPPORTED_PYTHON: (u32, u32) = (3, 10);
@@ -1734,17 +1879,30 @@ pub(crate) fn run_python_extractor(
     // with no note) can explain itself instead of surfacing only a generic
     // "no output" error.
     let stderr_tail = Arc::new(Mutex::new(Vec::<String>::new()));
+    // The extractor prints a terminal banner once its work item is finished.
+    // Helper/ffmpeg threads occasionally linger after that; the watchdog below
+    // terminates the child cleanly so the job never hangs forever.
+    let saw_terminal_banner = Arc::new(AtomicBool::new(false));
+    let saw_failure_banner = Arc::new(AtomicBool::new(false));
 
     let app_clone = app.clone();
-    std::thread::spawn(move || {
+    let stdout_banner = Arc::clone(&saw_terminal_banner);
+    let stdout_failure = Arc::clone(&saw_failure_banner);
+    let stdout_handle = std::thread::spawn(move || {
         stream_child_lines(stdout, |line| {
+            if line.contains("COMPLETED SUCCESSFULLY!") || line.contains("ITEM(S) FAILED.") {
+                stdout_banner.store(true, Ordering::SeqCst);
+            }
+            if line.contains("ITEM(S) FAILED.") {
+                stdout_failure.store(true, Ordering::SeqCst);
+            }
             let _ = app_clone.emit("ingestion-progress", line);
         });
     });
 
     let app_clone_err = app.clone();
     let tail_clone = Arc::clone(&stderr_tail);
-    std::thread::spawn(move || {
+    let stderr_handle = std::thread::spawn(move || {
         stream_child_lines(stderr, |line| {
             let _ = app_clone_err.emit("ingestion-error", &line);
             if let Ok(mut tail) = tail_clone.lock() {
@@ -1756,33 +1914,53 @@ pub(crate) fn run_python_extractor(
         });
     });
 
-    let status = loop {
-        if job.check().is_err()
-            || config::load_runtime_config(app)
+    let mut last_privacy_check = std::time::Instant::now();
+    let mut terminal_seen_at: Option<std::time::Instant> = None;
+    let exit_success = loop {
+        if job.check().is_err() {
+            stop_ingestion_child(&mut child);
+            drain_extractor_pipes(stdout_handle, stderr_handle);
+            return Err("Extraction cancelled".into());
+        }
+        // Privacy settings rarely change mid-run: poll the JSON config at
+        // most once per second instead of ten times per second.
+        if last_privacy_check.elapsed() >= std::time::Duration::from_secs(1) {
+            last_privacy_check = std::time::Instant::now();
+            if config::load_runtime_config(app)
                 .unwrap_or_default()
                 .models
                 .privacy
                 == knowledge::models::PrivacyMode::StrictLocal
-        {
-            stop_ingestion_child(&mut child);
-            return Err("Extraction cancelled".into());
+            {
+                stop_ingestion_child(&mut child);
+                drain_extractor_pipes(stdout_handle, stderr_handle);
+                return Err("Extraction cancelled".into());
+            }
         }
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-            break status;
+            break status.success();
+        }
+        if saw_terminal_banner.load(Ordering::SeqCst) {
+            let seen = *terminal_seen_at.get_or_insert_with(std::time::Instant::now);
+            if seen.elapsed() >= std::time::Duration::from_secs(5) {
+                let success = !saw_failure_banner.load(Ordering::SeqCst);
+                stop_ingestion_child(&mut child);
+                break success;
+            }
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     };
 
-    // Give the pipe readers a moment to drain the final lines. Do not join: a
-    // helper process spawned by the extractor could keep the inherited pipe
-    // open after it exits.
-    std::thread::sleep(std::time::Duration::from_millis(100));
+    // Join the pipe readers before returning so no late `ingestion-progress`
+    // event can arrive after the import command completes. Bounded to 500 ms:
+    // a grandchild that inherited the pipe can keep it open forever.
+    drain_extractor_pipes(stdout_handle, stderr_handle);
     let stderr_tail = stderr_tail
         .lock()
         .map(|lines| lines.join("\n"))
         .unwrap_or_default();
     Ok(PythonRun {
-        success: status.success(),
+        success: exit_success,
         stderr_tail,
     })
 }
@@ -2792,6 +2970,7 @@ pub fn run() {
                 watcher_path: Mutex::new(None),
                 watcher_stop: Mutex::new(None),
                 embeddings: app.state::<knowledge::KnowledgeRuntime>().embeddings.clone(),
+                embeddings_init: Arc::new(Mutex::new(())),
                 embed_lock: app.state::<knowledge::KnowledgeRuntime>().embed_lock.clone(),
                 linker_cache: Mutex::new(None),
             });
@@ -3023,5 +3202,60 @@ mod child_pipe_tests {
             |line| lines.push(line),
         );
         assert_eq!(lines, vec!["first", "\u{FFFD}invalid", "third"]);
+    }
+}
+
+#[cfg(test)]
+mod backend_concurrency_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    fn test_app_state() -> AppState {
+        AppState {
+            linker: Mutex::new(None),
+            db_path: Mutex::new(None),
+            watcher_path: Mutex::new(None),
+            watcher_stop: Mutex::new(None),
+            embeddings: Arc::new(Mutex::new(None)),
+            embeddings_init: Arc::new(Mutex::new(())),
+            embed_lock: Arc::new(Mutex::new(())),
+            linker_cache: Mutex::new(None),
+        }
+    }
+
+    #[test]
+    fn holding_embeddings_init_does_not_block_locking_the_embeddings_slot() {
+        let state = Arc::new(test_app_state());
+        let init = Arc::clone(&state.embeddings_init);
+        let (holding_tx, holding_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let initializer = std::thread::spawn(move || {
+            let _guard = init.lock().unwrap();
+            holding_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        holding_rx.recv().unwrap();
+
+        // Simulates save_runtime_config during a slow model load: it only
+        // touches the embeddings slot and must complete without waiting on
+        // embeddings_init.
+        let worker_state = Arc::clone(&state);
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let locked_slot = worker_state.embeddings.lock().is_ok();
+            let applied = engine::embeddings::apply_embedding_runtime_config(
+                &worker_state,
+                &config::RuntimeConfig::default(),
+            );
+            let _ = done_tx.send((locked_slot, applied));
+        });
+        let outcome = done_rx.recv_timeout(std::time::Duration::from_secs(2));
+        let _ = release_tx.send(());
+        initializer.join().unwrap();
+        let outcome = outcome.expect("locking state.embeddings must not wait for embeddings_init");
+        worker.join().unwrap();
+        let (locked_slot, applied) = outcome;
+        assert!(locked_slot);
+        assert!(applied.is_ok());
     }
 }
