@@ -173,7 +173,11 @@ function upsertConfiguredProvider(
 
 /** True when the configured route or a saved provider looks vision-capable. */
 function hasConfiguredVisionModel(settings: AppSettings): boolean {
-  const vision = /(gemini|gpt-4o|gpt-4\.1|gpt-5|claude|vision|pixtral|llava|qwen.*vl|qwen.*vision|omni|o[34](?:-|$))/i;
+  const visionRoute = settings.models?.routes?.VIDEO_VISION?.trim();
+  if (visionRoute && settings.models?.providers?.some((provider) => provider.id === visionRoute)) {
+    return true;
+  }
+  const vision = /(gemini|gemma-?4|gpt-4o|gpt-4\.1|gpt-5|claude|vision|pixtral|llava|qwen.*vl|qwen3\.5|qwen.*vision|deepseek[-_]?vl|kimi[-_]?vl|glm[-_]?4(?:\.\d+)?v|omni|o[34](?:-|$)|-vl\b)/i;
   const candidates = [
     settings.omniRoute?.model ?? '',
     ...(settings.models?.providers ?? []).flatMap((provider) =>

@@ -23,6 +23,8 @@ test('Web tab shows dynamic YouTube and Web options only when detected; Enter an
   await expect(transcript.getByRole('button')).toHaveText(['Captions', 'Whisper']);
   const video = page.getByRole('group', { name: 'Video analysis' });
   await expect(video.getByRole('button')).toHaveText(['Video & audio', 'Audio only']);
+  await expect(page.getByRole('group', { name: 'Visual analysis mode' })).toHaveCount(0);
+  await expect(page.getByText('AI vision', { exact: true })).toHaveCount(0);
   await transcript.getByRole('button', { name: 'Whisper', exact: true }).click();
   await video.getByRole('button', { name: 'Audio only', exact: true }).click();
   await input.press('Enter');
@@ -101,6 +103,7 @@ test('Files tab reveals OCR and video options only for detected source types; dr
   await expect(ocr).toBeVisible();
   await expect(ocr.getByRole('button')).toHaveText(['Adaptive', 'On', 'Off']);
   await expect(page.getByRole('group', { name: 'Video analysis' })).toHaveCount(0);
+  await expect(page.getByRole('group', { name: 'Visual analysis mode' })).toHaveCount(0);
   await expect(page.getByText('AI vision', { exact: true })).toHaveCount(0);
 
   // Video file: Video analysis appears, OCR stays hidden; Audio only maps to off.
@@ -111,6 +114,7 @@ test('Files tab reveals OCR and video options only for detected source types; dr
   await expect(page.getByRole('group', { name: 'OCR' })).toHaveCount(0);
   const video = page.getByRole('group', { name: 'Video analysis' });
   await expect(video).toBeVisible();
+  await expect(page.getByRole('group', { name: 'Visual analysis mode' })).toHaveCount(0);
   await expect(page.getByText('AI vision', { exact: true })).toHaveCount(0);
   await video.getByRole('button', { name: 'Audio only', exact: true }).click();
   await page.getByRole('button', { name: 'Review import', exact: true }).click();
@@ -118,18 +122,6 @@ test('Files tab reveals OCR and video options only for detected source types; dr
     type: 'files',
     files: ['/fixtures/interview.mp4'],
     videoVisualAnalysis: 'off',
-  });
-
-  // Vision-capable configuration reveals the subtle AI vision option.
-  await page.goto('/tests/ingest/harness.html?select=video&vision');
-  await page.getByRole('tab', { name: 'Files', exact: true }).click();
-  await page.getByRole('button', { name: 'Choose a file' }).click();
-  await expect(page.getByLabel('AI vision')).toBeVisible();
-  await page.getByLabel('AI vision').check();
-  await page.getByRole('button', { name: 'Review import', exact: true }).click();
-  expect(await page.evaluate(() => (window as any).ingestFixture.calls[0][0])).toMatchObject({
-    type: 'files',
-    videoVisualAnalysis: 'ocr_and_vision',
   });
 
   // Folder selection shows both OCR and video options.
@@ -153,6 +145,63 @@ test('Files tab reveals OCR and video options only for detected source types; dr
   await expect(page.getByText('1 file · 0 folders')).toBeVisible();
   await expect(page.getByRole('group', { name: 'Video analysis' })).toBeVisible();
   await expect(page.getByRole('group', { name: 'OCR' })).toHaveCount(0);
+});
+
+test('Vision-capable video ingestion exposes OCR, AI vision, and Vision + OCR modes and restores the last mode', async ({ page }) => {
+  test.setTimeout(120000);
+  const openVideoModal = async () => {
+    await page.getByRole('tab', { name: 'Files', exact: true }).click();
+    await page.getByRole('button', { name: 'Choose a file' }).click();
+  };
+  const lastRequest = () => page.evaluate(() => (window as any).ingestFixture.calls[0][0]);
+
+  // Default is OCR; AI vision sends 'vision'; Audio only hides the modes and Video & audio restores the last choice.
+  await page.goto('/tests/ingest/harness.html?select=video&vision');
+  await openVideoModal();
+  const visualMode = page.getByRole('group', { name: 'Visual analysis mode' });
+  await expect(visualMode).toBeVisible();
+  await expect(visualMode.getByRole('button')).toHaveText(['OCR', 'AI vision', 'Vision + OCR']);
+  await expect(visualMode.getByRole('button', { name: 'OCR', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  // Controls stay rounded-square, never pill-shaped.
+  expect(
+    await visualMode.getByRole('button', { name: 'AI vision', exact: true }).evaluate(el => parseFloat(getComputedStyle(el).borderTopLeftRadius)),
+  ).toBeLessThanOrEqual(12);
+  await visualMode.getByRole('button', { name: 'AI vision', exact: true }).click();
+  await expect(visualMode.getByRole('button', { name: 'AI vision', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  const video = page.getByRole('group', { name: 'Video analysis' });
+  await video.getByRole('button', { name: 'Audio only', exact: true }).click();
+  await expect(page.getByRole('group', { name: 'Visual analysis mode' })).toHaveCount(0);
+  await video.getByRole('button', { name: 'Video & audio', exact: true }).click();
+  await expect(
+    page.getByRole('group', { name: 'Visual analysis mode' }).getByRole('button', { name: 'AI vision', exact: true }),
+  ).toHaveAttribute('aria-pressed', 'true');
+  await page.getByRole('button', { name: 'Review import', exact: true }).click();
+  expect(await lastRequest()).toMatchObject({
+    type: 'files',
+    videoVisualAnalysis: 'vision',
+  });
+
+  // Vision + OCR sends 'ocr_and_vision'.
+  await page.goto('/tests/ingest/harness.html?select=video&vision');
+  await openVideoModal();
+  await page.getByRole('group', { name: 'Visual analysis mode' }).getByRole('button', { name: 'Vision + OCR', exact: true }).click();
+  await page.getByRole('button', { name: 'Review import', exact: true }).click();
+  expect(await lastRequest()).toMatchObject({
+    type: 'files',
+    videoVisualAnalysis: 'ocr_and_vision',
+  });
+
+  // Audio only sends 'off' and hides the visual analysis modes.
+  await page.goto('/tests/ingest/harness.html?select=video&vision');
+  await openVideoModal();
+  await expect(page.getByRole('group', { name: 'Visual analysis mode' })).toBeVisible();
+  await page.getByRole('group', { name: 'Video analysis' }).getByRole('button', { name: 'Audio only', exact: true }).click();
+  await expect(page.getByRole('group', { name: 'Visual analysis mode' })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Review import', exact: true }).click();
+  expect(await lastRequest()).toMatchObject({
+    type: 'files',
+    videoVisualAnalysis: 'off',
+  });
 });
 
 test('FolderPicker is a compact 36px combobox with a padded 32px-row searchable popover', async ({ page }) => {
