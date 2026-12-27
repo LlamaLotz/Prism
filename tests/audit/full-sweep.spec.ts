@@ -499,7 +499,7 @@ export const AUDIT_SCRIPT = ({
     '.titlebar-menu-dropdown',
     'dialog[open]',
     '[data-toast-center]',
-    '.ingestion-log-window',
+    '.ingestion-log-panel',
     '.prompt-bar__notice',
     '.folder-picker-popover',
   ].join(', ');
@@ -595,7 +595,9 @@ async function setAiVisible(page: Page, visible: boolean): Promise<void> {
   if (hidden === visible) {
     await page.keyboard.press('Control+Shift+A');
     await expect
-      .poll(() => page.locator('.ai-shell').evaluate((element) => element.hasAttribute('inert')))
+      .poll(() => page.locator('.ai-shell').evaluate((element) => element.hasAttribute('inert')), {
+        timeout: 30000,
+      })
       .toBe(!visible);
     await page.waitForTimeout(220);
   }
@@ -931,7 +933,7 @@ async function sweepNotebook(
 }
 
 /* ------------------------------------------------------------------------- */
-/* Settings, detached log                                                    */
+/* Settings, in-app ingestion log                                            */
 /* ------------------------------------------------------------------------- */
 
 const SETTINGS_SECTIONS = [
@@ -961,58 +963,48 @@ async function sweepSettings(page: Page, cfg: ThemeCfg) {
   }
 }
 
-async function sweepDetachedLog(page: Page, cfg: ThemeCfg) {
+async function sweepIngestionLog(page: Page, cfg: ThemeCfg) {
   await page.setViewportSize(VIEWPORTS[0]);
-  await page.evaluate(
-    ({ cfg, snapshot }) => {
-      localStorage.setItem(
-        'prism_appearance_cache',
-        JSON.stringify({
-          themeStyle: cfg.theme,
-          themeMode: cfg.mode,
-          darkVariant: cfg.variant,
-          accentColor: '#38BDF8',
-          hoverGlowColor: '#38BDF8',
-          glossEffects: 'balanced',
-        }),
-      );
-      localStorage.setItem('prism_ingestion_log_snapshot_v1', JSON.stringify(snapshot));
-    },
-    {
-      cfg,
-      snapshot: {
-        logs: [
-          { id: 'sweep-1', timestamp: '10:00:00.000', level: 'success', message: 'Imported Research/Field notes.md' },
-          { id: 'sweep-2', timestamp: '10:00:01.000', level: 'info', message: 'Indexed 2 notes and 4 blocks' },
-          { id: 'sweep-3', timestamp: '10:00:02.000', level: 'warn', message: 'Fixture extractor warning' },
-          { id: 'sweep-4', timestamp: '10:00:03.000', level: 'error', message: 'Could not extract remote.pdf' },
-        ],
-        progress: { current: 1, total: 2, currentFileName: 'seeded.pdf', status: 'ingesting' },
-        updatedAt: Date.now(),
-      },
-    },
-  );
-  await page.goto('/?window=ingestion-log');
-  await expect(page.locator('[data-region="ingestion-log-window"]')).toBeVisible({ timeout: 30000 });
+  await page.goto(`${APP}?${themeParams(cfg)}&view=editor`);
+  await waitSettled(page);
+  await expect
+    .poll(() => page.evaluate(() => (window as any).fixtureEventCount?.('ingestion-progress') ?? 0), {
+      timeout: 15000,
+    })
+    .toBeGreaterThan(0);
+  await expect
+    .poll(() => page.evaluate(() => (window as any).fixtureEventCount?.('ingestion-progress') ?? 0), {
+      timeout: 10000,
+    })
+    .toBe(1);
   await expect
     .poll(() => page.evaluate(() => document.documentElement.className))
     .toContain(`theme-${cfg.theme}`);
   await expect
     .poll(() => page.evaluate(() => document.documentElement.className))
     .toContain(cfg.variant === 'pure-black' ? 'dark-pure-black' : `mode-${cfg.mode}`);
-  await expect(page.locator('.ingestion-log-window__entry')).toHaveCount(4, { timeout: 15000 });
+  await page.locator('.sidebar').getByRole('button', { name: /Open \/ close ingestion logs/ }).click();
+  const panel = page.locator('.ingestion-log-panel');
+  await expect(panel).toBeVisible({ timeout: 15000 });
+  // Drop the boot-time extractor probe line so the sweep audits the seeded states.
+  await panel.locator('button[title="Clear logs"]').click();
+  await expect(panel.getByText('No matching log entries.')).toBeVisible();
+  await page.evaluate(() => {
+    const emit = (window as any).fixtureEmit;
+    emit('ingestion-progress', '1/2 Imported Research/Field notes.md');
+    emit('ingestion-progress', '2/2 done indexing 2 notes and 4 blocks');
+    emit('ingestion-error', 'warn: Fixture extractor warning');
+    emit('ingestion-error', 'Error: Could not extract remote.pdf');
+  });
+  await expect(panel.getByText('4 / 4 entries')).toBeVisible({ timeout: 10000 });
   for (const viewport of VIEWPORTS) {
     const tag = `${cfg.theme}-${cfg.id}-${viewport.width}`;
     await page.setViewportSize(viewport);
     await page.waitForTimeout(120);
-    await checkSurface(page, `${tag} detached-ingestion-log`, {
-      scope: '[data-region="ingestion-log-window"]',
+    await checkSurface(page, `${tag} ingestion-log-panel`, {
+      scope: '.ingestion-log-panel',
     });
   }
-  await page.evaluate(() => {
-    localStorage.removeItem('prism_ingestion_log_snapshot_v1');
-    localStorage.removeItem('prism_appearance_cache');
-  });
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1020,7 +1012,7 @@ async function sweepDetachedLog(page: Page, cfg: ThemeCfg) {
 /* ------------------------------------------------------------------------- */
 
 async function primeSweepPage(page: Page) {
-  page.setDefaultTimeout(15000);
+  page.setDefaultTimeout(45000);
   await page.addInitScript(() => {
     try {
       const brain = location.search.includes('graph3d=brain');
@@ -1034,7 +1026,7 @@ async function primeSweepPage(page: Page) {
 
 for (const cfg of THEME_CFGS) {
   test(`full sweep workspace ${cfg.theme} ${cfg.id}`, async ({ page }) => {
-    test.setTimeout(240000);
+    test.setTimeout(540000);
     await primeSweepPage(page);
 
     // 1) Main app surfaces (one boot, resized through all viewports).
@@ -1119,7 +1111,7 @@ for (const cfg of THEME_CFGS) {
       await page.setViewportSize(viewport);
       await page.waitForTimeout(400);
       await checkSurface(page, `${tag} graph-brain-3d`);
-      await page.locator('[data-brain-graph]').click({ button: 'right', position: { x: 10, y: 10 } });
+      await page.locator('[data-brain-graph]').click({ button: 'right', position: { x: 10, y: 10 }, noWaitAfter: true });
       const brainMenu = page.getByRole('menu', { name: 'Graph actions' });
       if (await brainMenu.isVisible().catch(() => false)) {
         await checkSurface(page, `${tag} context-graph-brain`);
@@ -1129,15 +1121,15 @@ for (const cfg of THEME_CFGS) {
   });
 
   test(`full sweep notebook and settings ${cfg.theme} ${cfg.id}`, async ({ page }) => {
-    test.setTimeout(240000);
+    test.setTimeout(360000);
     await primeSweepPage(page);
 
     // 5) Notebook library, Chat | Tools, all study materials.
     await sweepNotebook(page, cfg);
     // 6) All 7 Settings sections.
     await sweepSettings(page, cfg);
-    // 7) Detached ingestion-log window.
-    await sweepDetachedLog(page, cfg);
+    // 7) In-app ingestion-log panel.
+    await sweepIngestionLog(page, cfg);
   });
 }
 

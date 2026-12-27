@@ -2109,6 +2109,24 @@ html .gloss-dropdown-surface {
   border-color: rgba(0, 0, 0, 0.1);
   box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.2);
 }
+/* Level labels use deeper inks so they stay >= 4.5:1 on the light panel. */
+.mode-light .ingestion-log-panel .text-sky-400 { color: #0369a1 !important; }
+.mode-light .ingestion-log-panel .text-emerald-400 { color: #047857 !important; }
+.mode-light .ingestion-log-panel .text-amber-400 { color: #92400e !important; }
+.mode-light .ingestion-log-panel .text-rose-400 { color: #be123c !important; }
+/* Muted log metadata (timestamps, filter labels, counts, footer) stays
+   >= 4.5:1 over the translucent panel by following the theme's slate-400. */
+.ingestion-log-panel .text-slate-500 {
+  color: var(--color-slate-400) !important;
+}
+/* Narrow windows: keep the floating log panel anchored inside the viewport. */
+@media (max-width: 680px) {
+  .ingestion-log-panel {
+    left: 0.5rem !important;
+    right: 0.5rem !important;
+    width: auto !important;
+  }
+}
 
 /* Time Machine modal */
 .version-history-scrim {

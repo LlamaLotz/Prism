@@ -607,81 +607,44 @@ test.describe('Wave 2 notebook UX', () => {
     await expect(batch.locator('h2 svg[data-icon-name="Layers"]')).toBeVisible();
   });
 
-  test('detached ?window=ingestion-log route renders live logs and the native sidebar button opens the OS window', async ({ page, context }) => {
+  test('Sidebar ingestion log button opens the in-app log panel in native and web modes without OS window IPC', async ({ context }) => {
     test.setTimeout(120000);
-    const errors: string[] = [];
-    page.on('pageerror', (error) => errors.push(error.message));
-    const seeded = {
-      logs: [
-        { id: 'seed-1', timestamp: '10:00:00.000', level: 'success', message: 'Seeded ingestion line' },
-        { id: 'seed-2', timestamp: '10:00:01.000', level: 'warn', message: 'Seeded warning line' },
-      ],
-      progress: { current: 1, total: 2, currentFileName: 'seeded.pdf', status: 'ingesting' },
-      updatedAt: Date.now(),
+
+    const verifyMode = async (target: Page, native: boolean) => {
+      const errors: string[] = [];
+      target.on('pageerror', (error) => errors.push(error.message));
+      await target.goto(`${APP}?view=editor${native ? '&native' : ''}&theme=industrial&mode=dark`);
+      await expect(target.locator('.app-shell-reveal[data-revealed="settled"]')).toBeVisible({ timeout: 45000 });
+      await expect(target.locator('.ingestion-log-panel')).toHaveCount(0);
+      await expect(target.locator('button[title="Open ingestion log (drag to move)"]')).toHaveCount(0);
+
+      const toggle = target.locator('.sidebar').getByRole('button', { name: /Open \/ close ingestion logs/ });
+      await toggle.click();
+      const panel = target.locator('.ingestion-log-panel');
+      await expect(panel).toBeVisible();
+      await expect(panel.getByRole('heading', { name: /Ingestion log/ })).toBeVisible();
+      await expect(panel.getByRole('group', { name: 'Filter log entries' })).toBeVisible();
+
+      // Closing and reopening stays in-app in both modes.
+      await toggle.click();
+      await expect(panel).toHaveCount(0);
+      await toggle.click();
+      await expect(panel).toBeVisible();
+
+      const commands = await target.evaluate(() =>
+        (window as any).fixtureCalls.map((call: any) => call.command),
+      );
+      expect(commands).not.toContain(['open', 'ingestion', 'log', 'window'].join('_'));
+      expect(commands).not.toContain(['close', 'ingestion', 'log', 'window'].join('_'));
+      expect(errors).toEqual([]);
     };
-    await page.addInitScript((snapshot) => {
-      localStorage.setItem('prism_ingestion_log_snapshot_v1', JSON.stringify(snapshot));
-      localStorage.setItem('prism_appearance_cache', JSON.stringify({
-        themeStyle: 'gloss', themeMode: 'light', darkVariant: 'default', accentColor: '#1D4ED8', hoverGlowColor: '#1D4ED8',
-      }));
-    }, seeded);
-    await page.goto('/?window=ingestion-log');
-    const heading = page.getByRole('heading', { name: 'Ingestion log', exact: true });
-    await expect(heading).toBeVisible();
-    await expect(heading.locator('svg[data-icon-name="TerminalSquare"]')).toBeVisible();
-    await expect(page.locator('.sidebar')).toHaveCount(0);
-    await expect(page.locator('html')).toHaveClass(/theme-gloss/);
-    await expect(page.locator('html')).toHaveClass(/mode-light/);
-    await expect(page.getByText('Seeded ingestion line')).toBeVisible();
-    await expect(page.getByRole('progressbar', { name: 'Ingestion progress' })).toHaveAttribute('aria-valuenow', '50');
 
-    // Live BroadcastChannel mirroring from the main window into this OS window.
-    await page.evaluate(() => {
-      const channel = new BroadcastChannel('prism-ingestion-logs');
-      channel.postMessage({
-        type: 'log', source: 'main-window-test',
-        entry: { id: 'live-1', timestamp: '10:00:02.000', level: 'error', message: 'Live mirrored line' },
-      });
-      channel.postMessage({
-        type: 'progress', source: 'main-window-test',
-        progress: { current: 3, total: 4, currentFileName: 'live.pdf', status: 'ingesting' },
-      });
-      window.setTimeout(() => channel.close(), 80);
-    });
-    await expect(page.getByText('Live mirrored line')).toBeVisible();
-    await expect(page.getByRole('progressbar', { name: 'Ingestion progress' })).toHaveAttribute('aria-valuenow', '75');
-
-    // Level filter + copy/clear controls.
-    await page.getByRole('button', { name: 'Warn', exact: true }).click();
-    await expect(page.getByText('Seeded warning line')).toBeVisible();
-    await expect(page.getByText('Seeded ingestion line')).toHaveCount(0);
-    await page.getByRole('button', { name: 'All', exact: true }).click();
-    await expect(page.getByText('Seeded ingestion line')).toBeVisible();
-    await expect(page.getByRole('button', { name: /Copy/ })).toBeVisible();
-    await page.getByRole('button', { name: /Clear/ }).click();
-    await expect(page.getByText('Live mirrored line')).toHaveCount(0);
-    await expect(page.getByText('No matching log entries.')).toBeVisible();
-    expect(errors).toEqual([]);
-
-    // Real Tauri runtime: the Sidebar Ingestion Logs button opens the native OS window.
-    const nativePage = await context.newPage();
-    await nativePage.goto(`${APP}?view=editor&native&theme=industrial&mode=dark`);
-    await expect(nativePage.locator('.app-shell-reveal[data-revealed="settled"]')).toBeVisible({ timeout: 45000 });
-    await nativePage.locator('.sidebar').getByRole('button', { name: /Open \/ close ingestion logs/ }).click();
-    await expect.poll(() => nativePage.evaluate(() =>
-      (window as any).fixtureCalls.filter((call: any) => call.command === 'open_ingestion_log_window').length,
-    )).toBe(1);
-    await expect(nativePage.locator('.ingestion-log-panel')).toHaveCount(0);
-    await expect(nativePage.locator('button[title="Open ingestion log (drag to move)"]')).toHaveCount(0);
-    await nativePage.close();
-
-    // Browser/Playwright harness: the in-app log drawer fallback still opens.
     const webPage = await context.newPage();
-    await webPage.goto(`${APP}?view=editor&theme=industrial&mode=dark`);
-    await expect(webPage.locator('.app-shell-reveal[data-revealed="settled"]')).toBeVisible({ timeout: 45000 });
-    await webPage.locator('.sidebar').getByRole('button', { name: /Open \/ close ingestion logs/ }).click();
-    await expect(webPage.locator('.ingestion-log-panel')).toBeVisible();
-    expect(await webPage.evaluate(() => (window as any).fixtureCalls.some((call: any) => call.command === 'open_ingestion_log_window'))).toBe(false);
+    await verifyMode(webPage, false);
     await webPage.close();
+
+    const nativePage = await context.newPage();
+    await verifyMode(nativePage, true);
+    await nativePage.close();
   });
 });

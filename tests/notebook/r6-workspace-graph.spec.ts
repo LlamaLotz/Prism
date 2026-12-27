@@ -207,138 +207,71 @@ test.describe('R6 workspace, split view, graph & log window', () => {
     expect(errors).toEqual([]);
   });
 
-  test('detached ingestion log window is detected via __PRISM_WINDOW__ and applies theme + typography', async ({ page }) => {
+  test('in-app ingestion log panel toggles from the UI and shows live ingestion events once', async ({ page }) => {
     test.setTimeout(120000);
-    const errors = collectErrors(page);
-    const seeded = {
-      logs: [
-        { id: 'r6-seed-1', timestamp: '10:00:00.000', level: 'success', message: 'Seeded detached log line' },
-      ],
-      progress: { current: 1, total: 2, currentFileName: 'seeded.pdf', status: 'ingesting' },
-      updatedAt: Date.now(),
-    };
-    await page.addInitScript((snapshot) => {
-      Object.defineProperty(window, '__PRISM_WINDOW__', {
-        value: 'ingestion-log',
-        configurable: true,
-      });
-      localStorage.setItem('prism_ingestion_log_snapshot_v1', JSON.stringify(snapshot));
-      localStorage.setItem(
-        'prism_appearance_cache',
-        JSON.stringify({
-          themeStyle: 'gloss',
-          themeMode: 'light',
-          darkVariant: 'default',
-          accentColor: '#1D4ED8',
-          hoverGlowColor: '#1D4ED8',
-          glossEffects: 'balanced',
-          uiFont: 'faustina',
-          editorFont: 'faustina',
-          monoFont: 'fira-code',
-        }),
-      );
-    }, seeded);
-
-    // No `?window=ingestion-log` query: only the injected __PRISM_WINDOW__ identifies it.
-    await page.goto('/');
-    const heading = page.getByRole('heading', { name: 'Ingestion log', exact: true });
-    await expect(heading).toBeVisible({ timeout: 30000 });
-    await expect(page.locator('[data-region="ingestion-log-window"]')).toBeVisible();
-    await expect(page.locator('.sidebar')).toHaveCount(0);
-    await expect(page.locator('html')).toHaveClass(/theme-gloss/);
-    await expect(page.locator('html')).toHaveClass(/mode-light/);
-    await expect(page.getByText('Seeded detached log line')).toBeVisible();
-    await expect(page.getByRole('progressbar', { name: 'Ingestion progress' })).toHaveAttribute('aria-valuenow', '50');
-
-    const typography = await page.evaluate(() => ({
-      sans: document.documentElement.style.getPropertyValue('--font-sans'),
-      editor: document.documentElement.style.getPropertyValue('--font-editor'),
-      mono: document.documentElement.style.getPropertyValue('--font-mono'),
-    }));
-    expect(typography.sans).toContain('Faustina');
-    expect(typography.editor).toContain('Faustina');
-    expect(typography.mono).toContain('Fira Code');
-    expect(errors).toEqual([]);
-  });
-
-  test('detached ingestion log mirrors live primary logs exactly once and clears both windows', async ({ page, context }) => {
-    test.setTimeout(150000);
     const errors = collectErrors(page);
     await boot(page, 'editor');
 
+    // React StrictMode cleans up its first dev listener; wait for a single one.
     await expect
       .poll(() => page.evaluate(() => (window as any).fixtureEventCount?.('ingestion-progress') ?? 0), {
         timeout: 15000,
       })
       .toBeGreaterThan(0);
-    // React StrictMode cleans up its first dev listener; wait for a single one.
     await expect
       .poll(() => page.evaluate(() => (window as any).fixtureEventCount?.('ingestion-progress') ?? 0), {
         timeout: 10000,
       })
       .toBe(1);
 
-    const detached = await context.newPage();
-    const detachedErrors = collectErrors(detached);
-    await detached.goto('/?window=ingestion-log');
-    await expect(detached.locator('[data-region="ingestion-log-window"]')).toBeVisible({ timeout: 30000 });
-    await expect(detached.getByRole('heading', { name: 'Ingestion log', exact: true })).toBeVisible();
+    const panel = page.locator('.ingestion-log-panel');
+    const badge = page.locator('button[title="Open ingestion log (drag to move)"]');
+    const sidebarToggle = page
+      .locator('.sidebar')
+      .getByRole('button', { name: /Open \/ close ingestion logs/ });
+    await expect(panel).toHaveCount(0);
+    await expect(badge).toHaveCount(0);
 
-    const entries = detached.locator('.ingestion-log-window__entry');
+    // Sidebar button opens, closes and reopens the in-app panel. Clear the
+    // boot-time extractor probe line so the live-count assertions are exact.
+    await sidebarToggle.click();
+    await expect(panel).toBeVisible();
+    await panel.locator('button[title="Clear logs"]').click();
+    await expect(panel.getByText('No matching log entries.')).toBeVisible();
+    await expect(panel.getByText('0 / 0 entries')).toBeVisible();
+    await sidebarToggle.click();
+    await expect(panel).toHaveCount(0);
+    await expect(badge).toHaveCount(0);
+    await sidebarToggle.click();
+    await expect(panel).toBeVisible();
+    await expect(panel.getByText('No matching log entries.')).toBeVisible();
 
-    // Clear any boot-time extractor probe line so the mirror counts below are exact.
-    await detached.getByRole('button', { name: /Clear/ }).click();
-    await expect(entries).toHaveCount(0);
-    await expect
-      .poll(() =>
-        page.evaluate(() => {
-          const raw = localStorage.getItem('prism_ingestion_log_snapshot_v1');
-          return raw ? (JSON.parse(raw).logs.length as number) : 0;
-        }),
-      )
-      .toBe(0);
-
-    // Two native extractor events arrive in the main window; the detached
-    // follower receives each BroadcastChannel mirror exactly once.
+    // Two native extractor events arrive once each, with no duplicate entries.
     await page.evaluate(() => {
       (window as any).fixtureEmit('ingestion-progress', '1/3 Testing.md');
       (window as any).fixtureEmit('ingestion-error', 'warn: fixture extractor warning');
     });
-
-    await expect(detached.getByText('1/3 Testing.md')).toHaveCount(1, { timeout: 10000 });
-    await expect(detached.getByText('warn: fixture extractor warning')).toHaveCount(1);
-    await expect(
-      entries.filter({ hasText: /1\/3 Testing\.md|warn: fixture extractor warning/ }),
-    ).toHaveCount(2);
-    await expect(entries).toHaveCount(2);
-    // 2 entries total means no duplicate ids/messages were appended.
-    await expect(detached.locator('.ingestion-log-window__count')).toContainText('2 / 2 entries');
-    await expect(detached.getByRole('progressbar', { name: 'Ingestion progress' })).toHaveAttribute(
-      'aria-valuenow',
-      '33',
-    );
-
-    // Clear in the detached window clears the mirrored snapshot and the
-    // primary window's log state, and live sync keeps working afterwards.
-    await detached.getByRole('button', { name: /Clear/ }).click();
-    await expect(entries).toHaveCount(0);
-    await expect(detached.getByText('No matching log entries.')).toBeVisible();
+    await expect(panel.getByText('1/3 Testing.md', { exact: true })).toHaveCount(1, { timeout: 10000 });
+    await expect(panel.getByText('warn: fixture extractor warning', { exact: true })).toHaveCount(1);
+    await expect(panel.getByText('2 / 2 entries')).toBeVisible();
+    await expect(panel.getByText('1 / 3')).toBeVisible();
+    await expect(panel.getByText('3 Testing.md', { exact: true })).toBeVisible();
     await expect
-      .poll(() =>
-        page.evaluate(() => {
-          const raw = localStorage.getItem('prism_ingestion_log_snapshot_v1');
-          if (!raw) return -1;
-          return JSON.parse(raw).logs.length as number;
-        }),
-      )
-      .toBe(0);
+      .poll(() => page.evaluate(() => (window as any).fixtureEventCount?.('ingestion-progress') ?? 0))
+      .toBe(1);
+    await expect
+      .poll(() => page.evaluate(() => (window as any).fixtureEventCount?.('ingestion-error') ?? 0))
+      .toBe(1);
 
+    // Clearing resets the log + progress, and live events keep appending once.
+    await panel.locator('button[title="Clear logs"]').click();
+    await expect(panel.getByText('No matching log entries.')).toBeVisible();
+    await expect(panel.getByText('0 / 0 entries')).toBeVisible();
     await page.evaluate(() => (window as any).fixtureEmit('ingestion-error', 'another warning line'));
-    await expect(detached.getByText('another warning line')).toHaveCount(1, { timeout: 10000 });
-    await expect(entries).toHaveCount(1);
+    await expect(panel.getByText('another warning line', { exact: true })).toHaveCount(1, { timeout: 10000 });
+    await expect(panel.getByText('1 / 1 entries')).toBeVisible();
 
     expect(errors).toEqual([]);
-    expect(detachedErrors).toEqual([]);
   });
 
   test('sidebar note rows render a single pencil action without duplicate Edit note button', async ({ page }) => {

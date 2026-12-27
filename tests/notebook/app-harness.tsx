@@ -15,10 +15,6 @@ import '../../src/index.css';
 
 const query = new URLSearchParams(location.search);
 const calls: Array<{ command: string; args: any }> = [];
-// Browser/Playwright harnesses fake `__TAURI_INTERNALS__`, but must keep the
-// web fallbacks (e.g. in-app ingestion log panel). `?native` simulates the
-// real Tauri desktop runtime for native-window wiring assertions.
-if (!query.has('native')) Object.defineProperty(window, '__PRISM_WEB_HARNESS__', { value: true, configurable: true });
 
 const sources = [
   { id: 's1', title: 'திருக்குறள் · Virtue and learning', path: 'Literature/திருக்குறள்.md', text: 'Selected Tamil source.', hash: 'h1', missing: false },
@@ -1063,8 +1059,6 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
         case 'agent_list_pending':
         case 'agent_list_operations': return [];
         case 'get_ingestion_engine_status': return { engine: 'rust', rustAvailable: true };
-        case 'open_ingestion_log_window': return true;
-        case 'close_ingestion_log_window': return true;
         case 'model_service_status': return { state: 'ready', command: '', message: 'Ready' };
         case 'study_chat': return true;
         case 'study_export': return true;

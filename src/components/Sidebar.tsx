@@ -21,7 +21,6 @@ import { SourceDropZone } from './study/SourceDropZone';
 import { traceRuntime } from '../services/traceRuntime';
 import { sourceDrag } from '../services/sourceDrag';
 import { normalizeSourcePath } from '../utils/sourcePaths';
-import { isTauriRuntime } from '../utils/runtime';
 import { PrismButton, PrismInput, PrismSpinner, useGlisseTheme } from './glisse';
 import { openContextMenu, useContextMenu, type ContextMenuEntry } from '../services/contextMenuBus';
 
@@ -372,14 +371,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
     return () => window.clearTimeout(timer);
   }, [sourcesReveal]);
 
-  // Toggle the log window: hidden → open expanded; minimized (badge) → expand;
-  // fully expanded → vanish. Inside Tauri the Sidebar button opens the
-  // detached native OS log window instead of the in-app floating drawer.
+  // Toggle the log panel: hidden → open expanded; minimized (badge) → expand;
+  // fully expanded → vanish.
   const toggleLogs = () => {
-    if (isTauriRuntime()) {
-      void tauriAPI.openIngestionLogWindow().catch(() => {});
-      return;
-    }
     if (isHidden) {
       setHidden(false);
       setMinimized(false);

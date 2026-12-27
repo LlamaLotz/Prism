@@ -26,7 +26,6 @@ import {
 } from './services/contextMenuBus';
 import { APP_PAGES, EMPTY_SOURCE_CHOOSER_STATE, normalizeVaultPath, vaultPathsEqual, type AppPage, type NotebookResearchRequest, type NotebookSourceChooserActions, type NotebookSourceChooserState, type StudyMissingSourcesEvent } from './types';
 import { normalizeSourcePath } from './utils/sourcePaths';
-import { isTauriRuntime } from './utils/runtime';
 import { Sidebar } from './components/Sidebar';
 import { Editor } from './components/Editor';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -501,36 +500,6 @@ export default function App() {
     setNotebookResearchRequest(null);
     setHighlightedSources(null);
   }, [settings.vaultPath]);
-
-  // Cache appearance so the detached Ingestion Log OS window can apply the
-  // same theme/accent immediately before reading the saved runtime config.
-  useEffect(() => {
-    try {
-      localStorage.setItem('prism_appearance_cache', JSON.stringify({
-        themeStyle: settings.appearance.themeStyle,
-        themeMode: settings.appearance.themeMode,
-        darkVariant: settings.appearance.darkVariant ?? 'default',
-        accentColor: settings.appearance.accentColor,
-        hoverGlowColor: settings.appearance.hoverGlowColor,
-        glossEffects: settings.appearance.glossEffects ?? 'balanced',
-        uiFont: settings.appearance.uiFont,
-        editorFont: settings.appearance.editorFont,
-        monoFont: settings.appearance.monoFont,
-      }));
-    } catch {
-      // Storage unavailable — the OS window falls back to defaults.
-    }
-  }, [
-    settings.appearance.themeStyle,
-    settings.appearance.themeMode,
-    settings.appearance.darkVariant,
-    settings.appearance.accentColor,
-    settings.appearance.hoverGlowColor,
-    settings.appearance.glossEffects,
-    settings.appearance.uiFont,
-    settings.appearance.editorFont,
-    settings.appearance.monoFont,
-  ]);
 
   const openSettings = (section?: SectionId) => {
     setSettingsInitialSection(section ?? 'general');
@@ -1420,10 +1389,6 @@ export default function App() {
 
     unlisteners.push(
       listen('menu://toggle-ingestion-logs', () => {
-        if (isTauriRuntime()) {
-          void tauriAPI.openIngestionLogWindow().catch(() => {});
-          return;
-        }
         setIngestionHidden(!isIngestionHiddenRef.current);
         isIngestionHiddenRef.current = !isIngestionHiddenRef.current;
       })
@@ -2865,10 +2830,6 @@ export default function App() {
             onSettings={() => openSettings()}
             onReload={() => tauriAPI.relaunchApp()}
             onToggleIngestionLogs={() => {
-              if (isTauriRuntime()) {
-                void tauriAPI.openIngestionLogWindow().catch(() => {});
-                return;
-              }
               setIngestionHidden(!isIngestionHidden);
             }}
             onToggleSidebar={toggleSidebar}
