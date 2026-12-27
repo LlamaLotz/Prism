@@ -151,6 +151,7 @@ fn proxy(
                 while !finished.load(Ordering::SeqCst) {
                     let closed = matches!(peer.peek(&mut [0u8; 1]), Ok(0));
                     if closed || stopped.load(Ordering::SeqCst) {
+                        super::jobs::mark_job_cancelled(&observer.id);
                         if let Ok(c) = crate::db::init_db(&observer.app) {
                             let _=c.execute("UPDATE knowledge_jobs SET state='cancelled',error='Notebook request closed' WHERE id=?1 AND state IN ('queued','running','waiting_for_approval')",[&observer.id]);
                         }

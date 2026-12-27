@@ -268,7 +268,7 @@ pub fn research_start(
 
 #[tauri::command]
 pub fn research_cancel(app: tauri::AppHandle, job_id: String) -> Result<(), String> {
-    jobs::cancel_knowledge_job(app, job_id)
+    jobs::cancel_knowledge_job_sync(&app, &job_id).map(|_| ())
 }
 
 #[tauri::command]

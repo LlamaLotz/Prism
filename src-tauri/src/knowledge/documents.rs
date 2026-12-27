@@ -1890,46 +1890,55 @@ pub async fn prepare_document_import(
             "Extractor emitted multiple files; combined for a single reviewed import.".into(),
         );
     }
-    let _guard = operations::lock()?;
-    if super::current(&app)?.generation != s.generation {
-        return Err(conflict("Vault changed"));
-    }
-    store_document(&c, &s, &doc, &runtime)?;
-    let id = uuid::Uuid::new_v4().to_string();
-    let mut plan = Plan {
-        id: id.clone(),
-        revision: doc.revision.clone(),
-        document_id: doc.id.clone(),
-        generation: s.generation.clone(),
-        token: String::new(),
-        options: ImportOptions {
-            require_existing_folder: true,
-            name: doc.title.clone(),
-            folder: request.folder.clone(),
-            split_level: None,
-            keep_source: false,
-            separate_copy: false,
-            excluded_outputs: vec![],
-        },
-        outputs: vec![],
-        retained: vec![],
-        source_copy: None,
-        batch_id: None,
-        batch_label: None,
-        batch_index: None,
-    };
-    regenerate(&c, &s, &mut plan, &doc)?;
-    let tx = c.unchecked_transaction().map_err(err)?;
-    tx.execute("INSERT INTO document_imports(id,vault_id,job_id,state,payload) VALUES(?1,?2,?1,'review',?3)",params![id,s.vault_id,serde_json::to_string(&plan).map_err(err)?]).map_err(err)?;
-    tx.execute("INSERT INTO knowledge_jobs(id,vault_id,kind,dedup,priority,state,progress,payload) VALUES(?1,?2,'DOCUMENT_IMPORT',?1,10,'waiting_for_approval',0.8,?3)",params![id,s.vault_id,serde_json::json!({"importId":id}).to_string()]).map_err(err)?;
-    tx.commit().map_err(err)?;
-    evict(&c, &s)?;
-    super::emit(&app, &c, &s.vault_id, "document_review_required", &id)?;
+    let folder = request.folder.clone();
+    let s_locked = s.clone();
+    let app_locked = app.clone();
+    let runtime_locked = runtime.clone();
+    let import_summary = tauri::async_runtime::spawn_blocking(move || -> Result<ImportSummary, String> {
+        let _guard = operations::lock()?;
+        if super::current(&app_locked)?.generation != s_locked.generation {
+            return Err(conflict("Vault changed"));
+        }
+        store_document(&c, &s_locked, &doc, &runtime_locked)?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut plan = Plan {
+            id: id.clone(),
+            revision: doc.revision.clone(),
+            document_id: doc.id.clone(),
+            generation: s_locked.generation.clone(),
+            token: String::new(),
+            options: ImportOptions {
+                require_existing_folder: true,
+                name: doc.title.clone(),
+                folder,
+                split_level: None,
+                keep_source: false,
+                separate_copy: false,
+                excluded_outputs: vec![],
+            },
+            outputs: vec![],
+            retained: vec![],
+            source_copy: None,
+            batch_id: None,
+            batch_label: None,
+            batch_index: None,
+        };
+        regenerate(&c, &s_locked, &mut plan, &doc)?;
+        let tx = c.unchecked_transaction().map_err(err)?;
+        tx.execute("INSERT INTO document_imports(id,vault_id,job_id,state,payload) VALUES(?1,?2,?1,'review',?3)",params![id,s_locked.vault_id,serde_json::to_string(&plan).map_err(err)?]).map_err(err)?;
+        tx.execute("INSERT INTO knowledge_jobs(id,vault_id,kind,dedup,priority,state,progress,payload) VALUES(?1,?2,'DOCUMENT_IMPORT',?1,10,'waiting_for_approval',0.8,?3)",params![id,s_locked.vault_id,serde_json::json!({"importId":id}).to_string()]).map_err(err)?;
+        tx.commit().map_err(err)?;
+        evict(&c, &s_locked)?;
+        super::emit(&app_locked, &c, &s_locked.vault_id, "document_review_required", &id)?;
+        Ok(summary(&plan, "review", &s_locked))
+    })
+    .await
+    .map_err(err)??;
     let _ = app.emit(
         "ingestion-progress",
         "Extraction ready - review before importing notes.",
     );
-    Ok(summary(&plan, "review", &s))
+    Ok(import_summary)
 }
 const BATCH_MAX_FILES: usize = 200;
 const BATCH_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -4959,6 +4968,7 @@ fn rollback_interrupted(c: &Connection, s: &Scope, id: &str) -> Result<(), Strin
             [&b.plan.id],
         )
         .map_err(err)?;
+        super::jobs::mark_job_cancelled(&b.plan.id);
         set_batch(c, id, "undone", None)
     })();
     if let Err(e) = result {

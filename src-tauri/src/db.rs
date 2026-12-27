@@ -1,7 +1,7 @@
 use rusqlite::{params, Connection};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use tauri::{AppHandle, Manager};
 
 pub mod chat;
@@ -78,28 +78,115 @@ pub struct Database {
     pub conn: Connection,
 }
 
+/// Database paths whose schema has already been created/migrated in this
+/// process. Opening an already-initialized database only applies per-connection
+/// pragmas — never DDL — so background polls and job checks don't compete for
+/// SQLite's schema write lock.
+static INITIALIZED_DBS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
+fn initialized_dbs() -> &'static Mutex<HashSet<PathBuf>> {
+    INITIALIZED_DBS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Clears the process-wide initialization cache (tests only).
+#[cfg(test)]
+pub(crate) fn reset_db_init_cache_for_test() {
+    if let Some(initialized) = INITIALIZED_DBS.get() {
+        if let Ok(mut initialized) = initialized.lock() {
+            initialized.clear();
+        }
+    }
+}
+
+fn db_cache_key(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    if let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name()) {
+        if let Ok(parent) = std::fs::canonicalize(parent) {
+            return parent.join(name);
+        }
+    }
+    absolute
+}
+
+/// Lightweight per-connection settings. Safe to run on every open and does not
+/// touch the schema or take a schema write lock.
 fn configure_connection(conn: &Connection) -> Result<(), String> {
     conn.busy_timeout(std::time::Duration::from_secs(5))
         .map_err(|e| e.to_string())?;
-    conn.execute_batch(
-        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;",
-    )
-    .map_err(|e| e.to_string())
+    conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")
+        .map_err(|e| e.to_string())
 }
 
-impl Database {
-    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, String> {
-        if let Some(parent) = path.as_ref().parent() {
+/// Runs the full first-open setup (WAL mode + schema migrations). Only called
+/// once per database path per process (and for in-memory databases).
+fn initialize_connection(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch("PRAGMA journal_mode=WAL;")
+        .map_err(|e| e.to_string())?;
+    crate::knowledge::schema::migrate(conn)?;
+    migrate_backlinks(conn)?;
+    init_schema(conn)
+}
+
+fn open_database(path: &Path, create_parent: bool) -> Result<Connection, String> {
+    if path == Path::new(":memory:") {
+        let conn = Connection::open(path).map_err(|e| e.to_string())?;
+        configure_connection(&conn)?;
+        initialize_connection(&conn)?;
+        return Ok(conn);
+    }
+
+    if create_parent {
+        if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
         }
+    }
 
-        let conn = Connection::open(&path).map_err(|e| e.to_string())?;
-        if path.as_ref() != Path::new(":memory:") {
-            configure_connection(&conn)?;
+    let key = db_cache_key(path);
+    // A deleted/recreated file at the same path is a brand-new database and
+    // must run its schema setup again.
+    if !path.exists() {
+        if let Ok(mut initialized) = initialized_dbs().lock() {
+            initialized.remove(&key);
         }
-        init_schema(&conn)?;
+    }
+
+    let conn = Connection::open(path).map_err(|e| e.to_string())?;
+    configure_connection(&conn)?;
+
+    let already_initialized = initialized_dbs()
+        .lock()
+        .map_err(|_| "Database initialization lock unavailable".to_string())?
+        .contains(&key);
+    if already_initialized {
+        return Ok(conn);
+    }
+
+    // Serialize first-open DDL so concurrent readers never collide on schema
+    // creation; later opens take the cheap membership-check path above.
+    let mut initialized = initialized_dbs()
+        .lock()
+        .map_err(|_| "Database initialization lock unavailable".to_string())?;
+    if !initialized.contains(&key) {
+        initialize_connection(&conn)?;
+        initialized.insert(key);
+    }
+    Ok(conn)
+}
+
+impl Database {
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, String> {
+        let conn = open_database(path.as_ref(), true)?;
         Ok(Database { conn })
     }
 
@@ -166,12 +253,7 @@ pub fn init_db(app_handle: &AppHandle) -> Result<Connection, String> {
         .path()
         .app_data_dir()
         .map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
-
-    let conn = Connection::open(data_dir.join(DB_FILENAME)).map_err(|e| e.to_string())?;
-    configure_connection(&conn)?;
-    init_schema(&conn)?;
-    Ok(conn)
+    open_database(&data_dir.join(DB_FILENAME), true)
 }
 
 /// Migrates `backlinks` to the current block-aware layout:
@@ -254,11 +336,6 @@ fn migrate_backlinks(conn: &Connection) -> Result<(), String> {
 }
 
 fn init_schema(conn: &Connection) -> Result<(), String> {
-    conn.execute_batch("PRAGMA busy_timeout = 5000")
-        .map_err(|e| e.to_string())?;
-    crate::knowledge::schema::migrate(conn)?;
-    migrate_backlinks(conn)?;
-
     conn.execute_batch(
         r#"
         PRAGMA foreign_keys = ON;
@@ -633,6 +710,17 @@ fn is_reserved_inline_at_keyword(tag: &str) -> bool {
 /// filtered out.
 pub fn sync_note_tags(conn: &Connection, note_id: &str, content: &str) -> Result<(), String> {
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    sync_note_tags_in_tx(&tx, note_id, content)?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
+/// `sync_note_tags` inside the caller's write transaction.
+pub(crate) fn sync_note_tags_in_tx(
+    conn: &Connection,
+    note_id: &str,
+    content: &str,
+) -> Result<(), String> {
+    let tx = conn;
     tx.execute("DELETE FROM tags WHERE note_id = ?1", params![note_id])
         .map_err(|e| e.to_string())?;
 
@@ -677,7 +765,7 @@ pub fn sync_note_tags(conn: &Connection, note_id: &str, content: &str) -> Result
         .map_err(|e| e.to_string())?;
     }
     crate::knowledge::refresh_meta_fts(&tx, note_id)?;
-    tx.commit().map_err(|e| e.to_string())
+    Ok(())
 }
 
 /// All topic groups: `(tag_name, [(note_id, title)])`, grouped
@@ -781,7 +869,19 @@ pub fn upsert_note(
     aliases: &[String],
 ) -> Result<(), String> {
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    upsert_note_in_tx(&tx, id, title, path, aliases)?;
+    tx.commit().map_err(|e| e.to_string())
+}
 
+/// `upsert_note` inside the caller's write transaction.
+pub(crate) fn upsert_note_in_tx(
+    conn: &Connection,
+    id: &str,
+    title: &str,
+    path: &str,
+    aliases: &[String],
+) -> Result<(), String> {
+    let tx = conn;
     tx.execute(
         "INSERT INTO notes (id, title, path, updated_at) VALUES (?1, ?2, ?3, strftime('%s','now'))
          ON CONFLICT(id) DO UPDATE SET
@@ -808,7 +908,7 @@ pub fn upsert_note(
     }
 
     crate::knowledge::refresh_meta_fts(&tx, path)?;
-    tx.commit().map_err(|e| e.to_string())
+    Ok(())
 }
 
 /// Re-points every path-keyed row whose id/path starts with `old_prefix` to
@@ -1053,7 +1153,18 @@ pub fn update_backlinks(
     content: &str,
 ) -> Result<(), String> {
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    update_backlinks_in_tx(&tx, source_path, mentions, content)?;
+    tx.commit().map_err(|e| e.to_string())
+}
 
+/// `update_backlinks` inside the caller's write transaction.
+pub(crate) fn update_backlinks_in_tx(
+    conn: &Connection,
+    source_path: &str,
+    mentions: &[LinkMention],
+    content: &str,
+) -> Result<(), String> {
+    let tx = conn;
     tx.execute(
         "DELETE FROM backlinks WHERE source_path = ?1",
         params![source_path],
@@ -1142,7 +1253,7 @@ pub fn update_backlinks(
         }
     }
 
-    tx.commit().map_err(|e| e.to_string())
+    Ok(())
 }
 
 /// Returns all notes that link to `target_path`, joined with their titles and
@@ -1221,7 +1332,17 @@ pub fn update_links_flat(
     targets: &[String],
 ) -> Result<(), String> {
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    update_links_flat_in_tx(&tx, source, targets)?;
+    tx.commit().map_err(|e| e.to_string())
+}
 
+/// `update_links_flat` inside the caller's write transaction.
+pub(crate) fn update_links_flat_in_tx(
+    conn: &Connection,
+    source: &str,
+    targets: &[String],
+) -> Result<(), String> {
+    let tx = conn;
     tx.execute("DELETE FROM links WHERE source = ?1", params![source])
         .map_err(|e| e.to_string())?;
 
@@ -1233,7 +1354,7 @@ pub fn update_links_flat(
         .map_err(|e| e.to_string())?;
     }
 
-    tx.commit().map_err(|e| e.to_string())
+    Ok(())
 }
 
 /// Reads the knowledge graph (existing notes + applied-link edges) from SQLite.
@@ -3107,5 +3228,81 @@ email@physics.com, foo/@bar, :@colon, =@equals, [x](@paren)
             .find(|(tag, _)| tag == "life-sciences")
             .expect("life-sciences group");
         assert_eq!(life.1.len(), 2);
+    }
+
+    #[test]
+    fn schema_fast_path_runs_ddl_once_per_path_and_recovers_recreated_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("once.db");
+
+        let db = Database::open(&path).unwrap();
+        db.conn.execute_batch("DROP TABLE notes").unwrap();
+        drop(db);
+
+        // A cached path only gets per-connection pragmas: the dropped table
+        // must not be recreated by schema DDL on the next open.
+        let db = Database::open(&path).unwrap();
+        assert!(db.conn.prepare("SELECT count(*) FROM notes").is_err());
+
+        // A second fresh open after a cache reset re-runs the full schema.
+        drop(db);
+        reset_db_init_cache_for_test();
+        let db = Database::open(&path).unwrap();
+        assert!(db
+            .conn
+            .query_row("SELECT count(*) FROM notes", [], |r| r.get::<_, i64>(0))
+            .is_ok());
+        drop(db);
+
+        // Deleting and recreating the file at the same path invalidates the
+        // cached initialization so the new file gets its schema back.
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+        let db = Database::open(&path).unwrap();
+        assert!(db
+            .conn
+            .query_row("SELECT count(*) FROM notes", [], |r| r.get::<_, i64>(0))
+            .is_ok());
+    }
+
+    #[test]
+    fn concurrent_opens_of_an_uninitialized_database_have_no_sqlite_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("concurrent.db");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let mut threads = Vec::new();
+        for _ in 0..8 {
+            let path = path.clone();
+            let barrier = barrier.clone();
+            let errors = errors.clone();
+            threads.push(std::thread::spawn(move || {
+                barrier.wait();
+                let result = (|| -> Result<(), String> {
+                    let db = Database::open(&path)?;
+                    let jobs: i64 = db
+                        .conn
+                        .query_row("SELECT count(*) FROM knowledge_jobs", [], |r| r.get(0))
+                        .map_err(|e| e.to_string())?;
+                    let notes: i64 = db
+                        .conn
+                        .query_row("SELECT count(*) FROM notes", [], |r| r.get(0))
+                        .map_err(|e| e.to_string())?;
+                    assert_eq!(jobs, 0);
+                    assert_eq!(notes, 0);
+                    Ok(())
+                })();
+                if let Err(error) = result {
+                    errors.lock().unwrap().push(error);
+                }
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let errors = errors.lock().unwrap();
+        assert!(errors.is_empty(), "concurrent opens failed: {errors:?}");
+        assert!(!errors.iter().any(|e| e.to_lowercase().contains("busy")));
     }
 }
