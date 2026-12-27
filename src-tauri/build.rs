@@ -64,7 +64,7 @@ fn main() {
     let source = manifest.join("onnxruntime/onnxruntime.dll");
     println!("cargo:rerun-if-changed={}", source.parent().unwrap().display());
     println!("cargo:rerun-if-changed=../scripts/verify-onnxruntime.py");
-    assert!(source.is_file(), "Stage ONNX Runtime 1.18.1 at src-tauri/onnxruntime/onnxruntime.dll before building Windows");
+    assert!(source.is_file(), "Stage ONNX Runtime 1.23.2 at src-tauri/onnxruntime/onnxruntime.dll before building Windows");
     // A Scheduled Task or CI service does not inherit the interactive user's
     // PATH, so a bare `python` lookup fails even with Python installed. Try the
     // usual launchers, then the standard install locations.

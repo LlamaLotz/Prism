@@ -39,8 +39,8 @@ def verify(path: pathlib.Path):
     library.OrtGetApiBase.restype = ctypes.POINTER(ApiBase)
     api = library.OrtGetApiBase().contents
     version = api.get_version().decode()
-    if version != '1.18.1' or not api.get_api(18):
-        raise ValueError(f'Expected ONNX Runtime 1.18.1 with API 18, found {version}')
+    if version != '1.23.2' or not api.get_api(18):
+        raise ValueError(f'Expected ONNX Runtime 1.23.2 with API 18, found {version}')
     print(f'Validated ONNX Runtime {version}: {path}')
 
 

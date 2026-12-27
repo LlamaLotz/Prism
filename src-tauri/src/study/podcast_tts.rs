@@ -35,6 +35,12 @@ const MODEL_SUBDIR: &str = "tts/chatterbox-nano";
 const START_SPEECH_TOKEN: i64 = 6561;
 const STOP_SPEECH_TOKEN: i64 = 6562;
 const SILENCE_TOKEN: i64 = 4299;
+/// GPT-2 `<|endoftext|>` id. `embed_tokens` splits off the last two ids and
+/// routes them through the speech embedding table, remapping `50256` to
+/// [`START_SPEECH_TOKEN`]; every text token must therefore precede these two
+/// trailing prompt ids.
+const TEXT_EOS_TOKEN: i64 = 50256;
+const MAX_TEXT_TOKENS: usize = 512;
 const KV_LAYERS: usize = 12;
 const KV_HEADS: usize = 12;
 const KV_DIM: usize = 64;
@@ -167,6 +173,12 @@ static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
 static MODEL_LOCK: Mutex<()> = Mutex::new(());
 static ENGINE_CACHE: OnceLock<Mutex<Option<(ModelPaths, Arc<ChatterboxEngine>)>>> =
     OnceLock::new();
+
+/// Set by the ignored real-model test after initializing `ort` from the staged
+/// `src-tauri/onnxruntime/` library, whose path differs from a test binary's
+/// executable directory. Production builds always validate the app-local DLL.
+#[cfg(all(test, target_os = "windows"))]
+static TEST_RUNTIME_READY: AtomicBool = AtomicBool::new(false);
 
 struct DownloadFlag;
 impl Drop for DownloadFlag {
@@ -1111,6 +1123,30 @@ fn load_onnx_session(path: &Path, threads: usize) -> Result<Session, String> {
         .map_err(|e| format!("Could not load Chatterbox-Nano graph {}: {e}", path.display()))
 }
 
+/// Builds the text prompt ids for `embed_tokens`: at most [`MAX_TEXT_TOKENS`]
+/// ids ending with two `<|endoftext|>` (`50256`) ids.
+///
+/// Chatterbox-Nano's `embed_tokens` graph embeds `input_ids[..-2]` with the
+/// text table and routes the two trailing ids through the speech embedding
+/// table (mapping `50256` to [`START_SPEECH_TOKEN`]). This tokenizer's
+/// `TemplateProcessing` already appends those two ids; keep them when
+/// truncating long prompts (and append them defensively if absent), otherwise
+/// the final text tokens would index past the 6563-row speech table.
+fn prompt_text_ids(ids: &[u32]) -> Vec<i64> {
+    let has_eos_suffix = ids.len() >= 2
+        && ids[ids.len() - 2] as i64 == TEXT_EOS_TOKEN
+        && ids[ids.len() - 1] as i64 == TEXT_EOS_TOKEN;
+    let text_len = if has_eos_suffix {
+        ids.len() - 2
+    } else {
+        ids.len()
+    };
+    let keep = text_len.min(MAX_TEXT_TOKENS - 2);
+    let mut text_ids: Vec<i64> = ids[..keep].iter().map(|id| *id as i64).collect();
+    text_ids.extend([TEXT_EOS_TOKEN; 2]);
+    text_ids
+}
+
 fn output_tensor_f32<'a>(
     outputs: &'a ort::SessionOutputs<'_, '_>,
     name: &str,
@@ -1153,10 +1189,19 @@ struct ChatterboxEngine {
     inference: Mutex<()>,
 }
 
+#[cfg(target_os = "windows")]
+fn initialize_runtime() -> Result<(), String> {
+    #[cfg(test)]
+    if TEST_RUNTIME_READY.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    crate::engine::embeddings::initialize_windows_runtime()
+}
+
 impl ChatterboxEngine {
     fn load(weights_dir: &Path, cache_dir: &Path) -> Result<Self, String> {
         #[cfg(target_os = "windows")]
-        crate::engine::embeddings::initialize_windows_runtime()?;
+        initialize_runtime()?;
         let tokenizer = Tokenizer::from_file(weights_dir.join("tokenizer.json"))
             .map_err(|e| format!("MODEL_INVALID: tokenizer: {e}"))?;
         let threads = std::thread::available_parallelism()
@@ -1217,11 +1262,8 @@ impl ChatterboxEngine {
             .tokenizer
             .encode(text, true)
             .map_err(|e| format!("tokenizer encode failed: {e}"))?;
-        let mut text_ids: Vec<i64> = encoding.get_ids().iter().map(|id| *id as i64).collect();
-        if text_ids.len() > 512 {
-            text_ids.truncate(512);
-        }
-        if text_ids.is_empty() {
+        let text_ids = prompt_text_ids(encoding.get_ids());
+        if text_ids.len() <= 2 {
             return Err("tokenizer produced no input tokens".into());
         }
         let reference_wav = ensure_voice_reference(&self.cache_dir, voice)?;
@@ -2064,5 +2106,117 @@ mod tests {
                 "bundle.resources must include bundled Chatterbox-Nano weights"
             );
         }
+    }
+
+    #[test]
+    fn prompt_text_ids_preserve_two_trailing_eos_and_cap_text() {
+        let text = [15496, 422, 35417, 13];
+        // The bundled tokenizer's TemplateProcessing already appends the two
+        // 50256 ids; keep them without doubling or truncating them away.
+        assert_eq!(
+            prompt_text_ids(&[15496, 422, 35417, 13, 50256, 50256]),
+            vec![15496, 422, 35417, 13, 50256, 50256]
+        );
+        // Defensive when a tokenizer config omits the trailing ids.
+        assert_eq!(
+            prompt_text_ids(&text),
+            vec![15496, 422, 35417, 13, 50256, 50256]
+        );
+        let mut long_with_eos = vec![7u32; 600];
+        long_with_eos.extend([50256, 50256]);
+        for long in [vec![7u32; 600], long_with_eos] {
+            let capped = prompt_text_ids(&long);
+            assert_eq!(capped.len(), 512);
+            assert!(capped[..510].iter().all(|id| *id == 7));
+            assert_eq!(&capped[510..], &[50256, 50256]);
+        }
+        assert_eq!(prompt_text_ids(&[]), vec![50256, 50256]);
+    }
+
+    fn init_runtime_for_real_model_test() {
+        #[cfg(target_os = "windows")]
+        {
+            if crate::engine::embeddings::initialize_windows_runtime().is_err() {
+                let dll =
+                    Path::new(env!("CARGO_MANIFEST_DIR")).join("onnxruntime/onnxruntime.dll");
+                assert!(
+                    dll.is_file(),
+                    "missing staged ONNX Runtime 1.23.2 DLL at {}",
+                    dll.display()
+                );
+                ort::init_from(dll.to_string_lossy())
+                    .commit()
+                    .expect("initialize ONNX Runtime from the staged Windows DLL");
+            }
+            TEST_RUNTIME_READY.store(true, Ordering::SeqCst);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // `load-dynamic` resolves `libonnxruntime.dylib` from the staged
+            // runtime when the test binary runs from Cargo's deps directory.
+            if std::env::var_os("ORT_DYLIB_PATH").is_none() {
+                let runtime =
+                    Path::new(env!("CARGO_MANIFEST_DIR")).join("onnxruntime/libonnxruntime.dylib");
+                if runtime.is_file() {
+                    ort::init_from(runtime.to_string_lossy())
+                        .commit()
+                        .expect("initialize ONNX Runtime from the staged macOS dylib");
+                }
+            }
+        }
+    }
+
+    /// Real-model smoke test. Run with:
+    /// `PRISM_CHATTERBOX_DIR=/path/to/chatterbox-nano cargo test test_real_chatterbox_nano_load_and_synthesize -- --ignored --nocapture`
+    ///
+    /// Skipped (not failed) when the weights directory is not configured so the
+    /// normal test suite stays offline and weight-free.
+    #[test]
+    #[ignore = "requires PRISM_CHATTERBOX_DIR pointing at the Chatterbox-Nano ONNX files"]
+    fn test_real_chatterbox_nano_load_and_synthesize() {
+        let Some(weights_dir) = std::env::var_os("PRISM_CHATTERBOX_DIR")
+            .map(PathBuf::from)
+            .filter(|dir| !dir.as_os_str().is_empty())
+        else {
+            eprintln!(
+                "PRISM_CHATTERBOX_DIR is not set; skipping Chatterbox-Nano synthesis test"
+            );
+            return;
+        };
+        assert!(
+            model_ready(&weights_dir),
+            "PRISM_CHATTERBOX_DIR is missing expected Chatterbox-Nano files: {}",
+            weights_dir.display()
+        );
+        init_runtime_for_real_model_test();
+        let cache = tempfile::tempdir().expect("create writable TTS cache directory");
+        let engine = ChatterboxEngine::load(&weights_dir, cache.path())
+            .expect("load Chatterbox-Nano ONNX graphs");
+        let voice = voice_spec("narrator-us").expect("built-in narrator voice");
+        let samples = engine
+            .synthesize(&voice, "Hello from Prism.", 128, &|| Ok(()))
+            .expect("synthesize speech with Chatterbox-Nano");
+        assert!(!samples.is_empty(), "synthesis returned no audio samples");
+        assert!(
+            samples.iter().all(|sample| sample.is_finite()),
+            "synthesis returned non-finite PCM samples"
+        );
+        let peak = samples
+            .iter()
+            .map(|sample| sample.abs())
+            .fold(0.0f32, f32::max);
+        let rms = (samples.iter().map(|sample| sample * sample).sum::<f32>()
+            / samples.len() as f32)
+            .sqrt();
+        println!(
+            "Chatterbox-Nano synthesized {} samples ({:.2}s @ {} Hz), peak={peak:.4}, rms={rms:.4}",
+            samples.len(),
+            samples.len() as f64 / SAMPLE_RATE as f64,
+            SAMPLE_RATE
+        );
+        assert!(
+            peak > 0.0 && rms > 1e-4,
+            "synthesis produced silence (peak={peak}, rms={rms})"
+        );
     }
 }

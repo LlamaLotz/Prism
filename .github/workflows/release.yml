@@ -142,17 +142,17 @@ jobs:
         if: matrix.platform == 'windows-latest'
         shell: pwsh
         run: |
-          # The old GitHub release asset (onnxruntime-win-x64-1.18.1.zip) now
+          # The old GitHub release asset (onnxruntime-win-x64-1.23.2.zip) now
           # returns 404, which broke this job before any build started. The
-          # official NuGet package ships the same 1.18.1 binaries for win-x64
+          # official NuGet package ships the same 1.23.2 binaries for win-x64
           # (DLL + import library), so source them from there instead.
-          $package = Join-Path $env:RUNNER_TEMP 'microsoft.ml.onnxruntime.1.18.1.nupkg'
-          $destination = Join-Path $env:RUNNER_TEMP 'onnxruntime-win-x64-1.18.1'
+          $package = Join-Path $env:RUNNER_TEMP 'microsoft.ml.onnxruntime.1.23.2.nupkg'
+          $destination = Join-Path $env:RUNNER_TEMP 'onnxruntime-win-x64-1.23.2'
           Invoke-WebRequest `
-            -Uri 'https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.18.1/microsoft.ml.onnxruntime.1.18.1.nupkg' `
+            -Uri 'https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.23.2/microsoft.ml.onnxruntime.1.23.2.nupkg' `
             -OutFile $package
           # A .nupkg is a zip; Expand-Archive needs the .zip extension.
-          $archive = Join-Path $env:RUNNER_TEMP 'microsoft.ml.onnxruntime.1.18.1.zip'
+          $archive = Join-Path $env:RUNNER_TEMP 'microsoft.ml.onnxruntime.1.23.2.zip'
           Copy-Item $package $archive -Force
           Expand-Archive -Path $archive -DestinationPath $destination -Force
           $libDirectory = Join-Path $destination 'runtimes/win-x64/native'
@@ -202,13 +202,13 @@ jobs:
         if: matrix.platform == 'macos-15-intel'
         shell: bash
         run: |
-          # The GitHub release assets for v1.18.1 (onnxruntime-osx-*.tgz) now
+          # The GitHub release assets for v1.23.2 (onnxruntime-osx-*.tgz) now
           # return 404, the same way the Windows zip did. Source both arches from
           # Microsoft's NuGet package, which ships runtimes/osx-{x64,arm64}.
           work="$RUNNER_TEMP/onnxruntime-macos"
           mkdir -p "$work" src-tauri/onnxruntime
           curl --fail --location --retry 3 \
-            "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.18.1/microsoft.ml.onnxruntime.1.18.1.nupkg" \
+            "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.23.2/microsoft.ml.onnxruntime.1.23.2.nupkg" \
             --output "$work/onnx.nupkg"
           # A .nupkg is a zip. Extract each arch into its own directory.
           for arch in arm64 x64; do
