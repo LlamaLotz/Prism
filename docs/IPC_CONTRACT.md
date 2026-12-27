@@ -1713,39 +1713,6 @@ Applies to `get_podcast_tts_status`, `study_preview_voice`, and `study_generate_
 - Each accepted item is a staged review import; nothing is published until `commit_document_batch` / `commit_document_import`.
 - Errors: `CONFLICT: …` (destination folder invalid or vault changed), `"No supported files were selected"`, `"No files could be prepared: …"`, `"Batch extraction failed: …"`, `"Batch import failed: …"`, `LIMIT: …`
 
-### open_ingestion_log_window
-
-- Status: draft
-- Rust: `fn open_ingestion_log_window(app: AppHandle) -> Result<bool, String>`
-- Request: none (`invoke('open_ingestion_log_window')`)
-- Response:
-
-```json
-true
-```
-
-- Opens the native detached OS window with label `"ingestion-log"` loading `index.html` with the initialization script `window.__PRISM_WINDOW__ = 'ingestion-log';` (the window identity is set by the initialization script rather than a query string on the app asset URL, so release Windows WebView2 builds render the app instead of a blank page). The window is resizable (`680×520`), independent of the main Prism window, and unconstrained by the main Prism window bounds.
-- On non-macOS platforms the inherited native application menu bar is removed from this utility window immediately after creation.
-- If the `"ingestion-log"` window is already open, focuses and unminimizes it instead of opening a duplicate.
-- Returns `true` when the window is open or focused.
-- `ingestion-progress` and `ingestion-error` events are emitted globally via `app.emit(...)`, so both the `"main"` and `"ingestion-log"` windows receive them in live sync.
-- Errors: Tauri/OS window creation or focus failures.
-
-### close_ingestion_log_window
-
-- Status: draft
-- Rust: `fn close_ingestion_log_window(app: AppHandle) -> Result<bool, String>`
-- Request: none (`invoke('close_ingestion_log_window')`)
-- Response:
-
-```json
-true
-```
-
-- Closes the native `"ingestion-log"` window if it is open.
-- Idempotent: returns `true` when the window is already closed or absent; closing never fails because no ingestion log window exists.
-- Errors: Tauri/OS window close failures.
-
 ## Custom Fonts
 
 Custom fonts extend the app-wide font picker with user-imported `.ttf`, `.otf`, and `.woff2` files. Imported font files are stored at `<appDataDir>/fonts/<id>.<ext>` and indexed in `<appDataDir>/fonts/manifest.json`. These commands are additive and do not alter existing font-setting commands.
