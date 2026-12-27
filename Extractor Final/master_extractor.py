@@ -787,6 +787,9 @@ import html
 import json
 import time
 import gc
+import base64
+import io
+import traceback
 import shutil
 import urllib.request
 import concurrent.futures
@@ -2292,76 +2295,75 @@ def process_youtube_url(video_url: str, item_raw_folder: Path, main_extractions_
     )
     
     if should_try_whisper:
-        pbar_dl = tqdm(total=100, unit="%", desc="[Downloading Audio Track]", leave=False)
-        def yt_dlp_hook(d):
-            if d['status'] == 'downloading':
-                total = d.get('total_bytes') or d.get('total_bytes_estimate') or 1
-                downloaded = d.get('downloaded_bytes', 0)
-                percent = int((downloaded / total) * 100)
-                pbar_dl.n = percent
-                pbar_dl.refresh()
-            elif d['status'] == 'finished':
-                pbar_dl.n = 100
-                pbar_dl.refresh()
-
         ydl_opts_audio = {
             "format": "bestaudio/best",
             "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"}],
             "outtmpl": str(audio_file.with_suffix("")),
-            "progress_hooks": [yt_dlp_hook],
+            "progress_hooks": [],
             "quiet": True,
         }
 
         download_success = False
         try:
-            with yt_dlp.YoutubeDL(ydl_opts_audio) as ydl:
-                info = ydl.extract_info(video_url, download=True)
-                if not video_title or video_title == "YouTube Video":
-                    video_title = info.get("title", "YouTube Video")
-            pbar_dl.close()
+            # Context manager guarantees tqdm.close() runs in finally even if
+            # yt-dlp raises or the interpreter is interrupted.
+            with tqdm(total=100, unit="%", desc="[Downloading Audio Track]", leave=False) as pbar_dl:
+                def yt_dlp_hook(d):
+                    if d['status'] == 'downloading':
+                        total = d.get('total_bytes') or d.get('total_bytes_estimate') or 1
+                        downloaded = d.get('downloaded_bytes', 0)
+                        percent = int((downloaded / total) * 100)
+                        pbar_dl.n = percent
+                        pbar_dl.refresh()
+                    elif d['status'] == 'finished':
+                        pbar_dl.n = 100
+                        pbar_dl.refresh()
+
+                ydl_opts_audio["progress_hooks"] = [yt_dlp_hook]
+                with yt_dlp.YoutubeDL(ydl_opts_audio) as ydl:
+                    info = ydl.extract_info(video_url, download=True)
+                    if not video_title or video_title == "YouTube Video":
+                        video_title = info.get("title", "YouTube Video")
             whisper_text = transcribe_audio_whisper(str(audio_file))
             if audio_file.exists():
                 audio_file.unlink()
             download_success = True
         except Exception as e:
-            pbar_dl.close()
             print(f"WARNING: Standard MP3 download failed (FFmpeg might be missing): {e}")
 
         if not download_success:
             # Fallback: Download raw audio directly (FFmpeg not required)
             print("Attempting raw audio download fallback (no FFmpeg)...")
-            pbar_dl_fallback = tqdm(total=100, unit="%", desc="[Downloading Audio Fallback]", leave=False)
-            
-            def yt_dlp_hook_fallback(d):
-                if d['status'] == 'downloading':
-                    total = d.get('total_bytes') or d.get('total_bytes_estimate') or 1
-                    downloaded = d.get('downloaded_bytes', 0)
-                    percent = int((downloaded / total) * 100)
-                    pbar_dl_fallback.n = percent
-                    pbar_dl_fallback.refresh()
-                elif d['status'] == 'finished':
-                    pbar_dl_fallback.n = 100
-                    pbar_dl_fallback.refresh()
-
             raw_audio_file = DOWNLOADS_DIR / f"temp_raw_{int(time.time())}.%(ext)s"
             ydl_opts_raw = {
                 "format": "bestaudio/best",
                 "outtmpl": str(raw_audio_file),
-                "progress_hooks": [yt_dlp_hook_fallback],
+                "progress_hooks": [],
                 "quiet": True,
             }
             try:
-                with yt_dlp.YoutubeDL(ydl_opts_raw) as ydl:
-                    info = ydl.extract_info(video_url, download=True)
-                    if not video_title or video_title == "YouTube Video":
-                        video_title = info.get("title", "YouTube Video")
-                    filename = ydl.prepare_filename(info)
-                pbar_dl_fallback.close()
+                with tqdm(total=100, unit="%", desc="[Downloading Audio Fallback]", leave=False) as pbar_dl_fallback:
+                    def yt_dlp_hook_fallback(d):
+                        if d['status'] == 'downloading':
+                            total = d.get('total_bytes') or d.get('total_bytes_estimate') or 1
+                            downloaded = d.get('downloaded_bytes', 0)
+                            percent = int((downloaded / total) * 100)
+                            pbar_dl_fallback.n = percent
+                            pbar_dl_fallback.refresh()
+                        elif d['status'] == 'finished':
+                            pbar_dl_fallback.n = 100
+                            pbar_dl_fallback.refresh()
+
+                    ydl_opts_raw["progress_hooks"] = [yt_dlp_hook_fallback]
+                    with yt_dlp.YoutubeDL(ydl_opts_raw) as ydl:
+                        info = ydl.extract_info(video_url, download=True)
+                        if not video_title or video_title == "YouTube Video":
+                            video_title = info.get("title", "YouTube Video")
+                        filename = ydl.prepare_filename(info)
                 whisper_text = transcribe_audio_whisper(filename)
                 if os.path.exists(filename):
                     os.unlink(filename)
             except Exception as e_fallback:
-                pbar_dl_fallback.close()
                 print(f"WARNING: Fallback Whisper pipeline also failed: {e_fallback}")
 
     # Step C: Local Evaluation / Winner Selection
@@ -2541,10 +2543,404 @@ def _extract_video_keyframes(
     return []
 
 
+MAX_VISION_KEYFRAMES = 8
+VISION_FRAME_MAX_DIM = 768
+VISION_REQUEST_TIMEOUT_SECONDS = 30
+VISION_RAW_FRAME_MAX_BYTES = 2 * 1024 * 1024
+
+
+def _load_vision_config_from_env() -> dict | None:
+    """Parse ``PRISM_VISION_CONFIG`` into a normalized config, or ``None``.
+
+    Rust writes camelCase keys (``baseUrl``/``apiKey``/``model``/``provider``)
+    while other callers may use snake_case. Accept both shapes defensively and
+    ignore malformed or incomplete payloads.
+    """
+    raw = (os.environ.get("PRISM_VISION_CONFIG") or "").strip()
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+
+    def pick(*keys: str) -> str:
+        for key in keys:
+            value = data.get(key)
+            if isinstance(value, str):
+                value = value.strip()
+                if value:
+                    return value
+        return ""
+
+    base_url = pick("baseUrl", "base_url", "baseURL", "endpoint", "url")
+    model = pick("model", "modelId", "model_id")
+    if not base_url or not model:
+        return None
+
+    raw_headers = data.get("headers")
+    if raw_headers is None:
+        raw_headers = data.get("extraHeaders")
+    if raw_headers is None:
+        raw_headers = data.get("extra_headers")
+    headers: dict[str, str] = {}
+    if isinstance(raw_headers, dict):
+        for key, value in raw_headers.items():
+            if (
+                isinstance(key, str)
+                and key.strip()
+                and isinstance(value, (str, int, float))
+            ):
+                headers[key.strip()] = str(value)
+
+    return {
+        "provider": pick("provider", "providerType", "provider_type")
+        or "openai-compatible",
+        "base_url": base_url,
+        "model": model,
+        "api_key": pick("apiKey", "api_key", "key", "token"),
+        "headers": headers,
+    }
+
+
+def _select_keyframes_evenly(frames, max_frames: int = 8) -> list:
+    """Return at most ``max_frames`` frames spread evenly first-to-last."""
+    frame_list = list(frames)
+    if max_frames <= 0 or not frame_list:
+        return []
+    if len(frame_list) <= max_frames:
+        return frame_list
+    if max_frames == 1:
+        return [frame_list[0]]
+    last_index = len(frame_list) - 1
+    selected: list[int] = []
+    for position in range(max_frames):
+        index = round(position * last_index / (max_frames - 1))
+        if not selected or index != selected[-1]:
+            selected.append(index)
+    return [frame_list[index] for index in selected]
+
+
+def _encode_frame_for_vision(frame_path: Path, max_dim: int = 768) -> tuple[str, str]:
+    """Return ``(mime_type, base64_data)`` for a keyframe, bounded in size.
+
+    Resizes the image so its longest edge is at most ``max_dim`` pixels using
+    Pillow (or OpenCV when Pillow is unavailable), re-encodes as JPEG, and
+    base64-encodes the bytes. When neither resizer can decode the frame, the
+    raw file is sent only if it fits under the safety cap.
+    """
+    path = Path(frame_path)
+    try:
+        raw_bytes = path.read_bytes()
+    except OSError as exc:
+        print(f"WARNING: Could not read keyframe {path.name} for AI vision: {exc}")
+        return "", ""
+    if not raw_bytes:
+        return "", ""
+    max_dim = max(1, int(max_dim))
+
+    try:
+        from PIL import Image
+    except Exception:
+        Image = None
+    if Image is not None:
+        try:
+            with Image.open(io.BytesIO(raw_bytes)) as source:
+                source.load()
+                width, height = source.size
+                image = source
+                if image.mode not in ("RGB", "L"):
+                    image = image.convert("RGB")
+                longest = max(width, height)
+                if longest > max_dim:
+                    scale = max_dim / float(longest)
+                    target_size = (
+                        max(1, int(round(width * scale))),
+                        max(1, int(round(height * scale))),
+                    )
+                    resampling = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
+                    image = image.resize(target_size, resampling)
+                if image.mode == "L":
+                    image = image.convert("RGB")
+                buffer = io.BytesIO()
+                image.save(buffer, format="JPEG", quality=85, optimize=True)
+                encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+                return "image/jpeg", encoded
+        except Exception as exc:
+            print(
+                f"WARNING: Pillow could not prepare keyframe {path.name}; "
+                f"trying fallback: {exc}"
+            )
+
+    try:
+        import cv2
+    except Exception:
+        cv2 = None
+    if cv2 is not None:
+        try:
+            image = cv2.imread(str(path), cv2.IMREAD_COLOR)
+            if image is not None:
+                height, width = image.shape[:2]
+                longest = max(width, height)
+                if longest > max_dim:
+                    scale = max_dim / float(longest)
+                    image = cv2.resize(
+                        image,
+                        (
+                            max(1, int(round(width * scale))),
+                            max(1, int(round(height * scale))),
+                        ),
+                        interpolation=cv2.INTER_AREA,
+                    )
+                ok, buffer = cv2.imencode(
+                    ".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), 85]
+                )
+                if ok:
+                    encoded = base64.b64encode(buffer.tobytes()).decode("ascii")
+                    return "image/jpeg", encoded
+        except Exception as exc:
+            print(
+                f"WARNING: OpenCV could not prepare keyframe {path.name}; "
+                f"using raw fallback: {exc}"
+            )
+
+    if len(raw_bytes) > VISION_RAW_FRAME_MAX_BYTES:
+        print(
+            f"WARNING: Skipping keyframe {path.name}: could not resize it and raw "
+            f"size {len(raw_bytes)} exceeds {VISION_RAW_FRAME_MAX_BYTES} bytes."
+        )
+        return "", ""
+    suffix = path.suffix.lower()
+    if suffix == ".png":
+        mime = "image/png"
+    elif suffix == ".webp":
+        mime = "image/webp"
+    else:
+        mime = "image/jpeg"
+    return mime, base64.b64encode(raw_bytes).decode("ascii")
+
+
+def _vision_endpoint(config: dict) -> str:
+    """Resolve the chat/messages endpoint for a vision provider config."""
+    base_url = str(config.get("base_url") or "").strip().rstrip("/")
+    if not base_url:
+        return ""
+    provider = str(config.get("provider") or "").strip().lower()
+    if provider == "anthropic":
+        if base_url.endswith("/messages"):
+            return base_url
+        if base_url.endswith("/v1"):
+            return f"{base_url}/messages"
+        return f"{base_url}/v1/messages"
+    if base_url.endswith("/chat/completions"):
+        return base_url
+    return f"{base_url}/chat/completions"
+
+
+def _vision_request_payload(config: dict, mime_type: str, image_data: str) -> dict:
+    """Build a one-keyframe AI vision request payload."""
+    prompt = (
+        "You are analyzing one keyframe image from an instructional video. "
+        "Give a concise one-sentence summary focusing on diagrams, charts, code, "
+        "UI demonstrations, or other visual information that is not readable as "
+        "spoken words. Return only the summary text."
+    )
+    media_type = mime_type or "image/jpeg"
+    if str(config.get("provider") or "").strip().lower() == "anthropic":
+        return {
+            "model": config.get("model", ""),
+            "max_tokens": 512,
+            "temperature": 0.2,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": media_type,
+                                "data": image_data,
+                            },
+                        },
+                        {"type": "text", "text": prompt},
+                    ],
+                }
+            ],
+        }
+    return {
+        "model": config.get("model", ""),
+        "temperature": 0.2,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": f"data:{media_type};base64,{image_data}",
+                        },
+                    },
+                ],
+            }
+        ],
+    }
+
+
+def _parse_vision_response(body) -> str:
+    """Extract summary text from OpenAI-compatible or Anthropic JSON responses."""
+    if isinstance(body, bytes):
+        body = body.decode("utf-8", errors="ignore")
+    if isinstance(body, str):
+        stripped = body.strip()
+        if not stripped:
+            return ""
+        try:
+            body = json.loads(stripped)
+        except ValueError:
+            body = stripped
+    if isinstance(body, dict):
+        content = None
+        choices = body.get("choices")
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            message = choices[0].get("message")
+            if isinstance(message, dict):
+                content = message.get("content")
+        if content is None:
+            content = body.get("content")
+        if content is None:
+            for key in ("summaries", "items"):
+                values = body.get(key)
+                if isinstance(values, list):
+                    for item in values:
+                        if isinstance(item, str) and item.strip():
+                            return item.strip()
+        if content is None:
+            content = body.get("text")
+        if isinstance(content, str):
+            text = content
+        elif isinstance(content, list):
+            parts = []
+            for part in content:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    parts.append(part["text"])
+                elif isinstance(part, str):
+                    parts.append(part)
+            text = "\n".join(parts)
+        else:
+            text = ""
+    elif isinstance(body, str):
+        text = body
+    else:
+        return ""
+
+    text = text.strip()
+    if not text:
+        return ""
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].strip().startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip().endswith("```"):
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, list):
+        for item in parsed:
+            if isinstance(item, str) and item.strip():
+                return item.strip()
+        return ""
+    if isinstance(parsed, dict):
+        for key in ("summaries", "items"):
+            values = parsed.get(key)
+            if isinstance(values, list):
+                for item in values:
+                    if isinstance(item, str) and item.strip():
+                        return item.strip()
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return ""
+    return "\n".join(lines)
+
+
+def _request_vision_summary(config: dict, frame_path: Path) -> str:
+    """Request one AI vision summary for a keyframe; return '' on failure."""
+    mime_type, image_data = _encode_frame_for_vision(
+        frame_path, max_dim=VISION_FRAME_MAX_DIM
+    )
+    if not image_data:
+        return ""
+    endpoint = _vision_endpoint(config)
+    if not endpoint:
+        print(
+            f"WARNING: Vision endpoint is not configured; skipping AI vision for {frame_path.name}."
+        )
+        return ""
+    payload = _vision_request_payload(config, mime_type, image_data)
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": "Prism/1.0 (video vision analysis)",
+    }
+    custom_headers = config.get("headers")
+    if isinstance(custom_headers, dict):
+        for key, value in custom_headers.items():
+            if isinstance(key, str) and key.strip():
+                headers[key.strip()] = str(value)
+    provider = str(config.get("provider") or "").strip().lower()
+    api_key = str(config.get("api_key") or "").strip()
+    if provider == "anthropic":
+        if api_key:
+            headers["x-api-key"] = api_key
+        headers["anthropic-version"] = "2023-06-01"
+    elif api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    try:
+        request_body = json.dumps(payload).encode("utf-8")
+        request = urllib.request.Request(
+            endpoint, data=request_body, headers=headers, method="POST"
+        )
+        try:
+            response = urllib.request.urlopen(
+                request, timeout=VISION_REQUEST_TIMEOUT_SECONDS
+            )
+        except TypeError:
+            # Compatibility with simple urlopen test doubles lacking timeout.
+            response = urllib.request.urlopen(request)
+        try:
+            raw_response = response.read()
+        finally:
+            close = getattr(response, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+    except Exception as exc:
+        print(
+            f"WARNING: AI vision request failed for keyframe {frame_path.name}: {exc}; "
+            "continuing without a vision summary for this frame."
+        )
+        return ""
+    summary = _parse_vision_response(raw_response)
+    if not summary:
+        print(
+            f"WARNING: AI vision returned no readable summary for keyframe {frame_path.name}."
+        )
+    return summary
+
+
 def analyze_video_visual(
     video_path: Path, item_raw_folder: Path, video_visual: str = "off"
 ) -> str:
-    """Optionally OCR keyframes from a local video, degrading gracefully on failure."""
+    """Optionally analyze keyframes with AI vision summaries and/or OCR."""
     mode = (video_visual or "off").lower().strip().replace("-", "_")
     if mode in ("", "off", "none", "disabled"):
         return ""
@@ -2552,44 +2948,102 @@ def analyze_video_visual(
         print(f"WARNING: Unknown video visual mode '{video_visual}'; skipping visual analysis.")
         return ""
 
-    if mode in ("ocr_and_vision", "ocr_vision", "vision"):
+    wants_vision = mode in ("vision", "ocr_and_vision", "ocr_vision")
+    wants_ocr = mode in ("ocr", "ocr_and_vision", "ocr_vision")
+    vision_config = _load_vision_config_from_env() if wants_vision else None
+    if wants_vision and vision_config is None:
         print(
-            "WARNING: Vision summaries are unavailable in the Python extractor; "
-            "degrading to on-screen OCR only."
+            "WARNING: Vision analysis was requested but PRISM_VISION_CONFIG is missing "
+            "or invalid; degrading to on-screen OCR only."
         )
+        if mode == "vision":
+            wants_ocr = True
 
     frames = _extract_video_keyframes(video_path, item_raw_folder / "video_keyframes")
     if not frames:
+        gc.collect()
         return ""
+
+    vision_frames: list = []
+    if wants_vision and vision_config is not None:
+        vision_frames = _select_keyframes_evenly(
+            frames, max_frames=MAX_VISION_KEYFRAMES
+        )
+        print(
+            f"[AI Vision] Analyzing {len(vision_frames)} evenly-spaced keyframe(s) "
+            f"with provider '{vision_config['provider']}' model '{vision_config['model']}'."
+        )
+    vision_frame_ids = {id(frame) for frame in vision_frames}
 
     try:
-        docling_ocr = get_docling(enable_ocr=True)
-    except Exception as exc:
-        print(f"WARNING: Could not initialize OCR for video frames: {exc}")
-        return ""
+        docling_ocr = None
+        if wants_ocr:
+            try:
+                docling_ocr = get_docling(enable_ocr=True)
+            except Exception as exc:
+                print(f"WARNING: Could not initialize OCR for video frames: {exc}")
+                if not (wants_vision and vision_config is not None):
+                    print(
+                        "WARNING: Video visual analysis unavailable: OCR initialization failed."
+                    )
+                    return ""
+                print("WARNING: Continuing with AI vision summaries only.")
+                wants_ocr = False
 
-    sections = []
-    for index, frame in enumerate(frames, start=1):
-        try:
-            result = docling_ocr.convert(str(frame))
-            text = (result.document.export_to_markdown() or "").strip()
-        except Exception as exc:
-            print(f"WARNING: OCR failed for video keyframe {frame.name}: {exc}")
-            continue
-        if text:
-            sections.append(f"### Keyframe {index} ({frame.name})\n\n{text}")
+        sections = []
+        vision_summary_count = 0
+        ocr_text_count = 0
+        for index, frame in enumerate(frames, start=1):
+            parts = []
+            if wants_ocr and docling_ocr is not None:
+                try:
+                    result = docling_ocr.convert(str(frame))
+                    text = (result.document.export_to_markdown() or "").strip()
+                except Exception as exc:
+                    print(f"WARNING: OCR failed for video keyframe {frame.name}: {exc}")
+                    text = ""
+                if text:
+                    ocr_text_count += 1
+                    parts.append(f"**On-Screen OCR:**\n\n{text}")
+            if (
+                wants_vision
+                and vision_config is not None
+                and id(frame) in vision_frame_ids
+            ):
+                summary = _request_vision_summary(vision_config, frame)
+                if summary:
+                    vision_summary_count += 1
+                    parts.append(f"**AI Vision Summary:** {summary}")
+            if parts:
+                sections.append(
+                    f"### Keyframe {index} ({frame.name})\n\n" + "\n\n".join(parts)
+                )
 
-    if not sections:
-        print("Video visual OCR found no readable on-screen text.")
-        return ""
+        if not sections:
+            print(
+                "Video visual analysis found no readable on-screen text or vision summaries."
+            )
+            return ""
 
-    visual_markdown = "\n\n".join(sections)
-    safe_write_file(
-        item_raw_folder / "video_visual_raw.md",
-        f"# Raw Video Visual OCR: {video_path.name}\n\n{visual_markdown}",
-    )
-    print(f"Video visual OCR extracted text from {len(sections)} keyframe(s).")
-    return visual_markdown
+        visual_markdown = "\n\n".join(sections)
+        safe_write_file(
+            item_raw_folder / "video_visual_raw.md",
+            f"# Raw Video Visual Analysis: {video_path.name}\n\n{visual_markdown}",
+        )
+        if vision_summary_count:
+            print(
+                f"Video visual analysis produced {vision_summary_count} AI vision summary(ies) "
+                f"and {ocr_text_count} OCR block(s) across {len(sections)} keyframe(s)."
+            )
+        else:
+            print(f"Video visual OCR extracted text from {len(sections)} keyframe(s).")
+        return visual_markdown
+    finally:
+        # Drop potentially large image/response buffers promptly and force GC
+        # so repeated imports never accumulate RAM from vision/OCR work.
+        frames = None
+        vision_frames = None
+        gc.collect()
 
 
 def process_local_file(
@@ -2840,8 +3294,8 @@ def run_prism():
         dest="video_visual",
         type=str,
         default="off",
-        choices=["off", "ocr", "ocr_and_vision"],
-        help="Local video visual analysis mode: 'off', 'ocr', or 'ocr_and_vision' (default 'off')",
+        choices=["off", "ocr", "vision", "ocr_vision", "ocr_and_vision"],
+        help="Local video visual analysis mode: 'off', 'ocr', 'vision', or 'ocr_and_vision' (default 'off')",
     )
     
     args = parser.parse_args()
@@ -2994,9 +3448,63 @@ def run_prism():
         raise SystemExit(1)
 
 
+def _flush_logging_and_streams() -> None:
+    """Flush/close logging handlers and flush stdout/stderr before exit."""
+    try:
+        for handler in list(logging.getLogger().handlers):
+            try:
+                handler.flush()
+            except Exception:
+                pass
+    except Exception:
+        pass
+    try:
+        logging.shutdown()
+    except Exception:
+        pass
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except Exception:
+            pass
+
+
+def _main_entrypoint() -> None:
+    """Run the CLI and terminate promptly without waiting on stray threads."""
+    exit_code = 0
+    try:
+        run_prism()
+    except SystemExit as exc:
+        code = exc.code
+        if code is None:
+            exit_code = 0
+        elif isinstance(code, int):
+            exit_code = code
+        else:
+            try:
+                print(code, file=sys.stderr)
+            except Exception:
+                pass
+            exit_code = 1
+    except KeyboardInterrupt:
+        exit_code = 130
+    except BaseException:
+        try:
+            traceback.print_exc()
+        except Exception:
+            pass
+        exit_code = 1
+    finally:
+        _flush_logging_and_streams()
+        # Only invoked from the script entrypoint: hard-exit so lingering
+        # non-daemon threads (PyTorch/ONNX/tqdm/yt-dlp/etc.) cannot hang the
+        # subprocess after every log and output stream has been flushed.
+        os._exit(exit_code)
+
+
 if __name__ == "__main__":
     import multiprocessing
     # Required for macOS and Windows subprocess stability within PyPdfium chunk pools
     multiprocessing.set_start_method("spawn", force=True)
     multiprocessing.freeze_support()
-    run_prism()
+    _main_entrypoint()

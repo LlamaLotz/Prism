@@ -467,6 +467,31 @@ Second <i>cue</i>.
         self.assertFalse(result)
         self.assertEqual(list(self.notes_dir.glob("*.md")), [])
 
+    def test_process_youtube_vision_mode_passes_through_and_writes_clean_note(self):
+        info = {"title": "Vision Mode Video", "duration": 30}
+        summary = (
+            "### Keyframe 1 (frame-0001.jpg)\n\n"
+            "**AI Vision Summary:** Diagram of the pipeline."
+        )
+        ns, helpers = self.build_namespace(
+            info=info,
+            whisper_text="Spoken transcript from audio.",
+            visual_text=summary,
+        )
+
+        result = self.run_youtube(
+            ns, preferred_method="whisper", video_visual="vision"
+        )
+        self.assertTrue(result)
+        self.assertEqual(len(helpers.visual_calls), 1)
+        self.assertEqual(helpers.visual_calls[0][2], "vision")
+        note = (self.notes_dir / "Vision Mode Video.md").read_text(encoding="utf-8")
+        self.assertIn("Spoken transcript from audio.", note)
+        self.assertIn("## On-screen Visual Text", note)
+        self.assertIn("Diagram of the pipeline.", note)
+        for marker in ("tags:", "@tags", "WIZ_global_data", "ytcfg.set"):
+            self.assertNotIn(marker, note)
+
     def test_process_web_url_fallback_rejects_js_dump(self):
         class FakeAsyncCrawler:
             def __init__(self, *args, **kwargs):
