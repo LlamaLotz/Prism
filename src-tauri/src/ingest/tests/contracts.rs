@@ -43,6 +43,8 @@ fn video_visual_mode_parsing_and_cli_default() {
     use prism_ingest::cli::VideoVisual;
     assert_eq!(VideoVisual::parse("off").unwrap(), VideoVisual::Off);
     assert_eq!(VideoVisual::parse("ocr").unwrap(), VideoVisual::Ocr);
+    assert_eq!(VideoVisual::parse("vision").unwrap(), VideoVisual::Vision);
+    assert_eq!(VideoVisual::parse("ai_vision").unwrap(), VideoVisual::Vision);
     assert_eq!(
         VideoVisual::parse("ocr_and_vision").unwrap(),
         VideoVisual::OcrAndVision
@@ -51,6 +53,15 @@ fn video_visual_mode_parsing_and_cli_default() {
         VideoVisual::parse("ocr-and-vision").unwrap(),
         VideoVisual::OcrAndVision
     );
+    assert_eq!(
+        VideoVisual::parse("ocr_vision").unwrap(),
+        VideoVisual::OcrAndVision
+    );
+    assert_eq!(VideoVisual::Vision.name(), "vision");
+    assert!(VideoVisual::Vision.wants_vision());
+    assert!(!VideoVisual::Vision.wants_ocr());
+    assert!(VideoVisual::OcrAndVision.wants_ocr());
+    assert!(VideoVisual::Ocr.wants_ocr());
     assert!(VideoVisual::parse("bogus").is_err());
     let args = Args::parse_from(["prism-ingest", "--files", "clip.mp4"]);
     assert_eq!(args.video_visual, VideoVisual::Ocr);
@@ -62,6 +73,14 @@ fn video_visual_mode_parsing_and_cli_default() {
         "clip.mp4",
     ]);
     assert_eq!(off.video_visual, VideoVisual::Off);
+    let vision = Args::parse_from([
+        "prism-ingest",
+        "--video-visual",
+        "vision",
+        "--files",
+        "clip.mp4",
+    ]);
+    assert_eq!(vision.video_visual, VideoVisual::Vision);
     let vision = Args::parse_from([
         "prism-ingest",
         "--video-visual",

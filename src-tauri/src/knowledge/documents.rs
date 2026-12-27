@@ -152,6 +152,7 @@ pub enum VideoVisualMode {
     Off,
     #[default]
     Ocr,
+    Vision,
     OcrAndVision,
 }
 impl VideoVisualMode {
@@ -159,7 +160,8 @@ impl VideoVisualMode {
         match value.trim().to_ascii_lowercase().replace('-', "_").as_str() {
             "off" | "none" | "disabled" => Some(Self::Off),
             "ocr" => Some(Self::Ocr),
-            "ocr_and_vision" | "ocr_vision" | "vision" => Some(Self::OcrAndVision),
+            "vision" | "ai_vision" => Some(Self::Vision),
+            "ocr_and_vision" | "ocr_vision" => Some(Self::OcrAndVision),
             _ => None,
         }
     }
@@ -167,6 +169,7 @@ impl VideoVisualMode {
         match self {
             Self::Off => "off",
             Self::Ocr => "ocr",
+            Self::Vision => "vision",
             Self::OcrAndVision => "ocr_and_vision",
         }
     }
@@ -174,7 +177,10 @@ impl VideoVisualMode {
         self != Self::Off
     }
     pub fn wants_vision(self) -> bool {
-        self == Self::OcrAndVision
+        matches!(self, Self::Vision | Self::OcrAndVision)
+    }
+    pub fn wants_ocr(self) -> bool {
+        matches!(self, Self::Ocr | Self::OcrAndVision)
     }
 }
 impl<'de> Deserialize<'de> for VideoVisualMode {
@@ -182,7 +188,7 @@ impl<'de> Deserialize<'de> for VideoVisualMode {
         let raw = String::deserialize(deserializer)?;
         Self::parse(&raw).ok_or_else(|| {
             serde::de::Error::custom(format!(
-                "Invalid videoVisualAnalysis '{raw}'. Use 'off', 'ocr', or 'ocr_and_vision'."
+                "Invalid videoVisualAnalysis '{raw}'. Use 'off', 'ocr', 'vision', or 'ocr_and_vision'."
             ))
         })
     }
@@ -4214,6 +4220,26 @@ mod tests {
         assert_eq!(single.ocr_mode.canonical(), "on");
         assert_eq!(single.video_visual_analysis.canonical(), "ocr_and_vision");
 
+        let vision_only: PrepareRequest = serde_json::from_value(serde_json::json!({
+            "kind": "file",
+            "value": "clip.mp4",
+            "method": "yt-dlp",
+            "videoVisualAnalysis": "vision"
+        }))
+        .unwrap();
+        assert_eq!(vision_only.video_visual_analysis, VideoVisualMode::Vision);
+        assert_eq!(vision_only.video_visual_analysis.canonical(), "vision");
+        assert!(vision_only.video_visual_analysis.wants_vision());
+        assert!(!vision_only.video_visual_analysis.wants_ocr());
+        assert!(VideoVisualMode::OcrAndVision.wants_vision());
+        assert!(VideoVisualMode::OcrAndVision.wants_ocr());
+        assert!(VideoVisualMode::Ocr.wants_ocr());
+        assert!(!VideoVisualMode::Ocr.wants_vision());
+        assert_eq!(
+            VideoVisualMode::parse("ai_vision"),
+            Some(VideoVisualMode::Vision)
+        );
+
         let legacy: PrepareRequest = serde_json::from_value(serde_json::json!({
             "kind": "file",
             "value": "paper.pdf",
@@ -4306,13 +4332,23 @@ mod tests {
             "ocrMode": "sometimes"
         }))
         .is_err());
-        assert!(serde_json::from_value::<PrepareRequest>(serde_json::json!({
-            "kind": "file",
-            "value": "a.pdf",
-            "method": "yt-dlp",
-            "videoVisualAnalysis": "deep"
-        }))
-        .is_err());
+        let invalid_video_visual = match serde_json::from_value::<PrepareRequest>(
+            serde_json::json!({
+                "kind": "file",
+                "value": "a.pdf",
+                "method": "yt-dlp",
+                "videoVisualAnalysis": "deep"
+            }),
+        ) {
+            Ok(_) => panic!("invalid videoVisualAnalysis should be rejected"),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            invalid_video_visual.contains(
+                "Invalid videoVisualAnalysis 'deep'. Use 'off', 'ocr', 'vision', or 'ocr_and_vision'."
+            ),
+            "{invalid_video_visual}"
+        );
     }
     #[test]
     fn batch_join_keeps_relative_mirror_paths() {

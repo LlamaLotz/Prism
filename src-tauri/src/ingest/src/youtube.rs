@@ -412,19 +412,24 @@ pub fn extract_with(
     let chapters = chapters_from_meta(&meta);
     let mut warnings = Vec::new();
     let mut timeline = String::new();
+    let mut used_ocr = false;
+    let mut used_vision = false;
     match download_low_res_video(url, scratch) {
         Ok(video) => {
-            match crate::video_visual::analyze_media(
+            match crate::video_visual::analyze_media_with_title(
                 &video,
                 scratch,
                 video_visual,
                 vision_config,
+                Some(&title),
                 &segments,
                 &chapters,
             ) {
-                Ok((markdown, mut analysis_warnings)) => {
-                    timeline = markdown;
-                    warnings.append(&mut analysis_warnings);
+                Ok(mut outcome) => {
+                    timeline = outcome.markdown;
+                    used_ocr = outcome.used_ocr;
+                    used_vision = outcome.used_vision;
+                    warnings.append(&mut outcome.warnings);
                 }
                 Err(error) => warnings.push(format!(
                     "Video visual analysis failed ({error}); used captions/transcript only."
@@ -455,10 +460,13 @@ pub fn extract_with(
     }
     let engine = if timeline.is_empty() {
         base_engine.to_string()
-    } else if video_visual.wants_vision() {
-        format!("{base_engine} + RapidOCR + Vision")
     } else {
-        format!("{base_engine} + RapidOCR")
+        match (used_ocr, used_vision) {
+            (true, true) => format!("{base_engine} + RapidOCR + AI Vision"),
+            (false, true) => format!("{base_engine} + AI Vision"),
+            (true, false) => format!("{base_engine} + RapidOCR"),
+            (false, false) => base_engine.to_string(),
+        }
     };
     Ok(Extraction {
         fragments: vec![],
