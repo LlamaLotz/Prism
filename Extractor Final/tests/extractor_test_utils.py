@@ -9,15 +9,20 @@ execute them in a controlled namespace.
 from __future__ import annotations
 
 import ast
+import base64
+import gc
 import html
 import importlib.util
+import io
 import json
+import logging
 import os
 import re
 import shutil
 import subprocess
 import sys
 import time
+import traceback
 import urllib
 import urllib.request
 from pathlib import Path
@@ -52,6 +57,17 @@ FUNCTION_NAMES = {
     "_extract_youtube_visual_text",
     "process_youtube_url",
     "process_web_url",
+    "_load_vision_config_from_env",
+    "_select_keyframes_evenly",
+    "_encode_frame_for_vision",
+    "_vision_endpoint",
+    "_vision_request_payload",
+    "_parse_vision_response",
+    "_request_vision_summary",
+    "_extract_video_keyframes",
+    "analyze_video_visual",
+    "_flush_logging_and_streams",
+    "_main_entrypoint",
 }
 
 ASSIGNMENT_NAMES = {
@@ -67,6 +83,10 @@ ASSIGNMENT_NAMES = {
     "_BROWSER_USER_AGENT",
     "_CAPTION_FORMAT_PRIORITY",
     "WEB_CHROME_TAGS",
+    "MAX_VISION_KEYFRAMES",
+    "VISION_FRAME_MAX_DIM",
+    "VISION_REQUEST_TIMEOUT_SECONDS",
+    "VISION_RAW_FRAME_MAX_BYTES",
 }
 
 
@@ -121,6 +141,11 @@ def load_extractor_namespace(**overrides):
         "os": os,
         "sys": sys,
         "time": time,
+        "gc": gc,
+        "base64": base64,
+        "io": io,
+        "logging": logging,
+        "traceback": traceback,
         "shutil": shutil,
         "subprocess": subprocess,
         "urllib": urllib,
