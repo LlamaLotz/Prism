@@ -2762,44 +2762,6 @@ async fn web_search(app: tauri::AppHandle, query: String) -> Result<Vec<WebSearc
     search::run(app, query).await
 }
 
-/// Opens (or focuses) the detached native ingestion log window.
-#[tauri::command]
-fn open_ingestion_log_window(app: tauri::AppHandle) -> Result<bool, String> {
-    if let Some(win) = app.get_webview_window("ingestion-log") {
-        let _ = win.unminimize();
-        let _ = win.show();
-        let _ = win.set_focus();
-        return Ok(true);
-    }
-    let window = tauri::WebviewWindowBuilder::new(
-        &app,
-        "ingestion-log",
-        tauri::WebviewUrl::App("index.html".into()),
-    )
-    .initialization_script("window.__PRISM_WINDOW__ = 'ingestion-log';")
-    .title("Prism — Ingestion Log")
-    .inner_size(680.0, 520.0)
-    .min_inner_size(420.0, 320.0)
-    .resizable(true)
-    .decorations(true)
-    .build()
-    .map_err(|e| e.to_string())?;
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = window.remove_menu();
-    }
-    Ok(true)
-}
-
-/// Closes the detached ingestion log window if it is open. Idempotent.
-#[tauri::command]
-fn close_ingestion_log_window(app: tauri::AppHandle) -> Result<bool, String> {
-    if let Some(win) = app.get_webview_window("ingestion-log") {
-        win.close().map_err(|e| e.to_string())?;
-    }
-    Ok(true)
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[cfg(target_os = "windows")]
@@ -2973,8 +2935,6 @@ pub fn run() {
             prepare_extractor_environment,
             append_ingestion_log,
             append_app_log,
-            open_ingestion_log_window,
-            close_ingestion_log_window,
             generate_and_store_embedding,
             generate_and_store_block_embeddings,
             find_block_related_notes,
