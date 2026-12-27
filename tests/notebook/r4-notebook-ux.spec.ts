@@ -176,14 +176,12 @@ test.describe('Wave 2 notebook UX', () => {
     expect(migrated?.widths).toEqual([52, 48]);
     expect(migrated?.collapsed).toEqual([]);
 
-    // Sidebar notebook sources header + compact drop zone.
+    // Sidebar notebook sources header (checkbox-only; no drag-and-drop zone).
     const notebookSources = page.locator('[data-notebook-sources]');
     await expect(notebookSources).toBeVisible();
     await expect(notebookSources).toContainText('Learning across disciplines · 2 sources');
-    const zone = notebookSources.locator('[data-source-drop-zone]');
-    await expect(zone).toBeVisible();
-    await expect(zone).toHaveAttribute('data-compact', 'true');
-    await expect(zone).toContainText('Drop notes here to add as sources');
+    await expect(notebookSources.locator('[data-source-drop-zone]')).toHaveCount(0);
+    await expect(page.getByText('Drop notes here to add as sources')).toHaveCount(0);
     await expect(page.getByRole('checkbox', { name: 'Include Thiruvalluvar as notebook source' })).toBeVisible();
     await expect(page.getByRole('checkbox', { name: 'Include all notes in Literature as notebook sources' })).toBeVisible();
 
@@ -538,7 +536,7 @@ test.describe('Wave 2 notebook UX', () => {
 
     // Checking the highlighted note adds it and clears the highlight immediately.
     await page.getByRole('checkbox', { name: 'Include Thiruvalluvar as notebook source' }).check();
-    await expect.poll(() => savedSourceIds(page)).toEqual(['s1', 's3']);
+    await expect.poll(() => savedSourceIds(page)).toEqual(['note:s1', 'note:s3']);
     await expect(targetRow).not.toHaveAttribute('data-source-needed', 'true');
     await expect(targetRow.locator('.sidebar-needed-pill')).toHaveCount(0);
     await expect(page.locator('[data-notebook-sources]')).toContainText('Learning across disciplines · 2 sources');

@@ -61,9 +61,10 @@ for (const [theme, mode] of [
     );
     expect(savesAfterExpand).toBe(savesBefore);
 
-    // Checking a single note adds only that note.
+    // Checking a single note adds only that note, persisted as distinct
+    // normalized `note:<id>` entries.
     await thiruvalluvar.check();
-    await expect.poll(() => savedSourceIds(page)).toEqual(['s1', 's3']);
+    await expect.poll(() => savedSourceIds(page)).toEqual(['note:s1', 'note:s3']);
     await expect(page.getByText('Learning across disciplines · 2 sources', { exact: true })).toBeVisible();
     await expect(literature).toBeChecked();
     expect(await literature.evaluate((el: HTMLInputElement) => el.indeterminate)).toBe(false);
@@ -84,92 +85,56 @@ for (const [theme, mode] of [
   });
 }
 
-test('dropping notes and checked selections onto the Sources drop zone', async ({ page }) => {
+test('notebook sources are checkbox-only with no drag-and-drop or drop zone', async ({ page }) => {
   await boot(page);
-  const zone = page.locator('[data-source-drop-zone]');
-  await expect(zone).toBeVisible();
-  await expect(zone).toContainText('Drop notes here to add as sources');
 
-  // Native HTML5 drag: custom MIME payload + highlighted drop target + drop.
-  const dragStart = await page.evaluate(() => {
-    const source = document.querySelector('[data-note-path="/vault/Loose.md"]')!;
-    const drop = document.querySelector('[data-source-drop-zone]')!;
-    const dataTransfer = new DataTransfer();
-    (window as any).__sourceDragTransfer = dataTransfer;
-    source.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer }));
-    const payload = dataTransfer.getData('application/x-prism-note-paths');
-    drop.dispatchEvent(new DragEvent('dragenter', { bubbles: true, cancelable: true, dataTransfer }));
-    drop.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer }));
-    return payload;
-  });
-  expect(JSON.parse(dragStart)).toEqual(['Loose.md']);
-  await expect(zone).toHaveAttribute('data-over', 'true');
-  await expect(zone).toContainText('Release to add sources');
+  // Dragging notes into the notebook was removed outright.
+  await expect(page.locator('[data-source-drop-zone]')).toHaveCount(0);
+  await expect(page.locator('.study-source-dropzone')).toHaveCount(0);
+  await expect(page.getByText('Drop notes here to add as sources')).toHaveCount(0);
+  await expect(page.getByText(/Drop notes here|Release to add sources/)).toHaveCount(0);
 
-  await page.evaluate(() => {
-    const source = document.querySelector('[data-note-path="/vault/Loose.md"]')!;
-    const drop = document.querySelector('[data-source-drop-zone]')!;
-    const dataTransfer = (window as any).__sourceDragTransfer as DataTransfer;
-    drop.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer }));
-    source.dispatchEvent(new DragEvent('dragend', { bubbles: true, cancelable: true, dataTransfer }));
-  });
-  await expect.poll(() => savedSourceIds(page)).toEqual(['s1', 's4']);
-  await expect(page.getByText('Added 1 source to “Learning across disciplines”.', { exact: true })).toBeVisible();
-  await expect(page.getByRole('checkbox', { name: 'Include Loose as notebook source' })).toBeChecked();
-  await expect(page.getByText('Learning across disciplines · 2 sources', { exact: true })).toBeVisible();
-
-  // Dragging a checked note carries the whole checked selection.
-  await page.getByRole('checkbox', { name: 'Include Testing fundamentals as notebook source' }).check();
-  await expect.poll(() => savedSourceIds(page)).toEqual(['s1', 's4', 's2']);
-  const multiPayload = await page.evaluate(() => {
+  const looseRow = page.locator('[data-note-path="/vault/Loose.md"]');
+  expect(await looseRow.evaluate((el) => (el as HTMLElement).draggable)).toBe(false);
+  const payload = await page.evaluate(() => {
     const source = document.querySelector('[data-note-path="/vault/Loose.md"]')!;
     const dataTransfer = new DataTransfer();
     source.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer }));
-    return dataTransfer.getData('application/x-prism-note-paths');
+    return {
+      custom: dataTransfer.getData('application/x-prism-note-paths'),
+      text: dataTransfer.getData('text/plain'),
+    };
   });
-  const draggedPaths = JSON.parse(multiPayload) as string[];
-  expect(new Set(draggedPaths)).toEqual(new Set(['Loose.md', 'Literature/திருக்குறள்.md', 'Computer Science/Testing.md']));
-  await page.evaluate(() => {
-    document.querySelector('[data-note-path="/vault/Loose.md"]')!.dispatchEvent(
-      new DragEvent('dragend', { bubbles: true, cancelable: true }),
-    );
-  });
-  // The same drop is deduplicated by the notebook.
-  const before = await savedSourceIds(page);
-  await page.evaluate((paths) => {
-    const drop = document.querySelector('[data-source-drop-zone]')!;
-    const dataTransfer = new DataTransfer();
-    dataTransfer.setData('application/x-prism-note-paths', JSON.stringify(paths));
-    drop.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer }));
-  }, draggedPaths);
-  await expect(page.getByText('Those notes are already sources in this notebook.', { exact: true })).toBeVisible();
-  expect(await savedSourceIds(page)).toEqual(before);
+  expect(payload).toEqual({ custom: '', text: '' });
 
-  // Pointer-drag fallback from the sidebar row highlights the zone and drops.
-  await page.getByRole('checkbox', { name: 'Include Loose as notebook source' }).uncheck();
-  await expect.poll(() => savedSourceIds(page)).toEqual(['s1', 's2']);
-  const pointerStart = await page.evaluate(() => {
+  // Pointer dragging a source-chooser row never mutates the notebook either.
+  const savesBefore = await page.evaluate(
+    () => (window as any).fixtureCalls.filter((c: any) => c.command === 'study_request' && c.args.action === 'saveCollection').length,
+  );
+  await page.evaluate(() => {
     const source = document.querySelector('[data-note-path="/vault/Loose.md"]') as HTMLElement;
-    const drop = document.querySelector('[data-source-drop-zone]') as HTMLElement;
-    source.scrollIntoView({ block: 'nearest' });
-    const sourceRect = source.getBoundingClientRect();
-    const dropRect = drop.getBoundingClientRect();
-    const startX = sourceRect.left + 48;
-    const startY = sourceRect.top + sourceRect.height / 2;
-    const endX = dropRect.left + dropRect.width / 2;
-    const endY = dropRect.top + dropRect.height / 2;
-    (window as any).__sourcePointerEnd = { endX, endY };
+    const rect = source.getBoundingClientRect();
+    const startX = rect.left + 48;
+    const startY = rect.top + rect.height / 2;
     source.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, clientX: startX, clientY: startY }));
-    window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: startX + 10, clientY: startY + 4 }));
-    window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: endX, clientY: endY }));
-    return { endX, endY };
+    window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: startX + 20, clientY: startY + 10 }));
+    window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, clientX: startX + 20, clientY: startY + 10 }));
   });
-  expect(pointerStart.endX).toBeGreaterThan(0);
-  await expect(zone).toHaveAttribute('data-over', 'true');
-  await page.evaluate(() => {
-    const { endX, endY } = (window as any).__sourcePointerEnd;
-    window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, clientX: endX, clientY: endY }));
-  });
-  await expect.poll(() => savedSourceIds(page)).toEqual(['s1', 's2', 's4']);
-  await expect(zone).not.toHaveAttribute('data-over', 'true');
+  await page.waitForTimeout(200);
+  expect(
+    await page.evaluate(
+      () => (window as any).fixtureCalls.filter((c: any) => c.command === 'study_request' && c.args.action === 'saveCollection').length,
+    ),
+  ).toBe(savesBefore);
+
+  // Checkboxes still work for single-note selection and unselection.
+  const loose = page.getByRole('checkbox', { name: 'Include Loose as notebook source' });
+  await loose.check();
+  await expect.poll(() => savedSourceIds(page)).toEqual(['note:s1', 'note:s4']);
+  await expect(loose).toBeChecked();
+  await expect(page.getByText('Learning across disciplines · 2 sources', { exact: true })).toBeVisible();
+  await loose.uncheck();
+  await expect.poll(() => savedSourceIds(page)).toEqual(['note:s1']);
+  await expect(loose).not.toBeChecked();
+  await expect(page.getByText('Learning across disciplines · 1 source', { exact: true })).toBeVisible();
 });

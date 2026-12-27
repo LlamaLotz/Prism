@@ -3,12 +3,12 @@
 // the AI sidebar are exercised as they actually ship (App applies the theme
 // classes from settings, builds the model picker from the provider registry and
 // mounts StudyWorkspace and the assistant together). No production code is mocked.
-import { StrictMode } from 'react';
+import { StrictMode, useEffect } from 'react';
 import { createRoot } from 'react-dom/client';
 import App from '../../src/App';
 import { ErrorBoundary } from '../../src/components/ErrorBoundary';
 import { DialogProvider } from '../../src/components/DialogProvider';
-import { IngestionProvider } from '../../src/services/ingestionStore';
+import { IngestionProvider, useIngestion } from '../../src/services/ingestionStore';
 import { ChatLibraryProvider } from '../../src/services/chatLibrary';
 import type { AppSettings } from '../../src/types';
 import '../../src/index.css';
@@ -110,6 +110,28 @@ if (query.has('manynotebooks')) {
     })),
   ];
 }
+const normalizeFixtureSourceId = (id: string) =>
+  /^(note|web|doc):/.test(String(id ?? '')) ? String(id) : `note:${id}`;
+if (query.has('mixed-ids')) {
+  const idMap: Record<string, string> = {
+    s1: '2f1c8a9e-1d4b-4c7e-9a51-111111111111',
+    s2: '7b3e2c4d-5f6a-4b8c-9d0e-222222222222',
+    s3: '9c4d3e5f-6a7b-4c9d-8e1f-333333333333',
+    s4: '1e5f4a6b-7c8d-4e0f-9a2b-444444444444',
+  };
+  const mapId = (id: string) => idMap[id] ?? id;
+  for (const source of sources) source.id = mapId(source.id);
+  for (const collection of collections) {
+    if (collection.id === 'c1') {
+      // Mixed shape: one legacy bare uuid and one persisted note:<uuid>.
+      collection.sourceIds = [`note:${mapId('s1')}`, mapId('s2')];
+    } else {
+      collection.sourceIds = collection.sourceIds.map(mapId);
+    }
+  }
+}
+let readFailuresLeft = query.has('readfail') ? 2 : query.has('readfail-once') ? 1 : 0;
+let topicFailActive = query.has('topicfail');
 const artifacts = query.has('empty') ? [] : [{
   id: 'a1', collectionId: 'c1', kind: 'flashcards' as const, title: 'Thirukkural structure', version: 1,
   parentId: null, snapshotId: 'snap', created: 1700000000,
@@ -590,6 +612,9 @@ const emitEvent = (event: string, payload: unknown) => {
 Object.assign(window, {
   fixtureEmit: emitEvent,
   fixtureEventCount: (event: string) => eventHandlers[event]?.size ?? 0,
+  fixtureRecoverTopics: () => {
+    topicFailActive = false;
+  },
 });
 Object.defineProperty(window, '__TAURI_INTERNALS__', {
   value: {
@@ -663,6 +688,10 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
         case 'index_vault': return { files: structuredClone(vaultFiles), folders: [...vaultFolders] };
         case 'create_file': return `/vault/${args.relativePath}`;
         case 'read_note_chunk': {
+          if (readFailuresLeft > 0) {
+            readFailuresLeft -= 1;
+            throw new Error('READ_FAILED: fixture note read failed transiently');
+          }
           const note = vaultFiles.find(file => file.path === args.path);
           const text = noteContents[args.path] ?? `# ${note?.title ?? 'Note'}\n\nA fixture note for workspace layout and resizing.\n`;
           return { text, revision: 'fixture-1', nextOffset: null, bytes: new TextEncoder().encode(text).length };
@@ -1049,7 +1078,10 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
         case 'get_graph': return { nodes: [{ id: '/vault/A/Note.md', title: 'Note', exists: true }, { id: '/vault/Loose.md', title: 'Loose', exists: true }], links: [{ source: '/vault/A/Note.md', target: '/vault/Loose.md' }] };
         // Full vault paths exercise withTopics' suffix resolution against the
         // vault-relative ids produced by noteGraph.
-        case 'get_topic_groups': return structuredClone(topicGroupsFixture);
+        case 'get_topic_groups': {
+          if (topicFailActive) throw new Error('Topic index unavailable');
+          return structuredClone(topicGroupsFixture);
+        }
         case 'list_chat_sessions':
           return query.has('chats')
             ? [{ id: 'chat-fixture', title: 'Fixture chat', origin: 'copilot', notebookSessionId: null, notebookId: null, sourceId: null, model: null, createdAt: 1, updatedAt: 1, messageCount: 2 }]
@@ -1069,14 +1101,38 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
           switch (args.action) {
             case 'collections': return structuredClone(collections);
             case 'artifacts': return structuredClone(artifacts.filter(a => !payload.collectionId || a.collectionId === payload.collectionId));
-            case 'sources': return structuredClone(sources.filter(s => collections.find(c => c.id === payload.collectionId)?.sourceIds.includes(s.id)));
-            case 'previewSource': return structuredClone(sources.find(s => s.id === payload.id) ?? null);
-            case 'notes': return { items: structuredClone(sources), nextOffset: null };
+            case 'sources': return structuredClone(sources.filter(s => collections.find(c => c.id === payload.collectionId)?.sourceIds.some(id => normalizeFixtureSourceId(id) === normalizeFixtureSourceId(s.id))));
+            case 'previewSource': return structuredClone(sources.find(s => normalizeFixtureSourceId(s.id) === normalizeFixtureSourceId(payload.id)) ?? null);
+            case 'notes': {
+              const items = structuredClone(sources);
+              const query = String(payload.query ?? '').toLowerCase();
+              const byQuery = (rows: typeof items) =>
+                !query
+                  ? rows
+                  : rows.filter(
+                      s =>
+                        String(s.title ?? '').toLowerCase().includes(query) ||
+                        String(s.path ?? '').toLowerCase().includes(query),
+                    );
+              if (typeof payload.path === 'string' && payload.path) {
+                const wanted = payload.path.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
+                const exact = items.filter(
+                  s => String(s.path ?? '').replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase() === wanted,
+                );
+                if (exact.length || !query) return { items: exact, nextOffset: null };
+              }
+              return { items: byQuery(items), nextOffset: null };
+            }
             case 'saveCollection': {
               if (collections.some(c => c.id !== payload.id && c.title.trim().toLowerCase() === String(payload.title).trim().toLowerCase())) {
                 throw new Error('A notebook with this name already exists');
               }
-              const row = { ...payload, id: payload.id || crypto.randomUUID(), revision: (payload.revision ?? 0) + 1 };
+              const row = {
+                ...payload,
+                sourceIds: Array.from(new Set(((payload.sourceIds ?? []) as string[]).map(normalizeFixtureSourceId))),
+                id: payload.id || crypto.randomUUID(),
+                revision: (payload.revision ?? 0) + 1,
+              };
               collections = collections.filter(c => c.id !== row.id).concat(row);
               return structuredClone(row);
             }
@@ -1109,10 +1165,19 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
   },
 });
 
+function IngestionProbe() {
+  const ingestion = useIngestion();
+  useEffect(() => {
+    (window as any).fixtureIngestion = ingestion;
+  });
+  return null;
+}
+
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <ErrorBoundary fallbackTitle="Application Error">
       <IngestionProvider>
+        <IngestionProbe />
         <ChatLibraryProvider>
           <DialogProvider>
             <App />

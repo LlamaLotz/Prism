@@ -50,8 +50,6 @@ interface GraphViewContainerProps {
   onToggleNoteInNotebook?: (noteRef: string, notebookId: string) => void;
   /** Create a new notebook seeded with the right-clicked note. */
   onCreateNotebookWithNote?: (noteRef: string) => void;
-  /** Add a graph note to the active notebook's sources (legacy handler). */
-  onAddNoteToNotebook?: (ref: string) => void;
   /** External request to focus a topic in the graph (enables Topics layer). */
   focusTopic?:{tag:string;ts:number}|null;
   /** External request to switch 2D/3D mode. */
@@ -165,7 +163,7 @@ const GraphShowMenu: React.FC<{
  * self-contained.
  */
 export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
-  graphData, notes=[], folders=[], onSelectFolder, onSelectTopic, onViewTopicView, onSearchTag, onSearchSidebar, onOpenNoteInSplit, onFindRelatedNotesInAI, notebooks=[], notebookActive=false, isNoteInNotebook, onToggleNoteInNotebook, onCreateNotebookWithNote, onAddNoteToNotebook, focusTopic=null, modeRequest=null,
+  graphData, notes=[], folders=[], onSelectFolder, onSelectTopic, onViewTopicView, onSearchTag, onSearchSidebar, onOpenNoteInSplit, onFindRelatedNotesInAI, notebooks=[], notebookActive=false, isNoteInNotebook, onToggleNoteInNotebook, onCreateNotebookWithNote, focusTopic=null, modeRequest=null,
   activeNote,
   onSelectNoteByTitle,
   onClose,

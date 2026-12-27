@@ -723,7 +723,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       return;
     }
 
-    const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+    const pixelRatio = Math.min(window.devicePixelRatio || 1, 1.5);
     renderer.setPixelRatio(pixelRatio);
     renderer.setClearColor(bgHexRef.current, 1);
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -822,11 +822,16 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       initialRect.width || container.clientWidth || 800,
       initialRect.height || container.clientHeight || 600,
     );
+    let ensureLoop = () => {};
+    let pauseLoop = () => {};
     const resizeObserver = new ResizeObserver((entries) => {
       const entry = entries[0];
       if (!entry) return;
       const { width, height } = entry.contentRect;
-      if (width > 0 && height > 0) applySize(width, height);
+      if (width > 0 && height > 0) {
+        applySize(width, height);
+        ensureLoop();
+      }
     });
     resizeObserver.observe(container);
 
@@ -964,8 +969,15 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     let raf = 0;
     let lastFrame = performance.now();
     let lastTooltipAt = 0;
+    const canRender = () => !document.hidden && container.clientWidth > 0 && container.clientHeight > 0;
     const tick = (now: number) => {
-      raf = requestAnimationFrame(tick);
+      raf = 0;
+      // Pause physics, shader-time updates and WebGL rendering entirely while
+      // the window is hidden or the graph container has no layout size.
+      if (!canRender()) {
+        lastFrame = now;
+        return;
+      }
       const dt = Math.min(0.05, Math.max(0, (now - lastFrame) / 1000));
       lastFrame = now;
       if (!reduceMotionRef.current) shaderTimeRef.current += dt;
@@ -1183,11 +1195,30 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
         // render directly with crisp non-bloom alpha blending.
         renderer.render(scene, camera);
       }
+      raf = requestAnimationFrame(tick);
     };
-    raf = requestAnimationFrame(tick);
+    const startLoop = () => {
+      if (!canRender() || raf !== 0) return;
+      lastFrame = performance.now();
+      raf = requestAnimationFrame(tick);
+    };
+    ensureLoop = startLoop;
+    pauseLoop = () => {
+      if (raf !== 0) {
+        cancelAnimationFrame(raf);
+        raf = 0;
+      }
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) pauseLoop();
+      else startLoop();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    startLoop();
 
     return () => {
-      cancelAnimationFrame(raf);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      pauseLoop();
       resizeObserver.disconnect();
       canvas.removeEventListener('pointermove', onPointerMove);
       canvas.removeEventListener('pointerleave', onPointerLeave);
@@ -1264,7 +1295,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
 
     const dark = themeMode === 'dark';
     const glowBlend = dark && bioluminescenceRef.current;
-    const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+    const pixelRatio = Math.min(window.devicePixelRatio || 1, 1.5);
     const look = cortexLook(dark, bioluminescenceRef.current, brainDisplay);
     const hoverWeights = new Float32Array(placement.count);
     hoverWeightsRef.current = hoverWeights;
@@ -1472,7 +1503,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
 
     const dark = themeMode === 'dark';
     const living = brainDisplay === 'living';
-    const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+    const pixelRatio = Math.min(window.devicePixelRatio || 1, 1.5);
 
     const lineGeo = new THREE.BufferGeometry();
     lineGeo.setAttribute('position', new THREE.BufferAttribute(tracts.positions, 3));

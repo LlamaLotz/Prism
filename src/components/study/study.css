@@ -469,68 +469,6 @@ html .study-research-menu-body :is(button, .lg-button):focus:not(:focus-visible)
   overflow-wrap: anywhere;
   color: var(--nb-text);
 }
-/* Highlighted notebook source drop target. */
-.study-source-dropzone {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin: 4px 0 10px;
-  padding: 10px 12px;
-  color: var(--nb-text);
-  background: color-mix(in srgb, var(--nb-card) 70%, transparent);
-  border: 1px dashed color-mix(in srgb, var(--nb-focus) 58%, var(--nb-border));
-  border-radius: var(--nb-radius-sm);
-  transition:
-    border-color 160ms ease,
-    background-color 160ms ease,
-    box-shadow 160ms ease,
-    transform 160ms ease;
-}
-.theme-gloss .study-source-dropzone {
-  background: color-mix(in srgb, var(--nb-card) 54%, transparent);
-  box-shadow: var(--nb-edge);
-}
-.study-source-dropzone[data-dragging='true'] {
-  border-style: solid;
-  border-color: var(--nb-focus);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--nb-focus) 18%, transparent);
-}
-.study-source-dropzone[data-over='true'] {
-  border-style: solid;
-  border-color: var(--nb-focus);
-  background: color-mix(in srgb, var(--nb-focus) 16%, var(--nb-card));
-  box-shadow:
-    0 0 0 3px color-mix(in srgb, var(--nb-focus) 28%, transparent),
-    0 0 22px color-mix(in srgb, var(--nb-focus) 24%, transparent);
-  transform: translateY(-1px);
-}
-.study-source-dropzone__icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex: none;
-  width: 30px;
-  height: 30px;
-  color: var(--nb-focus);
-  background: color-mix(in srgb, var(--nb-focus) 12%, transparent);
-  border-radius: var(--nb-radius-sm);
-}
-.study-source-dropzone__copy {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  gap: 1px;
-}
-.study-source-dropzone__copy strong {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--nb-text);
-}
-.study-source-dropzone__copy small {
-  font-size: 11px;
-  line-height: 1.4;
-  color: var(--nb-secondary);
-}
 .study-source-notice {
   margin: 0 0 10px;
   padding: 7px 10px;
@@ -540,14 +478,6 @@ html .study-research-menu-body :is(button, .lg-button):focus:not(:focus-visible)
   border: 1px solid color-mix(in srgb, var(--nb-focus) 35%, var(--nb-border));
   border-left: 3px solid var(--nb-focus);
   border-radius: var(--nb-radius-sm);
-}
-@media (prefers-reduced-motion: reduce) {
-  .study-source-dropzone {
-    transition: none;
-  }
-  .study-source-dropzone[data-over='true'] {
-    transform: none;
-  }
 }
 
 /* --- Tools / Studio ------------------------------------------------------ */

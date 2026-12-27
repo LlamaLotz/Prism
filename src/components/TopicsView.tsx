@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Tags, Link2, ChevronDown, ChevronRight, RefreshCw, Network, Pencil, Search, Copy, Columns2, Rows2, FileText, X } from './icons';
 import { listen } from '@tauri-apps/api/event';
 import { linkerService } from '../services/linkerService';
@@ -19,8 +19,6 @@ interface TopicsViewProps {
   onViewInGraph?: (tag: string) => void;
   /** Search the @tag in the Sidebar. */
   onSearchTag?: (tag: string) => void;
-  /** Put Topics into Split View alongside Notes ('editor') or Graph ('graph'). */
-  onOpenInSplit?: (target: 'editor' | 'graph') => void;
   /** Open a note in split view (note + graph). */
   onOpenNoteInSplit?: (title: string) => void;
   /** Called after a tag rename/merge mutates notes. */
@@ -34,33 +32,53 @@ interface TopicsViewProps {
 /** Vault-wide @topic groups: any note mentioning `@tag` (not glued to a
  *  preceding word char) joins that topic. Sorted by tag, expandable, with live
  *  filtering, sort toggle, inline rename/merge and View in Graph. */
-export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewInGraph, onSearchTag, onOpenInSplit, onOpenNoteInSplit, onVaultChanged, focusTag = null, splitControls }) => {
+export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewInGraph, onSearchTag, onOpenNoteInSplit, onVaultChanged, focusTag = null, splitControls }) => {
   const [topicGroups, setTopicGroups] = useState<TopicGroup[]>([]);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [expandedTags, setExpandedTags] = useState<Set<string>>(new Set());
   const [filter, setFilter] = useState('');
   const [sort, setSort] = useState<'alpha' | 'notes'>('alpha');
   const [editingTag, setEditingTag] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState('');
   const [renaming, setRenaming] = useState(false);
+  // Monotonic request id + mounted guard: overlapping/stale IPC responses can
+  // never overwrite newer state or leave the list stuck in loading.
+  const requestIdRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      requestIdRef.current += 1;
+    };
+  }, []);
 
   const loadTopics = useCallback(() => {
+    const requestId = ++requestIdRef.current;
     setLoading(true);
+    setError(null);
     linkerService
       .getTopicGroups()
-      .then((groups) =>
+      .then((groups) => {
+        if (!mountedRef.current || requestId !== requestIdRef.current) return;
         setTopicGroups(
           (groups ?? []).map(([tag, notes]) => ({
             tag,
             notes: (notes ?? []).map(([note_id, title]) => ({ note_id, title })),
           }))
-        )
-      )
-      .catch((e) => {
-        console.error('Failed to load topic groups:', e);
-        setTopicGroups([]);
+        );
       })
-      .finally(() => setLoading(false));
+      .catch((e) => {
+        if (!mountedRef.current || requestId !== requestIdRef.current) return;
+        console.error('Failed to load topic groups:', e);
+        setError(String((e as Error)?.message ?? e).trim() || 'Could not load topics.');
+      })
+      .finally(() => {
+        if (!mountedRef.current || requestId !== requestIdRef.current) return;
+        setLoading(false);
+      });
   }, []);
 
   useEffect(() => {
@@ -68,15 +86,26 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
   }, [loadTopics]);
 
   // Re-fetch topic groups when the vault changes (external edits, renames,
-  // imports) so a tag added to any note shows up without a manual Refresh.
+  // imports), debounced so rapid ingest/index events don't flood the backend.
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | undefined;
-    listen('vault-changed', () => loadTopics())
+    let timer: number | null = null;
+    listen('vault-changed', () => {
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        timer = null;
+        if (!disposed) loadTopics();
+      }, 300);
+    })
       .then((fn) => {
-        unlisten = fn;
+        if (disposed) fn();
+        else unlisten = fn;
       })
       .catch((e) => console.error('Failed to listen for vault changes:', e));
     return () => {
+      disposed = true;
+      if (timer !== null) window.clearTimeout(timer);
       unlisten?.();
     };
   }, [loadTopics]);
@@ -147,14 +176,7 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
 
   const splitMenuItems = (): ContextMenuEntry[] => {
     const items: ContextMenuEntry[] = [];
-    if (onOpenInSplit) {
-      items.push(
-        { kind: 'item', id: 'split-with-notes', label: 'Split with Notes', icon: Columns2, onSelect: () => onOpenInSplit('editor') },
-        { kind: 'item', id: 'split-with-graph', label: 'Split with Graph', icon: Network, onSelect: () => onOpenInSplit('graph') },
-      );
-    }
     if (splitControls?.split) {
-      if (items.length) items.push({ kind: 'separator', id: 'sep-close-topics-pane' });
       items.push({ kind: 'item', id: 'close-topics-pane', label: 'Close Topics Pane', icon: X, onSelect: splitControls.close });
     }
     return items;
@@ -176,10 +198,7 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
             id: 'open-split',
             label: 'Open in Split View',
             icon: Columns2,
-            onSelect: () => {
-              if (onOpenNoteInSplit) onOpenNoteInSplit(title);
-              else onOpenInSplit?.('editor');
-            },
+            onSelect: () => onOpenNoteInSplit?.(title),
           },
           { kind: 'item', id: 'copy-wikilink', label: 'Copy [[Wikilink]]', icon: Copy, onSelect: () => { void copyText(`[[${title}]]`); } },
           ...(extra.length ? [{ kind: 'separator' as const, id: 'sep-topic-note-extra' }, ...extra] : []),
@@ -247,26 +266,7 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
                 <X className="w-3.5 h-3.5" aria-hidden="true" />
               </button>
             </>
-          ) : onOpenInSplit && (
-            <>
-              <button
-                type="button"
-                onClick={() => onOpenInSplit('editor')}
-                className="topics-action topics-action--accent text-xs font-semibold inline-flex items-center gap-1"
-                title="Split Topics with Notes"
-              >
-                <Columns2 className="w-3.5 h-3.5" aria-hidden="true" /> Split with Notes
-              </button>
-              <button
-                type="button"
-                onClick={() => onOpenInSplit('graph')}
-                className="topics-action topics-action--accent text-xs font-semibold inline-flex items-center gap-1"
-                title="Split Topics with Graph"
-              >
-                <Network className="w-3.5 h-3.5" aria-hidden="true" /> Split with Graph
-              </button>
-            </>
-          )}
+          ) : null}
           {topicGroups.length > 0 && (
             <button
               onClick={() =>
@@ -318,9 +318,27 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
       </div>
 
       <div className="topics-scroll flex-1 overflow-y-auto py-4">
+        {error && (
+          <div
+            className="topics-error-banner mb-3 flex items-center justify-between gap-3 rounded-md border border-[var(--color-border)] bg-[var(--color-bg-tertiary)] px-3 py-2 text-xs"
+            role="alert"
+            data-topics-error=""
+          >
+            <span className="topics-error min-w-0 break-words">
+              Couldn’t load topics{error ? `: ${error}` : '.'}
+            </span>
+            <button
+              type="button"
+              onClick={loadTopics}
+              className="topics-action topics-action--accent text-xs font-semibold shrink-0"
+            >
+              Retry
+            </button>
+          </div>
+        )}
         {loading && topicGroups.length === 0 ? (
           <div className="text-xs text-[var(--color-text-secondary)] italic">Loading topics…</div>
-        ) : topicGroups.length === 0 ? (
+        ) : error && topicGroups.length === 0 ? null : topicGroups.length === 0 ? (
           <div className="text-xs text-[var(--color-text-secondary)] flex items-center gap-1.5 py-1">
             <Tags className="w-3.5 h-3.5 text-[var(--color-text-secondary)] shrink-0" />
             <span>

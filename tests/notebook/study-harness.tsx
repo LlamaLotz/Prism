@@ -65,7 +65,8 @@ Object.defineProperty(window,'__TAURI_INTERNALS__',{value:{transformCallback:(ca
  if(command==='research_cancel'){if(researchSession)researchSession.status='cancelled';return;}
  if(command==='research_add_sources'){
   const collection=collections.find(c=>c.id===args.collectionId);if(!collection)throw new Error('Notebook not found');
-  collection.sourceIds=[...new Set([...collection.sourceIds,...args.keys])];
+  const norm=(id:string)=>/^(note|web|doc):/.test(id)?id:`note:${id}`;
+  collection.sourceIds=[...new Set([...collection.sourceIds,...args.keys.map(norm)])];
   for(const key of args.keys)if(!sources.some(s=>s.id===key))sources.push({id:key,title:`Researched ${key.replace(/^web:/,'')}`,path:`web:${key.replace(/^web:/,'')}`,hash:`hash-${key}`,text:`Extracted web text for ${key}.`,missing:false,kind:'web',url:`https://example.com/${key.replace(/^web:/,'')}`});
   return structuredClone(collection);
  }
@@ -102,8 +103,8 @@ Object.defineProperty(window,'__TAURI_INTERNALS__',{value:{transformCallback:(ca
   switch(args.action){
    case 'collections':return structuredClone(collections);
    case 'notes':return {items:sources,nextOffset:null};
-   case 'sources':return sources.filter(s=>collections.find(c=>c.id===p.collectionId)?.sourceIds.includes(s.id));
-   case 'saveCollection':{if(collections.some(c=>c.id!==p.id&&c.title.trim().toLowerCase()===p.title.trim().toLowerCase()))throw new Error('A notebook with this name already exists');const c={...p,id:p.id||crypto.randomUUID(),revision:(p.revision??0)+1};collections=collections.filter(row=>row.id!==c.id).concat(c);return c;}
+   case 'sources':return sources.filter(s=>collections.find(c=>c.id===p.collectionId)?.sourceIds.some((id:string)=>(/^(note|web|doc):/.test(id)?id:`note:${id}`)===(/^(note|web|doc):/.test(s.id)?s.id:`note:${s.id}`)));
+   case 'saveCollection':{if(collections.some(c=>c.id!==p.id&&c.title.trim().toLowerCase()===p.title.trim().toLowerCase()))throw new Error('A notebook with this name already exists');const c={...p,sourceIds:Array.from(new Set(((p.sourceIds??[]) as string[]).map((id:string)=>/^(note|web|doc):/.test(id)?id:`note:${id}`))),id:p.id||crypto.randomUUID(),revision:(p.revision??0)+1};collections=collections.filter(row=>row.id!==c.id).concat(c);return c;}
    case 'setCollectionCover':{const c=collections.find(c=>c.id===p.id);Object.assign(c,{cover:p.cover,revision:c.revision+1});return structuredClone(c);}
    case 'deleteCollection':{collections=collections.filter(c=>c.id!==p.id);artifacts=artifacts.filter(a=>a.collectionId!==p.id);for(const c of chats)if(c.collectionId===p.id)c.collectionId=null;return true;}
    case 'artifacts':return structuredClone(artifacts.filter(a=>!p.collectionId||a.collectionId===p.collectionId));
@@ -140,7 +141,7 @@ Object.defineProperty(window,'__TAURI_INTERNALS__',{value:{transformCallback:(ca
  if(command==='agent_list_tools')return [{name:'read_note',description:'Read a note',requiresApproval:false,category:'read'},{name:'edit_note',description:'Prepare an edit',requiresApproval:true,category:'write'},{name:'web_search',description:'Search the web',requiresApproval:false,category:'read'}];
  if(command==='agent_list_pending')return structuredClone(pending);
  if(command==='agent_list_operations')return structuredClone(operations);
- if(command==='agent_call_tool'){const {tool,input,webEnabled}=args.request;if(tool==='web_search'){if(webEnabled===false)return {tool,requiresApproval:false,approvalId:null,preview:null,result:null,error:'WEB_DISABLED: web access is disabled for this turn'};return {tool,requiresApproval:false,approvalId:null,preview:null,result:[{title:'Example result',url:'https://example.com/result',snippet:'A result snippet.'}],error:null};}if(tool==='read_note')return {tool,result:{text:'Retrieved source'},requiresApproval:false};pending=[{id:'p1',tool,input,preview:bigPreview,notePath:'/vault/Test.md'}];return {tool,approvalId:'p1',requiresApproval:true,preview:pending[0].preview};}
+ if(command==='agent_call_tool'){const {tool,input,webEnabled}=args.request;if(tool==='web_search'){if(webEnabled===false)return {tool,requiresApproval:false,approvalId:null,preview:null,result:null,error:'WEB_DISABLED: web access is disabled for this turn'};return {tool,requiresApproval:false,approvalId:null,preview:null,result:[{title:'Example result',url:'https://example.com/result',snippet:'A result snippet.'}],error:null};}if(tool==='read_note')return {tool,result:{text:'Retrieved source'},requiresApproval:false};pending=[{id:'p1',tool,input,preview:bigPreview,notePath:'/vault/Test.md'}];emitEvent('knowledge-event',{kind:'agent',action:'pending'});return {tool,approvalId:'p1',requiresApproval:true,preview:pending[0].preview};}
  if(command==='get_podcast_tts_status'){
   if(query.has('ttsError'))throw new Error('STORAGE_ERROR: Voice profiles could not be read');
   const missing=query.has('ttsMissing');
@@ -173,18 +174,19 @@ Object.defineProperty(window,'__TAURI_INTERNALS__',{value:{transformCallback:(ca
  }
  if(command==='agent_resolve_pending'){
   if(query.has('applyFailure'))throw new Error('PERSISTENCE: The change was written but could not be indexed');
-  if(args.approved&&conflictPending){conflictPending=false;pending=[];throw new Error('CONFLICT: Source changed since review. Generate a fresh preview.');}
+  if(args.approved&&conflictPending){conflictPending=false;pending=[];emitEvent('knowledge-event',{kind:'agent',action:'pending'});throw new Error('CONFLICT: Source changed since review. Generate a fresh preview.');}
   pending=[];
   if(args.approved){operations=[{id:'op1',tool:'edit_note',notePath:'/vault/Test.md',state:'applied',undoAvailable:true,error:null}];localStorage.setItem('fixture-operations',JSON.stringify(operations));}
+  emitEvent('knowledge-event',{kind:'agent',action:'pending'});
   return {approved:args.approved,id:args.id,result:args.approved?{operationId:'op1',undoAvailable:true,notePath:'/vault/Test.md',relativePath:'Test.md',preview:'Updated Test.md',indexed:true}:undefined};
  }
  if(command==='agent_undo_operation'){
   if(query.has('undoconflict'))throw new Error('CONFLICT: Source changed after the operation.');
-  operations=[];localStorage.setItem('fixture-operations','[]');return {relativePath:'Test.md'};
+  operations=[];localStorage.setItem('fixture-operations','[]');emitEvent('knowledge-event',{kind:'agent',action:'operations'});return {relativePath:'Test.md'};
  }
  if(command==='agent_recheck_operation'){
   operations=operations.map((op:any)=>op.id===args.operationId||op.id===args.id?{...op,state:'applied',undoAvailable:true,error:null}:op);
-  localStorage.setItem('fixture-operations',JSON.stringify(operations));return;
+  localStorage.setItem('fixture-operations',JSON.stringify(operations));emitEvent('knowledge-event',{kind:'agent',action:'operations'});return;
  }
  if(command==='model_service_status'){checks++;return {state:checks>1?'ready':'unavailable',command:'ollama serve',message:checks>1?'Ready':'Start your installed service.'};}
  if(command==='execute_model'){if(query.has('service')&&checks<2)throw new Error('SERVICE_UNAVAILABLE: Provider connection failed');if(query.has('timeout'))throw new Error('TIMEOUT: The AI request timed out after 30 seconds');modelRound++;if(query.has('slow'))await new Promise(r=>setTimeout(r,1600));if(query.has('webTool'))return modelRound===1?'```json\n{"tool":"web_search","input":{"query":"rust async runtime"}}\n```':'[Example result](https://example.com/result)';return modelRound===1?'```json\n{"tool":"read_note","input":{"noteId":"s1"}}\n```':'Agent answer using selected sources.';}

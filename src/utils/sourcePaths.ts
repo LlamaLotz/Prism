@@ -18,3 +18,21 @@ export function sameSourcePath(a: string | null | undefined, b: string | null | 
   const left = normalizeSourcePath(a);
   return !!left && left === normalizeSourcePath(b);
 }
+
+/**
+ * Normalizes a note source ID to the persisted `note:<id>` form. The backend
+ * `notes` index returns bare IDs while collections store prefixed source IDs,
+ * so all note-source comparisons and saves route through this single helper.
+ */
+export function normalizeNoteSourceId(id: string | null | undefined): string {
+  const value = String(id ?? '').trim();
+  if (!value) return '';
+  return value.startsWith('note:') ? value : `note:${value}`;
+}
+
+/** Normalizes any source ID (note/web/doc), prefixing bare note IDs only. */
+export function normalizeSourceId(id: string | null | undefined): string {
+  const value = String(id ?? '').trim();
+  if (!value) return '';
+  return /^(note|web|doc):/.test(value) ? value : normalizeNoteSourceId(value);
+}

@@ -156,6 +156,11 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
 }) => {
   const graphRef = useRef<any>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const pausedRef = useRef(false);
+  const graphVisible = useCallback(() => {
+    const el = containerRef.current;
+    return !!el && !document.hidden && el.clientWidth > 0 && el.clientHeight > 0;
+  }, []);
   const [size, setSize] = useState({ width: 800, height: 600 });
   const prefersReducedMotion = usePrefersReducedMotion();
   const reduceMotionRef = useRef(prefersReducedMotion);
@@ -497,8 +502,14 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
 
   const kickVisualLoop = useCallback(() => {
     if (typeof window === 'undefined' || visualRafRef.current !== null) return;
+    if (!graphVisible()) return;
     visualLastRef.current = performance.now();
     const run = () => {
+      if (!graphVisible()) {
+        visualRafRef.current = null;
+        visualLastRef.current = 0;
+        return;
+      }
       const now = performance.now();
       const dt = Math.min(0.05, Math.max(0, (now - visualLastRef.current) / 1000));
       visualLastRef.current = now;
@@ -549,7 +560,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       }
     };
     visualRafRef.current = requestAnimationFrame(run);
-  }, [reduceMotionRef]);
+  }, [reduceMotionRef, graphVisible]);
 
   // ── Scene lighting for glass materials ──────────────────────────────
   // MeshPhysicalMaterial with transmission needs lights + tone mapping to
@@ -898,11 +909,16 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   }, [activeTitle, bioluminescenceActive, configuredNodeColor, configuredExistsColor, labelQuality, themeCacheKey, kickVisualLoop]);
 
   const startTracePulse = () => {
-    if (reduceMotionRef.current) return;
+    if (reduceMotionRef.current || !graphVisible()) return;
     if (tracePulseRef.current !== null) cancelAnimationFrame(tracePulseRef.current);
     const started = performance.now();
     const duration = 620;
     const tick = (now: number) => {
+      if (!graphVisible()) {
+        tracePulseBoostRef.current = 0;
+        tracePulseRef.current = null;
+        return;
+      }
       const progress = Math.min(1, (now - started) / duration);
       tracePulseBoostRef.current = Math.sin(Math.PI * progress) * 0.45;
       applyNodeVisualsRef.current();
@@ -1156,13 +1172,18 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     const started = performance.now();
     const duration = 100;
     const tick = (now: number) => {
+      if (!graphVisible()) {
+        apply(1);
+        focusRafRef.current = null;
+        return;
+      }
       const progress = Math.min(1, (now - started) / duration);
       apply(progress);
       if (progress < 1) focusRafRef.current = requestAnimationFrame(tick);
       else focusRafRef.current = null;
     };
     focusRafRef.current = requestAnimationFrame(tick);
-  }, [focus, bioluminescenceActive]);
+  }, [focus, bioluminescenceActive, graphVisible]);
 
   // Trace glow fades in/out natively on the real nodes; clearing the trace
   // keeps the last trace available while traceFade decays over ~100ms.
@@ -1397,13 +1418,69 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
 
   useEffect(() => {
     const el = containerRef.current; if (!el) return;
+    let disposed = false;
+    let raf = 0;
+
+    // Cap the renderer pixel ratio to 1.5 (ForceGraph3D defaults to 2) to
+    // avoid 4x-9x HiDPI overdraw and thermal load while staying crisp.
+    const capPixelRatio = () => {
+      const renderer = graphRef.current?.renderer?.();
+      if (!renderer?.setPixelRatio) return;
+      try {
+        const ratio = Math.min(window.devicePixelRatio || 1, 1.5);
+        if (renderer.getPixelRatio?.() !== ratio) renderer.setPixelRatio(ratio);
+      } catch { /* renderer unavailable during teardown */ }
+    };
+
+    const applyVisibility = () => {
+      const g = graphRef.current;
+      if (!g) return;
+      const visible = graphVisible();
+      if (!visible) {
+        if (!pausedRef.current) {
+          pausedRef.current = true;
+          if (tooltipTimerRef.current) {
+            clearInterval(tooltipTimerRef.current);
+            tooltipTimerRef.current = null;
+          }
+          try { g.pauseAnimation?.(); } catch { /* already paused */ }
+        }
+      } else if (pausedRef.current) {
+        pausedRef.current = false;
+        try { g.resumeAnimation?.(); } catch { /* retry on next frame */ }
+        applyNodeVisualsRef.current();
+        kickVisualLoop();
+        if (traceGlowRef.current) startTracePulse();
+      }
+    };
+
+    capPixelRatio();
     const observer = new ResizeObserver((entries) => {
       const entry = entries[0]; if (!entry) return;
       const { width, height } = entry.contentRect;
       if (width > 0 && height > 0) setSize({ width, height });
+      capPixelRatio();
+      applyVisibility();
     });
-    observer.observe(el); return () => observer.disconnect();
-  }, []);
+    observer.observe(el);
+    document.addEventListener('visibilitychange', applyVisibility);
+    // Wait one frame so the ForceGraph3D animation loop is initialized before
+    // pausing/resuming it and before capping the renderer pixel ratio.
+    raf = requestAnimationFrame(() => {
+      raf = 0;
+      if (disposed) return;
+      capPixelRatio();
+      applyVisibility();
+    });
+
+    return () => {
+      disposed = true;
+      if (raf) cancelAnimationFrame(raf);
+      observer.disconnect();
+      document.removeEventListener('visibilitychange', applyVisibility);
+      pausedRef.current = false;
+    };
+  }, [graphVisible, kickVisualLoop]);
 
   return (
     <div data-region="graph" className="flex-1 bg-neutral-950/20 border-r border-slate-900/60 flex flex-col h-full relative select-none overflow-hidden">

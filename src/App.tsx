@@ -258,6 +258,8 @@ export default function App() {
   const { alert, confirm, prompt } = useDialog();
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [notes, setNotes] = useState<NoteFile[]>([]);
+  const notesRef = useRef<NoteFile[]>([]);
+  notesRef.current = notes;
   // Every folder under the vault (incl. empty ones), POSIX-style relative
   // paths, from the indexer — drives the sidebar's folder tree.
   const [selectedFolder,setSelectedFolder]=useState('');
@@ -266,6 +268,14 @@ export default function App() {
   const revealFolder=(path:string)=>{setSelectedFolder(path);setSidebarCollapsed(false);setFolderReveal({path,ts:Date.now()});};
   const [folders, setFolders] = useState<string[]>([]);
   const [activeNote, setActiveNote] = useState<NoteFile | null>(null);
+  const activeNoteRef = useRef<NoteFile | null>(null);
+  activeNoteRef.current = activeNote;
+  const [noteLoadingPath, setNoteLoadingPath] = useState<string | null>(null);
+  const [noteLoadError, setNoteLoadError] = useState<string | null>(null);
+  const [noteLoadErrorPath, setNoteLoadErrorPath] = useState<string | null>(null);
+  const [noteLoadNonce, setNoteLoadNonce] = useState(0);
+  const noteLoadRequestRef = useRef(0);
+  const unsavedPathsRef = useRef<Set<string>>(new Set());
   const [isIngesting, setIsIngesting] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [documentReviewRequest, setDocumentReviewRequest] = useState<{id:string;ts:number;vault:string}|null>(null);
@@ -308,20 +318,6 @@ export default function App() {
       });
     }
     sourceChooserActions.current?.toggleNoteSource(notePathOrId, checked);
-  }, []);
-  const handleAddDroppedSources = useCallback((notePathsOrIds: string[]) => {
-    if (notePathsOrIds.length) {
-      const norms = new Set(notePathsOrIds.map(entry => normalizeSourcePath(entry)));
-      setHighlightedSources(previous => {
-        if (!previous) return previous;
-        const next = new Set(previous.paths);
-        let changed = false;
-        for (const entry of norms) if (next.delete(entry)) changed = true;
-        if (!changed) return previous;
-        return next.size ? { ...previous, paths: next } : null;
-      });
-    }
-    sourceChooserActions.current?.addDroppedSources(notePathsOrIds);
   }, []);
   const resolveNoteRecord = useCallback((ref: string) => {
     const clean = String(ref ?? '').trim();
@@ -866,10 +862,6 @@ export default function App() {
   const showTopicsPane =
     layout === 'topics' ||
     (layout === 'split' && (splitPair === 'editor+topics' || splitPair === 'graph+topics'));
-  const openTopicsInSplit = (target: 'editor' | 'graph') => {
-    syncWorkspaceState('split', target === 'editor' ? 'editor+topics' : 'graph+topics');
-    focusPane(target === 'editor' ? 'editor' : 'graph');
-  };
   const handleClosePane = (pane: 'editor' | 'graph' | 'topics') => {
     if (layoutStateRef.current !== 'split') return;
     const currentPair = splitPairRef.current;
@@ -882,7 +874,7 @@ export default function App() {
   };
   const [notebookVisited, setNotebookVisited] = useState(false);
   const [studyUnsavedPaths,setStudyUnsavedPaths]=useState<string[]>([]);
-  useEffect(()=>{const changed=(event:Event)=>{const {path,dirty}=(event as CustomEvent<{path:string;dirty:boolean}>).detail;setStudyUnsavedPaths(paths=>dirty?[...new Set([...paths,path])]:paths.filter(p=>p!==path));};window.addEventListener('study-note-dirty',changed);return()=>window.removeEventListener('study-note-dirty',changed);},[]);
+  useEffect(()=>{const changed=(event:Event)=>{const {path,dirty}=(event as CustomEvent<{path:string;dirty:boolean}>).detail;if(dirty)unsavedPathsRef.current.add(path);else unsavedPathsRef.current.delete(path);setStudyUnsavedPaths(paths=>dirty?[...new Set([...paths,path])]:paths.filter(p=>p!==path));};window.addEventListener('study-note-dirty',changed);return()=>window.removeEventListener('study-note-dirty',changed);},[]);
 
   useEffect(() => { if (layout === 'notebook') setNotebookVisited(true); }, [layout]);
   const [aiExpanded,setAiExpanded]=useState(false);
@@ -925,6 +917,7 @@ export default function App() {
     setNotebookResearchRequest({ key: Date.now(), depth });
     if (layout !== 'notebook') setLayout('notebook');
   }, [layout]);
+  const clearNotebookResearchRequest = useCallback(() => setNotebookResearchRequest(null), []);
 
   const [layoutElement, setLayoutElement] = useState<HTMLDivElement | null>(null);
   const [layoutSize, setLayoutSize] = useState({ width: window.innerWidth, gap: 0 });
@@ -1617,15 +1610,34 @@ export default function App() {
       setFolders(vaultFolders);
       // Sort notes alphabetically by title
       const sorted = [...files].sort((a, b) => a.title.localeCompare(b.title));
+      // Index refreshes return metadata only (no content). Merge against the
+      // previously loaded notes so an unchanged note keeps its already-loaded
+      // content instead of being wiped to `undefined` (which blanked the editor
+      // whenever a background refresh raced with note selection).
+      const previousByPath = new Map(notesRef.current.map(note => [note.path, note]));
+      const currentActive = activeNoteRef.current;
+      const mergeLoadedContent = (file: NoteFile): NoteFile => {
+        if (typeof file.content === 'string') return file;
+        const prev = previousByPath.get(file.path);
+        if (!prev || typeof prev.content !== 'string') return file;
+        if (prev.updatedAt === file.updatedAt) return { ...file, content: prev.content };
+        // External edit: never clobber local unsaved edits in the open note;
+        // otherwise drop stale content so the lazy loader re-reads from disk.
+        if (currentActive?.path === file.path && unsavedPathsRef.current.has(file.path)) {
+          return { ...file, content: prev.content };
+        }
+        return file;
+      };
+      const reconciled = sorted.map(mergeLoadedContent);
       
       // Apply custom order if it exists, otherwise alphabetical
       const savedOrderRaw = localStorage.getItem(`prism_order_${path}`);
-      let finalNotes: NoteFile[] = sorted;
+      let finalNotes: NoteFile[] = reconciled;
       if (savedOrderRaw) {
         try {
           const savedOrder: string[] = JSON.parse(savedOrderRaw);
           const orderedNotes: NoteFile[] = [];
-          const remainingNotes = [...sorted];
+          const remainingNotes = [...reconciled];
           for (const p of savedOrder) {
             const idx = remainingNotes.findIndex(n => n.path === p);
             if (idx !== -1) {
@@ -1635,7 +1647,7 @@ export default function App() {
           }
           finalNotes = [...orderedNotes, ...remainingNotes];
         } catch (e) {
-          finalNotes = sorted;
+          finalNotes = reconciled;
         }
       }
       
@@ -1664,6 +1676,7 @@ export default function App() {
       }
 
       setNotes(finalNotes);
+      notesRef.current = finalNotes;
 
       // First-run semantic backfill runs during the static splash phase (not
       // after): the static logo renders cheaply under CPU load, and doing the
@@ -1713,12 +1726,23 @@ export default function App() {
         }
       }
 
-      // Keep activeNote updated with refreshed files
-      if (activeNote) {
-        const currentActive = sorted.find((n) => n.path === activeNote.path);
-        if (currentActive) {
-          setActiveNote(currentActive);
+      // Keep activeNote updated with refreshed files without ever downgrading
+      // its loaded content to undefined for an unchanged note.
+      if (currentActive) {
+        const refreshed = finalNotes.find((n) => n.path === currentActive.path);
+        if (refreshed) {
+          let nextActive = refreshed;
+          if (
+            typeof refreshed.content !== 'string' &&
+            typeof currentActive.content === 'string' &&
+            (refreshed.updatedAt === currentActive.updatedAt || unsavedPathsRef.current.has(currentActive.path))
+          ) {
+            nextActive = { ...refreshed, content: currentActive.content };
+          }
+          activeNoteRef.current = nextActive;
+          setActiveNote(nextActive);
         } else {
+          activeNoteRef.current = null;
           setActiveNote(null);
         }
       }
@@ -1762,31 +1786,73 @@ export default function App() {
   // so `content` is undefined until loaded — an empty note loads as `""`).
   // Guard on `typeof content === 'string'` (NOT truthiness) so genuinely
   // empty notes don't re-trigger reads forever: `""` is a string, undefined
-  // is not. Deps are `path` + `content`: a refresh that replaces the active
-  // note with a fresh metadata-only object (content: undefined) re-fires the
-  // load, while saves/typing (content: string) are no-ops.
+  // is not. A monotonic request id prevents out-of-order responses from a
+  // previously selected note from overwriting the current one; a transient
+  // failure is retried once after 120 ms before surfacing a Retry banner.
   useEffect(() => {
-    if (!activeNote || typeof activeNote.content === 'string') return;
+    if (!activeNote || typeof activeNote.content === 'string') {
+      setNoteLoadingPath(null);
+      setNoteLoadError(null);
+      setNoteLoadErrorPath(null);
+      return;
+    }
+    const path = activeNote.path;
+    const requestId = ++noteLoadRequestRef.current;
+    setNoteLoadingPath(path);
+    setNoteLoadError(null);
+    setNoteLoadErrorPath(null);
     let cancelled = false;
-    tauriAPI
-      .readFile(activeNote.path)
-      .then((content) => {
-        if (cancelled) return;
-        setActiveNote((prev) =>
-          prev && prev.path === activeNote.path ? { ...prev, content } : prev
-        );
-        setNotes((prev) =>
-          prev.map((n) => (n.path === activeNote.path ? { ...n, content } : n))
-        );
-      })
-      .catch((e) => {
-        console.error('Failed to load note content:', e);
-        appLogger.error(`Failed to load note content: ${activeNote.path}`, e);
+    let retryTimer: number | null = null;
+    const applyContent = (content: string) => {
+      if (cancelled || requestId !== noteLoadRequestRef.current || activeNoteRef.current?.path !== path) return;
+      setActiveNote((prev) => {
+        if (!prev || prev.path !== path) return prev;
+        const next = { ...prev, content };
+        activeNoteRef.current = next;
+        return next;
       });
+      setNotes((prev) => {
+        const next = prev.map((n) => (n.path === path ? { ...n, content } : n));
+        notesRef.current = next;
+        return next;
+      });
+      setNoteLoadingPath((current) => (current === path ? null : current));
+      setNoteLoadError(null);
+      setNoteLoadErrorPath(null);
+    };
+    const attempt = (isRetry: boolean) => {
+      tauriAPI
+        .readFile(path)
+        .then(applyContent)
+        .catch((e) => {
+          if (cancelled || requestId !== noteLoadRequestRef.current) return;
+          if (!isRetry) {
+            retryTimer = window.setTimeout(() => {
+              retryTimer = null;
+              if (!cancelled && requestId === noteLoadRequestRef.current) attempt(true);
+            }, 120);
+            return;
+          }
+          console.error('Failed to load note content:', e);
+          appLogger.error(`Failed to load note content: ${path}`, e);
+          const message = String((e as Error)?.message ?? e).trim() || 'Could not load this note.';
+          setNoteLoadingPath((current) => (current === path ? null : current));
+          setNoteLoadError(message);
+          setNoteLoadErrorPath(path);
+        });
+    };
+    attempt(false);
     return () => {
       cancelled = true;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
     };
-  }, [activeNote?.path, activeNote?.content]);
+  }, [activeNote?.path, activeNote?.content, noteLoadNonce]);
+
+  const retryLoadNote = useCallback(() => {
+    setNoteLoadError(null);
+    setNoteLoadErrorPath(null);
+    setNoteLoadNonce((value) => value + 1);
+  }, []);
 
   // 3. Save Settings Handler — persists to Rust (~/.prism/settings.json) as
   // the source of truth, keeping localStorage as a lightweight cache.
@@ -2549,10 +2615,6 @@ export default function App() {
     }
   };
 
-  const handleAddNoteToNotebook = (note: NoteFile) => {
-    handleAddDroppedSources([note.relativePath || note.path]);
-  };
-
   // 10. Wiki link traversal & automatic connection note creation
   const handleWikiLinkClick = async (targetTitle: string, blockId?: string, line?: number) => {
     // Trim a trailing .md extension so [label](Note.md) resolves like [[Note]]
@@ -2902,7 +2964,6 @@ export default function App() {
             sourceIdByPath={notebookSourceChooser.sourceIdByPath}
             selectedSourcePaths={notebookSourceChooser.selectedSourcePaths}
             onToggleNoteSource={handleToggleNoteSource}
-            onAddDroppedSources={handleAddDroppedSources}
             webSources={notebookSourceChooser.webSources}
             onPreviewNotebookSource={previewNotebookSource}
             onRemoveNotebookSource={removeNotebookSource}
@@ -2955,6 +3016,17 @@ export default function App() {
                 onWikiLinkClick={handleWikiLinkClick}
                 scrollRequest={scrollRequest}
                 semanticRefreshToken={semanticTick}
+                isLoadingContent={Boolean(
+                  activeNote &&
+                    typeof activeNote.content !== 'string' &&
+                    !(noteLoadError && noteLoadErrorPath === activeNote.path),
+                )}
+                loadError={
+                  activeNote && noteLoadError && noteLoadErrorPath === activeNote.path
+                    ? noteLoadError
+                    : null
+                }
+                onRetryLoad={retryLoadNote}
                 onVaultChanged={() => {
                   fetchNotes();
                   loadGraph();
@@ -2977,7 +3049,6 @@ export default function App() {
               onToggleNoteInNotebook={handleToggleNoteInNotebook}
               onCreateNotebookWithNote={handleCreateNotebookWithNote}
               notebookActive={!!notebookSourceChooser.notebookId}
-              onAddNoteToNotebook={(ref) => handleAddDroppedSources([ref])}
               focusTopic={graphTopicFocus}
               modeRequest={graphModeRequest}
               activeNote={graphActiveNote}
@@ -3004,7 +3075,6 @@ export default function App() {
                 onWikiLinkClick={handleWikiLinkClick}
                 onViewInGraph={showTopicInGraph}
                 onSearchTag={searchTopicInSidebar}
-                onOpenInSplit={openTopicsInSplit}
                 onOpenNoteInSplit={handleOpenTitleInSplit}
                 onVaultChanged={() => { void fetchNotes(); void loadGraph(); }}
                 focusTag={topicsFocusTag}
@@ -3022,6 +3092,7 @@ export default function App() {
                   registerSourceChooserActions={registerSourceChooserActions}
                   onRevealSourcesSidebar={revealSourcesSidebar}
                   researchRequest={notebookResearchRequest}
+                  onResearchRequestHandled={clearNotebookResearchRequest}
                   onOpenNote={path => { const found = notes.find(n => n.relativePath === path); if (found) handleSelectNote(found); }} />
               </ErrorBoundary>
             </div>
@@ -3086,7 +3157,7 @@ export default function App() {
       />
 
       {/* Persistent, reopenable ingestion log (minimizable badge + drawer) */}
-      <IngestionLogPanel />
+      <IngestionLogPanel settingsOpen={isSettingsOpen} />
 
       {/* Panel-scoped context menus (declarative items on contextMenuBus). */}
       {moveTarget&&<MoveNoteDialog key={settings.vaultPath} folders={folders} initial={moveTarget.relativePath.split('/').slice(0,-1).join('/')} onClose={()=>setMoveTarget(null)} onMove={folder=>handleMoveNoteToFolder(moveTarget,folder,true)}/>}
