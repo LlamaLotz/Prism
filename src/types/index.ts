@@ -997,14 +997,6 @@ export const tauriAPI = {
       console.error('Failed to append ingestion log file entry:', err);
     }
   },
-  /** Opens (or focuses) the detached native OS ingestion log window. */
-  openIngestionLogWindow: async (): Promise<boolean> => {
-    return await invoke<boolean>('open_ingestion_log_window');
-  },
-  /** Closes the detached native OS ingestion log window if open. */
-  closeIngestionLogWindow: async (): Promise<boolean> => {
-    return await invoke<boolean>('close_ingestion_log_window');
-  },
   // --- Rust runtime config bridge ------------------------------------------
   // Settings are persisted by Rust to ~/.prism/settings.json (single source
   // of truth), with localStorage kept only as a legacy migration source.
