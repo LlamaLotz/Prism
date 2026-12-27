@@ -590,7 +590,7 @@ export interface StudyMissingSourcesEvent {
 
 export type OcrMode = 'off' | 'adaptive' | 'on';
 
-export type VideoVisualAnalysis = 'off' | 'ocr' | 'ocr_and_vision';
+export type VideoVisualAnalysis = 'off' | 'ocr' | 'vision' | 'ocr_and_vision';
 
 export type WebCrawlScope = 'single' | 'sublinks';
 

@@ -12,7 +12,7 @@ import {
 import './runtime.css';
 
 type ModelSettings = NonNullable<AppSettings['models']>;
-const FEATURES = { CHAT: 'Chat', SUMMARIZE: 'Summarize', TAG: 'Tag', CLASSIFY: 'Classify', LINK_SUGGEST: 'Link suggestions', FORMAT: 'AI formatting', AI_SCAN: 'AI scan', RESEARCH: 'Research' };
+const FEATURES = { CHAT: 'Chat', SUMMARIZE: 'Summarize', TAG: 'Tag', CLASSIFY: 'Classify', LINK_SUGGEST: 'Link suggestions', FORMAT: 'AI formatting', AI_SCAN: 'AI scan', RESEARCH: 'Research', VIDEO_VISION: 'Video vision' };
 const DEFAULT_TIMEOUT_SECONDS = 180;
 const clampTimeout = (value: number) => Number.isFinite(value) ? Math.min(3600, Math.max(10, Math.round(value))) : DEFAULT_TIMEOUT_SECONDS;
 

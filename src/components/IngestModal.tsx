@@ -120,6 +120,7 @@ export const IngestModal: React.FC<IngestModalProps> = ({
   const [ytMethod, setYtMethod] = useState<'yt-dlp' | 'whisper'>('yt-dlp');
   const [ocrMode, setOcrMode] = useState<OcrMode>('adaptive');
   const [videoVisualAnalysis, setVideoVisualAnalysis] = useState<VideoVisualAnalysis>('ocr');
+  const [lastVisualMode, setLastVisualMode] = useState<Exclude<VideoVisualAnalysis, 'off'>>('ocr');
   const [webCrawlScope, setWebCrawlScope] = useState<WebCrawlScope>('single');
   const [dragOver, setDragOver] = useState(false);
 
@@ -330,22 +331,36 @@ export const IngestModal: React.FC<IngestModalProps> = ({
     requestClose();
   };
 
+  const selectVisualMode = (mode: Exclude<VideoVisualAnalysis, 'off'>) => {
+    setLastVisualMode(mode);
+    setVideoVisualAnalysis(mode);
+  };
+
   const videoControls = (
     <>
       <ChoiceGroup ariaLabel="Video analysis">
-        <ChoiceButton selected={videoVisualAnalysis !== 'off'} onClick={() => setVideoVisualAnalysis('ocr')}>Video &amp; audio</ChoiceButton>
-        <ChoiceButton selected={videoVisualAnalysis === 'off'} onClick={() => setVideoVisualAnalysis('off')}>Audio only</ChoiceButton>
+        <ChoiceButton
+          selected={videoVisualAnalysis !== 'off'}
+          onClick={() => setVideoVisualAnalysis(videoVisualAnalysis === 'off' ? lastVisualMode : videoVisualAnalysis)}
+        >
+          Video &amp; audio
+        </ChoiceButton>
+        <ChoiceButton selected={videoVisualAnalysis === 'off'} onClick={() => setVideoVisualAnalysis('off')}>
+          Audio only
+        </ChoiceButton>
       </ChoiceGroup>
-      {visionConfigured && (
-        <label className="ingest-vision-option" title="Describe keyframes with the configured vision model">
-          <input
-            type="checkbox"
-            checked={videoVisualAnalysis === 'ocr_and_vision'}
-            disabled={videoVisualAnalysis === 'off'}
-            onChange={(event) => setVideoVisualAnalysis(event.target.checked ? 'ocr_and_vision' : 'ocr')}
-          />
-          AI vision
-        </label>
+      {visionConfigured && videoVisualAnalysis !== 'off' && (
+        <ChoiceGroup ariaLabel="Visual analysis mode">
+          <ChoiceButton selected={videoVisualAnalysis === 'ocr'} onClick={() => selectVisualMode('ocr')}>
+            OCR
+          </ChoiceButton>
+          <ChoiceButton selected={videoVisualAnalysis === 'vision'} onClick={() => selectVisualMode('vision')}>
+            AI vision
+          </ChoiceButton>
+          <ChoiceButton selected={videoVisualAnalysis === 'ocr_and_vision'} onClick={() => selectVisualMode('ocr_and_vision')}>
+            Vision + OCR
+          </ChoiceButton>
+        </ChoiceGroup>
       )}
     </>
   );
@@ -430,7 +445,7 @@ export const IngestModal: React.FC<IngestModalProps> = ({
                 {videoControls}
               </OptionRow>
               <p className="ingest-youtube-hint">
-                YouTube videos are analysed visually: Video &amp; audio extracts frames plus audio, Audio only keeps speech/transcript. AI vision describes keyframes when a vision model is configured.
+                Video &amp; audio analyzes frames alongside speech — via local OCR, contextual AI vision, or Vision + OCR when a vision model is configured. Audio only keeps transcript/speech only.
               </p>
             </>
           )}

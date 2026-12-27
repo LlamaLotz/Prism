@@ -7,7 +7,7 @@ test('URL method stays compatible with native adapter', async ({ page }) => {
   await folderCombo.click();
   await page.getByRole('option', { name: 'Notes/Deep', exact: true }).click();
   await page.getByRole('button', { name: 'Whisper', exact: true }).click();
-  await page.getByLabel('AI vision').check();
+  await page.getByRole('group', { name: 'Visual analysis mode' }).getByRole('button', { name: 'AI vision', exact: true }).click();
   await page.getByRole('button', { name: 'Review import' }).click();
   expect(await page.evaluate(() => (window as any).ingestFixture.calls)).toEqual([
     [
@@ -16,13 +16,39 @@ test('URL method stays compatible with native adapter', async ({ page }) => {
         value: 'https://youtu.be/example',
         method: 'whisper',
         ocrMode: 'adaptive',
-        videoVisualAnalysis: 'ocr_and_vision',
+        videoVisualAnalysis: 'vision',
         webCrawlScope: 'single',
         maxSublinks: 15,
       },
       'Notes/Deep',
     ],
   ]);
+});
+
+test('video visual analysis defaults to OCR and supports Vision + OCR', async ({ page }) => {
+  // Default without clicking the visual analysis mode group: OCR.
+  await page.goto('/tests/ingest/harness.html?vision');
+  await page.getByPlaceholder('https://www.youtube.com/watch?v=...').fill('https://youtu.be/default');
+  const visualMode = page.getByRole('group', { name: 'Visual analysis mode' });
+  await expect(visualMode.getByRole('button')).toHaveText(['OCR', 'AI vision', 'Vision + OCR']);
+  await expect(visualMode.getByRole('button', { name: 'OCR', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  // Controls stay rounded-square, never pill-shaped.
+  expect(
+    await visualMode.getByRole('button', { name: 'AI vision', exact: true }).evaluate(el => parseFloat(getComputedStyle(el).borderTopLeftRadius)),
+  ).toBeLessThanOrEqual(12);
+  await page.getByRole('button', { name: 'Review import' }).click();
+  expect(await page.evaluate(() => (window as any).ingestFixture.calls[0][0])).toMatchObject({
+    videoVisualAnalysis: 'ocr',
+  });
+
+  // Vision + OCR sends 'ocr_and_vision'.
+  await page.goto('/tests/ingest/harness.html?vision');
+  await page.getByPlaceholder('https://www.youtube.com/watch?v=...').fill('https://youtu.be/combined');
+  await page.getByRole('group', { name: 'Visual analysis mode' }).getByRole('button', { name: 'Vision + OCR', exact: true }).click();
+  await page.getByRole('button', { name: 'Review import' }).click();
+  expect(await page.evaluate(() => (window as any).ingestFixture.calls[0][0])).toMatchObject({
+    videoVisualAnalysis: 'ocr_and_vision',
+  });
 });
 
 test('multi-file OCR choice carries every selected file', async ({ page }) => {
