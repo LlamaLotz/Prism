@@ -12,7 +12,7 @@ import {
 } from './icons';
 import type { NoteFile } from '../types';
 import { SourceChooserCheckbox } from './SourceChooserCheckbox';
-import { normalizeSourcePath } from '../utils/sourcePaths';
+import { normalizeNoteSourceId, normalizeSourceId, normalizeSourcePath } from '../utils/sourcePaths';
 import './VaultBranchedTree.css';
 
 /** The folder shape built by Sidebar's `buildFolderTree`. */
@@ -48,19 +48,15 @@ interface TreeHandlers {
     item: { type: 'note' | 'folder'; path: string },
     note?: NoteFile,
   ) => void;
-  /** Notebook source chooser: checkboxes, drag payloads and folder mixed state. */
+  /** Notebook source chooser: checkboxes and folder mixed state. */
   sourceChooserMode?: boolean;
   selectedSourceIds?: ReadonlySet<string>;
   sourceIdByPath?: ReadonlyMap<string, string>;
   selectedSourcePaths?: ReadonlySet<string>;
   onToggleNoteSource?: (notePathOrId: string, checked: boolean) => void;
-  onAddDroppedSources?: (notePathsOrIds: string[]) => void;
   isNoteSourceSelected?: (note: NoteFile) => boolean;
   folderSourceState?: (folder: VaultFolderNode) => { checked: boolean; indeterminate: boolean; disabled: boolean };
   onToggleFolderSources?: (folder: VaultFolderNode, checked: boolean) => void;
-  onNativeSourceDragStart?: (event: React.DragEvent, note: NoteFile) => void;
-  onNativeSourceDragEnd?: () => void;
-  sourceDragPathsFor?: (note: NoteFile) => string[];
   /** Normalized vault-relative paths of notes cited outside the selection. */
   highlightedSourcePaths?: ReadonlySet<string>;
 }
@@ -120,7 +116,15 @@ function NoteRow({
 }) {
   const isDragging = handlers.draggingPath === note.path;
   const sourceMode = handlers.sourceChooserMode === true;
-  const sourceSelected = sourceMode && !!handlers.isNoteSourceSelected?.(note);
+  const normalizedRel = normalizeSourcePath(note.relativePath || note.path);
+  const directSourceId = handlers.sourceIdByPath?.get(normalizedRel);
+  const directSelected = !!directSourceId && (
+    !!handlers.selectedSourceIds?.has(directSourceId) ||
+    !!handlers.selectedSourceIds?.has(normalizeSourceId(directSourceId)) ||
+    !!handlers.selectedSourceIds?.has(normalizeNoteSourceId(note.relativePath || note.path))
+  );
+  const pathSelected = !!normalizedRel && !!handlers.selectedSourcePaths?.has(normalizedRel);
+  const sourceSelected = sourceMode && (!!handlers.isNoteSourceSelected?.(note) || directSelected || pathSelected);
   const sourceNeeded =
     !!handlers.highlightedSourcePaths?.size &&
     handlers.highlightedSourcePaths.has(normalizeSourcePath(note.relativePath || note.path));
@@ -134,10 +138,9 @@ function NoteRow({
       data-branch-root-active={rootActive ? '' : undefined}
       data-source-checked={sourceMode ? (sourceSelected ? 'true' : 'false') : undefined}
       data-source-needed={sourceNeeded ? 'true' : undefined}
-      draggable={sourceMode || undefined}
       aria-current={active ? 'page' : undefined}
       tabIndex={0}
-      title={sourceMode ? 'Check to add to the notebook; drag onto the Sources drop zone' : 'Double-click to open in the full editor; drag to move'}
+      title={sourceMode ? 'Check to add to the notebook' : 'Double-click to open in the full editor; drag to move'}
       onClick={() => {
         if (handlers.suppressClickRef.current) {
           handlers.suppressClickRef.current = false;
@@ -147,8 +150,6 @@ function NoteRow({
       }}
       onDoubleClick={() => handlers.onOpenNote(note)}
       onPointerDown={(event) => handlers.startPointerDrag(event, { type: 'note', path: note.path }, note)}
-      onDragStart={sourceMode ? (event) => handlers.onNativeSourceDragStart?.(event, note) : undefined}
-      onDragEnd={sourceMode ? () => handlers.onNativeSourceDragEnd?.() : undefined}
       onKeyDown={(event) => {
         if (event.target !== event.currentTarget) return;
         if (event.key !== 'Enter' && event.key !== ' ') return;

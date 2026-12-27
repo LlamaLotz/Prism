@@ -25,6 +25,8 @@ interface EditorToolbarProps {
   mode: EditorMode;
   change: (mode: EditorMode) => void;
   saved: boolean;
+  /** Optional status override (e.g. "Loading note…" or "Load failed"). */
+  status?: string;
   title: string;
   tools: EditorToolAction[];
   canUndo: boolean;
@@ -58,6 +60,7 @@ export function EditorToolbar({
   mode,
   change,
   saved,
+  status,
   title,
   tools,
   canUndo,
@@ -312,7 +315,7 @@ export function EditorToolbar({
     <header className="editor-toolbar">
       <div className="editor-title">
         <h2>{title}</h2>
-        <span role="status">{saved ? "Saved" : "Unsaved changes"}</span>
+        <span role="status">{status ?? (saved ? "Saved" : "Unsaved changes")}</span>
       </div>
       <div className="editor-actions">
         {gloss ? (

@@ -39,7 +39,7 @@ const FILTERS: { value: FilterLevel; label: string }[] = [
   { value: 'error', label: 'Error' },
 ];
 
-export const IngestionLogPanel: React.FC = () => {
+export const IngestionLogPanel: React.FC<{ settingsOpen?: boolean }> = ({ settingsOpen = false }) => {
   const { logs, progress, isMinimized, setMinimized, isHidden, setHidden, clearLogs } = useIngestion();
   const [filter, setFilter] = useState<FilterLevel>('all');
   const [copied, setCopied] = useState(false);
@@ -47,18 +47,9 @@ export const IngestionLogPanel: React.FC = () => {
   const stickToBottomRef = useRef(true);
 
   // Settings owns the whole viewport when open (including its Save Changes /
-  // Apply & Close bar). Hide the floating log UI while it is mounted so the
-  // minimized pill can never sit on top of the save bar or AI footer. Also
-  // clear the Toast Center offset so it does not lift for an invisible pill.
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  useEffect(() => {
-    const check = () =>
-      setSettingsOpen(!!document.querySelector('.settings-page-overlay, .settings-savebar'));
-    check();
-    const observer = new MutationObserver(check);
-    observer.observe(document.body, { childList: true, subtree: true });
-    return () => observer.disconnect();
-  }, []);
+  // Apply & Close bar). App passes that state directly so the log UI never
+  // needs a document-wide MutationObserver; the minimized pill can never sit
+  // on top of the save bar or AI footer, and the Toast Center offset clears.
 
   // Expose panel visibility to the Toast Center so the two never overlap.
   useEffect(() => {

@@ -2,9 +2,9 @@ import { openPdf } from '../services/research';
 import { toast } from '../services/toast';
 import { FolderPicker } from './FolderPicker';
 import { AlertTriangle, FileText } from './icons';
-import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
-import { listen } from '@tauri-apps/api/event';
+import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { documents, type ImportOptions, type ImportSummary, type ImportPreview, type PreviewOutput, type DocumentSource } from '../services/documents';
+import { useEventDrivenPolling } from '../utils/useEventDrivenPolling';
 import { knowledge } from '../services/knowledge';
 import {
   GlisseTheme,
@@ -26,13 +26,19 @@ export function DocumentImports({ children, onPublished, onRequestHandled, reque
   const [note, setNote] = useState<string | null>(null);
   const [block, setBlock] = useState<string | null>(null);
   useEffect(() => { if (request) setSelected(request.id); }, [request]);
-  useEffect(() => {
-    let alive = true;
-    const refresh = async () => { try { const rows = await documents.list(); if (alive) setImports(rows); } catch { /* Runtime activity reports connection failures. */ } };
-    const subscription = listen<{ kind?: string; type?: string }>('knowledge-event', () => void refresh());
-    const timer = window.setInterval(refresh, 2000); void refresh();
-    return () => { alive = false; clearInterval(timer); void subscription.then(stop => stop()).catch(() => {}); };
+  const aliveRef = useRef(true);
+  useEffect(() => () => { aliveRef.current = false; }, []);
+  const refreshImports = useCallback(async () => {
+    try {
+      const rows = await documents.list();
+      if (aliveRef.current) setImports(rows);
+    } catch {
+      /* Runtime activity reports connection failures. */
+    }
   }, []);
+  // Event-driven refresh with a 2.5 s fallback only while pending imports
+  // exist (15 s when idle); zero polling while the window is hidden.
+  useEventDrivenPolling({ active: imports.length > 0, refresh: refreshImports });
   const finish = () => { setSelected(null); onRequestHandled?.(); };
   const notifyImported = (operation: { operationId: string; count: number }) => {
     toast.success(`Imported ${operation.count} ${operation.count === 1 ? 'note' : 'notes'}.`, {

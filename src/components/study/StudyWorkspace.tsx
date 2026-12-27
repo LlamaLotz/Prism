@@ -6,7 +6,7 @@ import { study, sharedStudy, useSharedStudy, STUDY_TOOLS, type Artifact, type Ar
 import { useDialog } from '../DialogProvider';
 import { SharedChat, type ChatModelPicker } from './SharedChat';
 import { ArtifactView, STUDY_EXPORT_FORMATS, studyExportLabel } from './ArtifactView';
-import { normalizeSourcePath } from '../../utils/sourcePaths';
+import { normalizeNoteSourceId, normalizeSourceId, normalizeSourcePath } from '../../utils/sourcePaths';
 import './study.css';
 import '../ui/notebook-tokens.css';
 import { NotebookLibrary } from './NotebookLibrary';
@@ -29,12 +29,13 @@ const TIER_FOR_KIND: Record<ToolKind, 'quick'|'standard'|'heavy'> = { flashcards
 const TIER_LABEL: Record<'quick'|'standard'|'heavy', string> = { quick: 'Quick', standard: 'Standard', heavy: 'Heavy' };
 const STUDY_TOOL_ICONS = {table:Table2,quiz:ListChecks,flashcards:Layers,podcast:Headphones,slides:Presentation,mindmap:Network};
 
-export function StudyWorkspace({vaultPath,onImport,onOpenNote,onOpenSettings,unsavedPaths=[],config,modelPicker,onVaultChanged,onConfigChange,onSourceChooserStateChange,registerSourceChooserActions,onRevealSourcesSidebar,researchRequest}:{vaultPath:string;onImport:()=>void;onOpenNote:(path:string)=>void;onOpenSettings:()=>void;unsavedPaths?:string[];config:OmniRouteConfig;modelPicker?:ChatModelPicker;onVaultChanged?:()=>void;onConfigChange?:(patch:Partial<OmniRouteConfig>)=>void|Promise<unknown>;onSourceChooserStateChange?:(state:NotebookSourceChooserState)=>void;registerSourceChooserActions?:(actions:NotebookSourceChooserActions|null)=>void;onRevealSourcesSidebar?:()=>void;researchRequest?:NotebookResearchRequest|null}){
+export function StudyWorkspace({vaultPath,onImport,onOpenNote,onOpenSettings,unsavedPaths=[],config,modelPicker,onVaultChanged,onConfigChange,onSourceChooserStateChange,registerSourceChooserActions,onRevealSourcesSidebar,researchRequest,onResearchRequestHandled}:{vaultPath:string;onImport:()=>void;onOpenNote:(path:string)=>void;onOpenSettings:()=>void;unsavedPaths?:string[];config:OmniRouteConfig;modelPicker?:ChatModelPicker;onVaultChanged?:()=>void;onConfigChange?:(patch:Partial<OmniRouteConfig>)=>void|Promise<unknown>;onSourceChooserStateChange?:(state:NotebookSourceChooserState)=>void;registerSourceChooserActions?:(actions:NotebookSourceChooserActions|null)=>void;onRevealSourcesSidebar?:()=>void;researchRequest?:NotebookResearchRequest|null;onResearchRequestHandled?:()=>void}){
  const [library,setLibrary]=useState(true);const [allMaterials,setAllMaterials]=useState<Artifact[]>([]);
  const dialogs=useDialog();const shared=useSharedStudy(vaultPath);
  const [collections,setCollections]=useState<Collection[]>([]);const [selected,setSelected]=useState('');const [sources,setSources]=useState<StudySource[]>([]);const [notes,setNotes]=useState<StudySource[]>([]);const [pane,setPane]=useState<StudyPane>('chat');
  const [viewers,setViewers]=useState<Record<string,ArtifactDetail>>({});const [artifactByNotebook,setArtifactByNotebook]=useState<Record<string,string>>({});
  const [artifacts,setArtifacts]=useState<Artifact[]>([]);const [detail,setDetail]=useState<ArtifactDetail|null>(null);const [instructions,setInstructions]=useState('');const [busy,setBusy]=useState(false);const [tasks,setTasks]=useState<GenerationTask[]>([]);const cancelled=useRef(new Set<string>());const [sourcePreview,setSourcePreview]=useState<StudySource|null>(null);const [workers,setWorkers]=useState<{active:number|null;max:number}>({active:null,max:4});
+ const [pendingSourcePaths,setPendingSourcePaths]=useState<Map<string,boolean>>(()=>new Map());
  const [pendingArtifact,setPendingArtifact]=useState('');
  const [justCreated,setJustCreated]=useState<string[]>([]);
  const justCreatedTimers=useRef(new Map<string, number>());
@@ -65,21 +66,79 @@ export function StudyWorkspace({vaultPath,onImport,onOpenNote,onOpenSettings,uns
  const active=collections.find(c=>c.id===selected);
  const openResearchRun=(depth:ResearchDepth)=>{setResearchMenu(false);setResearch({key:Date.now(),query:active?.title??'',depth,autoStart:false});};
  // Vault Sidebar Research action: open straight into the active notebook (or
- // attach to the first notebook when arriving from another view).
+ // attach to the first notebook when arriving from another view). Each request
+ // key is consumed exactly once; subsequent library/back-navigation changes
+ // must never re-trigger the handler and snap the user back into the notebook.
  const handledResearchRequest=useRef<number|null>(null);
+ const selectFirstAfterCollectionsLoad=useRef(false);
+ const researchRequestHandledRef=useRef(onResearchRequestHandled);researchRequestHandledRef.current=onResearchRequestHandled;
  useEffect(()=>{
   if(!researchRequest)return;
-  if(library)setLibrary(false);
-  if(!selected&&collections.length)setSelected(collections[0].id);
-  if(handledResearchRequest.current!==researchRequest.key){
-   handledResearchRequest.current=researchRequest.key;
-   const target=collections.find(c=>c.id===selected)??collections[0];
-   setResearch({key:researchRequest.key,query:researchRequest.query??target?.title??'',depth:researchRequest.depth,autoStart:false});
+  if(handledResearchRequest.current===researchRequest.key)return;
+  handledResearchRequest.current=researchRequest.key;
+  setLibrary(false);
+  if(selected){
+   selectFirstAfterCollectionsLoad.current=false;
+  } else if(collections.length){
+   setSelected(collections[0].id);
+   selectFirstAfterCollectionsLoad.current=false;
+  } else {
+   selectFirstAfterCollectionsLoad.current=true;
   }
- },[researchRequest?.key,collections,library,selected]);
+  const target=collections.find(c=>c.id===selected)??collections[0];
+  setResearch({key:researchRequest.key,query:researchRequest.query??target?.title??'',depth:researchRequest.depth,autoStart:false});
+  researchRequestHandledRef.current?.();
+ },[researchRequest?.key,researchRequest?.depth,researchRequest?.query,collections,selected]);
  const announceCollectionsChanged=()=>{try{window.dispatchEvent(new CustomEvent('study-collections-changed',{detail:{vaultPath}}));}catch{/* non-browser environment */}};
  const lastSession=useRef<string|null>(null);useEffect(()=>{const session=shared.active;if(session&&session!==lastSession.current){const linked=shared.details[session]?.collectionId;if(linked){setSelected(linked);setLibrary(false);}lastSession.current=session;}},[shared.active,shared.details]);
- const loadCollections=useCallback(async()=>{const rows=await study.request<Collection[]>(vaultPath,'collections');if(alive.current){setCollections(rows);}},[vaultPath]);
+ // Server-confirmed collections vs optimistic source overrides live in refs so
+ // queued saves always diff against the real revision while the UI updates on
+ // click. `collections` state is the effective (optimistic) view.
+ const serverCollectionsRef=useRef<Collection[]>([]);
+ const optimisticSourceIdsRef=useRef<Map<string,string[]>>(new Map());
+ const resolvedSourcesRef=useRef<Map<string,StudySource>>(new Map());
+ const collectionsRef=useRef<Collection[]>([]);
+ const normalizeCollection=(row:Collection):Collection=>({...row,sourceIds:(row.sourceIds??[]).map(normalizeSourceId).filter(Boolean)});
+ const sameIdList=(a:string[],b:string[])=>{const left=a.map(normalizeSourceId).filter(Boolean);const right=b.map(normalizeSourceId).filter(Boolean);return left.length===right.length&&left.every((id,index)=>id===right[index]);};
+ const syncCollectionsView=()=>{
+  const effective=serverCollectionsRef.current.map(row=>{
+   const override=optimisticSourceIdsRef.current.get(row.id);
+   return override?{...row,sourceIds:override}:row;
+  });
+  collectionsRef.current=effective;
+  if(alive.current)setCollections(effective);
+ };
+ const commitServerCollection=(rowRaw:Collection)=>{
+  const row=normalizeCollection(rowRaw);
+  serverCollectionsRef.current=serverCollectionsRef.current.some(item=>item.id===row.id)?serverCollectionsRef.current.map(item=>item.id===row.id?row:item):[...serverCollectionsRef.current,row];
+  const override=optimisticSourceIdsRef.current.get(row.id);
+  if(override&&sameIdList(override,row.sourceIds))optimisticSourceIdsRef.current.delete(row.id);
+  syncCollectionsView();
+  return row;
+ };
+ const applyOptimisticSourceIds=(collectionId:string,nextIds:string[])=>{
+  const normalized=Array.from(new Set(nextIds.map(normalizeSourceId).filter(Boolean)));
+  const server=serverCollectionsRef.current.find(row=>row.id===collectionId);
+  if(server&&sameIdList(server.sourceIds,normalized))optimisticSourceIdsRef.current.delete(collectionId);
+  else optimisticSourceIdsRef.current.set(collectionId,normalized);
+  syncCollectionsView();
+ };
+ const loadCollections=useCallback(async()=>{
+  const rows=await study.request<Collection[]>(vaultPath,'collections');
+  if(!alive.current)return;
+  serverCollectionsRef.current=(Array.isArray(rows)?rows:[]).map(normalizeCollection);
+  for(const [id,override] of Array.from(optimisticSourceIdsRef.current)){
+   const server=serverCollectionsRef.current.find(row=>row.id===id);
+   if(!server||sameIdList(server.sourceIds,override))optimisticSourceIdsRef.current.delete(id);
+  }
+  syncCollectionsView();
+  if(selectFirstAfterCollectionsLoad.current&&serverCollectionsRef.current.length){
+   selectFirstAfterCollectionsLoad.current=false;
+   const first=serverCollectionsRef.current[0].id;
+   setSelected(current=>current||first);
+  }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+ },[vaultPath]);
  useEffect(()=>{void study.request<Artifact[]>(vaultPath,'artifacts').then(setAllMaterials).catch(()=>{});void loadCollections().catch(e=>notifyError(e));},[loadCollections]);
  // App-level notebook toggles (context-menu Add to Notebook / New notebook)
  // announce their saves so the open notebook refreshes its sources.
@@ -116,72 +175,144 @@ export function StudyWorkspace({vaultPath,onImport,onOpenNote,onOpenSettings,uns
  },[vaultPath]);
  const run=async(fn:()=>Promise<unknown>)=>{setBusy(true);toast.dismissKey('study-error');try{await fn();}catch(e){notifyError(e);}finally{if(alive.current)setBusy(false);}};
  const validateTitle=(title:string,id?:string)=>{if(collections.some(c=>c.id!==id&&c.title.trim().toLowerCase()===title.trim().toLowerCase()))throw new Error('A notebook with this name already exists');};
- const renameNotebook=(notebook:Collection)=>run(async()=>{const title=await dialogs.prompt('Notebook name',{initialValue:notebook.title,title:'Rename notebook',confirmLabel:'Rename'});if(!title?.trim())return;validateTitle(title,notebook.id);const row=await study.request<Collection>(vaultPath,'saveCollection',{...notebook,title:title.trim()});if(alive.current){setCollections(rows=>rows.map(c=>c.id===row.id?row:c));announceCollectionsChanged();}});
- const coverNotebook=async(notebook:Collection,cover:string)=>{const row=await study.request<Collection>(vaultPath,'setCollectionCover',{id:notebook.id,revision:notebook.revision,cover});if(alive.current)setCollections(rows=>rows.map(c=>c.id===row.id?row:c));};
+ const renameNotebook=(notebook:Collection)=>run(async()=>{const title=await dialogs.prompt('Notebook name',{initialValue:notebook.title,title:'Rename notebook',confirmLabel:'Rename'});if(!title?.trim())return;validateTitle(title,notebook.id);const row=await study.request<Collection>(vaultPath,'saveCollection',{...notebook,sourceIds:(notebook.sourceIds??[]).map(normalizeSourceId),title:title.trim()});if(alive.current){commitServerCollection(row);announceCollectionsChanged();}});
+ const coverNotebook=async(notebook:Collection,cover:string)=>{const row=await study.request<Collection>(vaultPath,'setCollectionCover',{id:notebook.id,revision:notebook.revision,cover});if(alive.current)commitServerCollection(row);};
  const deleteNotebook=(notebook:Collection)=>run(async()=>{
   if(tasks.some(t=>t.collectionId===notebook.id&&(t.status==='preparing'||t.status==='generating')))throw new Error('Wait for this notebook’s tools to finish or cancel them before deleting.');
   if(!await dialogs.confirm(`Delete “${notebook.title}” and its study materials? Source notes and chat history will be kept.`,{title:'Delete notebook',confirmLabel:'Delete notebook',danger:true}))return;
   await study.request(vaultPath,'deleteCollection',{id:notebook.id,revision:notebook.revision});if(!alive.current)return;
-  setCollections(rows=>rows.filter(c=>c.id!==notebook.id));setAllMaterials(rows=>rows.filter(a=>a.collectionId!==notebook.id));setViewers(rows=>Object.fromEntries(Object.entries(rows).filter(([,v])=>v.artifact.collectionId!==notebook.id)));setTasks(rows=>rows.filter(t=>t.collectionId!==notebook.id));setArtifactByNotebook(rows=>Object.fromEntries(Object.entries(rows).filter(([id])=>id!==notebook.id)));
+  serverCollectionsRef.current=serverCollectionsRef.current.filter(c=>c.id!==notebook.id);optimisticSourceIdsRef.current.delete(notebook.id);syncCollectionsView();
+  setAllMaterials(rows=>rows.filter(a=>a.collectionId!==notebook.id));setViewers(rows=>Object.fromEntries(Object.entries(rows).filter(([,v])=>v.artifact.collectionId!==notebook.id)));setTasks(rows=>rows.filter(t=>t.collectionId!==notebook.id));setArtifactByNotebook(rows=>Object.fromEntries(Object.entries(rows).filter(([id])=>id!==notebook.id)));
   if(selected===notebook.id){setSelected('');setDetail(null);setSources([]);setArtifacts([]);}setLibrary(true);
   announceCollectionsChanged();
   sharedStudy.detachCollection(vaultPath,notebook.id);
  });
- const saveCollection=async(sourceIds:string[],title=active?.title)=>{if(!active||!title)return;validateTitle(title,active.id);const row=await study.request<Collection>(vaultPath,'saveCollection',{...active,title,sourceIds});if(alive.current){collectionsRef.current=collectionsRef.current.map(c=>c.id===row.id?row:c);setCollections(rows=>rows.map(c=>c.id===row.id?row:c));announceCollectionsChanged();await refreshSelection();}};
+ const saveCollection=async(sourceIds:string[],title=active?.title)=>{if(!active||!title)return;validateTitle(title,active.id);const row=await study.request<Collection>(vaultPath,'saveCollection',{...active,title,sourceIds:sourceIds.map(normalizeSourceId)});if(alive.current){commitServerCollection(row);announceCollectionsChanged();await refreshSelection();}};
  // --- Notebook sidebar source chooser bridge --------------------------------
  // The sidebar speaks vault-relative note paths, while a collection stores
- // resolved source IDs. These helpers map between the two, serialize source
- // saves, and publish the active selection for App -> Sidebar checkboxes.
+ // resolved source IDs. These helpers map between the two (normalizing bare
+ // note IDs to `note:<id>`), serialize source saves with revision-conflict
+ // retry, and publish the active selection for App -> Sidebar checkboxes.
  const sourceSaveQueue=useRef<Promise<unknown>>(Promise.resolve());
- const collectionsRef=useRef(collections);collectionsRef.current=collections;
  const selectedRef=useRef(selected);selectedRef.current=selected;
  const sourcesRef=useRef(sources);sourcesRef.current=sources;
  const notesRef=useRef(notes);notesRef.current=notes;
  const activeRef=useRef(active);activeRef.current=active;
  const refreshSelectionRef=useRef(refreshSelection);refreshSelectionRef.current=refreshSelection;
+ const pendingPathTokensRef=useRef<Map<string,number>>(new Map());
+ const toggleTokenRef=useRef(0);
  const showSourceNotice=(message:string)=>{
   if(!alive.current)return;
   toast.success(message,{key:'study-source-notice',durationMs:4200});
  };
+ const toRelativeVaultPath=(ref:string,vault:string)=>{
+  const raw=String(ref??'').trim().replace(/\\/g,'/');
+  if(!raw)return '';
+  const normalizedVault=String(vault??'').trim().replace(/\\/g,'/').replace(/^\/\/\?[\\/]/,'').replace(/\/+$/,'');
+  let relative=raw;
+  if(normalizedVault){
+   const vaultLower=normalizedVault.toLowerCase();
+   const rawLower=raw.toLowerCase();
+   if(rawLower===vaultLower)relative='';
+   else if(rawLower.startsWith(`${vaultLower}/`))relative=raw.slice(normalizedVault.length+1);
+  }
+  return relative.replace(/^\/+/,'');
+ };
  const findKnownSourceId=(ref:string)=>{
   const clean=ref.trim();if(!clean)return null;
-  const norm=normalizeSourcePath(clean);
-  const all=[...sourcesRef.current,...notesRef.current];
-  const direct=all.find(source=>source.id===clean);if(direct)return direct.id;
-  const byPath=all.find(source=>!isWebSource(source)&&normalizeSourcePath(source.path)===norm);if(byPath)return byPath.id;
-  if(activeRef.current?.sourceIds.includes(clean))return clean;
+  if(/^(web|doc):/.test(clean))return clean;
+  if(clean.startsWith('note:')){
+   const normalized=normalizeSourceId(clean);
+   const all=[...sourcesRef.current,...notesRef.current,...resolvedSourcesRef.current.values()];
+   if(all.some(source=>normalizeNoteSourceId(source.id)===normalized))return normalized;
+   if((activeRef.current?.sourceIds??[]).some(id=>normalizeSourceId(id)===normalized))return normalized;
+   return normalized;
+  }
+  const relative=toRelativeVaultPath(clean,vaultPath)||clean;
+  const relNorm=normalizeSourcePath(relative);
+  const wantedId=normalizeNoteSourceId(clean);
+  const all=[...sourcesRef.current,...notesRef.current,...resolvedSourcesRef.current.values()];
+  const direct=all.find(source=>normalizeNoteSourceId(source.id)===wantedId);
+  if(direct)return normalizeNoteSourceId(direct.id);
+  const byPath=relNorm?all.find(source=>!isWebSource(source)&&normalizeSourcePath(source.path)===relNorm):undefined;
+  if(byPath)return normalizeNoteSourceId(byPath.id);
+  const bySuffix=relNorm?all.find(source=>!isWebSource(source)&&normalizeSourcePath(source.path).endsWith(`/${relNorm}`)):undefined;
+  if(bySuffix)return normalizeNoteSourceId(bySuffix.id);
+  if((activeRef.current?.sourceIds??[]).some(id=>normalizeNoteSourceId(id)===wantedId))return wantedId;
   return null;
+ };
+ const rememberResolvedSource=(source:StudySource)=>{
+  const pathNorm=normalizeSourcePath(source.path);
+  const id=normalizeNoteSourceId(source.id);
+  if(pathNorm)resolvedSourcesRef.current.set(pathNorm,{...source,id});
+  else resolvedSourcesRef.current.set(id,{...source,id});
  };
  const resolveSourceId=async(ref:string):Promise<string|null>=>{
   const clean=ref.trim();if(!clean)return null;
+  if(/^(web|doc):/.test(clean))return clean;
   const known=findKnownSourceId(clean);if(known)return known;
-  if(/^(note|web|doc):/.test(clean))return clean;
-  const norm=normalizeSourcePath(clean);
-  const base=(norm.split('/').pop()??norm).replace(/\.md$/i,'');
-  for(const query of [base,'']){
+  if(clean.startsWith('note:'))return normalizeNoteSourceId(clean);
+  const relative=toRelativeVaultPath(clean,vaultPath)||clean;
+  const relNorm=normalizeSourcePath(relative);
+  const wantedId=normalizeNoteSourceId(clean);
+  const base=(relNorm.split('/').pop()??relNorm).replace(/\.md$/i,'');
+  const requests:Record<string,unknown>[]=[];
+  if(relative)requests.push({path:relative,offset:0});
+  requests.push({query:relNorm,offset:0});
+  if(base&&base!==relNorm)requests.push({query:base,offset:0});
+  requests.push({query:'',offset:0});
+  const matchIn=(items:StudySource[])=>{
+   return items.find(source=>normalizeNoteSourceId(source.id)===wantedId)??items.find(source=>!isWebSource(source)&&normalizeSourcePath(source.path)===relNorm)??items.find(source=>!isWebSource(source)&&normalizeSourcePath(source.path).endsWith(`/${relNorm}`))??items.find(source=>normalizeSourcePath(source.id)===relNorm);
+  };
+  for(const payload of requests){
    try{
-    const page=await study.request<{items:StudySource[]}>(vaultPath,'notes',{query,offset:0});
+    const page=await study.request<{items:StudySource[]}>(vaultPath,'notes',payload);
     const items=page?.items??[];
-    const match=items.find(source=>source.id===clean)??items.find(source=>!isWebSource(source)&&normalizeSourcePath(source.path)===norm);
-    if(match)return match.id;
-   }catch{/* try the broader page */}
+    const match=matchIn(items);
+    if(match){rememberResolvedSource(match);return normalizeNoteSourceId(match.id);}
+   }catch{/* try the next lookup */}
   }
   return null;
  };
- const mutateCollectionSources=async(transform:(ids:string[],collection:Collection)=>{ids:string[];result?:unknown})=>{
-  const task=async()=>{
-   const cid=selectedRef.current;
-   const collection=collectionsRef.current.find(c=>c.id===cid);
-   if(!collection)throw new Error('Open a notebook before changing sources.');
-   const current=[...collection.sourceIds];
-   const {ids,result}=transform(current,collection);
-   const next=Array.from(new Set(ids.filter(Boolean)));
-   if(next.length===current.length&&next.every((id,index)=>id===current[index]))return result;
-   const row=await study.request<Collection>(vaultPath,'saveCollection',{...collection,sourceIds:next});
-   collectionsRef.current=collectionsRef.current.map(c=>c.id===row.id?row:c);
-   if(alive.current){setCollections(collectionsRef.current);announceCollectionsChanged();if(selectedRef.current===row.id)await refreshSelectionRef.current();}
-   return result;
-  };
+ const isRevisionConflict=(error:unknown)=>{
+  const message=String((error as Error)?.message??error);
+  return message.includes('Collection changed')||message.includes('before saving');
+ };
+ const runSourceMutation=async(collectionId:string,transform:(ids:string[],collection:Collection)=>string[])=>{
+  let refreshed=false;
+  for(;;){
+   const server=serverCollectionsRef.current.find(row=>row.id===collectionId);
+   if(!server)throw new Error('Open a notebook before changing sources.');
+   const current=server.sourceIds.map(normalizeSourceId).filter(Boolean);
+   const next=Array.from(new Set(transform(current,server).map(normalizeSourceId).filter(Boolean)));
+   if(sameIdList(current,next)){
+    const override=optimisticSourceIdsRef.current.get(collectionId);
+    if(override&&sameIdList(override,current)){optimisticSourceIdsRef.current.delete(collectionId);syncCollectionsView();}
+    return server;
+   }
+   try{
+    const rowRaw=await study.request<Collection>(vaultPath,'saveCollection',{...server,sourceIds:next});
+    const row=commitServerCollection(rowRaw);
+    if(alive.current){announceCollectionsChanged();if(selectedRef.current===row.id)await refreshSelectionRef.current().catch(()=>{});}
+    return row;
+   }catch(error){
+    if(!refreshed&&isRevisionConflict(error)){
+     refreshed=true;
+     try{
+      const rows=await study.request<Collection[]>(vaultPath,'collections');
+      serverCollectionsRef.current=(Array.isArray(rows)?rows:[]).map(normalizeCollection);
+      syncCollectionsView();
+     }catch{/* surface the original save failure below */}
+     continue;
+    }
+    optimisticSourceIdsRef.current.delete(collectionId);
+    syncCollectionsView();
+    throw error;
+   }
+  }
+ };
+ const queueSourceMutation=(collectionId:string,transform:(ids:string[],collection:Collection)=>string[])=>{
+  const task=()=>runSourceMutation(collectionId,transform);
   const queued=sourceSaveQueue.current.then(task,task);
   sourceSaveQueue.current=queued.then(()=>undefined,()=>undefined);
   return queued;
@@ -189,37 +320,76 @@ export function StudyWorkspace({vaultPath,onImport,onOpenNote,onOpenSettings,uns
  addImportsRef.current=async(found:StudySource[])=>{
   try{
    if(!found.length)return;
-   await mutateCollectionSources(ids=>({ids:[...new Set([...ids,...found.map(n=>n.id)])]}));
+   const cid=selectedRef.current;
+   const collection=collectionsRef.current.find(c=>c.id===cid);
+   if(!collection)throw new Error('Open a notebook before changing sources.');
+   const incoming=found.map(n=>normalizeNoteSourceId(n.id)).filter(Boolean);
+   const current=collection.sourceIds.map(normalizeSourceId);
+   applyOptimisticSourceIds(cid,[...current,...incoming]);
+   await queueSourceMutation(cid,ids=>[...ids,...incoming]);
    toast.success(`Added ${found.length} ${found.length===1?'source':'sources'} to the notebook.`,{key:'study-source-notice',durationMs:4200});
   }catch(e){notifyError(e);}
  };
  const toggleNoteSource=async(notePathOrId:string,checked:boolean)=>{
+  const clean=String(notePathOrId??'').trim();if(!clean)return;
+  const cid=selectedRef.current;
+  if(!collectionsRef.current.some(c=>c.id===cid)){if(checked)notifyError(new Error('Open a notebook before changing sources.'));return;}
+  const isPathRef=!/^(note|web|doc):/.test(clean);
+  const relNorm=isPathRef?normalizeSourcePath(toRelativeVaultPath(clean,vaultPath)||clean):'';
+  const token=++toggleTokenRef.current;
+  if(isPathRef&&relNorm){
+   pendingPathTokensRef.current.set(relNorm,token);
+   setPendingSourcePaths(prev=>{const next=new Map(prev);next.set(relNorm,checked);return next;});
+  }
+  const clearPending=()=>{
+   if(!isPathRef||!relNorm||pendingPathTokensRef.current.get(relNorm)!==token)return;
+   pendingPathTokensRef.current.delete(relNorm);
+   setPendingSourcePaths(prev=>{if(!prev.has(relNorm))return prev;const next=new Map(prev);next.delete(relNorm);return next;});
+  };
   try{
-   const id=await resolveSourceId(notePathOrId);
+   let id=findKnownSourceId(clean);
+   if(!id)id=await resolveSourceId(clean);
+   if(isPathRef&&relNorm&&pendingPathTokensRef.current.get(relNorm)!==token)return;
    if(!id){if(checked)throw new Error(`Could not find “${notePathOrId}” in the vault index.`);return;}
-   await mutateCollectionSources(ids=>({ids:checked?(ids.includes(id)?ids:[...ids,id]):ids.filter(entry=>entry!==id)}));
+   id=normalizeNoteSourceId(id);
+   const latest=collectionsRef.current.find(c=>c.id===cid);
+   if(!latest)throw new Error('Open a notebook before changing sources.');
+   const current=latest.sourceIds.map(normalizeSourceId);
+   const nextIds=checked?(current.includes(id)?current:[...current,id]):current.filter(entry=>entry!==id);
+   applyOptimisticSourceIds(cid,nextIds);
+   await queueSourceMutation(cid,ids=>checked?(ids.includes(id)?ids:[...ids,id]):ids.filter(entry=>entry!==id));
+  }catch(e){notifyError(e);}
+  finally{clearPending();}
+ };
+ const removeSource=async(sourceId:string)=>{
+  try{
+   const id=normalizeSourceId(sourceId);
+   const cid=selectedRef.current;
+   const collection=collectionsRef.current.find(c=>c.id===cid);
+   if(!collection)throw new Error('Open a notebook before changing sources.');
+   applyOptimisticSourceIds(cid,collection.sourceIds.map(normalizeSourceId).filter(entry=>entry!==id));
+   await queueSourceMutation(cid,ids=>ids.filter(entry=>normalizeSourceId(entry)!==id));
+   showSourceNotice('Removed source from this notebook.');
   }catch(e){notifyError(e);}
  };
- const addDroppedSources=async(notePathsOrIds:string[])=>{
+ const previewSourceForChooser=async(sourceId:string):Promise<NotebookWebSourcePreview|null>=>{
+  const fallbackPreview=(row:StudySource):NotebookWebSourcePreview=>({id:row.id,title:row.title,url:row.url??(/^https?:\/\//i.test(row.path)?row.path:undefined),text:row.text??'',missing:row.missing});
+  const normalizedId=normalizeSourceId(sourceId);
   try{
-   const refs=Array.from(new Set(notePathsOrIds.map(entry=>entry.trim()).filter(Boolean)));
-   if(!refs.length)return;
-   const ids:string[]=[];
-   for(const ref of refs){const id=await resolveSourceId(ref);if(id&&!ids.includes(id))ids.push(id);}
-   if(!ids.length)throw new Error('No dropped notes could be matched to the vault index.');
-   let added=0;
-   await mutateCollectionSources(current=>{
-    const next=[...current];
-    for(const id of ids)if(!next.includes(id)){next.push(id);added+=1;}
-    return {ids:next};
-   });
-   if(added>0)showSourceNotice(`Added ${added} source${added===1?'':'s'} to “${activeRef.current?.title??'this notebook'}”.`);
-   else showSourceNotice('Those notes are already sources in this notebook.');
-  }catch(e){notifyError(e);}
+   const source=await study.request<StudySource>(vaultPath,'previewSource',{id:sourceId});
+   const fallback=sourcesRef.current.find(entry=>normalizeSourceId(entry.id)===normalizedId);
+   const row=source??fallback;
+   return row?fallbackPreview(row):null;
+  }catch(e){
+   const fallback=sourcesRef.current.find(entry=>normalizeSourceId(entry.id)===normalizedId);
+   if(fallback)return fallbackPreview(fallback);
+   notifyError(e);
+   return null;
+  }
  };
  const webSources=useMemo(()=>sources.filter(isWebSource).map(source=>({id:source.id,title:source.title,url:source.url??(/^https?:\/\//i.test(source.path)?source.path:undefined)})),[sources]);
  const sourceChooserState=useMemo<NotebookSourceChooserState>(()=>{
-  const selectedIds=new Set(active?.sourceIds??[]);
+  const selectedIds=new Set((active?.sourceIds??[]).map(normalizeSourceId).filter(Boolean));
   const sourceIdByPath=new Map<string,string>();
   const selectedPaths=new Set<string>();
   const registerSource=(source:StudySource)=>{
@@ -227,46 +397,32 @@ export function StudyWorkspace({vaultPath,onImport,onOpenNote,onOpenSettings,uns
    if(!source.path||isWebSource(source))return;
    const norm=normalizeSourcePath(source.path);
    if(!norm)return;
-   sourceIdByPath.set(norm,source.id);
-   if(selectedIds.has(source.id))selectedPaths.add(norm);
+   const id=normalizeNoteSourceId(source.id);
+   sourceIdByPath.set(norm,id);
+   if(selectedIds.has(id))selectedPaths.add(norm);
   };
   for(const source of notes)registerSource(source);
   for(const source of sources)registerSource(source);
-  for(const id of selectedIds){
-   const norm=normalizeSourcePath(id);
-   if(norm&&!id.includes(':'))selectedPaths.add(norm);
+  for(const source of resolvedSourcesRef.current.values())registerSource(source);
+  for(const [path,checked] of pendingSourcePaths){
+   if(checked)selectedPaths.add(path);
+   else selectedPaths.delete(path);
   }
   return {enabled:!!active&&!library,notebookId:active?.id??null,notebookTitle:active?.title??'',selectedSourceIds:selectedIds,sourceIdByPath,selectedSourcePaths:selectedPaths,webSources};
- },[active,library,sources,notes,webSources]);
+ },[active,library,sources,notes,webSources,pendingSourcePaths]);
  const sourceChooserStateRef=useRef(onSourceChooserStateChange);sourceChooserStateRef.current=onSourceChooserStateChange;
  useEffect(()=>{sourceChooserStateRef.current?.(sourceChooserState);},[sourceChooserState]);
  useEffect(()=>{if(sourceChooserState.enabled)toast.dismissKey('study-source-notice');},[sourceChooserState.enabled,sourceChooserState.notebookId]);
  const registerSourceRef=useRef(registerSourceChooserActions);registerSourceRef.current=registerSourceChooserActions;
+ // Stable action surface for App -> Sidebar; callbacks live in refs so they
+ // always see this render's latest vaultPath/selection/collections.
+ const toggleNoteSourceRef=useRef(toggleNoteSource);toggleNoteSourceRef.current=toggleNoteSource;
+ const removeSourceRef=useRef(removeSource);removeSourceRef.current=removeSource;
+ const previewSourceForChooserRef=useRef(previewSourceForChooser);previewSourceForChooserRef.current=previewSourceForChooser;
  const sourceChooserActions=useMemo<NotebookSourceChooserActions>(()=>({
-  toggleNoteSource:(notePathOrId,checked)=>{void toggleNoteSource(notePathOrId,checked);},
-  addDroppedSources:(paths)=>{void addDroppedSources(paths);},
-  removeSource:(sourceId)=>{
-   void (async()=>{
-    try{
-     await mutateCollectionSources(ids=>({ids:ids.filter(id=>id!==sourceId)}));
-     showSourceNotice('Removed source from this notebook.');
-    }catch(e){notifyError(e);}
-   })();
-  },
-  previewSource:async(sourceId):Promise<NotebookWebSourcePreview|null>=>{
-   const fallbackPreview=(row:StudySource):NotebookWebSourcePreview=>({id:row.id,title:row.title,url:row.url??(/^https?:\/\//i.test(row.path)?row.path:undefined),text:row.text??'',missing:row.missing});
-   try{
-    const source=await study.request<StudySource>(vaultPath,'previewSource',{id:sourceId});
-    const fallback=sourcesRef.current.find(entry=>entry.id===sourceId);
-    const row=source??fallback;
-    return row?fallbackPreview(row):null;
-   }catch(e){
-    const fallback=sourcesRef.current.find(entry=>entry.id===sourceId);
-    if(fallback)return fallbackPreview(fallback);
-    notifyError(e);
-    return null;
-   }
-  },
+  toggleNoteSource:(notePathOrId,checked)=>{void toggleNoteSourceRef.current(notePathOrId,checked);},
+  removeSource:(sourceId)=>{void removeSourceRef.current(sourceId);},
+  previewSource:(sourceId)=>previewSourceForChooserRef.current(sourceId),
  }),[]);
  useEffect(()=>{
   const register=registerSourceRef.current;if(!register)return;
@@ -340,7 +496,7 @@ export function StudyWorkspace({vaultPath,onImport,onOpenNote,onOpenSettings,uns
   return()=>{void subscription.then(stop=>stop()).catch(()=>{});};
  },[vaultPath]);
  const cancelTask=async(task:GenerationTask)=>{cancelled.current.add(task.id);setTasks(rows=>rows.map(t=>t.id===task.id?{...t,status:'cancelled'}:t));try{if(task.jobId)await knowledge.cancel(task.jobId);}catch(e){notifyError(e);}};
- const previewSource=async(id:string)=>{const revision=++previewOperation.current;try{const source=await study.request<StudySource>(vaultPath,'previewSource',{id});const fallback=sourcesRef.current.find(entry=>entry.id===id);if(alive.current&&revision===previewOperation.current)setSourcePreview(source??fallback??null);}catch(e){const fallback=sourcesRef.current.find(entry=>entry.id===id);if(fallback){setSourcePreview(fallback);}else notifyError(e);}};
+ const previewSource=async(id:string)=>{const revision=++previewOperation.current;try{const source=await study.request<StudySource>(vaultPath,'previewSource',{id});const fallback=sourcesRef.current.find(entry=>normalizeSourceId(entry.id)===normalizeSourceId(id));if(alive.current&&revision===previewOperation.current)setSourcePreview(source??fallback??null);}catch(e){const fallback=sourcesRef.current.find(entry=>normalizeSourceId(entry.id)===normalizeSourceId(id));if(fallback){setSourcePreview(fallback);}else notifyError(e);}};
  const move=(index:number,delta:number)=>{if(!active)return;const ids=[...active.sourceIds];[ids[index],ids[index+delta]]=[ids[index+delta],ids[index]];void run(()=>saveCollection(ids));};
  // Parallel multi-material generation: concurrent tasks are allowed, so the
  // generate lock never blocks starting another material while one runs.
@@ -350,8 +506,9 @@ export function StudyWorkspace({vaultPath,onImport,onOpenNote,onOpenSettings,uns
   if(action==='create'){
    const title=String(input.title??input.name??'').trim()||`Notebook ${collections.length+1}`;
    validateTitle(title);
-   const row=await study.request<Collection>(vaultPath,'saveCollection',{title,sourceIds:[]});
-   if(alive.current){setCollections(rows=>rows.some(c=>c.id===row.id)?rows:[...rows,row]);setSelected(row.id);setLibrary(false);}
+   const rowRaw=await study.request<Collection>(vaultPath,'saveCollection',{title,sourceIds:[]});
+   const row=alive.current?commitServerCollection(rowRaw):normalizeCollection(rowRaw);
+   if(alive.current){setSelected(row.id);setLibrary(false);}
    announceCollectionsChanged();
    return {collection:row};
   }
@@ -365,19 +522,28 @@ export function StudyWorkspace({vaultPath,onImport,onOpenNote,onOpenSettings,uns
    if(!collection)throw new Error('Open or create a notebook before toggling sources.');
    const sourceRef=String(input.sourceId??input.noteId??input.source??input.path??input.title??'').trim();
    if(!sourceRef)throw new Error('toggle_source requires a sourceId, noteId, path or title.');
+   const wantedPath=normalizeSourcePath(toRelativeVaultPath(sourceRef,vaultPath)||sourceRef);
    const currentSources=await study.request<StudySource[]>(vaultPath,'sources',{collectionId:collection.id}).catch(()=>[]);
-   const findSource=(rows:StudySource[])=>rows.find(s=>s.id===sourceRef||s.path===sourceRef||s.title===sourceRef||s.title.toLowerCase()===sourceRef.toLowerCase());
+   const findSource=(rows:StudySource[])=>rows.find(s=>normalizeSourceId(s.id)===normalizeSourceId(sourceRef)||normalizeSourcePath(s.path)===wantedPath||normalizeSourcePath(s.path)===normalizeSourcePath(sourceRef)||s.title===sourceRef||s.title.toLowerCase()===sourceRef.toLowerCase());
    let found=findSource(currentSources);
    if(!found){
-    const page=await study.request<{items:StudySource[]}>(vaultPath,'notes',{query:sourceRef,offset:0}).catch(()=>({items:[] as StudySource[]}));
+    const page=await study.request<{items:StudySource[]}>(vaultPath,'notes',{path:wantedPath,query:sourceRef,offset:0}).catch(()=>({items:[] as StudySource[]}));
     found=findSource(page.items??[]);
    }
-   const sourceId=found?.id??sourceRef;
-   const exists=collection.sourceIds.includes(sourceId);
-   const nextIds=exists?collection.sourceIds.filter(id=>id!==sourceId):[...collection.sourceIds,sourceId];
-   const row=await study.request<Collection>(vaultPath,'saveCollection',{...collection,sourceIds:nextIds});
-   if(alive.current){setCollections(rows=>rows.map(c=>c.id===row.id?row:c));announceCollectionsChanged();if(selected===row.id)await refreshSelection();}
-   return {collection:row,added:!exists,sourceId};
+   const sourceId=normalizeSourceId(found?.id??sourceRef);
+   const currentIds=collection.sourceIds.map(normalizeSourceId);
+   const exists=currentIds.includes(sourceId);
+   const nextIds=exists?currentIds.filter(id=>id!==sourceId):[...currentIds,sourceId];
+   applyOptimisticSourceIds(collection.id,nextIds);
+   try{
+    const row=await queueSourceMutation(collection.id,ids=>exists?ids.filter(id=>normalizeSourceId(id)!==sourceId):(ids.includes(sourceId)?ids:[...ids,sourceId]));
+    if(alive.current)announceCollectionsChanged();
+    if(selected===row.id)await refreshSelection().catch(()=>{});
+    return {collection:row,added:!exists,sourceId};
+   }catch(e){
+    if(alive.current)announceCollectionsChanged();
+    throw e;
+   }
   }
   if(action==='start_research'){
    const targetId=foundCollectionId(input.collectionId);
@@ -471,7 +637,7 @@ export function StudyWorkspace({vaultPath,onImport,onOpenNote,onOpenSettings,uns
   </div>
   {research&&<div className="study-research-sheet" data-research-sheet="" role="presentation" onMouseDown={e=>{if(e.target===e.currentTarget)setResearch(null);}}>
    <div className="study-research-sheet__panel">
-    <ResearchPanel key={research.key} vaultPath={vaultPath} collectionId={selected||null} collections={collections} initialQuery={research.query} initialDepth={research.depth} includeWebDefault useSourcesDefault autoStart={research.autoStart === true} onClose={()=>setResearch(null)} onAdded={async collection=>{setCollections(rows=>rows.map(c=>c.id===collection.id?collection:c));announceCollectionsChanged();await refreshSelection();}} onVaultChanged={onVaultChanged}/>
+    <ResearchPanel key={research.key} vaultPath={vaultPath} collectionId={selected||null} collections={collections} initialQuery={research.query} initialDepth={research.depth} includeWebDefault useSourcesDefault autoStart={research.autoStart === true} onClose={()=>setResearch(null)} onAdded={async collection=>{commitServerCollection(collection);announceCollectionsChanged();await refreshSelection();}} onVaultChanged={onVaultChanged}/>
    </div>
   </div>}
   {sourcePreview&&<div className="study-source-preview-overlay" role="dialog" aria-modal="true" aria-label="Source preview" onMouseDown={e=>{if(e.target===e.currentTarget)setSourcePreview(null);}}>

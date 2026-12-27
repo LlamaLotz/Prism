@@ -650,7 +650,6 @@ export interface NotebookSourceChooserState {
 
 export interface NotebookSourceChooserActions {
   toggleNoteSource: (notePathOrId: string, checked: boolean) => void;
-  addDroppedSources: (notePathsOrIds: string[]) => void;
   removeSource: (sourceId: string) => void;
   previewSource: (sourceId: string) => Promise<NotebookWebSourcePreview | null>;
 }

@@ -84,6 +84,10 @@ export const IngestionProvider: React.FC<{ children: ReactNode }> = ({ children 
   // Set when the user explicitly closes the panel during a run so streaming
   // log lines do not immediately pop it back open.
   const dismissedRef = useRef(false);
+  // True only while a run is actually in flight. Buffered stdout lines can
+  // arrive after handleRunIngest marks the run 'completed' / 'error'; they may
+  // still be appended to the log, but must never flip the status back.
+  const activeRunRef = useRef(false);
 
   const addLog = useCallback((entry: Omit<LogEntry, 'id' | 'timestamp'>) => {
     const full: LogEntry = {
@@ -114,6 +118,7 @@ export const IngestionProvider: React.FC<{ children: ReactNode }> = ({ children 
 
   const clearLogs = useCallback(() => {
     dismissedRef.current = false;
+    activeRunRef.current = false;
     progressRef.current = { current: 0, total: 0, currentFileName: '', status: 'idle' };
     setLogs([]);
     setProgress(progressRef.current);
@@ -122,6 +127,11 @@ export const IngestionProvider: React.FC<{ children: ReactNode }> = ({ children 
   const updateProgress = useCallback((patch: Partial<IngestionProgress>) => {
     const previous = progressRef.current;
     const next = { ...previous, ...patch };
+    if (patch.status === 'ingesting') {
+      activeRunRef.current = true;
+    } else if (patch.status === 'completed' || patch.status === 'error' || patch.status === 'idle') {
+      activeRunRef.current = false;
+    }
     progressRef.current = next;
     if (previous.status !== 'ingesting' && next.status === 'ingesting') {
       dismissedRef.current = false;
@@ -141,18 +151,32 @@ export const IngestionProvider: React.FC<{ children: ReactNode }> = ({ children 
       const line = rawLine.trim();
       if (!line) return;
 
-      const next: IngestionProgress = { ...progressRef.current, status: 'ingesting' };
-      const ratio = line.match(PROGRESS_RE);
-      if (ratio) {
-        next.current = parseInt(ratio[1], 10);
-        next.total = parseInt(ratio[2], 10);
+      const current = progressRef.current;
+      const canAdvanceProgress =
+        activeRunRef.current && current.status !== 'completed' && current.status !== 'error';
+      if (canAdvanceProgress) {
+        const next: IngestionProgress = { ...current, status: 'ingesting' };
+        const ratio = line.match(PROGRESS_RE);
+        if (ratio) {
+          next.current = parseInt(ratio[1], 10);
+          next.total = parseInt(ratio[2], 10);
+        }
+        const fileMatch = line.match(FILE_EXT_RE);
+        if (fileMatch && fileMatch[1].length < 120) {
+          next.currentFileName = fileMatch[1];
+        }
+        if (line.includes('ALL ') && line.includes('COMPLETED SUCCESSFULLY!')) {
+          // Mark the bar complete while still waiting for the IPC response to
+          // finalize the persisted run status.
+          if (next.total > 0) next.current = next.total;
+          else {
+            next.current = 1;
+            next.total = 1;
+          }
+        }
+        progressRef.current = next;
+        setProgress(next);
       }
-      const fileMatch = line.match(FILE_EXT_RE);
-      if (fileMatch && fileMatch[1].length < 120) {
-        next.currentFileName = fileMatch[1];
-      }
-      progressRef.current = next;
-      setProgress(next);
 
       addLog({ level: detectLevel(line), message: line });
     },

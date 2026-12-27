@@ -1,6 +1,7 @@
 import { rebindAgentApproval, resolveAgentApproval } from '../../services/agentApprovals';
 import './study.css';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEventDrivenPolling } from '../../utils/useEventDrivenPolling';
 import { ChevronDown, ChevronUp, History } from '../icons';
 import { knowledge, type AgentPending, type AgentOperation } from '../../services/knowledge';
 import { traceRuntime } from '../../services/traceRuntime';
@@ -54,8 +55,13 @@ export function AgentReview({onMessage,onVaultChanged}:{onMessage:(text:string)=
   glowTimer.current=window.setTimeout(()=>{setGlowing(false);glowTimer.current=null;},1800);
  },[pending,actionable,open]);
  useEffect(()=>()=>{if(glowTimer.current!==null)window.clearTimeout(glowTimer.current);},[]);
- const refresh=async()=>{const [p,o]=await Promise.all([knowledge.agentPending(),knowledge.agentOperations()]);setPending(p);setOperations(o);};
- useEffect(()=>{let alive=true;const poll=async()=>{try{const [p,o]=await Promise.all([knowledge.agentPending(),knowledge.agentOperations()]);if(alive){setPending(p);setOperations(o);}}catch(e){if(alive)setError(String(e));}};void poll();const timer=setInterval(()=>void poll(),1500);return()=>{alive=false;clearInterval(timer);};},[]);
+ const aliveRef=useRef(true);
+ useEffect(()=>()=>{aliveRef.current=false;},[]);
+ const refresh=useCallback(async()=>{const [p,o]=await Promise.all([knowledge.agentPending(),knowledge.agentOperations()]);if(aliveRef.current){setPending(p);setOperations(o);}},[]);
+ const poll=useCallback(async()=>{try{await refresh();}catch(e){if(aliveRef.current)setError(String(e));}},[refresh]);
+ // Event-driven refresh with a 2.5 s fallback while approvals are pending
+ // (15 s idle); suspended entirely while the window is hidden.
+ useEventDrivenPolling({active:pending.length>0,refresh:poll});
  const run=async(fn:()=>Promise<void>)=>{setBusy(true);setError('');try{await fn();await refresh();}catch(e){setError(String(e));}finally{setBusy(false);}};
  const approve=async(p:AgentPending)=>{setBusy(true);setError('');try{
   try{await resolveAgentApproval(p.id,true);}

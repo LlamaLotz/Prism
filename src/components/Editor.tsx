@@ -461,6 +461,11 @@ interface EditorProps {
   onVaultChanged?: () => void;
   onEditorModeChange?: (mode: EditorMode) => void;
   paneControls?: WorkspacePaneControls;
+  /** True while the active note's content is being read from disk. */
+  isLoadingContent?: boolean;
+  /** Human-readable read failure for the active note (shows a Retry bar). */
+  loadError?: string | null;
+  onRetryLoad?: () => void;
 }
 
 /** The TS formatter is a fallback only; skip it on enormous notes so the UI
@@ -514,6 +519,9 @@ export const Editor: React.FC<EditorProps> = ({
   onVaultChanged,
   onEditorModeChange,
   paneControls,
+  isLoadingContent = false,
+  loadError = null,
+  onRetryLoad,
 }) => {
   const { confirm } = useDialog();
   const documentImports = useDocumentImports();
@@ -706,6 +714,8 @@ export const Editor: React.FC<EditorProps> = ({
     () => new Blob([note?.content ?? '']).size > LARGE_NOTE_BYTES,
     [note?.content]
   );
+  const contentLoading = !!note && (isLoadingContent || (typeof note.content !== 'string' && !loadError));
+  const editorStatus = contentLoading ? 'Loading note…' : loadError ? 'Load failed' : undefined;
   // Hidden local keywords (`---kw---`) declared in the note body, surfaced
   // only in the LinkHub. Oversized notes skip the per-keystroke token scan.
   const localKeywords = useMemo(
@@ -2744,15 +2754,20 @@ export const Editor: React.FC<EditorProps> = ({
         const el = previewRef.current;
         if (el) el.scrollTop = 0;
       }
+      // Content is still loading from disk (or failed to load): never
+      // overwrite the editor with an empty string or mark it saved. The CM
+      // view is recreated per path with whatever content is available; the
+      // toolbar status shows "Loading note…" until the text arrives.
+      if (typeof note.content !== 'string') return;
       // For oversized notes, skip the CodeMirror dispatch entirely: the CM
       // effect below re-creates the editor (plain-text, deps isLargeNote) with
       // the loaded content as its initial doc, so a 4MB full-doc replace into
       // a markdown editor (Lezer re-parse) never happens.
-      if (new Blob([note.content ?? '']).size > LARGE_NOTE_BYTES) {
-        contentRef.current = note.content ?? '';
-        setContent(note.content ?? '');
+      if (new Blob([note.content]).size > LARGE_NOTE_BYTES) {
+        contentRef.current = note.content;
+        setContent(note.content);
       } else {
-        updateContent(note.content ?? '');
+        updateContent(note.content);
       }
       setIsSaved(true);
       if (note?.path) publishStudyDirty(note.path, false);
@@ -2878,6 +2893,9 @@ const sidecarPath = (notePath: string): string => {
       ...(isLargeNote ? [] : [EditorView.lineWrapping]),
       EditorView.updateListener.of((u: ViewUpdate) => {
         if (!u.docChanged) return;
+        // Never auto-save edits made against an unloaded placeholder doc;
+        // the real content will replace it as soon as the read completes.
+        if (noteRef.current && typeof noteRef.current.content !== 'string') return;
         // Undo/redo depth changed (typing, undo, redo, programmatic edits) —
         // refresh the toolbar buttons.
         setHistTick((t) => t + 1);
@@ -3880,6 +3898,7 @@ const sidecarPath = (notePath: string): string => {
         mode={mode}
         change={changeMode}
         saved={isSaved}
+        status={editorStatus}
         title={note.title}
         tools={editorTools}
         canUndo={canUndo}
@@ -3892,6 +3911,24 @@ const sidecarPath = (notePath: string): string => {
         onClose={paneControls?.close}
         toolsRef={toolsRef}
       />
+      {loadError && (
+        <div
+          className="editor-load-error mx-3 mt-2 flex items-center justify-between gap-3 rounded-md border border-[var(--color-border)] bg-[var(--color-bg-tertiary)] px-3 py-1.5 text-xs text-[var(--color-text-primary)]"
+          role="alert"
+          data-note-load-error=""
+        >
+          <span className="min-w-0 truncate" title={loadError}>
+            Couldn’t load this note: {loadError}
+          </span>
+          <button
+            type="button"
+            className="editor-btn shrink-0"
+            onClick={() => onRetryLoad?.()}
+          >
+            Retry
+          </button>
+        </div>
+      )}
       <AIEnhancements
         key={`ai-tools:${note.path}`}
         path={note.path}

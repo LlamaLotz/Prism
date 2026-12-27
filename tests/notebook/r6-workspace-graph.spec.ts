@@ -247,7 +247,14 @@ test.describe('R6 workspace, split view, graph & log window', () => {
     await expect(panel.getByText('No matching log entries.')).toBeVisible();
 
     // Two native extractor events arrive once each, with no duplicate entries.
+    // Progress lines only advance while an ingestion run is active.
     await page.evaluate(() => {
+      (window as any).fixtureIngestion.updateProgress({
+        status: 'ingesting',
+        current: 0,
+        total: 0,
+        currentFileName: '',
+      });
       (window as any).fixtureEmit('ingestion-progress', '1/3 Testing.md');
       (window as any).fixtureEmit('ingestion-error', 'warn: fixture extractor warning');
     });

@@ -1,6 +1,6 @@
-import { createContext, useContext, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
-import { listen } from '@tauri-apps/api/event';
+import { createContext, useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { Activity, X } from './icons';
+import { useEventDrivenPolling } from '../utils/useEventDrivenPolling';
 import {
   getInlineApprovalVersion,
   isInlineApproval,
@@ -45,17 +45,28 @@ export function RuntimeActivity({ children }: { children?: ReactNode }) {
   const visibleApprovals = approvals.filter((entry) => !isInlineApproval(entry.id));
   const approval = visibleApprovals[0];
   const active = jobs.filter(j => ['queued', 'running', 'waiting_for_approval'].includes(j.state));
-  useEffect(() => {
-    let alive = true;
-    const refresh = async () => {
-      try { const [a, j] = await Promise.all([knowledge.approvals(), knowledge.jobs()]); if (alive) { setApprovals(a); setJobs(j); toast.dismissKey('jobs-error'); } }
-      catch { if (alive) toast.error('Unable to refresh activity. Retrying…', { key: 'jobs-error', title: 'Background jobs' }); }
-    };
-    const subscription = listen('knowledge-event', refresh);
-    const timer = window.setInterval(refresh, 2000);
-    void refresh();
-    return () => { alive = false; clearInterval(timer); void subscription.then(stop => stop()).catch(() => {}); };
+  const aliveRef = useRef(true);
+  useEffect(() => () => { aliveRef.current = false; }, []);
+  const refreshActivity = useCallback(async () => {
+    try {
+      const [a, j] = await Promise.all([knowledge.approvals(), knowledge.jobs()]);
+      if (aliveRef.current) {
+        setApprovals(a);
+        setJobs(j);
+        toast.dismissKey('jobs-error');
+      }
+    } catch {
+      if (aliveRef.current) {
+        toast.error('Unable to refresh activity. Retrying…', { key: 'jobs-error', title: 'Background jobs' });
+      }
+    }
   }, []);
+  // Event-driven refresh with a 2.5 s fallback while jobs/approvals are active
+  // (15 s idle); suspended entirely while the window is hidden.
+  useEventDrivenPolling({
+    active: active.length > 0 || approvals.length > 0,
+    refresh: refreshActivity,
+  });
   const close = () => { setOpen(false); trigger.current?.focus(); };
   useEffect(() => {
     if (!open) return;

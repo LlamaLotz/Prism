@@ -371,20 +371,6 @@ html .sidebar-notebook-sources:focus-visible {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-html .sidebar .study-source-dropzone--compact {
-  margin: 0;
-  padding: 6px 8px;
-  gap: 8px;
-  min-height: 32px;
-}
-html .sidebar .study-source-dropzone--compact .study-source-dropzone__icon {
-  width: 24px;
-  height: 24px;
-}
-html .sidebar .study-source-dropzone--compact .study-source-dropzone__copy strong {
-  font-size: 11.5px;
-}
-
 /* --- Web Sources section (Discover / Deep Research) ---------------------- */
 html .sidebar-web-sources {
   flex: none;

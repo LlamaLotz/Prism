@@ -465,7 +465,15 @@ const editorPane = '[data-workspace-pane="editor"]';
 const graphPane = '[data-workspace-pane="graph"]';
 const topicsPane = '[data-workspace-pane="topics"]';
 
-test('Split View supports Notes + Topics and Graph + Topics, and Topics splits from header and context menu', async ({ page }) => {
+const selectViewFromMenu = async (page: Page, label: 'Graph' | 'Topics' | 'Notebook') => {
+  await page.getByRole('button', { name: /^More/ }).click();
+  const menu = page.getByRole('menu', { name: 'More' });
+  await expect(menu).toBeVisible();
+  await menu.getByRole('menuitemradio', { name: label, exact: true }).click();
+  await expect(menu).toHaveCount(0);
+};
+
+test('Split View supports Notes + Topics and Graph + Topics via top navigation, with no split buttons in Topics', async ({ page }) => {
   test.setTimeout(150000);
   const errors = collectErrors(page);
   await page.setViewportSize({ width: 1440, height: 960 });
@@ -475,24 +483,30 @@ test('Split View supports Notes + Topics and Graph + Topics, and Topics splits f
   await expect(topics).toBeVisible({ timeout: 45000 });
   await expect(page.locator('.note-graph-workspace[data-split="true"]')).toHaveCount(0);
 
-  // Header exposes compact split buttons; right-click header exposes split items.
-  await expect(topics.getByRole('button', { name: 'Split with Notes', exact: true })).toBeVisible();
-  await expect(topics.getByRole('button', { name: 'Split with Graph', exact: true })).toBeVisible();
+  // Topics never exposes Split with Notes / Split with Graph — not in the
+  // header and not in the right-click context menu.
+  await expect(topics.getByRole('button', { name: 'Split with Notes', exact: true })).toHaveCount(0);
+  await expect(topics.getByRole('button', { name: 'Split with Graph', exact: true })).toHaveCount(0);
+  await expect(topics.locator('.topics-header').getByText(/Split with (Notes|Graph)/)).toHaveCount(0);
   await topics.locator('.topics-header').click({ button: 'right' });
-  const topicsMenu = page.getByRole('menu', { name: 'Topics actions' });
-  await expect(topicsMenu).toBeVisible();
-  await expect(topicsMenu.getByRole('menuitem', { name: 'Split with Notes', exact: true })).toBeVisible();
-  await expect(topicsMenu.getByRole('menuitem', { name: 'Split with Graph', exact: true })).toBeVisible();
-  await page.keyboard.press('Escape');
-  await expect(page.getByRole('menu')).toHaveCount(0);
+  await expect(page.getByRole('menu', { name: 'Topics actions' })).toHaveCount(0);
+  await expect(page.getByRole('menuitem', { name: 'Split with Notes', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('menuitem', { name: 'Split with Graph', exact: true })).toHaveCount(0);
 
-  // Notes + Topics split.
-  await topics.getByRole('button', { name: 'Split with Notes', exact: true }).click();
+  // Symmetric splitting via the top navigation bar: Topics -> Notes creates
+  // the Notes + Topics split.
+  await page.getByRole('button', { name: 'Notes', exact: true }).click();
   await expect(page.locator('.note-graph-workspace[data-split="true"]')).toBeVisible();
   await expect(page.locator(editorPane)).toBeVisible();
   await expect(page.locator(topicsPane)).toBeVisible();
   await expect(page.locator(graphPane)).toBeHidden();
   await expect(page.getByRole('separator', { name: 'Resize note and topics' })).toBeVisible();
+  // A split Topics header keeps its arrangement toggle and close button.
+  await expect(topics.getByRole('button', { name: 'Close topics pane', exact: true })).toBeVisible();
+  await expect(
+    topics.getByRole('button', { name: /Arrange Topics side by side|Stack Topics vertically/ }),
+  ).toBeVisible();
+  await expect(topics.getByRole('button', { name: 'Split with Notes', exact: true })).toHaveCount(0);
 
   // Clicking a note inside Topics opens it in the adjacent Note pane without
   // leaving the split.
@@ -513,8 +527,8 @@ test('Split View supports Notes + Topics and Graph + Topics, and Topics splits f
   await expect(page.locator(topicsPane)).toBeVisible();
   await expect(page.locator('.note-graph-workspace[data-split="true"]')).toHaveCount(0);
 
-  // Graph + Topics split from the Topics header.
-  await topics.getByRole('button', { name: 'Split with Graph', exact: true }).click();
+  // Symmetric Graph + Topics split via top navigation (Topics -> Graph).
+  await selectViewFromMenu(page, 'Graph');
   await expect(page.locator('.note-graph-workspace[data-split="true"]')).toBeVisible();
   await expect(page.locator(graphPane)).toBeVisible();
   await expect(page.locator(topicsPane)).toBeVisible();
@@ -531,14 +545,16 @@ test('Split View supports Notes + Topics and Graph + Topics, and Topics splits f
   await expect(page.locator(graphPane)).toBeHidden();
   await expect(page.locator(topicsPane)).toBeVisible();
 
-  // Re-enter Graph + Topics; right-click Topics pane -> Close Topics Pane.
-  await topics.getByRole('button', { name: 'Split with Graph', exact: true }).click();
+  // Re-enter Graph + Topics via top navigation; right-click Topics pane:
+  // only Close Topics Pane appears, never Split with Notes/Graph.
+  await selectViewFromMenu(page, 'Graph');
   await expect(page.locator('.note-graph-workspace[data-split="true"]')).toBeVisible();
   await topics.locator('.topics-header').click({ button: 'right' });
   const splitTopicsMenu = page.getByRole('menu', { name: 'Topics actions' });
   await expect(splitTopicsMenu).toBeVisible();
-  await expect(splitTopicsMenu.getByRole('menuitem', { name: 'Split with Notes', exact: true })).toBeVisible();
   await expect(splitTopicsMenu.getByRole('menuitem', { name: 'Close Topics Pane', exact: true })).toBeVisible();
+  await expect(splitTopicsMenu.getByRole('menuitem', { name: 'Split with Notes', exact: true })).toHaveCount(0);
+  await expect(splitTopicsMenu.getByRole('menuitem', { name: 'Split with Graph', exact: true })).toHaveCount(0);
   await splitTopicsMenu.getByRole('menuitem', { name: 'Close Topics Pane', exact: true }).click();
   await expect(page.locator(topicsPane)).toBeHidden();
   await expect(page.locator(graphPane)).toBeVisible();
