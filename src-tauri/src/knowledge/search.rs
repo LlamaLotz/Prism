@@ -1311,6 +1311,43 @@ mod tests {
         assert_eq!(fts_query("!!! ^"), "");
     }
     #[test]
+    fn large_graph_is_capped_with_truncation_metadata() {
+        let c = Connection::open_in_memory().unwrap();
+        super::super::schema::migrate(&c).unwrap();
+        c.execute(
+            "INSERT INTO knowledge_vaults(id,root) VALUES ('v','/vault')",
+            [],
+        )
+        .unwrap();
+        let total = FULL_GRAPH_MAX_NODES + 5;
+        let mut notes = String::new();
+        for i in 0..total {
+            notes.push_str(&format!(
+                "INSERT INTO knowledge_notes(id,vault_id,path,title,hash,mtime_ns) VALUES ('n{i}','v','/vault/Note{i}.md','Note {i}','h',{i});"
+            ));
+        }
+        c.execute_batch(&notes).unwrap();
+        // Explicit links from the first 10 notes to each other.
+        c.execute_batch(
+            "INSERT INTO knowledge_edges(source,source_block,target_ref,start_line) VALUES ('n0','b0','Note 1',1);
+             INSERT INTO knowledge_edges(source,source_block,target_ref,start_line) VALUES ('n0','b0','Note 2',2);
+             INSERT INTO knowledge_edges(source,source_block,target_ref,start_line) VALUES ('n1','b1','Note 2',1);
+             INSERT INTO knowledge_edges(source,source_block,target_ref,start_line) VALUES ('n2','b2','Note 0',1);",
+        )
+        .unwrap();
+        let payload = graph(&c, "v").unwrap();
+        assert!(payload.truncated);
+        assert_eq!(payload.total_nodes, total);
+        assert!(payload.nodes.len() <= CAPPED_GRAPH_MAX_NODES);
+        assert!(payload.nodes.len() >= 10);
+        assert_eq!(payload.total_links, 4);
+        assert!(!payload.links.is_empty());
+        // The most-connected notes are present in the overview.
+        assert!(payload.nodes.iter().any(|n| n.title == "Note 0"));
+        assert!(payload.nodes.iter().any(|n| n.title == "Note 2"));
+    }
+
+    #[test]
     fn fusion_rewards_agreement() {
         fn hit(id: &str) -> SearchHit {
             SearchHit {
@@ -1331,68 +1368,293 @@ mod tests {
     }
 }
 
+/// Notes above this count switch from the full graph snapshot to a bounded,
+/// truncated overview so the graph payload stays within renderer capacity.
+const FULL_GRAPH_MAX_NODES: usize = 3_000;
+const CAPPED_GRAPH_MAX_NODES: usize = 2_000;
+const CAPPED_GRAPH_MAX_LINKS: usize = 20_000;
+
 /// Compatibility projection consumed by both existing graph renderers.
+/// Small vaults receive the complete content-free graph; large vaults receive
+/// a bounded overview of the most-connected (then most-recent) notes with
+/// `truncated = true` and the vault totals.
 pub fn graph(c: &Connection, vault: &str) -> Result<crate::db::GraphPayload, String> {
-    let mut stmt = c
-        .prepare(
-            "SELECT id,title,path FROM knowledge_notes WHERE vault_id=?1 AND deleted=0 ORDER BY id",
+    let total_nodes: i64 = c
+        .query_row(
+            "SELECT count(*) FROM knowledge_notes WHERE vault_id=?1 AND deleted=0",
+            [vault],
+            |r| r.get(0),
         )
         .map_err(|e| e.to_string())?;
-    let entries: Vec<(String, String, String)> = stmt
-        .query_map([vault], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .map_err(|e| e.to_string())?
-        .collect::<Result<_, _>>()
-        .map_err(|e| e.to_string())?;
-    let titles: HashMap<_, _> = entries
+    let total_nodes = total_nodes.max(0) as usize;
+
+    if total_nodes <= FULL_GRAPH_MAX_NODES {
+        let mut stmt = c
+            .prepare(
+                "SELECT id,title,path FROM knowledge_notes WHERE vault_id=?1 AND deleted=0 ORDER BY id",
+            )
+            .map_err(|e| e.to_string())?;
+        let entries: Vec<(String, String, String)> = stmt
+            .query_map([vault], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<_, _>>()
+            .map_err(|e| e.to_string())?;
+        let titles: HashMap<_, _> = entries
+            .iter()
+            .map(|(id, _, path)| (id.clone(), path.clone()))
+            .collect();
+        let nodes = entries
+            .into_iter()
+            .map(|(_, title, path)| crate::db::GraphNodeMeta {
+                id: path,
+                title,
+                exists: true,
+            })
+            .collect();
+        let mut stmt=c.prepare("SELECT e.source,e.target_ref FROM knowledge_edges e JOIN knowledge_notes n ON n.id=e.source WHERE n.vault_id=?1 AND n.deleted=0 ORDER BY e.source,e.target_ref").map_err(|e|e.to_string())?;
+        let mut resolved = HashSet::new();
+        {
+            let mut stmt = c.prepare(
+                "SELECT path FROM knowledge_notes WHERE vault_id=?1 AND deleted=0
+                 UNION SELECT title FROM knowledge_notes WHERE vault_id=?1 AND deleted=0
+                 UNION SELECT a.alias FROM aliases a JOIN knowledge_notes n ON n.path=a.note_id
+                       WHERE n.vault_id=?1 AND n.deleted=0",
+            ).map_err(|e| e.to_string())?;
+            for row in stmt
+                .query_map([vault], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?
+            {
+                resolved.insert(row.map_err(|e| e.to_string())?.to_lowercase());
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut links = vec![];
+        for row in stmt
+            .query_map([vault], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| e.to_string())?
+        {
+            let (id, target) = row.map_err(|e| e.to_string())?;
+            if citation_target(&target) && !resolved.contains(&target.to_lowercase()) {
+                continue;
+            }
+            if let Some(source) = titles.get(&id) {
+                if seen.insert((source.clone(), target.clone())) {
+                    links.push(crate::db::GraphLinkMeta {
+                        source: source.clone(),
+                        target,
+                    });
+                }
+            }
+        }
+        let total_links = links.len();
+        return Ok(crate::db::GraphPayload {
+            nodes,
+            links,
+            truncated: false,
+            total_nodes,
+            total_links,
+        });
+    }
+
+    // ---- Bounded overview path -------------------------------------------
+    // Pick notes with the most explicit outgoing links first, then fill any
+    // remaining slots with the most recently updated notes.
+    let mut selected: Vec<(String, String, String)> = Vec::with_capacity(CAPPED_GRAPH_MAX_NODES);
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    {
+        let mut stmt = c
+            .prepare(
+                "SELECT n.id, n.title, n.path
+                 FROM knowledge_notes n
+                 JOIN (
+                   SELECT e.source AS source, COUNT(*) AS deg
+                   FROM knowledge_edges e
+                   JOIN knowledge_notes src ON src.id = e.source
+                   WHERE src.vault_id = ?1 AND src.deleted = 0
+                   GROUP BY e.source
+                   ORDER BY deg DESC
+                   LIMIT ?2
+                 ) d ON d.source = n.id
+                 WHERE n.vault_id = ?1 AND n.deleted = 0
+                 ORDER BY d.deg DESC, n.title COLLATE NOCASE, n.id
+                 LIMIT ?2",
+            )
+            .map_err(|e| e.to_string())?;
+        for row in stmt
+            .query_map(params![vault, CAPPED_GRAPH_MAX_NODES as i64], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?
+        {
+            let (id, title, path) = row.map_err(|e| e.to_string())?;
+            if seen_ids.insert(id.clone()) {
+                selected.push((id, title, path));
+            }
+        }
+    }
+    if selected.len() < CAPPED_GRAPH_MAX_NODES {
+        let remaining = CAPPED_GRAPH_MAX_NODES - selected.len();
+        let mut stmt = c
+            .prepare(
+                "SELECT id, title, path FROM knowledge_notes
+                 WHERE vault_id=?1 AND deleted=0
+                 ORDER BY mtime_ns DESC, id
+                 LIMIT ?2",
+            )
+            .map_err(|e| e.to_string())?;
+        let fetch_limit = (remaining + selected.len()).min(CAPPED_GRAPH_MAX_NODES * 2) as i64;
+        for row in stmt
+            .query_map(params![vault, fetch_limit], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?
+        {
+            let (id, title, path) = row.map_err(|e| e.to_string())?;
+            if selected.len() >= CAPPED_GRAPH_MAX_NODES {
+                break;
+            }
+            if seen_ids.insert(id.clone()) {
+                selected.push((id, title, path));
+            }
+        }
+    }
+
+    let id_to_path: HashMap<&str, &str> = selected
         .iter()
-        .map(|(id, _, path)| (id.clone(), path.clone()))
+        .map(|(id, _, path)| (id.as_str(), path.as_str()))
         .collect();
-    let nodes = entries
-        .into_iter()
+    let id_to_title: HashMap<&str, &str> = selected
+        .iter()
+        .map(|(id, title, _)| (id.as_str(), title.as_str()))
+        .collect();
+    let path_to_title: HashMap<&str, &str> = selected
+        .iter()
+        .map(|(_, title, path)| (path.as_str(), title.as_str()))
+        .collect();
+    let mut ref_to_target: HashMap<String, String> = HashMap::new();
+    for (_, title, path) in &selected {
+        ref_to_target
+            .entry(title.to_lowercase())
+            .or_insert_with(|| title.clone());
+        ref_to_target
+            .entry(path.to_lowercase())
+            .or_insert_with(|| title.clone());
+    }
+    // Alias resolution for the selected set only (bounded lookup).
+    if !selected.is_empty() && super::table_exists(c, "aliases") {
+        let placeholders = vec!["?"; selected.len()].join(",");
+        let sql = format!(
+            "SELECT note_id, alias FROM aliases
+             WHERE note_id IN ({placeholders}) AND alias IS NOT NULL"
+        );
+        let values: Vec<rusqlite::types::Value> = selected
+            .iter()
+            .map(|(_, _, path)| rusqlite::types::Value::Text(path.clone()))
+            .collect();
+        let mut stmt = c.prepare(&sql).map_err(|e| e.to_string())?;
+        for row in stmt
+            .query_map(rusqlite::params_from_iter(values.iter()), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| e.to_string())?
+        {
+            let (note_path, alias) = row.map_err(|e| e.to_string())?;
+            if let Some(title) = path_to_title.get(note_path.as_str()) {
+                ref_to_target
+                    .entry(alias.to_lowercase())
+                    .or_insert_with(|| (*title).to_string());
+            }
+        }
+    }
+
+    let nodes = selected
+        .iter()
         .map(|(_, title, path)| crate::db::GraphNodeMeta {
-            id: path,
-            title,
+            id: path.clone(),
+            title: title.clone(),
             exists: true,
         })
         .collect();
-    let mut stmt=c.prepare("SELECT e.source,e.target_ref FROM knowledge_edges e JOIN knowledge_notes n ON n.id=e.source WHERE n.vault_id=?1 AND n.deleted=0 ORDER BY e.source,e.target_ref").map_err(|e|e.to_string())?;
-    let mut resolved = HashSet::new();
-    {
-        let mut stmt = c.prepare(
-            "SELECT path FROM knowledge_notes WHERE vault_id=?1 AND deleted=0
-             UNION SELECT title FROM knowledge_notes WHERE vault_id=?1 AND deleted=0
-             UNION SELECT a.alias FROM aliases a JOIN knowledge_notes n ON n.path=a.note_id
-                   WHERE n.vault_id=?1 AND n.deleted=0",
-        ).map_err(|e| e.to_string())?;
+
+    let mut links = Vec::new();
+    if !selected.is_empty() {
+        let placeholders = vec!["?"; selected.len()].join(",");
+        let sql = format!(
+            "SELECT e.source, e.target_ref FROM knowledge_edges e
+             WHERE e.source IN ({placeholders})
+             ORDER BY e.source, e.target_ref
+             LIMIT ?"
+        );
+        let mut values: Vec<rusqlite::types::Value> = selected
+            .iter()
+            .map(|(id, _, _)| rusqlite::types::Value::Text(id.clone()))
+            .collect();
+        values.push(rusqlite::types::Value::Integer(
+            (CAPPED_GRAPH_MAX_LINKS + 1) as i64,
+        ));
+        let mut stmt = c.prepare(&sql).map_err(|e| e.to_string())?;
+        let mut seen = HashSet::new();
         for row in stmt
-            .query_map([vault], |r| r.get::<_, String>(0))
+            .query_map(rusqlite::params_from_iter(values.iter()), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
             .map_err(|e| e.to_string())?
         {
-            resolved.insert(row.map_err(|e| e.to_string())?.to_lowercase());
-        }
-    }
-    let mut seen = std::collections::HashSet::new();
-    let mut links = vec![];
-    for row in stmt
-        .query_map([vault], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })
-        .map_err(|e| e.to_string())?
-    {
-        let (id, target) = row.map_err(|e| e.to_string())?;
-        if citation_target(&target) && !resolved.contains(&target.to_lowercase()) {
-            continue;
-        }
-        if let Some(source) = titles.get(&id) {
-            if seen.insert((source.clone(), target.clone())) {
+            if links.len() >= CAPPED_GRAPH_MAX_LINKS {
+                break;
+            }
+            let (source_id, target_ref) = row.map_err(|e| e.to_string())?;
+            let Some(source_path) = id_to_path.get(source_id.as_str()) else {
+                continue;
+            };
+            let target_key = target_ref.trim().to_lowercase();
+            // Only targets that resolve to another selected note are kept; the
+            // frontend never has to synthesize dangling nodes for the overview.
+            let Some(target_title) = ref_to_target.get(&target_key) else {
+                continue;
+            };
+            // Skip self-references.
+            if id_to_title
+                .get(source_id.as_str())
+                .is_some_and(|source_title| source_title.eq_ignore_ascii_case(target_title))
+            {
+                continue;
+            }
+            if seen.insert((source_id.clone(), target_title.clone())) {
                 links.push(crate::db::GraphLinkMeta {
-                    source: source.clone(),
-                    target,
+                    source: source_path.to_string(),
+                    target: target_title.clone(),
                 });
             }
         }
     }
-    Ok(crate::db::GraphPayload { nodes, links })
+
+    let total_links: i64 = c
+        .query_row(
+            "SELECT count(*) FROM knowledge_edges e
+             JOIN knowledge_notes n ON n.id = e.source
+             WHERE n.vault_id = ?1 AND n.deleted = 0",
+            [vault],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    Ok(crate::db::GraphPayload {
+        nodes,
+        links,
+        truncated: true,
+        total_nodes,
+        total_links: total_links.max(0) as usize,
+    })
 }
 fn citation_target(target: &str) -> bool {
     let lower = target.trim().to_ascii_lowercase();

@@ -71,6 +71,10 @@ export interface GraphLinkMeta {
 export interface GraphPayload {
   nodes: GraphNodeMeta[];
   links: GraphLinkMeta[];
+  /** True when the payload is a bounded overview of a larger graph. */
+  truncated?: boolean;
+  totalNodes?: number;
+  totalLinks?: number;
 }
 
 export interface GraphLink {

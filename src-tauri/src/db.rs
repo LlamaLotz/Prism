@@ -44,6 +44,14 @@ pub struct GraphLinkMeta {
 pub struct GraphPayload {
     pub nodes: Vec<GraphNodeMeta>,
     pub links: Vec<GraphLinkMeta>,
+    /// True when the payload is a bounded view of a larger graph.
+    #[serde(default)]
+    pub truncated: bool,
+    /// Total notes/edges in the vault, even when the payload is capped.
+    #[serde(default)]
+    pub total_nodes: usize,
+    #[serde(default)]
+    pub total_links: usize,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
@@ -1426,7 +1434,15 @@ pub fn get_graph(conn: &Connection) -> Result<GraphPayload, String> {
     }
 
     tx.commit().map_err(|e| e.to_string())?;
-    Ok(GraphPayload { nodes, links })
+    let total_nodes = nodes.len();
+    let total_links = links.len();
+    Ok(GraphPayload {
+        nodes,
+        links,
+        truncated: false,
+        total_nodes,
+        total_links,
+    })
 }
 
 /// Permanently dismisses a link suggestion for a specific note.
