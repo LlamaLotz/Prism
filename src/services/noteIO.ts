@@ -31,7 +31,13 @@ export async function writeNote(path: string, content: string): Promise<void> {
     const size = new Blob([content]).size;
     if (size > MAX_NOTE_BYTES) throw new Error('NOTE_TOO_LARGE: Notes are limited to 50 MiB. Your unsaved edits remain in the editor.');
     if (size <= STREAM_SAVE_BYTES && (sizes.get(path) ?? 0) <= STREAM_SAVE_BYTES) {
-      await invoke('write_file', { filePath: path, content });
+      const saved = await invoke<{ revision?: string; bytes?: number } | null>('write_file', { filePath: path, content });
+      if (saved && typeof saved.revision === 'string') {
+        revisions.set(path, saved.revision);
+        sizes.set(path, typeof saved.bytes === 'number' ? saved.bytes : size);
+        return;
+      }
+      // Older backends returned nothing; keep the revision fetch fallback.
       const current: NoteChunk = await invoke('read_note_chunk', { path, offset: 0, expectedRevision: null });
       revisions.set(path, current.revision);
       sizes.set(path, current.bytes);

@@ -379,7 +379,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const [pagedRootLoadingMore, setPagedRootLoadingMore] = useState(false);
   const [pagedFolders, setPagedFolders] = useState<Record<string, PagedFolderState>>({});
   const [pagedExpanded, setPagedExpanded] = useState<Set<string>>(new Set());
-  const [pagedRevision, setPagedRevision] = useState(0);
   const [liveIndexing, setLiveIndexing] = useState<SidebarProps['indexing']>(null);
   const lastPagedBumpRef = useRef(0);
   const sidebarIndexing = liveIndexing ?? indexing;
@@ -406,7 +405,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     window.addEventListener('prism-vault-changed', onChanged);
     return () => window.removeEventListener('prism-vault-changed', onChanged);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [vaultPath, largeVaultMode, pagedRevision]);
+  }, [vaultPath, largeVaultMode]);
   const pinnedNotePaths = useMemo(
     () => new Set(pinnedItems.filter((item): item is Extract<PinEntry, { kind: 'note' }> => item.kind === 'note').map((item) => item.note.path)),
     [pinnedItems],
@@ -427,17 +426,60 @@ export const Sidebar: React.FC<SidebarProps> = ({
   pagedExpandedRef.current = pagedExpanded;
   const pagedFoldersRef = useRef(pagedFolders);
   pagedFoldersRef.current = pagedFolders;
+  const pagedRootNotesRef = useRef(pagedRootNotes);
+  pagedRootNotesRef.current = pagedRootNotes;
+  const pagedVaultRef = useRef(vaultPath);
+  pagedVaultRef.current = vaultPath;
+  const largeVaultModeRef = useRef(largeVaultMode);
+  largeVaultModeRef.current = largeVaultMode;
+  const reconcileSeqRef = useRef(0);
+  const reconcileTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pinsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pagedNoteIndexRef = useRef<Map<string, NoteFile>>(new Map());
   const [pagedSearchNotes, setPagedSearchNotes] = useState<Map<string, NoteFile>>(new Map());
   const registerPagedNotes = (items: NoteFile[]) => {
     for (const note of items) pagedNoteIndexRef.current.set(note.path, note);
   };
+
+  // Fetches a bounded number of keyset pages (at most `maxCount` notes) so a
+  // background reconcile can refresh already-loaded rows without dropping
+  // scroll position or collapsing the tree.
+  const fetchPagedNotes = async (
+    base: { parentFolder?: string; folder?: string },
+    targetCount: number,
+    maxCount = 2000,
+  ) => {
+    const target = Math.max(PAGED_NOTES_PER_PAGE, Math.min(targetCount, maxCount));
+    const items: NoteFile[] = [];
+    let cursor: string | null = null;
+    let nextCursor: string | null = null;
+    while (items.length < target) {
+      const page = await tauriAPI.listNotes({
+        ...base,
+        limit: PAGED_NOTES_PER_PAGE,
+        cursor,
+        sort: 'title',
+      });
+      items.push(...page.items);
+      nextCursor = page.nextCursor;
+      if (!nextCursor || page.items.length === 0) break;
+      cursor = nextCursor;
+    }
+    const seen = new Set<string>();
+    const unique = items.filter((note) => {
+      if (seen.has(note.path)) return false;
+      seen.add(note.path);
+      return true;
+    });
+    return { items: unique, nextCursor };
+  };
+
   const loadPagedRoot = async (append = false, cursor?: string | null) => {
     if (append) {
       setPagedRootLoadingMore(true);
       try {
         const notePage = await tauriAPI.listNotes({
-          folder: null,
+          parentFolder: '',
           limit: PAGED_NOTES_PER_PAGE,
           cursor: cursor ?? null,
           sort: 'title',
@@ -465,7 +507,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     }
     try {
       const notePage = await tauriAPI.listNotes({
-        folder: null,
+        parentFolder: '',
         limit: PAGED_NOTES_PER_PAGE,
         cursor: null,
         sort: 'title',
@@ -492,7 +534,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       });
       try {
         const notePage = await tauriAPI.listNotes({
-          folder,
+          parentFolder: folder,
           limit: PAGED_NOTES_PER_PAGE,
           cursor: cursor ?? null,
           sort: 'title',
@@ -528,8 +570,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
       ...prev,
       [folder]: {
         folders: prev[folder]?.folders ?? [],
-        notes: [],
-        nextCursor: null,
+        notes: prev[folder]?.notes ?? [],
+        nextCursor: prev[folder]?.nextCursor ?? null,
         loaded: false,
         loading: true,
         loadingMore: false,
@@ -549,8 +591,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
       console.error('Failed to load paged child folders:', folder, err);
     }
     try {
+      // Direct children only: a folder's notes belong to that folder, never
+      // its descendants (which render inside their own expanded folders).
       const notePage = await tauriAPI.listNotes({
-        folder,
+        parentFolder: folder,
         limit: PAGED_NOTES_PER_PAGE,
         cursor: null,
         sort: 'title',
@@ -595,38 +639,124 @@ export const Sidebar: React.FC<SidebarProps> = ({
     setPagedExpanded((prev) => new Set(prev).add(folder));
     if (!pagedFoldersRef.current[folder]?.loaded) void loadPagedFolder(folder, null, false);
   };
+
+  // In-place reconcile: refreshes folders/counts and the already-loaded pages
+  // of root + expanded folders without clearing state or showing loading
+  // placeholders, so indexing progress and external edits never flicker or
+  // reset the scroll position.
+  const reconcilePagedTree = async () => {
+    if (!pagedVaultRef.current || !largeVaultModeRef.current) return;
+    const vault = pagedVaultRef.current;
+    const seq = ++reconcileSeqRef.current;
+    const stale = () =>
+      seq !== reconcileSeqRef.current || pagedVaultRef.current !== vault;
+    try {
+      const foldersPage = await tauriAPI.listFolders({ parent: null });
+      const rootPage = await fetchPagedNotes(
+        { parentFolder: '' },
+        pagedRootNotesRef.current.length || PAGED_NOTES_PER_PAGE,
+      );
+      if (stale()) return;
+      registerPagedNotes(rootPage.items);
+      setPagedRootFolders(foldersPage.items);
+      setPagedRootNotes(rootPage.items);
+      setPagedRootCursor(rootPage.nextCursor);
+    } catch (err) {
+      console.error('Failed to reconcile paged root:', err);
+    }
+    const expanded = Array.from(pagedExpandedRef.current);
+    for (const folder of expanded) {
+      if (stale()) return;
+      try {
+        const foldersPage = await tauriAPI.listFolders({ parent: folder });
+        const prev = pagedFoldersRef.current[folder];
+        const notePage = await fetchPagedNotes(
+          { parentFolder: folder },
+          prev?.notes.length || PAGED_NOTES_PER_PAGE,
+        );
+        if (stale()) return;
+        registerPagedNotes(notePage.items);
+        setPagedFolders((current) => {
+          const existing = current[folder];
+          if (!existing) return current;
+          return {
+            ...current,
+            [folder]: {
+              ...existing,
+              folders: foldersPage.items,
+              notes: notePage.items,
+              nextCursor: notePage.nextCursor,
+              loaded: true,
+              loading: false,
+              loadingMore: false,
+            },
+          };
+        });
+      } catch (err) {
+        console.error('Failed to reconcile paged folder:', folder, err);
+      }
+    }
+  };
+  const scheduleReconcile = (delay: number) => {
+    if (reconcileTimerRef.current) clearTimeout(reconcileTimerRef.current);
+    reconcileTimerRef.current = setTimeout(() => {
+      reconcileTimerRef.current = null;
+      void reconcilePagedTree();
+    }, delay);
+  };
+  const schedulePinsReload = (delay: number) => {
+    if (pinsTimerRef.current) clearTimeout(pinsTimerRef.current);
+    pinsTimerRef.current = setTimeout(() => {
+      pinsTimerRef.current = null;
+      void loadPins();
+    }, delay);
+  };
+
+  // Initial load and vault switch: reset paged state once, then load the root.
   useEffect(() => {
     if (!largeVaultMode || !vaultPath) return;
-    let cancelled = false;
+    reconcileSeqRef.current += 1;
+    if (reconcileTimerRef.current) {
+      clearTimeout(reconcileTimerRef.current);
+      reconcileTimerRef.current = null;
+    }
+    if (pinsTimerRef.current) {
+      clearTimeout(pinsTimerRef.current);
+      pinsTimerRef.current = null;
+    }
     setPagedFolders({});
-    const expanded = Array.from(pagedExpandedRef.current);
-    const reload = async () => {
-      if (cancelled) return;
-      await loadPagedRoot(false);
-      for (const folder of expanded) {
-        if (cancelled) return;
-        // Clear stale page data so changed/deleted notes disappear.
-        setPagedFolders((prev) => {
-          const next = { ...prev };
-          delete next[folder];
-          return next;
-        });
-        await loadPagedFolder(folder, null, false);
+    setPagedExpanded(new Set());
+    pagedExpandedRef.current = new Set();
+    setPagedRootFolders([]);
+    setPagedRootNotes([]);
+    setPagedRootCursor(null);
+    setLiveIndexing(null);
+    lastPagedBumpRef.current = 0;
+    void loadPagedRoot(false);
+    return () => {
+      reconcileSeqRef.current += 1;
+      if (reconcileTimerRef.current) {
+        clearTimeout(reconcileTimerRef.current);
+        reconcileTimerRef.current = null;
+      }
+      if (pinsTimerRef.current) {
+        clearTimeout(pinsTimerRef.current);
+        pinsTimerRef.current = null;
       }
     };
-    void reload();
-    return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [largeVaultMode, vaultPath, pagedRevision]);
+  }, [largeVaultMode, vaultPath]);
 
   // In large-vault mode the Sidebar owns index-progress/revision subscriptions
   // so those 500ms events never re-render the App (and its graph panes).
+  // Progress patches the tree in place (throttled) instead of wiping pages.
   useEffect(() => {
     if (!largeVaultMode || !vaultPath) return;
     let disposed = false;
     let unlisten: (() => void) | undefined;
-    const bump = () => setPagedRevision((value) => value + 1);
-    const onVaultChanged = () => bump();
+    const onVaultChanged = () => {
+      scheduleReconcile(600);
+    };
     window.addEventListener('prism-vault-changed', onVaultChanged);
     listen<{ vaultPath: string; phase: string; processed: number; total: number }>(
       'vault-index-progress',
@@ -648,15 +778,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
         });
         if (phase === 'complete') {
           lastPagedBumpRef.current = 0;
-          bump();
+          scheduleReconcile(250);
+          schedulePinsReload(250);
           return;
         }
         if (
           phase === 'indexing' &&
-          (processed - lastPagedBumpRef.current >= 1000 || processed < lastPagedBumpRef.current)
+          (processed - lastPagedBumpRef.current >= 2000 || processed < lastPagedBumpRef.current)
         ) {
           lastPagedBumpRef.current = processed;
-          bump();
+          scheduleReconcile(1200);
         }
       },
     )
@@ -670,6 +801,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       window.removeEventListener('prism-vault-changed', onVaultChanged);
       unlisten?.();
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [largeVaultMode, vaultPath]);
 
   useEffect(() => {

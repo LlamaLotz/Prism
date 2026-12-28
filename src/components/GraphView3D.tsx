@@ -157,9 +157,17 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   const graphRef = useRef<any>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const pausedRef = useRef(false);
+  const inViewRef = useRef(true);
+  const engineRunningRef = useRef(true);
+  const controlsActiveRef = useRef(false);
+  const draggingRef = useRef(false);
+  const holdUntilRef = useRef(0);
+  const idleTimerRef = useRef<number | null>(null);
+  const wakeRenderRef = useRef<(holdMs?: number) => void>(() => {});
+  const maybePauseRef = useRef<() => void>(() => {});
   const graphVisible = useCallback(() => {
     const el = containerRef.current;
-    return !!el && !document.hidden && el.clientWidth > 0 && el.clientHeight > 0;
+    return inViewRef.current && !!el && !document.hidden && el.clientWidth > 0 && el.clientHeight > 0;
   }, []);
   const [size, setSize] = useState({ width: 800, height: 600 });
   const prefersReducedMotion = usePrefersReducedMotion();
@@ -195,6 +203,8 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   // a single tick, so an active drag suspends that budget (see beginNodeDrag).
   const [dragging, setDragging] = useState(false);
   const [autoRotate, setAutoRotate] = useState(autoRotateOnLoad && !prefersReducedMotion);
+  const autoRotateRef = useRef(autoRotate);
+  autoRotateRef.current = autoRotate;
   // Keep the runtime control synchronized when the saved preference changes
   // while this graph instance is already mounted. Reduce Motion suppresses
   // the automatic orbit; a manual toggle remains available.
@@ -207,6 +217,22 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   const lastTooltipRef = useRef('');
   const activeTitleRef = useRef(activeTitle);
   activeTitleRef.current = activeTitle;
+  const activeNoteRef = useRef(activeNote);
+  activeNoteRef.current = activeNote;
+  const isNodeActive = useCallback((node: any): boolean => {
+    if (!node || node.kind === 'folder' || node.kind === 'topic') return false;
+    const note = activeNoteRef.current;
+    if (!note) return false;
+    const norm = (value: unknown) =>
+      String(value ?? '').toLowerCase().replace(/\\/g, '/').replace(/\.md$/, '').replace(/^\/+|\/+$/g, '');
+    const id = norm(node.id ?? node.traceId);
+    if (!id) return false;
+    const rel = norm((note as any).relativePath);
+    const full = norm(note.path);
+    if (rel && id === rel) return true;
+    if (full && id === full) return true;
+    return !!full && full.endsWith(`/${id}`);
+  }, []);
   const themeModeRef = useRef(themeMode);
   themeModeRef.current = themeMode;
   const bioluminescenceRef = useRef(bioluminescence);
@@ -352,8 +378,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
 
     for (const [id, mesh] of nodeMeshesRef.current) {
       const kind = mesh.userData.kind as string | undefined;
-      const title = String(mesh.userData.title ?? '');
-      const isActive = !!activeTitle && title.toLowerCase() === activeTitle;
+      const isActive = isNodeActive({ id: mesh.userData.traceId, kind });
       const focusTarget = !focusIds || focusIds.has(id) ? 1 : 0.2;
       const focusCurrent = focusOpacityRef.current.get(id) ?? focusTarget;
       const hover = hoverWeightsRef.current.get(id) ?? 0;
@@ -500,9 +525,60 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   };
   applyNodeVisualsRef.current = applyNodeVisuals;
 
+  const wakeRender = useCallback((holdMs = 0) => {
+    if (typeof window === 'undefined') return;
+    const g = graphRef.current;
+    if (!g) return;
+    const now = performance.now();
+    if (holdMs > 0) holdUntilRef.current = Math.max(holdUntilRef.current, now + holdMs);
+    if (graphVisible() && pausedRef.current) {
+      pausedRef.current = false;
+      try { g.resumeAnimation?.(); } catch { /* not initialized yet */ }
+    }
+    if (idleTimerRef.current) clearTimeout(idleTimerRef.current);
+    const delay = Math.max(40, holdUntilRef.current - now + 30);
+    idleTimerRef.current = window.setTimeout(() => {
+      idleTimerRef.current = null;
+      maybePauseRef.current();
+    }, delay);
+  }, [graphVisible]);
+  wakeRenderRef.current = wakeRender;
+  const maybePause = useCallback(() => {
+    const g = graphRef.current;
+    if (!g) return;
+    const now = performance.now();
+    if (holdUntilRef.current > now) {
+      if (idleTimerRef.current) clearTimeout(idleTimerRef.current);
+      idleTimerRef.current = window.setTimeout(() => {
+        idleTimerRef.current = null;
+        maybePauseRef.current();
+      }, holdUntilRef.current - now + 20);
+      return;
+    }
+    const active =
+      autoRotateRef.current ||
+      engineRunningRef.current ||
+      controlsActiveRef.current ||
+      draggingRef.current ||
+      visualRafRef.current !== null ||
+      focusRafRef.current !== null ||
+      tracePulseRef.current !== null;
+    if (!active || !graphVisible()) {
+      if (!pausedRef.current) {
+        pausedRef.current = true;
+        try { g.pauseAnimation?.(); } catch { /* already paused */ }
+      }
+    } else if (pausedRef.current && graphVisible()) {
+      pausedRef.current = false;
+      try { g.resumeAnimation?.(); } catch { /* not initialized */ }
+    }
+  }, [graphVisible]);
+  maybePauseRef.current = maybePause;
+
   const kickVisualLoop = useCallback(() => {
     if (typeof window === 'undefined' || visualRafRef.current !== null) return;
     if (!graphVisible()) return;
+    wakeRenderRef.current(200);
     visualLastRef.current = performance.now();
     const run = () => {
       if (!graphVisible()) {
@@ -555,6 +631,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       if (settled) {
         visualRafRef.current = null;
         visualLastRef.current = 0;
+        maybePauseRef.current();
       } else {
         visualRafRef.current = requestAnimationFrame(run);
       }
@@ -689,7 +766,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
 
   const colorForNode = (node: any) => {
     if (node.kind === 'topic') return TOPIC_COLOR;
-    if (activeTitleRef.current && node.title?.toLowerCase() === activeTitleRef.current) return configuredNodeColor;
+    if (isNodeActive(node)) return configuredNodeColor;
     return node.kind==='folder' ? '#a78bfa' : node.exists ? configuredExistsColor : COLOR_MISSING;
   };
 
@@ -824,7 +901,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
 
   const nodeThreeObject = useCallback((node: any) => {
     const col = colorForNode(node);
-    const isActive = activeTitleRef.current && node.title?.toLowerCase() === activeTitleRef.current;
+    const isActive = isNodeActive(node);
     const base = materialFor(col, !!isActive);
     // Per-node clone: focus dimming is an opacity change, and mutating the
     // shared cached material would dim every node that uses it.
@@ -846,6 +923,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
           // Clone the sprite material (sharing the cached texture) so each node can
           // fade independently and no sprite is re-parented between groups.
           const sprite = new THREE.Sprite(cachedLabel.material.clone());
+          sprite.raycast = () => {};
           sprite.scale.copy(cachedLabel.scale);
           sprite.position.set(0, r + LABEL_HEIGHT / 2 + 1.5, 0);
           nodeSpritesRef.current.set(node.id, sprite);
@@ -869,6 +947,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
         depthTest: true,
       });
       halo = new THREE.Sprite(haloMaterial);
+      halo.raycast = () => {};
       const haloScale = r * (isHub ? 5.2 : 4.2);
       halo.scale.set(haloScale, haloScale, 1);
       halo.visible = bioluminescenceActive;
@@ -888,6 +967,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
         depthWrite: false,
       });
       ring = new THREE.Sprite(ringMaterial);
+      ring.raycast = () => {};
       const ringScale = r * 2.9;
       ring.scale.set(ringScale, ringScale, 1);
       ring.visible = false;
@@ -922,11 +1002,12 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     }
     if (typeof window !== 'undefined') kickVisualLoop();
     return group;
-  }, [activeTitle, bioluminescenceActive, configuredNodeColor, configuredExistsColor, labelQuality, themeCacheKey, kickVisualLoop, graphData.nodes.length]);
+  }, [bioluminescenceActive, configuredNodeColor, configuredExistsColor, labelQuality, themeCacheKey, kickVisualLoop, graphData.nodes.length]);
 
   const startTracePulse = () => {
     if (reduceMotionRef.current || !graphVisible()) return;
     if (tracePulseRef.current !== null) cancelAnimationFrame(tracePulseRef.current);
+    wakeRenderRef.current(760);
     const started = performance.now();
     const duration = 620;
     const tick = (now: number) => {
@@ -944,6 +1025,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
         tracePulseBoostRef.current = 0;
         applyNodeVisualsRef.current();
         tracePulseRef.current = null;
+        maybePauseRef.current();
       }
     };
     tracePulseRef.current = requestAnimationFrame(tick);
@@ -1030,9 +1112,12 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   );
   const linkWidth = useCallback((link?: any) => {
     const state = traceLink(link);
-    if (traceGlow && !state) return 0.5;
-    return state?.selectedPath ? 2.6 : state?.pending ? 1.8 : state?.visited ? 1.4 : 0.8;
-  }, [traceLink, traceGlow]);
+    // Resting links use width 0 -> three-forcegraph draws lightweight THREE.Line
+    // primitives (1px) instead of thousands of cylinder meshes/draw calls. Only
+    // active trace paths promote to thick cylinders.
+    if (!state) return 0;
+    return state.selectedPath ? 2.6 : state.pending ? 1.8 : state.visited ? 1.4 : 0;
+  }, [traceLink]);
   const particleCount = useCallback((link?: any) => {
     if (prefersReducedMotion) return 0;
     const state = traceLink(link);
@@ -1066,6 +1151,9 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   const beginNodeDrag = useCallback(() => {
     if (dragTuningRef.current) return;
     const g = graphRef.current;
+    engineRunningRef.current = true;
+    draggingRef.current = true;
+    wakeRenderRef.current(0);
     // A settled/slow simulation must reheat when the user grabs a node.
     try {
       (g as any)?.d3ReheatSimulation?.();
@@ -1090,16 +1178,22 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     const tuning = dragTuningRef.current;
     if (!tuning) return;
     dragTuningRef.current = null;
+    draggingRef.current = false;
     tuning.link.strength(tuning.linkStrength);
     tuning.center?.strength?.(tuning.centerStrength);
     setDragging(false);
+    wakeRenderRef.current(500);
   }, []);
 
   const handleEngineStop = useCallback(() => {
-    if (!pendingFrameRef.current) return;
-    pendingFrameRef.current = false;
-    updateBackground();
-    frameCamera(reduceMotionRef.current ? 0 : 400);
+    engineRunningRef.current = false;
+    if (pendingFrameRef.current) {
+      pendingFrameRef.current = false;
+      updateBackground();
+      frameCamera(reduceMotionRef.current ? 0 : 400);
+    }
+    wakeRenderRef.current(reduceMotionRef.current ? 80 : 620);
+    maybePauseRef.current();
   }, []);
 
   const frameCamera = (duration: number) => {
@@ -1130,6 +1224,9 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   useEffect(() => {
     const g = graphRef.current; if (!g) return;
     applyForceTuning(g);
+    engineRunningRef.current = graphData.nodes.length > 0;
+    pendingFrameRef.current = true;
+    wakeRenderRef.current(0);
     if (positionsCarriedRef.current) g.alpha?.(0.35);
   }, [graphData]);
 
@@ -1188,9 +1285,11 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
 
     if (reduceMotionRef.current || targets.every((target) => target.from === target.to)) {
       apply(1);
+      wakeRenderRef.current(120);
       return;
     }
 
+    wakeRenderRef.current(220);
     const started = performance.now();
     const duration = 100;
     const tick = (now: number) => {
@@ -1202,7 +1301,10 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       const progress = Math.min(1, (now - started) / duration);
       apply(progress);
       if (progress < 1) focusRafRef.current = requestAnimationFrame(tick);
-      else focusRafRef.current = null;
+      else {
+        focusRafRef.current = null;
+        maybePauseRef.current();
+      }
     };
     focusRafRef.current = requestAnimationFrame(tick);
   }, [focus, bioluminescenceActive, graphVisible]);
@@ -1226,6 +1328,8 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     if (!controls) return;
     controls.autoRotate = autoRotate;
     controls.autoRotateSpeed = autoRotate ? autoRotateSpeed : 0;
+    if (autoRotate) wakeRenderRef.current(0);
+    else maybePauseRef.current();
   }, [autoRotate, autoRotateSpeed]);
 
   // Rebuild backdrop + set up glass lighting + tone mapping when theme changes.
@@ -1293,8 +1397,9 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
         return;
       }
       const resolution = renderer.getSize(new THREE.Vector2());
+      // Half-resolution HDR bloom keeps the same glow with 4x less fill-rate.
       bloom = new UnrealBloomPass(
-        new THREE.Vector2(Math.max(1, resolution.x), Math.max(1, resolution.y)),
+        new THREE.Vector2(Math.max(1, Math.round(resolution.x * 0.5)), Math.max(1, Math.round(resolution.y * 0.5))),
         exposure.bloomStrength * 0.78,
         exposure.bloomRadius,
         Math.max(0.24, exposure.bloomThreshold),
@@ -1350,6 +1455,10 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
 
   useEffect(() => {
     return () => {
+      if (idleTimerRef.current) {
+        clearTimeout(idleTimerRef.current);
+        idleTimerRef.current = null;
+      }
       detachBloomPass();
       stopTooltipPoll();
       if (graphRef.current) { const controls = graphRef.current.controls?.(); if (controls) controls.dispose?.(); }
@@ -1380,6 +1489,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   const handleResetCamera = () => {
     const g = graphRef.current; if (!g) return;
     const duration = reduceMotionRef.current ? 0 : 600;
+    wakeRenderRef.current(duration + 200);
     try { g.zoomToFit?.(duration, 40); } catch { frameCamera(duration); }
   };
 
@@ -1438,6 +1548,49 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     return 'suppress';
   });
 
+  // Keep bloom mip chains at half resolution after container resizes.
+  useEffect(() => {
+    let raf = 0;
+    const apply = () => {
+      bloomPassRef.current?.setSize(
+        Math.max(1, Math.round(size.width * 0.5)),
+        Math.max(1, Math.round(size.height * 0.5)),
+      );
+    };
+    raf = requestAnimationFrame(() => {
+      raf = requestAnimationFrame(apply);
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [size.width, size.height, bioluminescenceActive, themeMode]);
+
+  // Links are not pickable (and sprites are excluded above), so pointer
+  // raycasting tests only the visible node spheres instead of thousands of
+  // cylinder/link objects every 50 ms.
+  useEffect(() => {
+    let raf1 = 0;
+    let raf2 = 0;
+    const patch = () => {
+      const scene = graphRef.current?.scene?.();
+      scene?.traverse((obj: any) => {
+        if (obj.__graphObjType === 'link') {
+          obj.raycast = () => {};
+          obj.traverse?.((child: any) => {
+            if (child !== obj) child.raycast = () => {};
+          });
+        }
+      });
+    };
+    patch();
+    raf1 = requestAnimationFrame(() => {
+      patch();
+      raf2 = requestAnimationFrame(patch);
+    });
+    return () => {
+      cancelAnimationFrame(raf1);
+      cancelAnimationFrame(raf2);
+    };
+  }, [stableData, traceGlow]);
+
   useEffect(() => {
     const el = containerRef.current; if (!el) return;
     let disposed = false;
@@ -1467,12 +1620,14 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
           }
           try { g.pauseAnimation?.(); } catch { /* already paused */ }
         }
-      } else if (pausedRef.current) {
+      } else {
         pausedRef.current = false;
         try { g.resumeAnimation?.(); } catch { /* retry on next frame */ }
         applyNodeVisualsRef.current();
         kickVisualLoop();
         if (traceGlowRef.current) startTracePulse();
+        wakeRenderRef.current(220);
+        maybePauseRef.current();
       }
     };
 
@@ -1481,16 +1636,53 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       const entry = entries[0]; if (!entry) return;
       const { width, height } = entry.contentRect;
       if (width > 0 && height > 0) setSize({ width, height });
+      bindControls();
       capPixelRatio();
       applyVisibility();
     });
     observer.observe(el);
+    const viewObserver = typeof IntersectionObserver !== 'undefined'
+      ? new IntersectionObserver((entries) => {
+          inViewRef.current = entries.some((entry) => entry.isIntersecting);
+          applyVisibility();
+        }, { threshold: 0.01 })
+      : null;
+    viewObserver?.observe(el);
     document.addEventListener('visibilitychange', applyVisibility);
+
+    let pointerTimer: number | null = null;
+    const onPointerActivity = () => {
+      wakeRenderRef.current(180);
+      if (pointerTimer) window.clearTimeout(pointerTimer);
+    };
+    const onPointerDownActivity = () => wakeRenderRef.current(500);
+    el.addEventListener('pointermove', onPointerActivity, { passive: true });
+    el.addEventListener('pointerdown', onPointerDownActivity, { passive: true });
+
+    let controlsBound = false;
+    const bindControls = () => {
+      if (controlsBound) return;
+      const g = graphRef.current;
+      const controls = g?.controls?.();
+      if (!controls?.addEventListener) return;
+      controlsBound = true;
+      controls.addEventListener('start', () => {
+        controlsActiveRef.current = true;
+        wakeRenderRef.current(0);
+      });
+      controls.addEventListener('end', () => {
+        controlsActiveRef.current = false;
+        wakeRenderRef.current(500);
+        maybePauseRef.current();
+      });
+    };
+    bindControls();
     // Wait one frame so the ForceGraph3D animation loop is initialized before
     // pausing/resuming it and before capping the renderer pixel ratio.
     raf = requestAnimationFrame(() => {
       raf = 0;
       if (disposed) return;
+      bindControls();
       capPixelRatio();
       applyVisibility();
     });
@@ -1498,7 +1690,11 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     return () => {
       disposed = true;
       if (raf) cancelAnimationFrame(raf);
+      if (pointerTimer) window.clearTimeout(pointerTimer);
+      el.removeEventListener('pointermove', onPointerActivity);
+      el.removeEventListener('pointerdown', onPointerDownActivity);
       observer.disconnect();
+      viewObserver?.disconnect();
       document.removeEventListener('visibilitychange', applyVisibility);
       pausedRef.current = false;
     };

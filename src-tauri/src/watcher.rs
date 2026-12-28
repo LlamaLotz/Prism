@@ -17,7 +17,7 @@ const DEBOUNCE_MS: u64 = 500;
 
 /// Above this many dictionary entries (titles + aliases) the per-save mention
 /// scan is skipped; explicit links still update immediately.
-const MENTION_LINKER_MAX_TITLES: usize = 20_000;
+pub(crate) const MENTION_LINKER_MAX_TITLES: usize = 20_000;
 
 /// Metadata-only reconciliation interval. Catches events dropped by the OS
 /// watcher or an overflowed channel; also serves as the only mechanism when
@@ -202,7 +202,7 @@ pub(crate) fn handle_change(app_handle: &AppHandle, path: &Path) {
         log::error!("Knowledge update: {error}");
     }
     let aliases = extract_aliases(&content);
-    if db::upsert_note(&conn, &path_str, &title, &path_str, &aliases).is_err() {
+    if db::upsert_note_deferred(&conn, &path_str, &title, &path_str, &aliases).is_err() {
         return;
     }
     let _ = db::sync_note_tags(&conn, &path_str, &content);
@@ -212,18 +212,17 @@ pub(crate) fn handle_change(app_handle: &AppHandle, path: &Path) {
     let _ = db::update_links_flat(&conn, &path_str, &targets);
     // Unlinked-mention suggestions need the whole title/alias dictionary
     // scanned against the note. Past a sane dictionary size that work belongs
-    // to background/on-demand paths instead of blocking every save.
-    if let Ok(dictionary) = crate::knowledge::current(app_handle)
-        .and_then(|s| crate::knowledge::dictionary(&conn, &s.vault_id))
-    {
-        if dictionary.len() <= MENTION_LINKER_MAX_TITLES {
-            let linker = {
-                let state = app_handle.state::<crate::AppState>();
-                crate::cached_linker(&state, dictionary)
-            };
-            let mentions = linker.find_mentions(&content, Some(&path_str));
-            let _ = db::update_backlinks(&conn, &path_str, &mentions, &content);
-        }
+    // to background/on-demand paths instead of blocking every save. The index
+    // state gate avoids loading the whole dictionary just to compare lengths.
+    if let Ok(Some(dictionary)) = crate::knowledge::current(app_handle).and_then(|s| {
+        crate::knowledge::dictionary_for_auto_link(&conn, &s.vault_id, MENTION_LINKER_MAX_TITLES)
+    }) {
+        let linker = {
+            let state = app_handle.state::<crate::AppState>();
+            crate::cached_linker(&state, dictionary)
+        };
+        let mentions = linker.find_mentions(&content, Some(&path_str));
+        let _ = db::update_backlinks(&conn, &path_str, &mentions, &content);
     }
 
     if let Ok(scope) = crate::knowledge::current(app_handle) {

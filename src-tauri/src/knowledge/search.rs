@@ -1558,18 +1558,11 @@ pub fn graph(c: &Connection, vault: &str) -> Result<crate::db::GraphPayload, Str
         let mut stmt = c
             .prepare(
                 "SELECT n.id, n.title, n.path
-                 FROM knowledge_notes n
-                 JOIN (
-                   SELECT e.source AS source, COUNT(*) AS deg
-                   FROM knowledge_edges e
-                   JOIN knowledge_notes src ON src.id = e.source
-                   WHERE src.vault_id = ?1 AND src.deleted = 0
-                   GROUP BY e.source
-                   ORDER BY deg DESC
-                   LIMIT ?2
-                 ) d ON d.source = n.id
+                 FROM knowledge_edges e
+                 CROSS JOIN knowledge_notes n ON n.id = e.source
                  WHERE n.vault_id = ?1 AND n.deleted = 0
-                 ORDER BY d.deg DESC, n.mtime_ns DESC, n.id
+                 GROUP BY n.id
+                 ORDER BY COUNT(*) DESC, n.mtime_ns DESC, n.id
                  LIMIT ?2",
             )
             .map_err(|e| e.to_string())?;
@@ -1826,9 +1819,54 @@ pub fn backlinks(
     vault: &str,
     path: &str,
 ) -> Result<Vec<crate::db::BacklinkInfo>, String> {
-    let mut stmt=c.prepare("SELECT DISTINCT n.path,n.title,e.start_line FROM knowledge_edges e JOIN knowledge_notes n ON n.id=e.source JOIN knowledge_notes t ON t.vault_id=n.vault_id AND t.path=?2 WHERE n.vault_id=?1 AND n.deleted=0 AND t.deleted=0 AND (e.target_ref=t.path OR e.target_ref=t.title COLLATE NOCASE OR EXISTS(SELECT 1 FROM aliases a WHERE a.note_id=t.path AND a.alias=e.target_ref COLLATE NOCASE)) ORDER BY n.path,e.start_line").map_err(|e|e.to_string())?;
+    let target: Option<(String, String)> = c
+        .query_row(
+            "SELECT path, title FROM knowledge_notes
+             WHERE vault_id=?1 AND path=?2 AND deleted=0",
+            params![vault, path],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some((target_path, target_title)) = target else {
+        return Ok(Vec::new());
+    };
+    // Resolve the small set of target spellings first, then use the
+    // NOCASE-indexed target_ref edge index instead of scanning the whole vault.
+    let mut targets: Vec<String> = vec![target_path, target_title];
+    if super::table_exists(c, "aliases") {
+        if let Ok(mut stmt) = c.prepare(
+            "SELECT alias FROM aliases WHERE note_id=?1 AND alias IS NOT NULL LIMIT 128",
+        ) {
+            if let Ok(rows) = stmt.query_map([path], |r| r.get::<_, String>(0)) {
+                for alias in rows.flatten() {
+                    let alias = alias.trim().to_string();
+                    if !alias.is_empty() {
+                        targets.push(alias);
+                    }
+                }
+            }
+        }
+    }
+    targets.sort();
+    targets.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    let placeholders = vec!["?"; targets.len()].join(",");
+    let sql = format!(
+        "SELECT DISTINCT n.path, n.title, e.start_line
+         FROM knowledge_edges e
+         CROSS JOIN knowledge_notes n ON n.id = e.source
+         WHERE e.target_ref COLLATE NOCASE IN ({placeholders})
+           AND n.vault_id = ? AND n.deleted = 0
+         ORDER BY n.path, e.start_line"
+    );
+    let mut values: Vec<rusqlite::types::Value> = targets
+        .into_iter()
+        .map(rusqlite::types::Value::Text)
+        .collect();
+    values.push(rusqlite::types::Value::Text(vault.to_string()));
+    let mut stmt = c.prepare(&sql).map_err(|e| e.to_string())?;
     let out = stmt
-        .query_map(params![vault, path], |r| {
+        .query_map(rusqlite::params_from_iter(values.iter()), |r| {
             Ok(crate::db::BacklinkInfo {
                 source_path: r.get(0)?,
                 source_title: r.get(1)?,

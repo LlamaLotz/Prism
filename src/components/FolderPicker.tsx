@@ -1,11 +1,29 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { Check, ChevronDown, FolderOpen } from './icons';
+import { tauriAPI } from '../types';
 
 /** Uses vault-relative paths; the empty path always means the vault root. */
 export function FolderPicker({folders=[],value,onChange,label='Vault folder',allowCreate=false}:{folders?:string[];value:string;onChange:(path:string)=>void;label?:string;allowCreate?:boolean}) {
   const [open,setOpen]=useState(false);
   const [query,setQuery]=useState('');
-  const paths=useMemo(()=>['',...Array.from(new Set(folders.filter(Boolean))).sort((a,b)=>a.localeCompare(b))],[folders]);
+  const [remoteFolders,setRemoteFolders]=useState<string[]>([]);
+  useEffect(()=>{
+    // Large-vault callers cannot receive the full folder list; query folders
+    // on demand (bounded) while the picker is open.
+    if(!open||folders.length>0)return;
+    let cancelled=false;
+    const trimmed=query.trim();
+    const timer=window.setTimeout(()=>{
+      tauriAPI.listFolders({query:trimmed||undefined,limit:200})
+        .then((page)=>{if(!cancelled)setRemoteFolders(page.items.map((item)=>item.path));})
+        .catch(()=>{if(!cancelled)setRemoteFolders([]);});
+    },trimmed?120:0);
+    return ()=>{cancelled=true;window.clearTimeout(timer);};
+  },[open,query,folders.length]);
+  const paths=useMemo(()=>{
+    const source=folders.length>0?folders:remoteFolders;
+    return ['',...Array.from(new Set(source.filter(Boolean))).sort((a,b)=>a.localeCompare(b))];
+  },[folders,remoteFolders]);
   const normalized=query.trim().toLowerCase();
   const matching=useMemo(
     () => (normalized === ''
@@ -165,5 +183,5 @@ export function FolderPicker({folders=[],value,onChange,label='Vault folder',all
 export function MoveNoteDialog({folders,initial,onMove,onClose}:{folders:string[];initial:string;onMove:(path:string)=>Promise<void>;onClose:()=>void}) {
   const ref=useRef<HTMLDialogElement>(null);const [path,setPath]=useState(initial);const [busy,setBusy]=useState(false);const [error,setError]=useState('');
   useEffect(()=>{const previous=document.activeElement as HTMLElement;ref.current?.showModal();return()=>{ref.current?.close();previous?.focus();};},[]);
-  return <dialog ref={ref} className="runtime-dialog runtime-surface" onCancel={e=>{e.preventDefault();if(!busy)onClose();}} aria-label="Move note to folder" aria-busy={busy}><h2>Move note to folder</h2><FolderPicker folders={folders} value={path} onChange={setPath}/>{error&&<p className="runtime-error" role="alert">{error}</p>}<div className="runtime-actions"><button type="button" className="runtime-button" disabled={busy} onClick={onClose}>Cancel</button><button type="button" className="runtime-button runtime-primary" disabled={busy||path===initial||!!path&&!folders.includes(path)} onClick={async()=>{setBusy(true);try{await onMove(path);onClose();}catch(e){setError(String(e));}finally{setBusy(false);}}}>Move note</button></div></dialog>;
+  return <dialog ref={ref} className="runtime-dialog runtime-surface" onCancel={e=>{e.preventDefault();if(!busy)onClose();}} aria-label="Move note to folder" aria-busy={busy}><h2>Move note to folder</h2><FolderPicker folders={folders} value={path} onChange={setPath}/>{error&&<p className="runtime-error" role="alert">{error}</p>}<div className="runtime-actions"><button type="button" className="runtime-button" disabled={busy} onClick={onClose}>Cancel</button><button type="button" className="runtime-button runtime-primary" disabled={busy||path===initial||(folders.length>0&&!!path&&!folders.includes(path))} onClick={async()=>{setBusy(true);try{await onMove(path);onClose();}catch(e){setError(String(e));}finally{setBusy(false);}}}>Move note</button></div></dialog>;
 }

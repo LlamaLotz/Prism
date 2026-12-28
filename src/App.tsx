@@ -82,6 +82,12 @@ const buildGraphFromPayload = noteGraph;
 // plus link endpoints (endpoints may be node object references after a force
 // library mutates the live data). Used by loadGraph to skip setGraphData when
 // a reload produced an identical vault graph — see loadGraph for why.
+// Applied `[[wikilink]]` signature: saves that leave the link set unchanged
+// (ordinary prose edits) must not trigger a graph reload.
+function appliedLinksSignature(content: string): string {
+  return (content.match(/\[\[[^\]]*\]\]/g) ?? []).sort().join('\u0001');
+}
+
 function graphSignature(g: { nodes: GraphNode[]; links: GraphLink[] }): string {
   const endpoint = (e: any) => (typeof e === 'object' && e !== null ? e.id ?? e.title ?? '' : e);
   const nodes = g.nodes
@@ -258,7 +264,7 @@ interface VaultIndexingState {
 const H1_SYNC_MAX_NOTES = 2000;
 
 /** Above this note count semantic backfill is opt-in/scoped, never automatic. */
-const SEMANTIC_AUTO_BACKFILL_MAX_NOTES = 50000;
+const SEMANTIC_AUTO_BACKFILL_MAX_NOTES = 5000;
 
 // Deep-merges persisted settings over the defaults so a config file written by
 // an older version (missing newly-added fields) never leaves the app with
@@ -293,6 +299,8 @@ export default function App() {
   const [notes, setNotes] = useState<NoteFile[]>([]);
   const notesRef = useRef<NoteFile[]>([]);
   notesRef.current = notes;
+  const vaultPathRef = useRef(settings.vaultPath);
+  vaultPathRef.current = settings.vaultPath;
   // Large vaults (>5k notes) switch the sidebar to server-paged queries and
   // never load the whole note list into renderer memory.
   const [largeVaultMode, setLargeVaultMode] = useState(false);
@@ -487,16 +495,31 @@ export default function App() {
   }, [settings.vaultPath]);
   useEffect(() => { void loadNotebookIndex(); }, [loadNotebookIndex]);
   useEffect(() => {
-    const onChanged = () => { void loadNotebookIndex(); };
+    let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+    const onChanged = () => {
+      if (refreshTimer) clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(() => {
+        refreshTimer = null;
+        void loadNotebookIndex();
+      }, 300);
+    };
     window.addEventListener('study-collections-changed', onChanged);
     let stop: (() => void) | undefined;
     let disposed = false;
-    listen('knowledge-event', onChanged).then(off => {
+    listen<{ kind?: string }>('knowledge-event', (event) => {
+      const kind = event.payload?.kind;
+      // Job progress ticks and ordinary note autosaves do not change
+      // notebooks/study note membership (external vault edits refresh via
+      // vault-changed below; explicit collection edits via the custom event).
+      if (!kind || kind === 'job_changed' || kind === 'note_changed') return;
+      onChanged();
+    }).then(off => {
       if (disposed) off();
       else stop = off;
     }).catch(() => {});
     return () => {
       disposed = true;
+      if (refreshTimer) clearTimeout(refreshTimer);
       window.removeEventListener('study-collections-changed', onChanged);
       stop?.();
     };
@@ -1041,6 +1064,8 @@ export default function App() {
   const embedInFlightRef = useRef<Record<string, boolean>>({});
   const embedContentRef = useRef<Record<string, string>>({});
   const scheduleEmbedding = (filePath: string, content: string) => {
+    // Large vaults never queue automatic semantic embedding on save.
+    if (largeVaultModeRef.current) return;
     if (new Blob([content]).size > 200_000) {
       if (embedTimersRef.current[filePath]) clearTimeout(embedTimersRef.current[filePath]);
       delete embedTimersRef.current[filePath];
@@ -1069,6 +1094,15 @@ export default function App() {
     }, settings.linking.embedDebounceMs);
   };
 
+
+  useEffect(() => {
+    return () => {
+      for (const timer of Object.values(embedTimersRef.current)) clearTimeout(timer);
+      embedTimersRef.current = {};
+      embedInFlightRef.current = {};
+      embedContentRef.current = {};
+    };
+  }, [settings.vaultPath]);
 
   const { addLog, updateProgress, isHidden: isIngestionHidden, setHidden: setIngestionHidden, setMinimized: setIngestionMinimized } = useIngestion();
 
@@ -1137,55 +1171,100 @@ export default function App() {
   // Incremented when the once-per-session semantic backfill completes, so the
   // Related Notes panel knows embeddings now exist and refreshes itself.
   const [semanticTick, setSemanticTick] = useState(0);
+  const graphRequestSeqRef = useRef(0);
+  const graphReloadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastSavedLinksRef = useRef<Record<string, string>>({});
 
   const loadGraph = () => {
+    const vaultPath = vaultPathRef.current;
+    // Never query the graph before a vault is active (startup / vault switch):
+    // it used to log repeated "Open a vault first" failures and race a stale
+    // vault's snapshot into the new vault.
+    if (!vaultPath || !vaultReadyRef.current) return;
+    const requestSeq = ++graphRequestSeqRef.current;
     tauriAPI
       .getGraph()
       .then((payload) => {
-        const next = buildGraphFromPayload(payload,settings.vaultPath);
-        setGraphMeta({
-          truncated: Boolean(payload.truncated),
-          totalNodes: payload.totalNodes ?? payload.nodes.length,
-          totalLinks: payload.totalLinks ?? payload.links.length,
+        if (requestSeq !== graphRequestSeqRef.current) return;
+        if (vaultPathRef.current !== vaultPath) return;
+        const next = buildGraphFromPayload(payload, vaultPath);
+        setGraphMeta((prev) => {
+          const meta = {
+            truncated: Boolean(payload.truncated),
+            totalNodes: payload.totalNodes ?? payload.nodes.length,
+            totalLinks: payload.totalLinks ?? payload.links.length,
+          };
+          return prev.truncated === meta.truncated &&
+            prev.totalNodes === meta.totalNodes &&
+            prev.totalLinks === meta.totalLinks
+            ? prev
+            : meta;
         });
         setGraphData((prev) => {
-          // Skip identical snapshots. The graph is vault-wide, so note
-          // switches reload the exact same structure, and handing either
-          // graph pane a fresh object reference makes three-forcegraph /
-          // the 2D rebuild re-seed + re-heat the whole layout even though
-          // nothing changed — the graph visibly re-clumps on every note
-          // change. Compare a structural signature (identity/degree/links)
-          // rather than the object reference, since the force libraries
-          // mutate the live objects (x/y/z/fx/fy/fz) in place.
+          // Skip identical snapshots: handing the force panes a fresh object
+          // reference re-seeds + re-heats the layout even though the structure
+          // did not change.
           if (graphSignature(next) === graphSignature(prev)) return prev;
           return next;
         });
       })
       .catch((e) => {
+        if (requestSeq !== graphRequestSeqRef.current) return;
+        if (vaultPathRef.current !== vaultPath) return;
+        const message = String(e ?? '');
+        if (message.includes('Open a vault first')) return;
         console.error('Failed to load graph:', e);
         appLogger.error('Failed to load graph', e);
       });
   };
+  const scheduleGraphReload = (delay = 600) => {
+    if (graphReloadTimerRef.current) clearTimeout(graphReloadTimerRef.current);
+    graphReloadTimerRef.current = setTimeout(() => {
+      graphReloadTimerRef.current = null;
+      loadGraph();
+    }, delay);
+  };
 
+  // Only update the graph's active-note highlight here. Graph data reloads are
+  // driven by vault activation, structural mutations, debounced saves that may
+  // change links, and index completion — never by switching notes.
   useEffect(() => {
     if (graphDebounceRef.current) clearTimeout(graphDebounceRef.current);
     if (!activeNote) {
       graphNotePathRef.current = null;
       setGraphActiveNote(null);
-      loadGraph();
       return;
     }
     if (graphNotePathRef.current !== activeNote.path) {
       graphNotePathRef.current = activeNote.path;
       setGraphActiveNote(activeNote);
-      loadGraph();
       return;
     }
     graphDebounceRef.current = setTimeout(() => {
-      setGraphActiveNote(activeNote);
-      loadGraph();
+      setGraphActiveNote((prev) => (prev?.path === activeNote.path ? activeNote : prev));
     }, 1000);
-  }, [activeNote, notes]);
+    return () => {
+      if (graphDebounceRef.current) clearTimeout(graphDebounceRef.current);
+    };
+  }, [activeNote]);
+
+  useEffect(() => {
+    // Vault switches invalidate in-flight graph requests and timers.
+    if (graphReloadTimerRef.current) {
+      clearTimeout(graphReloadTimerRef.current);
+      graphReloadTimerRef.current = null;
+    }
+    graphRequestSeqRef.current += 1;
+    lastSavedLinksRef.current = {};
+    setGraphData({ nodes: [], links: [] });
+    setGraphMeta({ truncated: false, totalNodes: 0, totalLinks: 0 });
+    return () => {
+      if (graphReloadTimerRef.current) {
+        clearTimeout(graphReloadTimerRef.current);
+        graphReloadTimerRef.current = null;
+      }
+    };
+  }, [settings.vaultPath]);
 
   // Right-click policy: the custom panel-scoped menu replaces the default
   // WebView2 menu. Settings chrome is suppressed (native paste stays in text
@@ -1677,6 +1756,7 @@ export default function App() {
             total: Number(payload.total) || 0,
             error: null,
           }));
+          scheduleGraphReload(250);
         }
         return;
       }
@@ -1690,6 +1770,7 @@ export default function App() {
           total: Number(payload.total) || 0,
           error: null,
         }));
+        scheduleGraphReload(250);
         return;
       }
       setVaultIndexing({
@@ -1761,6 +1842,7 @@ export default function App() {
       streamFlushTimerRef.current = null;
     }
     setVaultIndexing({ active: true, phase: 'scanning', processed: 0, total: 0, error: null });
+    let loadedOk = false;
     try {
       // Rust streams the vault through a bounded worker pool and returns
       // lightweight metadata (no contents) — no IPC flood, no full-vault
@@ -1774,6 +1856,8 @@ export default function App() {
         totalNotes,
         indexing: stillIndexing,
       } = await tauriAPI.indexVault(path);
+      loadedOk = true;
+      if (resolvedVaultPath) vaultPathRef.current = resolvedVaultPath;
       if (resolvedVaultPath && resolvedVaultPath !== settings.vaultPath) {
         // Canonicalize legacy/mapped/symlinked selections once so every later
         // command and event uses the same vault identity as the index.
@@ -2011,6 +2095,7 @@ export default function App() {
       // First vault index (success or failure) unblocks the splash screen.
       vaultReadyRef.current = true;
       markBootReady();
+      if (loadedOk) scheduleGraphReload(0);
     }
   };
 
@@ -2072,6 +2157,8 @@ export default function App() {
           }
         }
         try { window.dispatchEvent(new CustomEvent('prism-vault-changed')); } catch { /* ignore */ }
+        void loadNotebookIndex();
+        scheduleGraphReload(600);
         return;
       }
       const prev = notesRef.current;
@@ -2097,6 +2184,8 @@ export default function App() {
       }
       notesRef.current = next;
       setNotes(next);
+      void loadNotebookIndex();
+      scheduleGraphReload(600);
     };
 
     const unlisten = listen('vault-changed', (event) => {
@@ -2455,21 +2544,38 @@ export default function App() {
 
   // 6. Save Note content (autosave blurs or keys)
   const handleSaveContent = async (filePath: string, content: string) => {
+    const previousContent =
+      activeNoteRef.current?.path === filePath && typeof activeNoteRef.current.content === 'string'
+        ? activeNoteRef.current.content
+        : null;
+    const nextLinksSignature = appliedLinksSignature(content);
+    const previousLinksSignature =
+      lastSavedLinksRef.current[filePath] ??
+      (previousContent !== null ? appliedLinksSignature(previousContent) : null);
+    lastSavedLinksRef.current[filePath] = nextLinksSignature;
     const result = await tauriAPI.writeFile({ filePath, content });
     if (result.success) {
-      // Inline update state so editor doesn't flicker or lose focus
-      setNotes((prevNotes) =>
-        prevNotes.map((note) =>
-          note.path === filePath ? { ...note, content } : note
-        )
-      );
-      if (activeNote && activeNote.path === filePath) {
-        setActiveNote((prev) => (prev ? { ...prev, content } : null));
+      // In large-vault mode never trigger an App-wide render on autosave:
+      // the Editor already holds the live document and switching notes
+      // reloads content from disk. Small vaults keep the in-memory note cache
+      // warm for instant switching.
+      if (!largeVaultModeRef.current) {
+        setNotes((prevNotes) =>
+          prevNotes.map((note) =>
+            note.path === filePath ? { ...note, content } : note
+          )
+        );
+      }
+      if (activeNoteRef.current?.path === filePath && !largeVaultModeRef.current) {
+        activeNoteRef.current = { ...activeNoteRef.current, content };
       }
 
       // Keep the semantic index warm on save (debounced + coalesced so
       // rapid autosaves collapse into a single embedding job per note)
       scheduleEmbedding(filePath, content);
+      // Only link edits change the SQLite edge graph; ordinary prose saves
+      // never trigger a graph reload.
+      if (previousLinksSignature !== nextLinksSignature) scheduleGraphReload(1500);
       appLogger.info(`Note saved: ${filePath}`);
     } else {
       console.error('Failed to write file:', result.error);
@@ -3024,7 +3130,7 @@ export default function App() {
       }
     }
 
-    if (!matched && resolvedTitle) {
+    if (!matched && resolvedTitle && !largeVaultModeRef.current) {
       try {
         const entries = await linkerService.getVaultDictionary();
         const wanted = resolvedTitle.toLowerCase();
@@ -3446,7 +3552,7 @@ export default function App() {
             graph={paneControls => showGraphPane && (
             <GraphViewContainer
               key={`${settings.appearance.themeStyle}|${settings.appearance.themeMode}|${settings.appearance.darkVariant ?? 'default'}`}
-              graphData={graphData} graphMeta={graphMeta} largeVaultMode={largeVaultMode} notes={notes} folders={folders} onSelectFolder={revealFolder}
+              graphData={graphData} graphMeta={graphMeta} largeVaultMode={largeVaultMode} vaultPath={settings.vaultPath} notes={notes} folders={folders} onSelectFolder={revealFolder}
               onSelectTopic={handleGraphSelectTopic}
               onViewTopicView={showTopicView}
               onSearchTag={searchTopicInSidebar}

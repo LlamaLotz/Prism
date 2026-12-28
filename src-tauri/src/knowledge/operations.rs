@@ -510,6 +510,14 @@ fn reconcile(c: &Connection, scope: &Scope, m: &Mutation, undo: bool) -> Result<
         let (old, new) = (old_id.as_str(), new_id.as_str());
         if m.tool == "move_folder" {
             crate::db::rename_folder_paths(c, old, new)?;
+            if let (Some(old_rel), Some(new_rel)) = (
+                crate::path_util::relative_to(&scope.root, Path::new(old)),
+                crate::path_util::relative_to(&scope.root, Path::new(new)),
+            ) {
+                let old_rel = old_rel.to_string_lossy().replace('\\', "/");
+                let new_rel = new_rel.to_string_lossy().replace('\\', "/");
+                let _ = super::pins::on_folder_renamed(c, scope, &old_rel, &new_rel);
+            }
         } else {
             // One deferred-FK transaction moves canonical and legacy path keys together.
             let tx = c.unchecked_transaction().map_err(persistence)?;
@@ -538,7 +546,15 @@ fn reconcile(c: &Connection, scope: &Scope, m: &Mutation, undo: bool) -> Result<
                 )
                 .map_err(persistence)?;
             }
+            let root_text = scope.root.to_string_lossy();
+            let folder = super::folder_for_path(&root_text, new);
+            tx.execute(
+                "UPDATE knowledge_notes SET folder=?1 WHERE path=?2",
+                params![folder, new],
+            )
+            .map_err(persistence)?;
             tx.commit().map_err(persistence)?;
+            let _ = super::pins::on_note_renamed(c, &scope.vault_id, old, new);
         }
     }
     let target = m.destination.as_deref().unwrap_or(&m.source);

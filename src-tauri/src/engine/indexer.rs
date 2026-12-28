@@ -225,6 +225,29 @@ impl ScannedFile {
 
 /// Streams the vault directory into a sorted list of markdown file metadata.
 /// Only paths + stats are held — no file contents are buffered here.
+/// Cheap bounded preflight: walks directories only until more than
+/// `LARGE_VAULT_UI_THRESHOLD` Markdown files are seen, so a fresh large vault
+/// can enter paged/background mode immediately instead of blocking the first
+/// IPC call on a full index.
+pub fn looks_like_large_vault(vault_path: &Path) -> bool {
+    let mut count = 0usize;
+    for entry in WalkDir::new(vault_path)
+        .into_iter()
+        .filter_entry(|e| e.depth() == 0 || !is_hidden(e.path()))
+        .filter_map(Result::ok)
+    {
+        let path = entry.path();
+        if !entry.file_type().is_file() || is_hidden(path) || !is_markdown(path) {
+            continue;
+        }
+        count += 1;
+        if count > LARGE_VAULT_UI_THRESHOLD {
+            return true;
+        }
+    }
+    false
+}
+
 fn scan_markdown_files(vault_path: &Path) -> Vec<ScannedFile> {
     let mut files: Vec<ScannedFile> = Vec::new();
     for entry in WalkDir::new(vault_path)
@@ -508,9 +531,9 @@ fn collect_folder_paths(vault_path: &Path) -> Vec<String> {
 /// Notes read from disk per worker before a single batched writer transaction.
 const WRITE_BATCH_SIZE: usize = 16;
 
-/// Disk-reader concurrency is capped at two workers even if `MAX_INDEX_WORKERS`
-/// grows: reading files is cheap and parallel, while SQLite writes are
-/// serialized through a single writer connection (one transaction per batch).
+/// Disk readers share `MAX_INDEX_WORKERS` (4) threads; reads are parallel while
+/// SQLite writes stay serialized through one writer connection (one bounded
+/// transaction per batch), keeping the writer lock short.
 fn run_reader_writer_pool<I, T, P, W>(items: &[I], prepare: P, mut write_batch: W) -> Result<(), String>
 where
     I: Clone + Send + Sync + 'static,
@@ -522,10 +545,10 @@ where
         return Ok(());
     }
 
-    let workers = MAX_INDEX_WORKERS.min(2).min(items.len());
+    let workers = MAX_INDEX_WORKERS.min(items.len());
     // Bounded batch queue: readers back-pressure when the writer is busy, so
     // only a handful of note bodies are ever held in memory.
-    let (batch_tx, batch_rx) = std::sync::mpsc::sync_channel::<Vec<T>>(2);
+    let (batch_tx, batch_rx) = std::sync::mpsc::sync_channel::<Vec<T>>(4);
     let queue = Arc::new(items.to_vec());
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let prepare = Arc::new(prepare);
@@ -612,11 +635,12 @@ fn write_index_batch(
                 {
                     return Ok(None);
                 }
-                let (_, changed) = crate::knowledge::sync_in_tx(
+                let (_, changed) = crate::knowledge::sync_in_tx_with_meta(
                     &savepoint,
                     &scope.vault_id,
                     &note.path_str,
                     &note.content,
+                    false,
                 )?;
                 // Record the file stats even when the content hash matched (a
                 // pure `touch`), so the next scan can skip reading this file.
@@ -629,7 +653,15 @@ fn write_index_batch(
                 // Unchanged notes were already tag-reconciled when the vault
                 // activated; only new/changed content needs a fresh tag scan.
                 if changed {
-                    let _ = db::sync_note_tags_in_tx(&savepoint, &note.path_str, &note.content);
+                    if db::sync_note_tags_in_tx(&savepoint, &note.path_str, &note.content).is_err() {
+                        // Tag sync failed inside the savepoint; still leave the
+                        // metadata FTS row consistent with the note state.
+                        let _ = crate::knowledge::refresh_meta_fts(&savepoint, &note.path_str);
+                    }
+                    // Keep the legacy flat link table current even when the
+                    // full-vault mention pass is skipped for large vaults.
+                    let targets = db::extract_applied_links(&note.content);
+                    let _ = db::update_links_flat_in_tx(&savepoint, &note.path_str, &targets);
                 }
                 Ok(Some(changed))
             })();
@@ -765,6 +797,13 @@ pub fn index_vault(
     // Load the stored per-file stat pairs so unchanged notes can be skipped
     // without reading their contents. Zero mtimes (rows from before v6) are
     // always treated as changed.
+    // Cache the vault size class for per-save dictionary/mention gating.
+    let _ = crate::knowledge::index_state_set(
+        &conn,
+        &scope.vault_id,
+        "large_vault",
+        if large_vault { "1" } else { "0" },
+    );
     let stored_stats: HashMap<String, (i64, i64)> = {
         let mut stmt = conn
             .prepare(
@@ -797,7 +836,7 @@ pub fn index_vault(
     // whose mention links may actually have changed. (Skipped on a full
     // initial/full-rescan pass where every file is scanned anyway.)
     let mut old_terms: HashMap<String, HashSet<String>> = HashMap::new();
-    if unchanged_count > 0 {
+    if !large_vault && unchanged_count > 0 {
         for file in &changed {
             old_terms.insert(
                 file.path_id.clone(),
@@ -968,29 +1007,46 @@ pub fn index_vault(
             let _ = crate::knowledge::pins::on_note_removed(&conn, &scope.vault_id, path);
             crate::knowledge::remove(&conn, path)?;
         }
-        // `purge_stale_notes` operates on the legacy global `notes` table, so
-        // it must retain rows that belong to a different vault root.
-        let mut set: HashSet<String> = scanned.iter().map(|f| f.path_id.clone()).collect();
-        let legacy_paths: Vec<String> = {
-            let mut stmt = conn
-                .prepare("SELECT path FROM notes")
+        // Remove legacy rows for the paths that disappeared from disk instead
+        // of scanning every legacy notes/backlinks/links table (O(vault) even
+        // when a single file was deleted).
+        let legacy_tx = conn
+            .unchecked_transaction()
+            .map_err(|e| e.to_string())?;
+        for path in &removed {
+            legacy_tx
+                .execute(
+                    "DELETE FROM notes WHERE id=?1 OR path=?1",
+                    rusqlite::params![path],
+                )
                 .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map([], |r| r.get(0))
+            legacy_tx
+                .execute("DELETE FROM tags WHERE note_id=?1", rusqlite::params![path])
                 .map_err(|e| e.to_string())?;
-            rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
-        };
-        for path in &legacy_paths {
-            let id = crate::path_util::path_id(Path::new(path));
-            if !Path::new(&id).starts_with(&vault_root_id) {
-                set.insert(path.clone());
-            }
+            legacy_tx
+                .execute("DELETE FROM aliases WHERE note_id=?1", rusqlite::params![path])
+                .map_err(|e| e.to_string())?;
+            legacy_tx
+                .execute(
+                    "DELETE FROM backlinks WHERE source_path=?1 OR target_path=?1",
+                    rusqlite::params![path],
+                )
+                .map_err(|e| e.to_string())?;
+            legacy_tx
+                .execute(
+                    "DELETE FROM links WHERE source=?1 OR target=?1",
+                    rusqlite::params![path],
+                )
+                .map_err(|e| e.to_string())?;
+            legacy_tx
+                .execute(
+                    "DELETE FROM denied_links WHERE note_path=?1",
+                    rusqlite::params![path],
+                )
+                .map_err(|e| e.to_string())?;
         }
-        db::purge_stale_notes(&conn, &set)?;
-        let _ = conn.execute(
-            "DELETE FROM tags WHERE note_id NOT IN (SELECT id FROM notes)",
-            [],
-        );
+        legacy_tx.commit().map_err(|e| e.to_string())?;
+        let _vault_root_id = &vault_root_id;
     }
 
     // ---- Phase 3: update the link/backlink graph ----
@@ -998,7 +1054,7 @@ pub fn index_vault(
     // rescanned; when a title/alias dictionary term was added or removed, only
     // notes whose text matches that term (via FTS prefilter, capped) are added
     // to the rescan set instead of re-reading the whole vault.
-    if !changed.is_empty() || !removed.is_empty() {
+    if !large_vault && (!changed.is_empty() || !removed.is_empty()) {
         let dictionary = crate::knowledge::dictionary(&conn, &scope.vault_id).unwrap_or_default();
         let link_targets: Vec<ScannedFile> = if unchanged_count == 0 {
             changed.clone()
@@ -1161,7 +1217,7 @@ pub fn spawn_background_index(app_handle: &tauri::AppHandle, vault_root: &Path) 
             &app,
             "INDEX",
             10,
-            "index-vault-background",
+            "index-vault",
             serde_json::json!({"root": key}),
             |job| {
                 job.check()?;
@@ -1299,6 +1355,71 @@ mod tests {
         let changed: Vec<_> = changed.into_iter().map(|f| f.name).collect();
         assert_eq!(changed, vec!["B.md", "C.md"]);
         assert_eq!(removed, vec!["/vault/Gone.md"]);
+    }
+
+    #[test]
+    fn write_index_batch_populates_folder_topics_and_final_meta_fts() {
+        let db = crate::db::Database::open(":memory:").unwrap();
+        let conn = db.conn;
+        let vault_id = crate::knowledge::vault(&conn, Path::new("/vault")).unwrap();
+        let scope = crate::knowledge::Scope {
+            vault_id,
+            root: PathBuf::from("/vault"),
+            generation: "g".to_string(),
+        };
+        let note = |content: &str, mtime: i64| PreparedNote {
+            path_str: "/vault/Projects/A.md".to_string(),
+            title: "A".to_string(),
+            aliases: vec!["Alpha".to_string()],
+            content: content.to_string(),
+            mtime_ns: mtime,
+            size_bytes: content.len() as i64,
+            meta: None,
+        };
+        let mut results = Vec::new();
+        let mut errors = Vec::new();
+        write_index_batch(
+            &conn,
+            &scope,
+            vec![note("# A\n@physics", 1)],
+            &mut results,
+            &mut errors,
+        )
+        .unwrap();
+        assert!(errors.is_empty());
+        let folder: String = conn
+            .query_row("SELECT folder FROM knowledge_notes WHERE path='/vault/Projects/A.md'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(folder, "Projects");
+        let count: i64 = conn
+            .query_row("SELECT note_count FROM knowledge_topics WHERE vault_id=(SELECT id FROM knowledge_vaults WHERE root='/vault') AND tag='physics'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+        let meta_text: String = conn
+            .query_row(
+                "SELECT f.text FROM knowledge_fts f JOIN knowledge_note_meta m ON m.fts_rowid=f.rowid
+                 JOIN knowledge_notes n ON n.id=m.note_id WHERE n.path='/vault/Projects/A.md'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(meta_text.contains("Alpha"), "{meta_text}");
+        assert!(meta_text.contains("physics"), "{meta_text}");
+
+        // Re-sync without the tag: the materialized count is removed and the
+        // final metadata row reflects the new tag set.
+        write_index_batch(
+            &conn,
+            &scope,
+            vec![note("# A\nno tags", 2)],
+            &mut results,
+            &mut errors,
+        )
+        .unwrap();
+        let count: i64 = conn
+            .query_row("SELECT count(*) FROM knowledge_topics WHERE vault_id=(SELECT id FROM knowledge_vaults WHERE root='/vault') AND tag='physics'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
     }
 
     #[test]

@@ -741,6 +741,7 @@ pub(crate) fn sync_note_tags_in_tx(
     content: &str,
 ) -> Result<(), String> {
     let tx = conn;
+    let old_topic_keys = crate::knowledge::paging::topic_keys_for_owner(tx, note_id);
     tx.execute("DELETE FROM tags WHERE note_id = ?1", params![note_id])
         .map_err(|e| e.to_string())?;
 
@@ -784,7 +785,16 @@ pub(crate) fn sync_note_tags_in_tx(
         )
         .map_err(|e| e.to_string())?;
     }
-    crate::knowledge::refresh_meta_fts(&tx, note_id)?;
+    let new_topic_keys = crate::knowledge::paging::topic_keys_for_owner(tx, note_id);
+    if old_topic_keys != new_topic_keys {
+        let _ = crate::knowledge::paging::sync_topic_contribution(
+            tx,
+            note_id,
+            &old_topic_keys,
+            &new_topic_keys,
+        );
+    }
+    crate::knowledge::refresh_meta_fts(tx, note_id)?;
     Ok(())
 }
 
@@ -890,6 +900,21 @@ pub fn upsert_note(
 ) -> Result<(), String> {
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     upsert_note_in_tx(&tx, id, title, path, aliases)?;
+    crate::knowledge::refresh_meta_fts(&tx, path)?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
+/// Same as `upsert_note` but defers the metadata-FTS refresh to the caller's
+/// following tag/note sync (avoids rebuilding the FTS meta row twice per save).
+pub fn upsert_note_deferred(
+    conn: &Connection,
+    id: &str,
+    title: &str,
+    path: &str,
+    aliases: &[String],
+) -> Result<(), String> {
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    upsert_note_in_tx(&tx, id, title, path, aliases)?;
     tx.commit().map_err(|e| e.to_string())
 }
 
@@ -926,8 +951,6 @@ pub(crate) fn upsert_note_in_tx(
         )
         .map_err(|e| e.to_string())?;
     }
-
-    crate::knowledge::refresh_meta_fts(&tx, path)?;
     Ok(())
 }
 
@@ -994,6 +1017,32 @@ pub fn rename_folder_paths(
     }
     tx.execute("UPDATE knowledge_notes SET revision=revision+1,updated_at=unixepoch() WHERE instr(path,?1)=1",[&old_prefix]).map_err(|e|e.to_string())?;
     re_point(&tx, "knowledge_notes", "path")?;
+    // Recompute the direct-parent `folder` column for every moved note so
+    // direct-child paging and folder counts stay accurate.
+    {
+        let moved: Vec<(String, String, String)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT n.id, n.path, v.root
+                     FROM knowledge_notes n JOIN knowledge_vaults v ON v.id=n.vault_id
+                     WHERE instr(n.path,?1)=1",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([&new_prefix], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
+        };
+        let mut update = tx
+            .prepare("UPDATE knowledge_notes SET folder=?2 WHERE id=?1")
+            .map_err(|e| e.to_string())?;
+        for (id, path, root) in moved {
+            let folder = crate::knowledge::folder_for_path(&root, &path);
+            update
+                .execute(params![id, folder])
+                .map_err(|e| e.to_string())?;
+        }
+    }
     re_point(&tx, "knowledge_embedding_provenance", "path")?;
     re_point(&tx, "notes", "id")?;
     re_point(&tx, "notes", "path")?;

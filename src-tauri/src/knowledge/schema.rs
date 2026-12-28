@@ -8,17 +8,19 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
-    if version > 7 {
+    if version > 8 {
         return Err("This database was created by a newer Prism version".into());
     }
-    if version == 7 {
+    if version == 8 {
         return Ok(());
     }
     // SQLite backup includes committed WAL pages; copying just the main file does not.
+    let mut backup_path: Option<std::path::PathBuf> = None;
     if let Some(path) = conn.path().filter(|p| !p.is_empty() && *p != ":memory:") {
         let backup = format!("{path}.before-runtime-{}.db", uuid::Uuid::new_v4());
         conn.backup(rusqlite::DatabaseName::Main, &backup, None)
             .map_err(|e| format!("Cannot back up index: {e}"))?;
+        backup_path = Some(std::path::PathBuf::from(backup));
     }
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     if version == 0 {
@@ -38,9 +40,145 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
     if version < 7 {
         tx.execute_batch(PINS_V7).map_err(|e| e.to_string())?;
     }
-    tx.execute_batch("PRAGMA user_version = 7")
+    if version < 8 {
+        tx.execute_batch(SCALE_V8).map_err(|e| e.to_string())?;
+        backfill_scale_v8(&tx)?;
+    }
+    tx.execute_batch("PRAGMA user_version = 8")
         .map_err(|e| e.to_string())?;
-    tx.commit().map_err(|e| e.to_string())
+    tx.commit().map_err(|e| e.to_string())?;
+    // Prune older pre-migration backups after the new schema is safely committed
+    // so repeated upgrades cannot accumulate multi-hundred-MB snapshots.
+    if let (Some(current), Some(db_path)) = (backup_path, conn.path().filter(|p| !p.is_empty() && *p != ":memory:")) {
+        prune_old_backups(std::path::Path::new(db_path), &current);
+    }
+    Ok(())
+}
+
+/// v8: index the hot save/index lookups and materialize direct-parent folders
+/// and topic counts so paged vault queries stay sub-millisecond at 1M notes.
+const SCALE_V8: &str = r#"
+ALTER TABLE knowledge_notes ADD COLUMN folder TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS knowledge_notes_hash ON knowledge_notes(vault_id, hash);
+CREATE INDEX IF NOT EXISTS knowledge_notes_id ON knowledge_notes(vault_id, deleted, id);
+CREATE INDEX IF NOT EXISTS knowledge_notes_folder_title ON knowledge_notes(vault_id, deleted, folder, title COLLATE NOCASE, id);
+CREATE INDEX IF NOT EXISTS knowledge_notes_folder_updated ON knowledge_notes(vault_id, deleted, folder, mtime_ns DESC, id);
+CREATE INDEX IF NOT EXISTS knowledge_edges_target_nocase ON knowledge_edges(target_ref COLLATE NOCASE);
+CREATE TABLE IF NOT EXISTS knowledge_topics(
+ vault_id TEXT NOT NULL,
+ tag TEXT NOT NULL,
+ note_count INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(vault_id, tag));
+CREATE INDEX IF NOT EXISTS knowledge_topics_count ON knowledge_topics(vault_id, note_count DESC, tag ASC);
+"#;
+
+fn prune_old_backups(db_path: &std::path::Path, current: &std::path::Path) {
+    let Some(file_name) = db_path.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let Some(dir) = db_path.parent() else { return; };
+    let prefix = format!("{file_name}.before-runtime-");
+    let Ok(entries) = std::fs::read_dir(dir) else { return; };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with(&prefix) && name.ends_with(".db") && path != current {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Backfills the v8 derived columns/tables from existing rows. Runs once inside
+/// the migration transaction so already-indexed notes become immediately
+/// queryable by direct folder and topic without a full re-index.
+fn backfill_scale_v8(tx: &Connection) -> Result<(), String> {
+    // 1. Direct parent folder (POSIX relative path, '' for vault root).
+    let rows: Vec<(String, String, String)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT n.id, n.path, v.root
+                 FROM knowledge_notes n JOIN knowledge_vaults v ON v.id=n.vault_id",
+            )
+            .map_err(|e| e.to_string())?;
+        let mapped = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(|e| e.to_string())?;
+        mapped
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    {
+        let mut update = tx
+            .prepare("UPDATE knowledge_notes SET folder=?2 WHERE id=?1")
+            .map_err(|e| e.to_string())?;
+        for (id, path, root) in rows {
+            let folder = super::folder_for_path(&root, &path);
+            // Newly-added column defaults to '' which is already correct for
+            // root-level notes; only non-empty parent folders need an update.
+            if !folder.is_empty() {
+                update
+                    .execute(rusqlite::params![id, folder])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    // 2. Normalized tag index + materialized topic counts (legacy tags table).
+    let has_tags: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='tags')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(false);
+    if has_tags {
+        let _ = tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_tags_norm_note
+             ON tags(lower(trim(ltrim(tag_name,'@# '))), note_id);",
+        );
+        tx.execute_batch(
+            "DELETE FROM knowledge_topics;
+             INSERT INTO knowledge_topics(vault_id, tag, note_count)
+             SELECT n.vault_id,
+                    lower(trim(ltrim(t.tag_name,'@# '))) AS tag_key,
+                    COUNT(DISTINCT n.id)
+             FROM tags t JOIN knowledge_notes n ON n.path = t.note_id
+             WHERE n.deleted = 0
+               AND length(trim(ltrim(t.tag_name,'@# '))) > 0
+             GROUP BY n.vault_id, tag_key;",
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    // 3. Cache the vault size class so save paths can skip whole-vault
+    // dictionary/mention scans without counting rows on every save.
+    let vaults: Vec<(String, i64)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT v.id, (SELECT count(*) FROM knowledge_notes n
+                               WHERE n.vault_id=v.id AND n.deleted=0)
+                 FROM knowledge_vaults v",
+            )
+            .map_err(|e| e.to_string())?;
+        let mapped = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| e.to_string())?;
+        mapped
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    for (vault_id, count) in vaults {
+        let large = if count > crate::engine::indexer::LARGE_VAULT_UI_THRESHOLD as i64 {
+            "1"
+        } else {
+            "0"
+        };
+        tx.execute(
+            "INSERT INTO knowledge_index_state(vault_id,key,value) VALUES (?1,'large_vault',?2)
+             ON CONFLICT(vault_id,key) DO UPDATE SET value=excluded.value",
+            rusqlite::params![vault_id, large],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// v6 scale groundwork: per-file stat columns for incremental reconciliation,
@@ -208,7 +346,7 @@ mod tests {
         assert_eq!(
             c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            7
+            8
         );
     }
 
@@ -260,6 +398,41 @@ mod tests {
         );
     }
     #[test]
+    fn v8_upgrade_backfills_direct_folders_and_topics() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        c.execute_batch(DOCUMENTS).unwrap();
+        c.execute_batch(META_FTS).unwrap();
+        c.execute_batch(JOURNAL).unwrap();
+        c.execute_batch(PINS_V7).unwrap();
+        c.execute_batch(SCALE_V6).unwrap();
+        c.execute_batch(
+            "CREATE TABLE tags(note_id TEXT, tag_name TEXT);
+             INSERT INTO knowledge_vaults(id,root) VALUES ('v','/vault');
+             INSERT INTO knowledge_notes(id,vault_id,path,title,hash) VALUES
+               ('n1','v','/vault/Projects/A.md','A','h1'),
+               ('n2','v','/vault/Root.md','Root','h2');
+             INSERT INTO tags VALUES ('/vault/Projects/A.md','@math'),('/vault/Projects/A.md','@Physics'),('/vault/Root.md','@math');
+             PRAGMA user_version=7;",
+        )
+        .unwrap();
+        migrate(&c).unwrap();
+        assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 8);
+        let folder: String = c.query_row("SELECT folder FROM knowledge_notes WHERE id='n1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(folder, "Projects");
+        let root_folder: String = c.query_row("SELECT folder FROM knowledge_notes WHERE id='n2'", [], |r| r.get(0)).unwrap();
+        assert_eq!(root_folder, "");
+        let math: i64 = c.query_row("SELECT note_count FROM knowledge_topics WHERE vault_id='v' AND tag='math'", [], |r| r.get(0)).unwrap();
+        let physics: i64 = c.query_row("SELECT note_count FROM knowledge_topics WHERE vault_id='v' AND tag='physics'", [], |r| r.get(0)).unwrap();
+        assert_eq!((math, physics), (2, 1));
+        let indexes: i64 = c.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN
+             ('knowledge_notes_hash','knowledge_notes_id','knowledge_notes_folder_title','knowledge_notes_folder_updated','knowledge_edges_target_nocase','idx_tags_norm_note','knowledge_topics_count')",
+            [], |r| r.get(0)).unwrap();
+        assert_eq!(indexes, 7);
+    }
+
+    #[test]
     fn failed_schema_rolls_back() {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch("CREATE TABLE knowledge_blocks(id TEXT)")
@@ -295,7 +468,7 @@ mod backup_tests {
             assert_eq!(
                 c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                     .unwrap(),
-                if fail { 1 } else { 7 }
+                if fail { 1 } else { 8 }
             );
             assert_eq!(
                 c.query_row("SELECT value FROM history", [], |r| r.get::<_, String>(0))
@@ -348,7 +521,7 @@ mod backup_tests {
             assert_eq!(
                 c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                     .unwrap(),
-                if fail { 2 } else { 7 }
+                if fail { 2 } else { 8 }
             );
             if fail {
                 assert!(c.prepare("SELECT * FROM knowledge_documents").is_err());

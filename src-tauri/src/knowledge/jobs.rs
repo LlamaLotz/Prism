@@ -1,5 +1,6 @@
 //! Durable bounded scheduler. Foreground and background have separate slots.
 use rusqlite::{params, Connection, OptionalExtension};
+use tauri::Emitter;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Condvar, Mutex, OnceLock, RwLock};
@@ -361,7 +362,18 @@ impl JobContext {
             params![self.id, value.clamp(0.0, 1.0)],
         )
         .map_err(|e| e.to_string())?;
-        super::emit(&self.app, &c, &self.scope.vault_id, "job_changed", &self.id)
+        // Progress ticks are transient UI updates: emit without appending a
+        // durable row to knowledge_events on every 500 ms tick.
+        let _ = self.app.emit(
+            "knowledge-event",
+            super::RuntimeEvent {
+                sequence: 0,
+                vault_id: self.scope.vault_id.clone(),
+                kind: "job_changed".into(),
+                entity_id: self.id.clone(),
+            },
+        );
+        Ok(())
     }
 }
 fn list_knowledge_jobs_sync(app: &tauri::AppHandle) -> Result<Vec<Job>, String> {
@@ -493,7 +505,7 @@ fn claim(c: &Connection, id: &str, priority: i64) -> Result<bool, String> {
 }
 /// Vaults above this note count do not automatically resume full-vault
 /// embedding backfill jobs; semantic search becomes opt-in/scoped instead.
-pub const SEMANTIC_AUTO_BACKFILL_MAX_NOTES: i64 = 50_000;
+pub const SEMANTIC_AUTO_BACKFILL_MAX_NOTES: i64 = crate::engine::indexer::LARGE_VAULT_UI_THRESHOLD as i64;
 
 pub(crate) fn auto_backfill_allowed_for_count(count: i64) -> bool {
     count <= SEMANTIC_AUTO_BACKFILL_MAX_NOTES
@@ -501,6 +513,9 @@ pub(crate) fn auto_backfill_allowed_for_count(count: i64) -> bool {
 
 /// True when automatic full-vault embedding backfill is allowed for a vault.
 pub(crate) fn auto_backfill_allowed(c: &Connection, vault_id: &str) -> bool {
+    if super::index_state_get(c, vault_id, "large_vault").as_deref() == Some("1") {
+        return false;
+    }
     let count: i64 = c
         .query_row(
             "SELECT count(*) FROM knowledge_notes WHERE vault_id=?1 AND deleted=0",
@@ -509,6 +524,23 @@ pub(crate) fn auto_backfill_allowed(c: &Connection, vault_id: &str) -> bool {
         )
         .unwrap_or(0);
     auto_backfill_allowed_for_count(count)
+}
+
+/// Cancels any interrupted automatic embedding work for the active vault
+/// (used when a vault is known to be in large-vault mode before its background
+/// index updates the cached size state).
+pub fn cancel_interrupted_embeddings(app: &tauri::AppHandle) {
+    let Ok(scope) = super::current(app) else {
+        return;
+    };
+    let Ok(c) = crate::db::init_db(app) else {
+        return;
+    };
+    let _ = c.execute(
+        "UPDATE knowledge_jobs SET state='cancelled',error='Automatic embeddings are disabled for large vaults.'
+         WHERE vault_id=?1 AND state='interrupted' AND kind IN ('EMBED','EMBED_BACKFILL')",
+        [&scope.vault_id],
+    );
 }
 
 pub fn resume_embeddings(app: tauri::AppHandle) {
@@ -527,7 +559,16 @@ pub fn resume_embeddings(app: tauri::AppHandle) {
             {
                 break;
             }
-            if kind == "EMBED_BACKFILL" && !auto_backfill {
+            if !auto_backfill {
+                // Large vaults: do not resume automatic embedding work from a
+                // previous session. Mark interrupted records cancelled so they
+                // do not linger as resumable jobs on every launch.
+                if let Ok(c) = crate::db::init_db(&app) {
+                    let _ = c.execute(
+                        "UPDATE knowledge_jobs SET state='cancelled',error='Automatic embeddings are disabled for large vaults.' WHERE id=?1 AND state='interrupted'",
+                        [&id],
+                    );
+                }
                 continue;
             }
             let result = if kind == "EMBED_BACKFILL" {

@@ -38,6 +38,8 @@ interface LinkHubProps {
   onDeny: (kind: string, target: string, matchedText?: string | null, start?: number, end?: number) => void;
   onRestore: (entry?: DeniedLink) => void;
   onRefresh: () => void;
+  /** Large-vault paged mode: explicitly embed/query this note on demand. */
+  onRequestSemantic?: () => void;
   onCollapse: () => void;
 }
 
@@ -110,6 +112,7 @@ export const LinkHub: React.FC<LinkHubProps> = ({
   onDeny,
   onRestore,
   onRefresh,
+  onRequestSemantic,
   onCollapse,
 }) => {
   const previewContext = { notes: allNotes, notePath, activeContent, onOpen: onWikiLinkClick };
@@ -184,7 +187,11 @@ export const LinkHub: React.FC<LinkHubProps> = ({
     const entry = dictionary.find(([path, label]) =>
       path?.toLowerCase() === needle || label?.toLowerCase() === needle
     );
-    return entry?.[1] ?? id;
+    if (entry) return entry[1];
+    if (pagedVault && /[\\/]/.test(id)) {
+      return id.replace(/\\/g, '/').split('/').pop()?.replace(/\.md$/i, '') || id;
+    }
+    return id;
   };
   const titleByPath = (path: string) =>
     allNotes.find((n) => n.path === path)?.title ??
@@ -355,6 +362,19 @@ export const LinkHub: React.FC<LinkHubProps> = ({
         </div>
         <div className="linkhub-header-actions flex items-center gap-2 shrink-0">
           {isLoading && <span className="text-xs text-slate-500 italic whitespace-nowrap">Scanning…</span>}
+          {pagedVault && onRequestSemantic && (
+            <PrismButton
+              onClick={onRequestSemantic}
+              disabled={isLoading}
+              size="sm"
+              title="Embed this note on demand and find semantic matches"
+              aria-label="Find semantic matches"
+              className="linkhub-semantic inline-flex items-center gap-1.5 px-2.5 py-1 text-xs text-slate-400 hover:text-brand-400 border border-slate-800 rounded transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
+              icon={<Sparkles className="w-3 h-3" />}
+            >
+              Semantic
+            </PrismButton>
+          )}
           <PrismButton
             onClick={onCollapse}
             size="sm"

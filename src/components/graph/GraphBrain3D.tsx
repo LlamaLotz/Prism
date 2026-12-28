@@ -555,6 +555,11 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
   const pickAtRef = useRef<((clientX: number, clientY: number) => number) | null>(null);
   const lastTooltipKeyRef = useRef('');
   const shaderTimeRef = useRef(0);
+  const loopWakeRef = useRef<(holdMs?: number) => void>(() => {});
+  const inViewRef = useRef(true);
+  const holdingUntilRef = useRef(0);
+  const controlsActiveRef = useRef(false);
+  const pointerDownRef = useRef(false);
 
   const prefersReducedMotion = usePrefersReducedMotion();
   const reduceMotionRef = useRef(prefersReducedMotion);
@@ -562,6 +567,8 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
 
   const [webglFailed, setWebglFailed] = useState(false);
   const [autoRotate, setAutoRotate] = useState(autoRotateOnLoad && !prefersReducedMotion);
+  const autoRotateRef = useRef(autoRotate);
+  autoRotateRef.current = autoRotate;
   const [tooltip, setTooltip] = useState<TooltipState | null>(null);
 
   const onSelectNoteByTitleRef = useRef(onSelectNoteByTitle);
@@ -752,6 +759,16 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     controls.maxDistance = 9.5;
     controls.target.copy(HOME_TARGET);
     controls.update();
+    const onControlsStart = () => {
+      controlsActiveRef.current = true;
+      wakeLoop(0);
+    };
+    const onControlsEnd = () => {
+      controlsActiveRef.current = false;
+      wakeLoop(520);
+    };
+    controls.addEventListener('start', onControlsStart);
+    controls.addEventListener('end', onControlsEnd);
 
     const contentGroup = new THREE.Group();
     const tractGroup = new THREE.Group();
@@ -807,6 +824,11 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       if (composer && !bloomFailedRef.current) {
         try {
           composer.setSize(w, h);
+          // Bloom runs its mip chain at half resolution: same glow, 4x less fill.
+          bloomPassRef.current?.setSize(
+            Math.max(1, Math.round(w * 0.5)),
+            Math.max(1, Math.round(h * 0.5)),
+          );
         } catch (error) {
           bloomFailedRef.current = true;
           composerRef.current = null;
@@ -824,13 +846,14 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     );
     let ensureLoop = () => {};
     let pauseLoop = () => {};
+    let wakeLoop = (_holdMs = 0) => {};
     const resizeObserver = new ResizeObserver((entries) => {
       const entry = entries[0];
       if (!entry) return;
       const { width, height } = entry.contentRect;
       if (width > 0 && height > 0) {
         applySize(width, height);
-        ensureLoop();
+        wakeLoop(200);
       }
     });
     resizeObserver.observe(container);
@@ -915,6 +938,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       pointerX = event.clientX;
       pointerY = event.clientY;
       pointerDirty = true;
+      wakeLoop(260);
     };
     const onPointerLeave = () => {
       pointerInside = false;
@@ -922,14 +946,19 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       setHoveredIndex(-1);
       onHoverFocusRef.current?.(null);
       suppressedHubRef.current = null;
+      wakeLoop(260);
     };
     const onPointerDown = (event: PointerEvent) => {
+      pointerDownRef.current = true;
+      wakeLoop(0);
       if (event.button !== 0) return;
       downX = event.clientX;
       downY = event.clientY;
       downButton = 0;
     };
     const onPointerUp = (event: PointerEvent) => {
+      pointerDownRef.current = false;
+      wakeLoop(520);
       if (downButton !== 0) return;
       downButton = -1;
       if (event.button !== 0) return;
@@ -953,7 +982,9 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       }
     };
     const onPointerCancel = () => {
+      pointerDownRef.current = false;
       downButton = -1;
+      wakeLoop(300);
     };
     const onContextMenu = (event: Event) => {
       event.preventDefault();
@@ -969,11 +1000,12 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     let raf = 0;
     let lastFrame = performance.now();
     let lastTooltipAt = 0;
-    const canRender = () => !document.hidden && container.clientWidth > 0 && container.clientHeight > 0;
+    const canRender = () =>
+      inViewRef.current && !document.hidden && container.clientWidth > 0 && container.clientHeight > 0;
     const tick = (now: number) => {
       raf = 0;
       // Pause physics, shader-time updates and WebGL rendering entirely while
-      // the window is hidden or the graph container has no layout size.
+      // the window is hidden, the pane is offscreen, or there is no layout size.
       if (!canRender()) {
         lastFrame = now;
         return;
@@ -1195,7 +1227,23 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
         // render directly with crisp non-bloom alpha blending.
         renderer.render(scene, camera);
       }
-      raf = requestAnimationFrame(tick);
+      // Stay running only while something is actually changing: auto-rotate,
+      // active pointer/controls, tweened state, or an explicit wake hold.
+      // Idle graphs stop issuing RAF/WebGL frames entirely.
+      const idle =
+        performance.now() >= holdingUntilRef.current &&
+        !(autoRotateRef.current && !reduceMotionRef.current) &&
+        !controlsActiveRef.current &&
+        !pointerDownRef.current &&
+        resetAnimRef.current === null &&
+        !stateAnimatingRef.current &&
+        hoverAnimIndicesRef.current.size === 0 &&
+        !pointerDirty;
+      if (!idle) {
+        raf = requestAnimationFrame(tick);
+      } else {
+        lastFrame = now;
+      }
     };
     const startLoop = () => {
       if (!canRender() || raf !== 0) return;
@@ -1203,6 +1251,13 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       raf = requestAnimationFrame(tick);
     };
     ensureLoop = startLoop;
+    wakeLoop = (holdMs = 0) => {
+      if (typeof window === 'undefined') return;
+      const now = performance.now();
+      if (holdMs > 0) holdingUntilRef.current = Math.max(holdingUntilRef.current, now + holdMs);
+      startLoop();
+    };
+    loopWakeRef.current = wakeLoop;
     pauseLoop = () => {
       if (raf !== 0) {
         cancelAnimationFrame(raf);
@@ -1211,12 +1266,24 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     };
     const onVisibilityChange = () => {
       if (document.hidden) pauseLoop();
-      else startLoop();
+      else wakeLoop(220);
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
-    startLoop();
+    const viewObserver = typeof IntersectionObserver !== 'undefined'
+      ? new IntersectionObserver((entries) => {
+          inViewRef.current = entries.some((entry) => entry.isIntersecting);
+          if (!inViewRef.current) pauseLoop();
+          else wakeLoop(220);
+        }, { threshold: 0.01 })
+      : null;
+    viewObserver?.observe(container);
+    wakeLoop(500);
 
     return () => {
+      loopWakeRef.current = () => {};
+      viewObserver?.disconnect();
+      controls.removeEventListener('start', onControlsStart);
+      controls.removeEventListener('end', onControlsEnd);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       pauseLoop();
       resizeObserver.disconnect();
@@ -1873,7 +1940,27 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     if (!controls) return;
     controls.autoRotate = autoRotate && !prefersReducedMotion;
     controls.autoRotateSpeed = autoRotateSpeed;
+    loopWakeRef.current(autoRotate ? 0 : 220);
   }, [autoRotate, autoRotateSpeed, prefersReducedMotion, webglFailed]);
+
+  // Any visual input change needs at least a short render/tween window because
+  // the loop sleeps when nothing is moving.
+  useEffect(() => {
+    loopWakeRef.current(900);
+  }, [
+    graphData,
+    placement,
+    focus,
+    traceGlow,
+    activeNote,
+    themeMode,
+    bioluminescence,
+    accentColor,
+    nodeColor,
+    exposure,
+    brainDisplay,
+    webglFailed,
+  ]);
 
   const handleResetCamera = useCallback(() => {
     const camera = cameraRef.current;
@@ -1884,6 +1971,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       camera.position.copy(HOME_POSITION);
       controls.target.copy(HOME_TARGET);
       controls.update();
+      loopWakeRef.current(140);
       return;
     }
     resetAnimRef.current = {
@@ -1892,6 +1980,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       fromPos: camera.position.clone(),
       fromTarget: controls.target.clone(),
     };
+    loopWakeRef.current(760);
   }, []);
 
   const withPaneClose = (items: ContextMenuEntry[]): ContextMenuEntry[] => {

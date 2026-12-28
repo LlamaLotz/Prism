@@ -1883,7 +1883,7 @@ null
 
 ### list_notes
 
-- Status: implemented (paged list API; frontend migration in progress)
+- Status: implemented (paged list API; schema v8 folder indexes)
 - Rust: `fn list_notes(app: AppHandle, query: NoteListQuery) -> Result<NotePage, String>`
 - Request:
 
@@ -1891,6 +1891,7 @@ null
 {
   "query": {
     "folder": "Projects/Book",
+    "parentFolder": "Projects/Book",
     "tag": "@science",
     "sort": "title",
     "cursor": null,
@@ -1900,6 +1901,7 @@ null
 ```
 
 - `folder`: optional vault-relative folder; includes descendant notes via indexed path range.
+- `parentFolder`: optional direct-parent filter (exact match; `""` = vault root) backed by the indexed `folder` column. Large-vault sidebar paging uses this instead of `folder`.
 - `tag`: optional tag filter (normalized case-insensitively, leading `@`/`#` ignored).
 - `sort`: `"title"` (default, case-insensitive ascending) or `"updated"` (newest first).
 - `cursor`: opaque keyset cursor from the previous `nextCursor`; invalid cursors return `INVALID_CURSOR: …`.
@@ -1911,9 +1913,9 @@ null
 
 - Status: implemented (materialized folder tree)
 - Rust: `fn list_folders(app: AppHandle, query: FolderListQuery) -> Result<FolderPage, String>`
-- Request: `{ "query": { "parent": "Projects" } }` (`parent` omitted or `""` = vault root).
-- Response: `{ "items": [{ "path", "parent", "name", "noteCount", "childCount" }] }` for direct children, sorted case-insensitively by name.
-- Folder rows are rebuilt by `index_vault` from the scanned directory tree (empty folders included).
+- Request: `{ "query": { "parent": "Projects" } }` (`parent` omitted or `""` = vault root), or `{ "query": { "query": "Proj", "limit": 100 } }` for bounded case-insensitive folder search.
+- Response: `{ "items": [{ "path", "parent", "name", "noteCount", "childCount" }] }` for direct children, sorted case-insensitively by name. Search results are ordered by path and capped at `limit` (`1..=500`).
+- Folder rows are rebuilt by `index_vault` from the scanned directory tree (empty folders included); orphaned folder pins are pruned on rebuild.
 
 ### list_topics
 
@@ -1921,6 +1923,19 @@ null
 - Rust: `fn list_topics(app: AppHandle, query: TopicListQuery) -> Result<TopicPage, String>`
 - Request: `{ "query": { "cursor": null, "limit": 100 } }` (`limit` clamped `1..=500`).
 - Response: `{ "items": [{ "tag": "science", "count": 12 }], "nextCursor": string|null }`, ordered by count descending then tag ascending. Tags are normalized (trimmed, lowercase, leading `@`/`#` stripped). Invalid cursors return `INVALID_CURSOR: …`.
+- Reads the incrementally maintained `knowledge_topics` table (schema v8); falls back to the live aggregate only when the materialized table is empty while legacy tags exist.
+
+### get_graph_topics
+
+- Status: implemented (schema v8)
+- Rust: `fn get_graph_topics(app: AppHandle, limit_topics: Option<usize>, notes_per_topic: Option<usize>) -> Result<Vec<(String, Vec<(String, String)>)>, String>`
+- Returns top topics and up to `notesPerTopic` `[path, title]` rows each in one bounded backend call (used by the large-vault graph topic layer instead of N+1 `list_notes`).
+
+### scan_note_mentions
+
+- Status: implemented (bounded large-vault mention scan)
+- Rust: `fn scan_note_mentions(app_handle: AppHandle, note_path: Option<String>, content: String) -> Result<Vec<linker::LinkMention>, String>`
+- Small vaults use the in-memory title/alias dictionary; large vaults extract bounded word n-grams from `content`, probe the indexed title/alias lookups in batches, and run the exact linker only over matched titles. Offsets are UTF-16 code units matching the LinkHub contract.
 
 ### index_vault (large-vault fields)
 
@@ -1952,7 +1967,7 @@ null
 - Status: implemented (explicit scoped semantic embedding for large vaults)
 - Rust: `fn embed_scope(app: AppHandle, folder: Option<String>, tag: Option<String>, limit: Option<usize>) -> Result<usize, String>`
 - Request: `{ "folder": "Projects", "tag": null, "limit": 2000 }` — `limit` clamped `1..=50000`, default `2000`.
-- Response: number of notes embedded by the job. Runs as a persistent `EMBED_BACKFILL` job with a scope-specific dedup key; never triggered automatically above 50,000 notes.
+- Response: number of notes embedded by the job. Runs as a persistent `EMBED_BACKFILL` job with a scope-specific dedup key; never triggered automatically above 5,000 notes. Folder scope is validated and strictly upper-bounded by the folder prefix.
 
 ### list_pins
 
@@ -1967,3 +1982,14 @@ null
 - Request: `{ "kind": "note" | "folder", "path": "/vault/Note.md" | "Projects/Book", "pinned": true }`
 - Pins are stored in `knowledge_pins(vault_id, kind, path, position, created_at)`; pinning an already-pinned item moves it to the top. Renames/moves rewrite pinned paths; deletes remove affected pins.
 - Errors: `INVALID_INPUT: …`, `NOT_FOUND: …`.
+
+### write_file (result)
+
+- Status: implemented (schema v8 hot path)
+- `write_file` now returns `{ "revision": string, "bytes": number }` so `noteIO.writeNote` can update its cached revision/size without a follow-up `read_note_chunk` round-trip. Older callers that ignore the result still work.
+- Save path skips automatic mention scanning on large vaults via the cached `large_vault` state; the upsert metadata refresh is deferred so the final tag sync refreshes the metadata FTS row once with complete aliases+tags (indexer batches likewise refresh once).
+
+### Schema v8 summary
+
+- Added `knowledge_notes.folder` (direct parent), folder/hash/id indexes, `knowledge_edges_target_nocase`, `idx_tags_norm_note`, and `knowledge_topics` materialized counts.
+- Migration backfills `folder` and `knowledge_topics` inside the migration transaction and prunes older `.before-runtime-*.db` backups after commit.

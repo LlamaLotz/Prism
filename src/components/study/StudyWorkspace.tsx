@@ -157,7 +157,29 @@ export function StudyWorkspace({vaultPath,onImport,onOpenNote,onOpenSettings,uns
  useEffect(()=>{const timer=setTimeout(()=>void loadNotes().catch(e=>notifyError(e)),180);return()=>clearTimeout(timer);},[loadNotes]);
  const refreshSelection=useCallback(async()=>{if(!selected){setSources([]);setArtifacts([]);return;}const [sourceRows,materials]=await Promise.all([study.request<StudySource[]>(vaultPath,'sources',{collectionId:selected}),study.request<Artifact[]>(vaultPath,'artifacts',{collectionId:selected})]);if(alive.current&&current.current===selected){setSources(sourceRows);setArtifacts(materials);}},[vaultPath,selected]);
  useEffect(()=>{operation.current++;previewOperation.current++;setDetail(viewers[artifactByNotebook[selected]]??null);setSourcePreview(null);void refreshSelection().catch(e=>notifyError(e));},[refreshSelection]);
- useEffect(()=>{const subscription=listen('knowledge-event',()=>{void loadNotes().catch(()=>{});void refreshSelection().catch(()=>{});if(detail)void openArtifact(detail.artifact.id).catch(()=>{});});return()=>{void subscription.then(stop=>stop()).catch(()=>{});};},[loadNotes,refreshSelection,detail?.artifact.id]);
+ useEffect(()=>{
+  let timer:ReturnType<typeof setTimeout>|null=null;
+  let disposed=false;
+  const refresh=()=>{
+   if(timer)clearTimeout(timer);
+   timer=setTimeout(()=>{
+    timer=null;
+    if(disposed)return;
+    void loadNotes().catch(()=>{});
+    void refreshSelection().catch(()=>{});
+    if(detail)void openArtifact(detail.artifact.id).catch(()=>{});
+   },300);
+  };
+  const subscription=listen<{kind?:string}>('knowledge-event',(event)=>{
+   const kind=event.payload?.kind;
+   // Autosave note_changed events don't alter notebook membership/artifacts.
+   if(!kind||kind==='job_changed'||kind==='note_changed')return;
+   refresh();
+  });
+  let stopVault: (()=>void)|undefined;
+  void listen('vault-changed',()=>refresh()).then(stop=>{if(disposed)stop();else stopVault=stop;}).catch(()=>{});
+  return()=>{disposed=true;if(timer)clearTimeout(timer);stopVault?.();void subscription.then(stop=>stop()).catch(()=>{});};
+ },[loadNotes,refreshSelection,detail?.artifact.id]);
  useEffect(()=>{
   const handler=(event:Event)=>{
    const {paths,vault}=(event as CustomEvent<{paths:string[];vault:string}>).detail;

@@ -537,13 +537,21 @@ export const Editor: React.FC<EditorProps> = ({
   // Bumped on every CodeMirror doc change so the toolbar Undo/Redo buttons
   // re-evaluate their disabled state against the live history depth.
   const [histTick, setHistTick] = useState(0);
+  const historyAvailabilityRef = useRef({ undo: false, redo: false });
   const [content, setContent] = useState('');
+  const [resolvedPagedNotes, setResolvedPagedNotes] = useState<NoteFile[]>([]);
+  const pagedVaultRef = useRef(pagedVault);
+  pagedVaultRef.current = pagedVault;
+  const contentSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [isSaved, setIsSaved] = useState(true);
   const dirtyPathsRef = useRef(new Set<string>());
   const publishStudyDirty = useCallback((path: string, dirty: boolean) => {
+    const wasDirty = dirtyPathsRef.current.has(path);
     if (dirty) dirtyPathsRef.current.add(path);
     else dirtyPathsRef.current.delete(path);
-    window.dispatchEvent(new CustomEvent('study-note-dirty', { detail: { path, dirty } }));
+    if (wasDirty !== dirty) {
+      window.dispatchEvent(new CustomEvent('study-note-dirty', { detail: { path, dirty } }));
+    }
   }, []);
   const publishStudySaved = useCallback((path: string, savedContent: string) => {
     if (noteRef.current?.path === path && contentRef.current !== savedContent) return;
@@ -794,7 +802,46 @@ export const Editor: React.FC<EditorProps> = ({
   // earlier) calls this ref at save time.
   const autoApplyMentionsRef = useRef<() => string | null>(() => null);
 
-  const noteTitles = useMemo(() => allNotes.map((n) => n.title), [allNotes]);
+  // In paged mode the full note list is absent; resolve up to 100 wikilink
+  // targets for preview styling/cards only (bounded backend lookup).
+  useEffect(() => {
+    if (!pagedVault) {
+      setResolvedPagedNotes((prev) => (prev.length ? [] : prev));
+      return;
+    }
+    const targets = Array.from(
+      new Set(
+        Array.from(content.matchAll(/\[\[([^\]|#]+)/g))
+          .map((m) => m[1].trim())
+          .filter(Boolean),
+      ),
+    ).slice(0, 100);
+    if (targets.length === 0) {
+      setResolvedPagedNotes((prev) => (prev.length ? [] : prev));
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      tauriAPI
+        .resolveNotes(targets)
+        .then((rows) => {
+          if (!cancelled) setResolvedPagedNotes(rows);
+        })
+        .catch(() => {});
+    }, 250);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [pagedVault, content]);
+  const presentationNotes = useMemo(() => {
+    if (!pagedVault) return allNotes;
+    const map = new Map<string, NoteFile>();
+    for (const n of allNotes) map.set(n.path, n);
+    for (const n of resolvedPagedNotes) map.set(n.path, n);
+    return Array.from(map.values());
+  }, [pagedVault, allNotes, resolvedPagedNotes]);
+  const noteTitles = useMemo(() => presentationNotes.map((n) => n.title), [presentationNotes]);
 
   // Splitting a multi-MB note per render (scroll events, preview frames) is
   // needless GC churn — the line array only changes with the content itself.
@@ -835,6 +882,13 @@ export const Editor: React.FC<EditorProps> = ({
         view.dispatch({ changes: { from: 0, to: current.length, insert: next }, annotations: Transaction.addToHistory.of(false) });
       }
     }
+  }, []);
+  const flushContentSync = useCallback(() => {
+    if (contentSyncTimerRef.current !== null) {
+      clearTimeout(contentSyncTimerRef.current);
+      contentSyncTimerRef.current = null;
+    }
+    setContent(contentRef.current);
   }, []);
 
   const pendingLargeDoc = useRef<{path: string; view: EditorView} | null>(null);
@@ -971,7 +1025,10 @@ export const Editor: React.FC<EditorProps> = ({
       ([path, label]) => path?.toLowerCase() === needle || label?.toLowerCase() === needle
     );
     if (entry) return entry[1];
-    return idOrPath;
+    // Paged large-vault mode has no in-memory allNotes/dictionary: note ids are
+    // full paths whose file stem is the canonical title.
+    const base = String(idOrPath ?? '').replace(/\\/g, '/').split('/').pop()?.replace(/\.md$/i, '');
+    return base || idOrPath;
   }, []);
 
   // Load persisted dismissals whenever the active note changes.
@@ -1068,6 +1125,7 @@ export const Editor: React.FC<EditorProps> = ({
     if (mentions.length === 0) return null;
 
     const denied = new Set(deniedEntriesRef.current.map(deniedEntryKey));
+    const paged = pagedVaultRef.current;
     const knownPaths = new Set(allNotesRef.current.map((n) => n.path.toLowerCase()));
     const applied: LinkMention[] = [];
     const appliedEdits: Array<{ start: number; end: number; delta: number }> = [];
@@ -1076,7 +1134,7 @@ export const Editor: React.FC<EditorProps> = ({
     const sorted = [...mentions]
       .filter(
         (m) =>
-          knownPaths.has(m.targetNoteId.toLowerCase()) &&
+          (paged || knownPaths.has(m.targetNoteId.toLowerCase())) &&
           !denied.has(mentionKey(m))
       )
       .sort((a, b) => b.start - a.start);
@@ -1123,18 +1181,19 @@ export const Editor: React.FC<EditorProps> = ({
   // from another vault or deleted notes) are excluded so ghosts never count.
   const visibleSuggestions = useMemo(() => {
     const denied = new Set(deniedEntries.map(deniedEntryKey));
-    const known = new Set(allNotes.map((n) => n.path.toLowerCase()));
+    const known = pagedVault ? null : new Set(allNotes.map((n) => n.path.toLowerCase()));
+    const isKnown = (id: string) => !known || known.has(id.toLowerCase());
     const m = pendingMentions.filter(
-      (x) => !denied.has(mentionKey(x)) && known.has(x.targetNoteId.toLowerCase())
+      (x) => !denied.has(mentionKey(x)) && isKnown(x.targetNoteId)
     ).length;
     const r = relatedMatches.filter(
-      (x) => !denied.has(semanticKey(x)) && known.has(x.note_id.toLowerCase())
+      (x) => !denied.has(semanticKey(x)) && isKnown(x.note_id)
     ).length;
     const b = blockMatches.filter(
-      (x) => !denied.has(blockKey(x)) && known.has(x.note_id.toLowerCase())
+      (x) => !denied.has(blockKey(x)) && isKnown(x.note_id)
     ).length;
     return { mentions: m, related: r, blocks: b, total: m + r + b };
-  }, [deniedEntries, pendingMentions, relatedMatches, blockMatches, allNotes]);
+  }, [deniedEntries, pendingMentions, relatedMatches, blockMatches, allNotes, pagedVault]);
 
   // Unified scan: keyword mentions + backlinks + semantic related notes.
   // Oversized notes skip the keyword scan (no multi-MB IPC payload) and the
@@ -1142,7 +1201,11 @@ export const Editor: React.FC<EditorProps> = ({
   // `forceSemantic` bypasses the throttle (note switch, backfill completion,
   // manual refresh); otherwise semantic queries run at most once per
   // SEMANTIC_SCAN_THROTTLE_MS so per-keystroke scans stay cheap.
-  const runScan = async (overrideContent?: string, forceSemantic = false) => {
+  const runScan = async (
+    overrideContent?: string,
+    forceSemantic = false,
+    allowPagedSemantic = false,
+  ) => {
     if (!note) return;
     const targetContent = overrideContent ?? content;
     setIsScanning(true);
@@ -1171,7 +1234,12 @@ export const Editor: React.FC<EditorProps> = ({
       return;
     }
     const now = Date.now();
-    const semanticDue = forceSemantic || now - lastSemanticScanRef.current >= SEMANTIC_SCAN_THROTTLE_MS;
+    // Large-vault paged mode disables automatic semantic queries/embedding;
+    // explicit user requests still run through the same path.
+    const semanticAllowed = !pagedVault || allowPagedSemantic;
+    const semanticDue =
+      semanticAllowed &&
+      (forceSemantic || now - lastSemanticScanRef.current >= SEMANTIC_SCAN_THROTTLE_MS);
     if (semanticDue) lastSemanticScanRef.current = now;
     // When throttled, resolve the semantic queries to null so their handlers
     // leave the currently displayed results untouched.
@@ -1181,10 +1249,18 @@ export const Editor: React.FC<EditorProps> = ({
         : [Promise.resolve(null), Promise.resolve(null)];
     try {
       const activeDictionary = dictionaryRef.current;
-      const keywordPromise =
+      const keywordPromise: Promise<LinkMention[]> =
         activeDictionary.length > 0
           ? linkerService.scanUnlinkedMentions(targetContent, note.path, activeDictionary)
-          : Promise.resolve<LinkMention[]>([]);
+          : pagedVault
+            ? tauriAPI
+                .scanNoteMentions(note.path, targetContent)
+                .then((rows) => rows as LinkMention[])
+                .catch((e) => {
+                  console.error('Bounded mention scan failed:', e);
+                  return [] as LinkMention[];
+                })
+            : Promise.resolve<LinkMention[]>([]);
 
       const [mentionsRes, backlinksRes, relatedRes, blocksRes] = await Promise.allSettled([
         keywordPromise,
@@ -1255,6 +1331,9 @@ export const Editor: React.FC<EditorProps> = ({
 
   const runScanRef = useRef(runScan);
   runScanRef.current = runScan;
+  const requestPagedSemantic = useCallback(() => {
+    void runScanRef.current(undefined, true, true);
+  }, []);
 
   // A refreshed dictionary means new/renamed notes or aliases can now match;
   // re-run keyword suggestions against the active note.
@@ -1598,7 +1677,7 @@ export const Editor: React.FC<EditorProps> = ({
       // Large-note typing intentionally avoids copying the full CodeMirror doc
       // into React state. Materialize it only when a committed find query asks
       // for a scan, so search always sees the live document.
-      const searchableContent = isLargeNote ? viewRef.current?.state.doc.toString() ?? content : content;
+      const searchableContent = isLargeNote ? viewRef.current?.state.doc.toString() ?? content : (contentRef.current || content);
       const result = await new Promise<SearchMatch[]>((resolve) => {
         const found: SearchMatch[] = [];
         const needle = searchCaseSensitive ? query : query.toLowerCase();
@@ -1788,22 +1867,22 @@ export const Editor: React.FC<EditorProps> = ({
   // lazy-loaded (index_vault returns metadata only).
   const approveBlock = async (match: BlockMatch) => {
     if (!note) return;
-    const target = allNotes.find((n) => n.path === match.note_id);
+    const target = presentationNotes.find((n) => n.path === match.note_id);
     const title = titleByPath(match.note_id);
-    if (target) {
-      let targetContent = target.content;
-      if (!targetContent) {
-        try {
-          targetContent = await tauriAPI.readFile(target.path);
-        } catch (e) {
-          console.error('Failed to load target note content:', e);
-          appLogger.error(`Failed to load target note content: ${target.path}`, e);
-          return;
-        }
+    let targetContent = target?.content;
+    if (!targetContent) {
+      try {
+        targetContent = await tauriAPI.readFile(match.note_id);
+      } catch (e) {
+        console.error('Failed to load target note content:', e);
+        appLogger.error(`Failed to load target note content: ${match.note_id}`, e);
+        return;
       }
+    }
+    if (typeof targetContent === 'string') {
       const anchored = ensureBlockAnchor(targetContent, match.block_id, match.text);
       if (anchored !== targetContent) {
-        onSaveContent(target.path, anchored);
+        onSaveContent(match.note_id, anchored);
       }
     }
     const nextContent = content.trimEnd() + `\n[[${title}#^${match.block_id}]]`;
@@ -2900,9 +2979,17 @@ const sidecarPath = (notePath: string): string => {
         // Never auto-save edits made against an unloaded placeholder doc;
         // the real content will replace it as soon as the read completes.
         if (noteRef.current && typeof noteRef.current.content !== 'string') return;
-        // Undo/redo depth changed (typing, undo, redo, programmatic edits) —
-        // refresh the toolbar buttons.
-        setHistTick((t) => t + 1);
+        // Refresh Undo/Redo toolbar state only when availability changes —
+        // re-rendering the whole Editor per keystroke is far too expensive.
+        const nextUndo = undoDepth(u.state) > 0;
+        const nextRedo = redoDepth(u.state) > 0;
+        if (
+          nextUndo !== historyAvailabilityRef.current.undo ||
+          nextRedo !== historyAvailabilityRef.current.redo
+        ) {
+          historyAvailabilityRef.current = { undo: nextUndo, redo: nextRedo };
+          setHistTick((t) => t + 1);
+        }
         if (isLargeNote) {
           const path = noteRef.current?.path;
           if (!path) return;
@@ -2925,7 +3012,15 @@ const sidecarPath = (notePath: string): string => {
         const doc = u.state.doc.toString();
         if (doc === contentRef.current) return; // programmatic sync, not typing
         contentRef.current = doc;
-        setContent(doc);
+        // Debounce React content state so per-keystroke CodeMirror input does
+        // not re-render the entire editor tree. Save/search/preview all read
+        // contentRef (flushed on mode switch/save/scan).
+        const syncPath = note.path;
+        if (contentSyncTimerRef.current !== null) clearTimeout(contentSyncTimerRef.current);
+        contentSyncTimerRef.current = setTimeout(() => {
+          contentSyncTimerRef.current = null;
+          if (noteRef.current?.path === syncPath) setContent(contentRef.current);
+        }, 120);
         dirtyRef.current = true;
         setIsSaved(false);
         publishStudyDirty(noteRef.current?.path ?? note.path, true);
@@ -2951,9 +3046,10 @@ const sidecarPath = (notePath: string): string => {
           if (path) flushAndSnapshot(path, contentRef.current);
         }, 30000);
 
-        // Hidden local-keyword bookkeeping (skipped for oversized notes: a
-        // per-keystroke full-doc regex is too costly on multi-MB files).
-        if (!isLargeNote) {
+        // Hidden local-keyword bookkeeping. Skip the full-doc regex unless
+        // the note actually contains the `---keyword---` delimiter; clear
+        // stale keyword state when the last token is deleted.
+        if (doc.includes('---')) {
           const ranges = findKeywordRanges(doc);
           const seen = new Map<string, number>();
           const dupes: { keyword: string; start: number; end: number }[] = [];
@@ -2987,6 +3083,8 @@ const sidecarPath = (notePath: string): string => {
             }
           }
           prevKeywordsRef.current = kept;
+        } else if (prevKeywordsRef.current.size > 0) {
+          prevKeywordsRef.current = new Set();
         }
       }),
       EditorView.domEventHandlers({
@@ -3005,7 +3103,7 @@ const sidecarPath = (notePath: string): string => {
         },
         blur: () => {
           forceSaveRef.current();
-          runScanRef.current();
+          runScanRef.current(contentRef.current);
         },
       }),
     ];
@@ -3025,6 +3123,8 @@ const sidecarPath = (notePath: string): string => {
     return () => {
       if (searchRefreshTimerRef.current) clearTimeout(searchRefreshTimerRef.current);
       searchRefreshTimerRef.current = null;
+      if (contentSyncTimerRef.current) clearTimeout(contentSyncTimerRef.current);
+      contentSyncTimerRef.current = null;
       view.destroy();
       viewRef.current = null;
       const path = note?.path;
@@ -3080,9 +3180,15 @@ const sidecarPath = (notePath: string): string => {
     };
   }, []);
 
-  const linkContextRef = useRef({ notes: allNotes, notePath: note?.path ?? '', activeContent: content, onOpen: onWikiLinkClick });
-  linkContextRef.current = { notes: allNotes, notePath: note?.path ?? '', activeContent: content, onOpen: onWikiLinkClick };
-  const changeMode = (next: EditorMode) => { if (next === 'preview') forceSave(); setMode(next); onEditorModeChange?.(next); requestAnimationFrame(() => viewRef.current?.requestMeasure()); };
+  const linkContextRef = useRef({ notes: presentationNotes, notePath: note?.path ?? '', activeContent: content, onOpen: onWikiLinkClick });
+  linkContextRef.current = { notes: presentationNotes, notePath: note?.path ?? '', activeContent: content, onOpen: onWikiLinkClick };
+  const changeMode = (next: EditorMode) => {
+    if (next === 'preview') forceSave();
+    flushContentSync();
+    setMode(next);
+    onEditorModeChange?.(next);
+    requestAnimationFrame(() => viewRef.current?.requestMeasure());
+  };
   const changeProperty = (key: PropertyKey, value: string | string[]) => {
     try {
       const view = viewRef.current;
@@ -4120,7 +4226,7 @@ const sidecarPath = (notePath: string): string => {
               onDeleteKeyword={deleteLocalKeyword}
               notePath={note.path}
               dictionary={dictionary}
-              allNotes={allNotes}
+              allNotes={presentationNotes}
               isLoading={isScanning || semanticLoading}
               error={linkError}
               deniedEntries={deniedEntries}
@@ -4132,7 +4238,8 @@ const sidecarPath = (notePath: string): string => {
               onUnlinkLink={unlinkOutbound}
               onDeny={denyLink}
               onRestore={restoreDenied}
-              onRefresh={() => runScan(undefined, true)}
+              onRefresh={() => runScan(contentRef.current, true, true)}
+              onRequestSemantic={requestPagedSemantic}
               onCollapse={() => toggleLinkHub(false)}
             />
           </div>

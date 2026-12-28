@@ -301,11 +301,32 @@ fn notes_page(index: &Connection, s: &Scope, payload: &Value) -> Result<Value, S
 
     let query = payload["query"].as_str().unwrap_or("").to_lowercase();
     let offset = payload["offset"].as_i64().unwrap_or(0).max(0);
-    let mut q = index
-        .prepare("SELECT id,title,path FROM knowledge_notes WHERE vault_id=?1 AND deleted=0 AND (instr(lower(title),?2)>0 OR instr(lower(path),?2)>0) ORDER BY lower(title),id LIMIT 101 OFFSET ?3")
-        .map_err(error)?;
+    let (sql, args): (&str, Vec<rusqlite::types::Value>) = if query.is_empty() {
+        (
+            "SELECT id,title,path FROM knowledge_notes
+             WHERE vault_id=?1 AND deleted=0
+             ORDER BY title COLLATE NOCASE,id LIMIT 101 OFFSET ?2",
+            vec![
+                rusqlite::types::Value::Text(s.vault_id.clone()),
+                rusqlite::types::Value::Integer(offset),
+            ],
+        )
+    } else {
+        (
+            "SELECT id,title,path FROM knowledge_notes
+             WHERE vault_id=?1 AND deleted=0
+               AND (instr(lower(title),?2)>0 OR instr(lower(path),?2)>0)
+             ORDER BY title COLLATE NOCASE,id LIMIT 101 OFFSET ?3",
+            vec![
+                rusqlite::types::Value::Text(s.vault_id.clone()),
+                rusqlite::types::Value::Text(query),
+                rusqlite::types::Value::Integer(offset),
+            ],
+        )
+    };
+    let mut q = index.prepare(sql).map_err(error)?;
     let mut rows = q
-        .query_map(params![s.vault_id, query, offset], |r| {
+        .query_map(rusqlite::params_from_iter(args.iter()), |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,

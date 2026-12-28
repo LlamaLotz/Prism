@@ -63,10 +63,61 @@ landed scale work and the Phase 0 benchmark harness/results.
   create/rename/delete keep materialized folder rows/counts current.
 
 ### Phase 5 — Semantic tiering
-- Automatic full-vault embedding backfill is skipped above 50,000 notes
-  (frontend and `knowledge::jobs::resume_embeddings`).
+- Automatic full-vault embedding backfill and automatic per-save/editor
+  semantic queries are enabled only for vaults up to 5,000 notes (aligned with
+  `LARGE_VAULT_UI_THRESHOLD`; frontend and `knowledge::jobs::resume_embeddings`).
+  Interrupted automatic EMBED jobs above the threshold are marked cancelled on
+  launch instead of being resumed.
 - New `embed_scope({ folder?, tag?, limit? })` command runs an explicit,
-  resumable, scope-limited `EMBED_BACKFILL` job (≤50,000 notes per run).
+  resumable, scope-limited `EMBED_BACKFILL` job (≤50,000 notes per run) with
+  strict folder prefix bounds and path validation.
+- `LinkHub` exposes an explicit **Semantic** action in paged mode to embed/query
+  the active note on demand.
+
+### Phase 6 — Hot-path scale pass (schema v8)
+- **Schema v8**: `knowledge_notes.folder` (direct parent, backfilled in the
+  migration), `knowledge_notes_hash`, `knowledge_notes_id`,
+  `knowledge_notes_folder_title`, `knowledge_notes_folder_updated`,
+  `knowledge_edges_target_nocase`, `idx_tags_norm_note`, and materialized
+  `knowledge_topics` (incrementally maintained by tag sync/remove/restore).
+  Old `.before-runtime-*.db` backups are pruned to the latest one after a
+  successful migration.
+- **Save path**: `write_file` uses the bounded `dictionary_for_auto_link` gate
+  backed by cached `large_vault` state (no whole-vault dictionary load on save),
+  skips duplicate metadata FTS rebuilds via `upsert_note_deferred`, and returns
+  `{ revision, bytes }` so `noteIO` no longer reads the note back over IPC.
+  `remove`/reconcile delete FTS rows by stored rowid instead of scanning the
+  unindexed `note_id` column.
+- **Indexing**: `sync_in_tx` uses the `(vault_id, hash)` index for move
+  inference and an indexed predicate for `document_block_sources`; readers use
+  all 4 `MAX_INDEX_WORKERS`; removed paths purge legacy rows directly instead of
+  scanning whole legacy tables; Phase 3 full mention scans are skipped above
+  the large-vault threshold (graph edges are built in Phase 1); a bounded
+  preflight walk enters paged/background mode immediately for fresh large
+  vaults.
+- **Paged queries**: `list_notes` supports direct-child `parentFolder` paging
+  over dedicated folder indexes; `list_folders` supports bounded `query` search
+  for the large-vault folder picker; `list_topics` reads `knowledge_topics`;
+  `search::backlinks` uses the NOCASE edge index with forced index order;
+  `get_graph` uses `knowledge_notes_id` for random pools; `study::notes_page`
+  uses `knowledge_notes_title` for empty queries; `get_graph_topics` returns
+  the graph topic layer in one bounded call.
+- **Editor/App**: per-keystroke React updates are removed (content state
+  debounced, undo/redo only updates on state change, keyword scan skipped
+  without `---`); large-vault autosaves no longer re-render App; graph reloads
+  are decoupled from active-note switches and debounced on link-changing saves
+  or index completion; `knowledge-event` listeners ignore `job_changed` ticks.
+- **Graph rendering**: resting 3D links use lightweight `THREE.Line` (thick
+  cylinders only for active trace paths); link/sprited objects are excluded
+  from pointer raycasting; bloom mip chains render at half resolution; idle
+  3D/Brain loops and hidden/offscreen graph panes stop rendering entirely and
+  wake on interaction, auto-rotate, tweens, or visual changes; 2D force layout
+  no longer rebuilds on active-note changes.
+- **Sidebar/Editor no-compromise**: large-mode sidebar paging uses direct-child
+  queries, reconciles in place (no page clears/scroll jumps), and keeps pins
+  stable; LinkHub suggestions and auto-link work in paged mode; bounded
+  on-demand mention scanning (`scan_note_mentions`) finds titles/aliases
+  without a full dictionary; `FolderPicker` queries folders remotely.
 
 ### Phase 0 harness
 
@@ -89,6 +140,19 @@ python3 scripts/vault-bench.py sqlite-probe --db /tmp/prism-bench/1m.db --notes 
 | Title keyset prefix page | p50 18–54 ms |
 | Folder list page / tag page | ~0.1–41 ms / ~55 ms |
 
+### Post-fix query measurements (46,466-note live index copy)
+
+| Probe | Before | After |
+|---|---|---|
+| Direct root/folder `list_notes` | ~202 ms (2 root notes) | 0.00–0.06 ms (index `knowledge_notes_folder_title`) |
+| `list_topics` (first page) | 2,026 ms | 0.01–0.03 ms (`knowledge_topics`) |
+| `get_backlinks_for_note` (1 note) | 56.2 ms | 0.09 ms (`knowledge_edges_target_nocase`) |
+| `study` empty-query notes page | 44.1 ms | 0.06–0.22 ms |
+| Move-inference hash lookup | 32.2 ms (table scan) | indexed (`knowledge_notes_hash`) |
+| `document_block_sources` reset | 7.4 ms (table scan) | indexed PK predicate |
+| Random graph pool (1,000 rows) | full scan + temp sort | 1.6–2.4 ms (`knowledge_notes_id`) |
+| Save metadata FTS delete | unindexed `note_id` scan | direct `rowid` lookup |
+
 ## Deliberately not done yet / known limits
 
 - Vector storage still uses SQLite blobs + in-memory HNSW once the engine loads;
@@ -98,6 +162,9 @@ python3 scripts/vault-bench.py sqlite-probe --db /tmp/prism-bench/1m.db --notes 
   remain small-vault behavior; large-vault reorder is a no-op.
 - Legacy derived index tables (`notes/links/backlinks/tags/aliases`) are still
   dual-written alongside `knowledge_*`; retiring them is a follow-up migration.
+  Legacy mention backlinks are not rebuilt by full index above 5,000 notes
+  (UI backlinks/graph use `knowledge_edges`; active-note mentions use the
+  bounded on-demand scanner).
 - Large-mode folder source-chooser checkboxes cover loaded notes only; physical
   1M-file migration/soak has not been run (DB-level 1M probe only).
 

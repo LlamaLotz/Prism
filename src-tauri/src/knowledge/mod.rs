@@ -237,6 +237,30 @@ pub(crate) fn folder_segments(root: &str, path: &str) -> Vec<String> {
         .collect()
 }
 
+/// Direct parent folder of `path` relative to `root`, as a POSIX-style string
+/// (`''` for notes at the vault root). This is the canonical `folder` column
+/// used by indexed direct-child paging.
+pub(crate) fn folder_for_path(root: &str, path: &str) -> String {
+    let rel = crate::path_util::relative_to(Path::new(root), Path::new(path));
+    let Some(rel) = rel else {
+        return String::new();
+    };
+    let Some(parent) = rel.parent() else {
+        return String::new();
+    };
+    parent
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(value) => {
+                let text = value.to_string_lossy().to_string();
+                (!text.is_empty()).then_some(text)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 /// Synthetic FTS metadata body: aliases, normalized tags, vault-relative folder
 /// segments, and explicit block anchors (`^anchor`).
 fn metadata_text(
@@ -386,8 +410,7 @@ pub(super) fn backfill_meta_fts(conn: &Connection) -> Result<(), String> {
         };
         // Rebuild block rows so existing notes gain heading->body matching
         // immediately after the upgrade instead of waiting for a resave.
-        conn.execute("DELETE FROM knowledge_fts WHERE note_id=?1", [&note.id])
-            .map_err(|e| e.to_string())?;
+        delete_note_fts(conn, &note.id)?;
         conn.execute(
             "DELETE FROM knowledge_note_meta WHERE note_id=?1",
             [&note.id],
@@ -557,6 +580,19 @@ pub(crate) fn sync_in_tx(
     path: &str,
     content: &str,
 ) -> Result<(String, bool), String> {
+    sync_in_tx_with_meta(conn, vault_id, path, content, true)
+}
+
+/// `sync_in_tx` with an option to defer the metadata FTS refresh when the
+/// caller will immediately update tags (which performs the final refresh once
+/// with the complete alias+tag state). Used by the indexer batch writer.
+pub(crate) fn sync_in_tx_with_meta(
+    conn: &Connection,
+    vault_id: &str,
+    path: &str,
+    content: &str,
+    refresh_meta: bool,
+) -> Result<(String, bool), String> {
     // Every caller uses this as the SQLite identity, so normalize here as the
     // single choke point. This is what stops a save/move from inserting a
     // mixed-separator or `\\?\` row alongside the indexed path.
@@ -568,17 +604,36 @@ pub(crate) fn sync_in_tx(
         .file_stem()
         .unwrap_or_default()
         .to_string_lossy();
-    let existing: Option<(String, String, i64, String)> = tx
+    let vault_root: Option<String> = tx
         .query_row(
-            "SELECT id,hash,deleted,title FROM knowledge_notes WHERE path=?1 AND vault_id=?2",
-            params![path, vault_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            "SELECT root FROM knowledge_vaults WHERE id=?1",
+            [vault_id],
+            |r| r.get(0),
         )
         .optional()
         .map_err(|e| e.to_string())?;
-    if let Some((id, old, deleted, old_title)) = &existing {
+    let folder = vault_root
+        .as_deref()
+        .map(|root| folder_for_path(root, path))
+        .unwrap_or_default();
+    let existing: Option<(String, String, i64, String, String)> = tx
+        .query_row(
+            "SELECT id,hash,deleted,title,folder FROM knowledge_notes WHERE path=?1 AND vault_id=?2",
+            params![path, vault_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if let Some((id, old, deleted, old_title, old_folder)) = &existing {
         if old == &digest && *deleted == 0 && old_title == title.as_ref() {
             let id = id.clone();
+            if old_folder != &folder {
+                tx.execute(
+                    "UPDATE knowledge_notes SET folder=?2 WHERE id=?1",
+                    params![id, folder],
+                )
+                .map_err(|e| e.to_string())?;
+            }
             let has_meta: bool = tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM knowledge_note_meta WHERE note_id=?1)",
@@ -592,11 +647,12 @@ pub(crate) fn sync_in_tx(
             return Ok((id, false));
         }
     }
+    let was_deleted = existing.as_ref().is_some_and(|e| e.2 != 0);
     let title_changed = existing
         .as_ref()
         .map_or(true, |e| e.3 != title.as_ref() || e.2 != 0);
     let id = match existing {
-        Some((id, _, _, _)) => id,
+        Some((id, _, _, _, _)) => id,
         None => {
             // Only infer a move when exactly one absent file has this exact content.
             let mut stmt = tx
@@ -616,7 +672,10 @@ pub(crate) fn sync_in_tx(
             }
         }
     };
-    tx.execute("INSERT INTO knowledge_notes(id,vault_id,path,title,hash) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(id) DO UPDATE SET path=excluded.path,title=excluded.title,hash=excluded.hash,deleted=0,revision=revision+1,updated_at=unixepoch()",params![id,vault_id,path,title,digest]).map_err(|e|e.to_string())?;
+    tx.execute("INSERT INTO knowledge_notes(id,vault_id,path,title,hash,folder) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(id) DO UPDATE SET path=excluded.path,title=excluded.title,hash=excluded.hash,folder=excluded.folder,deleted=0,revision=revision+1,updated_at=unixepoch()",params![id,vault_id,path,title,digest,folder]).map_err(|e|e.to_string())?;
+    if was_deleted {
+        let _ = paging::restore_note_topics(tx, path);
+    }
     let mut stmt=tx.prepare("SELECT id,anchor,text,kind,heading_path FROM knowledge_blocks WHERE note_id=?1 AND deleted=0 ORDER BY ordinal").map_err(|e|e.to_string())?;
     let old = stmt
         .query_map([&id], |r| {
@@ -746,7 +805,7 @@ pub(crate) fn sync_in_tx(
         )
         .map_err(|e| e.to_string())?;
     }
-    tx.execute("UPDATE knowledge_blocks SET source_id=NULL,source_page=NULL,source_bbox=NULL WHERE note_id=?1 AND id IN (SELECT p.block_id FROM document_block_sources p WHERE p.content_hash!=knowledge_blocks.hash)",[&id]).map_err(|e|e.to_string())?;
+    tx.execute("UPDATE knowledge_blocks SET source_id=NULL,source_page=NULL,source_bbox=NULL WHERE note_id=?1 AND source_id IS NOT NULL AND EXISTS (SELECT 1 FROM document_block_sources p WHERE p.block_id=knowledge_blocks.id AND p.content_hash!=knowledge_blocks.hash)",[&id]).map_err(|e|e.to_string())?;
     if parsed.is_empty() {
         tx.execute(
             "INSERT INTO knowledge_fts(block_id,note_id,title,text) VALUES (NULL,?1,?2,'')",
@@ -759,7 +818,9 @@ pub(crate) fn sync_in_tx(
         )
         .map_err(|e| e.to_string())?;
     }
-    refresh_meta_fts(&tx, path)?;
+    if refresh_meta {
+        refresh_meta_fts(&tx, path)?;
+    }
     tx.execute(
         "UPDATE knowledge_vaults SET revision=revision+1 WHERE id=?1",
         [vault_id],
@@ -794,8 +855,25 @@ pub fn move_path(conn: &Connection, old: &str, new: &str) -> Result<(), String> 
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
     record_path_change(&tx, &old, "note_moved")?;
+    let vault_root: Option<(String, String)> = tx
+        .query_row(
+            "SELECT n.vault_id, v.root FROM knowledge_notes n JOIN knowledge_vaults v ON v.id=n.vault_id WHERE n.path=?1",
+            [&old],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let new_folder = vault_root
+        .as_ref()
+        .map(|(_, root)| folder_for_path(root, &new))
+        .unwrap_or_default();
     tx.execute(
-        "UPDATE knowledge_notes SET path=?1,revision=revision+1,updated_at=unixepoch() WHERE path=?2",
+        "UPDATE knowledge_notes SET path=?1,folder=?2,revision=revision+1,updated_at=unixepoch() WHERE path=?3",
+        params![new, new_folder, old],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE tags SET note_id=?1 WHERE note_id=?2",
         params![new, old],
     )
     .map_err(|e| e.to_string())?;
@@ -823,23 +901,43 @@ pub fn remove(conn: &Connection, path: &str) -> Result<(), String> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
     record_path_change(&tx, path, "note_deleted")?;
-    tx.execute(
-        "DELETE FROM knowledge_fts WHERE note_id IN (SELECT id FROM knowledge_notes WHERE path=?1)",
-        [path],
-    )
-    .map_err(|e| e.to_string())?;
-    tx.execute(
-        "DELETE FROM knowledge_note_meta WHERE note_id IN (SELECT id FROM knowledge_notes WHERE path=?1)",
-        [path],
-    )
-    .map_err(|e| e.to_string())?;
-    tx.execute("UPDATE knowledge_blocks SET fts_rowid=NULL WHERE note_id IN (SELECT id FROM knowledge_notes WHERE path=?1)",[path]).map_err(|e|e.to_string())?;
+    let note: Option<(String, i64)> = tx
+        .query_row(
+            "SELECT id,deleted FROM knowledge_notes WHERE path=?1",
+            [path],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if let Some((id, 0)) = note.as_ref() {
+        delete_note_fts(&tx, id)?;
+        tx.execute("DELETE FROM knowledge_note_meta WHERE note_id=?1", [id])
+            .map_err(|e| e.to_string())?;
+        tx.execute("UPDATE knowledge_blocks SET fts_rowid=NULL WHERE note_id=?1", [id])
+            .map_err(|e| e.to_string())?;
+        let _ = paging::remove_note_topics(&tx, path);
+    }
     tx.execute(
         "UPDATE knowledge_notes SET deleted=1,empty_fts_rowid=NULL,revision=revision+1,updated_at=unixepoch() WHERE path=?1 AND deleted=0",
         [path],
     )
     .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())
+}
+
+/// Deletes every FTS row belonging to one note by its stored rowid columns,
+/// avoiding the unindexed `note_id` scan across the whole FTS table.
+pub(crate) fn delete_note_fts(conn: &Connection, note_id: &str) -> Result<(), String> {
+    conn.execute(
+        "DELETE FROM knowledge_fts WHERE rowid IN (
+           SELECT fts_rowid FROM knowledge_blocks WHERE note_id=?1 AND fts_rowid IS NOT NULL
+           UNION SELECT empty_fts_rowid FROM knowledge_notes WHERE id=?1 AND empty_fts_rowid IS NOT NULL
+           UNION SELECT fts_rowid FROM knowledge_note_meta WHERE note_id=?1
+         )",
+        [note_id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// Removes index rows whose stored path is not the canonical path identity.
@@ -880,8 +978,7 @@ pub fn reconcile_paths(conn: &Connection, vault_id: &str) -> Result<usize, Strin
             params![id, path],
         )
         .map_err(|e| e.to_string())?;
-        tx.execute("DELETE FROM knowledge_fts WHERE note_id=?1", params![id])
-            .map_err(|e| e.to_string())?;
+        delete_note_fts(&tx, id)?;
         tx.execute("DELETE FROM knowledge_note_meta WHERE note_id=?1", params![id])
             .map_err(|e| e.to_string())?;
         tx.execute(
@@ -930,6 +1027,7 @@ pub fn reconcile_paths(conn: &Connection, vault_id: &str) -> Result<usize, Strin
     }
 
     tx.commit().map_err(|e| e.to_string())?;
+    let _ = paging::rebuild_topics(conn, vault_id);
     Ok(stale.len())
 }
 
@@ -1037,9 +1135,9 @@ fn merge_duplicate_note(
     }
     tx.execute("DELETE FROM notes WHERE id=?1 OR path=?1", [old])
         .map_err(|e| e.to_string())?;
+    delete_note_fts(tx, old_id)?;
     for sql in [
         "DELETE FROM knowledge_chunk_blocks WHERE note_id=?1",
-        "DELETE FROM knowledge_fts WHERE note_id=?1",
         "DELETE FROM knowledge_note_meta WHERE note_id=?1",
         "DELETE FROM knowledge_edges WHERE source=?1",
         "DELETE FROM knowledge_blocks WHERE note_id=?1",
@@ -1133,9 +1231,9 @@ pub fn reconcile_vault_aliases(
     // vault but can no longer be resolved; drop them so they don't linger as
     // duplicate graph ghosts beside the canonical rows the reindex creates.
     for (id, path) in unresolved {
+        delete_note_fts(&tx, &id)?;
         for sql in [
             "DELETE FROM knowledge_chunk_blocks WHERE note_id=?1 OR note_id=?2",
-            "DELETE FROM knowledge_fts WHERE note_id=?1",
             "DELETE FROM knowledge_note_meta WHERE note_id=?1",
             "DELETE FROM knowledge_edges WHERE source=?1 OR target_ref=?2",
             "DELETE FROM knowledge_blocks WHERE note_id=?1",
@@ -1186,6 +1284,7 @@ pub fn reconcile_vault_aliases(
     )
     .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
+    let _ = paging::rebuild_topics(conn, vault_id);
     for path in rewritten_paths {
         let _ = refresh_meta_fts(conn, &path);
     }
@@ -1391,6 +1490,25 @@ pub fn dictionary(conn: &Connection, vault_id: &str) -> Result<Vec<(String, Stri
         .query_map([vault_id], |r| Ok((r.get(0)?, r.get(1)?)))
         .map_err(|e| e.to_string())?;
     rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
+}
+
+/// Returns the note-linker dictionary only for small vaults. Large vaults use
+/// the cached `large_vault` index state (set during migration and indexing) so
+/// per-save callers never load 100k+ titles/aliases just to discard them.
+pub fn dictionary_for_auto_link(
+    conn: &Connection,
+    vault_id: &str,
+    max_titles: usize,
+) -> Result<Option<Vec<(String, String)>>, String> {
+    if index_state_get(conn, vault_id, "large_vault").as_deref() == Some("1") {
+        return Ok(None);
+    }
+    let dictionary = dictionary(conn, vault_id)?;
+    if dictionary.len() > max_titles {
+        let _ = index_state_set(conn, vault_id, "large_vault", "1");
+        return Ok(None);
+    }
+    Ok(Some(dictionary))
 }
 pub fn validate_path(app: &tauri::AppHandle, path: &Path) -> Result<(), String> {
     let scope = current(app)?;

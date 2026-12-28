@@ -20,6 +20,20 @@ const normalizeKey = (str: any): string => {
     .replace(/\.md$/, '') // Remove .md extension
     .trim();
 };
+// Match the active note to its graph node by canonical path/relative path so
+// duplicate titles in different folders never highlight the wrong node.
+const isActiveNoteNode = (node: any, activeNote: NoteFile | null): boolean => {
+  if (!activeNote) return false;
+  if (node?.kind === 'folder' || node?.kind === 'topic') return false;
+  const id = normalizeKey(node?.id ?? '');
+  if (!id) return false;
+  const rel = normalizeKey((activeNote as any).relativePath ?? '');
+  const full = normalizeKey(activeNote.path ?? '');
+  if (rel && id === rel) return true;
+  if (full && id === full) return true;
+  if (full && full.endsWith(`/${id}`)) return true;
+  return false;
+};
 
 // Prism palette (Neutral Charcoal + Sky): active note primary sky,
 // existing notes lighter sky, uncreated wiki-link targets slate-grey.
@@ -184,6 +198,9 @@ export const GraphView: React.FC<GraphViewProps> = ({
   useEffect(() => {
     selectNoteRef.current = onSelectNoteByTitle;
   }, [onSelectNoteByTitle]);
+  const activeNoteRef = useRef(activeNote);
+  activeNoteRef.current = activeNote;
+  const visibleRef = useRef(true);
 
   // Focus callbacks/state are read from refs so the long-lived D3 handlers
   // always see the current values without rebuilding the force layout.
@@ -425,6 +442,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
       simulation.tick();
     }
     if (!reduceMotionAtMount) simulation.restart();
+    if (!visibleRef.current) simulation.stop();
 
     // 4. Draw Link Edges with crisp slate-400 visibility
     const linkElements = gContainer.append('g')
@@ -518,16 +536,16 @@ export const GraphView: React.FC<GraphViewProps> = ({
       .attr('r', (d: any) => Math.max(7, Math.min(20, (d.linksCount || 1) * 1.8 + 6)))
       .attr('fill', (d: any) => {
         if (d.kind === 'topic') return TOPIC_COLOR;
-        const isCurrent = activeNote && d.title && activeNote.title.toLowerCase() === d.title.toLowerCase();
+        const isCurrent = isActiveNoteNode(d, activeNoteRef.current);
         if (isCurrent) return COLOR_ACTIVE;
         return d.kind==='folder' ? '#a78bfa' : d.exists !== false ? COLOR_EXISTS : COLOR_MISSING;
       })
       .attr('stroke', (d: any) => {
-        const isCurrent = activeNote && d.title && activeNote.title.toLowerCase() === d.title.toLowerCase();
+        const isCurrent = isActiveNoteNode(d, activeNoteRef.current);
         return isCurrent ? STROKE_COLOR : STROKE_EXISTS;
       })
       .attr('stroke-width', (d: any) => {
-        const isCurrent = activeNote && d.title && activeNote.title.toLowerCase() === d.title.toLowerCase();
+        const isCurrent = isActiveNoteNode(d, activeNoteRef.current);
         return isCurrent ? 2.5 : 1;
       });
     nodeSelectionRef.current = nodeElements;
@@ -544,7 +562,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
       .attr('font-size', '10px')
       .attr('font-weight', '600')
       .attr('fill', (d: any) => {
-        const isCurrent = activeNote && d.title && activeNote.title.toLowerCase() === d.title.toLowerCase();
+        const isCurrent = isActiveNoteNode(d, activeNoteRef.current);
         return isCurrent ? textActive : textColor;
       })
       .attr('pointer-events', 'none')
@@ -646,7 +664,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
         else hoverFocusRef.current?.(null);
       }
 
-      const isCurrent = activeNote && d.title && activeNote.title.toLowerCase() === d.title.toLowerCase();
+      const isCurrent = isActiveNoteNode(d, activeNoteRef.current);
 
       d3.select(this).select('circle.node-circle')
         .transition()
@@ -809,7 +827,45 @@ export const GraphView: React.FC<GraphViewProps> = ({
       }
       ringAlphaRef.current.clear();
     };
-  }, [graphData, activeNote]);
+  }, [graphData]);
+
+  // Pause the D3 timer while the graph pane is hidden/offscreen.
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    let inView = true;
+    const sync = () => {
+      const visible = inView && !document.hidden;
+      const sim = simulationRef.current;
+      if (!sim) return;
+      if (!visible) {
+        if (visibleRef.current) visibleRef.current = false;
+        // Remember whether the layout was still running so it resumes on view.
+        if ((sim as any).alpha?.() > 0.001) (sim as any).__prismWasRunning = true;
+        sim.stop();
+      } else {
+        const was = visibleRef.current;
+        visibleRef.current = true;
+        if (!was && (sim as any).__prismWasRunning && !reduceMotionRef.current) {
+          (sim as any).__prismWasRunning = false;
+          sim.alpha(Math.max((sim as any).alpha?.() ?? 0, 0.05)).restart();
+        }
+      }
+    };
+    const observer = typeof IntersectionObserver !== 'undefined'
+      ? new IntersectionObserver((entries) => {
+          inView = entries.some((entry) => entry.isIntersecting);
+          sync();
+        }, { threshold: 0.01 })
+      : null;
+    observer?.observe(el);
+    document.addEventListener('visibilitychange', sync);
+    sync();
+    return () => {
+      observer?.disconnect();
+      document.removeEventListener('visibilitychange', sync);
+    };
+  }, []);
 
   // Swap the backdrop pattern in place when the Appearance setting changes —
   // no need to re-seed or re-run the force layout for a cosmetic change.
@@ -843,12 +899,13 @@ export const GraphView: React.FC<GraphViewProps> = ({
 
     nodeGroup.selectAll('g').each(function (d: any) {
       const node = d3.select(this);
-      const isCurrent = activeNote && d.title && activeNote.title.toLowerCase() === d.title.toLowerCase();
+      const isCurrent = isActiveNoteNode(d, activeNoteRef.current);
 
       // Update circle fill/stroke
       node.select('circle.node-circle')
         .attr('fill', d.kind==='topic' ? TOPIC_COLOR : d.kind==='folder' ? '#a78bfa' : isCurrent ? COLOR_ACTIVE : (d.exists !== false ? COLOR_EXISTS : COLOR_MISSING))
-        .attr('stroke', isCurrent ? STROKE_COLOR : STROKE_EXISTS);
+        .attr('stroke', isCurrent ? STROKE_COLOR : STROKE_EXISTS)
+        .attr('stroke-width', isCurrent ? 2.5 : 1);
 
       // Update text color
       node.select('text')

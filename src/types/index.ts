@@ -729,6 +729,7 @@ export interface IndexedVault {
 
 export interface NoteListQuery {
   folder?: string | null;
+  parentFolder?: string | null;
   tag?: string | null;
   sort?: 'title' | 'updated';
   cursor?: string | null;
@@ -910,7 +911,7 @@ export const tauriAPI = {
   listNotes: async (query: NoteListQuery): Promise<NotePage> => {
     return await invoke<NotePage>('list_notes', { query });
   },
-  listFolders: async (query: { parent?: string | null } = {}): Promise<FolderPage> => {
+  listFolders: async (query: { parent?: string | null; query?: string | null; limit?: number } = {}): Promise<FolderPage> => {
     return await invoke<FolderPage>('list_folders', { query });
   },
   listTopics: async (query: { cursor?: string | null; limit?: number } = {}): Promise<TopicPage> => {
@@ -922,6 +923,21 @@ export const tauriAPI = {
   },
   countNotes: async (folder?: string | null): Promise<number> => {
     return await invoke<number>('count_notes', { folder: folder ?? null });
+  },
+  getGraphTopics: async (query: { limitTopics?: number; notesPerTopic?: number } = {}): Promise<Array<[string, Array<[string, string]>]>> => {
+    return await invoke('get_graph_topics', {
+      limitTopics: query.limitTopics ?? null,
+      notesPerTopic: query.notesPerTopic ?? null,
+    });
+  },
+  scanNoteMentions: async (notePath: string | null, content: string): Promise<Array<{ targetNoteId: string; matchedText: string; start: number; end: number }>> => {
+    const rows = await invoke<Array<{ target_note_id: string; matched_text: string; start: number; end: number }>>('scan_note_mentions', { notePath, content });
+    return rows.map((row) => ({
+      targetNoteId: row.target_note_id,
+      matchedText: row.matched_text,
+      start: row.start,
+      end: row.end,
+    }));
   },
   listPins: async (): Promise<PinEntry[]> => {
     return await invoke<PinEntry[]>('list_pins');

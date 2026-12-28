@@ -726,13 +726,17 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
           const q = (args.query ?? {}) as any;
           const norm = (value: string) => String(value ?? '').replace(/\\/g, '/');
           let rows = structuredClone(vaultFiles) as typeof vaultFiles;
-          if (q.folder) {
+          const directParent = (relativePath: string) => {
+            const parts = norm(relativePath).split('/');
+            parts.pop();
+            return parts.join('/');
+          };
+          if (q.parentFolder !== undefined && q.parentFolder !== null) {
+            const parent = norm(q.parentFolder).replace(/^\/+|\/+$/g, '');
+            rows = rows.filter((file) => directParent(file.relativePath) === parent);
+          } else if (q.folder) {
             const folder = norm(q.folder).replace(/^\/+|\/+$/g, '');
-            rows = rows.filter((file) => {
-              const parts = norm(file.relativePath).split('/');
-              parts.pop();
-              return parts.join('/') === folder;
-            });
+            rows = rows.filter((file) => directParent(file.relativePath) === folder);
           } else {
             rows = rows.filter((file) => !norm(file.relativePath).includes('/'));
           }
@@ -752,6 +756,8 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
         }
         case 'list_folders': {
           const parent = String(args.query?.parent ?? '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+          const searchQuery = String(args.query?.query ?? '').trim().toLowerCase();
+          const folderLimit = Math.max(1, Math.min(500, Number(args.query?.limit ?? 500)));
           const entries = new Map<string, { path: string; parent: string; name: string; noteCount: number; childCount: number }>();
           const addFolder = (path: string) => {
             if (!path) return;
@@ -776,11 +782,38 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
             entry.noteCount = directCounts.get(entry.path) ?? 0;
             entry.childCount = Array.from(entries.values()).filter((child) => child.parent === entry.path).length;
           }
+          const allEntries = Array.from(entries.values());
+          if (searchQuery) {
+            return {
+              items: allEntries
+                .filter((entry) => entry.path.toLowerCase().includes(searchQuery))
+                .sort((a, b) => a.path.localeCompare(b.path))
+                .slice(0, folderLimit),
+            };
+          }
           return {
-            items: Array.from(entries.values())
+            items: allEntries
               .filter((entry) => entry.parent === parent)
               .sort((a, b) => a.name.localeCompare(b.name)),
           };
+        }
+        case 'get_graph_topics': {
+          const limitTopics = Math.max(1, Math.min(100, Number(args.limitTopics ?? 30)));
+          const notesPerTopic = Math.max(1, Math.min(100, Number(args.notesPerTopic ?? 25)));
+          return topicGroupsFixture.slice(0, limitTopics).map(([tag, notes]) => [tag, notes.slice(0, notesPerTopic)]);
+        }
+        case 'scan_note_mentions': {
+          const content = String(args.content ?? '');
+          const out: Array<{ target_note_id: string; matched_text: string; start: number; end: number }> = [];
+          const notePath = args.notePath == null ? null : String(args.notePath);
+          for (const file of vaultFiles) {
+            if (file.path === notePath) continue;
+            const title = String(file.title ?? '');
+            if (title.length < 2) continue;
+            const idx = content.toLowerCase().indexOf(title.toLowerCase());
+            if (idx >= 0) out.push({ target_note_id: file.path, matched_text: content.slice(idx, idx + title.length), start: idx, end: idx + title.length });
+          }
+          return out;
         }
         case 'list_topics': {
           const limit = Math.max(1, Math.min(500, Number(args.query?.limit ?? 100)));

@@ -585,23 +585,33 @@ async fn embed_scope(
                 let conn = db::init_db(&app_handle)?;
                 let state = app_handle.state::<AppState>();
                 let engine = get_embedding_engine(&state, &app_handle)?;
-                let folder_prefix = folder.as_ref().map(|folder| {
+                let folder_bounds = folder.as_ref().map(|folder| {
+                    let relative = folder.replace('\\', "/");
+                    if relative
+                        .split('/')
+                        .any(|part| part == ".." || part == "." || part.contains(':'))
+                    {
+                        return Err("Invalid folder scope".to_string());
+                    }
                     let mut prefix = scope
                         .root
-                        .join(folder.replace('/', std::path::MAIN_SEPARATOR_STR))
+                        .join(relative.replace('/', std::path::MAIN_SEPARATOR_STR))
                         .to_string_lossy()
                         .to_string();
                     if !prefix.ends_with(std::path::MAIN_SEPARATOR) {
                         prefix.push(std::path::MAIN_SEPARATOR);
                     }
-                    prefix
-                });
+                    let upper = knowledge::paging::increment_last_char(&prefix);
+                    Ok((prefix, upper))
+                }).transpose()?;
+                let folder_prefix = folder_bounds.as_ref().map(|(prefix, _)| prefix.clone());
+                let folder_upper = folder_bounds.as_ref().map(|(_, upper)| upper.clone());
                 let entries: Vec<(String, String)> = {
                     let mut stmt = conn
                         .prepare(
                             "SELECT n.id, n.path FROM knowledge_notes n
                              WHERE n.vault_id=?1 AND n.deleted=0
-                               AND (?2 IS NULL OR n.path >= ?2)
+                               AND (?2 IS NULL OR (n.path >= ?2 AND n.path < ?6))
                                AND (?3 IS NULL OR EXISTS(
                                  SELECT 1 FROM tags t WHERE t.note_id=n.path
                                    AND lower(trim(ltrim(t.tag_name,'@# ')))=?3))
@@ -622,7 +632,8 @@ async fn embed_scope(
                                 folder_prefix,
                                 tag,
                                 crate::structure::gemma::MODEL_SIGNATURE,
-                                cap as i64
+                                cap as i64,
+                                folder_upper
                             ],
                             |r| Ok((r.get(0)?, r.get(1)?)),
                         )
@@ -840,6 +851,41 @@ async fn set_pin(
 }
 
 /// Counts notes in the vault or in one folder subtree.
+#[tauri::command]
+async fn get_graph_topics(
+    app_handle: tauri::AppHandle,
+    limit_topics: Option<usize>,
+    notes_per_topic: Option<usize>,
+) -> Result<Vec<(String, Vec<(String, String)>)>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let scope = knowledge::current(&app_handle)?;
+        let conn = db::init_db(&app_handle)?;
+        knowledge::paging::graph_topics(
+            &conn,
+            &scope,
+            limit_topics.unwrap_or(30),
+            notes_per_topic.unwrap_or(25),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn scan_note_mentions(
+    app_handle: tauri::AppHandle,
+    note_path: Option<String>,
+    content: String,
+) -> Result<Vec<linker::LinkMention>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let scope = knowledge::current(&app_handle)?;
+        let conn = db::init_db(&app_handle)?;
+        knowledge::paging::bounded_scan_mentions(&conn, &scope, &content, note_path.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 async fn count_notes(
     app_handle: tauri::AppHandle,
@@ -1134,8 +1180,13 @@ async fn index_vault(
             [&scope.vault_id],
             |r| r.get(0),
         ).unwrap_or(0);
-        if persisted as usize > engine::indexer::LARGE_VAULT_UI_THRESHOLD {
+        let large_on_disk = persisted as usize <= engine::indexer::LARGE_VAULT_UI_THRESHOLD
+            && engine::indexer::looks_like_large_vault(&resolved);
+        if persisted as usize > engine::indexer::LARGE_VAULT_UI_THRESHOLD || large_on_disk {
             engine::indexer::spawn_background_index(&app_handle, &resolved);
+            // Large vaults do not auto-embed: cancel stale interrupted
+            // automatic EMBED/EMBED_BACKFILL jobs from earlier sessions.
+            knowledge::jobs::cancel_interrupted_embeddings(&app_handle);
             return Ok(engine::indexer::IndexedVault {
                 files: Vec::new(),
                 folders: Vec::new(),
@@ -1196,12 +1247,19 @@ async fn get_graph(app_handle: tauri::AppHandle) -> Result<db::GraphPayload, Str
     .map_err(|e| e.to_string())?
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WriteFileResult {
+    revision: String,
+    bytes: u64,
+}
+
 #[tauri::command]
 async fn write_file(
     app_handle: tauri::AppHandle,
     file_path: String,
     content: String,
-) -> Result<(), String> {
+) -> Result<WriteFileResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _mutation = knowledge::operations::lock()?;
         let path = Path::new(&file_path);
@@ -1244,18 +1302,26 @@ async fn write_file(
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_default();
             let aliases = watcher::extract_aliases(&content);
-            let _ = db::upsert_note(&conn, &file_id, &title, &file_id, &aliases);
+            // Deferred metadata refresh: sync_note_tags updates the FTS meta row
+            // once at the end of this save instead of rebuilding it three times.
+            let _ = db::upsert_note_deferred(&conn, &file_id, &title, &file_id, &aliases);
             let _ = db::sync_note_tags(&conn, &file_id, &content);
 
             let targets = db::extract_applied_links(&content);
             let _ = db::update_links_flat(&conn, &file_id, &targets);
 
-            // Oversized notes skip the per-save mention/backlink rescan (the full
-            // vault index on open still rebuilds them). Note-level metadata, tags,
-            // applied links and block chunking always stay in sync.
+            // Oversized notes and large vaults skip the whole-dictionary
+            // mention scan on save; the bounded dictionary gate avoids loading
+            // 100k+ titles just to discard them.
             if content.len() <= engine::embeddings::MAX_EMBED_CHARS {
-                if let Ok(dictionary) = knowledge::current(&app_handle)
-                    .and_then(|s| knowledge::dictionary(&conn, &s.vault_id))
+                if let Ok(Some(dictionary)) = knowledge::current(&app_handle)
+                    .and_then(|s| {
+                        knowledge::dictionary_for_auto_link(
+                            &conn,
+                            &s.vault_id,
+                            watcher::MENTION_LINKER_MAX_TITLES,
+                        )
+                    })
                 {
                     let state = app_handle.state::<AppState>();
                     let linker = cached_linker(&state, dictionary);
@@ -1263,8 +1329,13 @@ async fn write_file(
                     let _ = db::update_backlinks(&conn, &file_id, &mentions, &content);
                 }
             }
+            if let Ok(scope) = knowledge::current(&app_handle) {
+                let _ = knowledge::paging::refresh_folders_for_note(&conn, &scope, path);
+            }
         }
-        Ok(())
+        let revision = knowledge::note_io::revision(path)?;
+        let bytes = content.len() as u64;
+        Ok(WriteFileResult { revision, bytes })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -3602,6 +3673,8 @@ pub fn run() {
             list_topics,
             resolve_notes,
             count_notes,
+            scan_note_mentions,
+            get_graph_topics,
             list_pins,
             set_pin,
             embed_scope,
