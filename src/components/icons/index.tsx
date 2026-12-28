@@ -88,6 +88,7 @@ export const Activity = createThemedIcon('Activity', definitions.Activity);
 export const AlertCircle = createThemedIcon('AlertCircle', definitions.AlertCircle);
 export const AlertTriangle = createThemedIcon('AlertTriangle', definitions.AlertTriangle);
 export const Anchor = createThemedIcon('Anchor', definitions.Anchor);
+export const Pin = createThemedIcon('Pin', definitions.Pin);
 export const ArrowDown = createThemedIcon('ArrowDown', definitions.ArrowDown);
 export const ArrowLeft = createThemedIcon('ArrowLeft', definitions.ArrowLeft);
 export const ArrowRight = createThemedIcon('ArrowRight', definitions.ArrowRight);

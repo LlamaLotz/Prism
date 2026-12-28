@@ -752,6 +752,10 @@ export interface FolderPage {
   items: FolderEntry[];
 }
 
+export type PinEntry =
+  | { kind: 'note'; note: NoteFile }
+  | { kind: 'folder'; folder: FolderEntry };
+
 export interface TopicSummary {
   tag: string;
   count: number;
@@ -918,6 +922,12 @@ export const tauriAPI = {
   },
   countNotes: async (folder?: string | null): Promise<number> => {
     return await invoke<number>('count_notes', { folder: folder ?? null });
+  },
+  listPins: async (): Promise<PinEntry[]> => {
+    return await invoke<PinEntry[]>('list_pins');
+  },
+  setPin: async (kind: 'note' | 'folder', path: string, pinned: boolean): Promise<void> => {
+    await invoke('set_pin', { kind, path, pinned });
   },
   // Explicit scoped semantic embedding (for large vaults; never automatic).
   embedScope: async (scope: { folder?: string | null; tag?: string | null; limit?: number }): Promise<number> => {

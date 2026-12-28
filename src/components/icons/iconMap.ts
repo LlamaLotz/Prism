@@ -403,6 +403,10 @@ export const iconMap = {
     solar: { linear: PinLinear, bold: PinBold },
     pixelart: { regular: Anchor, sharp: AnchorSharp },
   },
+  Pin: {
+    solar: { linear: PinLinear, bold: PinBold },
+    pixelart: { regular: Bookmark, sharp: BookmarkSharp },
+  },
   ArrowDown: {
     solar: { linear: ArrowDownLinear, bold: ArrowDownBold },
     pixelart: { regular: ArrowDown },

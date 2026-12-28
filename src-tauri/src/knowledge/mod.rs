@@ -8,6 +8,7 @@ pub mod models;
 pub mod note_io;
 pub mod operations;
 pub mod paging;
+pub mod pins;
 pub mod research;
 pub mod retrieval;
 pub mod schema;

@@ -115,6 +115,28 @@ describe('brainGeometry R6 cortical containment', () => {
     }
   });
 
+  it('spreads a single dominant folder across both hemispheres and all lobes', () => {
+    const nodes: BrainNodeInput[] = Array.from({ length: 300 }, (_, i) => ({
+      id: `OnlyFolder/Note ${i}.md`,
+      title: `Note ${i}`,
+      kind: 'note' as const,
+      exists: true,
+      linksCount: 0,
+    }));
+    const placement = placeNotesInBrain(nodes, [], { nodeColor: '#38bdf8', scaffold });
+    let left = 0;
+    let right = 0;
+    const regions = new Set<number>();
+    for (let i = 0; i < placement.count; i += 1) {
+      if (placement.hemispheres[i] === 0) left += 1;
+      else right += 1;
+      regions.add(placement.regions[i]);
+    }
+    expect(left).toBeGreaterThan(100);
+    expect(right).toBeGreaterThan(100);
+    expect(regions.size).toBe(4);
+  });
+
   for (const noteCount of [2, 8, 25, 150, 550, 5000]) {
     it(`keeps every note, folder hub and topic hub inside the cortical shell (${noteCount} notes)`, () => {
       const { nodes, links } = buildVault(noteCount);

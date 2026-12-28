@@ -1248,10 +1248,18 @@ export function placeNotesInBrain(
     const node = nodeList[i] ?? ({ id: '' } as BrainNodeInput);
     const kind = kinds[i];
     const dIdx = domainIndexByKey.get(domainKeyByIndex[i]) ?? 0;
-    const region = domainRegions[dIdx];
-    const hemi = domainHemispheres[dIdx];
+    let region = domainRegions[dIdx];
+    let hemi = domainHemispheres[dIdx];
     const localSeq = domainCounters[dIdx];
     domainCounters[dIdx] = localSeq + 1;
+    // If one domain owns more than half the graph (e.g. a single-folder vault),
+    // don't pin the whole brain to one lobe/hemisphere: spread its nodes across
+    // all four cortical lobes on both sides while keeping the domain color.
+    if (count > 1 && domainTotals[dIdx] > count * 0.5) {
+      const slot = (localSeq * 3 + (dIdx % 8)) % 8;
+      region = slot >> 1;
+      hemi = slot & 1;
+    }
 
     const pool = pools[region * 2 + hemi];
     let bx = 0;

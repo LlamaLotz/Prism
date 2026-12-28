@@ -2946,3 +2946,14 @@ html.mode-light .topics-notice { color: #0f766e; }
     padding-right: 0 !important;
   }
 }
+
+/* Dense graph overview (>250 nodes): hide per-node label pills to keep the
+   SVG/DOM frame budget bounded; hovering a node reveals its label. */
+.graph-canvas.graph-dense .nodes text,
+.graph-canvas.graph-dense .node-label-bg {
+  display: none;
+}
+.graph-canvas.graph-dense .nodes g:hover text,
+.graph-canvas.graph-dense .nodes g:hover .node-label-bg {
+  display: block;
+}

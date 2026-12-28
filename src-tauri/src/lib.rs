@@ -808,6 +808,37 @@ async fn resolve_notes(
     .map_err(|e| e.to_string())?
 }
 
+/// Lists pinned notes/folders (newest pinned first).
+#[tauri::command]
+async fn list_pins(
+    app_handle: tauri::AppHandle,
+) -> Result<Vec<knowledge::pins::PinEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let scope = knowledge::current(&app_handle)?;
+        let conn = db::init_db(&app_handle)?;
+        knowledge::pins::list_pins(&conn, &scope)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Pins or unpins a note/folder.
+#[tauri::command]
+async fn set_pin(
+    app_handle: tauri::AppHandle,
+    kind: String,
+    path: String,
+    pinned: bool,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let scope = knowledge::current(&app_handle)?;
+        let conn = db::init_db(&app_handle)?;
+        knowledge::pins::set_pin(&conn, &scope, &kind, &path, pinned)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// Counts notes in the vault or in one folder subtree.
 #[tauri::command]
 async fn count_notes(
@@ -1428,6 +1459,7 @@ fn delete_folder(
                 let _ = conn.execute("DELETE FROM embeddings WHERE note_id=?1", params![note_path]);
             }
             let rel_posix = relative_path.replace('\\', "/").trim_matches('/').to_string();
+            let _ = knowledge::pins::on_folder_removed(&conn, &scope, &rel_posix);
             let _ = knowledge::paging::remove_folder_prefix(&conn, &scope.vault_id, &rel_posix);
             if let Some((parent, _)) = rel_posix.rsplit_once('/') {
                 let _ = knowledge::paging::refresh_folder_chain(&conn, &scope, parent);
@@ -1506,6 +1538,7 @@ fn rename_folder(
             let old_rel = old_relative_path.replace('\\', "/").trim_matches('/').to_string();
             let new_rel = new_relative_path.replace('\\', "/").trim_matches('/').to_string();
             let _ = knowledge::paging::rename_folder_prefix(&conn, &scope.vault_id, &old_rel, &new_rel);
+            let _ = knowledge::pins::on_folder_renamed(&conn, &scope, &old_rel, &new_rel);
             let _ = knowledge::paging::refresh_folder_chain(&conn, &scope, &new_rel);
             if let Some((old_parent, _)) = old_rel.rsplit_once('/') {
                 let _ = knowledge::paging::refresh_folder_chain(&conn, &scope, old_parent);
@@ -1554,6 +1587,7 @@ fn delete_file(app_handle: tauri::AppHandle, file_path: String) -> Result<(), St
             params![file_id],
         );
         if let Ok(scope) = knowledge::current(&app_handle) {
+            let _ = knowledge::pins::on_note_removed(&conn, &scope.vault_id, &file_id);
             let _ = knowledge::paging::refresh_folders_for_note(&conn, &scope, Path::new(&file_id));
         }
     }
@@ -1631,6 +1665,7 @@ fn rename_file(
         );
     }
     if let Ok(scope) = knowledge::current(&app_handle) {
+        let _ = knowledge::pins::on_note_renamed(&conn, &scope.vault_id, &old_id, &new_id);
         let _ = knowledge::paging::refresh_folders_for_note(&conn, &scope, Path::new(&old_id));
         let _ = knowledge::paging::refresh_folders_for_note(&conn, &scope, Path::new(&new_id));
     }
@@ -3567,6 +3602,8 @@ pub fn run() {
             list_topics,
             resolve_notes,
             count_notes,
+            list_pins,
+            set_pin,
             embed_scope,
             get_incoming_backlinks,
             start_watching_vault,

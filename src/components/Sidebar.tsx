@@ -2,15 +2,16 @@ import { JobsButton } from './RuntimeActivity';
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
-  Folder, FolderOpen, FolderPlus, FolderMinus, Plus, Search, FileText, Trash2, Edit3,
+  Folder, FolderOpen, FolderPlus, FolderMinus, Plus, Search, FileText, Trash2, Edit3, Pin,
   RefreshCw, Settings, ChevronRight, Play, PanelLeftClose,
   TerminalSquare, Pencil, MoreHorizontal, Network, Columns2, BookOpen, Copy, Link2, FilePlus,
   Globe, Telescope, X,
 } from './icons';
+import { listen } from '@tauri-apps/api/event';
 import { parseTagSearch } from '../utils/tagSearch';
 import { copyText } from '../utils/clipboard';
 import { appController } from '../services/appController';
-import { NoteFile, tauriAPI, type FolderEntry, type NotebookWebSource, type NotebookWebSourcePreview } from '../types';
+import { NoteFile, tauriAPI, type FolderEntry, type PinEntry, type NotebookWebSource, type NotebookWebSourcePreview } from '../types';
 import { useIngestion } from '../services/ingestionStore';
 import { knowledge, type SearchHit, type SearchPage } from '../services/knowledge';
 import type { Collection } from '../services/study';
@@ -235,11 +236,54 @@ const SidebarClock = React.memo(function SidebarClock({ statusText }: { statusTe
   );
 });
 
+/** IntersectionObserver sentinel used by the paged sidebar tree: as the end of
+ *  a loaded page scrolls into view, the next page is fetched automatically. */
+const PagedLoadMoreSentinel: React.FC<{
+  hasMore: boolean;
+  loading: boolean;
+  onLoadMore: () => void;
+}> = ({ hasMore, loading, onLoadMore }) => {
+  const sentinelRef = useRef<HTMLDivElement | null>(null);
+  const onLoadMoreRef = useRef(onLoadMore);
+  onLoadMoreRef.current = onLoadMore;
+  useEffect(() => {
+    if (!hasMore || loading) return;
+    const el = sentinelRef.current;
+    if (!el) return;
+    if (typeof IntersectionObserver === 'undefined') {
+      onLoadMoreRef.current();
+      return;
+    }
+    const root = el.closest('.sidebar-tree') as Element | null;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          observer.disconnect();
+          onLoadMoreRef.current();
+        }
+      },
+      { root, rootMargin: '500px 0px', threshold: 0 },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [hasMore, loading]);
+  if (!hasMore && !loading) return null;
+  return (
+    <div
+      ref={sentinelRef}
+      data-paged-load-sentinel=""
+      aria-hidden="true"
+      className="px-3 py-1.5 text-[11px] text-[var(--nb-secondary)]"
+    >
+      {loading ? 'Loading…' : ''}
+    </div>
+  );
+};
+
 export const Sidebar: React.FC<SidebarProps> = ({
   notes,
   folders: foldersProp,
   largeVaultMode = false,
-  vaultRevision = 0,
   reveal, onSelectFolder,
   activeNote,
   onSelectNote,
@@ -335,6 +379,50 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const [pagedRootLoadingMore, setPagedRootLoadingMore] = useState(false);
   const [pagedFolders, setPagedFolders] = useState<Record<string, PagedFolderState>>({});
   const [pagedExpanded, setPagedExpanded] = useState<Set<string>>(new Set());
+  const [pagedRevision, setPagedRevision] = useState(0);
+  const [liveIndexing, setLiveIndexing] = useState<SidebarProps['indexing']>(null);
+  const lastPagedBumpRef = useRef(0);
+  const sidebarIndexing = liveIndexing ?? indexing;
+  const [pinnedItems, setPinnedItems] = useState<PinEntry[]>([]);
+  const loadPins = async () => {
+    try {
+      const pins = await tauriAPI.listPins();
+      const list = Array.isArray(pins) ? pins : [];
+      setPinnedItems(list);
+      for (const entry of list) {
+        if (entry.kind === 'note') pagedNoteIndexRef.current.set(entry.note.path, entry.note);
+      }
+    } catch {
+      setPinnedItems([]);
+    }
+  };
+  useEffect(() => {
+    if (!vaultPath) {
+      setPinnedItems([]);
+      return;
+    }
+    void loadPins();
+    const onChanged = () => { void loadPins(); };
+    window.addEventListener('prism-vault-changed', onChanged);
+    return () => window.removeEventListener('prism-vault-changed', onChanged);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [vaultPath, largeVaultMode, pagedRevision]);
+  const pinnedNotePaths = useMemo(
+    () => new Set(pinnedItems.filter((item): item is Extract<PinEntry, { kind: 'note' }> => item.kind === 'note').map((item) => item.note.path)),
+    [pinnedItems],
+  );
+  const pinnedFolderPaths = useMemo(
+    () => new Set(pinnedItems.filter((item): item is Extract<PinEntry, { kind: 'folder' }> => item.kind === 'folder').map((item) => item.folder.path)),
+    [pinnedItems],
+  );
+  const togglePin = async (kind: 'note' | 'folder', path: string, pinned: boolean) => {
+    try {
+      await tauriAPI.setPin(kind, path, pinned);
+      await loadPins();
+    } catch (err) {
+      console.error('Failed to update pin:', err);
+    }
+  };
   const pagedExpandedRef = useRef(pagedExpanded);
   pagedExpandedRef.current = pagedExpanded;
   const pagedFoldersRef = useRef(pagedFolders);
@@ -345,32 +433,50 @@ export const Sidebar: React.FC<SidebarProps> = ({
     for (const note of items) pagedNoteIndexRef.current.set(note.path, note);
   };
   const loadPagedRoot = async (append = false, cursor?: string | null) => {
-    if (append) setPagedRootLoadingMore(true);
-    else setPagedRootLoading(true);
-    try {
-      const notePage = await tauriAPI.listNotes({
-        folder: null,
-        limit: PAGED_NOTES_PER_PAGE,
-        cursor: append ? cursor ?? null : null,
-        sort: 'title',
-      });
-      registerPagedNotes(notePage.items);
-      if (append) {
+    if (append) {
+      setPagedRootLoadingMore(true);
+      try {
+        const notePage = await tauriAPI.listNotes({
+          folder: null,
+          limit: PAGED_NOTES_PER_PAGE,
+          cursor: cursor ?? null,
+          sort: 'title',
+        });
+        registerPagedNotes(notePage.items);
         setPagedRootNotes((prev) => {
           const seen = new Set(prev.map((n) => n.path));
           return [...prev, ...notePage.items.filter((n) => !seen.has(n.path))];
         });
-      } else {
-        setPagedRootNotes(notePage.items);
-        const foldersPage = await tauriAPI.listFolders({ parent: null });
-        setPagedRootFolders(foldersPage.items);
+        setPagedRootCursor(notePage.nextCursor);
+      } catch (err) {
+        console.error('Failed to load more root notes:', err);
+      } finally {
+        setPagedRootLoadingMore(false);
       }
+      return;
+    }
+    setPagedRootLoading(true);
+    // Folders first so the top of the sidebar is useful immediately.
+    try {
+      const foldersPage = await tauriAPI.listFolders({ parent: null });
+      setPagedRootFolders(foldersPage.items);
+    } catch (err) {
+      console.error('Failed to load paged root folders:', err);
+    }
+    try {
+      const notePage = await tauriAPI.listNotes({
+        folder: null,
+        limit: PAGED_NOTES_PER_PAGE,
+        cursor: null,
+        sort: 'title',
+      });
+      registerPagedNotes(notePage.items);
+      setPagedRootNotes(notePage.items);
       setPagedRootCursor(notePage.nextCursor);
     } catch (err) {
       console.error('Failed to load paged root notes:', err);
     } finally {
-      if (append) setPagedRootLoadingMore(false);
-      else setPagedRootLoading(false);
+      setPagedRootLoading(false);
     }
   };
   const loadPagedFolder = async (
@@ -384,41 +490,79 @@ export const Sidebar: React.FC<SidebarProps> = ({
         if (!current) return prev;
         return { ...prev, [folder]: { ...current, loadingMore: true } };
       });
-    } else {
-      setPagedFolders((prev) => ({
-        ...prev,
-        [folder]: {
-          folders: prev[folder]?.folders ?? [],
-          notes: prev[folder]?.notes ?? [],
-          nextCursor: prev[folder]?.nextCursor ?? null,
-          loaded: false,
-          loading: true,
-          loadingMore: false,
-        },
-      }));
+      try {
+        const notePage = await tauriAPI.listNotes({
+          folder,
+          limit: PAGED_NOTES_PER_PAGE,
+          cursor: cursor ?? null,
+          sort: 'title',
+        });
+        registerPagedNotes(notePage.items);
+        setPagedFolders((prev) => {
+          const current = prev[folder];
+          const baseNotes = current ? current.notes : [];
+          const seen = new Set(baseNotes.map((n) => n.path));
+          return {
+            ...prev,
+            [folder]: {
+              folders: current?.folders ?? [],
+              notes: [...baseNotes, ...notePage.items.filter((n) => !seen.has(n.path))],
+              nextCursor: notePage.nextCursor,
+              loaded: true,
+              loading: false,
+              loadingMore: false,
+            },
+          };
+        });
+      } catch (err) {
+        console.error('Failed to load more paged folder notes:', folder, err);
+        setPagedFolders((prev) => {
+          const current = prev[folder];
+          if (!current) return prev;
+          return { ...prev, [folder]: { ...current, loadingMore: false } };
+        });
+      }
+      return;
+    }
+    setPagedFolders((prev) => ({
+      ...prev,
+      [folder]: {
+        folders: prev[folder]?.folders ?? [],
+        notes: [],
+        nextCursor: null,
+        loaded: false,
+        loading: true,
+        loadingMore: false,
+      },
+    }));
+    let childFolders: FolderEntry[] = [];
+    try {
+      // Child folders are fetched and shown before note pages.
+      const folderPage = await tauriAPI.listFolders({ parent: folder });
+      childFolders = folderPage.items;
+      setPagedFolders((prev) => {
+        const current = prev[folder];
+        if (!current) return prev;
+        return { ...prev, [folder]: { ...current, folders: childFolders } };
+      });
+    } catch (err) {
+      console.error('Failed to load paged child folders:', folder, err);
     }
     try {
       const notePage = await tauriAPI.listNotes({
         folder,
         limit: PAGED_NOTES_PER_PAGE,
-        cursor: append ? cursor ?? null : null,
+        cursor: null,
         sort: 'title',
       });
       registerPagedNotes(notePage.items);
-      let childFolders: FolderEntry[] = [];
-      if (!append) {
-        const folderPage = await tauriAPI.listFolders({ parent: folder });
-        childFolders = folderPage.items;
-      }
       setPagedFolders((prev) => {
         const current = prev[folder];
-        const baseNotes = append && current ? current.notes : [];
-        const seen = new Set(baseNotes.map((n) => n.path));
         return {
           ...prev,
           [folder]: {
-            folders: append && current ? current.folders : childFolders,
-            notes: [...baseNotes, ...notePage.items.filter((n) => !seen.has(n.path))],
+            folders: current?.folders ?? childFolders,
+            notes: notePage.items,
             nextCursor: notePage.nextCursor,
             loaded: true,
             loading: false,
@@ -473,7 +617,60 @@ export const Sidebar: React.FC<SidebarProps> = ({
     void reload();
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [largeVaultMode, vaultPath, vaultRevision]);
+  }, [largeVaultMode, vaultPath, pagedRevision]);
+
+  // In large-vault mode the Sidebar owns index-progress/revision subscriptions
+  // so those 500ms events never re-render the App (and its graph panes).
+  useEffect(() => {
+    if (!largeVaultMode || !vaultPath) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    const bump = () => setPagedRevision((value) => value + 1);
+    const onVaultChanged = () => bump();
+    window.addEventListener('prism-vault-changed', onVaultChanged);
+    listen<{ vaultPath: string; phase: string; processed: number; total: number }>(
+      'vault-index-progress',
+      ({ payload }) => {
+        if (disposed || !payload) return;
+        const sameVault =
+          payload.vaultPath === vaultPath ||
+          normalizeSourcePath(payload.vaultPath) === normalizeSourcePath(vaultPath);
+        if (!sameVault) return;
+        const phase = payload.phase || 'indexing';
+        const processed = Number(payload.processed) || 0;
+        const total = Number(payload.total) || 0;
+        setLiveIndexing({
+          active: phase !== 'complete',
+          phase,
+          processed,
+          total,
+          error: null,
+        });
+        if (phase === 'complete') {
+          lastPagedBumpRef.current = 0;
+          bump();
+          return;
+        }
+        if (
+          phase === 'indexing' &&
+          (processed - lastPagedBumpRef.current >= 1000 || processed < lastPagedBumpRef.current)
+        ) {
+          lastPagedBumpRef.current = processed;
+          bump();
+        }
+      },
+    )
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      window.removeEventListener('prism-vault-changed', onVaultChanged);
+      unlisten?.();
+    };
+  }, [largeVaultMode, vaultPath]);
 
   useEffect(() => {
     if (!largeVaultMode || !reveal) return;
@@ -755,6 +952,32 @@ export const Sidebar: React.FC<SidebarProps> = ({
     () => buildFolderTree(notes, foldersProp),
     [notes, foldersProp]
   );
+  // Pinned items are promoted to the pinned section at the top, so remove them
+  // from their regular tree position (folder counts stay unchanged because the
+  // full tree above is untouched; only the rendered tree is filtered).
+  const filteredTree = useMemo(() => {
+    const pinnedFolderNodes = new Map<string, FolderNode>();
+    const filterNode = (node: FolderNode): FolderNode | null => {
+      const filteredChildren = node.children
+        .map(filterNode)
+        .filter((child): child is FolderNode => Boolean(child));
+      const filteredNode: FolderNode = {
+        ...node,
+        notes: node.notes.filter((note) => !pinnedNotePaths.has(note.path)),
+        children: filteredChildren,
+      };
+      if (pinnedFolderPaths.has(node.relativePath)) {
+        pinnedFolderNodes.set(node.relativePath, filteredNode);
+        return null;
+      }
+      return filteredNode;
+    };
+    const visibleFolders = folders
+      .map(filterNode)
+      .filter((folder): folder is FolderNode => Boolean(folder));
+    const visibleRootNotes = rootNotes.filter((note) => !pinnedNotePaths.has(note.path));
+    return { visibleRootNotes, visibleFolders, pinnedFolderNodes };
+  }, [rootNotes, folders, pinnedNotePaths, pinnedFolderPaths]);
   const allFolderPaths = useMemo(() => {
     const paths: string[] = [];
     const walk = (nodes: FolderNode[]) => {
@@ -1052,7 +1275,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <div className="sidebar-note-content flex items-center gap-2 truncate flex-1 pr-2">
           <FileText filled={isActive} className={`sidebar-note-icon w-4 h-4 shrink-0 ${isActive ? 'text-[var(--color-brand-500)]' : 'text-[var(--nb-secondary)]'}`} />
           <div className="sidebar-note-copy min-w-0 flex-1 flex flex-col">
-            <span className="truncate">{note.title}</span>
+            <span className="truncate inline-flex items-center gap-1">
+              <span className="truncate">{note.title}</span>
+              {pinnedNotePaths.has(note.path) && (
+                <Pin className="w-3 h-3 shrink-0 text-[var(--nb-focus)]" aria-hidden="true" />
+              )}
+            </span>
             {secondary && (
               <span className="sidebar-search-result__context block truncate text-[11px] font-normal leading-4 text-[var(--nb-secondary)]" title={secondary}>
                 {secondary}
@@ -1153,6 +1381,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <FolderOpen className="w-4 h-4 shrink-0 text-[var(--nb-focus)]" filled />
             )}
             <span className="truncate font-medium">{folder.name}</span>
+            {pinnedFolderPaths.has(folder.relativePath) && (
+              <Pin className="w-3 h-3 shrink-0 text-[var(--nb-focus)]" aria-hidden="true" />
+            )}
             <span className="sidebar-secondary-label text-xs text-[var(--nb-secondary)] shrink-0 tabular-nums">
               {total} {total === 1 ? 'note' : 'notes'}
             </span>
@@ -1175,8 +1406,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
         {!isCollapsed && (
           <div>
-            {folder.notes.map((note) => renderNote(note, depth + 1))}
             {folder.children.map((child) => renderFolder(child, depth + 1))}
+            {folder.notes.map((note) => renderNote(note, depth + 1))}
           </div>
         )}
       </div>
@@ -1224,6 +1455,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
       },
     ];
     items.push(
+      {
+        kind: 'item',
+        id: 'pin-note',
+        label: pinnedNotePaths.has(note.path) ? 'Unpin from top' : 'Pin to top',
+        icon: Pin,
+        onSelect: () => {
+          void togglePin('note', note.path, !pinnedNotePaths.has(note.path));
+        },
+      },
       { kind: 'separator', id: 'sep-actions' },
       { kind: 'item', id: 'rename', label: 'Rename', icon: Edit3, onSelect: () => onRenameNote(note) },
       { kind: 'item', id: 'duplicate', label: 'Duplicate Note', icon: Copy, onSelect: () => onDuplicateNote?.(note) },
@@ -1237,6 +1477,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const buildFolderMenu = (folderPath: string): ContextMenuEntry[] => [
     { kind: 'item', id: 'new-note-here', label: 'New Note Here', icon: FilePlus, onSelect: () => onNewNote(folderPath) },
     { kind: 'item', id: 'new-folder-here', label: 'New Folder Here', icon: FolderPlus, onSelect: () => onNewFolder(folderPath) },
+    {
+      kind: 'item',
+      id: 'pin-folder',
+      label: pinnedFolderPaths.has(folderPath) ? 'Unpin from top' : 'Pin to top',
+      icon: Pin,
+      onSelect: () => {
+        void togglePin('folder', folderPath, !pinnedFolderPaths.has(folderPath));
+      },
+    },
     { kind: 'separator', id: 'sep-create' },
     { kind: 'item', id: 'rename-folder', label: 'Rename Folder', icon: Pencil, onSelect: () => onRenameFolder?.(folderPath) },
     { kind: 'separator', id: 'sep-danger' },
@@ -1336,6 +1585,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <FolderOpen className="w-4 h-4 shrink-0 text-[var(--nb-focus)]" filled />
             )}
             <span className="truncate font-medium">{folder.name}</span>
+            {pinnedFolderPaths.has(folder.path) && (
+              <Pin className="w-3 h-3 shrink-0 text-[var(--nb-focus)]" aria-hidden="true" />
+            )}
             <span className="sidebar-secondary-label text-xs text-[var(--nb-secondary)] shrink-0 tabular-nums">
               {folder.noteCount} {folder.noteCount === 1 ? 'note' : 'notes'}
             </span>
@@ -1357,24 +1609,25 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
         {isExpanded && (
           <div>
+            {(state?.folders ?? [])
+              .filter((child) => !pinnedFolderPaths.has(child.path))
+              .map((child) => renderPagedFolder(child, depth + 1))}
             {!state || state.loading ? (
               <div className="px-3 py-2 text-[11px] text-[var(--nb-secondary)]">Loading…</div>
             ) : (
               <>
-                {state.notes.map((note) => renderNote(note, depth + 1))}
-                {state.folders.map((child) => renderPagedFolder(child, depth + 1))}
-                {state.nextCursor && (
-                  <button
-                    type="button"
-                    className="w-full text-left px-3 py-1.5 text-[11px] text-[var(--nb-secondary)] hover:text-[var(--nb-focus)]"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      if (!state.loadingMore) void loadPagedFolder(folder.path, state.nextCursor, true);
-                    }}
-                  >
-                    {state.loadingMore ? 'Loading…' : `Load more notes (${state.notes.length} loaded)`}
-                  </button>
-                )}
+                {state.notes
+                  .filter((note) => !pinnedNotePaths.has(note.path))
+                  .map((note) => renderNote(note, depth + 1))}
+                <PagedLoadMoreSentinel
+                  hasMore={Boolean(state.nextCursor)}
+                  loading={state.loadingMore}
+                  onLoadMore={() => {
+                    if (state.nextCursor && !state.loadingMore) {
+                      void loadPagedFolder(folder.path, state.nextCursor, true);
+                    }
+                  }}
+                />
               </>
             )}
           </div>
@@ -1385,24 +1638,52 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   const renderPagedTree = () => (
     <>
-      {pagedRootNotes.map((note) => renderNote(note, 0))}
-      {pagedRootFolders.map((folder) => renderPagedFolder(folder, 0))}
-      {pagedRootCursor && (
-        <button
-          type="button"
-          className="w-full text-left px-3 py-1.5 text-[11px] text-[var(--nb-secondary)] hover:text-[var(--nb-focus)]"
-          onClick={() => {
-            if (!pagedRootLoadingMore) void loadPagedRoot(true, pagedRootCursor);
-          }}
-        >
-          {pagedRootLoadingMore ? 'Loading…' : `Load more notes (${pagedRootNotes.length} loaded)`}
-        </button>
-      )}
+      {pagedRootFolders
+        .filter((folder) => !pinnedFolderPaths.has(folder.path))
+        .map((folder) => renderPagedFolder(folder, 0))}
+      {pagedRootNotes
+        .filter((note) => !pinnedNotePaths.has(note.path))
+        .map((note) => renderNote(note, 0))}
+      <PagedLoadMoreSentinel
+        hasMore={Boolean(pagedRootCursor)}
+        loading={pagedRootLoadingMore}
+        onLoadMore={() => {
+          if (pagedRootCursor && !pagedRootLoadingMore) {
+            void loadPagedRoot(true, pagedRootCursor);
+          }
+        }}
+      />
       {pagedRootLoading && pagedRootNotes.length === 0 && pagedRootFolders.length === 0 && (
         <div className="text-center text-xs text-[var(--nb-secondary)] py-8">Loading notes…</div>
       )}
     </>
   );
+
+  const renderPinnedSection = () => {
+    if (hasSearch || pinnedItems.length === 0) return null;
+    return (
+      <div data-pinned-section="" className="sidebar-pinned-section mb-1">
+        <div className="sidebar-pinned-heading px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--nb-secondary)]">
+          Pinned
+        </div>
+        {pinnedItems.map((item) => {
+          if (item.kind === 'folder') {
+            if (largeVaultMode) return renderPagedFolder(item.folder, 0);
+            const node =
+              filteredTree.pinnedFolderNodes.get(item.folder.path) ?? {
+                name: item.folder.name,
+                relativePath: item.folder.path,
+                children: [],
+                notes: [],
+              };
+            return renderFolder(node, 0);
+          }
+          return renderNote(item.note, 0);
+        })}
+        <div className="sidebar-pinned-divider border-b border-[var(--nb-border)] my-1 mx-2" />
+      </div>
+    );
+  };
 
   const openNoteMenu = (note: NoteFile, trigger: HTMLButtonElement) => {
     const rect = trigger.getBoundingClientRect();
@@ -1419,7 +1700,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
     const noteRow = target.closest?.('[data-note-path]') as HTMLElement | null;
     if (noteRow) {
       const path = noteRow.dataset.notePath || '';
-      const note = notes.find((entry) => entry.path === path) ?? notes.find((entry) => entry.relativePath === path);
+      const note =
+        notes.find((entry) => entry.path === path) ??
+        notes.find((entry) => entry.relativePath === path) ??
+        pagedNoteIndexRef.current.get(path);
       return note ? { ariaLabel: 'Vault actions', items: buildNoteMenu(note) } : 'suppress';
     }
     const folderRow = target.closest?.('[data-folder-path]') as HTMLElement | null;
@@ -1689,38 +1973,38 @@ export const Sidebar: React.FC<SidebarProps> = ({
       )}
 
       {/* Streaming vault index progress / failure status */}
-      {indexing && (indexing.active || indexing.error) && (
+      {sidebarIndexing && (sidebarIndexing.active || sidebarIndexing.error) && (
         <div
           className="sidebar-index-status"
           data-sidebar-index-status=""
-          data-sidebar-index-phase={indexing.phase}
+          data-sidebar-index-phase={sidebarIndexing.phase}
           role="status"
           aria-live="polite"
         >
           <div className="sidebar-index-status__row">
-            {indexing.error ? (
+            {sidebarIndexing.error ? (
               <>
-                <span className="sidebar-index-status__error">Index failed: {indexing.error}</span>
+                <span className="sidebar-index-status__error">Index failed: {sidebarIndexing.error}</span>
                 <button type="button" className="sidebar-index-status__retry" onClick={onRefresh}>Retry</button>
               </>
             ) : (
               <>
                 <PrismSpinner size="sm" />
                 <span className="sidebar-index-status__text">
-                  {indexing.phase === 'scanning'
+                  {sidebarIndexing.phase === 'scanning'
                     ? 'Scanning vault…'
-                    : indexing.phase === 'cleaning'
+                    : sidebarIndexing.phase === 'cleaning'
                       ? 'Finalizing index…'
-                      : indexing.phase === 'linking'
-                        ? `Linking notes… ${indexing.processed.toLocaleString()} / ${indexing.total.toLocaleString()}`
-                        : `Indexing notes… ${indexing.processed.toLocaleString()}${indexing.total ? ` / ${indexing.total.toLocaleString()}` : ''}`}
+                      : sidebarIndexing.phase === 'linking'
+                        ? `Linking notes… ${sidebarIndexing.processed.toLocaleString()} / ${sidebarIndexing.total.toLocaleString()}`
+                        : `Indexing notes… ${sidebarIndexing.processed.toLocaleString()}${sidebarIndexing.total ? ` / ${sidebarIndexing.total.toLocaleString()}` : ''}`}
                 </span>
               </>
             )}
           </div>
-          {indexing.active && indexing.phase === 'indexing' && indexing.total > 0 && (
+          {sidebarIndexing.active && sidebarIndexing.phase === 'indexing' && sidebarIndexing.total > 0 && (
             <div className="sidebar-index-status__bar" aria-hidden="true">
-              <span style={{ width: `${Math.min(100, Math.round((indexing.processed / indexing.total) * 100))}%` }} />
+              <span style={{ width: `${Math.min(100, Math.round((sidebarIndexing.processed / sidebarIndexing.total) * 100))}%` }} />
             </div>
           )}
         </div>
@@ -1745,14 +2029,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
       {/* Notes List */}
       <div className="sidebar-tree flex-1 min-h-0 overflow-y-auto overflow-x-hidden p-2 space-y-1">
+        {renderPinnedSection()}
         {(largeVaultMode
-          ? pagedRootNotes.length === 0 && pagedRootFolders.length === 0 && !pagedRootLoading
+          ? pagedRootNotes.length === 0 && pagedRootFolders.length === 0 && pinnedItems.length === 0 && !pagedRootLoading
           : notes.length === 0 && folders.length === 0) ? (
           <div className="text-center text-xs text-[var(--nb-secondary)] py-8">
             {vaultPath
-              ? indexing?.active
+              ? sidebarIndexing?.active
                 ? 'Notes will appear here as indexing progresses.'
-                : indexing?.error
+                : sidebarIndexing?.error
                   ? 'The vault index failed. Use Retry above.'
                   : search
                     ? 'No notes match your search.'
@@ -1764,8 +2049,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
             renderPagedTree()
           ) : themeStyle === 'gloss' ? (
             <VaultBranchedTree
-              rootNotes={rootNotes}
-              folders={folders}
+              rootNotes={filteredTree.visibleRootNotes}
+              folders={filteredTree.visibleFolders}
               collapsed={collapsed}
               activeNote={activeNote}
               draggingPath={draggingPath}
@@ -1792,8 +2077,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
             />
           ) : (
             <>
-              {rootNotes.map((note) => renderNote(note, 0))}
-              {folders.map((folder) => renderFolder(folder, 0))}
+              {filteredTree.visibleFolders.map((folder) => renderFolder(folder, 0))}
+              {filteredTree.visibleRootNotes.map((note) => renderNote(note, 0))}
             </>
           )
         ) : searchResults.length === 0 ? (

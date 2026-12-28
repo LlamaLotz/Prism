@@ -382,21 +382,21 @@ function BranchGroup({ depth, folder, rootNotes, rootFolders, ...handlers }: Bra
   const rows = useMemo<VaultRow[]>(() => {
     if (folder) {
       return [
-        ...folder.notes.map((note) => ({ kind: 'note' as const, key: note.path, note })),
         ...folder.children.map((child) => ({
           kind: 'folder' as const,
           key: child.relativePath,
           folder: child,
         })),
+        ...folder.notes.map((note) => ({ kind: 'note' as const, key: note.path, note })),
       ];
     }
     return [
-      ...(rootNotes ?? []).map((note) => ({ kind: 'note' as const, key: note.path, note })),
       ...(rootFolders ?? []).map((child) => ({
         kind: 'folder' as const,
         key: child.relativePath,
         folder: child,
       })),
+      ...(rootNotes ?? []).map((note) => ({ kind: 'note' as const, key: note.path, note })),
     ];
   }, [folder, rootNotes, rootFolders]);
 

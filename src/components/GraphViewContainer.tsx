@@ -13,7 +13,7 @@ import { GraphBrain3D, type BrainDisplay } from './graph/GraphBrain3D';
 import { RetrievalTraceOverlay } from './trace/RetrievalTraceOverlay';
 import { buildTraceGlow } from '../services/traceGlow';
 import { useTrace } from './trace/TraceProvider';
-import { GraphNode, GraphLink, NoteFile } from '../types';
+import { GraphNode, GraphLink, NoteFile, tauriAPI } from '../types';
 
 const GRAPH_MODE_KEY = 'prism_graph_mode';
 const GRAPH_FOLDERS_KEY = 'prism_graph_folders';
@@ -28,6 +28,8 @@ interface GraphViewContainerProps {
   notes?: NoteFile[];
   /** Bounded-graph metadata for very large vaults. */
   graphMeta?: { truncated: boolean; totalNodes: number; totalLinks: number };
+  /** Large vaults build the topic layer from bounded paged queries. */
+  largeVaultMode?: boolean;
   folders?:string[];
   onSelectFolder?:(path:string)=>void;
   /** Optional hook for topic-node activation (FE-6 focus wiring). */
@@ -165,7 +167,7 @@ const GraphShowMenu: React.FC<{
  * self-contained.
  */
 export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
-  graphData, graphMeta, notes=[], folders=[], onSelectFolder, onSelectTopic, onViewTopicView, onSearchTag, onSearchSidebar, onOpenNoteInSplit, onFindRelatedNotesInAI, notebooks=[], notebookActive=false, isNoteInNotebook, onToggleNoteInNotebook, onCreateNotebookWithNote, focusTopic=null, modeRequest=null,
+  graphData, graphMeta, largeVaultMode=false, notes=[], folders=[], onSelectFolder, onSelectTopic, onViewTopicView, onSearchTag, onSearchSidebar, onOpenNoteInSplit, onFindRelatedNotesInAI, notebooks=[], notebookActive=false, isNoteInNotebook, onToggleNoteInNotebook, onCreateNotebookWithNote, focusTopic=null, modeRequest=null,
   activeNote,
   onSelectNoteByTitle,
   onClose,
@@ -231,8 +233,22 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
     let unlisten: (() => void) | undefined;
     const load = () => {
       const requestId = ++topicRequestRef.current;
-      linkerService
-        .getTopicGroups()
+      const source: Promise<TopicGroup[]> = largeVaultMode
+        ? tauriAPI.listTopics({ limit: 30 }).then(async (page) => {
+            const groups: TopicGroup[] = [];
+            for (const item of page.items) {
+              if (disposed || requestId !== topicRequestRef.current) break;
+              try {
+                const notes = await tauriAPI.listNotes({ tag: item.tag, limit: 25, sort: 'title' });
+                groups.push([item.tag, notes.items.map((note) => [note.path, note.title])]);
+              } catch {
+                groups.push([item.tag, []]);
+              }
+            }
+            return groups;
+          })
+        : linkerService.getTopicGroups();
+      source
         .then((groups) => {
           if (disposed || requestId !== topicRequestRef.current) return;
           setTopicGroups(groups);
@@ -256,7 +272,7 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
       disposed = true;
       unlisten?.();
     };
-  }, [showTopics, graphData]);
+  }, [showTopics, graphData, largeVaultMode]);
 
   const data = useMemo(() => {
     const base = showFolders ? withFolders(graphData, folders) : graphData;

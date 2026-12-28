@@ -397,20 +397,21 @@ export const GraphView: React.FC<GraphViewProps> = ({
     });
 
     // 3. Force Physics Simulation: Strong repulsion + Collision to prevent clumping
+    const denseGraph = d3Nodes.length > 250;
     const linkForce = d3.forceLink<any, any>(d3Links)
       .id((d: any) => normalizeKey(d.id || d.title || d.path))
-      .distance(120)
+      .distance(denseGraph ? 70 : 120)
       .strength(LINK_STRENGTH);
     const centerForce = d3.forceCenter(width / 2, height / 2).strength(CENTER_STRENGTH);
     const simulation = d3.forceSimulation<any>(d3Nodes)
-      .velocityDecay(0.72) // Heavy ground friction: stops nodes from sliding/skating
-      .alphaDecay(0.05)    // Fast settle
+      .velocityDecay(denseGraph ? 0.8 : 0.72) // Heavy ground friction: stops nodes from sliding/skating
+      .alphaDecay(denseGraph ? 0.09 : 0.05)    // Fast settle (faster for dense graphs)
       .force('link', linkForce)
-      .force('charge', d3.forceManyBody().strength(-180)) // Gentle repulsion
+      .force('charge', d3.forceManyBody().strength(denseGraph ? -70 : -180)) // Gentle repulsion
       .force('center', centerForce)
-      .force('collision', d3.forceCollide().radius((d: any) => Math.max(22, (d.linksCount || 1) * 1.5 + 16)))
-      .force('x', d3.forceX(width / 2).strength(0.02))
-      .force('y', d3.forceY(height / 2).strength(0.02));
+      .force('collision', d3.forceCollide().radius((d: any) => denseGraph ? 14 : Math.max(22, (d.linksCount || 1) * 1.5 + 16)))
+      .force('x', d3.forceX(width / 2).strength(denseGraph ? 0.04 : 0.02))
+      .force('y', d3.forceY(height / 2).strength(denseGraph ? 0.04 : 0.02));
 
     simulationRef.current = simulation;
     const reduceMotionAtMount = reduceMotionRef.current;
@@ -419,7 +420,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
     // physics loop. With reduced motion, run the layout to rest synchronously
     // and leave the graph static instead of animating nodes into place.
     simulation.stop();
-    const prewarmTicks = reduceMotionAtMount ? 180 : 40;
+    const prewarmTicks = reduceMotionAtMount ? 180 : denseGraph ? 15 : 40;
     for (let i = 0; i < prewarmTicks; ++i) {
       simulation.tick();
     }
@@ -513,7 +514,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
     // Node Circle
     nodeElements.append('circle')
       .attr('class', 'node-circle')
-      .attr('filter', 'url(#node-drop-shadow)') // Anchors node onto background plane
+      .attr('filter', denseGraph ? null : 'url(#node-drop-shadow)') // Anchors node onto background plane
       .attr('r', (d: any) => Math.max(7, Math.min(20, (d.linksCount || 1) * 1.8 + 6)))
       .attr('fill', (d: any) => {
         if (d.kind === 'topic') return TOPIC_COLOR;
@@ -1161,6 +1162,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
     <div
       data-region="graph"
       className="flex-1 bg-slate-950/40 border-r border-slate-900/60 flex flex-col h-full relative select-none overflow-hidden"
+      data-graph-density={graphData.nodes.length > 250 ? 'dense' : 'normal'}
     >
       {/* Header bar — title and controls stay on one row at every pane width. */}
       <div className="graph-header px-6 py-3.5 border-b border-slate-900/60 bg-slate-950/60 shrink-0 z-10">
@@ -1200,7 +1202,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
       </div>
 
       {/* SVG Container — fills remaining space beneath the header. */}
-      <div ref={containerRef} className="graph-canvas flex-1 overflow-hidden relative w-full h-full" title="Drag to arrange • Scroll to zoom">
+      <div ref={containerRef} className={`graph-canvas flex-1 overflow-hidden relative w-full h-full${graphData.nodes.length > 250 ? ' graph-dense' : ''}`} title="Drag to arrange • Scroll to zoom">
         <svg ref={svgRef} className="w-full h-full block" />
         {focusOverlay}
         {traceOverlay}

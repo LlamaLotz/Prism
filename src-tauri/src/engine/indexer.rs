@@ -965,6 +965,7 @@ pub fn index_vault(
     // legacy purge helper scans whole tables and is only needed after deletes.
     if !removed.is_empty() {
         for path in &removed {
+            let _ = crate::knowledge::pins::on_note_removed(&conn, &scope.vault_id, path);
             crate::knowledge::remove(&conn, path)?;
         }
         // `purge_stale_notes` operates on the legacy global `notes` table, so

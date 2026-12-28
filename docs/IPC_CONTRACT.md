@@ -1953,3 +1953,17 @@ null
 - Rust: `fn embed_scope(app: AppHandle, folder: Option<String>, tag: Option<String>, limit: Option<usize>) -> Result<usize, String>`
 - Request: `{ "folder": "Projects", "tag": null, "limit": 2000 }` — `limit` clamped `1..=50000`, default `2000`.
 - Response: number of notes embedded by the job. Runs as a persistent `EMBED_BACKFILL` job with a scope-specific dedup key; never triggered automatically above 50,000 notes.
+
+### list_pins
+
+- Status: implemented (schema v7)
+- Rust: `fn list_pins(app: AppHandle) -> Result<Vec<PinEntry>, String>`
+- Response: array of `{ "kind": "note", "note": IndexedFile }` or `{ "kind": "folder", "folder": FolderEntry }`, newest pinned first. Entries that no longer exist are skipped.
+
+### set_pin
+
+- Status: implemented (schema v7)
+- Rust: `fn set_pin(app: AppHandle, kind: String, path: String, pinned: bool) -> Result<(), String>`
+- Request: `{ "kind": "note" | "folder", "path": "/vault/Note.md" | "Projects/Book", "pinned": true }`
+- Pins are stored in `knowledge_pins(vault_id, kind, path, position, created_at)`; pinning an already-pinned item moves it to the top. Renames/moves rewrite pinned paths; deletes remove affected pins.
+- Errors: `INVALID_INPUT: …`, `NOT_FOUND: …`.

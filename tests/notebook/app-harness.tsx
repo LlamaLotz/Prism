@@ -33,6 +33,7 @@ let vaultFiles = [
   { path: '/vault/Loose.md', relativePath: 'Loose.md', name: 'Loose.md', title: 'Loose', updatedAt: 1 },
 ];
 let vaultFolders = ['Research', 'Drafts'];
+let pinnedPins: Array<{ kind: 'note' | 'folder'; path: string }> = [];
 let topicGroupsFixture: [string, [string, string][]][] = [
   ['research', [['/vault/A/Note.md', 'Note'], ['/vault/Loose.md', 'Loose']]],
   ['loose', [['/vault/Loose.md', 'Loose']]],
@@ -69,7 +70,25 @@ if (query.has('stress-titles')) {
   ];
   collections = [{ ...collections[0], title: `${longArabic} · ${longAscii}` }, ...collections.slice(1)];
 }
-if (query.has('empty')) { vaultFiles = []; vaultFolders = []; }
+if (query.has('empty')) { vaultFiles = []; vaultFolders = []; pinnedPins = []; }
+if (query.has('manynotes')) {
+  const projects = Array.from({ length: 250 }, (_, index) => {
+    const num = String(index + 1).padStart(3, '0');
+    const name = `Note ${num}.md`;
+    return {
+      path: `/vault/Projects/${name}`,
+      relativePath: `Projects/${name}`,
+      name,
+      title: `Note ${num}`,
+      updatedAt: index + 1,
+    };
+  });
+  vaultFiles = [
+    ...projects,
+    { path: '/vault/Loose.md', relativePath: 'Loose.md', name: 'Loose.md', title: 'Loose', updatedAt: 1 },
+  ];
+  vaultFolders = ['Projects'];
+}
 if (query.has('source-chooser')) {
   sources.push(
     { id: 's3', title: 'Thiruvalluvar', path: 'Literature/Thiruvalluvar.md', text: 'Thiruvalluvar source.', hash: 'h3', missing: false },
@@ -792,6 +811,41 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
           const folder = String(args.folder ?? '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
           if (!folder) return vaultFiles.length;
           return vaultFiles.filter((file) => String(file.relativePath).replace(/\\/g, '/').startsWith(`${folder}/`)).length;
+        }
+        case 'list_pins': {
+          const entries: any[] = [];
+          for (const pin of [...pinnedPins].reverse()) {
+            if (pin.kind === 'note') {
+              const file = vaultFiles.find((entry) => entry.path === pin.path);
+              if (file) entries.push({ kind: 'note', note: structuredClone(file) });
+            } else {
+              const path = pin.path.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+              const parts = path.split('/').filter(Boolean);
+              const name = parts.pop() ?? path;
+              const parent = parts.join('/');
+              const noteCount = vaultFiles.filter((file) => {
+                const dir = String(file.relativePath).replace(/\\/g, '/').split('/').slice(0, -1).join('/');
+                return dir === path;
+              }).length;
+              const childCount = Array.from(new Set(vaultFolders.map((folder) => String(folder).replace(/\\/g, '/'))))
+                .filter((folder) => folder.startsWith(`${path}/`) && folder.slice(path.length + 1).split('/').length === 1)
+                .length;
+              entries.push({ kind: 'folder', folder: { path, parent, name, noteCount, childCount } });
+            }
+          }
+          return entries;
+        }
+        case 'set_pin': {
+          const kind = args.kind === 'folder' ? 'folder' : 'note';
+          const path = String(args.path ?? '');
+          if (args.pinned) {
+            if (!pinnedPins.some((pin) => pin.kind === kind && pin.path === path)) {
+              pinnedPins.push({ kind, path });
+            }
+          } else {
+            pinnedPins = pinnedPins.filter((pin) => !(pin.kind === kind && pin.path === path));
+          }
+          return null;
         }
         case 'create_file': return `/vault/${args.relativePath}`;
         case 'read_note_chunk': {

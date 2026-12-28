@@ -297,8 +297,6 @@ export default function App() {
   // never load the whole note list into renderer memory.
   const [largeVaultMode, setLargeVaultMode] = useState(false);
   const largeVaultModeRef = useRef(false);
-  const [vaultRevision, setVaultRevision] = useState(0);
-  const lastPagedBumpRef = useRef(0);
   // Every folder under the vault (incl. empty ones), POSIX-style relative
   // paths, from the indexer — drives the sidebar's folder tree.
   const [selectedFolder,setSelectedFolder]=useState('');
@@ -1666,8 +1664,23 @@ export default function App() {
     };
     listen<VaultIndexProgressPayload>('vault-index-progress', ({ payload }) => {
       if (disposed || !payload || !matchesVault(payload.vaultPath)) return;
+      // In large-vault mode the Sidebar subscribes to progress directly and
+      // owns its paged reload revision, so the App (and the graph panes) don't
+      // re-render every 500 ms while a background index runs.
+      if (largeVaultModeRef.current) {
+        if (payload.phase === 'complete') {
+          setVaultIndexing(previous => ({
+            ...previous,
+            active: false,
+            phase: 'complete',
+            processed: Number(payload.processed) || 0,
+            total: Number(payload.total) || 0,
+            error: null,
+          }));
+        }
+        return;
+      }
       if (Array.isArray(payload.folders)) setFolders(payload.folders);
-      try { window.dispatchEvent(new CustomEvent('prism-vault-revision')); } catch { /* ignore */ }
       if (payload.phase === 'complete') {
         setVaultIndexing(previous => ({
           ...previous,
@@ -1677,10 +1690,6 @@ export default function App() {
           total: Number(payload.total) || 0,
           error: null,
         }));
-        if (largeVaultModeRef.current) {
-          lastPagedBumpRef.current = 0;
-          setVaultRevision(v => v + 1);
-        }
         return;
       }
       setVaultIndexing({
@@ -1690,13 +1699,6 @@ export default function App() {
         total: Number(payload.total) || 0,
         error: null,
       });
-      if (largeVaultModeRef.current) {
-        const processed = Number(payload.processed) || 0;
-        if (processed - lastPagedBumpRef.current >= 1000 || processed < lastPagedBumpRef.current) {
-          lastPagedBumpRef.current = processed;
-          setVaultRevision(v => v + 1);
-        }
-      }
     }).then(off => {
       if (disposed) off();
       else offProgress = off;
@@ -1804,7 +1806,6 @@ export default function App() {
           error: null,
         });
         backfillDoneRef.current = true;
-        setVaultRevision(v => v + 1);
         appLogger.info(`Vault opened in paged mode: ${Number(totalNotes) || 0} notes (${path})`);
         if (settings.system.watchVault) {
           if (watcherStartedRef.current !== path) {
@@ -1823,6 +1824,7 @@ export default function App() {
             console.error('Failed to stop vault watcher:', err);
           }
         }
+        try { window.dispatchEvent(new CustomEvent('prism-vault-changed')); } catch { /* ignore */ }
         return;
       }
       largeVaultModeRef.current = false;
@@ -1990,6 +1992,7 @@ export default function App() {
           setActiveNote(null);
         }
       }
+      try { window.dispatchEvent(new CustomEvent('prism-vault-changed')); } catch { /* ignore */ }
     } catch (err) {
       console.error('Error reading vault files:', err);
       streamNotesRef.current = null;
@@ -2068,7 +2071,7 @@ export default function App() {
             }
           }
         }
-        setVaultRevision((v) => v + 1);
+        try { window.dispatchEvent(new CustomEvent('prism-vault-changed')); } catch { /* ignore */ }
         return;
       }
       const prev = notesRef.current;
@@ -3326,7 +3329,6 @@ export default function App() {
             notes={notes}
             folders={folders}
             largeVaultMode={largeVaultMode}
-            vaultRevision={vaultRevision}
             reveal={folderReveal} onSelectFolder={setSelectedFolder}
             activeNote={activeNote}
             onSelectNote={handleSelectNote}
@@ -3444,7 +3446,7 @@ export default function App() {
             graph={paneControls => showGraphPane && (
             <GraphViewContainer
               key={`${settings.appearance.themeStyle}|${settings.appearance.themeMode}|${settings.appearance.darkVariant ?? 'default'}`}
-              graphData={graphData} graphMeta={graphMeta} notes={notes} folders={folders} onSelectFolder={revealFolder}
+              graphData={graphData} graphMeta={graphMeta} largeVaultMode={largeVaultMode} notes={notes} folders={folders} onSelectFolder={revealFolder}
               onSelectTopic={handleGraphSelectTopic}
               onViewTopicView={showTopicView}
               onSearchTag={searchTopicInSidebar}

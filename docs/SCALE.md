@@ -30,11 +30,15 @@ landed scale work and the Phase 0 benchmark harness/results.
   filters), `list_folders` (materialized direct children + counts), `list_topics`
   (paged normalized aggregates), `resolve_notes`, `count_notes`.
 - `App.tsx` switches to `largeVaultMode` when the index response is truncated:
-  no vault-wide `notes` array, lookups use `resolve_notes`/`get_notes_metadata`,
-  sidebars/pages refresh via `vaultRevision`.
-- `Sidebar` renders a lazy paged tree in large mode (`list_folders` + `list_notes`
-  with load-more pages and folder reveal expansion); search results resolve
-  metadata via `get_notes_metadata`.
+  no vault-wide `notes` array, lookups use `resolve_notes`/`get_notes_metadata`.
+- `Sidebar` renders a lazy paged tree in large mode (`list_folders` + `list_notes`)
+  with **folders fetched/rendered first at every level**, seamless
+  `IntersectionObserver` auto-paging on scroll (no "Load more" buttons), and
+  folder reveal expansion. Progress/revision subscriptions live in Sidebar so
+  indexing events don't re-render the graph panes.
+- **Pinning (schema v7)**: `knowledge_pins` + `list_pins` / `set_pin`; right-click
+  Pin/Unpin moves notes or folders into a Pinned section at the top of the
+  sidebar. Pins follow renames/moves and are removed on delete.
 - `TopicsView` uses paged topic aggregates + paged topic notes in large mode.
 - `Editor`/`LinkHub` accept `pagedVault` to avoid loading the full vault
   dictionary and to stop filtering LinkHub entries against an empty all-notes
@@ -42,8 +46,13 @@ landed scale work and the Phase 0 benchmark harness/results.
 
 ### Phase 3/4 — Search, graph, links
 - **Graph bound**: full snapshot under 3,000 notes; above that a capped overview
-  (≤2,000 nodes / ≤20,000 links, ranked by degree then recency) with
-  `truncated/totalNodes/totalLinks`. Frontend displays a truncation banner.
+  (≤500 nodes / ≤6,000 links: up to 200 top-connected notes + folder-diverse
+  round-robin sample from random/recent pools) with
+  `truncated/totalNodes/totalLinks`. Frontend displays a truncation banner; dense
+  graphs hide per-node labels, use lighter 2D forces, skip 3D label/halo sprites
+  and run the 3D layout with a finite cooldown instead of animating forever.
+  Brain placement splits a dominant single folder domain across all lobes and
+  both hemispheres.
 - **Broad FTS bound**: lexical search probes the match count (capped at 20,000)
   and ranks a bounded newest-candidate set for very broad queries, setting
   `degraded`/`truncated` instead of scanning/ranking millions of matches.

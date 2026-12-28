@@ -836,36 +836,47 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     mesh.userData.exists = !!node.exists;mesh.userData.kind=node.kind;
     nodeMeshesRef.current.set(node.id, mesh);
 
-    const cachedLabel = makeLabelSprite(node.title ?? node.id);
-    // Clone the sprite material (sharing the cached texture) so each node can
-    // fade independently and no sprite is re-parented between groups.
-    const label = new THREE.Sprite(cachedLabel.material.clone());
-    label.scale.copy(cachedLabel.scale);
-    label.position.set(0, r + LABEL_HEIGHT / 2 + 1.5, 0);
-    nodeSpritesRef.current.set(node.id, label);
+    // Dense overview graphs skip per-node label sprites and glow halos: 500+
+    // canvas textures/sprites dominate frame time and labels are unreadable.
+    const denseGraph = graphData.nodes.length > 300;
+    const label = denseGraph
+      ? null
+      : (() => {
+          const cachedLabel = makeLabelSprite(node.title ?? node.id);
+          // Clone the sprite material (sharing the cached texture) so each node can
+          // fade independently and no sprite is re-parented between groups.
+          const sprite = new THREE.Sprite(cachedLabel.material.clone());
+          sprite.scale.copy(cachedLabel.scale);
+          sprite.position.set(0, r + LABEL_HEIGHT / 2 + 1.5, 0);
+          nodeSpritesRef.current.set(node.id, sprite);
+          return sprite;
+        })();
 
     const group = new THREE.Group();
-    // Soft glow halo on every note, folder and topic node. It stays mounted so
-    // the bioluminescence toggle updates it live without rebuilding objects.
     const isHub = node.kind === 'folder' || node.kind === 'topic';
+    let halo: THREE.Sprite | null = null;
     const haloBaseOpacity = isHub ? 0.5 : 0.34;
-    const haloMaterial = new THREE.SpriteMaterial({
-      map: glowTexture(),
-      color: new THREE.Color(col),
-      transparent: true,
-      opacity: bioluminescenceActive ? haloBaseOpacity : 0,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      depthTest: true,
-    });
-    const halo = new THREE.Sprite(haloMaterial);
-    const haloScale = r * (isHub ? 5.2 : 4.2);
-    halo.scale.set(haloScale, haloScale, 1);
-    halo.visible = bioluminescenceActive;
-    halo.userData.baseOpacity = haloBaseOpacity;
-    halo.userData.baseScale = haloScale;
-    nodeHalosRef.current.set(node.id, halo);
-    group.add(halo);
+    if (!denseGraph) {
+      // Soft glow halo on every note, folder and topic node. It stays mounted so
+      // the bioluminescence toggle updates it live without rebuilding objects.
+      const haloMaterial = new THREE.SpriteMaterial({
+        map: glowTexture(),
+        color: new THREE.Color(col),
+        transparent: true,
+        opacity: bioluminescenceActive ? haloBaseOpacity : 0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        depthTest: true,
+      });
+      halo = new THREE.Sprite(haloMaterial);
+      const haloScale = r * (isHub ? 5.2 : 4.2);
+      halo.scale.set(haloScale, haloScale, 1);
+      halo.visible = bioluminescenceActive;
+      halo.userData.baseOpacity = haloBaseOpacity;
+      halo.userData.baseScale = haloScale;
+      nodeHalosRef.current.set(node.id, halo);
+      group.add(halo);
+    }
 
     let ring: THREE.Sprite | null = null;
     if (isHub) {
@@ -883,7 +894,8 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       nodeRingsRef.current.set(node.id, ring);
       group.add(ring);
     }
-    group.add(mesh); group.add(label);
+    group.add(mesh);
+    if (label) group.add(label);
     nodeGroupsRef.current.add(group);
 
     // Nodes created while a spotlight is active must match it immediately,
@@ -894,10 +906,14 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       const material = mesh.material as THREE.Material;
       material.transparent = opacity < 1;
       material.opacity = opacity;
-      label.material.transparent = true;
-      label.material.opacity = opacity;
-      halo.material.opacity = bioluminescenceActive ? haloBaseOpacity * opacity : 0;
-      halo.visible = halo.material.opacity > 0.01;
+      if (label) {
+        label.material.transparent = true;
+        label.material.opacity = opacity;
+      }
+      if (halo) {
+        halo.material.opacity = bioluminescenceActive ? haloBaseOpacity * opacity : 0;
+        halo.visible = halo.material.opacity > 0.01;
+      }
       if (ring) {
         ring.visible = currentFocus.hubId === node.id;
         ring.material.opacity = ring.visible ? 1 : 0;
@@ -906,7 +922,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     }
     if (typeof window !== 'undefined') kickVisualLoop();
     return group;
-  }, [activeTitle, bioluminescenceActive, configuredNodeColor, configuredExistsColor, labelQuality, themeCacheKey, kickVisualLoop]);
+  }, [activeTitle, bioluminescenceActive, configuredNodeColor, configuredExistsColor, labelQuality, themeCacheKey, kickVisualLoop, graphData.nodes.length]);
 
   const startTracePulse = () => {
     if (reduceMotionRef.current || !graphVisible()) return;
@@ -1050,6 +1066,12 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   const beginNodeDrag = useCallback(() => {
     if (dragTuningRef.current) return;
     const g = graphRef.current;
+    // A settled/slow simulation must reheat when the user grabs a node.
+    try {
+      (g as any)?.d3ReheatSimulation?.();
+    } catch {
+      // best-effort; force-graph also reheats on drag internally
+    }
     const link = g?.d3Force?.('link');
     if (!link?.strength) return;
     const center = g.d3Force?.('center');
@@ -1527,8 +1549,8 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
           onBackgroundClick={() => { clearFocusRef.current?.(); clearTraceRef.current?.(); }}
           onEngineStop={handleEngineStop}
           warmupTicks={prefersReducedMotion ? 160 : 0}
-          cooldownTicks={prefersReducedMotion && !dragging ? 1 : Infinity}
-          cooldownTime={prefersReducedMotion && !dragging ? 0 : 1200}
+          cooldownTicks={prefersReducedMotion && !dragging ? 1 : 300}
+          cooldownTime={prefersReducedMotion && !dragging ? 0 : 5000}
         />
         {focusOverlay}
         {tooltip && (

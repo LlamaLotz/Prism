@@ -58,7 +58,7 @@ struct UpdatedCursor {
     id: String,
 }
 
-fn increment_last_char(text: &str) -> String {
+pub(crate) fn increment_last_char(text: &str) -> String {
     let mut chars: Vec<char> = text.chars().collect();
     if let Some(last) = chars.pop() {
         let next = char::from_u32(last as u32 + 1).unwrap_or('\u{10FFFF}');
@@ -67,7 +67,7 @@ fn increment_last_char(text: &str) -> String {
     chars.into_iter().collect()
 }
 
-fn row_to_indexed_file(
+pub(crate) fn row_to_indexed_file(
     scope: &Scope,
     path: String,
     title: String,

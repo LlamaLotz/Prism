@@ -8,10 +8,10 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
-    if version > 6 {
+    if version > 7 {
         return Err("This database was created by a newer Prism version".into());
     }
-    if version == 6 {
+    if version == 7 {
         return Ok(());
     }
     // SQLite backup includes committed WAL pages; copying just the main file does not.
@@ -35,7 +35,10 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
     if version < 6 {
         tx.execute_batch(SCALE_V6).map_err(|e| e.to_string())?;
     }
-    tx.execute_batch("PRAGMA user_version = 6")
+    if version < 7 {
+        tx.execute_batch(PINS_V7).map_err(|e| e.to_string())?;
+    }
+    tx.execute_batch("PRAGMA user_version = 7")
         .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())
 }
@@ -57,6 +60,19 @@ CREATE TABLE IF NOT EXISTS knowledge_folders(
  name TEXT NOT NULL, note_count INTEGER NOT NULL DEFAULT 0,
  child_count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(vault_id, path));
 CREATE INDEX IF NOT EXISTS knowledge_folders_parent ON knowledge_folders(vault_id, parent);
+"#;
+
+/// v7: pinned notes/folders shown at the top of the sidebar.
+const PINS_V7: &str = r#"
+CREATE TABLE IF NOT EXISTS knowledge_pins(
+ vault_id TEXT NOT NULL,
+ kind TEXT NOT NULL,
+ path TEXT NOT NULL,
+ position INTEGER NOT NULL DEFAULT 0,
+ created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+ PRIMARY KEY (vault_id, kind, path));
+CREATE INDEX IF NOT EXISTS knowledge_pins_order
+ ON knowledge_pins(vault_id, position DESC, path);
 "#;
 
 /// Tracks the synthetic `__meta__` FTS row per note so alias/tag/folder/anchor
@@ -184,10 +200,15 @@ mod tests {
             .unwrap();
         assert_eq!(title_index, 3);
         migrate(&c).unwrap();
+        c.execute(
+            "INSERT INTO knowledge_pins(vault_id,kind,path,position) VALUES ('v','note','/vault/A.md',1)",
+            [],
+        )
+        .unwrap();
         assert_eq!(
             c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            6
+            7
         );
     }
 
@@ -274,7 +295,7 @@ mod backup_tests {
             assert_eq!(
                 c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                     .unwrap(),
-                if fail { 1 } else { 6 }
+                if fail { 1 } else { 7 }
             );
             assert_eq!(
                 c.query_row("SELECT value FROM history", [], |r| r.get::<_, String>(0))
@@ -327,7 +348,7 @@ mod backup_tests {
             assert_eq!(
                 c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                     .unwrap(),
-                if fail { 2 } else { 6 }
+                if fail { 2 } else { 7 }
             );
             if fail {
                 assert!(c.prepare("SELECT * FROM knowledge_documents").is_err());

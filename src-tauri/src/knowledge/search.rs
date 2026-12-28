@@ -1437,8 +1437,11 @@ mod tests {
 /// Notes above this count switch from the full graph snapshot to a bounded,
 /// truncated overview so the graph payload stays within renderer capacity.
 const FULL_GRAPH_MAX_NODES: usize = 3_000;
-const CAPPED_GRAPH_MAX_NODES: usize = 2_000;
-const CAPPED_GRAPH_MAX_LINKS: usize = 20_000;
+const CAPPED_GRAPH_MAX_NODES: usize = 500;
+const CAPPED_GRAPH_MAX_LINKS: usize = 6_000;
+const TOP_CONNECTED_MAX: usize = 200;
+const RANDOM_SAMPLE_POOL: usize = 4_000;
+const RECENT_SAMPLE_POOL: usize = 1_000;
 
 /// Compatibility projection consumed by both existing graph renderers.
 /// Small vaults receive the complete content-free graph; large vaults receive
@@ -1525,8 +1528,30 @@ pub fn graph(c: &Connection, vault: &str) -> Result<crate::db::GraphPayload, Str
     }
 
     // ---- Bounded overview path -------------------------------------------
-    // Pick notes with the most explicit outgoing links first, then fill any
-    // remaining slots with the most recently updated notes.
+    // Keep a bounded set of the most-connected notes, then fill the rest with a
+    // deterministic folder-diverse sample (round-robin across folders) so the
+    // graph/brain never collapses onto one folder or hemisphere, even when the
+    // vault has no wiki-links at all.
+    let root: String = c
+        .query_row(
+            "SELECT root FROM knowledge_vaults WHERE id=?1",
+            [vault],
+            |r| r.get(0),
+        )
+        .unwrap_or_default();
+    let folder_bucket = |path: &str| -> String {
+        let relative = crate::path_util::relative_to(
+            std::path::Path::new(&root),
+            std::path::Path::new(path),
+        )
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|| path.replace('\\', "/"));
+        match relative.rsplit_once('/') {
+            Some((folder, _)) => folder.to_string(),
+            None => String::new(),
+        }
+    };
+
     let mut selected: Vec<(String, String, String)> = Vec::with_capacity(CAPPED_GRAPH_MAX_NODES);
     let mut seen_ids: HashSet<String> = HashSet::new();
     {
@@ -1544,12 +1569,12 @@ pub fn graph(c: &Connection, vault: &str) -> Result<crate::db::GraphPayload, Str
                    LIMIT ?2
                  ) d ON d.source = n.id
                  WHERE n.vault_id = ?1 AND n.deleted = 0
-                 ORDER BY d.deg DESC, n.title COLLATE NOCASE, n.id
+                 ORDER BY d.deg DESC, n.mtime_ns DESC, n.id
                  LIMIT ?2",
             )
             .map_err(|e| e.to_string())?;
         for row in stmt
-            .query_map(params![vault, CAPPED_GRAPH_MAX_NODES as i64], |r| {
+            .query_map(params![vault, TOP_CONNECTED_MAX as i64], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -1565,32 +1590,97 @@ pub fn graph(c: &Connection, vault: &str) -> Result<crate::db::GraphPayload, Str
         }
     }
     if selected.len() < CAPPED_GRAPH_MAX_NODES {
-        let remaining = CAPPED_GRAPH_MAX_NODES - selected.len();
-        let mut stmt = c
-            .prepare(
-                "SELECT id, title, path FROM knowledge_notes
-                 WHERE vault_id=?1 AND deleted=0
-                 ORDER BY mtime_ns DESC, id
-                 LIMIT ?2",
-            )
-            .map_err(|e| e.to_string())?;
-        let fetch_limit = (remaining + selected.len()).min(CAPPED_GRAPH_MAX_NODES * 2) as i64;
-        for row in stmt
-            .query_map(params![vault, fetch_limit], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })
-            .map_err(|e| e.to_string())?
-        {
-            let (id, title, path) = row.map_err(|e| e.to_string())?;
-            if selected.len() >= CAPPED_GRAPH_MAX_NODES {
-                break;
+        let mut pool: HashMap<String, (String, String, String, i64)> = HashMap::new();
+        let add_row = |pool: &mut HashMap<String, (String, String, String, i64)>,
+                       seen_ids: &HashSet<String>,
+                       row: (String, String, String, i64)| {
+            if !seen_ids.contains(&row.0) {
+                pool.entry(row.0.clone()).or_insert(row);
             }
-            if seen_ids.insert(id.clone()) {
-                selected.push((id, title, path));
+        };
+        // Random sample by UUID/pk order (uncorrelated with folders) ...
+        {
+            let mut stmt = c
+                .prepare(
+                    "SELECT id, title, path, mtime_ns FROM knowledge_notes
+                     WHERE vault_id=?1 AND deleted=0
+                     ORDER BY id LIMIT ?2",
+                )
+                .map_err(|e| e.to_string())?;
+            for row in stmt
+                .query_map(params![vault, RANDOM_SAMPLE_POOL as i64], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?
+            {
+                if let Ok(entry) = row {
+                    add_row(&mut pool, &seen_ids, entry);
+                }
+            }
+        }
+        // ... plus the newest notes so recent work is represented too.
+        {
+            let mut stmt = c
+                .prepare(
+                    "SELECT id, title, path, mtime_ns FROM knowledge_notes
+                     WHERE vault_id=?1 AND deleted=0
+                     ORDER BY mtime_ns DESC, id
+                     LIMIT ?2",
+                )
+                .map_err(|e| e.to_string())?;
+            for row in stmt
+                .query_map(params![vault, RECENT_SAMPLE_POOL as i64], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?
+            {
+                if let Ok(entry) = row {
+                    add_row(&mut pool, &seen_ids, entry);
+                }
+            }
+        }
+        let mut buckets: std::collections::BTreeMap<String, Vec<(String, String, String, i64)>> =
+            std::collections::BTreeMap::new();
+        for entry in pool.into_values() {
+            buckets
+                .entry(folder_bucket(&entry.2))
+                .or_default()
+                .push(entry);
+        }
+        let mut bucket_lists: Vec<Vec<(String, String, String, i64)>> = buckets
+            .into_values()
+            .map(|mut list| {
+                list.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
+                list
+            })
+            .collect();
+        let mut cursors = vec![0usize; bucket_lists.len()];
+        loop {
+            let mut progressed = false;
+            for (index, list) in bucket_lists.iter().enumerate() {
+                if selected.len() >= CAPPED_GRAPH_MAX_NODES {
+                    break;
+                }
+                if let Some((id, title, path, _)) = list.get(cursors[index]) {
+                    cursors[index] += 1;
+                    progressed = true;
+                    if seen_ids.insert(id.clone()) {
+                        selected.push((id.clone(), title.clone(), path.clone()));
+                    }
+                }
+            }
+            if !progressed || selected.len() >= CAPPED_GRAPH_MAX_NODES {
+                break;
             }
         }
     }

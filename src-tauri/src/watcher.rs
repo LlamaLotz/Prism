@@ -260,6 +260,7 @@ pub(crate) fn handle_remove(app_handle: &AppHandle, path: &Path) {
             params![path_str],
         );
         if let Ok(scope) = crate::knowledge::current(app_handle) {
+            let _ = crate::knowledge::pins::on_note_removed(&conn, &scope.vault_id, &path_str);
             let _ = crate::knowledge::paging::refresh_folders_for_note(
                 &conn,
                 &scope,
@@ -294,6 +295,9 @@ fn handle_rename(app_handle: &AppHandle, from: &Path, to: &Path) {
     };
 
     let _ = crate::knowledge::move_path(&conn, &old_path, &new_path);
+    if let Ok(scope) = crate::knowledge::current(app_handle) {
+        let _ = crate::knowledge::pins::on_note_renamed(&conn, &scope.vault_id, &old_path, &new_path);
+    }
     let _ = crate::knowledge::publish_path_change(app_handle, &conn, &new_path);
 
     // 1. Find every source note that links to the old note
