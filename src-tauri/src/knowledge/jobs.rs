@@ -491,18 +491,44 @@ fn claim(c: &Connection, id: &str, priority: i64) -> Result<bool, String> {
         .map_err(|e| e.to_string())?;
     Ok(n == 1)
 }
+/// Vaults above this note count do not automatically resume full-vault
+/// embedding backfill jobs; semantic search becomes opt-in/scoped instead.
+pub const SEMANTIC_AUTO_BACKFILL_MAX_NOTES: i64 = 50_000;
+
+pub(crate) fn auto_backfill_allowed_for_count(count: i64) -> bool {
+    count <= SEMANTIC_AUTO_BACKFILL_MAX_NOTES
+}
+
+/// True when automatic full-vault embedding backfill is allowed for a vault.
+pub(crate) fn auto_backfill_allowed(c: &Connection, vault_id: &str) -> bool {
+    let count: i64 = c
+        .query_row(
+            "SELECT count(*) FROM knowledge_notes WHERE vault_id=?1 AND deleted=0",
+            [vault_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    auto_backfill_allowed_for_count(count)
+}
+
 pub fn resume_embeddings(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         let Ok(scope) = super::current(&app) else {
             return;
         };
         let pending:Vec<(String,String,String)>=(||->Result<_,String>{let c=crate::db::init_db(&app)?;let mut st=c.prepare("SELECT id,kind,payload FROM knowledge_jobs WHERE vault_id=?1 AND state='interrupted' AND kind IN ('EMBED','EMBED_BACKFILL') LIMIT 256").map_err(|e|e.to_string())?;let rows=st.query_map([&scope.vault_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(|e|e.to_string())?;rows.collect::<Result<_,_>>().map_err(|e|e.to_string())})().unwrap_or_default();
+        let auto_backfill = crate::db::init_db(&app)
+            .map(|c| auto_backfill_allowed(&c, &scope.vault_id))
+            .unwrap_or(true);
         for (id, kind, payload) in pending {
             if super::current(&app)
                 .map(|s| s.generation != scope.generation)
                 .unwrap_or(true)
             {
                 break;
+            }
+            if kind == "EMBED_BACKFILL" && !auto_backfill {
+                continue;
             }
             let result = if kind == "EMBED_BACKFILL" {
                 crate::backfill_embeddings(app.clone()).await.map(|_| ())
@@ -540,6 +566,26 @@ mod tests {
     fn add(c: &Connection, id: &str, priority: i64, deps: &str) {
         c.execute("INSERT INTO knowledge_jobs(id,vault_id,kind,dedup,priority,state,payload,dependencies) VALUES (?1,'v','INDEX',?1,?2,'queued','{}',?3)",params![id,priority,deps]).unwrap();
     }
+    #[test]
+    fn auto_backfill_threshold_gates_large_vaults() {
+        let c = db();
+        c.execute(
+            "INSERT INTO knowledge_vaults(id,root) VALUES ('v','/vault')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO knowledge_notes(id,vault_id,path,title,hash) VALUES ('n1','v','/vault/A.md','A','h')",
+            [],
+        )
+        .unwrap();
+        assert!(auto_backfill_allowed(&c, "v"));
+        assert!(auto_backfill_allowed_for_count(SEMANTIC_AUTO_BACKFILL_MAX_NOTES));
+        assert!(!auto_backfill_allowed_for_count(
+            SEMANTIC_AUTO_BACKFILL_MAX_NOTES + 1
+        ));
+    }
+
     #[test]
     fn priorities_reserve_foreground_and_respect_dependencies() {
         let c = db();

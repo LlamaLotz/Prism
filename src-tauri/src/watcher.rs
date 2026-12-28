@@ -4,6 +4,8 @@ use regex::Regex;
 use rusqlite::params;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{mpsc, oneshot};
@@ -16,6 +18,28 @@ const DEBOUNCE_MS: u64 = 500;
 /// Above this many dictionary entries (titles + aliases) the per-save mention
 /// scan is skipped; explicit links still update immediately.
 const MENTION_LINKER_MAX_TITLES: usize = 20_000;
+
+/// Metadata-only reconciliation interval. Catches events dropped by the OS
+/// watcher or an overflowed channel; also serves as the only mechanism when
+/// platform watch limits prevent setting up the recursive watch.
+const RECONCILE_INTERVAL_SECS: u64 = 300;
+
+fn spawn_reconcile(app_handle: AppHandle, vault_path: String, reconciling: Arc<AtomicBool>) {
+    if reconciling.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let result = crate::engine::indexer::reconcile_vault_files(
+            Path::new(&vault_path),
+            &app_handle,
+            None,
+        );
+        if let Err(error) = result {
+            log::warn!("Vault reconciliation failed: {error}");
+        }
+        reconciling.store(false, Ordering::SeqCst);
+    });
+}
 
 #[derive(serde::Serialize, Clone)]
 pub struct VaultChangePayload {
@@ -30,7 +54,9 @@ pub fn start_vault_watcher(
     app_handle: AppHandle,
     mut stop_rx: oneshot::Receiver<()>,
 ) -> Result<(), String> {
-    let (tx, mut rx) = mpsc::channel::<Event>(256);
+    let (tx, mut rx) = mpsc::channel::<Event>(1024);
+    let overflow = Arc::new(AtomicBool::new(false));
+    let overflow_cb = overflow.clone();
 
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
         if let Ok(event) = res {
@@ -42,25 +68,42 @@ pub fn start_vault_watcher(
                     return;
                 }
             }
-            let _ = tx.blocking_send(event);
+            // Never block the notify callback thread on a full queue: dropping
+            // an event is safe because the overflow flag schedules a metadata
+            // reconciliation pass that picks up whatever was missed.
+            if tx.try_send(event).is_err() {
+                overflow_cb.store(true, Ordering::Relaxed);
+            }
         }
     })
     .map_err(|e| e.to_string())?;
 
-    watcher
-        .watch(Path::new(&vault_path), RecursiveMode::Recursive)
-        .map_err(|e| e.to_string())?;
+    if let Err(error) = watcher.watch(Path::new(&vault_path), RecursiveMode::Recursive) {
+        // OS watch limits (often inotify watch exhaustion on Linux) shouldn't
+        // disable vault sync entirely: fall back to periodic reconciliation.
+        log::warn!("Vault watcher setup failed; using periodic reconciliation only: {error}");
+    }
 
     // Keep the OS watcher alive for the lifetime of the task. Dropping it when
     // this setup function returns silently disables filesystem notifications.
+    let reconcile_vault = vault_path;
+    let reconciling = Arc::new(AtomicBool::new(false));
     tauri::async_runtime::spawn(async move {
         let _watcher = watcher;
         let mut pending: HashMap<PathBuf, EventKind> = HashMap::new();
         let mut renames = Vec::new();
+        let mut reconcile_tick =
+            tokio::time::interval(Duration::from_secs(RECONCILE_INTERVAL_SECS));
+        // The first interval tick fires immediately; consume it so the startup
+        // index and the first reconciliation don't overlap.
+        reconcile_tick.tick().await;
 
         loop {
             tokio::select! {
                 _ = &mut stop_rx => break,
+                _ = reconcile_tick.tick() => {
+                    spawn_reconcile(app_handle.clone(), reconcile_vault.clone(), reconciling.clone());
+                }
                 event = rx.recv() => {
                     match event {
                         Some(ev) => {
@@ -71,6 +114,9 @@ pub fn start_vault_watcher(
                             }
                         }
                         None => break,
+                    }
+                    if overflow.swap(false, Ordering::Relaxed) {
+                        spawn_reconcile(app_handle.clone(), reconcile_vault.clone(), reconciling.clone());
                     }
                 }
                 // 500ms debounce window: flushes once events quiet down. The
@@ -137,7 +183,7 @@ fn is_markdown(path: &Path) -> bool {
 }
 
 /// Indexes a created/modified note, rescans its mentions and updates backlinks.
-fn handle_change(app_handle: &AppHandle, path: &Path) {
+pub(crate) fn handle_change(app_handle: &AppHandle, path: &Path) {
     // Filesystem reads need the native path; every SQLite/event identity uses
     // the canonical spelling so a watcher event cannot fork a note row.
     let path_str = crate::path_util::path_id(path);
@@ -190,7 +236,7 @@ fn handle_change(app_handle: &AppHandle, path: &Path) {
 }
 
 /// Removes a deleted note from the index and clears its graph edges.
-fn handle_remove(app_handle: &AppHandle, path: &Path) {
+pub(crate) fn handle_remove(app_handle: &AppHandle, path: &Path) {
     let path_str = crate::path_util::path_id(path);
 
     if let Ok(conn) = db::init_db(app_handle) {

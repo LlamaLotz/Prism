@@ -285,6 +285,107 @@ fn stat_unchanged(stored: &HashMap<String, (i64, i64)>, file: &ScannedFile) -> b
     )
 }
 
+/// Computes changed/new files and indexed paths that disappeared from disk
+/// from a metadata-only scan. Pure so reconciliation logic is unit-testable.
+fn diff_scan(
+    scanned: &[ScannedFile],
+    stored: &HashMap<String, (i64, i64)>,
+) -> (Vec<ScannedFile>, Vec<String>) {
+    let mut changed = Vec::new();
+    let mut seen = HashSet::with_capacity(scanned.len());
+    for file in scanned {
+        seen.insert(file.path_id.clone());
+        if !stat_unchanged(stored, file) {
+            changed.push(file.clone());
+        }
+    }
+    let removed = stored
+        .keys()
+        .filter(|path| !seen.contains(*path))
+        .cloned()
+        .collect();
+    (changed, removed)
+}
+
+/// Metadata-only reconciliation pass used by the watcher after missed/overflowed
+/// events and on a slow timer. Only changed files are synced (through the same
+/// single-note path as watcher events); removed files are purged. Unlike
+/// `index_vault` this emits per-note `vault-changed` events instead of streaming
+/// the entire note list, so it is safe to run against huge vaults in the
+/// background.
+pub fn reconcile_vault_files(
+    vault_path: &Path,
+    app_handle: &tauri::AppHandle,
+    job: Option<&crate::knowledge::jobs::JobContext>,
+) -> Result<usize, String> {
+    let scope = crate::knowledge::current(app_handle)?;
+    if !crate::path_util::same_root(&scope.root, vault_path) {
+        return Ok(0);
+    }
+    let scanned = scan_markdown_files(&scope.root);
+    let conn = db::init_db(app_handle)?;
+    let stored: HashMap<String, (i64, i64)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT path, mtime_ns, size_bytes FROM knowledge_notes
+                 WHERE vault_id=?1 AND deleted=0",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([&scope.vault_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let (path, mtime_ns, size_bytes) = row.map_err(|e| e.to_string())?;
+            map.insert(path, (mtime_ns, size_bytes));
+        }
+        map
+    };
+    let (changed, removed) = diff_scan(&scanned, &stored);
+    let mut touched = 0usize;
+    for path in &removed {
+        if let Some(job) = job {
+            job.check()?;
+        }
+        crate::watcher::handle_remove(app_handle, Path::new(path));
+        touched += 1;
+    }
+    for file in &changed {
+        if let Some(job) = job {
+            job.check()?;
+        }
+        if file.path.is_file() {
+            crate::watcher::handle_change(app_handle, &file.path);
+            touched += 1;
+        }
+    }
+    // Keep materialized folder counts in sync with the scan; only pay for the
+    // recomputation when something changed.
+    if touched > 0 || !removed.is_empty() {
+        let folders = collect_folder_paths(&scope.root);
+        let mut folder_note_counts: HashMap<String, i64> = HashMap::new();
+        for file in &scanned {
+            let relative = file.relative_path.replace('\\', "/");
+            if let Some((folder, _)) = relative.rsplit_once('/') {
+                *folder_note_counts.entry(folder.to_string()).or_insert(0) += 1;
+            }
+        }
+        let _ = crate::knowledge::paging::replace_folders(
+            &conn,
+            &scope.vault_id,
+            &folders,
+            &folder_note_counts,
+        );
+    }
+    Ok(touched)
+}
+
 /// Streams the vault directory into a sorted list of POSIX-style relative
 /// folder paths (e.g. `Projects/Book`). Every non-hidden directory under the
 /// vault is included — including empty ones — so the sidebar can show the
@@ -976,6 +1077,33 @@ mod tests {
         assert!(meta.updated_at > 0.0);
         assert!(indexed_file_metadata(&root, &root.join("missing.md")).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diff_scan_reports_changed_and_removed_only() {
+        let file = |name: &str, mtime: i64, size: i64| ScannedFile {
+            path: PathBuf::from(format!("/vault/{name}")),
+            path_id: format!("/vault/{name}"),
+            relative_path: name.to_string(),
+            name: name.to_string(),
+            title: name.trim_end_matches(".md").to_string(),
+            mtime_ns: mtime,
+            size_bytes: size,
+        };
+        let scanned = vec![
+            file("A.md", 10, 100), // unchanged
+            file("B.md", 20, 200), // mtime changed
+            file("C.md", 30, 300), // new
+        ];
+        let mut stored = HashMap::new();
+        stored.insert("/vault/A.md".to_string(), (10, 100));
+        stored.insert("/vault/B.md".to_string(), (19, 200));
+        stored.insert("/vault/Gone.md".to_string(), (5, 50));
+        let (changed, mut removed) = diff_scan(&scanned, &stored);
+        removed.sort();
+        let changed: Vec<_> = changed.into_iter().map(|f| f.name).collect();
+        assert_eq!(changed, vec!["B.md", "C.md"]);
+        assert_eq!(removed, vec!["/vault/Gone.md"]);
     }
 
     #[test]
