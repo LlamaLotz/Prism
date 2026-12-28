@@ -27,6 +27,8 @@ const MAX_OCR_TEXT_CHARS: usize = 8_000;
 const FRAME_CONTEXT_WINDOW_MS: u64 = 20_000;
 const MAX_SPOKEN_EXCERPT_CHARS: usize = 500;
 const MAX_OCR_EXCERPT_CHARS: usize = 300;
+const SPOKEN_AT_TIMESTAMP_WINDOW_MS: u64 = 5_000;
+const MAX_SPOKEN_AT_TIMESTAMP_CHARS: usize = 280;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Chapter {
@@ -432,6 +434,49 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
+/// Returns what was being said at `timestamp_ms`, truncating cleanly to 280
+/// characters. Prefers segments directly containing the timestamp, then falls
+/// back to a tight ±5s window.
+pub fn spoken_at_timestamp(transcript: &[TranscriptSegment], timestamp_ms: u64) -> Option<String> {
+    let join = |segments: &[&TranscriptSegment]| -> Option<String> {
+        let spoken = segments
+            .iter()
+            .map(|segment| segment.text.trim())
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if spoken.is_empty() {
+            None
+        } else {
+            Some(truncate_chars(&spoken, MAX_SPOKEN_AT_TIMESTAMP_CHARS))
+        }
+    };
+    let direct: Vec<&TranscriptSegment> = transcript
+        .iter()
+        .filter(|segment| {
+            segment.end_ms > 0
+                && segment.start_ms <= timestamp_ms
+                && timestamp_ms <= segment.end_ms
+        })
+        .collect();
+    if !direct.is_empty() {
+        return join(&direct);
+    }
+    let start = timestamp_ms.saturating_sub(SPOKEN_AT_TIMESTAMP_WINDOW_MS);
+    let end = timestamp_ms.saturating_add(SPOKEN_AT_TIMESTAMP_WINDOW_MS);
+    let window: Vec<&TranscriptSegment> = transcript
+        .iter()
+        .filter(|segment| {
+            if segment.end_ms == 0 {
+                segment.start_ms >= start && segment.start_ms <= end
+            } else {
+                segment.end_ms >= start && segment.start_ms <= end
+            }
+        })
+        .collect();
+    join(&window)
+}
+
 /// Builds per-frame grounding context (±20s transcript window, active chapter,
 /// and optional collapsed OCR excerpt) for context-aware vision prompting.
 pub fn build_frame_contexts(
@@ -764,7 +809,8 @@ fn section_header(timestamp_ms: u64) -> String {
 }
 
 /// Merges timestamped transcript segments and visual blocks into structured
-/// Markdown sections combining speech and `> **On-Screen / Slide:**` blocks.
+/// Markdown sections combining speech and timestamped
+/// `> **On-Screen / Slide [MM:SS]:**` blocks.
 pub fn merge_timeline(
     transcript: &[TranscriptSegment],
     visual: &[VisualBlock],
@@ -828,7 +874,11 @@ pub fn merge_timeline(
                 }
                 let section = sections.last_mut().expect("section exists");
                 section.has_transcript = true;
-                section.lines.push(segment.text.trim().to_string());
+                section.lines.push(format!(
+                    "{} {}",
+                    audio::timestamp_label(segment.start_ms),
+                    segment.text.trim()
+                ));
             }
             Event::Visual(block) => {
                 let start_ms = block.timestamp_ms;
@@ -844,6 +894,7 @@ pub fn merge_timeline(
                     });
                 }
                 let section = sections.last_mut().expect("section exists");
+                let ts = audio::timestamp_label(block.timestamp_ms);
                 if !block.ocr_text.trim().is_empty() {
                     let mut quoted = String::new();
                     for (index, line) in block.ocr_text.lines().enumerate() {
@@ -855,12 +906,14 @@ pub fn merge_timeline(
                     }
                     section
                         .lines
-                        .push(format!("> **On-Screen / Slide:**\n{quoted}"));
+                        .push(format!("> **On-Screen / Slide {ts}:**\n{quoted}"));
                 }
                 if let Some(summary) = &block.vision_summary {
-                    section
-                        .lines
-                        .push(format!("> **Visual:** {}", summary.trim()));
+                    let mut visual_line = format!("> **Visual {ts}:** {}", summary.trim());
+                    if let Some(spoken) = spoken_at_timestamp(transcript, block.timestamp_ms) {
+                        visual_line.push_str(&format!("\n> *Spoken at {ts}:* \"{spoken}\""));
+                    }
+                    section.lines.push(visual_line);
                 }
             }
         }
@@ -1276,10 +1329,18 @@ mod tests {
         ];
         let markdown = merge_timeline(&transcript, &visual, &[]);
         assert!(markdown.contains("## [00:00]"), "{markdown}");
-        assert!(markdown.contains("Welcome to the lesson."), "{markdown}");
-        assert!(markdown.contains("> **On-Screen / Slide:**"), "{markdown}");
-        assert!(markdown.contains("> **Visual:** A title card with a blue gradient."), "{markdown}");
-        assert!(markdown.contains("Now look at this chart."), "{markdown}");
+        assert!(markdown.contains("[00:00] Welcome to the lesson."), "{markdown}");
+        assert!(markdown.contains("> **On-Screen / Slide [00:01]:**"), "{markdown}");
+        assert!(
+            markdown.contains("> **Visual [00:01]:** A title card with a blue gradient."),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("> *Spoken at [00:01]:* \"Welcome to the lesson.\""),
+            "{markdown}"
+        );
+        assert!(markdown.contains("[00:10] Now look at this chart."), "{markdown}");
+        assert!(markdown.contains("> **On-Screen / Slide [00:11]:**"), "{markdown}");
         assert!(markdown.contains("Revenue 42%"), "{markdown}");
         assert_eq!(merge_timeline(&[], &[], &[]), "");
     }
@@ -1637,9 +1698,143 @@ mod tests {
         assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
         assert!(outcome
             .markdown
-            .contains("> **Visual:** A two-stage pipeline diagram"));
+            .contains("> **Visual [00:10]:** A two-stage pipeline diagram"));
+        assert!(outcome
+            .markdown
+            .contains("[00:05] Here is the pipeline."));
+        assert!(outcome
+            .markdown
+            .contains("> *Spoken at [00:10]:* \"Here is the pipeline.\""));
+        assert!(outcome
+            .markdown
+            .contains("> **Visual [00:20]:** The flow moves to the output stage"));
         assert!(outcome.markdown.contains("caching"));
         assert!(!outcome.markdown.contains("Fallback OCR text"));
+    }
+
+    #[test]
+    fn visual_timestamp_within_section_pairs_its_own_spoken_context() {
+        let transcript = vec![
+            TranscriptSegment {
+                start_ms: 0,
+                end_ms: 4_000,
+                text: "Intro at the start.".into(),
+            },
+            TranscriptSegment {
+                start_ms: 27_000,
+                end_ms: 30_000,
+                text: "Here is the rising chart.".into(),
+            },
+        ];
+        let visual = vec![VisualBlock {
+            timestamp_ms: 28_000,
+            ocr_text: String::new(),
+            vision_summary: Some("A line chart trends upward.".into()),
+            frame_path: None,
+        }];
+        let markdown = merge_timeline(&transcript, &visual, &[]);
+        assert!(markdown.contains("## [00:00]"), "{markdown}");
+        assert!(
+            markdown.contains("> **Visual [00:28]:** A line chart trends upward."),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("> *Spoken at [00:28]:* \"Here is the rising chart.\""),
+            "{markdown}"
+        );
+        assert!(
+            !markdown.contains("> *Spoken at [00:28]:* \"Intro at the start.\""),
+            "{markdown}"
+        );
+    }
+
+    #[test]
+    fn silent_video_omits_spoken_context_but_keeps_visual_timestamp() {
+        let visual = vec![VisualBlock {
+            timestamp_ms: 12_000,
+            ocr_text: String::new(),
+            vision_summary: Some("Slides advance with no narration.".into()),
+            frame_path: None,
+        }];
+        let markdown = merge_timeline(&[], &visual, &[]);
+        assert!(
+            markdown.contains("> **Visual [00:12]:** Slides advance with no narration."),
+            "{markdown}"
+        );
+        assert!(!markdown.contains("Spoken at"), "{markdown}");
+    }
+
+    #[test]
+    fn long_recording_visual_timestamp_uses_hours_format() {
+        let transcript = vec![TranscriptSegment {
+            start_ms: 3_720_000,
+            end_ms: 3_730_000,
+            text: "Final wrap-up near the end.".into(),
+        }];
+        let visual = vec![VisualBlock {
+            timestamp_ms: 3_725_000,
+            ocr_text: "Thanks for watching".into(),
+            vision_summary: Some("Closing slide with contact details.".into()),
+            frame_path: None,
+        }];
+        let markdown = merge_timeline(&transcript, &visual, &[]);
+        assert!(
+            markdown.contains("[01:02:00] Final wrap-up near the end."),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("> **On-Screen / Slide [01:02:05]:**"),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("> **Visual [01:02:05]:** Closing slide with contact details."),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("> *Spoken at [01:02:05]:* \"Final wrap-up near the end.\""),
+            "{markdown}"
+        );
+    }
+
+    #[test]
+    fn spoken_at_timestamp_prefers_direct_then_window_and_truncates() {
+        let transcript = vec![
+            TranscriptSegment {
+                start_ms: 0,
+                end_ms: 4_000,
+                text: "Early line.".into(),
+            },
+            TranscriptSegment {
+                start_ms: 10_000,
+                end_ms: 12_000,
+                text: "Direct line.".into(),
+            },
+            TranscriptSegment {
+                start_ms: 20_000,
+                end_ms: 0,
+                text: "Marker line.".into(),
+            },
+            TranscriptSegment {
+                start_ms: 100_000,
+                end_ms: 102_000,
+                text: "x".repeat(400),
+            },
+        ];
+        assert_eq!(
+            spoken_at_timestamp(&transcript, 11_000).as_deref(),
+            Some("Direct line.")
+        );
+        assert_eq!(
+            spoken_at_timestamp(&transcript, 14_000).as_deref(),
+            Some("Direct line.")
+        );
+        assert_eq!(
+            spoken_at_timestamp(&transcript, 24_000).as_deref(),
+            Some("Marker line.")
+        );
+        assert_eq!(spoken_at_timestamp(&transcript, 40_000), None);
+        let truncated = spoken_at_timestamp(&transcript, 101_000).unwrap();
+        assert_eq!(truncated.chars().count(), 280);
     }
 
     #[test]
