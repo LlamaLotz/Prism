@@ -10,7 +10,7 @@ import {
 import { parseTagSearch } from '../utils/tagSearch';
 import { copyText } from '../utils/clipboard';
 import { appController } from '../services/appController';
-import { NoteFile, tauriAPI, type NotebookWebSource, type NotebookWebSourcePreview } from '../types';
+import { NoteFile, tauriAPI, type FolderEntry, type NotebookWebSource, type NotebookWebSourcePreview } from '../types';
 import { useIngestion } from '../services/ingestionStore';
 import { knowledge, type SearchHit, type SearchPage } from '../services/knowledge';
 import type { Collection } from '../services/study';
@@ -27,6 +27,10 @@ interface SidebarProps {
   /** Every folder under the vault (POSIX-style relative paths), including
    *  empty ones — used to render folders that hold no notes yet. */
   folders: string[];
+  /** Large vaults load notes/folders in pages from SQLite instead of props. */
+  largeVaultMode?: boolean;
+  /** Incremented when the vault index changes while in large-vault mode. */
+  vaultRevision?: number;
   reveal?:{path:string;ts:number}|null;
   onSelectFolder?:(path:string)=>void;
   activeNote: NoteFile | null;
@@ -233,7 +237,10 @@ const SidebarClock = React.memo(function SidebarClock({ statusText }: { statusTe
 
 export const Sidebar: React.FC<SidebarProps> = ({
   notes,
-  folders: foldersProp, reveal, onSelectFolder,
+  folders: foldersProp,
+  largeVaultMode = false,
+  vaultRevision = 0,
+  reveal, onSelectFolder,
   activeNote,
   onSelectNote,
   onOpenNote,
@@ -307,6 +314,166 @@ export const Sidebar: React.FC<SidebarProps> = ({
       return new Set();
     }
   });
+
+  // ---- Large-vault paged tree -------------------------------------------
+  // When the vault exceeds the in-memory threshold the parent passes
+  // `largeVaultMode`; instead of rendering the full props list we page through
+  // SQLite (`list_folders` / `list_notes`) and expand folders on demand.
+  const PAGED_NOTES_PER_PAGE = 100;
+  interface PagedFolderState {
+    folders: FolderEntry[];
+    notes: NoteFile[];
+    nextCursor: string | null;
+    loaded: boolean;
+    loading: boolean;
+    loadingMore: boolean;
+  }
+  const [pagedRootFolders, setPagedRootFolders] = useState<FolderEntry[]>([]);
+  const [pagedRootNotes, setPagedRootNotes] = useState<NoteFile[]>([]);
+  const [pagedRootCursor, setPagedRootCursor] = useState<string | null>(null);
+  const [pagedRootLoading, setPagedRootLoading] = useState(false);
+  const [pagedRootLoadingMore, setPagedRootLoadingMore] = useState(false);
+  const [pagedFolders, setPagedFolders] = useState<Record<string, PagedFolderState>>({});
+  const [pagedExpanded, setPagedExpanded] = useState<Set<string>>(new Set());
+  const pagedExpandedRef = useRef(pagedExpanded);
+  pagedExpandedRef.current = pagedExpanded;
+  const pagedFoldersRef = useRef(pagedFolders);
+  pagedFoldersRef.current = pagedFolders;
+  const pagedNoteIndexRef = useRef<Map<string, NoteFile>>(new Map());
+  const [pagedSearchNotes, setPagedSearchNotes] = useState<Map<string, NoteFile>>(new Map());
+  const registerPagedNotes = (items: NoteFile[]) => {
+    for (const note of items) pagedNoteIndexRef.current.set(note.path, note);
+  };
+  const loadPagedRoot = async (append = false, cursor?: string | null) => {
+    if (append) setPagedRootLoadingMore(true);
+    else setPagedRootLoading(true);
+    try {
+      const notePage = await tauriAPI.listNotes({
+        folder: null,
+        limit: PAGED_NOTES_PER_PAGE,
+        cursor: append ? cursor ?? null : null,
+        sort: 'title',
+      });
+      registerPagedNotes(notePage.items);
+      if (append) {
+        setPagedRootNotes((prev) => {
+          const seen = new Set(prev.map((n) => n.path));
+          return [...prev, ...notePage.items.filter((n) => !seen.has(n.path))];
+        });
+      } else {
+        setPagedRootNotes(notePage.items);
+        const foldersPage = await tauriAPI.listFolders({ parent: null });
+        setPagedRootFolders(foldersPage.items);
+      }
+      setPagedRootCursor(notePage.nextCursor);
+    } catch (err) {
+      console.error('Failed to load paged root notes:', err);
+    } finally {
+      if (append) setPagedRootLoadingMore(false);
+      else setPagedRootLoading(false);
+    }
+  };
+  const loadPagedFolder = async (
+    folder: string,
+    cursor?: string | null,
+    append = false,
+  ) => {
+    if (append) {
+      setPagedFolders((prev) => {
+        const current = prev[folder];
+        if (!current) return prev;
+        return { ...prev, [folder]: { ...current, loadingMore: true } };
+      });
+    } else {
+      setPagedFolders((prev) => ({
+        ...prev,
+        [folder]: {
+          folders: prev[folder]?.folders ?? [],
+          notes: prev[folder]?.notes ?? [],
+          nextCursor: prev[folder]?.nextCursor ?? null,
+          loaded: false,
+          loading: true,
+          loadingMore: false,
+        },
+      }));
+    }
+    try {
+      const notePage = await tauriAPI.listNotes({
+        folder,
+        limit: PAGED_NOTES_PER_PAGE,
+        cursor: append ? cursor ?? null : null,
+        sort: 'title',
+      });
+      registerPagedNotes(notePage.items);
+      let childFolders: FolderEntry[] = [];
+      if (!append) {
+        const folderPage = await tauriAPI.listFolders({ parent: folder });
+        childFolders = folderPage.items;
+      }
+      setPagedFolders((prev) => {
+        const current = prev[folder];
+        const baseNotes = append && current ? current.notes : [];
+        const seen = new Set(baseNotes.map((n) => n.path));
+        return {
+          ...prev,
+          [folder]: {
+            folders: append && current ? current.folders : childFolders,
+            notes: [...baseNotes, ...notePage.items.filter((n) => !seen.has(n.path))],
+            nextCursor: notePage.nextCursor,
+            loaded: true,
+            loading: false,
+            loadingMore: false,
+          },
+        };
+      });
+    } catch (err) {
+      console.error('Failed to load paged folder:', folder, err);
+      setPagedFolders((prev) => {
+        const current = prev[folder];
+        if (!current) return prev;
+        return {
+          ...prev,
+          [folder]: { ...current, loaded: true, loading: false, loadingMore: false },
+        };
+      });
+    }
+  };
+  const expandPagedFolder = (folder: string) => {
+    const isExpanded = pagedExpandedRef.current.has(folder);
+    if (isExpanded) {
+      setPagedExpanded((prev) => {
+        const next = new Set(prev);
+        next.delete(folder);
+        return next;
+      });
+      return;
+    }
+    setPagedExpanded((prev) => new Set(prev).add(folder));
+    if (!pagedFoldersRef.current[folder]?.loaded) void loadPagedFolder(folder, null, false);
+  };
+  useEffect(() => {
+    if (!largeVaultMode || !vaultPath) return;
+    let cancelled = false;
+    setPagedFolders({});
+    const expanded = Array.from(pagedExpandedRef.current);
+    const reload = async () => {
+      if (cancelled) return;
+      await loadPagedRoot(false);
+      for (const folder of expanded) {
+        if (cancelled) return;
+        // Clear stale page data so changed/deleted notes disappear.
+        setPagedFolders((prev) => {
+          const next = { ...prev };
+          delete next[folder];
+          return next;
+        });
+        await loadPagedFolder(folder, null, false);
+      }
+    };
+    void reload();
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [largeVaultMode, vaultPath, vaultRevision]);
   useEffect(()=>{if(!reveal)return;setCollapsed(previous=>new Set([...previous].filter(path=>path!==reveal.path&&!reveal.path.startsWith(path+'/'))));requestAnimationFrame(()=>{document.querySelectorAll<HTMLElement>('[data-folder-path]').forEach(el=>{if(el.dataset.folderPath===reveal.path){el.scrollIntoView({block:'nearest'});el.focus();}});});},[reveal?.ts]);
   const toggleFolder = (relativePath: string) => {
     setCollapsed((prev) => {
@@ -431,6 +598,28 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const activeSearchResult = searchResponse?.key === searchKey ? searchResponse.page : null;
   const activeSearchError = searchError?.key === searchKey ? searchError.message : '';
   useEffect(() => {
+    if (!largeVaultMode || !activeSearchResult) {
+      setPagedSearchNotes(new Map());
+      return;
+    }
+    const paths = Array.from(new Set(activeSearchResult.items.map((hit) => hit.path).filter(Boolean)));
+    if (paths.length === 0) {
+      setPagedSearchNotes(new Map());
+      return;
+    }
+    let cancelled = false;
+    tauriAPI
+      .getNotesMetadata(paths)
+      .then((metas) => {
+        if (cancelled) return;
+        setPagedSearchNotes(new Map(metas.map((meta) => [meta.path, meta])));
+      })
+      .catch((err) => {
+        console.error('Failed to resolve search result metadata:', err);
+      });
+    return () => { cancelled = true; };
+  }, [largeVaultMode, activeSearchResult]);
+  useEffect(() => {
     let cancelled = false;
     const revision = ++searchRevision.current;
     setLoadingMore(false);
@@ -475,13 +664,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
   };
   const searchResults = useMemo(() => {
     if (!hasSearch) return [];
+    if (largeVaultMode) {
+      return (activeSearchResult?.items ?? []).flatMap((hit, index) => {
+        const note = pagedSearchNotes.get(hit.path);
+        return note ? [{ note, hit, index }] : [];
+      });
+    }
     const byPath = new Map(notes.map(note => [note.path, note]));
     const byRelative = new Map(notes.map(note => [note.relativePath.replace(/\\/g, '/').toLowerCase(), note]));
     return (activeSearchResult?.items ?? []).flatMap((hit, index) => {
       const note = byPath.get(hit.path) ?? byRelative.get(String(hit.path).replace(/\\/g, '/').toLowerCase());
       return note ? [{ note, hit, index }] : [];
     });
-  }, [notes, hasSearch, activeSearchResult]);
+  }, [notes, hasSearch, activeSearchResult, largeVaultMode, pagedSearchNotes]);
   const matchContextFor = (hit: SearchHit): string => {
     const snippet = String(hit.snippet ?? '').replace(/\s+/g, ' ').trim();
     switch (hit.matchKind) {
@@ -754,7 +949,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
       if (event.type === 'pointercancel' || drag.target === null) return;
 
       if (drag.type === 'note') {
-        const note = notesRef.current.find((entry) => entry.path === drag.path);
+        const note = notesRef.current.find((entry) => entry.path === drag.path)
+          ?? pagedNoteIndexRef.current.get(drag.path);
         if (note) moveNoteRef.current(note, drag.target);
       } else {
         moveFolderRef.current(drag.path, drag.target);
@@ -1023,6 +1219,154 @@ export const Sidebar: React.FC<SidebarProps> = ({
       onSelect: () => saveCollapsed(collapsed.size > 0 ? new Set() : new Set(allFolderPaths)),
     },
   ];
+  // ---- Large-vault paged renderer --------------------------------------
+  const collectLoadedPagedNotes = (path: string): NoteFile[] => {
+    const state = pagedFolders[path];
+    if (!state) return [];
+    return [
+      ...state.notes,
+      ...state.folders.flatMap((child) => collectLoadedPagedNotes(child.path)),
+    ];
+  };
+
+  const renderPagedFolder = (folder: FolderEntry, depth: number) => {
+    const isExpanded = pagedExpanded.has(folder.path);
+    const state = pagedFolders[folder.path];
+    const loadedNotes = sourceChooserMode ? collectLoadedPagedNotes(folder.path) : [];
+    const checkedCount = loadedNotes.filter(isNoteSourceSelected).length;
+    const folderChoice = sourceChooserMode
+      ? {
+          checked: loadedNotes.length > 0 && checkedCount === loadedNotes.length,
+          indeterminate: checkedCount > 0 && checkedCount < loadedNotes.length,
+          disabled: loadedNotes.length === 0,
+        }
+      : null;
+    return (
+      <div key={folder.path} data-folder-drop-target={folder.path}>
+        <div
+          tabIndex={0}
+          aria-expanded={isExpanded}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              if (!sourceChooserMode) onSelectFolder?.(folder.path);
+              expandPagedFolder(folder.path);
+            }
+          }}
+          data-folder-path={folder.path}
+          data-source-checked={folderChoice ? (folderChoice.checked ? 'true' : folderChoice.indeterminate ? 'mixed' : 'false') : undefined}
+          className={`group flex items-center justify-between text-xs px-3 py-2 rounded-lg transition-all ${
+            draggingPath === folder.path ? 'cursor-grabbing' : 'cursor-default'
+          } ${
+            !isExpanded
+              ? 'text-[var(--nb-secondary)] hover:text-[var(--nb-secondary)]'
+              : 'text-[var(--nb-secondary)] hover:text-[var(--nb-secondary)] hover:bg-[var(--nb-card)]'
+          } ${dragOverFolder === folder.path ? 'ring-1 ring-brand-400 bg-brand-500/10' : ''}`}
+          style={{ paddingLeft: `min(${Math.min(depth, 4) * 12 + 8}px, max(8px, calc(100cqi - 160px)))` }}
+          onClick={() => {
+            if (suppressClickRef.current) {
+              suppressClickRef.current = false;
+              return;
+            }
+            if (!sourceChooserMode) onSelectFolder?.(folder.path);
+            expandPagedFolder(folder.path);
+          }}
+          onPointerDown={(e) => startPointerDrag(e, { type: 'folder', path: folder.path })}
+          title={sourceChooserMode ? `${isExpanded ? 'Collapse' : 'Expand'} ${folder.name}` : `${isExpanded ? 'Collapse' : 'Expand'} ${folder.name}; drag to move or nest`}
+        >
+          <div className="flex items-center gap-1.5 truncate flex-1 pr-2">
+            {folderChoice && (
+              <SourceChooserCheckbox
+                checked={folderChoice.checked}
+                indeterminate={folderChoice.indeterminate}
+                disabled={folderChoice.disabled}
+                ariaLabel={`Include all notes in ${folder.name} as notebook sources`}
+                title={folderChoice.checked ? `Remove all notes in ${folder.name}` : `Add all notes in ${folder.name}`}
+                onChange={(checked) => {
+                  for (const note of loadedNotes) {
+                    if (isNoteSourceSelected(note) === checked) continue;
+                    toggleSourceRef.current?.(note.relativePath || note.path, checked);
+                  }
+                }}
+              />
+            )}
+            <ChevronRight
+              className={`w-3.5 h-3.5 shrink-0 transition-transform ${isExpanded ? 'rotate-90' : ''}`}
+            />
+            {!isExpanded ? (
+              <Folder className="w-4 h-4 shrink-0 text-[var(--nb-secondary)]" />
+            ) : (
+              <FolderOpen className="w-4 h-4 shrink-0 text-[var(--nb-focus)]" filled />
+            )}
+            <span className="truncate font-medium">{folder.name}</span>
+            <span className="sidebar-secondary-label text-xs text-[var(--nb-secondary)] shrink-0 tabular-nums">
+              {folder.noteCount} {folder.noteCount === 1 ? 'note' : 'notes'}
+            </span>
+          </div>
+          {!sourceChooserMode && (
+            <div className="flex items-center gap-1.5 shrink-0 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onDeleteFolder(folder.path);
+                }}
+                className="p-1 hover:bg-[var(--nb-card)] text-[var(--nb-secondary)] hover:text-rose-400 rounded transition-colors"
+                title={`Delete Folder "${folder.name}" (all contents)`}
+              >
+                <FolderMinus className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+        </div>
+        {isExpanded && (
+          <div>
+            {!state || state.loading ? (
+              <div className="px-3 py-2 text-[11px] text-[var(--nb-secondary)]">Loading…</div>
+            ) : (
+              <>
+                {state.notes.map((note) => renderNote(note, depth + 1))}
+                {state.folders.map((child) => renderPagedFolder(child, depth + 1))}
+                {state.nextCursor && (
+                  <button
+                    type="button"
+                    className="w-full text-left px-3 py-1.5 text-[11px] text-[var(--nb-secondary)] hover:text-[var(--nb-focus)]"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (!state.loadingMore) void loadPagedFolder(folder.path, state.nextCursor, true);
+                    }}
+                  >
+                    {state.loadingMore ? 'Loading…' : `Load more notes (${state.notes.length} loaded)`}
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const renderPagedTree = () => (
+    <>
+      {pagedRootNotes.map((note) => renderNote(note, 0))}
+      {pagedRootFolders.map((folder) => renderPagedFolder(folder, 0))}
+      {pagedRootCursor && (
+        <button
+          type="button"
+          className="w-full text-left px-3 py-1.5 text-[11px] text-[var(--nb-secondary)] hover:text-[var(--nb-focus)]"
+          onClick={() => {
+            if (!pagedRootLoadingMore) void loadPagedRoot(true, pagedRootCursor);
+          }}
+        >
+          {pagedRootLoadingMore ? 'Loading…' : `Load more notes (${pagedRootNotes.length} loaded)`}
+        </button>
+      )}
+      {pagedRootLoading && pagedRootNotes.length === 0 && pagedRootFolders.length === 0 && (
+        <div className="text-center text-xs text-[var(--nb-secondary)] py-8">Loading notes…</div>
+      )}
+    </>
+  );
+
   const openNoteMenu = (note: NoteFile, trigger: HTMLButtonElement) => {
     const rect = trigger.getBoundingClientRect();
     openContextMenu({
@@ -1364,7 +1708,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
       {/* Notes List */}
       <div className="sidebar-tree flex-1 min-h-0 overflow-y-auto overflow-x-hidden p-2 space-y-1">
-        {notes.length === 0 && folders.length === 0 ? (
+        {(largeVaultMode
+          ? pagedRootNotes.length === 0 && pagedRootFolders.length === 0 && !pagedRootLoading
+          : notes.length === 0 && folders.length === 0) ? (
           <div className="text-center text-xs text-[var(--nb-secondary)] py-8">
             {vaultPath
               ? indexing?.active
@@ -1377,7 +1723,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
               : 'Connect folder to load notes.'}
           </div>
         ) : showTree ? (
-          themeStyle === 'gloss' ? (
+          largeVaultMode ? (
+            renderPagedTree()
+          ) : themeStyle === 'gloss' ? (
             <VaultBranchedTree
               rootNotes={rootNotes}
               folders={folders}

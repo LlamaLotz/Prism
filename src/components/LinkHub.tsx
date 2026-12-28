@@ -20,6 +20,9 @@ interface LinkHubProps {
   notePath: string;
   dictionary: [string, string][];
   allNotes: NoteFile[];
+  /** Large-vault paged mode: the full note list isn't loaded in memory, so
+   *  don't filter connection entries against an empty in-memory set. */
+  pagedVault?: boolean;
   activeContent?: string;
   isLoading: boolean;
   error: ErrorDetails | null;
@@ -93,6 +96,7 @@ export const LinkHub: React.FC<LinkHubProps> = ({
   notePath,
   dictionary,
   allNotes,
+  pagedVault = false,
   activeContent = '',
   isLoading,
   error,
@@ -215,20 +219,20 @@ export const LinkHub: React.FC<LinkHubProps> = ({
   );
 
   const visibleOutbound = outbound.filter(
-    (l) => !denied.has(outboundKey(l)) && knownTitles.has(l.targetTitle.toLowerCase())
+    (l) => !denied.has(outboundKey(l)) && (pagedVault || knownTitles.has(l.targetTitle.toLowerCase()))
   );
 
   const visibleMentions = mentions.filter(
-    (m) => !denied.has(mentionKey(m)) && knownPaths.has(m.targetNoteId.toLowerCase())
+    (m) => !denied.has(mentionKey(m)) && (pagedVault || knownPaths.has(m.targetNoteId.toLowerCase()))
   );
   const visibleRelated = related.filter(
-    (m) => !denied.has(semanticKey(m)) && knownPaths.has(m.note_id.toLowerCase())
+    (m) => !denied.has(semanticKey(m)) && (pagedVault || knownPaths.has(m.note_id.toLowerCase()))
   );
   const visibleBlocks = blocks.filter(
-    (m) => !denied.has(blockKey(m)) && knownPaths.has(m.note_id.toLowerCase())
+    (m) => !denied.has(blockKey(m)) && (pagedVault || knownPaths.has(m.note_id.toLowerCase()))
   );
   const visibleBacklinks = backlinks.filter(
-    (b) => !denied.has(backlinkKey(b)) && knownPaths.has(b.source_path.toLowerCase())
+    (b) => !denied.has(backlinkKey(b)) && (pagedVault || knownPaths.has(b.source_path.toLowerCase()))
   );
 
   // A note that is both an applied (outbound) link and an incoming backlink is

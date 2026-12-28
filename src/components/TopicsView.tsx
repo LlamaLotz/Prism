@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Tags, Link2, ChevronDown, ChevronRight, RefreshCw, Network, Pencil, Search, Copy, Columns2, Rows2, FileText, X } from './icons';
 import { listen } from '@tauri-apps/api/event';
 import { linkerService } from '../services/linkerService';
+import { tauriAPI } from '../types';
 import { renameTopicTag } from '../services/topicService';
 import { toast } from '../services/toast';
 import { copyText } from '../utils/clipboard';
@@ -11,6 +12,9 @@ import type { WorkspacePaneControls } from './NoteGraphWorkspace';
 interface TopicGroup {
   tag: string;
   notes: { note_id: string; title: string }[];
+  /** Total notes carrying the tag (may exceed loaded notes in paged mode). */
+  count: number;
+  notesLoaded: boolean;
 }
 
 interface TopicsViewProps {
@@ -32,8 +36,10 @@ interface TopicsViewProps {
 /** Vault-wide @topic groups: any note mentioning `@tag` (not glued to a
  *  preceding word char) joins that topic. Sorted by tag, expandable, with live
  *  filtering, sort toggle, inline rename/merge and View in Graph. */
-export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewInGraph, onSearchTag, onOpenNoteInSplit, onVaultChanged, focusTag = null, splitControls }) => {
+export const TopicsView: React.FC<TopicsViewProps & { largeVaultMode?: boolean }> = ({ onWikiLinkClick, onViewInGraph, onSearchTag, onOpenNoteInSplit, onVaultChanged, focusTag = null, splitControls, largeVaultMode = false }) => {
   const [topicGroups, setTopicGroups] = useState<TopicGroup[]>([]);
+  const [topicsCursor, setTopicsCursor] = useState<string | null>(null);
+  const [loadingMoreTopics, setLoadingMoreTopics] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [expandedTags, setExpandedTags] = useState<Set<string>>(new Set());
@@ -59,16 +65,30 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
     const requestId = ++requestIdRef.current;
     setLoading(true);
     setError(null);
-    linkerService
-      .getTopicGroups()
-      .then((groups) => {
-        if (!mountedRef.current || requestId !== requestIdRef.current) return;
-        setTopicGroups(
-          (groups ?? []).map(([tag, notes]) => ({
+    const source = largeVaultMode
+      ? tauriAPI.listTopics({ limit: 100 }).then((page) => {
+          if (!mountedRef.current || requestId !== requestIdRef.current) return;
+          setTopicsCursor(page.nextCursor ?? null);
+          return page.items.map((item) => ({
+            tag: item.tag,
+            notes: [],
+            count: item.count,
+            notesLoaded: false,
+          }));
+        })
+      : linkerService.getTopicGroups().then((groups) => {
+          setTopicsCursor(null);
+          return (groups ?? []).map(([tag, notes]) => ({
             tag,
             notes: (notes ?? []).map(([note_id, title]) => ({ note_id, title })),
-          }))
-        );
+            count: notes?.length ?? 0,
+            notesLoaded: true,
+          }));
+        });
+    source
+      .then((groups) => {
+        if (!mountedRef.current || requestId !== requestIdRef.current) return;
+        if (groups) setTopicGroups(groups);
       })
       .catch((e) => {
         if (!mountedRef.current || requestId !== requestIdRef.current) return;
@@ -79,6 +99,45 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
         if (!mountedRef.current || requestId !== requestIdRef.current) return;
         setLoading(false);
       });
+  }, [largeVaultMode]);
+
+  const loadMoreTopics = async () => {
+    if (!topicsCursor || loadingMoreTopics) return;
+    setLoadingMoreTopics(true);
+    try {
+      const page = await tauriAPI.listTopics({ cursor: topicsCursor, limit: 100 });
+      setTopicsCursor(page.nextCursor ?? null);
+      setTopicGroups((prev) => {
+        const seen = new Set(prev.map((g) => g.tag));
+        return [
+          ...prev,
+          ...page.items
+            .filter((item) => !seen.has(item.tag))
+            .map((item) => ({ tag: item.tag, notes: [], count: item.count, notesLoaded: false })),
+        ];
+      });
+    } catch (e) {
+      toast.error(String((e as Error)?.message ?? e), { key: 'topics-error', title: 'Topics' });
+    } finally {
+      setLoadingMoreTopics(false);
+    }
+  };
+
+  const loadTopicNotes = useCallback(async (tag: string) => {
+    try {
+      const page = await tauriAPI.listNotes({ tag, limit: 100, sort: 'title' });
+      const notes = page.items.map((note) => ({ note_id: note.path, title: note.title }));
+      setTopicGroups((prev) =>
+        prev.map((group) =>
+          group.tag === tag ? { ...group, notes, notesLoaded: true } : group,
+        ),
+      );
+    } catch (e) {
+      console.error('Failed to load topic notes:', tag, e);
+      setTopicGroups((prev) =>
+        prev.map((group) => (group.tag === tag ? { ...group, notesLoaded: true } : group)),
+      );
+    }
   }, []);
 
   useEffect(() => {
@@ -121,7 +180,13 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
     setExpandedTags((prev) => {
       const next = new Set(prev);
       if (next.has(tag)) next.delete(tag);
-      else next.add(tag);
+      else {
+        next.add(tag);
+        if (largeVaultMode) {
+          const group = topicGroups.find((g) => g.tag === tag);
+          if (group && !group.notesLoaded) void loadTopicNotes(tag);
+        }
+      }
       return next;
     });
   };
@@ -133,7 +198,7 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
       : [...topicGroups];
     rows.sort((a, b) =>
       sort === 'notes'
-        ? b.notes.length - a.notes.length || a.tag.localeCompare(b.tag)
+        ? b.count - a.count || a.tag.localeCompare(b.tag)
         : a.tag.localeCompare(b.tag)
     );
     return rows;
@@ -172,7 +237,7 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
     }
   };
 
-  const totalNotes = topicGroups.reduce((sum, g) => sum + g.notes.length, 0);
+  const totalNotes = topicGroups.reduce((sum, g) => sum + g.count, 0);
 
   const splitMenuItems = (): ContextMenuEntry[] => {
     const items: ContextMenuEntry[] = [];
@@ -269,13 +334,17 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
           ) : null}
           {topicGroups.length > 0 && (
             <button
-              onClick={() =>
+              onClick={() => {
+                const collapse = expandedTags.size === filteredGroups.length && filteredGroups.length > 0;
                 setExpandedTags(
-                  expandedTags.size === filteredGroups.length && filteredGroups.length > 0
-                    ? new Set()
-                    : new Set(filteredGroups.map((g) => g.tag))
-                )
-              }
+                  collapse ? new Set() : new Set(filteredGroups.map((g) => g.tag))
+                );
+                if (largeVaultMode && !collapse) {
+                  for (const group of filteredGroups) {
+                    if (!group.notesLoaded) void loadTopicNotes(group.tag);
+                  }
+                }
+              }}
               className="topics-action topics-action--accent text-xs font-semibold"
             >
               {expandedTags.size === filteredGroups.length && filteredGroups.length > 0 ? 'Collapse all' : 'Expand all'}
@@ -396,7 +465,7 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
                         <span className="topics-tag" title={`@${g.tag}`}>
                           <span className="topics-tag__text">@{g.tag}</span>
                         </span>
-                        <span className="topics-count">{g.notes.length}</span>
+                        <span className="topics-count">{g.count}</span>
                       </button>
                       <button
                         type="button"
@@ -420,23 +489,44 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
                   )}
                   {open && (
                     <div className="topics-notes">
-                      {g.notes.map((n) => (
-                        <button
-                          key={n.note_id}
-                          data-topic-note={n.note_id}
-                          data-note-title={n.title}
-                          onClick={() => onWikiLinkClick(n.title)}
-                          className="topics-note-row w-full flex items-center gap-2.5 text-left"
-                        >
-                          <Link2 className="w-3 h-3 text-[var(--color-text-secondary)] shrink-0" />
-                          <span className="topics-note-title">{n.title}</span>
-                        </button>
-                      ))}
+                      {largeVaultMode && !g.notesLoaded ? (
+                        <div className="text-xs text-[var(--color-text-secondary)] px-2 py-1">Loading notes…</div>
+                      ) : (
+                        <>
+                          {g.notes.map((n) => (
+                            <button
+                              key={n.note_id}
+                              data-topic-note={n.note_id}
+                              data-note-title={n.title}
+                              onClick={() => onWikiLinkClick(n.title)}
+                              className="topics-note-row w-full flex items-center gap-2.5 text-left"
+                            >
+                              <Link2 className="w-3 h-3 text-[var(--color-text-secondary)] shrink-0" />
+                              <span className="topics-note-title">{n.title}</span>
+                            </button>
+                          ))}
+                          {largeVaultMode && g.count > g.notes.length && (
+                            <div className="text-[11px] text-[var(--color-text-secondary)] px-2 py-1">
+                              Showing first {g.notes.length} of {g.count} notes
+                            </div>
+                          )}
+                        </>
+                      )}
                     </div>
                   )}
                 </div>
               );
             })}
+            {largeVaultMode && topicsCursor && (
+              <button
+                type="button"
+                onClick={() => void loadMoreTopics()}
+                disabled={loadingMoreTopics}
+                className="topics-action topics-action--accent text-xs font-semibold mt-2"
+              >
+                {loadingMoreTopics ? 'Loading…' : 'Load more topics'}
+              </button>
+            )}
           </div>
         )}
       </div>

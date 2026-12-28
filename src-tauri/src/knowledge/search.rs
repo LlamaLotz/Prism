@@ -42,6 +42,9 @@ pub struct SearchPage {
     pub items: Vec<SearchHit>,
     pub degraded: Option<String>,
     pub next_offset: Option<usize>,
+    /// True when a very broad query was ranked over a bounded candidate set.
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 const MAX_QUERY_TOKENS: usize = 24;
@@ -242,7 +245,20 @@ fn make_hit(
     }
 }
 
+const MAX_FTS_MATCHES: i64 = 20_000;
+const BROAD_CANDIDATE_BLOCKS: i64 = 4_000;
+
 pub fn lexical(c: &Connection, vault: &str, q: &SearchQuery) -> Result<Vec<SearchHit>, String> {
+    lexical_with_meta(c, vault, q).map(|(hits, _)| hits)
+}
+
+/// Lexical search plus whether a very broad query was bounded to the newest
+/// candidate matches instead of ranking every match in the index.
+pub(crate) fn lexical_with_meta(
+    c: &Connection,
+    vault: &str,
+    q: &SearchQuery,
+) -> Result<(Vec<SearchHit>, bool), String> {
     let tag_normalized = q
         .tag
         .as_deref()
@@ -251,10 +267,10 @@ pub fn lexical(c: &Connection, vault: &str, q: &SearchQuery) -> Result<Vec<Searc
         .map(|_| normalized_tag(q.tag.as_deref().unwrap_or("")));
     if q.text.trim().is_empty() {
         let Some(tag) = tag_normalized else {
-            return Ok(vec![]);
+            return Ok((vec![], false));
         };
         if !super::table_exists(c, "tags") {
-            return Ok(vec![]);
+            return Ok((vec![], false));
         }
         let mut stmt = c
             .prepare(
@@ -291,16 +307,28 @@ pub fn lexical(c: &Connection, vault: &str, q: &SearchQuery) -> Result<Vec<Searc
             .map_err(|e| e.to_string())?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
-        return Ok(rows);
+        return Ok((rows, false));
     }
     let tokens = sanitize_tokens(&q.text);
     if tokens.is_empty() {
-        return Ok(vec![]);
+        return Ok((vec![], false));
     }
     if tag_normalized.is_some() && !super::table_exists(c, "tags") {
-        return Ok(vec![]);
+        return Ok((vec![], false));
     }
     let fts = fts_query(&q.text);
+    // Broad queries (e.g. one very common word) could match hundreds of
+    // thousands of blocks; ranking all of them is seconds of work at 1M notes.
+    // Probe with a capped count and fall back to a bounded newest-candidate
+    // ranking when the match set is huge.
+    let probed_matches: i64 = c
+        .query_row(
+            "SELECT count(*) FROM (SELECT 1 FROM knowledge_fts WHERE knowledge_fts MATCH ?1 LIMIT ?2)",
+            params![fts, MAX_FTS_MATCHES + 1],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let broad_query = probed_matches > MAX_FTS_MATCHES;
     let root: Option<String> = c
         .query_row(
             "SELECT root FROM knowledge_vaults WHERE id=?1",
@@ -319,26 +347,56 @@ pub fn lexical(c: &Connection, vault: &str, q: &SearchQuery) -> Result<Vec<Searc
         } else {
             String::new()
         };
-        let sql = format!(
-            "WITH matches AS MATERIALIZED (
-               SELECT f.note_id AS note_id, f.block_id AS block_id, n.path AS path, n.title AS title,
-                      bm25(knowledge_fts,0,0,3,1) AS relevance,
-                      COALESCE(b.kind,'meta') AS kind,
-                      COALESCE(b.heading_path,'[]') AS heading_path,
-                      COALESCE(b.anchor,'') AS anchor,
-                      COALESCE(b.text,'') AS body
-               FROM knowledge_fts f
-               JOIN knowledge_notes n ON n.id=f.note_id
-               LEFT JOIN knowledge_blocks b ON b.id=f.block_id AND b.deleted=0
-               WHERE knowledge_fts MATCH ?1 AND n.vault_id=?2 AND n.deleted=0
-                 AND (?3 IS NULL OR instr(n.path,rtrim(?3,'/')||'/')=1){clause}
-             ), ranked AS (
-               SELECT *, row_number() OVER (PARTITION BY note_id ORDER BY relevance, COALESCE(block_id,'')) AS block_rank
-               FROM matches
-             )
-             SELECT note_id,block_id,path,title,relevance,kind,heading_path,anchor,body
-             FROM ranked WHERE block_rank=1 ORDER BY relevance, note_id LIMIT 1000"
-        );
+        let sql = if broad_query {
+            format!(
+                "WITH bounded AS MATERIALIZED (
+                   SELECT rowid AS rid, note_id, block_id, title
+                   FROM knowledge_fts
+                   WHERE knowledge_fts MATCH ?1
+                   ORDER BY rowid DESC
+                   LIMIT {limit}
+                 ), matches AS MATERIALIZED (
+                   SELECT f.note_id AS note_id, f.block_id AS block_id, n.path AS path, n.title AS title,
+                          0.0 AS relevance,
+                          COALESCE(b.kind,'meta') AS kind,
+                          COALESCE(b.heading_path,'[]') AS heading_path,
+                          COALESCE(b.anchor,'') AS anchor,
+                          COALESCE(b.text,'') AS body
+                   FROM bounded f
+                   JOIN knowledge_notes n ON n.id=f.note_id
+                   LEFT JOIN knowledge_blocks b ON b.id=f.block_id AND b.deleted=0
+                   WHERE n.vault_id=?2 AND n.deleted=0
+                     AND (?3 IS NULL OR instr(n.path,rtrim(?3,'/')||'/')=1){clause}
+                 ), ranked AS (
+                   SELECT *, row_number() OVER (PARTITION BY note_id ORDER BY relevance, COALESCE(block_id,'')) AS block_rank
+                   FROM matches
+                 )
+                 SELECT note_id,block_id,path,title,relevance,kind,heading_path,anchor,body
+                 FROM ranked WHERE block_rank=1 ORDER BY relevance, note_id LIMIT 1000",
+                limit = BROAD_CANDIDATE_BLOCKS
+            )
+        } else {
+            format!(
+                "WITH matches AS MATERIALIZED (
+                   SELECT f.note_id AS note_id, f.block_id AS block_id, n.path AS path, n.title AS title,
+                          bm25(knowledge_fts,0,0,3,1) AS relevance,
+                          COALESCE(b.kind,'meta') AS kind,
+                          COALESCE(b.heading_path,'[]') AS heading_path,
+                          COALESCE(b.anchor,'') AS anchor,
+                          COALESCE(b.text,'') AS body
+                   FROM knowledge_fts f
+                   JOIN knowledge_notes n ON n.id=f.note_id
+                   LEFT JOIN knowledge_blocks b ON b.id=f.block_id AND b.deleted=0
+                   WHERE knowledge_fts MATCH ?1 AND n.vault_id=?2 AND n.deleted=0
+                     AND (?3 IS NULL OR instr(n.path,rtrim(?3,'/')||'/')=1){clause}
+                 ), ranked AS (
+                   SELECT *, row_number() OVER (PARTITION BY note_id ORDER BY relevance, COALESCE(block_id,'')) AS block_rank
+                   FROM matches
+                 )
+                 SELECT note_id,block_id,path,title,relevance,kind,heading_path,anchor,body
+                 FROM ranked WHERE block_rank=1 ORDER BY relevance, note_id LIMIT 1000"
+            )
+        };
         let mut stmt = c.prepare(&sql).map_err(|e| e.to_string())?;
         let mut params_vec: Vec<&dyn rusqlite::ToSql> = vec![&fts, &vault, &q.folder];
         if let Some(tag) = &tag_normalized {
@@ -792,16 +850,19 @@ pub fn lexical(c: &Connection, vault: &str, q: &SearchQuery) -> Result<Vec<Searc
             .then_with(|| a.hit.note_id.cmp(&b.hit.note_id))
     });
     ranked.truncate(1000);
-    Ok(ranked
-        .into_iter()
-        .map(|ranked| {
-            let mut hit = ranked.hit;
-            if hit.lexical.is_none() {
-                hit.lexical = Some(ranked.weight);
-            }
-            hit
-        })
-        .collect())
+    Ok((
+        ranked
+            .into_iter()
+            .map(|ranked| {
+                let mut hit = ranked.hit;
+                if hit.lexical.is_none() {
+                    hit.lexical = Some(ranked.weight);
+                }
+                hit
+            })
+            .collect(),
+        broad_query,
+    ))
 }
 pub fn fuse(lex: Vec<SearchHit>, sem: Vec<SearchHit>) -> Vec<SearchHit> {
     let mut items: HashMap<String, SearchHit> = HashMap::new();
@@ -857,9 +918,13 @@ pub async fn search_knowledge(
         if !["", "lexical", "semantic", "hybrid"].contains(&query.mode.as_str()) {
             return Err("Unsupported search mode".into());
         }
-        let lex = lexical(&c, &scope.vault_id, &query)?;
+        let (lex, lex_truncated) = lexical_with_meta(&c, &scope.vault_id, &query)?;
         let mut sem = vec![];
-        let mut degraded = None;
+        let mut degraded = if lex_truncated {
+            Some("Broad query: showing the newest matching notes. Add a word to narrow results.".to_string())
+        } else {
+            None
+        };
         if !query.text.trim().is_empty()
             && (query.mode == "semantic" || query.mode == "hybrid")
         {
@@ -1117,6 +1182,7 @@ pub async fn search_knowledge(
             items: page_items,
             degraded,
             next_offset: next,
+            truncated: lex_truncated && query.mode != "semantic",
         })
     })
     .await

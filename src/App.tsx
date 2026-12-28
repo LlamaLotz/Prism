@@ -293,6 +293,12 @@ export default function App() {
   const [notes, setNotes] = useState<NoteFile[]>([]);
   const notesRef = useRef<NoteFile[]>([]);
   notesRef.current = notes;
+  // Large vaults (>5k notes) switch the sidebar to server-paged queries and
+  // never load the whole note list into renderer memory.
+  const [largeVaultMode, setLargeVaultMode] = useState(false);
+  const largeVaultModeRef = useRef(false);
+  const [vaultRevision, setVaultRevision] = useState(0);
+  const lastPagedBumpRef = useRef(0);
   // Every folder under the vault (incl. empty ones), POSIX-style relative
   // paths, from the indexer — drives the sidebar's folder tree.
   const [selectedFolder,setSelectedFolder]=useState('');
@@ -1651,6 +1657,7 @@ export default function App() {
     listen<VaultIndexProgressPayload>('vault-index-progress', ({ payload }) => {
       if (disposed || !payload || !matchesVault(payload.vaultPath)) return;
       if (Array.isArray(payload.folders)) setFolders(payload.folders);
+      try { window.dispatchEvent(new CustomEvent('prism-vault-revision')); } catch { /* ignore */ }
       if (payload.phase === 'complete') {
         setVaultIndexing(previous => ({
           ...previous,
@@ -1660,6 +1667,10 @@ export default function App() {
           total: Number(payload.total) || 0,
           error: null,
         }));
+        if (largeVaultModeRef.current) {
+          lastPagedBumpRef.current = 0;
+          setVaultRevision(v => v + 1);
+        }
         return;
       }
       setVaultIndexing({
@@ -1669,12 +1680,20 @@ export default function App() {
         total: Number(payload.total) || 0,
         error: null,
       });
+      if (largeVaultModeRef.current) {
+        const processed = Number(payload.processed) || 0;
+        if (processed - lastPagedBumpRef.current >= 1000 || processed < lastPagedBumpRef.current) {
+          lastPagedBumpRef.current = processed;
+          setVaultRevision(v => v + 1);
+        }
+      }
     }).then(off => {
       if (disposed) off();
       else offProgress = off;
     }).catch(() => {});
     listen<VaultIndexBatchPayload>('vault-index-batch', ({ payload }) => {
       if (disposed || !payload || !matchesVault(payload.vaultPath) || !Array.isArray(payload.files)) return;
+      if (largeVaultModeRef.current) return;
       let map = streamNotesRef.current;
       if (!map) {
         map = new Map(notesRef.current.map(note => [note.path, note]));
@@ -1735,7 +1754,14 @@ export default function App() {
       // lightweight metadata (no contents) — no IPC flood, no full-vault
       // buffering. Note contents are lazy-loaded when opened. Folders (incl.
       // empty ones) come along so the sidebar renders the real tree.
-      const { files, folders: vaultFolders, vaultPath: resolvedVaultPath } = await tauriAPI.indexVault(path);
+      const {
+        files,
+        folders: vaultFolders,
+        vaultPath: resolvedVaultPath,
+        truncated,
+        totalNotes,
+        indexing: stillIndexing,
+      } = await tauriAPI.indexVault(path);
       if (resolvedVaultPath && resolvedVaultPath !== settings.vaultPath) {
         // Canonicalize legacy/mapped/symlinked selections once so every later
         // command and event uses the same vault identity as the index.
@@ -1746,6 +1772,51 @@ export default function App() {
           appLogger.error('Failed to persist canonical vault path', e);
         });
       }
+      if (truncated) {
+        // Large-vault mode: no full note list in renderer memory. The sidebar
+        // loads pages through list_notes/list_folders; lookups go through
+        // resolve_notes. Reconciliation continues in the background.
+        largeVaultModeRef.current = true;
+        setLargeVaultMode(true);
+        setFolders([]);
+        setNotes([]);
+        notesRef.current = [];
+        streamNotesRef.current = null;
+        if (streamFlushTimerRef.current !== null) {
+          window.clearTimeout(streamFlushTimerRef.current);
+          streamFlushTimerRef.current = null;
+        }
+        setVaultIndexing({
+          active: Boolean(stillIndexing),
+          phase: stillIndexing ? 'indexing' : 'complete',
+          processed: 0,
+          total: Number(totalNotes) || 0,
+          error: null,
+        });
+        backfillDoneRef.current = true;
+        setVaultRevision(v => v + 1);
+        appLogger.info(`Vault opened in paged mode: ${Number(totalNotes) || 0} notes (${path})`);
+        if (settings.system.watchVault) {
+          if (watcherStartedRef.current !== path) {
+            try {
+              await linkerService.startWatchingVault(path);
+              watcherStartedRef.current = path;
+            } catch (err) {
+              console.error('Failed to start vault watcher:', err);
+            }
+          }
+        } else {
+          try {
+            await linkerService.stopWatchingVault();
+            watcherStartedRef.current = null;
+          } catch (err) {
+            console.error('Failed to stop vault watcher:', err);
+          }
+        }
+        return;
+      }
+      largeVaultModeRef.current = false;
+      setLargeVaultMode(false);
       setFolders(vaultFolders);
       // Sort notes alphabetically by title
       const sorted = [...files].sort((a, b) => a.title.localeCompare(b.title));
@@ -1970,6 +2041,26 @@ export default function App() {
         if (!livePaths.has(path)) removedPaths.add(path);
       }
       if (removedPaths.size === 0 && metas.length === 0) return;
+      if (largeVaultModeRef.current) {
+        const active = activeNoteRef.current;
+        if (active) {
+          if (removedPaths.has(active.path)) {
+            activeNoteRef.current = null;
+            setActiveNote(null);
+          } else {
+            const meta = metas.find((m) => m.path === active.path);
+            if (meta) {
+              const merged: NoteFile = typeof active.content === 'string'
+                ? { ...meta, content: active.content }
+                : meta;
+              activeNoteRef.current = merged;
+              setActiveNote(merged);
+            }
+          }
+        }
+        setVaultRevision((v) => v + 1);
+        return;
+      }
       const prev = notesRef.current;
       const prevByPath = new Map(prev.map((n) => [n.path, n]));
       const active = activeNoteRef.current;
@@ -2389,7 +2480,14 @@ export default function App() {
     const relativePath = `${folder ? folder+'/' : ''}${formattedTitle}.md`;
 
     // Prevent duplicate files
-    const alreadyExists = notes.some((n) => n.title.toLowerCase() === formattedTitle.toLowerCase());
+    let alreadyExists = notes.some((n) => n.title.toLowerCase() === formattedTitle.toLowerCase());
+    if (!alreadyExists && largeVaultModeRef.current) {
+      try {
+        alreadyExists = (await tauriAPI.resolveNotes([formattedTitle])).length > 0;
+      } catch {
+        // resolution failure leaves create_file's own collision handling in charge
+      }
+    }
     if (alreadyExists) {
       await alert(`A note named "${formattedTitle}" already exists!`, {
         title: 'Duplicate note',
@@ -2404,13 +2502,15 @@ export default function App() {
     });
 
     if (result.success && result.fullPath) {
-      const { files, folders: vaultFolders } = await tauriAPI.indexVault(settings.vaultPath);
-      setFolders(vaultFolders);
-      const sorted = [...files].sort((a, b) => a.title.localeCompare(b.title));
-      setNotes(sorted);
+      let newNote: NoteFile | undefined;
+      try {
+        newNote = (await tauriAPI.getNotesMetadata([result.fullPath]))[0];
+      } catch {
+        // fall through to list refresh
+      }
+      await fetchNotes();
       appLogger.info(`Note created: ${formattedTitle} (${result.fullPath})`);
-      
-      const newNote = sorted.find((n) => n.path === result.fullPath);
+      if (!newNote) newNote = notesRef.current.find((n) => n.path === result.fullPath);
       if (newNote) {
         revealFolder(folder);
         handleSelectNote(newNote);
@@ -2491,9 +2591,16 @@ export default function App() {
       rel = name.trim().replace(/^[\\/]+|[\\/]+$/g, '');
     }
     if (!rel) return;
-    const noteCount = notes.filter((n) =>
+    let noteCount = notes.filter((n) =>
       n.relativePath.replace(/\\/g, '/').startsWith(`${rel}/`)
     ).length;
+    if (largeVaultModeRef.current) {
+      try {
+        noteCount = await tauriAPI.countNotes(rel);
+      } catch {
+        // keep local estimate
+      }
+    }
     const ok = await confirm(
       `Delete the folder \"${rel}\"?\n\n` +
         `This will permanently delete the folder and ALL its contents ` +
@@ -2602,6 +2709,19 @@ export default function App() {
         }
       }
       await fetchNotes();
+      if (largeVaultModeRef.current && activeNoteRef.current?.path === note.path) {
+        try {
+          const [meta] = await tauriAPI.getNotesMetadata([newPath]);
+          if (meta) {
+            const content = activeNoteRef.current.content;
+            const next: NoteFile = typeof content === 'string' ? { ...meta, content } : meta;
+            activeNoteRef.current = next;
+            setActiveNote(next);
+          }
+        } catch {
+          // active note refresh is best-effort after rename
+        }
+      }
       // Keep the note's position in the persisted custom order (the path
       // changed, so swap the old path for the new one).
       const orderKey = `prism_order_${settings.vaultPath}`;
@@ -2791,28 +2911,34 @@ export default function App() {
     appLogger.info(`Note opened in split view: ${note.title}`);
   };
 
-  const findNoteByRef = (ref: string): NoteFile | null => {
+  const findNoteByRef = async (ref: string): Promise<NoteFile | null> => {
     const wanted = ref.trim().replace(/\.md$/i, '');
     if (!wanted) return null;
     const lower = wanted.toLowerCase();
     const normalized = lower.replace(/\\/g, '/');
-    return (
+    const local =
       notes.find((note) => note.path.toLowerCase() === lower) ??
       notes.find((note) => note.relativePath.toLowerCase() === lower) ??
       notes.find((note) => note.relativePath.replace(/\\/g, '/').replace(/\.md$/i, '').toLowerCase() === normalized) ??
       notes.find((note) => note.title.toLowerCase() === lower) ??
       notes.find((note) => note.relativePath.replace(/\\/g, '/').split('/').pop()?.replace(/\.md$/i, '').toLowerCase() === normalized) ??
-      null
-    );
+      null;
+    if (local) return local;
+    try {
+      const [resolved] = await tauriAPI.resolveNotes([ref.trim()]);
+      return resolved ?? null;
+    } catch {
+      return null;
+    }
   };
 
-  const handleOpenTitleInSplit = (ref: string) => {
-    const note = findNoteByRef(ref);
+  const handleOpenTitleInSplit = async (ref: string) => {
+    const note = await findNoteByRef(ref);
     if (note) {
       handleOpenNoteInSplit(note);
       return;
     }
-    void handleWikiLinkClick(ref);
+    await handleWikiLinkClick(ref);
   };
 
   const handleDuplicateNote = async (note: NoteFile) => {
@@ -2827,7 +2953,23 @@ export default function App() {
         const relative = `${folder ? `${folder}/` : ''}${title}.md`.toLowerCase();
         return notes.some((entry) => entry.relativePath.replace(/\\/g, '/').toLowerCase() === relative);
       };
-      while (pathTaken(candidate)) candidate = `${baseTitle} copy ${suffix++}`;
+      if (largeVaultModeRef.current) {
+        // Paged mode has no complete in-memory note list; ask the index.
+        // eslint-disable-next-line no-constant-condition
+        while (true) {
+          const relative = `${folder ? `${folder}/` : ''}${candidate}.md`;
+          let taken = false;
+          try {
+            taken = (await tauriAPI.resolveNotes([relative])).length > 0;
+          } catch {
+            break;
+          }
+          if (!taken) break;
+          candidate = `${baseTitle} copy ${suffix++}`;
+        }
+      } else {
+        while (pathTaken(candidate)) candidate = `${baseTitle} copy ${suffix++}`;
+      }
       const relativePath = `${folder ? `${folder}/` : ''}${candidate}.md`;
       const result = await tauriAPI.createFile({
         vaultPath: settings.vaultPath,
@@ -2858,6 +3000,15 @@ export default function App() {
       matched = notes.find(n=>n.relativePath.toLowerCase()===targetTitle.toLowerCase()||n.path.toLowerCase()===targetTitle.toLowerCase()) ?? notes.find((n) => n.title.toLowerCase() === resolvedTitle.toLowerCase()) ?? null;
     } else if (activeNote) {
       matched = activeNote;
+    }
+
+    if (!matched && resolvedTitle) {
+      try {
+        const [resolved] = await tauriAPI.resolveNotes([targetTitle]);
+        if (resolved) matched = resolved;
+      } catch {
+        // fall through to dictionary matching
+      }
     }
 
     if (!matched && resolvedTitle) {
@@ -2916,13 +3067,15 @@ export default function App() {
         });
 
         if (result.success && result.fullPath) {
-          const { files, folders: vaultFolders } = await tauriAPI.indexVault(settings.vaultPath);
-          setFolders(vaultFolders);
-          const sorted = [...files].sort((a, b) => a.title.localeCompare(b.title));
-          setNotes(sorted);
+          let newNote: NoteFile | undefined;
+          try {
+            newNote = (await tauriAPI.getNotesMetadata([result.fullPath]))[0];
+          } catch {
+            // fall through to list refresh
+          }
+          await fetchNotes();
           appLogger.info(`Connected note created via link: ${targetTitle} (${result.fullPath})`);
-          
-          const newNote = sorted.find((n) => n.path === result.fullPath);
+          if (!newNote) newNote = notesRef.current.find((n) => n.path === result.fullPath);
           if (newNote) {
             setActiveNote(newNote);
             navigateWorkspace('editor', true);
@@ -3019,6 +3172,16 @@ export default function App() {
           normalize(candidate.relativePath) === normalize(needle)
         );
         if (note) break;
+      }
+      if (!note) {
+        try {
+          const refs = [ref.path, ref.relativePath, ref.title, ref.note]
+            .filter((value): value is string => typeof value === 'string' && value.trim().length > 0);
+          const resolved = await tauriAPI.resolveNotes(refs);
+          if (resolved.length > 0) note = resolved[0];
+        } catch {
+          // fall through to the not-found error below
+        }
       }
       if (!note) throw new Error(`Note "${ref.title ?? ref.path ?? ref.relativePath ?? ref.note}" was not found.`);
       live.handleSelectNote(note);
@@ -3152,6 +3315,8 @@ export default function App() {
           <Sidebar
             notes={notes}
             folders={folders}
+            largeVaultMode={largeVaultMode}
+            vaultRevision={vaultRevision}
             reveal={folderReveal} onSelectFolder={setSelectedFolder}
             activeNote={activeNote}
             onSelectNote={handleSelectNote}
@@ -3228,6 +3393,7 @@ export default function App() {
               <Editor
                 note={activeNote}
                 allNotes={notes}
+                pagedVault={largeVaultMode}
                 vaultPath={settings.vaultPath}
                 settings={settings}
                 onSaveContent={handleSaveContent}
@@ -3303,6 +3469,7 @@ export default function App() {
             )}
             topics={paneControls => showTopicsPane && (
               <TopicsView
+                largeVaultMode={largeVaultMode}
                 onWikiLinkClick={handleWikiLinkClick}
                 onViewInGraph={showTopicInGraph}
                 onSearchTag={searchTopicInSidebar}
@@ -3324,7 +3491,13 @@ export default function App() {
                   onRevealSourcesSidebar={revealSourcesSidebar}
                   researchRequest={notebookResearchRequest}
                   onResearchRequestHandled={clearNotebookResearchRequest}
-                  onOpenNote={path => { const found = notes.find(n => n.relativePath === path); if (found) handleSelectNote(found); }} />
+                  onOpenNote={async path => {
+                    let found = notes.find(n => n.relativePath === path);
+                    if (!found) {
+                      try { found = (await tauriAPI.resolveNotes([path]))[0]; } catch { /* ignore */ }
+                    }
+                    if (found) handleSelectNote(found);
+                  }} />
               </ErrorBoundary>
             </div>
           )}

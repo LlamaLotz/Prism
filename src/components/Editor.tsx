@@ -451,6 +451,9 @@ const localKeywordField = StateField.define<Range<Decoration>[]>({
 interface EditorProps {
   note: NoteFile | null;
   allNotes: NoteFile[];
+  /** Large-vault paged mode: skip full-vault dictionary IPC and let the
+   *  backend serve link/lookup data on demand. */
+  pagedVault?: boolean;
   vaultPath: string;
   settings: AppSettings;
   onSaveContent: (filePath: string, content: string) => Promise<void>;
@@ -510,6 +513,7 @@ const normalizeAbsolutePath = (value: string) =>
 export const Editor: React.FC<EditorProps> = ({
   note,
   allNotes,
+  pagedVault = false,
   vaultPath,
   settings,
   onSaveContent,
@@ -936,7 +940,7 @@ export const Editor: React.FC<EditorProps> = ({
     [allNotes]
   );
   useEffect(() => {
-    if (!vaultPath || !isLinkerReady) return;
+    if (!vaultPath || !isLinkerReady || pagedVault) return;
     let cancelled = false;
     linkerService
       .getVaultDictionary()
@@ -950,7 +954,7 @@ export const Editor: React.FC<EditorProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [vaultPath, isLinkerReady, dictionaryNotesKey]);
+  }, [vaultPath, isLinkerReady, pagedVault, dictionaryNotesKey]);
 
   // Canonical note title resolution always prefers live allNotes metadata over
   // the possibly out-of-date/alphabetic linker dictionary.
@@ -4104,7 +4108,8 @@ const sidecarPath = (notePath: string): string => {
           />
           <div className="flex-1 min-h-0 overflow-hidden">
             <LinkHub
-            activeContent={content}
+              pagedVault={pagedVault}
+              activeContent={content}
               mentions={pendingMentions}
               backlinks={incomingBacklinks}
               related={relatedMatches}

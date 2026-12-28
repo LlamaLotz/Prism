@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
+use rusqlite::OptionalExtension;
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use tauri::Emitter;
 use walkdir::WalkDir;
 
@@ -297,6 +297,83 @@ fn stat_unchanged(stored: &HashMap<String, (i64, i64)>, file: &ScannedFile) -> b
         Some((mtime_ns, size_bytes))
             if *mtime_ns != 0 && *mtime_ns == file.mtime_ns && *size_bytes == file.size_bytes
     )
+}
+
+const MAX_MENTION_RESCAN_NOTES: usize = 2_000;
+
+fn collect_note_terms(conn: &rusqlite::Connection, vault_id: &str, path: &str) -> HashSet<String> {
+    let mut terms = HashSet::new();
+    if let Ok(Some(title)) = conn
+        .query_row(
+            "SELECT title FROM knowledge_notes WHERE vault_id=?1 AND path=?2",
+            rusqlite::params![vault_id, path],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+    {
+        if !title.trim().is_empty() {
+            terms.insert(title);
+        }
+    }
+    if crate::knowledge::table_exists(conn, "aliases") {
+        if let Ok(mut stmt) = conn.prepare("SELECT alias FROM aliases WHERE note_id=?1") {
+            if let Ok(rows) = stmt.query_map([path], |r| r.get::<_, String>(0)) {
+                for alias in rows.flatten() {
+                    if !alias.trim().is_empty() {
+                        terms.insert(alias);
+                    }
+                }
+            }
+        }
+    }
+    terms
+}
+
+/// Notes whose indexed text matches a dictionary term (FTS prefilter for the
+/// targeted mention rescan after titles/aliases change).
+fn fts_candidate_paths(
+    conn: &rusqlite::Connection,
+    vault_id: &str,
+    term: &str,
+    limit: usize,
+) -> Vec<String> {
+    let query = crate::knowledge::search::fts_query(term);
+    if query.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT DISTINCT n.path FROM knowledge_fts
+         JOIN knowledge_notes n ON n.id = knowledge_fts.note_id
+         WHERE knowledge_fts MATCH ?1 AND n.vault_id=?2 AND n.deleted=0
+         LIMIT ?3",
+    ) else {
+        return Vec::new();
+    };
+    stmt.query_map(rusqlite::params![query, vault_id, limit as i64], |r| {
+        r.get::<_, String>(0)
+    })
+    .map(|rows| rows.flatten().collect())
+    .unwrap_or_default()
+}
+
+/// Minimal ScannedFile for an existing path referenced only by URL in the
+/// link-graph pass.
+fn scanned_file_stub(path: &Path) -> Option<ScannedFile> {
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let name = path.file_name()?.to_string_lossy().to_string();
+    let title = path.file_stem()?.to_string_lossy().to_string();
+    Some(ScannedFile {
+        path: path.to_path_buf(),
+        path_id: crate::path_util::path_id(path),
+        relative_path: name.clone(),
+        name,
+        title,
+        mtime_ns: crate::knowledge::file_mtime_ns(&metadata),
+        size_bytes: metadata.len() as i64,
+    })
 }
 
 /// Computes changed/new files and indexed paths that disappeared from disk
@@ -715,6 +792,26 @@ pub fn index_vault(
     let unchanged_count = total.saturating_sub(changed.len());
     drop(stored_stats);
 
+    // Snapshot the title/alias terms of changed and removed notes before
+    // those rows are updated/deleted, so phase 3 can target only the notes
+    // whose mention links may actually have changed. (Skipped on a full
+    // initial/full-rescan pass where every file is scanned anyway.)
+    let mut old_terms: HashMap<String, HashSet<String>> = HashMap::new();
+    if unchanged_count > 0 {
+        for file in &changed {
+            old_terms.insert(
+                file.path_id.clone(),
+                collect_note_terms(&conn, &scope.vault_id, &file.path_id),
+            );
+        }
+        for path in &removed {
+            old_terms.insert(
+                path.clone(),
+                collect_note_terms(&conn, &scope.vault_id, path),
+            );
+        }
+    }
+
     // Materialize the folder tree (and direct note counts) for paged tree
     // queries. Skip the rewrite on unchanged starts when the stored tree
     // already matches the scan.
@@ -896,21 +993,63 @@ pub fn index_vault(
     }
 
     // ---- Phase 3: update the link/backlink graph ----
-    // Unchanged notes keep their existing graph rows. When the title/alias
-    // dictionary changed, existing notes may have gained or lost mentions, so
-    // this pass rescans all files (matching pre-incremental behaviour);
-    // otherwise only the changed notes are rescanned. If nothing changed on
-    // disk at all, skip the dictionary query and graph work entirely.
+    // Unchanged notes keep their existing graph rows. Changed notes are always
+    // rescanned; when a title/alias dictionary term was added or removed, only
+    // notes whose text matches that term (via FTS prefilter, capped) are added
+    // to the rescan set instead of re-reading the whole vault.
     if !changed.is_empty() || !removed.is_empty() {
         let dictionary = crate::knowledge::dictionary(&conn, &scope.vault_id).unwrap_or_default();
-        let dictionary_sig = dictionary_signature(&dictionary);
-        let previous_sig =
-            crate::knowledge::index_state_get(&conn, &scope.vault_id, "dictionary_sig");
-        let dictionary_changed = previous_sig.as_deref() != Some(dictionary_sig.as_str());
-        let link_targets: Vec<ScannedFile> = if dictionary_changed {
-            scanned.clone()
-        } else {
+        let link_targets: Vec<ScannedFile> = if unchanged_count == 0 {
             changed.clone()
+        } else {
+            let mut added_terms: HashSet<String> = HashSet::new();
+            let mut removed_terms: HashSet<String> = HashSet::new();
+            for file in &changed {
+                let new_terms = collect_note_terms(&conn, &scope.vault_id, &file.path_id);
+                let old = old_terms.get(&file.path_id).cloned().unwrap_or_default();
+                for term in &new_terms {
+                    if !old.contains(term) {
+                        added_terms.insert(term.clone());
+                    }
+                }
+                for term in &old {
+                    if !new_terms.contains(term) {
+                        removed_terms.insert(term.clone());
+                    }
+                }
+            }
+            for path in &removed {
+                if let Some(old) = old_terms.get(path) {
+                    for term in old {
+                        removed_terms.insert(term.clone());
+                    }
+                }
+            }
+            let changed_by_id: HashMap<&str, &ScannedFile> = changed
+                .iter()
+                .map(|file| (file.path_id.as_str(), file))
+                .collect();
+            let mut targets: HashSet<String> =
+                changed.iter().map(|file| file.path_id.clone()).collect();
+            for term in added_terms.iter().chain(removed_terms.iter()) {
+                if targets.len() >= MAX_MENTION_RESCAN_NOTES {
+                    break;
+                }
+                let remaining = MAX_MENTION_RESCAN_NOTES - targets.len();
+                for path in fts_candidate_paths(&conn, &scope.vault_id, term, remaining) {
+                    targets.insert(path);
+                }
+            }
+            targets
+                .into_iter()
+                .filter_map(|path| {
+                    if let Some(changed_file) = changed_by_id.get(path.as_str()) {
+                        Some((*changed_file).clone())
+                    } else {
+                        scanned_file_stub(Path::new(&path))
+                    }
+                })
+                .collect()
         };
         let link_total = link_targets.len();
         emit_index_progress(&app_handle, &vault_path_text, "linking", 0, total, None);
@@ -969,12 +1108,6 @@ pub fn index_vault(
                 },
             )?;
         }
-        crate::knowledge::index_state_set(
-            &conn,
-            &scope.vault_id,
-            "dictionary_sig",
-            &dictionary_sig,
-        )?;
     }
 
     if let Some(job) = job {
@@ -1041,17 +1174,6 @@ pub fn spawn_background_index(app_handle: &tauri::AppHandle, vault_root: &Path) 
             set.remove(&key);
         }
     });
-}
-
-fn dictionary_signature(dictionary: &[(String, String)]) -> String {
-    let mut hasher = Sha256::new();
-    for (path, term) in dictionary {
-        hasher.update(path.as_bytes());
-        hasher.update([0x1f]);
-        hasher.update(term.as_bytes());
-        hasher.update([0x1e]);
-    }
-    format!("{:x}", hasher.finalize())
 }
 
 #[cfg(test)]
@@ -1176,22 +1298,6 @@ mod tests {
         let changed: Vec<_> = changed.into_iter().map(|f| f.name).collect();
         assert_eq!(changed, vec!["B.md", "C.md"]);
         assert_eq!(removed, vec!["/vault/Gone.md"]);
-    }
-
-    #[test]
-    fn dictionary_signature_is_deterministic_and_sensitive_to_changes() {
-        let a = vec![
-            ("/vault/A.md".to_string(), "Alpha".to_string()),
-            ("/vault/B.md".to_string(), "Beta".to_string()),
-        ];
-        let b = vec![
-            ("/vault/A.md".to_string(), "Alpha".to_string()),
-            ("/vault/B.md".to_string(), "Beta".to_string()),
-        ];
-        let mut c = b.clone();
-        c[1].1 = "Gamma".to_string();
-        assert_eq!(dictionary_signature(&a), dictionary_signature(&b));
-        assert_ne!(dictionary_signature(&a), dictionary_signature(&c));
     }
 
     #[test]
