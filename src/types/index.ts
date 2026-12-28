@@ -721,6 +721,10 @@ export interface IndexedVault {
   folders: string[];
   /** Canonical vault root after resolving mapped drives, symlinks and UNC paths. */
   vaultPath?: string;
+  /** True when the response is bounded and paged queries must drive the UI. */
+  truncated?: boolean;
+  totalNotes?: number;
+  indexing?: boolean;
 }
 
 export interface NoteListQuery {
@@ -907,6 +911,13 @@ export const tauriAPI = {
   },
   listTopics: async (query: { cursor?: string | null; limit?: number } = {}): Promise<TopicPage> => {
     return await invoke<TopicPage>('list_topics', { query });
+  },
+  // Resolve references (path, relative path, title, alias) to note metadata.
+  resolveNotes: async (refs: string[]): Promise<NoteFile[]> => {
+    return await invoke<NoteFile[]>('resolve_notes', { refs });
+  },
+  countNotes: async (folder?: string | null): Promise<number> => {
+    return await invoke<number>('count_notes', { folder: folder ?? null });
   },
   // Content-free knowledge graph (nodes + edges) straight from SQLite.
   getGraph: async (): Promise<GraphPayload> => {

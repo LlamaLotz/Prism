@@ -111,6 +111,10 @@ pub struct IndexedFile {
 /// the vault (POSIX-style relative paths, e.g. `Projects/Book`). Folders are
 /// included even when they contain no notes, so the sidebar can render the
 /// real folder structure — not just folders that happen to hold markdown.
+/// Above this note count the index command stops returning every note's
+/// metadata and the frontend switches to paged queries instead.
+pub const LARGE_VAULT_UI_THRESHOLD: usize = 5_000;
+
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct IndexedVault {
@@ -120,6 +124,16 @@ pub struct IndexedVault {
     /// spellings. Frontends persist this so every later command uses the same
     /// path identity as the index.
     pub vault_path: String,
+    /// True when the response is a bounded snapshot and the frontend must use
+    /// paged list/folder commands instead of an in-memory note list.
+    #[serde(default)]
+    pub truncated: bool,
+    /// Total notes in the vault at the time of the response.
+    #[serde(default)]
+    pub total_notes: usize,
+    /// True when a background index/reconcile job is still working.
+    #[serde(default)]
+    pub indexing: bool,
 }
 
 /// Emitted while a vault index is running so the UI can show real progress
@@ -657,13 +671,18 @@ pub fn index_vault(
     let scanned = scan_markdown_files(&vault_root);
     let folders = collect_folder_paths(&vault_root);
     let total = scanned.len();
+    let large_vault = total > LARGE_VAULT_UI_THRESHOLD;
     emit_index_progress(
         &app_handle,
         &vault_path_text,
         "indexing",
         0,
         total,
-        Some(folders.clone()),
+        if large_vault {
+            None
+        } else {
+            Some(folders.clone())
+        },
     );
 
     // Load the stored per-file stat pairs so unchanged notes can be skipped
@@ -756,7 +775,9 @@ pub fn index_vault(
                     content,
                     mtime_ns: file.mtime_ns,
                     size_bytes: file.size_bytes,
-                    meta: Some(file.indexed_file()),
+                    // Large vaults don't stream per-note metadata batches to the
+                    // webview; only progress events are emitted.
+                    meta: (!large_vault).then(|| file.indexed_file()),
                 })
             },
             |batch| {
@@ -961,13 +982,65 @@ pub fn index_vault(
         job.progress(1.0)?;
     }
     emit_index_progress(&app_handle, &vault_path_text, "complete", total, total, None);
+    if large_vault {
+        return Ok(IndexedVault {
+            files: Vec::new(),
+            folders: Vec::new(),
+            vault_path: vault_path_text,
+            truncated: true,
+            total_notes: total,
+            indexing: false,
+        });
+    }
     let mut files: Vec<IndexedFile> = scanned.iter().map(|f| f.indexed_file()).collect();
     files.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+    let total_notes = files.len();
     Ok(IndexedVault {
         files,
         folders,
         vault_path: vault_path_text,
+        truncated: false,
+        total_notes,
+        indexing: false,
     })
+}
+
+/// Starts a background reconciliation/index pass for a previously indexed
+/// large vault without blocking the IPC call. A per-vault in-flight guard
+/// prevents duplicate background jobs from stacking up.
+pub fn spawn_background_index(app_handle: &tauri::AppHandle, vault_root: &Path) {
+    static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let in_flight = IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
+    let key = vault_root.to_string_lossy().to_string();
+    {
+        let Ok(mut set) = in_flight.lock() else {
+            return;
+        };
+        if !set.insert(key.clone()) {
+            return;
+        }
+    }
+    let app = app_handle.clone();
+    let root = vault_root.to_path_buf();
+    std::thread::spawn(move || {
+        let result = crate::knowledge::jobs::run(
+            &app,
+            "INDEX",
+            10,
+            "index-vault-background",
+            serde_json::json!({"root": key}),
+            |job| {
+                job.check()?;
+                index_vault(&root, app.clone(), Some(job))
+            },
+        );
+        if let Err(error) = result {
+            log::warn!("Background vault index failed: {error}");
+        }
+        if let Ok(mut set) = in_flight.lock() {
+            set.remove(&key);
+        }
+    });
 }
 
 fn dictionary_signature(dictionary: &[(String, String)]) -> String {

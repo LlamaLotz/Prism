@@ -226,6 +226,14 @@ pub(crate) fn handle_change(app_handle: &AppHandle, path: &Path) {
         }
     }
 
+    if let Ok(scope) = crate::knowledge::current(app_handle) {
+        let _ = crate::knowledge::paging::refresh_folders_for_note(
+            &conn,
+            &scope,
+            Path::new(&path_str),
+        );
+    }
+
     let _ = app_handle.emit(
         "vault-changed",
         VaultChangePayload {
@@ -251,6 +259,13 @@ pub(crate) fn handle_remove(app_handle: &AppHandle, path: &Path) {
             "DELETE FROM links WHERE source = ?1 OR target = ?1",
             params![path_str],
         );
+        if let Ok(scope) = crate::knowledge::current(app_handle) {
+            let _ = crate::knowledge::paging::refresh_folders_for_note(
+                &conn,
+                &scope,
+                Path::new(&path_str),
+            );
+        }
     }
 
     let _ = app_handle.emit(

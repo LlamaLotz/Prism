@@ -284,6 +284,201 @@ pub fn list_folders(
     Ok(FolderPage { items })
 }
 
+fn normalize_relative_folder(folder: &str) -> String {
+    folder
+        .trim()
+        .replace('\\', "/")
+        .trim_matches('/')
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Ensures a relative folder and all ancestors exist in `knowledge_folders`
+/// and recomputes the direct note/child counts for the whole chain. Used by
+/// single-note saves/removes so paged folder counts stay fresh without a full
+/// index pass.
+pub fn refresh_folder_chain(
+    conn: &Connection,
+    scope: &Scope,
+    relative_folder: &str,
+) -> Result<(), String> {
+    let folder = normalize_relative_folder(relative_folder);
+    if folder.is_empty() {
+        return Ok(());
+    }
+    let parts: Vec<&str> = folder.split('/').collect();
+    let mut chain: Vec<String> = Vec::with_capacity(parts.len());
+    let mut acc = String::new();
+    for part in parts {
+        if !acc.is_empty() {
+            acc.push('/');
+        }
+        acc.push_str(part);
+        chain.push(acc.clone());
+    }
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    for path in &chain {
+        let (parent, name) = match path.rsplit_once('/') {
+            Some((parent, name)) => (parent, name),
+            None => ("", path.as_str()),
+        };
+        tx.execute(
+            "INSERT INTO knowledge_folders(vault_id, path, parent, name)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(vault_id, path) DO UPDATE SET parent=excluded.parent, name=excluded.name",
+            params![scope.vault_id, path, parent, name],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    let separator = std::path::MAIN_SEPARATOR.to_string();
+    for path in &chain {
+        let relative = path.replace('/', std::path::MAIN_SEPARATOR_STR);
+        let mut prefix = scope.root.join(relative).to_string_lossy().to_string();
+        if !prefix.ends_with(std::path::MAIN_SEPARATOR) {
+            prefix.push(std::path::MAIN_SEPARATOR);
+        }
+        let upper = increment_last_char(&prefix);
+        let prefix_chars = prefix.chars().count() as i64;
+        let direct_count: i64 = tx
+            .query_row(
+                "SELECT count(*) FROM knowledge_notes
+                 WHERE vault_id = ?1 AND deleted = 0
+                   AND path >= ?2 AND path < ?3
+                   AND instr(substr(path, ?4), ?5) = 0",
+                params![scope.vault_id, prefix, upper, prefix_chars + 1, separator],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let child_count: i64 = tx
+            .query_row(
+                "SELECT count(*) FROM knowledge_folders WHERE vault_id=?1 AND parent=?2",
+                params![scope.vault_id, path],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        tx.execute(
+            "UPDATE knowledge_folders SET note_count=?3, child_count=?4
+             WHERE vault_id=?1 AND path=?2",
+            params![scope.vault_id, path, direct_count, child_count],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())
+}
+
+/// Refreshes the folder chain containing one note path (no-op for vault-root
+/// notes).
+pub fn refresh_folders_for_note(
+    conn: &Connection,
+    scope: &Scope,
+    note_path: &Path,
+) -> Result<(), String> {
+    let Some(relative) = crate::path_util::relative_to(&scope.root, note_path) else {
+        return Ok(());
+    };
+    let Some(parent) = relative.parent() else {
+        return Ok(());
+    };
+    let parent_text = parent.to_string_lossy().replace('\\', "/");
+    if parent_text.is_empty() {
+        return Ok(());
+    }
+    refresh_folder_chain(conn, scope, &parent_text)
+}
+
+/// Moves materialized folder rows after a folder rename (old/new are
+/// vault-relative POSIX paths). Descendant folder rows are re-parented too.
+pub fn rename_folder_prefix(
+    conn: &Connection,
+    vault_id: &str,
+    old_prefix: &str,
+    new_prefix: &str,
+) -> Result<(), String> {
+    let old_prefix = normalize_relative_folder(old_prefix);
+    let new_prefix = normalize_relative_folder(new_prefix);
+    if old_prefix.is_empty() || old_prefix == new_prefix {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let paths: Vec<String> = {
+        let mut stmt = tx
+            .prepare("SELECT path FROM knowledge_folders WHERE vault_id=?1")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([vault_id], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            let path = row.map_err(|e| e.to_string())?;
+            if path == old_prefix || path.starts_with(&format!("{old_prefix}/")) {
+                out.push(path);
+            }
+        }
+        out
+    };
+    let old_parent = old_prefix
+        .rsplit_once('/')
+        .map(|(p, _)| p.to_string())
+        .unwrap_or_default();
+    for path in &paths {
+        let suffix = &path[old_prefix.len()..];
+        let new_path = format!("{new_prefix}{suffix}");
+        let (parent, name) = match new_path.rsplit_once('/') {
+            Some((p, n)) => (p.to_string(), n.to_string()),
+            None => (String::new(), new_path.clone()),
+        };
+        tx.execute(
+            "UPDATE knowledge_folders SET path=?3, parent=?4, name=?5
+             WHERE vault_id=?1 AND path=?2",
+            params![vault_id, path, new_path, parent, name],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    let _ = old_parent;
+    Ok(())
+}
+
+/// Removes materialized folder rows for a deleted folder subtree.
+pub fn remove_folder_prefix(
+    conn: &Connection,
+    vault_id: &str,
+    folder: &str,
+) -> Result<(), String> {
+    let folder = normalize_relative_folder(folder);
+    if folder.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let paths: Vec<String> = {
+        let mut stmt = tx
+            .prepare("SELECT path FROM knowledge_folders WHERE vault_id=?1")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([vault_id], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            let path = row.map_err(|e| e.to_string())?;
+            if path == folder || path.starts_with(&format!("{folder}/")) {
+                out.push(path);
+            }
+        }
+        out
+    };
+    for path in paths {
+        tx.execute(
+            "DELETE FROM knowledge_folders WHERE vault_id=?1 AND path=?2",
+            params![vault_id, path],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Rebuilds the materialized folder tree for one vault after an index scan.
 /// `folders` are sorted POSIX-style relative paths; `direct_counts` maps each
 /// folder path to its direct note count.
@@ -346,6 +541,166 @@ pub struct TopicListQuery {
 pub struct TopicPage {
     pub items: Vec<TopicSummary>,
     pub next_cursor: Option<String>,
+}
+
+fn lookup_note_row(
+    conn: &Connection,
+    vault_id: &str,
+    where_clause: &str,
+    params: &[Value],
+) -> Option<(String, String, i64, i64)> {
+    let sql = format!(
+        "SELECT path, title, mtime_ns, updated_at FROM knowledge_notes
+         WHERE vault_id = ? AND deleted = 0 AND {where_clause}
+         ORDER BY id LIMIT 1"
+    );
+    let mut values: Vec<Value> = vec![Value::Text(vault_id.to_string())];
+    values.extend_from_slice(params);
+    conn.query_row(
+        &sql,
+        rusqlite::params_from_iter(values.iter()),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )
+    .ok()
+}
+
+/// Resolves note references (absolute path, vault-relative path, title, or
+/// alias, with optional `.md` suffix) to their metadata rows. Used by the
+/// large-vault frontend instead of an in-memory all-notes array.
+pub fn resolve_notes(
+    conn: &Connection,
+    scope: &Scope,
+    refs: &[String],
+) -> Result<Vec<IndexedFile>, String> {
+    let mut out: Vec<IndexedFile> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for raw in refs {
+        let reference = raw.trim();
+        if reference.is_empty() {
+            continue;
+        }
+        let mut found: Option<(String, String, i64, i64)> = None;
+
+        // 1. Exact absolute path or vault-relative path (with or without .md).
+        let normalized_ref = reference.replace('\\', "/");
+        let root_text = scope.root.to_string_lossy().replace('\\', "/");
+        let relative_candidates: Vec<String> = {
+            let mut list = vec![normalized_ref.clone()];
+            if !normalized_ref.ends_with(".md") && !normalized_ref.ends_with(".markdown") {
+                list.push(format!("{normalized_ref}.md"));
+            }
+            list
+        };
+        for candidate in &relative_candidates {
+            // Absolute path match first.
+            let abs = if candidate.starts_with('/') && root_text.starts_with('/') {
+                Some(candidate.clone())
+            } else if candidate.starts_with(&root_text) {
+                Some(candidate.clone())
+            } else {
+                let rel = candidate.trim_start_matches('/').replace('/', std::path::MAIN_SEPARATOR_STR);
+                Some(scope.root.join(rel).to_string_lossy().to_string())
+            };
+            if let Some(abs) = abs {
+                if let Some(row) = lookup_note_row(
+                    conn,
+                    &scope.vault_id,
+                    "path = ?",
+                    &[Value::Text(abs)],
+                ) {
+                    found = Some(row);
+                    break;
+                }
+            }
+        }
+
+        // 2. Title match (case-insensitive; index-backed).
+        if found.is_none() {
+            let base_title = normalized_ref
+                .rsplit('/')
+                .next()
+                .unwrap_or(&normalized_ref)
+                .trim_end_matches(".md")
+                .trim_end_matches(".markdown")
+                .to_string();
+            for candidate in [reference.trim_end_matches(".md"), base_title.as_str()] {
+                if let Some(row) = lookup_note_row(
+                    conn,
+                    &scope.vault_id,
+                    "title = ? COLLATE NOCASE",
+                    &[Value::Text(candidate.to_string())],
+                ) {
+                    found = Some(row);
+                    break;
+                }
+            }
+        }
+
+        // 3. Alias match.
+        if found.is_none() && super::table_exists(conn, "aliases") {
+            let alias = normalized_ref
+                .trim_end_matches(".md")
+                .trim_end_matches(".markdown");
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT path FROM aliases a
+                 JOIN knowledge_notes n ON n.path = a.note_id
+                 WHERE n.vault_id = ?1 AND n.deleted = 0 AND a.alias = ?2 COLLATE NOCASE
+                 LIMIT 1",
+            ) {
+                if let Ok(path) = stmt.query_row(params![scope.vault_id, alias], |r| {
+                    r.get::<_, String>(0)
+                }) {
+                    found = lookup_note_row(
+                        conn,
+                        &scope.vault_id,
+                        "path = ?",
+                        &[Value::Text(path)],
+                    );
+                }
+            }
+        }
+
+        if let Some((path, title, mtime_ns, updated_at)) = found {
+            if seen.insert(path.clone()) {
+                out.push(row_to_indexed_file(scope, path, title, mtime_ns, updated_at));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn folder_range(scope: &Scope, folder: &str) -> Option<(String, String)> {
+    let folder = folder.trim().trim_matches(['/', '\\']);
+    if folder.is_empty() {
+        return None;
+    }
+    let relative = folder.replace('/', std::path::MAIN_SEPARATOR_STR);
+    let mut prefix = scope.root.join(relative).to_string_lossy().to_string();
+    if !prefix.ends_with(std::path::MAIN_SEPARATOR) {
+        prefix.push(std::path::MAIN_SEPARATOR);
+    }
+    let upper = increment_last_char(&prefix);
+    Some((prefix, upper))
+}
+
+/// Counts live notes in the vault, or in a folder subtree when one is given.
+pub fn count_notes(conn: &Connection, scope: &Scope, folder: Option<&str>) -> Result<i64, String> {
+    if let Some((prefix, upper)) = folder.and_then(|f| folder_range(scope, f)) {
+        conn.query_row(
+            "SELECT count(*) FROM knowledge_notes
+             WHERE vault_id=?1 AND deleted=0 AND path >= ?2 AND path < ?3",
+            params![scope.vault_id, prefix, upper],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())
+    } else {
+        conn.query_row(
+            "SELECT count(*) FROM knowledge_notes WHERE vault_id=?1 AND deleted=0",
+            params![scope.vault_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -605,5 +960,74 @@ mod tests {
         .unwrap();
         assert_eq!(page2.items, vec![TopicSummary { tag: "beta".into(), count: 1 }]);
         assert!(page2.next_cursor.is_none());
+    }
+
+    #[test]
+    fn resolve_notes_matches_path_relative_title_and_alias() {
+        let (conn, scope) = setup();
+        conn.execute_batch("CREATE TABLE aliases(alias TEXT NOT NULL, note_id TEXT NOT NULL);")
+            .unwrap();
+        insert_note(&conn, "n1", "/vault/Projects/Book/A.md", "Alpha", 10);
+        insert_note(&conn, "n2", "/vault/Notes/B.md", "Beta", 20);
+        conn.execute(
+            "INSERT INTO aliases(alias,note_id) VALUES ('The First','/vault/Projects/Book/A.md')",
+            [],
+        )
+        .unwrap();
+
+        let resolved = resolve_notes(
+            &conn,
+            &scope,
+            &[
+                "/vault/Projects/Book/A.md".into(),
+                "Projects/Book/A".into(),
+                "Beta".into(),
+                "The First".into(),
+                "Missing".into(),
+            ],
+        )
+        .unwrap();
+        let titles: Vec<_> = resolved.iter().map(|n| n.title.as_str()).collect();
+        assert_eq!(titles, vec!["Alpha", "Beta"]);
+        assert_eq!(
+            resolved[0].relative_path.replace('\\', "/"),
+            "Projects/Book/A.md"
+        );
+        assert_eq!(count_notes(&conn, &scope, None).unwrap(), 2);
+        assert_eq!(count_notes(&conn, &scope, Some("Projects")).unwrap(), 1);
+        assert_eq!(count_notes(&conn, &scope, Some("Projects/Book")).unwrap(), 1);
+        assert_eq!(count_notes(&conn, &scope, Some("Notes")).unwrap(), 1);
+        assert_eq!(count_notes(&conn, &scope, Some("Missing")).unwrap(), 0);
+    }
+
+    #[test]
+    fn refresh_folder_chain_updates_direct_counts_and_ancestors() {
+        let (conn, scope) = setup();
+        conn.execute_batch(
+            "INSERT INTO knowledge_folders(vault_id,path,parent,name) VALUES ('v','Projects','','Projects');",
+        )
+        .unwrap();
+        insert_note(&conn, "n1", "/vault/Projects/Book/A.md", "A", 1);
+        insert_note(&conn, "n2", "/vault/Projects/Book/B.md", "B", 2);
+        insert_note(&conn, "n3", "/vault/Projects/C.md", "C", 3);
+        refresh_folders_for_note(&conn, &scope, Path::new("/vault/Projects/Book/A.md")).unwrap();
+        refresh_folders_for_note(&conn, &scope, Path::new("/vault/Projects/C.md")).unwrap();
+
+        let root = list_folders(&conn, &scope, &FolderListQuery { parent: None }).unwrap();
+        assert_eq!(root.items.len(), 1);
+        assert_eq!(root.items[0].path, "Projects");
+        assert_eq!(root.items[0].note_count, 1);
+        assert_eq!(root.items[0].child_count, 1);
+        let nested = list_folders(
+            &conn,
+            &scope,
+            &FolderListQuery {
+                parent: Some("Projects".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(nested.items.len(), 1);
+        assert_eq!(nested.items[0].path, "Projects/Book");
+        assert_eq!(nested.items[0].note_count, 2);
     }
 }

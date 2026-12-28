@@ -374,6 +374,7 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             FOREIGN KEY(note_id) REFERENCES notes(id) ON DELETE CASCADE
         );
         CREATE INDEX IF NOT EXISTS idx_aliases_note ON aliases(note_id);
+        CREATE INDEX IF NOT EXISTS idx_aliases_alias ON aliases(alias COLLATE NOCASE);
 
         CREATE TABLE IF NOT EXISTS backlinks (
             id INTEGER PRIMARY KEY AUTOINCREMENT,

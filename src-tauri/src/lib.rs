@@ -692,6 +692,36 @@ async fn list_topics(
     .map_err(|e| e.to_string())?
 }
 
+/// Resolves note references (path, relative path, title, alias) to metadata.
+#[tauri::command]
+async fn resolve_notes(
+    app_handle: tauri::AppHandle,
+    refs: Vec<String>,
+) -> Result<Vec<engine::indexer::IndexedFile>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let scope = knowledge::current(&app_handle)?;
+        let conn = db::init_db(&app_handle)?;
+        knowledge::paging::resolve_notes(&conn, &scope, &refs)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Counts notes in the vault or in one folder subtree.
+#[tauri::command]
+async fn count_notes(
+    app_handle: tauri::AppHandle,
+    folder: Option<String>,
+) -> Result<i64, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let scope = knowledge::current(&app_handle)?;
+        let conn = db::init_db(&app_handle)?;
+        knowledge::paging::count_notes(&conn, &scope, folder.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 async fn get_incoming_backlinks(
     app_handle: tauri::AppHandle,
@@ -962,8 +992,27 @@ async fn index_vault(
 ) -> Result<engine::indexer::IndexedVault, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let resolved = path_util::resolve_vault_root(Path::new(&vault_path))?;
-        knowledge::activate(&app_handle, &resolved)?;
+        let scope = knowledge::activate(&app_handle, &resolved)?;
         let resolved_text = resolved.to_string_lossy().to_string();
+        // Previously indexed large vaults return immediately: the persisted
+        // index already serves paged queries, and reconciliation runs in the
+        // background instead of blocking startup.
+        let persisted: i64 = db::init_db(&app_handle)?.query_row(
+            "SELECT count(*) FROM knowledge_notes WHERE vault_id=?1 AND deleted=0",
+            [&scope.vault_id],
+            |r| r.get(0),
+        ).unwrap_or(0);
+        if persisted as usize > engine::indexer::LARGE_VAULT_UI_THRESHOLD {
+            engine::indexer::spawn_background_index(&app_handle, &resolved);
+            return Ok(engine::indexer::IndexedVault {
+                files: Vec::new(),
+                folders: Vec::new(),
+                vault_path: resolved_text,
+                truncated: true,
+                total_notes: persisted as usize,
+                indexing: true,
+            });
+        }
         knowledge::jobs::run(
             &app_handle,
             "INDEX",
@@ -1137,6 +1186,7 @@ fn validate_vault_relative_path(relative_path: &str, is_file: bool) -> Result<Pa
 
 #[tauri::command]
 fn create_file(
+    app_handle: tauri::AppHandle,
     vault_path: String,
     relative_path: String,
     content: Option<String>,
@@ -1153,25 +1203,40 @@ fn create_file(
     }
 
     let file_content = content.unwrap_or_default();
-    // Mask the create event: the frontend re-indexes immediately after, so a
-    // watcher re-scan would be duplicate work.
+    // Mask the create event: we index the file directly (and emit the targeted
+    // vault-changed update the frontend already handles).
     suppress_self_write(&file_path, SELF_WRITE_MASK_MS);
     fs::write(&file_path, file_content).map_err(|e| e.to_string())?;
+    watcher::handle_change(&app_handle, &file_path);
     Ok(path_util::path_id(&file_path))
 }
 
 #[tauri::command]
-fn create_folder(vault_path: String, relative_path: String) -> Result<String, String> {
+fn create_folder(
+    app_handle: tauri::AppHandle,
+    vault_path: String,
+    relative_path: String,
+) -> Result<String, String> {
     let _mutation = knowledge::operations::lock()?;
     let root = path_util::resolve_vault_root(Path::new(&vault_path))?;
     let validated_relative_path = validate_vault_relative_path(&relative_path, false)?;
     let dir = root.join(validated_relative_path);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    if let Ok(scope) = knowledge::current(&app_handle) {
+        if let Ok(conn) = db::init_db(&app_handle) {
+            let _ = knowledge::paging::refresh_folder_chain(
+                &conn,
+                &scope,
+                &relative_path.replace('\\', "/"),
+            );
+        }
+    }
     Ok(path_util::path_id(&dir))
 }
 
 #[tauri::command]
 fn delete_folder(
+    app_handle: tauri::AppHandle,
     vault_path: String,
     relative_path: String,
     only_if_empty: Option<bool>,
@@ -1224,6 +1289,50 @@ fn delete_folder(
     }
 
     fs::remove_dir_all(&dir).map_err(|e| format!("Failed to delete folder: {e}"))?;
+    // Clean the index immediately (the folder delete is not a per-file watcher
+    // flow), so paged sidebars/views don't show ghosts for deleted notes.
+    if let Ok(scope) = knowledge::current(&app_handle) {
+        if let Ok(conn) = db::init_db(&app_handle) {
+            let prefix = format!("{}{}", path_util::path_id(&dir), std::path::MAIN_SEPARATOR);
+            let upper = {
+                let mut chars: Vec<char> = prefix.chars().collect();
+                if let Some(last) = chars.pop() {
+                    chars.push(char::from_u32(last as u32 + 1).unwrap_or('\u{10FFFF}'));
+                }
+                chars.into_iter().collect::<String>()
+            };
+            let deleted_paths: Vec<String> = conn
+                .prepare("SELECT path FROM knowledge_notes WHERE vault_id=?1 AND deleted=0 AND path >= ?2 AND path < ?3")
+                .and_then(|mut stmt| {
+                    stmt.query_map(params![scope.vault_id, prefix, upper], |r| r.get::<_, String>(0))
+                        .map(|rows| rows.filter_map(Result::ok).collect())
+                })
+                .unwrap_or_default();
+            for note_path in &deleted_paths {
+                let _ = knowledge::remove(&conn, note_path);
+                let _ = conn.execute("DELETE FROM notes WHERE id=?1", params![note_path]);
+                let _ = conn.execute(
+                    "DELETE FROM backlinks WHERE source_path=?1 OR target_path=?1",
+                    params![note_path],
+                );
+                let _ = conn.execute(
+                    "DELETE FROM links WHERE source=?1 OR target=?1",
+                    params![note_path],
+                );
+                let _ = conn.execute(
+                    "DELETE FROM denied_links WHERE note_path=?1",
+                    params![note_path],
+                );
+                let _ = db::clear_block_embeddings(&conn, note_path);
+                let _ = conn.execute("DELETE FROM embeddings WHERE note_id=?1", params![note_path]);
+            }
+            let rel_posix = relative_path.replace('\\', "/").trim_matches('/').to_string();
+            let _ = knowledge::paging::remove_folder_prefix(&conn, &scope.vault_id, &rel_posix);
+            if let Some((parent, _)) = rel_posix.rsplit_once('/') {
+                let _ = knowledge::paging::refresh_folder_chain(&conn, &scope, parent);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1292,6 +1401,18 @@ fn rename_folder(
     let new_prefix = new_dir.to_string_lossy().to_string();
     if let Ok(conn) = db::init_db(&app_handle) {
         let _ = db::rename_folder_paths(&conn, &old_prefix, &new_prefix);
+        if let Ok(scope) = knowledge::current(&app_handle) {
+            let old_rel = old_relative_path.replace('\\', "/").trim_matches('/').to_string();
+            let new_rel = new_relative_path.replace('\\', "/").trim_matches('/').to_string();
+            let _ = knowledge::paging::rename_folder_prefix(&conn, &scope.vault_id, &old_rel, &new_rel);
+            let _ = knowledge::paging::refresh_folder_chain(&conn, &scope, &new_rel);
+            if let Some((old_parent, _)) = old_rel.rsplit_once('/') {
+                let _ = knowledge::paging::refresh_folder_chain(&conn, &scope, old_parent);
+            }
+            if let Some((new_parent, _)) = new_rel.rsplit_once('/') {
+                let _ = knowledge::paging::refresh_folder_chain(&conn, &scope, new_parent);
+            }
+        }
     }
     Ok(())
 }
@@ -1331,6 +1452,9 @@ fn delete_file(app_handle: tauri::AppHandle, file_path: String) -> Result<(), St
             "DELETE FROM embeddings WHERE note_id = ?1",
             params![file_id],
         );
+        if let Ok(scope) = knowledge::current(&app_handle) {
+            let _ = knowledge::paging::refresh_folders_for_note(&conn, &scope, Path::new(&file_id));
+        }
     }
     Ok(())
 }
@@ -1363,12 +1487,51 @@ fn rename_file(
     let conn = db::init_db(&app_handle)?;
     knowledge::move_path(&conn, &old_path, &new_path)?;
     knowledge::publish_path_change(&app_handle, &conn, &new_path)?;
+    let old_id = path_util::path_id(old);
+    let new_id = path_util::path_id(new);
     if path_util::is_markdown_path(new) {
-        knowledge::sync_file(
-            &app_handle,
-            new,
-            &fs::read_to_string(new).map_err(|e| e.to_string())?,
-        )?;
+        let content = fs::read_to_string(new).map_err(|e| e.to_string())?;
+        knowledge::sync_file(&app_handle, new, &content)?;
+        // Keep the legacy index tables in sync without a full vault re-index.
+        let title = new
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let aliases = watcher::extract_aliases(&content);
+        let _ = db::upsert_note(&conn, &new_id, &title, &new_id, &aliases);
+        if old_id != new_id {
+            let _ = conn.execute("DELETE FROM notes WHERE id = ?1", params![old_id]);
+        }
+        let _ = db::sync_note_tags(&conn, &new_id, &content);
+        let _ = db::update_links_flat(
+            &conn,
+            &new_id,
+            &db::extract_applied_links(&content),
+        );
+        let _ = conn.execute(
+            "UPDATE backlinks SET target_path=?1 WHERE target_path=?2",
+            params![new_id, old_id],
+        );
+        let _ = conn.execute(
+            "UPDATE backlinks SET source_path=?1 WHERE source_path=?2",
+            params![new_id, old_id],
+        );
+        let _ = conn.execute(
+            "UPDATE links SET source=?1 WHERE source=?2",
+            params![new_id, old_id],
+        );
+        let _ = conn.execute(
+            "UPDATE embeddings SET note_id=?1 WHERE note_id=?2",
+            params![new_id, old_id],
+        );
+        let _ = conn.execute(
+            "UPDATE block_embeddings SET note_id=?1 WHERE note_id=?2",
+            params![new_id, old_id],
+        );
+    }
+    if let Ok(scope) = knowledge::current(&app_handle) {
+        let _ = knowledge::paging::refresh_folders_for_note(&conn, &scope, Path::new(&old_id));
+        let _ = knowledge::paging::refresh_folders_for_note(&conn, &scope, Path::new(&new_id));
     }
     Ok(())
 }
@@ -3301,6 +3464,8 @@ pub fn run() {
             list_notes,
             list_folders,
             list_topics,
+            resolve_notes,
+            count_notes,
             get_incoming_backlinks,
             start_watching_vault,
             stop_watching_vault,
