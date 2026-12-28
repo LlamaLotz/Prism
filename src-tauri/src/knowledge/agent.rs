@@ -374,36 +374,9 @@ fn resolve_block(
 }
 
 fn ensure_inside_vault(scope: &super::Scope, path: &Path) -> Result<PathBuf, String> {
-    // Canonicalize parent for existence check, but allow non-existent leaf (create_note)
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        scope.root.join(path)
-    };
-    // Reject traversal components
-    if abs
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return Err("Path contains '..'".into());
-    }
-    // Find nearest existing ancestor
-    let mut ancestor = abs.as_path();
-    while !ancestor.exists() {
-        ancestor = ancestor.parent().ok_or("Path has no existing parent")?;
-    }
-    let canon = std::fs::canonicalize(ancestor).map_err(|e| e.to_string())?;
-    if crate::path_util::relative_to(&scope.root, &canon).is_none() {
-        return Err("Path is outside the active vault".into());
-    }
-    // Also ensure the full abs (even if not yet existent) would be inside root
-    // by checking that the ancestor's canonical + remaining suffix stays inside root
-    let suffix = abs.strip_prefix(ancestor).unwrap_or(Path::new(""));
-    let would_be = canon.join(suffix);
-    if crate::path_util::relative_to(&scope.root, &would_be).is_none() {
-        return Err("Path is outside the active vault".into());
-    }
-    Ok(abs)
+    let (absolute, _) = crate::path_util::resolve_in_vault(&scope.root, path)
+        .map_err(|_| "Path is outside the active vault".to_string())?;
+    Ok(absolute)
 }
 
 fn vault_relative(scope: &super::Scope, abs: &str) -> String {

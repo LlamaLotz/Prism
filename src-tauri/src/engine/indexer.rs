@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
+use serde::Serialize;
+use tauri::Emitter;
 use walkdir::WalkDir;
 
 use crate::db;
@@ -113,6 +115,59 @@ pub struct IndexedFile {
 pub struct IndexedVault {
     pub files: Vec<IndexedFile>,
     pub folders: Vec<String>,
+    /// Canonical vault root after resolving mapped drives, symlinks and UNC
+    /// spellings. Frontends persist this so every later command uses the same
+    /// path identity as the index.
+    pub vault_path: String,
+}
+
+/// Emitted while a vault index is running so the UI can show real progress
+/// instead of an empty "No notes found" state.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexProgressEvent {
+    pub vault_path: String,
+    /// `scanning`, `indexing`, `cleaning`, `linking`, or `complete`.
+    pub phase: String,
+    pub processed: usize,
+    pub total: usize,
+    /// Full folder list, included on the first indexing event so the tree can
+    /// render before the first note batch arrives.
+    pub folders: Option<Vec<String>>,
+}
+
+/// Emitted incrementally while notes are indexed. The frontend merges these
+/// metadata rows into the sidebar so large vaults become usable immediately.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexBatchEvent {
+    pub vault_path: String,
+    pub files: Vec<IndexedFile>,
+    pub processed: usize,
+    pub total: usize,
+}
+
+const STREAM_BATCH_NOTES: usize = 500;
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
+
+fn emit_index_progress(
+    app: &tauri::AppHandle,
+    vault_path: &str,
+    phase: &str,
+    processed: usize,
+    total: usize,
+    folders: Option<Vec<String>>,
+) {
+    let _ = app.emit(
+        "vault-index-progress",
+        IndexProgressEvent {
+            vault_path: vault_path.to_string(),
+            phase: phase.to_string(),
+            processed,
+            total,
+            folders,
+        },
+    );
 }
 
 /// True for paths the vault scan must skip: dot-prefixed segments (hidden
@@ -406,20 +461,42 @@ pub fn index_vault(
     app_handle: tauri::AppHandle,
     job: Option<&crate::knowledge::jobs::JobContext>,
 ) -> Result<IndexedVault, String> {
-    let scope = crate::knowledge::activate(&app_handle, vault_path)?;
-    let vault_root = vault_path.to_path_buf();
+    let resolved_root = crate::path_util::resolve_vault_root(vault_path)?;
+    let scope = crate::knowledge::activate(&app_handle, &resolved_root)?;
+    let vault_root = scope.root.clone();
     let vault_root_id = crate::path_util::path_id(&vault_root);
 
     // Repair rows written by older builds before the scan: a note saved through
     // `canonicalize` on Windows could exist as `\\?\C:\...`, a mixed-separator
     // variant, and the native path. Those are three SQLite rows (the unique
     // constraint compares exact strings) and therefore three graph nodes.
-    // Phase 1 recreates one canonical row for every file on disk.
+    // Phase 1 recreates one canonical row for every file on disk. Rows written
+    // under an alias root (mapped drive / symlink) are rekeyed first so their
+    // ids, history and embeddings survive the transition.
     let conn = db::init_db(&app_handle)?;
+    crate::knowledge::reconcile_vault_aliases(&conn, &scope.vault_id, &scope.root)?;
     crate::knowledge::reconcile_paths(&conn, &scope.vault_id)?;
 
+    let vault_path_text = vault_root.to_string_lossy().into_owned();
+    emit_index_progress(
+        &app_handle,
+        &vault_path_text,
+        "scanning",
+        0,
+        0,
+        None,
+    );
     let paths = collect_markdown_paths(&vault_root);
     let folders = collect_folder_paths(&vault_root);
+    let total = paths.len();
+    emit_index_progress(
+        &app_handle,
+        &vault_path_text,
+        "indexing",
+        0,
+        total,
+        Some(folders.clone()),
+    );
 
     // ---- Phase 1: upsert notes + aliases (2 disk readers, 1 batch writer) ----
     let mut results: Vec<IndexedFile> = Vec::new();
@@ -430,6 +507,12 @@ pub fn index_vault(
         let job_write = job.cloned();
         let scope_write = scope.clone();
         let vault_root_read = vault_root.clone();
+        let app_events = app_handle.clone();
+        let vault_events = vault_path_text.clone();
+        let mut processed_notes = 0usize;
+        let mut pending_files: Vec<IndexedFile> = Vec::new();
+        let mut last_progress = Instant::now();
+        let mut last_batch_emit = Instant::now();
         run_reader_writer_pool(
             &paths,
             move |path: &Path| {
@@ -459,6 +542,8 @@ pub fn index_vault(
                 if let Some(job) = job_write.as_ref() {
                     job.check()?;
                 }
+                let batch_len = batch.len();
+                let before = results.len();
                 write_index_batch(
                     &conn,
                     &scope_write,
@@ -466,18 +551,77 @@ pub fn index_vault(
                     &mut results,
                     &mut existing,
                     &mut errors,
-                )
+                )?;
+                processed_notes += batch_len;
+                pending_files.extend(results[before..].iter().cloned());
+                let now = Instant::now();
+                if pending_files.len() >= STREAM_BATCH_NOTES
+                    || now.duration_since(last_batch_emit) >= PROGRESS_INTERVAL
+                {
+                    let _ = app_events.emit(
+                        "vault-index-batch",
+                        IndexBatchEvent {
+                            vault_path: vault_events.clone(),
+                            files: std::mem::take(&mut pending_files),
+                            processed: processed_notes.min(total),
+                            total,
+                        },
+                    );
+                    last_batch_emit = now;
+                }
+                if now.duration_since(last_progress) >= PROGRESS_INTERVAL {
+                    let processed = processed_notes.min(total);
+                    let fraction = if total == 0 {
+                        0.0
+                    } else {
+                        0.5 * (processed as f64 / total as f64)
+                    };
+                    if let Some(job) = job_write.as_ref() {
+                        let _ = job.progress(fraction);
+                    }
+                    emit_index_progress(
+                        &app_events,
+                        &vault_events,
+                        "indexing",
+                        processed,
+                        total,
+                        None,
+                    );
+                    last_progress = now;
+                }
+                Ok(())
             },
         )?;
+        if !pending_files.is_empty() {
+            let _ = app_events.emit(
+                "vault-index-batch",
+                IndexBatchEvent {
+                    vault_path: vault_events.clone(),
+                    files: pending_files,
+                    processed: processed_notes.min(total),
+                    total,
+                },
+            );
+        }
+        emit_index_progress(
+            &app_events,
+            &vault_events,
+            "indexing",
+            processed_notes.min(total),
+            total,
+            None,
+        );
     }
 
     if let Some(error) = errors.first() {
         return Err(error.clone());
     }
+    let _ = conn.execute("DELETE FROM tags WHERE note_id NOT IN (SELECT id FROM notes)", []);
     if let Some(job) = job {
         job.check()?;
         job.progress(0.5)?;
     }
+    emit_index_progress(&app_handle, &vault_path_text, "cleaning", total, total, None);
     // ---- Phase 2: purge index rows for notes missing from disk ----
     {
         let mut set = existing.clone();
@@ -505,11 +649,16 @@ pub fn index_vault(
 
     // ---- Phase 3: rebuild the link graph (2 disk readers, 1 batch writer) ----
     {
+        emit_index_progress(&app_handle, &vault_path_text, "linking", 0, total, None);
         let dictionary = crate::knowledge::dictionary(&conn, &scope.vault_id).unwrap_or_default();
         let linker = Arc::new(NoteLinker::new(dictionary));
         let linker_read = linker.clone();
         let job_read = job.cloned();
         let job_write = job.cloned();
+        let app_events = app_handle.clone();
+        let vault_events = vault_path_text.clone();
+        let mut processed_links = 0usize;
+        let mut last_progress = Instant::now();
         run_reader_writer_pool(
             &paths,
             move |path: &Path| {
@@ -533,7 +682,31 @@ pub fn index_vault(
                 if let Some(job) = job_write.as_ref() {
                     job.check()?;
                 }
-                write_link_batch(&conn, batch)
+                let batch_len = batch.len();
+                write_link_batch(&conn, batch)?;
+                processed_links += batch_len;
+                let now = Instant::now();
+                if now.duration_since(last_progress) >= PROGRESS_INTERVAL {
+                    let processed = processed_links.min(total);
+                    let fraction = if total == 0 {
+                        0.5
+                    } else {
+                        0.5 + 0.45 * (processed as f64 / total as f64)
+                    };
+                    if let Some(job) = job_write.as_ref() {
+                        let _ = job.progress(fraction);
+                    }
+                    emit_index_progress(
+                        &app_events,
+                        &vault_events,
+                        "linking",
+                        processed,
+                        total,
+                        None,
+                    );
+                    last_progress = now;
+                }
+                Ok(())
             },
         )?;
     }
@@ -542,10 +715,12 @@ pub fn index_vault(
         job.check()?;
         job.progress(1.0)?;
     }
+    emit_index_progress(&app_handle, &vault_path_text, "complete", total, total, None);
     results.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
     Ok(IndexedVault {
         files: results,
         folders,
+        vault_path: vault_root.to_string_lossy().into_owned(),
     })
 }
 

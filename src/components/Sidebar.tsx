@@ -69,6 +69,14 @@ interface SidebarProps {
   /** Move a folder into a target folder; empty target means the vault root. */
   onMoveFolderToFolder: (folderPath: string, targetFolder: string) => void;
   vaultPath: string;
+  /** Streaming index state; replaces the empty-vault message while indexing. */
+  indexing?: {
+    active: boolean;
+    phase: string;
+    processed: number;
+    total: number;
+    error: string | null;
+  } | null;
   onSelectVault: () => void;
   onRefresh: () => void;
   onRunIngest: () => void;
@@ -250,6 +258,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onMoveNoteToFolder,
   onMoveFolderToFolder,
   vaultPath,
+  indexing = null,
   onSelectVault,
   onRefresh,
   onRunIngest,
@@ -1298,6 +1307,44 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
       )}
 
+      {/* Streaming vault index progress / failure status */}
+      {indexing && (indexing.active || indexing.error) && (
+        <div
+          className="sidebar-index-status"
+          data-sidebar-index-status=""
+          data-sidebar-index-phase={indexing.phase}
+          role="status"
+          aria-live="polite"
+        >
+          <div className="sidebar-index-status__row">
+            {indexing.error ? (
+              <>
+                <span className="sidebar-index-status__error">Index failed: {indexing.error}</span>
+                <button type="button" className="sidebar-index-status__retry" onClick={onRefresh}>Retry</button>
+              </>
+            ) : (
+              <>
+                <PrismSpinner size="sm" />
+                <span className="sidebar-index-status__text">
+                  {indexing.phase === 'scanning'
+                    ? 'Scanning vault…'
+                    : indexing.phase === 'cleaning'
+                      ? 'Finalizing index…'
+                      : indexing.phase === 'linking'
+                        ? `Linking notes… ${indexing.processed.toLocaleString()} / ${indexing.total.toLocaleString()}`
+                        : `Indexing notes… ${indexing.processed.toLocaleString()}${indexing.total ? ` / ${indexing.total.toLocaleString()}` : ''}`}
+                </span>
+              </>
+            )}
+          </div>
+          {indexing.active && indexing.phase === 'indexing' && indexing.total > 0 && (
+            <div className="sidebar-index-status__bar" aria-hidden="true">
+              <span style={{ width: `${Math.min(100, Math.round((indexing.processed / indexing.total) * 100))}%` }} />
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Notebook Sources: active notebook summary beside the tree */}
       {sourceChooserMode && (
         <section
@@ -1319,10 +1366,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
       <div className="sidebar-tree flex-1 min-h-0 overflow-y-auto overflow-x-hidden p-2 space-y-1">
         {notes.length === 0 && folders.length === 0 ? (
           <div className="text-center text-xs text-[var(--nb-secondary)] py-8">
-            {vaultPath 
-              ? search 
-                ? 'No notes match your search.' 
-                : 'No notes found. Create a new one!'
+            {vaultPath
+              ? indexing?.active
+                ? 'Notes will appear here as indexing progresses.'
+                : indexing?.error
+                  ? 'The vault index failed. Use Retry above.'
+                  : search
+                    ? 'No notes match your search.'
+                    : 'No notes found. Create a new one!'
               : 'Connect folder to load notes.'}
           </div>
         ) : showTree ? (

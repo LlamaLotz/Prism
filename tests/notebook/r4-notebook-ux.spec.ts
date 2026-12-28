@@ -585,7 +585,8 @@ test.describe('Wave 2 notebook UX', () => {
     await expect(video).toBeVisible();
     await expect(video.getByRole('button')).toHaveText(['Video & audio', 'Audio only']);
     await expect(dialog.getByText(/YouTube videos extract captions, audio and on-screen visuals\./)).toBeVisible();
-    await expect(dialog.getByText(/YouTube videos are analysed visually: Video & audio extracts frames plus audio, Audio only keeps speech\/transcript\./)).toBeVisible();
+    await expect(dialog.locator('.ingest-youtube-hint')).toContainText(/Video & audio analyzes frames alongside speech/);
+    await expect(dialog.locator('.ingest-youtube-hint')).toContainText(/Audio only keeps transcript\/speech only\./);
     // Multiple URL mode keeps the same YouTube video/audio controls.
     await dialog.getByRole('group', { name: 'Web input mode' }).getByRole('button', { name: 'Multiple', exact: true }).click();
     await dialog.getByLabel('URLs', { exact: true }).fill('https://www.youtube.com/watch?v=abc123\nhttps://www.youtube.com/watch?v=def456');

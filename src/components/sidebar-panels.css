@@ -339,6 +339,63 @@ html .sidebar-tree .source-choice:focus-visible {
   color: var(--nb-text);
 }
 
+/* --- Vault indexing progress --------------------------------------------- */
+html .sidebar-index-status {
+  display: grid;
+  gap: 6px;
+  flex: none;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--nb-border);
+  background: var(--nb-card);
+  font-size: 11px;
+  color: var(--nb-secondary);
+}
+.sidebar-index-status__row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.sidebar-index-status__text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--nb-text);
+}
+.sidebar-index-status__error {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: #f87171;
+}
+html .sidebar .sidebar-index-status__retry {
+  flex: none;
+  padding: 2px 9px;
+  border: 1px solid var(--nb-border);
+  border-radius: 999px;
+  background: var(--nb-panel);
+  color: var(--nb-text);
+  font: inherit;
+  cursor: pointer;
+}
+.sidebar-index-status__retry:focus-visible {
+  outline: 2px solid var(--nb-focus, var(--color-brand-400));
+  outline-offset: 2px;
+}
+.sidebar-index-status__bar {
+  height: 3px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--nb-border);
+}
+.sidebar-index-status__bar > span {
+  display: block;
+  height: 100%;
+  background: var(--nb-focus);
+  transition: width 200ms linear;
+}
+
 /* --- Notebook Sources in Vault Sidebar ----------------------------------- */
 html .sidebar-notebook-sources {
   display: grid;

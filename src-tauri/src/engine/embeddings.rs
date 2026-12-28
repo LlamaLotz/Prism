@@ -730,7 +730,11 @@ impl EmbeddingEngine {
                     vector.len() == gemma::DIMENSIONS
                         && known_model(conn, note_id, "note", &model_signature)
                         && (config.vault_path.is_empty()
-                            || Path::new(note_id).starts_with(&config.vault_path))
+                            || crate::path_util::relative_to(
+                                Path::new(&config.vault_path),
+                                Path::new(note_id),
+                            )
+                            .is_some())
                 }
             })
             .collect();
@@ -744,7 +748,11 @@ impl EmbeddingEngine {
                     && !is_empty_note(conn, note_id)
                     && known_model(conn, note_id, "block", &model_signature)
                     && (config.vault_path.is_empty()
-                        || Path::new(note_id).starts_with(&config.vault_path))
+                        || crate::path_util::relative_to(
+                            Path::new(&config.vault_path),
+                            Path::new(note_id),
+                        )
+                        .is_some())
             })
             .map(|(note_id, block_id, _text, vector)| BlockPoint {
                 note_id,

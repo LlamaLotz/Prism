@@ -470,8 +470,8 @@ async fn schedule_embedding(
             serde_json::json!({"path": note_id, "blocks": blocks}),
             |job| {
                 job.check()?;
-                let path = fs::canonicalize(&note_id).map_err(|e| e.to_string())?;
-                if !path.starts_with(&job.scope.root) {
+                let path = path_util::canonical_path(Path::new(&note_id))?;
+                if path_util::relative_to(&job.scope.root, &path).is_none() {
                     return Err("Note is outside the active vault".into());
                 }
                 if fs::read_to_string(&path).map_err(|e| e.to_string())? != content {
@@ -642,9 +642,11 @@ fn start_watching_vault(
     app_handle: tauri::AppHandle,
     vault_path: String,
 ) -> Result<(), String> {
+    let resolved = path_util::resolve_vault_root(Path::new(&vault_path))?;
+    let vault_path = resolved.to_string_lossy().to_string();
     {
         let guard = state.watcher_path.lock().unwrap();
-        if guard.as_deref() == Some(&vault_path) {
+        if guard.as_deref() == Some(vault_path.as_str()) {
             return Ok(());
         }
     }
@@ -867,7 +869,14 @@ fn select_folder() -> Option<String> {
     rfd::FileDialog::new()
         .set_title("Select Note Vault Folder")
         .pick_folder()
-        .map(|p| p.to_string_lossy().to_string())
+        .map(|p| {
+            // Persist the resolved path (mapped drive -> UNC, symlink -> real
+            // folder) so the vault keeps one stable identity across launches.
+            path_util::resolve_vault_root(&p)
+                .unwrap_or(p)
+                .to_string_lossy()
+                .to_string()
+        })
 }
 
 /// Streams the vault through a bounded worker pool and returns lightweight
@@ -883,17 +892,19 @@ async fn index_vault(
     vault_path: String,
 ) -> Result<engine::indexer::IndexedVault, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        knowledge::activate(&app_handle, Path::new(&vault_path))?;
+        let resolved = path_util::resolve_vault_root(Path::new(&vault_path))?;
+        knowledge::activate(&app_handle, &resolved)?;
+        let resolved_text = resolved.to_string_lossy().to_string();
         knowledge::jobs::run(
             &app_handle,
             "INDEX",
             80,
             "index-vault",
-            serde_json::json!({"root":vault_path}),
+            serde_json::json!({"root":resolved_text}),
             |job| {
                 job.check()?;
                 let result = engine::indexer::index_vault(
-                    Path::new(&vault_path),
+                    &resolved,
                     app_handle.clone(),
                     Some(job),
                 )?;
@@ -1062,7 +1073,7 @@ fn create_file(
     content: Option<String>,
 ) -> Result<String, String> {
     let _mutation = knowledge::operations::lock()?;
-    let root = Path::new(&vault_path);
+    let root = path_util::resolve_vault_root(Path::new(&vault_path))?;
     let validated_relative_path = path_util::normalize_note_path(&relative_path, false)?;
     let file_path = root.join(validated_relative_path);
 
@@ -1083,8 +1094,9 @@ fn create_file(
 #[tauri::command]
 fn create_folder(vault_path: String, relative_path: String) -> Result<String, String> {
     let _mutation = knowledge::operations::lock()?;
+    let root = path_util::resolve_vault_root(Path::new(&vault_path))?;
     let validated_relative_path = validate_vault_relative_path(&relative_path, false)?;
-    let dir = Path::new(&vault_path).join(validated_relative_path);
+    let dir = root.join(validated_relative_path);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(path_util::path_id(&dir))
 }
@@ -1096,7 +1108,7 @@ fn delete_folder(
     only_if_empty: Option<bool>,
 ) -> Result<(), String> {
     let _mutation = knowledge::operations::lock()?;
-    let root = Path::new(&vault_path);
+    let root = path_util::resolve_vault_root(Path::new(&vault_path))?;
     let validated_relative_path = validate_vault_relative_path(&relative_path, false)?;
     let dir = root.join(validated_relative_path);
 
@@ -1154,7 +1166,7 @@ fn rename_folder(
     new_relative_path: String,
 ) -> Result<(), String> {
     let _mutation = knowledge::operations::lock()?;
-    let root = Path::new(&vault_path);
+    let root = path_util::resolve_vault_root(Path::new(&vault_path))?;
     let old_relative = validate_vault_relative_path(&old_relative_path, false)?;
     let new_relative = validate_vault_relative_path(&new_relative_path, false)?;
     let old_dir = root.join(old_relative);
@@ -1318,6 +1330,9 @@ async fn run_ingestion_script(
                 if script_command.trim().is_empty() {
                     return Err("No script command provided".into());
                 }
+                let vault_path = path_util::resolve_vault_root(Path::new(&vault_path))?
+                    .to_string_lossy()
+                    .to_string();
                 knowledge::validate_path(&app, Path::new(&vault_path))?;
                 let formatted = script_command.replace("{vault_path}", &vault_path);
                 #[cfg(windows)]
@@ -1679,6 +1694,9 @@ async fn run_builtin_extractor_async(
     value: String,
     yt_method: String,
 ) -> Result<String, String> {
+    let vault_path = path_util::resolve_vault_root(Path::new(&vault_path))?
+        .to_string_lossy()
+        .to_string();
     knowledge::validate_path(&app, Path::new(&vault_path))?;
     let plan = knowledge::documents::prepare_document_import(
         app,
@@ -2330,6 +2348,9 @@ async fn extract_to_stage_async(
                 if vault_path.trim().is_empty() {
                     return Err("Please select a note vault folder first.".to_string());
                 }
+                let vault_path = path_util::resolve_vault_root(Path::new(&vault_path))?
+                    .to_string_lossy()
+                    .to_string();
 
                 knowledge::validate_path(&app, Path::new(&vault_path))?;
                 let source_path = value
@@ -2826,19 +2847,31 @@ fn get_ingestion_engine_status(app: tauri::AppHandle) -> serde_json::Value {
 /// Returns the persisted runtime config, or `None` on first run (no
 /// `~/.prism/settings.json` yet) so the frontend can migrate legacy
 /// localStorage settings before saving.
+fn normalize_vault_path_setting(path: &str) -> String {
+    if path.trim().is_empty() {
+        return path.to_string();
+    }
+    path_util::resolve_vault_root(Path::new(path))
+        .map(|root| root.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| path.to_string())
+}
+
 #[tauri::command]
 fn get_runtime_config(app: tauri::AppHandle) -> Option<config::RuntimeConfig> {
     let mut cfg = config::load_runtime_config(&app)?;
-    if !cfg.omni_route.api_key.is_empty()
+    let resolved_vault = normalize_vault_path_setting(&cfg.vault_path);
+    let vault_changed = resolved_vault != cfg.vault_path;
+    cfg.vault_path = resolved_vault;
+    let keys_need_save = !cfg.omni_route.api_key.is_empty()
         || cfg
             .models
             .providers
             .iter()
-            .any(|p| !p.config.api_key.is_empty())
-    {
+            .any(|p| !p.config.api_key.is_empty());
+    if keys_need_save || vault_changed {
         if config::save_runtime_config(&app, &cfg).is_ok() {
             cfg = config::load_runtime_config(&app)?;
-        } else {
+        } else if keys_need_save {
             cfg.omni_route.api_key.clear();
             for provider in &mut cfg.models.providers {
                 provider.config.api_key.clear();
@@ -2854,9 +2887,10 @@ fn get_runtime_config(app: tauri::AppHandle) -> Option<config::RuntimeConfig> {
 #[tauri::command]
 async fn save_runtime_config(
     app: tauri::AppHandle,
-    config: config::RuntimeConfig,
+    mut config: config::RuntimeConfig,
 ) -> Result<config::SettingsSaveResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        config.vault_path = normalize_vault_path_setting(&config.vault_path);
         let settings = config::save_runtime_config(&app, &config)?;
         let state = app.state::<AppState>();
         let runtime_warning =

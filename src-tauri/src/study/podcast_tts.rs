@@ -1651,7 +1651,7 @@ pub async fn study_generate_podcast_audio(
     request: StudyGeneratePodcastAudioRequest,
 ) -> Result<PodcastAudioResult, String> {
     let scope = scope(&app, &request.vault_path)?;
-    let event_vault = normalized_vault_path(&request.vault_path);
+    let event_vault = normalized_vault_path(&scope.root.to_string_lossy());
     tauri::async_runtime::spawn_blocking(move || {
         let request_id = request.request_id.clone();
         let key = format!("study-podcast-audio:{}", request.artifact_id);

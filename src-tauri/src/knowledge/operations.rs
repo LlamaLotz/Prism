@@ -58,19 +58,14 @@ pub struct OperationView {
 }
 
 pub fn validate(root: &Path, path: &Path) -> Result<(), String> {
-    if path
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
+    // Resolve against the canonical root, accepting legacy alias spellings
+    // (mapped drive, symlinked root) while keeping the lexical tail components
+    // so symlinks *inside* the vault are still rejected.
+    let relative = crate::path_util::vault_relative(root, path)
+        .map_err(|_| conflict("Path is outside the vault or is its root"))?;
+    if relative.as_os_str().is_empty() {
         return Err(conflict("Path is outside the vault or is its root"));
     }
-    // Compare normalized components, not raw prefixes: the active root is
-    // canonicalized (`\\?\C:\Vault` on Windows) while notes arrive in the
-    // normal spelling (`C:\Vault\Note.md`), so `Path::starts_with` rejected
-    // every note inside the vault.
-    let relative = crate::path_util::relative_to(root, path)
-        .filter(|relative| !relative.as_os_str().is_empty())
-        .ok_or_else(|| conflict("Path is outside the vault or is its root"))?;
     let mut current = root.to_path_buf();
     for part in relative.components() {
         current.push(part);
@@ -1407,6 +1402,25 @@ mod tests {
         std::os::unix::fs::symlink(&p, &link).unwrap();
         assert!(validate(&s.root, &link).is_err());
     }
+    #[cfg(unix)]
+    #[test]
+    fn aliased_vault_root_paths_are_accepted_but_internal_symlinks_still_rejected() {
+        let root_dir = tempfile::tempdir().unwrap();
+        let alias_parent = tempfile::tempdir().unwrap();
+        let real = crate::path_util::canonical_path(root_dir.path()).unwrap();
+        std::fs::write(real.join("Note.md"), "before").unwrap();
+        let alias = alias_parent.path().join("vault-link");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let scope_root = real.as_path();
+        let alias_note = alias.join("Note.md");
+        validate(scope_root, &alias_note).unwrap();
+        validate(scope_root, &alias.join("new-dir").join("new.md")).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let internal = real.join("link.md");
+        std::os::unix::fs::symlink(outside.path().join("escape.md"), &internal).unwrap();
+        assert!(validate(scope_root, &internal).is_err());
+    }
+
     #[test]
     fn verbatim_vault_root_accepts_normally_spelled_note_paths() {
         // Windows: `activate` stores the canonical root with a `\\?\` prefix

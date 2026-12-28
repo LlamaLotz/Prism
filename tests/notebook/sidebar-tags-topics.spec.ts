@@ -17,6 +17,8 @@ test('Sidebar omnisearch parses @tag/#tag, runs lexical live search and conditio
       plain: parseTagSearch('quantum mechanics'),
       build: withTagSearch('biology', 'cell membrane'),
       normalized: normalizeVaultPath('\\\\?\\C:\\Vaults\\Research\\'),
+      unc: normalizeVaultPath('\\\\server\\share\\Vault\\'),
+      verbatimUnc: normalizeVaultPath('\\\\?\\UNC\\server\\share\\Vault\\'),
     };
   });
   expect(parsed.tagOnly).toMatchObject({ text: '', tag: 'physics', tags: ['physics'] });
@@ -24,6 +26,8 @@ test('Sidebar omnisearch parses @tag/#tag, runs lexical live search and conditio
   expect(parsed.plain).toMatchObject({ text: 'quantum mechanics', tag: null });
   expect(parsed.build).toBe('@biology cell membrane');
   expect(parsed.normalized).toBe('c:/vaults/research');
+  expect(parsed.unc).toBe(parsed.verbatimUnc);
+  expect(parsed.unc).toBe('/server/share/vault');
 
   // The permanent # Tags pill/drawer is completely removed.
   await expect(page.locator('[data-sidebar-tag-filters]')).toHaveCount(0);
