@@ -647,6 +647,51 @@ async fn get_notes_metadata(
     .map_err(|e| e.to_string())?
 }
 
+/// Paged note list (keyset cursor) for bounded large-vault rendering.
+#[tauri::command]
+async fn list_notes(
+    app_handle: tauri::AppHandle,
+    query: knowledge::paging::NoteListQuery,
+) -> Result<knowledge::paging::NotePage, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let scope = knowledge::current(&app_handle)?;
+        let conn = db::init_db(&app_handle)?;
+        knowledge::paging::list_notes(&conn, &scope, &query)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Lists direct child folders (with note/child counts) from the materialized tree.
+#[tauri::command]
+async fn list_folders(
+    app_handle: tauri::AppHandle,
+    query: knowledge::paging::FolderListQuery,
+) -> Result<knowledge::paging::FolderPage, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let scope = knowledge::current(&app_handle)?;
+        let conn = db::init_db(&app_handle)?;
+        knowledge::paging::list_folders(&conn, &scope, &query)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Paged topic/tag aggregates for the Topics view.
+#[tauri::command]
+async fn list_topics(
+    app_handle: tauri::AppHandle,
+    query: knowledge::paging::TopicListQuery,
+) -> Result<knowledge::paging::TopicPage, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let scope = knowledge::current(&app_handle)?;
+        let conn = db::init_db(&app_handle)?;
+        knowledge::paging::list_topics(&conn, &scope, &query)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 async fn get_incoming_backlinks(
     app_handle: tauri::AppHandle,
@@ -3253,6 +3298,9 @@ pub fn run() {
             rename_topic_tag,
             index_note,
             get_notes_metadata,
+            list_notes,
+            list_folders,
+            list_topics,
             get_incoming_backlinks,
             start_watching_vault,
             stop_watching_vault,

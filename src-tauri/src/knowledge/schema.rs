@@ -47,9 +47,16 @@ const SCALE_V6: &str = r#"
 ALTER TABLE knowledge_notes ADD COLUMN mtime_ns INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE knowledge_notes ADD COLUMN size_bytes INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS knowledge_edges_target ON knowledge_edges(target_ref);
+CREATE INDEX IF NOT EXISTS knowledge_notes_title ON knowledge_notes(vault_id, deleted, title COLLATE NOCASE, id);
+CREATE INDEX IF NOT EXISTS knowledge_notes_updated ON knowledge_notes(vault_id, deleted, mtime_ns DESC, id);
 CREATE TABLE IF NOT EXISTS knowledge_index_state(
  vault_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
  PRIMARY KEY(vault_id,key));
+CREATE TABLE IF NOT EXISTS knowledge_folders(
+ vault_id TEXT NOT NULL, path TEXT NOT NULL, parent TEXT NOT NULL DEFAULT '',
+ name TEXT NOT NULL, note_count INTEGER NOT NULL DEFAULT 0,
+ child_count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(vault_id, path));
+CREATE INDEX IF NOT EXISTS knowledge_folders_parent ON knowledge_folders(vault_id, parent);
 "#;
 
 /// Tracks the synthetic `__meta__` FTS row per note so alias/tag/folder/anchor
@@ -163,6 +170,19 @@ mod tests {
             [],
         )
         .unwrap();
+        c.execute(
+            "INSERT INTO knowledge_folders(vault_id,path,parent,name,note_count,child_count) VALUES ('v','A','','A',0,0)",
+            [],
+        )
+        .unwrap();
+        let title_index: i64 = c
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN ('knowledge_notes_title','knowledge_notes_updated','knowledge_folders_parent')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(title_index, 3);
         migrate(&c).unwrap();
         assert_eq!(
             c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))

@@ -558,6 +558,22 @@ pub fn index_vault(
     let scanned = scan_markdown_files(&vault_root);
     let folders = collect_folder_paths(&vault_root);
     let total = scanned.len();
+    // Materialize the folder tree (and direct note counts) for paged tree queries.
+    {
+        let mut folder_note_counts: HashMap<String, i64> = HashMap::new();
+        for file in &scanned {
+            let relative = file.relative_path.replace('\\', "/");
+            if let Some((folder, _)) = relative.rsplit_once('/') {
+                *folder_note_counts.entry(folder.to_string()).or_insert(0) += 1;
+            }
+        }
+        crate::knowledge::paging::replace_folders(
+            &conn,
+            &scope.vault_id,
+            &folders,
+            &folder_note_counts,
+        )?;
+    }
     emit_index_progress(
         &app_handle,
         &vault_path_text,

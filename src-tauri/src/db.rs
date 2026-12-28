@@ -122,8 +122,18 @@ fn db_cache_key(path: &Path) -> PathBuf {
 fn configure_connection(conn: &Connection) -> Result<(), String> {
     conn.busy_timeout(std::time::Duration::from_secs(5))
         .map_err(|e| e.to_string())?;
-    conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")
-        .map_err(|e| e.to_string())
+    // Large-vault defaults: keep temp sorting in memory, allow a bounded page
+    // cache per connection, mmap up to 1 GB of the database, and cap WAL size
+    // after checkpoints so bulk indexing cannot grow the sidecar unboundedly.
+    conn.execute_batch(
+        "PRAGMA synchronous=NORMAL;
+         PRAGMA foreign_keys=ON;
+         PRAGMA temp_store=MEMORY;
+         PRAGMA cache_size=-65536;
+         PRAGMA mmap_size=1073741824;
+         PRAGMA journal_size_limit=67108864;",
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// Runs the full first-open setup (WAL mode + schema migrations). Only called
@@ -375,6 +385,7 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             target TEXT,
             PRIMARY KEY (source, target)
         );
+        CREATE INDEX IF NOT EXISTS idx_links_target ON links(target);
 
         -- Dismissed link suggestions (persisted per note, per kind/target)
         CREATE TABLE IF NOT EXISTS denied_links (

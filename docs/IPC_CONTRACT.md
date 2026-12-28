@@ -1871,3 +1871,53 @@ null
 - Removes `<appDataDir>/fonts/<id>.<ext>` and its entry from `<appDataDir>/fonts/manifest.json`. Idempotent: returns `{ "ok": true }` when the id is already absent.
 - Errors: `INVALID_INPUT: …` (empty id), `STORAGE_ERROR: …` (font file or manifest removal failed).
 
+
+### get_notes_metadata
+
+- Status: implemented (large-vault scale groundwork)
+- Rust: `fn get_notes_metadata(app: AppHandle, paths: Vec<String>) -> Result<Vec<IndexedFile>, String>`
+- Request: `{ "paths": ["/vault/Note.md"] }`
+- Response: array of note metadata rows (`path`, `relativePath`, `name`, `title`, `updatedAt`) for paths that currently exist inside the active vault. Missing paths are omitted so callers treat them as removed.
+- Used by the frontend `vault-changed` handler to patch only the touched notes instead of re-indexing the whole vault.
+- Errors: `VAULT_CHANGED`-style active-vault errors from `knowledge::current`.
+
+### list_notes
+
+- Status: implemented (paged list API; frontend migration in progress)
+- Rust: `fn list_notes(app: AppHandle, query: NoteListQuery) -> Result<NotePage, String>`
+- Request:
+
+```json
+{
+  "query": {
+    "folder": "Projects/Book",
+    "tag": "@science",
+    "sort": "title",
+    "cursor": null,
+    "limit": 100
+  }
+}
+```
+
+- `folder`: optional vault-relative folder; includes descendant notes via indexed path range.
+- `tag`: optional tag filter (normalized case-insensitively, leading `@`/`#` ignored).
+- `sort`: `"title"` (default, case-insensitive ascending) or `"updated"` (newest first).
+- `cursor`: opaque keyset cursor from the previous `nextCursor`; invalid cursors return `INVALID_CURSOR: …`.
+- `limit`: clamped `1..=500`, default `100`.
+- Response: `{ "items": IndexedFile[], "nextCursor": string|null }`. `nextCursor` is non-null only when more pages exist.
+- Errors: `INVALID_CURSOR: …`.
+
+### list_folders
+
+- Status: implemented (materialized folder tree)
+- Rust: `fn list_folders(app: AppHandle, query: FolderListQuery) -> Result<FolderPage, String>`
+- Request: `{ "query": { "parent": "Projects" } }` (`parent` omitted or `""` = vault root).
+- Response: `{ "items": [{ "path", "parent", "name", "noteCount", "childCount" }] }` for direct children, sorted case-insensitively by name.
+- Folder rows are rebuilt by `index_vault` from the scanned directory tree (empty folders included).
+
+### list_topics
+
+- Status: implemented (paged topic aggregates)
+- Rust: `fn list_topics(app: AppHandle, query: TopicListQuery) -> Result<TopicPage, String>`
+- Request: `{ "query": { "cursor": null, "limit": 100 } }` (`limit` clamped `1..=500`).
+- Response: `{ "items": [{ "tag": "science", "count": 12 }], "nextCursor": string|null }`, ordered by count descending then tag ascending. Tags are normalized (trimmed, lowercase, leading `@`/`#` stripped). Invalid cursors return `INVALID_CURSOR: …`.

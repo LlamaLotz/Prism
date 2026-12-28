@@ -719,6 +719,41 @@ export interface IndexedVault {
   vaultPath?: string;
 }
 
+export interface NoteListQuery {
+  folder?: string | null;
+  tag?: string | null;
+  sort?: 'title' | 'updated';
+  cursor?: string | null;
+  limit?: number;
+}
+
+export interface NotePage {
+  items: NoteFile[];
+  nextCursor: string | null;
+}
+
+export interface FolderEntry {
+  path: string;
+  parent: string;
+  name: string;
+  noteCount: number;
+  childCount: number;
+}
+
+export interface FolderPage {
+  items: FolderEntry[];
+}
+
+export interface TopicSummary {
+  tag: string;
+  count: number;
+}
+
+export interface TopicPage {
+  items: TopicSummary[];
+  nextCursor: string | null;
+}
+
 // One entry in a note's version timeline: the original snapshot (versionId
 // null) or a later delta, reconstructed to its full content so the frontend
 // never has to apply patches.
@@ -858,6 +893,16 @@ export const tauriAPI = {
   // `vault-changed` events instead of re-indexing the entire vault).
   getNotesMetadata: async (paths: string[]): Promise<NoteFile[]> => {
     return await invoke<NoteFile[]>('get_notes_metadata', { paths });
+  },
+  // Paged vault queries for bounded large-vault rendering.
+  listNotes: async (query: NoteListQuery): Promise<NotePage> => {
+    return await invoke<NotePage>('list_notes', { query });
+  },
+  listFolders: async (query: { parent?: string | null } = {}): Promise<FolderPage> => {
+    return await invoke<FolderPage>('list_folders', { query });
+  },
+  listTopics: async (query: { cursor?: string | null; limit?: number } = {}): Promise<TopicPage> => {
+    return await invoke<TopicPage>('list_topics', { query });
   },
   // Content-free knowledge graph (nodes + edges) straight from SQLite.
   getGraph: async (): Promise<GraphPayload> => {
