@@ -1,95 +1,98 @@
 # Vault Scale Notes (1M target, 10M-ready seams)
 
-Branch: `feature/vault-scale-1m` (off `test`). Scope and phase plan live in the
-implementation plan; this document records what landed and the Phase 0
-benchmark harness/results.
+Branch: `feature/vault-scale-1m` (off `test`). This document records the
+landed scale work and the Phase 0 benchmark harness/results.
 
 ## Landed
 
 ### Phase 1 — Incremental indexing and targeted refresh
 - **Schema v6** (`knowledge/schema.rs`): `knowledge_notes.mtime_ns` and
   `size_bytes`, `knowledge_index_state`, materialized `knowledge_folders`,
-  reverse edge index `knowledge_edges_target`, and title/updated keyset indexes.
-- **Metadata-only scan** (`engine/indexer.rs`): `scan_markdown_files` collects
-  paths + stat pairs without reading contents. Notes whose `mtime_ns`/`size_bytes`
-  match the stored row are skipped entirely; changed/new notes are read once.
-- **Unchanged-start fast path**: when the scan finds no changed or removed files,
-  `index_vault` skips the folder rewrite, legacy purge scans, tag cleanup,
-  dictionary/link work, and all note content reads.
-- **Dictionary-gated link rescans**: only changed notes are rescanned unless the
-  title/alias dictionary changed (then a full mention scan preserves parity).
-- **Targeted change refresh**: `vault-changed` no longer triggers `fetchNotes()`
-  / full `index_vault`; `App.tsx` batches touched paths and calls the new
-  `get_notes_metadata(paths)` command to patch only those rows. File renames
-  emit an explicit removal for the old path.
-- **Watcher scale guards**: non-blocking `try_send`, overflow flag triggering
-  metadata reconciliation, 5-minute periodic reconciliation, periodic-scan
-  fallback if OS watch setup fails. Mention scans are skipped past 20,000
-  dictionary entries; explicit `[[wikilinks]]` always stay in sync.
-- **Semantic gate**: automatic full-vault embedding backfill is skipped above
-  50,000 notes in both the frontend (`SEMANTIC_AUTO_BACKFILL_MAX_NOTES`) and
-  `knowledge::jobs::resume_embeddings` (`auto_backfill_allowed`).
+  reverse edge index `knowledge_edges_target`, title/updated keyset indexes.
+- **Metadata-only scan** (`engine/indexer.rs`): unchanged notes (matching
+  `mtime_ns`/`size_bytes`) are skipped without reading content; changed/new
+  notes are read once.
+- **Unchanged-start fast path**: no changed/removed files skips folder rewrite,
+  legacy purge scans, tag cleanup, link graph work, and note content reads.
+- **Large-vault response cap**: above 5,000 notes `index_vault` returns
+  `truncated/totalNotes/indexing` with no full metadata payload and suppresses
+  per-note `vault-index-batch` streaming; previously indexed large vaults return
+  immediately while reconciliation runs in a background `INDEX` job.
+- **Targeted change refresh**: `vault-changed` patches touched notes via
+  `get_notes_metadata` instead of re-running the full index; renames emit an old
+  path removal.
+- **Watcher scale guards**: non-blocking send, overflow → reconciliation, 5-min
+  periodic metadata reconciliation, periodic-scan fallback when OS watch setup
+  fails. Mention scans skip past 20,000 dictionary entries.
 
-### Phase 2 backend groundwork — paged queries
-`knowledge/paging.rs` + commands in `lib.rs` + TS wrappers: `list_notes`
-(keyset cursor, title/updated sort, folder/tag filters), `list_folders`
-(materialized direct children with note/child counts), `list_topics` (paged
-normalized tag aggregates). Frontend migration to virtualized/paged rendering
-is the remaining Phase 2 item.
+### Phase 2 — Paged backend + large-vault frontend mode
+- Commands: `list_notes` (keyset cursor, title/updated sort, folder/tag
+  filters), `list_folders` (materialized direct children + counts), `list_topics`
+  (paged normalized aggregates), `resolve_notes`, `count_notes`.
+- `App.tsx` switches to `largeVaultMode` when the index response is truncated:
+  no vault-wide `notes` array, lookups use `resolve_notes`/`get_notes_metadata`,
+  sidebars/pages refresh via `vaultRevision`.
+- `Sidebar` renders a lazy paged tree in large mode (`list_folders` + `list_notes`
+  with load-more pages and folder reveal expansion); search results resolve
+  metadata via `get_notes_metadata`.
+- `TopicsView` uses paged topic aggregates + paged topic notes in large mode.
+- `Editor`/`LinkHub` accept `pagedVault` to avoid loading the full vault
+  dictionary and to stop filtering LinkHub entries against an empty all-notes
+  set. Editor link navigation falls back to `resolve_notes`.
 
-### Phase 3/4 partial — storage and graph bounds
-- DB connection defaults for large vaults: `temp_store=MEMORY`,
-  `cache_size=-65536`, `mmap_size=1 GiB`, `journal_size_limit=64 MiB`; legacy
-  `links(target)` index added.
-- `knowledge::search::graph` keeps the complete snapshot under 3,000 notes and
-  returns a bounded overview (≤2,000 nodes / ≤20,000 links, ranked by degree
-  then recency) above that, with `truncated`, `totalNodes`, `totalLinks`.
-  Frontend surfacing of the truncation banner is still open.
+### Phase 3/4 — Search, graph, links
+- **Graph bound**: full snapshot under 3,000 notes; above that a capped overview
+  (≤2,000 nodes / ≤20,000 links, ranked by degree then recency) with
+  `truncated/totalNodes/totalLinks`. Frontend displays a truncation banner.
+- **Broad FTS bound**: lexical search probes the match count (capped at 20,000)
+  and ranks a bounded newest-candidate set for very broad queries, setting
+  `degraded`/`truncated` instead of scanning/ranking millions of matches.
+- **Targeted mention rescans**: when titles/aliases change, only changed notes
+  plus FTS candidate notes for added/removed terms are rescanned (capped at
+  2,000 notes), replacing the old full-vault mention rescan.
+- **Folder maintenance**: note create/rename/delete/move and folder
+  create/rename/delete keep materialized folder rows/counts current.
 
-## Phase 0 harness
+### Phase 5 — Semantic tiering
+- Automatic full-vault embedding backfill is skipped above 50,000 notes
+  (frontend and `knowledge::jobs::resume_embeddings`).
+- New `embed_scope({ folder?, tag?, limit? })` command runs an explicit,
+  resumable, scope-limited `EMBED_BACKFILL` job (≤50,000 notes per run).
 
-`scripts/vault-bench.py` (stdlib only):
+### Phase 0 harness
+
+`scripts/vault-bench.py` (stdlib only): `generate`, `scan`, `sqlite-probe`.
 
 ```sh
-python3 scripts/vault-bench.py generate --out /tmp/prism-bench/vault --notes 100000
-python3 scripts/vault-bench.py scan --vault /tmp/prism-bench/vault
+python3 scripts/vault-bench.py scan --vault /home/shiva/mac/projects/PrismVault/BulkNotes
 python3 scripts/vault-bench.py sqlite-probe --db /tmp/prism-bench/1m.db --notes 1000000 --blocks-per-note 2
 ```
 
-### Baseline measurements (2026-12-28)
+#### Baseline measurements (2026-12-28)
 
 | Probe | Result |
 |---|---|
 | Scan existing `PrismVault/BulkNotes` (100k notes, network mount) | 58.1 s, 1,720 notes/s |
 | Scan local 5k fixture | 0.079 s, 63,484 notes/s |
-| Generate local 5k fixture (~1 KB notes) | 1.0 s |
 | SQLite probe: 1M notes + 2M blocks + FTS + tags + edges | 150.8 s seed, 1.8 GB DB |
 | FTS count single term / multi term | p50 25–29 ms / 35–52 ms |
-| FTS `ORDER BY bm25 LIMIT 20` (very broad synthetic term) | **p50 ~560–620 ms, p95 ~700–780 ms** |
-| Title keyset prefix page | p50 18–54 ms, p95 57–87 ms |
-| Folder list page | p50 0.1 ms (shallow), ~41 ms (deep range) |
-| Tag page | ~55 ms |
-| `COUNT(*)` notes in vault | ~45–68 ms |
+| FTS `ORDER BY bm25 LIMIT 20` (very broad synthetic term, before cap) | p50 ~560–620 ms |
+| Title keyset prefix page | p50 18–54 ms |
+| Folder list page / tag page | ~0.1–41 ms / ~55 ms |
 
-Key finding: broad FTS top-k is the slowest query at 1M and needs a candidate
-bound/timeout + degrade path in the search layer (not yet implemented).
+## Deliberately not done yet / known limits
 
-## Remaining work (next phases)
-
-1. **Phase 2 frontend**: move `App.tsx` off the vault-wide `notes` array and
-   `index_vault` full payload; virtualize sidebar/tree/search results over
-   `list_notes`/`list_folders`; migrate custom note order to SQLite; surface
-   graph truncation and topic totals.
-2. **Phase 3**: bounded FTS candidate path / timeout with `truncated` metadata;
-   retire legacy dual-write tables after readers migrate.
-3. **Phase 4**: candidate-based mention updates for dictionary changes instead
-   of an occasional full mention rescan.
-4. **Phase 5**: on-disk quantized vector store + scoped/opt-in embedding queue.
-5. **Phase 6**: 1M soak, migration/rollback rehearsal, Playwright perf smoke.
+- Vector storage still uses SQLite blobs + in-memory HNSW once the engine loads;
+  an on-disk quantized ANN (mmap/int8) remains the next semantic step. The
+  auto-backfill gate + scoped `embed_scope` prevent unbounded embedding/loading.
+- Custom note order (`prism_order_<vault>` in localStorage) and move-up/down
+  remain small-vault behavior; large-vault reorder is a no-op.
+- Legacy derived index tables (`notes/links/backlinks/tags/aliases`) are still
+  dual-written alongside `knowledge_*`; retiring them is a follow-up migration.
+- Large-mode folder source-chooser checkboxes cover loaded notes only; physical
+  1M-file migration/soak has not been run (DB-level 1M probe only).
 
 ## Known baseline test failures (pre-existing on `test`)
 
 - `local_llm::tests::extract_runtime_zip_keeps_server_and_shared_libraries`
-  (depends on downloaded llama-server runtime archive layout)
 - `study::tests::event_vault_paths_drop_windows_verbatim_prefixes`
-  (Windows path expectation on Linux)

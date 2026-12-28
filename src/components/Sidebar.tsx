@@ -474,6 +474,43 @@ export const Sidebar: React.FC<SidebarProps> = ({
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [largeVaultMode, vaultPath, vaultRevision]);
+
+  useEffect(() => {
+    if (!largeVaultMode || !reveal) return;
+    const target = reveal.path.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    if (!target) return;
+    const ancestors: string[] = [];
+    let acc = '';
+    for (const part of target.split('/').filter(Boolean)) {
+      acc = acc ? `${acc}/${part}` : part;
+      ancestors.push(acc);
+    }
+    setPagedExpanded((prev) => {
+      const next = new Set(prev);
+      let changed = false;
+      for (const ancestor of ancestors) {
+        if (!next.has(ancestor)) {
+          next.add(ancestor);
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+    for (const ancestor of ancestors) {
+      const state = pagedFoldersRef.current[ancestor];
+      if (!state?.loaded && !state?.loading) void loadPagedFolder(ancestor, null, false);
+    }
+    const timer = window.setTimeout(() => {
+      document.querySelectorAll<HTMLElement>('[data-folder-path]').forEach((el) => {
+        if (el.dataset.folderPath === reveal.path) {
+          el.scrollIntoView({ block: 'nearest' });
+          el.focus();
+        }
+      });
+    }, 200);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [largeVaultMode, reveal?.ts]);
   useEffect(()=>{if(!reveal)return;setCollapsed(previous=>new Set([...previous].filter(path=>path!==reveal.path&&!reveal.path.startsWith(path+'/'))));requestAnimationFrame(()=>{document.querySelectorAll<HTMLElement>('[data-folder-path]').forEach(el=>{if(el.dataset.folderPath===reveal.path){el.scrollIntoView({block:'nearest'});el.focus();}});});},[reveal?.ts]);
   const toggleFolder = (relativePath: string) => {
     setCollapsed((prev) => {

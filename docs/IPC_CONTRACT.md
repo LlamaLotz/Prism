@@ -1921,3 +1921,35 @@ null
 - Rust: `fn list_topics(app: AppHandle, query: TopicListQuery) -> Result<TopicPage, String>`
 - Request: `{ "query": { "cursor": null, "limit": 100 } }` (`limit` clamped `1..=500`).
 - Response: `{ "items": [{ "tag": "science", "count": 12 }], "nextCursor": string|null }`, ordered by count descending then tag ascending. Tags are normalized (trimmed, lowercase, leading `@`/`#` stripped). Invalid cursors return `INVALID_CURSOR: …`.
+
+### index_vault (large-vault fields)
+
+- Status: implemented
+- `fn index_vault(app: AppHandle, vault_path: String) -> Result<IndexedVault, String>`
+- Existing small-vault behavior is unchanged (`files` + `folders`). Large vaults (above 5,000 indexed notes) set:
+  - `truncated: true`
+  - `totalNotes: number`
+  - `indexing: boolean` (true when a background reconciliation job is running)
+  - `files: []`, `folders: []` — the frontend switches to paged queries (`list_notes` / `list_folders`).
+- Previously indexed large vaults return immediately; reconciliation runs in a background `INDEX` job and emits `vault-index-progress`.
+
+### resolve_notes
+
+- Status: implemented
+- Rust: `fn resolve_notes(app: AppHandle, refs: Vec<String>) -> Result<Vec<IndexedFile>, String>`
+- Request: `{ "refs": ["Projects/Book/A", "Beta", "The First"] }` — each reference is matched against absolute path, vault-relative path (with or without `.md`), title (case-insensitive), then alias.
+- Response: array of matching metadata rows, deduplicated in request order.
+
+### count_notes
+
+- Status: implemented
+- Rust: `fn count_notes(app: AppHandle, folder: Option<String>) -> Result<i64, String>`
+- Request: `{ "folder": "Projects/Book" }` or `{ "folder": null }` for the whole vault.
+- Response: number of live indexed notes in the folder subtree (or vault).
+
+### embed_scope
+
+- Status: implemented (explicit scoped semantic embedding for large vaults)
+- Rust: `fn embed_scope(app: AppHandle, folder: Option<String>, tag: Option<String>, limit: Option<usize>) -> Result<usize, String>`
+- Request: `{ "folder": "Projects", "tag": null, "limit": 2000 }` — `limit` clamped `1..=50000`, default `2000`.
+- Response: number of notes embedded by the job. Runs as a persistent `EMBED_BACKFILL` job with a scope-specific dedup key; never triggered automatically above 50,000 notes.

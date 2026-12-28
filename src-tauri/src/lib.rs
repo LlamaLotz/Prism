@@ -547,6 +547,107 @@ async fn find_block_related_notes(
 ///
 /// Notes are processed in bounded chunks so a large vault's contents are
 /// never all held in memory at once.
+/// Scoped, resumable embedding job for large vaults: embeds up to `limit`
+/// pending notes inside one folder and/or tag instead of the whole vault.
+/// Explicitly user-invoked (or invoked by a future settings control); never
+/// runs automatically for vaults above the auto-backfill threshold.
+#[tauri::command]
+async fn embed_scope(
+    app_handle: tauri::AppHandle,
+    folder: Option<String>,
+    tag: Option<String>,
+    limit: Option<usize>,
+) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let scope = knowledge::current(&app_handle)?;
+        let cap = limit.unwrap_or(2_000).clamp(1, 50_000);
+        let folder = folder
+            .map(|f| f.replace('\\', "/").trim_matches('/').to_string())
+            .filter(|f| !f.is_empty());
+        let tag = tag
+            .and_then(|t| db::normalize_tag(&t))
+            .map(|t| t.to_lowercase())
+            .filter(|t| !t.is_empty());
+        let key = knowledge::blocks::hash(&format!(
+            "embed-scope:{}:{}:{}:{}",
+            scope.vault_id,
+            folder.clone().unwrap_or_default(),
+            tag.clone().unwrap_or_default(),
+            cap
+        ));
+        knowledge::jobs::run(
+            &app_handle,
+            "EMBED_BACKFILL",
+            0,
+            &format!("embed-scope-{}", &key[..16]),
+            serde_json::json!({"folder": folder, "tag": tag, "limit": cap}),
+            |job| {
+                let conn = db::init_db(&app_handle)?;
+                let state = app_handle.state::<AppState>();
+                let engine = get_embedding_engine(&state, &app_handle)?;
+                let folder_prefix = folder.as_ref().map(|folder| {
+                    let mut prefix = scope
+                        .root
+                        .join(folder.replace('/', std::path::MAIN_SEPARATOR_STR))
+                        .to_string_lossy()
+                        .to_string();
+                    if !prefix.ends_with(std::path::MAIN_SEPARATOR) {
+                        prefix.push(std::path::MAIN_SEPARATOR);
+                    }
+                    prefix
+                });
+                let entries: Vec<(String, String)> = {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT n.id, n.path FROM knowledge_notes n
+                             WHERE n.vault_id=?1 AND n.deleted=0
+                               AND (?2 IS NULL OR n.path >= ?2)
+                               AND (?3 IS NULL OR EXISTS(
+                                 SELECT 1 FROM tags t WHERE t.note_id=n.path
+                                   AND lower(trim(ltrim(t.tag_name,'@# ')))=?3))
+                               AND (
+                                 NOT EXISTS (SELECT 1 FROM knowledge_embedding_provenance p
+                                   WHERE p.path=n.path AND p.kind='note' AND p.model=?4 AND p.hash=n.hash)
+                                 OR NOT EXISTS (SELECT 1 FROM knowledge_embedding_provenance p
+                                   WHERE p.path=n.path AND p.kind='block' AND p.model=?4 AND p.hash=n.hash)
+                               )
+                             ORDER BY n.mtime_ns DESC, n.id
+                             LIMIT ?5",
+                        )
+                        .map_err(|e| e.to_string())?;
+                    let rows = stmt
+                        .query_map(
+                            params![
+                                job.scope.vault_id,
+                                folder_prefix,
+                                tag,
+                                crate::structure::gemma::MODEL_SIGNATURE,
+                                cap as i64
+                            ],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+                };
+                let mut total = 0usize;
+                for (_id, path) in entries {
+                    job.check()?;
+                    let content = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+                    engine.generate_and_store(&conn, &path, &content)?;
+                    job.check()?;
+                    engine.generate_and_store_blocks(&conn, &path, &content)?;
+                    total += 1;
+                    job.yield_background()?;
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Ok(total)
+            },
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 async fn backfill_embeddings(app_handle: tauri::AppHandle) -> Result<usize, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -3466,6 +3567,7 @@ pub fn run() {
             list_topics,
             resolve_notes,
             count_notes,
+            embed_scope,
             get_incoming_backlinks,
             start_watching_vault,
             stop_watching_vault,

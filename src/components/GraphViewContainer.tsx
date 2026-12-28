@@ -26,6 +26,8 @@ interface GraphViewContainerProps {
   graphData: { nodes: GraphNode[]; links: GraphLink[] };
   /** Vault metadata used to resolve trace block paths to parent note titles. */
   notes?: NoteFile[];
+  /** Bounded-graph metadata for very large vaults. */
+  graphMeta?: { truncated: boolean; totalNodes: number; totalLinks: number };
   folders?:string[];
   onSelectFolder?:(path:string)=>void;
   /** Optional hook for topic-node activation (FE-6 focus wiring). */
@@ -163,7 +165,7 @@ const GraphShowMenu: React.FC<{
  * self-contained.
  */
 export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
-  graphData, notes=[], folders=[], onSelectFolder, onSelectTopic, onViewTopicView, onSearchTag, onSearchSidebar, onOpenNoteInSplit, onFindRelatedNotesInAI, notebooks=[], notebookActive=false, isNoteInNotebook, onToggleNoteInNotebook, onCreateNotebookWithNote, focusTopic=null, modeRequest=null,
+  graphData, graphMeta, notes=[], folders=[], onSelectFolder, onSelectTopic, onViewTopicView, onSearchTag, onSearchSidebar, onOpenNoteInSplit, onFindRelatedNotesInAI, notebooks=[], notebookActive=false, isNoteInNotebook, onToggleNoteInNotebook, onCreateNotebookWithNote, focusTopic=null, modeRequest=null,
   activeNote,
   onSelectNoteByTitle,
   onClose,
@@ -551,6 +553,28 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
 
   return (
     <>
+      {graphMeta?.truncated && (
+        <div
+          role="status"
+          data-graph-truncated=""
+          style={{
+            position: 'absolute',
+            left: 12,
+            bottom: 12,
+            zIndex: 20,
+            padding: '4px 8px',
+            borderRadius: 6,
+            fontSize: 11,
+            background: 'var(--color-bg-tertiary, rgba(15,23,42,0.85))',
+            color: 'var(--color-text-secondary, #94a3b8)',
+            border: '1px solid var(--color-border, rgba(148,163,184,0.25))',
+            pointerEvents: 'none',
+          }}
+        >
+          Showing a bounded overview ({data.nodes.length} of {graphMeta.totalNodes.toLocaleString()} notes,{' '}
+          {data.links.length} of {graphMeta.totalLinks.toLocaleString()} links)
+        </div>
+      )}
       {graphMode === '2d' ? (
         <GraphView
           graphData={data}

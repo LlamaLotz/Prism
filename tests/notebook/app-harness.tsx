@@ -685,13 +685,113 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
           if (query.has('settings-save-error')) throw new Error('Disk unavailable');
           return { settings: structuredClone(args.config), runtimeWarning: query.has('runtime-warning') ? 'ONNX dependency unavailable (Windows error 126)' : null };
         case 'purge_expired_history': return null;
-        case 'index_vault': return { files: structuredClone(vaultFiles), folders: [...vaultFolders] };
+        case 'index_vault':
+          if (query.has('largevault')) {
+            return {
+              files: [],
+              folders: [],
+              truncated: true,
+              totalNotes: vaultFiles.length,
+              indexing: false,
+            };
+          }
+          return { files: structuredClone(vaultFiles), folders: [...vaultFolders] };
         case 'get_notes_metadata': {
           const paths = (args.paths ?? []) as string[];
           return paths
             .map((path) => vaultFiles.find((file) => file.path === path))
             .filter(Boolean)
             .map((file) => structuredClone(file));
+        }
+        case 'list_notes': {
+          const q = (args.query ?? {}) as any;
+          const norm = (value: string) => String(value ?? '').replace(/\\/g, '/');
+          let rows = structuredClone(vaultFiles) as typeof vaultFiles;
+          if (q.folder) {
+            const folder = norm(q.folder).replace(/^\/+|\/+$/g, '');
+            rows = rows.filter((file) => {
+              const parts = norm(file.relativePath).split('/');
+              parts.pop();
+              return parts.join('/') === folder;
+            });
+          } else {
+            rows = rows.filter((file) => !norm(file.relativePath).includes('/'));
+          }
+          if (q.tag) {
+            const wanted = String(q.tag).replace(/^[@#]+/, '').toLowerCase();
+            const paths = new Set(
+              (topicGroupsFixture.find(([tag]) => tag.toLowerCase() === wanted)?.[1] ?? []).map(([path]) => path),
+            );
+            rows = rows.filter((file) => paths.has(file.path));
+          }
+          rows.sort((a, b) => a.title.localeCompare(b.title));
+          const limit = Math.max(1, Math.min(500, Number(q.limit ?? 100)));
+          const start = Math.max(0, Number(q.cursor ?? 0) || 0);
+          const page = rows.slice(start, start + limit);
+          const nextCursor = start + limit < rows.length ? String(start + limit) : null;
+          return { items: page, nextCursor };
+        }
+        case 'list_folders': {
+          const parent = String(args.query?.parent ?? '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+          const entries = new Map<string, { path: string; parent: string; name: string; noteCount: number; childCount: number }>();
+          const addFolder = (path: string) => {
+            if (!path) return;
+            const parts = path.split('/').filter(Boolean);
+            const name = parts.pop() ?? path;
+            const par = parts.join('/');
+            if (!entries.has(path)) entries.set(path, { path, parent: par, name, noteCount: 0, childCount: 0 });
+            addFolder(par);
+          };
+          vaultFolders.forEach((folder) => addFolder(String(folder).replace(/\\/g, '/')));
+          const directCounts = new Map<string, number>();
+          vaultFiles.forEach((file) => {
+            const parts = String(file.relativePath).replace(/\\/g, '/').split('/');
+            parts.pop();
+            const folder = parts.join('/');
+            if (folder) {
+              addFolder(folder);
+              directCounts.set(folder, (directCounts.get(folder) ?? 0) + 1);
+            }
+          });
+          for (const entry of entries.values()) {
+            entry.noteCount = directCounts.get(entry.path) ?? 0;
+            entry.childCount = Array.from(entries.values()).filter((child) => child.parent === entry.path).length;
+          }
+          return {
+            items: Array.from(entries.values())
+              .filter((entry) => entry.parent === parent)
+              .sort((a, b) => a.name.localeCompare(b.name)),
+          };
+        }
+        case 'list_topics': {
+          const limit = Math.max(1, Math.min(500, Number(args.query?.limit ?? 100)));
+          const start = Math.max(0, Number(args.query?.cursor ?? 0) || 0);
+          const rows = topicGroupsFixture.map(([tag, notes]) => ({ tag, count: notes.length }));
+          const page = rows.slice(start, start + limit);
+          return { items: page, nextCursor: start + limit < rows.length ? String(start + limit) : null };
+        }
+        case 'resolve_notes': {
+          const refs = (args.refs ?? []) as string[];
+          const norm = (value: string) => String(value ?? '').replace(/\\/g, '/').replace(/\.md$/i, '').toLowerCase();
+          const out: any[] = [];
+          for (const raw of refs) {
+            const wanted = norm(raw);
+            if (!wanted) continue;
+            const found = vaultFiles.find((file) => {
+              const path = norm(file.path);
+              const rel = norm(file.relativePath);
+              const base = rel.split('/').pop() ?? '';
+              const title = String(file.title ?? '').toLowerCase();
+              return path === wanted || rel === wanted || base === wanted || title === wanted || title === wanted.split('/').pop();
+            });
+            if (found && !out.some((entry) => entry.path === found.path)) out.push(structuredClone(found));
+          }
+          return out;
+        }
+        case 'count_notes': {
+          const folder = String(args.folder ?? '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+          if (!folder) return vaultFiles.length;
+          return vaultFiles.filter((file) => String(file.relativePath).replace(/\\/g, '/').startsWith(`${folder}/`)).length;
         }
         case 'create_file': return `/vault/${args.relativePath}`;
         case 'read_note_chunk': {

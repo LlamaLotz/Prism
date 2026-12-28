@@ -1131,6 +1131,11 @@ export default function App() {
     nodes: [],
     links: [],
   });
+  const [graphMeta, setGraphMeta] = useState<{
+    truncated: boolean;
+    totalNodes: number;
+    totalLinks: number;
+  }>({ truncated: false, totalNodes: 0, totalLinks: 0 });
   // Incremented when the once-per-session semantic backfill completes, so the
   // Related Notes panel knows embeddings now exist and refreshes itself.
   const [semanticTick, setSemanticTick] = useState(0);
@@ -1140,6 +1145,11 @@ export default function App() {
       .getGraph()
       .then((payload) => {
         const next = buildGraphFromPayload(payload,settings.vaultPath);
+        setGraphMeta({
+          truncated: Boolean(payload.truncated),
+          totalNodes: payload.totalNodes ?? payload.nodes.length,
+          totalLinks: payload.totalLinks ?? payload.links.length,
+        });
         setGraphData((prev) => {
           // Skip identical snapshots. The graph is vault-wide, so note
           // switches reload the exact same structure, and handing either
@@ -3434,7 +3444,7 @@ export default function App() {
             graph={paneControls => showGraphPane && (
             <GraphViewContainer
               key={`${settings.appearance.themeStyle}|${settings.appearance.themeMode}|${settings.appearance.darkVariant ?? 'default'}`}
-              graphData={graphData} notes={notes} folders={folders} onSelectFolder={revealFolder}
+              graphData={graphData} graphMeta={graphMeta} notes={notes} folders={folders} onSelectFolder={revealFolder}
               onSelectTopic={handleGraphSelectTopic}
               onViewTopicView={showTopicView}
               onSearchTag={searchTopicInSidebar}

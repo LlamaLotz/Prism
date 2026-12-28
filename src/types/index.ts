@@ -919,6 +919,14 @@ export const tauriAPI = {
   countNotes: async (folder?: string | null): Promise<number> => {
     return await invoke<number>('count_notes', { folder: folder ?? null });
   },
+  // Explicit scoped semantic embedding (for large vaults; never automatic).
+  embedScope: async (scope: { folder?: string | null; tag?: string | null; limit?: number }): Promise<number> => {
+    return await invoke<number>('embed_scope', {
+      folder: scope.folder ?? null,
+      tag: scope.tag ?? null,
+      limit: scope.limit ?? null,
+    });
+  },
   // Content-free knowledge graph (nodes + edges) straight from SQLite.
   getGraph: async (): Promise<GraphPayload> => {
     return await invoke<GraphPayload>('get_graph');
