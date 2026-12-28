@@ -257,6 +257,9 @@ interface VaultIndexingState {
 /** Large vaults skip the sequential read+rewrite startup H1 pass. */
 const H1_SYNC_MAX_NOTES = 2000;
 
+/** Above this note count semantic backfill is opt-in/scoped, never automatic. */
+const SEMANTIC_AUTO_BACKFILL_MAX_NOTES = 50000;
+
 // Deep-merges persisted settings over the defaults so a config file written by
 // an older version (missing newly-added fields) never leaves the app with
 // undefined values. Nested objects (omniRoute, appearance, editor, linking,
@@ -1838,8 +1841,11 @@ export default function App() {
       // First-run semantic backfill runs during the static splash phase (not
       // after): the static logo renders cheaply under CPU load, and doing the
       // embedding now means the app opens fully responsive. On later launches
-      // this is a no-op (embeddings already persisted in SQLite).
-      if (settings.linking.backfillOnVaultOpen && !backfillRanRef.current) {
+      // this is a no-op (embeddings already persisted in SQLite). Large vaults
+      // skip the automatic pass; semantic search becomes opt-in/scoped instead
+      // of embedding millions of notes before the UI can open.
+      const semanticBackfillAllowed = sorted.length <= SEMANTIC_AUTO_BACKFILL_MAX_NOTES;
+      if (settings.linking.backfillOnVaultOpen && !backfillRanRef.current && semanticBackfillAllowed) {
         backfillRanRef.current = true;
         backfillEmbeddings()
           .then((count) => {
@@ -1929,24 +1935,79 @@ export default function App() {
   }, [settings.vaultPath, settings.system.watchVault, settings.system.syncH1OnStartup, settings.linking.backfillOnVaultOpen]);
 
   // React to watcher events for OTHER notes (self-writes are masked in Rust,
-  // so these are external edits/deletes). Refresh the list (debounced) so a
-  // note deleted on disk disappears from the sidebar instead of lingering as
-  // a ghost, and externally created/edited notes appear.
-  const vaultRefreshDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // so these are external edits/deletes). Refresh only the touched paths
+  // (debounced) instead of re-indexing the whole vault: a deleted note leaves
+  // the sidebar immediately, while created/edited notes patch in place.
   useEffect(() => {
     if (!settings.vaultPath) return;
+    const pending = new Map<string, 'removed' | 'upsert'>();
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let disposed = false;
+
+    const flush = async () => {
+      timer = null;
+      if (disposed || pending.size === 0) return;
+      const batch = new Map(pending);
+      pending.clear();
+      const upsertPaths: string[] = [];
+      const removedPaths = new Set<string>();
+      for (const [path, kind] of batch) {
+        if (kind === 'removed') removedPaths.add(path);
+        else upsertPaths.push(path);
+      }
+      let metas: NoteFile[] = [];
+      if (upsertPaths.length > 0) {
+        try {
+          metas = await tauriAPI.getNotesMetadata(upsertPaths);
+        } catch (err) {
+          console.error('Failed to refresh changed note metadata:', err);
+          return;
+        }
+      }
+      if (disposed) return;
+      const livePaths = new Set(metas.map((m) => m.path));
+      for (const path of upsertPaths) {
+        if (!livePaths.has(path)) removedPaths.add(path);
+      }
+      if (removedPaths.size === 0 && metas.length === 0) return;
+      const prev = notesRef.current;
+      const prevByPath = new Map(prev.map((n) => [n.path, n]));
+      const active = activeNoteRef.current;
+      let next = prev.filter((n) => !removedPaths.has(n.path));
+      for (const meta of metas) {
+        const old = prevByPath.get(meta.path);
+        let merged: NoteFile = meta;
+        if (old && typeof old.content === 'string') {
+          if (old.updatedAt === meta.updatedAt) {
+            merged = { ...meta, content: old.content };
+          } else if (active?.path === meta.path && unsavedPathsRef.current.has(meta.path)) {
+            merged = { ...meta, content: old.content };
+          }
+        }
+        const index = next.findIndex((n) => n.path === meta.path);
+        if (index >= 0) next[index] = merged;
+        else next.push(merged);
+      }
+      if (metas.length > 0 && !localStorage.getItem(`prism_order_${settings.vaultPath}`)) {
+        next = [...next].sort((a, b) => a.title.localeCompare(b.title));
+      }
+      notesRef.current = next;
+      setNotes(next);
+    };
+
     const unlisten = listen('vault-changed', (event) => {
       const payload = (event.payload ?? {}) as { path?: string; kind?: string };
       if (!payload.path) return;
-      if (vaultRefreshDebounceRef.current) clearTimeout(vaultRefreshDebounceRef.current);
-      vaultRefreshDebounceRef.current = setTimeout(() => {
-        vaultRefreshDebounceRef.current = null;
-        fetchNotes();
-      }, 400);
+      pending.set(payload.path, payload.kind === 'removed' ? 'removed' : 'upsert');
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        void flush();
+      }, 300);
     });
     return () => {
+      disposed = true;
       unlisten.then((fn) => fn());
-      if (vaultRefreshDebounceRef.current) clearTimeout(vaultRefreshDebounceRef.current);
+      if (timer) clearTimeout(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [settings.vaultPath]);

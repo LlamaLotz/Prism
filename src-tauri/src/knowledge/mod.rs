@@ -437,9 +437,76 @@ pub fn sync_file(app: &tauri::AppHandle, path: &Path, content: &str) -> Result<(
     // any alias spelling land on the same note row.
     let canonical_text = canonical.to_string_lossy();
     let (id, changed) = sync(&conn, &scope.vault_id, &canonical_text, content)?;
+    // Keep the file-stat columns current so the next incremental scan can skip
+    // reading this note. Best-effort: sync already succeeded.
+    let _ = record_file_stat(&conn, &canonical);
     if changed {
         emit(app, &conn, &scope.vault_id, "note_changed", &id)?;
     }
+    Ok(())
+}
+
+/// Nanoseconds since the Unix epoch for a file's modification time (0 when
+/// unavailable, which forces the next scan to treat the note as changed).
+pub fn file_mtime_ns(metadata: &std::fs::Metadata) -> i64 {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// Updates the incremental-scan stat columns for one note from disk.
+pub fn record_file_stat(conn: &Connection, path: &Path) -> Result<(), String> {
+    let metadata = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    record_file_stat_values(
+        conn,
+        &crate::path_util::path_id(path),
+        file_mtime_ns(&metadata),
+        metadata.len() as i64,
+    )
+}
+
+/// Updates the incremental-scan stat columns with caller-supplied values (used
+/// inside the indexer's batched write transactions).
+pub fn record_file_stat_values(
+    conn: &Connection,
+    path_id: &str,
+    mtime_ns: i64,
+    size_bytes: i64,
+) -> Result<(), String> {
+    conn.execute(
+        "UPDATE knowledge_notes SET mtime_ns=?2, size_bytes=?3 WHERE path=?1",
+        params![path_id, mtime_ns, size_bytes],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn index_state_get(conn: &Connection, vault_id: &str, key: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT value FROM knowledge_index_state WHERE vault_id=?1 AND key=?2",
+        params![vault_id, key],
+        |r| r.get(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+pub fn index_state_set(
+    conn: &Connection,
+    vault_id: &str,
+    key: &str,
+    value: &str,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO knowledge_index_state(vault_id,key,value) VALUES (?1,?2,?3)
+         ON CONFLICT(vault_id,key) DO UPDATE SET value=excluded.value",
+        params![vault_id, key, value],
+    )
+    .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -1317,7 +1384,7 @@ mod tests {
 }
 
 pub fn dictionary(conn: &Connection, vault_id: &str) -> Result<Vec<(String, String)>, String> {
-    let mut stmt=conn.prepare("SELECT path,title FROM knowledge_notes WHERE vault_id=?1 AND deleted=0 UNION SELECT a.note_id,a.alias FROM aliases a JOIN knowledge_notes n ON n.path=a.note_id WHERE n.vault_id=?1 AND n.deleted=0 ORDER BY 2").map_err(|e|e.to_string())?;
+    let mut stmt=conn.prepare("SELECT path,title FROM knowledge_notes WHERE vault_id=?1 AND deleted=0 UNION SELECT a.note_id,a.alias FROM aliases a JOIN knowledge_notes n ON n.path=a.note_id WHERE n.vault_id=?1 AND n.deleted=0 ORDER BY 2,1").map_err(|e|e.to_string())?;
     let rows = stmt
         .query_map([vault_id], |r| Ok((r.get(0)?, r.get(1)?)))
         .map_err(|e| e.to_string())?;

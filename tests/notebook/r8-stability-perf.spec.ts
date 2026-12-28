@@ -226,6 +226,9 @@ test('vault-changed refresh never blanks an already-loaded note', async ({ page 
   const indexesBefore = await page.evaluate(
     () => (window as any).fixtureCalls.filter((call: any) => call.command === 'index_vault').length,
   );
+  const metadataBefore = await page.evaluate(
+    () => (window as any).fixtureCalls.filter((call: any) => call.command === 'get_notes_metadata').length,
+  );
 
   await page.evaluate(() => {
     (window as any).fixtureEmit('vault-changed', { path: '/vault/Loose.md', kind: 'modified' });
@@ -234,11 +237,15 @@ test('vault-changed refresh never blanks an already-loaded note', async ({ page 
     .poll(
       () =>
         page.evaluate(
-          () => (window as any).fixtureCalls.filter((call: any) => call.command === 'index_vault').length,
+          () => (window as any).fixtureCalls.filter((call: any) => call.command === 'get_notes_metadata').length,
         ),
       { timeout: 10000 },
     )
-    .toBeGreaterThan(indexesBefore);
+    .toBeGreaterThan(metadataBefore);
+  const indexesAfter = await page.evaluate(
+    () => (window as any).fixtureCalls.filter((call: any) => call.command === 'index_vault').length,
+  );
+  expect(indexesAfter).toBe(indexesBefore);
 
   // Let the reconciled notes state settle; the loaded content must survive.
   await page.waitForTimeout(300);

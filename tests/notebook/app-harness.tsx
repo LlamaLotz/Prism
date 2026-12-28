@@ -686,6 +686,13 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
           return { settings: structuredClone(args.config), runtimeWarning: query.has('runtime-warning') ? 'ONNX dependency unavailable (Windows error 126)' : null };
         case 'purge_expired_history': return null;
         case 'index_vault': return { files: structuredClone(vaultFiles), folders: [...vaultFolders] };
+        case 'get_notes_metadata': {
+          const paths = (args.paths ?? []) as string[];
+          return paths
+            .map((path) => vaultFiles.find((file) => file.path === path))
+            .filter(Boolean)
+            .map((file) => structuredClone(file));
+        }
         case 'create_file': return `/vault/${args.relativePath}`;
         case 'read_note_chunk': {
           if (readFailuresLeft > 0) {

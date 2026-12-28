@@ -10,12 +10,13 @@
 //! immediately instead of re-indexing in a loop, and each entry is cleared
 //! after a short debounce window so genuine external edits are never missed.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use tauri::Emitter;
 use walkdir::WalkDir;
 
@@ -184,23 +185,104 @@ fn is_markdown(path: &Path) -> bool {
     crate::path_util::is_markdown_path(path)
 }
 
-/// Streams the vault directory into a sorted list of markdown paths. Only the
-/// paths are held — no file contents are buffered here.
-fn collect_markdown_paths(vault_path: &Path) -> Vec<PathBuf> {
-    let mut paths: Vec<PathBuf> = Vec::new();
+/// Metadata captured by the directory walk. No file contents are held here.
+#[derive(Clone)]
+struct ScannedFile {
+    path: PathBuf,
+    path_id: String,
+    relative_path: String,
+    name: String,
+    title: String,
+    mtime_ns: i64,
+    size_bytes: i64,
+}
+
+impl ScannedFile {
+    fn indexed_file(&self) -> IndexedFile {
+        IndexedFile {
+            path: self.path.to_string_lossy().to_string(),
+            relative_path: self.relative_path.clone(),
+            name: self.name.clone(),
+            title: self.title.clone(),
+            updated_at: (self.mtime_ns / 1_000_000) as f64,
+        }
+    }
+}
+
+/// Streams the vault directory into a sorted list of markdown file metadata.
+/// Only paths + stats are held — no file contents are buffered here.
+fn scan_markdown_files(vault_path: &Path) -> Vec<ScannedFile> {
+    let mut files: Vec<ScannedFile> = Vec::new();
     for entry in WalkDir::new(vault_path)
         .into_iter()
         .filter_entry(|e| e.depth() == 0 || !is_hidden(e.path()))
         .filter_map(Result::ok)
     {
-        let path = entry.path().to_path_buf();
-        if !path.is_file() || is_hidden(&path) || !is_markdown(&path) {
+        let path = entry.path();
+        if !entry.file_type().is_file() || is_hidden(path) || !is_markdown(path) {
             continue;
         }
-        paths.push(path);
+        let Some(meta) = entry.metadata().ok() else {
+            continue;
+        };
+        let Some(relative_path) = path
+            .strip_prefix(vault_path)
+            .ok()
+            .map(|p| p.to_string_lossy().to_string())
+        else {
+            continue;
+        };
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_string()) else {
+            continue;
+        };
+        let Some(title) = path.file_stem().map(|n| n.to_string_lossy().to_string()) else {
+            continue;
+        };
+        files.push(ScannedFile {
+            path: path.to_path_buf(),
+            path_id: crate::path_util::path_id(path),
+            relative_path,
+            name,
+            title,
+            mtime_ns: crate::knowledge::file_mtime_ns(&meta),
+            size_bytes: meta.len() as i64,
+        });
     }
-    paths.sort();
-    paths
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    files
+}
+
+/// Builds the sidebar metadata row for one existing note on disk. Used by the
+/// targeted `get_notes_metadata` refresh after watcher events so an edit does
+/// not require a full vault index.
+pub fn indexed_file_metadata(vault_root: &Path, path: &Path) -> Option<IndexedFile> {
+    let canonical = crate::path_util::canonical_path(path).ok()?;
+    let relative_path = crate::path_util::relative_to(vault_root, &canonical)?;
+    let metadata = std::fs::metadata(&canonical).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let name = canonical.file_name()?.to_string_lossy().to_string();
+    let title = canonical.file_stem()?.to_string_lossy().to_string();
+    let mtime_ns = crate::knowledge::file_mtime_ns(&metadata);
+    Some(IndexedFile {
+        path: canonical.to_string_lossy().to_string(),
+        relative_path: relative_path.to_string_lossy().to_string(),
+        name,
+        title,
+        updated_at: (mtime_ns / 1_000_000) as f64,
+    })
+}
+
+/// True when the stored stat pair proves the file has not changed since the
+/// last successful index. A zero mtime means the row predates the stat columns
+/// (or came from a copy that lost timestamps) and is always treated as dirty.
+fn stat_unchanged(stored: &HashMap<String, (i64, i64)>, file: &ScannedFile) -> bool {
+    matches!(
+        stored.get(&file.path_id),
+        Some((mtime_ns, size_bytes))
+            if *mtime_ns != 0 && *mtime_ns == file.mtime_ns && *size_bytes == file.size_bytes
+    )
 }
 
 /// Streams the vault directory into a sorted list of POSIX-style relative
@@ -231,51 +313,28 @@ fn collect_folder_paths(vault_path: &Path) -> Vec<String> {
     folders
 }
 
-fn file_metadata(vault_path: &Path, path: &Path) -> Option<IndexedFile> {
-    let relative_path = path
-        .strip_prefix(vault_path)
-        .ok()?
-        .to_string_lossy()
-        .to_string();
-    let name = path.file_name()?.to_string_lossy().to_string();
-    let title = path.file_stem()?.to_string_lossy().to_string();
-    let updated_at = std::fs::metadata(path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as f64)
-        .unwrap_or(0.0);
-
-    Some(IndexedFile {
-        path: path.to_string_lossy().to_string(),
-        relative_path,
-        name,
-        title,
-        updated_at,
-    })
-}
-
 /// Notes read from disk per worker before a single batched writer transaction.
 const WRITE_BATCH_SIZE: usize = 16;
 
 /// Disk-reader concurrency is capped at two workers even if `MAX_INDEX_WORKERS`
 /// grows: reading files is cheap and parallel, while SQLite writes are
 /// serialized through a single writer connection (one transaction per batch).
-fn run_reader_writer_pool<T, P, W>(paths: &[PathBuf], prepare: P, mut write_batch: W) -> Result<(), String>
+fn run_reader_writer_pool<I, T, P, W>(items: &[I], prepare: P, mut write_batch: W) -> Result<(), String>
 where
+    I: Clone + Send + Sync + 'static,
     T: Send + 'static,
-    P: Fn(&Path) -> Option<T> + Send + Sync + 'static,
+    P: Fn(&I) -> Option<T> + Send + Sync + 'static,
     W: FnMut(Vec<T>) -> Result<(), String>,
 {
-    if paths.is_empty() {
+    if items.is_empty() {
         return Ok(());
     }
 
-    let workers = MAX_INDEX_WORKERS.min(2).min(paths.len());
+    let workers = MAX_INDEX_WORKERS.min(2).min(items.len());
     // Bounded batch queue: readers back-pressure when the writer is busy, so
     // only a handful of note bodies are ever held in memory.
     let (batch_tx, batch_rx) = std::sync::mpsc::sync_channel::<Vec<T>>(2);
-    let queue = Arc::new(paths.to_vec());
+    let queue = Arc::new(items.to_vec());
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let prepare = Arc::new(prepare);
 
@@ -289,11 +348,11 @@ where
             let mut batch = Vec::with_capacity(WRITE_BATCH_SIZE);
             loop {
                 let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some(path) = queue.get(index) else {
+                let Some(item) = queue.get(index) else {
                     break;
                 };
-                if let Some(item) = prepare(path) {
-                    batch.push(item);
+                if let Some(prepared) = prepare(item) {
+                    batch.push(prepared);
                     if batch.len() >= WRITE_BATCH_SIZE {
                         let full =
                             std::mem::replace(&mut batch, Vec::with_capacity(WRITE_BATCH_SIZE));
@@ -328,6 +387,8 @@ struct PreparedNote {
     title: String,
     aliases: Vec<String>,
     content: String,
+    mtime_ns: i64,
+    size_bytes: i64,
     meta: Option<IndexedFile>,
 }
 
@@ -365,6 +426,14 @@ fn write_index_batch(
                     &scope.vault_id,
                     &note.path_str,
                     &note.content,
+                )?;
+                // Record the file stats even when the content hash matched (a
+                // pure `touch`), so the next scan can skip reading this file.
+                crate::knowledge::record_file_stat_values(
+                    &savepoint,
+                    &note.path_str,
+                    note.mtime_ns,
+                    note.size_bytes,
                 )?;
                 // Unchanged notes were already tag-reconciled when the vault
                 // activated; only new/changed content needs a fresh tag scan.
@@ -486,9 +555,9 @@ pub fn index_vault(
         0,
         None,
     );
-    let paths = collect_markdown_paths(&vault_root);
+    let scanned = scan_markdown_files(&vault_root);
     let folders = collect_folder_paths(&vault_root);
-    let total = paths.len();
+    let total = scanned.len();
     emit_index_progress(
         &app_handle,
         &vault_path_text,
@@ -498,15 +567,51 @@ pub fn index_vault(
         Some(folders.clone()),
     );
 
-    // ---- Phase 1: upsert notes + aliases (2 disk readers, 1 batch writer) ----
-    let mut results: Vec<IndexedFile> = Vec::new();
+    // Load the stored per-file stat pairs so unchanged notes can be skipped
+    // without reading their contents. Zero mtimes (rows from before v6) are
+    // always treated as changed.
+    let stored_stats: HashMap<String, (i64, i64)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT path, mtime_ns, size_bytes FROM knowledge_notes
+                 WHERE vault_id=?1 AND deleted=0",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([&scope.vault_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let (path, mtime_ns, size_bytes) = row.map_err(|e| e.to_string())?;
+            map.insert(path, (mtime_ns, size_bytes));
+        }
+        map
+    };
+    let mut changed: Vec<ScannedFile> = Vec::new();
     let mut existing: HashSet<String> = HashSet::new();
+    for file in &scanned {
+        if stat_unchanged(&stored_stats, file) {
+            existing.insert(file.path_id.clone());
+        } else {
+            changed.push(file.clone());
+        }
+    }
+    let unchanged_count = existing.len();
+    drop(stored_stats);
+
+    // ---- Phase 1: upsert new/changed notes (unchanged files are not read) ----
+    let mut results: Vec<IndexedFile> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     {
         let job_read = job.cloned();
         let job_write = job.cloned();
         let scope_write = scope.clone();
-        let vault_root_read = vault_root.clone();
         let app_events = app_handle.clone();
         let vault_events = vault_path_text.clone();
         let mut processed_notes = 0usize;
@@ -514,28 +619,21 @@ pub fn index_vault(
         let mut last_progress = Instant::now();
         let mut last_batch_emit = Instant::now();
         run_reader_writer_pool(
-            &paths,
-            move |path: &Path| {
+            &changed,
+            move |file: &ScannedFile| {
                 if job_read.as_ref().is_some_and(|j| j.check().is_err()) {
                     return None;
                 }
-                let content = std::fs::read_to_string(path).ok()?;
-                // Single canonical spelling for every DB write. `sync` normalizes
-                // too, but the legacy `notes`/tags/backlink tables below use this
-                // value directly.
-                let path_str = crate::path_util::path_id(path);
-                let title = path
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_default();
+                let content = std::fs::read_to_string(&file.path).ok()?;
                 let aliases = crate::watcher::extract_aliases(&content);
-                let meta = file_metadata(&vault_root_read, path);
                 Some(PreparedNote {
-                    path_str,
-                    title,
+                    path_str: file.path_id.clone(),
+                    title: file.title.clone(),
                     aliases,
                     content,
-                    meta,
+                    mtime_ns: file.mtime_ns,
+                    size_bytes: file.size_bytes,
+                    meta: Some(file.indexed_file()),
                 })
             },
             |batch| {
@@ -554,6 +652,7 @@ pub fn index_vault(
                 )?;
                 processed_notes += batch_len;
                 pending_files.extend(results[before..].iter().cloned());
+                let processed_so_far = (unchanged_count + processed_notes).min(total);
                 let now = Instant::now();
                 if pending_files.len() >= STREAM_BATCH_NOTES
                     || now.duration_since(last_batch_emit) >= PROGRESS_INTERVAL
@@ -563,14 +662,14 @@ pub fn index_vault(
                         IndexBatchEvent {
                             vault_path: vault_events.clone(),
                             files: std::mem::take(&mut pending_files),
-                            processed: processed_notes.min(total),
+                            processed: processed_so_far,
                             total,
                         },
                     );
                     last_batch_emit = now;
                 }
                 if now.duration_since(last_progress) >= PROGRESS_INTERVAL {
-                    let processed = processed_notes.min(total);
+                    let processed = processed_so_far;
                     let fraction = if total == 0 {
                         0.0
                     } else {
@@ -598,7 +697,7 @@ pub fn index_vault(
                 IndexBatchEvent {
                     vault_path: vault_events.clone(),
                     files: pending_files,
-                    processed: processed_notes.min(total),
+                    processed: (unchanged_count + processed_notes).min(total),
                     total,
                 },
             );
@@ -607,7 +706,7 @@ pub fn index_vault(
             &app_events,
             &vault_events,
             "indexing",
-            processed_notes.min(total),
+            (unchanged_count + processed_notes).min(total),
             total,
             None,
         );
@@ -624,8 +723,11 @@ pub fn index_vault(
     emit_index_progress(&app_handle, &vault_path_text, "cleaning", total, total, None);
     // ---- Phase 2: purge index rows for notes missing from disk ----
     {
+        // `purge_stale_notes` operates on the legacy global `notes` table, so
+        // it must retain rows that belong to a different vault root. The
+        // knowledge tables are vault-scoped and purged from `existing` alone.
         let mut set = existing.clone();
-        let paths: Vec<String> = {
+        let legacy_paths: Vec<String> = {
             let mut stmt = conn
                 .prepare("SELECT path FROM notes")
                 .map_err(|e| e.to_string())?;
@@ -634,80 +736,107 @@ pub fn index_vault(
                 .map_err(|e| e.to_string())?;
             rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
         };
-        for path in paths {
-            // Compare the canonical identity; a stale row may still be stored
-            // with a mixed-separator or verbatim spelling.
-            let id = crate::path_util::path_id(Path::new(&path));
+        for path in &legacy_paths {
+            let id = crate::path_util::path_id(Path::new(path));
             if !Path::new(&id).starts_with(&vault_root_id) {
-                set.insert(path);
-            } else if !set.contains(&id) {
+                set.insert(path.clone());
+            }
+        }
+        let knowledge_paths: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT path FROM knowledge_notes WHERE vault_id=?1 AND deleted=0")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([&scope.vault_id], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
+        };
+        for path in knowledge_paths {
+            if !existing.contains(&path) {
                 crate::knowledge::remove(&conn, &path)?;
             }
         }
         db::purge_stale_notes(&conn, &set)?;
     }
 
-    // ---- Phase 3: rebuild the link graph (2 disk readers, 1 batch writer) ----
+    // ---- Phase 3: update the link/backlink graph ----
+    // Unchanged notes keep their existing graph rows. When the title/alias
+    // dictionary changed, existing notes may have gained or lost mentions, so
+    // this pass rescans all files (matching pre-incremental behaviour);
+    // otherwise only the changed notes are rescanned.
     {
-        emit_index_progress(&app_handle, &vault_path_text, "linking", 0, total, None);
         let dictionary = crate::knowledge::dictionary(&conn, &scope.vault_id).unwrap_or_default();
-        let linker = Arc::new(NoteLinker::new(dictionary));
-        let linker_read = linker.clone();
-        let job_read = job.cloned();
-        let job_write = job.cloned();
-        let app_events = app_handle.clone();
-        let vault_events = vault_path_text.clone();
-        let mut processed_links = 0usize;
-        let mut last_progress = Instant::now();
-        run_reader_writer_pool(
-            &paths,
-            move |path: &Path| {
-                if job_read.as_ref().is_some_and(|j| j.check().is_err()) {
-                    return None;
-                }
-                let content = std::fs::read_to_string(path).ok()?;
-                let path_str = crate::path_util::path_id(path);
-                let mentions = linker_read.find_mentions(&content, Some(&path_str));
-                // Applied [[wikilinks]] drive the graph; store their target
-                // titles so the D3 graph can be served from SQLite (zero-IPC).
-                let targets = db::extract_applied_links(&content);
-                Some(PreparedLink {
-                    path_str,
-                    content,
-                    mentions,
-                    targets,
-                })
-            },
-            |batch| {
-                if let Some(job) = job_write.as_ref() {
-                    job.check()?;
-                }
-                let batch_len = batch.len();
-                write_link_batch(&conn, batch)?;
-                processed_links += batch_len;
-                let now = Instant::now();
-                if now.duration_since(last_progress) >= PROGRESS_INTERVAL {
-                    let processed = processed_links.min(total);
-                    let fraction = if total == 0 {
-                        0.5
-                    } else {
-                        0.5 + 0.45 * (processed as f64 / total as f64)
-                    };
-                    if let Some(job) = job_write.as_ref() {
-                        let _ = job.progress(fraction);
+        let dictionary_sig = dictionary_signature(&dictionary);
+        let previous_sig =
+            crate::knowledge::index_state_get(&conn, &scope.vault_id, "dictionary_sig");
+        let dictionary_changed = previous_sig.as_deref() != Some(dictionary_sig.as_str());
+        let link_targets: Vec<ScannedFile> = if dictionary_changed {
+            scanned.clone()
+        } else {
+            changed.clone()
+        };
+        let link_total = link_targets.len();
+        emit_index_progress(&app_handle, &vault_path_text, "linking", 0, total, None);
+        if link_total > 0 {
+            let linker = Arc::new(NoteLinker::new(dictionary));
+            let linker_read = linker.clone();
+            let job_read = job.cloned();
+            let job_write = job.cloned();
+            let app_events = app_handle.clone();
+            let vault_events = vault_path_text.clone();
+            let mut processed_links = 0usize;
+            let mut last_progress = Instant::now();
+            run_reader_writer_pool(
+                &link_targets,
+                move |file: &ScannedFile| {
+                    if job_read.as_ref().is_some_and(|j| j.check().is_err()) {
+                        return None;
                     }
-                    emit_index_progress(
-                        &app_events,
-                        &vault_events,
-                        "linking",
-                        processed,
-                        total,
-                        None,
-                    );
-                    last_progress = now;
-                }
-                Ok(())
-            },
+                    let content = std::fs::read_to_string(&file.path).ok()?;
+                    let mentions = linker_read.find_mentions(&content, Some(&file.path_id));
+                    // Applied [[wikilinks]] drive the graph; store their target
+                    // titles so the D3 graph can be served from SQLite (zero-IPC).
+                    let targets = db::extract_applied_links(&content);
+                    Some(PreparedLink {
+                        path_str: file.path_id.clone(),
+                        content,
+                        mentions,
+                        targets,
+                    })
+                },
+                |batch| {
+                    if let Some(job) = job_write.as_ref() {
+                        job.check()?;
+                    }
+                    let batch_len = batch.len();
+                    write_link_batch(&conn, batch)?;
+                    processed_links += batch_len;
+                    let now = Instant::now();
+                    if now.duration_since(last_progress) >= PROGRESS_INTERVAL {
+                        let processed = processed_links.min(link_total);
+                        let fraction = 0.5 + 0.45 * (processed as f64 / link_total as f64);
+                        if let Some(job) = job_write.as_ref() {
+                            let _ = job.progress(fraction);
+                        }
+                        emit_index_progress(
+                            &app_events,
+                            &vault_events,
+                            "linking",
+                            processed,
+                            total,
+                            None,
+                        );
+                        last_progress = now;
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        crate::knowledge::index_state_set(
+            &conn,
+            &scope.vault_id,
+            "dictionary_sig",
+            &dictionary_sig,
         )?;
     }
 
@@ -716,12 +845,24 @@ pub fn index_vault(
         job.progress(1.0)?;
     }
     emit_index_progress(&app_handle, &vault_path_text, "complete", total, total, None);
-    results.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+    let mut files: Vec<IndexedFile> = scanned.iter().map(|f| f.indexed_file()).collect();
+    files.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
     Ok(IndexedVault {
-        files: results,
+        files,
         folders,
-        vault_path: vault_root.to_string_lossy().into_owned(),
+        vault_path: vault_path_text,
     })
+}
+
+fn dictionary_signature(dictionary: &[(String, String)]) -> String {
+    let mut hasher = Sha256::new();
+    for (path, term) in dictionary {
+        hasher.update(path.as_bytes());
+        hasher.update([0x1f]);
+        hasher.update(term.as_bytes());
+        hasher.update([0x1e]);
+    }
+    format!("{:x}", hasher.finalize())
 }
 
 #[cfg(test)]
@@ -748,6 +889,93 @@ mod tests {
         assert!(!folders.iter().any(|f| f.contains(".obsidian")));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stat_unchanged_only_skips_matching_nonzero_stats() {
+        let mut stored = HashMap::new();
+        let file = ScannedFile {
+            path: PathBuf::from("/vault/A.md"),
+            path_id: "/vault/A.md".to_string(),
+            relative_path: "A.md".to_string(),
+            name: "A.md".to_string(),
+            title: "A".to_string(),
+            mtime_ns: 1_700_000_000_000_000_000,
+            size_bytes: 42,
+        };
+        // Missing row => changed.
+        assert!(!stat_unchanged(&stored, &file));
+        // Zero mtime (pre-v6 row) is always dirty, even if size matches.
+        stored.insert("/vault/A.md".to_string(), (0, 42));
+        assert!(!stat_unchanged(&stored, &file));
+        // Matching mtime + size => unchanged.
+        stored.insert(
+            "/vault/A.md".to_string(),
+            (file.mtime_ns, file.size_bytes),
+        );
+        assert!(stat_unchanged(&stored, &file));
+        // Size changed => dirty.
+        stored.insert("/vault/A.md".to_string(), (file.mtime_ns, 41));
+        assert!(!stat_unchanged(&stored, &file));
+        // mtime changed => dirty.
+        stored.insert("/vault/A.md".to_string(), (file.mtime_ns + 1, 42));
+        assert!(!stat_unchanged(&stored, &file));
+    }
+
+    #[test]
+    fn scan_and_metadata_helpers_use_relative_paths_and_skip_hidden() {
+        // Not `tempfile::tempdir()`: its `.tmp*` directory prefix is treated as
+        // hidden by `is_hidden`, which intentionally skips dot segments.
+        let dir = std::env::temp_dir().join(format!(
+            "prism_indexer_helpers_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = dir.join("vault");
+        std::fs::create_dir_all(root.join("Projects/Book")).unwrap();
+        std::fs::write(root.join("note.md"), "# note\n\nbody").unwrap();
+        std::fs::write(root.join("Projects/Book/ch1.markdown"), "# ch1").unwrap();
+        std::fs::create_dir_all(root.join(".obsidian")).unwrap();
+        std::fs::write(root.join(".obsidian/hidden.md"), "hidden").unwrap();
+
+        let scanned = scan_markdown_files(&root);
+        let rels: Vec<String> = scanned.iter().map(|f| f.relative_path.clone()).collect();
+        assert!(rels.iter().any(|r| r.ends_with("note.md")));
+        assert!(rels
+            .iter()
+            .any(|r| r.contains("Projects") && r.contains("ch1.markdown")));
+        assert!(!rels.iter().any(|r| r.contains("hidden")));
+        for file in &scanned {
+            assert!(file.mtime_ns > 0);
+            assert!(file.size_bytes > 0);
+            assert_eq!(file.path_id, crate::path_util::path_id(&file.path));
+        }
+        let meta = indexed_file_metadata(&root, &root.join("note.md")).unwrap();
+        assert_eq!(meta.title, "note");
+        assert_eq!(meta.name, "note.md");
+        assert!(meta.relative_path.ends_with("note.md"));
+        assert!(meta.updated_at > 0.0);
+        assert!(indexed_file_metadata(&root, &root.join("missing.md")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dictionary_signature_is_deterministic_and_sensitive_to_changes() {
+        let a = vec![
+            ("/vault/A.md".to_string(), "Alpha".to_string()),
+            ("/vault/B.md".to_string(), "Beta".to_string()),
+        ];
+        let b = vec![
+            ("/vault/A.md".to_string(), "Alpha".to_string()),
+            ("/vault/B.md".to_string(), "Beta".to_string()),
+        ];
+        let mut c = b.clone();
+        c[1].1 = "Gamma".to_string();
+        assert_eq!(dictionary_signature(&a), dictionary_signature(&b));
+        assert_ne!(dictionary_signature(&a), dictionary_signature(&c));
     }
 
     #[test]

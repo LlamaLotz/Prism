@@ -13,6 +13,10 @@ use crate::engine::indexer::{is_self_write, suppress_self_write, SELF_WRITE_MASK
 
 const DEBOUNCE_MS: u64 = 500;
 
+/// Above this many dictionary entries (titles + aliases) the per-save mention
+/// scan is skipped; explicit links still update immediately.
+const MENTION_LINKER_MAX_TITLES: usize = 20_000;
+
 #[derive(serde::Serialize, Clone)]
 pub struct VaultChangePayload {
     pub path: String,
@@ -157,17 +161,23 @@ fn handle_change(app_handle: &AppHandle, path: &Path) {
     }
     let _ = db::sync_note_tags(&conn, &path_str, &content);
 
+    // Applied [[wikilinks]] are cheap to keep in sync for every vault size.
+    let targets = db::extract_applied_links(&content);
+    let _ = db::update_links_flat(&conn, &path_str, &targets);
+    // Unlinked-mention suggestions need the whole title/alias dictionary
+    // scanned against the note. Past a sane dictionary size that work belongs
+    // to background/on-demand paths instead of blocking every save.
     if let Ok(dictionary) = crate::knowledge::current(app_handle)
         .and_then(|s| crate::knowledge::dictionary(&conn, &s.vault_id))
     {
-        let linker = {
-            let state = app_handle.state::<crate::AppState>();
-            crate::cached_linker(&state, dictionary)
-        };
-        let mentions = linker.find_mentions(&content, Some(&path_str));
-        let _ = db::update_backlinks(&conn, &path_str, &mentions, &content);
-        let targets = db::extract_applied_links(&content);
-        let _ = db::update_links_flat(&conn, &path_str, &targets);
+        if dictionary.len() <= MENTION_LINKER_MAX_TITLES {
+            let linker = {
+                let state = app_handle.state::<crate::AppState>();
+                crate::cached_linker(&state, dictionary)
+            };
+            let mentions = linker.find_mentions(&content, Some(&path_str));
+            let _ = db::update_backlinks(&conn, &path_str, &mentions, &content);
+        }
     }
 
     let _ = app_handle.emit(
@@ -304,6 +314,16 @@ fn handle_rename(app_handle: &AppHandle, from: &Path, to: &Path) {
     let _ = conn.execute(
         "UPDATE block_embeddings SET note_id = ?1 WHERE note_id = ?2",
         params![new_path, old_path],
+    );
+
+    // The old path no longer exists; tell listeners explicitly so a targeted
+    // sidebar update can drop it without a full vault refresh.
+    let _ = app_handle.emit(
+        "vault-changed",
+        VaultChangePayload {
+            path: old_path.clone(),
+            kind: "removed".to_string(),
+        },
     );
 
     // 6. Re-index the renamed note's own outgoing links

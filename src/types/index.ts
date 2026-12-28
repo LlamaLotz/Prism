@@ -854,6 +854,11 @@ export const tauriAPI = {
   indexVault: async (vaultPath: string): Promise<IndexedVault> => {
     return await invoke<IndexedVault>('index_vault', { vaultPath });
   },
+  // Lightweight metadata refresh for specific note paths (used after
+  // `vault-changed` events instead of re-indexing the entire vault).
+  getNotesMetadata: async (paths: string[]): Promise<NoteFile[]> => {
+    return await invoke<NoteFile[]>('get_notes_metadata', { paths });
+  },
   // Content-free knowledge graph (nodes + edges) straight from SQLite.
   getGraph: async (): Promise<GraphPayload> => {
     return await invoke<GraphPayload>('get_graph');

@@ -8,10 +8,10 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
-    if version > 5 {
+    if version > 6 {
         return Err("This database was created by a newer Prism version".into());
     }
-    if version == 5 {
+    if version == 6 {
         return Ok(());
     }
     // SQLite backup includes committed WAL pages; copying just the main file does not.
@@ -32,10 +32,25 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
         tx.execute_batch(META_FTS).map_err(|e| e.to_string())?;
         super::backfill_meta_fts(&tx)?;
     }
-    tx.execute_batch("PRAGMA user_version = 5")
+    if version < 6 {
+        tx.execute_batch(SCALE_V6).map_err(|e| e.to_string())?;
+    }
+    tx.execute_batch("PRAGMA user_version = 6")
         .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())
 }
+
+/// v6 scale groundwork: per-file stat columns for incremental reconciliation,
+/// a reverse index for the explicit-link graph, and small key/value state for
+/// indexer checkpoints (dictionary signature, last scan, etc.).
+const SCALE_V6: &str = r#"
+ALTER TABLE knowledge_notes ADD COLUMN mtime_ns INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE knowledge_notes ADD COLUMN size_bytes INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS knowledge_edges_target ON knowledge_edges(target_ref);
+CREATE TABLE IF NOT EXISTS knowledge_index_state(
+ vault_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
+ PRIMARY KEY(vault_id,key));
+"#;
 
 /// Tracks the synthetic `__meta__` FTS row per note so alias/tag/folder/anchor
 /// changes can replace it without scanning the whole FTS index.
@@ -110,6 +125,52 @@ mod tests {
             )
             .is_ok());
     }
+    #[test]
+    fn v6_upgrade_adds_scale_columns_index_and_state_tables() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        c.execute_batch(DOCUMENTS).unwrap();
+        c.execute_batch(META_FTS).unwrap();
+        c.execute_batch(JOURNAL).unwrap();
+        c.execute_batch(
+            "INSERT INTO knowledge_vaults(id,root) VALUES ('v','/vault');
+             INSERT INTO knowledge_notes(id,vault_id,path,title,hash) VALUES ('n','v','/vault/A.md','A','h');
+             PRAGMA user_version=5;",
+        )
+        .unwrap();
+        migrate(&c).unwrap();
+        // Existing rows survive with zero-initialized stat columns (0 => the
+        // next scan treats them as needing a metadata refresh).
+        let (mtime, size): (i64, i64) = c
+            .query_row(
+                "SELECT mtime_ns,size_bytes FROM knowledge_notes WHERE id='n'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((mtime, size), (0, 0));
+        // The reverse edge index exists for backlink lookups.
+        let index_count: i64 = c
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='knowledge_edges_target'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(index_count, 1);
+        c.execute(
+            "INSERT INTO knowledge_index_state(vault_id,key,value) VALUES ('v','dict','h')",
+            [],
+        )
+        .unwrap();
+        migrate(&c).unwrap();
+        assert_eq!(
+            c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            6
+        );
+    }
+
     #[test]
     fn v5_upgrade_backfills_meta_fts_rows_once() {
         let c = Connection::open_in_memory().unwrap();
@@ -193,7 +254,7 @@ mod backup_tests {
             assert_eq!(
                 c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                     .unwrap(),
-                if fail { 1 } else { 5 }
+                if fail { 1 } else { 6 }
             );
             assert_eq!(
                 c.query_row("SELECT value FROM history", [], |r| r.get::<_, String>(0))
@@ -246,7 +307,7 @@ mod backup_tests {
             assert_eq!(
                 c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                     .unwrap(),
-                if fail { 2 } else { 5 }
+                if fail { 2 } else { 6 }
             );
             if fail {
                 assert!(c.prepare("SELECT * FROM knowledge_documents").is_err());

@@ -623,6 +623,30 @@ async fn index_note(
     .map_err(|e| e.to_string())?
 }
 
+/// Lightweight metadata refresh for specific note paths (typically the paths
+/// named by a `vault-changed` event). Returns only notes that currently exist
+/// inside the active vault; callers treat missing paths as removed.
+#[tauri::command]
+async fn get_notes_metadata(
+    app_handle: tauri::AppHandle,
+    paths: Vec<String>,
+) -> Result<Vec<engine::indexer::IndexedFile>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let scope = knowledge::current(&app_handle)?;
+        let mut out = Vec::with_capacity(paths.len());
+        for path in paths {
+            if let Some(meta) =
+                engine::indexer::indexed_file_metadata(&scope.root, Path::new(&path))
+            {
+                out.push(meta);
+            }
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 async fn get_incoming_backlinks(
     app_handle: tauri::AppHandle,
@@ -3228,6 +3252,7 @@ pub fn run() {
             get_topic_groups,
             rename_topic_tag,
             index_note,
+            get_notes_metadata,
             get_incoming_backlinks,
             start_watching_vault,
             stop_watching_vault,
