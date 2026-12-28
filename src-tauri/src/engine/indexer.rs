@@ -501,7 +501,6 @@ fn write_index_batch(
     scope: &crate::knowledge::Scope,
     batch: Vec<PreparedNote>,
     results: &mut Vec<IndexedFile>,
-    existing: &mut HashSet<String>,
     errors: &mut Vec<String>,
 ) -> Result<(), String> {
     let mut tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
@@ -566,7 +565,6 @@ fn write_index_batch(
     }
     tx.commit().map_err(|e| e.to_string())?;
     for note in completed {
-        existing.insert(note.path_str);
         if let Some(meta) = note.meta {
             results.push(meta);
         }
@@ -659,22 +657,6 @@ pub fn index_vault(
     let scanned = scan_markdown_files(&vault_root);
     let folders = collect_folder_paths(&vault_root);
     let total = scanned.len();
-    // Materialize the folder tree (and direct note counts) for paged tree queries.
-    {
-        let mut folder_note_counts: HashMap<String, i64> = HashMap::new();
-        for file in &scanned {
-            let relative = file.relative_path.replace('\\', "/");
-            if let Some((folder, _)) = relative.rsplit_once('/') {
-                *folder_note_counts.entry(folder.to_string()).or_insert(0) += 1;
-            }
-        }
-        crate::knowledge::paging::replace_folders(
-            &conn,
-            &scope.vault_id,
-            &folders,
-            &folder_note_counts,
-        )?;
-    }
     emit_index_progress(
         &app_handle,
         &vault_path_text,
@@ -710,17 +692,41 @@ pub fn index_vault(
         }
         map
     };
-    let mut changed: Vec<ScannedFile> = Vec::new();
-    let mut existing: HashSet<String> = HashSet::new();
-    for file in &scanned {
-        if stat_unchanged(&stored_stats, file) {
-            existing.insert(file.path_id.clone());
-        } else {
-            changed.push(file.clone());
+    let (changed, removed) = diff_scan(&scanned, &stored_stats);
+    let unchanged_count = total.saturating_sub(changed.len());
+    drop(stored_stats);
+
+    // Materialize the folder tree (and direct note counts) for paged tree
+    // queries. Skip the rewrite on unchanged starts when the stored tree
+    // already matches the scan.
+    {
+        let folder_rows: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM knowledge_folders WHERE vault_id=?1",
+                [&scope.vault_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(-1);
+        if !changed.is_empty()
+            || !removed.is_empty()
+            || folder_rows < 0
+            || folder_rows as usize != folders.len()
+        {
+            let mut folder_note_counts: HashMap<String, i64> = HashMap::new();
+            for file in &scanned {
+                let relative = file.relative_path.replace('\\', "/");
+                if let Some((folder, _)) = relative.rsplit_once('/') {
+                    *folder_note_counts.entry(folder.to_string()).or_insert(0) += 1;
+                }
+            }
+            crate::knowledge::paging::replace_folders(
+                &conn,
+                &scope.vault_id,
+                &folders,
+                &folder_note_counts,
+            )?;
         }
     }
-    let unchanged_count = existing.len();
-    drop(stored_stats);
 
     // ---- Phase 1: upsert new/changed notes (unchanged files are not read) ----
     let mut results: Vec<IndexedFile> = Vec::new();
@@ -764,7 +770,6 @@ pub fn index_vault(
                     &scope_write,
                     batch,
                     &mut results,
-                    &mut existing,
                     &mut errors,
                 )?;
                 processed_notes += batch_len;
@@ -832,18 +837,21 @@ pub fn index_vault(
     if let Some(error) = errors.first() {
         return Err(error.clone());
     }
-    let _ = conn.execute("DELETE FROM tags WHERE note_id NOT IN (SELECT id FROM notes)", []);
     if let Some(job) = job {
         job.check()?;
         job.progress(0.5)?;
     }
     emit_index_progress(&app_handle, &vault_path_text, "cleaning", total, total, None);
     // ---- Phase 2: purge index rows for notes missing from disk ----
-    {
+    // Skipped entirely when the metadata scan found no removed notes; the
+    // legacy purge helper scans whole tables and is only needed after deletes.
+    if !removed.is_empty() {
+        for path in &removed {
+            crate::knowledge::remove(&conn, path)?;
+        }
         // `purge_stale_notes` operates on the legacy global `notes` table, so
-        // it must retain rows that belong to a different vault root. The
-        // knowledge tables are vault-scoped and purged from `existing` alone.
-        let mut set = existing.clone();
+        // it must retain rows that belong to a different vault root.
+        let mut set: HashSet<String> = scanned.iter().map(|f| f.path_id.clone()).collect();
         let legacy_paths: Vec<String> = {
             let mut stmt = conn
                 .prepare("SELECT path FROM notes")
@@ -859,29 +867,20 @@ pub fn index_vault(
                 set.insert(path.clone());
             }
         }
-        let knowledge_paths: Vec<String> = {
-            let mut stmt = conn
-                .prepare("SELECT path FROM knowledge_notes WHERE vault_id=?1 AND deleted=0")
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map([&scope.vault_id], |r| r.get(0))
-                .map_err(|e| e.to_string())?;
-            rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
-        };
-        for path in knowledge_paths {
-            if !existing.contains(&path) {
-                crate::knowledge::remove(&conn, &path)?;
-            }
-        }
         db::purge_stale_notes(&conn, &set)?;
+        let _ = conn.execute(
+            "DELETE FROM tags WHERE note_id NOT IN (SELECT id FROM notes)",
+            [],
+        );
     }
 
     // ---- Phase 3: update the link/backlink graph ----
     // Unchanged notes keep their existing graph rows. When the title/alias
     // dictionary changed, existing notes may have gained or lost mentions, so
     // this pass rescans all files (matching pre-incremental behaviour);
-    // otherwise only the changed notes are rescanned.
-    {
+    // otherwise only the changed notes are rescanned. If nothing changed on
+    // disk at all, skip the dictionary query and graph work entirely.
+    if !changed.is_empty() || !removed.is_empty() {
         let dictionary = crate::knowledge::dictionary(&conn, &scope.vault_id).unwrap_or_default();
         let dictionary_sig = dictionary_signature(&dictionary);
         let previous_sig =
