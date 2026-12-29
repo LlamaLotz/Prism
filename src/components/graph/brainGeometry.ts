@@ -1634,8 +1634,25 @@ export interface BrainSynapticTracts {
   pulsePhases: Float32Array;
   pulseColors: Float32Array;
   pulseIntensities: Float32Array;
+  /**
+   * Screen-space quad ribbon geometry (2 side vertices per sample point along
+   * each Bezier tract) for constant, proportional WebGL2 link thickness.
+   */
+  ribbonPositions: Float32Array;
+  /** Unit 3D tangent per ribbon vertex (used by the vertex shader). */
+  ribbonTangents: Float32Array;
+  /** `-1` or `+1` across the ribbon width per ribbon vertex. */
+  ribbonSides: Float32Array;
+  ribbonProgresses: Float32Array;
+  ribbonPhases: Float32Array;
+  ribbonIntensities: Float32Array;
+  ribbonColors: Float32Array;
+  /** Indexed triangle list (2 triangles per tessellated segment). */
+  ribbonIndices: Uint32Array;
   tractCount: number;
   lineVertexCount: number;
+  ribbonVertexCount: number;
+  ribbonIndexCount: number;
   pulseCount: number;
   segmentCount: number;
 }
@@ -1675,8 +1692,18 @@ function emptyTracts(segmentCount: number): BrainSynapticTracts {
     pulsePhases: new Float32Array(0),
     pulseColors: new Float32Array(0),
     pulseIntensities: new Float32Array(0),
+    ribbonPositions: new Float32Array(0),
+    ribbonTangents: new Float32Array(0),
+    ribbonSides: new Float32Array(0),
+    ribbonProgresses: new Float32Array(0),
+    ribbonPhases: new Float32Array(0),
+    ribbonIntensities: new Float32Array(0),
+    ribbonColors: new Float32Array(0),
+    ribbonIndices: new Uint32Array(0),
     tractCount: 0,
     lineVertexCount: 0,
+    ribbonVertexCount: 0,
+    ribbonIndexCount: 0,
     pulseCount: 0,
     segmentCount,
   };
@@ -1903,6 +1930,19 @@ export function buildSynapticTracts(
   const pulsePhases = new Float32Array(tractCount);
   const pulseColors = new Float32Array(tractCount * 3);
   const pulseIntensities = new Float32Array(tractCount);
+  // Ribbon geometry: one quad strip per tract (segments+1 sample points, each
+  // duplicated for side = -1/+1 with an analytic 3D tangent).
+  const samplesPerTract = segments + 1;
+  const ribbonVertexCount = tractCount * samplesPerTract * 2;
+  const ribbonIndexCount = tractCount * segments * 6;
+  const ribbonPositions = new Float32Array(ribbonVertexCount * 3);
+  const ribbonTangents = new Float32Array(ribbonVertexCount * 3);
+  const ribbonSides = new Float32Array(ribbonVertexCount);
+  const ribbonProgresses = new Float32Array(ribbonVertexCount);
+  const ribbonPhases = new Float32Array(ribbonVertexCount);
+  const ribbonIntensities = new Float32Array(ribbonVertexCount);
+  const ribbonColors = new Float32Array(ribbonVertexCount * 3);
+  const ribbonIndices = new Uint32Array(ribbonIndexCount);
 
   const p = placement.positions;
   const c = placement.colors;
@@ -2025,6 +2065,59 @@ export function buildSynapticTracts(
     pulseColors[t * 3 + 1] = (ag + bg) * 0.5;
     pulseColors[t * 3 + 2] = (ab + bb) * 0.5;
     pulseIntensities[t] = intensity;
+
+    const ribbonBase = t * samplesPerTract * 2;
+    const indexBase = t * segments * 6;
+    for (let j = 0; j <= segments; j += 1) {
+      const u = j / segments;
+      const inv = 1 - u;
+      const w0 = inv * inv;
+      const w1 = 2 * inv * u;
+      const w2 = u * u;
+      const px = w0 * ax + w1 * cx + w2 * bx;
+      const py = w0 * ay + w1 * cy + w2 * by;
+      const pz = w0 * az + w1 * cz + w2 * bz;
+      // Analytic quadratic Bezier derivative: 2(1-u)(C-P0) + 2u(P2-C).
+      let tx = 2 * inv * (cx - ax) + 2 * u * (bx - cx);
+      let ty = 2 * inv * (cy - ay) + 2 * u * (by - cy);
+      let tz = 2 * inv * (cz - az) + 2 * u * (bz - cz);
+      const tLen = Math.hypot(tx, ty, tz);
+      if (tLen > 1e-8) {
+        tx /= tLen;
+        ty /= tLen;
+        tz /= tLen;
+      } else {
+        tx = 1;
+        ty = 0;
+        tz = 0;
+      }
+      for (let sideIdx = 0; sideIdx < 2; sideIdx += 1) {
+        const vi = ribbonBase + j * 2 + sideIdx;
+        ribbonPositions[vi * 3] = px;
+        ribbonPositions[vi * 3 + 1] = py;
+        ribbonPositions[vi * 3 + 2] = pz;
+        ribbonTangents[vi * 3] = tx;
+        ribbonTangents[vi * 3 + 1] = ty;
+        ribbonTangents[vi * 3 + 2] = tz;
+        ribbonSides[vi] = sideIdx === 0 ? -1 : 1;
+        ribbonProgresses[vi] = u;
+        ribbonPhases[vi] = phase;
+        ribbonIntensities[vi] = intensity;
+        ribbonColors[vi * 3] = ar + (br - ar) * u;
+        ribbonColors[vi * 3 + 1] = ag + (bg - ag) * u;
+        ribbonColors[vi * 3 + 2] = ab + (bb - ab) * u;
+      }
+    }
+    for (let j = 0; j < segments; j += 1) {
+      const a = ribbonBase + j * 2;
+      const ib = indexBase + j * 6;
+      ribbonIndices[ib] = a;
+      ribbonIndices[ib + 1] = a + 1;
+      ribbonIndices[ib + 2] = a + 2;
+      ribbonIndices[ib + 3] = a + 2;
+      ribbonIndices[ib + 4] = a + 1;
+      ribbonIndices[ib + 5] = a + 3;
+    }
   }
 
   return {
@@ -2039,9 +2132,206 @@ export function buildSynapticTracts(
     pulsePhases,
     pulseColors,
     pulseIntensities,
+    ribbonPositions,
+    ribbonTangents,
+    ribbonSides,
+    ribbonProgresses,
+    ribbonPhases,
+    ribbonIntensities,
+    ribbonColors,
+    ribbonIndices,
     tractCount,
     lineVertexCount,
+    ribbonVertexCount,
+    ribbonIndexCount,
     pulseCount: tractCount,
     segmentCount: segments,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Coarse 3D spatial voxel grid - O(1)-ish hover picking for 1,000,000 nodes
+// ---------------------------------------------------------------------------
+
+export interface BrainSpatialGrid {
+  /** Cells per axis (default 24 => 13,824 cells). */
+  dim: number;
+  /** World-space minimum corner per axis (`-bounds`). */
+  boundsMin: number;
+  /** World-space cell edge length. */
+  cellSize: number;
+  /** Prefix offsets into `nodeIndices`; length dim^3 + 1. */
+  cellOffsets: Uint32Array;
+  /** Node placement indices grouped by cell. */
+  nodeIndices: Uint32Array;
+  count: number;
+}
+
+const gridCellCoord = (grid: Pick<BrainSpatialGrid, 'dim' | 'boundsMin' | 'cellSize'>, value: number): number =>
+  clamp(Math.floor((value - grid.boundsMin) / grid.cellSize), 0, grid.dim - 1);
+
+/** Builds the compact voxel grid once per placement (O(N), <15 ms for 1M). */
+export function buildBrainSpatialGrid(
+  positions: Float32Array,
+  count: number,
+  options: { dim?: number; bounds?: number } = {},
+): BrainSpatialGrid {
+  const dim = Math.max(1, Math.floor(options.dim ?? 24));
+  const bounds = Math.max(0.5, Number(options.bounds ?? 1.5));
+  const cellSize = (bounds * 2) / dim;
+  const cellCount = dim * dim * dim;
+  const base = { dim, boundsMin: -bounds, cellSize };
+  const counts = new Uint32Array(cellCount);
+  const keys = new Uint32Array(count);
+  for (let i = 0; i < count; i += 1) {
+    const x = positions[i * 3];
+    const y = positions[i * 3 + 1];
+    const z = positions[i * 3 + 2];
+    const ix = gridCellCoord(base, x);
+    const iy = gridCellCoord(base, y);
+    const iz = gridCellCoord(base, z);
+    const cell = (iz * dim + iy) * dim + ix;
+    keys[i] = cell;
+    counts[cell] += 1;
+  }
+  const cellOffsets = new Uint32Array(cellCount + 1);
+  for (let c = 0; c < cellCount; c += 1) {
+    cellOffsets[c + 1] = cellOffsets[c] + counts[c];
+  }
+  const cursor = new Uint32Array(cellCount);
+  for (let c = 0; c < cellCount; c += 1) cursor[c] = cellOffsets[c];
+  const nodeIndices = new Uint32Array(count);
+  for (let i = 0; i < count; i += 1) {
+    const cell = keys[i];
+    nodeIndices[cursor[cell]] = i;
+    cursor[cell] += 1;
+  }
+  return { ...base, cellOffsets, nodeIndices, count };
+}
+
+/**
+ * Returns the node placement indices in voxel cells intersected by the ray
+ * (and optionally a Chebyshev neighborhood of cells around it). Each cell is
+ * visited at most once, so indices are unique.
+ */
+export function queryBrainSpatialRay(
+  grid: BrainSpatialGrid,
+  origin: ArrayLike<number>,
+  direction: ArrayLike<number>,
+  options: { neighborRadius?: number } = {},
+): number[] {
+  if (!grid || grid.count === 0) return [];
+  const ox = origin[0];
+  const oy = origin[1];
+  const oz = origin[2];
+  let dx = direction[0];
+  let dy = direction[1];
+  let dz = direction[2];
+  const dirLen = Math.hypot(dx, dy, dz);
+  if (!Number.isFinite(dirLen) || dirLen < 1e-9) return [];
+  dx /= dirLen;
+  dy /= dirLen;
+  dz /= dirLen;
+
+  const minX = grid.boundsMin;
+  const maxX = grid.boundsMin + grid.dim * grid.cellSize;
+  const inv = (component: number) => (Math.abs(component) > 1e-12 ? 1 / component : Infinity);
+  const ix = inv(dx);
+  const iy = inv(dy);
+  const iz = inv(dz);
+  let tmin = 0;
+  let tmax = Infinity;
+  const slab = (o: number, d: number, i: number, lo: number, hi: number): boolean => {
+    if (!Number.isFinite(i)) return o >= lo && o <= hi;
+    let t1 = (lo - o) * i;
+    let t2 = (hi - o) * i;
+    if (t1 > t2) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
+    }
+    tmin = Math.max(tmin, t1);
+    tmax = Math.min(tmax, t2);
+    return tmin <= tmax;
+  };
+  if (!slab(ox, dx, ix, minX, maxX)) return [];
+  if (!slab(oy, dy, iy, minX, maxX)) return [];
+  if (!slab(oz, dz, iz, minX, maxX)) return [];
+  if (tmax < 0) return [];
+  tmin = Math.max(tmin, 0);
+
+  const sx = ox + dx * tmin;
+  const sy = oy + dy * tmin;
+  const sz = oz + dz * tmin;
+  let cx = gridCellCoord(grid, sx);
+  let cy = gridCellCoord(grid, sy);
+  let cz = gridCellCoord(grid, sz);
+  const stepX = dx > 0 ? 1 : dx < 0 ? -1 : 0;
+  const stepY = dy > 0 ? 1 : dy < 0 ? -1 : 0;
+  const stepZ = dz > 0 ? 1 : dz < 0 ? -1 : 0;
+  const tDeltaX = stepX !== 0 ? Math.abs(grid.cellSize / dx) : Infinity;
+  const tDeltaY = stepY !== 0 ? Math.abs(grid.cellSize / dy) : Infinity;
+  const tDeltaZ = stepZ !== 0 ? Math.abs(grid.cellSize / dz) : Infinity;
+  const nextBoundary = (coord: number, c: number, step: number) =>
+    grid.boundsMin + (step > 0 ? c + 1 : c) * grid.cellSize;
+  let tMaxX =
+    stepX !== 0 ? (nextBoundary(minX, cx, stepX) - sx) / dx : Infinity;
+  let tMaxY =
+    stepY !== 0 ? (nextBoundary(minX, cy, stepY) - sy) / dy : Infinity;
+  let tMaxZ =
+    stepZ !== 0 ? (nextBoundary(minX, cz, stepZ) - sz) / dz : Infinity;
+
+  const dim = grid.dim;
+  const cellCount = dim * dim * dim;
+  const visited = new Uint8Array(cellCount);
+  const result: number[] = [];
+  const radius = Math.max(0, Math.min(2, Math.floor(options.neighborRadius ?? 0)));
+
+  const addCell = (x: number, y: number, z: number) => {
+    if (x < 0 || y < 0 || z < 0 || x >= dim || y >= dim || z >= dim) return;
+    const cell = (z * dim + y) * dim + x;
+    if (visited[cell]) return;
+    visited[cell] = 1;
+    const start = grid.cellOffsets[cell];
+    const end = grid.cellOffsets[cell + 1];
+    for (let k = start; k < end; k += 1) result.push(grid.nodeIndices[k]);
+  };
+  const addCellNeighborhood = (x: number, y: number, z: number) => {
+    if (radius <= 0) {
+      addCell(x, y, z);
+      return;
+    }
+    for (let oz2 = -radius; oz2 <= radius; oz2 += 1) {
+      for (let oy2 = -radius; oy2 <= radius; oy2 += 1) {
+        for (let ox2 = -radius; ox2 <= radius; ox2 += 1) {
+          addCell(x + ox2, y + oy2, z + oz2);
+        }
+      }
+    }
+  };
+
+  let t = tmin;
+  let guard = 0;
+  while (guard++ < dim * 6 + 8) {
+    addCellNeighborhood(cx, cy, cz);
+    if (t > tmax) break;
+    if (tMaxX <= tMaxY && tMaxX <= tMaxZ) {
+      t = tMaxX;
+      if (stepX === 0) break;
+      cx += stepX;
+      tMaxX += tDeltaX;
+    } else if (tMaxY <= tMaxZ) {
+      t = tMaxY;
+      if (stepY === 0) break;
+      cy += stepY;
+      tMaxY += tDeltaY;
+    } else {
+      t = tMaxZ;
+      if (stepZ === 0) break;
+      cz += stepZ;
+      tMaxZ += tDeltaZ;
+    }
+    if (cx < 0 || cy < 0 || cz < 0 || cx >= dim || cy >= dim || cz >= dim) break;
+  }
+  return result;
 }

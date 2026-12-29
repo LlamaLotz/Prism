@@ -23,8 +23,9 @@ import React, { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallba
 import { Eye, Edit2, Edit3, FileText, Calendar, Link2, ChevronUp, ChevronDown, X, Search, Anchor, Wand2, Info, Copy, Check, Scissors, History as HistoryIcon, RotateCcw, Sparkles, Paperclip, ClipboardPaste, Hash, ScanSearch } from './icons';
 import { useContextMenu, type ContextMenuEntry, type ContextMenuResolution } from '../services/contextMenuBus';
 import { copyText } from '../utils/clipboard';
-import { NoteFile, WikiLink, ReconstructedVersion, AppSettings } from '../types';
-import { segmentContent, extractWikiLinks, findBlockLine, findLinkAtOffset } from '../utils/markdownParser';
+import { NoteFile, WikiLink, ReconstructedVersion, AppSettings, type ResolvedNoteRef } from '../types';
+import { getNoteLookupIndex, resolveNote } from './editor/NoteLink';
+import { segmentContent, extractWikiLinks, findBlockLine, findLinkAtOffset, parseMarkdownLinkTarget } from '../utils/markdownParser';
 import { formatNote } from '../utils/formatter';
 import { planNoteSplit, sanitizeFolderName } from '../utils/splitter';
 import { markdownOutline, type OutlineEntry } from '../utils/structurePreview';
@@ -459,6 +460,10 @@ interface EditorProps {
   semanticRefreshToken?: number;
   /** Invoked after the note is split into sections (refresh notes + graph). */
   onVaultChanged?: () => void;
+  /** Local-state-only sync after an atomic backend split persisted the parent. */
+  onContentSynced?: (filePath: string, content: string) => void;
+  /** Total vault notes (enables large-vault lazy dictionary skipping). */
+  vaultNoteCount?: number;
   onEditorModeChange?: (mode: EditorMode) => void;
   paneControls?: WorkspacePaneControls;
   /** True while the active note's content is being read from disk. */
@@ -517,6 +522,8 @@ export const Editor: React.FC<EditorProps> = ({
   scrollRequest,
   semanticRefreshToken = 0,
   onVaultChanged,
+  onContentSynced,
+  vaultNoteCount = 0,
   onEditorModeChange,
   paneControls,
   isLoadingContent = false,
@@ -557,6 +564,11 @@ export const Editor: React.FC<EditorProps> = ({
     }
   }, [publishStudyDirty]);
   const [dictionary, setDictionary] = useState<[string, string][]>([]);
+  const dictionaryRequestedRef = useRef(false);
+  const [dictionaryRequestNonce, setDictionaryRequestNonce] = useState(0);
+  // Batch-resolved backend references for links missing from the locally
+  // loaded notes (paged 1M-note mode).
+  const [resolvedRefs, setResolvedRefs] = useState<Map<string, ResolvedNoteRef>>(new Map());
   const [pendingMentions, setPendingMentions] = useState<LinkMention[]>([]);
   const [incomingBacklinks, setIncomingBacklinks] = useState<BacklinkInfo[]>([]);
   const [isScanning, setIsScanning] = useState(false);
@@ -622,6 +634,8 @@ export const Editor: React.FC<EditorProps> = ({
     createdPaths: string[];
     /** Relative path of the subfolder the section notes were written into. */
     sectionDir: string;
+    /** Leaf subfolder name so Undo Split still works after a parent move. */
+    sectionFolderName: string;
   } | null>(null);
   // Split-in-progress flag (the section files are created one at a time).
   const [isSplitting, setIsSplitting] = useState(false);
@@ -790,7 +804,28 @@ export const Editor: React.FC<EditorProps> = ({
   // earlier) calls this ref at save time.
   const autoApplyMentionsRef = useRef<() => string | null>(() => null);
 
-  const noteTitles = useMemo(() => allNotes.map((n) => n.title), [allNotes]);
+  // O(1) per-line title membership for preview links (lowercase set, memoized
+  // once per notes array reference) + pre-indexed lookup for NoteLink/embeds.
+  const noteLookup = useMemo(() => getNoteLookupIndex(allNotes), [allNotes]);
+  const noteTitles = useMemo<ReadonlySet<string>>(() => {
+    const titles = new Set<string>();
+    for (const n of allNotes) titles.add(n.title.toLowerCase());
+    for (const ref of resolvedRefs.values()) {
+      if (!ref.exists) continue;
+      titles.add(ref.title.toLowerCase());
+      titles.add(ref.query.toLowerCase());
+      titles.add(ref.relativePath.replace(/\.md$/i, '').toLowerCase());
+    }
+    return titles;
+  }, [allNotes, resolvedRefs]);
+  const resolvedRefsByQuery = useMemo(() => {
+    const map = new Map<string, ResolvedNoteRef>();
+    for (const ref of resolvedRefs.values()) {
+      map.set(ref.query.toLowerCase(), ref);
+      map.set(ref.query.replace(/\.md$/i, '').toLowerCase(), ref);
+    }
+    return map;
+  }, [resolvedRefs]);
 
   // Splitting a multi-MB note per render (scroll events, preview frames) is
   // needless GC churn — the line array only changes with the content itself.
@@ -937,6 +972,16 @@ export const Editor: React.FC<EditorProps> = ({
   );
   useEffect(() => {
     if (!vaultPath || !isLinkerReady) return;
+    // Wait until the vault count is known; avoids an initial dictionary pull
+    // racing ahead of the paged snapshot on a 1,000,000-note vault.
+    if (vaultNoteCount <= 0) return;
+    // Massive vaults (>25k notes): never pull the full 1M-tuple dictionary on
+    // note open. Fetch it only after the user explicitly invokes Link Suggest
+    // (or another dictionary-backed action).
+    if (vaultNoteCount > 25_000 && !dictionaryRequestedRef.current) {
+      setDictionary([]);
+      return;
+    }
     let cancelled = false;
     linkerService
       .getVaultDictionary()
@@ -950,7 +995,61 @@ export const Editor: React.FC<EditorProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [vaultPath, isLinkerReady, dictionaryNotesKey]);
+  }, [vaultPath, isLinkerReady, dictionaryNotesKey, vaultNoteCount, dictionaryRequestNonce]);
+
+  // Batch-resolve active-note link targets missing from local `notes` via
+  // resolve_note_refs so links/previews/embeds are exact in paged 1M mode.
+  useEffect(() => {
+    if (!vaultPath || !note?.path) {
+      setResolvedRefs(new Map());
+      return;
+    }
+    if (!content.includes('[[') && !content.includes('](')) {
+      setResolvedRefs(new Map());
+      return;
+    }
+    const targetSet = new Set<string>();
+    for (const link of extractWikiLinks(content)) {
+      if (link.targetTitle) targetSet.add(link.targetTitle);
+    }
+    const mdLinkRegex = /\[[^\]]+\]\(([^)]*)\)/g;
+    let match: RegExpExecArray | null;
+    while ((match = mdLinkRegex.exec(content)) !== null) {
+      const parsed = parseMarkdownLinkTarget(match[1] ?? '');
+      if (!parsed.external && parsed.targetTitle) targetSet.add(parsed.targetTitle);
+      if (targetSet.size >= 1000) break;
+    }
+    const missing: string[] = [];
+    for (const target of targetSet) {
+      if (!resolveNote(noteLookup, target, note.path)) missing.push(target);
+      if (missing.length >= 1000) break;
+    }
+    if (missing.length === 0) {
+      setResolvedRefs(new Map());
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      tauriAPI
+        .resolveNoteRefs({ vaultPath, fromPath: note.path, targets: missing })
+        .then((list) => {
+          if (cancelled || !Array.isArray(list)) return;
+          const next = new Map<string, ResolvedNoteRef>();
+          for (const ref of list) {
+            if (!ref || typeof ref.query !== 'string') continue;
+            next.set(ref.query.toLowerCase(), ref);
+          }
+          setResolvedRefs(next);
+        })
+        .catch(() => {
+          // Browser mocks / offline environments: keep local resolution.
+        });
+    }, 80);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [vaultPath, note?.path, content, noteLookup]);
 
   // Canonical note title resolution always prefers live allNotes metadata over
   // the possibly out-of-date/alphabetic linker dictionary.
@@ -2176,7 +2275,14 @@ export const Editor: React.FC<EditorProps> = ({
   const buildSplitFallback = (source: string): SplitPreviewPlan | null => {
     const currentNote = noteRef.current;
     if (!currentNote) return null;
-    const plan = planNoteSplit(source, currentNote.title, allNotes.map((n) => n.path));
+    const parentDir = currentNote.relativePath.replace(/\\/g, '/').split('/').slice(0, -1).join('/');
+    const localSameFolderPaths = allNotes
+      .filter((n) => {
+        const dir = n.relativePath.replace(/\\/g, '/').split('/').slice(0, -1).join('/');
+        return dir === parentDir;
+      })
+      .map((n) => n.path);
+    const plan = planNoteSplit(source, currentNote.title, localSameFolderPaths);
     if (!plan) return null;
     return {
       mode: 'headings',
@@ -2228,13 +2334,20 @@ export const Editor: React.FC<EditorProps> = ({
         : prev
     );
     try {
+      // Never ship all vault paths over IPC (1,000,000 strings). The backend
+      // checks collisions in O(K) against the target split subfolder via
+      // vaultPath + parentNotePath. Browser-only fallback keeps local paths.
+      const browserOnly = typeof window !== 'undefined' && !('__TAURI_INTERNALS__' in window);
+      const currentParentPath = noteRef.current?.path ?? null;
       const response = await structure.planSplit({
         title,
         content: source,
         mode,
         level: mode === 'headings' ? level : null,
         targetChars: 6000,
-        existingPaths: allNotes.map((n) => n.path),
+        existingPaths: browserOnly ? allNotes.map((n) => n.path) : [],
+        vaultPath: browserOnly ? null : vaultPath,
+        parentNotePath: browserOnly ? null : currentParentPath,
         allowModel: true,
         allowEmbeddings: true,
       });
@@ -2510,24 +2623,26 @@ export const Editor: React.FC<EditorProps> = ({
       : '';
     const sectionDir = folder ? `${folder}/${subfolder}` : subfolder;
 
-    // A note created after the preview could now occupy a target path. The
-    // backend already de-duplicates against the existingPaths snapshot; this
-    // guards the window between preview and apply.
-    const existingPaths = new Set(allNotes.map((item) => normalizeAbsolutePath(item.path)));
-    const root = vaultPath.replace(/[\\/]+$/, '');
-    const conflicts = plan.sections.filter((section) =>
-      existingPaths.has(normalizeAbsolutePath(`${root}/${sectionDir}/${section.fileName}.md`))
-    );
-    if (conflicts.length > 0) {
-      setSplitDialog((prev) =>
-        prev
-          ? {
-              ...prev,
-              staleError: `A section file already exists (${conflicts[0].fileName}.md). Refresh the preview to choose new names.`,
-            }
-          : prev
+    // A note created after the preview could now occupy a target path. In
+    // huge paged vaults allNotes is not exhaustive, so rely on the backend's
+    // authoritative CONFLICT check inside apply_note_split instead of scanning.
+    if (allNotes.length <= 10_000) {
+      const existingPaths = new Set(allNotes.map((item) => normalizeAbsolutePath(item.path)));
+      const root = vaultPath.replace(/[\\/]+$/, '');
+      const conflicts = plan.sections.filter((section) =>
+        existingPaths.has(normalizeAbsolutePath(`${root}/${sectionDir}/${section.fileName}.md`))
       );
-      return;
+      if (conflicts.length > 0) {
+        setSplitDialog((prev) =>
+          prev
+            ? {
+                ...prev,
+                staleError: `A section file already exists (${conflicts[0].fileName}.md). Refresh the preview to choose new names.`,
+              }
+            : prev
+        );
+        return;
+      }
     }
 
     setIsSplitting(true);
@@ -2535,41 +2650,85 @@ export const Editor: React.FC<EditorProps> = ({
       prev ? { ...prev, applying: true, applyError: null, staleError: null } : prev
     );
     const createdPaths: string[] = [];
+    let atomicApplied = false;
     try {
-      for (const section of plan.sections) {
-        const relativePath = `${sectionDir}/${section.fileName}.md`;
-        const result = await tauriAPI.createFile({
-          vaultPath,
-          relativePath,
-          content: section.content,
-        });
-        if (!result.success || !result.fullPath) {
-          throw new Error(result.error || `Failed to create ${relativePath}`);
+      // One atomic IPC call commits parent content + every section, indexes
+      // them, and emits vault-tree-delta. Browser/mock environments without
+      // apply_note_split fall back to the legacy per-file loop.
+      if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+        try {
+          const atomic = await tauriAPI.applyNoteSplit({
+            vaultPath,
+            parentNotePath: currentNote.path,
+            parentContent: plan.parentContent,
+            sectionDir,
+            sections: plan.sections.map((section) => ({
+              title: section.title,
+              fileName: section.fileName,
+              content: section.content,
+            })),
+          });
+          if (atomic && Array.isArray(atomic.createdPaths) && atomic.createdPaths.length > 0) {
+            createdPaths.push(...atomic.createdPaths);
+            atomicApplied = true;
+            appLogger.info(`Split: atomically created ${createdPaths.length} sections in ${atomic.sectionDir || sectionDir}`);
+          }
+        } catch (error) {
+          const message =
+            error instanceof Error ? error.message : typeof error === 'string' ? error : String(error ?? '');
+          // Real backend validation/conflict errors must surface verbatim;
+          // only an unavailable command falls through to the legacy fallback.
+          if (/^[A-Z_]+:\s?/.test(message)) throw error;
         }
-        createdPaths.push(result.fullPath);
-        appLogger.info(`Split: created ${relativePath}`);
       }
 
-      // Replace the parent with the index of links only after every section
-      // file exists. Snapshot the original content + created paths so Undo
-      // Split can fully roll this back.
+      if (!atomicApplied) {
+        for (const section of plan.sections) {
+          const relativePath = `${sectionDir}/${section.fileName}.md`;
+          const result = await tauriAPI.createFile({
+            vaultPath,
+            relativePath,
+            content: section.content,
+          });
+          if (!result.success || !result.fullPath) {
+            throw new Error(result.error || `Failed to create ${relativePath}`);
+          }
+          createdPaths.push(result.fullPath);
+          appLogger.info(`Split: created ${relativePath}`);
+        }
+      }
+
+      // Snapshot the original content + created paths so Undo Split can fully
+      // roll this back (including after the parent note/folder was moved).
       updateContent(plan.parentContent);
-      await onSaveContent(currentNote.path, plan.parentContent);
+      if (atomicApplied) {
+        onContentSynced?.(currentNote.path, plan.parentContent);
+      } else {
+        await onSaveContent(currentNote.path, plan.parentContent);
+      }
+      publishStudySaved(currentNote.path, plan.parentContent);
       tauriAPI.recordNoteVersion(currentNote.path, plan.parentContent).catch(() => {});
-      setSplitSnapshot({ parentContent: source, createdPaths, sectionDir });
+      setSplitSnapshot({
+        parentContent: source,
+        createdPaths,
+        sectionDir,
+        sectionFolderName: subfolder,
+      });
       setSplitDialog(null);
       onVaultChanged?.();
     } catch (error) {
-      // File creation is not transactional: remove any files this attempt
-      // created and restore the parent note so a failed split leaves no
-      // half-written sections behind.
-      for (const path of [...createdPaths].reverse()) {
-        await tauriAPI.deleteFile(path).catch(() => {});
-      }
-      if (sectionDir) {
-        await tauriAPI
-          .deleteFolder({ vaultPath, relativePath: sectionDir, onlyIfEmpty: true })
-          .catch(() => {});
+      // Legacy loop file creation is not transactional: remove any files this
+      // attempt created and restore the parent note so a failed split leaves
+      // no half-written sections behind. Atomic splits roll back server-side.
+      if (!atomicApplied) {
+        for (const path of [...createdPaths].reverse()) {
+          await tauriAPI.deleteFile(path).catch(() => {});
+        }
+        if (sectionDir) {
+          await tauriAPI
+            .deleteFolder({ vaultPath, relativePath: sectionDir, onlyIfEmpty: true })
+            .catch(() => {});
+        }
       }
       if (contentRef.current !== source) updateContent(source);
       const message = error instanceof Error ? error.message : String(error);
@@ -2606,36 +2765,72 @@ export const Editor: React.FC<EditorProps> = ({
   };
 
   const handleUndoFormat = () => {
-    if (!note || formatSnapshot === null) return;
+    const activeNote = noteRef.current ?? note;
+    if (!activeNote || formatSnapshot === null) return;
     updateContent(formatSnapshot);
-    onSaveContent(note.path, formatSnapshot);
-    tauriAPI.recordNoteVersion(note.path, formatSnapshot).catch(() => {});
+    onSaveContent(activeNote.path, formatSnapshot);
+    tauriAPI.recordNoteVersion(activeNote.path, formatSnapshot).catch(() => {});
     setFormatSnapshot(null);
   };
 
   // Undo the last split: delete the created section notes and restore the
-  // parent note's original content.
+  // parent note's original content. Paths are rebased from the current note
+  // location so Undo Split keeps working right after a note/folder move.
   const handleUndoSplit = async () => {
-    if (!note || !splitSnapshot || isSplitting) return;
+    const activeNote = noteRef.current ?? note;
+    if (!activeNote || !splitSnapshot || isSplitting) return;
     const snap = splitSnapshot;
     setSplitSnapshot(null);
     try {
-      for (const p of snap.createdPaths) {
+      const normalize = (value: string) => value.replace(/\\/g, '/').replace(/\/+$/, '');
+      const currentNotePath = normalize(activeNote.path);
+      const currentSlash = currentNotePath.lastIndexOf('/');
+      const currentParentAbs = currentSlash >= 0 ? currentNotePath.slice(0, currentSlash) : '';
+      const currentRel = normalize(activeNote.relativePath || activeNote.path);
+      const currentRelSlash = currentRel.lastIndexOf('/');
+      const currentParentRel = currentRelSlash >= 0 ? currentRel.slice(0, currentRelSlash) : '';
+      const sectionFolderName =
+        snap.sectionFolderName ||
+        snap.createdPaths[0]?.replace(/\\/g, '/').split('/').slice(-2, -1)[0] ||
+        snap.sectionDir.split('/').pop() ||
+        '';
+      const currentSectionRel = currentParentRel
+        ? `${currentParentRel}/${sectionFolderName}`
+        : sectionFolderName;
+      const currentCreatedPaths = snap.createdPaths.map((p) => {
+        const base = normalize(p).split('/').pop() ?? '';
+        return currentParentAbs
+          ? `${currentParentAbs}/${sectionFolderName}/${base}`
+          : `${sectionFolderName}/${base}`;
+      });
+      for (const p of currentCreatedPaths) {
         const res = await tauriAPI.deleteFile(p);
-        if (!res.success) throw new Error(res.error || `Failed to delete ${p}`);
+        if (!res.success) {
+          // Fall back to the original path (e.g. path mapping edge case).
+          const original = snap.createdPaths[currentCreatedPaths.indexOf(p)];
+          const retry = original && original !== p ? await tauriAPI.deleteFile(original) : res;
+          if (!retry.success) throw new Error(retry.error || `Failed to delete ${p}`);
+        }
       }
       // Remove the now-empty section folder (best-effort, and only when empty
-      // so any notes the user added after splitting are never deleted).
-      if (snap.sectionDir) {
-        await tauriAPI.deleteFolder({
+      // so any notes the user added after splitting are never deleted). Try
+      // the rebased path first, then the original path (note moved alone).
+      if (sectionFolderName) {
+        const removed = await tauriAPI.deleteFolder({
           vaultPath,
-          relativePath: snap.sectionDir,
+          relativePath: currentSectionRel,
           onlyIfEmpty: true,
         });
+        if (!removed.success && snap.sectionDir && snap.sectionDir !== currentSectionRel) {
+          await tauriAPI
+            .deleteFolder({ vaultPath, relativePath: snap.sectionDir, onlyIfEmpty: true })
+            .catch(() => {});
+        }
       }
       updateContent(snap.parentContent);
-      await onSaveContent(note.path, snap.parentContent);
-      tauriAPI.recordNoteVersion(note.path, snap.parentContent).catch(() => {});
+      await onSaveContent(currentNotePath, snap.parentContent);
+      publishStudySaved(currentNotePath, snap.parentContent);
+      tauriAPI.recordNoteVersion(currentNotePath, snap.parentContent).catch(() => {});
       onVaultChanged?.();
     } catch (e) {
       console.error('Undo split failed:', e);
@@ -2722,17 +2917,26 @@ export const Editor: React.FC<EditorProps> = ({
   // runs on note switch and on lazy content arrival, but not on unrelated
   // metadata updates (updatedAt, refresh recreations with same content).
   const lastNotePathRef = useRef<string | null>(null);
-  useEffect(()=>registerEditorRelocation(async(oldPath,newPath,move)=>{
-    if(noteRef.current?.path!==oldPath){await move();return;}
+  useEffect(()=>registerEditorRelocation(async(oldPath,newPath,move,alreadyMoved)=>{
+    if(noteRef.current?.path!==oldPath){
+      // The relocating note is not the mounted active note; only keep the
+      // active path bookkeeping consistent when React already updated it.
+      if(alreadyMoved && noteRef.current?.path===newPath) lastNotePathRef.current=newPath;
+      await move();
+      return;
+    }
     if(timerRef.current)clearTimeout(timerRef.current);
     if(idleHistoryTimerRef.current)clearTimeout(idleHistoryTimerRef.current);
     timerRef.current=null;idleHistoryTimerRef.current=null;
     const doc=contentRef.current;
-    await saveRef.current(oldPath,doc);
+    // After a virtual relocation overlay is accepted, old paths may no longer
+    // be writable; flush directly to the destination path instead.
+    await saveRef.current(alreadyMoved ? newPath : oldPath,doc);
     await move();
     lastNotePathRef.current=newPath;
-    noteRef.current={...noteRef.current!,path:newPath,content:contentRef.current};
+    noteRef.current={...noteRef.current!,path:newPath,relativePath:newPath===oldPath?noteRef.current!.relativePath:noteRef.current!.relativePath,content:contentRef.current};
     publishStudyDirty(oldPath,false);
+    if(oldPath!==newPath) publishStudyDirty(newPath,false);
     return contentRef.current;
   }),[publishStudyDirty]);
 
@@ -3076,8 +3280,22 @@ const sidecarPath = (notePath: string): string => {
     };
   }, []);
 
-  const linkContextRef = useRef({ notes: allNotes, notePath: note?.path ?? '', activeContent: content, onOpen: onWikiLinkClick });
-  linkContextRef.current = { notes: allNotes, notePath: note?.path ?? '', activeContent: content, onOpen: onWikiLinkClick };
+  const linkContextRef = useRef({
+    notes: allNotes,
+    lookup: noteLookup,
+    resolvedRefs: resolvedRefsByQuery,
+    notePath: note?.path ?? '',
+    activeContent: content,
+    onOpen: onWikiLinkClick,
+  });
+  linkContextRef.current = {
+    notes: allNotes,
+    lookup: noteLookup,
+    resolvedRefs: resolvedRefsByQuery,
+    notePath: note?.path ?? '',
+    activeContent: content,
+    onOpen: onWikiLinkClick,
+  };
   const changeMode = (next: EditorMode) => { if (next === 'preview') forceSave(); setMode(next); onEditorModeChange?.(next); requestAnimationFrame(() => viewRef.current?.requestMeasure()); };
   const changeProperty = (key: PropertyKey, value: string | string[]) => {
     try {
@@ -3457,6 +3675,10 @@ const sidecarPath = (notePath: string): string => {
   };
 
   const openAiAction = async (type: 'LINK_SUGGEST' | 'FORMAT' | 'AI_SCAN') => {
+    if (type === 'LINK_SUGGEST' && !dictionaryRequestedRef.current) {
+      dictionaryRequestedRef.current = true;
+      setDictionaryRequestNonce((value) => value + 1);
+    }
     // Persist unsaved edits first so the AI preview is generated against the
     // saved file and never fails with a stale-content CONFLICT.
     await forceSaveRef.current();

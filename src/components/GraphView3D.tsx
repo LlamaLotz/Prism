@@ -10,6 +10,7 @@ import { mixHex, hexToRgba } from '../utils/accentColor';
 import { usePrefersReducedMotion } from '../utils/usePrefersReducedMotion';
 import type { TraceGlow } from '../services/traceGlow';
 import { computeBrainExposure } from './graph/brainGeometry';
+import { limitInteractiveGraph, MAX_INTERACTIVE_FORCE_NODES } from '../utils/graphScale';
 
 interface GraphView3DProps {
   graphData: { nodes: GraphNode[]; links: GraphLink[] };
@@ -43,6 +44,8 @@ interface GraphView3DProps {
   traceGlow?: TraceGlow | null;
   buildNodeContextMenu?: (node: GraphNode | null) => ContextMenuEntry[];
   buildEmptyContextMenu?: (options: { onReset: () => void; autoRotate?: boolean; onToggleAutoRotate?: () => void }) => ContextMenuEntry[];
+  /** High-scale banner action: switch to full-vault Brain 3D. */
+  onSwitchToBrain3D?: () => void;
 }
 
 interface TooltipState {
@@ -130,7 +133,7 @@ function seedUnpositionedFibonacci(nodes: any[]): void {
 }
 
 export const GraphView3D: React.FC<GraphView3DProps> = ({
-  graphData,
+  graphData: fullGraphData,
   activeNote,
   onSelectNoteByTitle,
   toolbarExtra,
@@ -153,7 +156,18 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   traceGlow,
   buildNodeContextMenu,
   buildEmptyContextMenu,
+  onSwitchToBrain3D,
 }) => {
+  // High-scale guard: cap the interactive force graph at 2,500 nodes (active
+  // note + focused cluster + 2-hop neighborhood + top-degree hubs).
+  const highScaleSubset = useMemo(
+    () => limitInteractiveGraph(fullGraphData, { activeNote, focus, maxNodes: MAX_INTERACTIVE_FORCE_NODES }),
+    [fullGraphData, activeNote, focus],
+  );
+  const graphData = useMemo(
+    () => (highScaleSubset.truncated ? { nodes: highScaleSubset.nodes, links: highScaleSubset.links } : fullGraphData),
+    [fullGraphData, highScaleSubset],
+  );
   const graphRef = useRef<any>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const pausedRef = useRef(false);
@@ -1531,6 +1545,26 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
           cooldownTime={prefersReducedMotion && !dragging ? 0 : 1200}
         />
         {focusOverlay}
+        {highScaleSubset.truncated && (
+          <div
+            className="graph-high-scale-banner absolute bottom-4 right-4 z-20 flex items-center gap-3 rounded-xl border border-slate-700/70 bg-slate-900/90 px-3.5 py-2 text-[11px] text-slate-300 shadow-lg backdrop-blur-md"
+            role="status"
+            data-graph-high-scale-banner
+          >
+            <span>
+              Showing top {highScaleSubset.renderedNodes.toLocaleString()} connected hubs &amp; active
+              neighborhood of {highScaleSubset.totalNodes.toLocaleString()} notes &middot; Switch to
+              Brain 3D for full-vault view
+            </span>
+            <button
+              type="button"
+              className="shrink-0 rounded-md border border-brand-500/40 bg-brand-500/10 px-2 py-1 font-medium text-brand-300 transition-colors hover:bg-brand-500/20"
+              onClick={() => onSwitchToBrain3D?.()}
+            >
+              Switch to Brain 3D
+            </button>
+          </div>
+        )}
         {tooltip && (
           <div className="absolute z-10 pointer-events-none bg-slate-900/95 border border-slate-700/80 rounded-lg px-3 py-2 shadow-2xl backdrop-blur-sm"
             style={{ left: tooltip.x + 14, top: tooltip.y - 8, transform: 'translateY(-100%)' }}>

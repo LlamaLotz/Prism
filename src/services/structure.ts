@@ -94,10 +94,35 @@ export interface NoteSplitRequest {
   mode: StructureSplitMode;
   level?: number | null;
   targetChars?: number | null;
+  /** Optional for large vaults: backend checks collisions in the target subfolder. */
   existingPaths?: string[];
+  /** Active vault path paired with `parentNotePath` for O(K) collision checks. */
+  vaultPath?: string | null;
+  /** Parent note path (normalized absolute or vault-relative). */
+  parentNotePath?: string | null;
   allowModel?: boolean;
   /** Opt-in local embeddings for `semantic` mode; defaults to true server-side. */
   allowEmbeddings?: boolean;
+}
+
+export interface ApplyNoteSplitSection {
+  title: string;
+  fileName: string;
+  content: string;
+}
+
+export interface ApplyNoteSplitRequest {
+  vaultPath: string;
+  parentNotePath: string;
+  parentContent: string;
+  sectionDir: string;
+  sections: ApplyNoteSplitSection[];
+}
+
+export interface ApplyNoteSplitResponse {
+  createdPaths: string[];
+  sectionDir: string;
+  graphVersion: number;
 }
 
 export interface SectionPlan {
@@ -139,6 +164,9 @@ export const structure = {
     invoke<NoteFormatPreview>('preview_note_format', { request }),
   planSplit: (request: NoteSplitRequest) =>
     invoke<NoteSplitPlan>('plan_note_split', { request }),
+  /** Atomically commits the parent content and all section notes in one IPC call. */
+  applySplit: (request: ApplyNoteSplitRequest) =>
+    invoke<ApplyNoteSplitResponse>('apply_note_split', { request }),
 };
 
 export const STRUCTURE_ERROR_CODES = [

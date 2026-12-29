@@ -21,6 +21,15 @@ import { traceRuntime } from '../services/traceRuntime';
 import { normalizeNoteSourceId, normalizeSourceId, normalizeSourcePath } from '../utils/sourcePaths';
 import { PrismButton, PrismInput, PrismSpinner, useGlisseTheme } from './glisse';
 import { openContextMenu, useContextMenu, type ContextMenuEntry } from '../services/contextMenuBus';
+import {
+  buildVaultFolderTree,
+  folderHasChildren,
+  folderItemCount,
+  folderItemLabel,
+  formatItemCount,
+  type VaultFolderNode,
+  type VaultTreeFolderEntry,
+} from '../utils/vaultTree';
 
 interface SidebarProps {
   notes: NoteFile[];
@@ -99,82 +108,65 @@ interface SidebarProps {
   onRemoveNotebookSource?: (sourceId: string) => void;
   /** Notes cited outside the notebook selection; highlighted until checked. */
   highlightedSourcePaths?: ReadonlySet<string>;
+  /** Authoritative folder summary from `get_vault_tree_snapshot` (paged 1M mode). */
+  folderEntries?: readonly VaultTreeFolderEntry[] | null;
+  /** Next note page offset per folder (`null` = final page). */
+  folderNextOffsets?: ReadonlyMap<string, number | null> | null;
+  /** Folders currently fetching a lazy note page. */
+  folderLoading?: ReadonlySet<string> | null;
+  /** Called when a folder expands; the app lazily fetches its direct notes. */
+  onExpandFolder?: (relativePath: string) => void;
+  /** Called when the "Load more…" sentinel (or bottom auto-scroll) needs the next page. */
+  onLoadMoreNotes?: (relativePath: string, offset: number) => void;
   /** Increment to expand the sidebar and focus the Notebook Sources bar. */
   sourcesReveal?: number | null;
 }
 
-/** A single folder in the sidebar tree. */
-interface FolderNode {
-  name: string;
-  /** POSIX-style relative path of this folder (e.g. `Projects/Book`). */
-  relativePath: string;
-  children: FolderNode[];
-  notes: NoteFile[];
-}
+type FolderNode = VaultFolderNode;
 
 const EXPANDED_KEY = 'prism_expanded_folders';
 
-function countNotes(folder: FolderNode): number {
-  return folder.notes.length + folder.children.reduce((n, c) => n + countNotes(c), 0);
-}
+/** Virtualized sidebar window constants (applies only above 250 visible rows). */
+const SIDEBAR_VIRTUAL_THRESHOLD = 250;
+const SIDEBAR_ROW_HEIGHT = 36;
+const SIDEBAR_OVERSCAN = 20;
 
-/** Groups notes into a nested folder tree. `onDiskFolders` (POSIX-style
- *  relative paths, incl. empty ones) seed the tree first so folders without
- *  any notes still render; notes are then dropped into their folder chain.
- *  Notes sitting directly in the vault root come back as `rootNotes`. */
-function buildFolderTree(
-  notes: NoteFile[],
-  onDiskFolders: string[]
-): { rootNotes: NoteFile[]; folders: FolderNode[] } {
-  const folderMap = new Map<string, FolderNode>();
-  const rootNotes: NoteFile[] = [];
+type SidebarFlatRow =
+  | { kind: 'note'; key: string; note: NoteFile; depth: number }
+  | { kind: 'folder'; key: string; folder: FolderNode; depth: number }
+  | { kind: 'load-more'; key: string; folder: FolderNode; depth: number };
 
-  // Create a node for a folder path (and every ancestor), returning it.
-  const ensureFolder = (path: string): FolderNode => {
-    let node = folderMap.get(path);
-    if (node) return node;
-    const slashIdx = path.lastIndexOf('/');
-    const name = slashIdx >= 0 ? path.slice(slashIdx + 1) : path;
-    node = { name, relativePath: path, children: [], notes: [] };
-    folderMap.set(path, node);
-    if (slashIdx >= 0) {
-      ensureFolder(path.slice(0, slashIdx)).children.push(node);
-    }
-    return node;
-  };
-
-  // 1. Seed folders straight from disk (empty folders included).
-  for (const f of onDiskFolders) {
-    ensureFolder(f);
+/** Flattens the expanded folder tree into the exact row order the tree renders. */
+function flattenSidebarRows(
+  rootNotes: NoteFile[],
+  folders: FolderNode[],
+  collapsed: ReadonlySet<string>,
+  folderNextOffsets?: ReadonlyMap<string, number | null>,
+): SidebarFlatRow[] {
+  const rows: SidebarFlatRow[] = [];
+  for (const note of rootNotes) {
+    rows.push({ kind: 'note', key: `note:${note.path}`, note, depth: 0 });
   }
-
-  // 2. Drop each note into its folder chain.
-  for (const note of notes) {
-    const rel = note.relativePath.replace(/\\/g, '/');
-    const parts = rel.split('/').filter(Boolean);
-    const fileName = parts.pop();
-    if (!fileName) continue;
-    // No folder segments left after the filename → the note sits directly in
-    // the vault root (e.g. `relativePath === "note.md"`).
-    if (parts.length === 0) {
-      rootNotes.push(note);
-      continue;
+  const walk = (folder: FolderNode, depth: number) => {
+    rows.push({ kind: 'folder', key: `folder:${folder.relativePath}`, folder, depth });
+    if (collapsed.has(folder.relativePath)) return;
+    for (const note of folder.notes) {
+      rows.push({ kind: 'note', key: `note:${note.path}`, note, depth: depth + 1 });
     }
-    ensureFolder(parts.join('/')).notes.push(note);
-  }
-
-  const folders = Array.from(folderMap.values())
-    .filter((f) => !f.relativePath.includes('/'))
-    .sort((a, b) => a.name.localeCompare(b.name));
-
-  // Nested children were pushed in discovery order; sort them for a stable UI.
-  const sortRecursive = (f: FolderNode) => {
-    f.children.sort((a, b) => a.name.localeCompare(b.name));
-    f.children.forEach(sortRecursive);
+    for (const child of folder.children) {
+      walk(child, depth + 1);
+    }
+    if (folderNextOffsets?.get(folder.relativePath) != null) {
+      rows.push({
+        kind: 'load-more',
+        key: `load-more:${folder.relativePath}`,
+        folder,
+        depth: depth + 1,
+      });
+    }
   };
-  folders.forEach(sortRecursive);
-
-  return { rootNotes, folders };
+  for (const folder of folders) walk(folder, 0);
+  return rows;
 }
 
 // Isolated 1-second clock: owns its own state so ticking never re-renders the
@@ -271,6 +263,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onPreviewNotebookSource,
   onRemoveNotebookSource,
   highlightedSourcePaths,
+  folderEntries = null,
+  folderNextOffsets = null,
+  folderLoading = null,
+  onExpandFolder,
+  onLoadMoreNotes,
   sourcesReveal = null,
 }) => {
   const gloss = useGlisseTheme().active;
@@ -300,6 +297,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   });
   useEffect(()=>{if(!reveal)return;setCollapsed(previous=>new Set([...previous].filter(path=>path!==reveal.path&&!reveal.path.startsWith(path+'/'))));requestAnimationFrame(()=>{document.querySelectorAll<HTMLElement>('[data-folder-path]').forEach(el=>{if(el.dataset.folderPath===reveal.path){el.scrollIntoView({block:'nearest'});el.focus();}});});},[reveal?.ts]);
   const toggleFolder = (relativePath: string) => {
+    const willExpand = collapsed.has(relativePath);
     setCollapsed((prev) => {
       const next = new Set(prev);
       if (next.has(relativePath)) next.delete(relativePath);
@@ -311,6 +309,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       }
       return next;
     });
+    if (willExpand) onExpandFolder?.(relativePath);
   };
 
   // Create-menu (the + button) dropdown state + outside-click/Escape close.
@@ -468,11 +467,30 @@ export const Sidebar: React.FC<SidebarProps> = ({
     if (!hasSearch) return [];
     const byPath = new Map(notes.map(note => [note.path, note]));
     const byRelative = new Map(notes.map(note => [note.relativePath.replace(/\\/g, '/').toLowerCase(), note]));
+    const vaultNorm = normalizeSourcePath(vaultPath);
     return (activeSearchResult?.items ?? []).flatMap((hit, index) => {
       const note = byPath.get(hit.path) ?? byRelative.get(String(hit.path).replace(/\\/g, '/').toLowerCase());
-      return note ? [{ note, hit, index }] : [];
+      if (note) return [{ note, hit, index }];
+      // Paged 1M-note mode: search hits can live in folders whose note pages
+      // are not loaded in JS yet - materialize lightweight metadata on demand.
+      const rawPath = String(hit.path ?? '').replace(/\\/g, '/');
+      if (!rawPath) return [];
+      let relativePath = normalizeSourcePath(rawPath);
+      if (vaultNorm && relativePath.startsWith(`${vaultNorm}/`)) {
+        relativePath = relativePath.slice(vaultNorm.length + 1);
+      }
+      const synthetic: NoteFile = {
+        path: rawPath.startsWith('/') || /^[A-Za-z]:\//.test(rawPath)
+          ? rawPath
+          : `${vaultPath.replace(/[\\/]+$/, '')}/${relativePath}`,
+        relativePath,
+        name: relativePath.split('/').pop() ?? `${hit.title ?? 'Note'}.md`,
+        title: hit.title ?? relativePath.split('/').pop()?.replace(/\.md$/i, '') ?? 'Note',
+        updatedAt: 0,
+      };
+      return [{ note: synthetic, hit, index }];
     });
-  }, [notes, hasSearch, activeSearchResult]);
+  }, [notes, hasSearch, activeSearchResult, vaultPath]);
   const matchContextFor = (hit: SearchHit): string => {
     const snippet = String(hit.snippet ?? '').replace(/\s+/g, ' ').trim();
     switch (hit.matchKind) {
@@ -511,9 +529,95 @@ export const Sidebar: React.FC<SidebarProps> = ({
   };
 
   const { rootNotes, folders } = useMemo(
-    () => buildFolderTree(notes, foldersProp),
-    [notes, foldersProp]
+    () => buildVaultFolderTree(notes, foldersProp, folderEntries),
+    [notes, foldersProp, folderEntries]
   );
+
+  // Virtualized sidebar viewport (activates only above 250 visible rows so the
+  // small-tree DOM structure/html stays byte-for-byte identical for tests).
+  const treeScrollRef = useRef<HTMLDivElement | null>(null);
+  const [virtualScroll, setVirtualScroll] = useState({ top: 0, height: 640 });
+  const flatRows = useMemo(
+    () => flattenSidebarRows(rootNotes, folders, collapsed, folderNextOffsets ?? undefined),
+    [rootNotes, folders, collapsed, folderNextOffsets],
+  );
+  const useVirtualTree = !hasSearch && themeStyle !== 'gloss' && flatRows.length > SIDEBAR_VIRTUAL_THRESHOLD;
+  const virtualStart = useVirtualTree
+    ? Math.max(0, Math.floor(virtualScroll.top / SIDEBAR_ROW_HEIGHT) - SIDEBAR_OVERSCAN)
+    : 0;
+  const virtualEnd = useVirtualTree
+    ? Math.min(
+        flatRows.length,
+        Math.ceil((virtualScroll.top + virtualScroll.height) / SIDEBAR_ROW_HEIGHT) + SIDEBAR_OVERSCAN,
+      )
+    : 0;
+  const loadingMoreRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!useVirtualTree) return;
+    const el = treeScrollRef.current;
+    if (!el) return;
+    const sync = () => setVirtualScroll({ top: el.scrollTop, height: el.clientHeight || 640 });
+    sync();
+    let frame = 0;
+    const onScroll = () => {
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        sync();
+      });
+    };
+    el.addEventListener('scroll', onScroll, { passive: true });
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(sync) : null;
+    observer?.observe(el);
+    return () => {
+      if (frame) cancelAnimationFrame(frame);
+      el.removeEventListener('scroll', onScroll);
+      observer?.disconnect();
+    };
+  }, [useVirtualTree]);
+
+  // Lazily fetch direct notes for expanded folders currently in the viewport
+  // (massive paged vaults; App no-ops for small vaults).
+  const onExpandFolderRef = useRef(onExpandFolder);
+  onExpandFolderRef.current = onExpandFolder;
+  useEffect(() => {
+    if (themeStyle === 'gloss' || !onExpandFolderRef.current) return;
+    const rows = useVirtualTree ? flatRows.slice(virtualStart, virtualEnd) : flatRows;
+    for (const row of rows) {
+      if (row.kind === 'folder' && !collapsed.has(row.folder.relativePath)) {
+        onExpandFolderRef.current(row.folder.relativePath);
+      }
+    }
+  }, [themeStyle, useVirtualTree, flatRows, virtualStart, virtualEnd, collapsed]);
+
+  // Load the next page automatically as the viewport nears the bottom of an
+  // expanded folder that still has more note pages.
+  useEffect(() => {
+    if (!useVirtualTree || !onLoadMoreNotes || !folderNextOffsets) return;
+    if (virtualEnd < flatRows.length - 8) return;
+    const tailIndex = Math.min(flatRows.length - 1, Math.max(0, virtualEnd));
+    let nextRow: SidebarFlatRow | undefined = flatRows[tailIndex];
+    if (nextRow && nextRow.kind !== 'load-more') {
+      for (let k = tailIndex; k >= Math.max(0, tailIndex - 4); k -= 1) {
+        if (flatRows[k]?.kind === 'load-more') {
+          nextRow = flatRows[k];
+          break;
+        }
+      }
+    }
+    if (!nextRow) return;
+    let target: FolderNode | undefined;
+    if (nextRow.kind === 'load-more') target = nextRow.folder;
+    else if (nextRow.kind === 'folder') target = nextRow.folder;
+    if (!target) return;
+    const rel = target.relativePath;
+    const nextOffset = folderNextOffsets.get(rel);
+    if (nextOffset == null || folderLoading?.has(rel) || loadingMoreRef.current.has(rel)) return;
+    loadingMoreRef.current.add(rel);
+    onLoadMoreNotes(rel, nextOffset);
+    const timer = window.setTimeout(() => loadingMoreRef.current.delete(rel), 600);
+    return () => window.clearTimeout(timer);
+  }, [useVirtualTree, virtualEnd, flatRows, folderNextOffsets, folderLoading, onLoadMoreNotes]);
   const allFolderPaths = useMemo(() => {
     const paths: string[] = [];
     const walk = (nodes: FolderNode[]) => {
@@ -852,91 +956,148 @@ export const Sidebar: React.FC<SidebarProps> = ({
     );
   };
 
-  // Folder row: expand/collapse chevron, name, note count, and a delete
+  // Folder row: expand/collapse chevron, name, direct-item count, and a delete
   // button in the pill (shown on hover) that removes the folder + contents.
   // Notes and folders are draggable; dropping onto a folder nests the item,
   // while dropping on the sidebar background moves it back to the vault root.
-  const renderFolder = (folder: FolderNode, depth: number) => {
+  const renderFolderHeader = (folder: FolderNode, depth: number) => {
     const isCollapsed = collapsed.has(folder.relativePath);
-    const total = countNotes(folder);
+    const total = folderItemCount(folder);
     const folderChoice = sourceChooserMode ? folderSourceState(folder) : null;
+    const hasChildren = folderHasChildren(folder);
     return (
-      <div key={folder.relativePath} data-folder-drop-target={folder.relativePath}>
-        <div
-          tabIndex={0}
-          aria-expanded={!isCollapsed}
-          onKeyDown={e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();if(!sourceChooserMode)onSelectFolder?.(folder.relativePath);toggleFolder(folder.relativePath);}}}
-          data-folder-path={folder.relativePath}
-          data-source-checked={folderChoice ? (folderChoice.checked ? 'true' : folderChoice.indeterminate ? 'mixed' : 'false') : undefined}
-          className={`group flex items-center justify-between text-xs px-3 py-2 rounded-lg transition-all ${
-            draggingPath === folder.relativePath ? 'cursor-grabbing' : 'cursor-default'
-          } ${
-            isCollapsed
-              ? 'text-[var(--nb-secondary)] hover:text-[var(--nb-secondary)]'
-              : 'text-[var(--nb-secondary)] hover:text-[var(--nb-secondary)] hover:bg-[var(--nb-card)]'
-          } ${dragOverFolder === folder.relativePath ? 'ring-1 ring-brand-400 bg-brand-500/10' : ''}`}
-          style={{ paddingLeft: `min(${Math.min(depth, 4) * 12 + 8}px, max(8px, calc(100cqi - 160px)))` }}
-          onClick={() => {
-            if (suppressClickRef.current) {
-              suppressClickRef.current = false;
-              return;
-            }
-            // Source chooser rule: a folder row click only expands/collapses;
-            // it never auto-selects the notes inside.
-            if (!sourceChooserMode) onSelectFolder?.(folder.relativePath);
-            toggleFolder(folder.relativePath);
-          }}
-          onPointerDown={(e) => startPointerDrag(e, { type: 'folder', path: folder.relativePath })}
-          title={sourceChooserMode ? `${isCollapsed ? 'Expand' : 'Collapse'} ${folder.name}` : `${isCollapsed ? 'Expand' : 'Collapse'} ${folder.name}; drag to move or nest`}
-        >
-          <div className="flex items-center gap-1.5 truncate flex-1 pr-2">
-            {folderChoice && (
-              <SourceChooserCheckbox
-                checked={folderChoice.checked}
-                indeterminate={folderChoice.indeterminate}
-                disabled={folderChoice.disabled}
-                ariaLabel={`Include all notes in ${folder.name} as notebook sources`}
-                title={folderChoice.checked ? `Remove all notes in ${folder.name}` : `Add all notes in ${folder.name}`}
-                onChange={checked => toggleFolderSources(folder, checked)}
-              />
-            )}
-            <ChevronRight
-              className={`w-3.5 h-3.5 shrink-0 transition-transform ${
-                isCollapsed ? '' : 'rotate-90'
-              }`}
+      <div
+        tabIndex={0}
+        aria-expanded={hasChildren ? !isCollapsed : undefined}
+        onKeyDown={e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();if(!sourceChooserMode)onSelectFolder?.(folder.relativePath);toggleFolder(folder.relativePath);}}}
+        data-folder-path={folder.relativePath}
+        data-direct-item-count={total}
+        data-source-checked={folderChoice ? (folderChoice.checked ? 'true' : folderChoice.indeterminate ? 'mixed' : 'false') : undefined}
+        className={`group flex items-center justify-between text-xs px-3 py-2 rounded-lg transition-all ${
+          draggingPath === folder.relativePath ? 'cursor-grabbing' : 'cursor-default'
+        } ${
+          isCollapsed
+            ? 'text-[var(--nb-secondary)] hover:text-[var(--nb-secondary)]'
+            : 'text-[var(--nb-secondary)] hover:text-[var(--nb-secondary)] hover:bg-[var(--nb-card)]'
+        } ${dragOverFolder === folder.relativePath ? 'ring-1 ring-brand-400 bg-brand-500/10' : ''}`}
+        style={{ paddingLeft: `min(${Math.min(depth, 4) * 12 + 8}px, max(8px, calc(100cqi - 160px)))` }}
+        onClick={() => {
+          if (suppressClickRef.current) {
+            suppressClickRef.current = false;
+            return;
+          }
+          // Source chooser rule: a folder row click only expands/collapses;
+          // it never auto-selects the notes inside.
+          if (!sourceChooserMode) onSelectFolder?.(folder.relativePath);
+          toggleFolder(folder.relativePath);
+        }}
+        onPointerDown={(e) => startPointerDrag(e, { type: 'folder', path: folder.relativePath })}
+        title={sourceChooserMode ? `${isCollapsed ? 'Expand' : 'Collapse'} ${folder.name}` : `${isCollapsed ? 'Expand' : 'Collapse'} ${folder.name}; drag to move or nest`}
+      >
+        <div className="flex items-center gap-1.5 truncate flex-1 pr-2">
+          {folderChoice && (
+            <SourceChooserCheckbox
+              checked={folderChoice.checked}
+              indeterminate={folderChoice.indeterminate}
+              disabled={folderChoice.disabled}
+              ariaLabel={`Include all notes in ${folder.name} as notebook sources`}
+              title={folderChoice.checked ? `Remove all notes in ${folder.name}` : `Add all notes in ${folder.name}`}
+              onChange={checked => toggleFolderSources(folder, checked)}
             />
-            {isCollapsed ? (
-              <Folder className="w-4 h-4 shrink-0 text-[var(--nb-secondary)]" />
-            ) : (
-              <FolderOpen className="w-4 h-4 shrink-0 text-[var(--nb-focus)]" filled />
-            )}
-            <span className="truncate font-medium">{folder.name}</span>
-            <span className="sidebar-secondary-label text-xs text-[var(--nb-secondary)] shrink-0 tabular-nums">
-              {total} {total === 1 ? 'note' : 'notes'}
-            </span>
-          </div>
-
-          {/* Folder Hover Actions — delete lives in the folder pill */}
-          {!sourceChooserMode && <div className="flex items-center gap-1.5 shrink-0 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
-            <button
-              onClick={(e) => {
-                e.stopPropagation();
-                onDeleteFolder(folder.relativePath);
-              }}
-              className="p-1 hover:bg-[var(--nb-card)] text-[var(--nb-secondary)] hover:text-rose-400 rounded transition-colors"
-              title={`Delete Folder "${folder.name}" (all contents)`}
-            >
-              <FolderMinus className="w-3.5 h-3.5" />
-            </button>
-          </div>}
+          )}
+          <ChevronRight
+            className={`w-3.5 h-3.5 shrink-0 transition-transform ${
+              isCollapsed ? '' : 'rotate-90'
+            }`}
+          />
+          {isCollapsed ? (
+            <Folder className="w-4 h-4 shrink-0 text-[var(--nb-secondary)]" />
+          ) : (
+            <FolderOpen className="w-4 h-4 shrink-0 text-[var(--nb-focus)]" filled />
+          )}
+          <span className="truncate font-medium">{folder.name}</span>
+          <span className="sidebar-secondary-label text-xs text-[var(--nb-secondary)] shrink-0 tabular-nums">
+            {formatItemCount(total)}
+          </span>
         </div>
 
+        {/* Folder Hover Actions — delete lives in the folder pill */}
+        {!sourceChooserMode && <div className="flex items-center gap-1.5 shrink-0 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              onDeleteFolder(folder.relativePath);
+            }}
+            className="p-1 hover:bg-[var(--nb-card)] text-[var(--nb-secondary)] hover:text-rose-400 rounded transition-colors"
+            title={`Delete Folder "${folder.name}" (all contents)`}
+          >
+            <FolderMinus className="w-3.5 h-3.5" />
+          </button>
+        </div>}
+      </div>
+    );
+  };
+
+  const renderLoadMoreRow = (folder: FolderNode, depth: number) => {
+    const loading = folderLoading?.has(folder.relativePath) ?? false;
+    const nextOffset = folderNextOffsets?.get(folder.relativePath) ?? null;
+    return (
+      <button
+        type="button"
+        key={`load-more:${folder.relativePath}`}
+        disabled={loading}
+        className="w-full text-left text-[11px] text-[var(--nb-secondary)] hover:text-[var(--nb-focus)] px-3 py-2 rounded-lg transition-colors disabled:opacity-60"
+        style={{ paddingLeft: `min(${Math.min(depth, 4) * 12 + 20}px, max(12px, calc(100cqi - 120px)))` }}
+        onClick={(event) => {
+          event.stopPropagation();
+          if (nextOffset != null) onLoadMoreNotes?.(folder.relativePath, nextOffset);
+        }}
+      >
+        {loading ? 'Loading more…' : `Load more from ${folder.name}…`}
+      </button>
+    );
+  };
+
+  const renderFolder = (folder: FolderNode, depth: number) => {
+    const isCollapsed = collapsed.has(folder.relativePath);
+    return (
+      <div key={folder.relativePath} data-folder-drop-target={folder.relativePath}>
+        {renderFolderHeader(folder, depth)}
         {!isCollapsed && (
           <div>
             {folder.notes.map((note) => renderNote(note, depth + 1))}
             {folder.children.map((child) => renderFolder(child, depth + 1))}
+            {folderNextOffsets?.get(folder.relativePath) != null && renderLoadMoreRow(folder, depth + 1)}
           </div>
         )}
+      </div>
+    );
+  };
+
+  const renderVirtualRow = (row: SidebarFlatRow, index: number) => {
+    let content: React.ReactNode;
+    if (row.kind === 'note') {
+      content = renderNote(row.note, row.depth);
+    } else if (row.kind === 'load-more') {
+      content = renderLoadMoreRow(row.folder, row.depth);
+    } else {
+      content = (
+        <div data-folder-drop-target={row.folder.relativePath}>{renderFolderHeader(row.folder, row.depth)}</div>
+      );
+    }
+    return (
+      <div
+        key={row.key}
+        data-virtual-row={row.kind}
+        style={{
+          position: 'absolute',
+          top: index * SIDEBAR_ROW_HEIGHT,
+          left: 0,
+          right: 0,
+          minHeight: SIDEBAR_ROW_HEIGHT,
+        }}
+      >
+        {content}
       </div>
     );
   };
@@ -1316,7 +1477,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
       )}
 
       {/* Notes List */}
-      <div className="sidebar-tree flex-1 min-h-0 overflow-y-auto overflow-x-hidden p-2 space-y-1">
+      <div
+        ref={treeScrollRef}
+        data-virtualized={useVirtualTree ? 'true' : undefined}
+        className={`sidebar-tree flex-1 min-h-0 overflow-y-auto overflow-x-hidden p-2 ${useVirtualTree ? '' : 'space-y-1'}`}
+      >
         {notes.length === 0 && folders.length === 0 ? (
           <div className="text-center text-xs text-[var(--nb-secondary)] py-8">
             {vaultPath 
@@ -1353,7 +1518,20 @@ export const Sidebar: React.FC<SidebarProps> = ({
               folderSourceState={(folder) => folderSourceState(folder as FolderNode)}
               onToggleFolderSources={(folder, checked) => toggleFolderSources(folder as FolderNode, checked)}
               highlightedSourcePaths={normalizedHighlighted}
+              folderNextOffsets={folderNextOffsets}
+              folderLoading={folderLoading}
+              onExpandFolder={onExpandFolder}
+              onLoadMoreNotes={onLoadMoreNotes}
             />
+          ) : useVirtualTree ? (
+            <div
+              data-virtual-tree="true"
+              style={{ position: 'relative', height: flatRows.length * SIDEBAR_ROW_HEIGHT }}
+            >
+              {flatRows.slice(virtualStart, virtualEnd).map((row, offset) =>
+                renderVirtualRow(row, virtualStart + offset),
+              )}
+            </div>
           ) : (
             <>
               {rootNotes.map((note) => renderNote(note, 0))}

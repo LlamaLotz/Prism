@@ -39,7 +39,31 @@ import { BatchImportReview } from './components/BatchImportReview';
 import { IngestionLogPanel } from './components/IngestionLogPanel';
 import { useIngestion } from './services/ingestionStore';
 import { AppSettings, SettingsApplyError, NoteFile, GraphNode, GraphLink, GraphPayload, tauriAPI } from './types';
-import type { CustomFontEntry, LocalLlmTierId, LocalLlmTierStatus } from './types';
+import type {
+  CustomFontEntry,
+  LocalLlmTierId,
+  LocalLlmTierStatus,
+  VaultTreeSnapshot,
+  VaultTreeFolderEntry,
+  VaultTreeNoteEntry,
+  VaultTreeDelta,
+  RelocateVaultEntryResponse,
+  ResolvedNoteRef,
+} from './types';
+import {
+  MAX_VAULT_FOLDER_DEPTH,
+  MASSIVE_VAULT_THRESHOLD,
+  STARTUP_H1_SYNC_LIMIT,
+  baseNameOf,
+  isIgnoredVaultPath,
+  normalizeVaultRelativePath,
+  parentRelativePathOf,
+  sanitizeVaultFolders,
+  snapshotNoteToNoteFile,
+  vaultFolderDepth,
+} from './utils/vaultTree';
+import { clampBrainNodeSize } from './defaultSettings';
+import type { LinkContext } from './components/editor/NoteLink';
 import { localLlmStatus } from './services/localLlm';
 import { applyTypographySettings, listCustomFonts, loadCustomFontsIntoDocument } from './services/fonts';
 import { listen } from '@tauri-apps/api/event';
@@ -257,9 +281,73 @@ export default function App() {
   // Prism's own dialog system (replaces native alert/confirm/prompt).
   const { alert, confirm, prompt } = useDialog();
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const brainNodeSizeSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const handleBrainNodeSizeChange = useCallback((value: number) => {
+    const nextSize = clampBrainNodeSize(value);
+    const nextSettings: AppSettings = {
+      ...settingsRef.current,
+      appearance: { ...settingsRef.current.appearance, brainNodeSize: nextSize },
+    };
+    settingsRef.current = nextSettings;
+    setSettings((prev) =>
+      prev.appearance.brainNodeSize === nextSize
+        ? prev
+        : { ...prev, appearance: { ...prev.appearance, brainNodeSize: nextSize } },
+    );
+    if (brainNodeSizeSaveTimerRef.current) clearTimeout(brainNodeSizeSaveTimerRef.current);
+    brainNodeSizeSaveTimerRef.current = setTimeout(() => {
+      brainNodeSizeSaveTimerRef.current = null;
+      tauriAPI.saveRuntimeConfig(settingsRef.current).catch((error) => {
+        console.error('Failed to persist brain node size:', error);
+      });
+    }, 150);
+  }, []);
+  useEffect(() => () => {
+    if (brainNodeSizeSaveTimerRef.current) clearTimeout(brainNodeSizeSaveTimerRef.current);
+  }, []);
+  const handleRequestBrain3D = useCallback(() => {
+    if (settingsRef.current.appearance.graph3dStyle === 'brain') return;
+    const nextSettings: AppSettings = {
+      ...settingsRef.current,
+      appearance: { ...settingsRef.current.appearance, graph3dStyle: 'brain' },
+    };
+    settingsRef.current = nextSettings;
+    setSettings(nextSettings);
+    tauriAPI.saveRuntimeConfig(nextSettings).catch((error) => {
+      console.error('Failed to persist Brain 3D style:', error);
+    });
+  }, []);
   const [notes, setNotes] = useState<NoteFile[]>([]);
   const notesRef = useRef<NoteFile[]>([]);
   notesRef.current = notes;
+  // O(1) path -> NoteFile index (updated alongside notes state).
+  const notesByPathRef = useRef<Map<string, NoteFile>>(new Map());
+  useEffect(() => {
+    const map = new Map<string, NoteFile>();
+    for (const note of notes) map.set(note.path.toLowerCase(), note);
+    notesByPathRef.current = map;
+  }, [notes]);
+  // Paged 1M-vault metadata: authoritative folder summaries + per-folder note
+  // page offsets. `massiveVaultRef` is true when totalNotes > 10,000.
+  const [totalVaultNotes, setTotalVaultNotes] = useState(0);
+  const totalVaultNotesRef = useRef(0);
+  totalVaultNotesRef.current = totalVaultNotes;
+  const massiveVaultRef = useRef(false);
+  const [folderEntries, setFolderEntries] = useState<VaultTreeFolderEntry[]>([]);
+  const folderEntriesRef = useRef<Map<string, VaultTreeFolderEntry>>(new Map());
+  const [folderNextOffsets, setFolderNextOffsets] = useState<Map<string, number | null>>(new Map());
+  const folderNextOffsetsRef = useRef<Map<string, number | null>>(new Map());
+  const [folderLoading, setFolderLoading] = useState<Set<string>>(new Set());
+  const folderLoadingRef = useRef<Set<string>>(new Set());
+  const folderLoadedRef = useRef<Set<string>>(new Set());
+  const lastDeltaRevisionRef = useRef(0);
+  const lastDeltaVaultRef = useRef('');
+  const [graphVersion, setGraphVersion] = useState(0);
+  const graphVersionRef = useRef(0);
+  const loadedGraphVersionRef = useRef<number | null>(null);
+  const snapshotFetchedAtRef = useRef(0);
   // Every folder under the vault (incl. empty ones), POSIX-style relative
   // paths, from the indexer — drives the sidebar's folder tree.
   const [selectedFolder,setSelectedFolder]=useState('');
@@ -267,6 +355,10 @@ export default function App() {
   const [folderReveal,setFolderReveal]=useState<{path:string;ts:number}|null>(null);
   const revealFolder=(path:string)=>{setSelectedFolder(path);setSidebarCollapsed(false);setFolderReveal({path,ts:Date.now()});};
   const [folders, setFolders] = useState<string[]>([]);
+  const foldersRef = useRef<string[]>([]);
+  foldersRef.current = folders;
+  const vaultPathRef = useRef(settings.vaultPath);
+  vaultPathRef.current = settings.vaultPath;
   const [activeNote, setActiveNote] = useState<NoteFile | null>(null);
   const activeNoteRef = useRef<NoteFile | null>(null);
   activeNoteRef.current = activeNote;
@@ -1088,23 +1180,48 @@ export default function App() {
   const [semanticTick, setSemanticTick] = useState(0);
 
   const loadGraph = () => {
-    tauriAPI
-      .getGraph()
-      .then((payload) => {
-        const next = buildGraphFromPayload(payload,settings.vaultPath);
+    const fetchGraph = () =>
+      tauriAPI.getGraph().then((payload) => {
+        if (!payload || !Array.isArray(payload.nodes) || !Array.isArray(payload.links)) return;
+        const incomingVersion =
+          typeof payload.version === 'number' && Number.isFinite(payload.version)
+            ? payload.version
+            : null;
+        if (incomingVersion !== null) {
+          // O(1) version check: skip rebuilding the force graph when the
+          // backend structural version has not changed (no O(N log N) sort).
+          if (loadedGraphVersionRef.current === incomingVersion) return;
+          loadedGraphVersionRef.current = incomingVersion;
+          graphVersionRef.current = incomingVersion;
+          setGraphVersion(incomingVersion);
+        }
+        const next = buildGraphFromPayload(payload, settings.vaultPath);
         setGraphData((prev) => {
-          // Skip identical snapshots. The graph is vault-wide, so note
-          // switches reload the exact same structure, and handing either
-          // graph pane a fresh object reference makes three-forcegraph /
-          // the 2D rebuild re-seed + re-heat the whole layout even though
-          // nothing changed — the graph visibly re-clumps on every note
-          // change. Compare a structural signature (identity/degree/links)
-          // rather than the object reference, since the force libraries
-          // mutate the live objects (x/y/z/fx/fy/fz) in place.
-          if (graphSignature(next) === graphSignature(prev)) return prev;
+          if (incomingVersion === null) {
+            // Legacy/mock payloads without `version`: keep the small-graph
+            // structural signature skip; never sort huge vaults in JS.
+            if (prev.nodes.length + prev.links.length <= 4000 && graphSignature(next) === graphSignature(prev)) {
+              return prev;
+            }
+          }
           return next;
         });
+      });
+    // O(1) version probe first so note switches never refetch a giant graph
+    // snapshot when the structure is unchanged; falls back to getGraph when
+    // the command is unavailable (browser mocks).
+    tauriAPI
+      .getGraphVersion()
+      .then((version) => {
+        if (typeof version === 'number' && Number.isFinite(version)) {
+          if (loadedGraphVersionRef.current === version) {
+            graphVersionRef.current = version;
+            return;
+          }
+        }
+        return fetchGraph();
       })
+      .catch(() => fetchGraph())
       .catch((e) => {
         console.error('Failed to load graph:', e);
         appLogger.error('Failed to load graph', e);
@@ -1584,6 +1701,866 @@ export default function App() {
     };
   }, []);
 
+  // ---- High-scale vault tree helpers (paged snapshot, deltas, relocation) ----
+  const snapshotIsValid = (value: unknown): value is VaultTreeSnapshot => {
+    const snapshot = value as VaultTreeSnapshot | null;
+    return (
+      !!snapshot &&
+      typeof snapshot === 'object' &&
+      typeof snapshot.totalNotes === 'number' &&
+      Array.isArray(snapshot.notes) &&
+      Array.isArray(snapshot.folders)
+    );
+  };
+
+  const vaultRootPath = (path = vaultPathRef.current): string =>
+    String(path ?? '').replace(/\\/g, '/').replace(/\/+$/, '');
+
+  const absoluteVaultPath = (relativePath: string, path = vaultPathRef.current): string =>
+    `${vaultRootPath(path)}/${normalizeVaultRelativePath(relativePath)}`;
+
+  const toVaultRelative = (value: string, path = vaultPathRef.current): string => {
+    const normalized = String(value ?? '').replace(/\\/g, '/');
+    const root = vaultRootPath(path);
+    if (root && normalized.toLowerCase().startsWith(`${root.toLowerCase()}/`)) {
+      return normalizeVaultRelativePath(normalized.slice(root.length + 1));
+    }
+    return normalizeVaultRelativePath(normalized);
+  };
+
+  const pathToNoteKey = (path: string) => String(path ?? '').toLowerCase();
+
+  const commitNoteList = (next: NoteFile[]) => {
+    notesRef.current = next;
+    const map = new Map<string, NoteFile>();
+    for (const note of next) map.set(pathToNoteKey(note.path), note);
+    notesByPathRef.current = map;
+    setNotes(next);
+  };
+
+  const cacheNoteMetadata = (note: NoteFile, syncArray = true) => {
+    notesByPathRef.current.set(pathToNoteKey(note.path), note);
+    if (!syncArray || notesRef.current.length > 500) return;
+    const index = notesRef.current.findIndex((n) => pathToNoteKey(n.path) === pathToNoteKey(note.path));
+    if (index < 0) return;
+    const next = notesRef.current.slice();
+    next[index] = note;
+    notesRef.current = next;
+    setNotes(next);
+  };
+
+  const mergeSnapshotNote = (entry: VaultTreeNoteEntry, existing?: NoteFile): NoteFile => {
+    const base = snapshotNoteToNoteFile(entry);
+    const prev = existing ?? notesByPathRef.current.get(pathToNoteKey(base.path));
+    if (!prev || typeof prev.content !== 'string') return base;
+    if (prev.updatedAt === base.updatedAt) return { ...base, content: prev.content };
+    if (unsavedPathsRef.current.has(prev.path) || unsavedPathsRef.current.has(base.path)) {
+      return { ...base, content: prev.content };
+    }
+    return base;
+  };
+
+  const commitFolderEntryMap = (map: Map<string, VaultTreeFolderEntry>) => {
+    folderEntriesRef.current = map;
+    const entries = Array.from(map.values());
+    setFolderEntries(entries);
+    const nextFolders = entries.map((entry) => entry.relativePath);
+    foldersRef.current = nextFolders;
+    setFolders(nextFolders);
+  };
+
+  const applySnapshotFolderList = (list: readonly VaultTreeFolderEntry[]) => {
+    const map = new Map<string, VaultTreeFolderEntry>();
+    for (const raw of list ?? []) {
+      if (!raw?.relativePath || isIgnoredVaultPath(raw.relativePath)) continue;
+      const relativePath = normalizeVaultRelativePath(raw.relativePath);
+      const directFolderCount = Math.max(0, Number(raw.directFolderCount) || 0);
+      const directNoteCount = Math.max(0, Number(raw.directNoteCount) || 0);
+      const directItemCount = Number.isFinite(raw.directItemCount)
+        ? Math.max(0, Number(raw.directItemCount))
+        : directFolderCount + directNoteCount;
+      map.set(relativePath, {
+        relativePath,
+        parentRelativePath: normalizeVaultRelativePath(
+          raw.parentRelativePath ?? parentRelativePathOf(relativePath),
+        ),
+        name: raw.name || baseNameOf(relativePath),
+        directFolderCount,
+        directNoteCount,
+        directItemCount,
+      });
+    }
+    commitFolderEntryMap(map);
+  };
+
+  const ensureFolderEntry = (map: Map<string, VaultTreeFolderEntry>, rawPath: string): boolean => {
+    const rel = normalizeVaultRelativePath(rawPath);
+    if (!rel || isIgnoredVaultPath(rel) || map.has(rel)) return false;
+    const parent = parentRelativePathOf(rel);
+    if (parent) ensureFolderEntry(map, parent);
+    map.set(rel, {
+      relativePath: rel,
+      parentRelativePath: parent,
+      name: baseNameOf(rel),
+      directFolderCount: 0,
+      directNoteCount: 0,
+      directItemCount: 0,
+    });
+    if (parent) {
+      const parentEntry = map.get(parent);
+      if (parentEntry) {
+        const directFolderCount = parentEntry.directFolderCount + 1;
+        map.set(parent, {
+          ...parentEntry,
+          directFolderCount,
+          directItemCount: directFolderCount + parentEntry.directNoteCount,
+        });
+      }
+    }
+    return true;
+  };
+
+  const bumpFolderEntry = (
+    map: Map<string, VaultTreeFolderEntry>,
+    rawPath: string,
+    kind: 'note' | 'folder',
+    delta: number,
+  ): boolean => {
+    const rel = normalizeVaultRelativePath(rawPath);
+    if (!rel || isIgnoredVaultPath(rel)) return false;
+    const existing = map.get(rel);
+    if (!existing && map.size === 0) return false;
+    const entry = existing ?? {
+      relativePath: rel,
+      parentRelativePath: parentRelativePathOf(rel),
+      name: baseNameOf(rel),
+      directFolderCount: 0,
+      directNoteCount: 0,
+      directItemCount: 0,
+    };
+    const directFolderCount = Math.max(
+      0,
+      entry.directFolderCount + (kind === 'folder' ? delta : 0),
+    );
+    const directNoteCount = Math.max(
+      0,
+      entry.directNoteCount + (kind === 'note' ? delta : 0),
+    );
+    map.set(rel, {
+      ...entry,
+      directFolderCount,
+      directNoteCount,
+      directItemCount: directFolderCount + directNoteCount,
+    });
+    return true;
+  };
+
+  const bumpNoteParentCount = (
+    map: Map<string, VaultTreeFolderEntry>,
+    relativePath: string,
+    delta: number,
+  ): boolean => {
+    const parent = parentRelativePathOf(relativePath);
+    if (!parent) return false;
+    return bumpFolderEntry(map, parent, 'note', delta);
+  };
+
+  const removeFolderEntryTree = (map: Map<string, VaultTreeFolderEntry>, rawPath: string): boolean => {
+    const rel = normalizeVaultRelativePath(rawPath);
+    if (!rel || !map.has(rel)) return false;
+    const parent = parentRelativePathOf(rel);
+    for (const key of Array.from(map.keys())) {
+      if (key === rel || key.startsWith(`${rel}/`)) map.delete(key);
+    }
+    if (parent && map.has(parent)) {
+      bumpFolderEntry(map, parent, 'folder', -1);
+    }
+    return true;
+  };
+
+  const remapFolderEntryTree = (
+    map: Map<string, VaultTreeFolderEntry>,
+    oldRaw: string,
+    newRaw: string,
+  ): boolean => {
+    const oldRel = normalizeVaultRelativePath(oldRaw);
+    const newRel = normalizeVaultRelativePath(newRaw);
+    if (!oldRel || !newRel || oldRel === newRel || !map.has(oldRel) || map.has(newRel)) return false;
+    const oldParent = parentRelativePathOf(oldRel);
+    const newParent = parentRelativePathOf(newRel);
+    const moved: Array<[string, VaultTreeFolderEntry]> = [];
+    for (const [key, entry] of map) {
+      if (key !== oldRel && !key.startsWith(`${oldRel}/`)) continue;
+      const nextKey = key === oldRel ? newRel : `${newRel}${key.slice(oldRel.length)}`;
+      moved.push([
+        nextKey,
+        {
+          ...entry,
+          relativePath: nextKey,
+          parentRelativePath: parentRelativePathOf(nextKey),
+          name: baseNameOf(nextKey),
+        },
+      ]);
+    }
+    for (const key of Array.from(map.keys())) {
+      if (key === oldRel || key.startsWith(`${oldRel}/`)) map.delete(key);
+    }
+    for (const [nextKey, entry] of moved) map.set(nextKey, entry);
+    if (oldParent && oldParent !== newParent && map.has(oldParent)) bumpFolderEntry(map, oldParent, 'folder', -1);
+    if (newParent && oldParent !== newParent) {
+      ensureFolderEntry(map, newParent);
+      if (map.has(newParent)) bumpFolderEntry(map, newParent, 'folder', 1);
+    }
+    return true;
+  };
+
+  const remapLoadedNotePaths = (
+    oldRelRaw: string,
+    newRelRaw: string,
+    nextTitle?: string,
+  ): Map<string, NoteFile> => {
+    const oldRel = normalizeVaultRelativePath(oldRelRaw);
+    const newRel = normalizeVaultRelativePath(newRelRaw);
+    const map = new Map(notesByPathRef.current);
+    if (!oldRel || !newRel || oldRel === newRel) return map;
+    const oldAbs = absoluteVaultPath(oldRel).toLowerCase();
+    const newAbs = absoluteVaultPath(newRel);
+    const oldPrefix = `${oldRel.toLowerCase()}/`;
+    const newPrefix = `${newRel}/`;
+    const updates: Array<[string, NoteFile]> = [];
+    for (const [key, note] of map) {
+      const rel = normalizeVaultRelativePath(note.relativePath || '');
+      const relLower = rel.toLowerCase();
+      let nextRelative = '';
+      if (relLower === oldRel.toLowerCase()) nextRelative = newRel;
+      else if (relLower.startsWith(oldPrefix)) nextRelative = `${newPrefix}${rel.slice(oldRel.length + 1)}`;
+      else if (key === oldAbs) nextRelative = newRel;
+      else if (key.startsWith(`${oldAbs}/`)) {
+        nextRelative = `${newPrefix}${key.slice(oldAbs.length + 1)}`;
+      }
+      if (!nextRelative) continue;
+      const nextPath = absoluteVaultPath(nextRelative);
+      const nextNote: NoteFile = {
+        ...note,
+        path: nextPath,
+        relativePath: nextRelative,
+        name: baseNameOf(nextRelative),
+        title: nextTitle ?? (nextRelative === newRel ? baseNameOf(newRel).replace(/\.md$/i, '') : note.title),
+      };
+      updates.push([key, nextNote]);
+    }
+    if (updates.length === 0) return map;
+    for (const [oldKey, nextNote] of updates) map.delete(oldKey);
+    for (const [, nextNote] of updates) map.set(pathToNoteKey(nextNote.path), nextNote);
+    const active = activeNoteRef.current;
+    if (active) {
+      const activeLower = pathToNoteKey(active.path);
+      const activeRel = normalizeVaultRelativePath(active.relativePath || '').toLowerCase();
+      if (activeLower === oldAbs || activeRel === oldRel.toLowerCase()) {
+        const nextRelative = activeRel === oldRel.toLowerCase() ? newRel : newRel;
+        const nextActive: NoteFile = {
+          ...active,
+          path: absoluteVaultPath(nextRelative),
+          relativePath: nextRelative,
+          name: baseNameOf(nextRelative),
+          title: nextTitle ?? baseNameOf(nextRelative).replace(/\.md$/i, ''),
+        };
+        activeNoteRef.current = nextActive;
+        setActiveNote(nextActive);
+      } else if (activeLower.startsWith(`${oldAbs}/`) || activeRel.startsWith(`${oldRel.toLowerCase()}/`)) {
+        const suffix = activeRel.startsWith(`${oldRel.toLowerCase()}/`)
+          ? activeRel.slice(oldRel.length + 1)
+          : activeLower.slice(oldAbs.length + 1);
+        const nextRelative = suffix ? `${newRel}/${suffix}` : newRel;
+        const nextActive: NoteFile = {
+          ...active,
+          path: absoluteVaultPath(nextRelative),
+          relativePath: nextRelative,
+          name: baseNameOf(nextRelative),
+          title: active.title,
+        };
+        activeNoteRef.current = nextActive;
+        setActiveNote(nextActive);
+      }
+    }
+    const nextList = Array.from(map.values());
+    notesRef.current = nextList;
+    notesByPathRef.current = map;
+    setNotes(nextList);
+    return map;
+  };
+
+  const updateFolderPageKeysAfterMove = (oldRelRaw: string, newRelRaw: string) => {
+    const oldRel = normalizeVaultRelativePath(oldRelRaw);
+    const newRel = normalizeVaultRelativePath(newRelRaw);
+    if (!oldRel || !newRel || oldRel === newRel) return;
+    const remapPrefix = (value: string) =>
+      value === oldRel ? newRel : value.startsWith(`${oldRel}/`) ? `${newRel}${value.slice(oldRel.length)}` : value;
+    const loaded = new Set(Array.from(folderLoadedRef.current, remapPrefix));
+    folderLoadedRef.current = loaded;
+    if (folderNextOffsetsRef.current.size) {
+      const next = new Map<string, number | null>();
+      for (const [key, value] of folderNextOffsetsRef.current) next.set(remapPrefix(key), value);
+      folderNextOffsetsRef.current = next;
+      setFolderNextOffsets(next);
+    }
+  };
+
+  const loadFolderPage = async (rawRelativePath: string, offset = 0): Promise<void> => {
+    const vaultPath = vaultPathRef.current;
+    const rel = normalizeVaultRelativePath(rawRelativePath);
+    if (!vaultPath || folderLoadingRef.current.has(rel)) return;
+    if (offset === 0 && folderLoadedRef.current.has(rel)) return;
+    folderLoadingRef.current.add(rel);
+    setFolderLoading(new Set(folderLoadingRef.current));
+    try {
+      const snapshot = await tauriAPI.getVaultTreeSnapshot({
+        vaultPath,
+        parentRelativePath: rel,
+        offset,
+        limit: 2000,
+      });
+      if (!snapshotIsValid(snapshot)) {
+        folderLoadedRef.current.add(rel);
+        return;
+      }
+      const existing = notesByPathRef.current;
+      const incoming = snapshot.notes
+        .map((entry) => mergeSnapshotNote(entry, existing.get(pathToNoteKey(absoluteVaultPath(entry.relativePath, vaultPath)))))
+        .sort((a, b) => a.title.localeCompare(b.title));
+      const map = new Map(notesByPathRef.current);
+      for (const note of incoming) map.set(pathToNoteKey(note.path), note);
+      commitNoteList(Array.from(map.values()));
+      if (offset === 0) folderLoadedRef.current.add(rel);
+      const offsets = new Map(folderNextOffsetsRef.current);
+      offsets.set(rel, snapshot.nextOffset ?? null);
+      folderNextOffsetsRef.current = offsets;
+      setFolderNextOffsets(offsets);
+      if (snapshot.folders.length) {
+        const foldersMap = new Map(folderEntriesRef.current);
+        for (const entry of snapshot.folders) ensureFolderEntry(foldersMap, entry.relativePath);
+        commitFolderEntryMap(foldersMap);
+      }
+    } catch (error) {
+      console.error('Failed to load folder page:', error);
+      appLogger.error(`Failed to load folder page: ${rel}`, error);
+    } finally {
+      folderLoadingRef.current.delete(rel);
+      setFolderLoading(new Set(folderLoadingRef.current));
+    }
+  };
+
+  const handleExpandFolder = (relativePath: string) => {
+    if (!massiveVaultRef.current) return;
+    const rel = normalizeVaultRelativePath(relativePath);
+    if (!rel || folderLoadedRef.current.has(rel)) return;
+    void loadFolderPage(rel, 0);
+  };
+
+  const handleLoadMoreFolderNotes = (relativePath: string, offset: number) => {
+    if (!massiveVaultRef.current) return;
+    void loadFolderPage(relativePath, offset);
+  };
+
+  const applyVaultDelta = (delta: VaultTreeDelta) => {
+    if (!delta || typeof delta !== 'object') return;
+    const vaultPath = vaultPathRef.current;
+    if (!vaultPath || !vaultPathsEqual(delta.vaultPath, vaultPath)) return;
+    if (typeof delta.revision === 'number' && Number.isFinite(delta.revision)) {
+      if (delta.revision <= lastDeltaRevisionRef.current) return;
+      lastDeltaRevisionRef.current = delta.revision;
+    }
+    let graphVersionChanged = false;
+    if (typeof delta.graphVersion === 'number' && Number.isFinite(delta.graphVersion)) {
+      if (graphVersionRef.current !== delta.graphVersion) graphVersionChanged = true;
+      graphVersionRef.current = delta.graphVersion;
+      setGraphVersion(delta.graphVersion);
+    }
+
+    const folderMap = new Map(folderEntriesRef.current);
+    const noteMap = new Map(notesByPathRef.current);
+    let foldersChanged = false;
+    let notesChanged = false;
+
+    for (const removedRaw of delta.removedPaths ?? []) {
+      if (!removedRaw) continue;
+      const key = pathToNoteKey(removedRaw);
+      const existing = noteMap.get(key);
+      const rel = existing
+        ? normalizeVaultRelativePath(existing.relativePath)
+        : toVaultRelative(removedRaw, vaultPath);
+      if (noteMap.delete(key)) notesChanged = true;
+      if (bumpNoteParentCount(folderMap, rel, -1)) foldersChanged = true;
+      if (activeNoteRef.current && pathToNoteKey(activeNoteRef.current.path) === key) {
+        activeNoteRef.current = null;
+        setActiveNote(null);
+      }
+    }
+
+    for (const entry of delta.addedNotes ?? []) {
+      if (!entry?.path) continue;
+      const key = pathToNoteKey(entry.path);
+      const prev = noteMap.get(key);
+      const merged = mergeSnapshotNote(entry, prev);
+      noteMap.set(key, merged);
+      notesChanged = true;
+      if (!prev) {
+        if (bumpNoteParentCount(folderMap, normalizeVaultRelativePath(entry.relativePath), 1)) {
+          foldersChanged = true;
+        }
+      }
+    }
+
+    for (const move of delta.movedEntries ?? []) {
+      if (!move?.oldRelativePath || !move?.newRelativePath) continue;
+      const oldRel = normalizeVaultRelativePath(move.oldRelativePath);
+      const newRel = normalizeVaultRelativePath(move.newRelativePath);
+      if (oldRel === newRel) continue;
+      if (move.kind === 'note') {
+        const oldAbs = absoluteVaultPath(oldRel, vaultPath);
+        const newAbs = absoluteVaultPath(newRel, vaultPath);
+        if (noteMap.has(pathToNoteKey(newAbs)) && !noteMap.has(pathToNoteKey(oldAbs))) {
+          // Already applied optimistically by a command handler.
+          continue;
+        }
+        const existingKey = Array.from(noteMap.keys()).find((key) => {
+          const note = noteMap.get(key);
+          return (
+            key === pathToNoteKey(oldAbs) ||
+            normalizeVaultRelativePath(note?.relativePath ?? '').toLowerCase() === oldRel.toLowerCase()
+          );
+        });
+        if (existingKey) {
+          const note = noteMap.get(existingKey)!;
+          noteMap.delete(existingKey);
+          const nextNote: NoteFile = {
+            ...note,
+            path: newAbs,
+            relativePath: newRel,
+            name: baseNameOf(newRel),
+            title: baseNameOf(newRel).replace(/\.md$/i, ''),
+          };
+          noteMap.set(pathToNoteKey(newAbs), nextNote);
+          notesChanged = true;
+          const oldParent = parentRelativePathOf(oldRel);
+          const newParent = parentRelativePathOf(newRel);
+          if (oldParent !== newParent) {
+            if (bumpFolderEntry(folderMap, oldParent, 'note', -1)) foldersChanged = true;
+            if (bumpFolderEntry(folderMap, newParent, 'note', 1)) foldersChanged = true;
+          }
+          if (activeNoteRef.current && pathToNoteKey(activeNoteRef.current.path) === pathToNoteKey(note.path)) {
+            activeNoteRef.current = nextNote;
+            setActiveNote(nextNote);
+          }
+        } else if (!noteMap.has(pathToNoteKey(newAbs)) && folderMap.size > 0) {
+          const oldParent = parentRelativePathOf(oldRel);
+          const newParent = parentRelativePathOf(newRel);
+          if (oldParent !== newParent) {
+            if (bumpFolderEntry(folderMap, oldParent, 'note', -1)) foldersChanged = true;
+            if (bumpFolderEntry(folderMap, newParent, 'note', 1)) foldersChanged = true;
+          }
+        }
+      } else {
+        const oldRelLower = oldRel.toLowerCase();
+        const newRelLower = newRel.toLowerCase();
+        const hasSnapshotFolders = folderMap.size > 0;
+        const alreadyOptimistic = hasSnapshotFolders
+          ? folderMap.has(newRel) && !folderMap.has(oldRel)
+          : foldersRef.current.some((f) => normalizeVaultRelativePath(f).toLowerCase() === newRelLower) &&
+            !foldersRef.current.some((f) => normalizeVaultRelativePath(f).toLowerCase() === oldRelLower);
+        if (!alreadyOptimistic) {
+          let movedFolder = false;
+          if (hasSnapshotFolders) {
+            if (remapFolderEntryTree(folderMap, oldRel, newRel)) {
+              foldersChanged = true;
+              movedFolder = true;
+            }
+          } else {
+            let changed = false;
+            const nextFolders = foldersRef.current.map((folder) => {
+              const lower = normalizeVaultRelativePath(folder).toLowerCase();
+              if (lower === oldRelLower) {
+                changed = true;
+                return newRel;
+              }
+              if (lower.startsWith(`${oldRelLower}/`)) {
+                changed = true;
+                return `${newRel}${folder.slice(oldRel.length)}`;
+              }
+              return folder;
+            });
+            if (changed) {
+              foldersRef.current = nextFolders;
+              setFolders(nextFolders);
+            }
+            movedFolder = true;
+          }
+          if (movedFolder) {
+            // Remap loaded notes under the moved folder.
+            const oldAbsLower = absoluteVaultPath(oldRel, vaultPath).toLowerCase();
+            const updates: Array<[string, NoteFile]> = [];
+            for (const [key, note] of noteMap) {
+              const rel = normalizeVaultRelativePath(note.relativePath || '');
+              const relLower = rel.toLowerCase();
+              if (key === oldAbsLower || key.startsWith(`${oldAbsLower}/`) || relLower === oldRelLower || relLower.startsWith(`${oldRelLower}/`)) {
+                const nextRel = relLower === oldRelLower
+                  ? newRel
+                  : relLower.startsWith(`${oldRelLower}/`)
+                    ? `${newRel}/${rel.slice(oldRel.length + 1)}`
+                    : `${newRel}${key.slice(oldAbsLower.length)}`;
+                const nextPath = absoluteVaultPath(nextRel, vaultPath);
+                updates.push([key, {
+                  ...note,
+                  path: nextPath,
+                  relativePath: nextRel,
+                  name: baseNameOf(nextRel),
+                }]);
+              }
+            }
+            if (updates.length) {
+              for (const [oldKey] of updates) noteMap.delete(oldKey);
+              for (const [, nextNote] of updates) noteMap.set(pathToNoteKey(nextNote.path), nextNote);
+              notesChanged = true;
+              const active = activeNoteRef.current;
+              if (active) {
+                const activeLower = pathToNoteKey(active.path);
+                const activeRelLower = normalizeVaultRelativePath(active.relativePath || '').toLowerCase();
+                if (activeLower.startsWith(`${oldAbsLower}/`) || activeRelLower.startsWith(`${oldRelLower}/`)) {
+                  const suffix = activeRelLower.startsWith(`${oldRelLower}/`)
+                    ? activeRelLower.slice(oldRel.length + 1)
+                    : activeLower.slice(oldAbsLower.length + 1);
+                  const nextRel = suffix ? `${newRel}/${suffix}` : newRel;
+                  const nextActive: NoteFile = {
+                    ...active,
+                    path: absoluteVaultPath(nextRel, vaultPath),
+                    relativePath: nextRel,
+                    name: baseNameOf(nextRel),
+                  };
+                  activeNoteRef.current = nextActive;
+                  setActiveNote(nextActive);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    for (const folderRaw of delta.addedFolders ?? []) {
+      if (!folderRaw) continue;
+      if (folderMap.size > 0) {
+        if (ensureFolderEntry(folderMap, folderRaw)) foldersChanged = true;
+      } else {
+        ensureFoldersList([folderRaw]);
+      }
+    }
+    const removedFolders = [...(delta.removedFolders ?? [])].sort(
+      (a, b) => vaultFolderDepth(a) - vaultFolderDepth(b),
+    );
+    for (const folderRaw of removedFolders) {
+      if (!folderRaw) continue;
+      if (folderMap.size > 0) {
+        if (removeFolderEntryTree(folderMap, folderRaw)) foldersChanged = true;
+      } else {
+        const relLower = normalizeVaultRelativePath(folderRaw).toLowerCase();
+        const nextFolders = foldersRef.current.filter((folder) => {
+          const lower = normalizeVaultRelativePath(folder).toLowerCase();
+          return lower !== relLower && !lower.startsWith(`${relLower}/`);
+        });
+        if (nextFolders.length !== foldersRef.current.length) {
+          foldersRef.current = nextFolders;
+          setFolders(nextFolders);
+        }
+      }
+    }
+
+    if (foldersChanged) commitFolderEntryMap(folderMap);
+    if (notesChanged) commitNoteList(Array.from(noteMap.values()));
+    if (graphVersionChanged) {
+      loadedGraphVersionRef.current = null;
+      void loadGraph();
+    }
+  };
+
+  const refreshVaultFromSnapshot = async (options: { fallbackToIndex?: boolean } = {}): Promise<boolean> => {
+    const path = vaultPathRef.current;
+    if (!path) return false;
+    try {
+      const snapshot = await tauriAPI.getVaultTreeSnapshot({
+        vaultPath: path,
+        parentRelativePath: '',
+        offset: 0,
+        limit: 2000,
+      });
+      if (!snapshotIsValid(snapshot)) {
+        if (options.fallbackToIndex) return false;
+        return false;
+      }
+      snapshotFetchedAtRef.current = performance.now();
+      const massive = snapshot.totalNotes > MASSIVE_VAULT_THRESHOLD;
+      massiveVaultRef.current = massive;
+      totalVaultNotesRef.current = snapshot.totalNotes;
+      setTotalVaultNotes(snapshot.totalNotes);
+      if (typeof snapshot.graphVersion === 'number') {
+        graphVersionRef.current = snapshot.graphVersion;
+        setGraphVersion(snapshot.graphVersion);
+      }
+      applySnapshotFolderList(snapshot.folders);
+      folderLoadedRef.current = new Set(['']);
+      const offsets = new Map<string, number | null>();
+      offsets.set('', snapshot.nextOffset ?? null);
+      folderNextOffsetsRef.current = offsets;
+      setFolderNextOffsets(offsets);
+      if (massive) {
+        const incoming = snapshot.notes
+          .map((entry) => mergeSnapshotNote(entry))
+          .sort((a, b) => a.title.localeCompare(b.title));
+        commitNoteList(incoming);
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const ensureFoldersList = (paths: string[]) => {
+    const current = new Set(foldersRef.current);
+    let changed = false;
+    for (const raw of paths) {
+      const rel = normalizeVaultRelativePath(raw);
+      if (!rel || isIgnoredVaultPath(rel)) continue;
+      const parts = rel.split('/').filter(Boolean);
+      let acc = '';
+      for (const part of parts) {
+        acc = acc ? `${acc}/${part}` : part;
+        if (!current.has(acc)) {
+          current.add(acc);
+          changed = true;
+        }
+      }
+    }
+    if (changed) {
+      const next = Array.from(current).sort((a, b) => a.localeCompare(b));
+      foldersRef.current = next;
+      setFolders(next);
+    }
+  };
+
+  const addLocalNoteEntry = (note: NoteFile): NoteFile => {
+    const rel = normalizeVaultRelativePath(note.relativePath || note.path);
+    const normalized: NoteFile = { ...note, relativePath: rel, name: baseNameOf(rel) || note.name };
+    const key = pathToNoteKey(normalized.path);
+    const existed = notesByPathRef.current.has(key);
+    const map = new Map(notesByPathRef.current);
+    map.set(key, normalized);
+    commitNoteList(Array.from(map.values()).sort((a, b) => a.title.localeCompare(b.title)));
+    if (!existed) {
+      const folderPath = parentRelativePathOf(rel);
+      if (folderPath) {
+        if (folderEntriesRef.current.size > 0) {
+          const folderMap = new Map(folderEntriesRef.current);
+          ensureFolderEntry(folderMap, folderPath);
+          bumpFolderEntry(folderMap, folderPath, 'note', 1);
+          commitFolderEntryMap(folderMap);
+        } else {
+          ensureFoldersList([folderPath]);
+        }
+      }
+    }
+    return normalized;
+  };
+
+  const removeLocalNoteEntry = (pathOrRelative: string): NoteFile | null => {
+    const raw = String(pathOrRelative ?? '');
+    const key = pathToNoteKey(raw);
+    let note = notesByPathRef.current.get(key) ?? null;
+    if (!note) {
+      const relLower = toVaultRelative(raw).toLowerCase();
+      for (const candidate of notesByPathRef.current.values()) {
+        if (normalizeVaultRelativePath(candidate.relativePath).toLowerCase() === relLower) {
+          note = candidate;
+          break;
+        }
+      }
+    }
+    if (!note) return null;
+    const map = new Map(notesByPathRef.current);
+    map.delete(pathToNoteKey(note.path));
+    commitNoteList(Array.from(map.values()));
+    if (folderEntriesRef.current.size > 0) {
+      const folderMap = new Map(folderEntriesRef.current);
+      if (bumpNoteParentCount(folderMap, normalizeVaultRelativePath(note.relativePath), -1)) {
+        commitFolderEntryMap(folderMap);
+      }
+    }
+    return note;
+  };
+
+  const addLocalFolderEntry = (rawRelativePath: string): string => {
+    const rel = normalizeVaultRelativePath(rawRelativePath);
+    if (!rel || isIgnoredVaultPath(rel)) return '';
+    if (folderEntriesRef.current.size > 0) {
+      const folderMap = new Map(folderEntriesRef.current);
+      if (ensureFolderEntry(folderMap, rel)) commitFolderEntryMap(folderMap);
+    } else {
+      ensureFoldersList([rel]);
+    }
+    return rel;
+  };
+
+  const removeLocalFolderEntry = (rawRelativePath: string): void => {
+    const rel = normalizeVaultRelativePath(rawRelativePath);
+    if (!rel) return;
+    const relLower = rel.toLowerCase();
+    const prefix = `${relLower}/`;
+    const nextNotes: NoteFile[] = [];
+    const removedKeys = new Set<string>();
+    for (const note of notesRef.current) {
+      const noteRel = normalizeVaultRelativePath(note.relativePath).toLowerCase();
+      const inside = noteRel === relLower || noteRel.startsWith(prefix);
+      if (inside) removedKeys.add(pathToNoteKey(note.path));
+      else nextNotes.push(note);
+    }
+    if (removedKeys.size > 0) {
+      commitNoteList(nextNotes);
+      if (activeNoteRef.current && removedKeys.has(pathToNoteKey(activeNoteRef.current.path))) {
+        activeNoteRef.current = null;
+        setActiveNote(null);
+      }
+    }
+    if (folderEntriesRef.current.size > 0) {
+      const folderMap = new Map(folderEntriesRef.current);
+      if (removeFolderEntryTree(folderMap, rel)) commitFolderEntryMap(folderMap);
+    } else {
+      const nextFolders = foldersRef.current.filter((folder) => {
+        const lower = folder.toLowerCase();
+        return lower !== relLower && !lower.startsWith(prefix);
+      });
+      foldersRef.current = nextFolders;
+      setFolders(nextFolders);
+    }
+    const nextLoaded = new Set(
+      Array.from(folderLoadedRef.current).filter((folder) => {
+        const lower = folder.toLowerCase();
+        return lower !== relLower && !lower.startsWith(prefix);
+      }),
+    );
+    folderLoadedRef.current = nextLoaded;
+    if (folderNextOffsetsRef.current.size) {
+      const next = new Map<string, number | null>();
+      for (const [key, value] of folderNextOffsetsRef.current) {
+        const lower = key.toLowerCase();
+        if (lower === relLower || lower.startsWith(prefix)) continue;
+        next.set(key, value);
+      }
+      folderNextOffsetsRef.current = next;
+      setFolderNextOffsets(next);
+    }
+  };
+
+  const applyLocalNoteRelocation = (
+    oldPath: string,
+    newRelativePath: string,
+    newTitle?: string,
+  ): NoteFile | null => {
+    const newRel = normalizeVaultRelativePath(newRelativePath);
+    const newPath = absoluteVaultPath(newRel);
+    const map = new Map(notesByPathRef.current);
+    let oldKey = pathToNoteKey(oldPath);
+    let existing = map.get(oldKey);
+    if (!existing) {
+      const oldRelLower = normalizeVaultRelativePath(toVaultRelative(oldPath)).toLowerCase();
+      for (const [key, note] of map) {
+        if (normalizeVaultRelativePath(note.relativePath).toLowerCase() === oldRelLower) {
+          existing = note;
+          oldKey = key;
+          break;
+        }
+      }
+    }
+    if (!existing) return null;
+    const oldRel = normalizeVaultRelativePath(existing.relativePath);
+    map.delete(oldKey);
+    const title = newTitle ?? baseNameOf(newRel).replace(/\.md$/i, '');
+    const nextNote: NoteFile = {
+      ...existing,
+      path: newPath,
+      relativePath: newRel,
+      name: baseNameOf(newRel),
+      title,
+    };
+    map.set(pathToNoteKey(newPath), nextNote);
+    commitNoteList(Array.from(map.values()));
+    const oldParent = parentRelativePathOf(oldRel).toLowerCase();
+    const newParent = parentRelativePathOf(newRel).toLowerCase();
+    if (folderEntriesRef.current.size > 0 && oldParent !== newParent) {
+      const folderMap = new Map(folderEntriesRef.current);
+      if (oldParent) bumpFolderEntry(folderMap, oldParent, 'note', -1);
+      if (newParent) {
+        ensureFolderEntry(folderMap, newParent);
+        bumpFolderEntry(folderMap, newParent, 'note', 1);
+      }
+      commitFolderEntryMap(folderMap);
+    }
+    if (activeNoteRef.current && pathToNoteKey(activeNoteRef.current.path) === oldKey) {
+      const nextActive: NoteFile = {
+        ...activeNoteRef.current,
+        path: newPath,
+        relativePath: newRel,
+        name: baseNameOf(newRel),
+        title,
+      };
+      activeNoteRef.current = nextActive;
+      setActiveNote(nextActive);
+    }
+    return nextNote;
+  };
+
+  const applyLocalFolderRelocation = (oldRelativePath: string, newRelativePath: string): boolean => {
+    const oldRel = normalizeVaultRelativePath(oldRelativePath);
+    const newRel = normalizeVaultRelativePath(newRelativePath);
+    if (!oldRel || !newRel || oldRel === newRel) return false;
+    if (folderEntriesRef.current.size > 0) {
+      const folderMap = new Map(folderEntriesRef.current);
+      if (!remapFolderEntryTree(folderMap, oldRel, newRel)) return false;
+      commitFolderEntryMap(folderMap);
+    } else {
+      const oldLower = oldRel.toLowerCase();
+      const next = foldersRef.current.map((folder) => {
+        const lower = folder.toLowerCase();
+        if (lower === oldLower) return newRel;
+        if (lower.startsWith(`${oldLower}/`)) return `${newRel}${folder.slice(oldRel.length)}`;
+        return folder;
+      });
+      foldersRef.current = next;
+      setFolders(next);
+    }
+    remapLoadedNotePaths(oldRel, newRel);
+    updateFolderPageKeysAfterMove(oldRel, newRel);
+    return true;
+  };
+
+  const handleContentSynced = useCallback((filePath: string, content: string) => {
+    const key = pathToNoteKey(filePath);
+    const cached = notesByPathRef.current.get(key);
+    if (cached) {
+      const updated = { ...cached, content };
+      notesByPathRef.current.set(key, updated);
+      if (notesRef.current.length <= 500) {
+        const idx = notesRef.current.findIndex((n) => pathToNoteKey(n.path) === key);
+        if (idx >= 0) {
+          const next = notesRef.current.slice();
+          next[idx] = updated;
+          notesRef.current = next;
+          setNotes(next);
+        }
+      }
+    }
+    if (activeNoteRef.current && pathToNoteKey(activeNoteRef.current.path) === key) {
+      setActiveNote((prev) => (prev ? { ...prev, content } : null));
+    }
+  }, []);
+
   // 2. Fetch files from designated Notes Directory when vaultPath or settings change
   const fetchNotes = async (customPath?: string) => {
     const path = customPath !== undefined ? customPath : settings.vaultPath;
@@ -1602,81 +2579,151 @@ export default function App() {
     }
     
     try {
-      // Rust streams the vault through a bounded worker pool and returns
-      // lightweight metadata (no contents) — no IPC flood, no full-vault
-      // buffering. Note contents are lazy-loaded when opened. Folders (incl.
-      // empty ones) come along so the sidebar renders the real tree.
-      const { files, folders: vaultFolders } = await tauriAPI.indexVault(path);
-      setFolders(vaultFolders);
-      // Sort notes alphabetically by title
-      const sorted = [...files].sort((a, b) => a.title.localeCompare(b.title));
-      // Index refreshes return metadata only (no content). Merge against the
-      // previously loaded notes so an unchanged note keeps its already-loaded
-      // content instead of being wiped to `undefined` (which blanked the editor
-      // whenever a background refresh raced with note selection).
-      const previousByPath = new Map(notesRef.current.map(note => [note.path, note]));
-      const currentActive = activeNoteRef.current;
-      const mergeLoadedContent = (file: NoteFile): NoteFile => {
-        if (typeof file.content === 'string') return file;
-        const prev = previousByPath.get(file.path);
-        if (!prev || typeof prev.content !== 'string') return file;
-        if (prev.updatedAt === file.updatedAt) return { ...file, content: prev.content };
-        // External edit: never clobber local unsaved edits in the open note;
-        // otherwise drop stale content so the lazy loader re-reads from disk.
-        if (currentActive?.path === file.path && unsavedPathsRef.current.has(file.path)) {
-          return { ...file, content: prev.content };
-        }
-        return file;
-      };
-      const reconciled = sorted.map(mergeLoadedContent);
-      
-      // Apply custom order if it exists, otherwise alphabetical
-      const savedOrderRaw = localStorage.getItem(`prism_order_${path}`);
-      let finalNotes: NoteFile[] = reconciled;
-      if (savedOrderRaw) {
-        try {
-          const savedOrder: string[] = JSON.parse(savedOrderRaw);
-          const orderedNotes: NoteFile[] = [];
-          const remainingNotes = [...reconciled];
-          for (const p of savedOrder) {
-            const idx = remainingNotes.findIndex(n => n.path === p);
-            if (idx !== -1) {
-              orderedNotes.push(remainingNotes[idx]);
-              remainingNotes.splice(idx, 1);
-            }
-          }
-          finalNotes = [...orderedNotes, ...remainingNotes];
-        } catch (e) {
-          finalNotes = reconciled;
-        }
+      if (lastDeltaVaultRef.current !== path) {
+        lastDeltaVaultRef.current = path;
+        lastDeltaRevisionRef.current = 0;
       }
-      
-      appLogger.info(`Vault indexed: ${sorted.length} notes (${path})`);
+      // Prefer the paged SQLite tree snapshot. Massive vaults (>10k notes)
+      // never call index_vault (which would pull 1,000,000 metadata rows into
+      // JS); only the root note page + authoritative folder summaries load.
+      // Browser mocks that don't implement the command return null -> fallback.
+      let snapshot: VaultTreeSnapshot | null = null;
+      try {
+        const candidate = await tauriAPI.getVaultTreeSnapshot({
+          vaultPath: path,
+          parentRelativePath: '',
+          offset: 0,
+          limit: 2000,
+        });
+        if (snapshotIsValid(candidate)) snapshot = candidate;
+      } catch {
+        // Command unavailable in browser/mock harness - fall back to index_vault.
+      }
+      const currentActive = activeNoteRef.current;
+      let finalNotes: NoteFile[] = [];
+      const massiveSnapshot =
+        snapshot && snapshot.totalNotes > MASSIVE_VAULT_THRESHOLD ? snapshot : null;
 
-      // Startup sync: if a note's H1 doesn't match its filename (e.g. it was
-      // renamed outside Prism), rewrite the H1 to match. Runs once per vault
-      // (gated by the System setting `syncH1OnStartup`). Contents are read one
-      // file at a time (they aren't bundled anymore).
-      if (settings.system.syncH1OnStartup && h1SyncRanRef.current !== path) {
-        h1SyncRanRef.current = path;
-        for (const n of sorted) {
-          if (!n.title) continue;
-          const c = await tauriAPI.readFile(n.path).catch(() => '');
-          if (c && !noteTitleMatches(c, n.title)) {
-            const formatted = syncNoteTitle(c, n.title);
-            if (formatted !== c) {
-              try {
-                await tauriAPI.writeFile({ filePath: n.path, content: formatted });
-              } catch (e) {
-                console.error(`Failed to sync H1 for "${n.title}":`, e);
+      if (massiveSnapshot) {
+        massiveVaultRef.current = true;
+        snapshotFetchedAtRef.current = performance.now();
+        totalVaultNotesRef.current = massiveSnapshot.totalNotes;
+        setTotalVaultNotes(massiveSnapshot.totalNotes);
+        if (typeof massiveSnapshot.graphVersion === 'number') {
+          graphVersionRef.current = massiveSnapshot.graphVersion;
+          setGraphVersion(massiveSnapshot.graphVersion);
+        }
+        applySnapshotFolderList(massiveSnapshot.folders);
+        folderLoadedRef.current = new Set(['']);
+        const offsets = new Map<string, number | null>();
+        offsets.set('', massiveSnapshot.nextOffset ?? null);
+        folderNextOffsetsRef.current = offsets;
+        setFolderNextOffsets(offsets);
+        finalNotes = massiveSnapshot.notes
+          .map((entry) => mergeSnapshotNote(entry))
+          .sort((a, b) => a.title.localeCompare(b.title));
+        appLogger.info(`Vault snapshot: ${massiveSnapshot.totalNotes} notes (${path})`);
+        commitNoteList(finalNotes);
+      } else {
+        massiveVaultRef.current = false;
+        // Rust streams the vault through a bounded worker pool and returns
+        // lightweight metadata (no contents) - no IPC flood, no full-vault
+        // buffering. Note contents are lazy-loaded when opened.
+        const { files, folders: vaultFolders } = await tauriAPI.indexVault(path);
+        const cleanFolders = sanitizeVaultFolders(vaultFolders ?? []);
+        foldersRef.current = cleanFolders;
+        setFolders(cleanFolders);
+        totalVaultNotesRef.current = files.length;
+        setTotalVaultNotes(files.length);
+        if (snapshot) {
+          snapshotFetchedAtRef.current = performance.now();
+          if (typeof snapshot.graphVersion === 'number') {
+            graphVersionRef.current = snapshot.graphVersion;
+            setGraphVersion(snapshot.graphVersion);
+          }
+          applySnapshotFolderList(snapshot.folders);
+          folderLoadedRef.current = new Set(['']);
+          const offsets = new Map<string, number | null>();
+          offsets.set('', snapshot.nextOffset ?? null);
+          folderNextOffsetsRef.current = offsets;
+          setFolderNextOffsets(offsets);
+        } else {
+          folderEntriesRef.current = new Map();
+          setFolderEntries([]);
+          folderNextOffsetsRef.current = new Map();
+          setFolderNextOffsets(new Map());
+          folderLoadedRef.current = new Set();
+        }
+        // Sort notes alphabetically by title
+        const sorted = [...files].sort((a, b) => a.title.localeCompare(b.title));
+        // Index refreshes return metadata only (no content). Merge against the
+        // previously loaded notes so an unchanged note keeps its already-loaded
+        // content instead of being wiped to `undefined` (which blanked the editor
+        // whenever a background refresh raced with note selection).
+        const previousByPath = new Map(notesRef.current.map(note => [note.path, note]));
+        const mergeLoadedContent = (file: NoteFile): NoteFile => {
+          if (typeof file.content === 'string') return file;
+          const prev = previousByPath.get(file.path);
+          if (!prev || typeof prev.content !== 'string') return file;
+          if (prev.updatedAt === file.updatedAt) return { ...file, content: prev.content };
+          // External edit: never clobber local unsaved edits in the open note;
+          // otherwise drop stale content so the lazy loader re-reads from disk.
+          if (currentActive?.path === file.path && unsavedPathsRef.current.has(file.path)) {
+            return { ...file, content: prev.content };
+          }
+          return file;
+        };
+        const reconciled = sorted.map(mergeLoadedContent);
+
+        // Apply custom order if it exists, otherwise alphabetical
+        const savedOrderRaw = localStorage.getItem(`prism_order_${path}`);
+        finalNotes = reconciled;
+        if (savedOrderRaw) {
+          try {
+            const savedOrder: string[] = JSON.parse(savedOrderRaw);
+            const orderedNotes: NoteFile[] = [];
+            const remainingNotes = [...reconciled];
+            for (const p of savedOrder) {
+              const idx = remainingNotes.findIndex(n => n.path === p);
+              if (idx !== -1) {
+                orderedNotes.push(remainingNotes[idx]);
+                remainingNotes.splice(idx, 1);
+              }
+            }
+            finalNotes = [...orderedNotes, ...remainingNotes];
+          } catch (e) {
+            finalNotes = reconciled;
+          }
+        }
+
+        appLogger.info(`Vault indexed: ${sorted.length} notes (${path})`);
+
+        // Startup sync: if a note's H1 doesn't match its filename (e.g. it was
+        // renamed outside Prism), rewrite the H1 to match. Runs once per vault
+        // (gated by the System setting `syncH1OnStartup`). Skipped for >500
+        // notes so a 1M-note vault never runs a million sequential file reads.
+        if (settings.system.syncH1OnStartup && h1SyncRanRef.current !== path) {
+          h1SyncRanRef.current = path;
+          if (sorted.length <= STARTUP_H1_SYNC_LIMIT) {
+            for (const n of sorted) {
+              if (!n.title) continue;
+              const c = await tauriAPI.readFile(n.path).catch(() => '');
+              if (c && !noteTitleMatches(c, n.title)) {
+                const formatted = syncNoteTitle(c, n.title);
+                if (formatted !== c) {
+                  try {
+                    await tauriAPI.writeFile({ filePath: n.path, content: formatted });
+                  } catch (e) {
+                    console.error(`Failed to sync H1 for "${n.title}":`, e);
+                  }
+                }
               }
             }
           }
         }
-      }
 
-      setNotes(finalNotes);
-      notesRef.current = finalNotes;
+        commitNoteList(finalNotes);
+      }
 
       // First-run semantic backfill runs during the static splash phase (not
       // after): the static logo renders cheaply under CPU load, and doing the
@@ -1766,17 +2813,49 @@ export default function App() {
   const vaultRefreshDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
     if (!settings.vaultPath) return;
-    const unlisten = listen('vault-changed', (event) => {
+    let disposed = false;
+    let stopVaultChanged: (() => void) | undefined;
+    let stopTreeDelta: (() => void) | undefined;
+    listen('vault-changed', (event) => {
       const payload = (event.payload ?? {}) as { path?: string; kind?: string };
       if (!payload.path) return;
       if (vaultRefreshDebounceRef.current) clearTimeout(vaultRefreshDebounceRef.current);
       vaultRefreshDebounceRef.current = setTimeout(() => {
         vaultRefreshDebounceRef.current = null;
-        fetchNotes();
+        void (async () => {
+          // Prefer the paged snapshot (O(folders + one page)); only fall back
+          // to index_vault in browser mocks that return null for the command.
+          const applied = await refreshVaultFromSnapshot();
+          if (!applied && !massiveVaultRef.current) await fetchNotes();
+        })();
       }, 400);
-    });
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else stopVaultChanged = fn;
+      })
+      .catch(() => {});
+    listen<VaultTreeDelta>('vault-tree-delta', (event) => {
+      const payload = event.payload as VaultTreeDelta;
+      if (!payload) return;
+      applyVaultDelta(payload);
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else stopTreeDelta = fn;
+      })
+      .catch(() => {});
+    const onRelocationFailed = () => {
+      void refreshVaultFromSnapshot().then((applied) => {
+        if (!applied && !massiveVaultRef.current) void fetchNotes();
+      });
+    };
+    window.addEventListener('prism-vault-relocation-failed', onRelocationFailed);
     return () => {
-      unlisten.then((fn) => fn());
+      disposed = true;
+      window.removeEventListener('prism-vault-relocation-failed', onRelocationFailed);
+      stopVaultChanged?.();
+      stopTreeDelta?.();
       if (vaultRefreshDebounceRef.current) clearTimeout(vaultRefreshDebounceRef.current);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1811,11 +2890,22 @@ export default function App() {
         activeNoteRef.current = next;
         return next;
       });
-      setNotes((prev) => {
-        const next = prev.map((n) => (n.path === path ? { ...n, content } : n));
-        notesRef.current = next;
-        return next;
-      });
+      // O(1) cache update; never clone a giant notes array to attach content.
+      const key = pathToNoteKey(path);
+      const cached = notesByPathRef.current.get(key);
+      if (cached) {
+        const updated = { ...cached, content };
+        notesByPathRef.current.set(key, updated);
+        if (notesRef.current.length <= 500) {
+          const idx = notesRef.current.findIndex((n) => pathToNoteKey(n.path) === key);
+          if (idx >= 0) {
+            const next = notesRef.current.slice();
+            next[idx] = updated;
+            notesRef.current = next;
+            setNotes(next);
+          }
+        }
+      }
       setNoteLoadingPath((current) => (current === path ? null : current));
       setNoteLoadError(null);
       setNoteLoadErrorPath(null);
@@ -2123,13 +3213,24 @@ export default function App() {
   const handleSaveContent = async (filePath: string, content: string) => {
     const result = await tauriAPI.writeFile({ filePath, content });
     if (result.success) {
-      // Inline update state so editor doesn't flicker or lose focus
-      setNotes((prevNotes) =>
-        prevNotes.map((note) =>
-          note.path === filePath ? { ...note, content } : note
-        )
-      );
-      if (activeNote && activeNote.path === filePath) {
+      // O(1) update in the path index + targeted active-note content state so
+      // autosave never clones a giant notes array (1M-vault typing stays smooth).
+      const key = pathToNoteKey(filePath);
+      const cached = notesByPathRef.current.get(key);
+      if (cached) {
+        const updated = { ...cached, content };
+        notesByPathRef.current.set(key, updated);
+        if (notesRef.current.length <= 500) {
+          const idx = notesRef.current.findIndex((n) => pathToNoteKey(n.path) === key);
+          if (idx >= 0) {
+            const next = notesRef.current.slice();
+            next[idx] = updated;
+            notesRef.current = next;
+            setNotes(next);
+          }
+        }
+      }
+      if (activeNoteRef.current && pathToNoteKey(activeNoteRef.current.path) === key) {
         setActiveNote((prev) => (prev ? { ...prev, content } : null));
       }
 
@@ -2158,8 +3259,13 @@ export default function App() {
     const formattedTitle = titleInput.trim() || 'Untitled Note';
     const relativePath = `${folder ? folder+'/' : ''}${formattedTitle}.md`;
 
-    // Prevent duplicate files
-    const alreadyExists = notes.some((n) => n.title.toLowerCase() === formattedTitle.toLowerCase());
+    // Prevent duplicate files (local index only; backend remains authoritative)
+    const targetRel = normalizeVaultRelativePath(relativePath);
+    const alreadyExists =
+      notesByPathRef.current.has(pathToNoteKey(absoluteVaultPath(targetRel))) ||
+      notesRef.current.some(
+        (n) => normalizeVaultRelativePath(n.relativePath).toLowerCase() === targetRel.toLowerCase(),
+      );
     if (alreadyExists) {
       await alert(`A note named "${formattedTitle}" already exists!`, {
         title: 'Duplicate note',
@@ -2167,39 +3273,42 @@ export default function App() {
       return;
     }
 
+    const initialContent = `# ${formattedTitle}\n\nStart writing here...`;
     const result = await tauriAPI.createFile({
       vaultPath: settings.vaultPath,
-      relativePath,
-      content: `# ${formattedTitle}\n\nStart writing here...`,
+      relativePath: targetRel,
+      content: initialContent,
     });
 
     if (result.success && result.fullPath) {
-      const { files, folders: vaultFolders } = await tauriAPI.indexVault(settings.vaultPath);
-      setFolders(vaultFolders);
-      const sorted = [...files].sort((a, b) => a.title.localeCompare(b.title));
-      setNotes(sorted);
-      appLogger.info(`Note created: ${formattedTitle} (${result.fullPath})`);
-      
-      const newNote = sorted.find((n) => n.path === result.fullPath);
-      if (newNote) {
-        revealFolder(folder);
-        handleSelectNote(newNote);
-      }
+      const newPath = result.fullPath;
+      const newNote: NoteFile = {
+        path: newPath,
+        relativePath: targetRel,
+        name: baseNameOf(targetRel),
+        title: formattedTitle,
+        content: initialContent,
+        updatedAt: Math.floor(Date.now() / 1000),
+      };
+      addLocalNoteEntry(newNote);
+      appLogger.info(`Note created: ${formattedTitle} (${newPath})`);
+      revealFolder(folder);
+      handleSelectNote(newNote);
     } else {
       await alert(errorDialogMessage(createRawErrorDetails(result.error, 'Could not create the note.')), { title: 'Could not create note' });
       appLogger.error(`Failed to create note: ${formattedTitle}`, new Error(result.error));
     }
   };
 
-  // Create a folder in the vault. Nested paths are supported up to five
-  // folder levels (for example: Projects/Books/2026/Research/Archive).
+  // Create a folder in the vault. Nested paths are supported up to 32 folder
+  // levels to match the backend MAX_VAULT_FOLDER_DEPTH (raised from 5).
   const handleNewFolder = async (parent = '') => {
     if (!settings.vaultPath) return;
     const parentPath = parent.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
     const name = await prompt(
       parentPath
         ? `New folder in ${parentPath}:`
-        : 'Enter folder path (up to 5 nested levels, e.g. Projects/Books/2026):',
+        : `Enter folder path (up to ${MAX_VAULT_FOLDER_DEPTH} nested levels, e.g. Projects/Books/2026):`,
       { title: 'New folder', initialValue: parentPath ? `${parentPath}/` : undefined }
     );
     if (!name?.trim()) return;
@@ -2216,8 +3325,8 @@ export default function App() {
       await alert('Please enter a valid folder path.', { title: 'Invalid folder path' });
       return;
     }
-    if (parts.length > 5) {
-      await alert('Folders can be nested up to 5 levels deep.', {
+    if (parts.length > MAX_VAULT_FOLDER_DEPTH) {
+      await alert(`Folders can be nested up to ${MAX_VAULT_FOLDER_DEPTH} levels deep.`, {
         title: 'Folder nesting limit',
       });
       return;
@@ -2232,7 +3341,7 @@ export default function App() {
         title: 'Could not create folder',
       });
     } else {
-      fetchNotes();
+      addLocalFolderEntry(relativePath);
     }
   };
 
@@ -2261,9 +3370,20 @@ export default function App() {
       rel = name.trim().replace(/^[\\/]+|[\\/]+$/g, '');
     }
     if (!rel) return;
-    const noteCount = notes.filter((n) =>
-      n.relativePath.replace(/\\/g, '/').startsWith(`${rel}/`)
+    let noteCount = notesRef.current.filter((n) =>
+      normalizeVaultRelativePath(n.relativePath).toLowerCase().startsWith(`${rel.toLowerCase()}/`)
     ).length;
+    if (folderEntriesRef.current.size > 0) {
+      const relLower = rel.toLowerCase();
+      let total = 0;
+      for (const entry of folderEntriesRef.current.values()) {
+        const pathLower = entry.relativePath.toLowerCase();
+        if (pathLower === relLower || pathLower.startsWith(`${relLower}/`)) {
+          total += entry.directNoteCount;
+        }
+      }
+      if (total > noteCount) noteCount = total;
+    }
     const ok = await confirm(
       `Delete the folder \"${rel}\"?\n\n` +
         `This will permanently delete the folder and ALL its contents ` +
@@ -2278,7 +3398,7 @@ export default function App() {
         title: 'Could not delete folder',
       });
     } else {
-      fetchNotes();
+      removeLocalFolderEntry(rel);
     }
   };
 
@@ -2296,18 +3416,70 @@ export default function App() {
     if (newNameInput === null) return;
     const formatted = newNameInput.trim();
     if (!formatted || formatted === leaf) return;
-    const newRel = rel.slice(0, rel.length - leaf.length) + formatted;
-    const res = await tauriAPI.renameFolder({
-      vaultPath: settings.vaultPath,
-      oldRelativePath: rel,
-      newRelativePath: newRel,
-    });
-    if (!res.success) {
-      await alert(errorDialogMessage(createRawErrorDetails(res.error ?? 'unknown error', 'Could not rename the folder.')), {
+    if (/[\\/]/.test(formatted)) {
+      await alert('Folder names cannot contain path separators.', { title: 'Invalid folder name' });
+      return;
+    }
+    const parentRel = parentRelativePathOf(rel);
+    const newRel = normalizeVaultRelativePath(parentRel ? `${parentRel}/${formatted}` : formatted);
+    if (vaultFolderDepth(newRel) > MAX_VAULT_FOLDER_DEPTH) {
+      await alert(`Folders can be nested up to ${MAX_VAULT_FOLDER_DEPTH} levels deep.`, {
+        title: 'Folder nesting limit',
+      });
+      return;
+    }
+
+    const activeBefore = activeNoteRef.current;
+    const relLower = rel.toLowerCase();
+    const activeRelLower = normalizeVaultRelativePath(activeBefore?.relativePath ?? '').toLowerCase();
+    const activeAbsLower = pathToNoteKey(absoluteVaultPath(rel));
+    const activeWasInside =
+      !!activeBefore &&
+      (pathToNoteKey(activeBefore.path).startsWith(`${activeAbsLower}/`) ||
+        activeRelLower.startsWith(`${relLower}/`));
+
+    let applied = false;
+    let failure: string | null = null;
+    let finalRel = newRel;
+    try {
+      const response = await tauriAPI.relocateVaultEntry({
+        vaultPath: settings.vaultPath,
+        kind: 'folder',
+        oldRelativePath: rel,
+        newRelativePath: newRel,
+      });
+      if (response && typeof response === 'object' && typeof response.success === 'boolean') {
+        if (!response.success) {
+          failure = response.error ?? 'Could not rename the folder.';
+        } else {
+          finalRel = normalizeVaultRelativePath(response.newRelativePath || newRel);
+          applied = true;
+        }
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error ?? '');
+      if (/^[A-Z_]+:/.test(message)) failure = message;
+    }
+    if (!applied && !failure) {
+      // Browser/mock fallback where relocate_vault_entry is not registered.
+      const res = await tauriAPI.renameFolder({
+        vaultPath: settings.vaultPath,
+        oldRelativePath: rel,
+        newRelativePath: newRel,
+      });
+      if (!res.success) failure = res.error ?? 'unknown error';
+      else applied = true;
+    }
+    if (applied) {
+      // Instant UI update: overlay is active before background disk/index work.
+      applyLocalFolderRelocation(rel, finalRel);
+      if (activeWasInside && activeBefore && activeNoteRef.current) {
+        await relocateNote(activeBefore.path, activeNoteRef.current.path, async () => {}, true).catch(() => {});
+      }
+    } else {
+      await alert(errorDialogMessage(createRawErrorDetails(failure ?? 'unknown error', 'Could not rename the folder.')), {
         title: 'Could not rename folder',
       });
-    } else {
-      fetchNotes();
     }
   };
 
@@ -2321,12 +3493,13 @@ export default function App() {
 
     const result = await tauriAPI.deleteFile(note.path);
     if (result.success) {
-      if (activeNote?.path === note.path) {
+      const removed = removeLocalNoteEntry(note.path);
+      if (activeNoteRef.current && pathToNoteKey(activeNoteRef.current.path) === pathToNoteKey(note.path)) {
         setScrollRequest(null);
+        activeNoteRef.current = null;
         setActiveNote(null);
       }
-      await fetchNotes();
-      appLogger.info(`Note deleted: ${note.title} (${note.path})`);
+      appLogger.info(`Note deleted: ${removed?.title ?? note.title} (${note.path})`);
     } else {
       await alert(errorDialogMessage(createRawErrorDetails(result.error ?? 'unknown error', 'Could not delete the note.')), { title: 'Could not delete note' });
       appLogger.error(`Failed to delete note: ${note.title}`, new Error(result.error));
@@ -2344,21 +3517,55 @@ export default function App() {
     const formattedNewTitle = newTitleInput.trim();
     if (!formattedNewTitle || formattedNewTitle === note.title) return;
 
-    // Split on the last separator (works for both Windows '\' and POSIX '/' paths)
-    const sepIndex = Math.max(note.path.lastIndexOf('/'), note.path.lastIndexOf('\\'));
-    const folder = sepIndex >= 0 ? note.path.substring(0, sepIndex) : '';
-    const newPath = folder ? `${folder}/${formattedNewTitle}.md` : `${formattedNewTitle}.md`;
+    const oldRel = normalizeVaultRelativePath(note.relativePath || toVaultRelative(note.path));
+    const parentRel = parentRelativePathOf(oldRel);
+    const newRel = normalizeVaultRelativePath(
+      parentRel ? `${parentRel}/${formattedNewTitle}.md` : `${formattedNewTitle}.md`,
+    );
+    const newPath = absoluteVaultPath(newRel);
+    if (newRel.toLowerCase() === oldRel.toLowerCase()) return;
+    if (notesByPathRef.current.has(pathToNoteKey(newPath))) {
+      await alert(`A note named "${formattedNewTitle}" already exists in that folder.`, {
+        title: 'Could not rename note',
+      });
+      return;
+    }
 
-    const result = await tauriAPI.renameFile({
-      oldPath: note.path,
-      newPath,
-    });
+    let applied = false;
+    let failure: string | null = null;
+    try {
+      const response = await tauriAPI.relocateVaultEntry({
+        vaultPath: settings.vaultPath,
+        kind: 'note',
+        oldRelativePath: oldRel,
+        newRelativePath: newRel,
+      });
+      if (response && typeof response === 'object' && typeof response.success === 'boolean') {
+        if (!response.success) {
+          failure = response.error ?? 'Could not rename the note.';
+        } else {
+          applied = true;
+        }
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error ?? '');
+      if (/^[A-Z_]+:/.test(message)) failure = message;
+    }
 
-    if (result.success) {
-      // Keep the H1 title in sync with the new filename. Content is
-      // lazy-loaded (metadata-only) so fetch the real body if it's not
-      // already in memory, otherwise the rewrite would clobber the file.
-      let currentContent = note.content;
+    if (!applied && !failure) {
+      const result = await tauriAPI.renameFile({ oldPath: note.path, newPath });
+      if (result.success) applied = true;
+      else failure = result.error ?? 'unknown error';
+    }
+
+    if (applied) {
+      // Optimistic O(1) UI update immediately after overlay acknowledgement.
+      applyLocalNoteRelocation(note.path, newRel, formattedNewTitle);
+      // Retarget the mounted editor's delayed saves to the new path now
+      // (alreadyMoved = backend overlay accepts writes at newPath).
+      await relocateNote(note.path, newPath, async () => {}, true).catch(() => {});
+      // Keep the H1 title in sync with the new filename (lazy read if needed).
+      let currentContent = notesByPathRef.current.get(pathToNoteKey(newPath))?.content ?? note.content;
       if (!currentContent) {
         currentContent = await tauriAPI.readFile(newPath).catch(() => '');
       }
@@ -2371,7 +3578,6 @@ export default function App() {
           appLogger.error(`Failed to sync H1 after rename: ${note.title}`, e);
         }
       }
-      await fetchNotes();
       // Keep the note's position in the persisted custom order (the path
       // changed, so swap the old path for the new one).
       const orderKey = `prism_order_${settings.vaultPath}`;
@@ -2390,8 +3596,8 @@ export default function App() {
       }
       appLogger.info(`Note renamed: ${note.title} -> ${formattedNewTitle} (${newPath})`);
     } else {
-      await alert(errorDialogMessage(createRawErrorDetails(result.error ?? 'unknown error', 'Could not rename the note.')), { title: 'Could not rename note' });
-      appLogger.error(`Failed to rename note: ${note.title}`, new Error(result.error));
+      await alert(errorDialogMessage(createRawErrorDetails(failure ?? 'unknown error', 'Could not rename the note.')), { title: 'Could not rename note' });
+      appLogger.error(`Failed to rename note: ${note.title}`, new Error(failure ?? 'unknown error'));
     }
   };
 
@@ -2418,44 +3624,85 @@ export default function App() {
   // drag-and-drop path has no error surface, so it gets the blocking alert.
   const handleMoveNoteToFolder = async (note: NoteFile, targetFolder: string, quiet = false) => {
     if (!settings.vaultPath) return;
-    const normalizedTarget = targetFolder.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
-    if (normalizedTarget.split('/').filter(Boolean).length > 5) {
-      if (quiet) throw new Error('Folders can be nested up to 5 levels deep.');
-      await alert('Folders can be nested up to 5 levels deep.', {
-        title: 'Folder nesting limit',
-      });
+    const normalizedTarget = normalizeVaultRelativePath(targetFolder);
+    if (vaultFolderDepth(normalizedTarget) > MAX_VAULT_FOLDER_DEPTH) {
+      const message = `Folders can be nested up to ${MAX_VAULT_FOLDER_DEPTH} levels deep.`;
+      if (quiet) throw new Error(message);
+      await alert(message, { title: 'Folder nesting limit' });
       return;
     }
-    const fileName = note.relativePath.replace(/\\/g, '/').split('/').pop();
+    const oldRel = normalizeVaultRelativePath(note.relativePath || toVaultRelative(note.path));
+    const fileName = baseNameOf(oldRel);
     if (!fileName) return;
     const newRelativePath = normalizedTarget ? `${normalizedTarget}/${fileName}` : fileName;
-    const vaultRoot = settings.vaultPath.replace(/[\\/]+$/, '');
-    const newPath = `${vaultRoot}/${newRelativePath}`;
-    if (note.path.replace(/\\/g, '/') === newPath.replace(/\\/g, '/')) return;
+    const newPath = absoluteVaultPath(newRelativePath);
+    if (normalizeVaultRelativePath(oldRel).toLowerCase() === newRelativePath.toLowerCase()) return;
 
-    const collision = notes.some(
-      (n) => n.path !== note.path && n.path.replace(/\\/g, '/').toLowerCase() === newPath.replace(/\\/g, '/').toLowerCase()
-    );
-    if (collision) {
+    const existingAtTarget = notesByPathRef.current.get(pathToNoteKey(newPath));
+    if (existingAtTarget && pathToNoteKey(existingAtTarget.path) !== pathToNoteKey(note.path)) {
       const message = `A note named "${fileName}" already exists in that folder.`;
       if (!quiet) await alert(message, { title: 'Could not move note' });
       throw new Error(message);
     }
 
-    const content = await relocateNote(note.path,newPath,async()=>{
-    const result = await tauriAPI.renameFile({ oldPath: note.path, newPath });
-    if (!result.success) {
-      if (!quiet) await alert(errorDialogMessage(createRawErrorDetails(result.error ?? 'unknown error', 'Could not move the note.')), {
-        title: 'Could not move note',
+    let applied = false;
+    let failure: string | null = null;
+    let targetRel = newRelativePath;
+    let targetAbs = newPath;
+    try {
+      const response = await tauriAPI.relocateVaultEntry({
+        vaultPath: settings.vaultPath,
+        kind: 'note',
+        oldRelativePath: oldRel,
+        newRelativePath,
       });
-      throw new Error(result.error || 'Could not move note');
+      if (response && typeof response === 'object' && typeof response.success === 'boolean') {
+        if (!response.success) {
+          failure = response.error ?? 'Could not move the note.';
+        } else {
+          targetRel = normalizeVaultRelativePath(response.newRelativePath || newRelativePath);
+          targetAbs = response.newPath || absoluteVaultPath(targetRel);
+          applied = true;
+        }
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error ?? '');
+      if (/^[A-Z_]+:/.test(message)) failure = message;
     }
-    });
+
+    if (!applied && !failure) {
+      // Browser/mock fallback (relocate_vault_entry unavailable) - keeps the
+      // editor flush + rename_file ordering of the legacy flow.
+      await relocateNote(note.path, targetAbs, async () => {
+        const result = await tauriAPI.renameFile({ oldPath: note.path, newPath: targetAbs });
+        if (!result.success) {
+          if (!quiet) {
+            await alert(errorDialogMessage(createRawErrorDetails(result.error ?? 'unknown error', 'Could not move the note.')), {
+              title: 'Could not move note',
+            });
+          }
+          throw new Error(result.error || 'Could not move note');
+        }
+      });
+      applied = true;
+    }
+
+    if (!applied) {
+      const message = failure ?? 'Could not move the note.';
+      if (!quiet) {
+        await alert(errorDialogMessage(createRawErrorDetails(message, 'Could not move the note.')), {
+          title: 'Could not move note',
+        });
+      }
+      throw new Error(message);
+    }
+
+    // Instant optimistic UI relocation: note path, active note, folder
+    // "items" counts and editor save target all update before background work.
+    applyLocalNoteRelocation(note.path, targetRel, note.title);
+    await relocateNote(note.path, targetAbs, async () => {}, true).catch(() => {});
     revealFolder(normalizedTarget);
 
-    if (activeNote?.path === note.path) {
-      setActiveNote((prev) => (prev ? { ...prev, path: newPath, relativePath: newRelativePath, content: content ?? prev.content } : prev));
-    }
     const orderKey = `prism_order_${settings.vaultPath}`;
     const orderRaw = localStorage.getItem(orderKey);
     if (orderRaw) {
@@ -2463,67 +3710,108 @@ export default function App() {
         const order: string[] = JSON.parse(orderRaw);
         const index = order.indexOf(note.path);
         if (index !== -1) {
-          order[index] = newPath;
+          order[index] = targetAbs;
           localStorage.setItem(orderKey, JSON.stringify(order));
         }
       } catch {
         // Ignore malformed custom ordering data.
       }
     }
-    await fetchNotes();
-    appLogger.info(`Note moved: ${note.relativePath} -> ${newRelativePath}`);
+    appLogger.info(`Note moved: ${oldRel} -> ${targetRel}`);
   };
 
   // Move a folder by dragging it onto another folder or the vault root.
   const handleMoveFolderToFolder = async (folderPath: string, targetFolder: string) => {
     if (!settings.vaultPath) return;
-    const source = folderPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
-    const target = targetFolder.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
-    if (!source || source === target || target.startsWith(`${source}/`)) return;
+    const source = normalizeVaultRelativePath(folderPath);
+    const target = normalizeVaultRelativePath(targetFolder);
+    if (!source || source === target || target.toLowerCase().startsWith(`${source.toLowerCase()}/`)) return;
+    if (source.toLowerCase() === target.toLowerCase()) return;
 
-    const leaf = source.split('/').pop();
+    const leaf = baseNameOf(source);
     if (!leaf) return;
     const newRelativePath = target ? `${target}/${leaf}` : leaf;
-    const newDepth = newRelativePath.split('/').filter(Boolean).length;
-    if (newDepth > 5) {
-      await alert('Folders can be nested up to 5 levels deep.', {
+    const newDepth = vaultFolderDepth(newRelativePath);
+    if (newDepth > MAX_VAULT_FOLDER_DEPTH) {
+      await alert(`Folders can be nested up to ${MAX_VAULT_FOLDER_DEPTH} levels deep.`, {
         title: 'Folder nesting limit',
       });
       return;
     }
-    if (folders.some((f) => f.replace(/\\/g, '/') === newRelativePath)) {
+    const knownFolders = folderEntriesRef.current.size
+      ? Array.from(folderEntriesRef.current.keys())
+      : foldersRef.current;
+    if (knownFolders.some((f) => normalizeVaultRelativePath(f).toLowerCase() === newRelativePath.toLowerCase())) {
       await alert(`A folder named "${leaf}" already exists in that location.`, {
         title: 'Could not move folder',
       });
       return;
     }
 
-    const result = await tauriAPI.renameFolder({
-      vaultPath: settings.vaultPath,
-      oldRelativePath: source,
-      newRelativePath,
-    });
-    if (!result.success) {
-      await alert(errorDialogMessage(createRawErrorDetails(result.error ?? 'unknown error', 'Could not move the folder.')), {
+    // Snapshot the active note's path before the optimistic folder move so we
+    // can retarget the editor's delayed saves right after acknowledgement.
+    const activeBefore = activeNoteRef.current;
+    let activeRelocation: { oldPath: string; newPath: string } | null = null;
+    if (activeBefore) {
+      const activeAbsLower = pathToNoteKey(absoluteVaultPath(source));
+      const activeRelLower = normalizeVaultRelativePath(activeBefore.relativePath || '').toLowerCase();
+      const sourceLower = source.toLowerCase();
+      if (
+        pathToNoteKey(activeBefore.path).startsWith(`${activeAbsLower}/`) ||
+        activeRelLower.startsWith(`${sourceLower}/`)
+      ) {
+        const suffixRel = activeRelLower.startsWith(`${sourceLower}/`)
+          ? activeRelLower.slice(source.length + 1)
+          : pathToNoteKey(activeBefore.path).slice(activeAbsLower.length + 1);
+        const nextRel = suffixRel ? `${newRelativePath}/${suffixRel}` : newRelativePath;
+        activeRelocation = { oldPath: activeBefore.path, newPath: absoluteVaultPath(nextRel) };
+      }
+    }
+
+    let applied = false;
+    let failure: string | null = null;
+    let finalRel = newRelativePath;
+    try {
+      const response = await tauriAPI.relocateVaultEntry({
+        vaultPath: settings.vaultPath,
+        kind: 'folder',
+        oldRelativePath: source,
+        newRelativePath,
+      });
+      if (response && typeof response === 'object' && typeof response.success === 'boolean') {
+        if (!response.success) failure = response.error ?? 'Could not move the folder.';
+        else {
+          finalRel = normalizeVaultRelativePath(response.newRelativePath || newRelativePath);
+          applied = true;
+        }
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error ?? '');
+      if (/^[A-Z_]+:/.test(message)) failure = message;
+    }
+
+    if (!applied && !failure) {
+      const result = await tauriAPI.renameFolder({
+        vaultPath: settings.vaultPath,
+        oldRelativePath: source,
+        newRelativePath,
+      });
+      if (!result.success) failure = result.error ?? 'unknown error';
+      else applied = true;
+    }
+
+    if (!applied) {
+      await alert(errorDialogMessage(createRawErrorDetails(failure ?? 'unknown error', 'Could not move the folder.')), {
         title: 'Could not move folder',
       });
       return;
     }
 
-    const oldAbsolute = `${settings.vaultPath.replace(/[\\/]+$/, '')}/${source}`.toLowerCase();
-    const newAbsolute = `${settings.vaultPath.replace(/[\\/]+$/, '')}/${newRelativePath}`;
-    if (activeNote) {
-      const activePath = activeNote.path.replace(/\\/g, '/');
-      if (activePath.toLowerCase().startsWith(`${oldAbsolute}/`)) {
-        setActiveNote((prev) => prev ? {
-          ...prev,
-          path: `${newAbsolute}/${activePath.slice(oldAbsolute.length + 1)}`,
-          relativePath: `${newRelativePath}/${activeNote.relativePath.replace(/\\/g, '/').slice(source.length + 1)}`,
-        } : prev);
-      }
+    applyLocalFolderRelocation(source, finalRel);
+    if (activeRelocation && activeNoteRef.current) {
+      await relocateNote(activeRelocation.oldPath, activeNoteRef.current.path, async () => {}, true).catch(() => {});
     }
-    await fetchNotes();
-    appLogger.info(`Folder moved: ${source} -> ${newRelativePath}`);
+    appLogger.info(`Folder moved: ${source} -> ${finalRel}`);
   };
 
   // Plain note selection (sidebar/new/delete): never a block jump, so clear
@@ -2532,7 +3820,9 @@ export default function App() {
   // Search results pass a blockId to jump directly to the matching block.
   const handleSelectNote = (note: NoteFile, blockId?: string | null) => {
     setScrollRequest(null);
-    setActiveNote(note);
+    const live = notesByPathRef.current.get(pathToNoteKey(note.path)) ?? note;
+    activeNoteRef.current = live;
+    setActiveNote(live);
     navigateWorkspace('editor', true);
     if (blockId) {
       setScrollRequest({ blockId, ts: Date.now() });
@@ -2555,23 +3845,34 @@ export default function App() {
 
   const handleOpenNoteInSplit = (note: NoteFile) => {
     setScrollRequest(null);
-    setActiveNote(note);
+    const live = notesByPathRef.current.get(pathToNoteKey(note.path)) ?? note;
+    activeNoteRef.current = live;
+    setActiveNote(live);
     syncWorkspaceState('split', 'editor+graph');
     focusPane('editor');
     appLogger.info(`Note opened in split view: ${note.title}`);
   };
 
   const findNoteByRef = (ref: string): NoteFile | null => {
-    const wanted = ref.trim().replace(/\.md$/i, '');
+    const raw = ref.trim();
+    const wanted = raw.replace(/\.md$/i, '');
     if (!wanted) return null;
     const lower = wanted.toLowerCase();
     const normalized = lower.replace(/\\/g, '/');
+    const byPath = notesByPathRef.current;
+    const direct =
+      byPath.get(pathToNoteKey(raw)) ??
+      byPath.get(pathToNoteKey(`${raw}.md`)) ??
+      byPath.get(pathToNoteKey(absoluteVaultPath(raw.replace(/\\/g, '/'))) ) ??
+      byPath.get(pathToNoteKey(absoluteVaultPath(`${raw.replace(/\\/g, '/')}.md`)));
+    if (direct) return direct;
+    const loaded = notesRef.current;
     return (
-      notes.find((note) => note.path.toLowerCase() === lower) ??
-      notes.find((note) => note.relativePath.toLowerCase() === lower) ??
-      notes.find((note) => note.relativePath.replace(/\\/g, '/').replace(/\.md$/i, '').toLowerCase() === normalized) ??
-      notes.find((note) => note.title.toLowerCase() === lower) ??
-      notes.find((note) => note.relativePath.replace(/\\/g, '/').split('/').pop()?.replace(/\.md$/i, '').toLowerCase() === normalized) ??
+      loaded.find((note) => note.path.toLowerCase() === lower) ??
+      loaded.find((note) => note.relativePath.toLowerCase() === lower) ??
+      loaded.find((note) => note.relativePath.replace(/\\/g, '/').replace(/\.md$/i, '').toLowerCase() === normalized) ??
+      loaded.find((note) => note.title.toLowerCase() === lower) ??
+      loaded.find((note) => note.relativePath.replace(/\\/g, '/').split('/').pop()?.replace(/\.md$/i, '').toLowerCase() === normalized) ??
       null
     );
   };
@@ -2588,17 +3889,24 @@ export default function App() {
   const handleDuplicateNote = async (note: NoteFile) => {
     if (!settings.vaultPath) return;
     try {
-      const content = note.content ?? (await tauriAPI.readFile(note.path));
-      const folder = note.relativePath.replace(/\\/g, '/').split('/').slice(0, -1).join('/');
+      const content = notesByPathRef.current.get(pathToNoteKey(note.path))?.content ?? note.content ?? (await tauriAPI.readFile(note.path));
+      const oldRel = normalizeVaultRelativePath(note.relativePath || toVaultRelative(note.path));
+      const folder = parentRelativePathOf(oldRel);
       const baseTitle = note.title.replace(/\.md$/i, '');
       let candidate = `${baseTitle} copy`;
       let suffix = 2;
       const pathTaken = (title: string) => {
-        const relative = `${folder ? `${folder}/` : ''}${title}.md`.toLowerCase();
-        return notes.some((entry) => entry.relativePath.replace(/\\/g, '/').toLowerCase() === relative);
+        const relative = normalizeVaultRelativePath(`${folder ? `${folder}/` : ''}${title}.md`);
+        const absolute = absoluteVaultPath(relative);
+        return (
+          notesByPathRef.current.has(pathToNoteKey(absolute)) ||
+          notesRef.current.some(
+            (entry) => normalizeVaultRelativePath(entry.relativePath).toLowerCase() === relative.toLowerCase(),
+          )
+        );
       };
       while (pathTaken(candidate)) candidate = `${baseTitle} copy ${suffix++}`;
-      const relativePath = `${folder ? `${folder}/` : ''}${candidate}.md`;
+      const relativePath = normalizeVaultRelativePath(`${folder ? `${folder}/` : ''}${candidate}.md`);
       const result = await tauriAPI.createFile({
         vaultPath: settings.vaultPath,
         relativePath,
@@ -2608,7 +3916,14 @@ export default function App() {
         await alert(errorDialogMessage(createRawErrorDetails(result.error ?? 'unknown error', 'Could not duplicate the note.')), { title: 'Could not duplicate note' });
         return;
       }
-      await fetchNotes();
+      addLocalNoteEntry({
+        path: result.fullPath ?? absoluteVaultPath(relativePath),
+        relativePath,
+        name: baseNameOf(relativePath),
+        title: candidate,
+        content,
+        updatedAt: Math.floor(Date.now() / 1000),
+      });
       appLogger.info(`Note duplicated: ${note.title} -> ${relativePath}`);
     } catch (error) {
       await alert(errorDialogMessage(createRawErrorDetails(error, 'Could not duplicate the note.')), { title: 'Could not duplicate note' });
@@ -2625,50 +3940,81 @@ export default function App() {
     // against the note that is currently open.
     let matched: NoteFile | null = null;
     if (resolvedTitle) {
-      matched = notes.find(n=>n.relativePath.toLowerCase()===targetTitle.toLowerCase()||n.path.toLowerCase()===targetTitle.toLowerCase()) ?? notes.find((n) => n.title.toLowerCase() === resolvedTitle.toLowerCase()) ?? null;
-    } else if (activeNote) {
-      matched = activeNote;
+      matched = findNoteByRef(targetTitle);
+    } else if (activeNoteRef.current) {
+      matched = activeNoteRef.current;
     }
 
-    if (!matched && resolvedTitle) {
+    // Paged 1M-note mode: canonical backend reference resolution (also handles
+    // duplicate titles and links to notes not loaded in the current page).
+    if (!matched && resolvedTitle && settings.vaultPath) {
+      let authoritative = false;
       try {
-        const entries = await linkerService.getVaultDictionary();
-        const wanted = resolvedTitle.toLowerCase();
-        // Dictionary entries are [path, titleOrAlias]; match on either side and
-        // resolve the canonical note from the live vault index (allNotes).
-        const paths = new Set<string>();
-        for (const [path, label] of entries ?? []) {
-          const pathLower = String(path ?? '').toLowerCase();
-          const labelLower = String(label ?? '').toLowerCase();
-          const basename = pathLower.replace(/\\/g, '/').split('/').pop()?.replace(/\.md$/i, '') ?? '';
-          if (!pathLower) continue;
-          if (labelLower === wanted || pathLower === wanted || basename === wanted) paths.add(path);
-        }
-        for (const path of paths) {
-          const pathLower = path.toLowerCase();
-          const found = notes.find((n) =>
-            n.path.toLowerCase() === pathLower ||
-            n.relativePath.toLowerCase() === pathLower ||
-            n.title.toLowerCase() === pathLower
-          );
-          if (found) {
-            matched = found;
-            break;
+        const rawQuery = resolvedTitle.replace(/\\/g, '/');
+        const relativeQuery = normalizeVaultRelativePath(toVaultRelative(rawQuery));
+        const query = rawQuery.startsWith('/') || /^[A-Za-z]:\//.test(rawQuery)
+          ? relativeQuery || rawQuery
+          : resolvedTitle;
+        const refs = await tauriAPI.resolveNoteRefs({
+          vaultPath: settings.vaultPath,
+          fromPath: activeNoteRef.current?.path ?? null,
+          targets: [query],
+        });
+        if (Array.isArray(refs)) {
+          authoritative = true;
+          const ref = refs.find((entry) => entry && typeof entry.query === 'string') ?? refs[0];
+          if (ref?.exists && ref.path) {
+            const rel = normalizeVaultRelativePath(ref.relativePath || toVaultRelative(ref.path));
+            matched =
+              notesByPathRef.current.get(pathToNoteKey(ref.path)) ?? {
+                path: ref.path,
+                relativePath: rel,
+                name: baseNameOf(rel),
+                title: ref.title || resolvedTitle,
+                updatedAt: 0,
+              };
           }
         }
-      } catch { /* Title/path navigation still works while indexing is unavailable. */ }
+      } catch {
+        // Command unavailable in browser mocks; fall through to local lookup.
+      }
+      // Legacy dictionary fallback only for small vaults (never pull the 1M
+      // tuple dictionary just to navigate a link in a massive vault).
+      if (!matched && !authoritative && totalVaultNotesRef.current <= 25_000) {
+        try {
+          const entries = await linkerService.getVaultDictionary();
+          const wanted = resolvedTitle.toLowerCase();
+          const paths = new Set<string>();
+          for (const [path, label] of entries ?? []) {
+            const pathLower = String(path ?? '').toLowerCase();
+            const labelLower = String(label ?? '').toLowerCase();
+            const basename = pathLower.replace(/\\/g, '/').split('/').pop()?.replace(/\.md$/i, '') ?? '';
+            if (!pathLower) continue;
+            if (labelLower === wanted || pathLower === wanted || basename === wanted) paths.add(path);
+          }
+          for (const path of paths) {
+            const found = findNoteByRef(path);
+            if (found) {
+              matched = found;
+              break;
+            }
+          }
+        } catch { /* Title/path navigation still works while indexing is unavailable. */ }
+      }
     }
 
     if (matched) {
-      setActiveNote(matched);
+      const live = notesByPathRef.current.get(pathToNoteKey(matched.path)) ?? matched;
+      activeNoteRef.current = live;
+      setActiveNote(live);
       navigateWorkspace('editor', true);
       if (blockId || line) {
         setScrollRequest({ blockId, line, ts: Date.now() });
-        console.log('[nav] scrollRequest set', { blockId, line, note: matched.title });
-        appLogger.info(`Link navigation (block jump): ${matched.title}${blockId ? ` #${blockId}` : ` line ${line}`}`);
+        console.log('[nav] scrollRequest set', { blockId, line, note: live.title });
+        appLogger.info(`Link navigation (block jump): ${live.title}${blockId ? ` #${blockId}` : ` line ${line}`}`);
       } else {
-        console.log('[nav] plain note navigation (no block) ->', matched.title);
-        appLogger.info(`Link navigation: ${matched.title}`);
+        console.log('[nav] plain note navigation (no block) ->', live.title);
+        appLogger.info(`Link navigation: ${live.title}`);
       }
     } else {
       // Note doesn't exist yet! Ask user to create it (Obsidian connection model!)
@@ -2678,25 +4024,29 @@ export default function App() {
       );
 
       if (confirmCreate && settings.vaultPath) {
-        const relativePath = `${targetTitle}.md`;
+        const relativePath = normalizeVaultRelativePath(`${resolvedTitle || targetTitle}.md`);
+        const initialContent = `# ${targetTitle}\n\nConnected from other notes...`;
         const result = await tauriAPI.createFile({
           vaultPath: settings.vaultPath,
           relativePath,
-          content: `# ${targetTitle}\n\nConnected from other notes...`,
+          content: initialContent,
         });
 
         if (result.success && result.fullPath) {
-          const { files, folders: vaultFolders } = await tauriAPI.indexVault(settings.vaultPath);
-          setFolders(vaultFolders);
-          const sorted = [...files].sort((a, b) => a.title.localeCompare(b.title));
-          setNotes(sorted);
-          appLogger.info(`Connected note created via link: ${targetTitle} (${result.fullPath})`);
-          
-          const newNote = sorted.find((n) => n.path === result.fullPath);
-          if (newNote) {
-            setActiveNote(newNote);
-            navigateWorkspace('editor', true);
-          }
+          const newPath = result.fullPath;
+          const newNote: NoteFile = {
+            path: newPath,
+            relativePath,
+            name: baseNameOf(relativePath),
+            title: resolvedTitle || targetTitle,
+            content: initialContent,
+            updatedAt: Math.floor(Date.now() / 1000),
+          };
+          addLocalNoteEntry(newNote);
+          appLogger.info(`Connected note created via link: ${targetTitle} (${newPath})`);
+          activeNoteRef.current = newNote;
+          setActiveNote(newNote);
+          navigateWorkspace('editor', true);
         } else {
           await alert(errorDialogMessage(createRawErrorDetails(result.error ?? 'unknown error', 'Could not create the connected note.')), {
             title: 'Could not create connected note',
@@ -2711,11 +4061,12 @@ export default function App() {
   // request here; the target consumes it once (then clears it via callback).
   const [copilotOpenRequest, setCopilotOpenRequest] = useState<{ sessionId: string; ts: number } | null>(null);
   // An approved (or undone) agent edit mutated the vault outside the normal
-  // save flow: re-index the sidebar list and reload the graph, mirroring the
-  // vault-export refresh. fetchNotes reconciles the open note to a
-  // metadata-only entry, so the lazy content loader re-reads fresh text.
+  // save flow: refresh from the paged snapshot (incremental deltas also arrive
+  // on vault-tree-delta) and reload the graph. Never calls index_vault on a
+  // massive vault.
   const handleAgentVaultChanged = async (_affectedPath?: string) => {
-    await fetchNotes();
+    const applied = await refreshVaultFromSnapshot();
+    if (!applied && !massiveVaultRef.current) await fetchNotes();
     await loadGraph();
   };
 
@@ -2968,6 +4319,11 @@ export default function App() {
             onPreviewNotebookSource={previewNotebookSource}
             onRemoveNotebookSource={removeNotebookSource}
             highlightedSourcePaths={activeHighlightedPaths}
+            folderEntries={folderEntries}
+            folderNextOffsets={folderNextOffsets}
+            folderLoading={folderLoading}
+            onExpandFolder={handleExpandFolder}
+            onLoadMoreNotes={handleLoadMoreFolderNotes}
             sourcesReveal={sourcesReveal}
           />
           </MaterialSurface>
@@ -3014,6 +4370,8 @@ export default function App() {
                   });
                 }}
                 onWikiLinkClick={handleWikiLinkClick}
+                onContentSynced={handleContentSynced}
+                vaultNoteCount={totalVaultNotes}
                 scrollRequest={scrollRequest}
                 semanticRefreshToken={semanticTick}
                 isLoadingContent={Boolean(
@@ -3028,7 +4386,9 @@ export default function App() {
                 }
                 onRetryLoad={retryLoadNote}
                 onVaultChanged={() => {
-                  fetchNotes();
+                  void refreshVaultFromSnapshot().then((applied) => {
+                    if (!applied && !massiveVaultRef.current) void fetchNotes();
+                  });
                   loadGraph();
                 }}
               />
@@ -3067,6 +4427,9 @@ export default function App() {
               darkVariant={settings.appearance.darkVariant ?? 'default'}
               graph3dStyle={settings.appearance.graph3dStyle}
               brainDisplay={settings.appearance.brainDisplay}
+              brainNodeSize={settings.appearance.brainNodeSize ?? 1}
+              onBrainNodeSizeChange={handleBrainNodeSizeChange}
+              onRequestBrain3D={handleRequestBrain3D}
               graphBioluminescence={settings.appearance.graphBioluminescence ?? true}
             />
             )}
@@ -3076,7 +4439,12 @@ export default function App() {
                 onViewInGraph={showTopicInGraph}
                 onSearchTag={searchTopicInSidebar}
                 onOpenNoteInSplit={handleOpenTitleInSplit}
-                onVaultChanged={() => { void fetchNotes(); void loadGraph(); }}
+                onVaultChanged={() => {
+                  void refreshVaultFromSnapshot().then((applied) => {
+                    if (!applied && !massiveVaultRef.current) void fetchNotes();
+                  });
+                  void loadGraph();
+                }}
                 focusTag={topicsFocusTag}
                 splitControls={paneControls}
               />

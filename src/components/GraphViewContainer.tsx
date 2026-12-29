@@ -14,6 +14,7 @@ import { RetrievalTraceOverlay } from './trace/RetrievalTraceOverlay';
 import { buildTraceGlow } from '../services/traceGlow';
 import { useTrace } from './trace/TraceProvider';
 import { GraphNode, GraphLink, NoteFile } from '../types';
+import { clampBrainNodeSize } from '../defaultSettings';
 
 const GRAPH_MODE_KEY = 'prism_graph_mode';
 const GRAPH_FOLDERS_KEY = 'prism_graph_folders';
@@ -75,9 +76,96 @@ interface GraphViewContainerProps {
   graph3dStyle?: 'regular' | 'brain';
   /** Brain display mode configured in Settings -> Graph (only used when graph3dStyle === 'brain'). */
   brainDisplay?: BrainDisplay;
+  /** Brain note/link size multiplier (0.35..2.5, default 1). */
+  brainNodeSize?: number;
+  /** Live persistence callback when the user drags the Brain Node Size slider. */
+  onBrainNodeSizeChange?: (size: number) => void;
+  /** Persist graph3dStyle='brain' when the high-scale banner switches styles. */
+  onRequestBrain3D?: () => void;
   /** Subtle bloom and luminous glow toggle shared by Regular 3D and Brain. */
   graphBioluminescence?: boolean;
 }
+
+/** Compact accessible popover for live Brain node + link size scaling. */
+const BrainNodeSizeControl: React.FC<{
+  value: number;
+  onChange: (value: number) => void;
+}> = ({ value, onChange }) => {
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const clamped = clampBrainNodeSize(value);
+  const percent = Math.round(clamped * 100);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.stopPropagation();
+      setOpen(false);
+      triggerRef.current?.focus();
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open]);
+
+  return (
+    <div className="graph-show-menu brain-node-size-control" ref={rootRef} data-brain-node-size={clamped}>
+      <button
+        ref={triggerRef}
+        type="button"
+        className="graph-show-trigger"
+        aria-label="Brain node size controls"
+        title="Brain node & link size"
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        onClick={() => setOpen((current) => !current)}
+      >
+        <span className="graph-show-label">Size</span>
+        <span className="tabular-nums">{percent}%</span>
+      </button>
+      {open && (
+        <div
+          className="graph-show-menu-popup"
+          role="dialog"
+          aria-label="Brain node & link size"
+          style={{ padding: 12, minWidth: 220, display: 'flex', flexDirection: 'column', gap: 8 }}
+        >
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 11 }}>
+            <span>Node &amp; link size</span>
+            <input
+              type="range"
+              min={0.35}
+              max={2.5}
+              step={0.05}
+              value={clamped}
+              aria-label="Brain node size"
+              onChange={(event) => onChange(Number(event.target.value))}
+              className="w-full accent-brand-500"
+            />
+          </label>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 11 }}>
+            <span className="tabular-nums">{percent}%</span>
+            <button
+              type="button"
+              className="rounded px-2 py-1 text-[11px] font-medium text-brand-300 hover:bg-brand-500/10"
+              onClick={() => onChange(1)}
+            >
+              Reset 100%
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
 
 /** Layers dropdown in the graph toolbar. Rows use native checkboxes so the
  *  menu can stay open while layers are toggled; outside pointerdown and Escape
@@ -180,6 +268,9 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
   darkVariant = 'default',
   graph3dStyle = 'regular',
   brainDisplay = 'living',
+  brainNodeSize = 1,
+  onBrainNodeSizeChange,
+  onRequestBrain3D,
   graphBioluminescence = true,
 }) => {
   // Re-theme both graph palettes synchronously during every render — the
@@ -516,6 +607,11 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
     localStorage.setItem(GRAPH_TOPICS_KEY, String(checked));
   };
 
+  const switchToBrain3D = () => {
+    switchMode('3d');
+    onRequestBrain3D?.();
+  };
+
   const toggle = (
     <div className="graph-switcher">
       <GraphShowMenu
@@ -524,6 +620,12 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
         onToggleFolders={toggleFolders}
         onToggleTopics={toggleTopics}
       />
+      {graphMode === '3d' && graph3dStyle === 'brain' && (
+        <BrainNodeSizeControl
+          value={brainNodeSize}
+          onChange={(value) => onBrainNodeSizeChange?.(value)}
+        />
+      )}
       <div className="seg-control graph-mode-group" role="group" aria-label="Graph mode">
         <button
           type="button"
@@ -584,6 +686,7 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
               matchedIds={traceGlow?.matchedIds ?? []}
             />
           ) : null}
+          onSwitchToBrain3D={switchToBrain3D}
         />
       ) : graph3dStyle === 'brain' ? (
         <GraphBrain3D
@@ -611,6 +714,7 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
           buildNodeContextMenu={buildNodeMenu}
           buildEmptyContextMenu={buildEmptyMenu}
           brainDisplay={brainDisplay}
+          brainNodeSize={clampBrainNodeSize(brainNodeSize)}
           bioluminescence={graphBioluminescence}
         />
       ) : (
@@ -638,6 +742,7 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
           traceGlow={traceGlow}
           buildNodeContextMenu={buildNodeMenu}
           buildEmptyContextMenu={buildEmptyMenu}
+          onSwitchToBrain3D={switchToBrain3D}
         />
       )}
       {/* Persistent live region: hover previews stay silent, while pinning or

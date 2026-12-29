@@ -3,7 +3,7 @@ import { ProviderOnboarding } from './ProviderOnboarding';
 import { WebSearchMcpSettings } from './WebSearchMcpSettings';
 import { appController } from '../services/appController';
 import { toast } from '../services/toast';
-import { DEFAULT_SETTINGS, MIN_LIQUID_GLASS_OPACITY } from '../defaultSettings';
+import { DEFAULT_SETTINGS, MIN_LIQUID_GLASS_OPACITY, clampBrainNodeSize } from '../defaultSettings';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   hexToHsl,
@@ -2544,6 +2544,29 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                             brainDisplay: v === 'nodes' ? 'nodes' : 'living',
                           })
                         }
+                      />
+                    </Field>
+                  )}
+                  {draft.appearance.graph3dStyle === 'brain' && (
+                    <Field
+                      label="Brain node & link size"
+                      hint="Scales note nodes and proportionally thickens connecting synaptic link lines."
+                    >
+                      <RangeField
+                        label="Brain node & link size"
+                        value={clampBrainNodeSize(draft.appearance.brainNodeSize ?? 1)}
+                        onChange={(v) =>
+                          patchNested('appearance', {
+                            ...draft.appearance,
+                            brainNodeSize: clampBrainNodeSize(v),
+                          })
+                        }
+                        min={0.35}
+                        max={2.5}
+                        step={0.05}
+                        format={(v) => `${Math.round(v * 100)}%`}
+                        disabled={isSaving}
+                        themeStyle={draft.appearance.themeStyle}
                       />
                     </Field>
                   )}

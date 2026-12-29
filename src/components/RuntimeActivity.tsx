@@ -14,6 +14,9 @@ import './runtime.css';
 import { useDocumentImports } from './DocumentImports';
 import { PrismButton } from './glisse';
 import { toast } from '../services/toast';
+import { listen } from '@tauri-apps/api/event';
+import type { VaultRelocationProgress } from '../types';
+import { baseNameOf } from '../utils/vaultTree';
 
 const ActivityContext = createContext({ count: 0, open: false, toggle: (_button: HTMLButtonElement) => {} });
 export function JobsButton() {
@@ -30,6 +33,7 @@ export function RuntimeActivity({ children }: { children?: ReactNode }) {
   const imports = useDocumentImports();
   const [approvals, setApprovals] = useState<CloudApproval[]>([]);
   const [jobs, setJobs] = useState<KnowledgeJob[]>([]);
+  const [relocations, setRelocations] = useState<VaultRelocationProgress[]>([]);
   const [open, setOpen] = useState(false);
   const [approvalError, setApprovalError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -45,6 +49,43 @@ export function RuntimeActivity({ children }: { children?: ReactNode }) {
   const visibleApprovals = approvals.filter((entry) => !isInlineApproval(entry.id));
   const approval = visibleApprovals[0];
   const active = jobs.filter(j => ['queued', 'running', 'waiting_for_approval'].includes(j.state));
+  const activeJobCount = active.length + relocations.length;
+  // Background virtual relocations (huge folder moves) stream progress here;
+  // entries clear automatically on `done` and failures surface an actionable toast.
+  useEffect(() => {
+    let disposed = false;
+    let stop: (() => void) | undefined;
+    listen<VaultRelocationProgress>('vault-relocation-progress', (event) => {
+      const payload = event.payload;
+      if (!payload?.relocationId) return;
+      if (payload.state === 'done' || payload.state === 'failed') {
+        setRelocations((previous) => previous.filter((entry) => entry.relocationId !== payload.relocationId));
+        if (payload.state === 'failed') {
+          const message = payload.error || 'The move could not be completed.';
+          toast.error(`${message} The affected folder was refreshed; try again.`, {
+            key: `relocation-${payload.relocationId}`,
+            title: 'Move failed',
+          });
+          window.dispatchEvent(new CustomEvent('prism-vault-relocation-failed', { detail: payload }));
+        }
+        return;
+      }
+      setRelocations((previous) => {
+        const next = previous.filter((entry) => entry.relocationId !== payload.relocationId);
+        next.push(payload);
+        return next;
+      });
+    })
+      .then((off) => {
+        if (disposed) off();
+        else stop = off;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      stop?.();
+    };
+  }, []);
   const aliveRef = useRef(true);
   useEffect(() => () => { aliveRef.current = false; }, []);
   const refreshActivity = useCallback(async () => {
@@ -106,12 +147,27 @@ export function RuntimeActivity({ children }: { children?: ReactNode }) {
     return () => { dialog.current?.close(); previous?.focus(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [approval?.id]);
-  return <ActivityContext.Provider value={{ count: active.length, open, toggle: button => { trigger.current = button; setOpen(value => !value); } }}>
+  return <ActivityContext.Provider value={{ count: activeJobCount, open, toggle: button => { trigger.current = button; setOpen(value => !value); } }}>
     {children}
     {open && <aside id="runtime-jobs" ref={panel} tabIndex={-1} aria-label="Background jobs" className="runtime-panel runtime-surface" style={{ ...position, maxHeight: `min(560px, calc(100dvh - ${position.top + 12}px))` }} onKeyDown={e => { if (e.key === 'Escape') { e.stopPropagation(); close(); } }}>
-      <header className="runtime-heading"><div><h2>Background jobs</h2><p>{active.length ? `${active.length} active` : 'All caught up'}</p></div><PrismButton className="runtime-button" aria-label="Close jobs" onClick={close} icon={<X size={16}/>} /></header>
+      <header className="runtime-heading"><div><h2>Background jobs</h2><p>{activeJobCount ? `${activeJobCount} active` : 'All caught up'}</p></div><PrismButton className="runtime-button" aria-label="Close jobs" onClick={close} icon={<X size={16}/>} /></header>
+      {relocations.map(reloc => {
+        const name = baseNameOf(reloc.newRelativePath) || reloc.newRelativePath;
+        const total = Math.max(1, reloc.totalItems);
+        const moved = Math.min(total, Math.max(0, reloc.movedItems));
+        return (
+          <article className="runtime-job" key={reloc.relocationId} data-relocation-id={reloc.relocationId} data-relocation-state={reloc.state}>
+            <div className="runtime-heading">
+              <strong>{reloc.kind === 'folder' ? 'Moving folder' : 'Moving note'}</strong>
+              <span className="runtime-state">{reloc.state.replaceAll('_', ' ')}</span>
+            </div>
+            <p>{`Moving ${name} (${moved.toLocaleString()} / ${total.toLocaleString()} items…)`}</p>
+            <progress aria-label={`Move ${name} progress`} max={total} value={moved} />
+          </article>
+        );
+      })}
       {imports.imports.map(item => <article className="runtime-job" key={`import:${item.id}`}><strong>{item.title}</strong><p>{item.state === 'review' ? 'Ready for review · no notes published' : item.state.replaceAll('_', ' ')}</p>{item.batchLabel && <p>Batch: {item.batchLabel}</p>}<PrismButton className="runtime-button" onClick={() => imports.review(item.id)}>Review import</PrismButton></article>)}
-      {jobs.length === 0 && <p className="runtime-empty">No recent jobs.</p>}
+      {jobs.length === 0 && relocations.length === 0 && <p className="runtime-empty">No recent jobs.</p>}
       {jobs.map(job => <article className="runtime-job" key={job.id}>
         <div className="runtime-heading"><strong>{taskLabel(job.kind)}</strong><span className="runtime-state">{job.state.replaceAll('_', ' ')}</span></div>
         <progress aria-label={`${job.kind} progress`} max={1} value={job.progress} />
