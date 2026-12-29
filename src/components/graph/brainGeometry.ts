@@ -2171,12 +2171,20 @@ const gridCellCoord = (grid: Pick<BrainSpatialGrid, 'dim' | 'boundsMin' | 'cellS
   clamp(Math.floor((value - grid.boundsMin) / grid.cellSize), 0, grid.dim - 1);
 
 /** Builds the compact voxel grid once per placement (O(N), <15 ms for 1M). */
+const DEFAULT_BRAIN_GRID_DIM = 24;
+const LARGE_BRAIN_GRID_DIM = 48;
+const LARGE_BRAIN_GRID_THRESHOLD = 100_000;
+
 export function buildBrainSpatialGrid(
   positions: Float32Array,
   count: number,
   options: { dim?: number; bounds?: number } = {},
 ): BrainSpatialGrid {
-  const dim = Math.max(1, Math.floor(options.dim ?? 24));
+  // Adaptive resolution: 24^3 for <100k nodes (fast build, small memory) and
+  // 48^3 (110,592 cells) for >=100k so 1M-node ray queries check ~8x fewer
+  // candidates per pointermove. An explicit options.dim is always honored.
+  const defaultDim = count >= LARGE_BRAIN_GRID_THRESHOLD ? LARGE_BRAIN_GRID_DIM : DEFAULT_BRAIN_GRID_DIM;
+  const dim = Math.max(1, Math.floor(options.dim ?? defaultDim));
   const bounds = Math.max(0.5, Number(options.bounds ?? 1.5));
   const cellSize = (bounds * 2) / dim;
   const cellCount = dim * dim * dim;
