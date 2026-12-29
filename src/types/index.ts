@@ -61,6 +61,8 @@ export interface GraphNodeMeta {
   id: string;
   title: string;
   exists: boolean;
+  /** Optional precomputed degree from the backend graph snapshot. */
+  linksCount?: number;
 }
 
 export interface GraphLinkMeta {
@@ -69,8 +71,136 @@ export interface GraphLinkMeta {
 }
 
 export interface GraphPayload {
+  version?: number;
   nodes: GraphNodeMeta[];
   links: GraphLinkMeta[];
+}
+
+// ---------------------------------------------------------------------------
+// High-Scale Vault, Relocation & Graph Accuracy (docs/IPC_CONTRACT.md)
+// ---------------------------------------------------------------------------
+
+export interface VaultTreeFolderEntry {
+  relativePath: string;
+  parentRelativePath: string;
+  name: string;
+  directFolderCount: number;
+  directNoteCount: number;
+  directItemCount: number;
+}
+
+export interface VaultTreeNoteEntry {
+  path: string;
+  relativePath: string;
+  title: string;
+  updatedAt: number;
+}
+
+export interface VaultTreeSnapshot {
+  totalNotes: number;
+  totalFolders: number;
+  indexedFromCache: boolean;
+  reconciling: boolean;
+  graphVersion: number;
+  folders: VaultTreeFolderEntry[];
+  notes: VaultTreeNoteEntry[];
+  nextOffset: number | null;
+}
+
+export interface GetVaultTreeSnapshotRequest {
+  vaultPath: string;
+  parentRelativePath?: string | null;
+  offset?: number | null;
+  limit?: number | null;
+}
+
+export interface VaultTreeDelta {
+  vaultPath: string;
+  revision: number;
+  graphVersion: number;
+  kind: 'created' | 'deleted' | 'moved' | 'split' | 'reconciled';
+  addedNotes: VaultTreeNoteEntry[];
+  removedPaths: string[];
+  movedEntries: Array<{
+    kind: 'note' | 'folder';
+    oldRelativePath: string;
+    newRelativePath: string;
+  }>;
+  addedFolders: string[];
+  removedFolders: string[];
+}
+
+export type VaultRelocationState =
+  | 'pending'
+  | 'moving_fs'
+  | 'updating_index'
+  | 'rewriting_links'
+  | 'done'
+  | 'failed';
+
+export interface VaultRelocationProgress {
+  relocationId: string;
+  vaultPath: string;
+  kind: 'note' | 'folder';
+  oldRelativePath: string;
+  newRelativePath: string;
+  state: VaultRelocationState;
+  movedItems: number;
+  totalItems: number;
+  error: string | null;
+}
+
+export interface RelocateVaultEntryRequest {
+  vaultPath: string;
+  kind: 'note' | 'folder';
+  oldRelativePath: string;
+  newRelativePath: string;
+}
+
+export interface RelocateVaultEntryResponse {
+  success: boolean;
+  relocationId: string;
+  oldPath: string;
+  newPath: string;
+  oldRelativePath: string;
+  newRelativePath: string;
+  background: boolean;
+  totalItems: number;
+  error: string | null;
+}
+
+export interface ResolvedNoteRef {
+  query: string;
+  exists: boolean;
+  path: string;
+  relativePath: string;
+  title: string;
+}
+
+export interface ResolveNoteRefsRequest {
+  vaultPath: string;
+  fromPath?: string | null;
+  targets: string[];
+}
+
+export interface ApplyNoteSplitSection {
+  title: string;
+  fileName: string;
+  content: string;
+}
+
+export interface ApplyNoteSplitRequest {
+  vaultPath: string;
+  parentNotePath: string;
+  parentContent: string;
+  sectionDir: string;
+  sections: ApplyNoteSplitSection[];
+}
+
+export interface ApplyNoteSplitResponse {
+  createdPaths: string[];
+  sectionDir: string;
+  graphVersion: number;
 }
 
 export interface GraphLink {
@@ -795,6 +925,8 @@ export interface AppSettings {
     graph3dStyle: 'regular' | 'brain';
     /** 3D Brain display mode: living particle brain or explicit note nodes. */
     brainDisplay: 'living' | 'nodes';
+    /** Brain note node size multiplier (0.35..2.5, default 1). Scales nodes, links, pulses. */
+    brainNodeSize?: number;
     /** Subtle bloom and luminous glow in Regular 3D and Brain graphs (default true). */
     graphBioluminescence?: boolean;
   };
@@ -853,6 +985,43 @@ export const tauriAPI = {
   // Content-free knowledge graph (nodes + edges) straight from SQLite.
   getGraph: async (): Promise<GraphPayload> => {
     return await invoke<GraphPayload>('get_graph');
+  },
+  // Monotonic graph structural version (u64) - O(1) replacement for comparing
+  // full node/link signature strings on large vaults.
+  getGraphVersion: async (): Promise<number> => {
+    return await invoke<number>('get_graph_version');
+  },
+  // Paged vault tree snapshot served from the SQLite cache. The root query
+  // (parentRelativePath '' / null, offset 0) also returns every folder with
+  // authoritative direct children counts so the sidebar can render "items"
+  // badges for 1,000,000-note vaults without pulling all notes into JS.
+  getVaultTreeSnapshot: async (request: GetVaultTreeSnapshotRequest): Promise<VaultTreeSnapshot> => {
+    return await invoke<VaultTreeSnapshot>('get_vault_tree_snapshot', {
+      vaultPath: request.vaultPath,
+      parentRelativePath: request.parentRelativePath ?? null,
+      offset: request.offset ?? 0,
+      limit: request.limit ?? 500,
+    });
+  },
+  // Instant virtual relocation (folder/note move or rename). Accepts the
+  // logical-to-physical overlay immediately; physical disk/index/backlink work
+  // continues in the background and reports via `vault-relocation-progress`.
+  relocateVaultEntry: async (request: RelocateVaultEntryRequest): Promise<RelocateVaultEntryResponse> => {
+    return await invoke<RelocateVaultEntryResponse>('relocate_vault_entry', { request });
+  },
+  // Batched reference resolution (up to 1000 targets) - canonical backend
+  // disambiguation for links, previews, and embeds in paged 1M-note mode.
+  resolveNoteRefs: async (request: ResolveNoteRefsRequest): Promise<ResolvedNoteRef[]> => {
+    return await invoke<ResolvedNoteRef[]>('resolve_note_refs', {
+      vaultPath: request.vaultPath,
+      fromPath: request.fromPath ?? null,
+      targets: request.targets,
+    });
+  },
+  // Atomically commits parent content and all split section notes, indexes
+  // them, emits a vault-tree-delta, and returns the created paths.
+  applyNoteSplit: async (request: ApplyNoteSplitRequest): Promise<ApplyNoteSplitResponse> => {
+    return await invoke<ApplyNoteSplitResponse>('apply_note_split', { request });
   },
   readFile: async (filePath: string): Promise<string> => {
     return await readNote(filePath);

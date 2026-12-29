@@ -72,7 +72,12 @@ function prismLinks() {
 }
 function EmbeddedNote({ raw, context }: { raw: string; context: LinkContext }) {
   const { targetTitle, blockId } = parseWikiLinkTarget(raw);
-  const note = resolveNote(context.notes, targetTitle, context.notePath);
+  const note = resolveNote(
+    context.lookup ?? context.notes,
+    targetTitle,
+    context.notePath,
+    context.resolvedRefs,
+  );
   const { text, error } = useExcerpt(
     note,
     context.activePath ?? context.notePath,

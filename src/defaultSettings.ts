@@ -5,6 +5,18 @@ export const MIN_LIQUID_GLASS_OPACITY = 0.5;
 /** The text-bearing Gloss surfaces never go below this alpha (keeps muted text >= 4.5:1). */
 export const MIN_LIQUID_GLASS_PANEL_OPACITY = 0.7;
 
+/** 3D Brain node/link size bounds (matches backend AppearanceConfig clamp). */
+export const MIN_BRAIN_NODE_SIZE = 0.35;
+export const MAX_BRAIN_NODE_SIZE = 2.5;
+export const DEFAULT_BRAIN_NODE_SIZE = 1;
+
+/** Clamp a brain node size value into the contract range; non-finite -> default 1. */
+export function clampBrainNodeSize(value: unknown): number {
+  const n = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(n)) return DEFAULT_BRAIN_NODE_SIZE;
+  return Math.min(MAX_BRAIN_NODE_SIZE, Math.max(MIN_BRAIN_NODE_SIZE, n));
+}
+
 export const DEFAULT_SETTINGS: AppSettings = {
   vaultPath: '',
   ingestionScript: '',
@@ -50,6 +62,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     backgroundEnvironment: 'none',
     graph3dStyle: 'regular',
     brainDisplay: 'living',
+    brainNodeSize: 1,
     graphBioluminescence: true,
   },
   models: {

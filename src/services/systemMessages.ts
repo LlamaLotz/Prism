@@ -49,7 +49,7 @@ const AGENT_TOOL_INPUTS: Record<string, string> = {
     '{"noteId": "<id or path>", "operations": [{"op": "append|replaceAll|replaceBlock|insertAfter|insertBefore|deleteBlock|addTag|removeTag|addWikilink", "blockId": "<block id, for block ops>", "text": "<new text>", "tag": "<tag>", "target": "<link target>"}]} (max 32 ops)',
   rename_note: '{"noteId": "<id or path>", "newPath": "<vault-relative destination>"}',
   delete_note: '{"noteId": "<id or path>"}',
-  create_folder: '{"path": "<vault-relative path, max 5 levels>"}',
+  create_folder: '{"path": "<vault-relative path, max 32 levels>"}',
   move_folder: '{"oldPath": "<vault-relative source>", "newPath": "<vault-relative destination>"}',
   add_wikilink: '{"noteId": "<id or path>", "target": "<link target>", "blockId": "<optional block id>"}',
   add_tag: '{"noteId": "<id or path>", "tag": "<tag>"}',

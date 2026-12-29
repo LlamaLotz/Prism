@@ -1,4 +1,4 @@
-import React, { useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronRight,
   Edit3,
@@ -13,19 +13,29 @@ import {
 import type { NoteFile } from '../types';
 import { SourceChooserCheckbox } from './SourceChooserCheckbox';
 import { normalizeNoteSourceId, normalizeSourceId, normalizeSourcePath } from '../utils/sourcePaths';
+import {
+  folderHasChildren as vaultFolderHasChildren,
+  folderItemCount,
+  formatItemCount,
+  type VaultFolderNode,
+} from '../utils/vaultTree';
 import './VaultBranchedTree.css';
 
-/** The folder shape built by Sidebar's `buildFolderTree`. */
-export interface VaultFolderNode {
-  name: string;
-  relativePath: string;
-  children: VaultFolderNode[];
-  notes: NoteFile[];
-}
+/** The folder shape built by Sidebar's `buildVaultFolderTree`. */
+export type { VaultFolderNode } from '../utils/vaultTree';
 
 type VaultRow =
   | { kind: 'note'; key: string; note: NoteFile }
   | { kind: 'folder'; key: string; folder: VaultFolderNode };
+
+type VaultFlatRow =
+  | { kind: 'note'; key: string; note: NoteFile; depth: number }
+  | { kind: 'folder'; key: string; folder: VaultFolderNode; depth: number }
+  | { kind: 'load-more'; key: string; folder: VaultFolderNode; depth: number };
+
+const VB_VIRTUAL_THRESHOLD = 250;
+const VB_VIRTUAL_ROW_HEIGHT = 34;
+const VB_VIRTUAL_OVERSCAN = 20;
 
 interface TreeHandlers {
   activeNote: NoteFile | null;
@@ -59,6 +69,14 @@ interface TreeHandlers {
   onToggleFolderSources?: (folder: VaultFolderNode, checked: boolean) => void;
   /** Normalized vault-relative paths of notes cited outside the selection. */
   highlightedSourcePaths?: ReadonlySet<string>;
+  /** Next note page offset per folder (`null` = final page). */
+  folderNextOffsets?: ReadonlyMap<string, number | null> | null;
+  /** Folders currently fetching a lazy note page. */
+  folderLoading?: ReadonlySet<string> | null;
+  /** Called when a folder expands; the app lazily fetches its direct notes. */
+  onExpandFolder?: (relativePath: string) => void;
+  /** Called when the "Load more…" sentinel needs the next note page. */
+  onLoadMoreNotes?: (relativePath: string, offset: number) => void;
 }
 
 interface VaultBranchedTreeProps extends Omit<TreeHandlers, 'activeFolderPaths'> {
@@ -72,11 +90,53 @@ const TRUNK = 3;
 const RADIUS = 7;
 
 function folderHasChildren(folder: VaultFolderNode): boolean {
-  return folder.notes.length > 0 || folder.children.length > 0;
+  return vaultFolderHasChildren(folder);
 }
 
 function countNotes(folder: VaultFolderNode): number {
-  return folder.notes.length + folder.children.reduce((total, child) => total + countNotes(child), 0);
+  return folderItemCount(folder);
+}
+
+/** Flattens the expanded branched tree for the virtualized >250-row window. */
+function flattenBranchedRows(
+  rootNotes: NoteFile[],
+  folders: VaultFolderNode[],
+  collapsed: ReadonlySet<string>,
+  folderNextOffsets?: ReadonlyMap<string, number | null> | null,
+): VaultFlatRow[] {
+  const rows: VaultFlatRow[] = [];
+
+  function walk(folder: VaultFolderNode, depth: number) {
+    for (const note of folder.notes) {
+      rows.push({ kind: 'note', key: `note:${note.path}`, note, depth });
+    }
+    for (const child of folder.children) {
+      rows.push({
+        kind: 'folder',
+        key: `folder:${child.relativePath}`,
+        folder: child,
+        depth,
+      });
+      if (!collapsed.has(child.relativePath)) walk(child, depth + 1);
+    }
+    if (folderNextOffsets?.get(folder.relativePath) != null) {
+      rows.push({
+        kind: 'load-more',
+        key: `load-more:${folder.relativePath}`,
+        folder,
+        depth,
+      });
+    }
+  }
+
+  for (const note of rootNotes) {
+    rows.push({ kind: 'note', key: `note:${note.path}`, note, depth: 0 });
+  }
+  for (const child of folders) {
+    rows.push({ kind: 'folder', key: `folder:${child.relativePath}`, folder: child, depth: 0 });
+    if (!collapsed.has(child.relativePath)) walk(child, 1);
+  }
+  return rows;
 }
 
 /** All ancestor folder paths of a note, e.g. `A/B/Note.md` -> `A`, `A/B`. */
@@ -336,7 +396,7 @@ function FolderRow({
         {folder.name}
       </span>
       <span className="vb-count sidebar-secondary-label">
-        {total} {total === 1 ? 'note' : 'notes'}
+        {formatItemCount(total)}
       </span>
 
       {!sourceMode && <div className="vb-actions">
@@ -545,6 +605,24 @@ function BranchGroup({ depth, folder, rootNotes, rootFolders, ...handlers }: Bra
           </div>
         );
       })}
+      {folder && handlers.folderNextOffsets?.get(folder.relativePath) != null && (
+        <div className="vb-node vb-load-more-row">
+          <button
+            type="button"
+            className="vb-load-more"
+            disabled={handlers.folderLoading?.has(folder.relativePath) ?? false}
+            onClick={(event) => {
+              event.stopPropagation();
+              const nextOffset = handlers.folderNextOffsets?.get(folder.relativePath);
+              if (nextOffset != null) handlers.onLoadMoreNotes?.(folder.relativePath, nextOffset);
+            }}
+          >
+            {handlers.folderLoading?.has(folder.relativePath)
+              ? 'Loading more…'
+              : `Load more from ${folder.name}…`}
+          </button>
+        </div>
+      )}
     </div>
   );
 }
@@ -563,15 +641,213 @@ export const VaultBranchedTree: React.FC<VaultBranchedTreeProps> = ({
     () => ancestorFolders(treeHandlers.activeNote),
     [treeHandlers.activeNote?.relativePath],
   );
+  const navRef = useRef<HTMLElement | null>(null);
+  const [virtualScroll, setVirtualScroll] = useState({ top: 0, height: 640 });
+  const flatRows = useMemo(
+    () => flattenBranchedRows(rootNotes, folders, treeHandlers.collapsed, treeHandlers.folderNextOffsets),
+    [rootNotes, folders, treeHandlers.collapsed, treeHandlers.folderNextOffsets],
+  );
+  const useVirtual = flatRows.length > VB_VIRTUAL_THRESHOLD;
+
+  useEffect(() => {
+    if (!useVirtual) return;
+    const scroller = navRef.current?.closest('.sidebar-tree') as HTMLElement | null;
+    if (!scroller) return;
+    const sync = () => setVirtualScroll({ top: scroller.scrollTop, height: scroller.clientHeight || 640 });
+    sync();
+    let frame = 0;
+    const onScroll = () => {
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        sync();
+      });
+    };
+    scroller.addEventListener('scroll', onScroll, { passive: true });
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(sync) : null;
+    observer?.observe(scroller);
+    return () => {
+      if (frame) cancelAnimationFrame(frame);
+      scroller.removeEventListener('scroll', onScroll);
+      observer?.disconnect();
+    };
+  }, [useVirtual]);
 
   const handlers: TreeHandlers = { ...treeHandlers, activeFolderPaths };
+
+  const start = useVirtual
+    ? Math.max(0, Math.floor(virtualScroll.top / VB_VIRTUAL_ROW_HEIGHT) - VB_VIRTUAL_OVERSCAN)
+    : 0;
+  const end = useVirtual
+    ? Math.min(
+        flatRows.length,
+        Math.ceil((virtualScroll.top + virtualScroll.height) / VB_VIRTUAL_ROW_HEIGHT) + VB_VIRTUAL_OVERSCAN,
+      )
+    : 0;
+
+  const onExpandFolderRef = useRef(treeHandlers.onExpandFolder);
+  onExpandFolderRef.current = treeHandlers.onExpandFolder;
+  useEffect(() => {
+    if (!onExpandFolderRef.current) return;
+    const rows = useVirtual ? flatRows.slice(start, end) : flatRows;
+    for (const row of rows) {
+      if (row.kind === 'folder' && !treeHandlers.collapsed.has(row.folder.relativePath)) {
+        onExpandFolderRef.current(row.folder.relativePath);
+      }
+    }
+  }, [useVirtual, flatRows, start, end, treeHandlers.collapsed]);
+
+  // Auto-load the next page when the virtual window nears the bottom of an
+  // expanded folder that still has more direct notes.
+  const loadingMoreRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!useVirtual || !treeHandlers.onLoadMoreNotes || !treeHandlers.folderNextOffsets) return;
+    if (end < flatRows.length - 8) return;
+    const tailIndex = Math.min(flatRows.length - 1, Math.max(0, end));
+    let nextRow: VaultFlatRow | undefined = flatRows[tailIndex];
+    if (nextRow && nextRow.kind !== 'load-more') {
+      for (let k = tailIndex; k >= Math.max(0, tailIndex - 4); k -= 1) {
+        if (flatRows[k]?.kind === 'load-more') {
+          nextRow = flatRows[k];
+          break;
+        }
+      }
+    }
+    if (!nextRow || nextRow.kind !== 'load-more') return;
+    const rel = nextRow.folder.relativePath;
+    const nextOffset = treeHandlers.folderNextOffsets.get(rel);
+    if (
+      nextOffset == null ||
+      treeHandlers.folderLoading?.has(rel) ||
+      loadingMoreRef.current.has(rel)
+    ) {
+      return;
+    }
+    loadingMoreRef.current.add(rel);
+    treeHandlers.onLoadMoreNotes(rel, nextOffset);
+    const timer = window.setTimeout(() => loadingMoreRef.current.delete(rel), 600);
+    return () => window.clearTimeout(timer);
+  }, [
+    useVirtual,
+    flatRows,
+    end,
+    treeHandlers.onLoadMoreNotes,
+    treeHandlers.folderNextOffsets,
+    treeHandlers.folderLoading,
+  ]);
 
   // The active row's `.vb-reach` SVG path highlights the exact vertical stem
   // down to `center - radius` and curves cleanly into the row, so no separate
   // vertical marker pill is rendered (it would overhang past the last curve).
   return (
-    <nav className="vault-branched" aria-label="Vault files">
-      <BranchGroup {...handlers} rootNotes={rootNotes} rootFolders={folders} depth={0} />
+    <nav ref={navRef} className="vault-branched" aria-label="Vault files">
+      {useVirtual ? (
+        <div
+          data-virtual-tree="branched"
+          style={{ position: 'relative', height: flatRows.length * VB_VIRTUAL_ROW_HEIGHT }}
+        >
+          {flatRows.slice(start, end).map((row, offset) => {
+            const index = start + offset;
+            const active =
+              row.kind === 'note'
+                ? handlers.activeNote?.path === row.note.path
+                : row.kind === 'folder'
+                  ? rowIsActive({ kind: 'folder', key: row.key, folder: row.folder }, handlers.activeNote, handlers.activeFolderPaths)
+                  : false;
+            const rootActive = row.depth === 0 && active;
+            const guides: React.ReactNode[] = [];
+            for (let d = 0; d < row.depth; d += 1) {
+              guides.push(
+                <span
+                  key={`v${d}`}
+                  aria-hidden="true"
+                  style={{
+                    position: 'absolute',
+                    top: 0,
+                    bottom: 0,
+                    left: d * INDENT + TRUNK - 1,
+                    width: 1.5,
+                    background: 'var(--vb-line)',
+                    pointerEvents: 'none',
+                  }}
+                />,
+              );
+            }
+            if (row.depth > 0) {
+              guides.push(
+                <span
+                  key="h"
+                  aria-hidden="true"
+                  style={{
+                    position: 'absolute',
+                    top: VB_VIRTUAL_ROW_HEIGHT / 2,
+                    left: (row.depth - 1) * INDENT + TRUNK - 1,
+                    width: 10,
+                    height: 1.5,
+                    background: 'var(--vb-line)',
+                    pointerEvents: 'none',
+                  }}
+                />,
+              );
+            }
+            return (
+              <div
+                key={row.key}
+                data-virtual-row={row.kind}
+                style={{
+                  position: 'absolute',
+                  top: index * VB_VIRTUAL_ROW_HEIGHT,
+                  left: 0,
+                  right: 0,
+                  height: VB_VIRTUAL_ROW_HEIGHT,
+                  paddingLeft: row.depth * INDENT,
+                }}
+              >
+                {guides}
+                {row.kind === 'note' ? (
+                  <div className="vb-node">
+                    <NoteRow note={row.note} active={active} rootActive={rootActive} handlers={handlers} />
+                  </div>
+                ) : row.kind === 'folder' ? (
+                  <div
+                    className="vb-node"
+                    data-open={
+                      folderHasChildren(row.folder) && !handlers.collapsed.has(row.folder.relativePath)
+                        ? ''
+                        : undefined
+                    }
+                    data-folder-drop-target={row.folder.relativePath}
+                  >
+                    <FolderRow
+                      folder={row.folder}
+                      active={active}
+                      rootActive={rootActive}
+                      handlers={handlers}
+                    />
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className="vb-load-more"
+                    disabled={handlers.folderLoading?.has(row.folder.relativePath) ?? false}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      const nextOffset = handlers.folderNextOffsets?.get(row.folder.relativePath);
+                      if (nextOffset != null) handlers.onLoadMoreNotes?.(row.folder.relativePath, nextOffset);
+                    }}
+                  >
+                    {handlers.folderLoading?.has(row.folder.relativePath)
+                      ? 'Loading more…'
+                      : `Load more from ${row.folder.name}…`}
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+        <BranchGroup {...handlers} rootNotes={rootNotes} rootFolders={folders} depth={0} />
+      )}
     </nav>
   );
 };

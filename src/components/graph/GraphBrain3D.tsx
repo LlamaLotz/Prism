@@ -22,14 +22,19 @@ import { mixHex, normalizeAccent } from '../../utils/accentColor';
 import { usePrefersReducedMotion } from '../../utils/usePrefersReducedMotion';
 import type { TraceGlow } from '../../services/traceGlow';
 import {
+  buildBrainSpatialGrid,
   buildCortexWebThreads,
   buildSynapticTracts,
   computeBrainExposure,
   generateBrainScaffold,
   placeNotesInBrain,
+  queryBrainSpatialRay,
   type BrainNotePlacement,
   type BrainScaffold,
+  type BrainSpatialGrid,
+  type BrainSynapticTracts,
 } from './brainGeometry';
+import { clampBrainNodeSize } from '../../defaultSettings';
 
 export type BrainDisplay = 'living' | 'nodes';
 
@@ -67,6 +72,8 @@ export interface GraphBrain3DProps {
   traceGlow?: TraceGlow | null;
   /** Brain render mode: living particle neurons or explicit note-node spheres. */
   brainDisplay?: BrainDisplay;
+  /** Node/link size multiplier (0.35..2.5, default 1). Scales nodes, ribbons, pulses. */
+  brainNodeSize?: number;
   buildNodeContextMenu?: (node: GraphNode | null) => ContextMenuEntry[];
   buildEmptyContextMenu?: (options: { onReset: () => void; autoRotate?: boolean; onToggleAutoRotate?: () => void }) => ContextMenuEntry[];
 }
@@ -192,6 +199,66 @@ function rawColor(hex: string): THREE.Color {
   return new THREE.Color(hex);
 }
 
+function createEmptyPlacement(scaffold: BrainScaffold, accentColor: string): BrainNotePlacement {
+  return {
+    count: 0,
+    ids: [],
+    kinds: [],
+    positions: new Float32Array(0),
+    colors: new Float32Array(0),
+    hdr: new Float32Array(0),
+    sizes: new Float32Array(0),
+    phases: new Float32Array(0),
+    regions: new Uint8Array(0),
+    hemispheres: new Uint8Array(0),
+    domains: new Uint32Array(0),
+    domainLabels: [],
+    domainCount: 0,
+    domainRegions: new Uint8Array(0),
+    domainHemispheres: new Uint8Array(0),
+    pointSize: 1,
+    accentColor,
+    indexById: new Map(),
+    scaffold,
+  };
+}
+
+function brainEndpointId(value: unknown): string {
+  if (value && typeof value === 'object') {
+    const record = value as { id?: unknown; title?: unknown };
+    if (record.id !== undefined) return String(record.id);
+    if (record.title !== undefined) return String(record.title);
+  }
+  return String(value ?? '');
+}
+
+function rehydrateBrainPlacement(payload: any, scaffold: BrainScaffold): BrainNotePlacement {
+  const ids = (payload?.ids ?? []) as string[];
+  const indexById = new Map<string, number>();
+  for (let i = 0; i < ids.length; i += 1) indexById.set(ids[i], i);
+  return {
+    count: Number(payload?.count ?? ids.length),
+    ids,
+    kinds: payload?.kinds ?? [],
+    positions: payload?.positions as Float32Array,
+    colors: payload?.colors as Float32Array,
+    hdr: payload?.hdr as Float32Array,
+    sizes: payload?.sizes as Float32Array,
+    phases: payload?.phases as Float32Array,
+    regions: payload?.regions as Uint8Array,
+    hemispheres: payload?.hemispheres as Uint8Array,
+    domains: payload?.domains as Uint32Array,
+    domainLabels: payload?.domainLabels ?? [],
+    domainCount: Number(payload?.domainCount ?? 0),
+    domainRegions: payload?.domainRegions as Uint8Array,
+    domainHemispheres: payload?.domainHemispheres as Uint8Array,
+    pointSize: Number(payload?.pointSize ?? 1),
+    accentColor: String(payload?.accentColor ?? '#38BDF8'),
+    indexById,
+    scaffold,
+  };
+}
+
 function clearGroup(group: THREE.Group): void {
   for (let i = group.children.length - 1; i >= 0; i -= 1) {
     const child = group.children[i];
@@ -307,7 +374,7 @@ void main() {
   float boost = aState.y + hover * 0.55;
   float halo = max(aState.w, hover * 0.6);
   float size = aSize * uPointScale * uPixelRatio * (uRefDist / dist) * (0.92 + 0.18 * breathe + boost * 0.42 + halo * 0.35);
-  gl_PointSize = clamp(size, 1.5, 84.0);
+  gl_PointSize = clamp(size, 1.5, 26.0 * max(1.0, uPointScale));
   vColor = aColor;
   vHdr = aHdr;
   vVisibility = aState.x;
@@ -370,21 +437,41 @@ void main() {
 // GLSL — white-matter fiber tracts + travelling synaptic packets
 // ---------------------------------------------------------------------------
 
+// Screen-space quad ribbon shader: WebGL2 clamps gl.lineWidth to 1px on
+// Windows/ANGLE and macOS/Metal, so link thickness is expanded in clip space.
 const TRACT_VERTEX = /* glsl */ `
+uniform float uLineWidthPx;
+uniform vec2 uResolution;
+attribute vec3 aTangent;
+attribute float aSide;
 attribute float aProgress;
 attribute float aPhase;
 attribute float aIntensity;
 attribute vec3 aColor;
+varying float vSide;
 varying float vProgress;
 varying float vPhase;
 varying float vIntensity;
 varying vec3 vColor;
 void main() {
+  vSide = aSide;
   vProgress = aProgress;
   vPhase = aPhase;
   vIntensity = aIntensity;
   vColor = aColor;
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  vec4 clipCurr = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  vec4 clipNext = projectionMatrix * modelViewMatrix * vec4(position + aTangent * 0.05, 1.0);
+  float wCurr = abs(clipCurr.w) < 1e-5 ? 1e-5 : clipCurr.w;
+  float wNext = abs(clipNext.w) < 1e-5 ? 1e-5 : clipNext.w;
+  vec2 ndcDir = (clipNext.xy / wNext - clipCurr.xy / wCurr) * uResolution;
+  float dirLen = length(ndcDir);
+  vec2 dir = dirLen > 1e-5 ? ndcDir / dirLen : vec2(1.0, 0.0);
+  vec2 perp = vec2(-dir.y, dir.x);
+  // Priority/focused tracts render proportionally thicker.
+  float widthMul = 1.0 + 0.45 * clamp(aIntensity, 0.0, 1.0);
+  vec2 offset = (perp * aSide * (uLineWidthPx * 0.5) / max(uResolution, vec2(1.0))) * widthMul;
+  clipCurr.xy += offset * clipCurr.w * 2.0;
+  gl_Position = clipCurr;
 }
 `;
 
@@ -397,11 +484,15 @@ uniform float uContrast;
 uniform float uOpacity;
 uniform float uFiberMix;
 uniform vec3 uFiberColor;
+varying float vSide;
 varying float vProgress;
 varying float vPhase;
 varying float vIntensity;
 varying vec3 vColor;
 void main() {
+  // Smooth antialiased ribbon edges for both thin and thick lines.
+  float edge = smoothstep(1.0, 0.35, abs(vSide));
+  if (edge <= 0.002) discard;
   float inten = pow(max(vIntensity, 0.001), uContrast);
   float head = fract(uTime * uSpeed + vPhase);
   float delta = vProgress - head;
@@ -413,8 +504,76 @@ void main() {
   vec3 colBase = pow(max(vColor, vec3(0.0)), vec3(2.2));
   vec3 col = mix(colBase * 1.35, uFiberColor * 1.25, uFiberMix);
   col = mix(col, vec3(1.55, 1.55, 1.55), clamp(band * inten * 0.55, 0.0, 0.6));
-  float alpha = (uBaseAlpha * inten + pulse) * uOpacity;
+  float alpha = (uBaseAlpha * inten + pulse) * uOpacity * edge;
   if (alpha < 0.004) discard;
+  gl_FragColor = vec4(col, clamp(alpha, 0.0, 1.0));
+  #include <tonemapping_fragment>
+  #include <colorspace_fragment>
+}
+`;
+
+// Lit-sphere impostor for >100,000-note "nodes" mode (one camera-facing point
+// per note instead of 60M+ sphere triangles).
+const NODE_IMPOSTOR_VERTEX = /* glsl */ `
+uniform float uPixelRatio;
+uniform float uViewportHeight;
+uniform float uTanHalfFov;
+uniform float uPointScale;
+uniform float uTime;
+attribute vec3 aColor;
+attribute float aHdr;
+attribute float aSize;
+attribute float aPhase;
+attribute float aHover;
+attribute vec4 aState;
+varying vec3 vColor;
+varying float vHdr;
+varying float vVisibility;
+varying float vGlow;
+varying float vHover;
+void main() {
+  vec4 mv = modelViewMatrix * vec4(position, 1.0);
+  float dist = max(0.5, -mv.z);
+  float hover = aHover;
+  float radius = max(0.0008, aSize * 0.0022 * uPointScale * (0.9 + 0.08 * sin(uTime * 0.9 + aPhase)));
+  float diameterPx = (radius * uViewportHeight) / (dist * uTanHalfFov);
+  gl_PointSize = clamp(diameterPx, 1.5, 512.0 * max(1.0, uPointScale));
+  vColor = aColor;
+  vHdr = aHdr;
+  vVisibility = aState.x;
+  vGlow = aState.y + hover * 0.6;
+  vHover = hover;
+  gl_Position = projectionMatrix * mv;
+}
+`;
+
+const NODE_IMPOSTOR_FRAGMENT = /* glsl */ `
+uniform float uTime;
+uniform float uOpacity;
+uniform float uHdrScale;
+uniform float uHdrPeak;
+uniform float uWhiteHot;
+uniform vec3 uAccentLight;
+varying vec3 vColor;
+varying float vHdr;
+varying float vVisibility;
+varying float vGlow;
+varying float vHover;
+void main() {
+  vec2 c = (gl_PointCoord - 0.5) * 2.0;
+  float r2 = dot(c, c);
+  if (r2 > 1.0) discard;
+  vec3 normal = vec3(c.x, -c.y, sqrt(max(0.0, 1.0 - r2)));
+  float diffuse = max(0.0, dot(normal, normalize(vec3(0.35, 0.55, 0.75))));
+  float rim = pow(1.0 - normal.z, 2.2);
+  vec3 base = pow(max(vColor, vec3(0.0)), vec3(2.2)) * vHdr * uHdrScale;
+  vec3 hot = uAccentLight * mix(1.05, 1.55, uWhiteHot);
+  vec3 col = mix(base, hot, clamp(vGlow * 0.55, 0.0, 0.85));
+  col *= 0.45 + diffuse * 0.72 + rim * 0.28;
+  col += vec3(1.0) * rim * 0.16 * uHdrScale;
+  col = min(col, vec3(uHdrPeak));
+  float alpha = smoothstep(1.0, 0.82, sqrt(r2)) * vVisibility * uOpacity;
+  if (alpha < 0.008) discard;
   gl_FragColor = vec4(col, clamp(alpha, 0.0, 1.0));
   #include <tonemapping_fragment>
   #include <colorspace_fragment>
@@ -426,6 +585,7 @@ uniform float uTime;
 uniform float uPixelRatio;
 uniform float uRefDist;
 uniform float uPulseSize;
+uniform float uPulseScale;
 uniform float uSpeed;
 attribute vec3 aControl;
 attribute vec3 aEnd;
@@ -439,7 +599,7 @@ void main() {
   vec3 p = mix(mix(position, aControl, t), mix(aControl, aEnd, t), t);
   vec4 mv = modelViewMatrix * vec4(p, 1.0);
   float dist = max(0.5, -mv.z);
-  gl_PointSize = clamp(uPulseSize * uPixelRatio * (uRefDist / dist) * (0.7 + aIntensity * 0.65), 2.0, 30.0);
+  gl_PointSize = clamp(uPulseSize * uPulseScale * uPixelRatio * (uRefDist / dist) * (0.7 + aIntensity * 0.65), 2.0, 30.0 * max(1.0, uPulseScale));
   vColor = aColor;
   vIntensity = aIntensity;
   gl_Position = projectionMatrix * mv;
@@ -488,9 +648,11 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
   focusOverlay,
   traceGlow,
   brainDisplay = 'living',
+  brainNodeSize = 1,
   buildNodeContextMenu,
   buildEmptyContextMenu,
 }) => {
+  const normalizedBrainNodeSize = clampBrainNodeSize(brainNodeSize);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
@@ -507,6 +669,34 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
   const livingMaterialRef = useRef<THREE.ShaderMaterial | null>(null);
   const tractMaterialRef = useRef<THREE.ShaderMaterial | null>(null);
   const pulseMaterialRef = useRef<THREE.ShaderMaterial | null>(null);
+  const nodeImpostorMaterialRef = useRef<THREE.ShaderMaterial | null>(null);
+  const spatialGridRef = useRef<BrainSpatialGrid | null>(null);
+  const pixelRatioRef = useRef(1);
+  const viewportPxRef = useRef({ width: 0, height: 0 });
+  const brainNodeSizeRef = useRef(normalizedBrainNodeSize);
+  brainNodeSizeRef.current = normalizedBrainNodeSize;
+  // Large-graph worker state (>5,000 nodes): placements/tracts compute off the
+  // UI thread with zero-copy Float32Array buffer transfers.
+  const [workerFailed, setWorkerFailed] = useState(false);
+  const useWorkerLayout =
+    typeof Worker !== 'undefined' && graphData.nodes.length > 5000 && !workerFailed;
+  const workerRef = useRef<Worker | null>(null);
+  const workerPendingRef = useRef<
+    Map<number, { resolve: (value: any) => void; reject: (reason: any) => void }>
+  >(new Map());
+  const workerRequestIdRef = useRef(0);
+  const workerLayoutCounterRef = useRef(0);
+  const [workerLayoutId, setWorkerLayoutId] = useState(0);
+  const [asyncPlacement, setAsyncPlacement] = useState<BrainNotePlacement | null>(null);
+  const workerRequest = useCallback((message: Record<string, unknown>): Promise<any> => {
+    const worker = workerRef.current;
+    if (!worker) return Promise.reject(new Error('Brain worker unavailable'));
+    const id = ++workerRequestIdRef.current;
+    return new Promise((resolve, reject) => {
+      workerPendingRef.current.set(id, { resolve, reject });
+      worker.postMessage({ ...message, id });
+    });
+  }, []);
   const bioluminescenceRef = useRef(bioluminescence);
   bioluminescenceRef.current = bioluminescence;
   const noteInstancesRef = useRef<THREE.InstancedMesh | null>(null);
@@ -610,10 +800,99 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
   bgHexRef.current = bgHex;
 
   const scaffold = useMemo<BrainScaffold>(() => generateBrainScaffold(), []);
-  const placement = useMemo<BrainNotePlacement>(
-    () => placeNotesInBrain(graphData.nodes, graphData.links, { nodeColor: accent, scaffold }),
-    [graphData, accent, scaffold],
+  const emptyPlacement = useMemo<BrainNotePlacement>(
+    () => createEmptyPlacement(scaffold, accent),
+    [scaffold, accent],
   );
+  const syncPlacement = useMemo<BrainNotePlacement | null>(
+    () =>
+      useWorkerLayout
+        ? null
+        : placeNotesInBrain(graphData.nodes, graphData.links, { nodeColor: accent, scaffold }),
+    [useWorkerLayout, graphData, accent, scaffold],
+  );
+  const placement = syncPlacement ?? asyncPlacement ?? emptyPlacement;
+
+  // Large-graph worker lifecycle + layout request (>5,000 nodes only).
+  useEffect(() => {
+    if (!useWorkerLayout || typeof Worker === 'undefined') return;
+    let worker: Worker;
+    try {
+      worker = new Worker(new URL('./brainWorker.ts', import.meta.url), { type: 'module' });
+    } catch (error) {
+      console.warn('[brain] Worker unavailable; computing layout on main thread.', error);
+      setWorkerFailed(true);
+      return;
+    }
+    workerRef.current = worker;
+    worker.onmessage = (event: MessageEvent) => {
+      const data = event.data as { id?: number; ok?: boolean; error?: string } | null;
+      if (!data || typeof data.id !== 'number') return;
+      const pending = workerPendingRef.current.get(data.id);
+      if (!pending) return;
+      workerPendingRef.current.delete(data.id);
+      if (data.ok) pending.resolve(data);
+      else pending.reject(new Error(data.error || 'Brain worker request failed'));
+    };
+    worker.onerror = (event: ErrorEvent) => {
+      console.warn('[brain] Worker error; falling back to main thread.', event.message);
+      setWorkerFailed(true);
+      for (const pending of workerPendingRef.current.values()) {
+        pending.reject(new Error(event.message || 'Brain worker error'));
+      }
+      workerPendingRef.current.clear();
+    };
+    return () => {
+      for (const pending of workerPendingRef.current.values()) {
+        pending.reject(new Error('Brain worker disposed'));
+      }
+      workerPendingRef.current.clear();
+      worker.terminate();
+      workerRef.current = null;
+      setWorkerLayoutId(0);
+    };
+  }, [useWorkerLayout]);
+
+  useEffect(() => {
+    if (!useWorkerLayout) {
+      setAsyncPlacement(null);
+      setWorkerLayoutId(0);
+      return;
+    }
+    if (!workerRef.current) return;
+    let cancelled = false;
+    const layoutId = ++workerLayoutCounterRef.current;
+    setAsyncPlacement(null);
+    setWorkerLayoutId(0);
+    const nodes = graphData.nodes.map((node) => ({
+      id: node.id,
+      title: node.title,
+      kind: node.kind,
+      folderPath: node.folderPath,
+      tag: node.tag,
+      linksCount: node.linksCount,
+      exists: node.exists,
+    }));
+    const links = graphData.links.map((link) => ({
+      source: brainEndpointId(link.source),
+      target: brainEndpointId(link.target),
+      kind: link.kind,
+    }));
+    workerRequest({ op: 'layout', layoutId, nodes, links, nodeColor: accent })
+      .then((result) => {
+        if (cancelled) return;
+        setAsyncPlacement(rehydrateBrainPlacement(result.placement, scaffold));
+        setWorkerLayoutId(Number(result.layoutId ?? layoutId));
+      })
+      .catch((error) => {
+        if (cancelled) return;
+        console.warn('[brain] Worker layout failed; falling back to main thread.', error);
+        setWorkerFailed(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [useWorkerLayout, graphData, accent, scaffold, workerRequest]);
 
   const exposure = useMemo(
     () => computeBrainExposure(placement.count, bioluminescence),
@@ -653,7 +932,10 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     const glow = (states.glow[index] ?? 0) + hover * 0.6;
     const pending = Math.min(1, states.pending[index] ?? 0);
     const radius =
-      radii[index] * (1 + glow * 0.4 + hover * 0.35) * (0.72 + 0.28 * vis);
+      radii[index] *
+      brainNodeSizeRef.current *
+      (1 + glow * 0.4 + hover * 0.35) *
+      (0.72 + 0.28 * vis);
     _matrix.makeScale(radius, radius, radius);
     _matrix.setPosition(positions[index * 3], positions[index * 3 + 1], positions[index * 3 + 2]);
     mesh.setMatrixAt(index, _matrix);
@@ -724,6 +1006,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     }
 
     const pixelRatio = Math.min(window.devicePixelRatio || 1, 1.5);
+    pixelRatioRef.current = pixelRatio;
     renderer.setPixelRatio(pixelRatio);
     renderer.setClearColor(bgHexRef.current, 1);
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -816,6 +1099,15 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
       sizeRef.current = { width: w, height: h };
+      viewportPxRef.current = { width: w * pixelRatio, height: h * pixelRatio };
+      const tractMat = tractMaterialRef.current;
+      if (tractMat) {
+        tractMat.uniforms.uResolution.value.set(w * pixelRatio, h * pixelRatio);
+      }
+      const impostorMat = nodeImpostorMaterialRef.current;
+      if (impostorMat) {
+        impostorMat.uniforms.uViewportHeight.value = h * pixelRatio;
+      }
     };
     const initialRect = container.getBoundingClientRect();
     applySize(
@@ -849,24 +1141,48 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       const sizes = p.sizes;
       const count = p.count;
       const display = brainDisplayRef.current;
+      const hitScale = Math.min(2.2, Math.max(0.75, clampBrainNodeSize(brainNodeSizeRef.current)));
+      const maxHit = 28 * hitScale;
       let best = -1;
       let bestD2 = Infinity;
-      for (let i = 0; i < count; i += 1) {
+
+      const testIndex = (i: number) => {
         const ix = i * 3;
         pickVec.set(positions[ix], positions[ix + 1], positions[ix + 2]).project(cam);
-        if (pickVec.z < -1 || pickVec.z > 1) continue;
+        if (pickVec.z < -1 || pickVec.z > 1) return;
         const sx = (pickVec.x + 1) * 0.5 * rect.width;
         const dx = sx - px;
-        if (dx > 28 || dx < -28) continue;
+        if (dx > maxHit || dx < -maxHit) return;
         const sy = (1 - pickVec.y) * 0.5 * rect.height;
         const dy = sy - py;
-        if (dy > 28 || dy < -28) continue;
+        if (dy > maxHit || dy < -maxHit) return;
         const d2 = dx * dx + dy * dy;
-        const hit = Math.min(22, (display === 'nodes' ? 4 : 5) + sizes[i] * 0.55);
+        const hit = Math.min(22, (display === 'nodes' ? 4 : 5) + sizes[i] * 0.55) * hitScale;
         if (d2 <= hit * hit && d2 < bestD2) {
           bestD2 = d2;
           best = i;
         }
+      };
+
+      const grid = spatialGridRef.current;
+      if (grid && count > 2000) {
+        cam.updateMatrixWorld();
+        pickVec
+          .set((px / rect.width) * 2 - 1, -(py / rect.height) * 2 + 1, 0.5)
+          .unproject(cam)
+          .sub(cam.position)
+          .normalize();
+        const candidates = queryBrainSpatialRay(
+          grid,
+          [cam.position.x, cam.position.y, cam.position.z],
+          [pickVec.x, pickVec.y, pickVec.z],
+          { neighborRadius: 1 },
+        );
+        for (let k = 0; k < candidates.length; k += 1) {
+          testIndex(candidates[k]);
+        }
+      } else {
+        for (let i = 0; i < count; i += 1) testIndex(i);
       }
       return best;
     };
@@ -990,6 +1306,8 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       if (tractMat) tractMat.uniforms.uTime.value = time;
       const pulseMat = pulseMaterialRef.current;
       if (pulseMat) pulseMat.uniforms.uTime.value = time;
+      const impostorMat = nodeImpostorMaterialRef.current;
+      if (impostorMat) impostorMat.uniforms.uTime.value = time;
 
       // Frame-rate-independent exponential damping (~100 ms time constant;
       // instantaneous under reduced motion).
@@ -1029,11 +1347,19 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       // Trace glow fades in/out smoothly; the last trace remains available
       // while it decays so clearing an AI trace never snaps.
       const traceTarget = traceGlowRef.current ? 1 : 0;
+      const hugeStateCount = (placementRef.current?.count ?? 0) > 50_000;
       if (Math.abs(traceFadeRef.current - traceTarget) > 0.0005) {
-        let next = traceFadeRef.current + (traceTarget - traceFadeRef.current) * alpha;
-        if (Math.abs(traceTarget - next) < 0.001) next = traceTarget;
-        traceFadeRef.current = next;
-        stateAnimatingRef.current = true;
+        if (hugeStateCount) {
+          // 1M-node vaults: snap the trace fade and apply state arrays once on
+          // the transition instead of rewriting 4M floats every animation frame.
+          traceFadeRef.current = traceTarget;
+          stateAnimatingRef.current = true;
+        } else {
+          let next = traceFadeRef.current + (traceTarget - traceFadeRef.current) * alpha;
+          if (Math.abs(traceTarget - next) < 0.001) next = traceTarget;
+          traceFadeRef.current = next;
+          stateAnimatingRef.current = true;
+        }
       }
 
       // Lerp the real node state (visibility, glow, pending, halo) toward the
@@ -1049,9 +1375,42 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
         const stateAttr = noteStateAttrRef.current;
         const stateArray = stateAttr?.array as Float32Array | undefined;
         const mesh = noteInstancesRef.current;
+        const hugeStateSnap = count > 50_000;
+        if (hugeStateSnap) {
+          for (let i = 0; i < count; i += 1) {
+            const bVis = baseTargets.vis[i];
+            const bGlow = baseTargets.glow[i];
+            const bPending = baseTargets.pending[i];
+            const bHalo = baseTargets.halo[i];
+            const vVis = traceTargets ? baseTargets.vis[i] + (traceTargets.vis[i] - bVis) * traceF : bVis;
+            const vGlow = traceTargets ? baseTargets.glow[i] + (traceTargets.glow[i] - bGlow) * traceF : bGlow;
+            const vPending = traceTargets
+              ? baseTargets.pending[i] + (traceTargets.pending[i] - bPending) * traceF
+              : bPending;
+            const vHalo = traceTargets ? baseTargets.halo[i] + (traceTargets.halo[i] - bHalo) * traceF : bHalo;
+            currentStates.vis[i] = vVis;
+            currentStates.glow[i] = vGlow;
+            currentStates.pending[i] = vPending;
+            currentStates.halo[i] = vHalo;
+            if (stateArray && i * 4 + 3 < stateArray.length) {
+              const offset = i * 4;
+              stateArray[offset] = vVis;
+              stateArray[offset + 1] = vGlow;
+              stateArray[offset + 2] = vPending;
+              stateArray[offset + 3] = vHalo;
+            }
+          }
+          if (stateAttr) stateAttr.needsUpdate = true;
+          if (mesh) {
+            for (let i = 0; i < mesh.count; i += 1) writeInstance(i);
+            mesh.instanceMatrix.needsUpdate = true;
+            if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+          }
+        }
         let pendingAnim = false;
         let attrUpdated = false;
-        for (let i = 0; i < count; i += 1) {
+        const dampedCount = hugeStateSnap ? 0 : count;
+        for (let i = 0; i < dampedCount; i += 1) {
           const bVis = baseTargets.vis[i];
           const bGlow = baseTargets.glow[i];
           const bPending = baseTargets.pending[i];
@@ -1268,6 +1627,10 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     }
     nodesByIndexRef.current = nodesByIndex;
     placementRef.current = placement;
+    // Build the coarse voxel grid once per placement for sub-millisecond hover
+    // picking at 1,000,000 nodes (~24x24x24 cells over [-1.5, 1.5]^3).
+    spatialGridRef.current =
+      placement.count > 0 ? buildBrainSpatialGrid(placement.positions, placement.count) : null;
     hoveredIndexRef.current = -1;
     lastTooltipKeyRef.current = '';
     setTooltip(null);
@@ -1278,6 +1641,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     cortexMaterialRef.current = null;
     threadMaterialRef.current = null;
     livingMaterialRef.current = null;
+    nodeImpostorMaterialRef.current = null;
     noteInstancesRef.current = null;
     noteStateAttrRef.current = null;
     noteHoverAttrRef.current = null;
@@ -1382,7 +1746,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
           uTime: { value: shaderTimeRef.current },
           uPixelRatio: { value: pixelRatio },
           uRefDist: { value: REF_DISTANCE },
-          uPointScale: { value: 1 },
+          uPointScale: { value: brainNodeSizeRef.current },
           uAccentLight: { value: rawColor(accentLightHex) },
           uOpacity: { value: dark ? 1 : 0.95 },
           // Bioluminescence off renders crisp non-HDR-boosted colour; light
@@ -1408,25 +1772,78 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     }
 
     if (brainDisplay === 'nodes' && placement.count > 0) {
-      const sphereGeo = new THREE.SphereGeometry(1, 16, 16);
-      const mat = new THREE.MeshBasicMaterial({ color: 0xffffff });
-      const mesh = new THREE.InstancedMesh(sphereGeo, mat, placement.count);
-      mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-      const colorArray = new Float32Array(placement.count * 3);
-      const colorAttr = new THREE.InstancedBufferAttribute(colorArray, 3);
-      colorAttr.setUsage(THREE.DynamicDrawUsage);
-      mesh.instanceColor = colorAttr;
-      mesh.frustumCulled = false;
-      mesh.renderOrder = 2;
-      group.add(mesh);
-      noteInstancesRef.current = mesh;
-      instanceBaseColorsRef.current = new Float32Array(placement.colors);
-      instanceBaseHdrRef.current = new Float32Array(placement.hdr);
-      const radii = new Float32Array(placement.count);
-      for (let i = 0; i < placement.count; i += 1) {
-        radii[i] = Math.max(0.0035, placement.sizes[i] * 0.0022);
+      if (placement.count > 100_000) {
+        // 1M-node nodes mode: lit-sphere impostor points (one point per note,
+        // O(1) uniform scaling) instead of hundreds of millions of triangles.
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.BufferAttribute(placement.positions, 3));
+        geo.setAttribute('aColor', new THREE.BufferAttribute(placement.colors, 3));
+        geo.setAttribute('aHdr', new THREE.BufferAttribute(placement.hdr, 1));
+        geo.setAttribute('aSize', new THREE.BufferAttribute(placement.sizes, 1));
+        geo.setAttribute('aPhase', new THREE.BufferAttribute(placement.phases, 1));
+        const hoverAttr = new THREE.BufferAttribute(hoverWeights, 1);
+        hoverAttr.setUsage(THREE.DynamicDrawUsage);
+        geo.setAttribute('aHover', hoverAttr);
+        noteHoverAttrRef.current = hoverAttr;
+        const stateArray = new Float32Array(placement.count * 4);
+        const stateAttr = new THREE.BufferAttribute(stateArray, 4);
+        stateAttr.setUsage(THREE.DynamicDrawUsage);
+        geo.setAttribute('aState', stateAttr);
+        geo.boundingSphere = FRAME_SPHERE;
+        const currentExposure = exposureRef.current;
+        const impostorMat = new THREE.ShaderMaterial({
+          uniforms: {
+            uTime: { value: shaderTimeRef.current },
+            uPixelRatio: { value: pixelRatio },
+            uViewportHeight: { value: viewportPxRef.current.height || 600 * pixelRatio },
+            uTanHalfFov: { value: Math.tan((CAMERA_FOV * Math.PI) / 360) },
+            uPointScale: { value: brainNodeSizeRef.current },
+            uOpacity: { value: dark ? 1 : 0.95 },
+            uHdrScale: { value: dark || !bioluminescenceRef.current ? 1 : 0.45 },
+            uWhiteHot: { value: glowBlend ? currentExposure.whiteHot : 0 },
+            uHdrPeak: { value: currentExposure.hdrPeak },
+            uAccentLight: { value: rawColor(accentLightHex) },
+          },
+          vertexShader: NODE_IMPOSTOR_VERTEX,
+          fragmentShader: NODE_IMPOSTOR_FRAGMENT,
+          transparent: true,
+          depthWrite: false,
+          depthTest: true,
+          blending: glowBlend ? THREE.AdditiveBlending : THREE.NormalBlending,
+        });
+        const points = new THREE.Points(geo, impostorMat);
+        points.frustumCulled = false;
+        points.renderOrder = 2;
+        group.add(points);
+        nodeImpostorMaterialRef.current = impostorMat;
+        noteStateAttrRef.current = stateAttr;
+        noteInstancesRef.current = null;
+        instanceBaseColorsRef.current = null;
+        instanceBaseHdrRef.current = null;
+        instanceBaseRadiiRef.current = null;
+      } else {
+        const detail = placement.count > 25_000 ? 6 : 16;
+        const sphereGeo = new THREE.SphereGeometry(1, detail, detail === 16 ? 16 : 5);
+        const mat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+        const mesh = new THREE.InstancedMesh(sphereGeo, mat, placement.count);
+        mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+        const colorArray = new Float32Array(placement.count * 3);
+        const colorAttr = new THREE.InstancedBufferAttribute(colorArray, 3);
+        colorAttr.setUsage(THREE.DynamicDrawUsage);
+        mesh.instanceColor = colorAttr;
+        mesh.frustumCulled = false;
+        mesh.renderOrder = 2;
+        group.add(mesh);
+        noteInstancesRef.current = mesh;
+        nodeImpostorMaterialRef.current = null;
+        instanceBaseColorsRef.current = new Float32Array(placement.colors);
+        instanceBaseHdrRef.current = new Float32Array(placement.hdr);
+        const radii = new Float32Array(placement.count);
+        for (let i = 0; i < placement.count; i += 1) {
+          radii[i] = Math.max(0.0035, placement.sizes[i] * 0.0022);
+        }
+        instanceBaseRadiiRef.current = radii;
       }
-      instanceBaseRadiiRef.current = radii;
     }
 
     return () => {
@@ -1434,6 +1851,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       cortexMaterialRef.current = null;
       threadMaterialRef.current = null;
       livingMaterialRef.current = null;
+      nodeImpostorMaterialRef.current = null;
       noteInstancesRef.current = null;
       noteStateAttrRef.current = null;
       noteHoverAttrRef.current = null;
@@ -1492,89 +1910,145 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       }
     }
 
-    const tracts = buildSynapticTracts(placement, graphData.links, {
+    const tractOptions = {
       maxTracts: MAX_TRACTS,
       segments: TRACT_SEGMENTS,
       priorityIds,
       priorityPairs,
       activeId,
-    });
-    if (tracts.tractCount === 0) return;
-
+    };
     const dark = themeMode === 'dark';
     const living = brainDisplay === 'living';
     const pixelRatio = Math.min(window.devicePixelRatio || 1, 1.5);
+    const nodeSize = brainNodeSizeRef.current;
 
-    const lineGeo = new THREE.BufferGeometry();
-    lineGeo.setAttribute('position', new THREE.BufferAttribute(tracts.positions, 3));
-    lineGeo.setAttribute('aProgress', new THREE.BufferAttribute(tracts.progresses, 1));
-    lineGeo.setAttribute('aPhase', new THREE.BufferAttribute(tracts.phases, 1));
-    lineGeo.setAttribute('aIntensity', new THREE.BufferAttribute(tracts.intensities, 1));
-    lineGeo.setAttribute('aColor', new THREE.BufferAttribute(tracts.colors, 3));
-    lineGeo.boundingSphere = FRAME_SPHERE;
-    const lineMat = new THREE.ShaderMaterial({
-      uniforms: {
-        uTime: { value: shaderTimeRef.current },
-        uSpeed: { value: 0.14 },
-        uBaseAlpha: { value: living ? (dark ? 0.075 : 0.1) : dark ? 0.34 : 0.32 },
-        uPulseBoost: { value: living ? 0.9 : 0 },
-        uContrast: { value: 1 },
-        uOpacity: { value: 1 },
-        uFiberMix: { value: living ? (dark ? 0.42 : 0.5) : 0.86 },
-        uFiberColor: {
-          value: rawColor(
-            living ? (dark ? '#cbd5e1' : '#64748b') : dark ? '#e2e8f0' : '#475569',
-          ),
-        },
-      },
-      vertexShader: TRACT_VERTEX,
-      fragmentShader: TRACT_FRAGMENT,
-      transparent: true,
-      depthWrite: false,
-      depthTest: true,
-      blending: living && dark && bioluminescenceRef.current
-        ? THREE.AdditiveBlending
-        : THREE.NormalBlending,
-    });
-    const lines = new THREE.LineSegments(lineGeo, lineMat);
-    lines.frustumCulled = false;
-    lines.renderOrder = 1;
-    group.add(lines);
-    tractMaterialRef.current = lineMat;
-
-    if (living && tracts.pulseCount > 0) {
-      const pulseGeo = new THREE.BufferGeometry();
-      pulseGeo.setAttribute('position', new THREE.BufferAttribute(tracts.pulseStarts, 3));
-      pulseGeo.setAttribute('aControl', new THREE.BufferAttribute(tracts.pulseControls, 3));
-      pulseGeo.setAttribute('aEnd', new THREE.BufferAttribute(tracts.pulseEnds, 3));
-      pulseGeo.setAttribute('aPhase', new THREE.BufferAttribute(tracts.pulsePhases, 1));
-      pulseGeo.setAttribute('aColor', new THREE.BufferAttribute(tracts.pulseColors, 3));
-      pulseGeo.setAttribute('aIntensity', new THREE.BufferAttribute(tracts.pulseIntensities, 1));
-      pulseGeo.boundingSphere = FRAME_SPHERE;
-      const pulseMat = new THREE.ShaderMaterial({
+    const applyTracts = (tracts: BrainSynapticTracts) => {
+      if (!tracts || tracts.tractCount === 0) return;
+      // Camera-facing screen-space quad ribbons (WebGL2/Metal clamp gl.lineWidth
+      // to 1px, so thickness must be expanded in clip space).
+      const lineGeo = new THREE.BufferGeometry();
+      lineGeo.setAttribute('position', new THREE.BufferAttribute(tracts.ribbonPositions, 3));
+      lineGeo.setAttribute('aTangent', new THREE.BufferAttribute(tracts.ribbonTangents, 3));
+      lineGeo.setAttribute('aSide', new THREE.BufferAttribute(tracts.ribbonSides, 1));
+      lineGeo.setAttribute('aProgress', new THREE.BufferAttribute(tracts.ribbonProgresses, 1));
+      lineGeo.setAttribute('aPhase', new THREE.BufferAttribute(tracts.ribbonPhases, 1));
+      lineGeo.setAttribute('aIntensity', new THREE.BufferAttribute(tracts.ribbonIntensities, 1));
+      lineGeo.setAttribute('aColor', new THREE.BufferAttribute(tracts.ribbonColors, 3));
+      lineGeo.setIndex(new THREE.BufferAttribute(tracts.ribbonIndices, 1));
+      lineGeo.boundingSphere = FRAME_SPHERE;
+      const viewport = viewportPxRef.current;
+      const lineMat = new THREE.ShaderMaterial({
         uniforms: {
           uTime: { value: shaderTimeRef.current },
-          uPixelRatio: { value: pixelRatio },
-          uRefDist: { value: REF_DISTANCE },
-          uPulseSize: { value: 7.6 },
           uSpeed: { value: 0.14 },
-          uOpacity: { value: dark ? 0.95 : 0.8 },
+          uBaseAlpha: { value: living ? (dark ? 0.075 : 0.1) : dark ? 0.34 : 0.32 },
+          uPulseBoost: { value: living ? 0.9 : 0 },
+          uContrast: { value: 1 },
+          uOpacity: { value: 1 },
+          uFiberMix: { value: living ? (dark ? 0.42 : 0.5) : 0.86 },
+          uFiberColor: {
+            value: rawColor(
+              living ? (dark ? '#cbd5e1' : '#64748b') : dark ? '#e2e8f0' : '#475569',
+            ),
+          },
+          uLineWidthPx: { value: (living ? 1.35 : 1.75) * nodeSize * pixelRatio },
+          uResolution: {
+            value: new THREE.Vector2(
+              viewport.width || 800 * pixelRatio,
+              viewport.height || 600 * pixelRatio,
+            ),
+          },
         },
-        vertexShader: PULSE_VERTEX,
-        fragmentShader: PULSE_FRAGMENT,
+        vertexShader: TRACT_VERTEX,
+        fragmentShader: TRACT_FRAGMENT,
         transparent: true,
         depthWrite: false,
         depthTest: true,
-        blending: dark && bioluminescenceRef.current
+        side: THREE.DoubleSide,
+        blending: living && dark && bioluminescenceRef.current
           ? THREE.AdditiveBlending
           : THREE.NormalBlending,
       });
-      const pulses = new THREE.Points(pulseGeo, pulseMat);
-      pulses.frustumCulled = false;
-      pulses.renderOrder = 3;
-      group.add(pulses);
-      pulseMaterialRef.current = pulseMat;
+      const lines = new THREE.Mesh(lineGeo, lineMat);
+      lines.frustumCulled = false;
+      lines.renderOrder = 1;
+      group.add(lines);
+      tractMaterialRef.current = lineMat;
+
+      if (living && tracts.pulseCount > 0) {
+        const pulseGeo = new THREE.BufferGeometry();
+        pulseGeo.setAttribute('position', new THREE.BufferAttribute(tracts.pulseStarts, 3));
+        pulseGeo.setAttribute('aControl', new THREE.BufferAttribute(tracts.pulseControls, 3));
+        pulseGeo.setAttribute('aEnd', new THREE.BufferAttribute(tracts.pulseEnds, 3));
+        pulseGeo.setAttribute('aPhase', new THREE.BufferAttribute(tracts.pulsePhases, 1));
+        pulseGeo.setAttribute('aColor', new THREE.BufferAttribute(tracts.pulseColors, 3));
+        pulseGeo.setAttribute('aIntensity', new THREE.BufferAttribute(tracts.pulseIntensities, 1));
+        pulseGeo.boundingSphere = FRAME_SPHERE;
+        const pulseMat = new THREE.ShaderMaterial({
+          uniforms: {
+            uTime: { value: shaderTimeRef.current },
+            uPixelRatio: { value: pixelRatio },
+            uRefDist: { value: REF_DISTANCE },
+            uPulseSize: { value: 7.6 },
+            uPulseScale: { value: nodeSize },
+            uSpeed: { value: 0.14 },
+            uOpacity: { value: dark ? 0.95 : 0.8 },
+          },
+          vertexShader: PULSE_VERTEX,
+          fragmentShader: PULSE_FRAGMENT,
+          transparent: true,
+          depthWrite: false,
+          depthTest: true,
+          blending: dark && bioluminescenceRef.current
+            ? THREE.AdditiveBlending
+            : THREE.NormalBlending,
+        });
+        const pulses = new THREE.Points(pulseGeo, pulseMat);
+        pulses.frustumCulled = false;
+        pulses.renderOrder = 3;
+        group.add(pulses);
+        pulseMaterialRef.current = pulseMat;
+      }
+    };
+
+    if (useWorkerLayout && workerRef.current && workerLayoutId > 0) {
+      let cancelled = false;
+      const links = graphData.links.map((link) => ({
+        source: brainEndpointId(link.source),
+        target: brainEndpointId(link.target),
+        kind: link.kind,
+      }));
+      workerRequest({
+        op: 'tracts',
+        layoutId: workerLayoutId,
+        links,
+        options: {
+          maxTracts: MAX_TRACTS,
+          segments: TRACT_SEGMENTS,
+          priorityIds: [...priorityIds],
+          priorityPairs: priorityPairs ?? [],
+          activeId,
+        },
+      })
+        .then((result) => {
+          if (cancelled) return;
+          applyTracts(result.tracts as BrainSynapticTracts);
+        })
+        .catch((error) => {
+          if (cancelled) return;
+          console.warn('[brain] Worker tracts failed; computing on main thread.', error);
+          applyTracts(buildSynapticTracts(placement, graphData.links, tractOptions));
+        });
+      return () => {
+        cancelled = true;
+        clearGroup(group);
+        tractMaterialRef.current = null;
+        pulseMaterialRef.current = null;
+      };
     }
+
+    const tracts = buildSynapticTracts(placement, graphData.links, tractOptions);
+    applyTracts(tracts);
 
     return () => {
       clearGroup(group);
@@ -1592,7 +2066,38 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     focus,
     activeTitleLower,
     webglFailed,
+    useWorkerLayout,
+    workerLayoutId,
+    workerRequest,
   ]);
+
+  // Live O(1) brainNodeSize scaling: uniforms for living neurons, impostor
+  // spheres and link ribbons + sparse instanced-mesh rewrite when needed.
+  useEffect(() => {
+    const nodeSize = normalizedBrainNodeSize;
+    const pixelRatio = pixelRatioRef.current || Math.min(window.devicePixelRatio || 1, 1.5);
+    const livingMat = livingMaterialRef.current;
+    if (livingMat) livingMat.uniforms.uPointScale.value = nodeSize;
+    const impostorMat = nodeImpostorMaterialRef.current;
+    if (impostorMat) impostorMat.uniforms.uPointScale.value = nodeSize;
+    const tractMat = tractMaterialRef.current;
+    if (tractMat) {
+      const living = brainDisplayRef.current === 'living';
+      tractMat.uniforms.uLineWidthPx.value = (living ? 1.35 : 1.75) * nodeSize * pixelRatio;
+      const viewport = viewportPxRef.current;
+      if (viewport.width > 0 && viewport.height > 0) {
+        tractMat.uniforms.uResolution.value.set(viewport.width, viewport.height);
+      }
+    }
+    const pulseMat = pulseMaterialRef.current;
+    if (pulseMat) pulseMat.uniforms.uPulseScale.value = nodeSize;
+    const mesh = noteInstancesRef.current;
+    if (mesh) {
+      for (let i = 0; i < mesh.count; i += 1) writeInstance(i);
+      mesh.instanceMatrix.needsUpdate = true;
+      if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+    }
+  }, [normalizedBrainNodeSize, brainDisplay, placement, webglFailed, themeMode, writeInstance]);
 
   // ── Highlight / focus / traceGlow state (targets; RAF eases them ~100ms) ──
   useEffect(() => {
@@ -1836,6 +2341,18 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       applyBlend(livingMat);
     }
 
+    const impostorMat = nodeImpostorMaterialRef.current;
+    if (impostorMat) {
+      impostorMat.uniforms.uAccentLight.value.set(accentLightHex);
+      impostorMat.uniforms.uOpacity.value = dark ? 1 : 0.95;
+      impostorMat.uniforms.uHdrScale.value = dark || !bioluminescence ? 1 : 0.45;
+      impostorMat.uniforms.uWhiteHot.value = glowOn ? exposure.whiteHot : 0;
+      impostorMat.uniforms.uHdrPeak.value = exposure.hdrPeak;
+      const viewport = viewportPxRef.current;
+      if (viewport.height > 0) impostorMat.uniforms.uViewportHeight.value = viewport.height;
+      applyBlend(impostorMat);
+    }
+
     applyBlend(tractMaterialRef.current);
     applyBlend(pulseMaterialRef.current);
 
@@ -1981,6 +2498,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
         data-brain-graph
         data-brain-display={brainDisplay}
         data-node-color={accent}
+        data-brain-node-size={normalizedBrainNodeSize}
         data-bioluminescence={bioluminescence ? 'true' : 'false'}
         className="graph-canvas brain-canvas flex-1 overflow-hidden relative"
         style={{ backgroundColor: bgHex }}

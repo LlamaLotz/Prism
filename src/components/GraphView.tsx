@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useRef } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef } from 'react';
 import * as d3 from 'd3';
 import { NoteFile, GraphNode, GraphLink } from '../types';
+import { limitInteractiveGraph, MAX_INTERACTIVE_FORCE_NODES } from '../utils/graphScale';
 import { focusColor, type GraphFocus } from '../services/graphFocus';
 import { useContextMenu, type ContextMenuEntry } from '../services/contextMenuBus';
 import { Network, Home, RotateCw, X } from './icons';
@@ -100,10 +101,12 @@ interface GraphViewProps {
   /** Declarative node/hub context menu builder supplied by the container. */
   buildNodeContextMenu?: (node: GraphNode | null) => ContextMenuEntry[];
   buildEmptyContextMenu?: (options: { onReset: () => void; autoRotate?: boolean; onToggleAutoRotate?: () => void }) => ContextMenuEntry[];
+  /** High-scale banner action: switch to full-vault Brain 3D. */
+  onSwitchToBrain3D?: () => void;
 }
 
 export const GraphView: React.FC<GraphViewProps> = ({
-  graphData,
+  graphData: fullGraphData,
   activeNote,
   onSelectNoteByTitle,
   toolbarExtra,
@@ -123,7 +126,19 @@ export const GraphView: React.FC<GraphViewProps> = ({
   traceProjectorRef,
   buildNodeContextMenu,
   buildEmptyContextMenu,
+  onSwitchToBrain3D,
 }) => {
+  // High-scale guard: force layouts stay interactive only up to 2,500 nodes.
+  // The subset keeps the active note + focused cluster + 2-hop neighborhood +
+  // top-degree hubs; node linksCount values remain exact full-vault degrees.
+  const highScaleSubset = useMemo(
+    () => limitInteractiveGraph(fullGraphData, { activeNote, focus, maxNodes: MAX_INTERACTIVE_FORCE_NODES }),
+    [fullGraphData, activeNote, focus],
+  );
+  const graphData = useMemo(
+    () => (highScaleSubset.truncated ? { nodes: highScaleSubset.nodes, links: highScaleSubset.links } : fullGraphData),
+    [fullGraphData, highScaleSubset],
+  );
   const svgRef = useRef<SVGSVGElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const zoomBehaviorRef = useRef<d3.ZoomBehavior<SVGSVGElement, unknown> | null>(null);
@@ -162,10 +177,12 @@ export const GraphView: React.FC<GraphViewProps> = ({
   persistNodePositionsRef.current = persistNodePositions;
 
   const savePositions = (nodes: any[]) => {
-    // Disabled via the Linking setting "persist node positions" — the graph
+    // Disabled via the Linking setting "persist node positions" - the graph
     // then re-lays out fresh on every open. Read the ref so the mount-time
     // simulation callback always sees the current preference.
     if (!persistNodePositionsRef.current) return;
+    // Never serialize huge graphs to localStorage (QuotaExceeded / JSON freeze).
+    if (highScaleSubset.truncated || nodes.length > MAX_INTERACTIVE_FORCE_NODES) return;
     const positions: Record<string, { x: number; y: number }> = {};
     for (const n of nodes) {
       if (Number.isFinite(n.x) && Number.isFinite(n.y) && (n.x !== 0 || n.y !== 0)) {
@@ -1204,6 +1221,26 @@ export const GraphView: React.FC<GraphViewProps> = ({
         <svg ref={svgRef} className="w-full h-full block" />
         {focusOverlay}
         {traceOverlay}
+        {highScaleSubset.truncated && (
+          <div
+            className="graph-high-scale-banner absolute bottom-4 right-4 z-20 flex items-center gap-3 rounded-xl border border-slate-700/70 bg-slate-900/90 px-3.5 py-2 text-[11px] text-slate-300 shadow-lg backdrop-blur-md"
+            role="status"
+            data-graph-high-scale-banner
+          >
+            <span>
+              Showing top {highScaleSubset.renderedNodes.toLocaleString()} connected hubs &amp; active
+              neighborhood of {highScaleSubset.totalNodes.toLocaleString()} notes &middot; Switch to
+              Brain 3D for full-vault view
+            </span>
+            <button
+              type="button"
+              className="shrink-0 rounded-md border border-brand-500/40 bg-brand-500/10 px-2 py-1 font-medium text-brand-300 transition-colors hover:bg-brand-500/20"
+              onClick={() => onSwitchToBrain3D?.()}
+            >
+              Switch to Brain 3D
+            </button>
+          </div>
+        )}
 
         {/* Legend */}
         <div className="absolute bottom-4 left-4 bg-slate-900/90 border border-slate-800/80 px-3.5 py-2.5 rounded-xl shadow-lg text-xs space-y-1.5 backdrop-blur-md z-10">

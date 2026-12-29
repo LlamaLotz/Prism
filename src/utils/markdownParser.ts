@@ -153,8 +153,17 @@ export function findLinkAtOffset(
   return null;
 }
 
-export function segmentContent(content: string, existingTitles: string[]): ContentSegment[] {
+export function segmentContent(
+  content: string,
+  existingTitles: ReadonlySet<string> | readonly string[] = [],
+  resolvedRefs?: ReadonlyMap<string, boolean>,
+): ContentSegment[] {
   if (!content) return [];
+  // Fast path: a line without any wiki/markdown link syntax renders as one
+  // text run without touching the title index at all (O(1) per preview line).
+  if (!content.includes('[[') && !content.includes('](')) {
+    return [{ type: 'text', content }];
+  }
 
   // Matches [[wiki links]] as well as standard [markdown links](targets).
   const linkRegex = /\[\[(.*?)\]\]|\[([^\]]+)\]\(([^)]*)\)/g;
@@ -162,7 +171,16 @@ export function segmentContent(content: string, existingTitles: string[]): Conte
   let lastIndex = 0;
   let match;
 
-  const existingTitlesLower = existingTitles.map((t) => t.toLowerCase());
+  // The caller passes a memoized lowercase ReadonlySet in the hot preview
+  // path; legacy array callers are normalized once per call (never per line).
+  const existingTitleSet: ReadonlySet<string> = existingTitles instanceof Set
+    ? (existingTitles as ReadonlySet<string>)
+    : new Set(Array.from(existingTitles, (t) => t.toLowerCase()));
+  const titleExists = (targetLower: string, rawTarget: string): boolean => {
+    const resolved = resolvedRefs?.get(targetLower);
+    if (resolved !== undefined) return resolved;
+    return existingTitleSet.has(targetLower) || existingTitleSet.has(rawTarget);
+  };
 
   while ((match = linkRegex.exec(content)) !== null) {
     const matchIndex = match.index;
@@ -177,7 +195,7 @@ export function segmentContent(content: string, existingTitles: string[]): Conte
 
     if (match[1] !== undefined) {
       const { targetTitle, alias, blockId } = parseWikiLinkTarget(match[1]);
-      const exists = existingTitlesLower.includes(targetTitle.toLowerCase());
+      const exists = titleExists(targetTitle.toLowerCase(), targetTitle);
 
       segments.push({
         type: 'wiki-link',
@@ -191,7 +209,7 @@ export function segmentContent(content: string, existingTitles: string[]): Conte
       // Standard Markdown link: [label](target)
       const label = match[2];
       const { targetTitle, blockId, external } = parseMarkdownLinkTarget(match[3] ?? '');
-      const exists = !external && existingTitlesLower.includes(targetTitle.toLowerCase());
+      const exists = !external && titleExists(targetTitle.toLowerCase(), targetTitle);
 
       segments.push({
         type: 'wiki-link',
