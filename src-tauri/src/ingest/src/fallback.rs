@@ -1,4 +1,7 @@
-use crate::{cli::Ocr, Error, Result};
+use crate::{
+    cli::{Ocr, VideoVisual},
+    Error, Result,
+};
 use std::{path::Path, process::Command, time::Duration};
 pub fn extract(
     python: &Path,
@@ -6,6 +9,7 @@ pub fn extract(
     source: &str,
     ocr: Ocr,
     method: &str,
+    video_visual: VideoVisual,
     stage: &Path,
     scratch: &Path,
     crawl: Option<usize>,
@@ -41,6 +45,8 @@ pub fn extract(
         .args([
             "--ocr",
             ocr.name(),
+            "--video-visual",
+            video_visual.name(),
             "--yt_method",
             method,
             if source.starts_with("http://") || source.starts_with("https://") {

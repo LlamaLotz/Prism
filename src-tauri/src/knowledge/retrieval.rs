@@ -172,10 +172,9 @@ const MAX_CANDIDATE_WINDOW: usize = 1000;
 const MAX_BLOCKS_IN_PLAN: usize = 20;
 
 fn relative_path(root: &Path, abs: &str) -> String {
-    let p = Path::new(abs);
-    p.strip_prefix(root)
+    crate::path_util::relative_to(root, Path::new(abs))
         .map(|r| r.to_string_lossy().to_string())
-        .unwrap_or_else(|_| abs.to_string())
+        .unwrap_or_else(|| abs.to_string())
 }
 
 fn resolve_active(

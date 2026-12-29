@@ -168,6 +168,7 @@ fn run(args: Args) -> Result<()> {
                     source,
                     *ocr,
                     &args.yt_method,
+                    args.video_visual,
                     &stage,
                     scratch.path(),
                     args.follow_links.then_some(args.max_pages),

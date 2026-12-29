@@ -43,7 +43,7 @@ pub struct Scope {
 
 pub fn activate(app: &tauri::AppHandle, root: &Path) -> Result<Scope, String> {
     let _mutation = operations::lock()?;
-    let root = std::fs::canonicalize(root).map_err(|e| e.to_string())?;
+    let root = crate::path_util::resolve_vault_root(root)?;
     let state = app.state::<KnowledgeRuntime>();
     let mut active = state.active.lock().map_err(|_| "Runtime unavailable")?;
     if let Some(s) = active.as_ref().filter(|s| s.root == root) {
@@ -60,7 +60,8 @@ pub fn activate(app: &tauri::AppHandle, root: &Path) -> Result<Scope, String> {
     operations::recover(&conn, &scope)?;
     documents::recover_batches(&conn, &scope)?;
     // Legacy vaults are tag-reconciled once; subsequent activations skip the
-    // full-disk pass entirely using the persisted per-vault stamp.
+    // full-disk pass entirely using the persisted per-vault stamp. This also
+    // keeps large/network vault startup fast after the one-time migration.
     let reconciled: i64 = conn
         .query_row(
             "SELECT COALESCE(tags_reconciled_v1,0) FROM knowledge_vaults WHERE id=?1",
@@ -86,9 +87,8 @@ pub fn activate(app: &tauri::AppHandle, root: &Path) -> Result<Scope, String> {
 }
 /// Re-synchronizes topic tags for existing vault notes from disk.
 ///
-/// Runs on vault activation so inline-tag parser/filter improvements heal
-/// stale tag rows automatically (for example tags previously extracted from
-/// script, HTML, or URL noise), and prunes orphan tags whose notes are gone.
+/// Kept for explicit maintenance/tests; activation no longer runs this
+/// full-file scan because large or network vaults would block startup.
 pub fn reconcile_tags(conn: &Connection, vault_id: &str) -> Result<usize, String> {
     if !table_exists(conn, "tags") || !table_exists(conn, "notes") {
         return Ok(0);
@@ -136,18 +136,57 @@ pub fn current(app: &tauri::AppHandle) -> Result<Scope, String> {
         .ok_or("Open a vault first".into())
 }
 pub fn vault(conn: &Connection, root: &Path) -> Result<String, String> {
-    let root = root.to_string_lossy();
+    let root = crate::path_util::path_id(root);
+    if let Some(id) = conn
+        .query_row(
+            "SELECT id FROM knowledge_vaults WHERE root=?1",
+            [root.as_str()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(id);
+    }
+    // Older builds stored the verbatim canonical root (`\\?\C:\...` or
+    // `\\?\UNC\server\share\...`). Reuse that vault row and rewrite its root to
+    // the clean canonical spelling so the vault id (and all vault-scoped data)
+    // survives the migration.
+    let rows: Vec<(String, String)> = {
+        let mut stmt = conn
+            .prepare("SELECT id,root FROM knowledge_vaults")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    if let Some((id, _)) = rows.into_iter().find(|(_, stored)| {
+        if crate::path_util::same_root(Path::new(stored), Path::new(&root)) {
+            return true;
+        }
+        // Legacy rows may hold the pre-resolution spelling (e.g. a symlinked
+        // parent directory or a mapped drive). Resolve it before deciding this
+        // is a different vault so the same folder keeps one vault id.
+        crate::path_util::resolve_vault_root(Path::new(stored))
+            .map(|resolved| crate::path_util::same_root(&resolved, Path::new(&root)))
+            .unwrap_or(false)
+    }) {
+        conn.execute(
+            "UPDATE knowledge_vaults SET root=?1 WHERE id=?2",
+            params![root, id],
+        )
+        .map_err(|e| e.to_string())?;
+        return Ok(id);
+    }
+    let id = uuid::Uuid::new_v4().to_string();
     conn.execute(
-        "INSERT OR IGNORE INTO knowledge_vaults(id,root) VALUES (?1,?2)",
-        params![uuid::Uuid::new_v4().to_string(), root],
+        "INSERT INTO knowledge_vaults(id,root) VALUES (?1,?2)",
+        params![id, root],
     )
     .map_err(|e| e.to_string())?;
-    conn.query_row(
-        "SELECT id FROM knowledge_vaults WHERE root=?1",
-        [root.as_ref()],
-        |r| r.get(0),
-    )
-    .map_err(|e| e.to_string())
+    Ok(id)
 }
 
 /// Whether an optional legacy table exists on this connection. Search and
@@ -410,15 +449,16 @@ pub(super) fn backfill_meta_fts(conn: &Connection) -> Result<(), String> {
 }
 pub fn sync_file(app: &tauri::AppHandle, path: &Path, content: &str) -> Result<(), String> {
     let scope = current(app)?;
-    let canonical = std::fs::canonicalize(path).map_err(|e| e.to_string())?;
-    if !canonical.starts_with(&scope.root) {
+    let canonical = crate::path_util::canonical_path(path)?;
+    if crate::path_util::relative_to(&scope.root, &canonical).is_none() {
         return Err("Note is outside the active vault".into());
     }
     let conn = crate::db::init_db(app)?;
-    // Validate through the canonical path (symlinks must not escape the vault),
-    // but keep the caller's spelling as the identity. Canonicalizing on Windows
-    // produces a `\\?\` verbatim path, which used to become a second note row.
-    let (id, changed) = sync(&conn, &scope.vault_id, &path.to_string_lossy(), content)?;
+    // Validate and key through the canonical path (resolves mapped drives and
+    // symlinked roots and strips Windows verbatim prefixes), so writes from
+    // any alias spelling land on the same note row.
+    let canonical_text = canonical.to_string_lossy();
+    let (id, changed) = sync(&conn, &scope.vault_id, &canonical_text, content)?;
     if changed {
         emit(app, &conn, &scope.vault_id, "note_changed", &id)?;
     }
@@ -859,6 +899,265 @@ pub fn reconcile_paths(conn: &Connection, vault_id: &str) -> Result<usize, Strin
     Ok(stale.len())
 }
 
+fn rekey_legacy_path(tx: &Connection, old: &str, new: &str) -> Result<(), String> {
+    for (table, column) in [
+        ("knowledge_embedding_provenance", "path"),
+        ("notes", "id"),
+        ("notes", "path"),
+        ("aliases", "note_id"),
+        ("tags", "note_id"),
+        ("embeddings", "note_id"),
+        ("block_embeddings", "note_id"),
+        ("backlinks", "source_path"),
+        ("backlinks", "target_path"),
+        ("links", "source"),
+        ("links", "target"),
+        ("denied_links", "note_path"),
+        ("note_history_base", "note_path"),
+        ("note_history_deltas", "note_path"),
+        ("document_outputs", "path"),
+    ] {
+        tx.execute(
+            &format!("UPDATE {table} SET {column}=?2 WHERE {column}=?1"),
+            params![old, new],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Merges a duplicate note stored under an alias path into the canonical row.
+fn merge_duplicate_note(
+    tx: &Connection,
+    old_id: &str,
+    old: &str,
+    new: &str,
+) -> Result<(), String> {
+    // Keep the canonical legacy `notes` row (or promote the alias row if the
+    // canonical knowledge row never had a legacy counterpart).
+    tx.execute(
+        "INSERT OR IGNORE INTO notes(id,title,path,updated_at)
+         SELECT ?1,title,?1,updated_at FROM notes WHERE id=?2",
+        params![new, old],
+    )
+    .map_err(|e| e.to_string())?;
+    // Preserve version history when the canonical path has none yet.
+    let new_has_history: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM note_history_base WHERE note_path=?1)",
+            [new],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if !new_has_history {
+        tx.execute(
+            "UPDATE OR IGNORE note_history_base SET note_path=?1 WHERE note_path=?2",
+            params![new, old],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "UPDATE note_history_deltas SET note_path=?1 WHERE note_path=?2",
+            params![new, old],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    tx.execute(
+        "DELETE FROM note_history_deltas WHERE note_path=?1",
+        [old],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM note_history_base WHERE note_path=?1", [old])
+        .map_err(|e| e.to_string())?;
+    for sql in [
+        "INSERT OR IGNORE INTO embeddings(note_id,vector,updated_at)
+         SELECT ?1,vector,updated_at FROM embeddings WHERE note_id=?2",
+        "INSERT OR IGNORE INTO block_embeddings(note_id,block_id,text,vector,updated_at)
+         SELECT ?1,block_id,text,vector,updated_at FROM block_embeddings WHERE note_id=?2",
+        "INSERT OR IGNORE INTO tags(note_id,tag_name)
+         SELECT ?1,tag_name FROM tags WHERE note_id=?2",
+        "INSERT INTO aliases(alias,note_id)
+         SELECT alias,?1 FROM aliases a WHERE a.note_id=?2
+         AND NOT EXISTS (SELECT 1 FROM aliases b WHERE b.note_id=?1 AND b.alias=a.alias)",
+    ] {
+        tx.execute(sql, params![new, old])
+            .map_err(|e| e.to_string())?;
+    }
+    for (table, column) in [
+        ("backlinks", "source_path"),
+        ("backlinks", "target_path"),
+        ("links", "source"),
+        ("links", "target"),
+        ("denied_links", "note_path"),
+        ("document_outputs", "path"),
+    ] {
+        tx.execute(
+            &format!("UPDATE OR IGNORE {table} SET {column}=?2 WHERE {column}=?1"),
+            params![old, new],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            &format!("DELETE FROM {table} WHERE {column}=?1"),
+            [old],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    tx.execute("DELETE FROM notes WHERE id=?1 OR path=?1", [old])
+        .map_err(|e| e.to_string())?;
+    for sql in [
+        "DELETE FROM knowledge_chunk_blocks WHERE note_id=?1",
+        "DELETE FROM knowledge_fts WHERE note_id=?1",
+        "DELETE FROM knowledge_note_meta WHERE note_id=?1",
+        "DELETE FROM knowledge_edges WHERE source=?1",
+        "DELETE FROM knowledge_blocks WHERE note_id=?1",
+    ] {
+        tx.execute(sql, [old_id]).map_err(|e| e.to_string())?;
+    }
+    tx.execute(
+        "DELETE FROM knowledge_embedding_provenance WHERE path=?1",
+        [old],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM knowledge_notes WHERE id=?1", [old_id])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Rewrites note rows persisted under a legacy alias spelling (mapped drive
+/// letter, symlinked vault root) to the active canonical root before a full
+/// reindex. Keeps note ids, history, tags, aliases and embeddings intact.
+pub fn reconcile_vault_aliases(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+) -> Result<usize, String> {
+    let rows: Vec<(String, String)> = {
+        let mut stmt = conn
+            .prepare("SELECT id,path FROM knowledge_notes WHERE vault_id=?1")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([vault_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    let mut rewrites: Vec<(String, String, String)> = Vec::new();
+    let mut unresolved: Vec<(String, String)> = Vec::new();
+    for (id, path) in rows {
+        if crate::path_util::relative_to(root, Path::new(&path)).is_some() {
+            continue;
+        }
+        let Ok(resolved) = crate::path_util::canonicalize_lenient(Path::new(&path)) else {
+            unresolved.push((id, path));
+            continue;
+        };
+        if crate::path_util::relative_to(root, &resolved).is_none() {
+            unresolved.push((id, path));
+            continue;
+        }
+        let new_path = crate::path_util::path_id(&resolved);
+        if new_path != path {
+            rewrites.push((id, path, new_path));
+        }
+    }
+    if rewrites.is_empty() && unresolved.is_empty() {
+        return Ok(0);
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    tx.execute_batch("PRAGMA defer_foreign_keys=ON")
+        .map_err(|e| e.to_string())?;
+    let mut rewritten_paths = Vec::new();
+    let mut count = 0usize;
+    for (id, old, new) in rewrites {
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT id FROM knowledge_notes WHERE path=?1",
+                [new.as_str()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        match existing {
+            None => {
+                tx.execute(
+                    "UPDATE knowledge_notes SET path=?1,revision=revision+1,updated_at=unixepoch() WHERE id=?2",
+                    params![new, id],
+                )
+                .map_err(|e| e.to_string())?;
+                rekey_legacy_path(&tx, &old, &new)?;
+                rewritten_paths.push(new);
+            }
+            Some(other) if other == id => {}
+            Some(_) => {
+                merge_duplicate_note(&tx, &id, &old, &new)?;
+                rewritten_paths.push(new);
+            }
+        }
+        count += 1;
+    }
+    // Rows still pointing at an unmounted drive or dead symlink belong to this
+    // vault but can no longer be resolved; drop them so they don't linger as
+    // duplicate graph ghosts beside the canonical rows the reindex creates.
+    for (id, path) in unresolved {
+        for sql in [
+            "DELETE FROM knowledge_chunk_blocks WHERE note_id=?1 OR note_id=?2",
+            "DELETE FROM knowledge_fts WHERE note_id=?1",
+            "DELETE FROM knowledge_note_meta WHERE note_id=?1",
+            "DELETE FROM knowledge_edges WHERE source=?1 OR target_ref=?2",
+            "DELETE FROM knowledge_blocks WHERE note_id=?1",
+        ] {
+            let binds: Vec<&dyn rusqlite::ToSql> = if sql.contains("?2") {
+                vec![&id, &path]
+            } else {
+                vec![&id]
+            };
+            tx.execute(sql, binds.as_slice())
+                .map_err(|e| e.to_string())?;
+        }
+        for (table, column) in [
+            ("knowledge_embedding_provenance", "path"),
+            ("aliases", "note_id"),
+            ("tags", "note_id"),
+            ("embeddings", "note_id"),
+            ("block_embeddings", "note_id"),
+            ("backlinks", "source_path"),
+            ("backlinks", "target_path"),
+            ("links", "source"),
+            ("links", "target"),
+            ("denied_links", "note_path"),
+            ("note_history_base", "note_path"),
+            ("note_history_deltas", "note_path"),
+            ("document_outputs", "path"),
+            ("notes", "id"),
+            ("notes", "path"),
+        ] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE {column}=?1"),
+                [path.as_str()],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.execute(
+            "DELETE FROM knowledge_embedding_provenance WHERE path=?1",
+            [path.as_str()],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM knowledge_notes WHERE id=?1", [id])
+            .map_err(|e| e.to_string())?;
+        count += 1;
+    }
+    tx.execute(
+        "UPDATE knowledge_vaults SET revision=revision+1 WHERE id=?1",
+        [vault_id],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    for path in rewritten_paths {
+        let _ = refresh_meta_fts(conn, &path);
+    }
+    Ok(count)
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeEvent {
@@ -1061,17 +1360,9 @@ pub fn dictionary(conn: &Connection, vault_id: &str) -> Result<Vec<(String, Stri
 }
 pub fn validate_path(app: &tauri::AppHandle, path: &Path) -> Result<(), String> {
     let scope = current(app)?;
-    let mut ancestor = path;
-    while !ancestor.exists() {
-        ancestor = ancestor.parent().ok_or("Path has no existing parent")?;
-    }
-    if !std::fs::canonicalize(ancestor)
-        .map_err(|e| e.to_string())?
-        .starts_with(&scope.root)
-        || path
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
+    let resolved = crate::path_util::canonicalize_lenient(path)
+        .map_err(|_| "Path is outside the active vault".to_string())?;
+    if crate::path_util::relative_to(&scope.root, &resolved).is_none() {
         return Err("Path is outside the active vault".into());
     }
     Ok(())
@@ -1212,6 +1503,202 @@ mod incremental_tests {
                 .unwrap(),
             80
         );
+    }
+}
+
+#[cfg(test)]
+mod vault_alias_tests {
+    use super::*;
+
+    #[test]
+    fn vault_row_migrates_verbatim_root_without_changing_id() {
+        let db = crate::db::Database::open(":memory:").unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO knowledge_vaults(id,root) VALUES ('v-legacy', ?1)",
+                [r"\\?\C:\Vaults\Research"],
+            )
+            .unwrap();
+        let id = vault(&db.conn, Path::new("C:/Vaults/Research")).unwrap();
+        assert_eq!(id, "v-legacy");
+        let root: String = db
+            .conn
+            .query_row(
+                "SELECT root FROM knowledge_vaults WHERE id='v-legacy'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            root,
+            crate::path_util::path_id(Path::new("C:/Vaults/Research"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aliased_note_paths_are_rekeyed_preserving_ids_history_and_legacy_rows() {
+        use std::os::unix::fs::symlink;
+        let real = tempfile::tempdir().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        std::fs::write(real.path().join("Note.md"), "# Note @physics").unwrap();
+        let alias = parent.path().join("vault-link");
+        symlink(real.path(), &alias).unwrap();
+
+        let root = crate::path_util::canonical_path(real.path()).unwrap();
+        let db = crate::db::Database::open(":memory:").unwrap();
+        let vault_id = vault(&db.conn, &root).unwrap();
+        let old_path = crate::path_util::path_id(&alias.join("Note.md"));
+        let new_path = crate::path_util::path_id(&root.join("Note.md"));
+        assert_ne!(old_path, new_path);
+
+        sync(&db.conn, &vault_id, &old_path, "# Note @physics").unwrap();
+        crate::db::upsert_note(&db.conn, &old_path, "Note", &old_path, &[]).unwrap();
+        crate::db::sync_note_tags(&db.conn, &old_path, "# Note @physics").unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO note_history_base(note_path,original_content) VALUES (?1,'# Note')",
+                [&old_path],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO note_history_deltas(note_path,delta_patch) VALUES (?1,'patch')",
+                [&old_path],
+            )
+            .unwrap();
+        let old_id: String = db
+            .conn
+            .query_row(
+                "SELECT id FROM knowledge_notes WHERE path=?1",
+                [&old_path],
+                |r| r.get(0),
+            )
+            .unwrap();
+
+        assert_eq!(
+            reconcile_vault_aliases(&db.conn, &vault_id, &root).unwrap(),
+            1
+        );
+        assert_eq!(
+            reconcile_vault_aliases(&db.conn, &vault_id, &root).unwrap(),
+            0
+        );
+        let stored: (String, String) = db
+            .conn
+            .query_row(
+                "SELECT id,path FROM knowledge_notes WHERE vault_id=?1",
+                [&vault_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(stored, (old_id, new_path.clone()));
+        let legacy_rows: Vec<(String, String)> = db
+            .conn
+            .prepare("SELECT id,path FROM notes")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            legacy_rows,
+            vec![(new_path.clone(), new_path.clone())]
+        );
+        let tags: i64 = db
+            .conn
+            .query_row(
+                "SELECT count(*) FROM tags WHERE note_id=?1",
+                [&new_path],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(tags > 0);
+        let history: String = db
+            .conn
+            .query_row(
+                "SELECT note_path FROM note_history_base WHERE note_path=?1",
+                [&new_path],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(history, new_path);
+        let deltas: Vec<String> = db
+            .conn
+            .prepare("SELECT note_path FROM note_history_deltas WHERE delta_patch='patch'")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(deltas, vec![new_path]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn duplicate_alias_and_canonical_rows_merge_without_ghosts() {
+        use std::os::unix::fs::symlink;
+        let real = tempfile::tempdir().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        std::fs::write(real.path().join("Note.md"), "# Note").unwrap();
+        let alias = parent.path().join("vault-link");
+        symlink(real.path(), &alias).unwrap();
+
+        let root = crate::path_util::canonical_path(real.path()).unwrap();
+        let db = crate::db::Database::open(":memory:").unwrap();
+        let vault_id = vault(&db.conn, &root).unwrap();
+        let old_path = crate::path_util::path_id(&alias.join("Note.md"));
+        let new_path = crate::path_util::path_id(&root.join("Note.md"));
+        sync(&db.conn, &vault_id, &new_path, "# Note").unwrap();
+        sync(&db.conn, &vault_id, &old_path, "# Note").unwrap();
+        crate::db::upsert_note(&db.conn, &old_path, "Note", &old_path, &[]).unwrap();
+        crate::db::sync_note_tags(&db.conn, &old_path, "# Note @alias-tag").unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO note_history_base(note_path,original_content) VALUES (?1,'# Note')",
+                [&old_path],
+            )
+            .unwrap();
+
+        assert_eq!(
+            reconcile_vault_aliases(&db.conn, &vault_id, &root).unwrap(),
+            1
+        );
+        let rows: Vec<(String, String)> = db
+            .conn
+            .prepare("SELECT id,path FROM knowledge_notes WHERE vault_id=?1")
+            .unwrap()
+            .query_map([&vault_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, new_path);
+        let legacy_old: i64 = db
+            .conn
+            .query_row("SELECT count(*) FROM notes WHERE id=?1", [&old_path], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(legacy_old, 0);
+        let history: String = db
+            .conn
+            .query_row(
+                "SELECT note_path FROM note_history_base WHERE original_content='# Note'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(history, new_path);
+        let tags: i64 = db
+            .conn
+            .query_row(
+                "SELECT count(*) FROM tags WHERE note_id=?1",
+                [&new_path],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(tags > 0);
     }
 }
 

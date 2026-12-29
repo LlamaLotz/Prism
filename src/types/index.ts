@@ -720,7 +720,7 @@ export interface StudyMissingSourcesEvent {
 
 export type OcrMode = 'off' | 'adaptive' | 'on';
 
-export type VideoVisualAnalysis = 'off' | 'ocr' | 'ocr_and_vision';
+export type VideoVisualAnalysis = 'off' | 'ocr' | 'vision' | 'ocr_and_vision';
 
 export type WebCrawlScope = 'single' | 'sublinks';
 
@@ -804,6 +804,8 @@ export const EMPTY_SOURCE_CHOOSER_STATE: NotebookSourceChooserState = {
 export function normalizeVaultPath(value: string | null | undefined): string {
   let path = String(value ?? '').trim();
   if (!path) return '';
+  // Verbatim UNC first, then ordinary verbatim paths (drive or root alias).
+  path = path.replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\/\/\?\/UNC\//i, '//');
   path = path.replace(/^\\\\\?\\/, '').replace(/^\/\/\?\//, '');
   path = path.replace(/\\/g, '/').replace(/\/+/g, '/');
   if (path.length > 1 && !/^[A-Za-z]:\/$/.test(path)) path = path.replace(/\/+$/, '');
@@ -843,6 +845,8 @@ export interface OmniRouteConfig {
 export interface IndexedVault {
   files: NoteFile[];
   folders: string[];
+  /** Canonical vault root after resolving mapped drives, symlinks and UNC paths. */
+  vaultPath?: string;
 }
 
 // One entry in a note's version timeline: the original snapshot (versionId

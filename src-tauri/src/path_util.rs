@@ -8,11 +8,12 @@
 //!
 //! `path_id` is deliberately lexical: it strips the Windows verbatim prefix and
 //! lets `Path::components` emit the platform's native separators, but it does
-//! not resolve symlinks. Resolving links here would change a vault opened through
-//! a symlink/junction into the real path and reintroduce the same identity split
-//! against the path the user selected.
+//! not resolve symlinks. Vault roots are resolved once through
+//! `resolve_vault_root` (mapped drives, symlinks, junctions and UNC spellings),
+//! and every note path is then derived from that single canonical root, so
+//! containment checks and SQLite ids stay consistent.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 fn strip_verbatim(path: &Path) -> PathBuf {
     let text = path.to_string_lossy();
@@ -113,6 +114,110 @@ pub fn is_markdown_path(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
+}
+
+/// Canonical identity of an existing filesystem path: resolves symlinks,
+/// mapped Windows drives, junctions, SUBST drives and 8.3 names, then strips
+/// Windows verbatim prefixes so the result matches how notes are indexed.
+pub fn canonical_path(path: &Path) -> Result<PathBuf, String> {
+    let canonical = std::fs::canonicalize(path).map_err(|e| e.to_string())?;
+    Ok(PathBuf::from(path_id(&canonical)))
+}
+
+/// Resolves a vault folder selected in the native picker (UNC path, mapped
+/// drive letter, symlink, junction or ordinary local path) to the single
+/// canonical root spelling used by the index, watcher and UI.
+pub fn resolve_vault_root(path: &Path) -> Result<PathBuf, String> {
+    let root = canonical_path(path)?;
+    if !root.is_dir() {
+        return Err("Vault folder does not exist or is not a directory".into());
+    }
+    Ok(root)
+}
+
+/// Canonicalizes the longest existing prefix of `path` and keeps any
+/// not-yet-created tail. Used for paths that may be created by the operation
+/// being validated.
+pub fn canonicalize_lenient(path: &Path) -> Result<PathBuf, String> {
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err("Path contains '..'".into());
+    }
+    let mut ancestor = path;
+    let mut suffix: Vec<&std::ffi::OsStr> = Vec::new();
+    while !ancestor.exists() {
+        let name = ancestor.file_name().ok_or("Path has no existing ancestor")?;
+        suffix.push(name);
+        ancestor = ancestor.parent().ok_or("Path has no existing ancestor")?;
+    }
+    let mut resolved = canonical_path(ancestor)?;
+    for part in suffix.iter().rev() {
+        resolved.push(part);
+    }
+    Ok(resolved)
+}
+
+/// True when two paths name the same root, allowing Windows verbatim/UNC
+/// spellings and slash/case differences.
+pub fn same_root(a: &Path, b: &Path) -> bool {
+    let left = compare_key(&path_id(a));
+    let right = compare_key(&path_id(b));
+    !left.is_empty() && left == right
+}
+
+/// Returns `path` relative to the canonical vault `root` when it is inside,
+/// accepting both canonical paths and legacy alias spellings (mapped drive,
+/// symlinked root). The returned relative path keeps the caller's tail
+/// components so callers can still reject symlinks *inside* the vault.
+pub fn vault_relative(root: &Path, path: &Path) -> Result<PathBuf, String> {
+    let outside = || "Path is outside the active vault".to_string();
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(outside());
+    }
+    let windows_absolute = path.to_str().is_some_and(is_windows_absolute);
+    let candidate = if path.is_absolute() || windows_absolute {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    };
+    if let Some(relative) = relative_to(root, &candidate) {
+        return Ok(relative);
+    }
+    // Alias spelling: find the ancestor that resolves to the vault root and
+    // keep the remaining lexical components untouched for symlink checking.
+    let mut ancestor = candidate.as_path();
+    loop {
+        if ancestor.exists() {
+            if let Ok(canonical) = canonical_path(ancestor) {
+                if same_root(&canonical, root) {
+                    return candidate
+                        .strip_prefix(ancestor)
+                        .map(Path::to_path_buf)
+                        .map_err(|_| outside());
+                }
+            }
+        }
+        let Some(parent) = ancestor.parent() else {
+            return Err(outside());
+        };
+        if parent == ancestor {
+            return Err(outside());
+        }
+        ancestor = parent;
+    }
+}
+
+/// Resolves `path` against a canonical vault root, returning the canonical
+/// absolute spelling (using `root.join(relative)`) and the relative path.
+pub fn resolve_in_vault(root: &Path, path: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let relative = vault_relative(root, path)?;
+    let absolute = root.join(&relative);
+    Ok((absolute, relative))
 }
 
 pub fn strip_verbatim_str(text: &str) -> String {
@@ -413,6 +518,40 @@ mod tests {
             relative_to(unc, Path::new(r"\\server\share\Vault\a.md")),
             Some(Path::new("a.md").to_path_buf())
         );
+    }
+
+    #[test]
+    fn resolves_missing_tail_against_existing_ancestor() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = canonical_path(dir.path()).unwrap();
+        let missing = root.join("new-folder").join("Note.md");
+        assert_eq!(canonicalize_lenient(&missing).unwrap(), missing);
+        assert!(canonicalize_lenient(&root.join("..").join("escape.md")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_vault_alias_resolves_to_canonical_root_and_relative_paths() {
+        use std::os::unix::fs::symlink;
+        let real = tempfile::tempdir().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        std::fs::write(real.path().join("Note.md"), "# Note").unwrap();
+        let alias = parent.path().join("vault-link");
+        symlink(real.path(), &alias).unwrap();
+
+        let root = resolve_vault_root(&alias).unwrap();
+        assert_eq!(root, canonical_path(real.path()).unwrap());
+        assert_eq!(
+            vault_relative(&root, &alias.join("Note.md")).unwrap(),
+            PathBuf::from("Note.md")
+        );
+        assert_eq!(
+            vault_relative(&root, &alias.join("missing").join("Note.md")).unwrap(),
+            PathBuf::from("missing").join("Note.md")
+        );
+        let outside = tempfile::tempdir().unwrap();
+        assert!(vault_relative(&root, &outside.path().join("Note.md")).is_err());
+        assert!(vault_relative(&root, &root.join("..").join("escape.md")).is_err());
     }
 
     #[test]

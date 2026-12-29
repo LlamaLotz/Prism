@@ -14,6 +14,7 @@ use std::{
 };
 
 const SCENE_THRESHOLD: f32 = 0.28;
+const PERIODIC_KEYFRAME_SECS: u64 = 30;
 const MIN_KEYFRAME_INTERVAL_MS: u64 = 5_000;
 const MAX_KEYFRAMES: usize = 40;
 /// Maximum Hamming distance between 64-bit dHashes considered the same shot.
@@ -23,11 +24,32 @@ const DHASH_MAX_DISTANCE: u32 = 8;
 const OCR_SIMILARITY_THRESHOLD: f32 = 0.85;
 const VISION_BATCH_SIZE: usize = 4;
 const MAX_OCR_TEXT_CHARS: usize = 8_000;
+const FRAME_CONTEXT_WINDOW_MS: u64 = 20_000;
+const MAX_SPOKEN_EXCERPT_CHARS: usize = 500;
+const MAX_OCR_EXCERPT_CHARS: usize = 300;
+const SPOKEN_AT_TIMESTAMP_WINDOW_MS: u64 = 5_000;
+const MAX_SPOKEN_AT_TIMESTAMP_CHARS: usize = 280;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Chapter {
     pub start_ms: u64,
     pub title: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FramePromptContext {
+    pub timestamp_label: String,
+    pub chapter_title: Option<String>,
+    pub spoken_excerpt: String,
+    pub ocr_excerpt: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaVisualOutcome {
+    pub markdown: String,
+    pub warnings: Vec<String>,
+    pub used_ocr: bool,
+    pub used_vision: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -95,23 +117,22 @@ pub fn hamming_distance(a: u64, b: u64) -> u32 {
     (a ^ b).count_ones()
 }
 
-/// Applies minimum-interval throttling and dHash deduplication, keeping the
-/// first frame and capping the total number of keyframes.
+/// Applies minimum-interval throttling and dHash deduplication across the
+/// entire candidate timeline, then evenly caps the result to `max_frames`
+/// while preserving the first and last frames across the full duration.
 pub fn dedupe_keyframes(
     candidates: Vec<Keyframe>,
     min_interval_ms: u64,
     max_frames: usize,
     max_hamming: u32,
 ) -> Vec<Keyframe> {
+    if max_frames == 0 {
+        return Vec::new();
+    }
     let mut kept: Vec<Keyframe> = Vec::new();
     for candidate in candidates {
-        if kept.len() >= max_frames {
-            break;
-        }
         if let Some(last) = kept.last() {
-            if candidate.timestamp_ms < last.timestamp_ms.saturating_add(min_interval_ms)
-                && !kept.is_empty()
-            {
+            if candidate.timestamp_ms < last.timestamp_ms.saturating_add(min_interval_ms) {
                 // Allow a genuinely different shot inside the throttle window only
                 // when the frame is visually very distinct (scene cut), otherwise
                 // static talking-head frames are dropped here.
@@ -125,7 +146,38 @@ pub fn dedupe_keyframes(
         }
         kept.push(candidate);
     }
-    kept
+    if kept.len() <= max_frames {
+        return kept;
+    }
+    if max_frames == 1 {
+        return kept.into_iter().take(1).collect();
+    }
+    let last_index = kept.len() - 1;
+    let interior_count = last_index - 1;
+    let segments = max_frames - 2;
+    let mut selected_indices = Vec::with_capacity(max_frames);
+    selected_indices.push(0usize);
+    let mut previous = 0usize;
+    for segment in 0..segments {
+        let start = 1 + (segment * interior_count) / segments;
+        let end = 1 + ((segment + 1) * interior_count) / segments;
+        let mut best: Option<(usize, u32)> = None;
+        for index in start..end {
+            let distance = hamming_distance(kept[previous].hash, kept[index].hash);
+            if best.map_or(true, |(_, best_distance)| distance > best_distance) {
+                best = Some((index, distance));
+            }
+        }
+        if let Some((index, _)) = best {
+            selected_indices.push(index);
+            previous = index;
+        }
+    }
+    selected_indices.push(last_index);
+    selected_indices
+        .into_iter()
+        .filter_map(|index| kept.get(index).cloned())
+        .collect()
 }
 
 /// Normalized lowercase alphanumeric whitespace tokenization for OCR dedup.
@@ -245,7 +297,7 @@ pub fn extract_scene_keyframes(
     let meta_path = frames_dir.join(meta_file);
     let _ = std::fs::remove_file(&meta_path);
     let filter = format!(
-        "select='gt(scene,{SCENE_THRESHOLD})+isnan(prev_selected_t)',showinfo,metadata=print:file={meta_file},scale='min(960,iw)':-2"
+        "select='isnan(prev_selected_t)+gt(scene,{SCENE_THRESHOLD})+gte(t-prev_selected_t,{PERIODIC_KEYFRAME_SECS})',showinfo,metadata=print:file={meta_file},scale='min(960,iw)':-2"
     );
     let output_pattern = frames_dir.join("frame-%04d.jpg");
     let mut last_error: Option<Error> = None;
@@ -374,20 +426,191 @@ pub fn ocr_keyframes(keyframes: &[Keyframe]) -> Vec<VisualBlock> {
     dedupe_visual_blocks(blocks)
 }
 
-fn needs_vision_summary(block: &VisualBlock) -> bool {
-    block.ocr_text.trim().is_empty() || crate::meaningful(&block.ocr_text) < 12
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_string()
+    } else {
+        text.chars().take(max_chars).collect()
+    }
 }
 
-/// Builds a vision request payload for a batch of frames. Pure so it can be
-/// unit tested without a network call.
-pub fn vision_request_payload(config: &VisionConfig, images: &[String]) -> serde_json::Value {
+/// Returns what was being said at `timestamp_ms`, truncating cleanly to 280
+/// characters. Prefers segments directly containing the timestamp, then falls
+/// back to a tight ±5s window.
+pub fn spoken_at_timestamp(transcript: &[TranscriptSegment], timestamp_ms: u64) -> Option<String> {
+    let join = |segments: &[&TranscriptSegment]| -> Option<String> {
+        let spoken = segments
+            .iter()
+            .map(|segment| segment.text.trim())
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if spoken.is_empty() {
+            None
+        } else {
+            Some(truncate_chars(&spoken, MAX_SPOKEN_AT_TIMESTAMP_CHARS))
+        }
+    };
+    let direct: Vec<&TranscriptSegment> = transcript
+        .iter()
+        .filter(|segment| {
+            segment.end_ms > 0
+                && segment.start_ms <= timestamp_ms
+                && timestamp_ms <= segment.end_ms
+        })
+        .collect();
+    if !direct.is_empty() {
+        return join(&direct);
+    }
+    let start = timestamp_ms.saturating_sub(SPOKEN_AT_TIMESTAMP_WINDOW_MS);
+    let end = timestamp_ms.saturating_add(SPOKEN_AT_TIMESTAMP_WINDOW_MS);
+    let window: Vec<&TranscriptSegment> = transcript
+        .iter()
+        .filter(|segment| {
+            if segment.end_ms == 0 {
+                segment.start_ms >= start && segment.start_ms <= end
+            } else {
+                segment.end_ms >= start && segment.start_ms <= end
+            }
+        })
+        .collect();
+    join(&window)
+}
+
+/// Builds per-frame grounding context (±20s transcript window, active chapter,
+/// and optional collapsed OCR excerpt) for context-aware vision prompting.
+pub fn build_frame_contexts(
+    blocks: &[VisualBlock],
+    transcript: &[TranscriptSegment],
+    chapters: &[Chapter],
+    include_ocr_hint: bool,
+) -> Vec<FramePromptContext> {
+    blocks
+        .iter()
+        .map(|block| {
+            let timestamp = block.timestamp_ms;
+            let start = timestamp.saturating_sub(FRAME_CONTEXT_WINDOW_MS);
+            let end = timestamp.saturating_add(FRAME_CONTEXT_WINDOW_MS);
+            let spoken = transcript
+                .iter()
+                .filter(|segment| {
+                    if segment.end_ms == 0 {
+                        segment.start_ms >= start && segment.start_ms <= end
+                    } else {
+                        segment.end_ms >= start && segment.start_ms <= end
+                    }
+                })
+                .map(|segment| segment.text.trim())
+                .filter(|text| !text.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let spoken_excerpt = truncate_chars(&spoken, MAX_SPOKEN_EXCERPT_CHARS);
+            let chapter_title = chapters
+                .iter()
+                .filter(|chapter| {
+                    !chapter.title.trim().is_empty() && chapter.start_ms <= timestamp
+                })
+                .max_by_key(|chapter| chapter.start_ms)
+                .map(|chapter| chapter.title.trim().to_string());
+            let ocr_excerpt = if include_ocr_hint {
+                let collapsed = block
+                    .ocr_text
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if collapsed.is_empty() {
+                    None
+                } else {
+                    Some(truncate_chars(&collapsed, MAX_OCR_EXCERPT_CHARS))
+                }
+            } else {
+                None
+            };
+            FramePromptContext {
+                timestamp_label: audio::timestamp_label(timestamp),
+                chapter_title,
+                spoken_excerpt,
+                ocr_excerpt,
+            }
+        })
+        .collect()
+}
+
+/// Builds a context-aware vision request payload for a batch of frames. Pure so
+/// it can be unit tested without a network call.
+pub fn vision_request_payload_with_context(
+    config: &VisionConfig,
+    images: &[String],
+    video_title: Option<&str>,
+    contexts: &[FramePromptContext],
+    previous_summary: Option<&str>,
+    pure_vision: bool,
+) -> serde_json::Value {
     let count = images.len();
-    let text = format!(
-        "You are analyzing {count} keyframe image(s) from an instructional video. \
-         For each image in order, give a concise one-sentence summary focusing on diagrams, charts, \
-         code, UI demonstrations, or other visual information that is not readable as spoken words. \
-         Return a JSON array of exactly {count} strings and nothing else."
+    let mut text = format!(
+        "You are analyzing {count} sequential keyframe image(s) from an instructional video, in order. \
+         Explain the meaning and context behind each visual rather than only describing surface appearance."
     );
+    if let Some(title) = video_title.map(str::trim).filter(|title| !title.is_empty()) {
+        text.push_str(&format!("\n\nVideo title: {title}"));
+    }
+    if let Some(previous) = previous_summary
+        .map(str::trim)
+        .filter(|previous| !previous.is_empty())
+    {
+        text.push_str(&format!("\n\nPrevious visual context: {previous}"));
+    }
+    if !contexts.is_empty() {
+        text.push_str("\n\nFrame context (in order):");
+        for (index, context) in contexts.iter().enumerate() {
+            text.push_str(&format!(
+                "\nFrame {} {}:",
+                index + 1,
+                context.timestamp_label
+            ));
+            if let Some(chapter) = context
+                .chapter_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|chapter| !chapter.is_empty())
+            {
+                text.push_str(&format!("\n  Chapter: {chapter}"));
+            }
+            if !context.spoken_excerpt.trim().is_empty() {
+                text.push_str(&format!(
+                    "\n  Spoken around this moment: \"{}\"",
+                    context.spoken_excerpt.trim()
+                ));
+            }
+            if !pure_vision {
+                if let Some(ocr) = context
+                    .ocr_excerpt
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|ocr| !ocr.is_empty())
+                {
+                    text.push_str(&format!(
+                        "\n  Detected on-screen text (for grounding, do not repeat verbatim): \"{ocr}\""
+                    ));
+                }
+            }
+        }
+    }
+    text.push_str(
+        "\n\nFor each image, write 1-3 concise, insightful sentences explaining what is visually shown or demonstrated and what it means in the context of the speaker's explanation. Interpret diagrams, chart trends, architecture and flows, code or UI actions, physical demonstrations, and visual metaphors, and note what changed from prior frames.",
+    );
+    if pure_vision {
+        text.push_str(
+            " Also weave in essential readable on-screen labels, metrics, formulas, code identifiers, or slide takeaways so key factual details are preserved cleanly without raw OCR dumps.",
+        );
+    } else {
+        text.push_str(
+            " Do not repeat the OCR text verbatim; instead explain the visual meaning, layout, diagrams, and contextual significance.",
+        );
+    }
+    text.push_str(&format!(
+        "\nReturn ONLY a JSON array of exactly {count} strings and nothing else."
+    ));
     if config.provider.eq_ignore_ascii_case("anthropic") {
         let mut content = Vec::new();
         for data in images {
@@ -399,7 +622,7 @@ pub fn vision_request_payload(config: &VisionConfig, images: &[String]) -> serde
         content.push(serde_json::json!({"type": "text", "text": text}));
         serde_json::json!({
             "model": config.model,
-            "max_tokens": 512,
+            "max_tokens": 1536,
             "temperature": 0.2,
             "messages": [{ "role": "user", "content": content }]
         })
@@ -417,6 +640,12 @@ pub fn vision_request_payload(config: &VisionConfig, images: &[String]) -> serde
             "messages": [{ "role": "user", "content": content }]
         })
     }
+}
+
+/// Builds a vision request payload for a batch of frames. Pure so it can be
+/// unit tested without a network call.
+pub fn vision_request_payload(config: &VisionConfig, images: &[String]) -> serde_json::Value {
+    vision_request_payload_with_context(config, images, None, &[], None, true)
 }
 
 fn vision_endpoint(config: &VisionConfig) -> String {
@@ -498,36 +727,42 @@ fn parse_vision_response(body: &serde_json::Value) -> Vec<String> {
 fn summarize_with_vision(
     config: &VisionConfig,
     blocks: &mut [VisualBlock],
+    video_title: Option<&str>,
+    contexts: &[FramePromptContext],
+    pure_vision: bool,
 ) -> std::result::Result<(), String> {
+    if blocks.is_empty() {
+        return Ok(());
+    }
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .connect_timeout(Duration::from_secs(15))
+        .user_agent("Prism/1.0 (video vision analysis)")
+        .build()
+        .map_err(|e| e.to_string())?;
+    let url = vision_endpoint(config);
+    let mut previous_summary: Option<String> = None;
     let mut cursor = 0usize;
     while cursor < blocks.len() {
-        let batch_indices: Vec<usize> = blocks[cursor..]
-            .iter()
-            .enumerate()
-            .filter(|(_, block)| needs_vision_summary(block))
-            .take(VISION_BATCH_SIZE)
-            .map(|(offset, _)| cursor + offset)
-            .collect();
-        if batch_indices.is_empty() {
-            break;
-        }
-        let mut images = Vec::new();
-        for &index in &batch_indices {
-            let path = blocks[index]
+        let end = (cursor + VISION_BATCH_SIZE).min(blocks.len());
+        let mut images = Vec::with_capacity(end - cursor);
+        for block in &blocks[cursor..end] {
+            let path = block
                 .frame_path
                 .as_ref()
                 .ok_or_else(|| "Missing keyframe path for vision summary".to_string())?;
             let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
             images.push(base64::engine::general_purpose::STANDARD.encode(bytes));
         }
-        let payload = vision_request_payload(config, &images);
-        let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(120))
-            .connect_timeout(Duration::from_secs(15))
-            .user_agent("Prism/1.0 (video vision analysis)")
-            .build()
-            .map_err(|e| e.to_string())?;
-        let url = vision_endpoint(config);
+        let batch_contexts = contexts.get(cursor..end).unwrap_or(&[]);
+        let payload = vision_request_payload_with_context(
+            config,
+            &images,
+            video_title,
+            batch_contexts,
+            previous_summary.as_deref(),
+            pure_vision,
+        );
         let mut request = client
             .post(&url)
             .header("content-type", "application/json")
@@ -539,7 +774,9 @@ fn summarize_with_vision(
         } else if !config.api_key.is_empty() {
             request = request.bearer_auth(&config.api_key);
         }
-        let response = request.send().map_err(|e| format!("vision request failed: {e}"))?;
+        let response = request
+            .send()
+            .map_err(|e| format!("vision request failed: {e}"))?;
         if !response.status().is_success() {
             return Err(format!("vision provider returned HTTP {}", response.status()));
         }
@@ -547,16 +784,22 @@ fn summarize_with_vision(
             .json()
             .map_err(|e| format!("invalid vision response: {e}"))?;
         let summaries = parse_vision_response(&body);
-        for (position, &index) in batch_indices.iter().enumerate() {
+        for (position, block) in blocks[cursor..end].iter_mut().enumerate() {
             if let Some(summary) = summaries.get(position) {
                 let summary = summary.trim();
                 if !summary.is_empty() {
-                    blocks[index].vision_summary = Some(summary.to_string());
+                    block.vision_summary = Some(summary.to_string());
                 }
             }
         }
-        let last_index = batch_indices.last().copied().unwrap_or(cursor);
-        cursor = last_index + 1;
+        if let Some(last) = blocks[cursor..end]
+            .iter()
+            .rev()
+            .find_map(|block| block.vision_summary.as_deref())
+        {
+            previous_summary = Some(last.to_string());
+        }
+        cursor = end;
     }
     Ok(())
 }
@@ -566,7 +809,8 @@ fn section_header(timestamp_ms: u64) -> String {
 }
 
 /// Merges timestamped transcript segments and visual blocks into structured
-/// Markdown sections combining speech and `> **On-Screen / Slide:**` blocks.
+/// Markdown sections combining speech and timestamped
+/// `> **On-Screen / Slide [MM:SS]:**` blocks.
 pub fn merge_timeline(
     transcript: &[TranscriptSegment],
     visual: &[VisualBlock],
@@ -630,7 +874,11 @@ pub fn merge_timeline(
                 }
                 let section = sections.last_mut().expect("section exists");
                 section.has_transcript = true;
-                section.lines.push(segment.text.trim().to_string());
+                section.lines.push(format!(
+                    "{} {}",
+                    audio::timestamp_label(segment.start_ms),
+                    segment.text.trim()
+                ));
             }
             Event::Visual(block) => {
                 let start_ms = block.timestamp_ms;
@@ -646,6 +894,7 @@ pub fn merge_timeline(
                     });
                 }
                 let section = sections.last_mut().expect("section exists");
+                let ts = audio::timestamp_label(block.timestamp_ms);
                 if !block.ocr_text.trim().is_empty() {
                     let mut quoted = String::new();
                     for (index, line) in block.ocr_text.lines().enumerate() {
@@ -657,12 +906,14 @@ pub fn merge_timeline(
                     }
                     section
                         .lines
-                        .push(format!("> **On-Screen / Slide:**\n{quoted}"));
+                        .push(format!("> **On-Screen / Slide {ts}:**\n{quoted}"));
                 }
                 if let Some(summary) = &block.vision_summary {
-                    section
-                        .lines
-                        .push(format!("> **Visual:** {}", summary.trim()));
+                    let mut visual_line = format!("> **Visual {ts}:** {}", summary.trim());
+                    if let Some(spoken) = spoken_at_timestamp(transcript, block.timestamp_ms) {
+                        visual_line.push_str(&format!("\n> *Spoken at {ts}:* \"{spoken}\""));
+                    }
+                    section.lines.push(visual_line);
                 }
             }
         }
@@ -697,6 +948,182 @@ fn parse_vision_config(raw: Option<&str>) -> Option<VisionConfig> {
     Some(config)
 }
 
+/// Routes extracted keyframes through the requested visual analysis mode.
+fn analyze_keyframes(
+    keyframes: Vec<Keyframe>,
+    analysis: VideoVisual,
+    vision_config: Option<&str>,
+    video_title: Option<&str>,
+    transcript: &[TranscriptSegment],
+    chapters: &[Chapter],
+    ocr: impl Fn(&[Keyframe]) -> Vec<VisualBlock>,
+) -> MediaVisualOutcome {
+    let mut warnings = Vec::new();
+    let mut used_ocr = false;
+    let mut used_vision = false;
+    let mut visual_blocks: Vec<VisualBlock> = Vec::new();
+    match analysis {
+        VideoVisual::Off => {}
+        VideoVisual::Ocr => {
+            visual_blocks = ocr(&keyframes);
+            used_ocr = true;
+        }
+        VideoVisual::Vision => match parse_vision_config(vision_config) {
+            Some(config) => {
+                let mut blocks: Vec<VisualBlock> = keyframes
+                    .iter()
+                    .map(|keyframe| VisualBlock {
+                        timestamp_ms: keyframe.timestamp_ms,
+                        ocr_text: String::new(),
+                        vision_summary: None,
+                        frame_path: Some(keyframe.path.clone()),
+                    })
+                    .collect();
+                if !blocks.is_empty() {
+                    let contexts = build_frame_contexts(&blocks, transcript, chapters, false);
+                    let result = summarize_with_vision(
+                        &config,
+                        &mut blocks,
+                        video_title,
+                        &contexts,
+                        true,
+                    );
+                    let summarized = blocks
+                        .iter()
+                        .any(|block| block.vision_summary.is_some());
+                    match result {
+                        Ok(()) if summarized => {
+                            visual_blocks = blocks;
+                            used_vision = true;
+                        }
+                        Ok(()) => {
+                            warnings.push(
+                                "Vision analysis degraded to on-screen OCR only: vision model returned no summaries."
+                                    .into(),
+                            );
+                            visual_blocks = ocr(&keyframes);
+                            used_ocr = true;
+                        }
+                        Err(error) => {
+                            warnings.push(format!(
+                                "Vision analysis degraded to on-screen OCR only: {error}"
+                            ));
+                            visual_blocks = ocr(&keyframes);
+                            used_ocr = true;
+                        }
+                    }
+                }
+            }
+            None => {
+                warnings.push(
+                    "Vision analysis was requested but no vision-capable model is configured; used on-screen OCR only."
+                        .into(),
+                );
+                visual_blocks = ocr(&keyframes);
+                used_ocr = true;
+            }
+        },
+        VideoVisual::OcrAndVision => {
+            visual_blocks = ocr(&keyframes);
+            used_ocr = true;
+            match parse_vision_config(vision_config) {
+                Some(config) => {
+                    if !visual_blocks.is_empty() {
+                        let contexts =
+                            build_frame_contexts(&visual_blocks, transcript, chapters, true);
+                        match summarize_with_vision(
+                            &config,
+                            &mut visual_blocks,
+                            video_title,
+                            &contexts,
+                            false,
+                        ) {
+                            Ok(()) => {
+                                used_vision = visual_blocks
+                                    .iter()
+                                    .any(|block| block.vision_summary.is_some());
+                            }
+                            Err(error) => {
+                                warnings.push(format!(
+                                    "Vision analysis degraded to on-screen OCR only: {error}"
+                                ));
+                            }
+                        }
+                    }
+                }
+                None => {
+                    warnings.push(
+                        "Vision analysis was requested but no vision-capable model is configured; used on-screen OCR only."
+                            .into(),
+                    );
+                }
+            }
+        }
+    }
+    MediaVisualOutcome {
+        markdown: merge_timeline(transcript, &visual_blocks, chapters),
+        warnings,
+        used_ocr,
+        used_vision,
+    }
+}
+
+/// Analyzes a video file's keyframes and produces the merged transcript +
+/// visual markdown plus any degradation warnings.
+pub fn analyze_media_with_title(
+    video: &Path,
+    scratch: &Path,
+    analysis: VideoVisual,
+    vision_config: Option<&str>,
+    video_title: Option<&str>,
+    transcript: &[TranscriptSegment],
+    chapters: &[Chapter],
+) -> Result<MediaVisualOutcome> {
+    if !analysis.enabled() {
+        return Ok(MediaVisualOutcome {
+            markdown: String::new(),
+            warnings: Vec::new(),
+            used_ocr: false,
+            used_vision: false,
+        });
+    }
+    let keyframes = match extract_scene_keyframes(
+        video,
+        scratch,
+        MIN_KEYFRAME_INTERVAL_MS,
+        MAX_KEYFRAMES,
+    ) {
+        Ok(keyframes) => keyframes,
+        Err(error) => {
+            let mut outcome = analyze_keyframes(
+                Vec::new(),
+                analysis,
+                vision_config,
+                video_title,
+                transcript,
+                chapters,
+                ocr_keyframes,
+            );
+            outcome.warnings.insert(
+                0,
+                format!(
+                    "Video visual analysis was unavailable for this source: {error}. Transcript only."
+                ),
+            );
+            return Ok(outcome);
+        }
+    };
+    Ok(analyze_keyframes(
+        keyframes,
+        analysis,
+        vision_config,
+        video_title,
+        transcript,
+        chapters,
+        ocr_keyframes,
+    ))
+}
+
 /// Analyzes a video file's keyframes and produces the merged transcript +
 /// visual markdown plus any degradation warnings.
 pub fn analyze_media(
@@ -707,50 +1134,16 @@ pub fn analyze_media(
     transcript: &[TranscriptSegment],
     chapters: &[Chapter],
 ) -> Result<(String, Vec<String>)> {
-    if !analysis.enabled() {
-        return Ok((String::new(), Vec::new()));
-    }
-    let mut warnings = Vec::new();
-    let want_vision = analysis.wants_vision();
-    let vision = if want_vision {
-        match parse_vision_config(vision_config) {
-            Some(config) => Some(config),
-            None => {
-                warnings.push(
-                    "Vision analysis was requested but no vision-capable model is configured; used on-screen OCR only."
-                        .into(),
-                );
-                None
-            }
-        }
-    } else {
-        None
-    };
-    let keyframes = match extract_scene_keyframes(
+    let outcome = analyze_media_with_title(
         video,
         scratch,
-        MIN_KEYFRAME_INTERVAL_MS,
-        MAX_KEYFRAMES,
-    ) {
-        Ok(keyframes) => keyframes,
-        Err(error) => {
-            warnings.push(format!(
-                "Video visual analysis was unavailable for this source: {error}. Transcript only."
-            ));
-            Vec::new()
-        }
-    };
-    let mut visual_blocks = ocr_keyframes(&keyframes);
-    if let Some(config) = &vision {
-        if !visual_blocks.is_empty() {
-            if let Err(error) = summarize_with_vision(config, &mut visual_blocks) {
-                warnings.push(format!(
-                    "Vision analysis degraded to on-screen OCR only: {error}"
-                ));
-            }
-        }
-    }
-    Ok((merge_timeline(transcript, &visual_blocks, chapters), warnings))
+        analysis,
+        vision_config,
+        None,
+        transcript,
+        chapters,
+    )?;
+    Ok((outcome.markdown, outcome.warnings))
 }
 
 /// Full local video pipeline: timestamped Whisper transcript plus selective
@@ -804,8 +1197,20 @@ pub fn extract(
             warnings,
         });
     }
-    let (timeline, mut analysis_warnings) =
-        analyze_media(path, scratch, analysis, vision_config, &transcript, &[])?;
+    let MediaVisualOutcome {
+        markdown: timeline,
+        warnings: mut analysis_warnings,
+        used_ocr,
+        used_vision,
+    } = analyze_media_with_title(
+        path,
+        scratch,
+        analysis,
+        vision_config,
+        Some(&title),
+        &transcript,
+        &[],
+    )?;
     warnings.append(&mut analysis_warnings);
     if timeline.trim().is_empty() {
         return Err(Error::new(
@@ -813,16 +1218,17 @@ pub fn extract(
             "Video produced no transcript or visual content",
         ));
     }
+    let engine = match (used_ocr, used_vision) {
+        (true, true) => "Whisper.cpp ASR + RapidOCR + AI Vision",
+        (false, true) => "Whisper.cpp ASR + AI Vision",
+        _ => "Whisper.cpp ASR + RapidOCR",
+    };
     Ok(Extraction {
         fragments: vec![],
         title: title.clone(),
         stem: title,
         body: timeline,
-        engine: if analysis.wants_vision() {
-            "Whisper.cpp ASR + RapidOCR + Vision".into()
-        } else {
-            "Whisper.cpp ASR + RapidOCR".into()
-        },
+        engine: engine.into(),
         source: path.to_string_lossy().into(),
         kind: "video".into(),
         warnings,
@@ -923,10 +1329,18 @@ mod tests {
         ];
         let markdown = merge_timeline(&transcript, &visual, &[]);
         assert!(markdown.contains("## [00:00]"), "{markdown}");
-        assert!(markdown.contains("Welcome to the lesson."), "{markdown}");
-        assert!(markdown.contains("> **On-Screen / Slide:**"), "{markdown}");
-        assert!(markdown.contains("> **Visual:** A title card with a blue gradient."), "{markdown}");
-        assert!(markdown.contains("Now look at this chart."), "{markdown}");
+        assert!(markdown.contains("[00:00] Welcome to the lesson."), "{markdown}");
+        assert!(markdown.contains("> **On-Screen / Slide [00:01]:**"), "{markdown}");
+        assert!(
+            markdown.contains("> **Visual [00:01]:** A title card with a blue gradient."),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("> *Spoken at [00:01]:* \"Welcome to the lesson.\""),
+            "{markdown}"
+        );
+        assert!(markdown.contains("[00:10] Now look at this chart."), "{markdown}");
+        assert!(markdown.contains("> **On-Screen / Slide [00:11]:**"), "{markdown}");
         assert!(markdown.contains("Revenue 42%"), "{markdown}");
         assert_eq!(merge_timeline(&[], &[], &[]), "");
     }
@@ -1004,5 +1418,493 @@ mod tests {
             "choices": [{"message": {"content": "```json\n[\"A bar chart rises.\", \"A code editor shows Rust.\"]\n```"}}]
         });
         assert_eq!(parse_vision_response(&body), vec!["A bar chart rises.", "A code editor shows Rust."]);
+    }
+
+    #[test]
+    fn dedupe_keyframes_downsampling_preserves_full_timeline() {
+        let candidates: Vec<Keyframe> = (0..60)
+            .map(|i| {
+                let hash = ((i as u64) << 32)
+                    ^ if i % 2 == 0 { 0x5555_5555 } else { 0xAAAA_AAAA };
+                keyframe(i * 6_000, hash)
+            })
+            .collect();
+        let kept = dedupe_keyframes(candidates.clone(), 5_000, 40, 8);
+        assert_eq!(kept.len(), 40);
+        assert_eq!(kept.first().unwrap().timestamp_ms, 0);
+        assert_eq!(kept.last().unwrap().timestamp_ms, 59 * 6_000);
+        assert!(kept
+            .windows(2)
+            .all(|pair| pair[0].timestamp_ms < pair[1].timestamp_ms));
+        assert_eq!(dedupe_keyframes(candidates.clone(), 5_000, 1, 8)[0].timestamp_ms, 0);
+        assert!(dedupe_keyframes(candidates, 5_000, 0, 8).is_empty());
+    }
+
+    #[test]
+    fn frame_contexts_ground_vision_payloads_in_transcript_and_chapters() {
+        let blocks = vec![VisualBlock {
+            timestamp_ms: 60_000,
+            ocr_text: format!("Heading\n{}", "word ".repeat(120)),
+            vision_summary: None,
+            frame_path: None,
+        }];
+        let transcript = vec![
+            TranscriptSegment {
+                start_ms: 20_000,
+                end_ms: 25_000,
+                text: "Before the window.".into(),
+            },
+            TranscriptSegment {
+                start_ms: 45_000,
+                end_ms: 50_000,
+                text: "  This diagram shows the pipeline.  ".into(),
+            },
+            TranscriptSegment {
+                start_ms: 70_000,
+                end_ms: 0,
+                text: "Zero-duration marker inside the window.".into(),
+            },
+            TranscriptSegment {
+                start_ms: 80_001,
+                end_ms: 85_000,
+                text: "After the window.".into(),
+            },
+        ];
+        let chapters = vec![
+            Chapter {
+                start_ms: 0,
+                title: "Intro".into(),
+            },
+            Chapter {
+                start_ms: 40_000,
+                title: "Architecture".into(),
+            },
+            Chapter {
+                start_ms: 55_000,
+                title: "   ".into(),
+            },
+            Chapter {
+                start_ms: 90_000,
+                title: "Later".into(),
+            },
+        ];
+        let contexts = build_frame_contexts(&blocks, &transcript, &chapters, true);
+        assert_eq!(contexts.len(), 1);
+        let context = &contexts[0];
+        assert_eq!(context.timestamp_label, "[01:00]");
+        assert_eq!(context.chapter_title.as_deref(), Some("Architecture"));
+        assert!(context
+            .spoken_excerpt
+            .contains("This diagram shows the pipeline."));
+        assert!(context
+            .spoken_excerpt
+            .contains("Zero-duration marker inside the window."));
+        assert!(!context.spoken_excerpt.contains("Before the window."));
+        assert!(!context.spoken_excerpt.contains("After the window."));
+        assert!(context.spoken_excerpt.chars().count() <= 500);
+        let ocr = context.ocr_excerpt.as_deref().unwrap();
+        assert!(ocr.starts_with("Heading word word"));
+        assert_eq!(ocr.chars().count(), 300);
+        assert_eq!(
+            build_frame_contexts(&blocks, &transcript, &chapters, false)[0].ocr_excerpt,
+            None
+        );
+
+        let openai = VisionConfig {
+            provider: "openrouter".into(),
+            base_url: "https://example.test/v1".into(),
+            model: "vision-model".into(),
+            api_key: "k".into(),
+        };
+        let pure = vision_request_payload_with_context(
+            &openai,
+            &["QUJD".into()],
+            Some("Deep Dive"),
+            &contexts,
+            Some("Earlier frame showed a title."),
+            true,
+        );
+        let text = pure["messages"][0]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(text.contains("Video title: Deep Dive"));
+        assert!(text.contains("Previous visual context: Earlier frame showed a title."));
+        assert!(text.contains("Frame 1 [01:00]"));
+        assert!(text.contains("Chapter: Architecture"));
+        assert!(text.contains("Spoken around this moment: \"This diagram shows the pipeline."));
+        assert!(text.contains("without raw OCR dumps"));
+        assert!(!text.contains("Detected on-screen text"));
+        assert!(pure.get("max_tokens").is_none());
+
+        let hybrid = vision_request_payload_with_context(
+            &openai,
+            &["QUJD".into()],
+            None,
+            &contexts,
+            None,
+            false,
+        );
+        let text = hybrid["messages"][0]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(text.contains(
+            "Detected on-screen text (for grounding, do not repeat verbatim): \"Heading word word"
+        ));
+        assert!(text.contains("Do not repeat the OCR text verbatim"));
+
+        let anthropic = VisionConfig {
+            provider: "anthropic".into(),
+            ..openai
+        };
+        let payload = vision_request_payload_with_context(
+            &anthropic,
+            &["QUJD".into()],
+            None,
+            &contexts,
+            None,
+            false,
+        );
+        assert_eq!(payload["max_tokens"], 1536);
+    }
+
+    fn write_test_image(path: &Path) {
+        let image = image::RgbImage::from_pixel(16, 16, image::Rgb([32, 64, 128]));
+        image.save(path).unwrap();
+    }
+
+    fn serve_vision_response(
+        body: String,
+        status_line: &'static str,
+        requests: usize,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = server.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..requests {
+                let (mut stream, _) = server.accept().unwrap();
+                let mut received = Vec::new();
+                let mut chunk = [0u8; 8192];
+                let mut header_end = None;
+                loop {
+                    match std::io::Read::read(&mut stream, &mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            received.extend_from_slice(&chunk[..n]);
+                            if let Some(position) = received
+                                .windows(4)
+                                .position(|window| window == b"\r\n\r\n")
+                            {
+                                header_end = Some(position);
+                                break;
+                            }
+                        }
+                    }
+                }
+                let mut remaining = 0usize;
+                if let Some(position) = header_end {
+                    let headers = String::from_utf8_lossy(&received[..position]);
+                    let content_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (key, value) = line.split_once(':')?;
+                            key.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    remaining = content_length.saturating_sub(received.len() - (position + 4));
+                }
+                while remaining > 0 {
+                    match std::io::Read::read(&mut stream, &mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => remaining = remaining.saturating_sub(n),
+                    }
+                }
+                let reply = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = std::io::Write::write_all(&mut stream, reply.as_bytes());
+                let _ = std::io::Write::flush(&mut stream);
+            }
+        });
+        (format!("http://{address}/v1"), handle)
+    }
+
+    #[test]
+    fn pure_vision_mode_skips_ocr_and_uses_mock_vision_summaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let frame1 = dir.path().join("frame-1.jpg");
+        let frame2 = dir.path().join("frame-2.jpg");
+        write_test_image(&frame1);
+        write_test_image(&frame2);
+        let keyframes = vec![
+            Keyframe {
+                timestamp_ms: 10_000,
+                path: frame1,
+                hash: 1,
+            },
+            Keyframe {
+                timestamp_ms: 20_000,
+                path: frame2,
+                hash: 2,
+            },
+        ];
+        let response = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "content": "[\"A two-stage pipeline diagram highlights the input stage.\", \"The flow moves to the output stage while the speaker explains caching.\"]"
+                }
+            }]
+        })
+        .to_string();
+        let (base_url, server) = serve_vision_response(response, "200 OK", 1);
+        let config = serde_json::json!({
+            "provider": "openai-compatible",
+            "baseUrl": base_url,
+            "model": "mock-vision",
+            "apiKey": ""
+        })
+        .to_string();
+        let transcript = vec![TranscriptSegment {
+            start_ms: 5_000,
+            end_ms: 15_000,
+            text: "Here is the pipeline.".into(),
+        }];
+        let ocr_called = std::sync::atomic::AtomicBool::new(false);
+        let outcome = analyze_keyframes(
+            keyframes,
+            VideoVisual::Vision,
+            Some(&config),
+            Some("Mock lesson"),
+            &transcript,
+            &[],
+            |_| {
+                ocr_called.store(true, std::sync::atomic::Ordering::SeqCst);
+                vec![VisualBlock {
+                    timestamp_ms: 10_000,
+                    ocr_text: "Fallback OCR text".into(),
+                    vision_summary: None,
+                    frame_path: None,
+                }]
+            },
+        );
+        server.join().unwrap();
+        assert!(!ocr_called.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!outcome.used_ocr);
+        assert!(outcome.used_vision);
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+        assert!(outcome
+            .markdown
+            .contains("> **Visual [00:10]:** A two-stage pipeline diagram"));
+        assert!(outcome
+            .markdown
+            .contains("[00:05] Here is the pipeline."));
+        assert!(outcome
+            .markdown
+            .contains("> *Spoken at [00:10]:* \"Here is the pipeline.\""));
+        assert!(outcome
+            .markdown
+            .contains("> **Visual [00:20]:** The flow moves to the output stage"));
+        assert!(outcome.markdown.contains("caching"));
+        assert!(!outcome.markdown.contains("Fallback OCR text"));
+    }
+
+    #[test]
+    fn visual_timestamp_within_section_pairs_its_own_spoken_context() {
+        let transcript = vec![
+            TranscriptSegment {
+                start_ms: 0,
+                end_ms: 4_000,
+                text: "Intro at the start.".into(),
+            },
+            TranscriptSegment {
+                start_ms: 27_000,
+                end_ms: 30_000,
+                text: "Here is the rising chart.".into(),
+            },
+        ];
+        let visual = vec![VisualBlock {
+            timestamp_ms: 28_000,
+            ocr_text: String::new(),
+            vision_summary: Some("A line chart trends upward.".into()),
+            frame_path: None,
+        }];
+        let markdown = merge_timeline(&transcript, &visual, &[]);
+        assert!(markdown.contains("## [00:00]"), "{markdown}");
+        assert!(
+            markdown.contains("> **Visual [00:28]:** A line chart trends upward."),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("> *Spoken at [00:28]:* \"Here is the rising chart.\""),
+            "{markdown}"
+        );
+        assert!(
+            !markdown.contains("> *Spoken at [00:28]:* \"Intro at the start.\""),
+            "{markdown}"
+        );
+    }
+
+    #[test]
+    fn silent_video_omits_spoken_context_but_keeps_visual_timestamp() {
+        let visual = vec![VisualBlock {
+            timestamp_ms: 12_000,
+            ocr_text: String::new(),
+            vision_summary: Some("Slides advance with no narration.".into()),
+            frame_path: None,
+        }];
+        let markdown = merge_timeline(&[], &visual, &[]);
+        assert!(
+            markdown.contains("> **Visual [00:12]:** Slides advance with no narration."),
+            "{markdown}"
+        );
+        assert!(!markdown.contains("Spoken at"), "{markdown}");
+    }
+
+    #[test]
+    fn long_recording_visual_timestamp_uses_hours_format() {
+        let transcript = vec![TranscriptSegment {
+            start_ms: 3_720_000,
+            end_ms: 3_730_000,
+            text: "Final wrap-up near the end.".into(),
+        }];
+        let visual = vec![VisualBlock {
+            timestamp_ms: 3_725_000,
+            ocr_text: "Thanks for watching".into(),
+            vision_summary: Some("Closing slide with contact details.".into()),
+            frame_path: None,
+        }];
+        let markdown = merge_timeline(&transcript, &visual, &[]);
+        assert!(
+            markdown.contains("[01:02:00] Final wrap-up near the end."),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("> **On-Screen / Slide [01:02:05]:**"),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("> **Visual [01:02:05]:** Closing slide with contact details."),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("> *Spoken at [01:02:05]:* \"Final wrap-up near the end.\""),
+            "{markdown}"
+        );
+    }
+
+    #[test]
+    fn spoken_at_timestamp_prefers_direct_then_window_and_truncates() {
+        let transcript = vec![
+            TranscriptSegment {
+                start_ms: 0,
+                end_ms: 4_000,
+                text: "Early line.".into(),
+            },
+            TranscriptSegment {
+                start_ms: 10_000,
+                end_ms: 12_000,
+                text: "Direct line.".into(),
+            },
+            TranscriptSegment {
+                start_ms: 20_000,
+                end_ms: 0,
+                text: "Marker line.".into(),
+            },
+            TranscriptSegment {
+                start_ms: 100_000,
+                end_ms: 102_000,
+                text: "x".repeat(400),
+            },
+        ];
+        assert_eq!(
+            spoken_at_timestamp(&transcript, 11_000).as_deref(),
+            Some("Direct line.")
+        );
+        assert_eq!(
+            spoken_at_timestamp(&transcript, 14_000).as_deref(),
+            Some("Direct line.")
+        );
+        assert_eq!(
+            spoken_at_timestamp(&transcript, 24_000).as_deref(),
+            Some("Marker line.")
+        );
+        assert_eq!(spoken_at_timestamp(&transcript, 40_000), None);
+        let truncated = spoken_at_timestamp(&transcript, 101_000).unwrap();
+        assert_eq!(truncated.chars().count(), 280);
+    }
+
+    #[test]
+    fn pure_vision_mode_degrades_to_ocr_when_no_vision_model() {
+        let keyframes = vec![keyframe(5_000, 0)];
+        let outcome = analyze_keyframes(
+            keyframes,
+            VideoVisual::Vision,
+            None,
+            Some("Lesson"),
+            &[],
+            &[],
+            |_| {
+                vec![VisualBlock {
+                    timestamp_ms: 5_000,
+                    ocr_text: "On-screen outline".into(),
+                    vision_summary: None,
+                    frame_path: None,
+                }]
+            },
+        );
+        assert!(outcome.used_ocr);
+        assert!(!outcome.used_vision);
+        assert!(outcome.warnings.iter().any(|warning| warning.contains(
+            "Vision analysis was requested but no vision-capable model is configured; used on-screen OCR only."
+        )));
+        assert!(outcome.markdown.contains("On-screen outline"));
+    }
+
+    #[test]
+    fn pure_vision_mode_degrades_to_ocr_when_vision_request_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let frame = dir.path().join("frame.jpg");
+        write_test_image(&frame);
+        let keyframes = vec![Keyframe {
+            timestamp_ms: 10_000,
+            path: frame,
+            hash: 1,
+        }];
+        let (base_url, server) = serve_vision_response("{}".into(), "500 Internal Server Error", 1);
+        let config = serde_json::json!({
+            "provider": "openai-compatible",
+            "baseUrl": base_url,
+            "model": "mock-vision",
+            "apiKey": ""
+        })
+        .to_string();
+        let outcome = analyze_keyframes(
+            keyframes,
+            VideoVisual::Vision,
+            Some(&config),
+            Some("Lesson"),
+            &[],
+            &[],
+            |_| {
+                vec![VisualBlock {
+                    timestamp_ms: 10_000,
+                    ocr_text: "Recovered OCR text".into(),
+                    vision_summary: None,
+                    frame_path: None,
+                }]
+            },
+        );
+        server.join().unwrap();
+        assert!(outcome.used_ocr);
+        assert!(!outcome.used_vision);
+        assert!(outcome
+            .warnings
+            .iter()
+            .any(|warning| warning.starts_with("Vision analysis degraded to on-screen OCR only:")));
+        assert!(outcome.markdown.contains("Recovered OCR text"));
     }
 }

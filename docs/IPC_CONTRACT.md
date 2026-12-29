@@ -52,6 +52,13 @@ Optional nested `appearance` section containing persisted UI appearance settings
 - TypeScript: `brainNodeSize?: number` on `AppSettings['appearance']` (Rust `AppearanceConfig.brain_node_size` serialized as `brainNodeSize`).
 - Backward-compatible: persisted settings omitting `brainNodeSize` remain valid and use the default `1.0`.
 
+### models.routes
+
+`models.routes` is the optional task-to-provider route map inside `RuntimeConfig` (wire key `models.routes`, object of `{ "<TASK>": "<providerProfileId>" }`) that routes tasks to saved provider profiles in `models.providers`.
+
+- `"VIDEO_VISION"`: optional task route key mapping to a saved provider profile ID in `models.providers` used for video keyframe AI vision analysis during document/video ingestion (`prepare_document_import` and `prepare_document_batch` `videoVisualAnalysis` modes `"vision"` and `"ocr_and_vision"`).
+- When `"VIDEO_VISION"` is omitted (or its routed profile is unavailable), video keyframe vision analysis falls back to a running/installed `prism-local` vision tier (`mmproj`) or any vision-capable configured provider.
+
 ## Events
 
 Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads are best-effort telemetry and are not a commit acknowledgement; command responses remain authoritative.
@@ -1646,10 +1653,11 @@ Applies to `get_podcast_tts_status`, `study_preview_voice`, and `study_generate_
   - `adaptive`: runs OCR only where needed (scanned pages, image-only content).
   - `on`: runs OCR on all supported pages/images.
   - In every mode, image files and image-only PDF pages always run OCR via the fast ONNX RapidOCR runtime because they have no text layer.
-- `videoVisualAnalysis`: `"off" | "ocr" | "ocr_and_vision"`, default `"ocr"`.
-  - `off`: no video frame analysis.
-  - `ocr`: extracts scene-change keyframes and runs batched on-frame OCR only.
-  - `ocr_and_vision`: extracts scene-change keyframes, runs batched on-frame OCR, and summarizes non-text visual frames using the configured cloud vision model or the local Qwen 3.5 4B vision model (`mmproj` installed). When no vision model is available, it degrades to `ocr` behavior and reports a warning in the preview.
+- `videoVisualAnalysis`: `"off" | "ocr" | "vision" | "ocr_and_vision"`, default `"ocr"`.
+  - `off`: no video frame extraction or visual analysis (audio/transcript only).
+  - `ocr`: extracts scene-change keyframes (plus a `30s` periodic fallback interval for gradual visual changes, deduplicated across the full duration via perceptual `dHash` and evenly capped to `<= 40` frames) and runs batched on-frame RapidOCR only.
+  - `vision`: extracts scene-change keyframes plus a `30s` periodic fallback interval for gradual visual changes (`dHash` deduplicated across the full timeline, evenly capped to `<= 40` frames) and analyzes keyframes directly with the configured AI vision model (`models.routes.VIDEO_VISION`, managed `prism-local` Qwen 3.5 with `mmproj` auto-started on demand, or a vision-capable cloud/local provider) **without** running RapidOCR. Supplies video/chapter titles, surrounding `±20s` spoken transcript segments, and prior-frame visual continuity so the model explains the meaning, visual demonstrations, diagrams/charts/code/UI actions, and key on-screen text in context. When no vision model is available or all vision requests fail, it degrades gracefully to `ocr` behavior and records a warning in the staged preview.
+  - `ocr_and_vision`: extracts scene-change keyframes plus a `30s` periodic fallback interval for gradual visual changes (`dHash` deduplicated across the full timeline, evenly capped to `<= 40` frames), runs batched on-frame RapidOCR, and runs context-aware AI vision across the deduplicated visual blocks (passing detected OCR text as grounding context rather than skipping frames with `>= 12` OCR words). Degrades to `ocr` with a warning when no vision model is available.
 - `webCrawlScope`: optional `"single" | "sublinks"`, default `"single"`. When `"sublinks"` is set on a webpage URL, the extractor crawls same-host meaningful sub-links filtered with chunked `embeddinggemma-300m` semantic scoring (or TF-IDF fallback if unavailable) and stages the seed page plus accepted sub-pages.
 - `maxSublinks`: optional `number`, default `15`, server-clamped `1..=30`; maximum number of accepted sub-links when `webCrawlScope` is `"sublinks"`.
 - Response:
@@ -1702,7 +1710,7 @@ Applies to `get_podcast_tts_status`, `study_preview_voice`, and `study_generate_
 - `method`: extractor method applied to every source.
 - `folder`: vault-relative destination folder for all imports; must already exist.
 - `ocrMode`: `"off" | "adaptive" | "on"`, default `"adaptive"`; same semantics as `prepare_document_import` (image files and image-only PDF pages always run OCR via fast ONNX RapidOCR). Legacy `ocr: "A" | "O" | "N"` is accepted when `ocrMode` is absent and maps to `"adaptive"`, `"on"`, and `"off"` respectively; new callers send `ocrMode`.
-- `videoVisualAnalysis`: `"off" | "ocr" | "ocr_and_vision"`, default `"ocr"`; same semantics as `prepare_document_import` (scene-change keyframes, batched on-frame OCR, optional cloud/local Qwen 3.5 4B vision summary).
+- `videoVisualAnalysis`: `"off" | "ocr" | "vision" | "ocr_and_vision"`, default `"ocr"`; same semantics as the upgraded `prepare_document_import` (scene-change + `30s` periodic fallback keyframes, `dHash` deduplication and `<= 40`-frame cap, batched on-frame RapidOCR, and optional context-aware AI vision via `models.routes.VIDEO_VISION` or a fallback vision model).
 - `webCrawlScope`: optional `"single" | "sublinks"`, default `"single"`; same semantics as `prepare_document_import` (applies to webpage URLs).
 - `maxSublinks`: optional `number`, default `15`, server-clamped `1..=30`; same semantics as `prepare_document_import`.
 - Response:

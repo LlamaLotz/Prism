@@ -192,6 +192,7 @@ fn ensure_models() -> Result<PathBuf> {
     Ok(dir)
 }
 
+#[cfg(not(target_os = "linux"))]
 fn runtime_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("PRISM_ONNXRUNTIME_DLL").or_else(|| std::env::var_os("ORT_DYLIB_PATH")) {
         let path = PathBuf::from(path);
@@ -238,39 +239,54 @@ static RUNTIME_INIT: OnceLock<std::result::Result<(), String>> = OnceLock::new()
 fn ensure_runtime() -> std::result::Result<(), String> {
     RUNTIME_INIT.get_or_init(|| {
         let init = || -> std::result::Result<(), String> {
-            let path = runtime_path()
-                .ok_or_else(|| "ONNX Runtime library was not found for OCR".to_string())?;
-            #[cfg(target_os = "windows")]
+            #[cfg(target_os = "linux")]
             {
-                use std::os::windows::ffi::OsStrExt;
-                use std::sync::atomic::AtomicIsize;
-                use windows_sys::Win32::System::LibraryLoader::{
-                    LoadLibraryExW, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
-                };
-                static PRELOAD: AtomicIsize = AtomicIsize::new(0);
-                if PRELOAD.load(Ordering::SeqCst) == 0 {
-                    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-                    let handle = unsafe {
-                        LoadLibraryExW(
-                            wide.as_ptr(),
-                            std::ptr::null_mut(),
-                            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
-                        )
-                    };
-                    if handle.is_null() {
-                        return Err(format!(
-                            "Could not load ONNX Runtime {}: {}",
-                            path.display(),
-                            std::io::Error::last_os_error()
-                        ));
-                    }
-                    PRELOAD.store(handle as isize, Ordering::SeqCst);
-                }
+                // Linux links the CPU runtime statically via ort-sys; there is
+                // no dynamic library to load.
+                ort::init()
+                    .with_name("prism-ingest-ocr")
+                    .commit()
+                    .map_err(|e| e.to_string())
             }
-            ort::init_from(path.to_string_lossy())
-                .with_name("prism-ingest-ocr")
-                .commit()
-                .map_err(|e| e.to_string())
+            #[cfg(not(target_os = "linux"))]
+            {
+                let path = runtime_path()
+                    .ok_or_else(|| "ONNX Runtime library was not found for OCR".to_string())?;
+                #[cfg(target_os = "windows")]
+                {
+                    use std::os::windows::ffi::OsStrExt;
+                    use std::sync::atomic::AtomicIsize;
+                    use windows_sys::Win32::System::LibraryLoader::{
+                        LoadLibraryExW, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+                        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+                    };
+                    static PRELOAD: AtomicIsize = AtomicIsize::new(0);
+                    if PRELOAD.load(Ordering::SeqCst) == 0 {
+                        let wide: Vec<u16> =
+                            path.as_os_str().encode_wide().chain(Some(0)).collect();
+                        let handle = unsafe {
+                            LoadLibraryExW(
+                                wide.as_ptr(),
+                                std::ptr::null_mut(),
+                                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
+                                    | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+                            )
+                        };
+                        if handle.is_null() {
+                            return Err(format!(
+                                "Could not load ONNX Runtime {}: {}",
+                                path.display(),
+                                std::io::Error::last_os_error()
+                            ));
+                        }
+                        PRELOAD.store(handle as isize, Ordering::SeqCst);
+                    }
+                }
+                ort::init_from(path.to_string_lossy())
+                    .with_name("prism-ingest-ocr")
+                    .commit()
+                    .map_err(|e| e.to_string())
+            }
         };
         std::panic::catch_unwind(init).unwrap_or_else(|_| Err("ONNX Runtime panicked while loading".into()))
     })

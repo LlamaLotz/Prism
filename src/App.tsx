@@ -53,7 +53,6 @@ import type {
 import {
   MAX_VAULT_FOLDER_DEPTH,
   MASSIVE_VAULT_THRESHOLD,
-  STARTUP_H1_SYNC_LIMIT,
   baseNameOf,
   isIgnoredVaultPath,
   normalizeVaultRelativePath,
@@ -197,7 +196,11 @@ function upsertConfiguredProvider(
 
 /** True when the configured route or a saved provider looks vision-capable. */
 function hasConfiguredVisionModel(settings: AppSettings): boolean {
-  const vision = /(gemini|gpt-4o|gpt-4\.1|gpt-5|claude|vision|pixtral|llava|qwen.*vl|qwen.*vision|omni|o[34](?:-|$))/i;
+  const visionRoute = settings.models?.routes?.VIDEO_VISION?.trim();
+  if (visionRoute && settings.models?.providers?.some((provider) => provider.id === visionRoute)) {
+    return true;
+  }
+  const vision = /(gemini|gemma-?4|gpt-4o|gpt-4\.1|gpt-5|claude|vision|pixtral|llava|qwen.*vl|qwen3\.5|qwen.*vision|deepseek[-_]?vl|kimi[-_]?vl|glm[-_]?4(?:\.\d+)?v|omni|o[34](?:-|$)|-vl\b)/i;
   const candidates = [
     settings.omniRoute?.model ?? '',
     ...(settings.models?.providers ?? []).flatMap((provider) =>
@@ -250,6 +253,32 @@ const normalizeSourceKey = (key: string): string => {
   const trimmed = String(key ?? '').trim();
   return /^(note|web|doc):/.test(trimmed) ? trimmed : `note:${trimmed}`;
 };
+
+interface VaultIndexProgressPayload {
+  vaultPath: string;
+  phase: string;
+  processed: number;
+  total: number;
+  folders?: string[] | null;
+}
+
+interface VaultIndexBatchPayload {
+  vaultPath: string;
+  files: NoteFile[];
+  processed: number;
+  total: number;
+}
+
+interface VaultIndexingState {
+  active: boolean;
+  phase: string;
+  processed: number;
+  total: number;
+  error: string | null;
+}
+
+/** Large vaults skip the sequential read+rewrite startup H1 pass. */
+const H1_SYNC_MAX_NOTES = 2000;
 
 // Deep-merges persisted settings over the defaults so a config file written by
 // an older version (missing newly-added fields) never leaves the app with
@@ -359,6 +388,15 @@ export default function App() {
   foldersRef.current = folders;
   const vaultPathRef = useRef(settings.vaultPath);
   vaultPathRef.current = settings.vaultPath;
+  const [vaultIndexing, setVaultIndexing] = useState<VaultIndexingState>({
+    active: false,
+    phase: 'idle',
+    processed: 0,
+    total: 0,
+    error: null,
+  });
+  const streamNotesRef = useRef<Map<string, NoteFile> | null>(null);
+  const streamFlushTimerRef = useRef<number | null>(null);
   const [activeNote, setActiveNote] = useState<NoteFile | null>(null);
   const activeNoteRef = useRef<NoteFile | null>(null);
   activeNoteRef.current = activeNote;
@@ -2561,12 +2599,93 @@ export default function App() {
     }
   }, []);
 
-  // 2. Fetch files from designated Notes Directory when vaultPath or settings change
+  // 2. Streaming index progress/batches so a large vault shows notes and a
+  // real progress state while indexing instead of the empty-vault message.
+  useEffect(() => {
+    if (!settings.vaultPath) return;
+    let disposed = false;
+    let offProgress: (() => void) | undefined;
+    let offBatch: (() => void) | undefined;
+    const currentVault = settings.vaultPath;
+    const matchesVault = (value: string | null | undefined) =>
+      !!value && (value === currentVault || vaultPathsEqual(value, currentVault));
+    const scheduleFlush = () => {
+      if (streamFlushTimerRef.current !== null) return;
+      streamFlushTimerRef.current = window.setTimeout(() => {
+        streamFlushTimerRef.current = null;
+        if (disposed) return;
+        const map = streamNotesRef.current;
+        if (!map) return;
+        const merged = Array.from(map.values());
+        notesRef.current = merged;
+        setNotes(merged);
+      }, 250);
+    };
+    listen<VaultIndexProgressPayload>('vault-index-progress', ({ payload }) => {
+      if (disposed || !payload || !matchesVault(payload.vaultPath)) return;
+      if (Array.isArray(payload.folders)) setFolders(payload.folders);
+      if (payload.phase === 'complete') {
+        setVaultIndexing(previous => ({
+          ...previous,
+          active: false,
+          phase: 'complete',
+          processed: Number(payload.processed) || 0,
+          total: Number(payload.total) || 0,
+          error: null,
+        }));
+        return;
+      }
+      setVaultIndexing({
+        active: true,
+        phase: payload.phase || 'indexing',
+        processed: Number(payload.processed) || 0,
+        total: Number(payload.total) || 0,
+        error: null,
+      });
+    }).then(off => {
+      if (disposed) off();
+      else offProgress = off;
+    }).catch(() => {});
+    listen<VaultIndexBatchPayload>('vault-index-batch', ({ payload }) => {
+      if (disposed || !payload || !matchesVault(payload.vaultPath) || !Array.isArray(payload.files)) return;
+      let map = streamNotesRef.current;
+      if (!map) {
+        map = new Map(notesRef.current.map(note => [note.path, note]));
+        streamNotesRef.current = map;
+      }
+      for (const incoming of payload.files) {
+        const previous = map.get(incoming.path);
+        map.set(
+          incoming.path,
+          previous && typeof previous.content === 'string' && previous.updatedAt === incoming.updatedAt
+            ? { ...incoming, content: previous.content }
+            : incoming,
+        );
+      }
+      scheduleFlush();
+    }).then(off => {
+      if (disposed) off();
+      else offBatch = off;
+    }).catch(() => {});
+    return () => {
+      disposed = true;
+      offProgress?.();
+      offBatch?.();
+      if (streamFlushTimerRef.current !== null) {
+        window.clearTimeout(streamFlushTimerRef.current);
+        streamFlushTimerRef.current = null;
+      }
+      streamNotesRef.current = null;
+    };
+  }, [settings.vaultPath]);
+
+  // 3. Fetch files from designated Notes Directory when vaultPath or settings change
   const fetchNotes = async (customPath?: string) => {
     const path = customPath !== undefined ? customPath : settings.vaultPath;
     if (!path) {
       setNotes([]);
       setFolders([]);
+      setVaultIndexing({ active: false, phase: 'idle', processed: 0, total: 0, error: null });
       if (watcherStartedRef.current !== null) {
         try {
           await linkerService.stopWatchingVault();
@@ -2578,6 +2697,12 @@ export default function App() {
       return;
     }
     
+    streamNotesRef.current = null;
+    if (streamFlushTimerRef.current !== null) {
+      window.clearTimeout(streamFlushTimerRef.current);
+      streamFlushTimerRef.current = null;
+    }
+    setVaultIndexing({ active: true, phase: 'scanning', processed: 0, total: 0, error: null });
     try {
       if (lastDeltaVaultRef.current !== path) {
         lastDeltaVaultRef.current = path;
@@ -2623,13 +2748,22 @@ export default function App() {
           .map((entry) => mergeSnapshotNote(entry))
           .sort((a, b) => a.title.localeCompare(b.title));
         appLogger.info(`Vault snapshot: ${massiveSnapshot.totalNotes} notes (${path})`);
-        commitNoteList(finalNotes);
       } else {
         massiveVaultRef.current = false;
         // Rust streams the vault through a bounded worker pool and returns
         // lightweight metadata (no contents) - no IPC flood, no full-vault
         // buffering. Note contents are lazy-loaded when opened.
-        const { files, folders: vaultFolders } = await tauriAPI.indexVault(path);
+        const { files, folders: vaultFolders, vaultPath: resolvedVaultPath } = await tauriAPI.indexVault(path);
+        if (resolvedVaultPath && resolvedVaultPath !== settings.vaultPath) {
+          // Canonicalize legacy/mapped/symlinked selections once so every later
+          // command and event uses the same vault identity as the index.
+          const migrated = { ...settings, vaultPath: resolvedVaultPath };
+          setSettings(migrated);
+          void tauriAPI.saveRuntimeConfig(migrated).catch((e) => {
+            console.error('Failed to persist canonical vault path:', e);
+            appLogger.error('Failed to persist canonical vault path', e);
+          });
+        }
         const cleanFolders = sanitizeVaultFolders(vaultFolders ?? []);
         foldersRef.current = cleanFolders;
         setFolders(cleanFolders);
@@ -2700,30 +2834,49 @@ export default function App() {
 
         // Startup sync: if a note's H1 doesn't match its filename (e.g. it was
         // renamed outside Prism), rewrite the H1 to match. Runs once per vault
-        // (gated by the System setting `syncH1OnStartup`). Skipped for >500
-        // notes so a 1M-note vault never runs a million sequential file reads.
+        // after notes are visible; large vaults skip this sequential
+        // full-vault read/write pass so initial rendering stays responsive.
         if (settings.system.syncH1OnStartup && h1SyncRanRef.current !== path) {
           h1SyncRanRef.current = path;
-          if (sorted.length <= STARTUP_H1_SYNC_LIMIT) {
-            for (const n of sorted) {
-              if (!n.title) continue;
-              const c = await tauriAPI.readFile(n.path).catch(() => '');
-              if (c && !noteTitleMatches(c, n.title)) {
-                const formatted = syncNoteTitle(c, n.title);
-                if (formatted !== c) {
-                  try {
-                    await tauriAPI.writeFile({ filePath: n.path, content: formatted });
-                  } catch (e) {
-                    console.error(`Failed to sync H1 for "${n.title}":`, e);
+          if (sorted.length <= H1_SYNC_MAX_NOTES) {
+            void (async () => {
+              await new Promise<void>(resolve => window.setTimeout(resolve, 0));
+              for (const n of sorted) {
+                if (!n.title) continue;
+                const c = await tauriAPI.readFile(n.path).catch(() => '');
+                if (c && !noteTitleMatches(c, n.title)) {
+                  const formatted = syncNoteTitle(c, n.title);
+                  if (formatted !== c) {
+                    try {
+                      await tauriAPI.writeFile({ filePath: n.path, content: formatted });
+                    } catch (e) {
+                      console.error(`Failed to sync H1 for "${n.title}":`, e);
+                    }
                   }
                 }
               }
-            }
+            })().catch(e => console.error('Startup H1 sync failed:', e));
+          } else {
+            appLogger.info(`Skipped startup H1 sync for large vault (${sorted.length} notes)`);
           }
         }
-
-        commitNoteList(finalNotes);
       }
+
+      // Final result is authoritative: drop any pending streamed batch timer so
+      // it cannot overwrite the sorted/reconciled list.
+      streamNotesRef.current = null;
+      if (streamFlushTimerRef.current !== null) {
+        window.clearTimeout(streamFlushTimerRef.current);
+        streamFlushTimerRef.current = null;
+      }
+      commitNoteList(finalNotes);
+      setVaultIndexing({
+        active: false,
+        phase: 'complete',
+        processed: finalNotes.length,
+        total: finalNotes.length,
+        error: null,
+      });
 
       // First-run semantic backfill runs during the static splash phase (not
       // after): the static logo renders cheaply under CPU load, and doing the
@@ -2795,6 +2948,18 @@ export default function App() {
       }
     } catch (err) {
       console.error('Error reading vault files:', err);
+      streamNotesRef.current = null;
+      if (streamFlushTimerRef.current !== null) {
+        window.clearTimeout(streamFlushTimerRef.current);
+        streamFlushTimerRef.current = null;
+      }
+      setVaultIndexing({
+        active: false,
+        phase: 'error',
+        processed: 0,
+        total: 0,
+        error: String(err instanceof Error ? err.message : err),
+      });
     } finally {
       // First vault index (success or failure) unblocks the splash screen.
       vaultReadyRef.current = true;
@@ -4286,6 +4451,7 @@ export default function App() {
             onMoveNoteToFolder={handleMoveNoteToFolder}
             onMoveFolderToFolder={handleMoveFolderToFolder}
             vaultPath={settings.vaultPath}
+            indexing={vaultIndexing}
             onSelectVault={handleSelectVault}
             onRefresh={() => fetchNotes()}
             onRunIngest={() => setIsIngestModalOpen(true)}

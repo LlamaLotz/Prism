@@ -20,6 +20,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
+use serde::Serialize;
+use tauri::Emitter;
 use walkdir::WalkDir;
 
 use crate::db;
@@ -185,6 +187,60 @@ pub struct IndexedFile {
 pub struct IndexedVault {
     pub files: Vec<IndexedFile>,
     pub folders: Vec<String>,
+    /// Canonical vault root after resolving mapped drives, symlinks and UNC
+    /// spellings. Frontends persist this so every later command uses the same
+    /// path identity as the index.
+    #[serde(default)]
+    pub vault_path: String,
+}
+
+/// Emitted while a vault index is running so the UI can show real progress
+/// instead of an empty "No notes found" state.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexProgressEvent {
+    pub vault_path: String,
+    /// `scanning`, `indexing`, `cleaning`, `linking`, or `complete`.
+    pub phase: String,
+    pub processed: usize,
+    pub total: usize,
+    /// Full folder list, included on the first indexing event so the tree can
+    /// render before the first note batch arrives.
+    pub folders: Option<Vec<String>>,
+}
+
+/// Emitted incrementally while notes are indexed. The frontend merges these
+/// metadata rows into the sidebar so large vaults become usable immediately.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexBatchEvent {
+    pub vault_path: String,
+    pub files: Vec<IndexedFile>,
+    pub processed: usize,
+    pub total: usize,
+}
+
+const STREAM_BATCH_NOTES: usize = 500;
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
+
+fn emit_index_progress(
+    app: &tauri::AppHandle,
+    vault_path: &str,
+    phase: &str,
+    processed: usize,
+    total: usize,
+    folders: Option<Vec<String>>,
+) {
+    let _ = app.emit(
+        "vault-index-progress",
+        IndexProgressEvent {
+            vault_path: vault_path.to_string(),
+            phase: phase.to_string(),
+            processed,
+            total,
+            folders,
+        },
+    );
 }
 
 /// Incremental index outcome used by vault-tree reconciliation.
@@ -609,15 +665,48 @@ pub fn index_vault_with_conn(
     scope: &crate::knowledge::Scope,
     job: Option<&crate::knowledge::jobs::JobContext>,
 ) -> Result<IndexOutcome, String> {
-    let root = std::fs::canonicalize(vault_path).unwrap_or_else(|_| vault_path.to_path_buf());
+    index_vault_with_conn_inner(vault_path, conn, scope, job, None)
+}
+
+fn index_vault_with_conn_inner(
+    vault_path: &Path,
+    conn: &rusqlite::Connection,
+    scope: &crate::knowledge::Scope,
+    job: Option<&crate::knowledge::jobs::JobContext>,
+    app: Option<&tauri::AppHandle>,
+) -> Result<IndexOutcome, String> {
+    let root = crate::path_util::resolve_vault_root(vault_path)
+        .unwrap_or_else(|_| scope.root.clone());
     let root_key = crate::vault_tree::vault_root_key(&scope.root);
 
+    // Repair rows written by older builds before the scan: a note saved through
+    // `canonicalize` on Windows could exist as `\\?\C:\...`, a mixed-separator
+    // variant, and the native path. Those are three SQLite rows (the unique
+    // constraint compares exact strings) and therefore three graph nodes.
+    // Rows written under an alias root (mapped drive / symlink) are rekeyed
+    // first so their ids, history and embeddings survive the transition.
+    crate::knowledge::reconcile_vault_aliases(conn, &scope.vault_id, &scope.root)?;
     crate::knowledge::reconcile_paths(conn, &scope.vault_id)?;
     let existing_stats = load_existing_stats(conn, &root_key)?;
     let old_paths: HashSet<String> = existing_stats.keys().cloned().collect();
     let old_folders = load_folder_set(conn, &root_key)?;
 
+    let vault_path_text = root.to_string_lossy().into_owned();
+    if let Some(app) = app {
+        emit_index_progress(app, &vault_path_text, "scanning", 0, 0, None);
+    }
     let scan = scan_tree(&root);
+    let total = scan.files.len();
+    if let Some(app) = app {
+        emit_index_progress(
+            app,
+            &vault_path_text,
+            "indexing",
+            0,
+            total,
+            Some(scan.folders.clone()),
+        );
+    }
     let mut existing: HashSet<String> = HashSet::with_capacity(scan.files.len());
     for file in &scan.files {
         existing.insert(file.path_str.clone());
@@ -649,6 +738,13 @@ pub fn index_vault_with_conn(
     let linker_read = linker.clone();
     let job_read = job.cloned();
     let job_write = job.cloned();
+    let app_events = app.cloned();
+    let vault_events = vault_path_text.clone();
+    let base_processed = total.saturating_sub(read_paths.len());
+    let mut processed_notes = 0usize;
+    let mut pending_files: Vec<IndexedFile> = Vec::new();
+    let mut last_progress = Instant::now();
+    let mut last_batch_emit = Instant::now();
     let _ = &job_read;
     run_reader_writer_pool(
         &read_paths,
@@ -677,6 +773,8 @@ pub fn index_vault_with_conn(
             if let Some(job) = job_write.as_ref() {
                 job.check()?;
             }
+            let batch_len = batch.len();
+            let before = changed_files.len();
             write_index_batch(
                 conn,
                 &scope_pool,
@@ -684,16 +782,76 @@ pub fn index_vault_with_conn(
                 linker_read.as_deref(),
                 &mut errors,
                 &mut changed_files,
-            )
+            )?;
+            processed_notes += batch_len;
+            let processed = (base_processed + processed_notes).min(total);
+            let now = Instant::now();
+            if let Some(app_events) = app_events.as_ref() {
+                pending_files.extend(changed_files[before..].iter().cloned());
+                if pending_files.len() >= STREAM_BATCH_NOTES
+                    || now.duration_since(last_batch_emit) >= PROGRESS_INTERVAL
+                {
+                    if !pending_files.is_empty() {
+                        let _ = app_events.emit(
+                            "vault-index-batch",
+                            IndexBatchEvent {
+                                vault_path: vault_events.clone(),
+                                files: std::mem::take(&mut pending_files),
+                                processed,
+                                total,
+                            },
+                        );
+                    }
+                    last_batch_emit = now;
+                }
+                if now.duration_since(last_progress) >= PROGRESS_INTERVAL {
+                    let fraction = if total == 0 {
+                        0.0
+                    } else {
+                        0.5 * (processed as f64 / total as f64)
+                    };
+                    if let Some(job) = job_write.as_ref() {
+                        let _ = job.progress(fraction);
+                    }
+                    emit_index_progress(
+                        app_events,
+                        &vault_events,
+                        "indexing",
+                        processed,
+                        total,
+                        None,
+                    );
+                    last_progress = now;
+                }
+            }
+            Ok(())
         },
     )?;
     if let Some(error) = errors.first() {
         return Err(error.clone());
     }
-
+    // Drop orphaned tag rows for notes that no longer exist.
+    let _ = conn.execute("DELETE FROM tags WHERE note_id NOT IN (SELECT id FROM notes)", []);
+    if let Some(app) = app {
+        if !pending_files.is_empty() {
+            let _ = app.emit(
+                "vault-index-batch",
+                IndexBatchEvent {
+                    vault_path: vault_events.clone(),
+                    files: pending_files,
+                    processed: total,
+                    total,
+                },
+            );
+        }
+        emit_index_progress(app, &vault_path_text, "indexing", total, total, None);
+    }
     if let Some(job) = job {
         job.check()?;
         job.progress(0.5)?;
+    }
+    if let Some(app) = app {
+        emit_index_progress(app, &vault_path_text, "cleaning", total, total, None);
     }
 
     // Phase 2: purge index rows for notes missing from disk.
@@ -756,6 +914,10 @@ pub fn index_vault_with_conn(
         job.check()?;
         job.progress(1.0)?;
     }
+    if let Some(app) = app {
+        emit_index_progress(app, &vault_path_text, "linking", total, total, None);
+        emit_index_progress(app, &vault_path_text, "complete", total, total, None);
+    }
 
     let mut results: Vec<IndexedFile> = scan.files.iter().map(TreeFile::indexed).collect();
     results.sort_by(|a, b| {
@@ -769,6 +931,7 @@ pub fn index_vault_with_conn(
         vault: Some(IndexedVault {
             files: results,
             folders: scan.folders.clone(),
+            vault_path: vault_path_text,
         }),
         added_or_changed: changed_files,
         removed_paths,
@@ -786,9 +949,10 @@ pub fn index_vault_incremental(
     app_handle: tauri::AppHandle,
     job: Option<&crate::knowledge::jobs::JobContext>,
 ) -> Result<IndexOutcome, String> {
-    let scope = crate::knowledge::activate(&app_handle, vault_path)?;
+    let resolved = crate::path_util::resolve_vault_root(vault_path)?;
+    let scope = crate::knowledge::activate(&app_handle, &resolved)?;
     let conn = db::init_db(&app_handle)?;
-    index_vault_with_conn(vault_path, &conn, &scope, job)
+    index_vault_with_conn_inner(&resolved, &conn, &scope, job, Some(&app_handle))
 }
 
 /// Public full-vault index returning note metadata + folder list.
@@ -797,10 +961,13 @@ pub fn index_vault(
     app_handle: tauri::AppHandle,
     job: Option<&crate::knowledge::jobs::JobContext>,
 ) -> Result<IndexedVault, String> {
-    let outcome = index_vault_incremental(vault_path, app_handle, job)?;
+    let resolved = crate::path_util::resolve_vault_root(vault_path)?;
+    let resolved_text = resolved.to_string_lossy().into_owned();
+    let outcome = index_vault_incremental(&resolved, app_handle, job)?;
     Ok(outcome.vault.unwrap_or(IndexedVault {
         files: Vec::new(),
         folders: Vec::new(),
+        vault_path: resolved_text,
     }))
 }
 
