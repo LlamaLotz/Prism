@@ -1,0 +1,1290 @@
+//! Vault tree snapshot, durable folder counts, and incremental `vault-tree-delta`
+//! event helpers for large vaults.
+
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use tauri::{AppHandle, Emitter, Manager};
+
+use crate::db;
+use crate::relocation::PathRouter;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultTreeFolderEntry {
+    pub relative_path: String,
+    pub parent_relative_path: String,
+    pub name: String,
+    pub direct_folder_count: usize,
+    pub direct_note_count: usize,
+    pub direct_item_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultTreeNoteEntry {
+    pub path: String,
+    pub relative_path: String,
+    pub title: String,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultTreeSnapshot {
+    pub total_notes: usize,
+    pub total_folders: usize,
+    pub indexed_from_cache: bool,
+    pub reconciling: bool,
+    pub graph_version: u64,
+    pub folders: Vec<VaultTreeFolderEntry>,
+    pub notes: Vec<VaultTreeNoteEntry>,
+    pub next_offset: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultTreeDeltaNote {
+    pub path: String,
+    pub relative_path: String,
+    pub title: String,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultTreeDeltaMove {
+    pub kind: String,
+    pub old_relative_path: String,
+    pub new_relative_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultTreeDelta {
+    pub vault_path: String,
+    pub revision: u64,
+    pub graph_version: u64,
+    pub kind: String,
+    pub added_notes: Vec<VaultTreeDeltaNote>,
+    pub removed_paths: Vec<String>,
+    pub moved_entries: Vec<VaultTreeDeltaMove>,
+    pub added_folders: Vec<String>,
+    pub removed_folders: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct VaultTreeDeltaDraft {
+    pub kind: String,
+    pub added_notes: Vec<VaultTreeDeltaNote>,
+    pub removed_paths: Vec<String>,
+    pub moved_entries: Vec<VaultTreeDeltaMove>,
+    pub added_folders: Vec<String>,
+    pub removed_folders: Vec<String>,
+}
+
+impl VaultTreeDeltaDraft {
+    pub fn new(kind: &str) -> Self {
+        Self {
+            kind: kind.to_string(),
+            ..Default::default()
+        }
+    }
+}
+
+/// Canonical vault root identity used by `vault_folders` and relocation rows.
+pub fn vault_root_key(root: &Path) -> String {
+    let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    crate::path_util::path_id(&canonical)
+}
+
+/// Canonical absolute path spelling for command/event payloads (no `\\?\`).
+pub fn normalized_abs(path: &Path) -> String {
+    crate::path_util::path_id(path)
+}
+
+fn root_separator(root_key: &str) -> char {
+    if root_key.contains('\\') {
+        '\\'
+    } else {
+        '/'
+    }
+}
+
+/// Prefix used to match absolute note paths under `root_key`.
+pub fn vault_path_prefix(root_key: &str) -> String {
+    let trimmed = root_key.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return root_key.to_string();
+    }
+    format!("{}{}", trimmed, root_separator(root_key))
+}
+
+/// Normalizes a vault-relative path to `/`-separated form with no leading or
+/// trailing slash. Returns `None` for paths escaping the vault or absolute.
+pub fn normalize_relative_path(input: &str) -> Option<String> {
+    let normalized = input.trim().replace('\\', "/");
+    if normalized.starts_with('/') || crate::path_util::is_windows_absolute(&normalized) {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for part in normalized.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." || part.contains(':') || part.contains('\0') {
+            return None;
+        }
+        parts.push(part);
+    }
+    Some(parts.join("/"))
+}
+
+pub fn relative_slashes(root: &Path, path: &Path) -> Option<String> {
+    let rel = crate::path_util::relative_to(root, path)?;
+    let text = rel.to_string_lossy().replace('\\', "/");
+    Some(text.trim_matches('/').to_string())
+}
+
+pub fn relative_slashes_from_key(root_key: &str, abs_path: &str) -> Option<String> {
+    let root = crate::path_util::strip_verbatim_str(root_key).replace('\\', "/");
+    let abs = crate::path_util::strip_verbatim_str(abs_path).replace('\\', "/");
+    let root_trim = root.trim_matches('/');
+    let abs_trim = abs.trim_matches('/');
+    if root_trim.is_empty() {
+        return Some(abs_trim.to_string());
+    }
+    if abs_trim == root_trim
+        || (cfg!(windows) && abs_trim.eq_ignore_ascii_case(root_trim))
+    {
+        return Some(String::new());
+    }
+    let prefix = format!("{root_trim}/");
+    let candidate = abs_trim.get(..prefix.len())?;
+    let matches = if cfg!(windows) {
+        candidate.eq_ignore_ascii_case(&prefix)
+    } else {
+        candidate == prefix
+    };
+    if matches && abs_trim.len() > prefix.len() {
+        Some(abs_trim[prefix.len()..].to_string())
+    } else {
+        None
+    }
+}
+
+pub fn parent_rel_of(rel_path: &str) -> String {
+    let trimmed = rel_path.trim_matches('/');
+    match trimmed.rsplit_once('/') {
+        Some((parent, _)) => parent.to_string(),
+        None => String::new(),
+    }
+}
+
+pub fn folder_name_of(rel_path: &str) -> String {
+    rel_path
+        .trim_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
+pub fn note_parent_rel(root: &Path, abs_note_path: &str) -> String {
+    relative_slashes(root, Path::new(abs_note_path))
+        .map(|rel| parent_rel_of(&rel))
+        .unwrap_or_default()
+}
+
+/// Whether `rel` is `prefix` or descends from it on a component boundary.
+pub fn rel_under(rel: &str, prefix: &str) -> bool {
+    let rel = rel.trim_matches('/');
+    let prefix = prefix.trim_matches('/');
+    prefix.is_empty() || rel == prefix || rel.starts_with(&format!("{prefix}/"))
+}
+
+/// Ensures every ancestor folder row for `folder_rel` exists, incrementing
+/// `direct_folder_count` on each parent for newly created rows. Returns the
+/// newly inserted folder relative paths in parent-first order.
+pub fn ensure_folder_chain(
+    conn: &Connection,
+    vault_root: &str,
+    folder_rel: &str,
+) -> Result<Vec<String>, String> {
+    let folder_rel = folder_rel.trim_matches('/').replace('\\', "/");
+    if folder_rel.is_empty() {
+        return Ok(Vec::new());
+    }
+    let parts: Vec<&str> = folder_rel.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut created = Vec::new();
+    for depth in 1..=parts.len() {
+        let rel = parts[..depth].join("/");
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM vault_folders WHERE vault_root=?1 AND rel_path=?2)",
+                params![vault_root, rel],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if exists {
+            continue;
+        }
+        let parent = parent_rel_of(&rel);
+        let name = folder_name_of(&rel);
+        conn.execute(
+            "INSERT INTO vault_folders(vault_root, rel_path, parent_rel, name, direct_folder_count, direct_note_count)
+             VALUES (?1, ?2, ?3, ?4, 0, 0)",
+            params![vault_root, rel, parent, name],
+        )
+        .map_err(|e| e.to_string())?;
+        if !parent.is_empty() {
+            conn.execute(
+                "UPDATE vault_folders SET direct_folder_count = direct_folder_count + 1
+                 WHERE vault_root=?1 AND rel_path=?2",
+                params![vault_root, parent],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        created.push(rel);
+    }
+    if !created.is_empty() {
+        db::note_graph_changed();
+    }
+    Ok(created)
+}
+
+/// Adjusts a folder's direct note count (clamped at zero).
+pub fn adjust_folder_note_count(
+    conn: &Connection,
+    vault_root: &str,
+    folder_rel: &str,
+    delta: i64,
+) -> Result<Vec<String>, String> {
+    let folder_rel = folder_rel.trim_matches('/').replace('\\', "/");
+    if folder_rel.is_empty() {
+        if delta > 0 {
+            db::note_graph_changed();
+        }
+        return Ok(Vec::new());
+    }
+    let mut created = Vec::new();
+    if delta > 0 {
+        created = ensure_folder_chain(conn, vault_root, &folder_rel)?;
+    }
+    conn.execute(
+        "UPDATE vault_folders
+         SET direct_note_count = MAX(0, direct_note_count + ?3)
+         WHERE vault_root=?1 AND rel_path=?2",
+        params![vault_root, folder_rel, delta],
+    )
+    .map_err(|e| e.to_string())?;
+    db::note_graph_changed();
+    Ok(created)
+}
+
+/// Rebuilds every `vault_folders` row for a vault from a fresh tree scan.
+pub fn rebuild_vault_folders(
+    conn: &Connection,
+    vault_root: &str,
+    folders: &[String],
+    note_parents: &[String],
+) -> Result<(), String> {
+    let mut all_folders: BTreeSet<String> = BTreeSet::new();
+    for folder in folders {
+        let norm = folder.replace('\\', "/");
+        let norm = norm.trim_matches('/');
+        if norm.is_empty() {
+            continue;
+        }
+        // Include implied ancestors so a folder always has its full chain.
+        let parts: Vec<&str> = norm.split('/').filter(|p| !p.is_empty()).collect();
+        for depth in 1..=parts.len() {
+            all_folders.insert(parts[..depth].join("/"));
+        }
+    }
+    for parent in note_parents {
+        let norm = parent.replace('\\', "/");
+        let norm = norm.trim_matches('/');
+        if norm.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = norm.split('/').filter(|p| !p.is_empty()).collect();
+        for depth in 1..=parts.len() {
+            all_folders.insert(parts[..depth].join("/"));
+        }
+    }
+
+    let mut folder_counts: HashMap<String, i64> = HashMap::new();
+    for folder in &all_folders {
+        let parent = parent_rel_of(folder);
+        if !parent.is_empty() {
+            *folder_counts.entry(parent).or_insert(0) += 1;
+        }
+    }
+    let mut note_counts: HashMap<String, i64> = HashMap::new();
+    for parent in note_parents {
+        let norm = parent.replace('\\', "/");
+        let norm = norm.trim_matches('/');
+        if !norm.is_empty() {
+            *note_counts.entry(norm.to_string()).or_insert(0) += 1;
+        }
+    }
+
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    tx.execute(
+        "DELETE FROM vault_folders WHERE vault_root=?1",
+        params![vault_root],
+    )
+    .map_err(|e| e.to_string())?;
+    {
+        let mut stmt = tx
+            .prepare(
+                "INSERT INTO vault_folders(vault_root, rel_path, parent_rel, name, direct_folder_count, direct_note_count)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )
+            .map_err(|e| e.to_string())?;
+        for folder in &all_folders {
+            let parent = parent_rel_of(folder);
+            let name = folder_name_of(folder);
+            stmt.execute(params![
+                vault_root,
+                folder,
+                parent,
+                name,
+                folder_counts.get(folder).copied().unwrap_or(0),
+                note_counts.get(folder).copied().unwrap_or(0),
+            ])
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    db::note_graph_changed();
+    Ok(())
+}
+
+/// Moves a folder row subtree old -> new, preserving direct counts and updating
+/// parent folder child counts. Returns the moved folder relative paths.
+pub fn move_folder_rows(
+    conn: &Connection,
+    vault_root: &str,
+    old_rel: &str,
+    new_rel: &str,
+) -> Result<Vec<String>, String> {
+    let old_rel = old_rel.trim_matches('/').replace('\\', "/");
+    let new_rel = new_rel.trim_matches('/').replace('\\', "/");
+    if old_rel.is_empty() || new_rel.is_empty() || old_rel == new_rel {
+        return Ok(Vec::new());
+    }
+    let prefix_pattern = format!("{}/", old_rel);
+    let rows: Vec<(String, String, String, i64, i64)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT rel_path, parent_rel, name, direct_folder_count, direct_note_count
+                 FROM vault_folders
+                 WHERE vault_root=?1 AND (rel_path=?2 OR substr(rel_path,1,?3)=?4)
+                 ORDER BY rel_path",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(
+                params![vault_root, old_rel, prefix_pattern.chars().count() as i64, prefix_pattern],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let old_parent = parent_rel_of(&old_rel);
+    let new_parent = parent_rel_of(&new_rel);
+    ensure_folder_chain(conn, vault_root, &new_parent)?;
+    {
+        let mut del = conn
+            .prepare("DELETE FROM vault_folders WHERE vault_root=?1 AND rel_path=?2")
+            .map_err(|e| e.to_string())?;
+        for (rel, _, _, _, _) in &rows {
+            del.execute(params![vault_root, rel])
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    let mut moved = Vec::new();
+    {
+        let mut insert = conn
+            .prepare(
+                "INSERT INTO vault_folders(vault_root, rel_path, parent_rel, name, direct_folder_count, direct_note_count)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )
+            .map_err(|e| e.to_string())?;
+        for (rel, _parent, _name, dfc, dnc) in rows {
+            let suffix = rel.strip_prefix(&old_rel).unwrap_or("");
+            let target = format!("{new_rel}{suffix}");
+            let target_parent = parent_rel_of(&target);
+            let target_name = folder_name_of(&target);
+            insert
+                .execute(params![vault_root, target, target_parent, target_name, dfc, dnc])
+                .map_err(|e| e.to_string())?;
+            moved.push(target);
+        }
+    }
+    if !old_parent.is_empty() {
+        conn.execute(
+            "UPDATE vault_folders SET direct_folder_count=MAX(0,direct_folder_count-1)
+             WHERE vault_root=?1 AND rel_path=?2",
+            params![vault_root, old_parent],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    if !new_parent.is_empty() {
+        conn.execute(
+            "UPDATE vault_folders SET direct_folder_count=direct_folder_count+1
+             WHERE vault_root=?1 AND rel_path=?2",
+            params![vault_root, new_parent],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    moved.sort();
+    db::note_graph_changed();
+    Ok(moved)
+}
+
+/// Removes a folder subtree from `vault_folders` and decrements its parent's
+/// direct folder count. Returns removed relative folder paths.
+pub fn remove_folder_rows(
+    conn: &Connection,
+    vault_root: &str,
+    folder_rel: &str,
+) -> Result<Vec<String>, String> {
+    let folder_rel = folder_rel.trim_matches('/').replace('\\', "/");
+    if folder_rel.is_empty() {
+        return Ok(Vec::new());
+    }
+    let prefix_pattern = format!("{}/", folder_rel);
+    let removed: Vec<String> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT rel_path FROM vault_folders
+                 WHERE vault_root=?1 AND (rel_path=?2 OR substr(rel_path,1,?3)=?4)",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(
+                params![vault_root, folder_rel, prefix_pattern.chars().count() as i64, prefix_pattern],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    if removed.is_empty() {
+        return Ok(Vec::new());
+    }
+    conn.execute(
+        "DELETE FROM vault_folders
+         WHERE vault_root=?1 AND (rel_path=?2 OR substr(rel_path,1,?3)=?4)",
+        params![vault_root, folder_rel, prefix_pattern.chars().count() as i64, prefix_pattern],
+    )
+    .map_err(|e| e.to_string())?;
+    let parent = parent_rel_of(&folder_rel);
+    if !parent.is_empty() {
+        conn.execute(
+            "UPDATE vault_folders SET direct_folder_count=MAX(0,direct_folder_count-1)
+             WHERE vault_root=?1 AND rel_path=?2",
+            params![vault_root, parent],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    db::note_graph_changed();
+    Ok(removed)
+}
+
+/// Rewrites `notes.parent_rel` for rows under `old_abs_prefix` to their new
+/// parent folder after a folder move. Used by synchronous folder renames.
+pub fn rewrite_notes_parent_rel(
+    conn: &Connection,
+    vault_root_key: &str,
+    old_abs_prefix: &str,
+    new_abs_prefix: &str,
+) -> Result<usize, String> {
+    let old_prefix = format!("{}", old_abs_prefix.trim_end_matches(['/', '\\']));
+    let new_prefix = format!("{}", new_abs_prefix.trim_end_matches(['/', '\\']));
+    let sep_char = if old_prefix.contains('\\') { '\\' } else { '/' };
+    let old_child = format!("{old_prefix}{sep_char}");
+    let rows: Vec<(String, String)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, COALESCE(parent_rel,'') FROM notes
+                 WHERE id=?1 OR substr(id,1,?2)=?3",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(
+                params![old_prefix, old_child.chars().count() as i64, old_child],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    let mut updated = 0usize;
+    {
+        let mut stmt = conn
+            .prepare("UPDATE notes SET parent_rel=?2 WHERE id=?1")
+            .map_err(|e| e.to_string())?;
+        for (id, parent) in rows {
+            // Compute the new absolute path of the note and derive its parent.
+            let suffix = id
+                .strip_prefix(&old_prefix)
+                .or_else(|| {
+                    let child = format!("{old_prefix}{sep_char}");
+                    id.strip_prefix(&child)
+                })
+                .unwrap_or(&id);
+            let suffix = suffix.trim_start_matches(['/', '\\']);
+            let new_abs = if suffix.is_empty() {
+                new_prefix.clone()
+            } else {
+                format!("{new_prefix}{sep_char}{suffix}")
+            };
+            let new_parent = relative_slashes_from_key(vault_root_key, &new_abs)
+                .map(|rel| parent_rel_of(&rel))
+                .unwrap_or_default();
+            if parent != new_parent {
+                stmt.execute(params![id, new_parent])
+                    .map_err(|e| e.to_string())?;
+                updated += 1;
+            }
+        }
+    }
+    if updated > 0 {
+        db::note_graph_changed();
+    }
+    Ok(updated)
+}
+
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut ai = a.chars().peekable();
+    let mut bi = b.chars().peekable();
+    loop {
+        match (ai.peek().copied(), bi.peek().copied()) {
+            (None, None) => return a.cmp(b),
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(ac), Some(bc)) => {
+                if ac.is_ascii_digit() && bc.is_ascii_digit() {
+                    let mut an = String::new();
+                    while let Some(c) = ai.peek().copied() {
+                        if c.is_ascii_digit() {
+                            an.push(c);
+                            ai.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    let mut bn = String::new();
+                    while let Some(c) = bi.peek().copied() {
+                        if c.is_ascii_digit() {
+                            bn.push(c);
+                            bi.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    let av = an.trim_start_matches('0');
+                    let bv = bn.trim_start_matches('0');
+                    let ord = av
+                        .len()
+                        .cmp(&bv.len())
+                        .then_with(|| av.cmp(bv))
+                        .then_with(|| an.len().cmp(&bn.len()));
+                    if ord != std::cmp::Ordering::Equal {
+                        return ord;
+                    }
+                } else {
+                    let alc = ac.to_ascii_lowercase();
+                    let blc = bc.to_ascii_lowercase();
+                    if alc != blc {
+                        return alc.cmp(&blc);
+                    }
+                    if ac != bc {
+                        return ac.cmp(&bc);
+                    }
+                    ai.next();
+                    bi.next();
+                }
+            }
+        }
+    }
+}
+
+fn note_entry_from_row(
+    root: &Path,
+    root_key: &str,
+    router: &PathRouter,
+    id: &str,
+    title: &str,
+    parent_rel: &str,
+    mtime_ns: Option<i64>,
+    updated_at: Option<i64>,
+) -> Option<(VaultTreeNoteEntry, String)> {
+    let raw_rel = relative_slashes(root, Path::new(id))
+        .or_else(|| relative_slashes_from_key(root_key, id))
+        .unwrap_or_else(|| {
+            let file = Path::new(id)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| id.to_string());
+            if parent_rel.is_empty() {
+                file
+            } else {
+                format!("{parent_rel}/{file}")
+            }
+        });
+    let logical_rel = router.remap_logical_rel(&raw_rel);
+    let logical_parent = parent_rel_of(&logical_rel);
+    let abs_path = if logical_rel != raw_rel {
+        normalized_abs(&root.join(logical_rel.replace('/', std::path::MAIN_SEPARATOR_STR)))
+    } else {
+        id.to_string()
+    };
+    let updated = mtime_ns
+        .map(|ns| ns / 1_000_000_000)
+        .or(updated_at)
+        .unwrap_or(0);
+    Some((
+        VaultTreeNoteEntry {
+            path: abs_path,
+            relative_path: logical_rel,
+            title: title.to_string(),
+            updated_at: updated,
+        },
+        logical_parent,
+    ))
+}
+
+/// Builds a `VaultTreeSnapshot` from SQLite (no filesystem access).
+pub fn snapshot_from_db(
+    conn: &Connection,
+    root: &Path,
+    root_key: &str,
+    router: &PathRouter,
+    parent_relative_path: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<VaultTreeSnapshot, String> {
+    let limit = limit.clamp(1, 5000);
+    let offset = offset;
+    let prefix = vault_path_prefix(root_key);
+    let prefix_len = prefix.chars().count() as i64;
+
+    let total_notes: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM notes WHERE substr(id,1,?1)=?2",
+            params![prefix_len, prefix],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let total_folders: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM vault_folders WHERE vault_root=?1",
+            params![root_key],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+
+    let mut folders = Vec::new();
+    if parent_relative_path.is_empty() && offset == 0 {
+        let mut stmt = conn
+            .prepare(
+                "SELECT rel_path, parent_rel, name, direct_folder_count, direct_note_count
+                 FROM vault_folders WHERE vault_root=?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![root_key], |r| {
+                let dfc: i64 = r.get(3)?;
+                let dnc: i64 = r.get(4)?;
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    dfc.max(0) as usize,
+                    dnc.max(0) as usize,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (raw_rel, _raw_parent, raw_name, dfc, dnc) = row.map_err(|e| e.to_string())?;
+            let logical_rel = router.remap_logical_rel(&raw_rel);
+            let logical_parent = if logical_rel == raw_rel {
+                _raw_parent
+            } else {
+                parent_rel_of(&logical_rel)
+            };
+            let logical_name = if logical_rel == raw_rel {
+                raw_name
+            } else {
+                folder_name_of(&logical_rel)
+            };
+            folders.push(VaultTreeFolderEntry {
+                relative_path: logical_rel,
+                parent_relative_path: logical_parent,
+                name: logical_name,
+                direct_folder_count: dfc,
+                direct_note_count: dnc,
+                direct_item_count: dfc + dnc,
+            });
+        }
+        folders.sort_by(|a, b| natural_cmp(&a.relative_path, &b.relative_path));
+    }
+
+    // Parents to query: the requested logical parent plus any legacy parent
+    // that active relocation rules remap onto it.
+    let mut parents: Vec<String> = vec![parent_relative_path.to_string()];
+    for rule in router.active_relocations() {
+        if !rel_under(parent_relative_path, &rule.new_rel) {
+            continue;
+        }
+        let suffix = parent_relative_path
+            .trim_matches('/')
+            .strip_prefix(rule.new_rel.trim_matches('/'))
+            .unwrap_or("")
+            .trim_start_matches('/');
+        let old_parent = if suffix.is_empty() {
+            rule.old_rel.clone()
+        } else {
+            format!("{}/{}", rule.old_rel.trim_matches('/'), suffix)
+        };
+        if !parents.contains(&old_parent) {
+            parents.push(old_parent);
+        }
+    }
+
+    let mut notes: Vec<VaultTreeNoteEntry> = Vec::new();
+    let mut has_more = false;
+    if parents.len() == 1 {
+        let parent = &parents[0];
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, title, COALESCE(parent_rel,''), mtime_ns, updated_at
+                 FROM notes
+                 WHERE COALESCE(parent_rel,'')=?1 AND substr(id,1,?2)=?3
+                 ORDER BY title COLLATE NOCASE, id COLLATE NOCASE
+                 LIMIT ?4 OFFSET ?5",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(
+                params![parent, prefix_len, prefix, (limit + 1) as i64, offset as i64],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<i64>>(3)?,
+                        r.get::<_, Option<i64>>(4)?,
+                    ))
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        let mut collected = Vec::new();
+        for row in rows {
+            let (id, title, parent_rel, mtime_ns, updated_at) = row.map_err(|e| e.to_string())?;
+            if let Some((entry, logical_parent)) = note_entry_from_row(
+                root, root_key, router, &id, &title, &parent_rel, mtime_ns, updated_at,
+            ) {
+                if logical_parent == parent_relative_path {
+                    collected.push(entry);
+                }
+            }
+        }
+        if collected.len() > limit {
+            has_more = true;
+            collected.truncate(limit);
+        }
+        notes = collected;
+    } else {
+        let mut seen_ids = HashSet::new();
+        let mut all = Vec::new();
+        for parent in &parents {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, title, COALESCE(parent_rel,''), mtime_ns, updated_at
+                     FROM notes
+                     WHERE COALESCE(parent_rel,'')=?1 AND substr(id,1,?2)=?3
+                     ORDER BY title COLLATE NOCASE, id COLLATE NOCASE",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![parent, prefix_len, prefix], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<i64>>(3)?,
+                        r.get::<_, Option<i64>>(4)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let (id, title, parent_rel, mtime_ns, updated_at) =
+                    row.map_err(|e| e.to_string())?;
+                if !seen_ids.insert(id.clone()) {
+                    continue;
+                }
+                if let Some((entry, logical_parent)) = note_entry_from_row(
+                    root, root_key, router, &id, &title, &parent_rel, mtime_ns, updated_at,
+                ) {
+                    if logical_parent == parent_relative_path {
+                        all.push(entry);
+                    }
+                }
+            }
+        }
+        all.sort_by(|a, b| {
+            a.title
+                .to_lowercase()
+                .cmp(&b.title.to_lowercase())
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        if all.len() > offset + limit {
+            has_more = true;
+        }
+        if offset < all.len() {
+            let end = (offset + limit).min(all.len());
+            notes = all[offset..end].to_vec();
+        }
+    }
+
+    let next_offset = if has_more {
+        Some(offset + limit)
+    } else {
+        None
+    };
+
+    Ok(VaultTreeSnapshot {
+        total_notes: total_notes.max(0) as usize,
+        total_folders: total_folders.max(0) as usize,
+        indexed_from_cache: true,
+        reconciling: false,
+        graph_version: db::current_graph_version(Some(conn)),
+        folders,
+        notes,
+        next_offset,
+    })
+}
+
+/// Returns `(mtime_ns, size_bytes)` for a file when readable.
+pub fn stat_for_path(path: &Path) -> (Option<i64>, Option<i64>) {
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            let mtime_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos().min(i64::MAX as u128) as i64);
+            let size = Some(meta.len().min(i64::MAX as u64) as i64);
+            (mtime_ns, size)
+        }
+        Err(_) => (None, None),
+    }
+}
+
+static DELTA_REVISIONS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+static DELTA_FALLBACK: AtomicU64 = AtomicU64::new(0);
+
+fn next_delta_revision(conn: Option<&Connection>, vault_key: &str) -> u64 {
+    let map = DELTA_REVISIONS.get_or_init(|| Mutex::new(HashMap::new()));
+    let db_rev = conn
+        .and_then(|c| {
+            c.query_row(
+                "SELECT revision FROM knowledge_vaults WHERE root=?1",
+                params![vault_key],
+                |r| r.get::<_, i64>(0),
+            )
+            .ok()
+        })
+        .unwrap_or(0)
+        .max(0) as u64;
+    let fallback = DELTA_FALLBACK.fetch_add(1, Ordering::SeqCst);
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    let last = guard.get(vault_key).copied().unwrap_or(0);
+    let next = last.max(db_rev).saturating_add(1).max(fallback);
+    guard.insert(vault_key.to_string(), next);
+    next
+}
+
+/// Emits `vault-tree-delta` with a monotonically increasing vault tree revision.
+pub fn emit_delta(
+    app: &AppHandle,
+    conn: Option<&Connection>,
+    vault_root: &Path,
+    vault_key: &str,
+    draft: VaultTreeDeltaDraft,
+) -> Result<(), String> {
+    let revision = next_delta_revision(conn, vault_key);
+    let payload = VaultTreeDelta {
+        vault_path: normalized_abs(vault_root),
+        revision,
+        graph_version: db::current_graph_version(conn),
+        kind: draft.kind,
+        added_notes: draft.added_notes,
+        removed_paths: draft.removed_paths,
+        moved_entries: draft.moved_entries,
+        added_folders: draft.added_folders,
+        removed_folders: draft.removed_folders,
+    };
+    app.emit("vault-tree-delta", payload)
+        .map_err(|e| e.to_string())
+}
+
+/// Emits a best-effort delta without failing the command.
+pub fn emit_delta_best_effort(
+    app: &AppHandle,
+    conn: Option<&Connection>,
+    vault_root: &Path,
+    vault_key: &str,
+    draft: VaultTreeDeltaDraft,
+) {
+    let _ = emit_delta(app, conn, vault_root, vault_key, draft);
+}
+
+fn count_cached_rows(conn: &Connection, root_key: &str) -> Result<i64, String> {
+    let prefix = vault_path_prefix(root_key);
+    let prefix_len = prefix.chars().count() as i64;
+    let notes: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM notes WHERE substr(id,1,?1)=?2",
+            params![prefix_len, prefix],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let folders: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM vault_folders WHERE vault_root=?1",
+            params![root_key],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(notes + folders)
+}
+
+fn lookup_scope_and_router(
+    app: &AppHandle,
+) -> Result<(crate::knowledge::Scope, std::sync::Arc<PathRouter>), String> {
+    let scope = crate::knowledge::current(app)
+        .map_err(|_| "VAULT_CHANGED: Open a vault before loading its tree snapshot.".to_string())?;
+    let router = app
+        .state::<crate::knowledge::KnowledgeRuntime>()
+        .path_router
+        .clone();
+    Ok((scope, router))
+}
+
+fn spawn_background_index(app: AppHandle, root: PathBuf, key: String) {
+    let router = app
+        .state::<crate::knowledge::KnowledgeRuntime>()
+        .path_router
+        .clone();
+    if !router.claim_reconcile(&key) {
+        return;
+    }
+    let router_release = router.clone();
+    std::thread::spawn(move || {
+        let result = crate::engine::indexer::index_vault_incremental(&root, app.clone(), None);
+        if let Ok(outcome) = &result {
+            let conn = db::init_db(&app).ok();
+            emit_reconcile_diff(&app, conn.as_ref(), &root, &key, outcome);
+        }
+        router_release.release_reconcile(&key);
+    });
+}
+
+pub(crate) fn emit_reconcile_diff(
+    app: &AppHandle,
+    conn: Option<&Connection>,
+    root: &Path,
+    key: &str,
+    outcome: &crate::engine::indexer::IndexOutcome,
+) {
+    if outcome.added_or_changed.is_empty()
+        && outcome.removed_paths.is_empty()
+        && outcome.added_folders.is_empty()
+        && outcome.removed_folders.is_empty()
+    {
+        return;
+    }
+    const DELTA_NOTE_CHUNK: usize = 5_000;
+    let notes: Vec<VaultTreeDeltaNote> = outcome
+        .added_or_changed
+        .iter()
+        .map(|f| VaultTreeDeltaNote {
+            path: f.path.clone(),
+            relative_path: f.relative_path.replace('\\', "/"),
+            title: f.title.clone(),
+            updated_at: if f.mtime_ns > 0 {
+                f.mtime_ns / 1_000_000_000
+            } else {
+                (f.updated_at / 1000.0) as i64
+            },
+        })
+        .collect();
+    if notes.is_empty() {
+        let draft = VaultTreeDeltaDraft {
+            kind: "reconciled".to_string(),
+            added_notes: Vec::new(),
+            removed_paths: outcome.removed_paths.clone(),
+            moved_entries: Vec::new(),
+            added_folders: outcome.added_folders.clone(),
+            removed_folders: outcome.removed_folders.clone(),
+        };
+        emit_delta_best_effort(app, conn, root, key, draft);
+        return;
+    }
+    let total_chunks = notes.chunks(DELTA_NOTE_CHUNK).len();
+    for (index, chunk) in notes.chunks(DELTA_NOTE_CHUNK).enumerate() {
+        let draft = VaultTreeDeltaDraft {
+            kind: "reconciled".to_string(),
+            added_notes: chunk.to_vec(),
+            removed_paths: if index + 1 == total_chunks {
+                outcome.removed_paths.clone()
+            } else {
+                Vec::new()
+            },
+            moved_entries: Vec::new(),
+            added_folders: if index == 0 {
+                outcome.added_folders.clone()
+            } else {
+                Vec::new()
+            },
+            removed_folders: if index + 1 == total_chunks {
+                outcome.removed_folders.clone()
+            } else {
+                Vec::new()
+            },
+        };
+        emit_delta_best_effort(app, conn, root, key, draft);
+    }
+}
+
+#[tauri::command]
+pub fn get_vault_tree_snapshot(
+    app: AppHandle,
+    vault_path: String,
+    parent_relative_path: Option<String>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<VaultTreeSnapshot, String> {
+    let vault_path = vault_path.trim().to_string();
+    if vault_path.is_empty() {
+        return Err("INVALID_INPUT: vaultPath is required".into());
+    }
+    let (scope, router) = lookup_scope_and_router(&app)?;
+    let requested_key = crate::path_util::compare_key(
+        &crate::path_util::path_id(Path::new(&vault_path)),
+    );
+    let active_key = crate::path_util::compare_key(
+        &crate::path_util::path_id(&scope.root),
+    );
+    if requested_key != active_key {
+        return Err(
+            "VAULT_CHANGED: The requested vaultPath does not match the active vault.".into(),
+        );
+    }
+    let parent = match parent_relative_path.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => normalize_relative_path(raw)
+            .ok_or_else(|| "INVALID_INPUT: parentRelativePath must be a vault-relative folder path".to_string())?,
+        _ => String::new(),
+    };
+    let offset = offset.unwrap_or(0);
+    let limit = limit.unwrap_or(500).clamp(1, 5000);
+    let conn = db::init_db(&app).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
+    let root_key = vault_root_key(&scope.root);
+    let cached = count_cached_rows(&conn, &root_key).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
+
+    if cached == 0 {
+        let root = scope.root.clone();
+        let small = crate::engine::indexer::count_markdown_capped(&root, 501) <= 500;
+        if small {
+            let _ = crate::engine::indexer::index_vault_incremental(&root, app.clone(), None);
+            let folder_fallback = db::init_db(&app)
+                .ok()
+                .and_then(|c| snapshot_from_db(&c, &root, &root_key, &router, &parent, offset, limit).ok())
+                .unwrap_or(VaultTreeSnapshot {
+                    total_notes: 0,
+                    total_folders: 0,
+                    indexed_from_cache: true,
+                    reconciling: false,
+                    graph_version: db::current_graph_version(Some(&conn)),
+                    folders: Vec::new(),
+                    notes: Vec::new(),
+                    next_offset: None,
+                });
+            let mut snapshot = folder_fallback;
+            snapshot.indexed_from_cache = true;
+            return Ok(snapshot);
+        }
+        spawn_background_index(app.clone(), root, root_key.clone());
+        return Ok(VaultTreeSnapshot {
+            total_notes: 0,
+            total_folders: 0,
+            indexed_from_cache: false,
+            reconciling: true,
+            graph_version: db::current_graph_version(Some(&conn)),
+            folders: Vec::new(),
+            notes: Vec::new(),
+            next_offset: None,
+        });
+    }
+
+    let mut snapshot = snapshot_from_db(&conn, &scope.root, &root_key, &router, &parent, offset, limit)
+        .map_err(|e| format!("STORAGE_ERROR: {e}"))?;
+    snapshot.indexed_from_cache = true;
+    if parent.is_empty() && offset == 0 {
+        let claimed = router.claim_reconcile(&root_key);
+        if claimed {
+            let app_clone = app.clone();
+            let root = scope.root.clone();
+            let key = root_key.clone();
+            let router_clone = router.clone();
+            std::thread::spawn(move || {
+                let result =
+                    crate::engine::indexer::index_vault_incremental(&root, app_clone.clone(), None);
+                if let Ok(outcome) = &result {
+                    let conn = db::init_db(&app_clone).ok();
+                    emit_reconcile_diff(&app_clone, conn.as_ref(), &root, &key, outcome);
+                }
+                router_clone.release_reconcile(&key);
+            });
+        }
+        snapshot.reconciling = claimed || router.is_reconciling(&root_key);
+    }
+    Ok(snapshot)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_serves_folders_counts_and_paged_notes_from_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join("Folder/Empty")).unwrap();
+        std::fs::create_dir_all(root.join(".prism")).unwrap();
+        std::fs::write(root.join(".prism/hidden.md"), "hidden").unwrap();
+        std::fs::write(root.join("A.md"), "# A").unwrap();
+        std::fs::write(root.join("B.md"), "# B").unwrap();
+        std::fs::write(root.join("Folder/Note.md"), "# Note").unwrap();
+        std::fs::write(root.join("Folder/Empty/Inner.md"), "# Inner").unwrap();
+
+        let database = db::Database::open(":memory:").unwrap();
+        let vault_id = crate::knowledge::vault(&database.conn, &root).unwrap();
+        let scope = crate::knowledge::Scope {
+            vault_id,
+            root: root.clone(),
+            generation: "test".into(),
+        };
+        crate::engine::indexer::index_vault_with_conn(&root, &database.conn, &scope, None).unwrap();
+        let root_key = vault_root_key(&root);
+        let router = PathRouter::default();
+
+        let snapshot = snapshot_from_db(
+            &database.conn,
+            &root,
+            &root_key,
+            &router,
+            "",
+            0,
+            10,
+        )
+        .unwrap();
+        assert_eq!(snapshot.total_notes, 4);
+        assert_eq!(snapshot.total_folders, 2);
+        assert!(snapshot.indexed_from_cache);
+        assert!(snapshot.graph_version > 0);
+        let folder_paths: Vec<&str> = snapshot
+            .folders
+            .iter()
+            .map(|f| f.relative_path.as_str())
+            .collect();
+        assert_eq!(folder_paths, vec!["Folder", "Folder/Empty"]);
+        let folder = snapshot
+            .folders
+            .iter()
+            .find(|f| f.relative_path == "Folder")
+            .unwrap();
+        assert_eq!(folder.parent_relative_path, "");
+        assert_eq!(folder.name, "Folder");
+        assert_eq!(folder.direct_folder_count, 1);
+        assert_eq!(folder.direct_note_count, 1);
+        assert_eq!(folder.direct_item_count, 2);
+        assert_eq!(snapshot.notes.len(), 2);
+        assert!(snapshot.notes.iter().all(|n| !n.relative_path.contains('/')));
+        assert!(snapshot.next_offset.is_none());
+
+        // Paged notes + child folder query omits folders.
+        let page = snapshot_from_db(&database.conn, &root, &root_key, &router, "", 0, 1).unwrap();
+        assert_eq!(page.notes.len(), 1);
+        assert_eq!(page.next_offset, Some(1));
+        let page2 = snapshot_from_db(&database.conn, &root, &root_key, &router, "", 1, 1).unwrap();
+        assert_eq!(page2.notes.len(), 1);
+        assert!(page2.next_offset.is_none());
+        let child = snapshot_from_db(&database.conn, &root, &root_key, &router, "Folder", 0, 10)
+            .unwrap();
+        assert!(child.folders.is_empty());
+        assert_eq!(child.notes.len(), 1);
+        assert_eq!(child.notes[0].relative_path, "Folder/Note.md");
+    }
+
+    #[test]
+    fn folder_count_helpers_handle_chain_move_and_remove() {
+        let database = db::Database::open(":memory:").unwrap();
+        let conn = &database.conn;
+        let key = "/vault";
+        let created = ensure_folder_chain(conn, key, "A/B/C").unwrap();
+        assert_eq!(created, vec!["A", "A/B", "A/B/C"]);
+        ensure_folder_chain(conn, key, "A/B/C").unwrap();
+        let counts = |rel: &str| -> (i64, i64) {
+            conn.query_row(
+                "SELECT direct_folder_count, direct_note_count FROM vault_folders
+                 WHERE vault_root=?1 AND rel_path=?2",
+                params![key, rel],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(counts("A"), (1, 0));
+        assert_eq!(counts("A/B"), (1, 0));
+        assert_eq!(adjust_folder_note_count(conn, key, "A/B/C", 1).unwrap(), Vec::<String>::new());
+        assert_eq!(counts("A/B/C").1, 1);
+        assert_eq!(adjust_folder_note_count(conn, key, "A/B/C", -1).unwrap(), Vec::<String>::new());
+        assert_eq!(counts("A/B/C").1, 0);
+
+        let moved = move_folder_rows(conn, key, "A/B", "X/Y").unwrap();
+        assert_eq!(moved, vec!["X/Y", "X/Y/C"]);
+        assert_eq!(counts("A").0, 0);
+        assert_eq!(counts("X/Y").0, 1);
+        assert_eq!(counts("X").0, 1);
+        let removed = remove_folder_rows(conn, key, "X/Y").unwrap();
+        assert_eq!(removed.len(), 2);
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM vault_folders WHERE vault_root=?1 AND rel_path='X/Y')",
+                params![key],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!exists);
+        // Moving a folder into itself is rejected at the relocation layer; helper
+        // remove cleans up remaining X row's child count.
+        assert_eq!(counts("X").0, 0);
+    }
+}

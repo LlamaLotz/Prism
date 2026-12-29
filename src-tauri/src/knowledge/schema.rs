@@ -12,6 +12,12 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
         return Err("This database was created by a newer Prism version".into());
     }
     if version == 5 {
+        // Additive scale migration is idempotent and runs on already-v5
+        // databases once so older v5 files gain the stat/tree columns.
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        ensure_knowledge_columns(&tx)?;
+        tx.execute_batch(SCALE_SCHEMA).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
         return Ok(());
     }
     // SQLite backup includes committed WAL pages; copying just the main file does not.
@@ -32,10 +38,59 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
         tx.execute_batch(META_FTS).map_err(|e| e.to_string())?;
         super::backfill_meta_fts(&tx)?;
     }
+    ensure_knowledge_columns(&tx)?;
+    tx.execute_batch(SCALE_SCHEMA).map_err(|e| e.to_string())?;
     tx.execute_batch("PRAGMA user_version = 5")
         .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())
 }
+
+fn ensure_column(conn: &Connection, table: &str, column: &str, definition: &str) -> Result<(), String> {
+    let exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+            rusqlite::params![table, column],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if !exists {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn ensure_knowledge_columns(conn: &Connection) -> Result<(), String> {
+    ensure_column(conn, "knowledge_notes", "mtime_ns", "INTEGER")?;
+    ensure_column(conn, "knowledge_notes", "size_bytes", "INTEGER")?;
+    ensure_column(conn, "knowledge_notes", "parent_rel", "TEXT")?;
+    ensure_column(conn, "knowledge_vaults", "tags_reconciled_v1", "INTEGER NOT NULL DEFAULT 0")?;
+    Ok(())
+}
+
+/// Additive scale tables/columns/indexes (idempotent).
+const SCALE_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS vault_folders (
+ vault_root TEXT NOT NULL, rel_path TEXT NOT NULL, parent_rel TEXT NOT NULL, name TEXT NOT NULL,
+ direct_folder_count INTEGER NOT NULL DEFAULT 0, direct_note_count INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(vault_root, rel_path));
+CREATE INDEX IF NOT EXISTS idx_vault_folders_parent ON vault_folders(vault_root, parent_rel, name COLLATE NOCASE);
+CREATE TABLE IF NOT EXISTS vault_relocations (
+ id TEXT PRIMARY KEY, vault_root TEXT NOT NULL, kind TEXT NOT NULL, old_rel TEXT NOT NULL,
+ new_rel TEXT NOT NULL, state TEXT NOT NULL, fs_done INTEGER NOT NULL DEFAULT 0,
+ total_items INTEGER NOT NULL DEFAULT 1, moved_items INTEGER NOT NULL DEFAULT 0, error TEXT,
+ created_at INTEGER NOT NULL DEFAULT (unixepoch()));
+CREATE INDEX IF NOT EXISTS idx_vault_relocations_vault ON vault_relocations(vault_root, state);
+CREATE TABLE IF NOT EXISTS resolved_graph_edges (
+ source TEXT NOT NULL, target TEXT NOT NULL, PRIMARY KEY(source, target));
+CREATE INDEX IF NOT EXISTS idx_resolved_graph_edges_target ON resolved_graph_edges(target);
+CREATE INDEX IF NOT EXISTS idx_knowledge_notes_parent_rel ON knowledge_notes(vault_id, deleted, parent_rel, title COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_knowledge_notes_title_nocase ON knowledge_notes(title COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_knowledge_notes_path_nocase ON knowledge_notes(path COLLATE NOCASE);
+"#;
 
 /// Tracks the synthetic `__meta__` FTS row per note so alias/tag/folder/anchor
 /// changes can replace it without scanning the whole FTS index.
@@ -56,11 +111,12 @@ CREATE TABLE document_import_batches(id TEXT PRIMARY KEY,vault_id TEXT NOT NULL,
 const JOURNAL: &str = "CREATE TABLE knowledge_operations(id TEXT PRIMARY KEY, vault_id TEXT NOT NULL, tool TEXT NOT NULL, state TEXT NOT NULL, payload TEXT NOT NULL, error TEXT, created_at INTEGER NOT NULL DEFAULT (unixepoch())); CREATE INDEX knowledge_operations_vault ON knowledge_operations(vault_id,created_at);";
 
 const SCHEMA: &str = r#"
-CREATE TABLE knowledge_vaults(id TEXT PRIMARY KEY, root TEXT NOT NULL UNIQUE, revision INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE knowledge_vaults(id TEXT PRIMARY KEY, root TEXT NOT NULL UNIQUE, revision INTEGER NOT NULL DEFAULT 0, tags_reconciled_v1 INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE knowledge_notes(
  id TEXT PRIMARY KEY, vault_id TEXT NOT NULL REFERENCES knowledge_vaults(id),
  path TEXT NOT NULL UNIQUE, title TEXT NOT NULL, hash TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1,
- deleted INTEGER NOT NULL DEFAULT 0, empty_fts_rowid INTEGER, updated_at INTEGER NOT NULL DEFAULT (unixepoch()));
+ deleted INTEGER NOT NULL DEFAULT 0, empty_fts_rowid INTEGER, updated_at INTEGER NOT NULL DEFAULT (unixepoch()),
+ mtime_ns INTEGER, size_bytes INTEGER, parent_rel TEXT);
 CREATE INDEX knowledge_notes_vault ON knowledge_notes(vault_id, deleted, path);
 CREATE TABLE knowledge_blocks(
  id TEXT PRIMARY KEY, note_id TEXT NOT NULL REFERENCES knowledge_notes(id), anchor TEXT,

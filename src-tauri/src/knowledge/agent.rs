@@ -2135,8 +2135,11 @@ fn preview_create_folder(
         .components()
         .filter(|part| matches!(part, std::path::Component::Normal(_)))
         .count();
-    if depth > 5 {
-        return Err("Folders can be nested up to 5 levels deep".into());
+    if depth > crate::MAX_VAULT_FOLDER_DEPTH {
+        return Err(format!(
+            "Folders can be nested up to {} levels deep",
+            crate::MAX_VAULT_FOLDER_DEPTH
+        ));
     }
     create_pending(
         &app,

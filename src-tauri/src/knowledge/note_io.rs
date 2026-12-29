@@ -17,7 +17,14 @@ pub fn revision(path: &Path) -> Result<String, String> {
 }
 fn check(scope:&Scope,path:&Path,expected:&str)->Result<(),String>{operations::validate(&scope.root,path)?;if revision(path)?!=expected{return Err("CONFLICT: Note changed externally. Reload before saving.".into());}Ok(())}
 #[tauri::command]
-pub fn read_note_chunk(app:tauri::AppHandle,path:String,offset:u64,expected_revision:Option<String>)->Result<NoteChunk,String>{read_chunk(&super::current(&app)?,&path,offset,expected_revision)}
+pub fn read_note_chunk(app:tauri::AppHandle,path:String,offset:u64,expected_revision:Option<String>)->Result<NoteChunk,String>{
+    let scope=super::current(&app)?;
+    let router=crate::relocation::router_from_app(&app);
+    let logical=crate::relocation::logical_path_for_input(&router,&scope.root,Path::new(&path));
+    let physical=router.resolve_physical_for_read(&scope.root,&logical);
+    let physical_str=physical.to_str().ok_or("Invalid note path")?;
+    read_chunk(&scope,physical_str,offset,expected_revision)
+}
 fn read_chunk(scope:&Scope,path:&str,offset:u64,expected_revision:Option<String>)->Result<NoteChunk,String>{
     let path=Path::new(path);operations::validate(&scope.root,path)?;let rev=revision(path)?;
     if expected_revision.as_ref().is_some_and(|e|e!=&rev){return Err("CONFLICT: Note changed while reading".into());}
@@ -34,9 +41,15 @@ impl Drop for UploadRevisionGuard{fn drop(&mut self){if let Some(all)=UPLOADS.ge
 fn uploads()->&'static Mutex<HashMap<String,Upload>>{UPLOADS.get_or_init(Default::default)}
 #[tauri::command]
 pub fn begin_note_save(app:tauri::AppHandle,path:String,expected_revision:String)->Result<String,String>{
-    let scope=super::current(&app)?;check(&scope,Path::new(&path),&expected_revision)?;let mut all=uploads().lock().map_err(|_|"Save queue unavailable")?;all.retain(|_,u|u.created.elapsed()<Duration::from_secs(600));if all.len()>=4{return Err("Save queue busy. Retry shortly.".into());}
+    let scope=super::current(&app)?;
+    let router=crate::relocation::router_from_app(&app);
+    let logical=crate::relocation::logical_path_for_input(&router,&scope.root,Path::new(&path));
+    let physical=router.resolve_physical_for_read(&scope.root,&logical);
+    check(&scope,&physical,&expected_revision)?;
+    let logical_path=crate::path_util::path_id(&logical);
+    let mut all=uploads().lock().map_err(|_|"Save queue unavailable")?;all.retain(|_,u|u.created.elapsed()<Duration::from_secs(600));if all.len()>=4{return Err("Save queue busy. Retry shortly.".into());}
     let id=uuid::Uuid::new_v4().to_string();let staging=scope.root.join(".prism/recovery/uploads").join(&id);operations::validate(&scope.root,&staging)?;std::fs::create_dir_all(staging.parent().unwrap()).map_err(|e|e.to_string())?;OpenOptions::new().create_new(true).write(true).open(&staging).map_err(|e|e.to_string())?;
-    all.insert(id.clone(),Upload{scope,path,revision:expected_revision,staging,bytes:0,created:Instant::now()});Ok(id)
+    all.insert(id.clone(),Upload{scope,path:logical_path,revision:expected_revision,staging,bytes:0,created:Instant::now()});Ok(id)
 }
 #[tauri::command]
 pub fn append_note_save(app:tauri::AppHandle,id:String,offset:u64,text:String)->Result<(),String>{
@@ -48,14 +61,19 @@ pub fn append_note_save(app:tauri::AppHandle,id:String,offset:u64,text:String)->
 pub async fn finish_note_save(app:tauri::AppHandle,id:String)->Result<String,String>{
     tauri::async_runtime::spawn_blocking(move||{
         let upload=uploads().lock().map_err(|_|"Save queue unavailable")?.remove(&id).ok_or("Save expired")?;let _guard=operations::lock()?;let scope=super::current(&app)?;let _upload_revision_guard=UploadRevisionGuard{id:id.clone()};
-        if upload.scope.generation!=scope.generation{return Err("CONFLICT: Vault changed".into());}check(&scope,Path::new(&upload.path),&upload.revision)?;operations::validate(&scope.root,&upload.staging)?;
+        let router=crate::relocation::router_from_app(&app);
+        let logical=crate::relocation::logical_path_for_input(&router,&scope.root,Path::new(&upload.path));
+        let physical=router.resolve_physical_for_write(&scope.root,&logical);
+        let logical_path=crate::path_util::path_id(&logical);
+        let _=physical;
+        if upload.scope.generation!=scope.generation{return Err("CONFLICT: Vault changed".into());}check(&scope,Path::new(&logical_path),&upload.revision)?;operations::validate(&scope.root,&upload.staging)?;
         let staged=std::fs::File::open(&upload.staging).map_err(|e|e.to_string())?;staged.sync_all().map_err(|e|e.to_string())?;let size=staged.metadata().map_err(|e|e.to_string())?.len();
         if size!=upload.bytes||size>MAX_NOTE_BYTES{return Err("CONFLICT: Staged save changed".into());}
-        let conn=crate::db::init_db(&app)?;let mutation=operations::capture_file(&conn,&scope,"edit_note",&upload.path,None,&upload.staging,&upload.revision)?;
+        let conn=crate::db::init_db(&app)?;let mutation=operations::capture_file(&conn,&scope,"edit_note",&logical_path,None,&upload.staging,&upload.revision)?;
         let operation=operations::apply(&conn,&scope,&mutation)?;
-        super::emit(&app,&conn,&scope.vault_id,"note_changed",&upload.path).map_err(|e|format!("PERSISTENCE: Save applied as {operation}, but event publication failed: {e}"))?;
+        super::emit(&app,&conn,&scope.vault_id,"note_changed",&logical_path).map_err(|e|format!("PERSISTENCE: Save applied as {operation}, but event publication failed: {e}"))?;
         if upload.staging.exists(){operations::validate(&scope.root,&upload.staging)?;std::fs::remove_file(&upload.staging).map_err(|e|format!("PERSISTENCE: Save applied, but upload cleanup failed: {e}"))?;}
-        revision(Path::new(&upload.path))
+        revision(Path::new(&logical_path))
     }).await.map_err(|e|e.to_string())?
 }
 #[tauri::command]

@@ -997,7 +997,6 @@ mod tests {
             r"C:\Vault\Notes",
             r"\\server\share",
             "a/../../b",
-            "a/b/c/d/e/f",
         ] {
             assert!(
                 save_artifact_note(&scope, &library, &index.conn, &artifact.id, Some(folder))
@@ -1005,6 +1004,18 @@ mod tests {
                 "folder must be rejected: {folder}"
             );
         }
+        let too_deep = vec!["a"; crate::path_util::MAX_NOTE_FOLDER_DEPTH + 1].join("/");
+        assert!(
+            save_artifact_note(
+                &scope,
+                &library,
+                &index.conn,
+                &artifact.id,
+                Some(&too_deep)
+            )
+            .is_err(),
+            "folder deeper than 32 levels must be rejected"
+        );
         assert!(!dir.path().join("escape").exists());
 
         // Reserved device-name titles are prefixed in file output.

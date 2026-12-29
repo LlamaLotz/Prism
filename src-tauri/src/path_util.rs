@@ -33,7 +33,7 @@ fn strip_verbatim(path: &Path) -> PathBuf {
 
 /// Vault notes are Markdown. Anything else would be written to disk but never
 /// indexed, so agent/frontend paths are normalized before publication.
-pub const MAX_NOTE_FOLDER_DEPTH: usize = 5;
+pub const MAX_NOTE_FOLDER_DEPTH: usize = 32;
 pub const NOTES_MUST_BE_MARKDOWN: &str = "NOTES_MUST_BE_MARKDOWN: Prism notes must use .md";
 
 /// True for a Windows drive/UNC absolute spelling, independent of the host
@@ -324,7 +324,10 @@ mod tests {
     #[test]
     fn note_paths_enforce_depth_and_collapse_separators() {
         assert!(normalize_note_path("a/b/c/d/e/f.md", true).is_ok());
-        assert!(normalize_note_path("a/b/c/d/e/f/g.md", true).is_err());
+        let deep = format!("{}/note.md", (1..=32).map(|i| format!("d{i}")).collect::<Vec<_>>().join("/"));
+        assert!(normalize_note_path(&deep, true).is_ok());
+        let too_deep = format!("{}/note.md", (1..=33).map(|i| format!("d{i}")).collect::<Vec<_>>().join("/"));
+        assert!(normalize_note_path(&too_deep, true).is_err());
         assert_eq!(
             normalize_note_path(r"a//b\\c.md", true).unwrap(),
             PathBuf::from("a/b/c.md")

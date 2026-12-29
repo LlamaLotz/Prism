@@ -9,9 +9,12 @@ pub(crate) mod gemma;
 mod model;
 mod semantic;
 
+use crate::db;
+use crate::vault_tree;
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const DEFAULT_MAX_BLOCKS: usize = 5_000;
 const MAX_BLOCKS: usize = 20_000;
@@ -91,10 +94,40 @@ pub struct NoteSplitRequest {
     pub target_chars: Option<usize>,
     #[serde(default)]
     pub existing_paths: Vec<String>,
+    #[serde(default)]
+    pub vault_path: Option<String>,
+    #[serde(default)]
+    pub parent_note_path: Option<String>,
     #[serde(default = "default_allow_model")]
     pub allow_model: bool,
     #[serde(default = "default_allow_embeddings")]
     pub allow_embeddings: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyNoteSplitSection {
+    pub title: String,
+    pub file_name: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyNoteSplitRequest {
+    pub vault_path: String,
+    pub parent_note_path: String,
+    pub parent_content: String,
+    pub section_dir: String,
+    pub sections: Vec<ApplyNoteSplitSection>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyNoteSplitResponse {
+    pub created_paths: Vec<String>,
+    pub section_dir: String,
+    pub graph_version: u64,
 }
 
 fn default_allow_model() -> bool {
@@ -695,6 +728,139 @@ fn sanitize_file_name(title: &str) -> String {
     }
 }
 
+/// Matches the frontend's `sanitizeFolderName` helper: strips unsafe filename
+/// characters and control characters, trims trailing dots/spaces, caps at 80
+/// characters, and falls back to `sections`.
+pub(crate) fn sanitize_folder_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .filter(|c| {
+            !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') && !c.is_control()
+        })
+        .collect();
+    let trimmed = cleaned.trim_end_matches(['.', ' ']).trim().to_string();
+    let limited: String = trimmed.chars().take(80).collect();
+    let limited = limited.trim_end_matches(['.', ' ']).trim().to_string();
+    if limited.is_empty() {
+        "sections".into()
+    } else {
+        limited
+    }
+}
+
+fn resolve_vault_relative(
+    root: &Path,
+    root_key: &str,
+    input: &str,
+) -> Result<String, String> {
+    let path = Path::new(input);
+    let rel = if path.is_absolute() {
+        crate::vault_tree::relative_slashes(root, path)
+            .or_else(|| crate::vault_tree::relative_slashes_from_key(root_key, input))
+    } else {
+        crate::vault_tree::normalize_relative_path(input)
+    };
+    rel.ok_or_else(|| "INVALID_INPUT: path must be inside the vault".to_string())
+}
+
+/// Collision paths for `plan_note_split`: when `parent_note_path` is provided,
+/// checks only files inside `<parentDir>/<sanitizedTitle>/` (disk + SQLite +
+/// explicitly supplied paths located in that subfolder). Otherwise preserves
+/// the legacy `existing_paths` behavior.
+pub(crate) fn collision_paths_for_split(
+    vault_root: Option<&Path>,
+    conn: Option<&Connection>,
+    router: Option<&crate::relocation::PathRouter>,
+    request: &NoteSplitRequest,
+) -> Result<Vec<String>, String> {
+    let Some(parent_note_path) = request.parent_note_path.as_deref() else {
+        return Ok(request.existing_paths.clone());
+    };
+    if parent_note_path.trim().is_empty() {
+        return Ok(request.existing_paths.clone());
+    }
+    let root = vault_root
+        .ok_or_else(|| "INVALID_INPUT: parentNotePath requires vaultPath or an active vault".to_string())?;
+    let root_key = crate::vault_tree::vault_root_key(root);
+    let parent_rel = resolve_vault_relative(root, &root_key, parent_note_path.trim())?;
+    let parent_dir = crate::vault_tree::parent_rel_of(&parent_rel);
+    let folder_name = sanitize_folder_name(&request.title);
+    let target_rel = if parent_dir.is_empty() {
+        folder_name
+    } else {
+        format!("{parent_dir}/{folder_name}")
+    };
+    let depth = target_rel.split('/').filter(|p| !p.is_empty()).count();
+    if depth > crate::MAX_VAULT_FOLDER_DEPTH {
+        return Err(format!(
+            "INVALID_INPUT: Folders can be nested up to {} levels deep",
+            crate::MAX_VAULT_FOLDER_DEPTH
+        ));
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |name: String| {
+        if !out.iter().any(|existing| existing.eq_ignore_ascii_case(&name)) {
+            out.push(name);
+        }
+    };
+    // Keep only explicitly supplied paths that actually live in the target
+    // subfolder; unrelated folders must never force a rename.
+    for path in &request.existing_paths {
+        let rel = if Path::new(path).is_absolute() {
+            crate::vault_tree::relative_slashes(root, Path::new(path))
+                .or_else(|| crate::vault_tree::relative_slashes_from_key(&root_key, path))
+        } else {
+            crate::vault_tree::normalize_relative_path(path)
+        };
+        if let Some(rel) = rel {
+            if crate::vault_tree::parent_rel_of(&rel)
+                .eq_ignore_ascii_case(&target_rel)
+            {
+                push(rel);
+            }
+        }
+    }
+    // Disk entries inside the target subfolder (through PathRouter if active).
+    let logical_dir = root.join(target_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let physical_dir = match router {
+        Some(router) => router.resolve_physical_for_read(root, &logical_dir),
+        None => logical_dir,
+    };
+    if let Ok(entries) = std::fs::read_dir(&physical_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') {
+                continue;
+            }
+            if crate::path_util::is_markdown_path(Path::new(&name)) {
+                push(format!("{target_rel}/{name}"));
+            }
+        }
+    }
+    // Indexed rows in that same parent folder.
+    if let Some(conn) = conn {
+        let prefix = crate::vault_tree::vault_path_prefix(&root_key);
+        let prefix_len = prefix.chars().count() as i64;
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT id FROM notes WHERE COALESCE(parent_rel,'')=?1 AND substr(id,1,?2)=?3",
+        ) {
+            if let Ok(rows) = stmt.query_map(
+                rusqlite::params![target_rel, prefix_len, prefix],
+                |r| r.get::<_, String>(0),
+            ) {
+                for id in rows.flatten() {
+                    if let Some(rel) =
+                        crate::vault_tree::relative_slashes(root, Path::new(&id))
+                    {
+                        push(rel);
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn existing_names(paths: &[String]) -> HashSet<String> {
     paths
         .iter()
@@ -904,6 +1070,42 @@ pub async fn plan_note_split(
     if parsed.blocks.is_empty() {
         return Err("INVALID_INPUT: the note has no content".into());
     }
+    let vault_root: Option<PathBuf> = if let Some(vault_path) = request
+        .vault_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        let requested_key = crate::path_util::compare_key(&crate::path_util::path_id(Path::new(
+            vault_path,
+        )));
+        match crate::knowledge::current(&app) {
+            Ok(scope)
+                if crate::path_util::compare_key(&crate::path_util::path_id(&scope.root))
+                    == requested_key =>
+            {
+                Some(scope.root)
+            }
+            _ => Some(
+                std::fs::canonicalize(vault_path)
+                    .unwrap_or_else(|_| PathBuf::from(vault_path)),
+            ),
+        }
+    } else {
+        crate::knowledge::current(&app).ok().map(|scope| scope.root)
+    };
+    let collision_conn = if vault_root.is_some() && request.parent_note_path.is_some() {
+        crate::db::init_db(&app).ok()
+    } else {
+        None
+    };
+    let router = crate::relocation::router_from_app(&app);
+    let collision_paths = collision_paths_for_split(
+        vault_root.as_deref(),
+        collision_conn.as_ref(),
+        Some(&router),
+        &request,
+    )?;
     let target = request
         .target_chars
         .unwrap_or(DEFAULT_TARGET_CHARS)
@@ -992,7 +1194,7 @@ pub async fn plan_note_split(
             deterministic_sections(&parsed.blocks, request.mode, request.level, target)?
         };
 
-    let mut plan = render_plan(&parsed, &request.title, sections, &request.existing_paths)?;
+    let mut plan = render_plan(&parsed, &request.title, sections, &collision_paths)?;
     plan.mode = match effective_mode {
         SplitMode::Auto => "auto",
         SplitMode::Headings => "headings",
@@ -1009,6 +1211,352 @@ pub async fn plan_note_split(
     plan.stats.embedding_ms = embedding_ms;
     plan.stats.embedding_model = embedding_model;
     Ok(plan)
+}
+
+fn validate_section_file_name(file_name: &str) -> Result<String, String> {
+    let mut name = file_name.trim();
+    if name.is_empty() {
+        return Err("INVALID_INPUT: section fileName must not be empty".into());
+    }
+    if name.contains(['/', '\\', ':', '\0'])
+        || name.contains("..")
+        || name.chars().any(|c| c.is_control())
+    {
+        return Err("INVALID_INPUT: invalid section fileName".into());
+    }
+    let lower = name.to_lowercase();
+    if lower.ends_with(".markdown") {
+        name = &name[..name.len() - ".markdown".len()];
+    } else if lower.ends_with(".md") {
+        name = &name[..name.len() - ".md".len()];
+    }
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("INVALID_INPUT: section fileName must not be empty".into());
+    }
+    Ok(name.to_string())
+}
+
+fn join_rel(root: &Path, rel: &str) -> PathBuf {
+    if rel.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR))
+    }
+}
+
+fn write_parent_atomically(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.exists() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    let temp = path.with_file_name(format!(
+        ".{}.{}.prism-tmp",
+        path.file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "note".into()),
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::write(&temp, content).map_err(|e| e.to_string())?;
+    match std::fs::rename(&temp, path) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = std::fs::remove_file(&temp);
+            Err(error.to_string())
+        }
+    }
+}
+
+fn rollback_split_files(files: &[PathBuf], created_dir: Option<&Path>) {
+    for file in files {
+        let _ = std::fs::remove_file(file);
+    }
+    if let Some(dir) = created_dir {
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
+/// Atomic apply core (separated from Tauri for direct unit testing).
+pub(crate) fn apply_note_split_core(
+    conn: &Connection,
+    scope: &crate::knowledge::Scope,
+    router: &crate::relocation::PathRouter,
+    request: ApplyNoteSplitRequest,
+) -> Result<(ApplyNoteSplitResponse, crate::vault_tree::VaultTreeDeltaDraft), String> {
+    if request.sections.is_empty() {
+        return Err("INVALID_INPUT: sections must not be empty".into());
+    }
+    let vault_path = request.vault_path.trim();
+    if vault_path.is_empty() {
+        return Err("INVALID_INPUT: vaultPath is required".into());
+    }
+    if crate::path_util::compare_key(&crate::path_util::path_id(Path::new(vault_path)))
+        != crate::path_util::compare_key(&crate::path_util::path_id(&scope.root))
+    {
+        return Err("INVALID_INPUT: vaultPath does not match the active vault".into());
+    }
+    let root = scope.root.clone();
+    let root_key = crate::vault_tree::vault_root_key(&root);
+    let parent_rel_raw = resolve_vault_relative(
+        &root,
+        &root_key,
+        request.parent_note_path.trim(),
+    )?;
+    if parent_rel_raw.is_empty() {
+        return Err("INVALID_INPUT: parentNotePath must reference a note file".into());
+    }
+    let parent_rel = router.remap_logical_rel(&parent_rel_raw);
+    let parent_logical = join_rel(&root, &parent_rel);
+    let parent_physical = router.resolve_physical_for_write(&root, &parent_logical);
+    let parent_id = crate::path_util::path_id(&parent_logical);
+
+    let section_dir_norm = crate::vault_tree::normalize_relative_path(&request.section_dir)
+        .ok_or_else(|| "INVALID_INPUT: sectionDir must be a vault-relative folder path".to_string())?;
+    if section_dir_norm
+        .split('/')
+        .any(|part| part == ".." || part.contains(':'))
+    {
+        return Err("INVALID_INPUT: invalid sectionDir".into());
+    }
+    let effective_section_rel = router.remap_logical_rel(&section_dir_norm);
+    let depth = effective_section_rel
+        .split('/')
+        .filter(|p| !p.is_empty())
+        .count();
+    if depth > crate::MAX_VAULT_FOLDER_DEPTH {
+        return Err(format!(
+            "INVALID_INPUT: Folders can be nested up to {} levels deep",
+            crate::MAX_VAULT_FOLDER_DEPTH
+        ));
+    }
+    let section_dir_logical = join_rel(&root, &effective_section_rel);
+    let section_dir_physical = section_dir_logical.clone();
+
+    let mut prepared: Vec<(String, String, String, PathBuf, String)> = Vec::new();
+    let mut seen_section_ids: HashSet<String> = HashSet::new();
+    // (title, file_name, content, physical_path, logical_id)
+    for section in &request.sections {
+        let file_name = validate_section_file_name(&section.file_name)?;
+        let rel = if effective_section_rel.is_empty() {
+            format!("{file_name}.md")
+        } else {
+            format!("{effective_section_rel}/{file_name}.md")
+        };
+        let logical_path = join_rel(&root, &rel);
+        let physical_path = logical_path.clone();
+        if physical_path.exists() {
+            return Err(format!("CONFLICT: Section file already exists: {file_name}.md"));
+        }
+        let id = crate::path_util::path_id(&logical_path);
+        if !seen_section_ids.insert(id.to_lowercase()) {
+            return Err(format!("CONFLICT: Duplicate section file: {file_name}.md"));
+        }
+        let exists_db: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM notes WHERE id=?1)",
+                rusqlite::params![id],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if exists_db {
+            return Err(format!("CONFLICT: Section file already exists: {file_name}.md"));
+        }
+        prepared.push((
+            section.title.clone(),
+            file_name,
+            section.content.clone(),
+            physical_path,
+            id,
+        ));
+    }
+    // Mask the target folder subtree + parent note from the watcher.
+    crate::watcher::suppress_prefix_self_write(&section_dir_physical, 5_000);
+    crate::engine::indexer::suppress_self_write(&parent_logical, crate::engine::indexer::SELF_WRITE_MASK_MS);
+    crate::engine::indexer::suppress_self_write(&parent_physical, crate::engine::indexer::SELF_WRITE_MASK_MS);
+
+    let parent_existed: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM notes WHERE id=?1)",
+            rusqlite::params![parent_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    let dir_existed = section_dir_physical.exists();
+    if !dir_existed {
+        if let Err(error) = std::fs::create_dir_all(&section_dir_physical) {
+            return Err(format!("STORAGE_ERROR: {error}"));
+        }
+    }
+    let created_dir = (!dir_existed).then_some(section_dir_physical.as_path());
+    let previous_parent_bytes = std::fs::read(&parent_physical).ok();
+    let parent_physical_existed = parent_physical.exists();
+    let mut created_files: Vec<PathBuf> = Vec::new();
+    for (_, _, content, physical, _) in &prepared {
+        if let Err(error) = std::fs::write(physical, content) {
+            rollback_split_files(&created_files, created_dir);
+            return Err(format!("STORAGE_ERROR: {error}"));
+        }
+        created_files.push(physical.clone());
+    }
+    if let Err(error) = write_parent_atomically(&parent_physical, &request.parent_content) {
+        rollback_split_files(&created_files, created_dir);
+        return Err(format!("STORAGE_ERROR: {error}"));
+    }
+
+    // One SQLite transaction for every created section + parent + folder counts.
+    let mut added_folders: Vec<String> = Vec::new();
+    let db_result = (|| -> Result<Vec<crate::vault_tree::VaultTreeDeltaNote>, String> {
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let created_folders =
+            vault_tree::ensure_folder_chain(&tx, &root_key, &effective_section_rel)?;
+        added_folders.extend(created_folders);
+        let mut added_notes = Vec::new();
+        for (title, _file_name, content, physical, id) in &prepared {
+            let (mtime_ns, size_bytes) = vault_tree::stat_for_path(physical);
+            let display_title = if title.trim().is_empty() {
+                Path::new(id)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            } else {
+                title.clone()
+            };
+            crate::knowledge::sync_in_tx(&tx, &scope.vault_id, id, content)?;
+            db::upsert_note_with_stat_in_tx(
+                &tx,
+                id,
+                &display_title,
+                id,
+                &crate::watcher::extract_aliases(content),
+                mtime_ns,
+                size_bytes,
+                Some(&effective_section_rel),
+            )?;
+            db::set_knowledge_note_stat_in_tx(
+                &tx,
+                &scope.vault_id,
+                id,
+                mtime_ns,
+                size_bytes,
+                Some(&effective_section_rel),
+            )?;
+            let _ = db::sync_note_tags_in_tx(&tx, id, content);
+            let _ = db::update_links_flat_in_tx(&tx, id, &db::extract_applied_links(content));
+            vault_tree::adjust_folder_note_count(&tx, &root_key, &effective_section_rel, 1)?;
+            let relative_path =
+                vault_tree::relative_slashes(&root, Path::new(id)).unwrap_or_default();
+            added_notes.push(vault_tree::VaultTreeDeltaNote {
+                path: id.clone(),
+                relative_path,
+                title: display_title,
+                updated_at: mtime_ns.map(|ns| ns / 1_000_000_000).unwrap_or(0),
+            });
+        }
+        // Parent note update.
+        let (pmtime, psize) = vault_tree::stat_for_path(&parent_physical);
+        let parent_title = Path::new(&parent_id)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        crate::knowledge::sync_in_tx(
+            &tx,
+            &scope.vault_id,
+            &parent_id,
+            &request.parent_content,
+        )?;
+        db::upsert_note_with_stat_in_tx(
+            &tx,
+            &parent_id,
+            &parent_title,
+            &parent_id,
+            &crate::watcher::extract_aliases(&request.parent_content),
+            pmtime,
+            psize,
+            Some(&crate::vault_tree::parent_rel_of(&parent_rel)),
+        )?;
+        db::set_knowledge_note_stat_in_tx(
+            &tx,
+            &scope.vault_id,
+            &parent_id,
+            pmtime,
+            psize,
+            Some(&crate::vault_tree::parent_rel_of(&parent_rel)),
+        )?;
+        let _ = db::sync_note_tags_in_tx(&tx, &parent_id, &request.parent_content);
+        let _ = db::update_links_flat_in_tx(
+            &tx,
+            &parent_id,
+            &db::extract_applied_links(&request.parent_content),
+        );
+        if !parent_existed {
+            let created_parent_folders = vault_tree::adjust_folder_note_count(
+                &tx,
+                &root_key,
+                &crate::vault_tree::parent_rel_of(&parent_rel),
+                1,
+            )?;
+            added_folders.extend(created_parent_folders);
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(added_notes)
+    })();
+    let added_notes = match db_result {
+        Ok(value) => value,
+        Err(error) => {
+            rollback_split_files(&created_files, created_dir);
+            if parent_physical_existed {
+                if let Some(bytes) = &previous_parent_bytes {
+                    let _ = std::fs::write(&parent_physical, bytes);
+                }
+            } else {
+                let _ = std::fs::remove_file(&parent_physical);
+            }
+            return Err(format!("STORAGE_ERROR: {error}"));
+        }
+    };
+    let response = ApplyNoteSplitResponse {
+        created_paths: prepared.iter().map(|(_, _, _, _, id)| id.clone()).collect(),
+        section_dir: effective_section_rel.clone(),
+        graph_version: db::current_graph_version(Some(conn)),
+    };
+    let draft = crate::vault_tree::VaultTreeDeltaDraft {
+        kind: "split".into(),
+        added_notes,
+        removed_paths: Vec::new(),
+        moved_entries: Vec::new(),
+        added_folders,
+        removed_folders: Vec::new(),
+    };
+    Ok((response, draft))
+}
+
+#[tauri::command]
+pub async fn apply_note_split(
+    app: tauri::AppHandle,
+    request: ApplyNoteSplitRequest,
+) -> Result<ApplyNoteSplitResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _mutation = crate::knowledge::operations::lock()?;
+        let scope = crate::knowledge::current(&app)
+            .map_err(|_| "VAULT_CHANGED: Open a vault before applying a split".to_string())?;
+        let conn = crate::db::init_db(&app).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
+        let router = crate::relocation::router_from_app(&app);
+        let (response, draft) =
+            apply_note_split_core(&conn, &scope, &router, request)?;
+        let root_key = crate::vault_tree::vault_root_key(&scope.root);
+        crate::vault_tree::emit_delta_best_effort(
+            &app,
+            Some(&conn),
+            &scope.root,
+            &root_key,
+            draft,
+        );
+        crate::bump_dictionary_revision(&app);
+        Ok(response)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[cfg(test)]
@@ -1156,5 +1704,193 @@ mod tests {
         let existing = HashSet::from(["one.md".to_string()]);
         assert_eq!(unique_file_name("One", &mut used, &existing), "One-2");
         assert_eq!(unique_file_name("One", &mut used, &existing), "One-3");
+    }
+
+    #[test]
+    fn sanitize_folder_name_matches_frontend_rules() {
+        assert_eq!(sanitize_folder_name("a/b:c*?<>"), "abc");
+        assert_eq!(sanitize_folder_name("Book...  "), "Book");
+        assert_eq!(sanitize_folder_name("   "), "sections");
+        let long = "x".repeat(100);
+        assert_eq!(sanitize_folder_name(&long).chars().count(), 80);
+    }
+
+    #[test]
+    fn plan_split_subfolder_only_collisions_ignore_unrelated_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join("Folder/Book")).unwrap();
+        std::fs::create_dir_all(root.join("Other")).unwrap();
+        std::fs::write(root.join("Folder/Book/One.md"), "# existing").unwrap();
+        std::fs::write(root.join("Other/Two.md"), "# unrelated").unwrap();
+
+        let request = NoteSplitRequest {
+            title: "Book".into(),
+            content: "# Book\n\nIntro\n\n## One\n\nAlpha\n\n## Two\n\nBeta\n".into(),
+            mode: SplitMode::Headings,
+            level: Some(2),
+            target_chars: None,
+            existing_paths: vec![
+                root.join("Other/Two.md").to_string_lossy().to_string(),
+                root.join("Folder/Book/Two.md").to_string_lossy().to_string(),
+            ],
+            vault_path: Some(root.to_string_lossy().to_string()),
+            parent_note_path: Some(
+                root.join("Folder/Book.md").to_string_lossy().to_string(),
+            ),
+            allow_model: false,
+            allow_embeddings: false,
+        };
+        let collision_paths = collision_paths_for_split(Some(&root), None, None, &request).unwrap();
+        assert!(collision_paths
+            .iter()
+            .any(|p| p.ends_with("Folder/Book/One.md") || p.ends_with("Folder\\Book\\One.md")));
+        assert!(collision_paths
+            .iter()
+            .any(|p| p.ends_with("Folder/Book/Two.md") || p.ends_with("Folder\\Book\\Two.md")));
+        assert!(!collision_paths.iter().any(|p| p.ends_with("Other/Two.md")));
+
+        let parsed = parse_note(&request.content);
+        let sections = select_headings(&parsed.blocks, 2);
+        let plan = render_plan(&parsed, &request.title, sections, &collision_paths).unwrap();
+        assert_eq!(plan.sections[0].file_name, "One-2");
+        // "Two" exists in the target subfolder via explicit existingPaths, so
+        // it is deduplicated too; the unrelated Other/Two.md did not matter.
+        assert_eq!(plan.sections[1].file_name, "Two-2");
+    }
+
+    fn split_scope() -> (tempfile::TempDir, db::Database, crate::knowledge::Scope, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let database = db::Database::open(":memory:").unwrap();
+        let vault_id = crate::knowledge::vault(&database.conn, &root).unwrap();
+        let scope = crate::knowledge::Scope {
+            vault_id,
+            root: root.clone(),
+            generation: "test".into(),
+        };
+        (dir, database, scope, root)
+    }
+
+    #[test]
+    fn apply_note_split_writes_and_indexes_atomically_even_deep() {
+        let (_dir, database, scope, root) = split_scope();
+        std::fs::write(root.join("Book.md"), "# Book\n\nOld").unwrap();
+        let router = crate::relocation::PathRouter::default();
+        let deep_dir = "L1/L2/L3/L4/L5/L6/L7/Book";
+        let request = ApplyNoteSplitRequest {
+            vault_path: scope.root.to_string_lossy().to_string(),
+            parent_note_path: root.join("Book.md").to_string_lossy().to_string(),
+            parent_content: "# Book\n\n## Sections\n\n- [[One]]\n- [[Two]]\n".into(),
+            section_dir: deep_dir.into(),
+            sections: vec![
+                ApplyNoteSplitSection {
+                    title: "One".into(),
+                    file_name: "One".into(),
+                    content: "# One\n\nAlpha\n".into(),
+                },
+                ApplyNoteSplitSection {
+                    title: "Two".into(),
+                    file_name: "Two".into(),
+                    content: "# Two\n\nBeta\n".into(),
+                },
+            ],
+        };
+        let (response, draft) =
+            apply_note_split_core(&database.conn, &scope, &router, request).unwrap();
+        assert_eq!(response.section_dir, deep_dir);
+        assert_eq!(response.created_paths.len(), 2);
+        assert!(response.graph_version > 0);
+        assert_eq!(draft.kind, "split");
+        assert!(root.join("L1/L2/L3/L4/L5/L6/L7/Book/One.md").exists());
+        assert!(root.join("L1/L2/L3/L4/L5/L6/L7/Book/Two.md").exists());
+        assert!(std::fs::read_to_string(root.join("Book.md"))
+            .unwrap()
+            .contains("## Sections"));
+        let root_key = vault_tree::vault_root_key(&root);
+        let folder_folder_count: i64 = database
+            .conn
+            .query_row(
+                "SELECT direct_folder_count FROM vault_folders WHERE vault_root=?1 AND rel_path='L1'",
+                rusqlite::params![root_key],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(folder_folder_count, 1);
+        let note_count: i64 = database
+            .conn
+            .query_row(
+                "SELECT direct_note_count FROM vault_folders WHERE vault_root=?1 AND rel_path=?2",
+                rusqlite::params![root_key, deep_dir],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(note_count, 2);
+        let indexed_cell: i64 = database
+            .conn
+            .query_row(
+                "SELECT count(*) FROM notes WHERE id=?1",
+                rusqlite::params![crate::path_util::path_id(
+                    &root.join("L1/L2/L3/L4/L5/L6/L7/Book/One.md")
+                )],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexed_cell, 1);
+
+        // 33-level section folder is rejected.
+        let too_deep = (1..=33)
+            .map(|i| format!("D{i}"))
+            .collect::<Vec<_>>()
+            .join("/");
+        let rejected = apply_note_split_core(
+            &database.conn,
+            &scope,
+            &router,
+            ApplyNoteSplitRequest {
+                vault_path: scope.root.to_string_lossy().to_string(),
+                parent_note_path: root.join("Book.md").to_string_lossy().to_string(),
+                parent_content: "# Book\n".into(),
+                section_dir: too_deep,
+                sections: vec![ApplyNoteSplitSection {
+                    title: "X".into(),
+                    file_name: "X".into(),
+                    content: "# X\n".into(),
+                }],
+            },
+        );
+        assert!(rejected.unwrap_err().starts_with("INVALID_INPUT:"));
+    }
+
+    #[test]
+    fn apply_note_split_rolls_back_created_files_when_parent_write_fails() {
+        let (_dir, database, scope, root) = split_scope();
+        // Parent path is a directory, so replacing it atomically fails after
+        // the section files were written.
+        std::fs::create_dir_all(root.join("BadParent.md")).unwrap();
+        let router = crate::relocation::PathRouter::default();
+        let request = ApplyNoteSplitRequest {
+            vault_path: scope.root.to_string_lossy().to_string(),
+            parent_note_path: root.join("BadParent.md").to_string_lossy().to_string(),
+            parent_content: "# Parent\n".into(),
+            section_dir: "RollbackBook".into(),
+            sections: vec![
+                ApplyNoteSplitSection {
+                    title: "One".into(),
+                    file_name: "One".into(),
+                    content: "# One\n".into(),
+                },
+                ApplyNoteSplitSection {
+                    title: "Two".into(),
+                    file_name: "Two".into(),
+                    content: "# Two\n".into(),
+                },
+            ],
+        };
+        let error = apply_note_split_core(&database.conn, &scope, &router, request).unwrap_err();
+        assert!(error.starts_with("STORAGE_ERROR:"), "{error}");
+        assert!(!root.join("RollbackBook/One.md").exists());
+        assert!(!root.join("RollbackBook/Two.md").exists());
+        assert!(!root.join("RollbackBook").exists());
     }
 }

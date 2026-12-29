@@ -1332,96 +1332,216 @@ mod tests {
 }
 
 /// Compatibility projection consumed by both existing graph renderers.
+#[allow(dead_code)]
 pub fn graph(c: &Connection, vault: &str) -> Result<crate::db::GraphPayload, String> {
-    let mut stmt = c
-        .prepare(
-            "SELECT id,title,path FROM knowledge_notes WHERE vault_id=?1 AND deleted=0 ORDER BY id",
+    let root: Option<String> = c
+        .query_row(
+            "SELECT root FROM knowledge_vaults WHERE id=?1",
+            [vault],
+            |r| r.get(0),
         )
-        .map_err(|e| e.to_string())?;
-    let entries: Vec<(String, String, String)> = stmt
-        .query_map([vault], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .map_err(|e| e.to_string())?
-        .collect::<Result<_, _>>()
-        .map_err(|e| e.to_string())?;
-    let titles: HashMap<_, _> = entries
-        .iter()
-        .map(|(id, _, path)| (id.clone(), path.clone()))
-        .collect();
-    let nodes = entries
-        .into_iter()
-        .map(|(_, title, path)| crate::db::GraphNodeMeta {
-            id: path,
-            title,
-            exists: true,
-        })
-        .collect();
-    let mut stmt=c.prepare("SELECT e.source,e.target_ref FROM knowledge_edges e JOIN knowledge_notes n ON n.id=e.source WHERE n.vault_id=?1 AND n.deleted=0 ORDER BY e.source,e.target_ref").map_err(|e|e.to_string())?;
-    let mut resolved = HashSet::new();
-    {
-        let mut stmt = c.prepare(
-            "SELECT path FROM knowledge_notes WHERE vault_id=?1 AND deleted=0
-             UNION SELECT title FROM knowledge_notes WHERE vault_id=?1 AND deleted=0
-             UNION SELECT a.alias FROM aliases a JOIN knowledge_notes n ON n.path=a.note_id
-                   WHERE n.vault_id=?1 AND n.deleted=0",
-        ).map_err(|e| e.to_string())?;
-        for row in stmt
-            .query_map([vault], |r| r.get::<_, String>(0))
-            .map_err(|e| e.to_string())?
-        {
-            resolved.insert(row.map_err(|e| e.to_string())?.to_lowercase());
-        }
-    }
-    let mut seen = std::collections::HashSet::new();
-    let mut links = vec![];
-    for row in stmt
-        .query_map([vault], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })
-        .map_err(|e| e.to_string())?
-    {
-        let (id, target) = row.map_err(|e| e.to_string())?;
-        if citation_target(&target) && !resolved.contains(&target.to_lowercase()) {
-            continue;
-        }
-        if let Some(source) = titles.get(&id) {
-            if seen.insert((source.clone(), target.clone())) {
-                links.push(crate::db::GraphLinkMeta {
-                    source: source.clone(),
-                    target,
-                });
-            }
-        }
-    }
-    Ok(crate::db::GraphPayload { nodes, links })
-}
-fn citation_target(target: &str) -> bool {
-    let lower = target.trim().to_ascii_lowercase();
-    let body = lower
-        .strip_prefix("note")
-        .or_else(|| lower.strip_prefix("nb"))
-        .unwrap_or(&lower)
-        .trim();
-    !body.is_empty() && body.chars().all(|c| c.is_ascii_digit())
+        .ok();
+    let root_path = root.as_deref().map(std::path::Path::new);
+    crate::db::get_graph_for_vault(c, vault, root_path, None)
 }
 pub fn backlinks(
     c: &Connection,
     vault: &str,
     path: &str,
 ) -> Result<Vec<crate::db::BacklinkInfo>, String> {
-    let mut stmt=c.prepare("SELECT DISTINCT n.path,n.title,e.start_line FROM knowledge_edges e JOIN knowledge_notes n ON n.id=e.source JOIN knowledge_notes t ON t.vault_id=n.vault_id AND t.path=?2 WHERE n.vault_id=?1 AND n.deleted=0 AND t.deleted=0 AND (e.target_ref=t.path OR e.target_ref=t.title COLLATE NOCASE OR EXISTS(SELECT 1 FROM aliases a WHERE a.note_id=t.path AND a.alias=e.target_ref COLLATE NOCASE)) ORDER BY n.path,e.start_line").map_err(|e|e.to_string())?;
-    let out = stmt
-        .query_map(params![vault, path], |r| {
-            Ok(crate::db::BacklinkInfo {
-                source_path: r.get(0)?,
-                source_title: r.get(1)?,
-                start_line: r.get(2)?,
-                end_line: r.get(2)?,
-                matched_text: None,
+    // 1. Explicit incoming links from the per-block knowledge edges.
+    let mut out: Vec<crate::db::BacklinkInfo> = {
+        let mut stmt=c.prepare("SELECT DISTINCT n.path,n.title,e.start_line FROM knowledge_edges e JOIN knowledge_notes n ON n.id=e.source JOIN knowledge_notes t ON t.vault_id=n.vault_id AND t.path=?2 WHERE n.vault_id=?1 AND n.deleted=0 AND t.deleted=0 AND (e.target_ref=t.path OR e.target_ref=t.title COLLATE NOCASE OR EXISTS(SELECT 1 FROM aliases a WHERE a.note_id=t.path AND a.alias=e.target_ref COLLATE NOCASE)) ORDER BY n.path,e.start_line").map_err(|e|e.to_string())?;
+        let rows = stmt
+            .query_map(params![vault, path], |r| {
+                Ok(crate::db::BacklinkInfo {
+                    source_path: r.get(0)?,
+                    source_title: r.get(1)?,
+                    start_line: r.get(2)?,
+                    end_line: r.get(2)?,
+                    matched_text: None,
+                })
             })
-        })
-        .map_err(|e| e.to_string())?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    let mut seen_sources: HashSet<String> = out.iter().map(|b| b.source_path.clone()).collect();
+
+    // 2. Legacy block-aware backlink rows (with matched text + line range).
+    let has_backlinks = c
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='backlinks')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(false);
+    if has_backlinks {
+        let normalized_candidate = crate::path_util::path_id(std::path::Path::new(path));
+        for candidate_path in [path, normalized_candidate.as_str()] {
+            let mut stmt = c
+                .prepare(
+                    "SELECT b.source_path,
+                            COALESCE(n.title, k.title, b.source_path),
+                            b.start_line,
+                            b.end_line,
+                            b.matched_text
+                     FROM backlinks b
+                     LEFT JOIN notes n ON n.id=b.source_path
+                     LEFT JOIN knowledge_notes k ON k.path=b.source_path AND k.deleted=0
+                     WHERE b.target_path=?1 AND b.source_path != ?1
+                     ORDER BY b.source_path, b.start_line",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![candidate_path], |r| {
+                    Ok(crate::db::BacklinkInfo {
+                        source_path: r.get(0)?,
+                        source_title: r.get(1)?,
+                        start_line: r.get(2)?,
+                        end_line: r.get(3)?,
+                        matched_text: r.get(4)?,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let info = row.map_err(|e| e.to_string())?;
+                if seen_sources.insert(info.source_path.clone()) {
+                    out.push(info);
+                }
+            }
+        }
+    }
+
+    // 3. Explicit resolved graph edges (fast target index).
+    if let Ok(has_resolved) = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='resolved_graph_edges')",
+        [],
+        |r| r.get::<_, bool>(0),
+    ) {
+        if has_resolved {
+            let mut stmt = c
+                .prepare(
+                    "SELECT DISTINCT source FROM resolved_graph_edges
+                     WHERE target=?1 AND source != ?1",
+                )
+                .map_err(|e| e.to_string())?;
+            let resolved_rows: Vec<String> = stmt
+                .query_map(params![path], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?
+                .filter_map(Result::ok)
+                .collect();
+            for source_path in resolved_rows {
+                if seen_sources.insert(source_path.clone()) {
+                    let title = c
+                        .query_row(
+                            "SELECT title FROM knowledge_notes WHERE path=?1 AND deleted=0",
+                            params![source_path],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .or_else(|_| {
+                            c.query_row(
+                                "SELECT title FROM notes WHERE id=?1",
+                                params![source_path],
+                                |r| r.get::<_, String>(0),
+                            )
+                        })
+                        .unwrap_or_else(|_| source_path.clone());
+                    out.push(crate::db::BacklinkInfo {
+                        source_path,
+                        source_title: title,
+                        start_line: 1,
+                        end_line: 1,
+                        matched_text: None,
+                    });
+                }
+            }
+        }
+    }
+
+    // 4. On-demand unlinked-mention discovery via `knowledge_fts` BM25/phrase
+    // search for the active note's title and aliases. Only ever runs for the
+    // one active note, never across the whole vault during indexing.
+    let target_meta: Option<(String, String)> = c
+        .query_row(
+            "SELECT title, path FROM knowledge_notes WHERE vault_id=?1 AND path=?2 AND deleted=0",
+            params![vault, path],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok();
+    let title = target_meta
+        .as_ref()
+        .map(|(title, _)| title.clone())
+        .or_else(|| {
+            c.query_row("SELECT title FROM notes WHERE id=?1", params![path], |r| r.get(0))
+                .ok()
+        });
+    let mut terms: Vec<String> = Vec::new();
+    if let Some(title) = title {
+        let title = title.trim();
+        if !title.is_empty() {
+            terms.push(title.to_string());
+        }
+    }
+    if let Ok(mut stmt) = c.prepare("SELECT alias FROM aliases WHERE note_id=?1 AND trim(alias)!=''") {
+        if let Ok(rows) = stmt.query_map(params![path], |r| r.get::<_, String>(0)) {
+            for alias in rows.flatten() {
+                if terms.len() >= 8 {
+                    break;
+                }
+                terms.push(alias);
+            }
+        }
+    }
+    let has_fts = c
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_fts')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(false);
+    if has_fts && !terms.is_empty() {
+        let root: Option<String> = c
+            .query_row(
+                "SELECT root FROM knowledge_vaults WHERE id=?1",
+                params![vault],
+                |r| r.get(0),
+            )
+            .ok();
+        let hits = crate::db::fts_bm25_candidates(c, &terms, path, 25).unwrap_or_default();
+        for hit in hits {
+            if hit.note_path == path || !seen_sources.insert(hit.note_path.clone()) {
+                continue;
+            }
+            if let Some(root) = root.as_deref() {
+                if crate::path_util::relative_to(
+                    std::path::Path::new(root),
+                    std::path::Path::new(&hit.note_path),
+                )
+                .is_none()
+                {
+                    continue;
+                }
+            }
+            let source_title: String = c
+                .query_row(
+                    "SELECT COALESCE(n.title, k.title, ?1)
+                     FROM (SELECT ?1 AS id) base
+                     LEFT JOIN notes n ON n.id=base.id
+                     LEFT JOIN knowledge_notes k ON k.path=base.id AND k.deleted=0",
+                    params![hit.note_path],
+                    |r| r.get(0),
+                )
+                .unwrap_or_else(|_| hit.note_path.clone());
+            out.push(crate::db::BacklinkInfo {
+                source_path: hit.note_path,
+                source_title,
+                start_line: 1,
+                end_line: 1,
+                matched_text: None,
+            });
+        }
+    }
     Ok(out)
 }
 
@@ -1872,10 +1992,14 @@ mod integration_tests {
             .iter()
             .all(|n| !matches!(n.id.as_str(), "1" | "Note 1" | "nb 1")));
 
-        // A real note with a citation-shaped title resolves, so its edge stays.
+        // A real note with a citation-shaped title resolves, so its edge stays
+        // (edges point at the canonical vault-relative node id).
         super::super::sync(&c, &a, "/a/Note 1.md", "Target").unwrap();
         let projected = graph(&c, &a).unwrap();
-        assert!(projected.links.iter().any(|link| link.target == "Note 1"));
+        assert!(projected
+            .links
+            .iter()
+            .any(|link| link.target == "Note 1.md"));
     }
     #[test]
     #[ignore = "100k-block load fixture; run explicitly"]

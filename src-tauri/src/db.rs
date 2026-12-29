@@ -22,15 +22,17 @@ pub struct BacklinkInfo {
     pub matched_text: Option<String>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct GraphNodeMeta {
     pub id: String,
     pub title: String,
     pub exists: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub links_count: Option<usize>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct GraphLinkMeta {
     pub source: String,
@@ -39,11 +41,54 @@ pub struct GraphLinkMeta {
 
 /// Lightweight, content-free snapshot of the knowledge graph, served from
 /// SQLite so the force-graph never needs the full vault contents in React.
-#[derive(serde::Serialize, serde::Deserialize, Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct GraphPayload {
+    #[serde(default)]
+    pub version: u64,
     pub nodes: Vec<GraphNodeMeta>,
     pub links: Vec<GraphLinkMeta>,
+}
+
+static GRAPH_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Advances the process-wide monotonic graph structural version.
+pub fn note_graph_changed() -> u64 {
+    GRAPH_VERSION.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+}
+
+/// Seeds the monotonic graph version from persisted vault revisions and
+/// returns the current value. Never decreases the counter.
+pub fn current_graph_version(conn: Option<&Connection>) -> u64 {
+    if let Some(conn) = conn {
+        let revision: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(revision),0) FROM knowledge_vaults",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0)
+            .max(0);
+        let revision = revision as u64;
+        let mut current = GRAPH_VERSION.load(std::sync::atomic::Ordering::SeqCst);
+        while revision > current {
+            match GRAPH_VERSION.compare_exchange(
+                current,
+                revision,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(actual) => {
+                    if actual <= current {
+                        break;
+                    }
+                    current = actual;
+                }
+            }
+        }
+    }
+    GRAPH_VERSION.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
@@ -347,7 +392,10 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             id TEXT PRIMARY KEY,
             title TEXT NOT NULL,
             path TEXT NOT NULL,
-            updated_at INTEGER
+            updated_at INTEGER,
+            mtime_ns INTEGER,
+            size_bytes INTEGER,
+            parent_rel TEXT
         );
 
         CREATE TABLE IF NOT EXISTS aliases (
@@ -356,6 +404,45 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             FOREIGN KEY(note_id) REFERENCES notes(id) ON DELETE CASCADE
         );
         CREATE INDEX IF NOT EXISTS idx_aliases_note ON aliases(note_id);
+        CREATE INDEX IF NOT EXISTS idx_aliases_alias_nocase ON aliases(alias COLLATE NOCASE);
+        CREATE INDEX IF NOT EXISTS idx_notes_parent_rel ON notes(parent_rel, title COLLATE NOCASE);
+        CREATE INDEX IF NOT EXISTS idx_notes_title_nocase ON notes(title COLLATE NOCASE);
+
+        CREATE TABLE IF NOT EXISTS vault_folders (
+            vault_root TEXT NOT NULL,
+            rel_path TEXT NOT NULL,
+            parent_rel TEXT NOT NULL,
+            name TEXT NOT NULL,
+            direct_folder_count INTEGER NOT NULL DEFAULT 0,
+            direct_note_count INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(vault_root, rel_path)
+        );
+        CREATE INDEX IF NOT EXISTS idx_vault_folders_parent
+            ON vault_folders(vault_root, parent_rel, name COLLATE NOCASE);
+
+        CREATE TABLE IF NOT EXISTS vault_relocations (
+            id TEXT PRIMARY KEY,
+            vault_root TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            old_rel TEXT NOT NULL,
+            new_rel TEXT NOT NULL,
+            state TEXT NOT NULL,
+            fs_done INTEGER NOT NULL DEFAULT 0,
+            total_items INTEGER NOT NULL DEFAULT 1,
+            moved_items INTEGER NOT NULL DEFAULT 0,
+            error TEXT,
+            created_at INTEGER NOT NULL DEFAULT (unixepoch())
+        );
+        CREATE INDEX IF NOT EXISTS idx_vault_relocations_vault
+            ON vault_relocations(vault_root, state);
+
+        CREATE TABLE IF NOT EXISTS resolved_graph_edges (
+            source TEXT NOT NULL,
+            target TEXT NOT NULL,
+            PRIMARY KEY(source, target)
+        );
+        CREATE INDEX IF NOT EXISTS idx_resolved_graph_edges_target
+            ON resolved_graph_edges(target);
 
         CREATE TABLE IF NOT EXISTS backlinks (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -467,7 +554,31 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         CREATE INDEX IF NOT EXISTS idx_chat_messages_session ON chat_messages(session_id, created_at ASC);
         "#,
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    // Additive columns for databases created before scale upgrades.
+    ensure_column(conn, "notes", "mtime_ns", "INTEGER")?;
+    ensure_column(conn, "notes", "size_bytes", "INTEGER")?;
+    ensure_column(conn, "notes", "parent_rel", "TEXT")?;
+    Ok(())
+}
+
+/// Adds `column` to `table` when an older schema predates it.
+fn ensure_column(conn: &Connection, table: &str, column: &str, definition: &str) -> Result<(), String> {
+    let exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+            params![table, column],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if !exists {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// Normalizes a topic tag: trims whitespace and strips any leading `@`/`#`.
@@ -881,14 +992,52 @@ pub(crate) fn upsert_note_in_tx(
     path: &str,
     aliases: &[String],
 ) -> Result<(), String> {
+    upsert_note_with_stat_in_tx(conn, id, title, path, aliases, None, None, None)
+}
+
+/// Inserts or updates a note together with filesystem stat/tree metadata.
+/// `None` stat fields keep the previously stored value on conflict.
+pub fn upsert_note_with_stat(
+    conn: &Connection,
+    id: &str,
+    title: &str,
+    path: &str,
+    aliases: &[String],
+    mtime_ns: Option<i64>,
+    size_bytes: Option<i64>,
+    parent_rel: Option<&str>,
+) -> Result<(), String> {
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    upsert_note_with_stat_in_tx(
+        &tx, id, title, path, aliases, mtime_ns, size_bytes, parent_rel,
+    )?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
+/// `upsert_note_with_stat` inside the caller's write transaction.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn upsert_note_with_stat_in_tx(
+    conn: &Connection,
+    id: &str,
+    title: &str,
+    path: &str,
+    aliases: &[String],
+    mtime_ns: Option<i64>,
+    size_bytes: Option<i64>,
+    parent_rel: Option<&str>,
+) -> Result<(), String> {
     let tx = conn;
     tx.execute(
-        "INSERT INTO notes (id, title, path, updated_at) VALUES (?1, ?2, ?3, strftime('%s','now'))
+        "INSERT INTO notes (id, title, path, updated_at, mtime_ns, size_bytes, parent_rel)
+         VALUES (?1, ?2, ?3, strftime('%s','now'), ?4, ?5, ?6)
          ON CONFLICT(id) DO UPDATE SET
             title = excluded.title,
             path = excluded.path,
-            updated_at = excluded.updated_at",
-        params![id, title, path],
+            updated_at = excluded.updated_at,
+            mtime_ns = COALESCE(excluded.mtime_ns, notes.mtime_ns),
+            size_bytes = COALESCE(excluded.size_bytes, notes.size_bytes),
+            parent_rel = COALESCE(excluded.parent_rel, notes.parent_rel)",
+        params![id, title, path, mtime_ns, size_bytes, parent_rel],
     )
     .map_err(|e| e.to_string())?;
 
@@ -908,6 +1057,28 @@ pub(crate) fn upsert_note_in_tx(
     }
 
     crate::knowledge::refresh_meta_fts(&tx, path)?;
+    note_graph_changed();
+    Ok(())
+}
+
+/// Stores filesystem stat + parent folder metadata on the knowledge note row.
+pub(crate) fn set_knowledge_note_stat_in_tx(
+    conn: &Connection,
+    vault_id: &str,
+    path: &str,
+    mtime_ns: Option<i64>,
+    size_bytes: Option<i64>,
+    parent_rel: Option<&str>,
+) -> Result<(), String> {
+    conn.execute(
+        "UPDATE knowledge_notes SET
+            mtime_ns=COALESCE(?3, mtime_ns),
+            size_bytes=COALESCE(?4, size_bytes),
+            parent_rel=COALESCE(?5, parent_rel)
+         WHERE vault_id=?1 AND path=?2 AND deleted=0",
+        params![vault_id, path, mtime_ns, size_bytes, parent_rel],
+    )
+    .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -984,6 +1155,8 @@ pub fn rename_folder_paths(
     // it when it happens to carry a path, mirroring the watcher's rename).
     re_point(&tx, "links", "source")?;
     re_point(&tx, "links", "target")?;
+    re_point(&tx, "resolved_graph_edges", "source")?;
+    re_point(&tx, "resolved_graph_edges", "target")?;
     re_point(&tx, "embeddings", "note_id")?;
     re_point(&tx, "block_embeddings", "note_id")?;
     re_point(&tx, "tags", "note_id")?;
@@ -993,7 +1166,9 @@ pub fn rename_folder_paths(
 
     tx.execute_batch("PRAGMA foreign_keys = ON")
         .map_err(|e| e.to_string())?;
-    tx.commit().map_err(|e| e.to_string())
+    tx.commit().map_err(|e| e.to_string())?;
+    note_graph_changed();
+    Ok(())
 }
 
 /// Removes every index entry whose path no longer exists on disk.
@@ -1114,7 +1289,9 @@ pub fn purge_stale_notes(conn: &Connection, existing: &HashSet<String>) -> Resul
     tx.execute("DELETE FROM tags WHERE note_id NOT IN (SELECT id FROM notes)", [])
         .map_err(|e| e.to_string())?;
 
-    tx.commit().map_err(|e| e.to_string())
+    tx.commit().map_err(|e| e.to_string())?;
+    note_graph_changed();
+    Ok(())
 }
 
 /// Per-source/target backlink row cap and per-note total cap. A multi-MB note
@@ -1253,6 +1430,7 @@ pub(crate) fn update_backlinks_in_tx(
         }
     }
 
+    note_graph_changed();
     Ok(())
 }
 
@@ -1297,6 +1475,7 @@ pub fn get_incoming_backlinks(
 
 /// Backlinks + applied links for a single active note (lightweight IPC: only
 /// the current note's graph edges, never the whole vault).
+#[allow(dead_code)]
 pub fn get_backlinks_for_note(
     conn: &Connection,
     note_path: &str,
@@ -1354,68 +1533,34 @@ pub(crate) fn update_links_flat_in_tx(
         .map_err(|e| e.to_string())?;
     }
 
+    note_graph_changed();
     Ok(())
 }
 
 /// Reads the knowledge graph (existing notes + applied-link edges) from SQLite.
 /// Existing nodes come from `notes`; edges come from `links`, with both sides
 /// resolved to display titles so the frontend needs no file contents.
+#[allow(dead_code)]
 pub fn get_graph(conn: &Connection) -> Result<GraphPayload, String> {
-    // One read transaction: nodes and links must come from the same snapshot.
-    // The frontend reloads the graph right after split/rename/ingest while a
-    // full re-index is still mid-flight, and in WAL mode two separate reads
-    // can observe different commits — a link row could reference a note whose
-    // `notes` row the nodes query didn't see yet, which crashes d3-force with
-    // "node not found: <id>". A single transaction pins both queries to one
-    // consistent view.
+    // Single read transaction pins nodes + links to one consistent snapshot.
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-
-    let mut nodes = Vec::new();
-    {
-        let mut stmt = conn
-            .prepare("SELECT id, title FROM notes WHERE path != '' AND title != ''")
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([], |row| {
-                let id: String = row.get(0)?;
-                let title: String = row.get(1)?;
-                Ok(GraphNodeMeta {
-                    id: id.clone(),
-                    title,
-                    exists: true,
-                })
-            })
-            .map_err(|e| e.to_string())?;
-        for row in rows {
-            nodes.push(row.map_err(|e| e.to_string())?);
-        }
-    }
-
-    let mut links = Vec::new();
-    {
-        let mut stmt = conn
-            .prepare(
-                "SELECT COALESCE(n.title, l.source), COALESCE(m.title, l.target)
-                 FROM links l
-                 LEFT JOIN notes n ON n.id = l.source
-                 LEFT JOIN notes m ON m.id = l.target
-                 WHERE l.source != '' AND l.target != ''",
-            )
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([], |row| {
-                let source: String = row.get(0)?;
-                let target: String = row.get(1)?;
-                Ok(GraphLinkMeta { source, target })
-            })
-            .map_err(|e| e.to_string())?;
-        for row in rows {
-            links.push(row.map_err(|e| e.to_string())?);
-        }
-    }
-
+    let payload = crate::resolver::build_graph(&tx, None, None, None)?;
     tx.commit().map_err(|e| e.to_string())?;
-    Ok(GraphPayload { nodes, links })
+    Ok(payload)
+}
+
+/// Accurate, path- and alias-disambiguated graph for a specific vault, with
+/// optional `PathRouter` logical remapping for in-flight relocations.
+pub fn get_graph_for_vault(
+    conn: &Connection,
+    vault_id: &str,
+    vault_root: Option<&Path>,
+    router: Option<&crate::relocation::PathRouter>,
+) -> Result<GraphPayload, String> {
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let payload = crate::resolver::build_graph(&tx, Some(vault_id), vault_root, router)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(payload)
 }
 
 /// Permanently dismisses a link suggestion for a specific note.

@@ -5,13 +5,24 @@ use rusqlite::params;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::db;
 use crate::engine::indexer::{is_self_write, suppress_self_write, SELF_WRITE_MASK_MS};
 
 const DEBOUNCE_MS: u64 = 500;
+
+/// Directory-prefix self-write mask with TTL (used by relocation moves to
+/// suppress the OS `notify` event storm for large folder moves).
+pub fn mark_prefix(path: &Path) {
+    crate::engine::indexer::mark_prefix(path);
+}
+
+/// Directory-prefix mask with a custom TTL in milliseconds.
+pub fn suppress_prefix_self_write(path: &Path, delay_ms: u64) {
+    crate::engine::indexer::suppress_prefix_self_write(path, delay_ms);
+}
 
 #[derive(serde::Serialize, Clone)]
 pub struct VaultChangePayload {
@@ -147,27 +158,100 @@ fn handle_change(app_handle: &AppHandle, path: &Path) {
     let Ok(conn) = db::init_db(app_handle) else {
         return;
     };
+    let scope = crate::knowledge::current(app_handle).ok();
+    let existed: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM notes WHERE id=?1)",
+            params![path_str],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    let old_aliases: Vec<String> = conn
+        .prepare("SELECT alias FROM aliases WHERE note_id=?1")
+        .ok()
+        .and_then(|mut stmt| {
+            stmt.query_map(params![path_str], |r| r.get::<_, String>(0))
+                .ok()
+                .map(|rows| {
+                    let mut list: Vec<String> = rows.filter_map(Result::ok).collect();
+                    list.sort();
+                    list
+                })
+        })
+        .unwrap_or_default();
 
     if let Err(error) = crate::knowledge::sync_file(app_handle, path, &content) {
         log::error!("Knowledge update: {error}");
     }
     let aliases = extract_aliases(&content);
-    if db::upsert_note(&conn, &path_str, &title, &path_str, &aliases).is_err() {
+    let (mtime_ns, size_bytes) = crate::vault_tree::stat_for_path(path);
+    let parent_rel = scope
+        .as_ref()
+        .map(|s| crate::vault_tree::note_parent_rel(&s.root, &path_str))
+        .unwrap_or_default();
+    if db::upsert_note_with_stat(
+        &conn,
+        &path_str,
+        &title,
+        &path_str,
+        &aliases,
+        mtime_ns,
+        size_bytes,
+        Some(&parent_rel),
+    )
+    .is_err()
+    {
         return;
     }
     let _ = db::sync_note_tags(&conn, &path_str, &content);
 
-    if let Ok(dictionary) = crate::knowledge::current(app_handle)
-        .and_then(|s| crate::knowledge::dictionary(&conn, &s.vault_id))
-    {
-        let linker = {
-            let state = app_handle.state::<crate::AppState>();
-            crate::cached_linker(&state, dictionary)
-        };
-        let mentions = linker.find_mentions(&content, Some(&path_str));
-        let _ = db::update_backlinks(&conn, &path_str, &mentions, &content);
+    if let Some(scope) = scope.as_ref() {
+        if let Some(linker) = crate::autosave_linker(app_handle, &conn, &scope.vault_id) {
+            let mentions = linker.find_mentions(&content, Some(&path_str));
+            let _ = db::update_backlinks(&conn, &path_str, &mentions, &content);
+        }
         let targets = db::extract_applied_links(&content);
         let _ = db::update_links_flat(&conn, &path_str, &targets);
+        let root_key = crate::vault_tree::vault_root_key(&scope.root);
+        let added = if !existed {
+            crate::vault_tree::adjust_folder_note_count(&conn, &root_key, &parent_rel, 1)
+                .unwrap_or_default()
+        } else {
+            crate::vault_tree::ensure_folder_chain(&conn, &root_key, &parent_rel)
+                .unwrap_or_default()
+        };
+        let mut new_aliases: Vec<String> = aliases
+            .iter()
+            .map(|a| a.trim().to_string())
+            .filter(|a| !a.is_empty())
+            .collect();
+        new_aliases.sort();
+        if !existed || old_aliases != new_aliases {
+            crate::bump_dictionary_revision(app_handle);
+        }
+        if !existed {
+            let relative_path =
+                crate::vault_tree::relative_slashes(&scope.root, Path::new(&path_str))
+                    .unwrap_or_default();
+            let updated_at = mtime_ns.map(|ns| ns / 1_000_000_000).unwrap_or(0);
+            let mut draft = crate::vault_tree::VaultTreeDeltaDraft::new("created");
+            draft
+                .added_notes
+                .push(crate::vault_tree::VaultTreeDeltaNote {
+                    path: path_str.clone(),
+                    relative_path,
+                    title: title.clone(),
+                    updated_at,
+                });
+            draft.added_folders = added;
+            crate::vault_tree::emit_delta_best_effort(
+                app_handle,
+                Some(&conn),
+                &scope.root,
+                &root_key,
+                draft,
+            );
+        }
     }
 
     let _ = app_handle.emit(
@@ -184,6 +268,13 @@ fn handle_remove(app_handle: &AppHandle, path: &Path) {
     let path_str = crate::path_util::path_id(path);
 
     if let Ok(conn) = db::init_db(app_handle) {
+        let parent_rel: Option<String> = conn
+            .query_row(
+                "SELECT COALESCE(parent_rel,'') FROM notes WHERE id=?1",
+                params![path_str],
+                |r| r.get(0),
+            )
+            .ok();
         let _ = crate::knowledge::remove(&conn, &path_str);
         let _ = crate::knowledge::publish_path_change(app_handle, &conn, &path_str);
         let _ = conn.execute("DELETE FROM notes WHERE id = ?1", params![path_str]);
@@ -195,6 +286,29 @@ fn handle_remove(app_handle: &AppHandle, path: &Path) {
             "DELETE FROM links WHERE source = ?1 OR target = ?1",
             params![path_str],
         );
+        let _ = conn.execute(
+            "DELETE FROM resolved_graph_edges WHERE source = ?1 OR target = ?1",
+            params![path_str],
+        );
+        if let Ok(scope) = crate::knowledge::current(app_handle) {
+            let root_key = crate::vault_tree::vault_root_key(&scope.root);
+            if let Some(parent) = parent_rel {
+                let _ = crate::vault_tree::adjust_folder_note_count(
+                    &conn, &root_key, &parent, -1,
+                );
+            }
+            // Watcher-driven deletions are external changes; publish the delta.
+            let mut draft = crate::vault_tree::VaultTreeDeltaDraft::new("deleted");
+            draft.removed_paths.push(path_str.clone());
+            crate::vault_tree::emit_delta_best_effort(
+                app_handle,
+                Some(&conn),
+                &scope.root,
+                &root_key,
+                draft,
+            );
+        }
+        crate::bump_dictionary_revision(app_handle);
     }
 
     let _ = app_handle.emit(

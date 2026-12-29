@@ -101,6 +101,39 @@ pub struct AppearanceConfig {
     /// Whether knowledge-graph nodes carry bioluminescent glow.
     #[serde(default = "default_true")]
     pub graph_bioluminescence: bool,
+    /// 3D brain graph note node size scale, clamped to `0.35..=2.50`.
+    #[serde(
+        default = "default_brain_node_size",
+        deserialize_with = "deserialize_brain_node_size"
+    )]
+    pub brain_node_size: f64,
+}
+
+pub const BRAIN_NODE_SIZE_MIN: f64 = 0.35;
+pub const BRAIN_NODE_SIZE_MAX: f64 = 2.50;
+
+pub fn default_brain_node_size() -> f64 {
+    1.0
+}
+
+/// Clamps a brain-node size value: non-finite falls back to the default `1.0`;
+/// finite values outside `0.35..=2.50` are clamped into range.
+pub fn clamp_brain_node_size(value: f64) -> f64 {
+    if !value.is_finite() {
+        return default_brain_node_size();
+    }
+    value.clamp(BRAIN_NODE_SIZE_MIN, BRAIN_NODE_SIZE_MAX)
+}
+
+fn deserialize_brain_node_size<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<f64>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(value) => clamp_brain_node_size(value),
+        None => default_brain_node_size(),
+    })
 }
 
 pub fn default_graph_3d_style() -> String {
@@ -319,7 +352,23 @@ impl Default for AppearanceConfig {
             editor_font: String::new(),
             mono_font: String::new(),
             graph_bioluminescence: default_true(),
+            brain_node_size: default_brain_node_size(),
         }
+    }
+}
+
+impl AppearanceConfig {
+    /// Normalizes server-clamped fields in place.
+    pub fn normalize(&mut self) {
+        self.brain_node_size = clamp_brain_node_size(self.brain_node_size);
+    }
+}
+
+impl RuntimeConfig {
+    /// Normalizes server-clamped sections in place.
+    pub fn normalize(&mut self) {
+        self.study.normalize();
+        self.appearance.normalize();
     }
 }
 
@@ -402,7 +451,7 @@ pub fn load_runtime_config(app: &tauri::AppHandle) -> Option<RuntimeConfig> {
     let path = config_path(app).ok()?;
     let raw = std::fs::read_to_string(&path).ok()?;
     let mut config: RuntimeConfig = serde_json::from_str(&raw).ok()?;
-    config.study.normalize();
+    config.normalize();
     Some(config)
 }
 
@@ -430,7 +479,7 @@ fn save_config_at(
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let mut config = config.clone();
-    config.study.normalize();
+    config.normalize();
     if config.omni_route.api_key.is_empty() && config.omni_route.credential_ref.is_empty() {
         if let Some(previous) = std::fs::read_to_string(path)
             .ok()
@@ -893,6 +942,43 @@ mod tests {
         assert_eq!(bounds(2, 6), (2, 6));
         assert_eq!(bounds(8, 8), (8, 8));
         assert_eq!(bounds(usize::MAX, usize::MAX), (8, 8));
+    }
+
+    #[test]
+    fn brain_node_size_defaults_clamps_and_round_trips() {
+        let defaults: AppearanceConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(defaults.brain_node_size, 1.0);
+        let null_value: AppearanceConfig =
+            serde_json::from_value(serde_json::json!({"brainNodeSize": null})).unwrap();
+        assert_eq!(null_value.brain_node_size, 1.0);
+        let low: AppearanceConfig =
+            serde_json::from_value(serde_json::json!({"brainNodeSize": 0.1})).unwrap();
+        assert_eq!(low.brain_node_size, 0.35);
+        let high: AppearanceConfig =
+            serde_json::from_value(serde_json::json!({"brainNodeSize": 9.9})).unwrap();
+        assert_eq!(high.brain_node_size, 2.5);
+        let mid: AppearanceConfig =
+            serde_json::from_value(serde_json::json!({"brainNodeSize": 1.4})).unwrap();
+        assert_eq!(mid.brain_node_size, 1.4);
+
+        let legacy: RuntimeConfig = serde_json::from_value(serde_json::json!({
+            "appearance": {"themeStyle": "glass"}
+        }))
+        .unwrap();
+        assert_eq!(legacy.appearance.brain_node_size, 1.0);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut config = RuntimeConfig::default();
+        config.appearance.brain_node_size = f64::NAN;
+        let saved = save_config_at(&path, &config, |_| Ok(())).unwrap();
+        assert_eq!(saved.appearance.brain_node_size, 1.0);
+        config.appearance.brain_node_size = 99.0;
+        let saved = save_config_at(&path, &config, |_| Ok(())).unwrap();
+        assert_eq!(saved.appearance.brain_node_size, 2.5);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let loaded: RuntimeConfig = serde_json::from_str(&raw).unwrap();
+        assert_eq!(loaded.appearance.brain_node_size, 2.5);
     }
 
     #[test]

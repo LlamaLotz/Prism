@@ -30,6 +30,8 @@ pub struct KnowledgeRuntime {
     pub embed_lock: std::sync::Arc<Mutex<()>>,
     pub http: std::sync::OnceLock<reqwest::Client>,
     pub approvals: Mutex<HashMap<String, models::Approval>>,
+    /// In-memory logical path overlay for in-flight virtual relocations.
+    pub path_router: std::sync::Arc<crate::relocation::PathRouter>,
 }
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -57,9 +59,26 @@ pub fn activate(app: &tauri::AppHandle, root: &Path) -> Result<Scope, String> {
     };
     operations::recover(&conn, &scope)?;
     documents::recover_batches(&conn, &scope)?;
-    reconcile_tags(&conn, &scope.vault_id)?;
+    // Legacy vaults are tag-reconciled once; subsequent activations skip the
+    // full-disk pass entirely using the persisted per-vault stamp.
+    let reconciled: i64 = conn
+        .query_row(
+            "SELECT COALESCE(tags_reconciled_v1,0) FROM knowledge_vaults WHERE id=?1",
+            [&scope.vault_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if reconciled == 0 {
+        reconcile_tags(&conn, &scope.vault_id)?;
+        conn.execute(
+            "UPDATE knowledge_vaults SET tags_reconciled_v1=1 WHERE id=?1",
+            [&scope.vault_id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
     *active = Some(scope.clone());
     drop(active);
+    crate::relocation::recover_pending(app, &conn, &scope)?;
     jobs::vault_generation_changed(&scope);
     *state.embeddings.lock().unwrap() = None;
     state.approvals.lock().unwrap().clear();
@@ -84,20 +103,24 @@ pub fn reconcile_tags(conn: &Connection, vault_id: &str) -> Result<usize, String
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
     };
     let mut synced = 0usize;
-    for path in paths {
-        let Ok(content) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let title = Path::new(&path)
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-        let aliases = crate::note_properties::list(&content, "aliases");
-        let _ = crate::db::upsert_note(conn, &path, &title, &path, &aliases);
-        if crate::db::sync_note_tags(conn, &path, &content).is_ok() {
-            synced += 1;
+    for chunk in paths.chunks(2_500) {
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        for path in chunk {
+            let Ok(content) = std::fs::read_to_string(path) else {
+                continue;
+            };
+            let title = Path::new(path)
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string();
+            let aliases = crate::note_properties::list(&content, "aliases");
+            let _ = crate::db::upsert_note_in_tx(&tx, path, &title, path, &aliases);
+            if crate::db::sync_note_tags_in_tx(&tx, path, &content).is_ok() {
+                synced += 1;
+            }
         }
+        tx.commit().map_err(|e| e.to_string())?;
     }
     conn.execute("DELETE FROM tags WHERE note_id NOT IN (SELECT id FROM notes)", [])
         .map_err(|e| e.to_string())?;
@@ -655,6 +678,7 @@ pub(crate) fn sync_in_tx(
         [vault_id],
     )
     .map_err(|e| e.to_string())?;
+    crate::db::note_graph_changed();
     Ok((id, true))
 }
 // Record invalidation in the same transaction as a path mutation so snapshots
@@ -703,8 +727,17 @@ pub fn move_path(conn: &Connection, old: &str, new: &str) -> Result<(), String> 
         params![new, old],
     )
     .map_err(|e| e.to_string())?;
+    let _ = tx.execute(
+        "UPDATE resolved_graph_edges SET source=?1 WHERE source=?2",
+        params![new, old],
+    );
+    let _ = tx.execute(
+        "UPDATE resolved_graph_edges SET target=?1 WHERE target=?2",
+        params![new, old],
+    );
     tx.commit().map_err(|e| e.to_string())?;
     refresh_meta_fts(conn, &new)?;
+    crate::db::note_graph_changed();
     Ok(())
 }
 pub fn remove(conn: &Connection, path: &str) -> Result<(), String> {
@@ -729,7 +762,9 @@ pub fn remove(conn: &Connection, path: &str) -> Result<(), String> {
         [path],
     )
     .map_err(|e| e.to_string())?;
-    tx.commit().map_err(|e| e.to_string())
+    tx.commit().map_err(|e| e.to_string())?;
+    crate::db::note_graph_changed();
+    Ok(())
 }
 
 /// Removes index rows whose stored path is not the canonical path identity.
@@ -820,6 +855,7 @@ pub fn reconcile_paths(conn: &Connection, vault_id: &str) -> Result<usize, Strin
     }
 
     tx.commit().map_err(|e| e.to_string())?;
+    crate::db::note_graph_changed();
     Ok(stale.len())
 }
 

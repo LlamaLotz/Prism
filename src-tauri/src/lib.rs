@@ -23,14 +23,18 @@ mod fonts;
 mod knowledge;
 mod local_llm;
 mod mcp_search;
+mod relocation;
+mod resolver;
 mod search;
 pub mod linker;
 pub mod menu;
 mod path_util;
 mod structure;
+mod vault_tree;
 mod watcher;
 
 use linker::{LinkMention, LinkerEngine, NoteLinker};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
 
@@ -43,6 +47,12 @@ pub struct WebSearchResult {
     snippet: String,
 }
 use crate::engine::indexer::{suppress_self_write, SELF_WRITE_MASK_MS};
+
+pub struct LinkerCache {
+    pub dictionary: Vec<(String, String)>,
+    pub linker: Arc<NoteLinker>,
+    pub revision: u64,
+}
 
 pub struct AppState {
     pub linker: Mutex<Option<LinkerEngine>>,
@@ -62,10 +72,13 @@ pub struct AppState {
     /// sessions double the all-core spike; this lock guarantees exactly one
     /// inference job at a time.
     pub embed_lock: Arc<Mutex<()>>,
-    /// Cached Aho-Corasick automaton (NoteLinker), rebuilt only when the vault
-    /// dictionary changes instead of on every scan (per-keystroke-pause scans
-    /// rebuild it today, which is pure CPU waste).
-    pub linker_cache: Mutex<Option<(Vec<(String, String)>, Arc<NoteLinker>)>>,
+    /// Cached Aho-Corasick automaton (NoteLinker) plus the dictionary revision
+    /// it was built from. Rebuilt only when a note is created, deleted, renamed
+    /// or changes aliases, never on every 800 ms body autosave.
+    pub linker_cache: Mutex<Option<LinkerCache>>,
+    /// Monotonic dictionary revision bumped on note create/delete/rename and
+    /// alias frontmatter changes.
+    pub dictionary_revision: AtomicU64,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
@@ -427,14 +440,104 @@ pub(crate) fn get_embedding_engine(
 /// part, and `scan_unlinked_mentions`/`write_file` run it on every save).
 pub fn cached_linker(state: &AppState, dictionary: Vec<(String, String)>) -> Arc<NoteLinker> {
     let mut cache = state.linker_cache.lock().unwrap();
-    if let Some((cached_dict, linker)) = cache.as_ref() {
-        if *cached_dict == dictionary {
-            return linker.clone();
+    if let Some(cached) = cache.as_ref() {
+        if cached.dictionary == dictionary {
+            return cached.linker.clone();
         }
     }
     let linker = Arc::new(NoteLinker::new(dictionary.clone()));
-    *cache = Some((dictionary, linker.clone()));
+    let revision = state
+        .dictionary_revision
+        .load(std::sync::atomic::Ordering::Acquire);
+    *cache = Some(LinkerCache {
+        dictionary,
+        linker: linker.clone(),
+        revision,
+    });
     linker
+}
+
+/// Returns a warm cached linker when `dictionary_revision` has not changed
+/// since it was built. For huge vaults (`> 25_000` notes) a stale/missing cache
+/// never blocks an autosave on building a giant Aho-Corasick automaton.
+pub fn autosave_linker(
+    app: &tauri::AppHandle,
+    conn: &rusqlite::Connection,
+    vault_id: &str,
+) -> Option<Arc<NoteLinker>> {
+    let state = app.state::<AppState>();
+    let revision = state
+        .dictionary_revision
+        .load(std::sync::atomic::Ordering::Acquire);
+    {
+        let cache = state.linker_cache.lock().unwrap();
+        if let Some(cached) = cache.as_ref() {
+            if cached.revision == revision {
+                return Some(cached.linker.clone());
+            }
+        }
+    }
+    let note_count: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM knowledge_notes WHERE vault_id=?1 AND deleted=0",
+            [vault_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if note_count > engine::indexer::MENTION_INDEX_LIMIT as i64 {
+        return state
+            .linker_cache
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|cached| cached.linker.clone());
+    }
+    let dictionary = knowledge::dictionary(conn, vault_id).ok()?;
+    let existing_linker = {
+        let cache = state.linker_cache.lock().unwrap();
+        cache
+            .as_ref()
+            .and_then(|cached| (cached.dictionary == dictionary).then(|| cached.linker.clone()))
+    };
+    if let Some(linker) = existing_linker {
+        if let Some(cached) = state.linker_cache.lock().unwrap().as_mut() {
+            cached.revision = state
+                .dictionary_revision
+                .load(std::sync::atomic::Ordering::Acquire);
+        }
+        return Some(linker);
+    }
+    let mut cache = state.linker_cache.lock().unwrap();
+    let linker = Arc::new(NoteLinker::new(dictionary.clone()));
+    *cache = Some(LinkerCache {
+        dictionary,
+        linker: linker.clone(),
+        revision: state
+            .dictionary_revision
+            .load(std::sync::atomic::Ordering::Acquire),
+    });
+    Some(linker)
+}
+
+/// Bumps the dictionary revision after a structural change (create/delete/
+/// rename or alias frontmatter change).
+pub fn bump_dictionary_revision(app: &tauri::AppHandle) {
+    let state = app.state::<AppState>();
+    state
+        .dictionary_revision
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn note_aliases(conn: &rusqlite::Connection, id: &str) -> Vec<String> {
+    let Ok(mut stmt) = conn.prepare("SELECT alias FROM aliases WHERE note_id=?1") else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([id], |r| r.get::<_, String>(0)) else {
+        return Vec::new();
+    };
+    let mut aliases: Vec<String> = rows.filter_map(Result::ok).collect();
+    aliases.sort();
+    aliases
 }
 
 /// Holds the global ONNX-inference lock for the duration of an embedding job.
@@ -929,10 +1032,87 @@ async fn get_graph(app_handle: tauri::AppHandle) -> Result<db::GraphPayload, Str
     tauri::async_runtime::spawn_blocking(move || {
         let conn = db::init_db(&app_handle)?;
         let scope = knowledge::current(&app_handle)?;
-        knowledge::search::graph(&conn, &scope.vault_id)
+        let router = relocation::router_from_app(&app_handle);
+        db::get_graph_for_vault(&conn, &scope.vault_id, Some(&scope.root), Some(&router))
+            .map_err(|e| format!("STORAGE_ERROR: {e}"))
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn get_graph_version(app_handle: tauri::AppHandle) -> Result<u64, String> {
+    let conn = db::init_db(&app_handle).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
+    Ok(db::current_graph_version(Some(&conn)))
+}
+
+#[tauri::command]
+fn resolve_note_refs(
+    app_handle: tauri::AppHandle,
+    vault_path: String,
+    from_path: Option<String>,
+    targets: Vec<String>,
+) -> Result<Vec<resolver::ResolvedNoteRef>, String> {
+    if targets.len() > 1000 {
+        return Err(format!(
+            "LIMIT: resolve_note_refs accepts at most 1000 targets (got {})",
+            targets.len()
+        ));
+    }
+    let vault_path = vault_path.trim();
+    if vault_path.is_empty() {
+        return Err("INVALID_INPUT: vaultPath is required".into());
+    }
+    let scope = knowledge::current(&app_handle)
+        .map_err(|_| "VAULT_CHANGED: Open a vault before resolving references".to_string())?;
+    if path_util::compare_key(&path_util::path_id(Path::new(vault_path)))
+        != path_util::compare_key(&path_util::path_id(&scope.root))
+    {
+        return Err(
+            "VAULT_CHANGED: The requested vaultPath does not match the active vault.".into(),
+        );
+    }
+    let conn = db::init_db(&app_handle).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
+    let router = relocation::router_from_app(&app_handle);
+    resolver::resolve_note_refs_with_conn(
+        &conn,
+        &scope.vault_id,
+        &scope.root,
+        from_path.as_deref(),
+        &targets,
+        Some(&router),
+    )
+    .map_err(|e| {
+        if e.starts_with("STORAGE_ERROR:") {
+            e
+        } else {
+            format!("STORAGE_ERROR: {e}")
+        }
+    })
+}
+
+/// Removes a note's legacy/graph rows after deletion.
+fn purge_deleted_note_rows(conn: &rusqlite::Connection, file_id: &str) {
+    let _ = knowledge::remove(conn, file_id);
+    let _ = conn.execute("DELETE FROM notes WHERE id = ?1", params![file_id]);
+    let _ = conn.execute(
+        "DELETE FROM backlinks WHERE source_path = ?1 OR target_path = ?1",
+        params![file_id],
+    );
+    let _ = conn.execute(
+        "DELETE FROM links WHERE source = ?1 OR target = ?1",
+        params![file_id],
+    );
+    let _ = conn.execute(
+        "DELETE FROM resolved_graph_edges WHERE source = ?1 OR target = ?1",
+        params![file_id],
+    );
+    let _ = conn.execute(
+        "DELETE FROM denied_links WHERE note_path = ?1",
+        params![file_id],
+    );
+    let _ = crate::db::clear_block_embeddings(conn, file_id);
+    let _ = conn.execute("DELETE FROM embeddings WHERE note_id = ?1", params![file_id]);
 }
 
 #[tauri::command]
@@ -943,64 +1123,116 @@ async fn write_file(
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _mutation = knowledge::operations::lock()?;
-        let path = Path::new(&file_path);
-        // Canonical SQLite identity: the caller may pass `C:/...` or a verbatim
-        // `\\?\C:\...` path, which SQLite treats as distinct from the indexed path.
-        let file_id = path_util::path_id(path);
-        knowledge::validate_path(&app_handle, path)?;
+        let scope = knowledge::current(&app_handle)?;
+        let router = relocation::router_from_app(&app_handle);
+        let logical =
+            relocation::logical_path_for_input(&router, &scope.root, Path::new(&file_path));
+        let physical = router.resolve_physical_for_write(&scope.root, &logical);
+        // Canonical SQLite identity at the logical destination path: the caller
+        // may pass `C:/...` or a verbatim `\\?\C:\...` path, and during a
+        // relocation the logical path is the final destination.
+        let file_id = path_util::path_id(&logical);
+        knowledge::validate_path(&app_handle, &logical)?;
         if content.len() as u64 > knowledge::note_io::MAX_NOTE_BYTES {
             return Err("NOTE_TOO_LARGE: Notes are limited to 50 MiB.".into());
         }
-        if !path_util::is_markdown_path(path) {
+        if !path_util::is_markdown_path(Path::new(&file_id)) {
             return Err("Unsupported note file type".into());
         }
-        if path.is_file() && fs::metadata(path).map_err(|e| e.to_string())?.len() > 1024 * 1024 {
+        if physical.is_file()
+            && fs::metadata(&physical).map_err(|e| e.to_string())?.len() > 1024 * 1024
+        {
             return Err("NOTE_TOO_LARGE: This note requires the streamed save interface.".into());
         }
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = physical.parent() {
             if !parent.exists() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
         }
-        // Mask the write from the vault watcher. The frontend already refreshed
-        // its own state after saving, so letting the watcher re-index here would
-        // burn CPU (full dictionary rebuild + mention scan per autosave) and
-        // cause a `vault-changed` echo back into the webview on every keystroke.
-        suppress_self_write(path, SELF_WRITE_MASK_MS);
-        fs::write(path, &content).map_err(|e| e.to_string())?;
+        suppress_self_write(&physical, SELF_WRITE_MASK_MS);
+        suppress_self_write(&logical, SELF_WRITE_MASK_MS);
+        fs::write(&physical, &content).map_err(|e| e.to_string())?;
 
-        knowledge::sync_file(&app_handle, path, &content)?;
+        knowledge::sync_file(&app_handle, Path::new(&file_id), &content)?;
 
-        // The watcher is masked for app-initiated writes, so the applied-link
-        // graph (which the D3 graph tab reads from) would otherwise go stale —
-        // links removed from the note body would linger as "ghost" edges until a
-        // full re-index. Keep the SQLite graph in sync right here, every save:
-        // notes row + applied [[wikilinks]] + mention backlinks. This is cheap
-        // (regex + Aho-Corasick) and makes the graph 1:1 with the vault.
         if let Ok(conn) = db::init_db(&app_handle) {
-            let title = path
+            let title = Path::new(&file_id)
                 .file_stem()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_default();
+            let existed: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM notes WHERE id=?1)",
+                    params![file_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            let old_aliases = note_aliases(&conn, &file_id);
             let aliases = watcher::extract_aliases(&content);
-            let _ = db::upsert_note(&conn, &file_id, &title, &file_id, &aliases);
+            let (mtime_ns, size_bytes) = vault_tree::stat_for_path(&physical);
+            let parent_rel = vault_tree::note_parent_rel(&scope.root, &file_id);
+            let _ = db::upsert_note_with_stat(
+                &conn,
+                &file_id,
+                &title,
+                &file_id,
+                &aliases,
+                mtime_ns,
+                size_bytes,
+                Some(&parent_rel),
+            );
             let _ = db::sync_note_tags(&conn, &file_id, &content);
 
             let targets = db::extract_applied_links(&content);
             let _ = db::update_links_flat(&conn, &file_id, &targets);
 
-            // Oversized notes skip the per-save mention/backlink rescan (the full
-            // vault index on open still rebuilds them). Note-level metadata, tags,
-            // applied links and block chunking always stay in sync.
+            // Oversized notes skip the per-save mention/backlink rescan.
+            // The linker reuses the warm cached automaton whenever the
+            // dictionary revision is unchanged — no 1M-row dictionary query per
+            // autosave, and no giant automaton build blocking huge vault saves.
             if content.len() <= engine::embeddings::MAX_EMBED_CHARS {
-                if let Ok(dictionary) = knowledge::current(&app_handle)
-                    .and_then(|s| knowledge::dictionary(&conn, &s.vault_id))
-                {
-                    let state = app_handle.state::<AppState>();
-                    let linker = cached_linker(&state, dictionary);
+                if let Some(linker) = autosave_linker(&app_handle, &conn, &scope.vault_id) {
                     let mentions = linker.find_mentions(&content, Some(&file_id));
                     let _ = db::update_backlinks(&conn, &file_id, &mentions, &content);
                 }
+            }
+
+            let mut new_aliases: Vec<String> = aliases
+                .iter()
+                .map(|a| a.trim().to_string())
+                .filter(|a| !a.is_empty())
+                .collect();
+            new_aliases.sort();
+            if !existed || old_aliases != new_aliases {
+                bump_dictionary_revision(&app_handle);
+            }
+            if !existed {
+                let root_key = vault_tree::vault_root_key(&scope.root);
+                let added = vault_tree::adjust_folder_note_count(
+                    &conn,
+                    &root_key,
+                    &parent_rel,
+                    1,
+                )
+                .unwrap_or_default();
+                let relative_path = vault_tree::relative_slashes(&scope.root, Path::new(&file_id))
+                    .unwrap_or_default();
+                let updated_at = mtime_ns.map(|ns| ns / 1_000_000_000).unwrap_or(0);
+                let mut draft = vault_tree::VaultTreeDeltaDraft::new("created");
+                draft.added_notes.push(vault_tree::VaultTreeDeltaNote {
+                    path: file_id.clone(),
+                    relative_path,
+                    title: title.clone(),
+                    updated_at,
+                });
+                draft.added_folders = added;
+                vault_tree::emit_delta_best_effort(
+                    &app_handle,
+                    Some(&conn),
+                    &scope.root,
+                    &root_key,
+                    draft,
+                );
             }
         }
         Ok(())
@@ -1010,20 +1242,31 @@ async fn write_file(
 }
 
 #[tauri::command]
-async fn read_file(file_path: String) -> Result<String, String> {
+async fn read_file(app_handle: tauri::AppHandle, file_path: String) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        knowledge::note_io::revision(Path::new(&file_path))?;
-        fs::read_to_string(&file_path).map_err(|e| e.to_string())
+        let target = if let Ok(scope) = knowledge::current(&app_handle) {
+            let router = relocation::router_from_app(&app_handle);
+            let logical =
+                relocation::logical_path_for_input(&router, &scope.root, Path::new(&file_path));
+            router.resolve_physical_for_read(&scope.root, &logical)
+        } else {
+            PathBuf::from(&file_path)
+        };
+        knowledge::note_io::revision(&target)?;
+        fs::read_to_string(&target).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
-const MAX_VAULT_FOLDER_DEPTH: usize = 5;
+pub(crate) const MAX_VAULT_FOLDER_DEPTH: usize = 32;
 
 /// Validates a path supplied by the frontend before joining it to the vault.
-/// Folder nesting is intentionally limited to five levels from the vault root.
-fn validate_vault_relative_path(relative_path: &str, is_file: bool) -> Result<PathBuf, String> {
+/// Folder nesting is limited to 32 levels from the vault root.
+pub(crate) fn validate_vault_relative_path(
+    relative_path: &str,
+    is_file: bool,
+) -> Result<PathBuf, String> {
     let normalized = relative_path.replace('\\', "/");
     if normalized.starts_with('/') || Path::new(relative_path).is_absolute() {
         return Err("Path must be relative to the vault".to_string());
@@ -1057,6 +1300,7 @@ fn validate_vault_relative_path(relative_path: &str, is_file: bool) -> Result<Pa
 
 #[tauri::command]
 fn create_file(
+    app_handle: tauri::AppHandle,
     vault_path: String,
     relative_path: String,
     content: Option<String>,
@@ -1064,33 +1308,172 @@ fn create_file(
     let _mutation = knowledge::operations::lock()?;
     let root = Path::new(&vault_path);
     let validated_relative_path = path_util::normalize_note_path(&relative_path, false)?;
-    let file_path = root.join(validated_relative_path);
+    let input_path = root.join(validated_relative_path);
+    let active = knowledge::current(&app_handle)
+        .ok()
+        .filter(|s| {
+            path_util::compare_key(&path_util::path_id(&s.root))
+                == path_util::compare_key(&path_util::path_id(root))
+        });
+    let tree_root = active
+        .as_ref()
+        .map(|s| s.root.clone())
+        .unwrap_or_else(|| std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()));
+    let router = relocation::router_from_app(&app_handle);
+    let logical = if active.is_some() {
+        relocation::logical_path_for_input(&router, &tree_root, &input_path)
+    } else {
+        input_path
+    };
+    let physical = if active.is_some() {
+        router.resolve_physical_for_write(&tree_root, &logical)
+    } else {
+        logical.clone()
+    };
 
-    if let Some(parent) = file_path.parent() {
+    if let Some(parent) = physical.parent() {
         if !parent.exists() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
     }
 
     let file_content = content.unwrap_or_default();
-    // Mask the create event: the frontend re-indexes immediately after, so a
-    // watcher re-scan would be duplicate work.
-    suppress_self_write(&file_path, SELF_WRITE_MASK_MS);
-    fs::write(&file_path, file_content).map_err(|e| e.to_string())?;
-    Ok(path_util::path_id(&file_path))
+    suppress_self_write(&physical, SELF_WRITE_MASK_MS);
+    suppress_self_write(&logical, SELF_WRITE_MASK_MS);
+    fs::write(&physical, &file_content).map_err(|e| e.to_string())?;
+    let file_id = path_util::path_id(&logical);
+    if let Ok(conn) = db::init_db(&app_handle) {
+        let vault_id = active
+            .as_ref()
+            .map(|s| s.vault_id.clone())
+            .or_else(|| knowledge::vault(&conn, &tree_root).ok())
+            .unwrap_or_default();
+        if !vault_id.is_empty() {
+            let title = Path::new(&file_id)
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let existed: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM notes WHERE id=?1)",
+                    params![file_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            let old_aliases = note_aliases(&conn, &file_id);
+            let aliases = watcher::extract_aliases(&file_content);
+            let _ = knowledge::sync(&conn, &vault_id, &file_id, &file_content);
+            let (mtime_ns, size_bytes) = vault_tree::stat_for_path(&physical);
+            let parent_rel = vault_tree::note_parent_rel(&tree_root, &file_id);
+            let _ = db::upsert_note_with_stat(
+                &conn,
+                &file_id,
+                &title,
+                &file_id,
+                &aliases,
+                mtime_ns,
+                size_bytes,
+                Some(&parent_rel),
+            );
+            let _ = db::sync_note_tags(&conn, &file_id, &file_content);
+            let _ = db::update_links_flat(
+                &conn,
+                &file_id,
+                &db::extract_applied_links(&file_content),
+            );
+            let root_key = vault_tree::vault_root_key(&tree_root);
+            let mut new_aliases: Vec<String> = aliases
+                .iter()
+                .map(|a| a.trim().to_string())
+                .filter(|a| !a.is_empty())
+                .collect();
+            new_aliases.sort();
+            if !existed || old_aliases != new_aliases {
+                bump_dictionary_revision(&app_handle);
+            }
+            if !existed {
+                let added =
+                    vault_tree::adjust_folder_note_count(&conn, &root_key, &parent_rel, 1)
+                        .unwrap_or_default();
+                let relative_path =
+                    vault_tree::relative_slashes(&tree_root, Path::new(&file_id))
+                        .unwrap_or_default();
+                let updated_at = mtime_ns.map(|ns| ns / 1_000_000_000).unwrap_or(0);
+                let mut draft = vault_tree::VaultTreeDeltaDraft::new("created");
+                draft.added_notes.push(vault_tree::VaultTreeDeltaNote {
+                    path: file_id.clone(),
+                    relative_path,
+                    title,
+                    updated_at,
+                });
+                draft.added_folders = added;
+                vault_tree::emit_delta_best_effort(
+                    &app_handle,
+                    Some(&conn),
+                    &tree_root,
+                    &root_key,
+                    draft,
+                );
+            }
+        }
+    }
+    Ok(file_id)
 }
 
 #[tauri::command]
-fn create_folder(vault_path: String, relative_path: String) -> Result<String, String> {
+fn create_folder(
+    app_handle: tauri::AppHandle,
+    vault_path: String,
+    relative_path: String,
+) -> Result<String, String> {
     let _mutation = knowledge::operations::lock()?;
     let validated_relative_path = validate_vault_relative_path(&relative_path, false)?;
-    let dir = Path::new(&vault_path).join(validated_relative_path);
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    Ok(path_util::path_id(&dir))
+    let root = Path::new(&vault_path);
+    let input_path = root.join(&validated_relative_path);
+    let active = knowledge::current(&app_handle)
+        .ok()
+        .filter(|s| {
+            path_util::compare_key(&path_util::path_id(&s.root))
+                == path_util::compare_key(&path_util::path_id(root))
+        });
+    let tree_root = active
+        .as_ref()
+        .map(|s| s.root.clone())
+        .unwrap_or_else(|| std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()));
+    let router = relocation::router_from_app(&app_handle);
+    let logical = if active.is_some() {
+        relocation::logical_path_for_input(&router, &tree_root, &input_path)
+    } else {
+        input_path
+    };
+    let physical = if active.is_some() {
+        router.resolve_physical_for_write(&tree_root, &logical)
+    } else {
+        logical.clone()
+    };
+    fs::create_dir_all(&physical).map_err(|e| e.to_string())?;
+    let folder_rel = vault_tree::relative_slashes(&tree_root, &logical)
+        .unwrap_or_else(|| validated_relative_path.to_string_lossy().replace('\\', "/"));
+    if let Ok(conn) = db::init_db(&app_handle) {
+        let root_key = vault_tree::vault_root_key(&tree_root);
+        let added =
+            vault_tree::ensure_folder_chain(&conn, &root_key, &folder_rel).unwrap_or_default();
+        let mut draft = vault_tree::VaultTreeDeltaDraft::new("created");
+        draft.added_folders = added;
+        vault_tree::emit_delta_best_effort(
+            &app_handle,
+            Some(&conn),
+            &tree_root,
+            &root_key,
+            draft,
+        );
+    }
+    Ok(path_util::path_id(&logical))
 }
 
 #[tauri::command]
 fn delete_folder(
+    app_handle: tauri::AppHandle,
     vault_path: String,
     relative_path: String,
     only_if_empty: Option<bool>,
@@ -1098,7 +1481,28 @@ fn delete_folder(
     let _mutation = knowledge::operations::lock()?;
     let root = Path::new(&vault_path);
     let validated_relative_path = validate_vault_relative_path(&relative_path, false)?;
-    let dir = root.join(validated_relative_path);
+    let active = knowledge::current(&app_handle)
+        .ok()
+        .filter(|s| {
+            path_util::compare_key(&path_util::path_id(&s.root))
+                == path_util::compare_key(&path_util::path_id(root))
+        });
+    let tree_root = active
+        .as_ref()
+        .map(|s| s.root.clone())
+        .unwrap_or_else(|| std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()));
+    let router = relocation::router_from_app(&app_handle);
+    let input_dir = root.join(&validated_relative_path);
+    let logical = if active.is_some() {
+        relocation::logical_path_for_input(&router, &tree_root, &input_dir)
+    } else {
+        input_dir.clone()
+    };
+    let dir = if active.is_some() {
+        router.resolve_physical_for_read(&tree_root, &logical)
+    } else {
+        logical.clone()
+    };
 
     // Reject path traversal, the vault root itself, and the app-managed
     // sidecar folder (its deletion would orphan note metadata).
@@ -1118,7 +1522,7 @@ fn delete_folder(
     if !dir.is_dir() {
         return Err(format!("Not a folder: {}", relative_path));
     }
-    if dir == root {
+    if dir == tree_root {
         return Err("Cannot delete the vault root folder".to_string());
     }
     if dir
@@ -1142,7 +1546,56 @@ fn delete_folder(
         }
     }
 
+    suppress_self_write(&dir, SELF_WRITE_MASK_MS);
+    engine::indexer::suppress_prefix_self_write(&dir, 5_000);
     fs::remove_dir_all(&dir).map_err(|e| format!("Failed to delete folder: {e}"))?;
+    let folder_rel = vault_tree::relative_slashes(&tree_root, &logical)
+        .unwrap_or_else(|| validated_relative_path.to_string_lossy().replace('\\', "/"));
+    if let Ok(conn) = db::init_db(&app_handle) {
+        let root_key = vault_tree::vault_root_key(&tree_root);
+        let removed_folders =
+            vault_tree::remove_folder_rows(&conn, &root_key, &folder_rel).unwrap_or_default();
+        let prefix = format!("{}/", path_util::path_id(&logical).trim_end_matches(['/', '\\']));
+        let note_prefix = if path_util::path_id(&logical).contains('\\') {
+            format!("{}\\", path_util::path_id(&logical).trim_end_matches('\\'))
+        } else {
+            prefix
+        };
+        let removed_notes: Vec<String> = {
+            let mut stmt = match conn.prepare(
+                "SELECT id FROM notes WHERE id=?1 OR substr(id,1,?2)=?3",
+            ) {
+                Ok(stmt) => stmt,
+                Err(_) => return Ok(()),
+            };
+            let rows = match stmt.query_map(
+                params![
+                    path_util::path_id(&logical),
+                    note_prefix.chars().count() as i64,
+                    note_prefix
+                ],
+                |r| r.get::<_, String>(0),
+            ) {
+                Ok(rows) => rows.filter_map(Result::ok).collect(),
+                Err(_) => Vec::new(),
+            };
+            rows
+        };
+        for note in &removed_notes {
+            purge_deleted_note_rows(&conn, note);
+        }
+        bump_dictionary_revision(&app_handle);
+        let mut draft = vault_tree::VaultTreeDeltaDraft::new("deleted");
+        draft.removed_paths = removed_notes;
+        draft.removed_folders = removed_folders;
+        vault_tree::emit_delta_best_effort(
+            &app_handle,
+            Some(&conn),
+            &tree_root,
+            &root_key,
+            draft,
+        );
+    }
     Ok(())
 }
 
@@ -1157,8 +1610,42 @@ fn rename_folder(
     let root = Path::new(&vault_path);
     let old_relative = validate_vault_relative_path(&old_relative_path, false)?;
     let new_relative = validate_vault_relative_path(&new_relative_path, false)?;
-    let old_dir = root.join(old_relative);
-    let new_dir = root.join(new_relative);
+    let active = knowledge::current(&app_handle)
+        .ok()
+        .filter(|s| {
+            path_util::compare_key(&path_util::path_id(&s.root))
+                == path_util::compare_key(&path_util::path_id(root))
+        });
+    let tree_root = active
+        .as_ref()
+        .map(|s| s.root.clone())
+        .unwrap_or_else(|| std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()));
+    let router = relocation::router_from_app(&app_handle);
+    let old_input = root.join(&old_relative);
+    let new_input = root.join(&new_relative);
+    let old_logical = if active.is_some() {
+        relocation::logical_path_for_input(&router, &tree_root, &old_input)
+    } else {
+        old_input
+    };
+    let new_logical = if active.is_some() {
+        let rel = path_util::relative_to(&tree_root, &new_input)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|| new_relative.to_string_lossy().replace('\\', "/"));
+        tree_root.join(router.remap_logical_rel(&rel))
+    } else {
+        new_input
+    };
+    let old_dir = if active.is_some() {
+        router.resolve_physical_for_read(&tree_root, &old_logical)
+    } else {
+        old_logical.clone()
+    };
+    let new_dir = if active.is_some() {
+        router.resolve_physical_for_write(&tree_root, &new_logical)
+    } else {
+        new_logical.clone()
+    };
 
     // Reject path traversal, the vault root itself, and the app-managed
     // sidecar folder (same guards as delete_folder).
@@ -1178,7 +1665,7 @@ fn rename_folder(
     if !old_dir.is_dir() {
         return Err(format!("Not a folder: {}", old_relative_path));
     }
-    if old_dir == root {
+    if old_dir == tree_root {
         return Err("Cannot rename the vault root folder".to_string());
     }
     if old_dir
@@ -1201,16 +1688,55 @@ fn rename_folder(
         }
     }
 
+    suppress_self_write(&old_dir, SELF_WRITE_MASK_MS);
+    suppress_self_write(&new_dir, SELF_WRITE_MASK_MS);
+    engine::indexer::suppress_prefix_self_write(&old_dir, 10_000);
+    engine::indexer::suppress_prefix_self_write(&new_dir, 10_000);
     fs::rename(&old_dir, &new_dir).map_err(|e| e.to_string())?;
 
     // Re-point every DB row under the old path to the new path so
-    // embeddings, history and graph edges survive the move. (The watcher's
-    // rename handler rewrites per-file, but a folder move fires one event per
-    // contained note — doing it here in one pass is atomic and cheaper.)
-    let old_prefix = old_dir.to_string_lossy().to_string();
-    let new_prefix = new_dir.to_string_lossy().to_string();
+    // embeddings, history and graph edges survive the move.
+    let old_prefix = path_util::path_id(&old_logical);
+    let new_prefix = path_util::path_id(&new_logical);
+    let old_rel = vault_tree::relative_slashes(&tree_root, &old_logical)
+        .unwrap_or_else(|| old_relative.to_string_lossy().replace('\\', "/"));
+    let new_rel = vault_tree::relative_slashes(&tree_root, &new_logical)
+        .unwrap_or_else(|| new_relative.to_string_lossy().replace('\\', "/"));
     if let Ok(conn) = db::init_db(&app_handle) {
+        let root_key = vault_tree::vault_root_key(&tree_root);
+        let _ = vault_tree::rewrite_notes_parent_rel(
+            &conn,
+            &root_key,
+            &old_prefix,
+            &new_prefix,
+        );
         let _ = db::rename_folder_paths(&conn, &old_prefix, &new_prefix);
+        let added_folders =
+            vault_tree::move_folder_rows(&conn, &root_key, &old_rel, &new_rel).unwrap_or_default();
+        let removed_folders: Vec<String> = added_folders
+            .iter()
+            .filter_map(|new_folder| {
+                new_folder
+                    .strip_prefix(&new_rel)
+                    .map(|suffix| format!("{old_rel}{suffix}"))
+            })
+            .collect();
+        bump_dictionary_revision(&app_handle);
+        let mut draft = vault_tree::VaultTreeDeltaDraft::new("moved");
+        draft.moved_entries.push(vault_tree::VaultTreeDeltaMove {
+            kind: "folder".into(),
+            old_relative_path: old_rel,
+            new_relative_path: new_rel,
+        });
+        draft.added_folders = added_folders;
+        draft.removed_folders = removed_folders;
+        vault_tree::emit_delta_best_effort(
+            &app_handle,
+            Some(&conn),
+            &tree_root,
+            &root_key,
+            draft,
+        );
     }
     Ok(())
 }
@@ -1218,37 +1744,42 @@ fn rename_folder(
 #[tauri::command]
 fn delete_file(app_handle: tauri::AppHandle, file_path: String) -> Result<(), String> {
     let _mutation = knowledge::operations::lock()?;
-    let path = Path::new(&file_path);
-    let file_id = path_util::path_id(path);
-    knowledge::validate_path(&app_handle, path)?;
-    if path.exists() {
-        // Mask the remove event: the frontend re-indexes immediately after.
-        suppress_self_write(path, SELF_WRITE_MASK_MS);
-        fs::remove_file(path).map_err(|e| e.to_string())?;
+    let scope = knowledge::current(&app_handle)?;
+    let router = relocation::router_from_app(&app_handle);
+    let logical = relocation::logical_path_for_input(&router, &scope.root, Path::new(&file_path));
+    let physical = router.resolve_physical_for_read(&scope.root, &logical);
+    let file_id = path_util::path_id(&logical);
+    knowledge::validate_path(&app_handle, &logical)?;
+    if physical.exists() {
+        suppress_self_write(&physical, SELF_WRITE_MASK_MS);
+        suppress_self_write(&logical, SELF_WRITE_MASK_MS);
+        fs::remove_file(&physical).map_err(|e| e.to_string())?;
     }
     // The masked Remove event never reaches the watcher, so purge the note's
-    // graph rows here (notes, backlinks, links, embeddings) — otherwise the
-    // deleted note would linger as a ghost node/edge in the graph tab.
+    // graph rows and folder summary count here.
     if let Ok(conn) = db::init_db(&app_handle) {
-        knowledge::remove(&conn, &file_id)?;
-        knowledge::publish_path_change(&app_handle, &conn, &file_id)?;
-        let _ = conn.execute("DELETE FROM notes WHERE id = ?1", params![file_id]);
-        let _ = conn.execute(
-            "DELETE FROM backlinks WHERE source_path = ?1 OR target_path = ?1",
-            params![file_id],
-        );
-        let _ = conn.execute(
-            "DELETE FROM links WHERE source = ?1 OR target = ?1",
-            params![file_id],
-        );
-        let _ = conn.execute(
-            "DELETE FROM denied_links WHERE note_path = ?1",
-            params![file_id],
-        );
-        let _ = crate::db::clear_block_embeddings(&conn, &file_id);
-        let _ = conn.execute(
-            "DELETE FROM embeddings WHERE note_id = ?1",
-            params![file_id],
+        let parent_rel: Option<String> = conn
+            .query_row(
+                "SELECT COALESCE(parent_rel,'') FROM notes WHERE id=?1",
+                params![file_id],
+                |r| r.get(0),
+            )
+            .ok();
+        let parent_rel = parent_rel
+            .unwrap_or_else(|| vault_tree::note_parent_rel(&scope.root, &file_id));
+        purge_deleted_note_rows(&conn, &file_id);
+        let root_key = vault_tree::vault_root_key(&scope.root);
+        let _ = vault_tree::adjust_folder_note_count(&conn, &root_key, &parent_rel, -1);
+        let _ = knowledge::publish_path_change(&app_handle, &conn, &file_id);
+        bump_dictionary_revision(&app_handle);
+        let mut draft = vault_tree::VaultTreeDeltaDraft::new("deleted");
+        draft.removed_paths.push(file_id);
+        vault_tree::emit_delta_best_effort(
+            &app_handle,
+            Some(&conn),
+            &scope.root,
+            &root_key,
+            draft,
         );
     }
     Ok(())
@@ -1261,10 +1792,16 @@ fn rename_file(
     new_path: String,
 ) -> Result<(), String> {
     let _mutation = knowledge::operations::lock()?;
-    let old = Path::new(&old_path);
-    let new = Path::new(&new_path);
-    knowledge::validate_path(&app_handle, old)?;
-    knowledge::validate_path(&app_handle, new)?;
+    let scope = knowledge::current(&app_handle)?;
+    let router = relocation::router_from_app(&app_handle);
+    let old_logical =
+        relocation::logical_path_for_input(&router, &scope.root, Path::new(&old_path));
+    let new_logical =
+        relocation::logical_path_for_input(&router, &scope.root, Path::new(&new_path));
+    let old = router.resolve_physical_for_read(&scope.root, &old_logical);
+    let new = router.resolve_physical_for_write(&scope.root, &new_logical);
+    knowledge::validate_path(&app_handle, &old_logical)?;
+    knowledge::validate_path(&app_handle, &new_logical)?;
 
     if new.exists() {
         return Err("A note already exists at the destination".into());
@@ -1278,17 +1815,98 @@ fn rename_file(
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
     }
-    fs::rename(old, new).map_err(|e| e.to_string())?;
+    suppress_self_write(&old, SELF_WRITE_MASK_MS);
+    suppress_self_write(&new, SELF_WRITE_MASK_MS);
+    fs::rename(&old, &new).map_err(|e| e.to_string())?;
+    let old_id = path_util::path_id(&old_logical);
+    let new_id = path_util::path_id(&new_logical);
     let conn = db::init_db(&app_handle)?;
-    knowledge::move_path(&conn, &old_path, &new_path)?;
-    knowledge::publish_path_change(&app_handle, &conn, &new_path)?;
-    if path_util::is_markdown_path(new) {
-        knowledge::sync_file(
-            &app_handle,
-            new,
-            &fs::read_to_string(new).map_err(|e| e.to_string())?,
-        )?;
+    let old_parent: String = conn
+        .query_row(
+            "SELECT COALESCE(parent_rel,'') FROM notes WHERE id=?1",
+            params![old_id],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|_| vault_tree::note_parent_rel(&scope.root, &old_id));
+    let old_aliases = note_aliases(&conn, &old_id);
+    let content = if path_util::is_markdown_path(Path::new(&new_id)) {
+        fs::read_to_string(&new).map_err(|e| e.to_string())?
+    } else {
+        String::new()
+    };
+    knowledge::move_path(&conn, &old_id, &new_id)?;
+    if path_util::is_markdown_path(Path::new(&new_id)) {
+        knowledge::sync_file(&app_handle, Path::new(&new_id), &content)?;
     }
+    let aliases = watcher::extract_aliases(&content);
+    let title = Path::new(&new_id)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let (mtime_ns, size_bytes) = vault_tree::stat_for_path(&new);
+    let new_parent = vault_tree::note_parent_rel(&scope.root, &new_id);
+    let _ = db::upsert_note_with_stat(
+        &conn,
+        &new_id,
+        &title,
+        &new_id,
+        &aliases,
+        mtime_ns,
+        size_bytes,
+        Some(&new_parent),
+    );
+    let _ = db::sync_note_tags(&conn, &new_id, &content);
+    let _ = db::update_links_flat(
+        &conn,
+        &new_id,
+        &db::extract_applied_links(&content),
+    );
+    // Legacy rows keyed by the old path identity follow the rename.
+    let _ = conn.execute("DELETE FROM notes WHERE id=?1", params![old_id]);
+    let _ = conn.execute(
+        "UPDATE backlinks SET source_path=?1 WHERE source_path=?2",
+        params![new_id, old_id],
+    );
+    let _ = conn.execute(
+        "UPDATE backlinks SET target_path=?1 WHERE target_path=?2",
+        params![new_id, old_id],
+    );
+    let _ = conn.execute(
+        "UPDATE links SET source=?1 WHERE source=?2",
+        params![new_id, old_id],
+    );
+    let root_key = vault_tree::vault_root_key(&scope.root);
+    if old_parent != new_parent {
+        let _ = vault_tree::adjust_folder_note_count(&conn, &root_key, &old_parent, -1);
+        let _ = vault_tree::adjust_folder_note_count(&conn, &root_key, &new_parent, 1);
+    } else {
+        let _ = vault_tree::ensure_folder_chain(&conn, &root_key, &new_parent);
+    }
+    let mut new_aliases: Vec<String> = aliases
+        .iter()
+        .map(|a| a.trim().to_string())
+        .filter(|a| !a.is_empty())
+        .collect();
+    new_aliases.sort();
+    if old_aliases != new_aliases || old_id != new_id {
+        bump_dictionary_revision(&app_handle);
+    }
+    let _ = knowledge::publish_path_change(&app_handle, &conn, &new_id);
+    let old_rel = vault_tree::relative_slashes(&scope.root, Path::new(&old_id)).unwrap_or_default();
+    let new_rel = vault_tree::relative_slashes(&scope.root, Path::new(&new_id)).unwrap_or_default();
+    let mut draft = vault_tree::VaultTreeDeltaDraft::new("moved");
+    draft.moved_entries.push(vault_tree::VaultTreeDeltaMove {
+        kind: "note".into(),
+        old_relative_path: old_rel,
+        new_relative_path: new_rel,
+    });
+    vault_tree::emit_delta_best_effort(
+        &app_handle,
+        Some(&conn),
+        &scope.root,
+        &root_key,
+        draft,
+    );
     Ok(())
 }
 
@@ -2973,6 +3591,7 @@ pub fn run() {
                 embeddings_init: Arc::new(Mutex::new(())),
                 embed_lock: app.state::<knowledge::KnowledgeRuntime>().embed_lock.clone(),
                 linker_cache: Mutex::new(None),
+                dictionary_revision: AtomicU64::new(0),
             });
 
             // Disable WebView2's browser accelerator keys (Ctrl+P print, Ctrl+R /
@@ -3094,6 +3713,10 @@ pub fn run() {
             scan_unlinked_mentions,
             get_backlinks_for_note,
             get_graph,
+            get_graph_version,
+            resolve_note_refs,
+            vault_tree::get_vault_tree_snapshot,
+            relocation::relocate_vault_entry,
             index_vault,
             select_file,
             select_files,
@@ -3126,6 +3749,7 @@ pub fn run() {
             structure::inspect_note_structure,
             structure::preview_note_format,
             structure::plan_note_split,
+            structure::apply_note_split,
             record_note_version,
             reconstruct_note_version,
             get_note_history,
@@ -3220,6 +3844,7 @@ mod backend_concurrency_tests {
             embeddings_init: Arc::new(Mutex::new(())),
             embed_lock: Arc::new(Mutex::new(())),
             linker_cache: Mutex::new(None),
+            dictionary_revision: AtomicU64::new(0),
         }
     }
 

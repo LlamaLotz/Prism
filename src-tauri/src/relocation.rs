@@ -1,0 +1,2006 @@
+//! Instant virtual vault entry relocation with a crash-safe background worker.
+//!
+//! `PathRouter` overlays active relocations on top of the physical filesystem so
+//! reads, saves, formatting and splits at a logical destination path work
+//! immediately while the filesystem move and SQLite path rewrites drain in the
+//! background.
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::time::Duration;
+use tauri::{AppHandle, Emitter, Manager};
+
+use crate::db;
+use crate::vault_tree;
+use crate::vault_tree::{parent_rel_of, rel_under};
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelocateVaultEntryRequest {
+    pub vault_path: String,
+    pub kind: String,
+    pub old_relative_path: String,
+    pub new_relative_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RelocateVaultEntryResponse {
+    pub success: bool,
+    pub relocation_id: String,
+    pub old_path: String,
+    pub new_path: String,
+    pub old_relative_path: String,
+    pub new_relative_path: String,
+    pub background: bool,
+    pub total_items: usize,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultRelocationProgress {
+    pub relocation_id: String,
+    pub vault_path: String,
+    pub kind: String,
+    pub old_relative_path: String,
+    pub new_relative_path: String,
+    pub state: String,
+    pub moved_items: usize,
+    pub total_items: usize,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RelocationRow {
+    pub id: String,
+    pub vault_root: String,
+    pub kind: String,
+    pub old_rel: String,
+    pub new_rel: String,
+    pub state: String,
+    pub fs_done: bool,
+    pub total_items: i64,
+    pub moved_items: i64,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveRelocation {
+    pub id: String,
+    pub vault_root: String,
+    pub kind: String,
+    pub old_rel: String,
+    pub new_rel: String,
+    pub seq: u64,
+}
+
+/// In-memory logical path overlay for in-flight relocations.
+pub struct PathRouter {
+    rules: RwLock<Vec<ActiveRelocation>>,
+    stripes: Vec<Mutex<()>>,
+    reconciling: Mutex<HashSet<String>>,
+    next_seq: AtomicU64,
+}
+
+impl Default for PathRouter {
+    fn default() -> Self {
+        Self {
+            rules: RwLock::new(Vec::new()),
+            stripes: (0..64).map(|_| Mutex::new(())).collect(),
+            reconciling: Mutex::new(HashSet::new()),
+            next_seq: AtomicU64::new(1),
+        }
+    }
+}
+
+fn normalize_rel(rel: &str) -> String {
+    rel.trim().replace('\\', "/").trim_matches('/').to_string()
+}
+
+fn join_root(root: &Path, rel: &str) -> PathBuf {
+    let rel = normalize_rel(rel);
+    if rel.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR))
+    }
+}
+
+fn strip_rel_prefix<'a>(rel: &'a str, prefix: &str) -> Option<&'a str> {
+    let rel = rel.trim_matches('/');
+    let prefix = prefix.trim_matches('/');
+    if prefix.is_empty() {
+        return Some(rel);
+    }
+    if rel == prefix {
+        return Some("");
+    }
+    if rel.len() > prefix.len()
+        && rel.as_bytes()[prefix.len()] == b'/'
+        && rel[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
+        return Some(&rel[prefix.len() + 1..]);
+    }
+    None
+}
+
+fn replace_rel_prefix(rel: &str, from: &str, to: &str) -> Option<String> {
+    strip_rel_prefix(rel, from).map(|suffix| {
+        if suffix.is_empty() {
+            to.to_string()
+        } else {
+            format!("{}/{}", to.trim_matches('/'), suffix)
+        }
+    })
+}
+
+impl PathRouter {
+    fn stripe_index(path: &Path) -> usize {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        let id = crate::path_util::path_id(path);
+        if cfg!(windows) {
+            id.to_lowercase().hash(&mut hasher);
+        } else {
+            id.hash(&mut hasher);
+        }
+        (hasher.finish() as usize) % 64
+    }
+
+    pub fn lock_path<'a>(&'a self, path: &Path) -> MutexGuard<'a, ()> {
+        self.stripes[Self::stripe_index(path)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn active_relocations(&self) -> Vec<ActiveRelocation> {
+        self.rules
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn add_rule(&self, mut rule: ActiveRelocation) {
+        let mut rules = self.rules.write().unwrap_or_else(|e| e.into_inner());
+        rules.retain(|r| r.id != rule.id);
+        if rule.seq == 0 {
+            rule.seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
+        }
+        rule.old_rel = normalize_rel(&rule.old_rel);
+        rule.new_rel = normalize_rel(&rule.new_rel);
+        rules.push(rule);
+    }
+
+    pub fn remove_rule(&self, id: &str) {
+        let mut rules = self.rules.write().unwrap_or_else(|e| e.into_inner());
+        rules.retain(|r| r.id != id);
+    }
+
+    pub fn has_rule(&self, id: &str) -> bool {
+        self.rules
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|r| r.id == id)
+    }
+
+    pub fn claim_reconcile(&self, vault_root: &str) -> bool {
+        self.reconciling
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(vault_root.to_string())
+    }
+
+    pub fn release_reconcile(&self, vault_root: &str) {
+        self.reconciling
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(vault_root);
+    }
+
+    pub fn is_reconciling(&self, vault_root: &str) -> bool {
+        self.reconciling
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(vault_root)
+    }
+
+    /// Maps a not-yet-updated SQLite relative path through every active rule
+    /// (including chained `A -> B -> C` relocations).
+    pub fn remap_logical_rel(&self, rel_path: &str) -> String {
+        let mut current = normalize_rel(rel_path);
+        if current.is_empty() {
+            return current;
+        }
+        let rules = self.rules.read().unwrap_or_else(|e| e.into_inner());
+        let max_steps = rules.len().saturating_add(1);
+        for _ in 0..max_steps {
+            let mut changed = false;
+            for rule in rules.iter() {
+                if let Some(next) = replace_rel_prefix(&current, &rule.old_rel, &rule.new_rel) {
+                    if next != current {
+                        current = next;
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        current
+    }
+
+    fn forward_chain(&self, rel: &str) -> Vec<String> {
+        let rules = self.rules.read().unwrap_or_else(|e| e.into_inner());
+        let mut chain = vec![normalize_rel(rel)];
+        let max_steps = rules.len().saturating_add(1);
+        for _ in 0..max_steps {
+            let last = chain.last().cloned().unwrap_or_default();
+            let mut next = last.clone();
+            for rule in rules.iter() {
+                if let Some(candidate) = replace_rel_prefix(&last, &rule.old_rel, &rule.new_rel) {
+                    if candidate != last {
+                        next = candidate;
+                        break;
+                    }
+                }
+            }
+            if next == last {
+                break;
+            }
+            chain.push(next);
+        }
+        chain
+    }
+
+    fn reverse_chain(&self, rel: &str) -> Vec<String> {
+        let rules = self.rules.read().unwrap_or_else(|e| e.into_inner());
+        let mut chain = vec![normalize_rel(rel)];
+        let max_steps = rules.len().saturating_add(1);
+        for _ in 0..max_steps {
+            let last = chain.last().cloned().unwrap_or_default();
+            let mut prev = last.clone();
+            for rule in rules.iter().rev() {
+                if let Some(candidate) = replace_rel_prefix(&last, &rule.new_rel, &rule.old_rel) {
+                    if candidate != last {
+                        prev = candidate;
+                        break;
+                    }
+                }
+            }
+            if prev == last {
+                break;
+            }
+            chain.push(prev);
+        }
+        chain
+    }
+
+    /// Resolves a logical path for reading: prefers the physical destination if
+    /// it already exists, otherwise falls back to the old physical location.
+    pub fn resolve_physical_for_read(&self, vault_root: &Path, logical_path: &Path) -> PathBuf {
+        let Some(raw_rel) = vault_tree::relative_slashes(vault_root, logical_path) else {
+            return logical_path.to_path_buf();
+        };
+        let forward = self.forward_chain(&raw_rel);
+        if forward.len() == 1 && self.reverse_chain(&raw_rel).len() == 1 {
+            return logical_path.to_path_buf();
+        }
+        // Newest logical destination first, down to the oldest source.
+        let mut candidates: Vec<String> = forward.iter().rev().cloned().collect();
+        for old in self.reverse_chain(&raw_rel) {
+            if !candidates.iter().any(|c| c.eq_ignore_ascii_case(&old)) {
+                candidates.push(old);
+            }
+        }
+        for candidate in &candidates {
+            let physical = join_root(vault_root, candidate);
+            if physical.exists() {
+                return physical;
+            }
+        }
+        join_root(vault_root, forward.last().map(String::as_str).unwrap_or(&raw_rel))
+    }
+
+    /// Resolves a logical path for writing. If an in-flight folder move still
+    /// leaves the source file at its old physical path, migrates it to the
+    /// final destination under the per-file stripe lock so user edits always
+    /// land at the new path.
+    pub fn resolve_physical_for_write(&self, vault_root: &Path, logical_path: &Path) -> PathBuf {
+        let Some(raw_rel) = vault_tree::relative_slashes(vault_root, logical_path) else {
+            return logical_path.to_path_buf();
+        };
+        let forward = self.forward_chain(&raw_rel);
+        let final_rel = forward.last().cloned().unwrap_or_else(|| raw_rel.clone());
+        let reverse = self.reverse_chain(&raw_rel);
+        if forward.len() == 1 && reverse.len() == 1 && final_rel == normalize_rel(&raw_rel) {
+            return logical_path.to_path_buf();
+        }
+        let final_path = join_root(vault_root, &final_rel);
+        let _guard = self.lock_path(&final_path);
+        if final_path.exists() {
+            return final_path;
+        }
+        // Find any older physical copy still waiting to be moved.
+        let mut old_candidates: Vec<PathBuf> = forward
+            .iter()
+            .rev()
+            .skip(1)
+            .map(|rel| join_root(vault_root, rel))
+            .collect();
+        for old in self.reverse_chain(&raw_rel) {
+            let path = join_root(vault_root, &old);
+            if !old_candidates.iter().any(|p| p == &path) {
+                old_candidates.push(path);
+            }
+        }
+        for old_path in old_candidates {
+            if !old_path.exists() {
+                continue;
+            }
+            if let Some(parent) = final_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if fs::rename(&old_path, &final_path).is_ok() {
+                return final_path;
+            }
+            if old_path.is_file() {
+                let tmp = final_path.with_file_name(format!(
+                    ".{}.{}.prism-tmp",
+                    final_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "note".into()),
+                    uuid::Uuid::new_v4().simple()
+                ));
+                if fs::copy(&old_path, &tmp).is_ok() && fs::rename(&tmp, &final_path).is_ok() {
+                    let _ = fs::remove_file(&old_path);
+                    return final_path;
+                }
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+        final_path
+    }
+
+    /// Maps an input path (absolute inside the vault or relative) to its
+    /// logical destination path after active relocations.
+    pub fn resolve_logical_path(&self, vault_root: &Path, input: &Path) -> PathBuf {
+        let rel = if input.is_absolute() {
+            vault_tree::relative_slashes(vault_root, input).or_else(|| {
+                vault_tree::relative_slashes_from_key(
+                    &crate::path_util::path_id(vault_root),
+                    &input.to_string_lossy(),
+                )
+            })
+        } else {
+            Some(normalize_rel(&input.to_string_lossy()))
+        };
+        match rel {
+            Some(rel) => {
+                let remapped = self.remap_logical_rel(&rel);
+                if remapped == normalize_rel(&rel) {
+                    input.to_path_buf()
+                } else {
+                    join_root(vault_root, &remapped)
+                }
+            }
+            None => input.to_path_buf(),
+        }
+    }
+}
+
+pub fn router_from_app(app: &AppHandle) -> Arc<PathRouter> {
+    app.state::<crate::knowledge::KnowledgeRuntime>()
+        .path_router
+        .clone()
+}
+
+/// Computes the logical destination path for an input path (absolute or
+/// vault-relative) under the active relocation overlay.
+pub fn logical_path_for_input(router: &PathRouter, root: &Path, input: &Path) -> PathBuf {
+    if input.is_absolute() {
+        router.resolve_logical_path(root, input)
+    } else {
+        let rel = normalize_rel(&input.to_string_lossy());
+        let remapped = router.remap_logical_rel(&rel);
+        join_root(root, &remapped)
+    }
+}
+
+fn escape_like(text: &str) -> String {
+    text.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
+pub fn emit_progress(app: &AppHandle, progress: VaultRelocationProgress) {
+    let _ = app.emit("vault-relocation-progress", progress);
+}
+
+fn progress_from_row(row: &RelocationRow, vault_path: &str) -> VaultRelocationProgress {
+    VaultRelocationProgress {
+        relocation_id: row.id.clone(),
+        vault_path: vault_path.to_string(),
+        kind: row.kind.clone(),
+        old_relative_path: row.old_rel.clone(),
+        new_relative_path: row.new_rel.clone(),
+        state: row.state.clone(),
+        moved_items: row.moved_items.max(0) as usize,
+        total_items: row.total_items.max(0) as usize,
+        error: row.error.clone(),
+    }
+}
+
+fn save_relocation(conn: &Connection, row: &RelocationRow) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO vault_relocations(id, vault_root, kind, old_rel, new_rel, state, fs_done, total_items, moved_items, error)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT(id) DO UPDATE SET
+            vault_root=excluded.vault_root,
+            kind=excluded.kind,
+            old_rel=excluded.old_rel,
+            new_rel=excluded.new_rel,
+            state=excluded.state,
+            fs_done=excluded.fs_done,
+            total_items=excluded.total_items,
+            moved_items=excluded.moved_items,
+            error=excluded.error",
+        params![
+            row.id,
+            row.vault_root,
+            row.kind,
+            row.old_rel,
+            row.new_rel,
+            row.state,
+            if row.fs_done { 1i64 } else { 0i64 },
+            row.total_items,
+            row.moved_items,
+            row.error
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn load_relocation_row(conn: &Connection, id: &str) -> Result<Option<RelocationRow>, String> {
+    conn.query_row(
+        "SELECT id, vault_root, kind, old_rel, new_rel, state, fs_done, total_items, moved_items, error
+         FROM vault_relocations WHERE id=?1",
+        params![id],
+        |r| {
+            Ok(RelocationRow {
+                id: r.get(0)?,
+                vault_root: r.get(1)?,
+                kind: r.get(2)?,
+                old_rel: r.get(3)?,
+                new_rel: r.get(4)?,
+                state: r.get(5)?,
+                fs_done: r.get::<_, i64>(6)? != 0,
+                total_items: r.get(7)?,
+                moved_items: r.get(8)?,
+                error: r.get(9)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
+/// Rows that were interrupted by a crash or app restart and must resume.
+pub fn pending_relocations(conn: &Connection, vault_root: &str) -> Result<Vec<RelocationRow>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, vault_root, kind, old_rel, new_rel, state, fs_done, total_items, moved_items, error
+             FROM vault_relocations
+             WHERE vault_root=?1 AND state NOT IN ('done','failed')
+             ORDER BY created_at ASC",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![vault_root], |r| {
+            Ok(RelocationRow {
+                id: r.get(0)?,
+                vault_root: r.get(1)?,
+                kind: r.get(2)?,
+                old_rel: r.get(3)?,
+                new_rel: r.get(4)?,
+                state: r.get(5)?,
+                fs_done: r.get::<_, i64>(6)? != 0,
+                total_items: r.get(7)?,
+                moved_items: r.get(8)?,
+                error: r.get(9)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+/// Registers router rules for pending rows and spawns worker threads to finish
+/// interrupted relocations after a crash or app restart.
+pub fn recover_pending(
+    app: &AppHandle,
+    conn: &Connection,
+    scope: &crate::knowledge::Scope,
+) -> Result<usize, String> {
+    let root_key = vault_tree::vault_root_key(&scope.root);
+    let rows = pending_relocations(conn, &root_key)?;
+    let count = rows.len();
+    let router = router_from_app(app);
+    for row in rows {
+        if !router.has_rule(&row.id) {
+            let seq = router
+                .active_relocations()
+                .iter()
+                .map(|r| r.seq)
+                .max()
+                .unwrap_or(0)
+                + 1;
+            router.add_rule(ActiveRelocation {
+                id: row.id.clone(),
+                vault_root: row.vault_root.clone(),
+                kind: row.kind.clone(),
+                old_rel: row.old_rel.clone(),
+                new_rel: row.new_rel.clone(),
+                seq,
+            });
+        }
+        let app_clone = app.clone();
+        let scope_clone = scope.clone();
+        let row_clone = row.clone();
+        let router_clone = router.clone();
+        std::thread::spawn(move || {
+            let Ok(conn) = db::init_db(&app_clone) else {
+                return;
+            };
+            let emit_app = app_clone.clone();
+            let emit = move |progress: VaultRelocationProgress| emit_progress(&emit_app, progress);
+            let _ = run_relocation_job(
+                &conn,
+                &scope_clone.vault_id,
+                &scope_clone.root,
+                &router_clone,
+                row_clone,
+                &emit,
+            );
+        });
+    }
+    Ok(count)
+}
+
+static WORKER_LOCK: Mutex<()> = Mutex::new(());
+
+fn mark_prefix_for(path: &Path, _delay_ms: u64) {
+    crate::watcher::mark_prefix(path);
+}
+
+#[derive(Debug, Clone)]
+struct RelocationUpdate {
+    old_abs: String,
+    new_abs: String,
+    new_parent: String,
+    new_title: Option<String>,
+}
+
+fn apply_relocation_updates_in_tx(
+    conn: &Connection,
+    updates: &[RelocationUpdate],
+) -> Result<(), String> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+    conn.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS _reloc_map(
+            old TEXT PRIMARY KEY,
+            new TEXT NOT NULL,
+            new_parent TEXT NOT NULL,
+            new_title TEXT
+        ); DELETE FROM _reloc_map;",
+    )
+    .map_err(|e| e.to_string())?;
+    {
+        let mut insert = conn
+            .prepare("INSERT OR REPLACE INTO _reloc_map(old,new,new_parent,new_title) VALUES (?1,?2,?3,?4)")
+            .map_err(|e| e.to_string())?;
+        for update in updates {
+            insert
+                .execute(params![
+                    update.old_abs,
+                    update.new_abs,
+                    update.new_parent,
+                    update.new_title
+                ])
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    // Update title/parent columns while rows still carry their old paths.
+    conn.execute(
+        "UPDATE notes SET
+            parent_rel = COALESCE((SELECT new_parent FROM _reloc_map WHERE old = notes.id), parent_rel),
+            title = COALESCE((SELECT new_title FROM _reloc_map WHERE old = notes.id), title)
+         WHERE id IN (SELECT old FROM _reloc_map)",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+    conn.execute(
+        "UPDATE knowledge_notes SET
+            parent_rel = COALESCE((SELECT new_parent FROM _reloc_map WHERE old = knowledge_notes.path), parent_rel),
+            title = COALESCE((SELECT new_title FROM _reloc_map WHERE old = knowledge_notes.path), title)
+         WHERE path IN (SELECT old FROM _reloc_map)",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+
+    let tables: &[(&str, &str)] = &[
+        ("aliases", "note_id"),
+        ("backlinks", "source_path"),
+        ("backlinks", "target_path"),
+        ("links", "source"),
+        ("links", "target"),
+        ("resolved_graph_edges", "source"),
+        ("resolved_graph_edges", "target"),
+        ("embeddings", "note_id"),
+        ("block_embeddings", "note_id"),
+        ("tags", "note_id"),
+        ("denied_links", "note_path"),
+        ("note_history_deltas", "note_path"),
+        ("note_history_base", "note_path"),
+        ("knowledge_embedding_provenance", "path"),
+        ("knowledge_notes", "path"),
+        ("notes", "id"),
+        ("notes", "path"),
+    ];
+    for (table, col) in tables {
+        let sql = format!(
+            "UPDATE {table} SET {col} = (SELECT new FROM _reloc_map WHERE old = {table}.{col})
+             WHERE {col} IN (SELECT old FROM _reloc_map)"
+        );
+        // Some legacy tables may be absent on minimal schemas; tolerate that.
+        let _ = conn.execute(&sql, []);
+    }
+    db::note_graph_changed();
+    Ok(())
+}
+
+fn apply_note_relocation_immediate(
+    conn: &Connection,
+    vault_root_key: &str,
+    vault_root: &Path,
+    old_rel: &str,
+    new_rel: &str,
+    old_abs: &Path,
+    new_abs: &Path,
+) -> Result<(), String> {
+    let old_key = crate::path_util::path_id(old_abs);
+    let new_key = crate::path_util::path_id(new_abs);
+    let new_parent = parent_rel_of(new_rel);
+    let old_parent = parent_rel_of(old_rel);
+    let old_stem = Path::new(old_rel)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let new_stem = Path::new(new_rel)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let new_title = (old_stem != new_stem).then_some(new_stem);
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    tx.execute_batch("PRAGMA defer_foreign_keys=ON")
+        .map_err(|e| e.to_string())?;
+    apply_relocation_updates_in_tx(
+        &tx,
+        &[RelocationUpdate {
+            old_abs: old_key,
+            new_abs: new_key,
+            new_parent: new_parent.clone(),
+            new_title,
+        }],
+    )?;
+    tx.commit().map_err(|e| e.to_string())?;
+    if old_parent != new_parent {
+        vault_tree::adjust_folder_note_count(conn, vault_root_key, &old_parent, -1)?;
+        vault_tree::adjust_folder_note_count(conn, vault_root_key, &new_parent, 1)?;
+    } else {
+        vault_tree::ensure_folder_chain(conn, vault_root_key, &new_parent)?;
+    }
+    let _ = vault_root;
+    Ok(())
+}
+
+/// Rewrites incoming wikilinks in a note body for a folder/note relocation.
+pub fn rewrite_wikilinks(
+    content: &str,
+    kind: &str,
+    old_rel: &str,
+    new_rel: &str,
+    old_stem: &str,
+    new_stem: &str,
+) -> String {
+    let old_rel = normalize_rel(old_rel);
+    let new_rel = normalize_rel(new_rel);
+    let mut out = String::with_capacity(content.len());
+    let mut cursor = 0usize;
+    while let Some(offset) = content[cursor..].find("[[") {
+        let start = cursor + offset;
+        let Some(close) = content[start + 2..].find("]]") else {
+            break;
+        };
+        let end = start + 2 + close;
+        out.push_str(&content[cursor..start]);
+        let inner = &content[start + 2..end];
+        let (before_alias, alias_part) = match inner.find('|') {
+            Some(pos) => (&inner[..pos], &inner[pos..]),
+            None => (inner, ""),
+        };
+        let (target_part, anchor_part) = match before_alias.find('#') {
+            Some(pos) => (&before_alias[..pos], &before_alias[pos..]),
+            None => (before_alias, ""),
+        };
+        let trimmed = target_part.trim();
+        let normalized = trimmed.replace('\\', "/");
+        let leading_dot = normalized.strip_prefix("./").unwrap_or(&normalized);
+        let target_original = leading_dot.trim_matches('/');
+        let target_lower = target_original.to_lowercase();
+        let mut new_target: Option<String> = None;
+        if kind == "folder" {
+            if let Some(suffix) = strip_rel_prefix(target_original, &old_rel) {
+                let rebuilt = if suffix.is_empty() {
+                    new_rel.clone()
+                } else {
+                    format!("{}/{}", new_rel, suffix)
+                };
+                new_target = Some(rebuilt);
+            }
+        } else {
+            let old_without_ext = old_rel
+                .strip_suffix(".md")
+                .or_else(|| old_rel.strip_suffix(".markdown"))
+                .unwrap_or(&old_rel);
+            let new_without_ext = new_rel
+                .strip_suffix(".md")
+                .or_else(|| new_rel.strip_suffix(".markdown"))
+                .unwrap_or(&new_rel);
+            if target_lower == old_rel.to_lowercase()
+                || target_lower == old_without_ext.to_lowercase()
+            {
+                let had_ext = target_lower.ends_with(".md") || target_lower.ends_with(".markdown");
+                new_target = Some(if had_ext {
+                    if new_rel.to_lowercase().ends_with(".md") {
+                        new_rel.clone()
+                    } else {
+                        format!("{new_rel}.md")
+                    }
+                } else {
+                    new_without_ext.to_string()
+                });
+            } else if !old_stem.is_empty()
+                && old_stem.to_lowercase() != new_stem.to_lowercase()
+                && target_lower == old_stem.to_lowercase()
+            {
+                new_target = Some(new_stem.to_string());
+            } else if target_lower != new_without_ext.to_lowercase()
+                && target_lower != new_rel.to_lowercase()
+            {
+                // Path-qualified links whose target sits inside the moved
+                // folder should follow the folder prefix as well.
+                if let Some(suffix) = strip_rel_prefix(target_original, &old_rel) {
+                    new_target = Some(if suffix.is_empty() {
+                        new_rel.clone()
+                    } else {
+                        format!("{}/{}", new_rel, suffix)
+                    });
+                }
+            }
+        }
+        if let Some(replacement) = new_target {
+            let prefix = if target_part.starts_with(char::is_whitespace) { "" } else { "" };
+            out.push_str("[[");
+            out.push_str(prefix);
+            out.push_str(&replacement);
+            out.push_str(anchor_part);
+            out.push_str(alias_part);
+            out.push_str("]]");
+        } else {
+            out.push_str(&content[start..end + 2]);
+        }
+        cursor = end + 2;
+    }
+    out.push_str(&content[cursor..]);
+    out
+}
+
+fn move_file_fallback(
+    old_file: &Path,
+    new_file: &Path,
+    router: &PathRouter,
+) -> Result<bool, String> {
+    let _guard = router.lock_path(new_file);
+    if new_file.exists() {
+        if old_file.exists() {
+            let _ = fs::remove_file(old_file);
+        }
+        return Ok(false);
+    }
+    if !old_file.exists() {
+        return Ok(false);
+    }
+    if let Some(parent) = new_file.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    if fs::rename(old_file, new_file).is_ok() {
+        return Ok(true);
+    }
+    let tmp = new_file.with_file_name(format!(
+        ".{}.{}.prism-tmp",
+        new_file
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "note".into()),
+        uuid::Uuid::new_v4().simple()
+    ));
+    fs::copy(old_file, &tmp).map_err(|e| e.to_string())?;
+    if let Err(error) = fs::rename(&tmp, new_file) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error.to_string());
+    }
+    let _ = fs::remove_file(old_file);
+    Ok(true)
+}
+
+fn move_tree_fallback(
+    old_abs: &Path,
+    new_abs: &Path,
+    router: &PathRouter,
+    total: i64,
+    moved_so_far: &mut i64,
+    progress: &mut impl FnMut(i64),
+) -> Result<(), String> {
+    if old_abs.is_file() {
+        if move_file_fallback(old_abs, new_abs, router)? {
+            *moved_so_far = (*moved_so_far + 1).min(total.max(1));
+            progress(*moved_so_far);
+        }
+        return Ok(());
+    }
+    if !old_abs.is_dir() {
+        if new_abs.exists() {
+            return Ok(());
+        }
+        return Err(format!("Source not found: {}", old_abs.display()));
+    }
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut moved = 0usize;
+    for entry in walkdir::WalkDir::new(old_abs)
+        .into_iter()
+        .filter_map(Result::ok)
+    {
+        let path = entry.path().to_path_buf();
+        let Ok(suffix) = path.strip_prefix(old_abs) else {
+            continue;
+        };
+        let target = if suffix.as_os_str().is_empty() {
+            new_abs.to_path_buf()
+        } else {
+            new_abs.join(suffix)
+        };
+        if entry.file_type().is_dir() {
+            fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+            dirs.push(path);
+            continue;
+        }
+        if entry.file_type().is_file() {
+            if move_file_fallback(&path, &target, router)? {
+                *moved_so_far = (*moved_so_far + 1).min(total.max(1));
+                moved += 1;
+                if moved % 250 == 0 {
+                    progress(*moved_so_far);
+                }
+            }
+        }
+    }
+    dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    for dir in dirs {
+        let _ = fs::remove_dir(&dir);
+    }
+    let _ = fs::remove_dir(old_abs);
+    progress(*moved_so_far);
+    Ok(())
+}
+
+fn collect_rewrite_sources(
+    conn: &Connection,
+    vault_id: &str,
+    row: &RelocationRow,
+) -> Result<Vec<String>, String> {
+    let old_rel = normalize_rel(&row.old_rel);
+    let new_rel = normalize_rel(&row.new_rel);
+    let old_stem = Path::new(&old_rel)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let new_stem = Path::new(&new_rel)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let mut patterns: Vec<String> = Vec::new();
+    if row.kind == "folder" {
+        patterns.push(escape_like(&old_rel));
+        patterns.push(format!("{}/%", escape_like(&old_rel)));
+    } else {
+        patterns.push(escape_like(&old_rel));
+        let no_ext = old_rel
+            .strip_suffix(".md")
+            .or_else(|| old_rel.strip_suffix(".markdown"))
+            .unwrap_or(&old_rel)
+            .to_string();
+        patterns.push(escape_like(&no_ext));
+        patterns.push(escape_like(&format!("{old_rel}.md")));
+        if old_stem.to_lowercase() != new_stem.to_lowercase() && !old_stem.is_empty() {
+            patterns.push(escape_like(&old_stem));
+        }
+    }
+    let mut sources: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    let has_knowledge = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_notes')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(false);
+    if has_knowledge {
+        for pattern in &patterns {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT DISTINCT n.path
+                     FROM knowledge_edges e
+                     JOIN knowledge_notes n ON n.id = e.source
+                     WHERE n.vault_id=?1 AND n.deleted=0
+                       AND lower(e.target_ref) LIKE lower(?2) ESCAPE '\\'",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![vault_id, pattern], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let path = row.map_err(|e| e.to_string())?;
+                if seen.insert(path.clone()) {
+                    sources.push(path);
+                }
+            }
+        }
+    }
+    let has_links = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='links')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(false);
+    if has_links {
+        let has_notes = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='notes')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(false);
+        for pattern in &patterns {
+            let sql = if has_notes {
+                "SELECT DISTINCT COALESCE(n.path, l.source)
+                 FROM links l LEFT JOIN notes n ON n.id = l.source
+                 WHERE lower(l.target) LIKE lower(?1) ESCAPE '\\'"
+            } else {
+                "SELECT DISTINCT l.source FROM links l
+                 WHERE lower(l.target) LIKE lower(?1) ESCAPE '\\'"
+            };
+            let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![pattern], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let path = row.map_err(|e| e.to_string())?;
+                if !path.is_empty() && seen.insert(path.clone()) {
+                    sources.push(path);
+                }
+            }
+        }
+    }
+    Ok(sources)
+}
+
+fn atomic_write_text(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_file_name(format!(
+        ".{}.{}.prism-tmp",
+        path.file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "note".into()),
+        uuid::Uuid::new_v4().simple()
+    ));
+    fs::write(&tmp, content).map_err(|e| e.to_string())?;
+    match fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            let result = fs::write(path, content).map_err(|e| e.to_string());
+            let _ = fs::remove_file(&tmp);
+            result
+        }
+    }
+}
+
+fn rewrite_phase(
+    conn: &Connection,
+    vault_id: &str,
+    vault_root: &Path,
+    router: &PathRouter,
+    row: &mut RelocationRow,
+    emit: &mut impl FnMut(&RelocationRow),
+) -> Result<(), String> {
+    let sources = collect_rewrite_sources(conn, vault_id, row)?;
+    let old_rel = normalize_rel(&row.old_rel);
+    let new_rel = normalize_rel(&row.new_rel);
+    let old_stem = Path::new(&old_rel)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let new_stem = Path::new(&new_rel)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    for chunk in sources.chunks(200) {
+        for source in chunk {
+            let logical = PathBuf::from(source);
+            let physical = router.resolve_physical_for_read(vault_root, &logical);
+            let Ok(content) = fs::read_to_string(&physical) else {
+                continue;
+            };
+            let updated = rewrite_wikilinks(
+                &content,
+                &row.kind,
+                &old_rel,
+                &new_rel,
+                &old_stem,
+                &new_stem,
+            );
+            if updated == content {
+                continue;
+            }
+            crate::engine::indexer::suppress_self_write(&physical, crate::engine::indexer::SELF_WRITE_MASK_MS);
+            crate::engine::indexer::suppress_self_write(&logical, crate::engine::indexer::SELF_WRITE_MASK_MS);
+            atomic_write_text(&physical, &updated)?;
+            // Refresh derived link state for the rewritten source note.
+            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+            let path_id = crate::path_util::path_id(&logical);
+            let title = Path::new(&path_id)
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let aliases = crate::watcher::extract_aliases(&updated);
+            let _ = crate::knowledge::sync_in_tx(&tx, vault_id, &path_id, &updated);
+            let _ = db::upsert_note_with_stat_in_tx(
+                &tx, &path_id, &title, &path_id, &aliases, None, None, None,
+            );
+            let _ = db::update_links_flat_in_tx(
+                &tx,
+                &path_id,
+                &db::extract_applied_links(&updated),
+            );
+            tx.commit().map_err(|e| e.to_string())?;
+        }
+        let _ = save_relocation(conn, row);
+        emit(row);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    Ok(())
+}
+
+/// Core relocation worker. Safe to call directly from tests and recovery.
+pub fn run_relocation_job(
+    conn: &Connection,
+    vault_id: &str,
+    vault_root: &Path,
+    router: &PathRouter,
+    mut row: RelocationRow,
+    emit: &dyn Fn(VaultRelocationProgress),
+) -> Result<(), String> {
+    let _worker_guard = WORKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let vault_path = vault_tree::normalized_abs(vault_root);
+    let emit_fn = |row: &RelocationRow| {
+        emit(progress_from_row(row, &vault_path));
+    };
+    let result = (|| -> Result<(), String> {
+        let old_abs = join_root(vault_root, &row.old_rel);
+        let new_abs = join_root(vault_root, &row.new_rel);
+        let old_key = crate::path_util::path_id(&old_abs);
+        let new_key = crate::path_util::path_id(&new_abs);
+
+        // Ensure the folder tree summary was moved (covers crash between
+        // recording the row and applying the synchronous summary update).
+        if row.kind == "folder" && row.old_rel != row.new_rel {
+            let old_exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM vault_folders WHERE vault_root=?1 AND rel_path=?2)",
+                    params![row.vault_root, row.old_rel],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            let new_exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM vault_folders WHERE vault_root=?1 AND rel_path=?2)",
+                    params![row.vault_root, row.new_rel],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            if old_exists && !new_exists {
+                let _ = vault_tree::move_folder_rows(
+                    conn,
+                    &row.vault_root,
+                    &row.old_rel,
+                    &row.new_rel,
+                )?;
+            }
+        }
+
+        // ---- Phase 1: filesystem move ----
+        if !row.fs_done {
+            row.state = "moving_fs".into();
+            row.error = None;
+            save_relocation(conn, &row)?;
+            emit_fn(&row);
+            if let Some(parent) = new_abs.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let mut atomic_done = false;
+            if old_abs.exists() && !new_abs.exists() {
+                if fs::rename(&old_abs, &new_abs).is_ok() {
+                    atomic_done = true;
+                }
+            }
+            if !atomic_done {
+                if old_abs.exists() {
+                    let mut moved_so_far = row.moved_items.max(0);
+                    let total_items = row.total_items;
+                    let mut emit_progress = |moved: i64| {
+                        row.moved_items = moved;
+                        let _ = save_relocation(conn, &row);
+                        emit_fn(&row);
+                    };
+                    move_tree_fallback(
+                        &old_abs,
+                        &new_abs,
+                        router,
+                        total_items,
+                        &mut moved_so_far,
+                        &mut emit_progress,
+                    )?;
+                } else if !new_abs.exists() {
+                    return Err(format!(
+                        "Source not found: {}",
+                        old_abs.display()
+                    ));
+                }
+            }
+            row.fs_done = true;
+            save_relocation(conn, &row)?;
+        }
+
+        // ---- Phase 2: chunked SQLite path-keyed updates ----
+        row.state = "updating_index".into();
+        row.error = None;
+        save_relocation(conn, &row)?;
+        emit_fn(&row);
+
+        let sep = if old_key.contains('\\') { '\\' } else { '/' };
+        let old_prefix = format!("{old_key}{sep}");
+        let new_prefix = format!("{new_key}{sep}");
+        let folder_kind = row.kind == "folder";
+        let mut last_path = String::new();
+        let mut moved_count = row.moved_items.max(0);
+        loop {
+            let chunk: Vec<String> = {
+                let sql = if folder_kind {
+                    "SELECT path FROM knowledge_notes
+                     WHERE vault_id=?1 AND deleted=0
+                       AND (path = ?2 OR substr(path,1,?3)=?4)
+                       AND path > ?5
+                     ORDER BY path
+                     LIMIT 1000"
+                } else {
+                    "SELECT path FROM knowledge_notes
+                     WHERE vault_id=?1 AND deleted=0 AND path = ?2
+                       AND path > ?5
+                     ORDER BY path
+                     LIMIT 1000"
+                };
+                let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(
+                        params![
+                            vault_id,
+                            old_key,
+                            old_prefix.chars().count() as i64,
+                            old_prefix,
+                            last_path
+                        ],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .map_err(|e| e.to_string())?;
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?
+            };
+            if chunk.is_empty() {
+                break;
+            }
+            last_path = chunk.last().cloned().unwrap_or_default();
+            let mut updates = Vec::with_capacity(chunk.len());
+            for old_path in &chunk {
+                let new_path = if old_path == &old_key {
+                    new_key.clone()
+                } else if folder_kind && old_path.starts_with(&old_prefix) {
+                    format!("{new_prefix}{}", &old_path[old_prefix.len()..])
+                } else {
+                    continue;
+                };
+                let new_rel = vault_tree::relative_slashes(vault_root, Path::new(&new_path))
+                    .or_else(|| {
+                        let suffix = new_path.strip_prefix(&new_prefix).unwrap_or("");
+                        if suffix.is_empty() {
+                            Some(row.new_rel.clone())
+                        } else {
+                            Some(format!("{}/{}", row.new_rel.trim_matches('/'), suffix.replace('\\', "/")))
+                        }
+                    })
+                    .unwrap_or_else(|| row.new_rel.clone());
+                let new_parent = parent_rel_of(&new_rel);
+                let new_title = if row.kind == "note" {
+                    let old_stem = Path::new(old_path)
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    let new_stem = Path::new(&new_path)
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    (old_stem != new_stem).then_some(new_stem)
+                } else {
+                    None
+                };
+                updates.push(RelocationUpdate {
+                    old_abs: old_path.clone(),
+                    new_abs: new_path,
+                    new_parent,
+                    new_title,
+                });
+            }
+            let _mutation = crate::knowledge::operations::lock()?;
+            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+            tx.execute_batch("PRAGMA defer_foreign_keys=ON")
+                .map_err(|e| e.to_string())?;
+            apply_relocation_updates_in_tx(&tx, &updates)?;
+            moved_count = moved_count
+                .saturating_add(updates.len() as i64)
+                .min(row.total_items.max(1));
+            row.moved_items = moved_count;
+            save_relocation(&tx, &row)?;
+            tx.commit().map_err(|e| e.to_string())?;
+            drop(_mutation);
+            emit_fn(&row);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Legacy `notes` rows may exist without a matching knowledge row.
+        if folder_kind {
+            loop {
+                let rows: Vec<String> = {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT id FROM notes
+                             WHERE id = ?1 OR substr(id,1,?2)=?3
+                             ORDER BY id
+                             LIMIT 1000",
+                        )
+                        .map_err(|e| e.to_string())?;
+                    let rows = stmt
+                        .query_map(
+                            params![old_key, old_prefix.chars().count() as i64, old_prefix],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    rows.collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| e.to_string())?
+                };
+                if rows.is_empty() {
+                    break;
+                }
+                let _mutation = crate::knowledge::operations::lock()?;
+                let updates: Vec<RelocationUpdate> = rows
+                    .into_iter()
+                    .map(|old_path| {
+                        let new_path = if old_path == old_key {
+                            new_key.clone()
+                        } else {
+                            format!("{new_prefix}{}", &old_path[old_prefix.len()..])
+                        };
+                        let new_rel = vault_tree::relative_slashes(vault_root, Path::new(&new_path))
+                            .unwrap_or_else(|| row.new_rel.clone());
+                        RelocationUpdate {
+                            old_abs: old_path,
+                            new_abs: new_path,
+                            new_parent: parent_rel_of(&new_rel),
+                            new_title: None,
+                        }
+                    })
+                    .collect();
+                let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+                tx.execute_batch("PRAGMA defer_foreign_keys=ON")
+                    .map_err(|e| e.to_string())?;
+                apply_relocation_updates_in_tx(&tx, &updates)?;
+                tx.commit().map_err(|e| e.to_string())?;
+                drop(_mutation);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        // ---- Phase 3: incoming wikilink rewrites ----
+        row.state = "rewriting_links".into();
+        save_relocation(conn, &row)?;
+        emit_fn(&row);
+        rewrite_phase(conn, vault_id, vault_root, router, &mut row, &mut |r| emit_fn(r))?;
+
+        row.state = "done".into();
+        row.fs_done = true;
+        row.moved_items = row.total_items.max(1);
+        row.error = None;
+        save_relocation(conn, &row)?;
+        router.remove_rule(&row.id);
+        emit_fn(&row);
+        Ok(())
+    })();
+
+    if let Err(error) = result {
+        row.state = "failed".into();
+        row.error = Some(error.clone());
+        let _ = save_relocation(conn, &row);
+        router.remove_rule(&row.id);
+        emit_fn(&row);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn validate_relocate_paths(
+    kind: &str,
+    old_relative_path: &str,
+    new_relative_path: &str,
+) -> Result<(String, String), String> {
+    let old_rel = vault_tree::normalize_relative_path(old_relative_path)
+        .ok_or_else(|| "INVALID_INPUT: oldRelativePath is invalid".to_string())?;
+    let new_rel = vault_tree::normalize_relative_path(new_relative_path)
+        .ok_or_else(|| "INVALID_INPUT: newRelativePath is invalid".to_string())?;
+    if old_rel.is_empty() || new_rel.is_empty() {
+        return Err("INVALID_INPUT: relocation paths must not be empty".into());
+    }
+    let max_depth = crate::MAX_VAULT_FOLDER_DEPTH;
+    let depth = |rel: &str, folder: bool| {
+        let count = rel.split('/').filter(|p| !p.is_empty()).count();
+        if folder {
+            count
+        } else {
+            count.saturating_sub(1)
+        }
+    };
+    let folder = kind == "folder";
+    if depth(&new_rel, folder) > max_depth {
+        return Err(format!(
+            "INVALID_INPUT: Folders can be nested up to {max_depth} levels deep"
+        ));
+    }
+    if kind == "folder"
+        && (new_rel.eq_ignore_ascii_case(&old_rel)
+            || rel_under(&new_rel, &old_rel))
+    {
+        return Err("CONFLICT: A folder cannot be moved into itself or a descendant".into());
+    }
+    if kind == "note" && new_rel.eq_ignore_ascii_case(&old_rel) {
+        return Err("CONFLICT: Source and destination are the same".into());
+    }
+    Ok((old_rel, new_rel))
+}
+
+/// Synchronous validation/registration core for `relocate_vault_entry`.
+pub fn relocate_vault_entry_sync(
+    app: &AppHandle,
+    request: RelocateVaultEntryRequest,
+) -> Result<RelocateVaultEntryResponse, String> {
+    let kind = request.kind.trim().to_lowercase();
+    if kind != "folder" && kind != "note" {
+        return Err("INVALID_INPUT: kind must be 'note' or 'folder'".into());
+    }
+    let scope = crate::knowledge::current(app)
+        .map_err(|_| "INVALID_INPUT: Open a vault before relocating entries".to_string())?;
+    if crate::path_util::compare_key(&crate::path_util::path_id(Path::new(
+        request.vault_path.trim(),
+    ))) != crate::path_util::compare_key(&crate::path_util::path_id(&scope.root))
+    {
+        return Err("INVALID_INPUT: vaultPath does not match the active vault".into());
+    }
+    let (old_rel, new_rel) =
+        validate_relocate_paths(&kind, &request.old_relative_path, &request.new_relative_path)?;
+    let router = router_from_app(app);
+    let old_abs = join_root(&scope.root, &old_rel);
+    let new_abs = join_root(&scope.root, &new_rel);
+    let old_physical = router.resolve_physical_for_read(&scope.root, &old_abs);
+    if !old_physical.exists() {
+        return Err(format!(
+            "NOT_FOUND: Source does not exist: {}",
+            vault_tree::normalized_abs(&old_abs)
+        ));
+    }
+    let new_physical = router.resolve_physical_for_read(&scope.root, &new_abs);
+    if new_abs.exists() || new_physical.exists() {
+        return Err(format!(
+            "CONFLICT: Destination already exists: {}",
+            vault_tree::normalized_abs(&new_abs)
+        ));
+    }
+    if kind == "folder" && old_physical == new_physical {
+        return Err("CONFLICT: Destination already exists".into());
+    }
+
+    let root_key = vault_tree::vault_root_key(&scope.root);
+    let conn = db::init_db(app).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
+    let old_key = crate::path_util::path_id(&old_abs);
+    let sep = if old_key.contains('\\') { '\\' } else { '/' };
+    let old_prefix = format!("{old_key}{sep}");
+    let total_items: i64 = if kind == "note" {
+        1
+    } else {
+        let notes: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM knowledge_notes
+                 WHERE vault_id=?1 AND deleted=0
+                   AND (path=?2 OR substr(path,1,?3)=?4)",
+                params![
+                    scope.vault_id,
+                    old_key,
+                    old_prefix.chars().count() as i64,
+                    old_prefix
+                ],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let folder_prefix = format!("{old_rel}/");
+        let folders: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM vault_folders
+                 WHERE vault_root=?1 AND (rel_path=?2 OR substr(rel_path,1,?3)=?4)",
+                params![
+                    root_key,
+                    old_rel,
+                    folder_prefix.chars().count() as i64,
+                    folder_prefix
+                ],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        (notes + folders).max(1)
+    };
+
+    let relocation_id = format!(
+        "reloc_{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..12]
+    );
+    let row = RelocationRow {
+        id: relocation_id.clone(),
+        vault_root: root_key.clone(),
+        kind: kind.clone(),
+        old_rel: old_rel.clone(),
+        new_rel: new_rel.clone(),
+        state: "pending".into(),
+        fs_done: false,
+        total_items,
+        moved_items: 0,
+        error: None,
+    };
+    save_relocation(&conn, &row).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
+    let seq = router
+        .active_relocations()
+        .iter()
+        .map(|r| r.seq)
+        .max()
+        .unwrap_or(0)
+        + 1;
+    router.add_rule(ActiveRelocation {
+        id: relocation_id.clone(),
+        vault_root: root_key.clone(),
+        kind: kind.clone(),
+        old_rel: old_rel.clone(),
+        new_rel: new_rel.clone(),
+        seq,
+    });
+    mark_prefix_for(&old_abs, 60_000);
+    mark_prefix_for(&new_abs, 60_000);
+
+    let mut added_folders: Vec<String> = Vec::new();
+    let mut removed_folders: Vec<String> = Vec::new();
+    if kind == "folder" {
+        let old_folders: Vec<String> = {
+            let folder_prefix = format!("{old_rel}/");
+            let mut stmt = conn
+                .prepare(
+                    "SELECT rel_path FROM vault_folders
+                     WHERE vault_root=?1 AND (rel_path=?2 OR substr(rel_path,1,?3)=?4)",
+                )
+                .map_err(|e| format!("STORAGE_ERROR: {e}"))?;
+            let rows = stmt
+                .query_map(
+                    params![
+                        root_key,
+                        old_rel,
+                        folder_prefix.chars().count() as i64,
+                        folder_prefix
+                    ],
+                    |r| r.get::<_, String>(0),
+                )
+                .map_err(|e| format!("STORAGE_ERROR: {e}"))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("STORAGE_ERROR: {e}"))?
+        };
+        removed_folders = old_folders;
+        added_folders = vault_tree::move_folder_rows(&conn, &root_key, &old_rel, &new_rel)
+            .map_err(|e| format!("STORAGE_ERROR: {e}"))?;
+    } else {
+        apply_note_relocation_immediate(
+            &conn,
+            &root_key,
+            &scope.root,
+            &old_rel,
+            &new_rel,
+            &old_abs,
+            &new_abs,
+        )?;
+    }
+    db::note_graph_changed();
+    let draft = vault_tree::VaultTreeDeltaDraft {
+        kind: "moved".into(),
+        added_notes: Vec::new(),
+        removed_paths: Vec::new(),
+        moved_entries: vec![vault_tree::VaultTreeDeltaMove {
+            kind: kind.clone(),
+            old_relative_path: old_rel.clone(),
+            new_relative_path: new_rel.clone(),
+        }],
+        added_folders,
+        removed_folders,
+    };
+    vault_tree::emit_delta_best_effort(app, Some(&conn), &scope.root, &root_key, draft);
+    crate::bump_dictionary_revision(app);
+
+    let app_clone = app.clone();
+    let scope_clone = scope.clone();
+    let router_clone = router.clone();
+    let row_clone = row.clone();
+    std::thread::spawn(move || {
+        let Ok(conn) = db::init_db(&app_clone) else {
+            return;
+        };
+        let emit_app = app_clone.clone();
+        let emit = move |progress: VaultRelocationProgress| emit_progress(&emit_app, progress);
+        let _ = run_relocation_job(
+            &conn,
+            &scope_clone.vault_id,
+            &scope_clone.root,
+            &router_clone,
+            row_clone,
+            &emit,
+        );
+    });
+
+    Ok(RelocateVaultEntryResponse {
+        success: true,
+        relocation_id,
+        old_path: vault_tree::normalized_abs(&old_abs),
+        new_path: vault_tree::normalized_abs(&new_abs),
+        old_relative_path: old_rel,
+        new_relative_path: new_rel,
+        background: true,
+        total_items: total_items.max(0) as usize,
+        error: None,
+    })
+}
+
+#[tauri::command]
+pub async fn relocate_vault_entry(
+    app: AppHandle,
+    request: RelocateVaultEntryRequest,
+) -> Result<RelocateVaultEntryResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || relocate_vault_entry_sync(&app, request))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Helper used by tests to wait for a relocation row to reach a terminal state.
+#[allow(dead_code)]
+pub fn wait_for_relocation(
+    conn: &Connection,
+    id: &str,
+    timeout: Duration,
+) -> Result<RelocationRow, String> {
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(row) = load_relocation_row(conn, id)? {
+            if row.state == "done" || row.state == "failed" {
+                return Ok(row);
+            }
+        }
+        if start.elapsed() > timeout {
+            return Err(format!("Relocation {id} did not finish in time"));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Lookup helper for tests.
+#[allow(dead_code)]
+pub fn get_relocation_row(conn: &Connection, id: &str) -> Result<Option<RelocationRow>, String> {
+    load_relocation_row(conn, id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rule(id: &str, old: &str, new: &str) -> ActiveRelocation {
+        ActiveRelocation {
+            id: id.into(),
+            vault_root: String::new(),
+            kind: "folder".into(),
+            old_rel: old.into(),
+            new_rel: new.into(),
+            seq: 0,
+        }
+    }
+
+    #[test]
+    fn router_resolves_chained_relocations_and_migrates_on_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("A")).unwrap();
+        fs::write(root.join("A/Note.md"), "old").unwrap();
+        let router = PathRouter::default();
+        router.add_rule(rule("r1", "A", "B"));
+        router.add_rule(rule("r2", "B", "C"));
+        assert_eq!(router.remap_logical_rel("A/Note.md"), "C/Note.md");
+        assert_eq!(router.remap_logical_rel("A"), "C");
+
+        let logical = root.join("C/Note.md");
+        let physical_read = router.resolve_physical_for_read(root, &logical);
+        assert_eq!(physical_read, root.join("A/Note.md"));
+        let physical_write = router.resolve_physical_for_write(root, &logical);
+        assert_eq!(physical_write, root.join("C/Note.md"));
+        assert!(root.join("C/Note.md").exists());
+        assert!(!root.join("A/Note.md").exists());
+        fs::write(router.resolve_physical_for_write(root, &logical), "new").unwrap();
+        assert_eq!(fs::read_to_string(root.join("C/Note.md")).unwrap(), "new");
+    }
+
+    #[test]
+    fn rewrite_wikilinks_updates_path_qualified_and_title_links() {
+        let content = "See [[OldFolder/Note]] and [[OldFolder/Sub/Note|alias]] and [[Old]].";
+        let rewritten = rewrite_wikilinks(content, "folder", "OldFolder", "NewFolder", "Old", "New");
+        assert!(rewritten.contains("[[NewFolder/Note]]"), "{rewritten}");
+        assert!(rewritten.contains("[[NewFolder/Sub/Note|alias]]"), "{rewritten}");
+        let renamed = rewrite_wikilinks(
+            "Link [[Old]] [[Old#h|shown]] [[OldFolder/Old]]",
+            "note",
+            "OldFolder/Old.md",
+            "NewFolder/New.md",
+            "Old",
+            "New",
+        );
+        assert!(renamed.contains("[[New]]"), "{renamed}");
+        assert!(renamed.contains("[[New#h|shown]]"), "{renamed}");
+        assert!(renamed.contains("[[NewFolder/New]]"), "{renamed}");
+    }
+
+    fn setup_vault(files: &[(&str, &str)]) -> (tempfile::TempDir, db::Database, crate::knowledge::Scope, String, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        for (rel, content) in files {
+            let path = root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&path, content).unwrap();
+        }
+        let database = db::Database::open(":memory:").unwrap();
+        let vault_id = crate::knowledge::vault(&database.conn, &root).unwrap();
+        let scope = crate::knowledge::Scope {
+            vault_id,
+            root: root.clone(),
+            generation: "test".into(),
+        };
+        crate::engine::indexer::index_vault_with_conn(&root, &database.conn, &scope, None).unwrap();
+        let root_key = vault_tree::vault_root_key(&root);
+        (dir, database, scope, root_key, root)
+    }
+
+    fn insert_row(
+        conn: &Connection,
+        root_key: &str,
+        id: &str,
+        kind: &str,
+        old_rel: &str,
+        new_rel: &str,
+        state: &str,
+        fs_done: bool,
+        total: i64,
+    ) {
+        conn.execute(
+            "INSERT INTO vault_relocations(id,vault_root,kind,old_rel,new_rel,state,fs_done,total_items,moved_items,error)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,0,NULL)",
+            params![id, root_key, kind, old_rel, new_rel, state, if fs_done { 1i64 } else { 0i64 }, total],
+        )
+        .unwrap();
+    }
+
+    fn rule_for(root_key: &str, id: &str, kind: &str, old_rel: &str, new_rel: &str) -> ActiveRelocation {
+        ActiveRelocation {
+            id: id.into(),
+            vault_root: root_key.into(),
+            kind: kind.into(),
+            old_rel: old_rel.into(),
+            new_rel: new_rel.into(),
+            seq: 0,
+        }
+    }
+
+    #[test]
+    fn relocation_worker_moves_files_updates_sqlite_rewrites_links_and_chains() {
+        let (_dir, database, scope, root_key, root) = setup_vault(&[
+            ("A/Note.md", "# Note\n\nBody"),
+            ("A/Sub/Deep.md", "# Deep\n\n[[A/Note]]"),
+            ("Index.md", "# Index\n\n[[A/Note]] [[A/Sub/Deep]]"),
+        ]);
+        let conn = &database.conn;
+        let router = PathRouter::default();
+
+        let row = RelocationRow {
+            id: "reloc_a".into(),
+            vault_root: root_key.clone(),
+            kind: "folder".into(),
+            old_rel: "A".into(),
+            new_rel: "Archive/A".into(),
+            state: "pending".into(),
+            fs_done: false,
+            total_items: 5,
+            moved_items: 0,
+            error: None,
+        };
+        save_relocation(conn, &row).unwrap();
+        router.add_rule(rule_for(&root_key, "reloc_a", "folder", "A", "Archive/A"));
+        let events = std::sync::Mutex::new(Vec::new());
+        let emit = |progress: VaultRelocationProgress| events.lock().unwrap().push(progress.state.clone());
+        run_relocation_job(conn, &scope.vault_id, &root, &router, row, &emit).unwrap();
+        let states = events.into_inner().unwrap();
+        assert!(states.contains(&"moving_fs".to_string()), "{states:?}");
+        assert!(states.contains(&"updating_index".to_string()), "{states:?}");
+        assert!(states.contains(&"rewriting_links".to_string()), "{states:?}");
+        assert_eq!(states.last().map(String::as_str), Some("done"));
+
+        assert!(!root.join("A").exists());
+        assert!(root.join("Archive/A/Note.md").exists());
+        assert!(root.join("Archive/A/Sub/Deep.md").exists());
+        let new_note = crate::path_util::path_id(&root.join("Archive/A/Note.md"));
+        let old_note = crate::path_util::path_id(&root.join("A/Note.md"));
+        let new_count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM knowledge_notes WHERE vault_id=?1 AND deleted=0 AND path=?2",
+                params![scope.vault_id, new_note],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(new_count, 1);
+        let old_count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM notes WHERE id=?1",
+                params![old_note],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(old_count, 0);
+        let note_parent: String = conn
+            .query_row(
+                "SELECT COALESCE(parent_rel,'') FROM notes WHERE id=?1",
+                params![new_note],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(note_parent, "Archive/A");
+        let sub_note = crate::path_util::path_id(&root.join("Archive/A/Sub/Deep.md"));
+        let sub_parent: String = conn
+            .query_row(
+                "SELECT COALESCE(parent_rel,'') FROM notes WHERE id=?1",
+                params![sub_note],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sub_parent, "Archive/A/Sub");
+        let moved_row = get_relocation_row(conn, "reloc_a").unwrap().unwrap();
+        assert_eq!(moved_row.state, "done");
+        assert!(moved_row.fs_done);
+        assert_eq!(moved_row.moved_items, moved_row.total_items);
+        let folder_counts: (i64, i64) = conn
+            .query_row(
+                "SELECT direct_folder_count, direct_note_count FROM vault_folders
+                 WHERE vault_root=?1 AND rel_path='Archive/A'",
+                params![root_key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(folder_counts, (1, 1));
+
+        // Incoming path-qualified wikilinks were rewritten in both notes.
+        let index_content = fs::read_to_string(root.join("Index.md")).unwrap();
+        assert!(index_content.contains("[[Archive/A/Note]]"), "{index_content}");
+        assert!(
+            index_content.contains("[[Archive/A/Sub/Deep]]"),
+            "{index_content}"
+        );
+        let deep_content = fs::read_to_string(root.join("Archive/A/Sub/Deep.md")).unwrap();
+        assert!(deep_content.contains("[[Archive/A/Note]]"), "{deep_content}");
+
+        // Chained relocation: Archive/A -> Final/A.
+        let row2 = RelocationRow {
+            id: "reloc_b".into(),
+            vault_root: root_key.clone(),
+            kind: "folder".into(),
+            old_rel: "Archive/A".into(),
+            new_rel: "Final/A".into(),
+            state: "pending".into(),
+            fs_done: false,
+            total_items: 5,
+            moved_items: 0,
+            error: None,
+        };
+        router.add_rule(rule_for(&root_key, "reloc_b", "folder", "Archive/A", "Final/A"));
+        save_relocation(conn, &row2).unwrap();
+        run_relocation_job(conn, &scope.vault_id, &root, &router, row2, &|_| {}).unwrap();
+        assert!(root.join("Final/A/Sub/Deep.md").exists());
+        assert!(!root.join("Archive/A").exists());
+        let final_note = crate::path_util::path_id(&root.join("Final/A/Note.md"));
+        let final_count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM knowledge_notes WHERE vault_id=?1 AND deleted=0 AND path=?2",
+                params![scope.vault_id, final_note],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(final_count, 1);
+        let index_content = fs::read_to_string(root.join("Index.md")).unwrap();
+        assert!(index_content.contains("[[Final/A/Note]]"), "{index_content}");
+    }
+
+    #[test]
+    fn relocation_write_and_split_during_active_overlay_land_at_destination() {
+        let (_dir, database, scope, root_key, root) = setup_vault(&[
+            ("Big/Note.md", "old"),
+            ("BigBook/Book.md", "# Book\n\n## One\n\nA\n\n## Two\n\nB"),
+        ]);
+        let conn = &database.conn;
+        let router = PathRouter::default();
+        router.add_rule(rule_for(&root_key, "reloc_w", "folder", "Big", "Moved/Big"));
+        router.add_rule(rule_for(
+            &root_key,
+            "reloc_split",
+            "folder",
+            "BigBook",
+            "Archive/BigBook",
+        ));
+
+        // Read falls back to old physical; write migrates to new logical path.
+        let logical = root.join("Moved/Big/Note.md");
+        assert_eq!(
+            router.resolve_physical_for_read(&root, &logical),
+            root.join("Big/Note.md")
+        );
+        let physical = router.resolve_physical_for_write(&root, &logical);
+        assert!(physical.ends_with("Moved/Big/Note.md") || physical.ends_with("Moved\\Big\\Note.md"), "{}", physical.display());
+        fs::write(&physical, "updated").unwrap();
+        assert_eq!(fs::read_to_string(root.join("Moved/Big/Note.md")).unwrap(), "updated");
+        assert!(!root.join("Big/Note.md").exists());
+
+        // Atomic split against a logical path inside an in-flight folder move.
+        let request = crate::structure::ApplyNoteSplitRequest {
+            vault_path: scope.root.to_string_lossy().to_string(),
+            parent_note_path: root.join("Archive/BigBook/Book.md").to_string_lossy().to_string(),
+            parent_content: "# Book\n\n## Sections\n\n- [[One]]\n".into(),
+            section_dir: "Archive/BigBook/Book".into(),
+            sections: vec![
+                crate::structure::ApplyNoteSplitSection {
+                    title: "One".into(),
+                    file_name: "One".into(),
+                    content: "# One\n\nBody A\n".into(),
+                },
+                crate::structure::ApplyNoteSplitSection {
+                    title: "Two".into(),
+                    file_name: "Two".into(),
+                    content: "# Two\n\nBody B\n".into(),
+                },
+            ],
+        };
+        let (response, _draft) =
+            crate::structure::apply_note_split_core(conn, &scope, &router, request).unwrap();
+        assert_eq!(response.section_dir, "Archive/BigBook/Book");
+        assert_eq!(response.created_paths.len(), 2);
+        assert!(root.join("Archive/BigBook/Book/One.md").exists());
+        assert!(root.join("Archive/BigBook/Book/Two.md").exists());
+        assert!(root.join("Archive/BigBook/Book.md").exists());
+        assert!(!root.join("BigBook/Book.md").exists());
+        let parent_updated = fs::read_to_string(root.join("Archive/BigBook/Book.md")).unwrap();
+        assert!(parent_updated.contains("## Sections"));
+        let split_note = crate::path_util::path_id(&root.join("Archive/BigBook/Book/One.md"));
+        let count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM notes WHERE id=?1",
+                params![split_note],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn crash_recovery_resumes_interrupted_relocation() {
+        let (_dir, database, scope, root_key, root) = setup_vault(&[("Crash/One.md", "# One")]);
+        let conn = &database.conn;
+        // Simulate: fs move already completed, DB path rewrite never ran.
+        fs::rename(root.join("Crash"), root.join("CrashNew")).unwrap();
+        insert_row(
+            conn,
+            &root_key,
+            "reloc_crash",
+            "folder",
+            "Crash",
+            "CrashNew",
+            "updating_index",
+            true,
+            2,
+        );
+        let pending = pending_relocations(conn, &root_key).unwrap();
+        assert_eq!(pending.len(), 1);
+        let router = PathRouter::default();
+        for row in pending {
+            router.add_rule(rule_for(
+                &root_key,
+                &row.id,
+                &row.kind,
+                &row.old_rel,
+                &row.new_rel,
+            ));
+            run_relocation_job(conn, &scope.vault_id, &root, &router, row, &|_| {}).unwrap();
+        }
+        let new_note = crate::path_util::path_id(&root.join("CrashNew/One.md"));
+        let db_count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM knowledge_notes WHERE vault_id=?1 AND deleted=0 AND path=?2",
+                params![scope.vault_id, new_note],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(db_count, 1);
+        assert!(pending_relocations(conn, &root_key).unwrap().is_empty());
+        let row = get_relocation_row(conn, "reloc_crash").unwrap().unwrap();
+        assert_eq!(row.state, "done");
+    }
+}

@@ -3659,6 +3659,7 @@ mod tests {
             embeddings_init: std::sync::Arc::new(Mutex::new(())),
             embed_lock: std::sync::Arc::new(Mutex::new(())),
             linker_cache: Mutex::new(None),
+            dictionary_revision: std::sync::atomic::AtomicU64::new(0),
         };
         let slot = state.embeddings.clone();
         let _ = std::thread::spawn(move || {

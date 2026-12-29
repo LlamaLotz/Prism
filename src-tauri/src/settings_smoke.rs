@@ -52,6 +52,7 @@ pub fn run() {
             embeddings_init: Arc::new(Mutex::new(())),
             embed_lock: Arc::new(Mutex::new(())),
             linker_cache: Mutex::new(None),
+            dictionary_revision: std::sync::atomic::AtomicU64::new(0),
         })
         .register_uri_scheme_protocol("settings-smoke", |_, _| {
             tauri::http::Response::builder()
