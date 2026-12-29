@@ -1,4 +1,4 @@
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -388,6 +388,11 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         PRAGMA synchronous = NORMAL;
         PRAGMA busy_timeout = 5000;
 
+        CREATE TABLE IF NOT EXISTS schema_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS notes (
             id TEXT PRIMARY KEY,
             title TEXT NOT NULL,
@@ -395,7 +400,7 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             updated_at INTEGER,
             mtime_ns INTEGER,
             size_bytes INTEGER,
-            parent_rel TEXT
+            parent_rel TEXT NOT NULL DEFAULT ''
         );
 
         CREATE TABLE IF NOT EXISTS aliases (
@@ -405,8 +410,10 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         );
         CREATE INDEX IF NOT EXISTS idx_aliases_note ON aliases(note_id);
         CREATE INDEX IF NOT EXISTS idx_aliases_alias_nocase ON aliases(alias COLLATE NOCASE);
-        CREATE INDEX IF NOT EXISTS idx_notes_parent_rel ON notes(parent_rel, title COLLATE NOCASE);
+        CREATE INDEX IF NOT EXISTS idx_notes_parent_rel
+            ON notes(parent_rel, title COLLATE NOCASE, id);
         CREATE INDEX IF NOT EXISTS idx_notes_title_nocase ON notes(title COLLATE NOCASE);
+        CREATE INDEX IF NOT EXISTS idx_notes_id_nocase ON notes(id COLLATE NOCASE);
 
         CREATE TABLE IF NOT EXISTS vault_folders (
             vault_root TEXT NOT NULL,
@@ -558,7 +565,9 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
     // Additive columns for databases created before scale upgrades.
     ensure_column(conn, "notes", "mtime_ns", "INTEGER")?;
     ensure_column(conn, "notes", "size_bytes", "INTEGER")?;
-    ensure_column(conn, "notes", "parent_rel", "TEXT")?;
+    ensure_column(conn, "notes", "parent_rel", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_notes_parent_rel_schema(conn)?;
+    ensure_notes_indexes(conn)?;
     Ok(())
 }
 
@@ -574,6 +583,170 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, definition: &str)
     if !exists {
         conn.execute(
             &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Returns `(notnull, default_value)` for a table column.
+fn column_shape(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+) -> Result<Option<(bool, Option<String>)>, String> {
+    conn.query_row(
+        "SELECT \"notnull\", dflt_value FROM pragma_table_info(?1) WHERE name=?2",
+        params![table, column],
+        |r| Ok((r.get::<_, i64>(0)? != 0, r.get::<_, Option<String>>(1)?)),
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
+/// Ensures `notes.parent_rel` is `TEXT NOT NULL DEFAULT ''` and has no legacy
+/// NULL values. Older databases created with a nullable column are rebuilt
+/// once (copying `COALESCE(parent_rel, '')`) so downstream queries can compare
+/// `parent_rel = ?` directly against the B-tree index.
+fn ensure_notes_parent_rel_schema(conn: &Connection) -> Result<(), String> {
+    let shape = column_shape(conn, "notes", "parent_rel")?;
+    let needs_rebuild = match shape {
+        None => return Ok(()),
+        Some((not_null, default)) => {
+            !not_null || default.as_deref().map(str::trim) != Some("''")
+        }
+    };
+    if needs_rebuild {
+        conn.execute_batch("PRAGMA foreign_keys=OFF;")
+            .map_err(|e| e.to_string())?;
+        let rebuild = (|| -> Result<(), String> {
+            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+            tx.execute_batch(
+                r#"
+                DROP TABLE IF EXISTS notes__schema_new;
+                CREATE TABLE notes__schema_new (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    updated_at INTEGER,
+                    mtime_ns INTEGER,
+                    size_bytes INTEGER,
+                    parent_rel TEXT NOT NULL DEFAULT ''
+                );
+                INSERT INTO notes__schema_new (id, title, path, updated_at, mtime_ns, size_bytes, parent_rel)
+                    SELECT id, title, path, updated_at, mtime_ns, size_bytes, COALESCE(parent_rel, '')
+                    FROM notes;
+                DROP TABLE notes;
+                ALTER TABLE notes__schema_new RENAME TO notes;
+                CREATE INDEX IF NOT EXISTS idx_notes_parent_rel
+                    ON notes(parent_rel, title COLLATE NOCASE, id);
+                CREATE INDEX IF NOT EXISTS idx_notes_title_nocase ON notes(title COLLATE NOCASE);
+                CREATE INDEX IF NOT EXISTS idx_notes_id_nocase ON notes(id COLLATE NOCASE);
+                "#,
+            )
+            .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())
+        })();
+        let _ = conn.execute_batch("PRAGMA foreign_keys=ON;");
+        rebuild?;
+    }
+    // Normalize any legacy NULLs once. The schema_meta stamp keeps startup
+    // O(1) instead of scanning a million-row table on every open.
+    let done: Option<String> = conn
+        .query_row(
+            "SELECT value FROM schema_meta WHERE key='notes_parent_rel_normalized_v1'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if done.is_none() {
+        conn.execute(
+            "UPDATE notes SET parent_rel = '' WHERE parent_rel IS NULL",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('notes_parent_rel_normalized_v1', '1')",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Ensures a named index exists with a required definition fragment. Older
+/// definitions lacking required columns are dropped and recreated so SQLite
+/// can pick the intended B-tree seek.
+fn ensure_index_definition(
+    conn: &Connection,
+    name: &str,
+    desired_sql: &str,
+    required_fragment: &str,
+) -> Result<(), String> {
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name=?1",
+            params![name],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let needs_create = match existing {
+        None => true,
+        Some(sql) => {
+            let compact: String = sql
+                .to_lowercase()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join("");
+            !compact.contains(required_fragment)
+        }
+    };
+    if needs_create {
+        conn.execute(&format!("DROP INDEX IF EXISTS {name}"), [])
+            .map_err(|e| e.to_string())?;
+        conn.execute(desired_sql, [])
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn ensure_notes_indexes(conn: &Connection) -> Result<(), String> {
+    ensure_index_definition(
+        conn,
+        "idx_notes_parent_rel",
+        "CREATE INDEX idx_notes_parent_rel ON notes(parent_rel, title COLLATE NOCASE, id)",
+        ",id)",
+    )?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_notes_title_nocase ON notes(title COLLATE NOCASE)",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_notes_id_nocase ON notes(id COLLATE NOCASE)",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+    let has_knowledge_notes: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_notes')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if has_knowledge_notes {
+        ensure_index_definition(
+            conn,
+            "idx_knowledge_notes_path_nocase",
+            "CREATE INDEX idx_knowledge_notes_path_nocase ON knowledge_notes(vault_id, deleted, path COLLATE NOCASE)",
+            "(vault_id,deleted,pathcollatenocase)",
+        )?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_knowledge_notes_vault_title_nocase
+             ON knowledge_notes(vault_id, deleted, title COLLATE NOCASE)",
             [],
         )
         .map_err(|e| e.to_string())?;
@@ -1029,14 +1202,14 @@ pub(crate) fn upsert_note_with_stat_in_tx(
     let tx = conn;
     tx.execute(
         "INSERT INTO notes (id, title, path, updated_at, mtime_ns, size_bytes, parent_rel)
-         VALUES (?1, ?2, ?3, strftime('%s','now'), ?4, ?5, ?6)
+         VALUES (?1, ?2, ?3, strftime('%s','now'), ?4, ?5, COALESCE(?6, ''))
          ON CONFLICT(id) DO UPDATE SET
             title = excluded.title,
             path = excluded.path,
             updated_at = excluded.updated_at,
             mtime_ns = COALESCE(excluded.mtime_ns, notes.mtime_ns),
             size_bytes = COALESCE(excluded.size_bytes, notes.size_bytes),
-            parent_rel = COALESCE(excluded.parent_rel, notes.parent_rel)",
+            parent_rel = CASE WHEN ?6 IS NULL THEN notes.parent_rel ELSE excluded.parent_rel END",
         params![id, title, path, mtime_ns, size_bytes, parent_rel],
     )
     .map_err(|e| e.to_string())?;
@@ -2751,6 +2924,90 @@ pub fn rename_topic_tag_in_vault(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_notes_parent_rel_is_normalized_and_indexes_are_scale_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE notes(id TEXT PRIMARY KEY, title TEXT NOT NULL, path TEXT NOT NULL, updated_at INTEGER, mtime_ns INTEGER, size_bytes INTEGER, parent_rel TEXT);
+                 CREATE TABLE aliases(alias TEXT NOT NULL, note_id TEXT NOT NULL, FOREIGN KEY(note_id) REFERENCES notes(id) ON DELETE CASCADE);
+                 INSERT INTO notes(id,title,path,updated_at,mtime_ns,size_bytes,parent_rel) VALUES('/vault/a.md','a','/vault/a.md',1,1,1,NULL);
+                 INSERT INTO aliases(alias,note_id) VALUES('alias-a','/vault/a.md');",
+            )
+            .unwrap();
+        }
+        let database = Database::open(&path).unwrap();
+        let c = &database.conn;
+        let parent: String = c
+            .query_row(
+                "SELECT parent_rel FROM notes WHERE id='/vault/a.md'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(parent, "");
+        let alias_count: i64 = c
+            .query_row(
+                "SELECT count(*) FROM aliases WHERE note_id='/vault/a.md'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(alias_count, 1);
+        let (notnull, dflt): (i64, Option<String>) = c
+            .query_row(
+                "SELECT \"notnull\", dflt_value FROM pragma_table_info('notes') WHERE name='parent_rel'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(notnull, 1);
+        assert_eq!(dflt.as_deref().map(str::trim), Some("''"));
+        let idx_sql: String = c
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_notes_parent_rel'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let compact = idx_sql
+            .to_lowercase()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(compact.contains("parent_rel,titlecollatenocase,id"), "{idx_sql}");
+        assert!(c
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_notes_id_nocase'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .is_ok());
+        let k_sql: String = c
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_knowledge_notes_path_nocase'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(k_sql.to_lowercase().contains("vault_id"), "{k_sql}");
+        drop(database);
+        let reopened = Database::open(&path).unwrap();
+        assert_eq!(
+            reopened
+                .conn
+                .query_row(
+                    "SELECT parent_rel FROM notes WHERE id='/vault/a.md'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .unwrap(),
+            ""
+        );
+    }
 
     #[test]
     fn runtime_moves_and_deletes_advance_snapshot_without_retargeting_siblings() {

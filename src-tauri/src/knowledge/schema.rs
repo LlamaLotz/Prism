@@ -89,7 +89,8 @@ CREATE TABLE IF NOT EXISTS resolved_graph_edges (
 CREATE INDEX IF NOT EXISTS idx_resolved_graph_edges_target ON resolved_graph_edges(target);
 CREATE INDEX IF NOT EXISTS idx_knowledge_notes_parent_rel ON knowledge_notes(vault_id, deleted, parent_rel, title COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_knowledge_notes_title_nocase ON knowledge_notes(title COLLATE NOCASE);
-CREATE INDEX IF NOT EXISTS idx_knowledge_notes_path_nocase ON knowledge_notes(path COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_knowledge_notes_vault_title_nocase ON knowledge_notes(vault_id, deleted, title COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_knowledge_notes_path_nocase ON knowledge_notes(vault_id, deleted, path COLLATE NOCASE);
 "#;
 
 /// Tracks the synthetic `__meta__` FTS row per note so alias/tag/folder/anchor

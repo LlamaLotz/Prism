@@ -375,7 +375,7 @@ fn load_existing_stats(
     root_key: &str,
 ) -> Result<HashMap<String, (i64, i64)>, String> {
     let prefix = crate::vault_tree::vault_path_prefix(root_key);
-    let prefix_len = prefix.chars().count() as i64;
+    let prefix_upper = crate::vault_tree::prefix_upper_bound(&prefix);
     let mut out = HashMap::new();
     let mut stmt = conn
         .prepare(
@@ -383,11 +383,11 @@ fn load_existing_stats(
              FROM notes n
              JOIN knowledge_notes k ON k.path = n.id AND k.deleted=0
              WHERE n.mtime_ns IS NOT NULL AND n.size_bytes IS NOT NULL
-               AND substr(n.id,1,?1)=?2",
+               AND n.id >= ?1 AND n.id < ?2",
         )
         .map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map(rusqlite::params![prefix_len, prefix], |r| {
+        .query_map(rusqlite::params![prefix, prefix_upper], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, i64>(1)?,
