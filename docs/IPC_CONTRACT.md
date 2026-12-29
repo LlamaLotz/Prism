@@ -33,6 +33,25 @@ Optional `study` section controlling concurrent background execution of Notebook
 - `study.maxWorkers`: integer `1..=8`, default `4`; server-clamped to `1..=8`, then clamped so `maxWorkers >= minWorkers` (a value below `minWorkers` is raised to `minWorkers`).
 - TypeScript: `study?: { minWorkers: number; maxWorkers: number }` on `AppSettings`.
 
+### appearance
+
+Optional nested `appearance` section containing persisted UI appearance settings, including 3D graph options `graph3dStyle` (`"regular" | "brain"`, default `"regular"`), `brainDisplay` (`"living" | "nodes"`, default `"living"`), and `graphBioluminescence` (boolean, default `true`). New fields in `appearance` are additive and optional.
+
+```json
+{
+  "appearance": {
+    "graph3dStyle": "brain",
+    "brainDisplay": "living",
+    "graphBioluminescence": true,
+    "brainNodeSize": 1.0
+  }
+}
+```
+
+- `appearance.brainNodeSize`: optional `number`, default `1.0`, server-clamped to `0.35..=2.50` (values below `0.35` are raised to `0.35`; values above `2.50` are lowered to `2.50`; omitted, `null`, or non-finite values fall back to `1.0`). Controls 3D Brain Graph note node size for both `brainDisplay: "living"` neurons and `brainDisplay: "nodes"` spheres, and proportionally scales synaptic link ribbon line thickness, travelling pulse packet size, and hover hit radius.
+- TypeScript: `brainNodeSize?: number` on `AppSettings['appearance']` (Rust `AppearanceConfig.brain_node_size` serialized as `brainNodeSize`).
+- Backward-compatible: persisted settings omitting `brainNodeSize` remain valid and use the default `1.0`.
+
 ## Events
 
 Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads are best-effort telemetry and are not a commit acknowledgement; command responses remain authoritative.
@@ -532,6 +551,8 @@ Example response:
   "level": null,
   "targetChars": 6000,
   "existingPaths": ["/vault/Research notes.md"],
+  "vaultPath": "C:/Vault",
+  "parentNotePath": "C:/Vault/Research notes.md",
   "allowModel": true,
   "allowEmbeddings": true
 }
@@ -540,6 +561,10 @@ Example response:
 - `mode`: `auto` | `headings` | `paragraph` | `topics` | `semantic`
 - `level`: required only for `headings`; `1..=6`; ignored otherwise.
 - `targetChars`: optional paragraph/topic/semantic target, clamped `500..=50000`; default `6000`.
+- `existingPaths`: optional `string[]`, default `[]`. Previously required for collision avoidance; callers may now omit it and rely on backend collision checks (see `parentNotePath`).
+- `vaultPath`: optional `string | null`; active vault path used with `parentNotePath` for collision checks. When omitted or `null`, the active vault scope is used.
+- `parentNotePath`: optional `string | null`; parent note path (normalized absolute or vault-relative). When `parentNotePath` (and `vaultPath` or the active vault scope) is provided, the backend checks filename collisions directly inside the target split subfolder (`<parentDir>/<sanitizedTitle>/`) via SQLite/filesystem in `O(K)` instead of requiring the frontend to send all vault paths over IPC or colliding globally against basenames in unrelated folders. `K` is the number of planned sections plus existing entries in the target subfolder.
+- Vault folder nesting supports up to `32` levels (`MAX_VAULT_FOLDER_DEPTH = 32`, raised from `5`); split target subfolders are validated against this limit.
 - `allowModel`: optional, default `true`. `topics` uses the shared local EmbeddingGemma (`embeddinggemma-300m`) semantic boundary segmentation only when the note has no usable outline (no mandatory LFM2.5 GGUF required). If the note already has at least two headings at a usable level, `topics` returns the deterministic heading split without starting the model. When unavailable or unusable, `topics` falls back to deterministic auto and reports a warning.
 - `allowEmbeddings`: optional, default `true`. `semantic` uses the local embedding stack (`embeddinggemma-300m` primary) only when the note has no usable outline. Existing headings remain authoritative. When unavailable or unusable, `semantic` falls back to deterministic auto and reports a warning.
 - Response:
@@ -572,7 +597,7 @@ Example response:
 ```
 
 - `parentContent` keeps frontmatter and intro content, then appends a `## Sections` link index.
-- `sections[].fileName` has no `.md` extension and is de-duplicated against `existingPaths` and earlier sections.
+- `sections[].fileName` has no `.md` extension and is de-duplicated against `existingPaths` (when supplied), target subfolder collisions found for `parentNotePath`, and earlier sections.
 - `sections[].content` starts with an H1 (the section title), then a parent breadcrumb/backlink. Original block text is preserved inside the section; the boundary heading block is rendered as that H1 rather than duplicated.
 - `topics` may only propose block boundaries and relative heading levels. Rust validates coverage and never accepts generated note text.
 - `semantic` proposes boundaries only from local embedding similarity and reuses extractive titles. It never accepts generated note text. `semanticUsed` is only `true` when embeddings actually ran. `stats.embeddingModel` is `embeddinggemma-300m-q8`, `bge-base-en-v1.5-q`, or empty when no embedding model ran. The first Gemma use may download ~310 MB; the model stays in the app cache and runs offline afterwards.
@@ -1863,3 +1888,486 @@ null
 - Removes `<appDataDir>/fonts/<id>.<ext>` and its entry from `<appDataDir>/fonts/manifest.json`. Idempotent: returns `{ "ok": true }` when the id is already absent.
 - Errors: `INVALID_INPUT: …` (empty id), `STORAGE_ERROR: …` (font file or manifest removal failed).
 
+## High-Scale Vault, Relocation & Graph Accuracy
+
+Additive events and commands supporting 1M-note vaults, incremental vault tree updates, instant virtual relocations, atomic note splits, batched reference resolution, and canonical disambiguated graph links. Existing commands and payloads remain backward compatible; new fields are additive and optional unless stated.
+
+### vault-tree-delta
+
+- Emitted by: single-note and folder mutations, atomic note splits (`apply_note_split`), virtual relocations (`relocate_vault_entry`), and background stat-reconciliation deltas, so the frontend updates incrementally without calling `index_vault`.
+- Channel: `vault-tree-delta`
+- Payload (`camelCase`):
+
+```json
+{
+  "vaultPath": "C:/Vault",
+  "revision": 42,
+  "graphVersion": 19,
+  "kind": "created",
+  "addedNotes": [
+    {
+      "path": "C:/Vault/FolderA/Note.md",
+      "relativePath": "FolderA/Note.md",
+      "title": "Note",
+      "updatedAt": 1735000000
+    }
+  ],
+  "removedPaths": ["C:/Vault/Old.md"],
+  "movedEntries": [
+    {
+      "kind": "folder",
+      "oldRelativePath": "BigFolder",
+      "newRelativePath": "Archive/BigFolder"
+    }
+  ],
+  "addedFolders": ["FolderA", "Archive/BigFolder"],
+  "removedFolders": ["BigFolder"]
+}
+```
+
+- `vaultPath`: active vault path, normalized without Windows `\\?\` verbatim prefixes.
+- `revision`: monotonic vault tree revision counter (`u64`); events may be delivered more than once, so ignore deltas with a revision at or below the last applied revision.
+- `graphVersion`: current monotonic graph structural version counter (`u64`), matching `get_graph_version` and `GraphPayload.version`.
+- `kind`: `"created" | "deleted" | "moved" | "split" | "reconciled"`.
+- `addedNotes`: created or reconciled notes: `{ path, relativePath, title, updatedAt }`. `path` is a normalized absolute path; `relativePath` uses `/` separators; `updatedAt` is the note's last-modified Unix timestamp in seconds.
+- `removedPaths`: normalized absolute note paths removed from the vault index.
+- `movedEntries`: moved notes or folders: `{ kind, oldRelativePath, newRelativePath }` with `kind: "note" | "folder"` and `/`-separated vault-relative paths.
+- `addedFolders`: `/`-separated vault-relative folder paths added to the vault tree.
+- `removedFolders`: `/`-separated vault-relative folder paths removed from the vault tree.
+- Emission is best-effort telemetry; command responses remain authoritative. After a reconnect or missed revision gap, callers resync with `get_vault_tree_snapshot`.
+- TypeScript:
+
+```ts
+interface VaultTreeDelta {
+  vaultPath: string;
+  revision: number;
+  graphVersion: number;
+  kind: 'created' | 'deleted' | 'moved' | 'split' | 'reconciled';
+  addedNotes: Array<{
+    path: string;
+    relativePath: string;
+    title: string;
+    updatedAt: number;
+  }>;
+  removedPaths: string[];
+  movedEntries: Array<{
+    kind: 'note' | 'folder';
+    oldRelativePath: string;
+    newRelativePath: string;
+  }>;
+  addedFolders: string[];
+  removedFolders: string[];
+}
+```
+
+### vault-relocation-progress
+
+- Emitted by: the background physical relocation worker while draining physical moves, chunked SQLite path updates, and incoming wikilink rewrites.
+- Channel: `vault-relocation-progress`
+- Payload (`camelCase`):
+
+```json
+{
+  "relocationId": "reloc_01be23",
+  "vaultPath": "C:/Vault",
+  "kind": "folder",
+  "oldRelativePath": "BigFolder",
+  "newRelativePath": "Archive/BigFolder",
+  "state": "updating_index",
+  "movedItems": 42000,
+  "totalItems": 100000,
+  "error": null
+}
+```
+
+- `relocationId`: opaque relocation ID returned by `relocate_vault_entry`.
+- `vaultPath`: active vault path, normalized without Windows `\\?\` verbatim prefixes.
+- `kind`: `"note" | "folder"`.
+- `oldRelativePath` / `newRelativePath`: `/`-separated vault-relative source and destination paths.
+- `state`: `"pending" | "moving_fs" | "updating_index" | "rewriting_links" | "done" | "failed"`.
+- `movedItems`: non-negative count of items processed so far in this relocation (monotonic within a relocation).
+- `totalItems`: total number of items covered by the relocation.
+- `error`: `null` unless `state` is `"failed"`, in which case a human-readable failure message.
+- Terminal states are `"done"` and `"failed"`. Events are best-effort telemetry; `vault-tree-delta` and subsequent `get_vault_tree_snapshot` / `get_graph` reads reflect the authoritative state.
+- TypeScript:
+
+```ts
+type VaultRelocationState =
+  | 'pending'
+  | 'moving_fs'
+  | 'updating_index'
+  | 'rewriting_links'
+  | 'done'
+  | 'failed';
+
+interface VaultRelocationProgress {
+  relocationId: string;
+  vaultPath: string;
+  kind: 'note' | 'folder';
+  oldRelativePath: string;
+  newRelativePath: string;
+  state: VaultRelocationState;
+  movedItems: number;
+  totalItems: number;
+  error: string | null;
+}
+```
+
+### get_vault_tree_snapshot
+
+- Status: draft
+- Rust: `fn get_vault_tree_snapshot(app: AppHandle, vault_path: String, parent_relative_path: Option<String>, offset: Option<usize>, limit: Option<usize>) -> Result<VaultTreeSnapshot, String>`
+- Request (`invoke('get_vault_tree_snapshot', { vaultPath, parentRelativePath, offset, limit })`):
+
+```json
+{
+  "vaultPath": "C:/Vault",
+  "parentRelativePath": null,
+  "offset": 0,
+  "limit": 500
+}
+```
+
+- `vaultPath`: active vault path (`string`).
+- `parentRelativePath`: optional `string | null`; `null` or `""` queries vault root direct notes.
+- `offset`: optional `number | null`, default `0`.
+- `limit`: optional `number | null`, default `500`, server-clamped `1..=5000`.
+- Response (`VaultTreeSnapshot`, `camelCase`):
+
+```json
+{
+  "totalNotes": 1000000,
+  "totalFolders": 4200,
+  "indexedFromCache": true,
+  "reconciling": true,
+  "graphVersion": 19,
+  "folders": [
+    {
+      "relativePath": "folder1",
+      "parentRelativePath": "",
+      "name": "folder1",
+      "directFolderCount": 2,
+      "directNoteCount": 0,
+      "directItemCount": 2
+    }
+  ],
+  "notes": [
+    {
+      "path": "C:/Vault/Welcome.md",
+      "relativePath": "Welcome.md",
+      "title": "Welcome",
+      "updatedAt": 1735000000
+    }
+  ],
+  "nextOffset": null
+}
+```
+
+- `totalNotes` / `totalFolders`: total notes and folders in the vault index.
+- `indexedFromCache`: `true` when the snapshot was served from the SQLite cache.
+- `reconciling`: `true` while background stat-first `(mtime_ns, size_bytes)` reconciliation is scheduled or running for the vault.
+- `graphVersion`: monotonic graph structural version (`u64`), matching `get_graph_version`.
+- `folders[]`: folder entries with `relativePath` (`/`-separated vault-relative path), `parentRelativePath` (`""` for direct children of the vault root), `name` (folder basename), `directFolderCount`, `directNoteCount`, and `directItemCount`.
+- `directItemCount` equals `directFolderCount + directNoteCount` and counts direct children only: direct subfolders plus direct `.md` notes, excluding `.prism`, `.git`, `note metadata`, and dotfiles.
+- `folders` is populated when querying the root (`parentRelativePath` is `null` or `""`) at `offset == 0` so the sidebar can render the full folder tree and `"items"` badges immediately (`< 50 ms`) from the SQLite cache; `folders` is omitted or empty (`[]`) for child-folder queries or `offset > 0` note pages.
+- `notes[]`: paged direct notes of the requested folder (or vault root): `{ path, relativePath, title, updatedAt }`; `path` is normalized absolute, `relativePath` uses `/` separators, and `updatedAt` is the last-modified Unix timestamp in seconds.
+- `nextOffset`: next `offset` for `notes`, or `null` when this page is the last.
+- On root open, spawns non-blocking stat-first `(mtime_ns, size_bytes)` background reconciliation when needed, reading only changed files (never full vault contents) and emitting `vault-tree-delta` with `kind: "reconciled"` if changes are discovered.
+- Errors: `INVALID_INPUT: …` (missing/invalid `vaultPath` or `parentRelativePath` escaping the vault), `VAULT_CHANGED: …` (vault no longer matches the active vault scope), `STORAGE_ERROR: …` (SQLite index read failed).
+- TypeScript:
+
+```ts
+interface VaultTreeFolderEntry {
+  relativePath: string;
+  parentRelativePath: string;
+  name: string;
+  directFolderCount: number;
+  directNoteCount: number;
+  directItemCount: number;
+}
+
+interface VaultTreeNoteEntry {
+  path: string;
+  relativePath: string;
+  title: string;
+  updatedAt: number;
+}
+
+interface VaultTreeSnapshot {
+  totalNotes: number;
+  totalFolders: number;
+  indexedFromCache: boolean;
+  reconciling: boolean;
+  graphVersion: number;
+  folders: VaultTreeFolderEntry[];
+  notes: VaultTreeNoteEntry[];
+  nextOffset: number | null;
+}
+```
+
+### relocate_vault_entry
+
+- Status: draft
+- Rust: `async fn relocate_vault_entry(app: AppHandle, request: RelocateVaultEntryRequest) -> Result<RelocateVaultEntryResponse, String>`
+- Request (`invoke('relocate_vault_entry', { request })`):
+
+```json
+{
+  "vaultPath": "C:/Vault",
+  "kind": "folder",
+  "oldRelativePath": "BigFolder",
+  "newRelativePath": "Archive/BigFolder"
+}
+```
+
+- `vaultPath`: active vault path.
+- `kind`: `"note" | "folder"`.
+- `oldRelativePath` / `newRelativePath`: `/`-separated vault-relative source and destination paths.
+- Response (`RelocateVaultEntryResponse`, `camelCase`):
+
+```json
+{
+  "success": true,
+  "relocationId": "reloc_01be23",
+  "oldPath": "C:/Vault/BigFolder",
+  "newPath": "C:/Vault/Archive/BigFolder",
+  "oldRelativePath": "BigFolder",
+  "newRelativePath": "Archive/BigFolder",
+  "background": true,
+  "totalItems": 100000,
+  "error": null
+}
+```
+
+- `success`: `true` when the relocation was accepted and the logical-to-physical overlay is active.
+- `relocationId`: opaque relocation ID used by `vault-relocation-progress`.
+- `oldPath` / `newPath`: normalized absolute paths without Windows `\\?\` verbatim prefixes.
+- `oldRelativePath` / `newRelativePath`: echoed `/`-separated vault-relative paths.
+- `background`: `true` when the physical filesystem move, chunked SQLite path updates, and incoming wikilink rewrites continue asynchronously in the background; `false` when completed synchronously.
+- `totalItems`: number of notes/folders covered by the relocation.
+- `error`: `null` unless `success` is `false`, in which case a human-readable failure message.
+- Semantics:
+  - Validates path safety (`MAX_VAULT_FOLDER_DEPTH = 32`), cycle prevention (a folder cannot be moved into itself or a descendant), and destination collision synchronously.
+  - Records durable intent in the `vault_relocations` table.
+  - Registers a logical-to-physical overlay in `PathRouter` so immediate reads, saves, formatting, and splitting against `newPath` resolve seamlessly without race conditions.
+  - Emits `vault-tree-delta` with `kind: "moved"`.
+  - Completes the physical filesystem move, chunked SQLite path updates, and incoming wikilink rewrites asynchronously in the background, emitting `vault-relocation-progress` updates.
+- Errors: `INVALID_INPUT: …`, `CONFLICT: …` (destination already exists or cycle), `NOT_FOUND: …`
+- TypeScript:
+
+```ts
+interface RelocateVaultEntryRequest {
+  vaultPath: string;
+  kind: 'note' | 'folder';
+  oldRelativePath: string;
+  newRelativePath: string;
+}
+
+interface RelocateVaultEntryResponse {
+  success: boolean;
+  relocationId: string;
+  oldPath: string;
+  newPath: string;
+  oldRelativePath: string;
+  newRelativePath: string;
+  background: boolean;
+  totalItems: number;
+  error: string | null;
+}
+```
+
+### resolve_note_refs
+
+- Status: draft
+- Rust: `fn resolve_note_refs(app: AppHandle, vault_path: String, from_path: Option<String>, targets: Vec<String>) -> Result<Vec<ResolvedNoteRef>, String>`
+- Request (`invoke('resolve_note_refs', { vaultPath, fromPath, targets })`):
+
+```json
+{
+  "vaultPath": "C:/Vault",
+  "fromPath": "C:/Vault/FolderA/Source.md",
+  "targets": ["FolderB/Intro", "Intro", "Missing Note"]
+}
+```
+
+- `vaultPath`: active vault path (`string`).
+- `fromPath`: optional `string | null`; source note path used for same-folder / nearest-ancestor disambiguation.
+- `targets`: `string[]` of raw wikilink or markdown link targets, up to `1000` per call (larger arrays are rejected with `LIMIT: …`).
+- Response (`ResolvedNoteRef[]`, `camelCase`):
+
+```json
+[
+  {
+    "query": "FolderB/Intro",
+    "exists": true,
+    "path": "C:/Vault/FolderB/Intro.md",
+    "relativePath": "FolderB/Intro.md",
+    "title": "Intro"
+  }
+]
+```
+
+- One entry per input `targets` element, in the same order.
+- `query`: original target string echoed back.
+- `exists`: `true` when a matching vault note was resolved.
+- `path`: normalized absolute note path when `exists` is `true`; otherwise the normalized target string.
+- `relativePath`: `/`-separated vault-relative note path when `exists` is `true`; otherwise the normalized target string.
+- `title`: resolved note title when `exists` is `true`; otherwise the query-derived label.
+- Resolution order matches `get_graph` canonical link resolution: exact relative path with or without `.md`, relative subpath suffix, same-folder sibling title, unique vault-wide title or YAML alias, then nearest-ancestor folder tie-breaker using `fromPath`.
+- Errors: `INVALID_INPUT: …`, `LIMIT: …`, `VAULT_CHANGED: …`, `STORAGE_ERROR: …`
+- TypeScript:
+
+```ts
+interface ResolvedNoteRef {
+  query: string;
+  exists: boolean;
+  path: string;
+  relativePath: string;
+  title: string;
+}
+```
+
+### apply_note_split
+
+- Status: draft
+- Rust: `async fn apply_note_split(app: AppHandle, request: ApplyNoteSplitRequest) -> Result<ApplyNoteSplitResponse, String>`
+- Request (`invoke('apply_note_split', { request })`):
+
+```json
+{
+  "vaultPath": "C:/Vault",
+  "parentNotePath": "C:/Vault/Book.md",
+  "parentContent": "# Book\n\n## Sections\n\n- [[One]]\n- [[Two]]\n",
+  "sectionDir": "Book",
+  "sections": [
+    {
+      "title": "One",
+      "fileName": "One",
+      "content": "# One\n\nBody..."
+    }
+  ]
+}
+```
+
+- `vaultPath`: active vault path.
+- `parentNotePath`: parent note path (normalized absolute or vault-relative).
+- `parentContent`: final parent note content to persist.
+- `sectionDir`: `/`-separated vault-relative target subfolder under the parent note's directory (for example `"Book"` targets `<parentDir>/Book/`).
+- `sections`: non-empty array of `{ title, fileName, content }`; `fileName` has no `.md` extension.
+- Response (`ApplyNoteSplitResponse`, `camelCase`):
+
+```json
+{
+  "createdPaths": ["C:/Vault/Book/One.md", "C:/Vault/Book/Two.md"],
+  "sectionDir": "Book",
+  "graphVersion": 20
+}
+```
+
+- `createdPaths`: normalized absolute paths of the created section notes, in request order.
+- `sectionDir`: `/`-separated vault-relative section folder that was created/populated.
+- `graphVersion`: new monotonic graph structural version after the split.
+- Semantics:
+  - Commits the parent note content and section note files atomically, indexes them in SQLite/FTS5, and emits `vault-tree-delta` with `kind: "split"`.
+  - Checks target collisions inside `<parentDir>/<sectionDir>/`; any pre-existing target section file returns `CONFLICT`.
+  - Validates folder nesting against `MAX_VAULT_FOLDER_DEPTH = 32`.
+- Errors: `INVALID_INPUT: …`, `CONFLICT: …` (target section file already exists), `STORAGE_ERROR: …` (rolls back any partially created section files before returning error)
+- TypeScript:
+
+```ts
+interface ApplyNoteSplitSection {
+  title: string;
+  fileName: string;
+  content: string;
+}
+
+interface ApplyNoteSplitRequest {
+  vaultPath: string;
+  parentNotePath: string;
+  parentContent: string;
+  sectionDir: string;
+  sections: ApplyNoteSplitSection[];
+}
+
+interface ApplyNoteSplitResponse {
+  createdPaths: string[];
+  sectionDir: string;
+  graphVersion: number;
+}
+```
+
+### get_graph_version
+
+- Status: draft
+- Rust: `fn get_graph_version(app: AppHandle) -> Result<u64, String>`
+- Request: none (`invoke('get_graph_version')`)
+- Response: a single `number` (`u64` monotonic graph structural version counter):
+
+```json
+19
+```
+
+- Increments whenever graph structure changes (note create/delete/rename/relocation/split and link-resolution updates). Matches `GraphPayload.version` and the `graphVersion` field on `vault-tree-delta` and `VaultTreeSnapshot`.
+- Errors: `STORAGE_ERROR: …`
+
+### get_graph
+
+- Status: draft
+- Rust: `fn get_graph(app_handle: AppHandle) -> Result<GraphPayload, String>`
+- Request: none (`invoke('get_graph')`)
+- Response: existing `GraphPayload` with additive fields (`camelCase`):
+
+```json
+{
+  "version": 19,
+  "nodes": [
+    {
+      "id": "FolderA/Intro.md",
+      "title": "Intro",
+      "exists": true,
+      "linksCount": 3
+    },
+    {
+      "id": "FolderB/Methods.md",
+      "title": "Methods",
+      "exists": true,
+      "linksCount": 1
+    }
+  ],
+  "links": [
+    {
+      "source": "FolderA/Intro.md",
+      "target": "FolderB/Methods.md"
+    }
+  ]
+}
+```
+
+- Additive fields on `GraphPayload` and its entries:
+  - `version`: `number` (`u64`) monotonic graph structural version counter, matching `get_graph_version`.
+  - `nodes[].id`: canonical vault-relative path with `/` separators for existing notes (for example `"FolderA/Intro.md"`), or the normalized target string for uncreated targets (`exists: false`).
+  - `nodes[].linksCount`: optional precomputed degree (`number`).
+  - `links[].source` and `links[].target`: canonical resolved node `id`s. Resolution happens in SQLite/Rust by exact relative path with/without `.md`, relative subpath suffix, same-folder sibling title, unique vault-wide title/YAML alias, or nearest-ancestor folder tie-breaker — never dropping outgoing links from duplicate-titled notes and never creating fake ghost nodes when a matching note or alias exists.
+- Existing `nodes[].title` and `nodes[].exists` are unchanged; `version` and `linksCount` are additive and optional for older consumers.
+- Errors: `STORAGE_ERROR: …` (SQLite graph snapshot read failed)
+- TypeScript:
+
+```ts
+interface GraphNodeMeta {
+  id: string;
+  title: string;
+  exists: boolean;
+  linksCount?: number;
+}
+
+interface GraphLinkMeta {
+  source: string;
+  target: string;
+}
+
+interface GraphPayload {
+  version: number;
+  nodes: GraphNodeMeta[];
+  links: GraphLinkMeta[];
+}
+```
