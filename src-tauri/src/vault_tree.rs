@@ -123,6 +123,40 @@ pub fn vault_path_prefix(root_key: &str) -> String {
     format!("{}{}", trimmed, root_separator(root_key))
 }
 
+/// Upper bound for an exclusive range scan over an indexed path prefix.
+///
+/// For a prefix ending in `/` (`0x2F`) or `\` (`0x5C`), the final character is
+/// replaced with the next ASCII scalar (`'0'` or `']'`), so every path sharing
+/// the prefix satisfies `id >= prefix AND id < upper` and SQLite can perform a
+/// B-tree range seek instead of evaluating `substr(id, ...)` per row.
+pub fn prefix_upper_bound(prefix: &str) -> String {
+    let mut chars = prefix.chars();
+    let Some(last) = chars.next_back() else {
+        return String::new();
+    };
+    let mut out = String::with_capacity(prefix.len());
+    out.push_str(chars.as_str());
+    match char::from_u32(last as u32 + 1) {
+        Some(next) => out.push(next),
+        None => out.push(last),
+    }
+    out
+}
+
+const COUNT_VAULT_NOTES_SQL: &str =
+    "SELECT count(*) FROM notes WHERE id >= ?1 AND id < ?2";
+const FOLDER_NOTES_PAGE_SQL: &str =
+    "SELECT id, title, COALESCE(parent_rel,''), mtime_ns, updated_at
+     FROM notes
+     WHERE parent_rel = ?1 AND id >= ?2 AND id < ?3
+     ORDER BY title COLLATE NOCASE, id
+     LIMIT ?4 OFFSET ?5";
+const FOLDER_NOTES_ALL_SQL: &str =
+    "SELECT id, title, COALESCE(parent_rel,''), mtime_ns, updated_at
+     FROM notes
+     WHERE parent_rel = ?1 AND id >= ?2 AND id < ?3
+     ORDER BY title COLLATE NOCASE, id";
+
 /// Normalizes a vault-relative path to `/`-separated form with no leading or
 /// trailing slash. Returns `None` for paths escaping the vault or absolute.
 pub fn normalize_relative_path(input: &str) -> Option<String> {
@@ -517,18 +551,18 @@ pub fn rewrite_notes_parent_rel(
     let new_prefix = format!("{}", new_abs_prefix.trim_end_matches(['/', '\\']));
     let sep_char = if old_prefix.contains('\\') { '\\' } else { '/' };
     let old_child = format!("{old_prefix}{sep_char}");
+    let old_child_upper = prefix_upper_bound(&old_child);
     let rows: Vec<(String, String)> = {
         let mut stmt = conn
             .prepare(
-                "SELECT id, COALESCE(parent_rel,'') FROM notes
-                 WHERE id=?1 OR substr(id,1,?2)=?3",
+                "SELECT id, parent_rel FROM notes
+                 WHERE id=?1 OR (id >= ?2 AND id < ?3)",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(
-                params![old_prefix, old_child.chars().count() as i64, old_child],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+            .query_map(params![old_prefix, old_child, old_child_upper], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?
@@ -682,12 +716,12 @@ pub fn snapshot_from_db(
     let limit = limit.clamp(1, 5000);
     let offset = offset;
     let prefix = vault_path_prefix(root_key);
-    let prefix_len = prefix.chars().count() as i64;
+    let prefix_upper = prefix_upper_bound(&prefix);
 
     let total_notes: i64 = conn
         .query_row(
-            "SELECT count(*) FROM notes WHERE substr(id,1,?1)=?2",
-            params![prefix_len, prefix],
+            COUNT_VAULT_NOTES_SQL,
+            params![prefix, prefix_upper],
             |r| r.get(0),
         )
         .map_err(|e| e.to_string())?;
@@ -772,17 +806,17 @@ pub fn snapshot_from_db(
     if parents.len() == 1 {
         let parent = &parents[0];
         let mut stmt = conn
-            .prepare(
-                "SELECT id, title, COALESCE(parent_rel,''), mtime_ns, updated_at
-                 FROM notes
-                 WHERE COALESCE(parent_rel,'')=?1 AND substr(id,1,?2)=?3
-                 ORDER BY title COLLATE NOCASE, id COLLATE NOCASE
-                 LIMIT ?4 OFFSET ?5",
-            )
+            .prepare(FOLDER_NOTES_PAGE_SQL)
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(
-                params![parent, prefix_len, prefix, (limit + 1) as i64, offset as i64],
+                params![
+                    parent,
+                    prefix,
+                    prefix_upper,
+                    (limit.saturating_add(1)).min(i64::MAX as usize) as i64,
+                    offset.min(i64::MAX as usize) as i64
+                ],
                 |r| {
                     Ok((
                         r.get::<_, String>(0)?,
@@ -815,15 +849,10 @@ pub fn snapshot_from_db(
         let mut all = Vec::new();
         for parent in &parents {
             let mut stmt = conn
-                .prepare(
-                    "SELECT id, title, COALESCE(parent_rel,''), mtime_ns, updated_at
-                     FROM notes
-                     WHERE COALESCE(parent_rel,'')=?1 AND substr(id,1,?2)=?3
-                     ORDER BY title COLLATE NOCASE, id COLLATE NOCASE",
-                )
+                .prepare(FOLDER_NOTES_ALL_SQL)
                 .map_err(|e| e.to_string())?;
             let rows = stmt
-                .query_map(params![parent, prefix_len, prefix], |r| {
+                .query_map(params![parent, prefix, prefix_upper], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
@@ -958,11 +987,11 @@ pub fn emit_delta_best_effort(
 
 fn count_cached_rows(conn: &Connection, root_key: &str) -> Result<i64, String> {
     let prefix = vault_path_prefix(root_key);
-    let prefix_len = prefix.chars().count() as i64;
+    let prefix_upper = prefix_upper_bound(&prefix);
     let notes: i64 = conn
         .query_row(
-            "SELECT count(*) FROM notes WHERE substr(id,1,?1)=?2",
-            params![prefix_len, prefix],
+            COUNT_VAULT_NOTES_SQL,
+            params![prefix, prefix_upper],
             |r| r.get(0),
         )
         .map_err(|e| e.to_string())?;
@@ -1242,6 +1271,84 @@ mod tests {
         assert!(child.folders.is_empty());
         assert_eq!(child.notes.len(), 1);
         assert_eq!(child.notes[0].relative_path, "Folder/Note.md");
+    }
+
+    #[test]
+    fn prefix_upper_bound_increments_final_separator() {
+        assert_eq!(prefix_upper_bound("/vault/"), "/vault0");
+        assert_eq!(prefix_upper_bound(r"C:\vault\"), r"C:\vault]");
+        assert_eq!(prefix_upper_bound("a/"), "a0");
+    }
+
+    #[test]
+    fn snapshot_queries_use_index_range_seek_without_scan_or_filesort() {
+        let database = db::Database::open(":memory:").unwrap();
+        let conn = &database.conn;
+        let plan_for = |sql: &str, p: &[&dyn rusqlite::ToSql]| -> String {
+            let mut stmt = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            let rows = stmt
+                .query_map(p, |r| r.get::<_, String>(3))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect::<Vec<_>>();
+            rows.join("\n")
+        };
+
+        let paged = plan_for(
+            FOLDER_NOTES_PAGE_SQL,
+            &[&"Sub", &"/scale-vault/", &"/scale-vault0", &10i64, &0i64],
+        );
+        let paged_upper = paged.to_uppercase();
+        assert!(
+            paged_upper.contains("SEARCH NOTES USING INDEX"),
+            "folder page must use an index seek: {paged}"
+        );
+        assert!(
+            !paged_upper.contains("SCAN NOTES"),
+            "folder page must not scan notes: {paged}"
+        );
+        assert!(
+            !paged_upper.contains("USE TEMP B-TREE FOR ORDER BY"),
+            "folder page must not filesort: {paged}"
+        );
+
+        let total = plan_for(COUNT_VAULT_NOTES_SQL, &[&"/scale-vault/", &"/scale-vault0"]);
+        let total_upper = total.to_uppercase();
+        assert!(
+            total_upper.contains("SEARCH NOTES USING"),
+            "note count must use an index range seek: {total}"
+        );
+        assert!(
+            !total_upper.contains("SCAN NOTES"),
+            "note count must not scan notes: {total}"
+        );
+
+        let index_sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_notes_parent_rel'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let compact = index_sql
+            .to_lowercase()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(
+            compact.contains("parent_rel,titlecollatenocase,id"),
+            "unexpected idx_notes_parent_rel: {index_sql}"
+        );
+        let id_index: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_notes_id_nocase'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(id_index.to_uppercase().contains("COLLATE NOCASE"), "{id_index}");
     }
 
     #[test]

@@ -840,12 +840,12 @@ pub(crate) fn collision_paths_for_split(
     // Indexed rows in that same parent folder.
     if let Some(conn) = conn {
         let prefix = crate::vault_tree::vault_path_prefix(&root_key);
-        let prefix_len = prefix.chars().count() as i64;
+        let prefix_upper = crate::vault_tree::prefix_upper_bound(&prefix);
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT id FROM notes WHERE COALESCE(parent_rel,'')=?1 AND substr(id,1,?2)=?3",
+            "SELECT id FROM notes WHERE parent_rel=?1 AND id >= ?2 AND id < ?3",
         ) {
             if let Ok(rows) = stmt.query_map(
-                rusqlite::params![target_rel, prefix_len, prefix],
+                rusqlite::params![target_rel, prefix, prefix_upper],
                 |r| r.get::<_, String>(0),
             ) {
                 for id in rows.flatten() {

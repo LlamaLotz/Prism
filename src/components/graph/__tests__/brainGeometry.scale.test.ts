@@ -81,6 +81,19 @@ describe('brainGeometry ribbon + node size scaling', () => {
 });
 
 describe('brain spatial voxel grid', () => {
+  it('defaults to 24^3 under 100k nodes and adapts to 48^3 at 100k+', () => {
+    const small = buildBrainSpatialGrid(new Float32Array(99_999 * 3), 99_999);
+    expect(small.dim).toBe(24);
+    expect(small.cellOffsets.length).toBe(24 * 24 * 24 + 1);
+    const large = buildBrainSpatialGrid(new Float32Array(100_000 * 3), 100_000);
+    expect(large.dim).toBe(48);
+    expect(large.cellOffsets.length).toBe(48 * 48 * 48 + 1);
+    expect(large.cellOffsets[48 * 48 * 48]).toBe(100_000);
+    // Explicit dim override is always honored.
+    const explicit = buildBrainSpatialGrid(new Float32Array(100_000 * 3), 100_000, { dim: 24 });
+    expect(explicit.dim).toBe(24);
+  });
+
   it('builds 24^3 cell offsets covering every node and queries ray candidates', () => {
     const positions = new Float32Array([
       0, 0, 0,

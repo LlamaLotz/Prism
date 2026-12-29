@@ -46,6 +46,9 @@ pub struct NoteEntry {
 /// extensions. Returns an empty string when nothing remains.
 pub fn clean_ref_target(raw: &str) -> String {
     let mut s = raw.trim();
+    if let Some(inner) = s.strip_prefix("[[").and_then(|v| v.strip_suffix("]]")) {
+        s = inner.trim();
+    }
     if let Some(inner) = s.strip_prefix('<').and_then(|v| v.strip_suffix('>')) {
         s = inner.trim();
     }
@@ -767,6 +770,25 @@ fn row_to_candidate(
     })
 }
 
+/// Exact-path SQL variants. Kept as constants so query-plan tests exercise the
+/// exact statements production uses (BINARY index first, NOCASE index fallback).
+const KNOWLEDGE_EXACT_SQL: &str =
+    "SELECT path, title FROM knowledge_notes WHERE vault_id=?1 AND deleted=0 AND path = ?2 LIMIT 1";
+const KNOWLEDGE_EXACT_NOCASE_SQL: &str =
+    "SELECT path, title FROM knowledge_notes WHERE vault_id=?1 AND deleted=0 AND path = ?2 COLLATE NOCASE LIMIT 1";
+const NOTES_EXACT_SQL: &str = "SELECT id, title FROM notes WHERE id = ?1 LIMIT 1";
+const NOTES_EXACT_NOCASE_SQL: &str =
+    "SELECT id, title FROM notes WHERE id = ?1 COLLATE NOCASE LIMIT 1";
+const NOTES_TITLE_SQL: &str =
+    "SELECT id, title FROM notes WHERE title = ?1 COLLATE NOCASE";
+const KNOWLEDGE_TITLE_SQL: &str =
+    "SELECT path, title FROM knowledge_notes
+     WHERE vault_id=?1 AND deleted=0 AND title = ?2 COLLATE NOCASE";
+const ALIAS_LOOKUP_SQL: &str =
+    "SELECT a.note_id, COALESCE(n.title, ''), COALESCE(n.path, a.note_id)
+     FROM aliases a LEFT JOIN notes n ON n.id=a.note_id
+     WHERE a.alias = ?1 COLLATE NOCASE";
+
 fn lookup_exact(
     conn: &Connection,
     vault_id: &str,
@@ -789,29 +811,44 @@ fn lookup_exact(
             &root.join(variant.replace('/', std::path::MAIN_SEPARATOR_STR)),
         );
         if knowledge_available {
-            let row: Option<(String, String)> = conn
-                .query_row(
-                    "SELECT path, title FROM knowledge_notes
-                     WHERE vault_id=?1 AND deleted=0 AND path = ?2 COLLATE NOCASE LIMIT 1",
-                    params![vault_id, abs],
+            let exact: Option<(String, String)> = conn
+                .query_row(KNOWLEDGE_EXACT_SQL, params![vault_id, &abs], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .optional()
+                .map_err(|e| e.to_string())?;
+            let row = if exact.is_some() {
+                exact
+            } else {
+                conn.query_row(
+                    KNOWLEDGE_EXACT_NOCASE_SQL,
+                    params![vault_id, &abs],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())?
+            };
             if let Some((path, title)) = row {
                 if let Some(entry) = row_to_candidate(root, root_key, router, &path, title) {
                     return Ok(Some(entry));
                 }
             }
         }
-        let row: Option<(String, String)> = conn
-            .query_row(
-                "SELECT id, title FROM notes WHERE id = ?1 COLLATE NOCASE LIMIT 1",
-                params![abs],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+        let exact: Option<(String, String)> = conn
+            .query_row(NOTES_EXACT_SQL, params![&abs], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .optional()
             .map_err(|e| e.to_string())?;
+        let row = if exact.is_some() {
+            exact
+        } else {
+            conn.query_row(NOTES_EXACT_NOCASE_SQL, params![&abs], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()
+            .map_err(|e| e.to_string())?
+        };
         if let Some((path, title)) = row {
             if let Some(entry) = row_to_candidate(root, root_key, router, &path, title) {
                 return Ok(Some(entry));
@@ -833,7 +870,7 @@ fn lookup_title(
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut stmt = conn
-        .prepare("SELECT id, title FROM notes WHERE title = ?1 COLLATE NOCASE")
+        .prepare(NOTES_TITLE_SQL)
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map(params![title], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
@@ -848,10 +885,7 @@ fn lookup_title(
     }
     if out.is_empty() && knowledge_available {
         let mut stmt = conn
-            .prepare(
-                "SELECT path, title FROM knowledge_notes
-                 WHERE vault_id=?1 AND deleted=0 AND title = ?2 COLLATE NOCASE",
-            )
+            .prepare(KNOWLEDGE_TITLE_SQL)
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params![vault_id, title], |r| {
@@ -890,11 +924,7 @@ fn lookup_alias(
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut stmt = conn
-        .prepare(
-            "SELECT a.note_id, COALESCE(n.title, ''), COALESCE(n.path, a.note_id)
-             FROM aliases a LEFT JOIN notes n ON n.id=a.note_id
-             WHERE a.alias = ?1 COLLATE NOCASE",
-        )
+        .prepare(ALIAS_LOOKUP_SQL)
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map(params![alias], |r| {
@@ -934,8 +964,39 @@ fn lookup_suffix(
     router: Option<&PathRouter>,
     knowledge_available: bool,
 ) -> Result<Vec<NoteEntry>, String> {
-    let lower = target.trim_matches('/').to_lowercase();
+    let trimmed = target.trim_matches('/');
+    let lower = trimmed.to_lowercase();
     let no_ext = strip_md_ext(&lower);
+    let stem = strip_md_ext(trimmed.rsplit('/').next().unwrap_or(""));
+    if !stem.is_empty() {
+        // Narrow candidates via the NOCASE title B-tree instead of scanning
+        // every path with `LIKE '%/...'`, then apply the exact suffix filter.
+        let candidates = lookup_title(
+            conn,
+            vault_id,
+            root,
+            root_key,
+            &stem,
+            router,
+            knowledge_available,
+        )?;
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for entry in candidates {
+            let rel_lower = entry.rel_path.to_lowercase();
+            let rel_no_ext = strip_md_ext(&rel_lower);
+            if rel_lower.ends_with(&format!("/{lower}"))
+                || rel_lower == lower
+                || rel_no_ext.ends_with(&format!("/{no_ext}"))
+                || rel_no_ext == no_ext
+            {
+                if seen.insert(entry.rel_path.to_lowercase()) {
+                    out.push(entry);
+                }
+            }
+        }
+        return Ok(out);
+    }
     let mut patterns: Vec<String> = vec![
         format!("%/{}", lower.replace('\'', "''")),
         format!("%/{}", no_ext.replace('\'', "''")),
@@ -1025,7 +1086,11 @@ pub fn resolve_note_refs_with_conn(
 
     let from_rel = from_path.and_then(|path| {
         let p = Path::new(path);
-        if p.is_absolute() {
+        let looks_absolute = p.is_absolute()
+            || path.starts_with('/')
+            || path.starts_with('\\')
+            || crate::path_util::is_windows_absolute(path);
+        if looks_absolute {
             relative_slashes(root, p)
                 .or_else(|| relative_slashes_from_key(&root_key, path))
                 .or_else(|| {
@@ -1256,6 +1321,278 @@ mod tests {
         let database = db::Database::open(":memory:").unwrap();
         let vault_id = crate::knowledge::vault(&database.conn, &root).unwrap();
         (dir, database.conn, vault_id, root)
+    }
+
+    #[test]
+    fn resolver_lookup_queries_use_index_seeks_not_table_scans() {
+        let database = db::Database::open(":memory:").unwrap();
+        let conn = &database.conn;
+        let explain = |sql: &str, p: &[&str]| -> String {
+            let mut stmt = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            let bound: Vec<&dyn rusqlite::ToSql> =
+                p.iter().map(|value| value as &dyn rusqlite::ToSql).collect();
+            let details = stmt
+                .query_map(bound.as_slice(), |r| r.get::<_, String>(3))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect::<Vec<_>>();
+            details.join("\n")
+        };
+        let cases: [(&str, &str, &[&str], Option<&str>); 7] = [
+            (
+                "knowledge exact",
+                KNOWLEDGE_EXACT_SQL,
+                &["vault", "/vault/Note.md"],
+                None,
+            ),
+            (
+                "knowledge exact nocase",
+                KNOWLEDGE_EXACT_NOCASE_SQL,
+                &["vault", "/vault/Note.md"],
+                Some("idx_knowledge_notes_path_nocase"),
+            ),
+            ("notes exact", NOTES_EXACT_SQL, &["/vault/Note.md"], None),
+            (
+                "notes exact nocase",
+                NOTES_EXACT_NOCASE_SQL,
+                &["/vault/Note.md"],
+                Some("idx_notes_id_nocase"),
+            ),
+            (
+                "notes title",
+                NOTES_TITLE_SQL,
+                &["Intro"],
+                Some("idx_notes_title_nocase"),
+            ),
+            (
+                "knowledge title",
+                KNOWLEDGE_TITLE_SQL,
+                &["vault", "Intro"],
+                Some("idx_knowledge_notes_vault_title_nocase"),
+            ),
+            (
+                "alias lookup",
+                ALIAS_LOOKUP_SQL,
+                &["Alias"],
+                Some("idx_aliases_alias_nocase"),
+            ),
+        ];
+        for (label, sql, p, required_index) in cases {
+            let plan = explain(sql, p);
+            let upper = plan.to_uppercase();
+            assert!(
+                upper.contains("SEARCH"),
+                "{label} must use an index seek: {plan}"
+            );
+            assert!(
+                !upper.contains("SCAN NOTES"),
+                "{label} must not scan notes: {plan}"
+            );
+            assert!(
+                !upper.contains("SCAN ALIASES"),
+                "{label} must not scan aliases: {plan}"
+            );
+            if let Some(index) = required_index {
+                assert!(
+                    plan.contains(index),
+                    "{label} should use {index}: {plan}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scale_50k_notes_snapshot_and_resolve_under_50ms() {
+        use std::time::{Duration, Instant};
+
+        let database = db::Database::open(":memory:").unwrap();
+        let conn = &database.conn;
+        let root = Path::new("/scale-vault");
+        let vault_id = crate::knowledge::vault(conn, root).unwrap();
+        let root_key = crate::vault_tree::vault_root_key(root);
+        let folder_count = 200usize;
+        let notes_per_folder = 250usize;
+        let total_notes = folder_count * notes_per_folder;
+
+        {
+            let tx = conn.unchecked_transaction().unwrap();
+            {
+                let mut insert_note = tx
+                    .prepare(
+                        "INSERT INTO notes(id,title,path,updated_at,mtime_ns,size_bytes,parent_rel)
+                         VALUES(?1,?2,?1,1,1,1,?3)",
+                    )
+                    .unwrap();
+                let mut insert_kn = tx
+                    .prepare(
+                        "INSERT INTO knowledge_notes(id,vault_id,path,title,hash,deleted,parent_rel)
+                         VALUES(?1,?2,?3,?4,'',0,?5)",
+                    )
+                    .unwrap();
+                let mut insert_folder = tx
+                    .prepare(
+                        "INSERT INTO vault_folders(vault_root,rel_path,parent_rel,name,direct_folder_count,direct_note_count)
+                         VALUES(?1,?2,'',?3,0,?4)",
+                    )
+                    .unwrap();
+                let mut insert_alias = tx
+                    .prepare("INSERT INTO aliases(alias,note_id) VALUES(?1,?2)")
+                    .unwrap();
+                for folder_idx in 0..folder_count {
+                    let folder = if folder_idx == 0 {
+                        "Sub".to_string()
+                    } else {
+                        format!("Folder{:03}", folder_idx)
+                    };
+                    insert_folder
+                        .execute(params![&root_key, &folder, &folder, notes_per_folder as i64])
+                        .unwrap();
+                    for note_idx in 0..notes_per_folder {
+                        let title = if note_idx == 0 {
+                            "Intro".to_string()
+                        } else {
+                            format!("Note{note_idx}")
+                        };
+                        let id = format!("/scale-vault/{folder}/{title}.md");
+                        insert_note
+                            .execute(params![&id, &title, &folder])
+                            .unwrap();
+                        let knowledge_id = format!("k-{folder_idx}-{note_idx}");
+                        insert_kn
+                            .execute(params![
+                                &knowledge_id,
+                                &vault_id,
+                                &id,
+                                &title,
+                                &folder
+                            ])
+                            .unwrap();
+                        if note_idx == 1 && (folder == "Sub" || folder == "Folder001") {
+                            insert_alias
+                                .execute(params!["Shared Alias", &id])
+                                .unwrap();
+                        }
+                        if note_idx == 2 && folder == "Sub" {
+                            insert_alias
+                                .execute(params!["Unique Alias 7", &id])
+                                .unwrap();
+                        }
+                    }
+                }
+            }
+            tx.commit().unwrap();
+        }
+
+        let router = PathRouter::default();
+        let start = Instant::now();
+        let root_snapshot = crate::vault_tree::snapshot_from_db(
+            conn,
+            root,
+            &root_key,
+            &router,
+            "",
+            0,
+            100,
+        )
+        .unwrap();
+        let root_elapsed = start.elapsed();
+        assert!(
+            root_elapsed < Duration::from_millis(50),
+            "root snapshot took {root_elapsed:?}"
+        );
+        assert_eq!(root_snapshot.total_notes, total_notes);
+        assert_eq!(root_snapshot.total_folders, folder_count);
+        assert!(root_snapshot.folders.len() == folder_count);
+        assert!(root_snapshot.notes.is_empty());
+
+        let start = Instant::now();
+        let child_snapshot = crate::vault_tree::snapshot_from_db(
+            conn,
+            root,
+            &root_key,
+            &router,
+            "Sub",
+            0,
+            100,
+        )
+        .unwrap();
+        let child_elapsed = start.elapsed();
+        assert!(
+            child_elapsed < Duration::from_millis(50),
+            "child folder snapshot took {child_elapsed:?}"
+        );
+        assert_eq!(child_snapshot.notes.len(), 100);
+        assert_eq!(child_snapshot.next_offset, Some(100));
+        assert!(child_snapshot
+            .notes
+            .iter()
+            .all(|note| note.relative_path.starts_with("Sub/")));
+
+        let from_path = "/scale-vault/Sub/Note1.md";
+        let targets: Vec<String> = vec![
+            "[[Sub/Intro]]".into(),
+            "Intro".into(),
+            "Note1".into(),
+            "Shared Alias".into(),
+            "Unique Alias 7".into(),
+            "Folder001/Intro".into(),
+            "Folder199/Note249".into(),
+            "Sub/Note149".into(),
+            "Note249".into(),
+            "Missing Note".into(),
+            "Folder999/NoSuch".into(),
+            "NoSuchNote".into(),
+            "Folder050/Intro".into(),
+            "Folder051/Note100".into(),
+            "Folder100/Note200".into(),
+            "Note200".into(),
+            "Folder002/Note42".into(),
+            "Folder003/NoSuch".into(),
+            "Folder004/Intro".into(),
+            "Unique Missing".into(),
+        ];
+        assert_eq!(targets.len(), 20);
+        let start = Instant::now();
+        let resolved = resolve_note_refs_with_conn(
+            conn,
+            &vault_id,
+            root,
+            Some(from_path),
+            &targets,
+            Some(&router),
+        )
+        .unwrap();
+        let resolve_elapsed = start.elapsed();
+        assert!(
+            resolve_elapsed < Duration::from_millis(50),
+            "resolving 20 targets took {resolve_elapsed:?}"
+        );
+        assert_eq!(resolved.len(), 20);
+        assert!(resolved[0].exists);
+        assert_eq!(resolved[0].query, "[[Sub/Intro]]");
+        assert_eq!(resolved[0].relative_path, "Sub/Intro.md");
+        assert_eq!(resolved[1].relative_path, "Sub/Intro.md");
+        assert_eq!(resolved[2].relative_path, "Sub/Note1.md");
+        assert_eq!(resolved[3].relative_path, "Sub/Note1.md");
+        assert_eq!(resolved[4].relative_path, "Sub/Note2.md");
+        assert_eq!(resolved[5].relative_path, "Folder001/Intro.md");
+        assert_eq!(resolved[6].relative_path, "Folder199/Note249.md");
+        assert_eq!(resolved[8].relative_path, "Sub/Note249.md");
+        assert!(!resolved[9].exists);
+        assert_eq!(resolved[9].path, "Missing Note");
+        assert!(!resolved[10].exists);
+        assert_eq!(resolved[10].path, "Folder999/NoSuch");
+        assert!(!resolved[11].exists);
+        assert_eq!(resolved[12].relative_path, "Folder050/Intro.md");
+        assert_eq!(resolved[13].relative_path, "Folder051/Note100.md");
+        assert_eq!(resolved[14].relative_path, "Folder100/Note200.md");
+        assert_eq!(resolved[15].relative_path, "Sub/Note200.md");
+        assert_eq!(resolved[16].relative_path, "Folder002/Note42.md");
+        assert!(!resolved[17].exists);
+        assert_eq!(resolved[18].relative_path, "Folder004/Intro.md");
+        assert!(!resolved[19].exists);
     }
 
     #[test]
