@@ -790,68 +790,6 @@ pub fn cached_linker(state: &AppState, dictionary: Vec<(String, String)>) -> Arc
     linker
 }
 
-/// Returns a warm cached linker when `dictionary_revision` has not changed
-/// since it was built. For huge vaults (`> 25_000` notes) a stale/missing cache
-/// never blocks an autosave on building a giant Aho-Corasick automaton.
-pub fn autosave_linker(
-    app: &tauri::AppHandle,
-    conn: &rusqlite::Connection,
-    vault_id: &str,
-) -> Option<Arc<NoteLinker>> {
-    // Above 25k notes, never run the giant Aho-Corasick mention scan on
-    // autosave — not even from a warm cache. The bounded OFFSET probe checks
-    // only the 25,001st index entry instead of counting a million rows.
-    let too_large: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM knowledge_notes
-                           WHERE vault_id=?1 AND deleted=0
-                           LIMIT 1 OFFSET ?2)",
-            rusqlite::params![vault_id, engine::indexer::MENTION_INDEX_LIMIT as i64],
-            |r| r.get(0),
-        )
-        .unwrap_or(false);
-    if too_large {
-        return None;
-    }
-    let state = app.state::<AppState>();
-    let revision = state
-        .dictionary_revision
-        .load(std::sync::atomic::Ordering::Acquire);
-    {
-        let cache = state.linker_cache.lock().unwrap();
-        if let Some(cached) = cache.as_ref() {
-            if cached.revision == revision {
-                return Some(cached.linker.clone());
-            }
-        }
-    }
-    let dictionary = knowledge::dictionary(conn, vault_id).ok()?;
-    let existing_linker = {
-        let cache = state.linker_cache.lock().unwrap();
-        cache
-            .as_ref()
-            .and_then(|cached| (cached.dictionary == dictionary).then(|| cached.linker.clone()))
-    };
-    if let Some(linker) = existing_linker {
-        if let Some(cached) = state.linker_cache.lock().unwrap().as_mut() {
-            cached.revision = state
-                .dictionary_revision
-                .load(std::sync::atomic::Ordering::Acquire);
-        }
-        return Some(linker);
-    }
-    let mut cache = state.linker_cache.lock().unwrap();
-    let linker = Arc::new(NoteLinker::new(dictionary.clone()));
-    *cache = Some(LinkerCache {
-        dictionary,
-        linker: linker.clone(),
-        revision: state
-            .dictionary_revision
-            .load(std::sync::atomic::Ordering::Acquire),
-    });
-    Some(linker)
-}
-
 /// Single auto-link-on-save call point shared by direct saves and watcher
 /// updates. Mentions are found through the title/alias indexes, so no
 /// dictionary is loaded and ambiguous titles are never linked.
