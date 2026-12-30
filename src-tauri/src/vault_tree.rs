@@ -4,7 +4,8 @@
 use base64::Engine as _;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::time::Instant;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -624,39 +625,129 @@ pub fn rebuild_vault_folders_preserving_subtrees(
         let _ = dnc;
     }
 
-    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-    tx.execute(
-        "DELETE FROM vault_folders WHERE vault_root=?1",
-        params![vault_root],
-    )
-    .map_err(|e| e.to_string())?;
+    let rows: BTreeMap<String, (i64, i64)> = all_folders
+        .into_iter()
+        .map(|folder| {
+            let note_count = preserved
+                .get(&folder)
+                .map(|(_, dnc)| *dnc)
+                .unwrap_or_else(|| note_counts.get(&folder).copied().unwrap_or(0));
+            let child_count = folder_counts.get(&folder).copied().unwrap_or(0);
+            (folder, (child_count, note_count))
+        })
+        .collect();
+    write_folder_rows(conn, vault_root, rows)?;
+    db::note_graph_changed();
+    Ok(())
+}
+
+/// Makes the folder rows of `vault_root` equal to `wanted`
+/// (`rel_path` to folder and note counts), writing only the rows that differ.
+///
+/// Takes the mutation lock itself, a slice at a time, so the caller must not
+/// hold it. A save or folder change can come between two slices: a row is only
+/// changed while it still is what was read here, and once someone has taken the
+/// lock, no row is added for a directory that is gone or removed for one that
+/// is there.
+fn write_folder_rows(
+    conn: &Connection,
+    vault_root: &str,
+    mut wanted: BTreeMap<String, (i64, i64)>,
+) -> Result<(), String> {
+    use crate::knowledge::operations;
+    type Counts = Option<(i64, i64)>;
+    let calls = operations::lock_calls();
+    let mut stale: Vec<(String, Counts, Counts)> = Vec::new();
+    let mut removed: Vec<(String, Counts, Counts)> = Vec::new();
     {
-        let mut stmt = tx
+        let mut stmt = conn
             .prepare(
-                "INSERT INTO vault_folders(vault_root, rel_path, parent_rel, name, direct_folder_count, direct_note_count)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "SELECT rel_path, parent_rel, name, direct_folder_count, direct_note_count
+                 FROM vault_folders WHERE vault_root=?1",
             )
             .map_err(|e| e.to_string())?;
-        for folder in &all_folders {
-            let parent = parent_rel_of(folder);
-            let name = folder_name_of(folder);
-            let note_count = preserved
-                .get(folder)
-                .map(|(_, dnc)| *dnc)
-                .unwrap_or_else(|| note_counts.get(folder).copied().unwrap_or(0));
-            stmt.execute(params![
-                vault_root,
-                folder,
-                parent,
-                name,
-                folder_counts.get(folder).copied().unwrap_or(0),
-                note_count,
-            ])
-            .map_err(|e| e.to_string())?;
+        let mut found = stmt.query(params![vault_root]).map_err(|e| e.to_string())?;
+        while let Some(row) = found.next().map_err(|e| e.to_string())? {
+            let read = |e: rusqlite::Error| e.to_string();
+            let rel: String = row.get(0).map_err(read)?;
+            let old = (row.get(3).map_err(read)?, row.get(4).map_err(read)?);
+            match wanted.remove(&rel) {
+                None => removed.push((rel, Some(old), None)),
+                Some(new) => {
+                    let parent: String = row.get(1).map_err(read)?;
+                    let name: String = row.get(2).map_err(read)?;
+                    if new != old || parent != parent_rel_of(&rel) || name != folder_name_of(&rel) {
+                        stale.push((rel, Some(old), Some(new)));
+                    }
+                }
+            }
         }
     }
-    tx.commit().map_err(|e| e.to_string())?;
-    db::note_graph_changed();
+    // Parents are added before their children and removed after them.
+    stale.extend(wanted.into_iter().map(|(rel, new)| (rel, None, Some(new))));
+    stale.sort();
+    removed.sort_by(|a, b| b.cmp(a));
+    stale.append(&mut removed);
+
+    let mut changes = stale.into_iter().peekable();
+    while changes.peek().is_some() {
+        let _guard = operations::lock_batch()?;
+        let started = Instant::now();
+        let tx = db::begin_immediate(conn)?;
+        let someone_acted = operations::lock_calls() != calls;
+        let is_dir = |rel: &str| Path::new(vault_root).join(rel).is_dir();
+        for (rel, old, new) in changes.by_ref() {
+            let sql = |e: rusqlite::Error| e.to_string();
+            match (old, new) {
+                (None, Some((folders, notes))) if !someone_acted || is_dir(&rel) => tx
+                    .prepare_cached(
+                        "INSERT INTO vault_folders(vault_root, rel_path, parent_rel, name, direct_folder_count, direct_note_count)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT DO NOTHING",
+                    )
+                    .and_then(|mut stmt| {
+                        stmt.execute(params![
+                            vault_root,
+                            rel,
+                            parent_rel_of(&rel),
+                            folder_name_of(&rel),
+                            folders,
+                            notes
+                        ])
+                    })
+                    .map_err(sql)?,
+                (Some((was_folders, was_notes)), Some((folders, notes))) => tx
+                    .prepare_cached(
+                        "UPDATE vault_folders SET parent_rel=?3, name=?4, direct_folder_count=?5, direct_note_count=?6
+                         WHERE vault_root=?1 AND rel_path=?2 AND direct_folder_count=?7 AND direct_note_count=?8",
+                    )
+                    .and_then(|mut stmt| {
+                        stmt.execute(params![
+                            vault_root,
+                            rel,
+                            parent_rel_of(&rel),
+                            folder_name_of(&rel),
+                            folders,
+                            notes,
+                            was_folders,
+                            was_notes
+                        ])
+                    })
+                    .map_err(sql)?,
+                (Some((folders, notes)), None) if !someone_acted || !is_dir(&rel) => tx
+                    .prepare_cached(
+                        "DELETE FROM vault_folders WHERE vault_root=?1 AND rel_path=?2
+                         AND direct_folder_count=?3 AND direct_note_count=?4",
+                    )
+                    .and_then(|mut stmt| stmt.execute(params![vault_root, rel, folders, notes]))
+                    .map_err(sql)?,
+                _ => 0,
+            };
+            if started.elapsed() >= operations::BATCH_SLICE {
+                break;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
@@ -1956,6 +2047,78 @@ mod tests {
     }
 
     /// `cargo test --release open_and_first_page_scale -- --ignored --nocapture`
+    #[test]
+    fn a_large_folder_tree_is_written_in_slices_that_let_saves_in() {
+        const FOLDERS: usize = 6000;
+        let dir = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let root = crate::path_util::resolve_vault_root(dir.path()).unwrap();
+        let root_key = vault_root_key(&root);
+        let folders: Vec<String> = (0..FOLDERS).map(|i| format!("f{i:05}")).collect();
+        for folder in &folders {
+            std::fs::create_dir(root.join(folder)).unwrap();
+        }
+        let database = db::Database::open(&data.path().join("prism.db")).unwrap();
+        let reader = db::Database::open(&data.path().join("prism.db")).unwrap();
+        database
+            .conn
+            .execute(
+                "INSERT INTO vault_folders(vault_root,rel_path,parent_rel,name,direct_folder_count,direct_note_count)
+                 VALUES(?1,'f00000','','f00000',0,7), (?1,'gone','','gone',0,1)",
+                params![root_key],
+            )
+            .unwrap();
+        let counts = HashMap::from([("f00000".to_string(), 2_i64)]);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let mut removed_midway = false;
+        std::thread::scope(|threads| {
+            let (root_key_, folders_, counts_, done_) = (&root_key, &folders, &counts, &done);
+            threads.spawn(move || {
+                rebuild_vault_folders_preserving_subtrees(
+                    &database.conn,
+                    root_key_,
+                    folders_,
+                    counts_,
+                    &[],
+                )
+                .unwrap();
+                done_.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                let guard = crate::knowledge::operations::lock().unwrap();
+                let written: usize = reader
+                    .conn
+                    .query_row(
+                        "SELECT count(*) FROM vault_folders WHERE vault_root=?1 AND rel_path>='f' AND rel_path<'g'",
+                        params![root_key],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                if !removed_midway && written > 1 && written < FOLDERS {
+                    // The user removes a folder that is not written yet.
+                    std::fs::remove_dir(root.join(&folders[FOLDERS - 1])).unwrap();
+                    removed_midway = true;
+                }
+                drop(guard);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        });
+        assert!(removed_midway, "the lock was never free while the tree was half written");
+        let rows: Vec<(String, i64)> = reader
+            .conn
+            .prepare("SELECT rel_path, direct_note_count FROM vault_folders WHERE vault_root=?1 ORDER BY rel_path")
+            .unwrap()
+            .query_map(params![root_key], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let expected: Vec<(String, i64)> = folders[..FOLDERS - 1]
+            .iter()
+            .map(|folder| (folder.clone(), counts.get(folder).copied().unwrap_or(0)))
+            .collect();
+        assert_eq!(rows, expected);
+    }
+
     #[test]
     #[ignore = "builds a 100,000 note database"]
     fn open_and_first_page_scale() {

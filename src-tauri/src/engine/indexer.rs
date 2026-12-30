@@ -877,6 +877,47 @@ fn load_folder_set(conn: &rusqlite::Connection, root_key: &str) -> Result<HashSe
         .map_err(|e| e.to_string())
 }
 
+/// Whether an earlier pass stopped while it was writing the folder rows.
+fn folder_tree_half_written(conn: &rusqlite::Connection, vault_id: &str) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM maintenance_state WHERE vault_id=?1 AND task='folder_tree')",
+        [vault_id],
+        |row| row.get(0),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Writes the folder rows in slices. Until the last one is in, a note says
+/// that they have to be written again.
+fn write_folder_tree(
+    conn: &rusqlite::Connection,
+    vault_id: &str,
+    root_key: &str,
+    folders: &[String],
+    note_counts: &HashMap<String, i64>,
+    preserved: &[String],
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT OR REPLACE INTO maintenance_state(vault_id,task,state,cursor,updated_at)
+         VALUES(?1,'folder_tree','writing',NULL,unixepoch())",
+        [vault_id],
+    )
+    .map_err(|e| e.to_string())?;
+    crate::vault_tree::rebuild_vault_folders_preserving_subtrees(
+        conn,
+        root_key,
+        folders,
+        note_counts,
+        preserved,
+    )?;
+    conn.execute(
+        "DELETE FROM maintenance_state WHERE vault_id=?1 AND task='folder_tree'",
+        [vault_id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Stat-first incremental index of a vault using an existing SQLite connection.
 pub fn index_vault_with_conn(
     vault_path: &Path,
@@ -1390,9 +1431,9 @@ fn index_vault_with_conn_inner(
             }
         }
         if !scan.folders.is_empty() || !failed_rel.is_empty() || !old_folders.is_empty() {
-            let _mutation = crate::knowledge::operations::lock()?;
-            crate::vault_tree::rebuild_vault_folders_preserving_subtrees(
+            write_folder_tree(
                 conn,
+                &scope.vault_id,
                 &root_key,
                 &scan.folders,
                 &parent_counts,
@@ -1884,15 +1925,16 @@ fn index_vault_with_conn_inner(
         }
     }
     let need_rebuild_folders = removed_count > 0
+        || folder_tree_half_written(conn, &scope.vault_id)?
         || !misfiled.is_empty()
         || (!early_folders_written
             && (changed_count > 0
                 || !failed_rel.is_empty()
                 || old_folders != new_folder_set));
     if need_rebuild_folders {
-        let _mutation = crate::knowledge::operations::lock()?;
-        crate::vault_tree::rebuild_vault_folders_preserving_subtrees(
+        write_folder_tree(
             conn,
+            &scope.vault_id,
             &root_key,
             &scan.folders,
             &parent_counts,
@@ -3262,6 +3304,36 @@ mod tests {
         let before = writes();
         run();
         assert_eq!(writes(), before, "an unchanged pass wrote to the database");
+    }
+
+    #[test]
+    fn a_folder_tree_left_half_written_is_written_again() {
+        let (_dir, _root, database, scope) = scoped_vault(2);
+        let run = || index_vault_with_conn(&_root, &database.conn, &scope, None).unwrap();
+        run();
+        let text = |sql: &str| -> i64 { database.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        // What a pass stopped between two slices leaves behind.
+        database
+            .conn
+            .execute_batch("UPDATE vault_folders SET direct_note_count=9;")
+            .unwrap();
+        database
+            .conn
+            .execute(
+                "INSERT INTO maintenance_state(vault_id,task,state,cursor,updated_at)
+                 VALUES(?1,'folder_tree','writing',NULL,unixepoch())",
+                [&scope.vault_id],
+            )
+            .unwrap();
+        run();
+        assert_eq!(
+            text("SELECT direct_note_count FROM vault_folders WHERE rel_path='Folder'"),
+            2
+        );
+        assert_eq!(
+            text("SELECT count(*) FROM maintenance_state WHERE task='folder_tree'"),
+            0
+        );
     }
 
     #[test]
