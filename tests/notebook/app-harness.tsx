@@ -130,6 +130,11 @@ if (query.has('mixed-ids')) {
     }
   }
 }
+if (query.has('paged-sources')) {
+  // Simulate a paged note index: only the first note is returned by `notes`,
+  // while sourceIdsForPaths can still resolve the rest for visible rows.
+  collections = [{ id: 'c1', title: 'Learning across disciplines', sourceIds: ['s1', 's4'], revision: 1 }];
+}
 let readFailuresLeft = query.has('readfail') ? 2 : query.has('readfail-once') ? 1 : 0;
 let topicFailActive = query.has('topicfail');
 const artifacts = query.has('empty') ? [] : [{
@@ -162,7 +167,7 @@ const settings = {
     graph3dStyle: query.get('graph3d') || 'regular',
     brainDisplay: query.get('braindisplay') || 'living',
   },
-  linking: { backfillOnVaultOpen: false },
+  linking: { backfillOnVaultOpen: query.has('slow-backfill') },
   system: { watchVault: false, syncH1OnStartup: false, versionRetentionDays: 0 },
   omniRoute: { provider: 'fixture', apiKey: 'fixture-key', baseUrl: 'https://fixture.example/v1', model: 'default-model', temperature: 0.7, injectUserProfile: false, userProfile: '' },
   models: {
@@ -609,9 +614,94 @@ let callbackId = 0;
 const emitEvent = (event: string, payload: unknown) => {
   for (const id of eventHandlers[event] ?? []) eventCallbacks[id]?.({ event, id, payload });
 };
+let graphVersion = 1;
+const normalizeFixtureRel = (value: unknown) =>
+  String(value ?? '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+const fixtureParentFolder = (path: string) => {
+  const rel = normalizeFixtureRel(path);
+  const slash = rel.lastIndexOf('/');
+  return slash >= 0 ? rel.slice(0, slash) : '';
+};
+const fixtureFoldersWithDescendants = () => {
+  const set = new Set<string>();
+  const addChain = (rel: string) => {
+    const parts = normalizeFixtureRel(rel).split('/').filter(Boolean);
+    let acc = '';
+    for (const part of parts) {
+      acc = acc ? `${acc}/${part}` : part;
+      set.add(acc);
+    }
+  };
+  for (const folder of vaultFolders) addChain(folder);
+  for (const file of vaultFiles) {
+    const parent = fixtureParentFolder(file.relativePath ?? file.path);
+    if (parent) addChain(parent);
+  }
+  return Array.from(set).sort((a, b) => a.localeCompare(b));
+};
+const fixtureFolderEntries = () => {
+  const allFolders = fixtureFoldersWithDescendants();
+  const folderSet = new Set(allFolders);
+  return allFolders
+    .map((relativePath) => {
+      const parentRelativePath = fixtureParentFolder(relativePath);
+      const name = relativePath.split('/').pop() ?? relativePath;
+      const directFolderCount = allFolders.filter((folder) => fixtureParentFolder(folder) === relativePath).length;
+      const directNoteCount = vaultFiles.filter(
+        (file) => fixtureParentFolder(file.relativePath ?? file.path) === relativePath,
+      ).length;
+      return {
+        relativePath,
+        parentRelativePath,
+        name,
+        directFolderCount,
+        directNoteCount,
+        directItemCount: directFolderCount + directNoteCount,
+      };
+    })
+    .filter((entry) => folderSet.has(entry.relativePath));
+};
+const fixtureSnapshot = (args: any) => {
+  const parent = normalizeFixtureRel(args.parentRelativePath);
+  const limit = Math.min(5000, Math.max(1, Number(args.limit ?? 500) || 500));
+  let offset = Math.max(0, Number(args.offset ?? 0) || 0);
+  const cursor = typeof args.cursor === 'string' && args.cursor.startsWith('mock:')
+    ? Number(args.cursor.slice('mock:'.length))
+    : null;
+  if (cursor !== null && Number.isFinite(cursor)) offset = Math.max(0, cursor);
+  const allNotes = vaultFiles
+    .filter((file) => fixtureParentFolder(file.relativePath ?? file.path) === parent)
+    .map((file) => ({
+      path: file.path,
+      relativePath: normalizeFixtureRel(file.relativePath ?? file.path),
+      title: file.title,
+      updatedAt: file.updatedAt ?? 1,
+    }))
+    .sort((a, b) => a.title.toLowerCase().localeCompare(b.title.toLowerCase()) || a.path.localeCompare(b.path));
+  const page = allNotes.slice(offset, offset + limit);
+  const hasMore = offset + limit < allNotes.length;
+  const folders = fixtureFolderEntries();
+  return {
+    totalNotes: vaultFiles.length,
+    totalFolders: folders.length,
+    indexedFromCache: true,
+    reconciling: false,
+    graphVersion,
+    folders: parent === '' && offset === 0 ? folders : [],
+    notes: page,
+    nextOffset: hasMore ? offset + limit : null,
+    nextCursor: hasMore ? `mock:${offset + limit}` : null,
+  };
+};
+const fixtureSourceForPath = (path: string) => {
+  const wanted = normalizeFixtureRel(path).toLowerCase();
+  return sources.find((source) => normalizeFixtureRel(source.path).toLowerCase() === wanted);
+};
 Object.assign(window, {
   fixtureEmit: emitEvent,
   fixtureEventCount: (event: string) => eventHandlers[event]?.size ?? 0,
+  fixtureVaultFiles: () => structuredClone(vaultFiles),
+  fixtureSetVaultFiles: (next: typeof vaultFiles) => { vaultFiles = structuredClone(next); },
   fixtureRecoverTopics: () => {
     topicFailActive = false;
   },
@@ -652,7 +742,39 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
           localStorage.setItem('fixture-annotations', JSON.stringify(annotationFile));
           return structuredClone(annotationFile);
         }
-        case 'write_file': if (query.has('research')) noteContents[args.filePath] = args.content; return null;
+        case 'write_file': noteContents[args.filePath] = args.content; return null;
+        case 'get_vault_tree_snapshot': return fixtureSnapshot(args);
+        case 'get_graph_version': return graphVersion;
+        case 'get_embedding_progress': return { state: 'idle', embeddedNotes: 0, totalNotes: vaultFiles.length, failedNotes: 0, reason: null };
+        case 'backfill_embeddings': return query.has('slow-backfill') ? new Promise(() => {}) : 0;
+        case 'duplicate_note': {
+          const sourcePath = String(args.sourcePath ?? '').replace(/\\/g, '/');
+          const source = vaultFiles.find((file) => file.path === sourcePath || file.relativePath === sourcePath || normalizeFixtureRel(file.path) === normalizeFixtureRel(sourcePath));
+          if (!source) throw new Error(`NOT_FOUND: ${sourcePath}`);
+          const rel = normalizeFixtureRel(source.relativePath ?? source.path);
+          const slash = rel.lastIndexOf('/');
+          const folder = slash >= 0 ? rel.slice(0, slash) : '';
+          const fileName = slash >= 0 ? rel.slice(slash + 1) : rel;
+          const stem = fileName.replace(/\.md$/i, '');
+          const exists = (candidateStem: string) => vaultFiles.some((file) => {
+            const fileRel = normalizeFixtureRel(file.relativePath ?? file.path);
+            const computed = folder ? `${folder}/${candidateStem}.md` : `${candidateStem}.md`;
+            return fileRel.toLowerCase() === computed.toLowerCase();
+          });
+          let title = `${stem} copy`;
+          let suffix = 2;
+          while (exists(title)) title = `${stem} copy ${suffix++}`;
+          const relativePath = folder ? `${folder}/${title}.md` : `${title}.md`;
+          const path = `/vault/${relativePath}`;
+          const content = typeof args.content === 'string'
+            ? args.content
+            : (noteContents[source.path] ?? `# ${source.title}\n\nA fixture note for workspace layout and resizing.\n`);
+          noteContents[path] = content;
+          const entry = { path, relativePath, name: `${title}.md`, title, updatedAt: Math.floor(Date.now() / 1000) };
+          vaultFiles = [...vaultFiles, entry];
+          graphVersion += 1;
+          return { path, relativePath, title, updatedAt: entry.updatedAt };
+        }
         case 'get_structure_model_status': {
           if (structureErrorTarget === 'status') {
             throw new Error(`${structureErrorCode || 'MODEL_INVALID'}: fixture status failure`);
@@ -734,6 +856,9 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
         }
         case 'search_knowledge': {
           const search = args.query ?? {};
+          if (query.has('cancel-error') && String(search.text ?? '') === 'cancel') {
+            throw new Error('CANCELLED: superseded');
+          }
           const tag = String(search.tag ?? '').replace(/^[@#]+/, '').toLowerCase();
           const text = String(search.text ?? '').toLowerCase();
           const special = !tag && (
@@ -1075,7 +1200,7 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
           return structuredClone(collection);
         }
         case 'rename_file': return null;
-        case 'get_graph': return { nodes: [{ id: '/vault/A/Note.md', title: 'Note', exists: true }, { id: '/vault/Loose.md', title: 'Loose', exists: true }], links: [{ source: '/vault/A/Note.md', target: '/vault/Loose.md' }] };
+        case 'get_graph': return { version: graphVersion, nodes: [{ id: '/vault/A/Note.md', title: 'Note', exists: true }, { id: '/vault/Loose.md', title: 'Loose', exists: true }], links: [{ source: '/vault/A/Note.md', target: '/vault/Loose.md' }] };
         // Full vault paths exercise withTopics' suffix resolution against the
         // vault-relative ids produced by noteGraph.
         case 'get_topic_groups': {
@@ -1105,23 +1230,65 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
             case 'previewSource': return structuredClone(sources.find(s => normalizeFixtureSourceId(s.id) === normalizeFixtureSourceId(payload.id)) ?? null);
             case 'notes': {
               const items = structuredClone(sources);
-              const query = String(payload.query ?? '').toLowerCase();
+              const queryText = String(payload.query ?? '').toLowerCase();
               const byQuery = (rows: typeof items) =>
-                !query
+                !queryText
                   ? rows
                   : rows.filter(
                       s =>
-                        String(s.title ?? '').toLowerCase().includes(query) ||
-                        String(s.path ?? '').toLowerCase().includes(query),
+                        String(s.title ?? '').toLowerCase().includes(queryText) ||
+                        String(s.path ?? '').toLowerCase().includes(queryText),
                     );
               if (typeof payload.path === 'string' && payload.path) {
                 const wanted = payload.path.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
                 const exact = items.filter(
                   s => String(s.path ?? '').replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase() === wanted,
                 );
-                if (exact.length || !query) return { items: exact, nextOffset: null };
+                if (exact.length || !queryText) return { items: exact, nextOffset: null };
+              }
+              if (query.has('paged-sources') && !queryText && !payload.path) {
+                return { items: byQuery(items).slice(0, 1), nextOffset: 1 };
               }
               return { items: byQuery(items), nextOffset: null };
+            }
+            case 'sourceIdsForPaths': {
+              const paths = Array.isArray(payload.paths) ? payload.paths as string[] : [];
+              return {
+                items: paths.flatMap((path) => {
+                  const source = fixtureSourceForPath(path);
+                  return source ? [{ path, sourceId: source.id }] : [];
+                }),
+              };
+            }
+            case 'folderSourceIds': {
+              const folder = normalizeFixtureRel(payload.folder);
+              const prefix = folder ? `${folder.toLowerCase()}/` : '';
+              const limit = Math.min(500, Math.max(1, Number(payload.limit ?? 500) || 500));
+              const folderLower = folder.toLowerCase();
+              const notePaths = new Set<string>();
+              for (const file of vaultFiles) {
+                const rel = normalizeFixtureRel(file.relativePath ?? file.path);
+                const lower = rel.toLowerCase();
+                const inside = !folder || lower === folderLower || lower.startsWith(prefix);
+                if (inside) notePaths.add(rel);
+              }
+              for (const source of sources) {
+                const rel = normalizeFixtureRel(source.path);
+                const lower = rel.toLowerCase();
+                const inside = !folder || lower === folderLower || lower.startsWith(prefix);
+                if (inside && !/^https?:\/\//i.test(rel)) notePaths.add(rel);
+              }
+              const sortedPaths = Array.from(notePaths).sort((a, b) => a.localeCompare(b));
+              const matched = sortedPaths
+                .map((path) => ({ path, source: fixtureSourceForPath(path) }))
+                .filter((entry) => !!entry.source);
+              const page = matched.slice(0, limit);
+              return {
+                sourceIds: page.map((entry) => entry.source!.id),
+                paths: page.map((entry) => entry.path),
+                totalInFolder: matched.length || sortedPaths.length,
+                truncated: matched.length > limit || sortedPaths.length > limit,
+              };
             }
             case 'saveCollection': {
               if (collections.some(c => c.id !== payload.id && c.title.trim().toLowerCase() === String(payload.title).trim().toLowerCase())) {

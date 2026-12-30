@@ -14,7 +14,7 @@ import { StudyPanels, type StudyPane } from './StudyPanels';
 import { Plus, ArrowLeft, FileText, FilePlus, MoreHorizontal, Table2, ListChecks, Layers, Headphones, Presentation, Network, SlidersHorizontal, ChevronDown, Search, Telescope, Globe, ArrowUp, ArrowDown, RotateCcw, Download, Trash2, Eye, Upload, X } from '../icons';
 import { StatusMark, type StatusState } from '../ui/StatusMark';
 import { useContextMenu, type ContextMenuEntry } from '../../services/contextMenuBus';
-import type { NotebookResearchRequest, NotebookSourceChooserActions, NotebookSourceChooserState, NotebookWebSourcePreview, OmniRouteConfig, ResearchDepth, StudyTaskProgressEvent } from '../../types';
+import type { NotebookResearchRequest, NotebookSourceChooserActions, NotebookSourceChooserState, NotebookWebSourcePreview, OmniRouteConfig, ResearchDepth, StudyFolderSourceIdsResponse, StudySourceIdsForPathsResponse, StudyTaskProgressEvent } from '../../types';
 import { normalizeVaultPath } from '../../types';
 import { ResearchPanel } from '../research/ResearchPanel';
 import { PrismButton, PrismInput } from '../glisse';
@@ -218,6 +218,44 @@ export function StudyWorkspace({vaultPath,onImport,onOpenNote,onOpenSettings,uns
   }
   return relative.replace(/^\/+/,'');
  };
+ const sourceIdPathCacheRef=useRef<Map<string,string>>(new Map());
+ const sourceIdPathPendingRef=useRef<Set<string>>(new Set());
+ const [sourceIdPathCacheVersion,setSourceIdPathCacheVersion]=useState(0);
+ const requestSourceIdsForPaths=(rawPaths:string[])=>{
+  const vault=vaultPath;
+  if(!vault||!Array.isArray(rawPaths)||rawPaths.length===0)return;
+  const entries:Array<{path:string;norm:string}>=[];const seen=new Set<string>();
+  for(const raw of rawPaths){
+   const clean=String(raw??'').trim();if(!clean)continue;
+   const relative=toRelativeVaultPath(clean,vault)||clean;
+   const norm=normalizeSourcePath(relative);
+   if(!norm||seen.has(norm)||sourceIdPathCacheRef.current.has(norm)||sourceIdPathPendingRef.current.has(norm))continue;
+   seen.add(norm);entries.push({path:relative,norm});
+  }
+  for(let offset=0;offset<entries.length;offset+=1000){
+   const chunk=entries.slice(offset,offset+1000);
+   for(const entry of chunk)sourceIdPathPendingRef.current.add(entry.norm);
+   void study.request<StudySourceIdsForPathsResponse>(vault,'sourceIdsForPaths',{paths:chunk.map(entry=>entry.path)})
+    .then(response=>{
+     for(const entry of chunk)sourceIdPathPendingRef.current.delete(entry.norm);
+     if(!alive.current)return;
+     const items=Array.isArray(response?.items)?response.items:[];
+     let changed=false;
+     for(const item of items){
+      if(!item?.path||!item?.sourceId)continue;
+      const relative=toRelativeVaultPath(String(item.path),vault)||String(item.path);
+      const norm=normalizeSourcePath(relative);
+      const id=normalizeNoteSourceId(item.sourceId);
+      if(!norm||!id)continue;
+      if(sourceIdPathCacheRef.current.get(norm)!==id){
+       sourceIdPathCacheRef.current.set(norm,id);changed=true;
+      }
+     }
+     if(changed)setSourceIdPathCacheVersion(version=>version+1);
+    })
+    .catch(()=>{for(const entry of chunk)sourceIdPathPendingRef.current.delete(entry.norm);});
+  }
+ };
  const findKnownSourceId=(ref:string)=>{
   const clean=ref.trim();if(!clean)return null;
   if(/^(web|doc):/.test(clean))return clean;
@@ -317,6 +355,66 @@ export function StudyWorkspace({vaultPath,onImport,onOpenNote,onOpenSettings,uns
   sourceSaveQueue.current=queued.then(()=>undefined,()=>undefined);
   return queued;
  };
+ const folderSourceCacheRef=useRef<Map<string,StudyFolderSourceIdsResponse>>(new Map());
+ const folderSourcePendingRef=useRef<Map<string,Promise<StudyFolderSourceIdsResponse|null>>>(new Map());
+ const showSourceLimitNotice=(message:string)=>{
+  if(!alive.current)return;
+  toast.error(message,{key:'study-source-limit',title:'Notebook source limit',durationMs:6000});
+ };
+ const resolveFolderSourceIdsList=async(folder:string,collectionId?:string):Promise<StudyFolderSourceIdsResponse|null>=>{
+  const vault=vaultPath;const cid=collectionId??selectedRef.current;
+  if(!vault||!cid)return null;
+  const key=`${cid}\u0000${folder}`;
+  const cached=folderSourceCacheRef.current.get(key);
+  if(cached)return cached;
+  const pending=folderSourcePendingRef.current.get(key);
+  if(pending)return pending;
+  const request=study.request<StudyFolderSourceIdsResponse>(vault,'folderSourceIds',{folder,limit:500})
+   .then(response=>{
+    folderSourcePendingRef.current.delete(key);
+    if(!response||!Array.isArray(response.sourceIds))return null;
+    const normalized:StudyFolderSourceIdsResponse={
+     sourceIds:response.sourceIds.map(normalizeNoteSourceId).filter(Boolean),
+     paths:Array.isArray(response.paths)?response.paths:[],
+     totalInFolder:Math.max(0,Number(response.totalInFolder)||0),
+     truncated:!!response.truncated,
+    };
+    folderSourceCacheRef.current.set(key,normalized);
+    return normalized;
+   })
+   .catch(()=>{folderSourcePendingRef.current.delete(key);return null;});
+  folderSourcePendingRef.current.set(key,request);
+  return request;
+ };
+ const toggleFolderSource=async(folder:string,checked:boolean)=>{
+  const cid=selectedRef.current;
+  const collection=collectionsRef.current.find(c=>c.id===cid);
+  if(!collection){notifyError(new Error('Open a notebook before changing sources.'));return;}
+  try{
+   const info=await resolveFolderSourceIdsList(folder,cid);
+   if(!info||info.truncated){
+    showSourceLimitNotice(`This folder has more than the 500-source limit. Narrow the selection to a smaller folder; nothing was changed.`);
+    return;
+   }
+   const folderIds=new Set(info.sourceIds.map(normalizeSourceId).filter(Boolean));
+   const latest=collectionsRef.current.find(c=>c.id===cid)??collection;
+   const current=latest.sourceIds.map(normalizeSourceId).filter(Boolean);
+   if(checked){
+    const union=Array.from(new Set([...current,...folderIds]));
+    if(union.length>500){
+     showSourceLimitNotice(`Selecting this folder would exceed the 500-source notebook limit (${union.length} sources including those already selected). Nothing was changed.`);
+     return;
+    }
+    applyOptimisticSourceIds(cid,union);
+    await queueSourceMutation(cid,ids=>Array.from(new Set([...ids.map(normalizeSourceId).filter(Boolean),...folderIds])));
+   }else{
+    const next=current.filter(id=>!folderIds.has(id));
+    applyOptimisticSourceIds(cid,next);
+    await queueSourceMutation(cid,ids=>ids.map(normalizeSourceId).filter(id=>id&&!folderIds.has(id)));
+    showSourceNotice('Removed folder sources from this notebook.');
+   }
+  }catch(e){notifyError(e);}
+ };
  addImportsRef.current=async(found:StudySource[])=>{
   try{
    if(!found.length)return;
@@ -325,8 +423,13 @@ export function StudyWorkspace({vaultPath,onImport,onOpenNote,onOpenSettings,uns
    if(!collection)throw new Error('Open a notebook before changing sources.');
    const incoming=found.map(n=>normalizeNoteSourceId(n.id)).filter(Boolean);
    const current=collection.sourceIds.map(normalizeSourceId);
-   applyOptimisticSourceIds(cid,[...current,...incoming]);
-   await queueSourceMutation(cid,ids=>[...ids,...incoming]);
+   const union=Array.from(new Set([...current,...incoming]));
+   if(union.length>500){
+    showSourceLimitNotice(`Adding these notes would exceed the 500-source notebook limit (${union.length} sources including those already selected). Nothing was changed.`);
+    return;
+   }
+   applyOptimisticSourceIds(cid,union);
+   await queueSourceMutation(cid,ids=>Array.from(new Set([...ids.map(normalizeSourceId),...incoming])));
    toast.success(`Added ${found.length} ${found.length===1?'source':'sources'} to the notebook.`,{key:'study-source-notice',durationMs:4200});
   }catch(e){notifyError(e);}
  };
@@ -355,6 +458,10 @@ export function StudyWorkspace({vaultPath,onImport,onOpenNote,onOpenSettings,uns
    const latest=collectionsRef.current.find(c=>c.id===cid);
    if(!latest)throw new Error('Open a notebook before changing sources.');
    const current=latest.sourceIds.map(normalizeSourceId);
+   if(checked&&!current.includes(id)&&current.length>=500){
+    showSourceLimitNotice('This notebook already has 500 sources. Remove a source before adding more; nothing was changed.');
+    return;
+   }
    const nextIds=checked?(current.includes(id)?current:[...current,id]):current.filter(entry=>entry!==id);
    applyOptimisticSourceIds(cid,nextIds);
    await queueSourceMutation(cid,ids=>checked?(ids.includes(id)?ids:[...ids,id]):ids.filter(entry=>entry!==id));
@@ -404,12 +511,18 @@ export function StudyWorkspace({vaultPath,onImport,onOpenNote,onOpenSettings,uns
   for(const source of notes)registerSource(source);
   for(const source of sources)registerSource(source);
   for(const source of resolvedSourcesRef.current.values())registerSource(source);
+  for(const [path,id] of sourceIdPathCacheRef.current){
+   const normalizedId=normalizeNoteSourceId(id);
+   if(!path||!normalizedId)continue;
+   sourceIdByPath.set(path,normalizedId);
+   if(selectedIds.has(normalizedId))selectedPaths.add(path);
+  }
   for(const [path,checked] of pendingSourcePaths){
    if(checked)selectedPaths.add(path);
    else selectedPaths.delete(path);
   }
   return {enabled:!!active&&!library,notebookId:active?.id??null,notebookTitle:active?.title??'',selectedSourceIds:selectedIds,sourceIdByPath,selectedSourcePaths:selectedPaths,webSources};
- },[active,library,sources,notes,webSources,pendingSourcePaths]);
+ },[active,library,sources,notes,webSources,pendingSourcePaths,sourceIdPathCacheVersion]);
  const sourceChooserStateRef=useRef(onSourceChooserStateChange);sourceChooserStateRef.current=onSourceChooserStateChange;
  useEffect(()=>{sourceChooserStateRef.current?.(sourceChooserState);},[sourceChooserState]);
  useEffect(()=>{if(sourceChooserState.enabled)toast.dismissKey('study-source-notice');},[sourceChooserState.enabled,sourceChooserState.notebookId]);
@@ -419,10 +532,16 @@ export function StudyWorkspace({vaultPath,onImport,onOpenNote,onOpenSettings,uns
  const toggleNoteSourceRef=useRef(toggleNoteSource);toggleNoteSourceRef.current=toggleNoteSource;
  const removeSourceRef=useRef(removeSource);removeSourceRef.current=removeSource;
  const previewSourceForChooserRef=useRef(previewSourceForChooser);previewSourceForChooserRef.current=previewSourceForChooser;
+ const requestSourceIdsForPathsRef=useRef(requestSourceIdsForPaths);requestSourceIdsForPathsRef.current=requestSourceIdsForPaths;
+ const resolveFolderSourceIdsRef=useRef(resolveFolderSourceIdsList);resolveFolderSourceIdsRef.current=resolveFolderSourceIdsList;
+ const toggleFolderSourceRef=useRef(toggleFolderSource);toggleFolderSourceRef.current=toggleFolderSource;
  const sourceChooserActions=useMemo<NotebookSourceChooserActions>(()=>({
   toggleNoteSource:(notePathOrId,checked)=>{void toggleNoteSourceRef.current(notePathOrId,checked);},
   removeSource:(sourceId)=>{void removeSourceRef.current(sourceId);},
   previewSource:(sourceId)=>previewSourceForChooserRef.current(sourceId),
+  requestSourceIdsForPaths:(paths)=>{requestSourceIdsForPathsRef.current(paths);},
+  resolveFolderSourceIds:(folder)=>resolveFolderSourceIdsRef.current(folder),
+  toggleFolderSource:(folder,checked)=>{void toggleFolderSourceRef.current(folder,checked);},
  }),[]);
  useEffect(()=>{
   const register=registerSourceRef.current;if(!register)return;
@@ -533,6 +652,10 @@ export function StudyWorkspace({vaultPath,onImport,onOpenNote,onOpenSettings,uns
    const sourceId=normalizeSourceId(found?.id??sourceRef);
    const currentIds=collection.sourceIds.map(normalizeSourceId);
    const exists=currentIds.includes(sourceId);
+   if(!exists&&currentIds.length>=500){
+    showSourceLimitNotice('This notebook already has 500 sources. Remove a source before adding more; nothing was changed.');
+    return {collection,added:false,sourceId};
+   }
    const nextIds=exists?currentIds.filter(id=>id!==sourceId):[...currentIds,sourceId];
    applyOptimisticSourceIds(collection.id,nextIds);
    try{

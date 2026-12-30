@@ -10,7 +10,7 @@ import {
 import { parseTagSearch } from '../utils/tagSearch';
 import { copyText } from '../utils/clipboard';
 import { appController } from '../services/appController';
-import { NoteFile, tauriAPI, type NotebookWebSource, type NotebookWebSourcePreview } from '../types';
+import { NoteFile, tauriAPI, type EmbeddingProgress, type IndexMaintenanceProgress, type NotebookWebSource, type NotebookWebSourcePreview, type StudyFolderSourceIdsResponse } from '../types';
 import { useIngestion } from '../services/ingestionStore';
 import { knowledge, type SearchHit, type SearchPage } from '../services/knowledge';
 import type { Collection } from '../services/study';
@@ -128,6 +128,15 @@ interface SidebarProps {
   onLoadMoreNotes?: (relativePath: string, offset: number) => void;
   /** Increment to expand the sidebar and focus the Notebook Sources bar. */
   sourcesReveal?: number | null;
+  /** Resolve stable source ids for the visible note rows via sourceIdsForPaths. */
+  onRequestSourceIdsForPaths?: (paths: string[]) => void;
+  /** Resolve all note source ids below a folder via recursive folderSourceIds. */
+  resolveFolderSourceIds?: (folder: string) => Promise<StudyFolderSourceIdsResponse | null>;
+  /** Add/remove every note in a folder via folderSourceIds (limit-aware). */
+  onToggleFolderSource?: (folder: string, checked: boolean) => void;
+  notebookId?: string | null;
+  embeddingProgress?: EmbeddingProgress | null;
+  indexMaintenanceProgress?: IndexMaintenanceProgress | null;
 }
 
 type FolderNode = VaultFolderNode;
@@ -278,6 +287,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onExpandFolder,
   onLoadMoreNotes,
   sourcesReveal = null,
+  onRequestSourceIdsForPaths,
+  resolveFolderSourceIds,
+  onToggleFolderSource,
+  notebookId = null,
+  embeddingProgress = null,
+  indexMaintenanceProgress = null,
 }) => {
   const gloss = useGlisseTheme().active;
   const [search, setSearch] = useState('');
@@ -429,6 +444,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   parsedSearchRef.current = parsedSearch;
   const activeSearchResult = searchResponse?.key === searchKey ? searchResponse.page : null;
   const activeSearchError = searchError?.key === searchKey ? searchError.message : '';
+  const isCancelledSearch = (error: unknown) =>
+    /^CANCELLED:/.test(String((error as Error)?.message ?? error ?? '').trim());
   useEffect(() => {
     let cancelled = false;
     const revision = ++searchRevision.current;
@@ -443,16 +460,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
     const timer = window.setTimeout(() => {
       searchModeRef.current = 'lexical';
       searchTraceId.current = null;
-      void knowledge.search(parsed.text, 0, null, { tag: parsed.tag, mode: 'lexical' })
+      void knowledge.search(parsed.text, 0, null, { tag: parsed.tag, mode: 'lexical', requestGroup: 'sidebar' })
         .then(result => {
           if (!cancelled && revision === searchRevision.current) setSearchResponse({ key, page: result });
         })
         .catch(error => {
-          if (!cancelled && revision === searchRevision.current) setSearchError({ key, message: String(error) });
+          if (cancelled || revision !== searchRevision.current || isCancelledSearch(error)) return;
+          setSearchError({ key, message: String((error as Error)?.message ?? error) });
         });
     }, 60);
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [search, notes]);
+    // Search only re-runs when the query changes, never when note pages update.
+  }, [search]);
   const runTraceSearch = (): Promise<SearchPage | null> => {
     const parsed = parseTagSearch(search.trim());
     if (!parsed.text && !parsed.tag) return Promise.resolve(null);
@@ -462,13 +481,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
     searchModeRef.current = 'hybrid';
     const traceId = traceRuntime.begin('search');
     searchTraceId.current = traceId;
-    return knowledge.search(parsed.text, 0, traceId, { tag: parsed.tag, mode: 'hybrid' })
+    return knowledge.search(parsed.text, 0, traceId, { tag: parsed.tag, mode: 'hybrid', requestGroup: 'sidebar' })
       .then(result => {
         if (revision === searchRevision.current) setSearchResponse({ key, page: result });
         return result;
       })
       .catch(error => {
-        if (revision === searchRevision.current) setSearchError({ key, message: String(error) });
+        if (revision === searchRevision.current && !isCancelledSearch(error)) {
+          setSearchError({ key, message: String((error as Error)?.message ?? error) });
+        }
         return null;
       });
   };
@@ -758,6 +779,95 @@ export const Sidebar: React.FC<SidebarProps> = ({
     () => new Set(Array.from(selectedSourceIds ?? [], id => normalizeSourceId(id)).filter(Boolean)),
     [selectedSourceIds],
   );
+
+  // Only rendered rows are resolved: sourceIdsForPaths gives the missing
+  // checkmarks on paged vaults, and folderSourceIds gives recursive folder
+  // total/counts including notes whose page is not loaded in JS.
+  const visibleFlatRows = useMemo(
+    () => (hasSearch ? [] : useVirtualTree ? flatRows.slice(virtualStart, virtualEnd) : flatRows),
+    [hasSearch, useVirtualTree, flatRows, virtualStart, virtualEnd],
+  );
+  const visibleSourcePathsKey = useMemo(() => {
+    if (!sourceChooserMode) return '';
+    const paths: string[] = [];
+    const seen = new Set<string>();
+    const add = (note: NoteFile) => {
+      const rel = normalizeSourcePath(note.relativePath || note.path);
+      if (!rel || seen.has(rel) || sourceIdByPath?.has(rel)) return;
+      seen.add(rel);
+      paths.push(note.relativePath || note.path);
+    };
+    for (const row of visibleFlatRows) {
+      if (row.kind === 'note') add(row.note);
+    }
+    if (hasSearch) {
+      for (const entry of searchResults) add(entry.note);
+    }
+    return paths.join('\n');
+  }, [sourceChooserMode, visibleFlatRows, sourceIdByPath, hasSearch, searchResults]);
+  const [folderSourceMap, setFolderSourceMap] = useState<Map<string, StudyFolderSourceIdsResponse>>(() => new Map());
+  const folderSourceMapRef = useRef(folderSourceMap);
+  folderSourceMapRef.current = folderSourceMap;
+  const folderSourcePendingRef = useRef<Set<string>>(new Set());
+  const sourceRequestEpochRef = useRef(0);
+  const requestedSourcePathsRef = useRef<Set<string>>(new Set());
+  const visibleFolderPaths = useMemo(() => {
+    if (!sourceChooserMode) return [] as string[];
+    const folders: string[] = [];
+    const seen = new Set<string>();
+    for (const row of visibleFlatRows) {
+      if (row.kind !== 'folder') continue;
+      const rel = row.folder.relativePath;
+      if (!rel || seen.has(rel)) continue;
+      seen.add(rel);
+      folders.push(rel);
+    }
+    return folders;
+  }, [sourceChooserMode, visibleFlatRows]);
+
+  useEffect(() => {
+    sourceRequestEpochRef.current += 1;
+    folderSourcePendingRef.current.clear();
+    requestedSourcePathsRef.current.clear();
+    setFolderSourceMap(new Map());
+  }, [vaultPath, notebookId, notebookTitle]);
+
+  useEffect(() => {
+    if (!sourceChooserMode || !onRequestSourceIdsForPaths || !visibleSourcePathsKey) return;
+    const pending: string[] = [];
+    for (const rawPath of visibleSourcePathsKey.split('\n')) {
+      if (!rawPath) continue;
+      const key = normalizeSourcePath(rawPath);
+      if (!key || requestedSourcePathsRef.current.has(key)) continue;
+      requestedSourcePathsRef.current.add(key);
+      pending.push(rawPath);
+    }
+    if (pending.length) onRequestSourceIdsForPaths(pending);
+  }, [sourceChooserMode, onRequestSourceIdsForPaths, visibleSourcePathsKey]);
+
+  useEffect(() => {
+    if (!sourceChooserMode || !resolveFolderSourceIds || visibleFolderPaths.length === 0) return;
+    const epoch = sourceRequestEpochRef.current;
+    for (const folder of visibleFolderPaths) {
+      if (folderSourceMapRef.current.has(folder) || folderSourcePendingRef.current.has(folder)) continue;
+      folderSourcePendingRef.current.add(folder);
+      void resolveFolderSourceIds(folder)
+        .then((response) => {
+          folderSourcePendingRef.current.delete(folder);
+          if (!response || epoch !== sourceRequestEpochRef.current) return;
+          setFolderSourceMap((previous) => {
+            if (previous.get(folder) === response) return previous;
+            const next = new Map(previous);
+            next.set(folder, response);
+            return next;
+          });
+        })
+        .catch(() => {
+          folderSourcePendingRef.current.delete(folder);
+        });
+    }
+  }, [sourceChooserMode, resolveFolderSourceIds, visibleFolderPaths, folderSourceMap]);
+
   const isNoteSourceSelected = (note: NoteFile) => {
     if (!sourceChooserMode) return false;
     const rel = normalizeSourcePath(note.relativePath || note.path);
@@ -788,15 +898,32 @@ export const Sidebar: React.FC<SidebarProps> = ({
     ...folder.children.flatMap(child => collectFolderNotes(child)),
   ];
   const folderSourceState = (folder: FolderNode) => {
+    const info = folderSourceMap.get(folder.relativePath);
+    if (info) {
+      const ids = Array.isArray(info.sourceIds) ? info.sourceIds : [];
+      let selectedCount = 0;
+      for (const id of ids) {
+        const normalized = normalizeSourceId(id);
+        if (normalized && normalizedSelectedSourceIds.has(normalized)) selectedCount += 1;
+      }
+      const total = Math.max(0, Number(info.totalInFolder) || 0);
+      const checked = total > 0 && !info.truncated && selectedCount >= total;
+      const indeterminate = !checked && selectedCount > 0;
+      return { checked, indeterminate, disabled: total === 0 };
+    }
     const list = collectFolderNotes(folder);
     const checked = list.filter(isNoteSourceSelected).length;
     return {
       checked: list.length > 0 && checked === list.length,
       indeterminate: checked > 0 && checked < list.length,
-      disabled: list.length === 0,
+      disabled: list.length === 0 && folderItemCount(folder) === 0,
     };
   };
   const toggleFolderSources = (folder: FolderNode, nextChecked: boolean) => {
+    if (onToggleFolderSource) {
+      onToggleFolderSource(folder.relativePath, nextChecked);
+      return;
+    }
     for (const note of collectFolderNotes(folder)) {
       if (isNoteSourceSelected(note) === nextChecked) continue;
       toggleSourceRef.current?.(note.relativePath || note.path, nextChecked);
@@ -1506,6 +1633,69 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
       )}
 
+      {/* Background embedding progress (keeps running after the splash) */}
+      {embeddingProgress && embeddingProgress.state !== 'idle' && (
+        <div
+          className="sidebar-index-status"
+          data-embedding-progress={embeddingProgress.state}
+          data-embedded-notes={embeddingProgress.embeddedNotes}
+          data-total-notes={embeddingProgress.totalNotes}
+          role="status"
+          aria-live="polite"
+        >
+          <div className="sidebar-index-status__row">
+            {embeddingProgress.state === 'running' && <PrismSpinner size="sm" />}
+            <span className="sidebar-index-status__text">
+              {embeddingProgress.state === 'running'
+                ? `Embedding notes… ${embeddingProgress.embeddedNotes.toLocaleString()} / ${embeddingProgress.totalNotes.toLocaleString()}${embeddingProgress.failedNotes ? ` · ${embeddingProgress.failedNotes} failed` : ''}`
+                : embeddingProgress.state === 'paused'
+                  ? `Embeddings paused${embeddingProgress.reason ? `: ${embeddingProgress.reason}` : ''}`
+                  : `Embeddings unavailable${embeddingProgress.reason ? `: ${embeddingProgress.reason}` : ''}`}
+            </span>
+          </div>
+          {embeddingProgress.state === 'running' && embeddingProgress.totalNotes > 0 && (
+            <div className="sidebar-index-status__bar" aria-hidden="true">
+              <span
+                style={{
+                  width: `${Math.min(100, Math.round((embeddingProgress.embeddedNotes / embeddingProgress.totalNotes) * 100))}%`,
+                }}
+              />
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Index maintenance progress (deferred indexes, backfills, reconciliation) */}
+      {indexMaintenanceProgress && indexMaintenanceProgress.state !== 'done' && (
+        <div
+          className="sidebar-index-status"
+          data-index-maintenance-progress={indexMaintenanceProgress.state}
+          data-stage={indexMaintenanceProgress.stage}
+          data-done={indexMaintenanceProgress.done}
+          data-total={indexMaintenanceProgress.total}
+          role="status"
+          aria-live="polite"
+        >
+          <div className="sidebar-index-status__row">
+            {indexMaintenanceProgress.state === 'running' && <PrismSpinner size="sm" />}
+            <span className="sidebar-index-status__text">
+              {indexMaintenanceProgress.state === 'failed'
+                ? `Index maintenance failed (${indexMaintenanceProgress.stage})${indexMaintenanceProgress.message ? `: ${indexMaintenanceProgress.message}` : ''}`
+                : `Index maintenance · ${indexMaintenanceProgress.stage} ${indexMaintenanceProgress.done.toLocaleString()} / ${indexMaintenanceProgress.total.toLocaleString()}`}
+            </span>
+          </div>
+          {indexMaintenanceProgress.state === 'running' && indexMaintenanceProgress.total > 0 && (
+            <div className="sidebar-index-status__bar" aria-hidden="true">
+              <span
+                style={{
+                  width: `${Math.min(100, Math.round((indexMaintenanceProgress.done / indexMaintenanceProgress.total) * 100))}%`,
+                }}
+              />
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Notebook Sources: active notebook summary beside the tree */}
       {sourceChooserMode && (
         <section
@@ -1602,9 +1792,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
               const revision = searchRevision.current;
               const key = `${parsed.text}\u0000${parsed.tag ?? ''}`;
               setLoadingMore(true);
-              void knowledge.search(parsed.text, activeSearchResult.nextOffset!, searchTraceId.current, { tag: parsed.tag, mode: searchModeRef.current }).then(page => {
+              void knowledge.search(parsed.text, activeSearchResult.nextOffset!, searchTraceId.current, { tag: parsed.tag, mode: searchModeRef.current, requestGroup: 'sidebar' }).then(page => {
                 if (revision === searchRevision.current) setSearchResponse(previous => previous && previous.key === key ? { key, page: { ...page, items: [...previous.page.items, ...page.items] } } : { key, page });
-              }).catch(e => {if (revision === searchRevision.current) setSearchError({ key, message: String(e) });}).finally(() => {if (revision === searchRevision.current) setLoadingMore(false);});
+              }).catch(e => {if (revision === searchRevision.current && !isCancelledSearch(e)) setSearchError({ key, message: String((e as Error)?.message ?? e) });}).finally(() => {if (revision === searchRevision.current) setLoadingMore(false);});
             }}>Load more results</button>}
           </>
         )}

@@ -998,6 +998,12 @@ export interface NotebookSourceChooserActions {
   toggleNoteSource: (notePathOrId: string, checked: boolean) => void;
   removeSource: (sourceId: string) => void;
   previewSource: (sourceId: string) => Promise<NotebookWebSourcePreview | null>;
+  /** Resolve stable source ids for the visible note rows via `sourceIdsForPaths`. */
+  requestSourceIdsForPaths?: (paths: string[]) => void;
+  /** Resolve every note source id below a folder via recursive `folderSourceIds`. */
+  resolveFolderSourceIds?: (folder: string) => Promise<StudyFolderSourceIdsResponse | null>;
+  /** Add/remove all notes in a folder atomically, enforcing the 500-source limit. */
+  toggleFolderSource?: (folder: string, checked: boolean) => void;
 }
 
 export const EMPTY_SOURCE_CHOOSER_STATE: NotebookSourceChooserState = {
