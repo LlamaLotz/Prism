@@ -947,6 +947,9 @@ pub(crate) struct CheckpointsOutsideLock<'a> {
     lock_calls: usize,
     saving_until: Instant,
     pub(crate) saving_interval: Duration,
+    /// The log, kept open: it is read between all slices, and on Windows a
+    /// virus scanner may look through a file each time it is opened.
+    log: Option<std::fs::File>,
     /// The log's salts and number of frames at the last checkpoint.
     at_last: Option<([u8; 8], i64)>,
     /// Readers did not let go in time for the last truncation.
@@ -969,6 +972,7 @@ impl<'a> CheckpointsOutsideLock<'a> {
             lock_calls: crate::knowledge::operations::lock_calls(),
             saving_until: Instant::now(),
             saving_interval: CHECKPOINT_INTERVAL_SAVING,
+            log: None,
             at_last: None,
             truncate_failed: false,
             closing: false,
@@ -1066,12 +1070,16 @@ impl<'a> CheckpointsOutsideLock<'a> {
     /// The salts of the log's current round, which change when it starts over,
     /// and whether this round has written past the size limit. The file length
     /// says neither: a log that started over keeps its old length.
-    fn log_round(&self) -> Option<([u8; 8], bool)> {
+    fn log_round(&mut self) -> Option<([u8; 8], bool)> {
         use std::io::{Read, Seek, SeekFrom};
-        let mut file = std::fs::File::open(self.wal.as_ref()?).ok()?;
+        if self.log.is_none() {
+            self.log = std::fs::File::open(self.wal.as_ref()?).ok();
+        }
+        let mut file = self.log.as_ref()?;
         // Header: the page size at 8, the salts at 16. Each frame is a header of
         // 24 bytes, with the salts of its round at 8, and one page.
         let mut header = [0; 32];
+        file.seek(SeekFrom::Start(0)).ok()?;
         file.read_exact(&mut header).ok()?;
         let salts: [u8; 8] = header[16..24].try_into().ok()?;
         let frame = 24 + u64::from(u32::from_be_bytes(header[8..12].try_into().ok()?));
