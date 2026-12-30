@@ -24,6 +24,7 @@ mod fonts;
 mod graph_api;
 mod knowledge;
 mod local_llm;
+mod offload;
 mod mcp_search;
 mod relocation;
 mod resolver;
@@ -518,11 +519,12 @@ async fn scan_unlinked_mentions(
 }
 
 #[tauri::command]
-fn init_linker(
-    state: tauri::State<'_, AppState>,
-    app_handle: tauri::AppHandle,
-    patterns: Vec<String>,
-) -> Result<(), String> {
+async fn init_linker(app_handle: tauri::AppHandle, patterns: Vec<String>) -> Result<(), String> {
+    offload::write(move || init_linker_blocking(app_handle, patterns)).await
+}
+
+fn init_linker_blocking(app_handle: tauri::AppHandle, patterns: Vec<String>) -> Result<(), String> {
+    let state = app_handle.state::<AppState>();
     // Ensure the canonical app-data database exists, then point the engine at it
     let conn = db::init_db(&app_handle)?;
     drop(conn);
@@ -977,12 +979,23 @@ async fn get_incoming_backlinks(
     .map_err(|e| e.to_string())?
 }
 
+/// Starting and stopping replace the same watcher in several steps.
+static WATCHER_SWITCH: Mutex<()> = Mutex::new(());
+
 #[tauri::command]
-fn start_watching_vault(
-    state: tauri::State<'_, AppState>,
+async fn start_watching_vault(
     app_handle: tauri::AppHandle,
     vault_path: String,
 ) -> Result<(), String> {
+    offload::write(move || start_watching_vault_blocking(app_handle, vault_path)).await
+}
+
+fn start_watching_vault_blocking(
+    app_handle: tauri::AppHandle,
+    vault_path: String,
+) -> Result<(), String> {
+    let _switch = WATCHER_SWITCH.lock().unwrap_or_else(|p| p.into_inner());
+    let state = app_handle.state::<AppState>();
     let resolved = path_util::resolve_vault_root(Path::new(&vault_path))?;
     let vault_path = resolved.to_string_lossy().to_string();
     {
@@ -1000,14 +1013,20 @@ fn start_watching_vault(
     }
 
     let (stop_tx, stop_rx) = oneshot::channel();
-    watcher::start_vault_watcher(vault_path.clone(), app_handle, stop_rx)?;
+    watcher::start_vault_watcher(vault_path.clone(), app_handle.clone(), stop_rx)?;
     *state.watcher_path.lock().unwrap() = Some(vault_path);
     *state.watcher_stop.lock().unwrap() = Some(stop_tx);
     Ok(())
 }
 
 #[tauri::command]
-fn stop_watching_vault(state: tauri::State<'_, AppState>) -> Result<(), String> {
+async fn stop_watching_vault(app_handle: tauri::AppHandle) -> Result<(), String> {
+    offload::write(move || stop_watching_vault_blocking(app_handle)).await
+}
+
+fn stop_watching_vault_blocking(app_handle: tauri::AppHandle) -> Result<(), String> {
+    let _switch = WATCHER_SWITCH.lock().unwrap_or_else(|p| p.into_inner());
+    let state = app_handle.state::<AppState>();
     if let Some(stop_tx) = state.watcher_stop.lock().unwrap().take() {
         let _ = stop_tx.send(());
     }
@@ -1016,20 +1035,36 @@ fn stop_watching_vault(state: tauri::State<'_, AppState>) -> Result<(), String> 
 }
 
 #[tauri::command]
-fn linker_scan(
-    state: tauri::State<'_, AppState>,
+async fn linker_scan(
+    app_handle: tauri::AppHandle,
     file_path: String,
 ) -> Result<Vec<String>, String> {
+    offload::read(move || linker_scan_blocking(app_handle, file_path)).await
+}
+
+fn linker_scan_blocking(
+    app_handle: tauri::AppHandle,
+    file_path: String,
+) -> Result<Vec<String>, String> {
+    let state = app_handle.state::<AppState>();
     let linker = state.linker.lock().unwrap();
     let engine = linker.as_ref().ok_or("Linker engine not initialized")?;
     engine.scan_file(&file_path).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn linker_diff(
-    state: tauri::State<'_, AppState>,
+async fn linker_diff(
+    app_handle: tauri::AppHandle,
     file_path: String,
 ) -> Result<Option<Delta>, String> {
+    offload::read(move || linker_diff_blocking(app_handle, file_path)).await
+}
+
+fn linker_diff_blocking(
+    app_handle: tauri::AppHandle,
+    file_path: String,
+) -> Result<Option<Delta>, String> {
+    let state = app_handle.state::<AppState>();
     let linker = state.linker.lock().unwrap();
     let engine = linker.as_ref().ok_or("Linker engine not initialized")?;
     let diff = engine.diff_file(&file_path).map_err(|e| e.to_string())?;
@@ -1037,7 +1072,18 @@ fn linker_diff(
 }
 
 #[tauri::command]
-fn linker_apply(state: tauri::State<'_, AppState>, file_path: String) -> Result<bool, String> {
+async fn linker_apply(
+    app_handle: tauri::AppHandle,
+    file_path: String,
+) -> Result<bool, String> {
+    offload::write(move || linker_apply_blocking(app_handle, file_path)).await
+}
+
+fn linker_apply_blocking(
+    app_handle: tauri::AppHandle,
+    file_path: String,
+) -> Result<bool, String> {
+    let state = app_handle.state::<AppState>();
     let _mutation = knowledge::operations::lock()?;
     let mut linker = state.linker.lock().unwrap();
     let engine = linker.as_mut().ok_or("Linker engine not initialized")?;
@@ -1045,11 +1091,20 @@ fn linker_apply(state: tauri::State<'_, AppState>, file_path: String) -> Result<
 }
 
 #[tauri::command]
-fn apply_approved_links(
-    state: tauri::State<'_, AppState>,
+async fn apply_approved_links(
+    app_handle: tauri::AppHandle,
     file_path: String,
     approved_links: Vec<LinkMention>,
 ) -> Result<(), String> {
+    offload::write(move || apply_approved_links_blocking(app_handle, file_path, approved_links)).await
+}
+
+fn apply_approved_links_blocking(
+    app_handle: tauri::AppHandle,
+    file_path: String,
+    approved_links: Vec<LinkMention>,
+) -> Result<(), String> {
+    let state = app_handle.state::<AppState>();
     let _mutation = knowledge::operations::lock()?;
     let mut linker = state.linker.lock().unwrap();
     let engine = linker.as_mut().ok_or("Linker engine not initialized")?;
@@ -1323,13 +1378,30 @@ async fn get_graph(app_handle: tauri::AppHandle) -> Result<db::GraphPayload, Str
 }
 
 #[tauri::command]
-fn get_graph_version(app_handle: tauri::AppHandle) -> Result<u64, String> {
+async fn get_graph_version(
+    app_handle: tauri::AppHandle,
+) -> Result<u64, String> {
+    crate::offload::read(move || get_graph_version_blocking(app_handle)).await
+}
+
+fn get_graph_version_blocking(
+    app_handle: tauri::AppHandle,
+) -> Result<u64, String> {
     let conn = db::init_db(&app_handle).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
     Ok(db::current_graph_version(Some(&conn)))
 }
 
 #[tauri::command]
-fn resolve_note_refs(
+async fn resolve_note_refs(
+    app_handle: tauri::AppHandle,
+    vault_path: String,
+    from_path: Option<String>,
+    targets: Vec<String>,
+) -> Result<Vec<resolver::ResolvedNoteRef>, String> {
+    crate::offload::read(move || resolve_note_refs_blocking(app_handle, vault_path, from_path, targets)).await
+}
+
+fn resolve_note_refs_blocking(
     app_handle: tauri::AppHandle,
     vault_path: String,
     from_path: Option<String>,
@@ -1578,7 +1650,16 @@ pub(crate) fn validate_vault_relative_path(
 }
 
 #[tauri::command]
-fn create_file(
+async fn create_file(
+    app_handle: tauri::AppHandle,
+    vault_path: String,
+    relative_path: String,
+    content: Option<String>,
+) -> Result<String, String> {
+    crate::offload::write(move || create_file_blocking(app_handle, vault_path, relative_path, content)).await
+}
+
+fn create_file_blocking(
     app_handle: tauri::AppHandle,
     vault_path: String,
     relative_path: String,
@@ -1734,7 +1815,15 @@ fn create_file(
 }
 
 #[tauri::command]
-fn create_folder(
+async fn create_folder(
+    app_handle: tauri::AppHandle,
+    vault_path: String,
+    relative_path: String,
+) -> Result<String, String> {
+    crate::offload::write(move || create_folder_blocking(app_handle, vault_path, relative_path)).await
+}
+
+fn create_folder_blocking(
     app_handle: tauri::AppHandle,
     vault_path: String,
     relative_path: String,
@@ -1785,7 +1874,16 @@ fn create_folder(
 }
 
 #[tauri::command]
-fn delete_folder(
+async fn delete_folder(
+    app_handle: tauri::AppHandle,
+    vault_path: String,
+    relative_path: String,
+    only_if_empty: Option<bool>,
+) -> Result<(), String> {
+    crate::offload::write(move || delete_folder_blocking(app_handle, vault_path, relative_path, only_if_empty)).await
+}
+
+fn delete_folder_blocking(
     app_handle: tauri::AppHandle,
     vault_path: String,
     relative_path: String,
@@ -1909,7 +2007,16 @@ fn delete_folder(
 }
 
 #[tauri::command]
-fn rename_folder(
+async fn rename_folder(
+    app_handle: tauri::AppHandle,
+    vault_path: String,
+    old_relative_path: String,
+    new_relative_path: String,
+) -> Result<(), String> {
+    crate::offload::write(move || rename_folder_blocking(app_handle, vault_path, old_relative_path, new_relative_path)).await
+}
+
+fn rename_folder_blocking(
     app_handle: tauri::AppHandle,
     vault_path: String,
     old_relative_path: String,
@@ -2065,7 +2172,17 @@ fn rename_folder(
 }
 
 #[tauri::command]
-fn delete_file(app_handle: tauri::AppHandle, file_path: String) -> Result<(), String> {
+async fn delete_file(
+    app_handle: tauri::AppHandle,
+    file_path: String,
+) -> Result<(), String> {
+    crate::offload::write(move || delete_file_blocking(app_handle, file_path)).await
+}
+
+fn delete_file_blocking(
+    app_handle: tauri::AppHandle,
+    file_path: String,
+) -> Result<(), String> {
     let _mutation = knowledge::operations::lock()?;
     let scope = knowledge::current(&app_handle)?;
     let router = relocation::router_from_app(&app_handle);
@@ -2150,7 +2267,15 @@ pub(crate) fn move_note_embedding_rows(
 }
 
 #[tauri::command]
-fn rename_file(
+async fn rename_file(
+    app_handle: tauri::AppHandle,
+    old_path: String,
+    new_path: String,
+) -> Result<(), String> {
+    crate::offload::write(move || rename_file_blocking(app_handle, old_path, new_path)).await
+}
+
+fn rename_file_blocking(
     app_handle: tauri::AppHandle,
     old_path: String,
     new_path: String,
@@ -2677,10 +2802,12 @@ async fn run_builtin_extractor_async(
     value: String,
     yt_method: String,
 ) -> Result<String, String> {
-    let vault_path = path_util::resolve_vault_root(Path::new(&vault_path))?
-        .to_string_lossy()
-        .to_string();
-    knowledge::validate_path(&app, Path::new(&vault_path))?;
+    let validating = app.clone();
+    offload::read(move || {
+        let vault_path = path_util::resolve_vault_root(Path::new(&vault_path))?;
+        knowledge::validate_path(&validating, &vault_path)
+    })
+    .await?;
     let plan = knowledge::documents::prepare_document_import(
         app,
         window,
@@ -2781,7 +2908,7 @@ pub(crate) fn run_python_extractor(
     // after an old environment was removed), so normal ingestion is unchanged.
     let needs_installer = prism_env_python(app).is_none() && find_supported_python().is_none();
     if needs_installer {
-        let installer_output = run_extractor_installer(app.clone())?;
+        let installer_output = run_extractor_installer_blocking(app.clone())?;
         for line in installer_output.lines() {
             let _ = app.emit("ingestion-progress", format!("[Prism Installer] {line}"));
         }
@@ -3100,7 +3227,7 @@ fn resolve_local_vision_tier_from_status(
 }
 
 fn resolve_local_vision_tier(app: &tauri::AppHandle, requested: Option<&str>) -> Option<String> {
-    let status = crate::local_llm::local_llm_status(app.clone()).ok()?;
+    let status = crate::local_llm::local_llm_status_blocking(app.clone()).ok()?;
     resolve_local_vision_tier_from_status(app, &status, requested)
 }
 
@@ -3169,7 +3296,7 @@ pub(crate) fn resolve_vision_config(
             }
         }
     }
-    if let Ok(status) = crate::local_llm::local_llm_status(app.clone()) {
+    if let Ok(status) = crate::local_llm::local_llm_status_blocking(app.clone()) {
         if status.mmproj_installed {
             if let Some(resolved) = resolve_local_vision_tier_from_status(app, &status, None) {
                 return Some(resolved);
@@ -3461,7 +3588,15 @@ fn extractor_env_status_inner(app: &tauri::AppHandle) -> ExtractorEnvStatus {
 static EXTRACTOR_SETUP_LOCK: Mutex<()> = Mutex::new(());
 
 #[tauri::command]
-fn extractor_env_status(app: tauri::AppHandle) -> ExtractorEnvStatus {
+async fn extractor_env_status(
+    app: tauri::AppHandle,
+) -> Result<ExtractorEnvStatus, String> {
+    crate::offload::read(move || Ok(extractor_env_status_blocking(app))).await
+}
+
+fn extractor_env_status_blocking(
+    app: tauri::AppHandle,
+) -> ExtractorEnvStatus {
     extractor_env_status_inner(&app)
 }
 
@@ -3561,7 +3696,18 @@ async fn prepare_extractor_environment(
 }
 
 #[tauri::command]
-fn run_extractor_installer(app: tauri::AppHandle) -> Result<String, String> {
+async fn run_extractor_installer(
+    app: tauri::AppHandle,
+) -> Result<String, String> {
+    crate::offload::read(move || run_extractor_installer_blocking(app)).await
+}
+
+fn run_extractor_installer_blocking(
+    app: tauri::AppHandle,
+) -> Result<String, String> {
+    let _guard = EXTRACTOR_SETUP_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     #[cfg(target_os = "windows")]
     let script_name = "Extractor Final/windows_Installer.bat";
     #[cfg(target_os = "macos")]
@@ -3615,7 +3761,15 @@ fn run_extractor_installer(app: tauri::AppHandle) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn append_ingestion_log(
+async fn append_ingestion_log(
+    app: tauri::AppHandle,
+    level: String,
+    message: String,
+) -> Result<(), String> {
+    crate::offload::write(move || append_ingestion_log_blocking(app, level, message)).await
+}
+
+fn append_ingestion_log_blocking(
     app: tauri::AppHandle,
     level: String,
     message: String,
@@ -3681,7 +3835,19 @@ pub(crate) fn civil_from_epoch(epoch_secs: i64) -> (i64, i64, i64, i64, i64, i64
 ///
 /// Each line carries a full timestamp: `[YYYY-MM-DD HH:MM:SS] [LEVEL] message`.
 #[tauri::command]
-fn append_app_log(app: tauri::AppHandle, level: String, message: String) -> Result<(), String> {
+async fn append_app_log(
+    app: tauri::AppHandle,
+    level: String,
+    message: String,
+) -> Result<(), String> {
+    crate::offload::write(move || append_app_log_blocking(app, level, message)).await
+}
+
+fn append_app_log_blocking(
+    app: tauri::AppHandle,
+    level: String,
+    message: String,
+) -> Result<(), String> {
     use std::io::Write;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -3722,7 +3888,15 @@ fn append_app_log(app: tauri::AppHandle, level: String, message: String) -> Resu
 }
 
 #[tauri::command]
-fn format_note_content(content: String) -> Result<String, String> {
+async fn format_note_content(
+    content: String,
+) -> Result<String, String> {
+    crate::offload::read(move || format_note_content_blocking(content)).await
+}
+
+fn format_note_content_blocking(
+    content: String,
+) -> Result<String, String> {
     Ok(knowledge::models::format(&content))
 }
 
@@ -3792,7 +3966,15 @@ async fn get_all_reconstructed_versions(
 /// worker is present in this install. Python default; Rust is opt-in and
 /// reports unavailable when the runtime was not bundled.
 #[tauri::command]
-fn get_ingestion_engine_status(app: tauri::AppHandle) -> serde_json::Value {
+async fn get_ingestion_engine_status(
+    app: tauri::AppHandle,
+) -> Result<serde_json::Value, String> {
+    crate::offload::read(move || Ok(get_ingestion_engine_status_blocking(app))).await
+}
+
+fn get_ingestion_engine_status_blocking(
+    app: tauri::AppHandle,
+) -> serde_json::Value {
     let engine = config::load_runtime_config(&app)
         .unwrap_or_default()
         .ingestion_engine;
@@ -3840,7 +4022,20 @@ fn normalize_vault_path_setting(path: &str) -> String {
 }
 
 #[tauri::command]
-fn get_runtime_config(app: tauri::AppHandle) -> Option<config::RuntimeConfig> {
+async fn get_runtime_config(
+    app: tauri::AppHandle,
+) -> Result<Option<config::RuntimeConfig>, String> {
+    crate::offload::write(move || Ok(get_runtime_config_blocking(app))).await
+}
+
+/// Reading the settings can rewrite them (key and path migration), which must
+/// not overwrite a save running at the same time.
+static SETTINGS_FILE: Mutex<()> = Mutex::new(());
+
+fn get_runtime_config_blocking(
+    app: tauri::AppHandle,
+) -> Option<config::RuntimeConfig> {
+    let _settings = SETTINGS_FILE.lock().unwrap_or_else(|p| p.into_inner());
     let mut cfg = config::load_runtime_config(&app)?;
     let resolved_vault = normalize_vault_path_setting(&cfg.vault_path);
     let vault_changed = resolved_vault != cfg.vault_path;
@@ -3873,6 +4068,7 @@ async fn save_runtime_config(
     mut config: config::RuntimeConfig,
 ) -> Result<config::SettingsSaveResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _settings = SETTINGS_FILE.lock().unwrap_or_else(|p| p.into_inner());
         config.vault_path = normalize_vault_path_setting(&config.vault_path);
         let settings = config::save_runtime_config(&app, &config)?;
         let state = app.state::<AppState>();
@@ -3892,7 +4088,14 @@ async fn save_runtime_config(
 /// Purges version-history rows older than `retention_days` (0 = keep all).
 /// Invoked on startup and whenever the retention setting changes.
 #[tauri::command]
-fn purge_expired_history(
+async fn purge_expired_history(
+    app_handle: tauri::AppHandle,
+    retention_days: u64,
+) -> Result<usize, String> {
+    crate::offload::write(move || purge_expired_history_blocking(app_handle, retention_days)).await
+}
+
+fn purge_expired_history_blocking(
     app_handle: tauri::AppHandle,
     retention_days: u64,
 ) -> Result<usize, String> {
@@ -4323,6 +4526,7 @@ pub fn run() {
         .expect("error while building tauri application")
         .run(|_, event| {
             if matches!(event, tauri::RunEvent::Exit) {
+                offload::drain(std::time::Duration::from_secs(30));
                 mcp_search::shutdown();
                 local_llm::shutdown();
             }

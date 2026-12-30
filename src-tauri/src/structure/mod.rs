@@ -1040,7 +1040,13 @@ fn deterministic_sections(
 }
 
 #[tauri::command]
-pub fn get_structure_model_status(
+pub async fn get_structure_model_status(
+    app: tauri::AppHandle,
+) -> Result<model::StructureModelStatus, String> {
+    crate::offload::read(move || get_structure_model_status_blocking(app)).await
+}
+
+fn get_structure_model_status_blocking(
     app: tauri::AppHandle,
 ) -> Result<model::StructureModelStatus, String> {
     model::status(&app)
@@ -1055,7 +1061,13 @@ pub async fn preview_note_format(
 }
 
 #[tauri::command]
-pub fn inspect_note_structure(
+pub async fn inspect_note_structure(
+    request: StructureInspectRequest,
+) -> Result<StructureInspection, String> {
+    crate::offload::read(move || inspect_note_structure_blocking(request)).await
+}
+
+fn inspect_note_structure_blocking(
     request: StructureInspectRequest,
 ) -> Result<StructureInspection, String> {
     inspect(&request.content, &request.title, request.max_blocks)

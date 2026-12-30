@@ -178,15 +178,16 @@ pub(crate) fn activate_if(
         return Err("SUPERSEDED: A newer vault was opened".into());
     }
     let state = app.state::<KnowledgeRuntime>();
-    let mut active = state.active.lock().map_err(|_| "Runtime unavailable")?;
-    if let Some(s) = active.as_ref().filter(|s| s.root == root) {
-        jobs::record_vault_generation(s);
-        return Ok(s.clone());
+    // `active` is only held to read or replace the value: commands read it from
+    // the window thread. Activations are serialized by the mutation lock.
+    let active = state.active.lock().map_err(|_| "Runtime unavailable")?.clone();
+    if let Some(s) = active.filter(|s| s.root == root) {
+        jobs::record_vault_generation(&s);
+        return Ok(s);
     }
     let conn = crate::db::init_db(app)?;
     let (scope, legacy_tags) = prepare_activation(&conn, root, alias)?;
-    *active = Some(scope.clone());
-    drop(active);
+    *state.active.lock().map_err(|_| "Runtime unavailable")? = Some(scope.clone());
     crate::relocation::recover_pending(app, &conn, &scope)?;
     jobs::vault_generation_changed(&scope);
     *state.embeddings.lock().unwrap() = None;
@@ -1777,7 +1778,15 @@ pub fn emit(
     .map_err(|e| e.to_string())
 }
 #[tauri::command]
-pub fn knowledge_snapshot(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
+pub async fn knowledge_snapshot(
+    app: tauri::AppHandle,
+) -> Result<serde_json::Value, String> {
+    crate::offload::read(move || knowledge_snapshot_blocking(app)).await
+}
+
+fn knowledge_snapshot_blocking(
+    app: tauri::AppHandle,
+) -> Result<serde_json::Value, String> {
     let s = current(&app)?;
     let c = crate::db::init_db(&app)?;
     let revision: i64 = c
@@ -2147,7 +2156,16 @@ pub struct KnowledgeBlock {
     pub updated_at: i64,
 }
 #[tauri::command]
-pub fn get_knowledge_blocks(
+pub async fn get_knowledge_blocks(
+    app: tauri::AppHandle,
+    note_id: String,
+    offset: usize,
+    limit: usize,
+) -> Result<Vec<KnowledgeBlock>, String> {
+    crate::offload::read(move || get_knowledge_blocks_blocking(app, note_id, offset, limit)).await
+}
+
+fn get_knowledge_blocks_blocking(
     app: tauri::AppHandle,
     note_id: String,
     offset: usize,

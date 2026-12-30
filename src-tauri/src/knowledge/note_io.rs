@@ -17,7 +17,21 @@ pub fn revision(path: &Path) -> Result<String, String> {
 }
 fn check(scope:&Scope,path:&Path,expected:&str)->Result<(),String>{operations::validate(&scope.root,path)?;if revision(path)?!=expected{return Err("CONFLICT: Note changed externally. Reload before saving.".into());}Ok(())}
 #[tauri::command]
-pub fn read_note_chunk(app:tauri::AppHandle,path:String,offset:u64,expected_revision:Option<String>)->Result<NoteChunk,String>{
+pub async fn read_note_chunk(
+    app:tauri::AppHandle,
+    path:String,
+    offset:u64,
+    expected_revision:Option<String>,
+) -> Result<NoteChunk,String> {
+    crate::offload::read(move || read_note_chunk_blocking(app, path, offset, expected_revision)).await
+}
+
+fn read_note_chunk_blocking(
+    app:tauri::AppHandle,
+    path:String,
+    offset:u64,
+    expected_revision:Option<String>,
+) -> Result<NoteChunk,String> {
     let scope=super::current(&app)?;
     let router=crate::relocation::router_from_app(&app);
     let logical=crate::relocation::logical_path_for_input(&router,&scope.root,Path::new(&path));
@@ -40,7 +54,19 @@ struct UploadRevisionGuard{id:String}
 impl Drop for UploadRevisionGuard{fn drop(&mut self){if let Some(all)=UPLOADS.get(){if let Ok(mut uploads)=all.lock(){uploads.remove(&self.id);}}}}
 fn uploads()->&'static Mutex<HashMap<String,Upload>>{UPLOADS.get_or_init(Default::default)}
 #[tauri::command]
-pub fn begin_note_save(app:tauri::AppHandle,path:String,expected_revision:String)->Result<String,String>{
+pub async fn begin_note_save(
+    app:tauri::AppHandle,
+    path:String,
+    expected_revision:String,
+) -> Result<String,String> {
+    crate::offload::write(move || begin_note_save_blocking(app, path, expected_revision)).await
+}
+
+fn begin_note_save_blocking(
+    app:tauri::AppHandle,
+    path:String,
+    expected_revision:String,
+) -> Result<String,String> {
     let scope=super::current(&app)?;
     let router=crate::relocation::router_from_app(&app);
     let logical=crate::relocation::logical_path_for_input(&router,&scope.root,Path::new(&path));
@@ -52,7 +78,21 @@ pub fn begin_note_save(app:tauri::AppHandle,path:String,expected_revision:String
     all.insert(id.clone(),Upload{scope,path:logical_path,revision:expected_revision,staging,bytes:0,created:Instant::now()});Ok(id)
 }
 #[tauri::command]
-pub fn append_note_save(app:tauri::AppHandle,id:String,offset:u64,text:String)->Result<(),String>{
+pub async fn append_note_save(
+    app:tauri::AppHandle,
+    id:String,
+    offset:u64,
+    text:String,
+) -> Result<(),String> {
+    crate::offload::write(move || append_note_save_blocking(app, id, offset, text)).await
+}
+
+fn append_note_save_blocking(
+    app:tauri::AppHandle,
+    id:String,
+    offset:u64,
+    text:String,
+) -> Result<(),String> {
     let scope=super::current(&app)?;let mut all=uploads().lock().map_err(|_|"Save queue unavailable")?;let upload=all.get_mut(&id).ok_or("Save expired")?;
     if upload.scope.generation!=scope.generation||offset!=upload.bytes{return Err("CONFLICT: Save no longer current".into());}if text.len()>CHUNK||upload.bytes+text.len() as u64>MAX_NOTE_BYTES{return Err("NOTE_TOO_LARGE: Save exceeds its size limit".into());}
     operations::validate(&scope.root,&upload.staging)?;let mut f=OpenOptions::new().append(true).open(&upload.staging).map_err(|e|e.to_string())?;f.write_all(text.as_bytes()).map_err(|e|e.to_string())?;upload.bytes+=text.len() as u64;Ok(())
@@ -77,7 +117,17 @@ pub async fn finish_note_save(app:tauri::AppHandle,id:String)->Result<String,Str
     }).await.map_err(|e|e.to_string())?
 }
 #[tauri::command]
-pub fn cancel_note_save(app:tauri::AppHandle,id:String)->Result<(),String>{let scope=super::current(&app)?;let mut all=uploads().lock().map_err(|_|"Save queue unavailable")?;if all.get(&id).is_some_and(|u|u.scope.generation==scope.generation){if let Some(u)=all.remove(&id){operations::validate(&scope.root,&u.staging)?;std::fs::remove_file(u.staging).map_err(|e|e.to_string())?;}}Ok(())}
+pub async fn cancel_note_save(
+    app:tauri::AppHandle,
+    id:String,
+) -> Result<(),String> {
+    crate::offload::write(move || cancel_note_save_blocking(app, id)).await
+}
+
+fn cancel_note_save_blocking(
+    app:tauri::AppHandle,
+    id:String,
+) -> Result<(),String> {let scope=super::current(&app)?;let mut all=uploads().lock().map_err(|_|"Save queue unavailable")?;if all.get(&id).is_some_and(|u|u.scope.generation==scope.generation){if let Some(u)=all.remove(&id){operations::validate(&scope.root,&u.staging)?;std::fs::remove_file(u.staging).map_err(|e|e.to_string())?;}}Ok(())}
 #[cfg(test)]
 mod tests{
  use super::*;

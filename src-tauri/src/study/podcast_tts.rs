@@ -533,7 +533,15 @@ fn status_inner(app: &tauri::AppHandle) -> Result<PodcastTtsStatus, String> {
 }
 
 #[tauri::command]
-pub fn get_podcast_tts_status(app: tauri::AppHandle) -> Result<PodcastTtsStatus, String> {
+pub async fn get_podcast_tts_status(
+    app: tauri::AppHandle,
+) -> Result<PodcastTtsStatus, String> {
+    crate::offload::read(move || get_podcast_tts_status_blocking(app)).await
+}
+
+fn get_podcast_tts_status_blocking(
+    app: tauri::AppHandle,
+) -> Result<PodcastTtsStatus, String> {
     status_inner(&app)
 }
 

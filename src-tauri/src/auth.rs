@@ -1079,7 +1079,14 @@ pub async fn auth_start_oauth(
 }
 
 #[tauri::command]
-pub fn auth_disconnect(
+pub async fn auth_disconnect(
+    app: tauri::AppHandle,
+    request: AuthDisconnectRequest,
+) -> Result<AuthDisconnectResponse, String> {
+    crate::offload::write(move || auth_disconnect_blocking(app, request)).await
+}
+
+fn auth_disconnect_blocking(
     app: tauri::AppHandle,
     request: AuthDisconnectRequest,
 ) -> Result<AuthDisconnectResponse, String> {

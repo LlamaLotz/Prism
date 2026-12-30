@@ -662,7 +662,15 @@ fn sha256_file(path: &Path) -> Result<String, String> {
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub fn local_llm_status(app: tauri::AppHandle) -> Result<LocalLlmStatus, String> {
+pub async fn local_llm_status(
+    app: tauri::AppHandle,
+) -> Result<LocalLlmStatus, String> {
+    crate::offload::read(move || local_llm_status_blocking(app)).await
+}
+
+pub(crate) fn local_llm_status_blocking(
+    app: tauri::AppHandle,
+) -> Result<LocalLlmStatus, String> {
     let cache = app
         .path()
         .app_cache_dir()
@@ -1425,7 +1433,14 @@ fn run_download(
 }
 
 #[tauri::command]
-pub fn local_llm_download(
+pub async fn local_llm_download(
+    app: tauri::AppHandle,
+    request: LocalLlmDownloadRequest,
+) -> Result<LocalLlmDownloadResponse, String> {
+    crate::offload::write(move || local_llm_download_blocking(app, request)).await
+}
+
+fn local_llm_download_blocking(
     app: tauri::AppHandle,
     request: LocalLlmDownloadRequest,
 ) -> Result<LocalLlmDownloadResponse, String> {
@@ -1520,7 +1535,13 @@ pub fn local_llm_download(
 }
 
 #[tauri::command]
-pub fn local_llm_cancel_download(
+pub async fn local_llm_cancel_download(
+    app: tauri::AppHandle,
+) -> Result<LocalLlmCancelDownloadResponse, String> {
+    crate::offload::write(move || local_llm_cancel_download_blocking(app)).await
+}
+
+fn local_llm_cancel_download_blocking(
     app: tauri::AppHandle,
 ) -> Result<LocalLlmCancelDownloadResponse, String> {
     let active = {
@@ -1582,7 +1603,14 @@ fn delete_tier_files(dir: &Path, tier: &TierSpec) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn local_llm_delete(
+pub async fn local_llm_delete(
+    app: tauri::AppHandle,
+    request: Option<LocalLlmDeleteRequest>,
+) -> Result<LocalLlmDeleteResponse, String> {
+    crate::offload::write(move || local_llm_delete_blocking(app, request)).await
+}
+
+fn local_llm_delete_blocking(
     app: tauri::AppHandle,
     request: Option<LocalLlmDeleteRequest>,
 ) -> Result<LocalLlmDeleteResponse, String> {
@@ -1902,20 +1930,24 @@ async fn start_tier_server(
     })
 }
 
-#[tauri::command]
-pub async fn local_llm_start(
+enum Start {
+    Running(LocalLlmStartResponse),
+    Launch(&'static TierSpec, PathBuf),
+}
+
+fn prepare_start(
     app: tauri::AppHandle,
     request: Option<LocalLlmStartRequest>,
-) -> Result<LocalLlmStartResponse, String> {
+) -> Result<Start, String> {
     {
         let mut guard = state()
             .lock()
             .map_err(|_| "START_FAILED: local model state unavailable")?;
         if let Some((endpoint, model_id)) = healthy_running(&mut guard) {
-            return Ok(LocalLlmStartResponse {
+            return Ok(Start::Running(LocalLlmStartResponse {
                 endpoint_url: endpoint,
                 model_id,
-            });
+            }));
         }
     }
     let explicit = request.as_ref().and_then(|request| request.tier_id.as_deref());
@@ -1947,7 +1979,20 @@ pub async fn local_llm_start(
             tier.label
         ));
     }
-    start_tier_server(&app, tier, &dir).await
+    Ok(Start::Launch(tier, dir))
+}
+
+#[tauri::command]
+pub async fn local_llm_start(
+    app: tauri::AppHandle,
+    request: Option<LocalLlmStartRequest>,
+) -> Result<LocalLlmStartResponse, String> {
+    // The health check and the file verification must not hold an async worker.
+    let prepared = app.clone();
+    match crate::offload::read(move || prepare_start(prepared, request)).await? {
+        Start::Running(response) => Ok(response),
+        Start::Launch(tier, dir) => start_tier_server(&app, tier, &dir).await,
+    }
 }
 
 /// Resolves, verifies, and (re)starts the managed `llama-server` for a Qwen
@@ -2048,7 +2093,15 @@ fn stop_server_internal() -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn local_llm_stop(_app: tauri::AppHandle) -> Result<LocalLlmStopResponse, String> {
+pub async fn local_llm_stop(
+    _app: tauri::AppHandle,
+) -> Result<LocalLlmStopResponse, String> {
+    crate::offload::write(move || local_llm_stop_blocking(_app)).await
+}
+
+fn local_llm_stop_blocking(
+    _app: tauri::AppHandle,
+) -> Result<LocalLlmStopResponse, String> {
     stop_server_internal().map_err(|e| format!("STOP_FAILED: {e}"))?;
     Ok(LocalLlmStopResponse { ok: true })
 }

@@ -744,7 +744,15 @@ fn running_status() -> bool {
 }
 
 #[tauri::command]
-pub fn web_search_mcp_status(app: tauri::AppHandle) -> Result<WebSearchMcpStatus, String> {
+pub async fn web_search_mcp_status(
+    app: tauri::AppHandle,
+) -> Result<WebSearchMcpStatus, String> {
+    crate::offload::read(move || web_search_mcp_status_blocking(app)).await
+}
+
+fn web_search_mcp_status_blocking(
+    app: tauri::AppHandle,
+) -> Result<WebSearchMcpStatus, String> {
     let enabled = enabled(&app);
     let node_available = node_available();
     let dir = install_dir(&app).map_err(|e| format!("STATUS_ERROR: {e}"))?;

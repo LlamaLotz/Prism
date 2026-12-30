@@ -328,7 +328,16 @@ fn place_written_note(
 }
 
 #[tauri::command]
-pub fn research_create_notes(
+pub async fn research_create_notes(
+    app: tauri::AppHandle,
+    vault_path: String,
+    keys: Vec<String>,
+    folder: String,
+) -> Result<ResearchNotes, String> {
+    crate::offload::write(move || research_create_notes_blocking(app, vault_path, keys, folder)).await
+}
+
+fn research_create_notes_blocking(
     app: tauri::AppHandle,
     vault_path: String,
     keys: Vec<String>,

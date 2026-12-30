@@ -3122,7 +3122,15 @@ pub async fn agent_call_tool(
 }
 
 #[tauri::command]
-pub fn agent_list_pending(app: tauri::AppHandle) -> Result<Vec<PendingView>, String> {
+pub async fn agent_list_pending(
+    app: tauri::AppHandle,
+) -> Result<Vec<PendingView>, String> {
+    crate::offload::read(move || agent_list_pending_blocking(app)).await
+}
+
+fn agent_list_pending_blocking(
+    app: tauri::AppHandle,
+) -> Result<Vec<PendingView>, String> {
     let scope = super::current(&app)?;
     prune_expired(&scope.generation);
     let map = pending_map().lock().unwrap();
@@ -3175,7 +3183,14 @@ pub async fn agent_resolve_pending(
 }
 
 #[tauri::command]
-pub fn agent_undo_last(
+pub async fn agent_undo_last(
+    app: tauri::AppHandle,
+    note_path: String,
+) -> Result<serde_json::Value, String> {
+    crate::offload::write(move || agent_undo_last_blocking(app, note_path)).await
+}
+
+fn agent_undo_last_blocking(
     app: tauri::AppHandle,
     note_path: String,
 ) -> Result<serde_json::Value, String> {
@@ -3193,10 +3208,16 @@ pub fn agent_undo_last(
     } else {
         id
     };
-    agent_undo_operation(app, id)
+    agent_undo_operation_blocking(app, id)
 }
 #[tauri::command]
-pub fn agent_list_operations(
+pub async fn agent_list_operations(
+    app: tauri::AppHandle,
+) -> Result<Vec<super::operations::OperationView>, String> {
+    crate::offload::read(move || agent_list_operations_blocking(app)).await
+}
+
+fn agent_list_operations_blocking(
     app: tauri::AppHandle,
 ) -> Result<Vec<super::operations::OperationView>, String> {
     let _guard = super::operations::lock()?;
@@ -3210,7 +3231,14 @@ pub fn agent_list_operations(
     Ok(views)
 }
 #[tauri::command]
-pub fn agent_undo_operation(
+pub async fn agent_undo_operation(
+    app: tauri::AppHandle,
+    operation_id: String,
+) -> Result<serde_json::Value, String> {
+    crate::offload::write(move || agent_undo_operation_blocking(app, operation_id)).await
+}
+
+fn agent_undo_operation_blocking(
     app: tauri::AppHandle,
     operation_id: String,
 ) -> Result<serde_json::Value, String> {
@@ -3243,7 +3271,17 @@ pub fn agent_undo_operation(
 }
 
 #[tauri::command]
-pub fn agent_recheck_operation(app: tauri::AppHandle, operation_id: String) -> Result<(), String> {
+pub async fn agent_recheck_operation(
+    app: tauri::AppHandle,
+    operation_id: String,
+) -> Result<(), String> {
+    crate::offload::write(move || agent_recheck_operation_blocking(app, operation_id)).await
+}
+
+fn agent_recheck_operation_blocking(
+    app: tauri::AppHandle,
+    operation_id: String,
+) -> Result<(), String> {
     let _guard = super::operations::lock()?;
     let scope = super::current(&app)?;
     let conn = crate::db::init_db(&app)?;

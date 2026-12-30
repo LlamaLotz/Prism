@@ -161,7 +161,15 @@ pub fn research_close(app: tauri::AppHandle, handle: String) {
     }
 }
 #[tauri::command]
-pub fn research_asset(
+pub async fn research_asset(
+    app: tauri::AppHandle,
+    note_path: String,
+    target: String,
+) -> Result<AssetInfo, String> {
+    crate::offload::read(move || research_asset_blocking(app, note_path, target)).await
+}
+
+fn research_asset_blocking(
     app: tauri::AppHandle,
     note_path: String,
     target: String,
@@ -188,7 +196,16 @@ pub fn research_asset(
     asset(&app, p, None)
 }
 #[tauri::command]
-pub fn research_read(
+pub async fn research_read(
+    app: tauri::AppHandle,
+    handle: String,
+    offset: u64,
+    length: usize,
+) -> Result<tauri::ipc::Response, String> {
+    crate::offload::read(move || research_read_blocking(app, handle, offset, length)).await
+}
+
+fn research_read_blocking(
     app: tauri::AppHandle,
     handle: String,
     offset: u64,
@@ -281,6 +298,20 @@ pub async fn research_open_pdf(
     {
         return Ok(None);
     }
+    crate::offload::write(move || {
+        open_pdf_blocking(app, scope, selected, document_id, block_id, attachment_handle)
+    })
+    .await
+}
+
+fn open_pdf_blocking(
+    app: tauri::AppHandle,
+    scope: Scope,
+    selected: Option<PathBuf>,
+    document_id: Option<String>,
+    block_id: Option<String>,
+    attachment_handle: Option<String>,
+) -> Result<Option<AssetInfo>, String> {
     let _guard = operations::lock()?;
     if knowledge::current(&app)?.generation != scope.generation {
         return Err("Vault changed".into());
@@ -329,8 +360,8 @@ pub async fn research_import_attachment(
     bytes: Option<Vec<u8>>,
 ) -> Result<Option<String>, String> {
     let scope = knowledge::current(&app)?;
-    let (name, bytes) = if let (Some(name), Some(bytes)) = (name, bytes) {
-        (name, bytes)
+    let (given, picked) = if let (Some(name), Some(bytes)) = (name, bytes) {
+        (Some((name, bytes)), None)
     } else {
         let Some(file) = rfd::AsyncFileDialog::new()
             .add_filter(
@@ -345,12 +376,31 @@ pub async fn research_import_attachment(
         else {
             return Ok(None);
         };
-        let p = file.path();
-        if fs::metadata(p).map_err(err)?.len() > MAX_PDF {
-            return Err("Attachment exceeds 256 MiB".into());
-        }
-        (file.file_name(), fs::read(p).map_err(err)?)
+        (None, Some((file.file_name(), file.path().to_path_buf())))
     };
+    crate::offload::write(move || {
+        let (name, bytes) = match (given, picked) {
+            (Some(given), _) => given,
+            (None, Some((name, p))) => {
+                if fs::metadata(&p).map_err(err)?.len() > MAX_PDF {
+                    return Err("Attachment exceeds 256 MiB".into());
+                }
+                (name, fs::read(&p).map_err(err)?)
+            }
+            (None, None) => return Ok(None),
+        };
+        import_attachment_blocking(app, scope, note_path, name, bytes)
+    })
+    .await
+}
+
+fn import_attachment_blocking(
+    app: tauri::AppHandle,
+    scope: Scope,
+    note_path: String,
+    name: String,
+    bytes: Vec<u8>,
+) -> Result<Option<String>, String> {
     let _guard = operations::lock()?;
     if knowledge::current(&app)?.generation != scope.generation {
         return Err("Vault changed".into());
@@ -411,7 +461,15 @@ fn load(s: &Scope, id: &str) -> Result<Annotations, String> {
     Ok(a)
 }
 #[tauri::command]
-pub fn research_annotations(
+pub async fn research_annotations(
+    app: tauri::AppHandle,
+    handle: String,
+    document_id: String,
+) -> Result<Annotations, String> {
+    crate::offload::read(move || research_annotations_blocking(app, handle, document_id)).await
+}
+
+fn research_annotations_blocking(
     app: tauri::AppHandle,
     handle: String,
     document_id: String,
@@ -447,7 +505,17 @@ fn validate_annotations(entries: &[Annotation]) -> Result<(), String> {
     Ok(())
 }
 #[tauri::command]
-pub fn research_save_annotations(
+pub async fn research_save_annotations(
+    app: tauri::AppHandle,
+    handle: String,
+    document_id: String,
+    expected_revision: u64,
+    entries: Vec<Annotation>,
+) -> Result<Annotations, String> {
+    crate::offload::write(move || research_save_annotations_blocking(app, handle, document_id, expected_revision, entries)).await
+}
+
+fn research_save_annotations_blocking(
     app: tauri::AppHandle,
     handle: String,
     document_id: String,
