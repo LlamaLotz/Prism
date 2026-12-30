@@ -117,6 +117,9 @@ const SCAN_DEBOUNCE_MS = 1000;
 // burns CPU. They refresh on this cadence, or immediately when embeddings
 // finish (semanticRefreshToken bump).
 const SEMANTIC_SCAN_THROTTLE_MS = 10_000;
+/** Words of the backend's answer while the first semantic index build runs. */
+const INDEX_BUILDING = 'semantic index is still being built';
+const INDEX_RETRY_MS = 15_000;
 
 // Parses extraction metadata (engine/method + source file or URL) out of the
 // note body. Two sources are supported: YAML frontmatter keys written by the
@@ -592,6 +595,7 @@ export const Editor: React.FC<EditorProps> = ({
   const [blockMatches, setBlockMatches] = useState<BlockMatch[]>([]);
   const [semanticLoading, setSemanticLoading] = useState(false);
   const [linkError, setLinkError] = useState<ErrorDetails | null>(null);
+  const [indexBuilding, setIndexBuilding] = useState(false);
   // Persisted dismissals (denied suggestions) for the active note. Lifted here
   // so the toolbar badge, LinkHub filtering and the approve/deny flows all see
   // the same set — dismissing every suggestion hides the Review button.
@@ -1430,11 +1434,14 @@ export const Editor: React.FC<EditorProps> = ({
       }
 
       if (semanticDue && relatedRes.status === 'fulfilled' && relatedRes.value) {
+        setIndexBuilding(false);
         setRelatedMatches(relatedRes.value);
       } else if (semanticDue && relatedRes.status === 'rejected') {
         const reason =
           typeof relatedRes.reason === 'string' ? relatedRes.reason : String(relatedRes.reason);
-        if (reason.includes('No embedding stored')) {
+        if (reason.includes(INDEX_BUILDING)) {
+          if (noteRef.current?.path === scanPath) setIndexBuilding(true);
+        } else if (reason.includes('No embedding stored')) {
           // Note was never embedded: embed it on the spot, then retry once.
           try {
             await generateAndStoreEmbedding(note.path, targetContent);
@@ -1481,6 +1488,14 @@ export const Editor: React.FC<EditorProps> = ({
 
   const runScanRef = useRef(runScan);
   runScanRef.current = runScan;
+
+  // Ask again while the index is being built, so the answer arrives by itself.
+  useEffect(() => setIndexBuilding(false), [note?.path]);
+  useEffect(() => {
+    if (!indexBuilding || semanticLoading) return;
+    const retry = setTimeout(() => runScanRef.current(undefined, true), INDEX_RETRY_MS);
+    return () => clearTimeout(retry);
+  }, [indexBuilding, semanticLoading]);
 
   // Incoming mentions depend on other notes only, never on the open text, so
   // they are fetched on note change, vault change and manual refresh.
@@ -4609,6 +4624,7 @@ const sidecarPath = (notePath: string): string => {
               incomingMentionsTruncated={incomingMentionsTruncated}
               isLoading={isScanning || semanticLoading}
               error={linkError}
+              indexBuilding={indexBuilding}
               deniedEntries={deniedEntries}
               deniedLoaded={deniedLoaded}
               onWikiLinkClick={onWikiLinkClick}

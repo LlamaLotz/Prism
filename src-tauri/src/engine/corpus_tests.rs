@@ -51,13 +51,26 @@ fn hash(text: &str) -> u64 {
         })
 }
 
+pub(crate) struct Passage {
+    pub title: String,
+    pub text: String,
+    /// Source file, and the passage's place among those kept from it.
+    pub file: usize,
+    pub order: usize,
+}
+
 /// Keeps a passage when it reads as prose and was not seen before.
-fn take(title: &str, text: &mut String, out: &mut BTreeMap<u64, (String, String)>) {
+fn take(title: &str, text: &mut String, file: usize, out: &mut BTreeMap<u64, Passage>) {
     let letters = text.chars().filter(|c| c.is_alphabetic() || *c == ' ').count();
     let length = text.chars().count();
     if length >= 120 && letters * 4 >= length * 3 {
-        out.entry(hash(text))
-            .or_insert_with(|| (title.to_string(), text.clone()));
+        let order = out.len();
+        out.entry(hash(text)).or_insert_with(|| Passage {
+            title: title.to_string(),
+            text: text.clone(),
+            file,
+            order,
+        });
     }
     text.clear();
 }
@@ -66,7 +79,8 @@ fn take(title: &str, text: &mut String, out: &mut BTreeMap<u64, (String, String)
 fn passages<'a>(
     title: &str,
     lines: impl Iterator<Item = &'a str>,
-    out: &mut BTreeMap<u64, (String, String)>,
+    file: usize,
+    out: &mut BTreeMap<u64, Passage>,
 ) {
     let mut heading = title.to_string();
     let mut text = String::new();
@@ -81,11 +95,11 @@ fn passages<'a>(
             continue;
         }
         if line.starts_with('#') {
-            take(&heading, &mut text, out);
+            take(&heading, &mut text, file, out);
             heading = line.trim_start_matches('#').trim().to_string();
         } else if line.is_empty() {
             if text.len() >= 200 {
-                take(&heading, &mut text, out);
+                take(&heading, &mut text, file, out);
             }
         } else {
             if !text.is_empty() {
@@ -93,22 +107,22 @@ fn passages<'a>(
             }
             text.push_str(line);
             if text.len() >= 900 {
-                take(&heading, &mut text, out);
+                take(&heading, &mut text, file, out);
             }
         }
     }
-    take(&heading, &mut text, out);
+    take(&heading, &mut text, file, out);
 }
 
 /// Markdown files first; Rust doc comments make up the rest.
-fn corpus(roots: &[PathBuf]) -> Vec<(String, String)> {
+pub(crate) fn corpus(roots: &[PathBuf]) -> Vec<Passage> {
     let mut files = Vec::new();
     let mut crates = HashSet::new();
     for root in roots {
         collect(root, 0, &mut crates, &mut files);
     }
     let (mut markdown, mut comments) = (BTreeMap::new(), BTreeMap::new());
-    for file in &files {
+    for (index, file) in files.iter().enumerate() {
         let name = file
             .file_name()
             .unwrap_or_default()
@@ -129,7 +143,7 @@ fn corpus(roots: &[PathBuf]) -> Vec<(String, String)> {
         };
         let stem = file.file_stem().unwrap_or_default().to_string_lossy();
         if md {
-            passages(&stem, content.lines(), &mut markdown);
+            passages(&stem, content.lines(), index, &mut markdown);
         } else if comments.len() < PASSAGES * 2 {
             let docs = content.lines().map(|line| {
                 let line = line.trim_start();
@@ -137,7 +151,7 @@ fn corpus(roots: &[PathBuf]) -> Vec<(String, String)> {
                     .or_else(|| line.strip_prefix("//!"))
                     .unwrap_or("")
             });
-            passages(&stem, docs, &mut comments);
+            passages(&stem, docs, index, &mut comments);
         }
     }
     println!(
@@ -149,8 +163,7 @@ fn corpus(roots: &[PathBuf]) -> Vec<(String, String)> {
     comments.retain(|key, _| !markdown.contains_key(key));
     let wanted = PASSAGES + QUERIES;
     let from_markdown = markdown.len().min(wanted * 2 / 3);
-    let mut all: BTreeMap<u64, (String, String)> =
-        markdown.into_iter().take(from_markdown).collect();
+    let mut all: BTreeMap<u64, Passage> = markdown.into_iter().take(from_markdown).collect();
     all.extend(comments.into_iter().take(wanted - from_markdown));
     all.into_values().collect()
 }
@@ -182,14 +195,14 @@ fn build_corpus_cache() {
     let minutes: u64 = env("PRISM_CORPUS_MINUTES").parse().unwrap();
     let mut items = corpus(&roots);
     assert!(items.len() > 4 * QUERIES, "corpus too small");
-    let held_out: Vec<(String, String)> = items.split_off(items.len() - QUERIES);
+    let held_out: Vec<Passage> = items.split_off(items.len() - QUERIES);
 
     let load = || gemma::GemmaEmbedder::load_at(Path::new(&model)).expect("load model");
     let first = load();
-    let documents = |items: &[(String, String)]| -> Vec<String> {
+    let documents = |items: &[Passage]| -> Vec<String> {
         items
             .iter()
-            .map(|(title, text)| gemma::document_input(title, &[], text))
+            .map(|p| gemma::document_input(&p.title, &[], &p.text))
             .collect()
     };
     write_vectors(
@@ -198,14 +211,14 @@ fn build_corpus_cache() {
     );
     let similarity: Vec<String> = held_out
         .iter()
-        .map(|(_, text)| gemma::similarity_input(text))
+        .map(|p| gemma::similarity_input(&p.text))
         .collect();
     write_vectors(
         &cache.join("query-similarity.f32"),
         &first.embed_prefixed(&similarity).unwrap(),
     );
 
-    let chunks: Vec<&[(String, String)]> = items.chunks(CHUNK).collect();
+    let chunks: Vec<&[Passage]> = items.chunks(CHUNK).collect();
     let next = AtomicUsize::new(0);
     let started = std::time::Instant::now();
     std::thread::scope(|scope| {

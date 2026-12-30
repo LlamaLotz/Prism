@@ -107,6 +107,9 @@ pub fn signature(vector: &[f32], bits: usize) -> Vec<u64> {
 pub struct Probe {
     signature: Vec<u64>,
     table: Vec<f32>,
+    /// Sum of the rotated components, and what turns a signed sum into a cosine.
+    total: f32,
+    scale: f32,
 }
 
 impl Probe {
@@ -121,10 +124,22 @@ impl Probe {
                 entries[byte] = entries[byte & (byte - 1)] + parts[bit];
             }
         }
+        // For random directions, E[sign(r.d) (r.q)] = sqrt(2/pi) |r.q| cos, so
+        // the signed sum over `bits` components estimates the cosine once
+        // divided by sqrt(2/pi) * |rotated query| * sqrt(bits).
+        let norm = rotated.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let spread = (2.0 / std::f32::consts::PI).sqrt() * norm * (bits as f32).sqrt();
         Probe {
             signature: signs(&rotated),
             table,
+            total: rotated.iter().sum(),
+            scale: if spread > 0.0 { 1.0 / spread } else { 0.0 },
         }
+    }
+
+    /// Estimated cosine for a second-stage score, comparable between probes.
+    fn cosine(&self, score: f32) -> f32 {
+        (2.0 * score - self.total) * self.scale
     }
 
     fn score(&self, document: &[u64]) -> f32 {
@@ -487,18 +502,19 @@ impl Store {
     }
 
     /// The `pool` best keys to each probe: the `coarse` nearest by Hamming
-    /// distance, re-scored from their signatures.
+    /// distance, re-scored from their signatures. With each key comes the
+    /// cosine its signature suggests.
     pub fn search(
         &self,
         probes: &[Probe],
         coarse: usize,
         pool: usize,
         skip: &HashSet<u64>,
-    ) -> Vec<Vec<u64>> {
+    ) -> Vec<Vec<(u64, f32)>> {
         let changed = self.changed(skip);
         let signatures: Vec<Vec<u64>> = probes.iter().map(|p| p.signature.clone()).collect();
         let found = self.hamming(&signatures, coarse.max(pool), skip, &changed);
-        let rescore = |probe: &Probe, found: &[u32]| -> Vec<u64> {
+        let rescore = |probe: &Probe, found: &[u32]| -> Vec<(u64, f32)> {
             let mut scored: Vec<(f32, u64)> = found
                 .iter()
                 .map(|&at| {
@@ -512,7 +528,10 @@ impl Store {
                 scored.truncate(pool);
             }
             scored.sort_unstable_by(best);
-            scored.into_iter().map(|(_, key)| key).collect()
+            scored
+                .into_iter()
+                .map(|(score, key)| (key, probe.cosine(score)))
+                .collect()
         };
         let share = probes.len().div_ceil(threads()).max(1);
         std::thread::scope(|scope| {
@@ -718,6 +737,102 @@ fn scan_any(
     }
 }
 
+/// Four queries at a time: a record word is compared with that word of all four
+/// in one register, and bits are counted by nibble lookup. The same offers, in
+/// the same order per query, as `scan_width`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt")]
+unsafe fn scan_avx2<const WORDS: usize>(
+    records: &[u64],
+    first: u32,
+    queries: &[Vec<u64>],
+    hidden: &impl Fn(u64) -> bool,
+    tops: &mut [Top],
+) {
+    use std::arch::x86_64::*;
+    // Byte counters hold up to 255, eight bits a word.
+    const { assert!(WORDS * 8 <= 255) };
+    let whole = queries.len() / 4 * 4;
+    let (grouped, rest) = queries.split_at(whole);
+    let (grouped_tops, rest_tops) = tops.split_at_mut(whole);
+    let lanes: Vec<[__m256i; WORDS]> = grouped
+        .chunks_exact(4)
+        .map(|four| {
+            std::array::from_fn(|i| {
+                _mm256_set_epi64x(
+                    four[3][i] as i64,
+                    four[2][i] as i64,
+                    four[1][i] as i64,
+                    four[0][i] as i64,
+                )
+            })
+        })
+        .collect();
+    let limits_of = |tops: &[Top]| {
+        _mm256_set_epi64x(
+            i64::from(tops[3].limit),
+            i64::from(tops[2].limit),
+            i64::from(tops[1].limit),
+            i64::from(tops[0].limit),
+        )
+    };
+    let mut limits: Vec<__m256i> = grouped_tops.chunks_exact(4).map(limits_of).collect();
+    let counts = _mm256_setr_epi8(
+        0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4, 0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3,
+        3, 4,
+    );
+    let nibble = _mm256_set1_epi8(0x0f);
+    let zero = _mm256_setzero_si256();
+    let rest: Vec<[u64; WORDS]> = rest
+        .iter()
+        .map(|q| q[..].try_into().expect("signature width"))
+        .collect();
+    for (record, at) in records.chunks_exact(1 + WORDS).zip(first..) {
+        let signature: &[u64; WORDS] = record[1..].try_into().expect("record width");
+        let words: [__m256i; WORDS] =
+            std::array::from_fn(|i| _mm256_set1_epi64x(signature[i] as i64));
+        for (group, lane) in lanes.iter().enumerate() {
+            let mut bytes = zero;
+            for i in 0..WORDS {
+                let differing = _mm256_xor_si256(words[i], lane[i]);
+                let low = _mm256_and_si256(differing, nibble);
+                let high = _mm256_and_si256(_mm256_srli_epi16::<4>(differing), nibble);
+                bytes = _mm256_add_epi8(
+                    bytes,
+                    _mm256_add_epi8(
+                        _mm256_shuffle_epi8(counts, low),
+                        _mm256_shuffle_epi8(counts, high),
+                    ),
+                );
+            }
+            let sums = _mm256_sad_epu8(bytes, zero);
+            let over = _mm256_cmpgt_epi64(sums, limits[group]);
+            let mut within = !_mm256_movemask_pd(_mm256_castsi256_pd(over)) & 0xf;
+            if within == 0 || hidden(record[0]) {
+                continue;
+            }
+            let mut distances = [0u64; 4];
+            _mm256_storeu_si256(distances.as_mut_ptr().cast(), sums);
+            let four = &mut grouped_tops[group * 4..group * 4 + 4];
+            while within != 0 {
+                let lane = within.trailing_zeros() as usize;
+                within &= within - 1;
+                four[lane].offer(distances[lane] as u32, at);
+            }
+            limits[group] = limits_of(four);
+        }
+        for (query, top) in rest.iter().zip(rest_tops.iter_mut()) {
+            let mut distance = 0;
+            for i in 0..WORDS {
+                distance += (query[i] ^ signature[i]).count_ones();
+            }
+            if distance <= top.limit && !hidden(record[0]) {
+                top.offer(distance, at);
+            }
+        }
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "popcnt")]
 unsafe fn scan_popcnt(
@@ -739,6 +854,20 @@ fn scan_records(
     hidden: &impl Fn(u64) -> bool,
     tops: &mut [Top],
 ) {
+    #[cfg(target_arch = "x86_64")]
+    if queries.len() >= 4
+        && std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("popcnt")
+    {
+        // SAFETY: the CPU features were just detected.
+        return unsafe {
+            match words {
+                4 => scan_avx2::<4>(records, first, queries, hidden, tops),
+                12 => scan_avx2::<12>(records, first, queries, hidden, tops),
+                _ => unreachable!("unsupported signature width"),
+            }
+        };
+    }
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("popcnt") {
         // SAFETY: the CPU feature was just detected.
@@ -926,6 +1055,34 @@ mod tests {
     }
 
     #[test]
+    fn the_scan_used_here_matches_the_portable_one() {
+        for words in [4usize, 12] {
+            // Few distinct words, so distances tie and limits are hit exactly.
+            let word = |seed: u64| splitmix(seed % 977);
+            let records: Vec<u64> = (0..20_000u64)
+                .flat_map(|key| {
+                    std::iter::once(key)
+                        .chain((0..words as u64).map(move |i| word(key * words as u64 + i)))
+                })
+                .collect();
+            for count in [1usize, 4, 7, 24] {
+                let queries: Vec<Vec<u64>> = (0..count as u64)
+                    .map(|q| (0..words as u64).map(|i| word(q * 31 + i)).collect())
+                    .collect();
+                let hidden = |key: u64| key % 7 == 0;
+                let tops = || -> Vec<Top> { queries.iter().map(|_| Top::new(50)).collect() };
+                let (mut used, mut portable) = (tops(), tops());
+                scan_records(&records, 3, words, &queries, &hidden, &mut used);
+                scan_any(&records, 3, words, &queries, &hidden, &mut portable);
+                let positions = |tops: Vec<Top>| -> Vec<Vec<u32>> {
+                    tops.into_iter().map(Top::into_positions).collect()
+                };
+                assert_eq!(positions(used), positions(portable), "{words} words, {count}");
+            }
+        }
+    }
+
+    #[test]
     fn search_rescores_the_coarse_pool_from_file_and_delta() {
         let dir = tempfile::tempdir().unwrap();
         let vector = |seed: u64| -> Vec<f32> {
@@ -950,11 +1107,16 @@ mod tests {
         // Halfway between two documents: both must survive the second score.
         let query: Vec<f32> = vector(42).iter().zip(vector(7)).map(|(a, b)| a + b).collect();
         let probes = [Probe::new(&query, BLOCK_BITS)];
-        let mut best = store.search(&probes, 100, 2, &HashSet::new()).remove(0);
+        let found = store.search(&probes, 100, 2, &HashSet::new()).remove(0);
+        let mut best: Vec<u64> = found.iter().map(|hit| hit.0).collect();
         best.sort_unstable();
         assert_eq!(best, [7, 1_000]);
+        // Both sit at 45 degrees from the query.
+        for (_, estimate) in found {
+            assert!((estimate - 0.7).abs() < 0.12, "estimate {estimate}");
+        }
         let skip = HashSet::from([1_000]);
-        assert_eq!(store.search(&probes, 100, 1, &skip)[0], [7]);
+        assert_eq!(store.search(&probes, 100, 1, &skip)[0][0].0, 7);
     }
 
     #[test]

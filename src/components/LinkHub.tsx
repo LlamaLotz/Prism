@@ -37,6 +37,8 @@ interface LinkHubProps {
   activeContent?: string;
   isLoading: boolean;
   error: ErrorDetails | null;
+  /** The first semantic index build is running, so related notes are not known yet. */
+  indexBuilding?: boolean;
   /** Persisted dismissals (denied suggestions) for the active note — owned by
    *  the Editor so the toolbar badge, approve flows and this panel agree. */
   deniedEntries: DeniedLink[];
@@ -188,6 +190,7 @@ export const LinkHub: React.FC<LinkHubProps> = ({
   activeContent = '',
   isLoading,
   error,
+  indexBuilding = false,
   deniedEntries,
   deniedLoaded,
   onWikiLinkClick,
@@ -1223,6 +1226,13 @@ export const LinkHub: React.FC<LinkHubProps> = ({
           </div>
         )}
 
+        {indexBuilding && (
+          <div role="status" className="text-xs text-slate-500 flex items-center gap-1.5 py-1">
+            <Info className="w-3.5 h-3.5 text-slate-600 shrink-0" />
+            <span>The semantic index is still being built. Related notes will appear when it is ready.</span>
+          </div>
+        )}
+
         {error ? (
           <div className="text-xs text-slate-500 flex items-start gap-1.5 py-1">
             <Info className="w-3.5 h-3.5 text-slate-600 shrink-0 mt-0.5" />
@@ -1234,7 +1244,7 @@ export const LinkHub: React.FC<LinkHubProps> = ({
               </details>
             </div>
           </div>
-        ) : total === 0 ? (
+        ) : total === 0 && indexBuilding ? null : total === 0 ? (
           <div className="text-xs text-slate-500 flex items-center gap-1.5 py-1">
             <Link2 className="w-3.5 h-3.5 text-slate-600 shrink-0" />
             <span>

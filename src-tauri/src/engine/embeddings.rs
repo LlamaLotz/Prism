@@ -412,6 +412,111 @@ fn representative_blocks(
     )
 }
 
+fn query_chunks_for_note(
+    conn: &Connection,
+    vectors: &VectorIndex,
+    note_id: &str,
+) -> Result<Vec<QueryChunk>, String> {
+    let mut chunks: Vec<QueryChunk> =
+        representative_blocks(conn, vectors, note_id, QUERY_UNIT_LIMIT)?
+            .into_iter()
+            .filter(|(_, _, vector)| !vector.is_empty())
+            .map(|(block_id, text, vector)| QueryChunk {
+                block_id: Some(block_id),
+                text,
+                vector,
+            })
+            .collect();
+    if chunks.is_empty() {
+        if let Some(vector) = vectors.note_vector(conn, note_id)? {
+            if !vector.is_empty() {
+                chunks.push(QueryChunk {
+                    block_id: None,
+                    text: String::new(),
+                    vector,
+                });
+            }
+        }
+    }
+    Ok(chunks)
+}
+
+/// Threads reading candidate files; opening each one is a wait of its own.
+const FILE_READERS: usize = 4;
+
+/// The cleaned text of each path, in order; `None` where there is no file.
+fn cleaned_files(paths: &[String]) -> Vec<Option<String>> {
+    let read = |part: &[String]| -> Vec<Option<String>> {
+        part.iter()
+            .map(|path| {
+                Path::new(path).is_file().then(|| {
+                    std::fs::read_to_string(path)
+                        .map(|raw| clean_markdown_for_embedding(&raw))
+                        .unwrap_or_default()
+                })
+            })
+            .collect()
+    };
+    let size = paths.len().div_ceil(FILE_READERS).max(1);
+    std::thread::scope(|scope| {
+        let read = &read;
+        let readers: Vec<_> = paths
+            .chunks(size)
+            .map(|part| scope.spawn(move || read(part)))
+            .collect();
+        readers
+            .into_iter()
+            .flat_map(|reader| reader.join().expect("file reader"))
+            .collect()
+    })
+}
+
+/// The error `find_related` gives while it cannot answer yet; the Related Notes
+/// panel looks for these words.
+pub const INDEX_BUILDING: &str = "The semantic index is still being built.";
+
+fn related_notes(
+    conn: &Connection,
+    vectors: &VectorIndex,
+    note_id: &str,
+    top_k: usize,
+    min_similarity: f32,
+) -> Result<Vec<SemanticMatch>, String> {
+    if is_empty_note(conn, note_id) || is_short_note(conn, note_id) {
+        return Ok(vec![]);
+    }
+    let mut lap = crate::engine::laps::Lap::start();
+    let query_chunks = query_chunks_for_note(conn, vectors, note_id)?;
+    lap.mark("query chunks");
+    if query_chunks.is_empty() {
+        return Err(format!("No embedding stored for note: {note_id}"));
+    }
+    let query_title = note_title(conn, note_id);
+    let raw_content = note_path(conn, note_id)
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .unwrap_or_default();
+    let query_cleaned = clean_markdown_for_embedding(&raw_content);
+    let query_tags = tags_for_note(conn, note_id);
+    let matches = rank_related(
+        conn,
+        note_id,
+        &query_title,
+        &query_cleaned,
+        &query_chunks,
+        vectors,
+        vectors,
+        top_k,
+        min_similarity,
+        &query_tags,
+    )?;
+    // Until the first signature build ends, only keywords and tags nominate
+    // notes: an empty answer then means "not yet", not "nothing".
+    if matches.is_empty() && !vectors.ready() {
+        return Err(INDEX_BUILDING.to_string());
+    }
+    Ok(matches)
+}
+
 /// Block vectors of a note, from the f32 rows or else the int8 rows.
 fn stored_block_vectors(
     conn: &Connection,
@@ -984,35 +1089,6 @@ impl EmbeddingEngine {
         Ok(matches)
     }
 
-    fn query_chunks_for_note(
-        &self,
-        conn: &Connection,
-        note_id: &str,
-    ) -> Result<Vec<QueryChunk>, String> {
-        let mut chunks: Vec<QueryChunk> =
-            representative_blocks(conn, &self.vectors, note_id, QUERY_UNIT_LIMIT)?
-                .into_iter()
-                .filter(|(_, _, vector)| !vector.is_empty())
-                .map(|(block_id, text, vector)| QueryChunk {
-                    block_id: Some(block_id),
-                    text,
-                    vector,
-                })
-                .collect();
-        if chunks.is_empty() {
-            if let Some(vector) = self.vectors.note_vector(conn, note_id)? {
-                if !vector.is_empty() {
-                    chunks.push(QueryChunk {
-                        block_id: None,
-                        text: String::new(),
-                        vector,
-                    });
-                }
-            }
-        }
-        Ok(chunks)
-    }
-
     /// Finds the top-K conceptually related notes for `note_id` using exact
     /// chunk-to-chunk MaxSim / top-3 dense matching over selected clean chunks
     /// blended (Reciprocal Rank Fusion) with FTS5 BM25 lexical candidates, plus
@@ -1024,31 +1100,7 @@ impl EmbeddingEngine {
         top_k: usize,
     ) -> Result<Vec<SemanticMatch>, String> {
         crate::engine::backfill::note_opened(note_id);
-        if is_empty_note(conn, note_id) || is_short_note(conn, note_id) {
-            return Ok(vec![]);
-        }
-        let query_chunks = self.query_chunks_for_note(conn, note_id)?;
-        if query_chunks.is_empty() {
-            return Err(format!("No embedding stored for note: {note_id}"));
-        }
-        let query_title = note_title(conn, note_id);
-        let raw_content = note_path(conn, note_id)
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .unwrap_or_default();
-        let query_cleaned = clean_markdown_for_embedding(&raw_content);
-        let query_tags = tags_for_note(conn, note_id);
-        rank_related(
-            conn,
-            note_id,
-            &query_title,
-            &query_cleaned,
-            &query_chunks,
-            self.vectors.as_ref(),
-            self.vectors.as_ref(),
-            top_k,
-            self.min_similarity(),
-            &query_tags,
-        )
+        related_notes(conn, &self.vectors, note_id, top_k, self.min_similarity())
     }
 
     /// Finds notes semantically related to free-text (query/topic/LINK_SUGGEST)
@@ -2757,6 +2809,7 @@ fn rank_related(
         }
     }
 
+    let mut lap = crate::engine::laps::Lap::start();
     // 2. BM25 lexical candidates from salient terms/phrases.
     let salient_terms = extract_salient_terms_weighted(query_title, query_cleaned);
     let salient_strings: Vec<String> = salient_terms
@@ -2788,6 +2841,7 @@ fn rank_related(
         bm25_rank.entry(hit.clone()).or_insert(position + 1);
     }
 
+    lap.mark("keywords");
     // 3. Union of dense and lexical candidates, bounded for exact reranking.
     let mut dense_candidates: Vec<String> = dense_approx.keys().cloned().collect();
     dense_candidates.sort_by(|a, b| {
@@ -2819,14 +2873,15 @@ fn rank_related(
 
     // 4. Exact chunk × chunk reranking plus lexical calibration.
     let mut evaluations: Vec<CandidateEvaluation> = Vec::new();
-    for candidate in candidates {
-        if candidate == note_id
-            || excluded.contains(&candidate)
-            || is_empty_note(conn, &candidate)
-            || !Path::new(&candidate).is_file()
-        {
+    candidates.retain(|candidate| {
+        candidate != note_id && !excluded.contains(candidate) && !is_empty_note(conn, candidate)
+    });
+    let texts = cleaned_files(&candidates);
+    for (candidate, text) in candidates.into_iter().zip(texts) {
+        // No file: the note is gone from disk.
+        let Some(candidate_cleaned) = text else {
             continue;
-        }
+        };
         let mut candidate_block_ids: Vec<Option<String>> = Vec::new();
         let mut candidate_vectors: Vec<Vec<f32>> = Vec::new();
         for (block_id, vector) in blocks.chunks_for_note(conn, &candidate)? {
@@ -2848,9 +2903,6 @@ fn rank_related(
             .and_then(|position| candidate_block_ids.get(position).cloned().flatten());
 
         let candidate_title = note_title(conn, &candidate);
-        let candidate_cleaned = std::fs::read_to_string(&candidate)
-            .map(|raw| clean_markdown_for_embedding(&raw))
-            .unwrap_or_default();
         let candidate_combined = format!("{candidate_title}\n{candidate_cleaned}");
         let candidate_norm = normalize_for_match(&candidate_combined);
 
@@ -2877,6 +2929,7 @@ fn rank_related(
         });
     }
 
+    lap.mark("rerank");
     // 5. Dense ranks + RRF blend + calibrated threshold.
     let mut dense_order: Vec<usize> = (0..evaluations.len()).collect();
     dense_order.sort_by(|&a, &b| {
@@ -3424,6 +3477,10 @@ pub(crate) fn initialize_safely<T>(
 mod scale_tests;
 
 #[cfg(test)]
+#[path = "gate_tests.rs"]
+mod gate_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::db::{save_block_embedding, save_note_embedding};
@@ -3461,6 +3518,21 @@ mod tests {
             )
             .unwrap();
         }
+    }
+
+    #[test]
+    fn related_notes_say_the_index_is_building_instead_of_finding_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = crate::path_util::path_id(&dir.path().join("a.md"));
+        std::fs::write(&path, "A note long enough to have related notes. ".repeat(10)).unwrap();
+        let index = MemoryIndex::new(8, |conn| {
+            MemoryIndex::add_note(conn, &path);
+            save_note_embedding(conn, &path, &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]).unwrap();
+        });
+        let ask = || related_notes(&index.db.conn, &index.vectors, &path, 8, 0.0);
+        assert_eq!(ask().unwrap().len(), 0);
+        index.vectors.set_ready(false);
+        assert_eq!(ask().unwrap_err(), INDEX_BUILDING);
     }
 
     struct BlockIndex(MemoryIndex);
