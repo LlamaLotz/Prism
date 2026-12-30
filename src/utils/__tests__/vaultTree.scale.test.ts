@@ -6,15 +6,25 @@ describe('vault tree scale', () => {
   it('builds a wide folder set quickly without duplicate children', () => {
     const folderCount = 20_000;
     const folders = Array.from({ length: folderCount }, (_, index) => `Wide/Folder ${index}`);
-    const started = performance.now();
-    const { folders: roots } = buildVaultFolderTree([], ['Wide', ...folders]);
-    const elapsed = performance.now() - started;
+    const originalIncludes = Array.prototype.includes;
+    let largeArrayIncludes = 0;
+    Array.prototype.includes = function (...args) {
+      if (this.length > 1000) largeArrayIncludes += 1;
+      return originalIncludes.apply(this, args);
+    };
+    let roots;
+    try {
+      ({ folders: roots } = buildVaultFolderTree([], ['Wide', ...folders]));
+    } finally {
+      Array.prototype.includes = originalIncludes;
+    }
     expect(roots).toHaveLength(1);
     const wide = roots[0];
     expect(wide.relativePath).toBe('Wide');
     expect(wide.children).toHaveLength(folderCount);
     expect(new Set(wide.children.map((child) => child.relativePath)).size).toBe(folderCount);
-    // Quadratic includes() took seconds at this width; linear Set lookup is tiny.
-    expect(elapsed).toBeLessThan(2000);
+    // The old children.includes(node) membership check scanned the growing
+    // child list once per folder (quadratic); the Set lookup never does.
+    expect(largeArrayIncludes).toBe(0);
   });
 });
