@@ -257,12 +257,9 @@ pub fn vault(conn: &Connection, root: &Path) -> Result<String, String> {
 /// Whether an optional legacy table exists on this connection. Search and
 /// metadata indexing tolerate databases that only carry the knowledge schema.
 pub(crate) fn table_exists(conn: &Connection, name: &str) -> bool {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-        [name],
-        |r| r.get::<_, bool>(0),
-    )
-    .unwrap_or(false)
+    conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)")
+        .and_then(|mut stmt| stmt.query_row([name], |r| r.get::<_, bool>(0)))
+        .unwrap_or(false)
 }
 
 fn note_aliases(conn: &Connection, path: &str) -> Vec<String> {
@@ -931,6 +928,20 @@ pub(crate) fn sync_in_tx(
             .map_err(|e| e.to_string())?
             .execute(params![&id, tx.last_insert_rowid()])
             .map_err(|e| e.to_string())?;
+    }
+    // Keep tags live in the same sync transaction so batch/index callers get a
+    // single metadata refresh with aliases, tags and anchors together. Legacy
+    // `notes` rows are required by the tags FK; schema-only fixtures skip this.
+    if table_exists(tx, "tags") && table_exists(tx, "notes") {
+        let notes_row_exists: bool = {
+            let mut stmt = tx
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM notes WHERE id=?1)")
+                .map_err(|e| e.to_string())?;
+            stmt.query_row([path], |r| r.get(0)).unwrap_or(false)
+        };
+        if notes_row_exists {
+            crate::db::sync_note_tags_in_tx(tx, path, content)?;
+        }
     }
     refresh_meta_fts(&tx, path)?;
     tx.prepare_cached("UPDATE knowledge_vaults SET revision=revision+1 WHERE id=?1")
@@ -1610,6 +1621,60 @@ mod tests {
             .map(Result::unwrap)
             .collect::<Vec<_>>();
         assert_eq!(targets, vec!["Real Note"]);
+    }
+
+    #[test]
+    fn sync_keeps_tags_and_a_single_metadata_row_current_for_existing_notes() {
+        let db = crate::db::Database::open(":memory:").unwrap();
+        let c = &db.conn;
+        let v = vault(c, Path::new("/vault")).unwrap();
+        let path = "/vault/Bio/a.md";
+        crate::db::upsert_note(c, path, "a", path, &["Alias".to_string()]).unwrap();
+        let content = "---\ntags: [physics]\n---\nBody @math and @Physics\n";
+        let (id, changed) = sync(c, &v, path, content).unwrap();
+        assert!(changed);
+        let tags: Vec<String> = {
+            let mut stmt = c
+                .prepare("SELECT tag_name FROM tags WHERE note_id=?1 ORDER BY tag_name")
+                .unwrap();
+            let rows = stmt.query_map([path], |r| r.get::<_, String>(0)).unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+        assert_eq!(tags, vec!["math".to_string(), "physics".to_string()]);
+        let meta: String = c
+            .query_row(
+                "SELECT f.text FROM knowledge_fts f
+                 JOIN knowledge_note_meta m ON m.fts_rowid=f.rowid
+                 WHERE m.note_id=?1",
+                [&id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        for expected in ["Alias", "physics", "math", "Bio"] {
+            assert!(meta.contains(expected), "meta missing {expected}: {meta}");
+        }
+        assert_eq!(
+            c.query_row(
+                "SELECT count(*) FROM knowledge_fts WHERE note_id=?1 AND block_id='__meta__'",
+                [&id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap(),
+            1
+        );
+        // Re-syncing unchanged content is a no-op and does not duplicate meta.
+        let (same, changed) = sync(c, &v, path, content).unwrap();
+        assert_eq!(same, id);
+        assert!(!changed);
+        assert_eq!(
+            c.query_row(
+                "SELECT count(*) FROM knowledge_fts WHERE block_id='__meta__'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap(),
+            1
+        );
     }
 }
 

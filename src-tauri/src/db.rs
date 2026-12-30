@@ -1024,11 +1024,6 @@ pub(crate) fn sync_note_tags_in_tx(
     content: &str,
 ) -> Result<(), String> {
     let tx = conn;
-    tx.prepare_cached("DELETE FROM tags WHERE note_id = ?1")
-        .map_err(|e| e.to_string())?
-        .execute(params![note_id])
-        .map_err(|e| e.to_string())?;
-
     let mut seen: HashMap<String, String> = HashMap::new();
     let mut ordered: Vec<String> = Vec::new();
     let mut add = |raw: &str| {
@@ -1062,14 +1057,31 @@ pub(crate) fn sync_note_tags_in_tx(
             add(tag.as_str());
         }
     }
-    if !ordered.is_empty() {
-        let mut insert = tx
-            .prepare_cached("INSERT OR IGNORE INTO tags (note_id, tag_name) VALUES (?1, ?2)")
+    let existing: std::collections::HashSet<String> = {
+        let mut stmt = tx
+            .prepare_cached("SELECT tag_name FROM tags WHERE note_id = ?1")
             .map_err(|e| e.to_string())?;
-        for tag in ordered {
-            insert
-                .execute(params![note_id, tag])
+        let rows = stmt
+            .query_map(params![note_id], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
+    };
+    let unchanged = existing.len() == ordered.len()
+        && ordered.iter().all(|tag| existing.contains(tag));
+    if !unchanged {
+        tx.prepare_cached("DELETE FROM tags WHERE note_id = ?1")
+            .map_err(|e| e.to_string())?
+            .execute(params![note_id])
+            .map_err(|e| e.to_string())?;
+        if !ordered.is_empty() {
+            let mut insert = tx
+                .prepare_cached("INSERT OR IGNORE INTO tags (note_id, tag_name) VALUES (?1, ?2)")
                 .map_err(|e| e.to_string())?;
+            for tag in ordered {
+                insert
+                    .execute(params![note_id, tag])
+                    .map_err(|e| e.to_string())?;
+            }
         }
     }
     crate::knowledge::refresh_meta_fts(&tx, note_id)?;
