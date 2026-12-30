@@ -656,6 +656,9 @@ const CHECKPOINT_INTERVAL_SAVING: Duration = Duration::from_millis(200);
 const SAVING_FOR: Duration = Duration::from_secs(5);
 const WAL_TRUNCATE_ABOVE: u64 = 32 * 1024 * 1024;
 const WAL_TRUNCATE_WAIT: Duration = Duration::from_millis(50);
+/// Failed truncations in a row before the next one waits for the interval.
+/// Readers that only overlap rarely make that many fail.
+const WAL_TRUNCATE_TRIES: u32 = 8;
 /// How many [`CheckpointsOutsideLock`] exist.
 static BULK_WRITERS: AtomicUsize = AtomicUsize::new(0);
 
@@ -952,8 +955,8 @@ pub(crate) struct CheckpointsOutsideLock<'a> {
     log: Option<std::fs::File>,
     /// The log's salts and number of frames at the last checkpoint.
     at_last: Option<([u8; 8], i64)>,
-    /// Readers did not let go in time for the last truncation.
-    truncate_failed: bool,
+    /// Truncations in a row that readers did not let go for in time.
+    truncate_failures: u32,
     closing: bool,
 }
 
@@ -974,7 +977,7 @@ impl<'a> CheckpointsOutsideLock<'a> {
             saving_interval: CHECKPOINT_INTERVAL_SAVING,
             log: None,
             at_last: None,
-            truncate_failed: false,
+            truncate_failures: 0,
             closing: false,
         })
     }
@@ -995,7 +998,10 @@ impl<'a> CheckpointsOutsideLock<'a> {
         // A round of the log that passed the size limit is not left for the
         // interval, or what a fast disk writes meanwhile would set its size.
         let over = self.log_round().is_some_and(|(_, over)| over)
-            && (!self.truncate_failed || self.last.elapsed() >= CHECKPOINT_INTERVAL_SAVING);
+            // A failed truncation is tried again at once. After many a reader
+            // is staying, and writers should not wait on it each time.
+            && (self.truncate_failures < WAL_TRUNCATE_TRIES
+                || self.last.elapsed() >= CHECKPOINT_INTERVAL_SAVING);
         if !over && self.last.elapsed() < interval {
             return;
         }
@@ -1009,13 +1015,13 @@ impl<'a> CheckpointsOutsideLock<'a> {
     /// only a truncation, which waits for them, ends that. One that starts over
     /// is left alone: truncating holds the write lock for the length of a sync.
     ///
-    /// With readers that are always active the log therefore holds at most
-    /// `WAL_TRUNCATE_ABOVE` plus what is written between two calls of
-    /// [`Self::run`] twice over: up to the call that first finds it past the
-    /// limit, and up to the one that finds it held. That does not depend on how
-    /// long the pass runs, and on the disk only through how much one slice
-    /// writes. A single reader that stays for longer than
-    /// `WAL_TRUNCATE_WAIT` lets the log grow for as long as it stays.
+    /// With readers that are always active, but none for long, the log therefore
+    /// holds at most `WAL_TRUNCATE_ABOVE` plus what is written between a few
+    /// calls of [`Self::run`]: up to the call that first finds it past the
+    /// limit, the one that finds it held, and one more for each truncation the
+    /// readers outlast, `WAL_TRUNCATE_TRIES` at most. That does not depend on
+    /// how long the pass runs, and on the disk only through how much one slice
+    /// writes. A reader that stays lets the log grow for as long as it stays.
     fn checkpoint(&mut self) {
         // Passive: it never waits for another connection, and what it cannot
         // copy now stays in the log for the next call.
@@ -1049,9 +1055,11 @@ impl<'a> CheckpointsOutsideLock<'a> {
             let busy = self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
                 r.get::<_, i64>(0)
             });
-            self.truncate_failed = !matches!(busy, Ok(0));
-            if !self.truncate_failed {
+            if matches!(busy, Ok(0)) {
+                self.truncate_failures = 0;
                 self.at_last = None;
+            } else {
+                self.truncate_failures += 1;
             }
             let _ = self
                 .conn
