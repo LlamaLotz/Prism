@@ -1,9 +1,11 @@
 import { test, expect, type Page } from '@playwright/test';
+import { waitForAppRevealed } from './helpers/appRevealed';
 
 const boot = async (page: Page, theme = 'industrial', mode = 'dark') => {
   await page.setViewportSize({ width: 1440, height: 960 });
   await page.goto(`/tests/notebook/app-harness.html?view=notebook&source-chooser&theme=${theme}&mode=${mode}`);
   await expect(page.locator('.sidebar')).toBeVisible({ timeout: 45000 });
+  await waitForAppRevealed(page);
   await page.getByRole('button', { name: 'Open notebook', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Back to notebooks' })).toBeVisible();
   await expect(page.locator('[data-note-path="/vault/Literature/Thiruvalluvar.md"]')).toBeVisible();

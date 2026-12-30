@@ -1,4 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
+import { waitForAppRevealed } from './helpers/appRevealed';
 
 test.setTimeout(120000);
 
@@ -7,6 +8,7 @@ const boot = async (page: Page) => {
   page.on('pageerror', (error) => errors.push(error.message));
   await page.goto('/tests/notebook/app-harness.html?view=editor&theme=industrial&mode=dark');
   await expect(page.locator('.sidebar')).toBeVisible({ timeout: 45000 });
+  await waitForAppRevealed(page);
   await page.locator('[data-note-path="/vault/Loose.md"]').click();
   await expect(page.locator('[data-region="editor"] .cm-content')).toBeVisible({ timeout: 45000 });
   return errors;

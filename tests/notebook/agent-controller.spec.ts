@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { waitForAppRevealed } from './helpers/appRevealed';
 
 const url = '/tests/notebook/app-harness.html';
 
@@ -14,6 +15,7 @@ test('appController drives navigation, inspect, click, type, toggle and HUD/Esca
   page.on('pageerror', (error) => errors.push(error.message));
   await page.goto(`${url}?view=editor`);
   await expect(page.locator('.sidebar')).toBeVisible({ timeout: 45000 });
+  await waitForAppRevealed(page);
 
   const initial = await controllerTool(page, 'ui_inspect_screen');
   expect(initial.ok).toBe(true);
@@ -62,6 +64,7 @@ test('appController drives navigation, inspect, click, type, toggle and HUD/Esca
   inspected = await controllerTool(page, 'ui_inspect_screen');
   expect((inspected as any).layout).toBe('editor');
   await expect(page.locator('.sidebar')).toBeVisible();
+  await waitForAppRevealed(page);
 
   // ui_click: resolve by inspected agentId and open a note.
   inspected = await controllerTool(page, 'ui_inspect_screen');

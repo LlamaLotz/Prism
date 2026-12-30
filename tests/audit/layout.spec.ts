@@ -1,6 +1,7 @@
 import { test, expect, type Page } from '@playwright/test';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
+import { waitForAppRevealed } from '../notebook/helpers/appRevealed';
 
 /**
  * Three-width visual/layout gate for the Glisse spacing fixes.
@@ -71,6 +72,7 @@ async function bootEditor(page: Page, theme: Theme) {
   await page.setViewportSize({ width: 1440, height: 960 });
   await page.goto(`/tests/notebook/app-harness.html?${themeQuery(theme)}&view=editor`);
   await expect(page.locator('.sidebar-note-row').first()).toBeVisible({ timeout: 45000 });
+  await waitForAppRevealed(page);
   await page.locator('[data-note-path="/vault/Loose.md"]').click();
   await expect(page.locator('.editor-toolbar')).toBeVisible({ timeout: 45000 });
 }

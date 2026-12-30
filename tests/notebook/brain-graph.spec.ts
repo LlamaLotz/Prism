@@ -1,4 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
+import { waitForAppRevealed } from './helpers/appRevealed';
 
 const appUrl = '/tests/notebook/app-harness.html';
 const geometryUrl = '/tests/notebook/brain-geometry-harness.html';
@@ -24,6 +25,7 @@ const bootGraph = async (page: Page, search = '?view=graph&theme=industrial&mode
   });
   await page.goto(`${appUrl}${search}`);
   await expect(page.locator('.sidebar')).toBeVisible({ timeout: 45000 });
+  await waitForAppRevealed(page);
   await expect(page.locator(graph)).toBeVisible({ timeout: 15000 });
   return errors;
 };
