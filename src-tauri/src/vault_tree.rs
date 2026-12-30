@@ -1886,7 +1886,7 @@ mod tests {
         for run in ["first", "warm"] {
             let started = std::time::Instant::now();
             let database = db::Database::open(&db_path).unwrap();
-            let (_, legacy) = crate::knowledge::prepare_activation(&database.conn, root.clone()).unwrap();
+            let (_, legacy) = crate::knowledge::prepare_activation(&database.conn, root.clone(), None).unwrap();
             let opened = started.elapsed();
             assert!(has_cached_rows(&database.conn, &root_key).unwrap());
             let page = snapshot_from_db(&database.conn, &root, &root_key, &router, "", 0, 500).unwrap();

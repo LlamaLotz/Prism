@@ -89,8 +89,12 @@ impl KnowledgeRuntime {
 
 /// Everything activation reads from the database. None of it depends on the
 /// number of notes. The flag asks for the one-time legacy tag pass, which does.
-pub(crate) fn prepare_activation(conn: &Connection, root: PathBuf) -> Result<(Scope, bool), String> {
-    let id = vault(conn, &root)?;
+pub(crate) fn prepare_activation(
+    conn: &Connection,
+    root: PathBuf,
+    alias: Option<String>,
+) -> Result<(Scope, bool), String> {
+    let id = vault_with_alias(conn, &root, alias)?;
     let scope = Scope {
         vault_id: id,
         root,
@@ -163,6 +167,12 @@ pub(crate) fn activate_if(
 ) -> Result<Scope, String> {
     // Resolved before the lock: a slow network drive must not block saves.
     let root = crate::path_util::resolve_vault_root(root)?;
+    let alias = find_vault_alias(
+        &crate::db::init_db(app)?,
+        &root,
+        resolve_stored_root,
+        VAULT_ALIAS_LIMIT,
+    )?;
     let _mutation = operations::lock()?;
     if !wanted() {
         return Err("SUPERSEDED: A newer vault was opened".into());
@@ -174,7 +184,7 @@ pub(crate) fn activate_if(
         return Ok(s.clone());
     }
     let conn = crate::db::init_db(app)?;
-    let (scope, legacy_tags) = prepare_activation(&conn, root)?;
+    let (scope, legacy_tags) = prepare_activation(&conn, root, alias)?;
     *active = Some(scope.clone());
     drop(active);
     crate::relocation::recover_pending(app, &conn, &scope)?;
@@ -312,7 +322,62 @@ pub fn current(app: &tauri::AppHandle) -> Result<Scope, String> {
         .clone()
         .ok_or("Open a vault first".into())
 }
-pub fn vault(conn: &Connection, root: &Path) -> Result<String, String> {
+/// How long opening a vault waits, in total, for the roots of other vaults to
+/// resolve.
+const VAULT_ALIAS_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn resolve_stored_root(stored: &Path) -> Option<PathBuf> {
+    crate::path_util::resolve_vault_root(stored).ok()
+}
+
+fn stored_vaults(conn: &Connection) -> Result<Vec<(String, String)>, String> {
+    let mut stmt = conn
+        .prepare("SELECT id,root FROM knowledge_vaults")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+/// The stored vault whose root is another spelling of `root` (a symlinked
+/// parent directory or a mapped drive in rows of older builds). Only rows that
+/// do not match as text are resolved, each on its own thread because a dead
+/// drive can block for a long time; a root not resolved within `limit` counts
+/// as a different vault. `root` itself was just resolved, so its drive answers.
+pub(crate) fn find_vault_alias(
+    conn: &Connection,
+    root: &Path,
+    resolve: impl Fn(&Path) -> Option<PathBuf> + Clone + Send + 'static,
+    limit: std::time::Duration,
+) -> Result<Option<String>, String> {
+    let rows = stored_vaults(conn)?;
+    if rows
+        .iter()
+        .any(|(_, stored)| crate::path_util::same_root(Path::new(stored), root))
+    {
+        return Ok(None);
+    }
+    let deadline = std::time::Instant::now() + limit;
+    let (send, receive) = std::sync::mpsc::channel();
+    for (id, stored) in rows {
+        let (send, resolve, root) = (send.clone(), resolve.clone(), root.to_path_buf());
+        std::thread::spawn(move || {
+            let matches = resolve(Path::new(&stored))
+                .is_some_and(|resolved| crate::path_util::same_root(&resolved, &root));
+            if matches {
+                let _ = send.send(id);
+            }
+        });
+    }
+    drop(send);
+    let wait = deadline.saturating_duration_since(std::time::Instant::now());
+    Ok(receive.recv_timeout(wait).ok())
+}
+
+/// The id of the vault at `root`, created if needed. `alias` is what
+/// `find_vault_alias` found for it.
+fn vault_with_alias(conn: &Connection, root: &Path, alias: Option<String>) -> Result<String, String> {
     let root = crate::path_util::path_id(root);
     if let Some(id) = conn
         .query_row(
@@ -329,27 +394,12 @@ pub fn vault(conn: &Connection, root: &Path) -> Result<String, String> {
     // `\\?\UNC\server\share\...`). Reuse that vault row and rewrite its root to
     // the clean canonical spelling so the vault id (and all vault-scoped data)
     // survives the migration.
-    let rows: Vec<(String, String)> = {
-        let mut stmt = conn
-            .prepare("SELECT id,root FROM knowledge_vaults")
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-            .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?
-    };
-    if let Some((id, _)) = rows.into_iter().find(|(_, stored)| {
-        if crate::path_util::same_root(Path::new(stored), Path::new(&root)) {
-            return true;
-        }
-        // Legacy rows may hold the pre-resolution spelling (e.g. a symlinked
-        // parent directory or a mapped drive). Resolve it before deciding this
-        // is a different vault so the same folder keeps one vault id.
-        crate::path_util::resolve_vault_root(Path::new(stored))
-            .map(|resolved| crate::path_util::same_root(&resolved, Path::new(&root)))
-            .unwrap_or(false)
-    }) {
+    let existing = stored_vaults(conn)?
+        .into_iter()
+        .find(|(_, stored)| crate::path_util::same_root(Path::new(stored), Path::new(&root)))
+        .map(|(id, _)| id)
+        .or(alias);
+    if let Some(id) = existing {
         conn.execute(
             "UPDATE knowledge_vaults SET root=?1 WHERE id=?2",
             params![root, id],
@@ -366,28 +416,10 @@ pub fn vault(conn: &Connection, root: &Path) -> Result<String, String> {
     Ok(id)
 }
 
-/// The stored vault whose root is another spelling of `root`.
-pub(crate) fn find_vault_alias(
-    conn: &Connection,
-    root: &Path,
-    resolve: impl Fn(&Path) -> Option<PathBuf> + Clone + Send + 'static,
-    _limit: std::time::Duration,
-) -> Result<Option<String>, String> {
-    let mut stmt = conn
-        .prepare("SELECT id,root FROM knowledge_vaults")
-        .map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-        .map_err(|e| e.to_string())?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
-    Ok(rows
-        .into_iter()
-        .find(|(_, stored)| {
-            resolve(Path::new(stored))
-                .is_some_and(|resolved| crate::path_util::same_root(&resolved, root))
-        })
-        .map(|(id, _)| id))
+pub fn vault(conn: &Connection, root: &Path) -> Result<String, String> {
+    let canonical = PathBuf::from(crate::path_util::path_id(root));
+    let alias = find_vault_alias(conn, &canonical, resolve_stored_root, VAULT_ALIAS_LIMIT)?;
+    vault_with_alias(conn, &canonical, alias)
 }
 
 /// Whether an optional legacy table exists on this connection. Search and
@@ -2484,7 +2516,7 @@ mod tag_reconcile_tests {
             )
             .unwrap()
         };
-        let (scope, needs_tag_pass) = prepare_activation(c, root.clone()).unwrap();
+        let (scope, needs_tag_pass) = prepare_activation(c, root.clone(), None).unwrap();
         assert_eq!(scope.vault_id, id);
         assert!(needs_tag_pass);
         assert_eq!((tags(), stamped()), (0, 0));
@@ -2493,7 +2525,7 @@ mod tag_reconcile_tests {
         assert_eq!((tags(), stamped()), (0, 0));
         reconcile_legacy_tags(c, &id, || true).unwrap();
         assert_eq!((tags(), stamped()), (1, 1));
-        assert!(!prepare_activation(c, root).unwrap().1);
+        assert!(!prepare_activation(c, root, None).unwrap().1);
     }
 
     #[test]
