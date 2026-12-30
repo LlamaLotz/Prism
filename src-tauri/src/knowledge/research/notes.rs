@@ -345,6 +345,7 @@ fn research_create_notes_blocking(
 ) -> Result<ResearchNotes, String> {
     let scope = crate::study::scope(&app, &vault_path)?;
     let _lock = operations::lock()?;
+    crate::study::check(&app, &scope)?;
     let prepared = prepare_notes(&scope.root, &keys, &folder)?;
     // The new notes are masked from the watcher, so their rows are written here.
     let indexed = crate::db::init_db(&app).and_then(|conn| {

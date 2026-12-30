@@ -331,6 +331,7 @@ fn research_add_sources_blocking(
     }
     let scope = crate::study::scope(&app, &vault_path)?;
     let _lock = operations::lock()?;
+    crate::study::check(&app, &scope)?;
     let library = crate::study::db(&scope)?;
     crate::study::collection(&library, &collection_id)?;
     let mut normalized = Vec::new();
