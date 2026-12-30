@@ -17,8 +17,21 @@ use std::{
 static MUTATIONS: Mutex<()> = Mutex::new(());
 /// Callers of [`lock`] that do not have it yet.
 static WAITING: AtomicUsize = AtomicUsize::new(0);
+/// [`lock`] calls so far.
+static CALLS: AtomicUsize = AtomicUsize::new(0);
 /// How long a batch loop keeps the lock before it lets others in.
 pub(crate) const BATCH_SLICE: Duration = Duration::from_millis(30);
+/// How many callers have asked for the lock: a change means someone is saving.
+pub(crate) fn lock_calls() -> usize {
+    CALLS.load(Ordering::SeqCst)
+}
+/// The longest a slice grows to while nobody is waiting.
+pub(crate) const IDLE_BATCH_SLICE: Duration = Duration::from_millis(250);
+
+/// Whether a loop that started its slice this long ago should end it.
+pub(crate) fn slice_over(elapsed: Duration) -> bool {
+    elapsed >= IDLE_BATCH_SLICE || (elapsed >= BATCH_SLICE && WAITING.load(Ordering::SeqCst) > 0)
+}
 
 fn acquire() -> Result<MutexGuard<'static, ()>, String> {
     MUTATIONS
@@ -26,6 +39,7 @@ fn acquire() -> Result<MutexGuard<'static, ()>, String> {
         .map_err(|_| "RECOVERY_REQUIRED: mutation coordinator unavailable".into())
 }
 pub fn lock() -> Result<MutexGuard<'static, ()>, String> {
+    CALLS.fetch_add(1, Ordering::SeqCst);
     WAITING.fetch_add(1, Ordering::SeqCst);
     let guard = acquire();
     WAITING.fetch_sub(1, Ordering::SeqCst);

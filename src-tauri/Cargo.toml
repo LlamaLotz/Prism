@@ -39,7 +39,7 @@ scraper = "0.22"
 html2md = "0.2"
 reqwest = { version = "0.12", features = ["rustls-tls", "json", "multipart", "stream", "blocking"] }
 keyring = { version = "3", features = ["apple-native", "windows-native", "linux-native-sync-persistent"] }
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "v7"] }
 libc = "0.2"
 fs2 = "0.4"
 urlencoding = "2"

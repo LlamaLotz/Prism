@@ -13,6 +13,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crate::db::{GraphLinkMeta, GraphNodeMeta, GraphPayload};
 use crate::relocation::PathRouter;
@@ -953,6 +954,121 @@ const ALIAS_LOOKUP_SQL: &str =
      FROM aliases a LEFT JOIN notes n ON n.id=a.note_id
      WHERE a.alias = ?1 COLLATE NOCASE";
 
+/// Hashes of every key a lookup can match, so a full build skips the queries
+/// that cannot return a row. Keys are folded like `COLLATE NOCASE`; a clash
+/// only costs a query. About 10 bytes per key.
+#[derive(Default)]
+pub(crate) struct KnownKeys {
+    paths: HashSet<u64>,
+    ids: HashSet<u64>,
+    titles: HashSet<u64>,
+    aliases: HashSet<u64>,
+}
+
+fn key_hash(key: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for byte in key.bytes() {
+        byte.to_ascii_lowercase().hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn may_match(set: Option<&HashSet<u64>>, key: &str) -> bool {
+    set.map_or(true, |set| set.contains(&key_hash(key)))
+}
+
+impl KnownKeys {
+    fn load(conn: &Connection, vault_id: &str) -> Result<Self, String> {
+        let mut known = Self::default();
+        let error = |e: rusqlite::Error| e.to_string();
+        let mut add = |sql: &str,
+                       params: &[&dyn rusqlite::ToSql],
+                       first: &mut HashSet<u64>,
+                       second: Option<&mut HashSet<u64>>|
+         -> Result<(), String> {
+            let mut second = second;
+            let mut stmt = conn.prepare(sql).map_err(error)?;
+            let mut rows = stmt.query(params).map_err(error)?;
+            while let Some(row) = rows.next().map_err(error)? {
+                if let Some(value) = row.get::<_, Option<String>>(0).map_err(error)? {
+                    first.insert(key_hash(&value));
+                }
+                if let Some(set) = second.as_deref_mut() {
+                    if let Some(value) = row.get::<_, Option<String>>(1).map_err(error)? {
+                        set.insert(key_hash(&value));
+                    }
+                }
+            }
+            Ok(())
+        };
+        add(
+            "SELECT path, title FROM knowledge_notes WHERE vault_id=?1 AND deleted=0",
+            &[&vault_id],
+            &mut known.paths,
+            Some(&mut known.titles),
+        )?;
+        if crate::knowledge::table_exists(conn, "notes") {
+            add(
+                "SELECT id, title FROM notes",
+                &[],
+                &mut known.ids,
+                Some(&mut known.titles),
+            )?;
+        }
+        if crate::knowledge::table_exists(conn, "aliases") {
+            add("SELECT alias FROM aliases", &[], &mut known.aliases, None)?;
+        }
+        Ok(known)
+    }
+}
+
+/// What one full build keeps between its steps.
+pub(crate) struct EdgeBuild {
+    known: KnownKeys,
+    /// Read connections that resolve beside each other; none for a database
+    /// in memory.
+    readers: Vec<Connection>,
+}
+
+/// Most threads that resolve links at once during a full build.
+const EDGE_READERS: usize = 4;
+
+impl EdgeBuild {
+    fn new(conn: &Connection, vault_id: &str) -> Result<Self, String> {
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get() / 2);
+        let mut readers = Vec::new();
+        if let Some(path) = conn.path().filter(|path| !path.is_empty()) {
+            for _ in 0..threads.min(EDGE_READERS) {
+                let reader = Connection::open_with_flags(
+                    path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )
+                .map_err(|e| e.to_string())?;
+                reader
+                    .busy_timeout(Duration::from_secs(5))
+                    .and_then(|()| {
+                        reader.execute_batch(
+                            "PRAGMA cache_size=-16384; PRAGMA mmap_size=134217728;",
+                        )
+                    })
+                    .map_err(|e| e.to_string())?;
+                reader.set_prepared_statement_cache_capacity(64);
+                readers.push(reader);
+            }
+        }
+        Ok(Self { known: KnownKeys::load(conn, vault_id)?, readers })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Lookups<'a> {
+    knowledge: bool,
+    notes: bool,
+    known: Option<&'a KnownKeys>,
+}
+
 fn lookup_exact(
     conn: &Connection,
     vault_id: &str,
@@ -960,7 +1076,7 @@ fn lookup_exact(
     root_key: &str,
     rel: &str,
     router: Option<&PathRouter>,
-    knowledge_available: bool,
+    lookups: Lookups,
 ) -> Result<Option<NoteEntry>, String> {
     let mut variants: Vec<String> = vec![rel.to_string()];
     let lower = rel.to_lowercase();
@@ -974,21 +1090,19 @@ fn lookup_exact(
         let abs = crate::path_util::path_id(
             &root.join(variant.replace('/', std::path::MAIN_SEPARATOR_STR)),
         );
-        if knowledge_available {
+        if lookups.knowledge && may_match(lookups.known.map(|k| &k.paths), &abs) {
             let exact: Option<(String, String)> = conn
-                .query_row(KNOWLEDGE_EXACT_SQL, params![vault_id, &abs], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })
+                .prepare_cached(KNOWLEDGE_EXACT_SQL)
+                .map_err(|e| e.to_string())?
+                .query_row(params![vault_id, &abs], |r| Ok((r.get(0)?, r.get(1)?)))
                 .optional()
                 .map_err(|e| e.to_string())?;
             let row = if exact.is_some() {
                 exact
             } else {
-                conn.query_row(
-                    KNOWLEDGE_EXACT_NOCASE_SQL,
-                    params![vault_id, &abs],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
+                conn.prepare_cached(KNOWLEDGE_EXACT_NOCASE_SQL)
+                    .map_err(|e| e.to_string())?
+                    .query_row(params![vault_id, &abs], |r| Ok((r.get(0)?, r.get(1)?)))
                 .optional()
                 .map_err(|e| e.to_string())?
             };
@@ -998,21 +1112,21 @@ fn lookup_exact(
                 }
             }
         }
-        if !crate::knowledge::table_exists(conn, "notes") {
+        if !lookups.notes || !may_match(lookups.known.map(|k| &k.ids), &abs) {
             continue;
         }
         let exact: Option<(String, String)> = conn
-            .query_row(NOTES_EXACT_SQL, params![&abs], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
+            .prepare_cached(NOTES_EXACT_SQL)
+            .map_err(|e| e.to_string())?
+            .query_row(params![&abs], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()
             .map_err(|e| e.to_string())?;
         let row = if exact.is_some() {
             exact
         } else {
-            conn.query_row(NOTES_EXACT_NOCASE_SQL, params![&abs], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
+            conn.prepare_cached(NOTES_EXACT_NOCASE_SQL)
+                .map_err(|e| e.to_string())?
+                .query_row(params![&abs], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()
             .map_err(|e| e.to_string())?
         };
@@ -1032,11 +1146,14 @@ fn lookup_title(
     root_key: &str,
     title: &str,
     router: Option<&PathRouter>,
-    knowledge_available: bool,
+    lookups: Lookups,
 ) -> Result<Vec<NoteEntry>, String> {
     let mut out = Vec::new();
+    if !may_match(lookups.known.map(|k| &k.titles), title) {
+        return Ok(out);
+    }
     let mut seen = HashSet::new();
-    if crate::knowledge::table_exists(conn, "notes") {
+    if lookups.notes {
         let mut stmt = conn
             .prepare_cached(NOTES_TITLE_SQL)
             .map_err(|e| e.to_string())?;
@@ -1054,9 +1171,9 @@ fn lookup_title(
             }
         }
     }
-    if out.is_empty() && knowledge_available {
+    if out.is_empty() && lookups.knowledge {
         let mut stmt = conn
-            .prepare(KNOWLEDGE_TITLE_SQL)
+            .prepare_cached(KNOWLEDGE_TITLE_SQL)
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params![vault_id, title], |r| {
@@ -1082,14 +1199,7 @@ fn lookup_alias(
     alias: &str,
     router: Option<&PathRouter>,
 ) -> Result<Vec<NoteEntry>, String> {
-    let has_aliases: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='aliases')",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(false);
-    if !has_aliases {
+    if !crate::knowledge::table_exists(conn, "aliases") {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
@@ -1100,7 +1210,7 @@ fn lookup_alias(
         "SELECT note_id, '', note_id FROM aliases WHERE alias = ?1 COLLATE NOCASE"
     };
     let mut stmt = conn
-        .prepare(sql)
+        .prepare_cached(sql)
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map(params![alias], |r| {
@@ -1138,7 +1248,7 @@ fn lookup_suffix(
     root_key: &str,
     target: &str,
     router: Option<&PathRouter>,
-    knowledge_available: bool,
+    lookups: Lookups,
 ) -> Result<Vec<NoteEntry>, String> {
     let trimmed = target.trim_matches('/');
     let lower = trimmed.to_lowercase();
@@ -1154,7 +1264,7 @@ fn lookup_suffix(
             root_key,
             &stem,
             router,
-            knowledge_available,
+            lookups,
         )?;
         let mut out = Vec::new();
         let mut seen = HashSet::new();
@@ -1184,9 +1294,9 @@ fn lookup_suffix(
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for pattern in patterns {
-        if knowledge_available {
+        if lookups.knowledge {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT path, title FROM knowledge_notes
                      WHERE vault_id=?1 AND deleted=0
                        AND replace(lower(path), '\\', '/') LIKE ?2 ESCAPE '\\'",
@@ -1212,11 +1322,11 @@ fn lookup_suffix(
                 }
             }
         }
-        if !crate::knowledge::table_exists(conn, "notes") {
+        if !lookups.notes {
             continue;
         }
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, title FROM notes
                  WHERE replace(lower(id), '\\', '/') LIKE ?1 ESCAPE '\\'",
             )
@@ -1254,14 +1364,24 @@ pub fn resolve_note_refs_with_conn(
     targets: &[String],
     router: Option<&PathRouter>,
 ) -> Result<Vec<ResolvedNoteRef>, String> {
+    resolve_refs(conn, vault_id, root, from_path, targets, router, None)
+}
+
+fn resolve_refs(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+    from_path: Option<&str>,
+    targets: &[String],
+    router: Option<&PathRouter>,
+    known: Option<&KnownKeys>,
+) -> Result<Vec<ResolvedNoteRef>, String> {
     let root_key = vault_root_key(root);
-    let knowledge_available: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_notes')",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(false);
+    let lookups = Lookups {
+        knowledge: crate::knowledge::table_exists(conn, "knowledge_notes"),
+        notes: crate::knowledge::table_exists(conn, "notes"),
+        known,
+    };
 
     let from_rel = from_path.and_then(|path| {
         let p = Path::new(path);
@@ -1298,7 +1418,7 @@ pub fn resolve_note_refs_with_conn(
             &root_key,
             rel,
             router,
-            knowledge_available,
+            lookups,
         )
         .ok()
         .flatten()
@@ -1333,7 +1453,7 @@ pub fn resolve_note_refs_with_conn(
                     &root_key,
                     &cleaned,
                     router,
-                    knowledge_available,
+                    lookups,
                 )?;
                 if exact.is_some() {
                     exact
@@ -1350,7 +1470,7 @@ pub fn resolve_note_refs_with_conn(
                             &root_key,
                             &joined,
                             router,
-                            knowledge_available,
+                            lookups,
                         )?
                     };
                     if relative.is_some() {
@@ -1364,7 +1484,7 @@ pub fn resolve_note_refs_with_conn(
                             &root_key,
                             &cleaned,
                             router,
-                            knowledge_available,
+                            lookups,
                         )?;
                         pick_candidates(suffix, &from_dir)
                     } else {
@@ -1394,7 +1514,7 @@ pub fn resolve_note_refs_with_conn(
                         &root_key,
                         key,
                         router,
-                        knowledge_available,
+                        lookups,
                     )?;
                     if let Some(entry) = pick_candidates(title_hit, &from_dir) {
                         title_entry = Some(entry);
@@ -1408,7 +1528,10 @@ pub fn resolve_note_refs_with_conn(
                     let mut alias_entry = None;
                     for key in &keys {
                         let alias_hit =
-                            lookup_alias(conn, root, &root_key, key, router)?;
+                            match may_match(known.map(|k| &k.aliases), key) {
+                                true => lookup_alias(conn, root, &root_key, key, router)?,
+                                false => Vec::new(),
+                            };
                         if let Some(entry) = pick_candidates(alias_hit, &from_dir) {
                             alias_entry = Some(entry);
                             break;
@@ -1531,6 +1654,16 @@ fn in_write_tx<T>(
     let out = f(&tx)?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(out)
+}
+
+/// A write of background maintenance. Saves wait for it on the mutation lock,
+/// which wakes them at once, not in SQLite's busy handler, which sleeps.
+fn maintenance_tx<T>(
+    conn: &Connection,
+    f: impl FnOnce(&Connection) -> Result<T, String>,
+) -> Result<T, String> {
+    let _mutation = crate::knowledge::operations::lock_batch()?;
+    in_write_tx(conn, f)
 }
 
 /// Puts the connection's busy timeout back when dropped.
@@ -1696,13 +1829,13 @@ fn resolve_outgoing(
     router: Option<&PathRouter>,
     source_id: &str,
     source_path: &str,
+    known: Option<&KnownKeys>,
 ) -> Result<Vec<String>, String> {
     let raw = raw_targets_for_source(conn, source_id, source_path)?;
     if raw.is_empty() {
         return Ok(Vec::new());
     }
-    let resolved =
-        resolve_note_refs_with_conn(conn, vault_id, root, Some(source_path), &raw, router)?;
+    let resolved = resolve_refs(conn, vault_id, root, Some(source_path), &raw, router, known)?;
     let source_key = crate::path_util::compare_key(source_path);
     let mut out: Vec<String> = Vec::new();
     let mut seen = HashSet::new();
@@ -1748,16 +1881,14 @@ fn update_graph_node_degree(
         .query_row(params![node, range.0, range.1], |r| r.get(0))
         .map_err(|e| e.to_string())?;
     if degree == 0 {
-        conn.execute(
-            "DELETE FROM graph_node_degree WHERE vault_id=?1 AND note_id=?2",
-            params![vault_id, node],
-        )
+        conn.prepare_cached("DELETE FROM graph_node_degree WHERE vault_id=?1 AND note_id=?2")
+            .and_then(|mut stmt| stmt.execute(params![vault_id, node]))
     } else {
-        conn.execute(
+        conn.prepare_cached(
             "INSERT INTO graph_node_degree(vault_id,note_id,degree) VALUES(?1,?2,?3)
              ON CONFLICT(vault_id,note_id) DO UPDATE SET degree=excluded.degree",
-            params![vault_id, node, degree],
         )
+        .and_then(|mut stmt| stmt.execute(params![vault_id, node, degree]))
     }
     .map_err(|e| e.to_string())?;
     Ok(())
@@ -1795,7 +1926,7 @@ fn refresh_source(
     let targets = if deleted {
         Vec::new()
     } else {
-        resolve_outgoing(conn, vault_id, root, router, note_id, source_path)?
+        resolve_outgoing(conn, vault_id, root, router, note_id, source_path, None)?
     };
     conn.execute(
         "DELETE FROM resolved_graph_edges WHERE source=?1",
@@ -1930,22 +2061,33 @@ fn catch_up_step(
             return Ok((0, false));
         }
         rows.truncate(batch);
+        let mut more = more;
         let range = vault_path_range(root);
         let mut referrers: HashSet<String> = HashSet::new();
+        let started = Instant::now();
+        let mut applied = 0;
         for (id, path, title, deleted, _) in &rows {
             if let Some(sources) =
                 record_note_identity(conn, vault_id, &range, id, path, title, *deleted)?
             {
                 referrers.extend(sources);
             }
-        }
-        if inline.is_some_and(|max| referrers.len() > max) {
-            // Undo the identity rows so the background pass sees the change.
-            return Err("too many referrers for an inline refresh".into());
-        }
-        for (id, path, _, deleted, _) in &rows {
-            referrers.remove(path);
+            if inline.is_some_and(|max| referrers.len() > max) {
+                // Undo the identity rows so the background pass sees the change.
+                return Err("too many referrers for an inline refresh".into());
+            }
             refresh_source(conn, vault_id, root, router, id, path, *deleted)?;
+            applied += 1;
+            if inline.is_none() && step_over(started, applied) {
+                break;
+            }
+        }
+        if applied < rows.len() {
+            rows.truncate(applied);
+            more = true;
+        }
+        for (_, path, ..) in &rows {
+            referrers.remove(path);
         }
         for path in referrers {
             let row: Option<(String, i64)> = conn
@@ -1971,7 +2113,7 @@ fn catch_up_step(
     if inline.is_some() {
         try_write_tx(conn, apply)
     } else {
-        in_write_tx(conn, apply)
+        maintenance_tx(conn, apply)
     }
 }
 
@@ -2018,6 +2160,7 @@ pub(crate) fn rebuild_resolved_edges_step(
     vault_root: &Path,
     router: Option<&PathRouter>,
     batch_size: usize,
+    build: &mut Option<EdgeBuild>,
 ) -> Result<(usize, bool), String> {
     if derived_data_stale(conn, vault_id) {
         if maintenance_row(conn, vault_id).is_some() {
@@ -2034,86 +2177,339 @@ pub(crate) fn rebuild_resolved_edges_step(
         vault_root.to_path_buf()
     };
     let batch_size = batch_size.max(1);
-    let cursor = match maintenance_row(conn, vault_id) {
+    let row = maintenance_row(conn, vault_id);
+    let cursor = match row {
         Some((state, cursor)) if state == "done" && !watermark_from_the_future(&cursor) => {
             return catch_up_step(conn, vault_id, &root, router, &cursor, batch_size, None);
         }
         Some((state, cursor)) if state == "running" => cursor,
+        Some((state, cursor)) if state == "degrees" => {
+            return count_degrees_step(conn, vault_id, &root, &cursor);
+        }
         _ => {
             ensure_edge_schema(conn)?;
+            if !clear_edge_cache_step(conn, vault_id, &root)? {
+                return Ok((0, false));
+            }
             let start = format!("{}|{}|", vault_revision(conn, vault_id), unix_now() - 1);
-            in_write_tx(conn, |conn| {
-                let range = vault_path_range(&root);
-                conn.execute(
-                    "DELETE FROM resolved_graph_edges WHERE source>=?1 AND source<?2",
-                    params![range.0, range.1],
-                )
-                .map_err(|e| e.to_string())?;
-                for table in ["graph_node_degree", "resolved_edge_notes"] {
-                    conn.execute(&format!("DELETE FROM {table} WHERE vault_id=?1"), [vault_id])
-                        .map_err(|e| e.to_string())?;
-                }
-                set_maintenance_state(conn, vault_id, "running", &start)
-            })?;
+            set_maintenance_state(conn, vault_id, "running", &start)?;
+            // Keys kept from an earlier build lack the notes added since, and
+            // the catch-up of this build does not replay those.
+            *build = None;
             start
         }
     };
+    // Keys are loaded once per build. A note added later is replayed
+    // afterwards, and so are the notes that link to it.
+    let build = match build {
+        Some(build) => build,
+        None => build.insert(EdgeBuild::new(conn, vault_id)?),
+    };
+    build_edges_step(conn, vault_id, &root, router, &cursor, batch_size, build)
+}
+
+/// How long one step of background maintenance keeps a write transaction, once
+/// it has done `STEP_MIN` items: a slow machine still makes progress.
+const STEP_BUDGET: Duration = Duration::from_millis(30);
+const STEP_MIN: usize = 16;
+
+fn step_over(started: Instant, done: usize) -> bool {
+    done >= STEP_MIN && started.elapsed() >= STEP_BUDGET
+}
+
+/// Empties the vault's edge cache before a full build, one bounded chunk per
+/// transaction. False while rows are left; the state then says "clearing".
+fn clear_edge_cache_step(conn: &Connection, vault_id: &str, root: &Path) -> Result<bool, String> {
+    let range = vault_path_range(root);
+    let started = Instant::now();
+    loop {
+        let more = maintenance_tx(conn, |conn| {
+            let edges = conn
+                .prepare_cached(
+                    "DELETE FROM resolved_graph_edges WHERE rowid IN (SELECT rowid
+                     FROM resolved_graph_edges WHERE source>=?1 AND source<?2 LIMIT 500)",
+                )
+                .and_then(|mut stmt| stmt.execute(params![range.0, range.1]))
+                .map_err(|e| e.to_string())?;
+            let mut removed = edges;
+            let mut more = edges == 500;
+            for sql in [
+                "DELETE FROM graph_node_degree WHERE rowid IN
+                 (SELECT rowid FROM graph_node_degree WHERE vault_id=?1 LIMIT 500)",
+                "DELETE FROM resolved_edge_notes WHERE rowid IN
+                 (SELECT rowid FROM resolved_edge_notes WHERE vault_id=?1 LIMIT 500)",
+            ] {
+                let rows = conn
+                    .prepare_cached(sql)
+                    .and_then(|mut stmt| stmt.execute([vault_id]))
+                    .map_err(|e| e.to_string())?;
+                removed += rows;
+                more |= rows == 500;
+            }
+            if removed > 0 {
+                set_maintenance_state(conn, vault_id, "clearing", "")?;
+            }
+            Ok(more)
+        })?;
+        if !more {
+            return Ok(true);
+        }
+        if started.elapsed() >= STEP_BUDGET {
+            return Ok(false);
+        }
+    }
+}
+
+struct BuiltNote {
+    id: String,
+    path: String,
+    sig: String,
+    targets: Vec<String>,
+}
+
+/// What the build stores for each of `notes`, read in one snapshot.
+fn resolve_batch(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+    router: Option<&PathRouter>,
+    known: &KnownKeys,
+    notes: &[(String, String, String)],
+) -> Result<Vec<BuiltNote>, String> {
+    let _read = match conn.is_autocommit() {
+        true => Some(conn.unchecked_transaction().map_err(|e| e.to_string())?),
+        false => None,
+    };
+    let mut built = Vec::with_capacity(notes.len());
+    for (id, path, title) in notes {
+        let keys = note_link_keys(path, title, &aliases_for_note(conn, path, id));
+        let sig = serde_json::json!([path, false, keys]).to_string();
+        let targets = resolve_outgoing(conn, vault_id, root, router, id, path, Some(known))?;
+        built.push(BuiltNote { id: id.clone(), path: path.clone(), sig, targets });
+    }
+    Ok(built)
+}
+
+/// One batch of the full build. Links are resolved outside the write
+/// transaction, so writers wait only for the inserts. A note that changes in
+/// between is replayed by the catch-up after the build, like one that changes
+/// after its row was written.
+fn build_edges_step(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+    router: Option<&PathRouter>,
+    cursor: &str,
+    batch_size: usize,
+    build: &mut EdgeBuild,
+) -> Result<(usize, bool), String> {
     let mut parts = cursor.splitn(3, '|');
     let revision = parts.next().unwrap_or("0").to_string();
     let since = parts.next().unwrap_or("0").to_string();
     let after = parts.next().unwrap_or("").to_string();
-    in_write_tx(conn, |conn| {
-        let batch: Vec<(String, String, String)> = {
-            let mut stmt = conn
+    let batch: Vec<(String, String, String)> = {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT id, path, title FROM knowledge_notes
+                 WHERE vault_id=?1 AND deleted=0 AND path>?2
+                 ORDER BY path LIMIT ?3",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![vault_id, after, batch_size as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    let last_batch = batch.len() < batch_size;
+    let known = &build.known;
+    let built = if build.readers.is_empty() || batch.len() < 2 {
+        resolve_batch(conn, vault_id, root, router, known, &batch)?
+    } else {
+        let share = batch.len().div_ceil(build.readers.len());
+        std::thread::scope(|threads| {
+            let parts: Vec<_> = batch
+                .chunks(share)
+                .zip(build.readers.iter_mut())
+                .map(|(part, reader)| {
+                    threads.spawn(move || {
+                        resolve_batch(reader, vault_id, root, router, known, part)
+                    })
+                })
+                .collect();
+            let mut built = Vec::with_capacity(batch.len());
+            for part in parts {
+                built.extend(part.join().map_err(|_| "link resolution failed")??);
+            }
+            Ok::<_, String>(built)
+        })?
+    };
+    maintenance_tx(conn, |conn| {
+        let started = Instant::now();
+        let mut written = 0;
+        for note in &built {
+            let json = serde_json::to_string(&note.targets).map_err(|e| e.to_string())?;
+            conn.prepare_cached(
+                "INSERT OR REPLACE INTO resolved_edge_notes(note_id,vault_id,path,sig,targets)
+                 VALUES(?1,?2,?3,?4,?5)",
+            )
+            .and_then(|mut stmt| {
+                stmt.execute(params![note.id, vault_id, note.path, note.sig, json])
+            })
+            .map_err(|e| e.to_string())?;
+            conn.prepare_cached("DELETE FROM resolved_graph_edges WHERE source=?1")
+                .and_then(|mut stmt| stmt.execute([&note.path]))
+                .map_err(|e| e.to_string())?;
+            let mut insert = conn
                 .prepare_cached(
-                    "SELECT id, path, title FROM knowledge_notes
-                     WHERE vault_id=?1 AND deleted=0 AND path>?2
-                     ORDER BY path LIMIT ?3",
+                    "INSERT OR IGNORE INTO resolved_graph_edges(source,target) VALUES(?1,?2)",
                 )
                 .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map(params![vault_id, after, batch_size as i64], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                })
-                .map_err(|e| e.to_string())?;
-            rows.collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())?
-        };
-        for (id, path, title) in &batch {
-            let keys = note_link_keys(path, title, &aliases_for_note(conn, path, id));
-            conn.prepare_cached(
-                "INSERT OR REPLACE INTO resolved_edge_notes(note_id,vault_id,path,sig)
-                 VALUES(?1,?2,?3,?4)",
-            )
-            .map_err(|e| e.to_string())?
-            .execute(params![
-                id,
-                vault_id,
-                path,
-                serde_json::json!([path, false, keys]).to_string()
-            ])
-            .map_err(|e| e.to_string())?;
-            refresh_source(conn, vault_id, &root, router, id, path, false)?;
+            for target in &note.targets {
+                insert
+                    .execute(params![note.path, target])
+                    .map_err(|e| e.to_string())?;
+            }
+            written += 1;
+            if step_over(started, written) {
+                break;
+            }
         }
-        match batch.last() {
-            Some((_, last, _)) if batch.len() == batch_size => {
+        if written == built.len() && last_batch {
+            // Degrees are counted once all edges are in, not once per link.
+            set_maintenance_state(conn, vault_id, "degrees", &format!("{revision}|{since}|s"))?;
+        } else if let Some(last) = built[..written].last() {
+            set_maintenance_state(
+                conn,
+                vault_id,
+                "running",
+                &format!("{revision}|{since}|{}", last.path),
+            )?;
+        }
+        Ok((written, false))
+    })
+}
+
+/// Counts the degree of every node with an edge, sources first and then
+/// targets. The cursor ends in `s` or `t` and the last node counted.
+fn count_degrees_step(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+    cursor: &str,
+) -> Result<(usize, bool), String> {
+    let mut parts = cursor.splitn(3, '|');
+    let revision = parts.next().unwrap_or("0").to_string();
+    let since = parts.next().unwrap_or("0").to_string();
+    let position = parts.next().unwrap_or("s");
+    let sources = !position.starts_with('t');
+    let after = position.get(1..).unwrap_or("").to_string();
+    let range = vault_path_range(root);
+    maintenance_tx(conn, |conn| {
+        let started = Instant::now();
+        let nodes = if sources {
+            let from = if after.is_empty() { &range.0 } else { &after };
+            query_strings(
+                conn,
+                "SELECT DISTINCT source FROM resolved_graph_edges
+                 WHERE source>?1 AND source<?2 ORDER BY source LIMIT 500",
+                &[from, &range.1],
+            )?
+        } else {
+            query_strings(
+                conn,
+                "SELECT DISTINCT target FROM resolved_graph_edges
+                 WHERE target>?1 ORDER BY target LIMIT 500",
+                &[&after],
+            )?
+        };
+        let phase = if sources { 's' } else { 't' };
+        let mut last = None;
+        let mut counted = 0;
+        // A target that is also a source was counted with the sources.
+        let mut is_source = conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM resolved_graph_edges
+                 WHERE source=?1 AND ?1>=?2 AND ?1<?3)",
+            )
+            .map_err(|e| e.to_string())?;
+        for node in &nodes {
+            let counted_before = !sources
+                && is_source
+                    .query_row(params![node, range.0, range.1], |r| r.get::<_, bool>(0))
+                    .map_err(|e| e.to_string())?;
+            if !counted_before {
+                update_graph_node_degree(conn, vault_id, &range, node)?;
+            }
+            last = Some(node);
+            counted += 1;
+            if step_over(started, counted) {
+                break;
+            }
+        }
+        let next = match last {
+            Some(last) if counted < nodes.len() || nodes.len() == 500 => {
+                Some(format!("{phase}{last}"))
+            }
+            _ if sources => Some("t".into()),
+            _ => None,
+        };
+        match next {
+            Some(next) => {
                 set_maintenance_state(
                     conn,
                     vault_id,
-                    "running",
-                    &format!("{revision}|{since}|{last}"),
+                    "degrees",
+                    &format!("{revision}|{since}|{next}"),
                 )?;
-                Ok((batch.len(), false))
+                Ok((0, false))
             }
-            _ => {
+            None => {
                 set_maintenance_state(conn, vault_id, "done", &format!("{revision}|{since}|"))?;
-                Ok((batch.len(), true))
+                // Not done yet: the next step replays what changed meanwhile.
+                Ok((0, false))
             }
         }
     })
 }
 
-/// Runs `rebuild_resolved_edges_step` until the cache is current.
+/// Runs `rebuild_resolved_edges_step` until the cache is current or
+/// `keep_going` returns false, pausing between steps. Returns the notes
+/// processed.
+pub(crate) fn maintain_resolved_edges(
+    conn: &Connection,
+    vault_id: &str,
+    vault_root: &Path,
+    router: Option<&PathRouter>,
+    batch_size: usize,
+    pause: Duration,
+    mut keep_going: impl FnMut() -> Result<bool, String>,
+) -> Result<usize, String> {
+    let _cache = crate::db::BulkCache::new(conn)?;
+    let mut checkpoints = crate::engine::indexer::CheckpointsOutsideLock::new(conn)?;
+    // A step writes far more pages than the 4 MB at which a save would copy
+    // them itself.
+    checkpoints.saving_interval = Duration::ZERO;
+    let mut build = None;
+    let mut total = 0usize;
+    while keep_going()? {
+        let (processed, done) = rebuild_resolved_edges_step(
+            conn, vault_id, vault_root, router, batch_size, &mut build,
+        )?;
+        total += processed;
+        if done {
+            break;
+        }
+        // No read snapshot is open here, so the log can start over.
+        checkpoints.run();
+        // Let saves and the indexer take the write lock.
+        std::thread::sleep(pause);
+    }
+    Ok(total)
+}
+
 #[cfg(test)]
 pub(crate) fn rebuild_resolved_edges(
     conn: &Connection,
@@ -2122,15 +2518,9 @@ pub(crate) fn rebuild_resolved_edges(
     router: Option<&PathRouter>,
     batch_size: usize,
 ) -> Result<usize, String> {
-    let mut total = 0usize;
-    loop {
-        let (processed, done) =
-            rebuild_resolved_edges_step(conn, vault_id, vault_root, router, batch_size)?;
-        total += processed;
-        if done {
-            return Ok(total);
-        }
-    }
+    maintain_resolved_edges(conn, vault_id, vault_root, router, batch_size, Duration::ZERO, || {
+        Ok(true)
+    })
 }
 
 /// Starts background maintenance of the active vault's edge cache. Cheap to
@@ -2150,20 +2540,18 @@ pub(crate) fn start_edge_maintenance(app: &tauri::AppHandle) {
                 let scope = crate::knowledge::current(&app)?;
                 let conn = crate::db::init_db(&app)?;
                 let router = crate::relocation::router_from_app(&app);
-                while router.active_relocations().is_empty() {
-                    let (_, done) = rebuild_resolved_edges_step(
-                        &conn,
-                        &scope.vault_id,
-                        &scope.root,
-                        None,
-                        500,
-                    )?;
-                    if done || crate::knowledge::current(&app)?.vault_id != scope.vault_id {
-                        break;
-                    }
-                    // Let saves and the indexer take the write lock.
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
+                maintain_resolved_edges(
+                    &conn,
+                    &scope.vault_id,
+                    &scope.root,
+                    None,
+                    500,
+                    Duration::from_millis(10),
+                    || {
+                        Ok(router.active_relocations().is_empty()
+                            && crate::knowledge::current(&app)?.vault_id == scope.vault_id)
+                    },
+                )?;
                 Ok(())
             })();
             if let Err(error) = result {
@@ -2209,7 +2597,7 @@ pub(crate) fn explicit_target_paths_for_source(
     let targets = if resolved_edges_current(conn, vault_id) {
         query_strings(conn, TARGETS_OF_SOURCE_SQL, &[&source_path])?
     } else {
-        resolve_outgoing(conn, vault_id, root, router, source_id, source_path)?
+        resolve_outgoing(conn, vault_id, root, router, source_id, source_path, None)?
     };
     Ok(targets
         .into_iter()
@@ -3168,7 +3556,7 @@ mod edge_cache_tests {
             .unwrap();
         assert!(!resolved_edges_current(&v.conn, &v.id));
         assert_eq!(
-            rebuild_resolved_edges_step(&v.conn, &v.id, &v.root, None, 2).unwrap(),
+            rebuild_resolved_edges_step(&v.conn, &v.id, &v.root, None, 2, &mut None).unwrap(),
             (0, true)
         );
         v.conn
@@ -3176,11 +3564,140 @@ mod edge_cache_tests {
             .unwrap();
         mark_edge_targets_ready(&v.conn, &v.id);
         assert!(!resolved_edges_current(&v.conn, &v.id));
-        let step = rebuild_resolved_edges_step(&v.conn, &v.id, &v.root, None, 2).unwrap();
+        let step = rebuild_resolved_edges_step(&v.conn, &v.id, &v.root, None, 2, &mut None).unwrap();
         assert_eq!(step, (2, false));
         assert!(!resolved_edges_current(&v.conn, &v.id));
         rebuild_resolved_edges(&v.conn, &v.id, &v.root, None, 2).unwrap();
         assert_eq!(v.targets("A.md"), vec![v.path("B.md")]);
+    }
+
+    /// The full build as one refresh per note, the way the catch-up does it.
+    fn build_note_by_note(v: &Vault) {
+        v.conn
+            .execute(
+                "DELETE FROM resolved_graph_edges WHERE source>=?1 AND source<?2",
+                params![vault_path_range(&v.root).0, vault_path_range(&v.root).1],
+            )
+            .unwrap();
+        for table in ["graph_node_degree", "resolved_edge_notes"] {
+            v.conn
+                .execute(&format!("DELETE FROM {table} WHERE vault_id=?1"), [&v.id])
+                .unwrap();
+        }
+        let notes: Vec<(String, String, String)> = v
+            .conn
+            .prepare("SELECT id,path,title FROM knowledge_notes WHERE vault_id=?1 AND deleted=0 ORDER BY path")
+            .unwrap()
+            .query_map([&v.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let range = vault_path_range(&v.root);
+        for (id, path, title) in notes {
+            record_note_identity(&v.conn, &v.id, &range, &id, &path, &title, false).unwrap();
+            refresh_source(&v.conn, &v.id, &v.root, None, &id, &path, false).unwrap();
+        }
+    }
+
+    /// Edges, degrees and the per-note rows of one vault.
+    fn edge_cache(v: &Vault) -> Vec<String> {
+        let mut out: Vec<String> = resolved_edges_for_vault(&v.conn, &v.root)
+            .unwrap()
+            .into_iter()
+            .map(|(source, target)| format!("edge {source} -> {target}"))
+            .collect();
+        for sql in [
+            "SELECT 'degree '||note_id||' '||degree FROM graph_node_degree WHERE vault_id=?1 ORDER BY 1",
+            "SELECT 'note '||note_id||' '||path||' '||sig||' '||targets FROM resolved_edge_notes WHERE vault_id=?1 ORDER BY 1",
+        ] {
+            out.extend(query_strings(&v.conn, sql, &[&v.id]).unwrap());
+        }
+        out
+    }
+
+    #[test]
+    fn the_bulk_build_equals_one_refresh_per_note() {
+        let v = Vault::new();
+        v.write("a/Same.md", "[[Same]] [[b_1/Same]] [[nowhere]] [[../Top]]");
+        v.write("b_1/Same.md", "[[./Same]] [[100%/Deep/Leaf]] [[nickname]]");
+        v.write("100%/Deep/Leaf.md", "[[Deep/Leaf]] [[Top.md]] [[SAME]]");
+        v.write("100%/Other.md", "[[Leaf|shown]] [[Leaf#part]] [[missing/dir/Note]]");
+        v.write("bX1/Same.md", "[[Same]]");
+        v.write("Top.md", "[[a/Same]] [[Nowhere]] [[量子]]");
+        v.write("量子.md", "[[Top]] [[q.pdf]]");
+        v.write("Empty.md", "");
+        // More link targets than one page of the degree count.
+        let many: String = (0..700).map(|i| format!("[[ghost {i}]] ")).collect();
+        v.write("Many.md", &many);
+        let aliased = v.path("Empty.md");
+        v.conn
+            .execute("INSERT INTO aliases(alias,note_id) VALUES('nickname',?1)", [&aliased])
+            .unwrap();
+        v.conn
+            .execute("INSERT INTO links(source,target) VALUES(?1,'Top')", [&aliased])
+            .unwrap();
+        // A second vault in the same database with the same names.
+        let other = tempfile::tempdir().unwrap();
+        let other_root = std::fs::canonicalize(other.path()).unwrap();
+        let other_id = crate::knowledge::vault(&v.conn, &other_root).unwrap();
+        for (name, content) in [("Same.md", "[[Top]]"), ("Top.md", "[[Same]] [[nickname]]")] {
+            let path = crate::path_util::path_id(&other_root.join(name));
+            std::fs::write(&path, content).unwrap();
+            let title = name.trim_end_matches(".md");
+            db::upsert_note_with_stat(&v.conn, &path, title, &path, &[], None, None, Some(""))
+                .unwrap();
+            crate::knowledge::sync(&v.conn, &other_id, &path, content).unwrap();
+        }
+        mark_edge_targets_ready(&v.conn, &v.id);
+        ensure_edge_schema(&v.conn).unwrap();
+        build_note_by_note(&v);
+        let expected = edge_cache(&v);
+        assert!(expected.len() > 700, "{expected:?}");
+        for batch in [2, 500] {
+            set_maintenance_state(&v.conn, &v.id, "stale", "").unwrap();
+            assert!(rebuild_resolved_edges(&v.conn, &v.id, &v.root, None, batch).unwrap() >= 9);
+            assert_eq!(edge_cache(&v), expected, "batch {batch}");
+            assert!(resolved_edges_current(&v.conn, &v.id));
+        }
+        // Every step resumes from the stored cursor alone, as after a restart.
+        set_maintenance_state(&v.conn, &v.id, "stale", "").unwrap();
+        let mut steps = 0;
+        while !rebuild_resolved_edges_step(&v.conn, &v.id, &v.root, None, 2, &mut None)
+            .unwrap()
+            .1
+        {
+            steps += 1;
+            assert!(steps < 100);
+        }
+        assert_eq!(edge_cache(&v), expected);
+    }
+
+    #[test]
+    fn a_build_that_starts_over_loads_the_keys_again() {
+        let v = Vault::new();
+        v.write("A.md", "[[Later]]");
+        v.write("B.md", "[[A]]");
+        v.write("C.md", "x");
+        mark_edge_targets_ready(&v.conn, &v.id);
+        let mut build = None;
+        let step = |build: &mut Option<EdgeBuild>| {
+            rebuild_resolved_edges_step(&v.conn, &v.id, &v.root, None, 2, build).unwrap()
+        };
+        assert_eq!(step(&mut build), (2, false));
+        // Added before the next build starts, so no catch-up replays it.
+        let later = v.write("Later.md", "y");
+        v.conn
+            .execute(
+                "UPDATE knowledge_notes SET updated_at=unixepoch()-100 WHERE path=?1",
+                [&later],
+            )
+            .unwrap();
+        set_maintenance_state(&v.conn, &v.id, "stale", "").unwrap();
+        while !step(&mut build).1 {}
+        assert_eq!(v.targets("A.md"), vec![later]);
+        let built = edge_cache(&v);
+        build_note_by_note(&v);
+        assert_eq!(built, edge_cache(&v));
     }
 
     #[test]
