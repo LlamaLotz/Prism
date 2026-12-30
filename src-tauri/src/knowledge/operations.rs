@@ -506,19 +506,35 @@ fn persist_payload(c: &Connection, id: &str, m: &Mutation) -> Result<(), String>
 
 /// Rebuild derived metadata idempotently after publication; keep history and IDs.
 fn reconcile(c: &Connection, scope: &Scope, m: &Mutation, undo: bool) -> Result<(), String> {
-    if let Some(dest) = &m.destination {
+    reconcile_rows(c, scope, m, undo).inspect_err(|_| {
+        // The files changed and the tree may not have: the next pass must look.
         crate::vault_tree::note_missed_changes(&scope.root);
+    })
+}
+
+fn reconcile_rows(c: &Connection, scope: &Scope, m: &Mutation, undo: bool) -> Result<(), String> {
+    let root_key = crate::vault_tree::vault_root_key(&scope.root);
+    let folder_rel = |path: &str| crate::vault_tree::relative_slashes(&scope.root, Path::new(path));
+    if let Some(dest) = &m.destination {
         let (old, new) = if undo {
             (dest.as_str(), m.source.as_str())
         } else {
             (m.source.as_str(), dest.as_str())
         };
+        let (old_rel, new_rel) = (folder_rel(old), folder_rel(new));
         // Operations carry filesystem paths; the index keys on canonical ids.
         let old_id = crate::path_util::path_id(Path::new(old));
         let new_id = crate::path_util::path_id(Path::new(new));
         let (old, new) = (old_id.as_str(), new_id.as_str());
         if m.tool == "move_folder" {
-            crate::db::rename_folder_paths(c, old, new)?;
+            crate::vault_tree::move_folder_tree_rows(
+                c,
+                &root_key,
+                old,
+                new,
+                &old_rel.unwrap_or_default(),
+                &new_rel.unwrap_or_default(),
+            )?;
         } else {
             // One deferred-FK transaction moves canonical and legacy path keys together.
             let tx = c.unchecked_transaction().map_err(persistence)?;
@@ -576,9 +592,7 @@ fn reconcile(c: &Connection, scope: &Scope, m: &Mutation, undo: bool) -> Result<
         for path in indexed {
             if !Path::new(&path).exists() {
                 super::remove(c, &path)?;
-                crate::vault_tree::note_missed_changes(&scope.root);
-                c.execute("DELETE FROM notes WHERE id=?1", [&path])
-                    .map_err(persistence)?;
+                crate::vault_tree::drop_note(c, &scope.root, &path)?;
                 c.execute(
                     "DELETE FROM backlinks WHERE source_path=?1 OR target_path=?1",
                     [&path],
@@ -605,27 +619,31 @@ fn reconcile(c: &Connection, scope: &Scope, m: &Mutation, undo: bool) -> Result<
                 .file_stem()
                 .unwrap_or_default()
                 .to_string_lossy();
-            // A new or moved note gets no folder or counts here; a pass adds them.
-            let in_tree: bool = c
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM notes WHERE id=?1)",
-                    [path.as_ref()],
-                    |r| r.get(0),
-                )
-                .map_err(persistence)?;
-            if !in_tree || m.destination.is_some() {
-                crate::vault_tree::note_missed_changes(&scope.root);
-            }
-            crate::db::upsert_note(
+            crate::vault_tree::place_note(
                 c,
+                &scope.root,
+                &scope.vault_id,
                 &path,
                 &title,
-                &path,
                 &crate::watcher::extract_aliases(&text),
             )?;
             crate::db::sync_note_tags(c, &path, &text)?;
             crate::db::update_links_flat(c, &path, &crate::db::extract_applied_links(&text))?;
             crate::db::history::record_note_version(c, &path, &text)?;
+        }
+    }
+    // Folders the operation created, or removed again on undo.
+    if m.tool == "create_folder" && Path::new(&m.source).is_dir() {
+        if let Some(rel) = folder_rel(&m.source) {
+            crate::vault_tree::ensure_folder_chain(c, &root_key, &rel)?;
+        }
+    }
+    let own_folder = (m.tool == "create_folder").then_some(&m.source);
+    for dir in own_folder.into_iter().chain(&m.parents) {
+        if !Path::new(dir).exists() {
+            if let Some(rel) = folder_rel(dir) {
+                crate::vault_tree::remove_folder_rows(c, &root_key, &rel)?;
+            }
         }
     }
     Ok(())
@@ -1128,11 +1146,13 @@ mod tests {
         assert_eq!(page(&db.conn, &s, "Fresh"), ["c"]);
         assert_eq!(folder_counts(&db.conn, &s)[0], ("Fresh".to_string(), 0, 1));
         undo(&db.conn, &s, &id).unwrap();
-        assert_eq!(
-            folder_counts(&db.conn, &s),
-            vec![("New".to_string(), 0, 1), ("Old".to_string(), 0, 2)]
-        );
         assert_eq!(crate::vault_tree::missed_changes_epoch(&s.root), before);
+        // The folder stays on disk for the retained recovery copy, now empty.
+        // A full pass must agree with what the operation left behind.
+        let left = folder_counts(&db.conn, &s);
+        assert_eq!(left[0], ("Fresh".to_string(), 0, 0));
+        crate::engine::indexer::index_vault_with_conn(&s.root, &db.conn, &s, None).unwrap();
+        assert_eq!(folder_counts(&db.conn, &s), left);
     }
     #[test]
     fn a_deleted_note_leaves_its_folder_count_and_a_new_folder_gets_a_row() {
