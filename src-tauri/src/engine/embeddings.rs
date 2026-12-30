@@ -2773,10 +2773,10 @@ fn rank_related(
         .optional()
         .map_err(|e| e.to_string())?;
     let bm25_hits = match vault {
-        Some(vault) => crate::db::fts_bm25_vault_candidates(
+        Some(vault) => crate::knowledge::search::keyword_candidates(
             conn,
-            &salient_strings,
             &vault,
+            &salient_strings,
             note_id,
             MAX_BM25_CANDIDATES.max(candidate_k.min(200)),
         )
@@ -2785,7 +2785,7 @@ fn rank_related(
     };
     let mut bm25_rank: HashMap<String, usize> = HashMap::new();
     for (position, hit) in bm25_hits.iter().enumerate() {
-        bm25_rank.entry(hit.note_path.clone()).or_insert(position + 1);
+        bm25_rank.entry(hit.clone()).or_insert(position + 1);
     }
 
     // 3. Union of dense and lexical candidates, bounded for exact reranking.
@@ -2799,8 +2799,8 @@ fn rank_related(
     let mut candidates: Vec<String> = dense_candidates;
     let mut seen_candidates: HashSet<String> = candidates.iter().cloned().collect();
     for hit in &bm25_hits {
-        if seen_candidates.insert(hit.note_path.clone()) {
-            candidates.push(hit.note_path.clone());
+        if seen_candidates.insert(hit.clone()) {
+            candidates.push(hit.clone());
         }
     }
 
@@ -4517,14 +4517,14 @@ mod tests {
 
         // BM25 lexical candidates over salient terms include the music trio.
         let bach_terms = extract_salient_terms("Johann Sebastian Bach", &bach_cleaned);
-        let bm25_hits = crate::db::fts_bm25_candidates(
+        let bm25_paths = crate::knowledge::search::keyword_candidates(
             &db.conn,
+            &vault_id,
             &bach_terms,
             &bach_path,
             20,
         )
         .unwrap();
-        let bm25_paths: Vec<&str> = bm25_hits.iter().map(|hit| hit.note_path.as_str()).collect();
         assert!(
             bm25_paths.iter().any(|path| path.contains("Georg Christian Lehms")),
             "BM25 should retrieve Lehms: {bm25_paths:?}"
