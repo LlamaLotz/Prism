@@ -1014,6 +1014,8 @@ fn search_vault_blocks(
     };
     let _lock = crate::embed_guard(&state);
     let hits = engine.search_blocks(conn, &q.text, 200)?;
+    let folder = super::search::folder_prefix(conn, &scope.vault_id, q.folder.as_deref())
+        .map_err(|e| e.to_string())?;
     let mut items = Vec::new();
     for hit in hits {
         let mapped: Option<(String, String, String, String, Option<i64>, Option<String>)> = conn
@@ -1066,11 +1068,8 @@ fn search_vault_blocks(
                 (None, path, title, None, None, None)
             }
         };
-        if let Some(folder) = q.folder.as_ref() {
-            let prefix = format!("{}/", folder.trim_end_matches('/'));
-            if !path.starts_with(&prefix) {
-                continue;
-            }
+        if !keeps_block_folder(&folder, &path) {
+            continue;
         }
         if let Some(tag) = q.tag.as_ref() {
             let key = super::search::normalized_tag(tag);
@@ -4699,4 +4698,57 @@ mod related_tests {
             targets(&items)
         );
     }
+
+    /// Block hits are kept by the folder filter as the notes are stored: with
+    /// Windows separators for a vault at `C:\vault`, and with `/` elsewhere.
+    #[test]
+    fn block_search_folder_filter_accepts_native_relative_and_absolute_paths() {
+        use super::super::search::{folder_prefix, scale_timing::synthetic_vault};
+        for (root, sep) in [("C:\\vault", "\\"), ("/home/vault", "/")] {
+            let c = crate::db::Database::open(":memory:").unwrap().conn;
+            let vault = synthetic_vault(&c, root, 30, 1);
+            let stored: String = c
+                .query_row("SELECT root FROM knowledge_vaults WHERE id=?1", [&vault], |r| r.get(0))
+                .unwrap();
+            // Notes 0..10 in `Folder`, 10..20 in `Other`, 20..30 in `Folder\Sub`.
+            let folder_of = |i: usize| match i / 10 {
+                0 => "Folder".to_string(),
+                1 => "Other".to_string(),
+                _ => format!("Folder{sep}Sub"),
+            };
+            let paths: Vec<String> = (0..30)
+                .map(|i| format!("{stored}{sep}{}{sep}n{i}.md", folder_of(i)))
+                .collect();
+            let kept = |folder: &str| -> Vec<usize> {
+                let prefix = folder_prefix(&c, &vault, Some(folder)).unwrap();
+                (0..30)
+                    .filter(|i| keeps_block_folder(&prefix, &paths[*i]))
+                    .collect()
+            };
+            let folder_notes: Vec<usize> = (0..10).chain(20..30).collect();
+            for folder in [
+                "Folder".to_string(),
+                "Folder/".to_string(),
+                "Folder\\".to_string(),
+                format!("{stored}{sep}Folder"),
+                format!("{stored}{sep}Folder{sep}"),
+            ] {
+                assert_eq!(kept(&folder), folder_notes, "{folder}");
+            }
+            assert_eq!(kept("Folder\\Sub"), (20..30).collect::<Vec<_>>());
+            assert_eq!(kept("Folder/Sub/"), (20..30).collect::<Vec<_>>());
+            assert_eq!(kept("Other"), (10..20).collect::<Vec<_>>());
+            assert_eq!(kept(&stored), (0..30).collect::<Vec<_>>());
+            assert_eq!(kept(""), (0..30).collect::<Vec<_>>());
+            for outside in ["/elsewhere/Folder", "D:\\Folder", "../Folder", "Fold"] {
+                assert_eq!(kept(outside), Vec::<usize>::new(), "{outside}");
+            }
+        }
+    }
+}
+
+/// Whether a block hit stored at `path` is inside the folder filter `folder`
+/// (as made by `folder_prefix`, `None` for no filter).
+fn keeps_block_folder(folder: &Option<String>, path: &str) -> bool {
+    folder.as_deref().map_or(true, |prefix| path.starts_with(prefix))
 }

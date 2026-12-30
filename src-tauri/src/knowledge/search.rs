@@ -48,7 +48,7 @@ pub struct SearchPage {
 }
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 struct SearchGroupEntry {
     token: u64,
@@ -265,7 +265,7 @@ fn stored_folder(root: &str, folder: &str) -> String {
 
 /// The folder filter of a query in the form paths are compared with; `None`
 /// when there is none.
-fn folder_prefix(
+pub(crate) fn folder_prefix(
     c: &Connection,
     vault: &str,
     folder: Option<&str>,
@@ -687,7 +687,7 @@ struct BroadScan {
 }
 
 /// What the index's tokenizer makes of a character.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum CharClass {
     /// Ends a word.
     Separator,
@@ -698,11 +698,20 @@ enum CharClass {
 }
 
 thread_local! {
+    /// This thread's answers, so a character costs one lock at most per thread.
     static CHAR_CLASSES: std::cell::RefCell<HashMap<char, CharClass>> = Default::default();
 }
 
-/// Asks the tokenizer about `ch`, once: a table written by hand would differ
-/// from it somewhere, and each difference would lose matches.
+/// The answers of every thread. Only read or written as a whole entry; never
+/// held while SQL runs.
+static SHARED_CHAR_CLASSES: OnceLock<RwLock<HashMap<char, CharClass>>> = OnceLock::new();
+
+fn shared_char_classes() -> &'static RwLock<HashMap<char, CharClass>> {
+    SHARED_CHAR_CLASSES.get_or_init(Default::default)
+}
+
+/// Asks the tokenizer about `ch`, once per process: a table written by hand
+/// would differ from it somewhere, and each difference would lose matches.
 fn char_class(c: &Connection, ch: char) -> rusqlite::Result<CharClass> {
     if ch.is_ascii() {
         return Ok(if ch.is_ascii_alphanumeric() {
@@ -712,6 +721,15 @@ fn char_class(c: &Connection, ch: char) -> rusqlite::Result<CharClass> {
         });
     }
     if let Some(class) = CHAR_CLASSES.with(|classes| classes.borrow().get(&ch).copied()) {
+        return Ok(class);
+    }
+    let known = shared_char_classes()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&ch)
+        .copied();
+    if let Some(class) = known {
+        CHAR_CLASSES.with(|classes| classes.borrow_mut().insert(ch, class));
         return Ok(class);
     }
     c.prepare_cached(
@@ -738,6 +756,10 @@ fn char_class(c: &Connection, ch: char) -> rusqlite::Result<CharClass> {
             .map_or(CharClass::Dropped, CharClass::Letter),
         _ => CharClass::Separator,
     };
+    shared_char_classes()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(ch, class);
     CHAR_CLASSES.with(|classes| classes.borrow_mut().insert(ch, class));
     Ok(class)
 }
@@ -4291,6 +4313,35 @@ pub(crate) mod scale_timing {
                 assert_eq!(count(outside.into()), 0, "{outside}");
             }
         }
+    }
+
+    /// A character asked about on one thread is answered on another without
+    /// the other thread's connection asking SQLite again.
+    #[test]
+    fn a_character_learned_on_one_thread_is_known_on_another() {
+        let ch = '\u{416}';
+        let learned = std::thread::spawn(move || {
+            let c = crate::db::Database::open(":memory:").unwrap().conn;
+            char_class(&c, ch).unwrap()
+        })
+        .join()
+        .unwrap();
+        let (class, probes) = std::thread::spawn(move || {
+            let c = crate::db::Database::open(":memory:").unwrap().conn;
+            let class = char_class(&c, ch).unwrap();
+            let probes: i64 = c
+                .query_row(
+                    "SELECT count(*) FROM sqlite_temp_master WHERE name='char_probe'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            (class, probes)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(class, learned);
+        assert_eq!(probes, 0, "the second thread asked SQLite about U+0416");
     }
 
     #[test]
