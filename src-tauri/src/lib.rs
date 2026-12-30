@@ -856,10 +856,10 @@ pub fn autosave_linker(
 }
 
 /// Single auto-link-on-save call point shared by direct saves and watcher
-/// updates. Above 25k notes `autosave_linker` returns None, so the bounded
-/// dictionary scan is never built for huge vaults.
+/// updates. Mentions are found through the title/alias indexes, so no
+/// dictionary is loaded and ambiguous titles are never linked.
 pub(crate) fn update_save_mentions(
-    app: &tauri::AppHandle,
+    _app: &tauri::AppHandle,
     conn: &rusqlite::Connection,
     vault_id: &str,
     note_id: &str,
@@ -868,10 +868,8 @@ pub(crate) fn update_save_mentions(
     if content.len() > engine::embeddings::MAX_EMBED_CHARS {
         return Ok(());
     }
-    if let Some(linker) = autosave_linker(app, conn, vault_id) {
-        let mentions = linker.find_mentions(content, Some(note_id));
-        db::update_backlinks_in_tx(conn, note_id, &mentions, content)?;
-    }
+    let mentions = linker::mentions::auto_link_candidates(conn, vault_id, note_id, content)?;
+    db::update_backlinks_in_tx(conn, note_id, &mentions, content)?;
     Ok(())
 }
 
@@ -4327,6 +4325,7 @@ pub fn run() {
             graph_api::get_graph_binary,
             graph_api::get_graph_nodes,
             graph_api::find_graph_nodes,
+            resolver::find_notes_by_title,
             engine::embeddings::get_embedding_progress,
             relocation::relocate_vault_entry,
             index_vault,
