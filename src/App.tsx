@@ -6005,10 +6005,13 @@ export default function App() {
           (or the reveal starts), while <SplashScreen /> stays overlaid on top.
           This lets the shell crossfade in from blur + scale instead of cutting
           abruptly from a dead black frame. */}
-      {splashReveal && (
+      {(!isBooting || splashReveal) && (
         <div
           className="app-shell-reveal flex flex-col flex-1 min-h-0"
-          data-revealed={splashSettled ? 'settled' : 'true'}
+          data-revealed={splashSettled ? 'settled' : splashReveal ? 'true' : 'false'}
+          // Hidden behind the splash until the reveal starts: no focus, no
+          // keyboard input and no screen-reader access to the shell meanwhile.
+          inert={!splashReveal ? true : undefined}
         >
           {/* Custom frameless-window titlebar: drag region + view tabs + window controls */}
           <TitleBar
@@ -6211,7 +6214,8 @@ export default function App() {
               />
             </ErrorBoundary>
             )}
-            graph={paneControls => showGraphPane && (
+            // The graph view loads topic groups on mount, so it waits for the splash.
+            graph={paneControls => showGraphPane && splashGone && (
             <GraphViewContainer
               key={`${settings.appearance.themeStyle}|${settings.appearance.themeMode}|${settings.appearance.darkVariant ?? 'default'}`}
               graphData={graphData} notes={notes} folders={folders} onSelectFolder={revealFolder}

@@ -281,6 +281,66 @@ test('splash cross-fades to WebGL when the shader finishes inside the 700 ms gra
   expect(timing.polls).toBeGreaterThan(0);
 });
 
+test('shell mounts behind the splash without graph, topic, backfill or H1 sync calls before the splash is removed', async ({
+  page,
+}) => {
+  test.setTimeout(45000);
+  await page.addInitScript(() => {
+    // Topics on, so the graph view would load topic groups if it mounted early.
+    localStorage.setItem('prism_graph_topics', 'true');
+    const probe: any = { sawSplash: false, shellAtRemoval: null, atRemoval: null };
+    (window as any).__gateProbe = probe;
+    const gated = (call: any) =>
+      call.command === 'get_graph' ||
+      call.command === 'get_graph_version' ||
+      call.command === 'get_topic_groups' ||
+      call.command === 'backfill_embeddings' ||
+      ((call.command === 'read_file' || call.command === 'write_file') &&
+        call.args?.filePath === '/vault/Research/Field notes.md');
+    const scan = () => {
+      const shell = document.querySelector('.app-shell-reveal');
+      if (shell && probe.inertWhileHidden == null && shell.getAttribute('data-revealed') === 'false') {
+        probe.inertWhileHidden = shell.hasAttribute('inert');
+      }
+      if (document.querySelector('.splash-screen-container')) {
+        probe.sawSplash = true;
+        return;
+      }
+      if (!probe.sawSplash || probe.atRemoval != null) return;
+      const calls: any[] = (window as any).fixtureCalls ?? [];
+      probe.shellAtRemoval = document.querySelector('.app-shell-reveal') != null;
+      probe.atRemoval = { total: calls.length, gated: calls.filter(gated).map((c) => c.command) };
+    };
+    new MutationObserver(scan).observe(document, { childList: true, subtree: true });
+  });
+  await page.goto(`${url}?view=graph&h1-sync&slow-backfill`);
+  await page.waitForFunction(() => (window as any).__gateProbe?.atRemoval != null, null, {
+    timeout: 30000,
+  });
+  const probe = await page.evaluate(() => (window as any).__gateProbe);
+  expect(probe.shellAtRemoval).toBe(true);
+  // While the splash covers the shell it is inert: no focus, no screen-reader access.
+  expect(probe.inertWhileHidden).toBe(true);
+  expect(probe.atRemoval.gated).toEqual([]);
+  // The gated work still runs once the splash is gone.
+  await expect
+    .poll(() =>
+      page.evaluate(() =>
+        ((window as any).fixtureCalls ?? []).some(
+          (call: any) => call.command === 'get_graph' || call.command === 'get_graph_version',
+        ),
+      ),
+    )
+    .toBe(true);
+  await expect
+    .poll(() =>
+      page.evaluate(() =>
+        ((window as any).fixtureCalls ?? []).some((call: any) => call.command === 'backfill_embeddings'),
+      ),
+    )
+    .toBe(true);
+});
+
 test('splash makes no other GL calls while abandoning a pending shader compile', async ({
   page,
 }) => {

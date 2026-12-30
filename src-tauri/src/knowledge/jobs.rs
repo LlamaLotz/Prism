@@ -417,6 +417,90 @@ pub async fn cancel_knowledge_job(app: tauri::AppHandle, id: String) -> Result<(
     .map_err(|e| e.to_string())?
 }
 
+/// Starts background deferred-index maintenance. Thin alias so callers that
+/// only depend on the jobs module can start it as well.
+pub(crate) fn start_index_maintenance<A: super::schema::IntoAppHandle>(app: A) {
+    super::schema::start_index_maintenance(app);
+}
+
+#[cfg(test)]
+pub(crate) fn prune_finished_jobs(
+    c: &Connection,
+    vault_id: &str,
+    batch: usize,
+    max_batches: usize,
+) -> Result<usize, String> {
+    let mut batches = 0usize;
+    prune_finished_jobs_while(c, vault_id, batch, || {
+        batches += 1;
+        batches <= max_batches.max(1)
+    })
+}
+
+/// Prunes terminal jobs, keeping the newest 1000 per vault for history and every
+/// `interrupted` row needed for resume flows. Deletes batch by batch until
+/// nothing is left or `keep_going` returns false. The cutoff is found once and the table is walked once, by rowid.
+pub(crate) fn prune_finished_jobs_while(
+    c: &Connection,
+    vault_id: &str,
+    batch: usize,
+    mut keep_going: impl FnMut() -> bool,
+) -> Result<usize, String> {
+    if vault_id.is_empty() {
+        return Ok(0);
+    }
+    let error = |e: rusqlite::Error| e.to_string();
+    let cutoff: Option<(i64, String)> = c
+        .query_row(
+            "SELECT created_at,id FROM knowledge_jobs
+             WHERE vault_id=?1 AND state IN ('succeeded','failed','cancelled')
+             ORDER BY created_at DESC, id DESC LIMIT 1 OFFSET 999",
+            [vault_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(error)?;
+    let Some((cutoff_created, cutoff_id)) = cutoff else {
+        return Ok(0);
+    };
+    let (mut removed, mut after) = (0usize, 0i64);
+    while keep_going() {
+        let rowids: Vec<i64> = {
+            let mut stmt = c
+                .prepare_cached(
+                    "SELECT rowid FROM knowledge_jobs
+                     WHERE rowid>?5 AND +vault_id=?1
+                       AND +state IN ('succeeded','failed','cancelled')
+                       AND (created_at < ?3 OR (created_at = ?3 AND id < ?4))
+                     ORDER BY rowid LIMIT ?2",
+                )
+                .map_err(error)?;
+            let rows = stmt
+                .query_map(
+                    params![vault_id, batch.max(1) as i64, cutoff_created, cutoff_id, after],
+                    |r| r.get(0),
+                )
+                .map_err(error)?;
+            rows.collect::<Result<_, _>>().map_err(error)?
+        };
+        let Some(last) = rowids.last() else {
+            break;
+        };
+        after = *last;
+        let json = serde_json::to_string(&rowids).map_err(|e| e.to_string())?;
+        let tx = crate::db::begin_immediate(c)?;
+        removed += tx
+            .prepare_cached(
+                "DELETE FROM knowledge_jobs WHERE rowid IN (SELECT value FROM json_each(?1))",
+            )
+            .map_err(error)?
+            .execute([json])
+            .map_err(error)?;
+        tx.commit().map_err(error)?;
+    }
+    Ok(removed)
+}
+
 fn slot_for(kind: &str, priority: i64) -> &'static str {
     if kind == "STUDY_GENERATE" {
         "study"
