@@ -536,7 +536,10 @@ const SAMPLE_SQL: &str = "SELECT f.title,f.text FROM knowledge_fts f
 const BROAD_SCAN_ROWS: i64 = 100_000;
 /// Rows read for names in the metadata rows: of a stretch of the index, and of
 /// the matches of the rarer words.
-const BROAD_META_ROWS: usize = 40_000;
+const BROAD_META_ROWS: usize = 25_000;
+/// Rows read after which a word that is in few of them settles for
+/// `FTS_BLOCK_SOME` matching blocks.
+const BROAD_PATIENCE_ROWS: usize = 40_000;
 const RARE_META_ROWS: usize = 4_000;
 /// A filtered search for common words reads the rows of the filtered notes
 /// themselves when there are no more notes than this.
@@ -1314,7 +1317,12 @@ pub(crate) fn lexical_with_cancel(
         let mut meta = c.prepare(if with_meta { META_ROW_SQL } else { "SELECT 0 WHERE ?1=?2" }).map_err(map_err)?;
         let (mut seen, mut matched, mut read) = (0usize, 0usize, 0usize);
         loop {
-            let blocks_done = (seen >= FTS_BLOCK_ENOUGH && blocks.len() >= FTS_BLOCK_NOTES)
+            let enough = if read >= BROAD_PATIENCE_ROWS {
+                FTS_BLOCK_SOME
+            } else {
+                FTS_BLOCK_ENOUGH
+            };
+            let blocks_done = (seen >= enough && blocks.len() >= FTS_BLOCK_NOTES)
                 || seen >= FTS_BLOCK_LIMIT;
             let names_done = !with_meta
                 || named.len() >= FTS_META_LIMIT
