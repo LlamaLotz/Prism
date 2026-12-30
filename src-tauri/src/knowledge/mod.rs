@@ -781,29 +781,36 @@ pub fn move_path(conn: &Connection, old: &str, new: &str) -> Result<(), String> 
     Ok(())
 }
 pub fn remove(conn: &Connection, path: &str) -> Result<(), String> {
-    let path = crate::path_util::path_id(Path::new(path));
-    let path = path.as_str();
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    record_path_change(&tx, path, "note_deleted")?;
-    tx.execute(
+    remove_in_tx(&tx, path)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    crate::db::note_graph_changed();
+    Ok(())
+}
+
+/// Marks a note deleted inside the caller's transaction. Shared by `remove`
+/// and batched writers (watcher batches) so SQL is not duplicated.
+pub(crate) fn remove_in_tx(conn: &Connection, path: &str) -> Result<(), String> {
+    let path = crate::path_util::path_id(Path::new(path));
+    let path = path.as_str();
+    record_path_change(conn, path, "note_deleted")?;
+    conn.execute(
         "DELETE FROM knowledge_fts WHERE note_id IN (SELECT id FROM knowledge_notes WHERE path=?1)",
         [path],
     )
     .map_err(|e| e.to_string())?;
-    tx.execute(
+    conn.execute(
         "DELETE FROM knowledge_note_meta WHERE note_id IN (SELECT id FROM knowledge_notes WHERE path=?1)",
         [path],
     )
     .map_err(|e| e.to_string())?;
-    tx.execute("UPDATE knowledge_blocks SET fts_rowid=NULL WHERE note_id IN (SELECT id FROM knowledge_notes WHERE path=?1)",[path]).map_err(|e|e.to_string())?;
-    tx.execute(
+    conn.execute("UPDATE knowledge_blocks SET fts_rowid=NULL WHERE note_id IN (SELECT id FROM knowledge_notes WHERE path=?1)",[path]).map_err(|e|e.to_string())?;
+    conn.execute(
         "UPDATE knowledge_notes SET deleted=1,empty_fts_rowid=NULL,revision=revision+1,updated_at=unixepoch() WHERE path=?1 AND deleted=0",
         [path],
     )
     .map_err(|e| e.to_string())?;
-    tx.commit().map_err(|e| e.to_string())?;
-    crate::db::note_graph_changed();
     Ok(())
 }
 

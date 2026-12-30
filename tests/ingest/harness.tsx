@@ -17,11 +17,14 @@ const pickedFiles = selection === 'video'
 const pickFile = async () => pickedFiles[0] ?? null;
 const pickFiles = async () => pickedFiles;
 const pickFolder = async () => '/fixtures/folder';
+const pickerFolders = query.has('manyfolders')
+  ? ['Notes', 'Notes/Deep', ...Array.from({ length: 19_998 }, (_, index) => `Folders/Group ${String(index).padStart(5, '0')}`)]
+  : ['Notes', 'Notes/Deep'];
 createRoot(document.getElementById('root')!).render(
   <DialogProvider>
     <IngestModal
       isOpen
-      folders={['Notes', 'Notes/Deep']}
+      folders={pickerFolders}
       visionConfigured={query.has('vision')}
       onClose={() => {}}
       onIngest={(...args) => fixture.calls.push(args)}
