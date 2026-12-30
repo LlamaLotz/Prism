@@ -122,7 +122,7 @@ test('right-clicking a node that is not looked up yet opens its menu once it arr
   const menu = page.getByRole('menu', { name: 'Graph actions' });
   await expect(menu).toBeVisible({ timeout: 30000 });
   const lookup = (await commands(page, 'get_graph_nodes'))[0].args;
-  await menu.getByRole('menuitem', { name: 'Open Note'  }).click();
+  await menu.getByRole('menuitem', { name: 'Open Note' }).click();
   expect(await page.evaluate(() => (window as any).fixtureSelected)).toEqual([`Note ${lookup.indices[0]}.md`]);
 });
 
