@@ -4028,14 +4028,11 @@ async fn get_runtime_config(
     crate::offload::write(move || Ok(get_runtime_config_blocking(app))).await
 }
 
-/// Reading the settings can rewrite them (key and path migration), which must
-/// not overwrite a save running at the same time.
-static SETTINGS_FILE: Mutex<()> = Mutex::new(());
-
 fn get_runtime_config_blocking(
     app: tauri::AppHandle,
 ) -> Option<config::RuntimeConfig> {
-    let _settings = SETTINGS_FILE.lock().unwrap_or_else(|p| p.into_inner());
+    // Reading the settings can rewrite them (key and path migration).
+    let _settings = config::lock_settings();
     let mut cfg = config::load_runtime_config(&app)?;
     let resolved_vault = normalize_vault_path_setting(&cfg.vault_path);
     let vault_changed = resolved_vault != cfg.vault_path;
@@ -4068,7 +4065,7 @@ async fn save_runtime_config(
     mut config: config::RuntimeConfig,
 ) -> Result<config::SettingsSaveResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let _settings = SETTINGS_FILE.lock().unwrap_or_else(|p| p.into_inner());
+        let _settings = config::lock_settings();
         config.vault_path = normalize_vault_path_setting(&config.vault_path);
         let settings = config::save_runtime_config(&app, &config)?;
         let state = app.state::<AppState>();

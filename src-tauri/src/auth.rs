@@ -1098,7 +1098,7 @@ fn auth_disconnect_blocking(
     if !reference.is_empty() {
         delete_keychain(reference)?;
         // Clearing any saved metadata bound to this reference is best-effort.
-        if let Some(mut cfg) = crate::config::load_runtime_config(&app) {
+        let _ = crate::config::update_runtime_config(&app, |cfg| {
             let mut changed = false;
             let clear = |config: &mut crate::config::OmniRouteConfig| {
                 if config.credential_ref == reference {
@@ -1116,10 +1116,8 @@ fn auth_disconnect_blocking(
             for profile in &mut cfg.models.providers {
                 changed |= clear(&mut profile.config);
             }
-            if changed {
-                let _ = crate::config::save_runtime_config(&app, &cfg);
-            }
-        }
+            changed
+        });
     }
     Ok(AuthDisconnectResponse { ok: true })
 }

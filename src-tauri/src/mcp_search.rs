@@ -1026,10 +1026,15 @@ pub async fn web_search_mcp_set_enabled(
     request: WebSearchMcpSetEnabledRequest,
 ) -> Result<WebSearchMcpEnabledResult, String> {
     let enabled = request.enabled;
-    let mut config = crate::config::load_runtime_config(&app).unwrap_or_default();
-    config.web_search_mcp_enabled = enabled;
-    crate::config::save_runtime_config(&app, &config)
-        .map_err(|e| format!("CONFIG_WRITE_FAILED: {e}"))?;
+    let writing = app.clone();
+    crate::offload::write(move || {
+        crate::config::update_runtime_config(&writing, |config| {
+            config.web_search_mcp_enabled = enabled;
+            true
+        })
+        .map_err(|e| format!("CONFIG_WRITE_FAILED: {e}"))
+    })
+    .await?;
     if !enabled {
         shutdown();
         return Ok(WebSearchMcpEnabledResult {
