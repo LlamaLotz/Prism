@@ -699,7 +699,7 @@ export const VaultBranchedTree: React.FC<VaultBranchedTreeProps> = ({
 
   // Auto-load the next page when the virtual window nears the bottom of an
   // expanded folder that still has more direct notes.
-  const loadingMoreRef = useRef<Set<string>>(new Set());
+  const loadingMoreRef = useRef<Map<string, { offset: number; at: number }>>(new Map());
   useEffect(() => {
     if (!useVirtual || !treeHandlers.onLoadMoreNotes || !treeHandlers.folderNextOffsets) return;
     if (end < flatRows.length - 8) return;
@@ -716,17 +716,16 @@ export const VaultBranchedTree: React.FC<VaultBranchedTreeProps> = ({
     if (!nextRow || nextRow.kind !== 'load-more') return;
     const rel = nextRow.folder.relativePath;
     const nextOffset = treeHandlers.folderNextOffsets.get(rel);
-    if (
-      nextOffset == null ||
-      treeHandlers.folderLoading?.has(rel) ||
-      loadingMoreRef.current.has(rel)
-    ) {
+    if (nextOffset == null || treeHandlers.folderLoading?.has(rel)) {
       return;
     }
-    loadingMoreRef.current.add(rel);
+    const previous = loadingMoreRef.current.get(rel);
+    const now = Date.now();
+    if (previous && previous.offset === nextOffset && now - previous.at < 600) {
+      return;
+    }
+    loadingMoreRef.current.set(rel, { offset: nextOffset, at: now });
     treeHandlers.onLoadMoreNotes(rel, nextOffset);
-    const timer = window.setTimeout(() => loadingMoreRef.current.delete(rel), 600);
-    return () => window.clearTimeout(timer);
   }, [
     useVirtual,
     flatRows,

@@ -46,6 +46,7 @@ import { LinkHub } from './LinkHub';
 import { VersionHistoryRuler } from './VersionHistoryRuler';
 import { ResizeHandle } from './ResizeHandle';
 import { appController, type EditorBridgeHandlers } from '../services/appController';
+import { registerEditorDraftProvider } from '../services/editorDraft';
 import { toast } from '../services/toast';
 import { linkerService, LinkMention, BacklinkInfo, DeniedLink } from '../services/linkerService';
 import {
@@ -2939,6 +2940,36 @@ export const Editor: React.FC<EditorProps> = ({
     if(oldPath!==newPath) publishStudyDirty(newPath,false);
     return contentRef.current;
   }),[publishStudyDirty]);
+
+  // Expose the live draft to App-level actions (duplicate note, restore a note
+  // deleted on disk) without propagating every keystroke through React state.
+  useEffect(() => registerEditorDraftProvider(() => {
+    const current = noteRef.current;
+    if (!current) return null;
+    const content = pendingLargeDoc.current?.path === current.path
+      ? materializeLarge(current.path)
+      : (viewRef.current ? viewRef.current.state.doc.toString() : contentRef.current);
+    return { path: current.path, content };
+  }), []);
+
+  // A note discarded after external deletion must not be re-saved by the
+  // editor's debounce timer or note-switch flush.
+  useEffect(() => {
+    const onDiscard = (event: Event) => {
+      const detail = (event as CustomEvent<{ path?: string }>).detail;
+      const path = detail?.path;
+      if (!path || noteRef.current?.path !== path) return;
+      if (timerRef.current) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      dirtyRef.current = false;
+      setIsSaved(true);
+      publishStudyDirty(path, false);
+    };
+    window.addEventListener('prism-editor-discard', onDiscard);
+    return () => window.removeEventListener('prism-editor-discard', onDiscard);
+  }, [publishStudyDirty]);
 
   useEffect(() => {
     if (note) {
