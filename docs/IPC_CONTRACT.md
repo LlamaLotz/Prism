@@ -2066,7 +2066,7 @@ interface OpenedVault {
 - `limit`: optional `number | null`, default `500`, server-clamped `1..=5000`.
 - `cursor`: optional opaque `string | null` from a previous page's `nextCursor`; when present, `offset` is ignored. Pages never skip or repeat notes when the vault changes between pages.
 - `rescan`: optional `boolean | null`, default `false`. Pass `true` only for the user's Refresh action.
-- A root read (`parentRelativePath` empty, `offset` 0, no `cursor`) starts a file-stat pass when the vault has at most 10,000 notes. Above that it starts one only when: the first index is unfinished; `rescan` is `true`; no pass has completed since the vault was opened; the watcher is not running on the vault; changes may have been missed since the last pass (watcher stopped, errored or overflowed, on Windows a burst of 100 or more events, a failed relocation, or an app write that left the tree behind); or the last pass is older than `max(10 minutes, 20 x its duration)`.
+- A root read (`parentRelativePath` empty, `offset` 0, no `cursor`) starts a file-stat pass when the vault has at most 10,000 notes. Above that it starts one only when: the first index is unfinished; `rescan` is `true`; no pass has completed since the vault was opened; the watcher is not running on the vault; changes may have been missed since the last pass (watcher stopped, errored or overflowed, on Windows a burst of 100 or more events, a failed relocation, or an app write that left the tree behind); or the last pass is older than `max(10 minutes, 20 x its duration)`. A full pass also puts back a note stored under the wrong folder, without reading it, and then emits `vault-tree-resync` (`bulk`).
 - Response (`VaultTreeSnapshot`, `camelCase`):
 
 ```json
