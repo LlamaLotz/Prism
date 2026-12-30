@@ -58,6 +58,7 @@ import {
   cachedRefsForNote,
   clearNoteRefCache,
   listenVaultResync,
+  findLoadedNotes,
 } from '../services/linkerService';
 import {
   findSemanticRelatedNotes,
@@ -1117,7 +1118,7 @@ export const Editor: React.FC<EditorProps> = ({
   const resolveCanonicalTitle = useCallback(
     (idOrPath: string, fallbackTitle?: string): string => {
       const needle = String(idOrPath ?? '').toLowerCase();
-      const note = allNotesRef.current.find(
+      const note = findLoadedNotes(allNotesRef.current, needle).find(
         (candidate) =>
           candidate.path.toLowerCase() === needle ||
           candidate.relativePath.toLowerCase() === needle ||

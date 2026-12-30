@@ -10,6 +10,7 @@ import {
   createNoteRefCache,
   clearNoteRefCache,
   listenVaultResync,
+  findLoadedNotes,
   cachedRefsForNote,
   type NoteRefCache,
 } from '../services/linkerService';
@@ -256,42 +257,9 @@ export const LinkHub: React.FC<LinkHubProps> = ({
     setMentionTargets({});
   }, [notePath]);
 
-  const localPaths = useMemo(() => {
-    const paths = new Set<string>();
-    for (const note of allNotes) {
-      for (const value of [note.path, note.relativePath, note.name]) {
-        if (!value) continue;
-        const normalized = normalizePathLower(value);
-        paths.add(normalized);
-        paths.add(stripMdLower(normalized));
-      }
-    }
-    return paths;
-  }, [allNotes]);
-  const localTitles = useMemo(() => {
-    const titles = new Set<string>();
-    for (const note of allNotes) {
-      if (note.title) {
-        titles.add(note.title.trim().toLowerCase());
-        titles.add(stripMdLower(note.title.trim().toLowerCase()));
-      }
-    }
-    return titles;
-  }, [allNotes]);
-
   const isLocallyKnown = useCallback(
-    (query: string) => {
-      const key = normalizeQuery(query);
-      if (!key) return false;
-      const noMd = stripMdLower(key);
-      return (
-        localPaths.has(key) ||
-        localPaths.has(noMd) ||
-        localTitles.has(key) ||
-        localTitles.has(noMd)
-      );
-    },
-    [localPaths, localTitles],
+    (query: string) => findLoadedNotes(allNotes, query).length > 0,
+    [allNotes],
   );
 
   const mentionQuery = useCallback(
@@ -387,33 +355,20 @@ export const LinkHub: React.FC<LinkHubProps> = ({
     (query: string): ResolvedNoteRef | undefined => {
       const key = normalizeQuery(query);
       if (!key) return undefined;
-      if (isLocallyKnown(query)) {
-        const noMd = stripMdLower(key);
-        const note = allNotes.find((candidate) => {
-          const candidates = [
-            normalizePathLower(candidate.path),
-            normalizePathLower(candidate.relativePath),
-            normalizePathLower(candidate.name),
-            candidate.title.trim().toLowerCase(),
-          ];
-          return candidates.some(
-            (value) => value === key || stripMdLower(value) === noMd,
-          );
-        });
-        if (note) {
-          return {
-            query,
-            exists: true,
-            path: note.path,
-            relativePath: note.relativePath,
-            title: note.title,
-          };
-        }
+      const note = findLoadedNotes(allNotes, query)[0];
+      if (note) {
+        return {
+          query,
+          exists: true,
+          path: note.path,
+          relativePath: note.relativePath,
+          title: note.title,
+        };
       }
       const resolved = resolvedRefFor(query);
       return resolved && resolved.exists ? resolved : undefined;
     },
-    [allNotes, isLocallyKnown, resolvedRefFor],
+    [allNotes, resolvedRefFor],
   );
 
   const existsFor = useCallback(
@@ -493,16 +448,11 @@ export const LinkHub: React.FC<LinkHubProps> = ({
   const titleForId = useCallback(
     (id: string) => {
       const needle = normalizeQuery(id);
-      const note = allNotes.find((n) => {
-        const candidates = [
-          normalizePathLower(n.path),
-          normalizePathLower(n.relativePath),
-          n.title.trim().toLowerCase(),
-        ];
-        return candidates.some(
-          (value) => value === needle || stripMdLower(value) === stripMdLower(needle),
-        );
-      });
+      const note = findLoadedNotes(allNotes, needle).find((n) =>
+        [n.path, n.relativePath, n.title].some(
+          (value) => stripMdLower(normalizeQuery(value)) === stripMdLower(needle),
+        ),
+      );
       if (note) return note.title;
       const ref = refForQuery(id);
       if (ref?.title) return ref.title;
@@ -514,7 +464,7 @@ export const LinkHub: React.FC<LinkHubProps> = ({
     (path: string) => {
       const ref = refForQuery(path);
       if (ref?.title) return ref.title;
-      const found = allNotes.find((n) => n.path === path || n.relativePath === path);
+      const found = findLoadedNotes(allNotes, path).find((n) => n.path === path || n.relativePath === path);
       return found ? found.title : basenameOf(path) || path;
     },
     [allNotes, refForQuery],
@@ -637,7 +587,11 @@ export const LinkHub: React.FC<LinkHubProps> = ({
       const titleKey = (mention.targetTitle ?? '').trim().toLowerCase();
       const idKey = normalizeQuery(mention.targetNoteId);
       const candidates = new Map<string, IncomingCandidate>();
-      for (const note of allNotes) {
+      const loaded = [
+        ...(titleKey ? findLoadedNotes(allNotes, titleKey) : []),
+        ...(idKey ? findLoadedNotes(allNotes, idKey) : []),
+      ];
+      for (const note of loaded) {
         const titleMatches = Boolean(
           titleKey &&
             (note.title.trim().toLowerCase() === titleKey ||

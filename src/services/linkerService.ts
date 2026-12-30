@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { vaultPathsEqual, type VaultTreeResync } from '../types';
+import { vaultPathsEqual, type NoteFile, type VaultTreeResync } from '../types';
 import type {
   IncomingMention,
   IncomingMentionsPage,
@@ -243,6 +243,35 @@ export function listenVaultResync(vaultPath: string | null, onResync: () => void
     if (timer !== null) clearTimeout(timer);
     void unlisten.then((fn) => fn()).catch(() => {});
   };
+}
+
+/** Lowercase, `/`-separated key without `.md`, shared by paths, names and titles. */
+export const noteIndexKey = (value: unknown): string =>
+  String(value ?? '').trim().replace(/\\/g, '/').toLowerCase().replace(/\.md$/, '');
+
+const loadedNoteIndexes = new WeakMap<NoteFile[], Map<string, NoteFile[]>>();
+
+/**
+ * Loaded notes whose path, relative path, file name or title equals `query`,
+ * in array order. The index is built once per `notes` array, so rendering
+ * many rows never scans the array per row.
+ */
+export function findLoadedNotes(notes: NoteFile[], query: string): NoteFile[] {
+  let index = loadedNoteIndexes.get(notes);
+  if (!index) {
+    index = new Map();
+    for (const note of notes) {
+      const keys = new Set([note.path, note.relativePath, note.name, note.title].map(noteIndexKey));
+      for (const key of keys) {
+        if (!key) continue;
+        const list = index.get(key);
+        if (list) list.push(note);
+        else index.set(key, [note]);
+      }
+    }
+    loadedNoteIndexes.set(notes, index);
+  }
+  return index.get(noteIndexKey(query)) ?? [];
 }
 
 const normalizeLinkMention = (raw: any): LinkMention => ({
