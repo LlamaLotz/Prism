@@ -6289,6 +6289,7 @@ export default function App() {
             )}
             topics={paneControls => showTopicsPane && (
               <TopicsView
+                vaultPath={settings.vaultPath}
                 onWikiLinkClick={handleWikiLinkClick}
                 onViewInGraph={showTopicInGraph}
                 onSearchTag={searchTopicInSidebar}
