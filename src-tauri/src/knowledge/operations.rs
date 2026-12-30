@@ -507,6 +507,7 @@ fn persist_payload(c: &Connection, id: &str, m: &Mutation) -> Result<(), String>
 /// Rebuild derived metadata idempotently after publication; keep history and IDs.
 fn reconcile(c: &Connection, scope: &Scope, m: &Mutation, undo: bool) -> Result<(), String> {
     if let Some(dest) = &m.destination {
+        crate::vault_tree::note_missed_changes(&scope.root);
         let (old, new) = if undo {
             (dest.as_str(), m.source.as_str())
         } else {
@@ -575,6 +576,7 @@ fn reconcile(c: &Connection, scope: &Scope, m: &Mutation, undo: bool) -> Result<
         for path in indexed {
             if !Path::new(&path).exists() {
                 super::remove(c, &path)?;
+                crate::vault_tree::note_missed_changes(&scope.root);
                 c.execute("DELETE FROM notes WHERE id=?1", [&path])
                     .map_err(persistence)?;
                 c.execute(
@@ -603,6 +605,17 @@ fn reconcile(c: &Connection, scope: &Scope, m: &Mutation, undo: bool) -> Result<
                 .file_stem()
                 .unwrap_or_default()
                 .to_string_lossy();
+            // A new or moved note gets no folder or counts here; a pass adds them.
+            let in_tree: bool = c
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM notes WHERE id=?1)",
+                    [path.as_ref()],
+                    |r| r.get(0),
+                )
+                .map_err(persistence)?;
+            if !in_tree || m.destination.is_some() {
+                crate::vault_tree::note_missed_changes(&scope.root);
+            }
             crate::db::upsert_note(
                 c,
                 &path,
@@ -1000,6 +1013,17 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&path).unwrap(), "before");
         }
     }
+    #[test]
+    fn a_new_note_in_a_folder_asks_for_the_next_rescan() {
+        let (_dir, db, s) = fixture();
+        std::fs::create_dir_all(s.root.join("Area")).unwrap();
+        let path = crate::path_util::path_id(&s.root.join("Area").join("new.md"));
+        let mutation = capture(&db.conn, &s, "create_note", &path, None, "", "body").unwrap();
+        let before = crate::vault_tree::missed_changes_epoch(&s.root);
+        apply(&db.conn, &s, &mutation).unwrap();
+        assert!(crate::vault_tree::missed_changes_epoch(&s.root) > before);
+    }
+
     #[test]
     fn recovery_does_not_bless_a_replaced_postimage() {
         let (_dir, db, s) = fixture();
