@@ -2012,10 +2012,14 @@ pub fn relations(c: &Connection, vault: &str, q: &RelationQuery) -> Result<Vec<R
         .take(if q.limit == 0 { 100 } else { q.limit.min(500) })
         .collect())
 }
+/// Matching rows `keyword_candidates` will rank. Each ranked row costs two
+/// random reads, and the rarest words are the ones that mark related notes.
+const RELATED_MATCHES: i64 = 2_000;
+
 /// Notes of `vault` sharing words with `terms`, best first, for relatedness.
 ///
 /// `bm25` reads every match of the words it weighs, so the rarest words are
-/// taken while their matches stay within `FTS_RANKED_MATCHES`: a word left out
+/// taken while their matches stay within `RELATED_MATCHES`: a word left out
 /// is common enough to say little. When even the rarest is more common than
 /// that, the first matches are returned unranked.
 pub(crate) fn keyword_candidates(
@@ -2047,7 +2051,7 @@ pub(crate) fn keyword_candidates(
     let mut counted = Vec::with_capacity(phrases.len());
     for phrase in &phrases {
         let matches: i64 = count
-            .query_row(params![phrase, FTS_RANKED_MATCHES + 1], |r| r.get(0))
+            .query_row(params![phrase, RELATED_MATCHES + 1], |r| r.get(0))
             .map_err(error)?;
         if matches > 0 {
             counted.push((matches, phrase.as_str()));
@@ -2059,7 +2063,7 @@ pub(crate) fn keyword_candidates(
         .iter()
         .take_while(|(matches, _)| {
             total += matches;
-            total <= FTS_RANKED_MATCHES
+            total <= RELATED_MATCHES
         })
         .map(|(_, phrase)| *phrase)
         .collect();
@@ -2075,7 +2079,7 @@ pub(crate) fn keyword_candidates(
     let rows = if rare.is_empty() {
         limit.saturating_mul(16)
     } else {
-        FTS_RANKED_MATCHES as usize
+        RELATED_MATCHES as usize
     };
     let mut stmt = c.prepare(&sql).map_err(error)?;
     let mut hits = stmt

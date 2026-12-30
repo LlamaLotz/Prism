@@ -633,6 +633,9 @@ fn the_smallest_pools_keep_recall_on_a_lifelike_corpus() {
     let kept = recall(BLOCK_BITS, coarse, pool);
     println!("lifelike recall@10 at the smallest pools: {kept:.3}");
     assert!(kept >= 0.95, "recall@10 {kept}");
+    let units = recall(BLOCK_BITS, coarse, UNIT_POOL);
+    assert!(units >= 0.95, "several query vectors: {units}");
+    println!("per query of several: {units:.3}");
     // The corpus is hard enough to tell: these settings do not pass.
     let (narrow, small) = (recall(256, coarse, pool), recall(BLOCK_BITS, coarse / 4, pool / 4));
     println!("256 bits {narrow:.3}, quarter pools {small:.3}");

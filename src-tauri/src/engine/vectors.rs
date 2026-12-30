@@ -41,6 +41,10 @@ const MIN_COARSE: usize = 8_000;
 /// Exact comparisons per search, shared between its query vectors.
 const POOL_BUDGET: usize = 2_000;
 const MIN_POOL: usize = 200;
+/// The same minimum per query vector when there are several. These are a
+/// note's own block vectors, whose neighbours the signatures find far more
+/// readily than those of typed text, and every extra row is a random read.
+const UNIT_POOL: usize = 80;
 
 const INDEXES: [(&str, &str); 4] = [
     ("idx_embeddings_updated", "embeddings(updated_at)"),
@@ -739,9 +743,13 @@ impl VectorIndex {
     }
 
     fn pool(k: usize, queries: usize) -> usize {
-        k.saturating_mul(8)
-            .max(POOL_BUDGET / queries.max(1))
-            .max(MIN_POOL)
+        if queries <= 1 {
+            k.saturating_mul(8).max(POOL_BUDGET).max(MIN_POOL)
+        } else {
+            k.saturating_mul(2)
+                .max(POOL_BUDGET / queries)
+                .max(UNIT_POOL)
+        }
     }
 
     fn skip_keys(
