@@ -1571,6 +1571,61 @@ fn in_write_tx<T>(
     Ok(out)
 }
 
+/// Puts the connection's busy timeout back when dropped.
+struct NoWait<'a> {
+    conn: &'a Connection,
+    previous_ms: u64,
+}
+
+impl<'a> NoWait<'a> {
+    fn new(conn: &'a Connection) -> Result<Self, String> {
+        let previous_ms = conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get::<_, i64>(0))
+            .map_err(|e| e.to_string())?
+            .max(0) as u64;
+        conn.busy_timeout(std::time::Duration::ZERO)
+            .map_err(|e| e.to_string())?;
+        Ok(Self { conn, previous_ms })
+    }
+}
+
+impl Drop for NoWait<'_> {
+    fn drop(&mut self) {
+        let _ = self
+            .conn
+            .busy_timeout(std::time::Duration::from_millis(self.previous_ms));
+    }
+}
+
+/// The write used by readers: fails at once when another writer holds the lock,
+/// and undoes all of `f` on error, also inside the caller's transaction.
+fn try_write_tx<T>(
+    conn: &Connection,
+    f: impl FnOnce(&Connection) -> Result<T, String>,
+) -> Result<T, String> {
+    if conn.is_autocommit() {
+        let tx = {
+            let _no_wait = NoWait::new(conn)?;
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| e.to_string())?
+        };
+        let out = f(&tx)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        return Ok(out);
+    }
+    let _no_wait = NoWait::new(conn)?;
+    conn.execute_batch("SAVEPOINT resolved_edges_read")
+        .map_err(|e| e.to_string())?;
+    let out = f(conn);
+    let end = if out.is_ok() {
+        "RELEASE resolved_edges_read"
+    } else {
+        "ROLLBACK TO resolved_edges_read; RELEASE resolved_edges_read"
+    };
+    conn.execute_batch(end).map_err(|e| e.to_string())?;
+    out
+}
+
 fn query_strings(
     conn: &Connection,
     sql: &str,
@@ -1879,7 +1934,7 @@ fn catch_up_step(
     router: Option<&PathRouter>,
     cursor: &str,
     batch: usize,
-    inline: bool,
+    inline: Option<usize>,
 ) -> Result<(usize, bool), String> {
     let mut parts = cursor.splitn(3, '|');
     let seen_revision: i64 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(-1);
@@ -1889,7 +1944,7 @@ fn catch_up_step(
     if revision == seen_revision && after.is_empty() {
         return Ok((0, true));
     }
-    in_write_tx(conn, |conn| {
+    let apply = |conn: &Connection| {
         let mut rows: Vec<(String, String, String, bool, i64)> = {
             let mut stmt = conn
                 .prepare_cached(CHANGED_NOTES_SQL)
@@ -1909,7 +1964,7 @@ fn catch_up_step(
                 .map_err(|e| e.to_string())?
         };
         let more = rows.len() > batch;
-        if more && inline {
+        if more && inline.is_some() {
             return Ok((0, false));
         }
         rows.truncate(batch);
@@ -1922,7 +1977,7 @@ fn catch_up_step(
                 referrers.extend(sources);
             }
         }
-        if inline && referrers.len() > INLINE_SOURCES {
+        if inline.is_some_and(|max| referrers.len() > max) {
             // Undo the identity rows so the background pass sees the change.
             return Err("too many referrers for an inline refresh".into());
         }
@@ -1950,7 +2005,22 @@ fn catch_up_step(
         };
         set_maintenance_state(conn, vault_id, "done", &next)?;
         Ok((rows.len(), !more))
-    })
+    };
+    if inline.is_some() {
+        try_write_tx(conn, apply)
+    } else {
+        in_write_tx(conn, apply)
+    }
+}
+
+/// True when the watermark is ahead of the clock: notes changed since it was
+/// set back would carry earlier timestamps and never be replayed.
+fn watermark_from_the_future(cursor: &str) -> bool {
+    cursor
+        .split('|')
+        .nth(1)
+        .and_then(|v| v.parse::<i64>().ok())
+        .is_some_and(|since| since > unix_now() + 2)
 }
 
 /// True when `resolved_graph_edges` and `graph_node_degree` describe the vault
@@ -1963,15 +2033,17 @@ pub(crate) fn resolved_edges_current(conn: &Connection, vault_id: &str) -> bool 
     if state != "done" || !edge_targets_ready(conn, vault_id) {
         return false;
     }
-    if derived_data_stale(conn, vault_id) {
-        let _ = set_maintenance_state(conn, vault_id, "stale", "");
+    if derived_data_stale(conn, vault_id) || watermark_from_the_future(&cursor) {
+        let _ = try_write_tx(conn, |conn| {
+            set_maintenance_state(conn, vault_id, "stale", "")
+        });
         return false;
     }
     let Ok(root) = root_for_vault(conn, vault_id) else {
         return false;
     };
     matches!(
-        catch_up_step(conn, vault_id, &root, None, &cursor, INLINE_CHANGES, true),
+        catch_up_step(conn, vault_id, &root, None, &cursor, INLINE_CHANGES, Some(INLINE_SOURCES)),
         Ok((_, true))
     )
 }
@@ -2001,8 +2073,8 @@ pub(crate) fn rebuild_resolved_edges_step(
     };
     let batch_size = batch_size.max(1);
     let cursor = match maintenance_row(conn, vault_id) {
-        Some((state, cursor)) if state == "done" => {
-            return catch_up_step(conn, vault_id, &root, router, &cursor, batch_size, false);
+        Some((state, cursor)) if state == "done" && !watermark_from_the_future(&cursor) => {
+            return catch_up_step(conn, vault_id, &root, router, &cursor, batch_size, None);
         }
         Some((state, cursor)) if state == "running" => cursor,
         _ => {
@@ -2888,5 +2960,395 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resolved_b[0].relative_path, "FolderB/Intro.md");
+    }
+}
+
+#[cfg(test)]
+mod edge_cache_tests {
+    use super::*;
+    use crate::db;
+
+    struct Vault {
+        _dir: tempfile::TempDir,
+        conn: Connection,
+        id: String,
+        root: PathBuf,
+    }
+
+    impl Vault {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = std::fs::canonicalize(dir.path()).unwrap();
+            let conn = db::Database::open(":memory:").unwrap().conn;
+            let id = crate::knowledge::vault(&conn, &root).unwrap();
+            Self {
+                _dir: dir,
+                conn,
+                id,
+                root,
+            }
+        }
+
+        fn path(&self, rel: &str) -> String {
+            crate::path_util::path_id(
+                &self
+                    .root
+                    .join(rel.replace('/', std::path::MAIN_SEPARATOR_STR)),
+            )
+        }
+
+        fn write(&self, rel: &str, content: &str) -> String {
+            let path = self.path(rel);
+            std::fs::create_dir_all(Path::new(&path).parent().unwrap()).unwrap();
+            std::fs::write(&path, content).unwrap();
+            let title = Path::new(&path)
+                .file_stem()
+                .unwrap()
+                .to_string_lossy()
+                .to_string();
+            db::upsert_note_with_stat(&self.conn, &path, &title, &path, &[], None, None, Some(""))
+                .unwrap();
+            crate::knowledge::sync(&self.conn, &self.id, &path, content).unwrap();
+            // What the database branch does for every indexed note.
+            if maintenance_state_is(&self.conn, &self.id, "edge_targets", "done") {
+                mark_edge_targets_ready(&self.conn, &self.id);
+            }
+            path
+        }
+
+        fn build(&self) {
+            mark_edge_targets_ready(&self.conn, &self.id);
+            rebuild_resolved_edges(&self.conn, &self.id, &self.root, None, 2).unwrap();
+        }
+
+        fn targets(&self, rel: &str) -> Vec<String> {
+            assert!(resolved_edges_current(&self.conn, &self.id));
+            query_strings(&self.conn, TARGETS_OF_SOURCE_SQL, &[&self.path(rel)]).unwrap()
+        }
+
+        fn degree(&self, node: &str) -> i64 {
+            self.conn
+                .query_row(
+                    "SELECT degree FROM graph_node_degree WHERE vault_id=?1 AND note_id=?2",
+                    params![self.id, node],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0)
+        }
+
+        fn backlinks(&self, rel: &str) -> Vec<(String, i64)> {
+            let path = self.path(rel);
+            let title = Path::new(&path)
+                .file_stem()
+                .unwrap()
+                .to_string_lossy()
+                .to_string();
+            incoming_explicit_edges(
+                &self.conn, &self.id, &self.root, &path, &title, &[], None,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|(source, _, line)| (source, line))
+            .collect()
+        }
+    }
+
+    #[test]
+    fn link_target_key_is_the_lowercase_stem_of_the_last_segment() {
+        for raw in ["Note", "a/b/Note.md", "a\\b\\ NOTE.MD ", "x/note"] {
+            assert_eq!(link_target_key(raw), "note", "{raw}");
+        }
+        assert_eq!(link_target_key("v1.2"), "v1.2");
+        assert_eq!(link_target_key("Éa"), "Éa".to_ascii_lowercase());
+    }
+
+    #[test]
+    fn edges_follow_notes_that_are_created_renamed_and_deleted() {
+        let v = Vault::new();
+        v.write("Source.md", "[[Later]] and [[a_%/Deep.md|label]]\n\n[[Later#Head]]");
+        v.write("a_%/Deep.md", "body");
+        assert!(!resolved_edges_current(&v.conn, &v.id));
+        v.build();
+        let deep = v.path("a_%/Deep.md");
+        assert_eq!(v.targets("Source.md"), {
+            let mut expected = vec![deep.clone(), "Later".to_string()];
+            expected.sort();
+            expected
+        });
+        assert_eq!(v.degree(&deep), 1);
+        assert_eq!(v.degree("Later"), 1);
+
+        // Creating the missing note re-points the link to it.
+        let later = v.write("b/Later.md", "new");
+        assert!(v.targets("Source.md").contains(&later));
+        assert_eq!(v.degree("Later"), 0);
+        assert_eq!(v.degree(&later), 1);
+        assert_eq!(v.backlinks("b/Later.md"), vec![(v.path("Source.md"), 1)]);
+
+        // Renaming it turns the link back into a missing target.
+        let renamed = v.path("b/Renamed.md");
+        v.conn
+            .execute("DELETE FROM notes WHERE path=?1", [&later])
+            .unwrap();
+        std::fs::rename(&later, &renamed).unwrap();
+        crate::knowledge::move_path(&v.conn, &later, &renamed).unwrap();
+        v.conn
+            .execute(
+                "UPDATE knowledge_notes SET title='Renamed' WHERE path=?1",
+                [&renamed],
+            )
+            .unwrap();
+        assert!(v.targets("Source.md").contains(&"Later".to_string()));
+        assert_eq!(v.degree(&renamed), 0);
+
+        // Deleting a target, including the indexer's own row cleanup.
+        v.conn
+            .execute("DELETE FROM notes WHERE path=?1", [&deep])
+            .unwrap();
+        v.conn
+            .execute(
+                "DELETE FROM resolved_graph_edges WHERE source=?1 OR target=?1",
+                [&deep],
+            )
+            .unwrap();
+        crate::knowledge::remove(&v.conn, &deep).unwrap();
+        assert!(v.targets("Source.md").contains(&"a_%/Deep.md".to_string()));
+        assert_eq!(v.degree(&deep), 0);
+    }
+
+    #[test]
+    fn a_dropped_link_lowers_the_degree_even_after_the_indexer_cleared_rows() {
+        let v = Vault::new();
+        let source = v.write("Source.md", "[[Other]]");
+        let other = v.write("Other.md", "x");
+        v.build();
+        assert_eq!(v.degree(&other), 1);
+        v.conn
+            .execute("DELETE FROM resolved_graph_edges WHERE source=?1", [&source])
+            .unwrap();
+        v.write("Source.md", "nothing");
+        assert!(v.targets("Source.md").is_empty());
+        assert_eq!(v.degree(&other), 0);
+    }
+
+    #[test]
+    fn equal_titles_stay_inside_their_vault_and_folder() {
+        let v = Vault::new();
+        v.write("a/Same.md", "x");
+        v.write("b/Same.md", "x2");
+        v.write("a/From.md", "[[Same]] [[Ghost]]");
+        let other_dir = tempfile::tempdir().unwrap();
+        let other_root = std::fs::canonicalize(other_dir.path()).unwrap();
+        let other = Vault {
+            id: crate::knowledge::vault(&v.conn, &other_root).unwrap(),
+            conn: Connection::open_in_memory().unwrap(),
+            root: other_root,
+            _dir: other_dir,
+        };
+        for (rel, body) in [("Same.md", "y"), ("From.md", "[[Same]] [[Ghost]]")] {
+            let path = other.path(rel);
+            std::fs::write(&path, body).unwrap();
+            let title = rel.trim_end_matches(".md");
+            db::upsert_note_with_stat(&v.conn, &path, title, &path, &[], None, None, Some(""))
+                .unwrap();
+            crate::knowledge::sync(&v.conn, &other.id, &path, body).unwrap();
+        }
+        mark_edge_targets_ready(&v.conn, &other.id);
+        v.build();
+        rebuild_resolved_edges(&v.conn, &other.id, &other.root, None, 10).unwrap();
+        assert_eq!(v.backlinks("a/Same.md"), vec![(v.path("a/From.md"), 1)]);
+        assert!(v.backlinks("b/Same.md").is_empty());
+        // The same missing target is counted once per vault.
+        assert_eq!(v.degree("Ghost"), 1);
+    }
+
+    #[test]
+    fn fallback_backlinks_match_before_and_after_the_cache_is_built() {
+        let v = Vault::new();
+        v.write("sub/Target.md", "x");
+        v.write("One.md", "intro\n\n[[sub/Target]]");
+        v.write("Two.md", "[[Target.md|t]]");
+        v.write("Three.md", "[[Other/Target]]");
+        // A wrong folder still resolves by file name, as opening the link does.
+        let expected = vec![
+            (v.path("One.md"), 3),
+            (v.path("Three.md"), 1),
+            (v.path("Two.md"), 1),
+        ];
+        // Keys not built yet.
+        assert_eq!(v.backlinks("sub/Target.md"), expected);
+        mark_edge_targets_ready(&v.conn, &v.id);
+        assert_eq!(v.backlinks("sub/Target.md"), expected);
+        v.build();
+        assert!(resolved_edges_current(&v.conn, &v.id));
+        assert_eq!(v.backlinks("sub/Target.md"), expected);
+    }
+
+    #[test]
+    fn stale_derived_data_is_rebuilt_in_batches() {
+        let v = Vault::new();
+        v.write("A.md", "[[B]]");
+        v.write("B.md", "x");
+        v.write("C.md", "x3");
+        v.build();
+        v.conn
+            .execute(
+                "INSERT INTO maintenance_state(vault_id,task,state,updated_at)
+                 VALUES(?1,'derived_data','stale',0)",
+                [&v.id],
+            )
+            .unwrap();
+        assert!(!resolved_edges_current(&v.conn, &v.id));
+        v.conn
+            .execute("DELETE FROM resolved_graph_edges", [])
+            .unwrap();
+        v.conn
+            .execute(
+                "DELETE FROM maintenance_state WHERE task='derived_data'",
+                [],
+            )
+            .unwrap();
+        assert!(!resolved_edges_current(&v.conn, &v.id));
+        let step = rebuild_resolved_edges_step(&v.conn, &v.id, &v.root, None, 2).unwrap();
+        assert_eq!(step, (2, false));
+        assert!(!resolved_edges_current(&v.conn, &v.id));
+        rebuild_resolved_edges(&v.conn, &v.id, &v.root, None, 2).unwrap();
+        assert_eq!(v.targets("A.md"), vec![v.path("B.md")]);
+    }
+
+    #[test]
+    fn find_notes_by_title_lists_titles_and_aliases_ordered_by_path() {
+        let v = Vault::new();
+        v.write("z/Osmosis.md", "a");
+        v.write("a/osmosis.md", "b");
+        let other = v.write("m/Water.md", "c");
+        v.conn
+            .execute(
+                "INSERT INTO aliases(alias,note_id) VALUES('OSMOSIS',?1)",
+                [&other],
+            )
+            .unwrap();
+        let found = notes_by_title(&v.conn, &v.id, &v.root, "Osmosis", 50).unwrap();
+        let paths: Vec<&str> = found.iter().map(|m| m.relative_path.as_str()).collect();
+        assert_eq!(paths, ["a/osmosis.md", "m/Water.md", "z/Osmosis.md"]);
+        assert_eq!(notes_by_title(&v.conn, &v.id, &v.root, "Osmosis", 1).unwrap().len(), 1);
+        assert!(notes_by_title(&v.conn, "elsewhere", &v.root, "Osmosis", 9)
+            .unwrap()
+            .is_empty());
+        assert!(notes_by_title(&v.conn, &v.id, &v.root, "  ", 9).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_reader_never_waits_for_the_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let db_file = root.join("index.db").to_string_lossy().to_string();
+        let conn = db::Database::open(&db_file).unwrap().conn;
+        let id = crate::knowledge::vault(&conn, &root).unwrap();
+        let v = Vault {
+            _dir: dir,
+            conn,
+            id,
+            root,
+        };
+        v.write("Source.md", "[[Target]]");
+        v.write("Target.md", "x");
+        v.build();
+        v.write("Second.md", "[[Target]]");
+        let expected = vec![(v.path("Second.md"), 1), (v.path("Source.md"), 1)];
+        let writer = db::Database::open(&db_file).unwrap().conn;
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        for stale in [false, true] {
+            if stale {
+                writer
+                    .execute(
+                        "INSERT INTO maintenance_state(vault_id,task,state,updated_at)
+                         VALUES(?1,'derived_data','stale',0)",
+                        [&v.id],
+                    )
+                    .unwrap();
+                writer.execute_batch("COMMIT; BEGIN IMMEDIATE").unwrap();
+            }
+            let started = std::time::Instant::now();
+            assert!(!resolved_edges_current(&v.conn, &v.id));
+            assert_eq!(v.backlinks("Target.md"), expected);
+            assert!(started.elapsed().as_millis() < 200, "{:?}", started.elapsed());
+        }
+        let timeout: i64 = v
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(timeout, 5000);
+    }
+
+    #[test]
+    fn an_abandoned_inline_refresh_leaves_nothing_behind_in_an_outer_transaction() {
+        let v = Vault::new();
+        v.write("One.md", "[[Later]]");
+        v.write("Two.md", "[[Later]]");
+        // Older than the watermark, so only the new note leads back to them.
+        v.conn
+            .execute("UPDATE knowledge_notes SET updated_at=updated_at-100", [])
+            .unwrap();
+        v.build();
+        let later = v.write("Later.md", "new");
+        let (_, cursor) = maintenance_row(&v.conn, &v.id).unwrap();
+        v.conn.execute_batch("BEGIN").unwrap();
+        assert!(catch_up_step(&v.conn, &v.id, &v.root, None, &cursor, 100, Some(1)).is_err());
+        v.conn.execute_batch("COMMIT").unwrap();
+        rebuild_resolved_edges(&v.conn, &v.id, &v.root, None, 100).unwrap();
+        assert_eq!(v.targets("One.md"), vec![later.clone()]);
+        assert_eq!(v.targets("Two.md"), vec![later]);
+    }
+
+    #[test]
+    fn a_watermark_ahead_of_the_clock_rebuilds_once() {
+        let v = Vault::new();
+        v.write("Source.md", "[[Target]]");
+        v.write("Target.md", "x");
+        v.build();
+        let future = unix_now() + 10_000;
+        set_maintenance_state(&v.conn, &v.id, "done", &format!("1|{future}|")).unwrap();
+        assert!(!resolved_edges_current(&v.conn, &v.id));
+        assert_eq!(maintenance_row(&v.conn, &v.id).unwrap().0, "stale");
+        rebuild_resolved_edges(&v.conn, &v.id, &v.root, None, 10).unwrap();
+        assert!(resolved_edges_current(&v.conn, &v.id));
+        v.write("Source.md", "no link");
+        assert!(v.targets("Source.md").is_empty());
+        // The background pass notices it too.
+        set_maintenance_state(&v.conn, &v.id, "done", &format!("1|{future}|")).unwrap();
+        rebuild_resolved_edges(&v.conn, &v.id, &v.root, None, 10).unwrap();
+        let (_, cursor) = maintenance_row(&v.conn, &v.id).unwrap();
+        assert!(!cursor.contains(&future.to_string()), "{cursor}");
+    }
+
+    #[test]
+    fn edge_cache_queries_never_scan_large_tables() {
+        let v = Vault::new();
+        v.write("A.md", "x");
+        v.build();
+        for sql in [
+            CHANGED_NOTES_SQL,
+            REFERRERS_BY_KEY_SQL,
+            SOURCES_OF_TARGET_SQL,
+            TARGETS_OF_SOURCE_SQL,
+            NOTES_BY_TITLE_SQL,
+        ] {
+            let mut stmt = v.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let count = stmt.parameter_count();
+            let params: Vec<String> = (0..count).map(|_| "1".to_string()).collect();
+            let plan: Vec<String> = stmt
+                .query_map(rusqlite::params_from_iter(params), |r| r.get(3))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            let plan = plan.join("\n");
+            for table in ["knowledge_notes", "n", "t", "a", "resolved_graph_edges", "aliases"] {
+                assert!(
+                    !plan.lines().any(|line| line == format!("SCAN {table}")),
+                    "{sql}: {plan}"
+                );
+            }
+        }
     }
 }
