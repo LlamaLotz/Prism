@@ -1363,24 +1363,14 @@ export const Editor: React.FC<EditorProps> = ({
       // keyword/semantic engines are skipped.
       setLinkError(null);
       // Backlinks are a pure SQLite query — still served for large notes.
-      Promise.allSettled([
-        linkerService.getBacklinksForNote(scanPath),
-        linkerService.getIncomingMentions(scanPath, 500),
-      ])
-        .then(([backlinksRes, incomingRes]) => {
-          if (noteRef.current?.path !== scanPath) return;
-          if (backlinksRes.status === 'fulfilled') setIncomingBacklinks(backlinksRes.value);
-          else {
-            console.error('Backlink fetch failed:', backlinksRes.reason);
-            appLogger.error(`Backlink fetch failed for ${scanPath}`, backlinksRes.reason);
-          }
-          if (incomingRes.status === 'fulfilled') {
-            setIncomingMentions(incomingRes.value.items);
-            setIncomingMentionsTruncated(incomingRes.value.truncated);
-          } else {
-            console.error('Incoming mention fetch failed:', incomingRes.reason);
-            appLogger.error(`Incoming mention fetch failed for ${scanPath}`, incomingRes.reason);
-          }
+      linkerService
+        .getBacklinksForNote(scanPath)
+        .then((backlinks) => {
+          if (noteRef.current?.path === scanPath) setIncomingBacklinks(backlinks);
+        })
+        .catch((e) => {
+          console.error('Backlink fetch failed:', e);
+          appLogger.error(`Backlink fetch failed for ${scanPath}`, e);
         })
         .finally(() => {
           if (noteRef.current?.path !== scanPath) return;
@@ -1400,12 +1390,10 @@ export const Editor: React.FC<EditorProps> = ({
         : [Promise.resolve(null), Promise.resolve(null)];
     try {
       const keywordPromise = requestMentionScan(scanPath, targetContent);
-      const incomingPromise = linkerService.getIncomingMentions(scanPath, 500);
 
-      const [mentionsRes, backlinksRes, incomingRes, relatedRes, blocksRes] = await Promise.allSettled([
+      const [mentionsRes, backlinksRes, relatedRes, blocksRes] = await Promise.allSettled([
         keywordPromise,
         linkerService.getBacklinksForNote(scanPath),
-        incomingPromise,
         semanticQueries[0],
         semanticQueries[1],
       ]);
@@ -1424,16 +1412,6 @@ export const Editor: React.FC<EditorProps> = ({
       } else {
         console.error('Backlink fetch failed:', backlinksRes.reason);
         appLogger.error(`Backlink fetch failed for ${scanPath}`, backlinksRes.reason);
-      }
-
-      if (incomingRes.status === 'fulfilled') {
-        if (noteRef.current?.path === scanPath) {
-          setIncomingMentions(incomingRes.value.items);
-          setIncomingMentionsTruncated(incomingRes.value.truncated);
-        }
-      } else {
-        console.error('Incoming mention fetch failed:', incomingRes.reason);
-        appLogger.error(`Incoming mention fetch failed for ${scanPath}`, incomingRes.reason);
       }
 
       if (semanticDue && relatedRes.status === 'fulfilled' && relatedRes.value) {
@@ -1525,6 +1503,7 @@ export const Editor: React.FC<EditorProps> = ({
     setFormatDialog(null);
     setSplitDialog(null);
     runScan(note.content ?? '', true);
+    refreshIncomingMentions(note.path);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [note?.path]);
 
@@ -1594,6 +1573,7 @@ export const Editor: React.FC<EditorProps> = ({
       if (note && changedPath && changedPath === note.path) {
         try {
           const content = await reloadFromDisk(note.path);
+          refreshIncomingMentions(note.path);
           runScanRef.current(content);
           return;
         } catch (e) {
@@ -1616,21 +1596,12 @@ export const Editor: React.FC<EditorProps> = ({
               console.error('Backlink refresh failed:', e);
               appLogger.error(`Backlink refresh failed for ${scanPath}`, e);
             });
-          linkerService
-            .getIncomingMentions(scanPath, 500)
-            .then((page) => {
-              if (noteRef.current?.path !== scanPath) return;
-              setIncomingMentions(page.items);
-              setIncomingMentionsTruncated(page.truncated);
-            })
-            .catch((e) => {
-              console.error('Incoming mention refresh failed:', e);
-              appLogger.error(`Incoming mention refresh failed for ${scanPath}`, e);
-            });
+          refreshIncomingMentions(scanPath);
         }
         return;
       }
       if (scanDebounceRef.current) clearTimeout(scanDebounceRef.current);
+      if (note) refreshIncomingMentions(note.path);
       runScanRef.current();
     });
     return () => {
@@ -4287,7 +4258,10 @@ const sidecarPath = (notePath: string): string => {
         isScanning,
         isReady: isLinkerReady,
         isPanelOpen: linkHubVisible,
-        onScan: () => void runScan(),
+        onScan: () => {
+          if (note) refreshIncomingMentions(note.path);
+          void runScan();
+        },
         onToggleLinks: () => toggleLinkHub(!linkHubVisible),
       }),
     },
@@ -4600,7 +4574,10 @@ const sidecarPath = (notePath: string): string => {
               onUnlinkLink={unlinkOutbound}
               onDeny={denyLink}
               onRestore={restoreDenied}
-              onRefresh={() => runScan(undefined, true)}
+              onRefresh={() => {
+                refreshIncomingMentions(note.path);
+                void runScan(undefined, true);
+              }}
               onCollapse={() => toggleLinkHub(false)}
             />
           </div>
