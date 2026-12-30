@@ -2663,7 +2663,22 @@ fn mention_candidates(
     if query.is_empty() {
         return Ok(Vec::new());
     }
-    let sql = fts_sql(c, vault, MENTION_CANDIDATES_SQL)?;
+    let mut sql = fts_sql(c, vault, MENTION_CANDIDATES_SQL)?.into_owned();
+    // `bm25` reads every match of the terms, so a title that is all over a
+    // large vault is not ranked.
+    let count = if sql == MENTION_CANDIDATES_SQL {
+        FTS_MATCH_COUNT_SQL.to_string()
+    } else {
+        point_at_scoped(FTS_MATCH_COUNT_SQL)
+    };
+    let matches: i64 = c
+        .query_row(&count, params![query, FTS_RANKED_MATCHES + 1], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if matches > FTS_RANKED_MATCHES {
+        sql = sql
+            .replace("bm25(knowledge_fts,0,0,3,1)", "0.0")
+            .replace("bm25(scoped_fts,0,0,3,1)", "0.0");
+    }
     let mut stmt = c
         .prepare_cached(&sql)
         .map_err(|e| e.to_string())?;
