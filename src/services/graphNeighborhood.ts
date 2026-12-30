@@ -9,7 +9,8 @@ import type {
 
 export interface GraphNeighborhoodInfo {
   version: number;
-  totalNodes: number;
+  /** Notes and missing notes in the whole vault; topic hubs are not notes. */
+  totalNotes: number;
   totalLinks: number;
   truncated: boolean;
   hiddenTopics: number;
@@ -93,7 +94,10 @@ function linkKindFor(source: string, target: string): GraphLink['kind'] {
   return undefined;
 }
 
-export function graphFromNeighborhood(payload: GraphNeighborhoodPayload): GraphNeighborhoodConversion {
+export function graphFromNeighborhood(
+  payload: GraphNeighborhoodPayload,
+  includeTopics = false,
+): GraphNeighborhoodConversion {
   if (!payload || !Array.isArray(payload.nodes) || !Array.isArray(payload.links)) {
     throw new TypeError('Invalid graph neighborhood payload');
   }
@@ -113,12 +117,16 @@ export function graphFromNeighborhood(payload: GraphNeighborhoodPayload): GraphN
   const shownNotes = Math.max(0, nodes.length - shownTopicNodes);
   const totalNodes = Number.isFinite(payload.totalNodes) ? Math.max(0, payload.totalNodes) : nodes.length;
   const hiddenTopics = Number.isFinite(payload.hiddenTopics) ? Math.max(0, payload.hiddenTopics) : 0;
-  const hiddenNotes = Math.max(0, totalNodes - shownNotes);
+  // With the topic layer on, the backend's total also counts every topic.
+  const totalNotes = includeTopics
+    ? Math.max(0, totalNodes - shownTopicNodes - hiddenTopics)
+    : totalNodes;
+  const hiddenNotes = Math.max(0, totalNotes - shownNotes);
   return {
     graph: { nodes, links },
     info: {
       version: Number.isFinite(payload.version) ? payload.version : 0,
-      totalNodes,
+      totalNotes,
       totalLinks: Number.isFinite(payload.totalLinks)
         ? Math.max(0, payload.totalLinks)
         : links.length,

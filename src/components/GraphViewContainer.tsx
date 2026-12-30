@@ -326,7 +326,11 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
   const binaryBrainActive = highScale && graphMode === '3d' && graph3dStyle === 'brain';
   const neighborhoodActive = highScale && !binaryBrainActive;
 
-  const [neighborhood, setNeighborhood] = useState<{ vaultPath: string; payload: GraphNeighborhoodPayload } | null>(null);
+  const [neighborhood, setNeighborhood] = useState<{
+    vaultPath: string;
+    includeTopics: boolean;
+    payload: GraphNeighborhoodPayload;
+  } | null>(null);
   const [neighborhoodError, setNeighborhoodError] = useState<string | null>(null);
   const neighborhoodParams = {
     vaultPath,
@@ -354,7 +358,7 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
         // Throws on a malformed payload before it reaches a renderer.
         graphFromNeighborhood(payload);
         setNeighborhoodError(null);
-        setNeighborhood({ vaultPath: params.vaultPath, payload });
+        setNeighborhood({ vaultPath: params.vaultPath, includeTopics: params.includeTopics, payload });
       } catch (error) {
         if (disposed) return;
         console.warn('[graph] Neighbourhood load failed.', error);
@@ -378,11 +382,14 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
     neighborhoodRunnerRef.current?.scheduleAuto();
   }, [graphVersion]);
 
-  const backendPayload =
-    neighborhoodActive && neighborhood?.vaultPath === vaultPath ? neighborhood.payload : null;
+  const loadedNeighborhood =
+    neighborhoodActive && neighborhood?.vaultPath === vaultPath ? neighborhood : null;
   const backendConversion = useMemo(
-    () => (backendPayload ? graphFromNeighborhood(backendPayload) : null),
-    [backendPayload],
+    () =>
+      loadedNeighborhood
+        ? graphFromNeighborhood(loadedNeighborhood.payload, loadedNeighborhood.includeTopics)
+        : null,
+    [loadedNeighborhood],
   );
 
   // Topic groups are only fetched for the legacy/browser path while the layer

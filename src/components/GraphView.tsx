@@ -1195,7 +1195,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
   const bannerVisible = highScaleInfo
     ? highScaleInfo.truncated || highScaleInfo.hiddenTopics > 0
     : highScaleSubset.truncated;
-  const bannerTotalNotes = highScaleInfo?.totalNodes ?? highScaleSubset.totalNodes;
+  const bannerTotalNotes = highScaleInfo?.totalNotes ?? highScaleSubset.totalNodes;
   const bannerHiddenNotes = highScaleInfo ? Math.max(0, bannerTotalNotes - renderedNoteCount) : 0;
   const bannerHiddenTopics = highScaleInfo?.hiddenTopics ?? 0;
 
