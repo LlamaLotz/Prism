@@ -189,7 +189,18 @@ pub struct IndexedVault {
     /// path identity as the index.
     #[serde(default)]
     pub vault_path: String,
+    /// Notes found on disk, also when `files` is left out.
+    #[serde(default)]
+    pub total_notes: usize,
+    /// The vault is above `MASSIVE_VAULT_NOTES`: `files` and `folders` are
+    /// empty and the caller pages through `get_vault_tree_snapshot`.
+    #[serde(default)]
+    pub truncated: bool,
 }
+
+/// Above this many notes no command returns the whole note list. Matches
+/// `MASSIVE_VAULT_THRESHOLD` in the app.
+pub const MASSIVE_VAULT_NOTES: usize = 10_000;
 
 /// Emitted while a vault index is running so the UI can show real progress
 /// instead of an empty "No notes found" state.
@@ -204,6 +215,23 @@ pub struct IndexProgressEvent {
     /// Full folder list, included on the first indexing event so the tree can
     /// render before the first note batch arrives.
     pub folders: Option<Vec<String>>,
+    /// Set with phase `error` when a background index failed.
+    pub error: Option<String>,
+}
+
+/// Tells the app that a background index failed.
+pub(crate) fn emit_index_failure(app: &tauri::AppHandle, vault_path: &str, error: &str) {
+    let _ = app.emit(
+        "vault-index-progress",
+        IndexProgressEvent {
+            vault_path: vault_path.to_string(),
+            phase: "error".into(),
+            processed: 0,
+            total: 0,
+            folders: None,
+            error: Some(error.to_string()),
+        },
+    );
 }
 
 /// Emitted incrementally while notes are indexed. The frontend merges these
@@ -236,6 +264,7 @@ fn emit_index_progress(
             processed,
             total,
             folders,
+            error: None,
         },
     );
 }
@@ -257,6 +286,10 @@ pub struct IndexOutcome {
     pub failed_count: usize,
     /// First 20 failed note paths (bad rows, unreadable files, non-UTF-8).
     pub failed_paths: Vec<String>,
+    /// The vault folder itself could not be read; nothing was changed.
+    pub root_failed: bool,
+    /// This run was (or resumed) the vault's first index.
+    pub first_index: bool,
 }
 
 // Number of note content reads performed by the indexer (tests assert 0 on
@@ -392,7 +425,7 @@ fn same_abs(a: &str, b: &str) -> bool {
     crate::path_util::compare_key(a) == crate::path_util::compare_key(b)
 }
 
-fn scan_tree(vault_path: &Path) -> TreeScan {
+fn scan_tree(vault_path: &Path, stale: &dyn Fn() -> bool) -> TreeScan {
     let mut folders = Vec::new();
     let mut files = Vec::new();
     let mut failed_subtrees: Vec<String> = Vec::new();
@@ -406,7 +439,13 @@ fn scan_tree(vault_path: &Path) -> TreeScan {
             .follow_links(false)
             .into_iter()
             .filter_entry(|e| e.depth() == 0 || !is_hidden_component(e.file_name()))
+            .enumerate()
         {
+            let (seen, result) = result;
+            // The caller discards a scan it asked to stop.
+            if seen % 1024 == 0 && stale() {
+                break;
+            }
             let entry = match result {
                 Ok(entry) => entry,
                 Err(err) => {
@@ -495,13 +534,13 @@ fn scan_tree(vault_path: &Path) -> TreeScan {
 /// folder paths (includes empty folders, skips hidden/sidecar folders).
 #[allow(dead_code)]
 fn collect_folder_paths(vault_path: &Path) -> Vec<String> {
-    scan_tree(vault_path).folders
+    scan_tree(vault_path, &|| false).folders
 }
 
 /// Streams the vault directory into a sorted list of markdown paths.
 #[allow(dead_code)]
 fn collect_markdown_paths(vault_path: &Path) -> Vec<PathBuf> {
-    scan_tree(vault_path)
+    scan_tree(vault_path, &|| false)
         .files
         .into_iter()
         .map(|f| f.path_buf())
@@ -795,7 +834,15 @@ pub fn index_vault_with_conn(
     scope: &crate::knowledge::Scope,
     job: Option<&crate::knowledge::jobs::JobContext>,
 ) -> Result<IndexOutcome, String> {
-    index_vault_with_conn_inner(vault_path, conn, scope, job, None, true)
+    index_vault_with_conn_inner(vault_path, conn, scope, job, None, Some(MASSIVE_VAULT_NOTES), &|| false)
+}
+
+/// Fails once the vault being indexed is no longer the active one.
+fn stop_if_stale(stale: &dyn Fn() -> bool) -> Result<(), String> {
+    if stale() {
+        return Err("VAULT_CHANGED: The vault changed while indexing".into());
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1062,8 +1109,12 @@ fn index_vault_with_conn_inner(
     scope: &crate::knowledge::Scope,
     job: Option<&crate::knowledge::jobs::JobContext>,
     app: Option<&tauri::AppHandle>,
-    include_full_vault: bool,
+    // `Some(limit)` returns the note list for vaults of up to `limit` notes.
+    full_list_limit: Option<usize>,
+    stale: &dyn Fn() -> bool,
 ) -> Result<IndexOutcome, String> {
+    let include_full_vault = full_list_limit.is_some();
+    stop_if_stale(stale)?;
     let root = crate::path_util::resolve_vault_root(vault_path)
         .unwrap_or_else(|_| scope.root.clone());
     let root_key = crate::vault_tree::vault_root_key(&scope.root);
@@ -1079,12 +1130,28 @@ fn index_vault_with_conn_inner(
     ensure_unreadable_table(conn)?;
     let unreadable_stats = load_unreadable_stats(conn, &scope.vault_id)?;
     let old_folders = load_folder_set(conn, &root_key)?;
+    let prefix = crate::vault_tree::vault_path_prefix(&root_key);
+    let prefix_upper = crate::vault_tree::prefix_upper_bound(&prefix);
+    // Persisted, so a first index cut off by closing the app is still known to
+    // be unfinished at the next start.
+    let is_first_index = crate::vault_tree::first_index_pending(conn, &scope.vault_id)
+        || conn
+            .query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM notes WHERE id >= ?1 AND id < ?2)",
+                rusqlite::params![prefix, prefix_upper],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(false);
+    if is_first_index {
+        crate::vault_tree::set_first_index_state(conn, &scope.vault_id, "running")?;
+    }
 
     let vault_path_text = root.to_string_lossy().into_owned();
     if let Some(app) = app {
         emit_index_progress(app, &vault_path_text, "scanning", 0, 0, None);
     }
-    let scan = scan_tree(&root);
+    let scan = scan_tree(&root, stale);
+    stop_if_stale(stale)?;
     if scan.root_failed {
         let prefix = crate::vault_tree::vault_path_prefix(&root_key);
         let prefix_upper = crate::vault_tree::prefix_upper_bound(&prefix);
@@ -1100,8 +1167,12 @@ fn index_vault_with_conn_inner(
             files: Vec::new(),
             folders: Vec::new(),
             vault_path: vault_path_text.clone(),
+            total_notes: existing_total as usize,
+            truncated: false,
         });
         return Ok(IndexOutcome {
+            root_failed: true,
+            first_index: false,
             vault,
             added_or_changed: Vec::new(),
             removed_paths: Vec::new(),
@@ -1117,22 +1188,12 @@ fn index_vault_with_conn_inner(
     }
 
     let total = scan.files.len();
-    let prefix = crate::vault_tree::vault_path_prefix(&root_key);
-    let prefix_upper = crate::vault_tree::prefix_upper_bound(&prefix);
     let failed_rel: Vec<String> = scan
         .failed_subtrees
         .iter()
         .filter_map(|abs| crate::vault_tree::relative_slashes_from_key(&root_key, abs))
         .filter(|rel| !rel.is_empty())
         .collect();
-    let is_first_index: bool = conn
-        .query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM notes WHERE id >= ?1 AND id < ?2)",
-            rusqlite::params![prefix, prefix_upper],
-            |r| r.get::<_, bool>(0),
-        )
-        .unwrap_or(false);
-
     // On a first index, write the folder tree (with scan-derived counts) right
     // away so the sidebar can render while note indexing continues.
     let mut early_folders_written = false;
@@ -1170,10 +1231,12 @@ fn index_vault_with_conn_inner(
     let mut read_indices: Vec<usize> = Vec::new();
     let mut removed_paths: Vec<String> = Vec::new();
     let mut removed_count = 0usize;
+    // Unchanged notes whose stored folder is wrong: (id, folder).
+    let mut misfiled: Vec<(String, String)> = Vec::new();
     {
         let mut stmt = conn
             .prepare(
-                "SELECT n.id, n.mtime_ns, n.size_bytes
+                "SELECT n.id, n.mtime_ns, n.size_bytes, n.parent_rel
                  FROM notes n
                  JOIN knowledge_notes k ON k.path = n.id AND k.deleted=0 AND k.vault_id=?3
                  WHERE n.mtime_ns IS NOT NULL AND n.size_bytes IS NOT NULL
@@ -1187,12 +1250,13 @@ fn index_vault_with_conn_inner(
                     r.get::<_, String>(0)?,
                     r.get::<_, i64>(1)?,
                     r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
                 ))
             })
             .map_err(|e| e.to_string())?;
         let mut file_idx = 0usize;
         for row in rows {
-            let (id, mtime_ns, size_bytes) = row.map_err(|e| e.to_string())?;
+            let (id, mtime_ns, size_bytes, stored_parent) = row.map_err(|e| e.to_string())?;
             while file_idx < scan.files.len() && scan.files[file_idx].path.as_str() < id.as_str()
             {
                 let file = &scan.files[file_idx];
@@ -1209,6 +1273,11 @@ fn index_vault_with_conn_inner(
                         != Some(&(file.mtime_ns, file.size_bytes))
                 {
                     read_indices.push(file_idx);
+                } else if !stat_changed {
+                    let parent = file.parent_rel(&root_key);
+                    if parent != stored_parent {
+                        misfiled.push((id, parent));
+                    }
                 }
                 file_idx += 1;
             } else if !under_any_prefix(&id, &scan.failed_subtrees) {
@@ -1225,6 +1294,28 @@ fn index_vault_with_conn_inner(
             }
             file_idx += 1;
         }
+    }
+
+    // Correct wrong folders in place; the content is unchanged and stays unread.
+    for chunk in misfiled.chunks(BATCH_MAX_NOTES) {
+        stop_if_stale(stale)?;
+        let _mutation = crate::knowledge::operations::lock()?;
+        let tx = db::begin_immediate(conn)?;
+        for (id, parent) in chunk {
+            tx.prepare_cached("UPDATE notes SET parent_rel=?2 WHERE id=?1")
+                .and_then(|mut stmt| stmt.execute(rusqlite::params![id, parent]))
+                .map_err(|e| e.to_string())?;
+            db::set_knowledge_note_stat_in_tx(
+                &tx,
+                &scope.vault_id,
+                id,
+                None,
+                None,
+                Some(parent),
+            )?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        db::note_graph_changed();
     }
 
     let suppress_batches = read_indices
@@ -1311,6 +1402,7 @@ fn index_vault_with_conn_inner(
                 let mut batch_bytes = 0usize;
                 let mut batch_started = Instant::now();
                 loop {
+                    stop_if_stale(stale)?;
                     if !batch.is_empty()
                         && (batch.len() >= BATCH_MAX_NOTES
                             || batch_bytes >= BATCH_MAX_BYTES
@@ -1569,6 +1661,8 @@ fn index_vault_with_conn_inner(
         emit_index_progress(app, &vault_path_text, "cleaning", total, total, None);
     }
 
+    stop_if_stale(stale)?;
+
     // Phase 2: purge index rows for notes missing from disk (bounded, scoped
     // to this vault, never below an unreadable subtree).
     purge_missing_notes(
@@ -1599,6 +1693,7 @@ fn index_vault_with_conn_inner(
         }
     }
     let need_rebuild_folders = removed_count > 0
+        || !misfiled.is_empty()
         || (!early_folders_written
             && (changed_count > 0
                 || !failed_rel.is_empty()
@@ -1630,12 +1725,17 @@ fn index_vault_with_conn_inner(
         job.check()?;
         job.progress(1.0)?;
     }
+    if is_first_index {
+        crate::vault_tree::set_first_index_state(conn, &scope.vault_id, "done")?;
+    }
     if let Some(app) = app {
         emit_index_progress(app, &vault_path_text, "linking", total, total, None);
         emit_index_progress(app, &vault_path_text, "complete", total, total, None);
-        if include_full_vault
-            && !bulk_resync_emitted
-            && changed_count.saturating_add(removed_count) > BATCH_MAX_NOTES
+        // Corrected notes are in no change list: the sidebar reloads its pages.
+        if !misfiled.is_empty()
+            || (include_full_vault
+                && !bulk_resync_emitted
+                && changed_count.saturating_add(removed_count) > BATCH_MAX_NOTES)
         {
             crate::vault_tree::emit_tree_resync(
                 app,
@@ -1647,26 +1747,30 @@ fn index_vault_with_conn_inner(
         }
     }
 
-    let vault = if include_full_vault {
-        let mut results: Vec<IndexedFile> = scan
-            .files
-            .iter()
-            .map(|file| file.indexed(&root_key))
-            .collect();
+    let vault = full_list_limit.map(|limit| {
+        let truncated = scan.files.len() > limit;
+        let mut results: Vec<IndexedFile> = if truncated {
+            Vec::new()
+        } else {
+            scan.files
+                .iter()
+                .map(|file| file.indexed(&root_key))
+                .collect()
+        };
         results.sort_by(|a, b| {
             a.title
                 .to_lowercase()
                 .cmp(&b.title.to_lowercase())
                 .then_with(|| a.path.cmp(&b.path))
         });
-        Some(IndexedVault {
+        IndexedVault {
             files: results,
-            folders: scan.folders.clone(),
+            folders: if truncated { Vec::new() } else { scan.folders.clone() },
             vault_path: vault_path_text,
-        })
-    } else {
-        None
-    };
+            total_notes: scan.files.len(),
+            truncated,
+        }
+    });
     changed_files.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(IndexOutcome {
         vault,
@@ -1680,6 +1784,8 @@ fn index_vault_with_conn_inner(
         removed_count,
         failed_count: failures.count,
         failed_paths: failures.paths,
+        root_failed: false,
+            first_index: is_first_index,
     })
 }
 
@@ -2075,10 +2181,13 @@ pub fn index_vault_subtrees(
     folders: &[PathBuf],
 ) -> Result<IndexOutcome, String> {
     let resolved = crate::path_util::resolve_vault_root(vault_path)?;
-    let scope = crate::knowledge::activate(&app_handle, &resolved)?;
+    let scope = active_scope(&app_handle, &resolved)?;
     let conn = db::init_db(&app_handle)?;
     let ids: Vec<String> = folders.iter().map(|p| normalized_abs(p)).collect();
-    index_vault_subtrees_with_conn(&resolved, &conn, &scope, &ids, job, Some(&app_handle))
+    use tauri::Manager;
+    let runtime = app_handle.state::<crate::knowledge::KnowledgeRuntime>();
+    let stale = || !runtime.is_current(&scope);
+    index_vault_subtrees_while(&resolved, &conn, &scope, &ids, job, Some(&app_handle), &stale)
 }
 
 pub(crate) fn index_vault_subtrees_with_conn(
@@ -2089,6 +2198,21 @@ pub(crate) fn index_vault_subtrees_with_conn(
     job: Option<&crate::knowledge::jobs::JobContext>,
     app: Option<&tauri::AppHandle>,
 ) -> Result<IndexOutcome, String> {
+    index_vault_subtrees_while(root, conn, scope, folder_ids, job, app, &|| false)
+}
+
+/// Subtree index that ends between batches once `stale` says the vault is no
+/// longer active.
+fn index_vault_subtrees_while(
+    root: &Path,
+    conn: &rusqlite::Connection,
+    scope: &crate::knowledge::Scope,
+    folder_ids: &[String],
+    job: Option<&crate::knowledge::jobs::JobContext>,
+    app: Option<&tauri::AppHandle>,
+    stale: &dyn Fn() -> bool,
+) -> Result<IndexOutcome, String> {
+    stop_if_stale(stale)?;
     let root_key = crate::vault_tree::vault_root_key(&scope.root);
     ensure_unreadable_table(conn)?;
     let unreadable_stats = load_unreadable_stats(conn, &scope.vault_id)?;
@@ -2124,9 +2248,12 @@ pub(crate) fn index_vault_subtrees_with_conn(
             removed_count: 0,
             failed_count: 0,
             failed_paths: Vec::new(),
+            root_failed: false,
+            first_index: false,
         });
     }
     let scan = scan_subtrees(root, &root_key, &kept);
+    stop_if_stale(stale)?;
     // An unplugged drive makes every folder look deleted; never purge then.
     std::fs::read_dir(root).map_err(|e| format!("Vault folder is not readable: {e}"))?;
     let ranges = subtree_note_ranges(&root_key, &kept);
@@ -2203,6 +2330,7 @@ pub(crate) fn index_vault_subtrees_with_conn(
     let mut batch_bytes = 0usize;
     let mut batch_started = Instant::now();
     for file_idx in read_indices {
+        stop_if_stale(stale)?;
         if job.is_some_and(|j| j.check().is_err()) {
             break;
         }
@@ -2274,6 +2402,7 @@ pub(crate) fn index_vault_subtrees_with_conn(
             )?;
         }
     }
+    stop_if_stale(stale)?;
     if !batch.is_empty() {
         flush_note_batch(
             conn,
@@ -2304,6 +2433,7 @@ pub(crate) fn index_vault_subtrees_with_conn(
         if retry_paths.is_empty() {
             break;
         }
+        stop_if_stale(stale)?;
         retry_paths.sort();
         retry_paths.dedup();
         let pending_retry = std::mem::take(&mut retry_paths);
@@ -2366,6 +2496,7 @@ pub(crate) fn index_vault_subtrees_with_conn(
             &mut last_bulk_resync,
         )?;
     }
+    stop_if_stale(stale)?;
     purge_missing_subtree_notes(conn, scope, &scan.files, &scan.failed_subtrees, &ranges)?;
     let (added_folders, removed_folders) = {
         let _mutation = crate::knowledge::operations::lock()?;
@@ -2391,45 +2522,107 @@ pub(crate) fn index_vault_subtrees_with_conn(
         removed_count,
         failed_count: failures.count,
         failed_paths: failures.paths,
+        root_failed: false,
+            first_index: false,
     })
 }
 
-/// Stat-first incremental vault index (activates the vault, opens the DB, and
-/// skips reading every unchanged file by matching `(mtime_ns, size_bytes)`).
-/// Background callers do not build the full note list.
+/// Times a whole-vault pass, so later root reads know it happened.
+struct PassTimer {
+    started: Instant,
+    epoch: u64,
+}
+
+impl PassTimer {
+    fn start(root: &Path) -> Self {
+        Self {
+            started: Instant::now(),
+            epoch: crate::vault_tree::missed_changes_epoch(root),
+        }
+    }
+
+    fn record(self, router: &crate::relocation::PathRouter, scope: &crate::knowledge::Scope) {
+        router.record_pass(
+            &crate::vault_tree::vault_root_key(&scope.root),
+            crate::vault_tree::CompletedPass {
+                generation: scope.generation.clone(),
+                finished: std::time::SystemTime::now(),
+                took: self.started.elapsed(),
+                epoch: self.epoch,
+            },
+        );
+    }
+}
+
+/// The active scope for `vault_path`. Indexing never activates a vault: a late
+/// run for a vault the user has left must not bring it back.
+fn active_scope(
+    app_handle: &tauri::AppHandle,
+    vault_path: &Path,
+) -> Result<crate::knowledge::Scope, String> {
+    use tauri::Manager;
+    app_handle
+        .state::<crate::knowledge::KnowledgeRuntime>()
+        .scope_for(vault_path)
+}
+
+/// Stat-first incremental index of the active vault (opens the DB and skips
+/// reading every unchanged file by matching `(mtime_ns, size_bytes)`). Stops
+/// early when the vault is switched. Background callers do not build the full
+/// note list.
 pub fn index_vault_incremental(
     vault_path: &Path,
     app_handle: tauri::AppHandle,
     job: Option<&crate::knowledge::jobs::JobContext>,
 ) -> Result<IndexOutcome, String> {
+    use tauri::Manager;
     let resolved = crate::path_util::resolve_vault_root(vault_path)?;
-    let scope = crate::knowledge::activate(&app_handle, &resolved)?;
+    let scope = active_scope(&app_handle, &resolved)?;
     let conn = db::init_db(&app_handle)?;
-    index_vault_with_conn_inner(&resolved, &conn, &scope, job, Some(&app_handle), false)
+    let runtime = app_handle.state::<crate::knowledge::KnowledgeRuntime>();
+    let stale = || !runtime.is_current(&scope);
+    let pass = PassTimer::start(&scope.root);
+    let outcome =
+        index_vault_with_conn_inner(&resolved, &conn, &scope, job, Some(&app_handle), None, &stale)?;
+    if !outcome.root_failed {
+        pass.record(&runtime.path_router, &scope);
+    }
+    Ok(outcome)
 }
 
-/// Public full-vault index returning note metadata + folder list.
+/// Public full-vault index returning note metadata + folder list, without the
+/// lists for a vault above `MASSIVE_VAULT_NOTES`.
 pub fn index_vault(
     vault_path: &Path,
     app_handle: tauri::AppHandle,
     job: Option<&crate::knowledge::jobs::JobContext>,
 ) -> Result<IndexedVault, String> {
+    use tauri::Manager;
     let resolved = crate::path_util::resolve_vault_root(vault_path)?;
     let resolved_text = resolved.to_string_lossy().into_owned();
-    let scope = crate::knowledge::activate(&app_handle, &resolved)?;
+    let scope = active_scope(&app_handle, &resolved)?;
     let conn = db::init_db(&app_handle)?;
+    let runtime = app_handle.state::<crate::knowledge::KnowledgeRuntime>();
+    let stale = || !runtime.is_current(&scope);
+    let pass = PassTimer::start(&scope.root);
     let outcome = index_vault_with_conn_inner(
         &resolved,
         &conn,
         &scope,
         job,
         Some(&app_handle),
-        true,
+        Some(MASSIVE_VAULT_NOTES),
+        &stale,
     )?;
+    if !outcome.root_failed {
+        pass.record(&runtime.path_router, &scope);
+    }
     Ok(outcome.vault.unwrap_or(IndexedVault {
         files: Vec::new(),
         folders: Vec::new(),
         vault_path: resolved_text,
+        total_notes: 0,
+        truncated: false,
     }))
 }
 
@@ -2437,6 +2630,146 @@ pub fn index_vault(
 mod tests {
     use super::*;
     use std::path::Path;
+
+    fn scoped_vault(notes: usize) -> (tempfile::TempDir, std::path::PathBuf, crate::db::Database, crate::knowledge::Scope) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join("Folder")).unwrap();
+        for i in 0..notes {
+            std::fs::write(root.join(format!("Folder/n{i}.md")), "# n").unwrap();
+        }
+        let database = crate::db::Database::open(":memory:").unwrap();
+        let vault_id = crate::knowledge::vault(&database.conn, &root).unwrap();
+        let scope = crate::knowledge::Scope { vault_id, root: root.clone(), generation: "g".into() };
+        (dir, root, database, scope)
+    }
+
+    #[test]
+    fn a_vault_above_the_list_limit_returns_no_list() {
+        let (_dir, root, database, scope) = scoped_vault(3);
+        let run = |limit| {
+            index_vault_with_conn_inner(&root, &database.conn, &scope, None, None, Some(limit), &|| false)
+                .unwrap()
+                .vault
+                .unwrap()
+        };
+        let above = run(2);
+        assert!(above.truncated);
+        assert!(above.files.is_empty() && above.folders.is_empty());
+        assert_eq!(above.total_notes, 3);
+        let within = run(3);
+        assert!(!within.truncated);
+        assert_eq!((within.files.len(), within.folders.len(), within.total_notes), (3, 1, 3));
+    }
+
+    fn note_count(database: &crate::db::Database) -> i64 {
+        database
+            .conn
+            .query_row("SELECT count(*) FROM notes", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_full_pass_moves_a_wrongly_filed_note_back_without_reading_it() {
+        let (_dir, root, database, scope) = scoped_vault(2);
+        let run = || index_vault_with_conn(&root, &database.conn, &scope, None).unwrap();
+        run();
+        let placed = || -> Vec<String> {
+            database
+                .conn
+                .prepare("SELECT parent_rel FROM notes ORDER BY id")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        let count = || -> i64 {
+            database
+                .conn
+                .query_row(
+                    "SELECT direct_note_count FROM vault_folders WHERE rel_path='Folder'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        let writes = || -> i64 {
+            database
+                .conn
+                .query_row("SELECT total_changes()", [], |r| r.get(0))
+                .unwrap()
+        };
+        // What the old agent move left behind.
+        database
+            .conn
+            .execute_batch(
+                "UPDATE notes SET parent_rel='Gone' WHERE id LIKE '%n0.md';
+                 UPDATE vault_folders SET direct_note_count=1;",
+            )
+            .unwrap();
+        let healed = run();
+        assert_eq!(placed(), ["Folder", "Folder"]);
+        assert_eq!(count(), 2);
+        assert_eq!(healed.changed_count, 0, "the file was read again");
+
+        let before = writes();
+        run();
+        assert_eq!(writes(), before, "an unchanged pass wrote to the database");
+    }
+
+    #[test]
+    fn an_interrupted_first_index_stays_pending_until_one_completes() {
+        let (_dir, root, database, scope) = scoped_vault(3);
+        let pending = || crate::vault_tree::first_index_pending(&database.conn, &scope.vault_id);
+        let run = |stale: &dyn Fn() -> bool| {
+            index_vault_with_conn_inner(&root, &database.conn, &scope, None, None, None, stale)
+        };
+        // Closed after the scan, before any note was written.
+        let calls = std::cell::Cell::new(0);
+        assert!(run(&|| {
+            calls.set(calls.get() + 1);
+            calls.get() > 2
+        })
+        .is_err());
+        assert!(pending());
+        run(&|| false).unwrap();
+        assert!(!pending());
+        assert_eq!(note_count(&database), 3);
+    }
+
+    #[test]
+    fn a_vault_indexed_by_an_older_build_counts_as_complete() {
+        let (_dir, root, database, scope) = scoped_vault(2);
+        index_vault_with_conn(&root, &database.conn, &scope, None).unwrap();
+        database.conn.execute("DELETE FROM maintenance_state", []).unwrap();
+        assert!(!crate::vault_tree::first_index_pending(&database.conn, &scope.vault_id));
+        let outcome = index_vault_with_conn(&root, &database.conn, &scope, None).unwrap();
+        assert!(!outcome.first_index);
+    }
+
+    #[test]
+    fn a_subtree_index_of_a_vault_left_behind_stops() {
+        let (_dir, root, database, scope) = scoped_vault(3);
+        let folders = [normalized_abs(&root.join("Folder"))];
+        let error = index_vault_subtrees_while(&root, &database.conn, &scope, &folders, None, None, &|| true)
+            .unwrap_err();
+        assert!(error.starts_with("VAULT_CHANGED:"), "{error}");
+        assert_eq!(note_count(&database), 0);
+    }
+
+    #[test]
+    fn a_stale_index_stops_without_writing_notes() {
+        let (_dir, root, database, scope) = scoped_vault(3);
+        let error = index_vault_with_conn_inner(&root, &database.conn, &scope, None, None, None, &|| true)
+            .unwrap_err();
+        assert!(error.starts_with("VAULT_CHANGED:"), "{error}");
+        let rows: i64 = database
+            .conn
+            .query_row("SELECT count(*) FROM notes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
 
     #[test]
     fn empty_folders_are_collected() {

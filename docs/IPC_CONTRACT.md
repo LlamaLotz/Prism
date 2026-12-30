@@ -696,7 +696,7 @@ Example response:
 
 ### search_knowledge
 
-- Status: draft
+- Status: implemented
 - Rust: `fn search_knowledge(app: AppHandle, query: SearchQuery) -> Result<SearchPage, String>`
 - Request:
 
@@ -1496,7 +1496,7 @@ Example response:
 
 ### rename_topic_tag
 
-- Status: draft
+- Status: implemented
 - Rust: `fn rename_topic_tag(app: AppHandle, request: RenameTopicTagRequest) -> Result<RenameTopicTagResponse, String>`
 - Request:
 
@@ -1519,6 +1519,44 @@ Example response:
 
 - `updatedNotes`: number of notes modified in the active vault.
 - Errors: `INVALID_INPUT: …`, `VAULT_CHANGED: …`, storage/write errors.
+- Limits: no fixed note-count limit. The rename runs in chunks, each taking the operations lock briefly, and emits one `vault-tree-resync` (`topic-rename`) at the end.
+
+### index_vault
+
+- Status: implemented
+- Rust: `async fn index_vault(app_handle: AppHandle, vault_path: String) -> Result<IndexedVault, String>`
+- Request (flat Tauri arguments: `invoke('index_vault', { vaultPath })`):
+
+```json
+{
+  "vaultPath": "C:/Vault"
+}
+```
+
+- `vaultPath`: vault root. It is resolved to a canonical root (mapped drives, symlinks, UNC spellings) and the vault is activated before indexing.
+- Response (`IndexedVault`, `camelCase`): `files` (note metadata, no contents), `folders` (every folder under the vault), and `vaultPath` (the canonical root; the frontend must reuse it for later commands).
+- Runs as a tracked background job on a blocking thread, rebuilds the SQLite graph as a side effect, and resumes pending embeddings afterwards.
+- Errors: plain `String` messages from path resolution, activation and the indexer. No stable `CODE:` prefix is guaranteed.
+- Limits: returns metadata only; note contents never cross IPC.
+- TypeScript: `indexVault(vaultPath: string): Promise<IndexedVault>`.
+
+### get_backlinks_for_note
+
+- Status: implemented
+- Rust: `async fn get_backlinks_for_note(app_handle: AppHandle, note_path: String) -> Result<Vec<BacklinkInfo>, String>`
+- Request (flat Tauri arguments: `invoke('get_backlinks_for_note', { notePath })`):
+
+```json
+{
+  "notePath": "C:/Vault/Loose.md"
+}
+```
+
+- Response: array of `BacklinkInfo` with **snake_case** keys (a documented exception to the camelCase convention; the TypeScript mirror `BacklinkInfo` in `src/services/linkerService.ts` uses the same keys): `source_path`, `source_title`, `start_line` and `end_line` (1-based start and end lines of the matched mention in the source note), `matched_text` (string or `null`).
+- Returns the incoming backlinks of the active vault's note only. The whole graph never crosses IPC.
+- Errors: the error string from the active-vault lookup or the database. No stable `CODE:` prefix is guaranteed.
+- Limits: one note per call; no paging.
+- TypeScript: `getBacklinksForNote(notePath: string): Promise<BacklinkInfo[]>` in `src/services/linkerService.ts`.
 
 ### Bundled Chatterbox-Nano model resolution
 
@@ -2023,11 +2061,32 @@ interface VaultRelocationProgress {
 }
 ```
 
+### open_vault
+
+- Status: implemented
+- Rust: `async fn open_vault(app_handle: AppHandle, vault_path: String, sequence: Option<u64>) -> Result<OpenedVault, String>`
+- Request: `invoke('open_vault', { vaultPath, sequence })`
+- Response: `{ "vaultPath": "C:/Vault" }`, the canonical vault root. Persist it when it differs.
+- Makes the vault active without reading its notes or listing them. Call it before `get_vault_tree_snapshot`, `start_watching_vault` and the graph commands. The legacy tag pass of old vaults runs in the background.
+- `sequence`: a number that increases with every call of the app. A request older than one already received is refused.
+- Stored roots of other vaults are resolved off-thread within 2 seconds in total; one that does not answer counts as a different vault.
+- Errors: `SUPERSEDED: …` (a newer request replaced this one; ignore it), otherwise a readable message (folder missing, drive unavailable, storage error) that the app shows with a retry.
+- Indexing never activates a vault. Background and watcher indexing of a vault that is no longer active stops.
+- Background failures arrive as `vault-index-progress` with `phase: "error"` and `error: string` (`null` for every other phase).
+- `index_vault` response additions: `totalNotes: number` and `truncated: boolean`. Above 10,000 notes `truncated` is `true` and `files` and `folders` are empty; page through `get_vault_tree_snapshot` instead.
+- TypeScript:
+
+```ts
+interface OpenedVault {
+  vaultPath: string;
+}
+```
+
 ### get_vault_tree_snapshot
 
-- Status: draft
-- Rust: `fn get_vault_tree_snapshot(app: AppHandle, vault_path: String, parent_relative_path: Option<String>, offset: Option<usize>, limit: Option<usize>, cursor: Option<String>) -> Result<VaultTreeSnapshot, String>`
-- Request (`invoke('get_vault_tree_snapshot', { vaultPath, parentRelativePath, offset, limit, cursor })`):
+- Status: implemented
+- Rust: `fn get_vault_tree_snapshot(app: AppHandle, vault_path: String, parent_relative_path: Option<String>, offset: Option<usize>, limit: Option<usize>, cursor: Option<String>, rescan: Option<bool>) -> Result<VaultTreeSnapshot, String>` (async)
+- Request (`invoke('get_vault_tree_snapshot', { vaultPath, parentRelativePath, offset, limit, cursor, rescan })`):
 
 ```json
 {
@@ -2044,6 +2103,8 @@ interface VaultRelocationProgress {
 - `offset`: optional `number | null`, default `0`.
 - `limit`: optional `number | null`, default `500`, server-clamped `1..=5000`.
 - `cursor`: optional opaque `string | null` from a previous page's `nextCursor`; when present, `offset` is ignored. Pages never skip or repeat notes when the vault changes between pages.
+- `rescan`: optional `boolean | null`, default `false`. Pass `true` only for the user's Refresh action.
+- A root read (`parentRelativePath` empty, `offset` 0, no `cursor`) starts a file-stat pass when the vault has at most 10,000 notes. Above that it starts one only when: the first index is unfinished; `rescan` is `true`; no pass has completed since the vault was opened; the watcher is not running on the vault; changes may have been missed since the last pass (watcher stopped, errored or overflowed, on Windows a burst of 100 or more events, a failed relocation, or an app write that left the tree behind); or the last pass is older than `max(10 minutes, 20 x its duration)`. A full pass also puts back a note stored under the wrong folder, without reading it, and then emits `vault-tree-resync` (`bulk`).
 - Response (`VaultTreeSnapshot`, `camelCase`):
 
 ```json
@@ -2077,8 +2138,9 @@ interface VaultRelocationProgress {
 ```
 
 - `totalNotes` / `totalFolders`: total notes and folders in the vault index.
-- `indexedFromCache`: `true` when the snapshot was served from the SQLite cache.
+- `indexedFromCache`: `false` until the first index of a vault has completed, also after the app was closed or the index failed midway: `totalNotes`, `folders` and `notes` then cover only what is written so far. Reading the vault resumes the index, and when it ends the backend emits `vault-tree-resync`. Vaults indexed by older builds count as complete.
 - `reconciling`: `true` while background stat-first `(mtime_ns, size_bytes)` reconciliation is scheduled or running for the vault.
+- A failed background index emits `vault-index-progress` with `phase: "error"` (see `open_vault`). A first index of up to 500 notes runs inside this command and returns its error instead.
 - `graphVersion`: monotonic graph structural version (`u64`), matching `get_graph_version`.
 - `folders[]`: folder entries with `relativePath` (`/`-separated vault-relative path), `parentRelativePath` (`""` for direct children of the vault root), `name` (folder basename), `directFolderCount`, `directNoteCount`, and `directItemCount`.
 - `directItemCount` equals `directFolderCount + directNoteCount` and counts direct children only: direct subfolders plus direct `.md` notes, excluding `.prism`, `.git`, `note metadata`, and dotfiles.
@@ -2086,7 +2148,7 @@ interface VaultRelocationProgress {
 - `notes[]`: paged direct notes of the requested folder (or vault root): `{ path, relativePath, title, updatedAt }`; `path` is normalized absolute, `relativePath` uses `/` separators, and `updatedAt` is the last-modified Unix timestamp in seconds.
 - `nextOffset`: next `offset` for `notes`, or `null` when this page is the last.
 - `nextCursor`: opaque cursor for the next page, or `null` when this page is the last.
-- On root open, spawns non-blocking stat-first `(mtime_ns, size_bytes)` background reconciliation when needed, reading only changed files (never full vault contents) and emitting `vault-tree-delta` with `kind: "reconciled"` if changes are discovered.
+- A root read that is due for a pass (see `rescan`) spawns non-blocking stat-first `(mtime_ns, size_bytes)` background reconciliation, reading only changed files (never full vault contents) and emitting `vault-tree-delta` with `kind: "reconciled"` if changes are discovered.
 - Errors: `INVALID_INPUT: …` (missing/invalid `vaultPath` or `parentRelativePath` escaping the vault), `VAULT_CHANGED: …` (vault no longer matches the active vault scope), `STORAGE_ERROR: …` (SQLite index read failed).
 - TypeScript:
 
@@ -2122,7 +2184,7 @@ interface VaultTreeSnapshot {
 
 ### relocate_vault_entry
 
-- Status: draft
+- Status: implemented
 - Rust: `async fn relocate_vault_entry(app: AppHandle, request: RelocateVaultEntryRequest) -> Result<RelocateVaultEntryResponse, String>`
 - Request (`invoke('relocate_vault_entry', { request })`):
 
@@ -2193,7 +2255,7 @@ interface RelocateVaultEntryResponse {
 
 ### resolve_note_refs
 
-- Status: draft
+- Status: implemented
 - Rust: `fn resolve_note_refs(app: AppHandle, vault_path: String, from_path: Option<String>, targets: Vec<String>) -> Result<Vec<ResolvedNoteRef>, String>`
 - Request (`invoke('resolve_note_refs', { vaultPath, fromPath, targets })`):
 
@@ -2244,7 +2306,7 @@ interface ResolvedNoteRef {
 
 ### apply_note_split
 
-- Status: draft
+- Status: implemented
 - Rust: `async fn apply_note_split(app: AppHandle, request: ApplyNoteSplitRequest) -> Result<ApplyNoteSplitResponse, String>`
 - Request (`invoke('apply_note_split', { request })`):
 
@@ -2313,7 +2375,7 @@ interface ApplyNoteSplitResponse {
 
 ### get_graph_version
 
-- Status: draft
+- Status: implemented
 - Rust: `fn get_graph_version(app: AppHandle) -> Result<u64, String>`
 - Request: none (`invoke('get_graph_version')`)
 - Response: a single `number` (`u64` monotonic graph structural version counter):
@@ -2327,7 +2389,7 @@ interface ApplyNoteSplitResponse {
 
 ### get_graph
 
-- Status: draft
+- Status: implemented
 - Rust: `fn get_graph(app_handle: AppHandle) -> Result<GraphPayload, String>`
 - Request: none (`invoke('get_graph')`)
 - Response: existing `GraphPayload` with additive fields (`camelCase`):
@@ -2389,7 +2451,7 @@ interface GraphPayload {
 
 ### scan_note_mentions
 
-- Status: draft
+- Status: implemented
 - Rust: `async fn scan_note_mentions(app: AppHandle, note_path: String, content: String, limit: Option<usize>) -> Result<Vec<NoteMention>, String>`
 - Request (flat Tauri arguments: `invoke('scan_note_mentions', { notePath, content, limit })`):
 
@@ -2448,7 +2510,7 @@ interface ScanNoteMentionsRequest {
 
 ### get_incoming_mentions
 
-- Status: draft
+- Status: implemented
 - Rust: `async fn get_incoming_mentions(app: AppHandle, note_path: String, limit: Option<usize>) -> Result<IncomingMentionsPage, String>`
 - Request (flat Tauri arguments: `invoke('get_incoming_mentions', { notePath, limit })`):
 
@@ -2503,7 +2565,7 @@ interface IncomingMentionsPage {
 
 ### get_topic_summaries
 
-- Status: draft
+- Status: implemented
 - Rust: `async fn get_topic_summaries(app: AppHandle, filter: Option<String>, sort: Option<String>, offset: Option<usize>, limit: Option<usize>) -> Result<TopicSummariesPage, String>`
 - Request (flat Tauri arguments: `invoke('get_topic_summaries', { filter, sort, offset, limit })`):
 
@@ -2564,7 +2626,7 @@ interface GetTopicSummariesRequest {
 
 ### get_topic_notes
 
-- Status: draft
+- Status: implemented
 - Rust: `async fn get_topic_notes(app: AppHandle, tag: String, cursor: Option<String>, limit: Option<usize>) -> Result<TopicNotesPage, String>`
 - Request (flat Tauri arguments: `invoke('get_topic_notes', { tag, cursor, limit })`):
 
@@ -2625,7 +2687,7 @@ interface GetTopicNotesRequest {
 
 ### duplicate_note
 
-- Status: draft
+- Status: implemented
 - Rust: `async fn duplicate_note(app: AppHandle, vault_path: String, source_path: String, content: Option<String>) -> Result<VaultTreeNoteEntry, String>`
 - Request (flat Tauri arguments: `invoke('duplicate_note', { vaultPath, sourcePath, content })`):
 
@@ -2654,6 +2716,7 @@ interface GetTopicNotesRequest {
 - Creates `<title> copy.md`, `<title> copy 2.md`, ... in the source note's folder using exclusive file creation so concurrent calls never overwrite each other.
 - Indexes the new note and emits `vault-tree-delta` with `kind: "created"`.
 - Errors: `INVALID_INPUT: …`, `CONFLICT: …` (could not exclusively create a copy), `NOT_FOUND: …` (source note missing), `VAULT_CHANGED: …`, `STORAGE_ERROR: …`
+- Limits: none beyond the filesystem's own.
 - TypeScript:
 
 ```ts
@@ -2666,7 +2729,7 @@ interface DuplicateNoteRequest {
 
 ### get_graph_neighborhood
 
-- Status: draft
+- Status: implemented
 - Rust: `async fn get_graph_neighborhood(app: AppHandle, active_note_path: Option<String>, focus_id: Option<String>, max_nodes: Option<usize>, include_topics: Option<bool>) -> Result<GraphNeighborhoodPayload, String>`
 - Request (flat Tauri arguments: `invoke('get_graph_neighborhood', { activeNotePath, focusId, maxNodes, includeTopics })`):
 
@@ -2740,7 +2803,7 @@ interface GetGraphNeighborhoodRequest {
 
 ### get_graph_binary
 
-- Status: draft
+- Status: implemented
 - Rust: `async fn get_graph_binary(app: AppHandle, include_folders: Option<bool>, include_topics: Option<bool>) -> Result<tauri::ipc::Response, String>`
 - Request (flat Tauri arguments: `invoke('get_graph_binary', { includeFolders, includeTopics })`):
 
@@ -2763,7 +2826,9 @@ interface GetGraphNeighborhoodRequest {
     - `nodeKind` `u8[nodeCount]` (`0` note, `1` folder, `2` topic, `3` missing note)
   - `domain` is `u32` because a vault can have more than 65,535 domains. No strings are included.
   - Node index is the position in the arrays and is only valid for that vault, `graphVersion`, `includeFolders` and `includeTopics`.
-- Errors: `STORAGE_ERROR: …`
+- Defaults: `includeFolders` is `true` and `includeTopics` is `false` when omitted or `null`.
+- Errors: `VAULT_CHANGED: …` (no vault open), `STORAGE_ERROR: …`.
+- Limits: none; the arrays cover the whole active vault graph in one response.
 - TypeScript: `getGraphBinary(...): Promise<ArrayBuffer>`; parse with `parseGraphBinary` from `src/services/graphBinary.ts`.
 
 ```ts
@@ -2791,7 +2856,7 @@ interface ParsedGraphBinary {
 
 ### get_graph_nodes
 
-- Status: draft
+- Status: implemented
 - Rust: `async fn get_graph_nodes(app: AppHandle, graph_version: u64, indices: Vec<u32>, include_folders: Option<bool>, include_topics: Option<bool>) -> Result<GraphNodesPage, String>`
 - Request (flat Tauri arguments: `invoke('get_graph_nodes', { graphVersion, indices, includeFolders, includeTopics })`):
 
@@ -2854,7 +2919,7 @@ interface GraphNodesPage {
 
 ### find_graph_nodes
 
-- Status: draft
+- Status: implemented
 - Rust: `async fn find_graph_nodes(app: AppHandle, graph_version: u64, ids: Vec<String>, include_folders: Option<bool>, include_topics: Option<bool>) -> Result<GraphNodeMatchesPage, String>`
 - Request (flat Tauri arguments: `invoke('find_graph_nodes', { graphVersion, ids, includeFolders, includeTopics })`):
 
@@ -2900,7 +2965,7 @@ interface GraphNodeMatchesPage {
 
 ### find_notes_by_title
 
-- Status: draft
+- Status: implemented
 - Rust: `async fn find_notes_by_title(app: AppHandle, title: String, limit: Option<usize>) -> Result<Vec<NoteTitleMatch>, String>`
 - Request (flat Tauri arguments: `invoke('find_notes_by_title', { title, limit })`):
 
@@ -2924,7 +2989,7 @@ interface NoteTitleMatch {
 
 ### get_embedding_progress
 
-- Status: draft
+- Status: implemented
 - Rust: `async fn get_embedding_progress(app: AppHandle) -> Result<EmbeddingProgress, String>`
 - Request: none (`invoke('get_embedding_progress')`)
 - Response (`EmbeddingProgress`, `camelCase`):

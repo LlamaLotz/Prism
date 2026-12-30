@@ -346,7 +346,7 @@ fn same_component(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
 /// Windows verbatim prefixes.
 ///
 /// Raw `Path::starts_with` cannot be used for vault containment on Windows:
-/// `knowledge::activate` stores the canonical root (`\\?\C:\Vault`) while
+/// `knowledge::activate_if` stores the canonical root (`\\?\C:\Vault`) while
 /// indexed notes keep the normal spelling (`C:\Vault\Note.md`). Both name the
 /// same directory, but the verbatim prefix makes the raw prefix comparison
 /// fail, which rejected every note in the vault (including the post-save read

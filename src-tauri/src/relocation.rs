@@ -7,7 +7,7 @@
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -85,6 +85,8 @@ pub struct PathRouter {
     rules: RwLock<Vec<ActiveRelocation>>,
     stripes: Vec<Mutex<()>>,
     reconciling: Mutex<HashSet<String>>,
+    /// The last completed whole-vault pass per vault root.
+    passes: Mutex<HashMap<String, crate::vault_tree::CompletedPass>>,
     next_seq: AtomicU64,
 }
 
@@ -94,6 +96,7 @@ impl Default for PathRouter {
             rules: RwLock::new(Vec::new()),
             stripes: (0..64).map(|_| Mutex::new(())).collect(),
             reconciling: Mutex::new(HashSet::new()),
+            passes: Default::default(),
             next_seq: AtomicU64::new(1),
         }
     }
@@ -209,6 +212,21 @@ impl PathRouter {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains(vault_root)
+    }
+
+    pub(crate) fn record_pass(&self, vault_root: &str, pass: crate::vault_tree::CompletedPass) {
+        self.passes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(vault_root.to_string(), pass);
+    }
+
+    pub(crate) fn completed_pass(&self, vault_root: &str) -> Option<crate::vault_tree::CompletedPass> {
+        self.passes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(vault_root)
+            .cloned()
     }
 
     /// Maps a not-yet-updated SQLite relative path through every active rule
@@ -1545,6 +1563,10 @@ pub fn run_relocation_job(
         emit_fn(&row);
         Ok(())
     })();
+    if result.is_err() {
+        // The disk may have changed without the index following.
+        vault_tree::note_missed_changes(vault_root);
+    }
 
     if let Err(error) = result {
         row.state = "failed".into();

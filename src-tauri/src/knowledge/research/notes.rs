@@ -306,6 +306,27 @@ pub(crate) fn prepare_notes(
     })
 }
 
+/// Gives a note written by `prepare_notes` its tree row, tags and links.
+fn place_written_note(
+    conn: &rusqlite::Connection,
+    scope: &crate::knowledge::Scope,
+    path: &Path,
+    content: &str,
+) -> Result<(), String> {
+    let id = crate::path_util::path_id(path);
+    let title = path.file_stem().unwrap_or_default().to_string_lossy();
+    crate::vault_tree::place_note(
+        conn,
+        &scope.root,
+        &scope.vault_id,
+        &id,
+        &title,
+        &crate::watcher::extract_aliases(content),
+    )?;
+    crate::db::sync_note_tags(conn, &id, content)?;
+    crate::db::update_links_flat(conn, &id, &crate::db::extract_applied_links(content))
+}
+
 #[tauri::command]
 pub fn research_create_notes(
     app: tauri::AppHandle,
@@ -316,8 +337,18 @@ pub fn research_create_notes(
     let scope = crate::study::scope(&app, &vault_path)?;
     let _lock = operations::lock()?;
     let prepared = prepare_notes(&scope.root, &keys, &folder)?;
-    for (path, content) in &prepared.writes {
-        crate::knowledge::sync_file(&app, path, content)?;
+    // The new notes are masked from the watcher, so their rows are written here.
+    let indexed = crate::db::init_db(&app).and_then(|conn| {
+        for (path, content) in &prepared.writes {
+            crate::knowledge::sync_file(&app, path, content)?;
+            place_written_note(&conn, &scope, path, content)?;
+        }
+        Ok(())
+    });
+    if let Err(error) = indexed {
+        // Files are on disk without rows: the next pass must look.
+        crate::vault_tree::note_missed_changes(&scope.root);
+        return Err(error);
     }
     Ok(prepared.result)
 }
@@ -342,6 +373,42 @@ mod tests {
             meta: meta(url, "", hash, 0),
             text: text.into(),
         }
+    }
+
+    #[test]
+    fn a_saved_source_note_gets_its_folder_rows_and_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = PathBuf::from(crate::path_util::path_id(
+            &std::fs::canonicalize(dir.path()).unwrap(),
+        ));
+        let db = crate::db::Database::open(":memory:").unwrap();
+        let vault_id = crate::knowledge::vault(&db.conn, &root).unwrap();
+        let scope = crate::knowledge::Scope {
+            vault_id,
+            root: root.clone(),
+            generation: "test".into(),
+        };
+        let (_, batch) = create_batch_folder(&root, "Batch").unwrap();
+        let path = batch.join("Note.md");
+        std::fs::write(&path, "body").unwrap();
+        place_written_note(&db.conn, &scope, &path, "body").unwrap();
+        // Saving it again must not count it twice.
+        place_written_note(&db.conn, &scope, &path, "body").unwrap();
+        let rows: Vec<(String, i64, i64)> = db
+            .conn
+            .prepare("SELECT rel_path,direct_folder_count,direct_note_count FROM vault_folders ORDER BY rel_path")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("Researched Sources".to_string(), 1, 0),
+                ("Researched Sources/Batch".to_string(), 0, 1),
+            ]
+        );
     }
 
     #[test]

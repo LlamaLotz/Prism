@@ -16,7 +16,7 @@ import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPa
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { GraphNode, GraphLink, NoteFile } from '../../types';
 import type { GraphFocus } from '../../services/graphFocus';
-import { useContextMenu, type ContextMenuEntry } from '../../services/contextMenuBus';
+import { openContextMenu, useContextMenu, type ContextMenuEntry } from '../../services/contextMenuBus';
 import { Network, Home, Orbit, X } from '../icons';
 import { mixHex, normalizeAccent } from '../../utils/accentColor';
 import { usePrefersReducedMotion } from '../../utils/usePrefersReducedMotion';
@@ -34,6 +34,9 @@ import {
   type BrainSpatialGrid,
   type BrainSynapticTracts,
 } from './brainGeometry';
+import { useBinaryBrain, type BinaryBrainSource } from './useBinaryBrain';
+import { BRAIN_BUFFER_SLICE_NODES, runSlicedUpload, type SlicedUpload } from './slicedUpload';
+import { BRAIN_BINARY_NOTE_THRESHOLD, BRAIN_WORKER_THRESHOLD } from '../../utils/graphScale';
 import { clampBrainNodeSize } from '../../defaultSettings';
 
 export type BrainDisplay = 'living' | 'nodes';
@@ -76,6 +79,14 @@ export interface GraphBrain3DProps {
   brainNodeSize?: number;
   buildNodeContextMenu?: (node: GraphNode | null) => ContextMenuEntry[];
   buildEmptyContextMenu?: (options: { onReset: () => void; autoRotate?: boolean; onToggleAutoRotate?: () => void }) => ContextMenuEntry[];
+  /** Set for vaults above 10,000 notes: draw the compact binary graph instead of `graphData`. */
+  binary?: BinaryBrainSource | null;
+}
+
+/** The parts of a buffer attribute the state animation touches, across upload slices. */
+interface StateAttribute {
+  array: ArrayLike<number>;
+  needsUpdate: boolean;
 }
 
 interface TooltipState {
@@ -651,6 +662,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
   brainNodeSize = 1,
   buildNodeContextMenu,
   buildEmptyContextMenu,
+  binary = null,
 }) => {
   const normalizedBrainNodeSize = clampBrainNodeSize(brainNodeSize);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -679,7 +691,10 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
   // UI thread with zero-copy Float32Array buffer transfers.
   const [workerFailed, setWorkerFailed] = useState(false);
   const useWorkerLayout =
-    typeof Worker !== 'undefined' && graphData.nodes.length > 5000 && !workerFailed;
+    !binary && typeof Worker !== 'undefined' && graphData.nodes.length > BRAIN_WORKER_THRESHOLD && !workerFailed;
+  // Above this size a layout on the main thread would freeze the app, so a
+  // worker failure is reported instead of being worked around.
+  const tooLargeForMainThread = graphData.nodes.length > BRAIN_BINARY_NOTE_THRESHOLD;
   const workerRef = useRef<Worker | null>(null);
   const workerPendingRef = useRef<
     Map<number, { resolve: (value: any) => void; reject: (reason: any) => void }>
@@ -700,8 +715,8 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
   const bioluminescenceRef = useRef(bioluminescence);
   bioluminescenceRef.current = bioluminescence;
   const noteInstancesRef = useRef<THREE.InstancedMesh | null>(null);
-  const noteStateAttrRef = useRef<THREE.BufferAttribute | null>(null);
-  const noteHoverAttrRef = useRef<THREE.BufferAttribute | null>(null);
+  const noteStateAttrRef = useRef<StateAttribute | null>(null);
+  const noteHoverAttrRef = useRef<StateAttribute | null>(null);
   const instanceBaseColorsRef = useRef<Float32Array | null>(null);
   const instanceBaseHdrRef = useRef<Float32Array | null>(null);
   const instanceBaseRadiiRef = useRef<Float32Array | null>(null);
@@ -715,8 +730,6 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
   const statePlacementRef = useRef<BrainNotePlacement | null>(null);
   const stateAnimatingRef = useRef(false);
   const lastTraceGlowRef = useRef<TraceGlow | null>(null);
-  const traceGlowRef = useRef<TraceGlow | null>(traceGlow ?? null);
-  traceGlowRef.current = traceGlow ?? null;
   const traceFadeRef = useRef(0);
   /** Per-node eased hover weight (shared with the living shader aHover attribute). */
   const hoverWeightsRef = useRef<Float32Array | null>(null);
@@ -743,6 +756,9 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
   } | null>(null);
   const sizeRef = useRef({ width: 0, height: 0 });
   const pickAtRef = useRef<((clientX: number, clientY: number) => number) | null>(null);
+  const lookupNodeRef = useRef<((index: number) => Promise<GraphNode | undefined>) | null>(null);
+  const pendingMenuRef = useRef<(() => void) | null>(null);
+  useEffect(() => () => pendingMenuRef.current?.(), []);
   const lastTooltipKeyRef = useRef('');
   const shaderTimeRef = useRef(0);
 
@@ -800,18 +816,33 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
   bgHexRef.current = bgHex;
 
   const scaffold = useMemo<BrainScaffold>(() => generateBrainScaffold(), []);
+  const binaryBrain = useBinaryBrain(binary, accent, scaffold);
+  const isBinary = !!binary;
+  const effectiveTraceGlow = isBinary ? binaryBrain.trace?.glow ?? null : traceGlow ?? null;
+  const traceGlowRef = useRef<TraceGlow | null>(effectiveTraceGlow);
+  traceGlowRef.current = effectiveTraceGlow;
+  const binaryRef = useRef<typeof binaryBrain | null>(null);
+  binaryRef.current = isBinary ? binaryBrain : null;
   const emptyPlacement = useMemo<BrainNotePlacement>(
     () => createEmptyPlacement(scaffold, accent),
     [scaffold, accent],
   );
   const syncPlacement = useMemo<BrainNotePlacement | null>(
     () =>
-      useWorkerLayout
+      isBinary || useWorkerLayout || tooLargeForMainThread
         ? null
         : placeNotesInBrain(graphData.nodes, graphData.links, { nodeColor: accent, scaffold }),
-    [useWorkerLayout, graphData, accent, scaffold],
+    [isBinary, useWorkerLayout, tooLargeForMainThread, graphData, accent, scaffold],
   );
-  const placement = syncPlacement ?? asyncPlacement ?? emptyPlacement;
+  const placement = isBinary
+    ? binaryBrain.placement ?? emptyPlacement
+    : syncPlacement ?? asyncPlacement ?? emptyPlacement;
+  const layoutError = isBinary
+    ? binaryBrain.error
+    : tooLargeForMainThread && !useWorkerLayout
+      ? 'The layout worker failed.'
+      : null;
+  const retryLayout = isBinary ? binaryBrain.retry : () => setWorkerFailed(false);
 
   // Large-graph worker lifecycle + layout request (>5,000 nodes only).
   useEffect(() => {
@@ -820,7 +851,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     try {
       worker = new Worker(new URL('./brainWorker.ts', import.meta.url), { type: 'module' });
     } catch (error) {
-      console.warn('[brain] Worker unavailable; computing layout on main thread.', error);
+      console.warn('[brain] Worker unavailable.', error);
       setWorkerFailed(true);
       return;
     }
@@ -835,7 +866,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       else pending.reject(new Error(data.error || 'Brain worker request failed'));
     };
     worker.onerror = (event: ErrorEvent) => {
-      console.warn('[brain] Worker error; falling back to main thread.', event.message);
+      console.warn('[brain] Worker error.', event.message);
       setWorkerFailed(true);
       for (const pending of workerPendingRef.current.values()) {
         pending.reject(new Error(event.message || 'Brain worker error'));
@@ -886,7 +917,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       })
       .catch((error) => {
         if (cancelled) return;
-        console.warn('[brain] Worker layout failed; falling back to main thread.', error);
+        console.warn('[brain] Worker layout failed.', error);
         setWorkerFailed(true);
       });
     return () => {
@@ -1188,6 +1219,45 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     };
     pickAtRef.current = pickAt;
 
+    // Binary graphs know only indices: fetch a node's record when it is needed,
+    // one hover lookup at a time.
+    let hoverLookup = false;
+    const lookupNode = async (index: number, urgent = false): Promise<GraphNode | undefined> => {
+      const brain = binaryRef.current;
+      if (!brain) return undefined;
+      const target = nodesByIndexRef.current;
+      const node = await brain.resolveNode(index, urgent).catch(() => null);
+      if (!node || target !== nodesByIndexRef.current) return undefined;
+      target[index] = node;
+      return node;
+    };
+    lookupNodeRef.current = (index) => lookupNode(index, true);
+    const lookupHovered = () => {
+      const index = hoveredIndexRef.current;
+      if (!binaryRef.current || hoverLookup || index < 0 || nodesByIndexRef.current[index]) return;
+      hoverLookup = true;
+      void lookupNode(index).then((node) => {
+        hoverLookup = false;
+        if (hoveredIndexRef.current !== index) {
+          lookupHovered();
+          return;
+        }
+        if (node && (node.kind === 'folder' || node.kind === 'topic')) {
+          if (suppressedHubRef.current !== node.id) onHoverFocusRef.current?.(node.id);
+        }
+      });
+    };
+    const selectPicked = (node: GraphNode) => {
+      const isHub = node.kind === 'folder' || node.kind === 'topic';
+      if (isHub && pinnedFocusIdRef.current === node.id) {
+        suppressedHubRef.current = node.id;
+        onHoverFocusRef.current?.(null);
+      } else if (isHub) {
+        suppressedHubRef.current = null;
+      }
+      onSelectNoteByTitleRef.current(node.id);
+    };
+
     const setHoveredIndex = (index: number) => {
       const prev = hoveredIndexRef.current;
       if (prev === index) return;
@@ -1216,6 +1286,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
         setTooltip(null);
       }
       canvas.style.cursor = index >= 0 ? 'pointer' : 'grab';
+      lookupHovered();
     };
 
     let pointerInside = false;
@@ -1255,14 +1326,9 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       setHoveredIndex(index);
       const node = index >= 0 ? nodesByIndexRef.current[index] : undefined;
       if (node) {
-        const isHub = node.kind === 'folder' || node.kind === 'topic';
-        if (isHub && pinnedFocusIdRef.current === node.id) {
-          suppressedHubRef.current = node.id;
-          onHoverFocusRef.current?.(null);
-        } else if (isHub) {
-          suppressedHubRef.current = null;
-        }
-        onSelectNoteByTitleRef.current(node.id);
+        selectPicked(node);
+      } else if (index >= 0 && binaryRef.current) {
+        void lookupNode(index, true).then((found) => found && selectPicked(found));
       } else {
         onClearFocusRef.current?.();
         onClearTraceRef.current?.();
@@ -1612,6 +1678,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       contentGroupRef.current = null;
       tractGroupRef.current = null;
       pickAtRef.current = null;
+      lookupNodeRef.current = null;
       resetAnimRef.current = null;
       hoveredIndexRef.current = -1;
       renderer.dispose();
@@ -1620,7 +1687,8 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
 
   // ── Content build: dormant cortex + living neurons / instanced note spheres ─
   useEffect(() => {
-    const nodesByIndex: Array<GraphNode | undefined> = new Array(placement.count);
+    // Binary graphs fill this as records are looked up, so it starts empty.
+    const nodesByIndex: Array<GraphNode | undefined> = new Array(isBinary ? 0 : placement.count);
     for (const node of graphData.nodes) {
       const index = placement.indexById.get(node.id);
       if (index !== undefined) nodesByIndex[index] = node;
@@ -1629,8 +1697,9 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     placementRef.current = placement;
     // Build the coarse voxel grid once per placement for sub-millisecond hover
     // picking at 1,000,000 nodes (~24x24x24 cells over [-1.5, 1.5]^3).
-    spatialGridRef.current =
-      placement.count > 0 ? buildBrainSpatialGrid(placement.positions, placement.count) : null;
+    spatialGridRef.current = isBinary
+      ? binaryBrain.grid
+      : placement.count > 0 ? buildBrainSpatialGrid(placement.positions, placement.count) : null;
     hoveredIndexRef.current = -1;
     lastTooltipKeyRef.current = '';
     setTooltip(null);
@@ -1720,26 +1789,57 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       threadMaterialRef.current = threadMat;
     }
 
-    if (brainDisplay === 'living' && placement.count > 0) {
-      const geo = new THREE.BufferGeometry();
-      geo.setAttribute('position', new THREE.BufferAttribute(placement.positions, 3));
-      geo.setAttribute('aColor', new THREE.BufferAttribute(placement.colors, 3));
-      geo.setAttribute('aHdr', new THREE.BufferAttribute(placement.hdr, 1));
-      geo.setAttribute('aSize', new THREE.BufferAttribute(placement.sizes, 1));
-      geo.setAttribute('aPhase', new THREE.BufferAttribute(placement.phases, 1));
-      const indices = new Float32Array(placement.count);
-      for (let i = 0; i < placement.count; i += 1) indices[i] = i;
-      geo.setAttribute('aIndex', new THREE.BufferAttribute(indices, 1));
-      const hoverAttr = new THREE.BufferAttribute(hoverWeights, 1);
-      hoverAttr.setUsage(THREE.DynamicDrawUsage);
-      geo.setAttribute('aHover', hoverAttr);
-      noteHoverAttrRef.current = hoverAttr;
-      const stateArray = new Float32Array(placement.count * 4);
-      const stateAttr = new THREE.BufferAttribute(stateArray, 4);
-      stateAttr.setUsage(THREE.DynamicDrawUsage);
-      geo.setAttribute('aState', stateAttr);
-      geo.boundingSphere = FRAME_SPHERE;
+    // One point cloud per upload slice. A binary graph is added over several
+    // frames so no frame uploads it all; smaller graphs are a single slice.
+    let upload: SlicedUpload | null = null;
+    const addPointSlices = (material: THREE.ShaderMaterial, withIndex: boolean) => {
+      const count = placement.count;
+      const indices = withIndex ? new Float32Array(count) : null;
+      if (indices) for (let i = 0; i < count; i += 1) indices[i] = i;
+      const stateArray = new Float32Array(count * 4);
+      const hoverAttrs: THREE.BufferAttribute[] = [];
+      const stateAttrs: THREE.BufferAttribute[] = [];
+      const addSlice = (start: number, end: number) => {
+        const geo = new THREE.BufferGeometry();
+        const attribute = (name: string, array: Float32Array, size: number) => {
+          const view = start === 0 && end === count ? array : array.subarray(start * size, end * size);
+          const result = new THREE.BufferAttribute(view, size);
+          geo.setAttribute(name, result);
+          return result;
+        };
+        attribute('position', placement.positions, 3);
+        attribute('aColor', placement.colors, 3);
+        attribute('aHdr', placement.hdr, 1);
+        attribute('aSize', placement.sizes, 1);
+        attribute('aPhase', placement.phases, 1);
+        if (indices) attribute('aIndex', indices, 1);
+        hoverAttrs.push(attribute('aHover', hoverWeights, 1).setUsage(THREE.DynamicDrawUsage));
+        stateAttrs.push(attribute('aState', stateArray, 4).setUsage(THREE.DynamicDrawUsage));
+        geo.boundingSphere = FRAME_SPHERE;
+        const points = new THREE.Points(geo, material);
+        points.frustumCulled = false;
+        points.renderOrder = 2;
+        group.add(points);
+      };
+      const across = (array: ArrayLike<number>, attrs: THREE.BufferAttribute[]): StateAttribute => ({
+        array,
+        set needsUpdate(value: boolean) {
+          for (const attr of attrs) attr.needsUpdate = value;
+        },
+        get needsUpdate() {
+          return false;
+        },
+      });
+      noteHoverAttrRef.current = across(hoverWeights, hoverAttrs);
+      noteStateAttrRef.current = across(stateArray, stateAttrs);
+      if (isBinary) {
+        upload = runSlicedUpload({ total: count, sliceSize: BRAIN_BUFFER_SLICE_NODES, onSlice: addSlice });
+      } else {
+        addSlice(0, count);
+      }
+    };
 
+    if (brainDisplay === 'living' && placement.count > 0) {
       const currentExposure = exposureRef.current;
       const mat = new THREE.ShaderMaterial({
         uniforms: {
@@ -1763,33 +1863,14 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
         depthTest: true,
         blending: glowBlend ? THREE.AdditiveBlending : THREE.NormalBlending,
       });
-      const points = new THREE.Points(geo, mat);
-      points.frustumCulled = false;
-      points.renderOrder = 2;
-      group.add(points);
       livingMaterialRef.current = mat;
-      noteStateAttrRef.current = stateAttr;
+      addPointSlices(mat, true);
     }
 
     if (brainDisplay === 'nodes' && placement.count > 0) {
-      if (placement.count > 100_000) {
+      if (isBinary || placement.count > 100_000) {
         // 1M-node nodes mode: lit-sphere impostor points (one point per note,
         // O(1) uniform scaling) instead of hundreds of millions of triangles.
-        const geo = new THREE.BufferGeometry();
-        geo.setAttribute('position', new THREE.BufferAttribute(placement.positions, 3));
-        geo.setAttribute('aColor', new THREE.BufferAttribute(placement.colors, 3));
-        geo.setAttribute('aHdr', new THREE.BufferAttribute(placement.hdr, 1));
-        geo.setAttribute('aSize', new THREE.BufferAttribute(placement.sizes, 1));
-        geo.setAttribute('aPhase', new THREE.BufferAttribute(placement.phases, 1));
-        const hoverAttr = new THREE.BufferAttribute(hoverWeights, 1);
-        hoverAttr.setUsage(THREE.DynamicDrawUsage);
-        geo.setAttribute('aHover', hoverAttr);
-        noteHoverAttrRef.current = hoverAttr;
-        const stateArray = new Float32Array(placement.count * 4);
-        const stateAttr = new THREE.BufferAttribute(stateArray, 4);
-        stateAttr.setUsage(THREE.DynamicDrawUsage);
-        geo.setAttribute('aState', stateAttr);
-        geo.boundingSphere = FRAME_SPHERE;
         const currentExposure = exposureRef.current;
         const impostorMat = new THREE.ShaderMaterial({
           uniforms: {
@@ -1811,12 +1892,8 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
           depthTest: true,
           blending: glowBlend ? THREE.AdditiveBlending : THREE.NormalBlending,
         });
-        const points = new THREE.Points(geo, impostorMat);
-        points.frustumCulled = false;
-        points.renderOrder = 2;
-        group.add(points);
         nodeImpostorMaterialRef.current = impostorMat;
-        noteStateAttrRef.current = stateAttr;
+        addPointSlices(impostorMat, false);
         noteInstancesRef.current = null;
         instanceBaseColorsRef.current = null;
         instanceBaseHdrRef.current = null;
@@ -1847,6 +1924,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     }
 
     return () => {
+      upload?.cancel();
       clearGroup(group);
       cortexMaterialRef.current = null;
       threadMaterialRef.current = null;
@@ -1884,18 +1962,18 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     clearGroup(group);
     tractMaterialRef.current = null;
     pulseMaterialRef.current = null;
-    if (placement.count < 2 || graphData.links.length === 0) return;
+    if (placement.count < 2 || (!isBinary && graphData.links.length === 0)) return;
 
     const priorityIds = new Set<string>();
     if (focus) for (const id of focus.ids) priorityIds.add(id);
     let priorityPairs: string[] | null = null;
-    if (traceGlow) {
-      for (const [id, state] of traceGlow.nodes) {
+    if (effectiveTraceGlow) {
+      for (const [id, state] of effectiveTraceGlow.nodes) {
         if (!state.pruned) priorityIds.add(id);
       }
       // Real trace links are promoted ahead of ambient tracts so they carry
       // the active pulse energy natively in the brain.
-      priorityPairs = [...traceGlow.links.keys()];
+      priorityPairs = [...effectiveTraceGlow.links.keys()];
     }
     let activeId: string | null = null;
     if (activeTitleLower) {
@@ -2011,6 +2089,33 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       }
     };
 
+    if (isBinary) {
+      let cancelled = false;
+      const priority = new Set<number>(binaryBrain.focus?.members ?? []);
+      for (const [index, state] of binaryBrain.trace?.byIndex ?? []) {
+        if (!state.pruned) priority.add(index);
+      }
+      binaryBrain
+        .tracts({
+          maxTracts: MAX_TRACTS,
+          segments: TRACT_SEGMENTS,
+          priorityIndices: Uint32Array.from(priority),
+          activeIndex: binaryBrain.activeIndex >= 0 ? binaryBrain.activeIndex : null,
+        })
+        .then((tracts) => {
+          if (!cancelled) applyTracts(tracts);
+        })
+        .catch((error) => {
+          if (!cancelled) console.warn('[brain] Worker tracts failed.', error);
+        });
+      return () => {
+        cancelled = true;
+        clearGroup(group);
+        tractMaterialRef.current = null;
+        pulseMaterialRef.current = null;
+      };
+    }
+
     if (useWorkerLayout && workerRef.current && workerLayoutId > 0) {
       let cancelled = false;
       const links = graphData.links.map((link) => ({
@@ -2036,8 +2141,8 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
         })
         .catch((error) => {
           if (cancelled) return;
-          console.warn('[brain] Worker tracts failed; computing on main thread.', error);
-          applyTracts(buildSynapticTracts(placement, graphData.links, tractOptions));
+          console.warn('[brain] Worker tracts failed.', error);
+          if (!tooLargeForMainThread) applyTracts(buildSynapticTracts(placement, graphData.links, tractOptions));
         });
       return () => {
         cancelled = true;
@@ -2062,13 +2167,16 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     themeMode,
     themeStyle,
     accentLightHex,
-    traceGlow,
+    effectiveTraceGlow,
     focus,
     activeTitleLower,
     webglFailed,
     useWorkerLayout,
     workerLayoutId,
     workerRequest,
+    binaryBrain.focus,
+    binaryBrain.trace,
+    binaryBrain.activeIndex,
   ]);
 
   // Live O(1) brainNodeSize scaling: uniforms for living neurons, impostor
@@ -2111,14 +2219,16 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     const basePending = new Float32Array(count);
     const baseHalo = new Float32Array(count);
 
+    const kinds = isBinary ? binaryBrain.nodeKinds : null;
     for (let i = 0; i < count; i += 1) {
-      const node = nodeByIndex[i];
-      if (node && (node.kind === 'folder' || node.kind === 'topic')) baseHalo[i] = 0.26;
+      const node = kinds ? undefined : nodeByIndex[i];
+      const hub = kinds ? kinds[i] === 1 || kinds[i] === 2 : node?.kind === 'folder' || node?.kind === 'topic';
+      if (hub) baseHalo[i] = 0.26;
     }
 
     const activeLower = activeTitleRef.current;
-    let activeIndex = -1;
-    if (activeLower) {
+    let activeIndex = isBinary ? binaryBrain.activeIndex : -1;
+    if (!isBinary && activeLower) {
       for (let i = 0; i < count; i += 1) {
         const node = nodeByIndex[i];
         if (!node) continue;
@@ -2136,7 +2246,16 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       baseHalo[activeIndex] = Math.max(baseHalo[activeIndex], 0.45);
     }
 
-    if (focus) {
+    if (isBinary && binaryBrain.focus) {
+      const { hubIndex, members } = binaryBrain.focus;
+      baseVis.fill(0.2);
+      for (const i of members) {
+        const isHub = i === hubIndex;
+        baseVis[i] = 1;
+        baseGlow[i] += isHub ? 0.75 : 0.26;
+        baseHalo[i] = Math.max(baseHalo[i], isHub ? 1.0 : 0.3);
+      }
+    } else if (!isBinary && focus) {
       for (let i = 0; i < count; i += 1) {
         const node = nodeByIndex[i];
         if (!node) continue;
@@ -2157,13 +2276,14 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     };
     baseTargetsRef.current = base;
 
-    if (traceGlow) {
-      lastTraceGlowRef.current = traceGlow;
+    if (effectiveTraceGlow) {
+      lastTraceGlowRef.current = effectiveTraceGlow;
       const trace = cloneStateArrays(base);
+      const byIndex = isBinary ? binaryBrain.trace?.byIndex : null;
       for (let i = 0; i < count; i += 1) {
-        const node = nodeByIndex[i];
-        if (!node) continue;
-        const state = traceGlow.nodes.get(node.id);
+        const node = byIndex ? undefined : nodeByIndex[i];
+        if (!byIndex && !node) continue;
+        const state = byIndex ? byIndex.get(i) : effectiveTraceGlow.nodes.get(node!.id);
         if (!state) {
           trace.vis[i] = Math.min(trace.vis[i], 0.12);
           trace.glow[i] = 0;
@@ -2207,9 +2327,9 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     }
 
     const dark = themeMode === 'dark';
-    const dimmed = !!traceGlow || !!focus;
+    const dimmed = !!effectiveTraceGlow || !!focus;
     highlightTargetsRef.current = {
-      cortexFactor: traceGlow ? 0.34 : focus ? 0.58 : 1,
+      cortexFactor: effectiveTraceGlow ? 0.34 : focus ? 0.58 : 1,
       tractContrast: dimmed ? 2.4 : 1,
       tractPulse: brainDisplay === 'living' ? (dimmed ? 1.25 : 0.9) : 0,
       pulseOpacity: dimmed ? (dark ? 1 : 0.95) : dark ? 0.9 : 0.7,
@@ -2220,7 +2340,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     const existing = stateArraysRef.current;
     const needsSnap = placementChanged || !existing || existing.vis.length !== count;
     if (needsSnap) {
-      if (placementChanged) traceFadeRef.current = traceGlow ? 1 : 0;
+      if (placementChanged) traceFadeRef.current = effectiveTraceGlow ? 1 : 0;
       const traceTargets = traceTargetsRef.current;
       const traceF = traceFadeRef.current;
       const current: BrainStateArrays = {
@@ -2229,19 +2349,18 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
         pending: new Float32Array(count),
         halo: new Float32Array(count),
       };
-      for (let i = 0; i < count; i += 1) {
-        current.vis[i] = traceTargets
-          ? base.vis[i] + (traceTargets.vis[i] - base.vis[i]) * traceF
-          : base.vis[i];
-        current.glow[i] = traceTargets
-          ? base.glow[i] + (traceTargets.glow[i] - base.glow[i]) * traceF
-          : base.glow[i];
-        current.pending[i] = traceTargets
-          ? base.pending[i] + (traceTargets.pending[i] - base.pending[i]) * traceF
-          : base.pending[i];
-        current.halo[i] = traceTargets
-          ? base.halo[i] + (traceTargets.halo[i] - base.halo[i]) * traceF
-          : base.halo[i];
+      if (!traceTargets) {
+        current.vis.set(base.vis);
+        current.glow.set(base.glow);
+        current.pending.set(base.pending);
+        current.halo.set(base.halo);
+      } else {
+        for (let i = 0; i < count; i += 1) {
+          current.vis[i] = base.vis[i] + (traceTargets.vis[i] - base.vis[i]) * traceF;
+          current.glow[i] = base.glow[i] + (traceTargets.glow[i] - base.glow[i]) * traceF;
+          current.pending[i] = base.pending[i] + (traceTargets.pending[i] - base.pending[i]) * traceF;
+          current.halo[i] = base.halo[i] + (traceTargets.halo[i] - base.halo[i]) * traceF;
+        }
       }
       stateArraysRef.current = current;
       stateAnimatingRef.current = false;
@@ -2277,10 +2396,13 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     themeStyle,
     activeTitleLower,
     focus,
-    traceGlow,
+    effectiveTraceGlow,
     accentLightHex,
     webglFailed,
     writeInstance,
+    binaryBrain.focus,
+    binaryBrain.trace,
+    binaryBrain.activeIndex,
   ]);
 
   // ── Density-compensated exposure + live bioluminescence toggle ────────────
@@ -2420,12 +2542,43 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     ];
   };
 
+  // A right click on a binary node whose record is still on its way: look it up
+  // and open the menu there, unless the user has done something else meanwhile.
+  const openMenuWhenFound = (index: number, x: number, y: number) => {
+    let live = true;
+    const events = ['pointerdown', 'wheel', 'keydown', 'contextmenu', 'blur', 'resize'] as const;
+    const onMove = (event: PointerEvent) => {
+      if (Math.hypot(event.clientX - x, event.clientY - y) > 6) cancel();
+    };
+    const cancel = () => {
+      live = false;
+      events.forEach((type) => window.removeEventListener(type, cancel, true));
+      window.removeEventListener('pointermove', onMove, true);
+    };
+    events.forEach((type) => window.addEventListener(type, cancel, true));
+    window.addEventListener('pointermove', onMove, true);
+    pendingMenuRef.current = cancel;
+    void lookupNodeRef.current?.(index).then((node) => {
+      const wanted = live;
+      cancel();
+      // No node: the lookup was stale or the graph was replaced.
+      if (!wanted || !node || !buildNodeContextMenu) return;
+      openContextMenu({ x, y, ariaLabel: 'Graph actions', items: withPaneClose(buildNodeContextMenu(node)) });
+    });
+  };
+
   useContextMenu('graph', (event, target) => {
+    pendingMenuRef.current?.();
     if (!target) return null;
     if (!target.closest?.('.graph-canvas') || target.closest?.('button, a')) return 'suppress';
     const mouse = event as MouseEvent;
     const index = pickAtRef.current?.(mouse.clientX, mouse.clientY) ?? -1;
     const node = index >= 0 ? nodesByIndexRef.current[index] : undefined;
+    // Not looked up yet (hovering normally does it): no menu for the wrong node.
+    if (!node && index >= 0 && isBinary) {
+      openMenuWhenFound(index, mouse.clientX, mouse.clientY);
+      return 'suppress';
+    }
     if (node && buildNodeContextMenu) {
       return { ariaLabel: 'Graph actions', items: withPaneClose(buildNodeContextMenu(node)) };
     }
@@ -2496,6 +2649,8 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       <div
         ref={containerRef}
         data-brain-graph
+        data-brain-node-count={placement.count}
+        data-brain-source={isBinary ? 'binary' : 'graph'}
         data-brain-display={brainDisplay}
         data-node-color={accent}
         data-brain-node-size={normalizedBrainNodeSize}
@@ -2506,6 +2661,22 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       >
         <div ref={hostRef} className="absolute inset-0 overflow-hidden" />
         {focusOverlay}
+        {layoutError && (
+          <div
+            role="alert"
+            data-brain-error
+            className="absolute left-1/2 top-4 z-20 flex -translate-x-1/2 items-center gap-3 rounded-xl border border-slate-700/70 bg-slate-900/95 px-3.5 py-2 text-[11px] text-slate-300 shadow-lg"
+          >
+            <span className="max-w-[320px]">Could not build the Brain graph: {layoutError}</span>
+            <button
+              type="button"
+              className="rounded px-2 py-1 text-[11px] font-medium text-brand-300 hover:bg-brand-500/10"
+              onClick={retryLayout}
+            >
+              Retry
+            </button>
+          </div>
+        )}
         {tooltip && (
           <div
             className="absolute z-10 pointer-events-none bg-slate-900/95 border border-slate-700/80 rounded-lg px-3 py-2 shadow-2xl backdrop-blur-sm"

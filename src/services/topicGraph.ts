@@ -51,7 +51,9 @@ export function withTopics(
     byId.set(node.id, node);
     byNormalizedId.set(normalizePath(node.id), node);
     const key = node.title.trim().toLowerCase();
-    byTitle.set(key, [...(byTitle.get(key) ?? []), node]);
+    const list = byTitle.get(key);
+    if (list) list.push(node);
+    else byTitle.set(key, [node]);
   }
 
   const resolveByTitle = (value: unknown): GraphNode | undefined => {
@@ -64,19 +66,20 @@ export function withTopics(
     const exact = byId.get(normalized) ?? byNormalizedId.get(normalized);
     if (exact) return exact;
 
-    // Full vault paths end with the vault-relative graph id. Prefer the
-    // longest matching suffix when several note ids are nested similarly.
-    let suffix: GraphNode | undefined;
-    let suffixLength = -1;
-    for (const node of noteNodes) {
-      const id = normalizePath(node.id);
-      if (normalized === id) return node;
-      if (normalized.endsWith(`/${id}`) && id.length > suffixLength) {
-        suffix = node;
-        suffixLength = id.length;
+    // Full vault paths end with the vault-relative graph id. Look up path
+    // suffixes in the normalized-id map (longest suffix first) instead of
+    // scanning every note node per unresolved id.
+    if (normalized.includes('/')) {
+      let slash = normalized.indexOf('/');
+      while (slash >= 0) {
+        const candidate = normalized.slice(slash + 1);
+        if (candidate) {
+          const match = byNormalizedId.get(candidate) ?? byId.get(candidate);
+          if (match) return match;
+        }
+        slash = normalized.indexOf('/', slash + 1);
       }
     }
-    if (suffix) return suffix;
 
     // Last resort: a unique title. Try the title supplied by the topic group
     // first, then the note_id itself / its basename.

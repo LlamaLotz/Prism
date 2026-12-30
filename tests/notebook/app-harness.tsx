@@ -751,12 +751,66 @@ const fixtureFolderEntries = (files = vaultFiles, folders = vaultFolders) => {
     })
     .filter((entry) => folderSet.has(entry.relativePath));
 };
+// Large-vault graph gating. `graph-gate`: each vault is activated only when the
+// test releases it. `graph-scale`: the vault reports 20,000 notes.
+// `graph-reconciling`: the first root answer does not know the size yet.
+let graphBackendVault = query.has('graph-gate') ? null : '/vault';
+let graphReconcilingLeft = query.has('graph-reconciling') ? 1 : 0;
+const graphLoads: Array<{ command: string; backend: string | null }> = [];
+const graphGates: Array<() => void> = [];
+Object.assign(window, {
+  fixtureGraphLoads: graphLoads,
+  fixtureActivateVault: () => graphGates.splice(0).forEach((release) => release()),
+});
+// `open-vault`: a backend with `open_vault`; like the real one it answers
+// VAULT_CHANGED for any vault it has not opened and refuses a request that a
+// newer one has replaced. `open-gate`: opening waits for fixtureReleaseOpens.
+// `open-missing`: the folder cannot be opened. `first-index`: the size is
+// unknown until fixtureFinishIndex.
+let openedVault: string | null = null;
+let latestOpen = 0;
+let indexRunning = query.has('first-index');
+const openGates: Array<() => void> = [];
+const fixtureOpenVault = async (args: any) => {
+  const requested = String(args.vaultPath ?? '');
+  const sequence = Number(args.sequence ?? latestOpen + 1);
+  latestOpen = Math.max(latestOpen, sequence);
+  if (query.has('open-gate')) await new Promise<void>((resolve) => openGates.push(resolve));
+  if (query.has('open-missing')) throw new Error('Vault folder does not exist or is not a directory');
+  if (sequence !== latestOpen) throw new Error('SUPERSEDED: A newer vault was opened');
+  openedVault = requested;
+  return { vaultPath: requested };
+};
+Object.assign(window, {
+  fixtureOpenedVault: () => openedVault,
+  fixturePendingOpens: () => openGates.length,
+  // Newest first: the order a backend thread pool may produce.
+  fixtureReleaseOpens: () => openGates.splice(0).reverse().forEach((release) => release()),
+  fixtureFinishIndex: () => {
+    indexRunning = false;
+    emitEvent('vault-tree-resync', { vaultPath: openedVault, revision: 1, graphVersion, reason: 'bulk' });
+  },
+});
 const fixtureSnapshot = async (args: any) => {
   const requestedVault = String(args.vaultPath ?? '').replace(/\\/g, '/').replace(/\/+$/, '');
+  if (query.has('open-vault') && openedVault !== requestedVault) {
+    throw new Error('VAULT_CHANGED: The requested vaultPath does not match the active vault.');
+  }
+  if (indexRunning) {
+    return { totalNotes: 0, totalFolders: 0, indexedFromCache: false, reconciling: true, graphVersion, folders: [], notes: [], nextOffset: null, nextCursor: null };
+  }
   const isVaultTwo = requestedVault === '/vault2';
   const files = isVaultTwo ? vaultTwoFiles : vaultFiles;
   const foldersList = isVaultTwo ? vaultTwoFolders : vaultFolders;
   const parent = normalizeFixtureRel(args.parentRelativePath);
+  if (query.has('graph-gate') && graphBackendVault !== requestedVault) {
+    await new Promise<void>((resolve) => graphGates.push(resolve));
+    graphBackendVault = requestedVault;
+  }
+  if (graphReconcilingLeft > 0 && parent === '') {
+    graphReconcilingLeft -= 1;
+    return { totalNotes: 0, totalFolders: 0, indexedFromCache: false, reconciling: true, graphVersion, folders: [], notes: [], nextOffset: null, nextCursor: null };
+  }
   const limit = Math.min(5000, Math.max(1, Number(args.limit ?? 500) || 500));
   let offset = Math.max(0, Number(args.offset ?? 0) || 0);
   const cursor = typeof args.cursor === 'string' && args.cursor.startsWith('mock:')
@@ -782,7 +836,7 @@ const fixtureSnapshot = async (args: any) => {
   const hasMore = offset + limit < allNotes.length;
   const folders = fixtureFolderEntries(files, foldersList);
   return {
-    totalNotes: files.length,
+    totalNotes: query.has('graph-scale') ? 20_000 : files.length,
     totalFolders: folders.length,
     indexedFromCache: true,
     reconciling: false,
@@ -925,8 +979,14 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
         case 'write_file': noteContents[args.filePath] = args.content; return null;
         case 'get_vault_tree_snapshot': return await fixtureSnapshot(args);
         case 'resolve_note_refs': return fixtureResolveNoteRefs(args);
-        case 'select_folder': return query.has('vault-switch') ? '/vault2' : null;
-        case 'get_graph_version': return graphVersion;
+        case 'select_folder': return (window as any).fixtureNextFolder ?? (query.has('vault-switch') ? '/vault2' : null);
+        case 'open_vault': return query.has('open-vault') ? await fixtureOpenVault(args) : null;
+        case 'get_graph_version':
+          if (query.has('no-graph-version')) throw new Error('unknown command');
+          return graphVersion;
+        case 'get_graph_neighborhood':
+          graphLoads.push({ command, backend: graphBackendVault });
+          return { version: graphVersion, totalNodes: 20_000, totalLinks: 0, truncated: true, hiddenTopics: 0, nodes: [{ id: `${graphBackendVault}/Note.md`, title: 'Note', exists: true, linksCount: 0 }], links: [] };
         case 'get_embedding_progress': return { state: 'idle', embeddedNotes: 0, totalNotes: vaultFiles.length, failedNotes: 0, reason: null };
         case 'backfill_embeddings': return query.has('slow-backfill') ? new Promise(() => {}) : 0;
         case 'duplicate_note': {
@@ -1522,7 +1582,7 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
           return structuredClone(collection);
         }
         case 'rename_file': return null;
-        case 'get_graph': return { version: graphVersion, nodes: [{ id: '/vault/A/Note.md', title: 'Note', exists: true }, { id: '/vault/Loose.md', title: 'Loose', exists: true }], links: [{ source: '/vault/A/Note.md', target: '/vault/Loose.md' }] };
+        case 'get_graph': graphLoads.push({ command, backend: graphBackendVault }); return { version: graphVersion, nodes: [{ id: '/vault/A/Note.md', title: 'Note', exists: true }, { id: '/vault/Loose.md', title: 'Loose', exists: true }], links: [{ source: '/vault/A/Note.md', target: '/vault/Loose.md' }] };
         // Full vault paths exercise withTopics' suffix resolution against the
         // vault-relative ids produced by noteGraph.
         case 'get_topic_groups': {
