@@ -13,8 +13,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -26,7 +26,8 @@ const BLOCKS_I8: usize = 2;
 const TABLES: [&str; 3] = ["embeddings", "block_embeddings", "block_vectors_i8"];
 /// Marks a signature key as a `block_vectors_i8` rowid.
 const I8_KEY: u64 = 1 << 63;
-/// Above this largest rowid, files and indexes are built in the background.
+/// Above this largest rowid, files and indexes are built in the background;
+/// above this many changed rows of a source, catching up is too.
 const INLINE_LIMIT: i64 = 20_000;
 const BUILD_PAGE: i64 = 2_000;
 const FETCH_CHUNK: usize = 500;
@@ -229,12 +230,48 @@ fn fetch_sql(source: usize, checked: bool) -> String {
     )
 }
 
-/// Changed rows of a source since its mark: both branches seek an index.
-fn changes_sql(source: usize) -> String {
+/// Column saying whether a row belongs to the vault `[?n, ?m)`. It is judged
+/// from `note_id`, so rows of other vaults are dropped without their vectors.
+fn own(start: u8, end: u8) -> String {
+    format!("(note_id >= ?{start} AND (?{end} IS NULL OR note_id < ?{end}))")
+}
+
+/// Rows changed since a mark, of every vault, counted up to `?3` per branch.
+fn backlog_sql(source: usize) -> String {
     let table = TABLES[source];
     format!(
-        "SELECT rowid, updated_at FROM {table} WHERE updated_at >= ?1
-         UNION SELECT rowid, updated_at FROM {table} WHERE rowid > ?2"
+        "SELECT (SELECT count(*) FROM (SELECT 1 FROM {table} WHERE rowid > ?1 LIMIT ?3))
+              + (SELECT count(*) FROM (SELECT 1 FROM {table}
+                  WHERE updated_at >= ?2 AND +rowid <= ?1 LIMIT ?3))"
+    )
+}
+
+/// Rows updated in second `?1` after rowid `?2`, up to the rowid mark `?3`.
+fn same_second_sql(source: usize) -> String {
+    format!(
+        "SELECT rowid, updated_at, {} FROM {}
+         WHERE updated_at = ?1 AND rowid > ?2 AND rowid <= ?3 ORDER BY rowid LIMIT ?4",
+        own(5, 6),
+        TABLES[source]
+    )
+}
+
+/// Rows updated after second `?1`, up to the rowid mark `?2`.
+fn later_seconds_sql(source: usize) -> String {
+    format!(
+        "SELECT rowid, updated_at, {} FROM {}
+         WHERE updated_at > ?1 AND +rowid <= ?2 ORDER BY updated_at, rowid LIMIT ?3",
+        own(4, 5),
+        TABLES[source]
+    )
+}
+
+/// Rows with a rowid beyond the mark.
+fn new_rows_sql(source: usize) -> String {
+    format!(
+        "SELECT rowid, updated_at, {} FROM {} WHERE rowid > ?1 ORDER BY rowid LIMIT ?2",
+        own(3, 4),
+        TABLES[source]
     )
 }
 
@@ -284,6 +321,13 @@ pub struct VectorIndex {
     /// False until files and indexes exist; searches then see only the
     /// candidates their caller passes in.
     ready: AtomicBool,
+    /// The index itself, for the catch-up thread.
+    me: Weak<VectorIndex>,
+    catching_up: AtomicBool,
+    inline_limit: AtomicUsize,
+    /// Vectors `sync` has loaded, on the caller's thread and on its own.
+    loaded_inline: AtomicUsize,
+    loaded_behind: AtomicUsize,
 }
 
 fn lock(store: &Mutex<Store>) -> MutexGuard<'_, Store> {
@@ -301,13 +345,18 @@ impl VectorIndex {
         (format("notes", NOTE_BITS), format("blocks", BLOCK_BITS))
     }
 
-    fn with_stores(scope: Scope, notes: Store, blocks: Store, ready: bool) -> Self {
-        VectorIndex {
+    fn with_stores(scope: Scope, notes: Store, blocks: Store, ready: bool) -> Arc<Self> {
+        Arc::new_cyclic(|me| VectorIndex {
             notes: Mutex::new(notes),
             blocks: Mutex::new(blocks),
             scope,
             ready: AtomicBool::new(ready),
-        }
+            me: me.clone(),
+            catching_up: AtomicBool::new(false),
+            inline_limit: AtomicUsize::new(INLINE_LIMIT as usize),
+            loaded_inline: AtomicUsize::new(0),
+            loaded_behind: AtomicUsize::new(0),
+        })
     }
 
     /// An index held entirely in memory (in-memory databases).
@@ -315,12 +364,7 @@ impl VectorIndex {
         ensure_columns(conn)?;
         create_indexes(conn)?;
         let (notes, blocks) = Self::formats(&scope);
-        let index = Arc::new(Self::with_stores(
-            scope,
-            Store::memory(notes),
-            Store::memory(blocks),
-            true,
-        ));
+        let index = Self::with_stores(scope, Store::memory(notes), Store::memory(blocks), true);
         index.sync(conn)?;
         Ok(index)
     }
@@ -342,7 +386,7 @@ impl VectorIndex {
             largest = largest.max(max_rowid(conn, table)?);
         }
         let inline = largest <= INLINE_LIMIT || (!missing_index && stale == [false, false]);
-        let index = Arc::new(Self::with_stores(scope, notes, blocks, false));
+        let index = Self::with_stores(scope, notes, blocks, false);
         if inline {
             index.prepare(conn, stale)?;
         } else {
@@ -429,70 +473,183 @@ impl VectorIndex {
         lock(store).publish(writer, marks)
     }
 
-    /// Folds rows written since the last call into the signature delta.
+    /// Folds rows written since the last call into the signature delta. A large
+    /// backlog is left to a background thread; searches use what is there.
     pub fn sync(&self, conn: &Connection) -> Result<(), String> {
-        if !self.ready() {
+        if !self.ready() || self.catching_up.load(Ordering::SeqCst) {
             return Ok(());
         }
-        for (source, store) in [
-            (NOTES, &self.notes),
-            (BLOCKS_F32, &self.blocks),
-            (BLOCKS_I8, &self.blocks),
-        ] {
-            self.sync_source(conn, store, source)?;
+        let limit = self.inline_limit.load(Ordering::Relaxed) as i64;
+        // Only a database on disk can be opened a second time.
+        let database = conn.path().filter(|p| !p.is_empty() && *p != ":memory:");
+        for source in [NOTES, BLOCKS_F32, BLOCKS_I8] {
+            if let Some(database) = database {
+                if self.backlog(conn, source, limit)? > limit {
+                    return self.catch_up_behind(PathBuf::from(database));
+                }
+            }
+            self.sync_source(conn, source, &self.loaded_inline)?;
         }
         Ok(())
     }
 
+    fn store_of(&self, source: usize) -> &Mutex<Store> {
+        if source == NOTES {
+            &self.notes
+        } else {
+            &self.blocks
+        }
+    }
+
+    /// Rows of any vault changed since the mark, counted no further than needed.
+    fn backlog(&self, conn: &Connection, source: usize, limit: i64) -> Result<i64, String> {
+        let mark = lock(self.store_of(source)).marks[source];
+        conn.prepare_cached(&backlog_sql(source))
+            .and_then(|mut stmt| {
+                stmt.query_row(params![mark.rowid, mark.since, limit + 1], |r| r.get(0))
+            })
+            .map_err(error)
+    }
+
+    fn catch_up_behind(&self, database: PathBuf) -> Result<(), String> {
+        let Some(me) = self.me.upgrade() else {
+            return Ok(());
+        };
+        if self.catching_up.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        std::thread::Builder::new()
+            .name("prism-semantic-sync".into())
+            .spawn(move || {
+                let result = Connection::open(&database)
+                    .map_err(error)
+                    .and_then(|conn| {
+                        conn.busy_timeout(std::time::Duration::from_secs(120))
+                            .map_err(error)?;
+                        for source in [NOTES, BLOCKS_F32, BLOCKS_I8] {
+                            me.sync_source(&conn, source, &me.loaded_behind)?;
+                        }
+                        // Persist the marks, so a restart does not repeat this.
+                        for store in [&me.notes, &me.blocks] {
+                            lock(store).merge()?;
+                        }
+                        Ok(())
+                    });
+                if let Err(e) = result {
+                    log::warn!("semantic index catch-up: {e}");
+                }
+                me.catching_up.store(false, Ordering::SeqCst);
+            })
+            .map(|_| ())
+            .map_err(|e| {
+                self.catching_up.store(false, Ordering::SeqCst);
+                e.to_string()
+            })
+    }
+
+    /// Reads the changes of one source page by page, advancing its mark: first
+    /// rows updated in place, then new rowids.
     fn sync_source(
         &self,
         conn: &Connection,
-        store: &Mutex<Store>,
         source: usize,
+        loaded: &AtomicUsize,
     ) -> Result<(), String> {
-        let (mark, format) = {
-            let store = lock(store);
-            (store.marks[source], store.format().clone())
+        let store = self.store_of(source);
+        let mark = lock(store).marks[source];
+        let started = unix_now(conn)?;
+        let (start, end) = self
+            .scope
+            .range()
+            .map_or((String::new(), None), |(s, e)| (s, Some(e)));
+        // Changed rows as (rowid, updated_at, belongs to the vault).
+        let page = |sql: String, values: &[&dyn rusqlite::ToSql]| {
+            let mut stmt = conn.prepare_cached(&sql).map_err(error)?;
+            let rows = stmt
+                .query_map(values, |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, Option<i64>>(1)?,
+                        r.get::<_, bool>(2)?,
+                    ))
+                })
+                .map_err(error)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(error)?;
+            Ok::<_, String>(rows)
         };
-        let now = unix_now(conn)?;
-        let mut stmt = conn.prepare_cached(&changes_sql(source)).map_err(error)?;
-        let changed = stmt
-            .query_map(params![mark.since, mark.rowid], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?))
-            })
-            .map_err(error)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(error)?;
-        if changed.is_empty() {
-            return Ok(());
+        let mut newest = 0;
+        let (mut second, mut after) = (mark.since, 0i64);
+        loop {
+            let mut rows = page(
+                same_second_sql(source),
+                params![second, after, mark.rowid, BUILD_PAGE, start, end],
+            )?;
+            if rows.is_empty() {
+                rows = page(
+                    later_seconds_sql(source),
+                    params![second, mark.rowid, BUILD_PAGE, start, end],
+                )?;
+            }
+            let Some(&(rowid, updated, _)) = rows.last() else {
+                break;
+            };
+            (second, after) = (updated.unwrap_or(second), rowid);
+            newest = newest.max(second);
+            self.fold(conn, source, &rows, loaded)?;
+            // Everything before this second has now been seen.
+            let mut store = lock(store);
+            store.marks[source].since = second.min(started);
         }
-        let mut next = mark;
-        for &(rowid, updated) in &changed {
-            next.rowid = next.rowid.max(rowid);
+        let mut seen = mark.rowid;
+        loop {
+            let rows = page(new_rows_sql(source), params![seen, BUILD_PAGE, start, end])?;
+            let Some(&(rowid, ..)) = rows.last() else {
+                break;
+            };
+            seen = rowid;
+            newest = rows
+                .iter()
+                .filter_map(|row| row.1)
+                .fold(newest, i64::max);
+            self.fold(conn, source, &rows, loaded)?;
+            lock(store).marks[source].rowid = seen;
+        }
+        if newest > 0 {
             // Stay at the current second: more rows may still land in it.
-            next.since = next.since.max(updated.map_or(0, |u| (u + 1).min(now)));
+            let mut store = lock(store);
+            let since = &mut store.marks[source].since;
+            *since = (*since).max((newest + 1).min(started));
         }
-        let range = self.scope.range();
-        let rowids: Vec<i64> = changed.into_iter().map(|(rowid, _)| rowid).collect();
+        Ok(())
+    }
+
+    /// Loads the vault's rows of one page and updates their signatures.
+    fn fold(
+        &self,
+        conn: &Connection,
+        source: usize,
+        rows: &[(i64, Option<i64>, bool)],
+        loaded: &AtomicUsize,
+    ) -> Result<(), String> {
+        let store = self.store_of(source);
+        let format = lock(store).format().clone();
+        let rowids: Vec<i64> = rows.iter().filter(|r| r.2).map(|r| r.0).collect();
         let mut fetch = conn
             .prepare_cached(&fetch_sql(source, false))
             .map_err(error)?;
         for chunk in rowids.chunks(FETCH_CHUNK) {
             let json = serde_json::to_string(chunk).map_err(|e| e.to_string())?;
             let mut updates: Vec<(u64, Option<Vec<u64>>)> = Vec::with_capacity(chunk.len());
-            let mut rows = fetch
+            let mut found = fetch
                 .query(params![json, rusqlite::types::Null])
                 .map_err(error)?;
-            while let Some(row) = rows.next().map_err(error)? {
+            while let Some(row) = found.next().map_err(error)? {
                 let rowid: i64 = row.get("rowid").map_err(error)?;
-                let note: String = row.get("note_id").map_err(error)?;
                 let vector = read_vector(row, source).map_err(error)?;
-                let inside = range
-                    .as_ref()
-                    .is_none_or(|(start, end)| note >= *start && note < *end);
-                let keep = inside
-                    && vector.len() == format.dims
-                    && row.get::<_, bool>("valid").map_err(error)?;
+                loaded.fetch_add(1, Ordering::Relaxed);
+                let keep =
+                    vector.len() == format.dims && row.get::<_, bool>("valid").map_err(error)?;
                 updates.push((
                     key_of(source, rowid),
                     keep.then(|| signature(&vector, format.bits)),
@@ -507,7 +664,6 @@ impl VectorIndex {
             }
             store.merge_if_large()?;
         }
-        lock(store).marks[source] = next;
         Ok(())
     }
 

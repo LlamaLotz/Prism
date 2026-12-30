@@ -433,7 +433,10 @@ fn hot_queries_never_scan_a_table() {
     for source in [NOTES, BLOCKS_F32, BLOCKS_I8] {
         statements.push(fetch_sql(source, true));
         statements.push(fetch_sql(source, false));
-        statements.push(changes_sql(source));
+        statements.push(backlog_sql(source));
+        statements.push(same_second_sql(source));
+        statements.push(later_seconds_sql(source));
+        statements.push(new_rows_sql(source));
         statements.push(page_sql(source));
         statements.push(format!(
             "SELECT rowid FROM {} WHERE note_id=?1",
@@ -449,11 +452,67 @@ fn hot_queries_never_scan_a_table() {
         let lines = plan(conn, &sql);
         for line in &lines {
             assert!(
-                !line.starts_with("SCAN") || line.contains("json_each"),
+                !line.starts_with("SCAN")
+                    || line.contains("json_each")
+                    // Reading a LIMITed subquery, not a table.
+                    || line.starts_with("SCAN (subquery")
+                    || line == "SCAN CONSTANT ROW",
                 "full scan in {sql}: {lines:?}"
             );
         }
     }
+}
+
+/// Catching up must not read the vectors of the other vaults in the database.
+#[test]
+fn syncing_never_loads_vectors_of_another_vault() {
+    let vault = Vault::new();
+    let index = vault.index();
+    let other_dir = tempfile::tempdir().unwrap();
+    let other = crate::knowledge::vault(&vault.db.conn, other_dir.path()).unwrap();
+    for i in 0..30u64 {
+        let path = crate::path_util::path_id(&other_dir.path().join(format!("o{i}.md")));
+        add_note(&vault.db.conn, &other, &path);
+        store_note(&vault.db.conn, &path, &synthetic(i, 4));
+        vault.blocks(&path, &[("b".into(), synthetic(i, 4))]);
+    }
+    index.sync(&vault.db.conn).unwrap();
+    assert_eq!(index.loaded_inline.load(Ordering::Relaxed), 0);
+    let own = vault.note("mine", &synthetic(99, 4));
+    assert_eq!(top_note(&index, &vault.db.conn, &synthetic(99, 4)), Some(own));
+    assert!(index.loaded_inline.load(Ordering::Relaxed) >= 1);
+}
+
+/// Many changed rows are caught up behind the caller, never inside a search or
+/// `open`.
+#[test]
+fn a_large_backlog_is_caught_up_in_the_background() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path().join("vault.db").to_str().unwrap()).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let id = crate::knowledge::vault(&db.conn, root.path()).unwrap();
+    ensure_columns(&db.conn).unwrap();
+    let scope = Scope {
+        root: crate::path_util::path_id(root.path()),
+        model: Some(MODEL.into()),
+        dims: DIMS,
+    };
+    let index = VectorIndex::open(&db.conn, &dir.path().join("semantic"), scope).unwrap();
+    index.inline_limit.store(10, Ordering::Relaxed);
+    let path = |i: u64| crate::path_util::path_id(&root.path().join(format!("n{i}.md")));
+    for i in 0..50 {
+        add_note(&db.conn, &id, &path(i));
+        store_note(&db.conn, &path(i), &synthetic(i, 4));
+    }
+    index.sync(&db.conn).unwrap();
+    assert_eq!(index.loaded_inline.load(Ordering::Relaxed), 0);
+    let waiting = std::time::Instant::now();
+    while index.catching_up.load(Ordering::SeqCst) {
+        assert!(waiting.elapsed().as_secs() < 60, "catch-up did not finish");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(index.loaded_behind.load(Ordering::Relaxed), 50);
+    assert_eq!(top_note(&index, &db.conn, &synthetic(7, 4)), Some(path(7)));
 }
 
 /// An older build decides what to embed from `block` provenance and reads only
