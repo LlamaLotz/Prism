@@ -335,6 +335,35 @@ function writeStoredDeletedDraft(draft: DeletedNoteDraft | null): void {
   }
 }
 
+function waitingDraftsStorageKey(vaultPath: string): string {
+  return `prism_deleted_drafts_waiting_${vaultPath}`;
+}
+
+/** Older unresolved drafts, offered one by one once the current one is settled. */
+function readWaitingDeletedDrafts(vaultPath: string): DeletedNoteDraft[] {
+  if (!vaultPath || typeof localStorage === 'undefined') return [];
+  try {
+    const parsed = JSON.parse(localStorage.getItem(waitingDraftsStorageKey(vaultPath)) ?? '[]');
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (draft): draft is DeletedNoteDraft =>
+        !!draft && typeof draft.path === 'string' && typeof draft.title === 'string' && typeof draft.content === 'string',
+    );
+  } catch {
+    return [];
+  }
+}
+
+function writeWaitingDeletedDrafts(vaultPath: string, drafts: DeletedNoteDraft[]): void {
+  if (!vaultPath || typeof localStorage === 'undefined') return;
+  try {
+    if (drafts.length) localStorage.setItem(waitingDraftsStorageKey(vaultPath), JSON.stringify(drafts));
+    else localStorage.removeItem(waitingDraftsStorageKey(vaultPath));
+  } catch {
+    // Storage unavailable — only the current draft is kept.
+  }
+}
+
 /** Large vaults skip the sequential read+rewrite startup H1 pass. */
 const H1_SYNC_MAX_NOTES = 2000;
 
@@ -477,6 +506,13 @@ export default function App() {
   const visibleFoldersRef = useRef<Set<string>>(new Set());
   const vaultDeltaQueueRef = useRef<VaultTreeDelta[]>([]);
   const vaultDeltaFlushRef = useRef<number | null>(null);
+  const vaultDeltaTimerRef = useRef<number | null>(null);
+  const cancelVaultDeltaFlush = () => {
+    if (vaultDeltaFlushRef.current !== null) cancelAnimationFrame(vaultDeltaFlushRef.current);
+    if (vaultDeltaTimerRef.current !== null) window.clearTimeout(vaultDeltaTimerRef.current);
+    vaultDeltaFlushRef.current = null;
+    vaultDeltaTimerRef.current = null;
+  };
   const [vaultIndexing, setVaultIndexing] = useState<VaultIndexingState>({
     active: false,
     phase: 'idle',
@@ -927,10 +963,7 @@ export default function App() {
     folderLoadingRef.current.clear();
     setFolderLoading(new Set());
     vaultDeltaQueueRef.current = [];
-    if (vaultDeltaFlushRef.current !== null) {
-      cancelAnimationFrame(vaultDeltaFlushRef.current);
-      vaultDeltaFlushRef.current = null;
-    }
+    cancelVaultDeltaFlush();
     if (vaultResyncTimerRef.current !== null) {
       window.clearTimeout(vaultResyncTimerRef.current);
       vaultResyncTimerRef.current = null;
@@ -2190,8 +2223,30 @@ export default function App() {
     return false;
   };
 
-  const setDeletedDraftState = (draft: DeletedNoteDraft | null) => {
+  const setDeletedDraftState = (next: DeletedNoteDraft | null) => {
     const previous = deletedActiveNoteRef.current;
+    let draft = next;
+    if (previous?.vaultPath) {
+      const waiting = readWaitingDeletedDrafts(previous.vaultPath);
+      if (!draft) {
+        // The current draft was restored or discarded: offer the next one.
+        draft = waiting.pop() ?? null;
+        writeWaitingDeletedDrafts(previous.vaultPath, waiting);
+      } else if (
+        draft.vaultPath === previous.vaultPath &&
+        pathToNoteKey(draft.path) !== pathToNoteKey(previous.path)
+      ) {
+        // A second note was deleted while edited: keep the earlier text too.
+        const draftKey = pathToNoteKey(draft.path);
+        const previousKey = pathToNoteKey(previous.path);
+        const kept = waiting.filter((entry) => {
+          const key = pathToNoteKey(entry.path);
+          return key !== draftKey && key !== previousKey;
+        });
+        if (typeof previous.content === 'string') kept.push(previous);
+        writeWaitingDeletedDrafts(previous.vaultPath, kept);
+      }
+    }
     if (previous?.vaultPath && (!draft || previous.vaultPath !== draft.vaultPath)) {
       try {
         localStorage.removeItem(deletedDraftStorageKey(previous.vaultPath));
@@ -2831,6 +2886,7 @@ export default function App() {
         cursor,
       });
       if (isStale()) return;
+      flushPendingVaultDeltas();
       if (!snapshotIsValid(snapshot)) {
         folderLoadedRef.current.add(rel);
         return;
@@ -3307,19 +3363,23 @@ export default function App() {
     }
   };
 
+  /**
+   * Apply queued deltas now. Snapshot readers call this before applying their
+   * answer, so an older queued delta never lands on top of newer counts.
+   */
+  const flushPendingVaultDeltas = () => {
+    cancelVaultDeltaFlush();
+    flushVaultDeltas();
+  };
+
   const enqueueVaultDelta = (delta: VaultTreeDelta) => {
     if (!delta || typeof delta !== 'object') return;
     vaultDeltaQueueRef.current.push(delta);
     if (vaultDeltaFlushRef.current !== null) return;
-    const run = () => {
-      vaultDeltaFlushRef.current = null;
-      flushVaultDeltas();
-    };
-    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
-      vaultDeltaFlushRef.current = window.requestAnimationFrame(run);
-    } else {
-      vaultDeltaFlushRef.current = window.setTimeout(run, 16);
-    }
+    vaultDeltaFlushRef.current = window.requestAnimationFrame(flushPendingVaultDeltas);
+    // Animation frames stop while the window is minimised; never let the
+    // queue wait for the window to come back.
+    vaultDeltaTimerRef.current = window.setTimeout(flushPendingVaultDeltas, 250);
   };
 
   const applyVaultDelta = (delta: VaultTreeDelta) => {
@@ -3341,6 +3401,7 @@ export default function App() {
         cursor: null,
       });
       if (isStale()) return false;
+      flushPendingVaultDeltas();
       if (!snapshotIsValid(snapshot)) {
         if (options.fallbackToIndex) return false;
         return false;
@@ -3469,6 +3530,7 @@ export default function App() {
     }
 
     if (isStale()) return;
+    flushPendingVaultDeltas();
     if (rootFirst) {
       snapshotFetchedAtRef.current = performance.now();
       if (rootFirst.totalNotes !== totalVaultNotesRef.current) {
@@ -4063,6 +4125,7 @@ export default function App() {
           cursor: null,
         });
         if (isStale()) return;
+        flushPendingVaultDeltas();
         if (snapshotIsValid(candidate)) snapshot = candidate;
       } catch {
         if (isStale()) return;

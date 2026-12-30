@@ -342,3 +342,52 @@ test('sourceIdsForPaths is retried after a transient failure', async ({ page }) 
   await expect(page.getByRole('checkbox', { name: 'Include Loose as notebook source' })).toBeChecked({ timeout: 10000 });
   expect(errors).toEqual([]);
 });
+
+test('a second deleted note never replaces the first unsaved draft', async ({ page }) => {
+  test.setTimeout(90000);
+  const errors = await boot(page);
+  const emit = (path: string, revision: number) => page.evaluate(([removedPath, rev]) => {
+    (window as any).fixtureEmit('vault-tree-delta', {
+      vaultPath: '/vault', revision: rev, graphVersion: 1, kind: 'deleted', addedNotes: [],
+      removedPaths: [removedPath], movedEntries: [], addedFolders: [], removedFolders: [],
+    });
+  }, [path, revision] as const);
+  const saved = (path: string) =>
+    page.evaluate((key) => String((window as any).fixtureNoteContents[key] ?? ''), path);
+  const banner = page.locator('[data-note-deleted-banner]');
+
+  await page.locator('[data-note-path="/vault/Loose.md"]').click();
+  await expect(page.locator('.cm-editor')).toBeVisible();
+  await writeDraft(page, ' first-draft');
+  await emit('/vault/Loose.md', 1);
+  await expect(banner).toContainText('Loose');
+
+  await page.locator('[data-note-path="/vault/Research/Field notes.md"]').click();
+  await expect(page.locator('.cm-content')).toContainText('Field notes');
+  await writeDraft(page, ' second-draft');
+  await emit('/vault/Research/Field notes.md', 2);
+  await expect(banner).toContainText('Field notes');
+
+  await banner.getByRole('button', { name: 'Restore', exact: true }).click();
+  await expect.poll(() => saved('/vault/Research/Field notes.md')).toContain('second-draft');
+  await expect(banner).toContainText('Loose');
+  await banner.getByRole('button', { name: 'Restore', exact: true }).click();
+  await expect.poll(() => saved('/vault/Loose.md')).toContain('first-draft');
+  await expect(banner).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test('vault changes are applied while animation frames are paused (minimised window)', async ({ page }) => {
+  test.setTimeout(90000);
+  const errors = await boot(page);
+  await page.evaluate(() => {
+    window.requestAnimationFrame = () => 0;
+    (window as any).fixtureEmit('vault-tree-delta', {
+      vaultPath: '/vault', revision: 1, graphVersion: 1, kind: 'created',
+      addedNotes: [{ path: '/vault/While hidden.md', relativePath: 'While hidden.md', title: 'While hidden', updatedAt: 1 }],
+      removedPaths: [], movedEntries: [], addedFolders: [], removedFolders: [],
+    });
+  });
+  await expect(page.locator('[data-note-path="/vault/While hidden.md"]')).toBeVisible();
+  expect(errors).toEqual([]);
+});
