@@ -621,7 +621,11 @@ fn the_smallest_pools_keep_recall_on_a_lifelike_corpus() {
             store.set(i as u64, signature(v, bits));
         }
         let probes: Vec<Probe> = queries.iter().map(|q| Probe::new(q, bits)).collect();
-        let found = store.search(&probes, coarse, pool, &HashSet::new());
+        let found: Vec<Vec<u64>> = store
+            .search(&probes, coarse, pool, &HashSet::new())
+            .into_iter()
+            .map(|hits| hits.into_iter().map(|hit| hit.0).collect())
+            .collect();
         let kept: usize = truth
             .iter()
             .zip(&found)
@@ -1024,4 +1028,49 @@ fn search_latency_with_exact_rerank_from_disk() {
         }
         println!("search_notes, {label}: {:?}", started.elapsed() / 10);
     }
+}
+
+/// Several query vectors at once: their nominations are merged by estimated
+/// cosine and only a shortlist is read exactly. The notes a related-notes search
+/// goes on to rerank (the 48 best by their best unit) must still be there.
+#[test]
+fn a_merged_shortlist_keeps_the_best_blocks_of_many_queries() {
+    const ITEMS: usize = 10_000;
+    const QUERIES: usize = 24;
+    const SHORTLIST: usize = 200;
+    const WANTED: usize = 48;
+    let mut items = lifelike(ITEMS + QUERIES);
+    let queries = items.split_off(ITEMS);
+    let db = Database::open(":memory:").unwrap();
+    for (i, vector) in items.iter().enumerate() {
+        let id = format!("n{i:05}");
+        db.conn
+            .execute(
+                "INSERT INTO notes(id,title,path,updated_at) VALUES (?1,?1,?1,0)",
+                [&id],
+            )
+            .unwrap();
+        save_block_embedding(&db.conn, &id, "b", "", vector).unwrap();
+    }
+    let scope = Scope {
+        root: String::new(),
+        model: None,
+        dims: DIMS,
+    };
+    let index = VectorIndex::in_memory(&db.conn, scope).unwrap();
+    let queries: Vec<&[f32]> = queries.iter().map(Vec::as_slice).collect();
+    let best = || -> Vec<String> {
+        let hits = index.search_blocks(&db.conn, &queries, 40, None).unwrap();
+        hits.into_iter().take(WANTED).map(|hit| hit.note_id).collect()
+    };
+    index.read_everything(true);
+    let exact = best();
+    index.read_everything(false);
+    index.read_exactly(SHORTLIST, SHORTLIST);
+    let hits = index.search_blocks(&db.conn, &queries, 40, None).unwrap();
+    assert!(hits.len() <= SHORTLIST, "read {} rows", hits.len());
+    let found = best();
+    let recall = exact.iter().filter(|id| found.contains(id)).count() as f64 / WANTED as f64;
+    println!("recall of {WANTED} from a shortlist of {SHORTLIST}: {recall:.3}");
+    assert!(recall >= 0.95, "recall {recall}");
 }

@@ -2016,6 +2016,57 @@ pub fn relations(c: &Connection, vault: &str, q: &RelationQuery) -> Result<Vec<R
 /// random reads, and the rarest words are the ones that mark related notes.
 const RELATED_MATCHES: i64 = 2_000;
 
+/// Every match and its rank, from the index alone.
+const RANKED_ROWS_SQL: &str = "SELECT f.rowid, bm25(knowledge_fts,0,0,3,1)
+     FROM knowledge_fts f WHERE knowledge_fts MATCH ?1";
+
+/// The note of one matching row, when it is in the vault being searched.
+const ROW_NOTE_SQL: &str = "SELECT n.path
+     FROM knowledge_fts f CROSS JOIN knowledge_notes n ON n.id=f.note_id
+     WHERE f.rowid=?1 AND n.vault_id=?2 AND n.deleted=0 AND n.path!=?3";
+
+/// The best `limit` notes among the matches of `query`, which must be few
+/// enough to rank them all. Rows are ranked first and their notes read in rank
+/// order, so only as many rows are fetched as it takes to name `limit` notes.
+fn ranked_notes(
+    c: &Connection,
+    scoped: bool,
+    query: &str,
+    vault: &str,
+    exclude: &str,
+    limit: usize,
+) -> rusqlite::Result<Vec<(String, f64)>> {
+    let aim = |sql: &'static str| {
+        if scoped {
+            point_at_scoped(sql)
+        } else {
+            sql.to_string()
+        }
+    };
+    let mut rows = c
+        .prepare_cached(&aim(RANKED_ROWS_SQL))?
+        .query_map([query], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+    let mut note = c.prepare_cached(&aim(ROW_NOTE_SQL))?;
+    let mut seen = HashSet::new();
+    let mut hits: Vec<(String, f64)> = Vec::new();
+    for (row, score) in rows {
+        // Notes tied with the last one still compete for its place, by path.
+        if seen.len() >= limit && hits.last().is_some_and(|last| last.1 < score) {
+            break;
+        }
+        let path = note
+            .query_row(params![row, vault, exclude], |r| r.get::<_, String>(0))
+            .optional()?;
+        if let Some(path) = path {
+            seen.insert(path.clone());
+            hits.push((path, score));
+        }
+    }
+    Ok(hits)
+}
+
 /// Notes of `vault` sharing words with `terms`, best first, for relatedness.
 ///
 /// `bm25` reads every match of the words it weighs, so the rarest words are
@@ -2042,11 +2093,13 @@ pub(crate) fn keyword_candidates(
     let error = |e: rusqlite::Error| e.to_string();
     let mut sql = fts_sql(c, vault, MENTION_CANDIDATES_SQL)?.into_owned();
     // The temporary index is filled once, above.
-    let count_sql = if sql == MENTION_CANDIDATES_SQL {
-        FTS_MATCH_COUNT_SQL.to_string()
-    } else {
+    let scoped = sql != MENTION_CANDIDATES_SQL;
+    let count_sql = if scoped {
         point_at_scoped(FTS_MATCH_COUNT_SQL)
+    } else {
+        FTS_MATCH_COUNT_SQL.to_string()
     };
+    let mut lap = crate::engine::laps::Lap::start();
     let mut count = c.prepare(&count_sql).map_err(error)?;
     let mut counted = Vec::with_capacity(phrases.len());
     for phrase in &phrases {
@@ -2067,28 +2120,27 @@ pub(crate) fn keyword_candidates(
         })
         .map(|(_, phrase)| *phrase)
         .collect();
-    let query = if rare.is_empty() {
+    lap.mark("keyword counts");
+    let mut hits = if rare.is_empty() {
+        // Too common to rank: stop at enough rows.
         sql = sql
             .replace("bm25(knowledge_fts,0,0,3,1)", "0.0")
             .replace("bm25(scoped_fts,0,0,3,1)", "0.0");
-        phrases.join(" OR ")
+        let rows = limit.saturating_mul(16) as i64;
+        let mut stmt = c.prepare(&sql).map_err(error)?;
+        let found = stmt
+            .query_map(
+                params![phrases.join(" OR "), vault, exclude, rows],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)),
+            )
+            .map_err(error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(error)?;
+        found
     } else {
-        rare.join(" OR ")
+        ranked_notes(c, scoped, &rare.join(" OR "), vault, exclude, limit).map_err(error)?
     };
-    // Ranked queries read every match; unranked ones stop at enough rows.
-    let rows = if rare.is_empty() {
-        limit.saturating_mul(16)
-    } else {
-        RELATED_MATCHES as usize
-    };
-    let mut stmt = c.prepare(&sql).map_err(error)?;
-    let mut hits = stmt
-        .query_map(params![query, vault, exclude, rows as i64], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
-        })
-        .map_err(error)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(error)?;
+    lap.mark("keyword rows");
     hits.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
     let mut seen = HashSet::new();
     Ok(hits
@@ -2966,6 +3018,68 @@ pub(crate) mod scale_timing {
         let own = found[0].clone();
         let again = keyword_candidates(&c, &big, &terms(&["number17000"]), &own, 10).unwrap();
         assert!(again.is_empty(), "the note itself is excluded: {again:?}");
+    }
+
+    /// Reading notes only for the best rows must name the notes that joining
+    /// every match and sorting did.
+    #[test]
+    fn ranked_keyword_notes_match_a_full_join() {
+        let c = crate::db::Database::open(":memory:").unwrap().conn;
+        let big = synthetic_vault(&c, "/big", 600, 1);
+        synthetic_vault(&c, "/other", 100, 1);
+        let exclude: String = c
+            .query_row(
+                "SELECT path FROM knowledge_notes WHERE vault_id=?1 LIMIT 1",
+                [&big],
+                |r| r.get(0),
+            )
+            .unwrap();
+        for limit in [1, 3, 32, 1_000] {
+            for query in ["\"common\"", "\"number17\" OR \"number40\" OR \"common\""] {
+                let mut joined = c
+                    .prepare(MENTION_CANDIDATES_SQL)
+                    .unwrap()
+                    .query_map(params![query, big, exclude, -1], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+                    })
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                let best = |hits: &mut Vec<(String, f64)>| {
+                    hits.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+                    let mut seen = HashSet::new();
+                    hits.iter()
+                        .filter(|hit| seen.insert(hit.0.clone()))
+                        .take(limit)
+                        .map(|hit| hit.0.clone())
+                        .collect::<Vec<_>>()
+                };
+                let mut ranked =
+                    ranked_notes(&c, false, query, &big, &exclude, limit).unwrap();
+                assert_eq!(best(&mut ranked), best(&mut joined), "{query} {limit}");
+            }
+        }
+    }
+
+    #[test]
+    fn keyword_ranking_reads_rows_by_key() {
+        let c = crate::db::Database::open(":memory:").unwrap().conn;
+        let plan = |sql: &str| -> String {
+            let unbound = vec![rusqlite::types::Value::Null; sql.matches('?').count()];
+            c.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map(rusqlite::params_from_iter(unbound), |r| r.get::<_, String>(3))
+                .unwrap()
+                .map(|row| row.unwrap())
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+        let ranked = plan(RANKED_ROWS_SQL);
+        assert!(ranked.contains("SCAN f VIRTUAL TABLE INDEX"), "{ranked}");
+        assert!(!ranked.contains("knowledge_notes"), "{ranked}");
+        let note = plan(ROW_NOTE_SQL);
+        assert!(note.contains("VIRTUAL TABLE INDEX 0:="), "{note}");
+        assert!(note.contains("SEARCH n "), "{note}");
     }
 
     #[test]

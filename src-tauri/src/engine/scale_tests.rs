@@ -285,7 +285,8 @@ fn find_related_at_a_million_notes() {
     drop(conn);
 
     for cold in [true, false] {
-        let (mut total, mut block_time, mut note_time) = (Vec::new(), Vec::new(), Vec::new());
+        let mut total = Vec::new();
+        let mut stages: std::collections::BTreeMap<&str, Vec<f64>> = Default::default();
         let mut found = 0;
         let mut open = None;
         for query in &queries {
@@ -298,27 +299,23 @@ fn find_related_at_a_million_notes() {
                 let engine = EmbeddingEngine::new(&conn, embedder.clone(), &config).unwrap();
                 (engine, conn)
             });
+            crate::engine::laps::take();
             let started = Instant::now();
             let matches = engine.find_related(conn, query, 10).unwrap();
             total.push(started.elapsed().as_secs_f64() * 1000.0);
             found += matches.len();
-            if !cold {
-                let units =
-                    representative_blocks(conn, &engine.vectors, query, QUERY_UNIT_LIMIT).unwrap();
-                let vectors: Vec<&[f32]> = units.iter().map(|u| u.2.as_slice()).collect();
-                let started = Instant::now();
-                engine.vectors.search_blocks(conn, &vectors, 40, Some(query)).unwrap();
-                block_time.push(started.elapsed().as_secs_f64() * 1000.0);
-                let started = Instant::now();
-                engine.vectors.search_notes(conn, &vectors, 40, Some(query)).unwrap();
-                note_time.push(started.elapsed().as_secs_f64() * 1000.0);
+            let mut spent: std::collections::BTreeMap<&str, f64> = Default::default();
+            for (stage, ms) in crate::engine::laps::take() {
+                *spent.entry(stage).or_default() += ms;
+            }
+            for (stage, ms) in spent {
+                stages.entry(stage).or_default().push(ms);
             }
         }
         let state = if cold { "cold" } else { "warm" };
         println!("find_related {state}: {} ({found} matches)", summary(total));
-        if !cold {
-            println!("  of which block search: {}", summary(block_time));
-            println!("  of which note search: {}", summary(note_time));
+        for (stage, times) in stages {
+            println!("  {state} {stage}: {}", summary(times));
         }
     }
 }

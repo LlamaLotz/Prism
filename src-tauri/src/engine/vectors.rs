@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use rusqlite::{params, Connection, OptionalExtension};
 
+use super::laps::Lap;
 use super::signatures::{signature, Format, Mark, Probe, Store, Writer, BLOCK_BITS, NOTE_BITS};
 
 const NOTES: usize = 0;
@@ -45,6 +46,11 @@ const MIN_POOL: usize = 200;
 /// note's own block vectors, whose neighbours the signatures find far more
 /// readily than those of typed text, and every extra row is a random read.
 const UNIT_POOL: usize = 80;
+/// With several query vectors, what they nominate is merged and only the rows
+/// with the best estimated cosine are read exactly: this many note vectors and
+/// block vectors.
+const SHORTLIST_NOTES: usize = 200;
+const SHORTLIST_BLOCKS: usize = 500;
 
 const INDEXES: [(&str, &str); 4] = [
     ("idx_embeddings_updated", "embeddings(updated_at)"),
@@ -335,6 +341,12 @@ pub struct VectorIndex {
     /// The index itself, for the catch-up thread.
     me: Weak<VectorIndex>,
     catching_up: AtomicBool,
+    /// Rows read exactly for several query vectors, notes then blocks; zero
+    /// reads everything nominated.
+    shortlist: [AtomicUsize; 2],
+    /// Scores every stored vector exactly, as the measurements' reference.
+    #[cfg(test)]
+    exhaustive: AtomicBool,
     /// Why the last build or catch-up failed, until one succeeds.
     failure: Mutex<Option<String>>,
     inline_limit: AtomicUsize,
@@ -366,6 +378,9 @@ impl VectorIndex {
             ready: AtomicBool::new(ready),
             me: me.clone(),
             catching_up: AtomicBool::new(false),
+            shortlist: [SHORTLIST_NOTES, SHORTLIST_BLOCKS].map(AtomicUsize::new),
+            #[cfg(test)]
+            exhaustive: AtomicBool::new(false),
             failure: Mutex::new(None),
             inline_limit: AtomicUsize::new(INLINE_LIMIT as usize),
             loaded_inline: AtomicUsize::new(0),
@@ -788,6 +803,7 @@ impl VectorIndex {
         skip_note: Option<&str>,
     ) -> Result<Vec<(String, String, Vec<f32>)>, String> {
         let mut keys: HashSet<u64> = HashSet::new();
+        let mut lap = Lap::start();
         if self.ready() {
             let skip = Self::skip_keys(conn, sources, skip_note)?;
             let store = lock(store);
@@ -796,8 +812,24 @@ impl VectorIndex {
                 .map(|q| Probe::new(q, store.format().bits))
                 .collect();
             let pool = Self::pool(k, queries.len());
-            for found in store.search(&probes, Self::coarse(queries.len()), pool, &skip) {
-                keys.extend(found);
+            let found = store.search(&probes, Self::coarse(queries.len()), pool, &skip);
+            let limit = self.shortlist[usize::from(sources != [NOTES])].load(Ordering::Relaxed);
+            if queries.len() > 1 && limit > 0 {
+                keys.extend(Self::best_estimates(found, limit.max(k)));
+            } else {
+                keys.extend(found.into_iter().flatten().map(|hit| hit.0));
+            }
+        }
+        lap.mark(if sources == [NOTES] { "note scan" } else { "block scan" });
+        #[cfg(test)]
+        if self.exhaustive.load(Ordering::Relaxed) {
+            for &source in sources {
+                let sql = format!("SELECT rowid FROM {}", TABLES[source]);
+                let mut stmt = conn.prepare(&sql).map_err(error)?;
+                let mut rows = stmt.query([]).map_err(error)?;
+                while let Some(row) = rows.next().map_err(error)? {
+                    keys.insert(key_of(source, row.get(0).map_err(error)?));
+                }
             }
         }
         let range = self.scope.range();
@@ -853,6 +885,7 @@ impl VectorIndex {
                 gone.extend(missing.into_iter().map(|rowid| key_of(source, rowid)));
             }
         }
+        lap.mark(if sources == [NOTES] { "note fetch" } else { "block fetch" });
         if !gone.is_empty() {
             let mut store = lock(store);
             for key in gone {
@@ -860,6 +893,38 @@ impl VectorIndex {
             }
         }
         Ok(out)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_ready(&self, ready: bool) {
+        self.ready.store(ready, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_exactly(&self, notes: usize, blocks: usize) {
+        self.shortlist[0].store(notes, Ordering::Relaxed);
+        self.shortlist[1].store(blocks, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_everything(&self, on: bool) {
+        self.exhaustive.store(on, Ordering::Relaxed);
+    }
+
+    /// The `limit` distinct keys with the highest estimate under any query.
+    fn best_estimates(found: Vec<Vec<(u64, f32)>>, limit: usize) -> Vec<u64> {
+        let mut best: HashMap<u64, f32> = HashMap::new();
+        for (key, estimate) in found.into_iter().flatten() {
+            let entry = best.entry(key).or_insert(estimate);
+            *entry = entry.max(estimate);
+        }
+        let mut ranked: Vec<(u64, f32)> = best.into_iter().collect();
+        let order = |a: &(u64, f32), b: &(u64, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+        if ranked.len() > limit {
+            ranked.select_nth_unstable_by(limit, order);
+            ranked.truncate(limit);
+        }
+        ranked.into_iter().map(|hit| hit.0).collect()
     }
 
     /// The `k` best candidates of every query, with each candidate's best score.
