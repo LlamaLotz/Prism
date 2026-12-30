@@ -11,10 +11,13 @@ import { GraphView, setGraphPalette as setPalette2D } from './GraphView';
 import { GraphView3D, setGraphPalette as setPalette3D } from './GraphView3D';
 import { GraphBrain3D, type BrainDisplay } from './graph/GraphBrain3D';
 import { RetrievalTraceOverlay } from './trace/RetrievalTraceOverlay';
-import { buildTraceGlow } from '../services/traceGlow';
+import { buildTraceGlow, type TraceGlow } from '../services/traceGlow';
 import { useTrace } from './trace/TraceProvider';
-import { GraphNode, GraphLink, NoteFile } from '../types';
+import { GraphNode, GraphLink, NoteFile, GraphNeighborhoodPayload, tauriAPI } from '../types';
 import { clampBrainNodeSize } from '../defaultSettings';
+import { graphFromNeighborhood, isTauriRuntime } from '../services/graphNeighborhood';
+import { createCoalescedRunner, type CoalescedRunner } from '../services/graphCoalesce';
+import { MAX_INTERACTIVE_FORCE_NODES, BRAIN_BINARY_NOTE_THRESHOLD } from '../utils/graphScale';
 
 const GRAPH_MODE_KEY = 'prism_graph_mode';
 const GRAPH_FOLDERS_KEY = 'prism_graph_folders';
@@ -53,6 +56,10 @@ interface GraphViewContainerProps {
   onCreateNotebookWithNote?: (noteRef: string) => void;
   /** External request to focus a topic in the graph (enables Topics layer). */
   focusTopic?:{tag:string;ts:number}|null;
+  /** Active vault, its size and latest structural graph version (large vaults). */
+  vaultPath?: string;
+  vaultNoteCount?: number;
+  graphVersion?: number;
   /** External request to switch 2D/3D mode. */
   modeRequest?:{mode:'2d'|'3d';ts:number}|null;
   activeNote: NoteFile | null;
@@ -253,6 +260,9 @@ const GraphShowMenu: React.FC<{
 export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
   graphData, notes=[], folders=[], onSelectFolder, onSelectTopic, onViewTopicView, onSearchTag, onSearchSidebar, onOpenNoteInSplit, onFindRelatedNotesInAI, notebooks=[], notebookActive=false, isNoteInNotebook, onToggleNoteInNotebook, onCreateNotebookWithNote, focusTopic=null, modeRequest=null,
   activeNote,
+  vaultPath = '',
+  vaultNoteCount = 0,
+  graphVersion = 0,
   onSelectNoteByTitle,
   onClose,
   backgroundPattern = 'grid',
@@ -306,13 +316,90 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
   const [topicGroups, setTopicGroups] = useState<TopicGroup[]>([]);
   const topicRequestRef = useRef(0);
 
-  // Topic groups are only fetched while the layer is visible. Vault changes
-  // and fresh graph snapshots trigger a refetch; stale responses are ignored
-  // via a monotonically increasing request id.
+  // Focus lives above the renderers so 2D/3D share it.
+  const [pinnedFocusId, setPinnedFocusId] = useState<string | null>(null);
+  const [hoverFocusId, setHoverFocusId] = useState<string | null>(null);
+
+  // Above 10,000 notes the app no longer loads the whole graph: 2D and 3D draw
+  // the backend neighbourhood and the Brain draws the binary graph.
+  const highScale = useMemo(() => isTauriRuntime(), []) && vaultNoteCount > BRAIN_BINARY_NOTE_THRESHOLD;
+  const binaryBrainActive = highScale && graphMode === '3d' && graph3dStyle === 'brain';
+  const neighborhoodActive = highScale && !binaryBrainActive;
+
+  const [neighborhood, setNeighborhood] = useState<{
+    vaultPath: string;
+    includeTopics: boolean;
+    payload: GraphNeighborhoodPayload;
+  } | null>(null);
+  const [neighborhoodError, setNeighborhoodError] = useState<string | null>(null);
+  const neighborhoodParams = {
+    vaultPath,
+    activeNotePath: activeNote?.path ?? activeNote?.relativePath ?? null,
+    focusId: pinnedFocusId,
+    includeTopics: showTopics,
+  };
+  const neighborhoodParamsRef = useRef(neighborhoodParams);
+  neighborhoodParamsRef.current = neighborhoodParams;
+  const neighborhoodRunnerRef = useRef<CoalescedRunner | null>(null);
+
   useEffect(() => {
-    if (!showTopics) {
-      topicRequestRef.current += 1;
-      setTopicGroups([]);
+    if (!neighborhoodActive) return;
+    let disposed = false;
+    const runner = createCoalescedRunner(async () => {
+      const params = neighborhoodParamsRef.current;
+      try {
+        const payload = await tauriAPI.getGraphNeighborhood({
+          activeNotePath: params.activeNotePath,
+          focusId: params.focusId,
+          maxNodes: MAX_INTERACTIVE_FORCE_NODES,
+          includeTopics: params.includeTopics,
+        });
+        if (disposed || params.vaultPath !== neighborhoodParamsRef.current.vaultPath) return false;
+        // Throws on a malformed payload before it reaches a renderer.
+        graphFromNeighborhood(payload);
+        setNeighborhoodError(null);
+        setNeighborhood({ vaultPath: params.vaultPath, includeTopics: params.includeTopics, payload });
+      } catch (error) {
+        if (disposed) return;
+        console.warn('[graph] Neighbourhood load failed.', error);
+        setNeighborhoodError(error instanceof Error ? error.message : String(error));
+      }
+    }, { minGapMs: 1000, durationFactor: 5 });
+    neighborhoodRunnerRef.current = runner;
+    return () => {
+      disposed = true;
+      runner.dispose();
+      neighborhoodRunnerRef.current = null;
+    };
+  }, [neighborhoodActive]);
+
+  useEffect(() => {
+    neighborhoodRunnerRef.current?.schedule();
+  }, [neighborhoodActive, vaultPath, neighborhoodParams.activeNotePath, pinnedFocusId, showTopics]);
+
+  // Indexing moves the version continuously: those reloads are paced.
+  useEffect(() => {
+    neighborhoodRunnerRef.current?.scheduleAuto();
+  }, [graphVersion]);
+
+  const loadedNeighborhood =
+    neighborhoodActive && neighborhood?.vaultPath === vaultPath ? neighborhood : null;
+  const backendConversion = useMemo(
+    () =>
+      loadedNeighborhood
+        ? graphFromNeighborhood(loadedNeighborhood.payload, loadedNeighborhood.includeTopics)
+        : null,
+    [loadedNeighborhood],
+  );
+
+  // Topic groups are only fetched for the legacy/browser path while the layer
+  // is visible. The backend neighborhood supplies topic nodes when requested.
+  useEffect(() => {
+    if (!showTopics || highScale) {
+      if (!showTopics) {
+        topicRequestRef.current += 1;
+        setTopicGroups([]);
+      }
       return;
     }
 
@@ -345,34 +432,56 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
       disposed = true;
       unlisten?.();
     };
-  }, [showTopics, graphData]);
+  }, [showTopics, graphData, highScale]);
+
+  const EMPTY_GRAPH_DATA = useMemo<{ nodes: GraphNode[]; links: GraphLink[] }>(
+    () => ({ nodes: [], links: [] }),
+    [],
+  );
 
   const data = useMemo(() => {
+    if (highScale) {
+      if (!backendConversion) return EMPTY_GRAPH_DATA;
+      // A truncated neighbourhood only gets the folders of its own notes, not
+      // every folder in the vault.
+      return showFolders
+        ? withFolders(backendConversion.graph, backendConversion.info.truncated ? [] : folders)
+        : backendConversion.graph;
+    }
     const base = showFolders ? withFolders(graphData, folders) : graphData;
     return showTopics ? withTopics(base, topicGroups) : base;
-  }, [graphData, folders, showFolders, showTopics, topicGroups]);
+  }, [highScale, backendConversion, EMPTY_GRAPH_DATA, graphData, folders, showFolders, showTopics, topicGroups]);
 
   // Map trace paths onto the real graph titles so the nodes and links
   // themselves glow; the overlay is reserved for things the graph cannot own.
+  // The binary brain resolves its own trace against node indices.
   const traceGlow = useMemo(
-    () => (trace.active ? buildTraceGlow(trace, data, notes) : null),
-    [trace.active, trace.nodes, trace.edges, trace.selected, trace.queryAnchor, data, notes],
+    () => (trace.active && !binaryBrainActive ? buildTraceGlow(trace, data, notes) : null),
+    [trace.active, trace.nodes, trace.edges, trace.selected, trace.queryAnchor, data, notes, binaryBrainActive],
   );
 
-  // Focus is a graph-pane concern, not navigation: hovering a folder/topic hub
-  // previews its connected set and clicking pins it. The state lives here so
-  // switching between 2D and 3D keeps the same focus.
-  const [pinnedFocusId, setPinnedFocusId] = useState<string | null>(null);
-  const [hoverFocusId, setHoverFocusId] = useState<string | null>(null);
-
-  const pinnedFocus = useMemo(
+  const pinnedBase = useMemo(
     () => (pinnedFocusId ? buildGraphFocus(data, pinnedFocusId) : null),
-    [data, pinnedFocusId]
+    [data, pinnedFocusId],
   );
-  const hoverFocus = useMemo(
+  const hoverBase = useMemo(
     () => (hoverFocusId ? buildGraphFocus(data, hoverFocusId) : null),
-    [data, hoverFocusId]
+    [data, hoverFocusId],
   );
+  // The binary brain has no object graph to build a focus from: it gets the hub
+  // here and resolves the members itself.
+  const hubFocus = (id: string | null): GraphFocus | null => {
+    if (!binaryBrainActive || !id) return null;
+    const kind = id.startsWith('folder:') ? 'folder' : id.startsWith('topic:') ? 'topic' : 'note';
+    const name = id.slice(id.indexOf(':') + 1);
+    const label =
+      kind === 'folder' ? name : kind === 'topic' ? `@${name}` : (id.split('/').pop() ?? id).replace(/\.md$/i, '');
+    return { hubId: id, kind, label, ids: new Set([id]) };
+  };
+  const pinnedHub = useMemo(() => hubFocus(pinnedFocusId), [binaryBrainActive, pinnedFocusId]);
+  const hoverHub = useMemo(() => hubFocus(hoverFocusId), [binaryBrainActive, hoverFocusId]);
+  const pinnedFocus = pinnedHub ?? pinnedBase;
+  const hoverFocus = hoverHub ?? hoverBase;
   const focus = useMemo(() => {
     const active = hoverFocus ?? pinnedFocus;
     if (!active) return null;
@@ -400,11 +509,17 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
 
   // A focused layer/node can disappear when Folders or Topics is switched off
   // (or when a vault change removes it). Drop the stale focus immediately.
+  // Very large vaults only hold a subset, so absence there means nothing.
   useEffect(() => {
+    if (highScale) return;
     const ids = new Set(data.nodes.map((node) => node.id));
     if (pinnedFocusId && !ids.has(pinnedFocusId)) setPinnedFocusId(null);
     if (hoverFocusId && !ids.has(hoverFocusId)) setHoverFocusId(null);
-  }, [data, pinnedFocusId, hoverFocusId]);
+  }, [data, pinnedFocusId, hoverFocusId, highScale]);
+  useEffect(() => {
+    setPinnedFocusId(null);
+    setHoverFocusId(null);
+  }, [vaultPath]);
 
   // Opening a note always returns the graph to its neutral state, whether the
   // note was opened from a graph node, the sidebar, or a wiki link.
@@ -427,20 +542,39 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
     return () => document.removeEventListener('keydown', onKeyDown);
   }, [pinnedFocusId, hoverFocusId]);
 
+  const selectNode = useCallback(
+    (node: GraphNode) => {
+      if (node.kind === 'folder') {
+        toggleFocus(node.id);
+        onSelectFolder?.(node.folderPath ?? '');
+        return;
+      }
+      if (node.kind === 'topic') {
+        toggleFocus(node.id);
+        onSelectTopic?.(node.tag ?? node.title.replace(/^@/, ''));
+        return;
+      }
+      clearFocus();
+      onSelectNoteByTitle(node.id);
+    },
+    [pinnedFocusId, onSelectFolder, onSelectTopic, onSelectNoteByTitle],
+  );
+
   const select = (id: string) => {
     const node = data.nodes.find((candidate) => candidate.id === id);
-    if (node?.kind === 'folder') {
-      // Folder activation focuses its subtree instead of opening a note. Keep
-      // the existing sidebar reveal so the folder stays easy to find.
-      toggleFocus(id);
-      onSelectFolder?.(node.folderPath ?? '');
+    if (node) {
+      selectNode(node);
       return;
     }
-    if (node?.kind === 'topic') {
-      // Topic activation focuses the tag set; it must not open the Topics view
-      // or trigger missing-note navigation.
+    if (id.startsWith('folder:')) {
       toggleFocus(id);
-      onSelectTopic?.(node.tag ?? node.title.replace(/^@/, ''));
+      onSelectFolder?.(id.slice('folder:'.length));
+      return;
+    }
+    if (id.startsWith('topic:')) {
+      const tag = id.slice('topic:'.length).replace(/^@+/, '');
+      toggleFocus(id);
+      onSelectTopic?.(tag);
       return;
     }
     clearFocus();
@@ -592,11 +726,11 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
   useEffect(() => {
     if (!pendingTopicFocus) return;
     const id = topicId(pendingTopicFocus.tag);
-    if (data.nodes.some((node) => node.id === id)) {
+    if (binaryBrainActive || data.nodes.some((node) => node.id === id)) {
       setPinnedFocusId(id);
       setPendingTopicFocus(null);
     }
-  }, [pendingTopicFocus, data]);
+  }, [pendingTopicFocus, data, binaryBrainActive]);
 
   const toggleFolders = (checked: boolean) => {
     setShowFolders(checked);
@@ -651,6 +785,29 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
     </div>
   );
 
+  const highScaleInfo = backendConversion?.info ?? null;
+  const overlay = (
+    <>
+      {focusChip}
+      {neighborhoodActive && neighborhoodError && (
+        <div
+          role="alert"
+          data-graph-load-error
+          className="absolute left-1/2 top-4 z-20 flex -translate-x-1/2 items-center gap-3 rounded-xl border border-slate-700/70 bg-slate-900/95 px-3.5 py-2 text-[11px] text-slate-300 shadow-lg"
+        >
+          <span className="max-w-[320px]">Could not load the graph: {neighborhoodError}</span>
+          <button
+            type="button"
+            className="rounded px-2 py-1 text-[11px] font-medium text-brand-300 hover:bg-brand-500/10"
+            onClick={() => neighborhoodRunnerRef.current?.schedule()}
+          >
+            Retry
+          </button>
+        </div>
+      )}
+    </>
+  );
+
   return (
     <>
       {graphMode === '2d' ? (
@@ -669,9 +826,10 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
           onHoverFocus={handleHoverFocus}
           onClearFocus={clearFocus}
           onClearTrace={trace.clear}
-          focusOverlay={focusChip}
+          focusOverlay={overlay}
           traceGlow={traceGlow}
           traceProjectorRef={traceProjectorRef}
+          highScaleInfo={highScaleInfo}
           buildNodeContextMenu={buildNodeMenu}
           buildEmptyContextMenu={buildEmptyMenu}
           traceOverlay={trace.active ? (
@@ -709,13 +867,23 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
           onHoverFocus={handleHoverFocus}
           onClearFocus={clearFocus}
           onClearTrace={trace.clear}
-          focusOverlay={focusChip}
+          focusOverlay={overlay}
           traceGlow={traceGlow}
           buildNodeContextMenu={buildNodeMenu}
           buildEmptyContextMenu={buildEmptyMenu}
           brainDisplay={brainDisplay}
           brainNodeSize={clampBrainNodeSize(brainNodeSize)}
           bioluminescence={graphBioluminescence}
+          binary={binaryBrainActive ? {
+            vaultPath,
+            graphVersion,
+            includeFolders: showFolders,
+            includeTopics: showTopics,
+            activePath: activeNote?.path ?? activeNote?.relativePath ?? null,
+            focusId: hoverFocusId ?? pinnedFocusId,
+            trace,
+            notes,
+          } : null}
         />
       ) : (
         <GraphView3D
@@ -733,12 +901,13 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
           themeMode={themeMode}
           darkVariant={darkVariant}
           bioluminescence={graphBioluminescence}
+          highScaleInfo={highScaleInfo}
           focus={focus}
           pinnedFocusId={pinnedFocusId}
           onHoverFocus={handleHoverFocus}
           onClearFocus={clearFocus}
           onClearTrace={trace.clear}
-          focusOverlay={focusChip}
+          focusOverlay={overlay}
           traceGlow={traceGlow}
           buildNodeContextMenu={buildNodeMenu}
           buildEmptyContextMenu={buildEmptyMenu}

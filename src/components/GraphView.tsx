@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef } from 'react';
 import * as d3 from 'd3';
 import { NoteFile, GraphNode, GraphLink } from '../types';
-import { limitInteractiveGraph, MAX_INTERACTIVE_FORCE_NODES } from '../utils/graphScale';
+import { limitInteractiveGraph, MAX_INTERACTIVE_FORCE_NODES, type GraphHighScaleInfo } from '../utils/graphScale';
 import { focusColor, type GraphFocus } from '../services/graphFocus';
 import { useContextMenu, type ContextMenuEntry } from '../services/contextMenuBus';
 import { Network, Home, RotateCw, X } from './icons';
@@ -103,6 +103,8 @@ interface GraphViewProps {
   buildEmptyContextMenu?: (options: { onReset: () => void; autoRotate?: boolean; onToggleAutoRotate?: () => void }) => ContextMenuEntry[];
   /** High-scale banner action: switch to full-vault Brain 3D. */
   onSwitchToBrain3D?: () => void;
+  /** Backend neighborhood totals (truncated/hidden counts) for the banner. */
+  highScaleInfo?: GraphHighScaleInfo | null;
 }
 
 export const GraphView: React.FC<GraphViewProps> = ({
@@ -127,13 +129,21 @@ export const GraphView: React.FC<GraphViewProps> = ({
   buildNodeContextMenu,
   buildEmptyContextMenu,
   onSwitchToBrain3D,
+  highScaleInfo = null,
 }) => {
   // High-scale guard: force layouts stay interactive only up to 2,500 nodes.
   // The subset keeps the active note + focused cluster + 2-hop neighborhood +
   // top-degree hubs; node linksCount values remain exact full-vault degrees.
+  // A backend neighbourhood is already capped; capping it again would drop notes
+  // to make room for its folder hubs.
+  const bounded = !!highScaleInfo;
   const highScaleSubset = useMemo(
-    () => limitInteractiveGraph(fullGraphData, { activeNote, focus, maxNodes: MAX_INTERACTIVE_FORCE_NODES }),
-    [fullGraphData, activeNote, focus],
+    () => limitInteractiveGraph(fullGraphData, {
+      activeNote,
+      focus,
+      maxNodes: bounded ? Math.max(MAX_INTERACTIVE_FORCE_NODES, fullGraphData.nodes.length) : MAX_INTERACTIVE_FORCE_NODES,
+    }),
+    [fullGraphData, activeNote, focus, bounded],
   );
   const graphData = useMemo(
     () => (highScaleSubset.truncated ? { nodes: highScaleSubset.nodes, links: highScaleSubset.links } : fullGraphData),
@@ -1174,6 +1184,21 @@ export const GraphView: React.FC<GraphViewProps> = ({
     return 'suppress';
   });
 
+  const renderedNoteCount = useMemo(
+    () =>
+      graphData.nodes.reduce(
+        (count, node) => count + (node.kind === 'folder' || node.kind === 'topic' ? 0 : 1),
+        0,
+      ),
+    [graphData],
+  );
+  const bannerVisible = highScaleInfo
+    ? highScaleInfo.truncated || highScaleInfo.hiddenTopics > 0
+    : highScaleSubset.truncated;
+  const bannerTotalNotes = highScaleInfo?.totalNotes ?? highScaleSubset.totalNodes;
+  const bannerHiddenNotes = highScaleInfo ? Math.max(0, bannerTotalNotes - renderedNoteCount) : 0;
+  const bannerHiddenTopics = highScaleInfo?.hiddenTopics ?? 0;
+
   return (
     <div
       data-region="graph"
@@ -1221,16 +1246,29 @@ export const GraphView: React.FC<GraphViewProps> = ({
         <svg ref={svgRef} className="w-full h-full block" />
         {focusOverlay}
         {traceOverlay}
-        {highScaleSubset.truncated && (
+        {bannerVisible && (
           <div
             className="graph-high-scale-banner absolute bottom-4 right-4 z-20 flex items-center gap-3 rounded-xl border border-slate-700/70 bg-slate-900/90 px-3.5 py-2 text-[11px] text-slate-300 shadow-lg backdrop-blur-md"
             role="status"
             data-graph-high-scale-banner
+            data-graph-total-notes={bannerTotalNotes}
+            data-graph-hidden-notes={bannerHiddenNotes}
+            data-graph-hidden-topics={bannerHiddenTopics}
           >
             <span>
-              Showing top {highScaleSubset.renderedNodes.toLocaleString()} connected hubs &amp; active
-              neighborhood of {highScaleSubset.totalNodes.toLocaleString()} notes &middot; Switch to
-              Brain 3D for full-vault view
+              {highScaleInfo ? (
+                <>
+                  Showing {renderedNoteCount.toLocaleString()} of {bannerTotalNotes.toLocaleString()} notes
+                  {bannerHiddenNotes > 0 && ` · ${bannerHiddenNotes.toLocaleString()} notes not shown`}
+                  {bannerHiddenTopics > 0 && ` · ${bannerHiddenTopics.toLocaleString()} topics not shown`}
+                </>
+              ) : (
+                <>
+                  Showing top {highScaleSubset.renderedNodes.toLocaleString()} connected hubs &amp; active
+                  neighborhood of {highScaleSubset.totalNodes.toLocaleString()} notes
+                </>
+              )}{' '}
+              &middot; Switch to Brain 3D for full-vault view
             </span>
             <button
               type="button"

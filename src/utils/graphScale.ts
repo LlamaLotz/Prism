@@ -4,6 +4,22 @@ import type { GraphFocus } from '../services/graphFocus';
 /** Force layouts (2D SVG / regular 3D) stay interactive only up to this count. */
 export const MAX_INTERACTIVE_FORCE_NODES = 2500;
 
+/** Worker layouts start above this many nodes (current small/medium path). */
+export const BRAIN_WORKER_THRESHOLD = 5000;
+
+/**
+ * Above 10,000 notes the Brain loads the compact binary graph and lays it out
+ * only in the worker; the main-thread object path is kept below this limit.
+ */
+export const BRAIN_BINARY_NOTE_THRESHOLD = 10_000;
+
+/** Backend neighborhood summary rendered by the 2D / regular 3D banner. */
+export interface GraphHighScaleInfo {
+  totalNotes: number;
+  hiddenTopics: number;
+  truncated: boolean;
+}
+
 const normalizeNodeId = (value: unknown): string => {
   if (value && typeof value === 'object') {
     const record = value as { id?: unknown; title?: unknown };
