@@ -11,6 +11,304 @@
   }
 }
 
+/* Stable host box matching the Liquid Glass canvas: the CSS glass keeps the
+   same position and size even when the WebGL component is not mounted or is
+   torn down after a lost context. */
+.splash-logo-host {
+  position: relative;
+  width: 100%;
+  height: 480px;
+  max-height: calc(100vh - 6rem);
+  min-height: 16rem;
+}
+
+/* CSS glass stand-in for the WebGL liquid-glass logo. Geometry mirrors
+   liquidGlassLogoDefaults: the plate unit is 256px at fit 1, the logo rests at
+   logoScale (0.72) of that unit, and the young lens is a 0.725 sphere. */
+.splash-glass {
+  --splash-unit: 256px;
+  --splash-glass-delay: 0ms;
+  --splash-morph-duration: 1800ms;
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  opacity: 1;
+  transition: opacity 300ms ease-in-out;
+}
+
+.splash-glass-echo {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: calc(var(--splash-unit) * 1.32);
+  height: calc(var(--splash-unit) * 1.32);
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  background: radial-gradient(
+    circle,
+    rgba(92, 162, 236, 0.22) 0%,
+    rgba(52, 118, 196, 0.1) 42%,
+    rgba(20, 60, 120, 0) 68%
+  );
+  filter: blur(calc(var(--splash-unit) * 0.03));
+  opacity: 0.55;
+}
+
+.splash-glass-lens {
+  position: relative;
+  flex: none;
+  width: var(--splash-unit);
+  height: var(--splash-unit);
+  border-radius: 50%;
+  overflow: hidden;
+  transform: scale(0.725);
+  transform-origin: center;
+  isolation: isolate;
+  will-change: transform, border-radius;
+}
+
+.splash-glass-tile {
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(88% 78% at 30% 22%, rgba(46, 74, 112, 0.55), rgba(6, 12, 24, 0) 62%),
+    radial-gradient(120% 120% at 72% 82%, rgba(24, 100, 164, 0.38), rgba(6, 12, 24, 0) 58%),
+    linear-gradient(160deg, #0b1526 0%, #060c18 58%, #03070f 100%);
+  backdrop-filter: blur(18px) saturate(1.3);
+  -webkit-backdrop-filter: blur(18px) saturate(1.3);
+  opacity: 1;
+}
+
+.splash-glass-logo {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 100%;
+  height: 100%;
+  padding: 14%;
+  box-sizing: border-box;
+  object-fit: contain;
+  transform: translate(-50%, -50%) scale(1.43);
+  transform-origin: center;
+  user-select: none;
+  -webkit-user-drag: none;
+  will-change: transform;
+  filter: drop-shadow(0 0 calc(var(--splash-unit) * 0.012) rgba(240, 248, 255, 0.16));
+}
+
+.splash-glass-glare {
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(55% 42% at 67% 23%, rgba(190, 220, 250, 0.34), rgba(190, 220, 250, 0) 72%),
+    radial-gradient(40% 30% at 26% 78%, rgba(20, 120, 220, 0.22), rgba(20, 120, 220, 0) 75%),
+    linear-gradient(
+      138deg,
+      rgba(255, 255, 255, 0.16) 0%,
+      rgba(255, 255, 255, 0) 24%,
+      rgba(255, 255, 255, 0) 68%,
+      rgba(96, 178, 255, 0.16) 100%
+    );
+  mix-blend-mode: screen;
+  opacity: 1;
+}
+
+.splash-glass-glare::after {
+  content: '';
+  position: absolute;
+  left: 58%;
+  top: 12%;
+  width: 22%;
+  height: 16%;
+  border-radius: 50%;
+  background: radial-gradient(
+    ellipse at center,
+    rgba(255, 255, 255, 0.7),
+    rgba(255, 255, 255, 0) 70%
+  );
+  transform: rotate(-18deg);
+  filter: blur(calc(var(--splash-unit) * 0.008));
+}
+
+.splash-glass-rim {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow:
+    inset 0 0 calc(var(--splash-unit) * 0.012) rgba(206, 232, 255, 0.5),
+    inset 0 0 calc(var(--splash-unit) * 0.055) rgba(36, 118, 190, 0.34),
+    inset calc(var(--splash-unit) * 0.018) calc(var(--splash-unit) * 0.02)
+      calc(var(--splash-unit) * 0.05) rgba(255, 255, 255, 0.14),
+    inset calc(var(--splash-unit) * -0.024) calc(var(--splash-unit) * -0.028)
+      calc(var(--splash-unit) * 0.06) rgba(0, 146, 255, 0.3);
+  opacity: 1;
+}
+
+/* Visibility across the splash phases. */
+.splash-screen-container[data-splash-presentation='crossfade'] .splash-glass {
+  opacity: 0;
+}
+
+.splash-screen-container[data-splash-presentation='webgl'] .splash-glass {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.splash-screen-container[data-splash-presentation='css-morph'] .splash-glass {
+  opacity: 1;
+  transition-duration: 180ms;
+}
+
+.splash-screen-container[data-splash-presentation='css-rest'] .splash-glass {
+  opacity: 1;
+}
+
+/* CSS glass entrance when WebGL is unavailable, lost, or boot won the race.
+   Keyframe times mirror the WebGL logo sequence (1.8s): sphere -> tile by
+   0.36s, glass clears from 1.05s to 1.4s, artwork settles by 1.28s. */
+.splash-screen-container[data-splash-presentation='css-morph'] .splash-glass-lens {
+  animation: splash-glass-lens var(--splash-morph-duration) linear
+    var(--splash-glass-delay) both;
+}
+
+.splash-screen-container[data-splash-presentation='css-morph'] .splash-glass-logo {
+  animation: splash-glass-logo var(--splash-morph-duration) linear
+    var(--splash-glass-delay) both;
+}
+
+.splash-screen-container[data-splash-presentation='css-morph'] .splash-glass-tile,
+.splash-screen-container[data-splash-presentation='css-morph'] .splash-glass-glare,
+.splash-screen-container[data-splash-presentation='css-morph'] .splash-glass-rim {
+  animation: splash-glass-fade var(--splash-morph-duration) linear
+    var(--splash-glass-delay) both;
+}
+
+.splash-screen-container[data-splash-presentation='css-morph'] .splash-glass-echo {
+  animation: splash-glass-echo-fade var(--splash-morph-duration) linear
+    var(--splash-glass-delay) both;
+}
+
+@keyframes splash-glass-lens {
+  0% {
+    transform: scale(0.725);
+    border-radius: 50%;
+  }
+  10% {
+    transform: scale(0.735);
+    border-radius: 50%;
+  }
+  16% {
+    transform: scale(0.86);
+    border-radius: 50%;
+  }
+  20% {
+    transform: scale(0.92);
+    border-radius: 24%;
+  }
+  36% {
+    transform: scale(1.02);
+    border-radius: 24%;
+  }
+  52% {
+    transform: scale(1.05);
+    border-radius: 24%;
+  }
+  64% {
+    transform: scale(1.05);
+    border-radius: 24%;
+  }
+  78%,
+  100% {
+    transform: scale(1);
+    border-radius: 24%;
+  }
+}
+
+@keyframes splash-glass-logo {
+  0% {
+    transform: translate(-50%, -50%) scale(1.43);
+  }
+  20% {
+    transform: translate(-50%, -50%) scale(1.44);
+  }
+  35% {
+    transform: translate(-50%, -50%) scale(1.33);
+  }
+  44% {
+    transform: translate(-50%, -50%) scale(1.24);
+  }
+  53% {
+    transform: translate(-50%, -50%) scale(1.2);
+  }
+  63% {
+    transform: translate(-50%, -50%) scale(1.11);
+  }
+  71%,
+  100% {
+    transform: translate(-50%, -50%) scale(1);
+  }
+}
+
+@keyframes splash-glass-fade {
+  0%,
+  58% {
+    opacity: 1;
+  }
+  78%,
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes splash-glass-echo-fade {
+  0%,
+  58% {
+    opacity: 0.55;
+  }
+  78%,
+  100% {
+    opacity: 0;
+  }
+}
+
+/* Resting CSS logo (fallback completion and the reduced-motion still frame). */
+.splash-screen-container[data-splash-presentation='css-rest'] .splash-glass-lens {
+  animation: none;
+  transform: scale(1);
+  border-radius: 24%;
+}
+
+.splash-screen-container[data-splash-presentation='css-rest'] .splash-glass-logo {
+  animation: none;
+  transform: translate(-50%, -50%) scale(1);
+}
+
+.splash-screen-container[data-splash-presentation='css-rest'] .splash-glass-tile,
+.splash-screen-container[data-splash-presentation='css-rest'] .splash-glass-glare,
+.splash-screen-container[data-splash-presentation='css-rest'] .splash-glass-rim,
+.splash-screen-container[data-splash-presentation='css-rest'] .splash-glass-echo {
+  animation: none;
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .splash-glass {
+    transition-duration: 1ms;
+  }
+  .splash-glass-lens,
+  .splash-glass-logo,
+  .splash-glass-tile,
+  .splash-glass-glare,
+  .splash-glass-rim,
+  .splash-glass-echo {
+    animation: none !important;
+  }
+}
+
 /* Shine overlay for the Liquid Glass logo while the app is still booting.
    The layer is masked by the logo SVG itself, so the sweep only paints on
    actual logo pixels instead of drawing a band across the black splash. */
