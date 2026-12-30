@@ -15,6 +15,12 @@ import {
   type BrainTractOptions,
   type BrainSynapticTracts,
 } from './brainGeometry';
+import { parseGraphBinary, type ParsedGraphBinary } from '../../services/graphBinary';
+import {
+  buildBinarySynapticTracts,
+  placeBinaryGraphInBrain,
+  type BinaryTractPlacement,
+} from './brainBinaryGeometry';
 
 const ctx = globalThis as unknown as {
   onmessage: ((event: MessageEvent) => void) | null;
@@ -23,6 +29,12 @@ const ctx = globalThis as unknown as {
 
 let scaffold: BrainScaffold | null = null;
 let cachedLayout: { layoutId: number; placement: BrainNotePlacement } | null = null;
+let cachedBinary: {
+  layoutId: number;
+  parsed: ParsedGraphBinary;
+  /** Minimal private tract placement (positions/colors/kinds only). */
+  tractPlacement: BinaryTractPlacement;
+} | null = null;
 
 function transferableBuffers(arrays: Array<ArrayBufferView | undefined | null>): Transferable[] {
   const seen = new Set<ArrayBufferLike>();
@@ -46,10 +58,114 @@ ctx.onmessage = (event: MessageEvent) => {
     nodeColor?: string;
     basePointSize?: number;
     options?: BrainTractOptions;
+    buffer?: ArrayBuffer;
+    priorityIndices?: number[];
+    priorityPairs?: string[];
+    activeIndex?: number | null;
   };
   if (!msg || typeof msg !== 'object') return;
   const id = msg.id ?? 0;
   try {
+    if (msg.op === 'binaryLayout') {
+      if (!(msg.buffer instanceof ArrayBuffer)) {
+        throw new TypeError('binaryLayout requires a transferred ArrayBuffer');
+      }
+      if (!scaffold) scaffold = generateBrainScaffold();
+      const parsed = parseGraphBinary(msg.buffer);
+      const placement = placeBinaryGraphInBrain(parsed, {
+        scaffold,
+        nodeColor: msg.nodeColor,
+        basePointSize: msg.basePointSize,
+      });
+      // Keep only the arrays tracts need locally so transferring every output
+      // buffer to the UI thread stays zero-copy for the large arrays.
+      cachedBinary = {
+        layoutId: msg.layoutId ?? 0,
+        parsed,
+        tractPlacement: {
+          count: placement.count,
+          nodeKinds: new Uint8Array(placement.nodeKinds),
+          positions: new Float32Array(placement.positions),
+          colors: new Float32Array(placement.colors),
+          accentColor: placement.accentColor,
+        },
+      };
+      const payload = {
+        count: placement.count,
+        nodeKinds: placement.nodeKinds,
+        positions: placement.positions,
+        colors: placement.colors,
+        hdr: placement.hdr,
+        sizes: placement.sizes,
+        phases: placement.phases,
+        regions: placement.regions,
+        hemispheres: placement.hemispheres,
+        domains: placement.domains,
+        domainCount: placement.domainCount,
+        domainRegions: placement.domainRegions,
+        domainHemispheres: placement.domainHemispheres,
+        pointSize: placement.pointSize,
+        accentColor: placement.accentColor,
+        graphVersion: parsed.graphVersion,
+        nodeCount: parsed.nodeCount,
+        edgeCount: parsed.edgeCount,
+        domainHashCount: parsed.domainCount,
+      };
+      const transfer = transferableBuffers([
+        placement.nodeKinds,
+        placement.positions,
+        placement.colors,
+        placement.hdr,
+        placement.sizes,
+        placement.phases,
+        placement.regions,
+        placement.hemispheres,
+        placement.domains,
+        placement.domainRegions,
+        placement.domainHemispheres,
+      ]);
+      ctx.postMessage({ id, ok: true, layoutId: cachedBinary.layoutId, placement: payload }, transfer);
+      return;
+    }
+    if (msg.op === 'binaryTracts') {
+      if (!cachedBinary) throw new Error('brain worker has no cached binary layout');
+      if (cachedBinary.layoutId !== msg.layoutId) throw new Error('brain worker layout id mismatch');
+      const tracts: BrainSynapticTracts = buildBinarySynapticTracts(
+        cachedBinary.tractPlacement,
+        cachedBinary.parsed.edgeSource,
+        cachedBinary.parsed.edgeTarget,
+        cachedBinary.parsed.edgeKind,
+        {
+          ...(msg.options ?? {}),
+          priorityIndices: msg.priorityIndices ?? null,
+          priorityPairs: msg.priorityPairs ?? null,
+          activeIndex: msg.activeIndex ?? null,
+        },
+      );
+      const transfer = transferableBuffers([
+        tracts.positions,
+        tracts.progresses,
+        tracts.phases,
+        tracts.intensities,
+        tracts.colors,
+        tracts.pulseStarts,
+        tracts.pulseControls,
+        tracts.pulseEnds,
+        tracts.pulsePhases,
+        tracts.pulseColors,
+        tracts.pulseIntensities,
+        tracts.ribbonPositions,
+        tracts.ribbonTangents,
+        tracts.ribbonSides,
+        tracts.ribbonProgresses,
+        tracts.ribbonPhases,
+        tracts.ribbonIntensities,
+        tracts.ribbonColors,
+        tracts.ribbonIndices,
+      ]);
+      ctx.postMessage({ id, ok: true, tracts }, transfer);
+      return;
+    }
     if (msg.op === 'layout') {
       if (!scaffold) scaffold = generateBrainScaffold();
       const placement = placeNotesInBrain(msg.nodes ?? [], msg.links ?? [], {

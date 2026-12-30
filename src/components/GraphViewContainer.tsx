@@ -11,10 +11,22 @@ import { GraphView, setGraphPalette as setPalette2D } from './GraphView';
 import { GraphView3D, setGraphPalette as setPalette3D } from './GraphView3D';
 import { GraphBrain3D, type BrainDisplay } from './graph/GraphBrain3D';
 import { RetrievalTraceOverlay } from './trace/RetrievalTraceOverlay';
-import { buildTraceGlow } from '../services/traceGlow';
+import { buildTraceGlow, type TraceGlow } from '../services/traceGlow';
 import { useTrace } from './trace/TraceProvider';
-import { GraphNode, GraphLink, NoteFile } from '../types';
+import { GraphNode, GraphLink, NoteFile, GraphNeighborhoodPayload, tauriAPI } from '../types';
 import { clampBrainNodeSize } from '../defaultSettings';
+import {
+  graphFromNeighborhood,
+  graphNodeFromRecord,
+  isTauriRuntime,
+  type GraphNeighborhoodInfo,
+} from '../services/graphNeighborhood';
+import { GraphIndexResolver } from '../services/graphIndex';
+import {
+  MAX_INTERACTIVE_FORCE_NODES,
+  BRAIN_BINARY_NOTE_THRESHOLD,
+  type GraphHighScaleInfo,
+} from '../utils/graphScale';
 
 const GRAPH_MODE_KEY = 'prism_graph_mode';
 const GRAPH_FOLDERS_KEY = 'prism_graph_folders';
@@ -306,13 +318,224 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
   const [topicGroups, setTopicGroups] = useState<TopicGroup[]>([]);
   const topicRequestRef = useRef(0);
 
-  // Topic groups are only fetched while the layer is visible. Vault changes
-  // and fresh graph snapshots trigger a refetch; stale responses are ignored
-  // via a monotonically increasing request id.
+  // Focus lives above the renderers so 2D/3D share it. In the large-graph
+  // backend paths the focused hub may sit outside the returned neighborhood;
+  // it is resolved lazily with the graph version via find_graph_nodes.
+  const [pinnedFocusId, setPinnedFocusId] = useState<string | null>(null);
+  const [hoverFocusId, setHoverFocusId] = useState<string | null>(null);
+  const [asyncFocus, setAsyncFocus] = useState<{ id: string; focus: GraphFocus } | null>(null);
+
+  const isTauri = useMemo(() => isTauriRuntime(), []);
+  const [backendNeighborhood, setBackendNeighborhood] = useState<GraphNeighborhoodPayload | null>(null);
+  const [liveGraphVersion, setLiveGraphVersion] = useState<number | null>(null);
+  const [graphRefreshTick, setGraphRefreshTick] = useState(0);
+  const neighborhoodSeqRef = useRef(0);
+  const neighborhoodInFlightRef = useRef<{
+    key: string;
+    promise: Promise<number | null>;
+  } | null>(null);
+  const latestNeighborhoodParamsRef = useRef<{
+    activeNotePath: string | null;
+    focusId: string | null;
+    includeTopics: boolean;
+  }>({ activeNotePath: null, focusId: null, includeTopics: false });
+
+  const activePath = activeNote?.path ?? activeNote?.relativePath ?? null;
+  const focusSeedId = pinnedFocusId ?? hoverFocusId ?? null;
+
+  // Coalesced neighborhood refresh: `get_graph_neighborhood` returns the
+  // bounded interactive subset + full-vault totals. Do nothing while hidden;
+  // resume on visibility. Browser mocks that do not implement the command
+  // return null and keep the existing client-side limitInteractiveGraph path.
+  const fetchNeighborhood = useCallback(
+    async (
+      params: { activeNotePath: string | null; focusId: string | null; includeTopics: boolean },
+      options: { force?: boolean } = {},
+    ): Promise<number | null> => {
+      if (!isTauri) return null;
+      if (typeof document !== 'undefined' && document.hidden) return null;
+      const key = `${params.activeNotePath ?? ''}|${params.focusId ?? ''}|${params.includeTopics ? 1 : 0}`;
+      const inFlight = neighborhoodInFlightRef.current;
+      if (!options.force && inFlight && inFlight.key === key) return inFlight.promise;
+      if (inFlight) {
+        try {
+          await inFlight.promise;
+        } catch {
+          /* ignore the superseded request */
+        }
+      }
+      if (typeof document !== 'undefined' && document.hidden) return null;
+      const seq = ++neighborhoodSeqRef.current;
+      const promise = (async (): Promise<number | null> => {
+        try {
+          const payload = await tauriAPI.getGraphNeighborhood({
+            activeNotePath: params.activeNotePath,
+            focusId: params.focusId,
+            maxNodes: MAX_INTERACTIVE_FORCE_NODES,
+            includeTopics: params.includeTopics,
+          });
+          if (seq !== neighborhoodSeqRef.current) return null;
+          if (
+            !payload ||
+            !Array.isArray(payload.nodes) ||
+            !Array.isArray(payload.links) ||
+            typeof payload.version !== 'number' ||
+            typeof payload.totalNodes !== 'number'
+          ) {
+            setBackendNeighborhood(null);
+            return null;
+          }
+          setBackendNeighborhood(payload);
+          setLiveGraphVersion(payload.version);
+          return payload.version;
+        } catch {
+          if (seq === neighborhoodSeqRef.current) {
+            // Real branch backend stubs / browser mode: keep the legacy path.
+            setBackendNeighborhood(null);
+          }
+          return null;
+        }
+      })();
+      neighborhoodInFlightRef.current = { key, promise };
+      try {
+        return await promise;
+      } finally {
+        if (neighborhoodInFlightRef.current?.promise === promise) {
+          neighborhoodInFlightRef.current = null;
+        }
+      }
+    },
+    [isTauri],
+  );
+
+  const reloadNeighborhoodForStale = useCallback(
+    () => fetchNeighborhood(latestNeighborhoodParamsRef.current, { force: true }),
+    [fetchNeighborhood],
+  );
+
+  const neighborhoodParams = { activeNotePath: activePath, focusId: focusSeedId, includeTopics: showTopics };
+  latestNeighborhoodParamsRef.current = neighborhoodParams;
   useEffect(() => {
-    if (!showTopics) {
-      topicRequestRef.current += 1;
-      setTopicGroups([]);
+    if (!isTauri) return;
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let visibilityAttached = false;
+    let pending = true;
+    const removeVisibility = () => {
+      if (!visibilityAttached || typeof document === 'undefined') return;
+      document.removeEventListener('visibilitychange', onVisibility);
+      visibilityAttached = false;
+    };
+    const run = () => {
+      timer = null;
+      if (disposed) return;
+      if (typeof document !== 'undefined' && document.hidden) {
+        pending = true;
+        if (!visibilityAttached) {
+          document.addEventListener('visibilitychange', onVisibility);
+          visibilityAttached = true;
+        }
+        return;
+      }
+      pending = false;
+      void fetchNeighborhood(latestNeighborhoodParamsRef.current);
+    };
+    const onVisibility = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      removeVisibility();
+      if (disposed) return;
+      if (pending) run();
+    };
+    run();
+    return () => {
+      disposed = true;
+      if (timer) clearTimeout(timer);
+      removeVisibility();
+    };
+  }, [isTauri, activePath, focusSeedId, showTopics, graphRefreshTick, graphData, fetchNeighborhood]);
+
+  // Vault deltas coalesce into one refresh; hidden panes wait until visible.
+  useEffect(() => {
+    if (!isTauri) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let pending = false;
+    const flush = () => {
+      timer = null;
+      if (disposed || pending) return;
+      pending = false;
+      setGraphRefreshTick((tick) => tick + 1);
+    };
+    const schedule = () => {
+      if (disposed) return;
+      if (typeof document !== 'undefined' && document.hidden) {
+        pending = true;
+        return;
+      }
+      if (timer) return;
+      timer = setTimeout(flush, 120);
+    };
+    const onVisibility = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (pending) {
+        pending = false;
+        if (!timer) timer = setTimeout(flush, 0);
+      }
+    };
+    listen('vault-tree-delta', (event: any) => {
+      const delta = event?.payload;
+      if (!delta || typeof delta.graphVersion !== 'number') return;
+      schedule();
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {
+        /* event bridge unavailable in browser mode */
+      });
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibility);
+    }
+    return () => {
+      disposed = true;
+      if (timer) clearTimeout(timer);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibility);
+      }
+      unlisten?.();
+    };
+  }, [isTauri]);
+
+  const backendConversion = useMemo(
+    () => (backendNeighborhood ? graphFromNeighborhood(backendNeighborhood) : null),
+    [backendNeighborhood],
+  );
+  const deferToBackend =
+    isTauri &&
+    !backendConversion &&
+    (graphData.nodes.length > MAX_INTERACTIVE_FORCE_NODES || graphData.nodes.length === 0);
+  const useBackendGraph = !!backendConversion || deferToBackend;
+  const effectiveGraphVersion = backendConversion?.info.version ?? liveGraphVersion ?? null;
+  const totalGraphNodes = Math.max(
+    backendConversion?.info.totalNodes ?? 0,
+    graphData.nodes.length,
+  );
+  const binaryBrainActive =
+    isTauri &&
+    graphMode === '3d' &&
+    graph3dStyle === 'brain' &&
+    totalGraphNodes > BRAIN_BINARY_NOTE_THRESHOLD;
+
+  // Topic groups are only fetched for the legacy/browser path while the layer
+  // is visible. The backend neighborhood supplies topic nodes when requested.
+  useEffect(() => {
+    if (!showTopics || useBackendGraph) {
+      if (!showTopics) {
+        topicRequestRef.current += 1;
+        setTopicGroups([]);
+      }
       return;
     }
 
@@ -345,34 +568,138 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
       disposed = true;
       unlisten?.();
     };
-  }, [showTopics, graphData]);
+  }, [showTopics, graphData, useBackendGraph]);
+
+  const EMPTY_GRAPH_DATA = useMemo<{ nodes: GraphNode[]; links: GraphLink[] }>(
+    () => ({ nodes: [], links: [] }),
+    [],
+  );
 
   const data = useMemo(() => {
+    if (backendConversion) {
+      let graph = backendConversion.graph;
+      if (showFolders) {
+        // Truncated neighborhoods only contain the relevant branches; deriving
+        // folders from those notes avoids pulling every vault folder into the
+        // small interactive graph. Small/non-truncated payloads keep the full
+        // folder layer so they look identical to today.
+        graph = withFolders(graph, backendNeighborhood?.truncated ? [] : folders);
+      }
+      return graph;
+    }
+    if (deferToBackend) return EMPTY_GRAPH_DATA;
     const base = showFolders ? withFolders(graphData, folders) : graphData;
     return showTopics ? withTopics(base, topicGroups) : base;
-  }, [graphData, folders, showFolders, showTopics, topicGroups]);
+  }, [
+    backendConversion,
+    backendNeighborhood,
+    deferToBackend,
+    EMPTY_GRAPH_DATA,
+    graphData,
+    folders,
+    showFolders,
+    showTopics,
+    topicGroups,
+  ]);
 
   // Map trace paths onto the real graph titles so the nodes and links
   // themselves glow; the overlay is reserved for things the graph cannot own.
-  const traceGlow = useMemo(
+  const syncTraceGlow = useMemo(
     () => (trace.active ? buildTraceGlow(trace, data, notes) : null),
     [trace.active, trace.nodes, trace.edges, trace.selected, trace.queryAnchor, data, notes],
   );
+  const [resolvedTraceGlow, setResolvedTraceGlow] = useState<TraceGlow | null>(null);
+  useEffect(() => {
+    if (
+      !trace.active ||
+      !backendConversion ||
+      binaryBrainActive ||
+      effectiveGraphVersion === null
+    ) {
+      setResolvedTraceGlow(null);
+      return;
+    }
+    const resolver = new GraphIndexResolver({
+      version: effectiveGraphVersion,
+      includeFolders: showFolders,
+      includeTopics: showTopics,
+      onStale: reloadNeighborhoodForStale,
+    });
+    let cancelled = false;
+    const queries = collectTraceQueryIds(trace);
+    if (queries.length === 0) {
+      setResolvedTraceGlow(syncTraceGlow);
+      return () => {
+        cancelled = true;
+      };
+    }
+    (async () => {
+      const matches = await resolver.findNodes(queries);
+      if (cancelled || matches.stale) return;
+      const indices = [...new Set(matches.items.map((item) => item.index))];
+      if (indices.length === 0) {
+        if (!cancelled) setResolvedTraceGlow(syncTraceGlow);
+        return;
+      }
+      const records = await resolver.getNodes(indices);
+      if (cancelled || records.stale) return;
+      const existingIds = new Set(data.nodes.map((node) => node.id));
+      const extraNodes = records.items
+        .map(graphNodeFromRecord)
+        .filter((node) => !existingIds.has(node.id));
+      const extraNotes: NoteFile[] = records.items.map((record) => ({
+        path: record.path,
+        relativePath: record.id,
+        name: record.title,
+        title: record.title,
+        updatedAt: 0,
+      }));
+      const augmented = {
+        nodes: extraNodes.length ? [...data.nodes, ...extraNodes] : data.nodes,
+        links: data.links,
+      };
+      const glow = buildTraceGlow(trace, augmented, [...notes, ...extraNotes]);
+      if (!cancelled) setResolvedTraceGlow(glow);
+    })().catch(() => {
+      if (!cancelled) setResolvedTraceGlow(syncTraceGlow);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    trace.active,
+    trace.nodes,
+    trace.edges,
+    trace.selected,
+    trace.queryAnchor,
+    backendConversion,
+    binaryBrainActive,
+    effectiveGraphVersion,
+    showFolders,
+    showTopics,
+    data,
+    notes,
+    syncTraceGlow,
+    reloadNeighborhoodForStale,
+  ]);
+  const traceGlow = binaryBrainActive
+    ? null
+    : backendConversion
+      ? resolvedTraceGlow ?? syncTraceGlow
+      : syncTraceGlow;
 
-  // Focus is a graph-pane concern, not navigation: hovering a folder/topic hub
-  // previews its connected set and clicking pins it. The state lives here so
-  // switching between 2D and 3D keeps the same focus.
-  const [pinnedFocusId, setPinnedFocusId] = useState<string | null>(null);
-  const [hoverFocusId, setHoverFocusId] = useState<string | null>(null);
-
-  const pinnedFocus = useMemo(
+  const pinnedBase = useMemo(
     () => (pinnedFocusId ? buildGraphFocus(data, pinnedFocusId) : null),
-    [data, pinnedFocusId]
+    [data, pinnedFocusId],
   );
-  const hoverFocus = useMemo(
+  const hoverBase = useMemo(
     () => (hoverFocusId ? buildGraphFocus(data, hoverFocusId) : null),
-    [data, hoverFocusId]
+    [data, hoverFocusId],
   );
+  const pinnedFocus =
+    pinnedBase ?? (asyncFocus && asyncFocus.id === pinnedFocusId ? asyncFocus.focus : null);
+  const hoverFocus =
+    hoverBase ?? (asyncFocus && asyncFocus.id === hoverFocusId ? asyncFocus.focus : null);
   const focus = useMemo(() => {
     const active = hoverFocus ?? pinnedFocus;
     if (!active) return null;
@@ -381,6 +708,89 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
     const pinned = !!pinnedFocus && (!hoverFocus || hoverFocus.hubId === pinnedFocus.hubId);
     return { ...active, pinned };
   }, [hoverFocus, pinnedFocus]);
+
+  const focusTargetId = hoverFocusId ?? pinnedFocusId;
+  useEffect(() => {
+    if (!focusTargetId) {
+      setAsyncFocus(null);
+      return;
+    }
+    if (pinnedBase && pinnedBase.hubId === focusTargetId && focusTargetId === pinnedFocusId && !hoverFocusId) {
+      setAsyncFocus(null);
+      return;
+    }
+    if (hoverBase && hoverBase.hubId === focusTargetId && focusTargetId === hoverFocusId) {
+      setAsyncFocus(null);
+      return;
+    }
+    if (
+      !isTauri ||
+      effectiveGraphVersion === null ||
+      !(backendConversion || binaryBrainActive || deferToBackend)
+    ) {
+      setAsyncFocus(null);
+      return;
+    }
+    let cancelled = false;
+    const resolver = new GraphIndexResolver({
+      version: effectiveGraphVersion,
+      includeFolders: showFolders,
+      includeTopics: showTopics,
+      onStale: reloadNeighborhoodForStale,
+    });
+    (async () => {
+      const matches = await resolver.findNodes([focusTargetId]);
+      if (cancelled || matches.stale || matches.items.length === 0) {
+        if (!cancelled) setAsyncFocus(null);
+        return;
+      }
+      const records = await resolver.getNodes([matches.items[0].index]);
+      if (cancelled || records.stale || records.items.length === 0) {
+        if (!cancelled) setAsyncFocus(null);
+        return;
+      }
+      const record = records.items[0];
+      const kind: GraphFocus['kind'] =
+        focusTargetId.startsWith('folder:') || record.kind === 'folder'
+          ? 'folder'
+          : focusTargetId.startsWith('topic:') || record.kind === 'topic'
+            ? 'topic'
+            : 'note';
+      const label =
+        kind === 'folder'
+          ? record.title || `📁 ${record.id}`
+          : kind === 'topic'
+            ? record.title || `@${record.id.replace(/^topic:/, '')}`
+            : record.title || record.id;
+      const ids = new Set<string>([focusTargetId]);
+      if (backendConversion) {
+        for (const node of backendConversion.graph.nodes) ids.add(node.id);
+      }
+      setAsyncFocus({
+        id: focusTargetId,
+        focus: { hubId: focusTargetId, kind, label, ids },
+      });
+    })().catch(() => {
+      if (!cancelled) setAsyncFocus(null);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    focusTargetId,
+    pinnedFocusId,
+    hoverFocusId,
+    pinnedBase,
+    hoverBase,
+    isTauri,
+    effectiveGraphVersion,
+    backendConversion,
+    binaryBrainActive,
+    deferToBackend,
+    showFolders,
+    showTopics,
+    reloadNeighborhoodForStale,
+  ]);
 
   const clearFocus = () => {
     setPinnedFocusId(null);
@@ -400,11 +810,14 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
 
   // A focused layer/node can disappear when Folders or Topics is switched off
   // (or when a vault change removes it). Drop the stale focus immediately.
+  // Skip this for backend-truncated/binary graphs whose subset intentionally
+  // omits many nodes; the async resolver owns validity there.
   useEffect(() => {
+    if (useBackendGraph || binaryBrainActive) return;
     const ids = new Set(data.nodes.map((node) => node.id));
     if (pinnedFocusId && !ids.has(pinnedFocusId)) setPinnedFocusId(null);
     if (hoverFocusId && !ids.has(hoverFocusId)) setHoverFocusId(null);
-  }, [data, pinnedFocusId, hoverFocusId]);
+  }, [data, pinnedFocusId, hoverFocusId, useBackendGraph, binaryBrainActive]);
 
   // Opening a note always returns the graph to its neutral state, whether the
   // note was opened from a graph node, the sidebar, or a wiki link.
@@ -427,20 +840,39 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
     return () => document.removeEventListener('keydown', onKeyDown);
   }, [pinnedFocusId, hoverFocusId]);
 
+  const selectNode = useCallback(
+    (node: GraphNode) => {
+      if (node.kind === 'folder') {
+        toggleFocus(node.id);
+        onSelectFolder?.(node.folderPath ?? '');
+        return;
+      }
+      if (node.kind === 'topic') {
+        toggleFocus(node.id);
+        onSelectTopic?.(node.tag ?? node.title.replace(/^@/, ''));
+        return;
+      }
+      clearFocus();
+      onSelectNoteByTitle(node.id);
+    },
+    [pinnedFocusId, onSelectFolder, onSelectTopic, onSelectNoteByTitle],
+  );
+
   const select = (id: string) => {
     const node = data.nodes.find((candidate) => candidate.id === id);
-    if (node?.kind === 'folder') {
-      // Folder activation focuses its subtree instead of opening a note. Keep
-      // the existing sidebar reveal so the folder stays easy to find.
-      toggleFocus(id);
-      onSelectFolder?.(node.folderPath ?? '');
+    if (node) {
+      selectNode(node);
       return;
     }
-    if (node?.kind === 'topic') {
-      // Topic activation focuses the tag set; it must not open the Topics view
-      // or trigger missing-note navigation.
+    if (id.startsWith('folder:')) {
       toggleFocus(id);
-      onSelectTopic?.(node.tag ?? node.title.replace(/^@/, ''));
+      onSelectFolder?.(id.slice('folder:'.length));
+      return;
+    }
+    if (id.startsWith('topic:')) {
+      const tag = id.slice('topic:'.length).replace(/^@+/, '');
+      toggleFocus(id);
+      onSelectTopic?.(tag);
       return;
     }
     clearFocus();

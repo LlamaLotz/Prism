@@ -1034,6 +1034,7 @@ export function placeNotesInBrain(
 
   const ids: string[] = new Array(count);
   const indexById = new Map<string, number>();
+  const indexByLowerId = new Map<string, number>();
   const titleIndex = new Map<string, number>();
   const duplicateTitles = new Set<string>();
   const kinds: Array<string> = new Array(count);
@@ -1044,6 +1045,8 @@ export function placeNotesInBrain(
     ids[i] = id;
     kinds[i] = String(node.kind ?? 'note');
     indexById.set(id, i);
+    const lowerId = id.toLowerCase();
+    if (!indexByLowerId.has(lowerId)) indexByLowerId.set(lowerId, i);
     if (kinds[i] === 'note' && node.title) {
       const key = String(node.title).toLowerCase();
       if (titleIndex.has(key) && titleIndex.get(key) !== i) {
@@ -1060,9 +1063,10 @@ export function placeNotesInBrain(
     if (!id) return -1;
     const direct = indexById.get(id);
     if (direct !== undefined) return direct;
-    const titleMatch = titleIndex.get(id.toLowerCase());
+    const lower = id.toLowerCase();
+    const titleMatch = titleIndex.get(lower);
     if (titleMatch !== undefined) return titleMatch;
-    return indexById.get(id.toLowerCase()) ?? -1;
+    return indexByLowerId.get(lower) ?? -1;
   };
 
   const emptyResult = (): BrainNotePlacement => ({
