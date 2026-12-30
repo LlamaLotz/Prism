@@ -2518,6 +2518,15 @@ export default function App() {
       }
       setFolderOffsetsState(new Map(folderNextOffsetsRef.current));
     }
+    if (total > MAX_LOADED_VAULT_NOTES) {
+      for (const [key, note] of Array.from(notesByPathRef.current)) {
+        if (total <= MAX_LOADED_VAULT_NOTES) break;
+        if (noteFolderLower(note) !== '' || isProtectedNote(note)) continue;
+        notesByPathRef.current.delete(key);
+        removedKeys.add(key);
+        total -= 1;
+      }
+    }
     if (removedKeys.size) patchNotesFromMap(undefined, undefined, removedKeys);
   };
 
