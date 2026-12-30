@@ -10,7 +10,7 @@ import { createCoalescedRunner, type CoalescedRunner } from '../../services/grap
 import { buildTraceGlow, type TraceGlow, type TraceGlowNode } from '../../services/traceGlow';
 import type { TraceViewState } from '../../services/retrievalTrace';
 import { BinaryBrainLoader, type BinaryBrainLayout, type BinaryTractRequest } from './binaryBrainLoader';
-import type { BrainNotePlacement, BrainScaffold, BrainSynapticTracts } from './brainGeometry';
+import type { BrainNotePlacement, BrainScaffold, BrainSpatialGrid, BrainSynapticTracts } from './brainGeometry';
 
 export interface BinaryBrainSource {
   vaultPath: string;
@@ -46,6 +46,7 @@ export interface BinaryBrain {
   /** Identifies the load the indices below belong to; 0 while nothing is loaded. */
   loadId: number;
   placement: BrainNotePlacement | null;
+  grid: BrainSpatialGrid | null;
   nodeKinds: Uint8Array | null;
   error: string | null;
   retry: () => void;
@@ -264,6 +265,7 @@ export function useBinaryBrain(
   return {
     loadId: current?.id ?? 0,
     placement,
+    grid: current?.layout.grid ?? null,
     nodeKinds: current?.layout.nodeKinds ?? null,
     error,
     retry: reload,

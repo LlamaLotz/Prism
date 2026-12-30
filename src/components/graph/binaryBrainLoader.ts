@@ -2,13 +2,14 @@
 // is transferred to the worker (never copied) and each reload gets a fresh
 // worker, so the previous graph's memory is released with it. There is no
 // main-thread fallback: at this size a worker failure is reported to the user.
-import type { BrainSynapticTracts } from './brainGeometry';
+import type { BrainSpatialGrid, BrainSynapticTracts } from './brainGeometry';
 import type { BrainBinaryPlacement } from './brainBinaryGeometry';
 
 export interface BinaryBrainLayout extends BrainBinaryPlacement {
   graphVersion: number;
   nodeCount: number;
   edgeCount: number;
+  grid: BrainSpatialGrid;
 }
 
 export interface BinaryLoadOptions {

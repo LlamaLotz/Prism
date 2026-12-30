@@ -5,6 +5,7 @@
  * with zero copy. Small graphs / jsdom stay synchronous in the main thread.
  */
 import {
+  buildBrainSpatialGrid,
   buildSynapticTracts,
   generateBrainScaffold,
   placeNotesInBrain,
@@ -89,7 +90,10 @@ ctx.onmessage = (event: MessageEvent) => {
           accentColor: placement.accentColor,
         },
       };
+      // Hover picking grid, built here so the UI thread does not pay for it.
+      const grid = buildBrainSpatialGrid(placement.positions, placement.count);
       const payload = {
+        grid,
         count: placement.count,
         nodeKinds: placement.nodeKinds,
         positions: placement.positions,
@@ -122,6 +126,8 @@ ctx.onmessage = (event: MessageEvent) => {
         placement.domains,
         placement.domainRegions,
         placement.domainHemispheres,
+        grid.cellOffsets,
+        grid.nodeIndices,
       ]);
       ctx.postMessage({ id, ok: true, placement: payload }, transfer);
       return;

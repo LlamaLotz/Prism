@@ -1682,7 +1682,8 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
 
   // ── Content build: dormant cortex + living neurons / instanced note spheres ─
   useEffect(() => {
-    const nodesByIndex: Array<GraphNode | undefined> = new Array(placement.count);
+    // Binary graphs fill this as records are looked up, so it starts empty.
+    const nodesByIndex: Array<GraphNode | undefined> = new Array(isBinary ? 0 : placement.count);
     for (const node of graphData.nodes) {
       const index = placement.indexById.get(node.id);
       if (index !== undefined) nodesByIndex[index] = node;
@@ -1691,8 +1692,9 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     placementRef.current = placement;
     // Build the coarse voxel grid once per placement for sub-millisecond hover
     // picking at 1,000,000 nodes (~24x24x24 cells over [-1.5, 1.5]^3).
-    spatialGridRef.current =
-      placement.count > 0 ? buildBrainSpatialGrid(placement.positions, placement.count) : null;
+    spatialGridRef.current = isBinary
+      ? binaryBrain.grid
+      : placement.count > 0 ? buildBrainSpatialGrid(placement.positions, placement.count) : null;
     hoveredIndexRef.current = -1;
     lastTooltipKeyRef.current = '';
     setTooltip(null);
@@ -2214,7 +2216,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
 
     const kinds = isBinary ? binaryBrain.nodeKinds : null;
     for (let i = 0; i < count; i += 1) {
-      const node = nodeByIndex[i];
+      const node = kinds ? undefined : nodeByIndex[i];
       const hub = kinds ? kinds[i] === 1 || kinds[i] === 2 : node?.kind === 'folder' || node?.kind === 'topic';
       if (hub) baseHalo[i] = 0.26;
     }
@@ -2274,7 +2276,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       const trace = cloneStateArrays(base);
       const byIndex = isBinary ? binaryBrain.trace?.byIndex : null;
       for (let i = 0; i < count; i += 1) {
-        const node = nodeByIndex[i];
+        const node = byIndex ? undefined : nodeByIndex[i];
         if (!byIndex && !node) continue;
         const state = byIndex ? byIndex.get(i) : effectiveTraceGlow.nodes.get(node!.id);
         if (!state) {
@@ -2342,19 +2344,18 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
         pending: new Float32Array(count),
         halo: new Float32Array(count),
       };
-      for (let i = 0; i < count; i += 1) {
-        current.vis[i] = traceTargets
-          ? base.vis[i] + (traceTargets.vis[i] - base.vis[i]) * traceF
-          : base.vis[i];
-        current.glow[i] = traceTargets
-          ? base.glow[i] + (traceTargets.glow[i] - base.glow[i]) * traceF
-          : base.glow[i];
-        current.pending[i] = traceTargets
-          ? base.pending[i] + (traceTargets.pending[i] - base.pending[i]) * traceF
-          : base.pending[i];
-        current.halo[i] = traceTargets
-          ? base.halo[i] + (traceTargets.halo[i] - base.halo[i]) * traceF
-          : base.halo[i];
+      if (!traceTargets) {
+        current.vis.set(base.vis);
+        current.glow.set(base.glow);
+        current.pending.set(base.pending);
+        current.halo.set(base.halo);
+      } else {
+        for (let i = 0; i < count; i += 1) {
+          current.vis[i] = base.vis[i] + (traceTargets.vis[i] - base.vis[i]) * traceF;
+          current.glow[i] = base.glow[i] + (traceTargets.glow[i] - base.glow[i]) * traceF;
+          current.pending[i] = base.pending[i] + (traceTargets.pending[i] - base.pending[i]) * traceF;
+          current.halo[i] = base.halo[i] + (traceTargets.halo[i] - base.halo[i]) * traceF;
+        }
       }
       stateArraysRef.current = current;
       stateAnimatingRef.current = false;

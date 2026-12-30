@@ -1,0 +1,120 @@
+// Large-vault graph fixture: mounts the real <GraphViewContainer/> against a
+// mocked Tauri bridge that follows the graph commands of the IPC contract.
+//
+// ?nodes=N      vault size (default 20000)
+// ?view=brain   3D Brain (default: 2D)
+// ?bad-binary   the first get_graph_binary answer is unreadable
+// ?stale        the first get_graph_nodes answer is stale
+import { createRoot } from 'react-dom/client';
+import { GraphViewContainer } from '../../src/components/GraphViewContainer';
+import '../../src/index.css';
+
+const query = new URLSearchParams(location.search);
+const count = Number(query.get('nodes')) || 20_000;
+const calls: Array<{ command: string; args: any }> = [];
+const selected: string[] = [];
+let version = 5;
+let binaryRequests = 0;
+let staleLeft = query.has('stale') ? 1 : 0;
+Object.assign(window, { fixtureCalls: calls, fixtureSelected: selected });
+
+function binaryGraph(): ArrayBuffer {
+  const edges = count - 1;
+  const domains = 64;
+  const align4 = (value: number) => Math.ceil(value / 4) * 4;
+  const length = 32 + edges * 8 + count * 8 + domains * 4 + align4(edges) + align4(count);
+  const buffer = new ArrayBuffer(length);
+  const view = new DataView(buffer);
+  [...'PRG1'].forEach((char, i) => view.setUint8(i, char.charCodeAt(0)));
+  view.setUint32(4, 1, true);
+  view.setBigUint64(8, BigInt(version), true);
+  view.setUint32(16, count, true);
+  view.setUint32(20, edges, true);
+  view.setUint32(24, domains, true);
+  const source = new Uint32Array(buffer, 32, edges);
+  const target = new Uint32Array(buffer, 32 + edges * 4, edges);
+  for (let i = 0; i < edges; i += 1) {
+    source[i] = i;
+    target[i] = i + 1;
+  }
+  const degree = new Uint32Array(buffer, 32 + edges * 8, count);
+  const domain = new Uint32Array(buffer, 32 + edges * 8 + count * 4, count);
+  for (let i = 0; i < count; i += 1) {
+    degree[i] = 2;
+    domain[i] = i % domains;
+  }
+  return buffer;
+}
+
+async function invoke(command: string, args: any = {}) {
+  calls.push({ command, args });
+  switch (command) {
+    case 'get_graph_neighborhood':
+      return {
+        version,
+        totalNodes: count,
+        totalLinks: count,
+        truncated: true,
+        hiddenTopics: 14,
+        nodes: ['Alpha', 'Bravo', 'Charlie'].map((title) => ({ id: `${title}.md`, title, exists: true, linksCount: 2 })),
+        links: [{ source: 'Alpha.md', target: 'Bravo.md' }],
+      };
+    case 'get_graph_binary':
+      binaryRequests += 1;
+      return query.has('bad-binary') && binaryRequests === 1 ? new ArrayBuffer(48) : binaryGraph();
+    case 'get_graph_nodes': {
+      if (staleLeft > 0) {
+        staleLeft -= 1;
+        version += 1;
+        return { stale: true, items: [] };
+      }
+      if (args.graphVersion !== version) return { stale: true, items: [] };
+      return {
+        stale: false,
+        items: args.indices.map((index: number) => ({
+          index,
+          id: `Note ${index}.md`,
+          path: `/vault/Note ${index}.md`,
+          title: `Note ${index}`,
+          kind: 'note',
+          exists: true,
+          linksCount: 2,
+        })),
+      };
+    }
+    case 'find_graph_nodes':
+      return { stale: false, items: [] };
+    default:
+      return 0;
+  }
+}
+
+let callbackId = 0;
+Object.defineProperty(window, '__TAURI_EVENT_PLUGIN_INTERNALS__', { value: { unregisterListener: () => {} } });
+Object.defineProperty(window, '__TAURI_INTERNALS__', {
+  value: { invoke, transformCallback: () => ++callbackId, unregisterCallback: () => {} },
+});
+localStorage.clear();
+
+createRoot(document.getElementById('root')!).render(
+  <div style={{ height: '100%', display: 'flex' }}>
+    <GraphViewContainer
+      graphData={{ nodes: [], links: [] }}
+      vaultPath="/vault"
+      vaultNoteCount={count}
+      graphVersion={version}
+      activeNote={null}
+      onSelectNoteByTitle={(id) => selected.push(id)}
+      backgroundPattern="solid"
+      defaultGraphMode={query.get('view') === 'brain' ? '3d' : '2d'}
+      graph3dStyle="brain"
+      persistNodePositions={false}
+      autoRotateOnLoad={false}
+      autoRotateSpeed={0.67}
+      labelQuality="high"
+      nodeColor="#38BDF8"
+      themeStyle="industrial"
+      themeMode="dark"
+    />
+  </div>,
+);
