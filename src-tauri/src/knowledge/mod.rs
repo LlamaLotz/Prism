@@ -21,6 +21,9 @@ use std::{
 };
 use tauri::{Emitter, Manager};
 
+#[allow(unused_imports)]
+pub(crate) use schema::{start_index_maintenance, IntoAppHandle};
+
 #[derive(Default)]
 pub struct KnowledgeRuntime {
     pub active: Mutex<Option<Scope>>,
@@ -80,9 +83,17 @@ pub fn activate(app: &tauri::AppHandle, root: &Path) -> Result<Scope, String> {
     *active = Some(scope.clone());
     drop(active);
     crate::relocation::recover_pending(app, &conn, &scope)?;
+    // Bounded startup pruning for the small indexed tables; deleted blocks are
+    // pruned on the background maintenance worker so a large blocks table is
+    // never scanned while opening a vault.
+    let _ = crate::knowledge::jobs::prune_finished_jobs(&conn, &scope.vault_id, 500, 1);
+    let _ = crate::db::prune_old_events(&conn, &scope.vault_id, 500, 1);
     jobs::vault_generation_changed(&scope);
     *state.embeddings.lock().unwrap() = None;
     state.approvals.lock().unwrap().clear();
+    crate::topics::invalidate_topic_cache();
+    crate::db::start_index_maintenance(app);
+    crate::db::resume_topic_renames_best_effort(app);
     Ok(scope)
 }
 /// Re-synchronizes topic tags for existing vault notes from disk.
@@ -93,37 +104,91 @@ pub fn reconcile_tags(conn: &Connection, vault_id: &str) -> Result<usize, String
     if !table_exists(conn, "tags") || !table_exists(conn, "notes") {
         return Ok(0);
     }
-    let paths: Vec<String> = {
-        let mut stmt = conn
-            .prepare("SELECT path FROM knowledge_notes WHERE vault_id=?1 AND deleted=0 ORDER BY path")
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([vault_id], |row| row.get::<_, String>(0))
-            .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
-    };
+    const CHUNK: usize = 200;
+    let mut cursor = String::new();
     let mut synced = 0usize;
-    for chunk in paths.chunks(2_500) {
-        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-        for path in chunk {
-            let Ok(content) = std::fs::read_to_string(path) else {
-                continue;
-            };
-            let title = Path::new(path)
-                .file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string();
-            let aliases = crate::note_properties::list(&content, "aliases");
-            let _ = crate::db::upsert_note_in_tx(&tx, path, &title, path, &aliases);
-            if crate::db::sync_note_tags_in_tx(&tx, path, &content).is_ok() {
-                synced += 1;
+    loop {
+        let paths: Vec<String> = {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT path FROM knowledge_notes
+                     WHERE vault_id=?1 AND deleted=0 AND path > ?2
+                     ORDER BY path LIMIT ?3",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![vault_id, &cursor, CHUNK as i64], |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
+        };
+        if paths.is_empty() {
+            break;
+        }
+        let page_len = paths.len();
+        if let Some(last) = paths.last() {
+            cursor = last.clone();
+        }
+        // Read files outside the write transaction, one bounded chunk at a time.
+        let mut batch: Vec<(String, String)> = Vec::with_capacity(page_len);
+        for path in &paths {
+            if let Ok(content) = std::fs::read_to_string(path) {
+                batch.push((path.clone(), content));
             }
         }
-        tx.commit().map_err(|e| e.to_string())?;
+        if !batch.is_empty() {
+            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+            for (path, content) in &batch {
+                let title = Path::new(path)
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string();
+                let aliases = crate::note_properties::list(content, "aliases");
+                let _ = crate::db::upsert_note_in_tx(&tx, path, &title, path, &aliases);
+                if crate::db::sync_note_tags_in_tx(&tx, path, content).is_ok() {
+                    synced += 1;
+                }
+            }
+            tx.commit().map_err(|e| e.to_string())?;
+        }
+        if page_len < CHUNK {
+            break;
+        }
     }
-    conn.execute("DELETE FROM tags WHERE note_id NOT IN (SELECT id FROM notes)", [])
+    let root: Option<String> = conn
+        .query_row(
+            "SELECT root FROM knowledge_vaults WHERE id=?1",
+            [vault_id],
+            |r| r.get(0),
+        )
+        .optional()
         .map_err(|e| e.to_string())?;
+    if let Some(root) = root {
+        let prefix = crate::vault_tree::vault_path_prefix(&root);
+        let upper = crate::vault_tree::prefix_upper_bound(&prefix);
+        let mut batches = 0usize;
+        while batches < 1000 {
+            let removed = conn
+                .execute(
+                    "DELETE FROM tags WHERE rowid IN (
+                       SELECT rowid FROM tags
+                       WHERE note_id >= ?1 AND note_id < ?2
+                         AND note_id NOT IN (SELECT id FROM notes)
+                       LIMIT 1000
+                     )",
+                    params![&prefix, &upper],
+                )
+                .map_err(|e| e.to_string())?;
+            if removed == 0 {
+                break;
+            }
+            batches += 1;
+        }
+    }
+    crate::topics::invalidate_topic_cache();
     Ok(synced)
 }
 
@@ -201,10 +266,7 @@ pub(crate) fn table_exists(conn: &Connection, name: &str) -> bool {
 }
 
 fn note_aliases(conn: &Connection, path: &str) -> Vec<String> {
-    if !table_exists(conn, "aliases") {
-        return Vec::new();
-    }
-    let Ok(mut stmt) = conn.prepare(
+    let Ok(mut stmt) = conn.prepare_cached(
         "SELECT alias FROM aliases
          WHERE note_id=?1 AND alias IS NOT NULL AND trim(alias)!=''
          ORDER BY alias COLLATE NOCASE",
@@ -219,10 +281,7 @@ fn note_aliases(conn: &Connection, path: &str) -> Vec<String> {
 }
 
 fn note_tags(conn: &Connection, path: &str) -> Vec<String> {
-    if !table_exists(conn, "tags") {
-        return Vec::new();
-    }
-    let Ok(mut stmt) = conn.prepare(
+    let Ok(mut stmt) = conn.prepare_cached(
         "SELECT tag_name FROM tags
          WHERE note_id=?1 AND tag_name IS NOT NULL AND trim(tag_name)!=''
          ORDER BY tag_name COLLATE NOCASE",
@@ -293,7 +352,7 @@ fn write_meta_row(
 ) -> Result<(), String> {
     let anchors: Vec<String> = {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT anchor FROM knowledge_blocks
                  WHERE note_id=?1 AND deleted=0 AND anchor IS NOT NULL AND trim(anchor)!=''
                  ORDER BY ordinal",
@@ -307,34 +366,91 @@ fn write_meta_row(
     };
     let text = metadata_text(conn, path, root, &anchors);
     let previous: Option<i64> = conn
-        .query_row(
-            "SELECT fts_rowid FROM knowledge_note_meta WHERE note_id=?1",
-            [note_id],
-            |r| r.get(0),
-        )
+        .prepare_cached("SELECT fts_rowid FROM knowledge_note_meta WHERE note_id=?1")
+        .map_err(|e| e.to_string())?
+        .query_row([note_id], |r| r.get(0))
         .optional()
         .map_err(|e| e.to_string())?;
     if let Some(rowid) = previous {
-        conn.execute("DELETE FROM knowledge_fts WHERE rowid=?1", [rowid])
+        let current: Option<(String, String)> = conn
+            .prepare_cached("SELECT title,text FROM knowledge_fts WHERE rowid=?1")
+            .map_err(|e| e.to_string())?
+            .query_row([rowid], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
             .map_err(|e| e.to_string())?;
-        conn.execute(
-            "DELETE FROM knowledge_note_meta WHERE note_id=?1",
-            [note_id],
-        )
-        .map_err(|e| e.to_string())?;
+        if let Some((old_title, old_text)) = current {
+            if old_title == title && old_text == text {
+                return Ok(());
+            }
+            let updated = conn
+                .prepare_cached("UPDATE knowledge_fts SET title=?2,text=?3 WHERE rowid=?1")
+                .map_err(|e| e.to_string())?
+                .execute(params![rowid, title, text])
+                .map_err(|e| e.to_string())?;
+            if updated > 0 {
+                return Ok(());
+            }
+        }
+        conn.prepare_cached("DELETE FROM knowledge_note_meta WHERE note_id=?1")
+            .map_err(|e| e.to_string())?
+            .execute([note_id])
+            .map_err(|e| e.to_string())?;
     }
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO knowledge_fts(block_id,note_id,title,text) VALUES ('__meta__',?1,?2,?3)",
-        params![note_id, title, text],
     )
+    .map_err(|e| e.to_string())?
+    .execute(params![note_id, title, text])
     .map_err(|e| e.to_string())?;
     let rowid = conn.last_insert_rowid();
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO knowledge_note_meta(note_id,fts_rowid) VALUES (?1,?2)
          ON CONFLICT(note_id) DO UPDATE SET fts_rowid=excluded.fts_rowid",
-        params![note_id, rowid],
     )
+    .map_err(|e| e.to_string())?
+    .execute(params![note_id, rowid])
     .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Deletes every FTS row owned by `note_id` using the stored rowids instead of
+/// scanning `knowledge_fts` by the unindexed `note_id` column.
+pub(crate) fn delete_note_fts_rows(conn: &Connection, note_id: &str) -> Result<(), String> {
+    let rowids: Vec<i64> = {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT fts_rowid FROM knowledge_blocks
+                 WHERE note_id=?1 AND fts_rowid IS NOT NULL
+                 UNION ALL SELECT empty_fts_rowid FROM knowledge_notes
+                 WHERE id=?1 AND empty_fts_rowid IS NOT NULL
+                 UNION ALL SELECT fts_rowid FROM knowledge_note_meta
+                 WHERE note_id=?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([note_id], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    let mut delete = conn
+        .prepare_cached("DELETE FROM knowledge_fts WHERE rowid=?1")
+        .map_err(|e| e.to_string())?;
+    for rowid in rowids {
+        delete.execute([rowid]).map_err(|e| e.to_string())?;
+    }
+    conn.prepare_cached("UPDATE knowledge_blocks SET fts_rowid=NULL WHERE note_id=?1")
+        .map_err(|e| e.to_string())?
+        .execute([note_id])
+        .map_err(|e| e.to_string())?;
+    conn.prepare_cached("UPDATE knowledge_notes SET empty_fts_rowid=NULL WHERE id=?1")
+        .map_err(|e| e.to_string())?
+        .execute([note_id])
+        .map_err(|e| e.to_string())?;
+    conn.prepare_cached("DELETE FROM knowledge_note_meta WHERE note_id=?1")
+        .map_err(|e| e.to_string())?
+        .execute([note_id])
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -406,13 +522,7 @@ pub(super) fn backfill_meta_fts(conn: &Connection) -> Result<(), String> {
         };
         // Rebuild block rows so existing notes gain heading->body matching
         // immediately after the upgrade instead of waiting for a resave.
-        conn.execute("DELETE FROM knowledge_fts WHERE note_id=?1", [&note.id])
-            .map_err(|e| e.to_string())?;
-        conn.execute(
-            "DELETE FROM knowledge_note_meta WHERE note_id=?1",
-            [&note.id],
-        )
-        .map_err(|e| e.to_string())?;
+        delete_note_fts_rows(conn, &note.id)?;
         if blocks.is_empty() {
             conn.execute(
                 "INSERT INTO knowledge_fts(block_id,note_id,title,text) VALUES (NULL,?1,?2,'')",
@@ -513,31 +623,32 @@ pub(crate) fn sync_in_tx(
     // Every caller uses this as the SQLite identity, so normalize here as the
     // single choke point. This is what stops a save/move from inserting a
     // mixed-separator or `\\?\` row alongside the indexed path.
-    let path = crate::path_util::path_id(Path::new(path));
-    let path = path.as_str();
+    let path_owned = crate::path_util::path_id(Path::new(path));
+    let path = path_owned.as_str();
     let tx = conn;
     let digest = blocks::hash(content);
     let title = Path::new(path)
         .file_stem()
         .unwrap_or_default()
-        .to_string_lossy();
+        .to_string_lossy()
+        .to_string();
     let existing: Option<(String, String, i64, String)> = tx
-        .query_row(
-            "SELECT id,hash,deleted,title FROM knowledge_notes WHERE path=?1 AND vault_id=?2",
-            params![path, vault_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        .prepare_cached(
+            "SELECT id,hash,deleted,title FROM knowledge_notes WHERE path=?1 AND vault_id=?2 LIMIT 1",
         )
+        .map_err(|e| e.to_string())?
+        .query_row(params![path, vault_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
         .optional()
         .map_err(|e| e.to_string())?;
     if let Some((id, old, deleted, old_title)) = &existing {
-        if old == &digest && *deleted == 0 && old_title == title.as_ref() {
+        if old == &digest && *deleted == 0 && old_title == &title {
             let id = id.clone();
             let has_meta: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM knowledge_note_meta WHERE note_id=?1)",
-                    [&id],
-                    |r| r.get(0),
-                )
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM knowledge_note_meta WHERE note_id=?1)")
+                .map_err(|e| e.to_string())?
+                .query_row([&id], |r| r.get(0))
                 .unwrap_or(false);
             if !has_meta {
                 refresh_meta_fts(&tx, path)?;
@@ -547,13 +658,16 @@ pub(crate) fn sync_in_tx(
     }
     let title_changed = existing
         .as_ref()
-        .map_or(true, |e| e.3 != title.as_ref() || e.2 != 0);
+        .map_or(true, |e| e.3 != title || e.2 != 0);
     let id = match existing {
         Some((id, _, _, _)) => id,
         None => {
-            // Only infer a move when exactly one absent file has this exact content.
+            // Only infer a move when exactly one absent file has this exact
+            // content. The `(vault_id, hash)` index keeps this a seek.
             let mut stmt = tx
-                .prepare("SELECT id,path FROM knowledge_notes WHERE vault_id=?1 AND hash=?2")
+                .prepare_cached(
+                    "SELECT id,path FROM knowledge_notes WHERE vault_id=?1 AND hash=?2 LIMIT 2",
+                )
                 .map_err(|e| e.to_string())?;
             let candidates = stmt
                 .query_map(params![vault_id, digest], |r| {
@@ -562,6 +676,7 @@ pub(crate) fn sync_in_tx(
                 .map_err(|e| e.to_string())?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| e.to_string())?;
+            drop(stmt);
             if candidates.len() == 1 && !Path::new(&candidates[0].1).exists() {
                 candidates[0].0.clone()
             } else {
@@ -569,23 +684,35 @@ pub(crate) fn sync_in_tx(
             }
         }
     };
-    tx.execute("INSERT INTO knowledge_notes(id,vault_id,path,title,hash) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(id) DO UPDATE SET path=excluded.path,title=excluded.title,hash=excluded.hash,deleted=0,revision=revision+1,updated_at=unixepoch()",params![id,vault_id,path,title,digest]).map_err(|e|e.to_string())?;
-    let mut stmt=tx.prepare("SELECT id,anchor,text,kind,heading_path FROM knowledge_blocks WHERE note_id=?1 AND deleted=0 ORDER BY ordinal").map_err(|e|e.to_string())?;
-    let old = stmt
-        .query_map([&id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-            ))
-        })
+    tx.prepare_cached("INSERT INTO knowledge_notes(id,vault_id,path,title,hash) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(id) DO UPDATE SET path=excluded.path,title=excluded.title,hash=excluded.hash,deleted=0,revision=revision+1,updated_at=unixepoch()")
         .map_err(|e| e.to_string())?
-        .collect::<Result<Vec<_>, _>>()
+        .execute(params![id, vault_id, path, title, digest])
         .map_err(|e| e.to_string())?;
-    drop(stmt);
+    let old: Vec<(String, Option<String>, String, String, String)> = {
+        let mut stmt = tx
+            .prepare_cached(
+                "SELECT id,anchor,text,kind,heading_path FROM knowledge_blocks WHERE note_id=?1 AND deleted=0 ORDER BY ordinal",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([&id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
     let parsed = blocks::parse(content);
+    let heading_jsons: Vec<String> = parsed
+        .iter()
+        .map(|b| serde_json::to_string(&b.heading_path).unwrap())
+        .collect();
     let mut matched: Vec<Option<usize>> = vec![None; parsed.len()];
     let mut used = HashSet::new();
     let key = |anchor: &Option<String>, text: &str| match anchor {
@@ -620,7 +747,7 @@ pub(crate) fn sync_in_tx(
                 && !used.contains(&(left + 1))
                 && old[left + 1].1.is_none()
                 && old[left + 1].3 == parsed[i].kind
-                && old[left + 1].4 == serde_json::to_string(&parsed[i].heading_path).unwrap()
+                && old[left + 1].4 == heading_jsons[i]
             {
                 matched[i] = Some(left + 1);
                 used.insert(left + 1);
@@ -639,85 +766,177 @@ pub(crate) fn sync_in_tx(
             if title_changed
                 || old[j].2 != b.text
                 || old[j].3 != b.kind
-                || old[j].4 != serde_json::to_string(&b.heading_path).unwrap()
+                || old[j].4 != heading_jsons[i]
             {
                 changed.push(old[j].0.clone());
             }
         }
     }
-    let changed_json = serde_json::to_string(&changed).unwrap();
-    tx.execute("DELETE FROM knowledge_fts WHERE rowid IN (SELECT fts_rowid FROM knowledge_blocks WHERE note_id=?1 AND id IN (SELECT value FROM json_each(?2)))",params![id,changed_json]).map_err(|e|e.to_string())?;
-    tx.execute("DELETE FROM knowledge_fts WHERE rowid=(SELECT empty_fts_rowid FROM knowledge_notes WHERE id=?1)",[&id]).map_err(|e|e.to_string())?;
-    tx.execute(
-        "UPDATE knowledge_notes SET empty_fts_rowid=NULL WHERE id=?1",
-        [&id],
-    )
-    .map_err(|e| e.to_string())?;
-    tx.execute("UPDATE knowledge_blocks SET deleted=1,fts_rowid=NULL WHERE note_id=?1 AND id IN (SELECT value FROM json_each(?2))",params![id,serde_json::to_string(&removed).unwrap()]).map_err(|e|e.to_string())?;
-    tx.execute("DELETE FROM knowledge_edges WHERE source=?1 AND source_block IN (SELECT value FROM json_each(?2))",params![id,changed_json]).map_err(|e|e.to_string())?;
-    tx.execute("DELETE FROM knowledge_chunk_blocks WHERE note_id=?1", [&id])
+    if !changed.is_empty() {
+        let changed_json = serde_json::to_string(&changed).map_err(|e| e.to_string())?;
+        let rowids: Vec<i64> = {
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT fts_rowid FROM knowledge_blocks
+                     WHERE note_id=?1 AND fts_rowid IS NOT NULL
+                       AND id IN (SELECT value FROM json_each(?2))",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![&id, &changed_json], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
+        };
+        let mut delete_fts = tx
+            .prepare_cached("DELETE FROM knowledge_fts WHERE rowid=?1")
+            .map_err(|e| e.to_string())?;
+        for rowid in rowids {
+            delete_fts
+                .execute([rowid])
+                .map_err(|e| e.to_string())?;
+        }
+        drop(delete_fts);
+        tx.prepare_cached(
+            "DELETE FROM knowledge_edges WHERE source_block IN (SELECT value FROM json_each(?1))",
+        )
+        .map_err(|e| e.to_string())?
+        .execute(params![&changed_json])
+        .map_err(|e| e.to_string())?;
+        tx.prepare_cached(
+            "DELETE FROM knowledge_edge_targets WHERE source_block IN (SELECT value FROM json_each(?1))",
+        )
+        .map_err(|e| e.to_string())?
+        .execute(params![&changed_json])
+        .map_err(|e| e.to_string())?;
+        tx.prepare_cached(
+            "DELETE FROM block_vectors_i8 WHERE note_id=?1 AND block_id IN (SELECT value FROM json_each(?2))",
+        )
+        .map_err(|e| e.to_string())?
+        .execute(params![&id, &changed_json])
+        .map_err(|e| e.to_string())?;
+        tx.prepare_cached(
+            "DELETE FROM block_vectors_i8 WHERE note_id=?1 AND block_id IN (SELECT value FROM json_each(?2))",
+        )
+        .map_err(|e| e.to_string())?
+        .execute(params![path, &changed_json])
+        .map_err(|e| e.to_string())?;
+        if !removed.is_empty() {
+            let removed_json = serde_json::to_string(&removed).map_err(|e| e.to_string())?;
+            tx.prepare_cached(
+                "UPDATE knowledge_blocks SET deleted=1,fts_rowid=NULL
+                 WHERE note_id=?1 AND id IN (SELECT value FROM json_each(?2))",
+            )
+            .map_err(|e| e.to_string())?
+            .execute(params![&id, &removed_json])
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    let empty_rowid: Option<i64> = tx
+        .prepare_cached("SELECT empty_fts_rowid FROM knowledge_notes WHERE id=?1")
+        .map_err(|e| e.to_string())?
+        .query_row([&id], |r| r.get(0))
+        .optional()
+        .map_err(|e| e.to_string())?
+        .flatten();
+    if let Some(rowid) = empty_rowid {
+        tx.prepare_cached("DELETE FROM knowledge_fts WHERE rowid=?1")
+            .map_err(|e| e.to_string())?
+            .execute([rowid])
+            .map_err(|e| e.to_string())?;
+    }
+    tx.prepare_cached("UPDATE knowledge_notes SET empty_fts_rowid=NULL WHERE id=?1")
+        .map_err(|e| e.to_string())?
+        .execute([&id])
+        .map_err(|e| e.to_string())?;
+    tx.prepare_cached("DELETE FROM knowledge_chunk_blocks WHERE note_id=?1")
+        .map_err(|e| e.to_string())?
+        .execute([&id])
         .map_err(|e| e.to_string())?;
     for (i, b) in parsed.iter().enumerate() {
-        let bid = matched[i]
-            .map(|j| old[j].0.clone())
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         if matched[i].is_some_and(|j| {
             !title_changed
                 && old[j].2 == b.text
                 && old[j].3 == b.kind
-                && old[j].4 == serde_json::to_string(&b.heading_path).unwrap()
+                && old[j].4 == heading_jsons[i]
         }) {
-            tx.execute("UPDATE knowledge_blocks SET ordinal=?2,start_line=?3,end_line=?4 WHERE id=?1 AND (ordinal!=?2 OR start_line!=?3 OR end_line!=?4)",params![bid,i as i64,b.start_line as i64,b.end_line as i64]).map_err(|e|e.to_string())?;
-            tx.execute(
+            let bid = old[matched[i].unwrap()].0.clone();
+            tx.prepare_cached("UPDATE knowledge_blocks SET ordinal=?2,start_line=?3,end_line=?4 WHERE id=?1 AND (ordinal!=?2 OR start_line!=?3 OR end_line!=?4)")
+                .map_err(|e| e.to_string())?
+                .execute(params![&bid, i as i64, b.start_line as i64, b.end_line as i64])
+                .map_err(|e| e.to_string())?;
+            tx.prepare_cached(
                 "UPDATE knowledge_edges SET start_line=?2 WHERE source_block=?1 AND start_line!=?2",
-                params![bid, b.start_line as i64],
             )
+            .map_err(|e| e.to_string())?
+            .execute(params![&bid, b.start_line as i64])
             .map_err(|e| e.to_string())?;
             continue;
         }
+        let bid = matched[i]
+            .map(|j| old[j].0.clone())
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let bh = blocks::hash(&b.text);
-        let heading = serde_json::to_string(&b.heading_path).unwrap();
-        tx.execute("INSERT INTO knowledge_blocks(id,note_id,anchor,text,kind,heading_path,hash,ordinal,start_line,end_line) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(id) DO UPDATE SET text=excluded.text,kind=excluded.kind,heading_path=excluded.heading_path,hash=excluded.hash,ordinal=excluded.ordinal,start_line=excluded.start_line,end_line=excluded.end_line,deleted=0,updated_at=unixepoch()",params![bid,id,b.anchor,b.text,b.kind,heading,bh,i as i64,b.start_line as i64,b.end_line as i64]).map_err(|e|e.to_string())?;
+        let heading = &heading_jsons[i];
+        tx.prepare_cached("INSERT INTO knowledge_blocks(id,note_id,anchor,text,kind,heading_path,hash,ordinal,start_line,end_line) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(id) DO UPDATE SET text=excluded.text,kind=excluded.kind,heading_path=excluded.heading_path,hash=excluded.hash,ordinal=excluded.ordinal,start_line=excluded.start_line,end_line=excluded.end_line,deleted=0,updated_at=unixepoch()")
+            .map_err(|e| e.to_string())?
+            .execute(params![&bid, &id, &b.anchor, &b.text, &b.kind, heading, bh, i as i64, b.start_line as i64, b.end_line as i64])
+            .map_err(|e| e.to_string())?;
         if b.kind != "code" {
             for link in blocks::wiki_links(&b.text) {
                 let target = if link.target.is_empty() {
-                    title.as_ref()
+                    title.as_str()
                 } else {
                     link.target.as_str()
                 };
-                tx.execute("INSERT OR IGNORE INTO knowledge_edges(source,source_block,target_ref,target_anchor,start_line) VALUES (?1,?2,?3,?4,?5)",params![id,bid,target,link.anchor,b.start_line as i64]).map_err(|e|e.to_string())?;
+                tx.prepare_cached("INSERT OR IGNORE INTO knowledge_edges(source,source_block,target_ref,target_anchor,start_line) VALUES (?1,?2,?3,?4,?5)")
+                    .map_err(|e| e.to_string())?
+                    .execute(params![&id, &bid, target, &link.anchor, b.start_line as i64])
+                    .map_err(|e| e.to_string())?;
+                let target_key = target.trim().to_lowercase();
+                tx.prepare_cached("INSERT OR IGNORE INTO knowledge_edge_targets(source_block,target_ref,source,target_key) VALUES (?1,?2,?3,?4)")
+                    .map_err(|e| e.to_string())?
+                    .execute(params![&bid, target, &id, target_key])
+                    .map_err(|e| e.to_string())?;
             }
         }
-        tx.execute(
+        tx.prepare_cached(
             "INSERT INTO knowledge_fts(block_id,note_id,title,text) VALUES (?1,?2,?3,?4)",
-            params![bid, id, title, indexed_block_text(&heading, &b.text)],
         )
+        .map_err(|e| e.to_string())?
+        .execute(params![
+            &bid,
+            &id,
+            &title,
+            indexed_block_text(heading, &b.text)
+        ])
         .map_err(|e| e.to_string())?;
-        tx.execute(
-            "UPDATE knowledge_blocks SET fts_rowid=?2 WHERE id=?1",
-            params![bid, tx.last_insert_rowid()],
-        )
-        .map_err(|e| e.to_string())?;
+        tx.prepare_cached("UPDATE knowledge_blocks SET fts_rowid=?2 WHERE id=?1")
+            .map_err(|e| e.to_string())?
+            .execute(params![&bid, tx.last_insert_rowid()])
+            .map_err(|e| e.to_string())?;
     }
-    tx.execute("UPDATE knowledge_blocks SET source_id=NULL,source_page=NULL,source_bbox=NULL WHERE note_id=?1 AND id IN (SELECT p.block_id FROM document_block_sources p WHERE p.content_hash!=knowledge_blocks.hash)",[&id]).map_err(|e|e.to_string())?;
+    tx.prepare_cached("UPDATE knowledge_blocks SET source_id=NULL,source_page=NULL,source_bbox=NULL WHERE note_id=?1 AND id IN (SELECT p.block_id FROM document_block_sources p WHERE p.content_hash!=knowledge_blocks.hash)")
+        .map_err(|e| e.to_string())?
+        .execute([&id])
+        .map_err(|e| e.to_string())?;
     if parsed.is_empty() {
-        tx.execute(
+        tx.prepare_cached(
             "INSERT INTO knowledge_fts(block_id,note_id,title,text) VALUES (NULL,?1,?2,'')",
-            params![id, title],
         )
+        .map_err(|e| e.to_string())?
+        .execute(params![&id, &title])
         .map_err(|e| e.to_string())?;
-        tx.execute(
-            "UPDATE knowledge_notes SET empty_fts_rowid=?2 WHERE id=?1",
-            params![id, tx.last_insert_rowid()],
-        )
-        .map_err(|e| e.to_string())?;
+        tx.prepare_cached("UPDATE knowledge_notes SET empty_fts_rowid=?2 WHERE id=?1")
+            .map_err(|e| e.to_string())?
+            .execute(params![&id, tx.last_insert_rowid()])
+            .map_err(|e| e.to_string())?;
     }
     refresh_meta_fts(&tx, path)?;
-    tx.execute(
-        "UPDATE knowledge_vaults SET revision=revision+1 WHERE id=?1",
-        [vault_id],
-    )
-    .map_err(|e| e.to_string())?;
+    tx.prepare_cached("UPDATE knowledge_vaults SET revision=revision+1 WHERE id=?1")
+        .map_err(|e| e.to_string())?
+        .execute([vault_id])
+        .map_err(|e| e.to_string())?;
     crate::db::note_graph_changed();
     Ok((id, true))
 }
@@ -786,23 +1005,47 @@ pub fn remove(conn: &Connection, path: &str) -> Result<(), String> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
     record_path_change(&tx, path, "note_deleted")?;
-    tx.execute(
-        "DELETE FROM knowledge_fts WHERE note_id IN (SELECT id FROM knowledge_notes WHERE path=?1)",
-        [path],
-    )
-    .map_err(|e| e.to_string())?;
-    tx.execute(
-        "DELETE FROM knowledge_note_meta WHERE note_id IN (SELECT id FROM knowledge_notes WHERE path=?1)",
-        [path],
-    )
-    .map_err(|e| e.to_string())?;
-    tx.execute("UPDATE knowledge_blocks SET fts_rowid=NULL WHERE note_id IN (SELECT id FROM knowledge_notes WHERE path=?1)",[path]).map_err(|e|e.to_string())?;
-    tx.execute(
+    let note: Option<(String, String)> = tx
+        .prepare_cached("SELECT id,vault_id FROM knowledge_notes WHERE path=?1 LIMIT 1")
+        .map_err(|e| e.to_string())?
+        .query_row([path], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if let Some((id, vault_id)) = note.as_ref() {
+        delete_note_fts_rows(&tx, id)?;
+        tx.prepare_cached(
+            "DELETE FROM knowledge_edges WHERE source=?1 OR source_block IN (SELECT id FROM knowledge_blocks WHERE note_id=?1)",
+        )
+        .map_err(|e| e.to_string())?
+        .execute([id])
+        .map_err(|e| e.to_string())?;
+        tx.prepare_cached(
+            "DELETE FROM knowledge_edge_targets WHERE source=?1 OR source_block IN (SELECT id FROM knowledge_blocks WHERE note_id=?1)",
+        )
+        .map_err(|e| e.to_string())?
+        .execute([id])
+        .map_err(|e| e.to_string())?;
+        tx.prepare_cached("DELETE FROM block_vectors_i8 WHERE note_id=?1 OR note_id=?2")
+            .map_err(|e| e.to_string())?
+            .execute(params![id, path])
+            .map_err(|e| e.to_string())?;
+        tx.prepare_cached("DELETE FROM graph_node_degree WHERE vault_id=?1 AND (note_id=?2 OR note_id=?3)")
+            .map_err(|e| e.to_string())?
+            .execute(params![vault_id, id, path])
+            .map_err(|e| e.to_string())?;
+        tx.prepare_cached("DELETE FROM knowledge_chunk_blocks WHERE note_id=?1")
+            .map_err(|e| e.to_string())?
+            .execute([id])
+            .map_err(|e| e.to_string())?;
+    }
+    tx.prepare_cached(
         "UPDATE knowledge_notes SET deleted=1,empty_fts_rowid=NULL,revision=revision+1,updated_at=unixepoch() WHERE path=?1 AND deleted=0",
-        [path],
     )
+    .map_err(|e| e.to_string())?
+    .execute([path])
     .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
+    crate::topics::invalidate_topic_cache();
     crate::db::note_graph_changed();
     Ok(())
 }
@@ -845,13 +1088,25 @@ pub fn reconcile_paths(conn: &Connection, vault_id: &str) -> Result<usize, Strin
             params![id, path],
         )
         .map_err(|e| e.to_string())?;
-        tx.execute("DELETE FROM knowledge_fts WHERE note_id=?1", params![id])
-            .map_err(|e| e.to_string())?;
-        tx.execute("DELETE FROM knowledge_note_meta WHERE note_id=?1", params![id])
-            .map_err(|e| e.to_string())?;
+        delete_note_fts_rows(&tx, id)?;
         tx.execute(
             "DELETE FROM knowledge_edges WHERE source=?1 OR target_ref=?2",
             params![id, path],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM knowledge_edge_targets WHERE source=?1 OR source_block IN (SELECT id FROM knowledge_blocks WHERE note_id=?1)",
+            params![id],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM block_vectors_i8 WHERE note_id=?1 OR note_id=?2",
+            params![id, path],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM graph_node_degree WHERE vault_id=?1 AND (note_id=?2 OR note_id=?3)",
+            params![vault_id, id, path],
         )
         .map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM knowledge_blocks WHERE note_id=?1", params![id])
@@ -1005,13 +1260,18 @@ fn merge_duplicate_note(
         .map_err(|e| e.to_string())?;
     for sql in [
         "DELETE FROM knowledge_chunk_blocks WHERE note_id=?1",
-        "DELETE FROM knowledge_fts WHERE note_id=?1",
-        "DELETE FROM knowledge_note_meta WHERE note_id=?1",
         "DELETE FROM knowledge_edges WHERE source=?1",
+        "DELETE FROM knowledge_edge_targets WHERE source=?1 OR source_block IN (SELECT id FROM knowledge_blocks WHERE note_id=?1)",
+        "DELETE FROM block_vectors_i8 WHERE note_id=?1 OR note_id=?2",
         "DELETE FROM knowledge_blocks WHERE note_id=?1",
     ] {
-        tx.execute(sql, [old_id]).map_err(|e| e.to_string())?;
+        if sql.contains("?2") {
+            tx.execute(sql, params![old_id, old]).map_err(|e| e.to_string())?;
+        } else {
+            tx.execute(sql, [old_id]).map_err(|e| e.to_string())?;
+        }
     }
+    delete_note_fts_rows(tx, old_id)?;
     tx.execute(
         "DELETE FROM knowledge_embedding_provenance WHERE path=?1",
         [old],
@@ -1099,17 +1359,19 @@ pub fn reconcile_vault_aliases(
     // vault but can no longer be resolved; drop them so they don't linger as
     // duplicate graph ghosts beside the canonical rows the reindex creates.
     for (id, path) in unresolved {
+        delete_note_fts_rows(&tx, &id)?;
         for sql in [
             "DELETE FROM knowledge_chunk_blocks WHERE note_id=?1 OR note_id=?2",
-            "DELETE FROM knowledge_fts WHERE note_id=?1",
-            "DELETE FROM knowledge_note_meta WHERE note_id=?1",
             "DELETE FROM knowledge_edges WHERE source=?1 OR target_ref=?2",
+            "DELETE FROM knowledge_edge_targets WHERE source=?1 OR source_block IN (SELECT id FROM knowledge_blocks WHERE note_id=?1)",
+            "DELETE FROM block_vectors_i8 WHERE note_id=?1 OR note_id=?2",
+            "DELETE FROM graph_node_degree WHERE vault_id=?1 AND (note_id=?2 OR note_id=?3)",
             "DELETE FROM knowledge_blocks WHERE note_id=?1",
         ] {
-            let binds: Vec<&dyn rusqlite::ToSql> = if sql.contains("?2") {
-                vec![&id, &path]
-            } else {
-                vec![&id]
+            let binds: Vec<&dyn rusqlite::ToSql> = match sql {
+                s if s.contains("?3") => vec![&vault_id, &id, &path],
+                s if s.contains("?2") => vec![&id, &path],
+                _ => vec![&id],
             };
             tx.execute(sql, binds.as_slice())
                 .map_err(|e| e.to_string())?;

@@ -417,6 +417,65 @@ pub async fn cancel_knowledge_job(app: tauri::AppHandle, id: String) -> Result<(
     .map_err(|e| e.to_string())?
 }
 
+/// Starts background deferred-index maintenance. Thin alias so callers that
+/// only depend on the jobs module can start it as well.
+pub(crate) fn start_index_maintenance<A: super::schema::IntoAppHandle>(app: A) {
+    super::schema::start_index_maintenance(app);
+}
+
+/// Prunes terminal jobs in bounded batches while keeping the newest 1000 per
+/// vault for history and every `interrupted` row needed for resume flows.
+pub(crate) fn prune_finished_jobs(
+    c: &Connection,
+    vault_id: &str,
+    batch: usize,
+    max_batches: usize,
+) -> Result<usize, String> {
+    if vault_id.is_empty() {
+        return Ok(0);
+    }
+    let batch = batch.max(1) as i64;
+    let cutoff: Option<(i64, String)> = c
+        .query_row(
+            "SELECT created_at,id FROM knowledge_jobs
+             WHERE vault_id=?1 AND state IN ('succeeded','failed','cancelled')
+             ORDER BY created_at DESC, id DESC LIMIT 1 OFFSET 999",
+            [vault_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let (cutoff_created, cutoff_id) = match &cutoff {
+        Some((created, id)) => (Some(*created), Some(id.as_str())),
+        None => (None, None),
+    };
+    let mut removed_total = 0usize;
+    for _ in 0..max_batches.max(1) {
+        let tx = c.unchecked_transaction().map_err(|e| e.to_string())?;
+        let removed = tx
+            .prepare_cached(
+                "DELETE FROM knowledge_jobs WHERE id IN (
+                   SELECT id FROM knowledge_jobs
+                   WHERE vault_id=?1
+                     AND state IN ('succeeded','failed','cancelled')
+                     AND ?3 IS NOT NULL
+                     AND (created_at < ?3 OR (created_at = ?3 AND id < ?4))
+                   ORDER BY created_at, id
+                   LIMIT ?2
+                 )",
+            )
+            .map_err(|e| e.to_string())?
+            .execute(params![vault_id, batch, cutoff_created, cutoff_id])
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        removed_total += removed;
+        if removed == 0 {
+            break;
+        }
+    }
+    Ok(removed_total)
+}
+
 fn slot_for(kind: &str, priority: i64) -> &'static str {
     if kind == "STUDY_GENERATE" {
         "study"

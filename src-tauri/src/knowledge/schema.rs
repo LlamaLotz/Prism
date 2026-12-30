@@ -1,6 +1,9 @@
 //! Additive runtime schema. Legacy tables remain readable by existing clients.
-use rusqlite::Connection;
-use std::sync::Mutex;
+use crate::scale_events::IndexMaintenanceProgress;
+use rusqlite::{params, Connection};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 static MIGRATION: Mutex<()> = Mutex::new(());
 
 pub fn migrate(conn: &Connection) -> Result<(), String> {
@@ -108,7 +111,275 @@ pub(crate) fn create_deferred_indexes_if_small(conn: &Connection) -> Result<(), 
     for (_, sql) in DEFERRED_INDEXES {
         conn.execute_batch(sql).map_err(|e| e.to_string())?;
     }
+    create_auxiliary_indexes(conn)?;
     Ok(())
+}
+
+/// Supporting indexes on legacy tables that are safe to create when the table
+/// exists (used by the small-DB fast path and by background maintenance).
+fn create_auxiliary_indexes(conn: &Connection) -> Result<(), String> {
+    let has_notes: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='notes')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if has_notes {
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_notes_path ON notes(path)")
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+const DEFERRED_INDEX_TASK: &str = "deferred_indexes";
+
+/// Disk space available for a database file and the current database size.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DiskSpace {
+    pub available: Option<u64>,
+    pub db_bytes: Option<u64>,
+}
+
+pub(crate) fn disk_space_for(db_path: &Path) -> DiskSpace {
+    let db_bytes = std::fs::metadata(db_path).ok().map(|meta| meta.len());
+    let probe = db_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(db_path);
+    let available = fs2::available_space(probe).ok();
+    DiskSpace { available, db_bytes }
+}
+
+fn existing_deferred_indexes(conn: &Connection) -> Result<HashSet<String>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT name FROM sqlite_master WHERE type='index' AND name IN (
+               'idx_knowledge_notes_vault_hash',
+               'idx_knowledge_edges_target',
+               'idx_knowledge_chunk_blocks_block',
+               'idx_links_target',
+               'idx_tags_name_nocase'
+             )",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<HashSet<_>, _>>()
+        .map_err(|e| e.to_string())
+}
+
+fn write_deferred_state(
+    conn: &Connection,
+    vault_id: &str,
+    state: &str,
+    cursor: Option<&str>,
+) -> Result<(), String> {
+    conn.prepare_cached(
+        "INSERT INTO maintenance_state(vault_id,task,state,cursor,updated_at)
+         VALUES (?1,?2,?3,?4,unixepoch())
+         ON CONFLICT(vault_id,task) DO UPDATE SET
+           state=excluded.state, cursor=excluded.cursor, updated_at=excluded.updated_at",
+    )
+    .map_err(|e| e.to_string())?
+    .execute(params![vault_id, DEFERRED_INDEX_TASK, state, cursor])
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Builds the deferred indexes one at a time, resuming from `maintenance_state`
+/// and reporting progress through `emit`. Never creates more than one index at
+/// a time so a crash leaves a clean resume point in `maintenance_state`.
+pub(crate) fn run_deferred_index_build(
+    conn: &Connection,
+    vault_id: &str,
+    disk: DiskSpace,
+    mut emit: impl FnMut(IndexMaintenanceProgress),
+) -> Result<(), String> {
+    let existing = existing_deferred_indexes(conn)?;
+    let missing: Vec<&str> = DEFERRED_INDEXES
+        .iter()
+        .map(|(name, _)| *name)
+        .filter(|name| !existing.contains(*name))
+        .collect();
+    if missing.is_empty() {
+        let _ = create_auxiliary_indexes(conn);
+        let _ = write_deferred_state(conn, vault_id, "done", None);
+        return Ok(());
+    }
+    let total = DEFERRED_INDEXES.len() as u64;
+    let mut done = existing.len() as u64;
+    if let (Some(available), Some(db_bytes)) = (disk.available, disk.db_bytes) {
+        if available < db_bytes {
+            let message = format!(
+                "Skipped deferred index build: {} bytes free is less than the database size ({} bytes).",
+                available, db_bytes
+            );
+            let _ = write_deferred_state(conn, vault_id, "skipped", missing.first().copied());
+            emit(IndexMaintenanceProgress {
+                stage: DEFERRED_INDEX_TASK.into(),
+                done,
+                total,
+                state: "failed".into(),
+                message: Some(message),
+            });
+            return Ok(());
+        }
+    }
+
+    let stored_cursor: Option<String> = conn
+        .query_row(
+            "SELECT cursor FROM maintenance_state WHERE vault_id=?1 AND task=?2",
+            params![vault_id, DEFERRED_INDEX_TASK],
+            |row| row.get(0),
+        )
+        .ok()
+        .flatten();
+    let mut todo: Vec<&str> = missing.clone();
+    if let Some(cursor) = stored_cursor.as_deref() {
+        if let Some(position) = todo.iter().position(|name| *name == cursor) {
+            let mut rotated = todo.split_off(position);
+            rotated.extend(todo);
+            todo = rotated;
+        }
+    }
+    let first = todo.first().copied();
+    write_deferred_state(conn, vault_id, "running", first)?;
+    emit(IndexMaintenanceProgress {
+        stage: DEFERRED_INDEX_TASK.into(),
+        done,
+        total,
+        state: "running".into(),
+        message: None,
+    });
+
+    for (index, name) in todo.iter().enumerate() {
+        let sql = DEFERRED_INDEXES
+            .iter()
+            .find_map(|(candidate, sql)| (*candidate == *name).then_some(*sql))
+            .ok_or_else(|| format!("Unknown deferred index {name}"))?;
+        write_deferred_state(conn, vault_id, "running", Some(name))?;
+        if let Err(error) = conn.execute_batch(sql) {
+            let message = error.to_string();
+            let _ = write_deferred_state(conn, vault_id, "failed", Some(name));
+            emit(IndexMaintenanceProgress {
+                stage: DEFERRED_INDEX_TASK.into(),
+                done,
+                total,
+                state: "failed".into(),
+                message: Some(message.clone()),
+            });
+            return Err(message);
+        }
+        done += 1;
+        if done < total {
+            let next = todo.get(index + 1).copied();
+            write_deferred_state(conn, vault_id, "running", next)?;
+            emit(IndexMaintenanceProgress {
+                stage: DEFERRED_INDEX_TASK.into(),
+                done,
+                total,
+                state: "running".into(),
+                message: None,
+            });
+        }
+    }
+    if done >= total {
+        let _ = create_auxiliary_indexes(conn);
+        write_deferred_state(conn, vault_id, "done", None)?;
+        emit(IndexMaintenanceProgress {
+            stage: DEFERRED_INDEX_TASK.into(),
+            done,
+            total,
+            state: "done".into(),
+            message: None,
+        });
+    }
+    Ok(())
+}
+
+/// Accepts either an owned `AppHandle` or a reference so background starters
+/// can be called from sync and command paths alike.
+pub(crate) trait IntoAppHandle {
+    fn into_app_handle(self) -> tauri::AppHandle;
+}
+
+impl IntoAppHandle for tauri::AppHandle {
+    fn into_app_handle(self) -> tauri::AppHandle {
+        self
+    }
+}
+
+impl IntoAppHandle for &tauri::AppHandle {
+    fn into_app_handle(self) -> tauri::AppHandle {
+        self.clone()
+    }
+}
+
+fn running_maintenance() -> &'static Mutex<HashSet<PathBuf>> {
+    static RUNNING: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    RUNNING.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Starts the background deferred-index builder and bounded maintenance pass
+/// for the active database. Returns immediately; only one worker runs per file.
+pub(crate) fn start_index_maintenance<A: IntoAppHandle>(app: A) {
+    let app = app.into_app_handle();
+    let Ok(path) = crate::db::db_path(&app) else {
+        return;
+    };
+    let key = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+    {
+        let mut running = running_maintenance()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !running.insert(key.clone()) {
+            return;
+        }
+    }
+    struct Release {
+        key: PathBuf,
+    }
+    impl Drop for Release {
+        fn drop(&mut self) {
+            if let Ok(mut running) = running_maintenance().lock() {
+                running.remove(&self.key);
+            }
+        }
+    }
+    let _ = std::thread::Builder::new()
+        .name("prism-index-maintenance".into())
+        .spawn(move || {
+            let _release = Release { key };
+            let result = (|| -> Result<(), String> {
+                let conn = crate::db::init_db(&app)?;
+                let vault_id = crate::knowledge::current(&app)
+                    .map(|scope| scope.vault_id)
+                    .unwrap_or_default();
+                let disk = if path.as_os_str().is_empty() || path == Path::new(":memory:") {
+                    DiskSpace::default()
+                } else {
+                    disk_space_for(&path)
+                };
+                let emitter = app.clone();
+                run_deferred_index_build(&conn, &vault_id, disk, |progress| {
+                    use tauri::Emitter;
+                    let _ = emitter.emit(
+                        crate::scale_events::INDEX_MAINTENANCE_PROGRESS_CHANNEL,
+                        progress,
+                    );
+                })?;
+                let _ = crate::knowledge::jobs::prune_finished_jobs(&conn, &vault_id, 500, 20);
+                let _ = crate::db::prune_old_events(&conn, &vault_id, 500, 20);
+                let _ = crate::db::prune_deleted_blocks(&conn, &vault_id, 500, 20);
+                crate::db::resume_topic_renames_best_effort(app.clone());
+                Ok(())
+            })();
+            if let Err(error) = result {
+                log::warn!("index maintenance: {error}");
+            }
+        });
 }
 
 /// Additive scale tables/columns/indexes (idempotent).
@@ -464,6 +735,114 @@ mod tests {
         let large = build(20_001);
         create_deferred_indexes_if_small(&large).unwrap();
         assert_eq!(created_count(&large), 0);
+    }
+
+    #[test]
+    fn deferred_index_builder_skips_on_low_disk_resumes_and_emits_progress() {
+        let c = Connection::open_in_memory().unwrap();
+        migrate(&c).unwrap();
+        c.execute_batch(
+            "CREATE TABLE links(source TEXT, target TEXT);
+             CREATE TABLE tags(note_id TEXT, tag_name TEXT);
+             INSERT INTO knowledge_vaults(id,root) VALUES('v','/vault');",
+        )
+        .unwrap();
+        let tx = c.unchecked_transaction().unwrap();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO knowledge_notes(id,vault_id,path,title,hash)
+                     VALUES(?1,'v',?2,?3,?4)",
+                )
+                .unwrap();
+            for index in 0..20_001 {
+                stmt.execute(params![
+                    format!("n{index}"),
+                    format!("/vault/{index}.md"),
+                    format!("T{index}"),
+                    format!("h{index}")
+                ])
+                .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+
+        let mut events: Vec<IndexMaintenanceProgress> = Vec::new();
+        run_deferred_index_build(
+            &c,
+            "v",
+            DiskSpace {
+                available: Some(100),
+                db_bytes: Some(1_000),
+            },
+            |progress| events.push(progress),
+        )
+        .unwrap();
+        assert!(existing_deferred_indexes(&c).unwrap().is_empty());
+        let state: String = c
+            .query_row(
+                "SELECT state FROM maintenance_state WHERE vault_id='v' AND task='deferred_indexes'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "skipped");
+        let skipped = events.last().unwrap();
+        assert_eq!(skipped.state, "failed");
+        assert!(skipped
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("Skipped"));
+
+        events.clear();
+        run_deferred_index_build(
+            &c,
+            "v",
+            DiskSpace {
+                available: Some(1_000_000),
+                db_bytes: Some(1_000),
+            },
+            |progress| events.push(progress),
+        )
+        .unwrap();
+        assert_eq!(existing_deferred_indexes(&c).unwrap().len(), DEFERRED_INDEXES.len());
+        assert!(events.iter().any(|event| event.state == "running"));
+        let last = events.last().unwrap();
+        assert_eq!(last.state, "done");
+        assert_eq!(last.done, DEFERRED_INDEXES.len() as u64);
+        assert_eq!(last.total, DEFERRED_INDEXES.len() as u64);
+
+        // Drop two indexes and simulate a crash mid-build with a stored cursor.
+        c.execute_batch(
+            "DROP INDEX idx_tags_name_nocase;
+             DROP INDEX idx_links_target;
+             UPDATE maintenance_state SET state='running', cursor='idx_tags_name_nocase'
+             WHERE vault_id='v' AND task='deferred_indexes';",
+        )
+        .unwrap();
+        events.clear();
+        run_deferred_index_build(
+            &c,
+            "v",
+            DiskSpace {
+                available: Some(1_000_000),
+                db_bytes: Some(1_000),
+            },
+            |progress| events.push(progress),
+        )
+        .unwrap();
+        assert_eq!(existing_deferred_indexes(&c).unwrap().len(), DEFERRED_INDEXES.len());
+        assert_eq!(events.first().unwrap().done, 3);
+        assert_eq!(events.last().unwrap().state, "done");
+        let state: String = c
+            .query_row(
+                "SELECT state FROM maintenance_state WHERE vault_id='v' AND task='deferred_indexes'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "done");
     }
 
     #[test]
