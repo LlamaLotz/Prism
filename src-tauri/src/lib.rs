@@ -1271,6 +1271,36 @@ fn select_folder() -> Option<String> {
         })
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OpenedVault {
+    vault_path: String,
+}
+
+/// Makes `vault_path` the active vault without reading its notes, so the first
+/// tree page can be served at once. `sequence` increases with every request of
+/// the app; a request that arrives late is refused with `SUPERSEDED`.
+#[tauri::command]
+async fn open_vault(
+    app_handle: tauri::AppHandle,
+    vault_path: String,
+    sequence: Option<u64>,
+) -> Result<OpenedVault, String> {
+    let ticket = app_handle
+        .state::<knowledge::KnowledgeRuntime>()
+        .request_open(sequence);
+    tauri::async_runtime::spawn_blocking(move || {
+        let scope = knowledge::activate_if(&app_handle, Path::new(&vault_path), || {
+            app_handle.state::<knowledge::KnowledgeRuntime>().latest_open() == ticket
+        })?;
+        Ok(OpenedVault {
+            vault_path: scope.root.to_string_lossy().into_owned(),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// Streams the vault through a bounded worker pool and returns lightweight
 /// note metadata (no contents) so the sidebar renders without an IPC flood.
 /// The full knowledge graph is rebuilt in SQLite as a side effect.
@@ -1283,9 +1313,12 @@ async fn index_vault(
     app_handle: tauri::AppHandle,
     vault_path: String,
 ) -> Result<engine::indexer::IndexedVault, String> {
+    let opened_at = app_handle.state::<knowledge::KnowledgeRuntime>().latest_open();
     tauri::async_runtime::spawn_blocking(move || {
         let resolved = path_util::resolve_vault_root(Path::new(&vault_path))?;
-        knowledge::activate(&app_handle, &resolved)?;
+        knowledge::activate_if(&app_handle, &resolved, || {
+            app_handle.state::<knowledge::KnowledgeRuntime>().latest_open() == opened_at
+        })?;
         let resolved_text = resolved.to_string_lossy().to_string();
         knowledge::jobs::run(
             &app_handle,
@@ -4263,6 +4296,7 @@ pub fn run() {
             resolver::find_notes_by_title,
             engine::embeddings::get_embedding_progress,
             relocation::relocate_vault_entry,
+            open_vault,
             index_vault,
             select_file,
             select_files,

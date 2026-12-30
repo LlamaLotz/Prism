@@ -114,6 +114,8 @@ export interface GetVaultTreeSnapshotRequest {
   offset?: number | null;
   limit?: number | null;
   cursor?: string | null;
+  /** The user's Refresh: rescan the files even of a very large vault. */
+  rescan?: boolean;
 }
 
 export interface VaultTreeDelta {
@@ -1095,6 +1097,14 @@ export interface IndexedVault {
   folders: string[];
   /** Canonical vault root after resolving mapped drives, symlinks and UNC paths. */
   vaultPath?: string;
+  totalNotes?: number;
+  /** Too many notes for one list: `files` and `folders` are empty. */
+  truncated?: boolean;
+}
+
+export interface OpenedVault {
+  /** Canonical vault root. */
+  vaultPath: string;
 }
 
 // One entry in a note's version timeline: the original snapshot (versionId
@@ -1231,6 +1241,11 @@ export const tauriAPI = {
   // lazily via `readFile` when opened; the Editor/App normalize `undefined`
   // to an empty string where needed. Also returns every folder under the
   // vault (incl. empty ones) so the sidebar can render the real tree.
+  // Activates the vault without reading its notes. `sequence` must increase
+  // with every call so a late request cannot replace a newer vault.
+  openVault: async (vaultPath: string, sequence: number): Promise<OpenedVault | null> => {
+    return await invoke<OpenedVault | null>('open_vault', { vaultPath, sequence });
+  },
   indexVault: async (vaultPath: string): Promise<IndexedVault> => {
     return await invoke<IndexedVault>('index_vault', { vaultPath });
   },
@@ -1254,6 +1269,7 @@ export const tauriAPI = {
       offset: request.offset ?? 0,
       limit: request.limit ?? 500,
       cursor: request.cursor ?? null,
+      rescan: request.rescan === true,
     });
   },
   // Instant virtual relocation (folder/note move or rename). Accepts the

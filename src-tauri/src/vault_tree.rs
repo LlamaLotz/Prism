@@ -1328,22 +1328,182 @@ fn lookup_scope_and_router(
     Ok((scope, router))
 }
 
-fn spawn_background_index(app: AppHandle, root: PathBuf, key: String) {
-    let router = app
-        .state::<crate::knowledge::KnowledgeRuntime>()
-        .path_router
-        .clone();
-    if !router.claim_reconcile(&key) {
-        return;
+const FIRST_INDEX_TASK: &str = "first_index";
+
+/// True while the first index of a vault has started and not completed. A vault
+/// without the row was indexed by an older build and counts as complete.
+pub(crate) fn first_index_pending(conn: &Connection, vault_id: &str) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM maintenance_state
+         WHERE vault_id=?1 AND task=?2 AND state='running')",
+        params![vault_id, FIRST_INDEX_TASK],
+        |r| r.get(0),
+    )
+    .unwrap_or(false)
+}
+
+pub(crate) fn set_first_index_state(
+    conn: &Connection,
+    vault_id: &str,
+    state: &str,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO maintenance_state(vault_id,task,state,cursor,updated_at)
+         VALUES (?1,?2,?3,NULL,unixepoch())
+         ON CONFLICT(vault_id,task) DO UPDATE SET
+           state=excluded.state, updated_at=excluded.updated_at",
+        params![vault_id, FIRST_INDEX_TASK, state],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// The last file-stat pass over a whole vault that completed.
+#[derive(Clone)]
+pub(crate) struct CompletedPass {
+    pub generation: String,
+    pub finished: std::time::SystemTime,
+    pub took: std::time::Duration,
+    pub epoch: u64,
+}
+
+/// A massive vault is rescanned again once its last pass is this old, or
+/// `RESCAN_AGE_FACTOR` times as long as that pass took.
+const RESCAN_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(600);
+const RESCAN_AGE_FACTOR: u32 = 20;
+
+/// Whether a read of the vault root must start a file-stat pass. Smaller vaults
+/// always do. Above `MASSIVE_VAULT_NOTES` a pass costs too much to repeat for
+/// nothing, so it needs a reason.
+pub(crate) fn rescan_due(
+    total_notes: usize,
+    explicit: bool,
+    watched: bool,
+    last: Option<&CompletedPass>,
+    generation: &str,
+    epoch: u64,
+    now: std::time::SystemTime,
+) -> bool {
+    if total_notes <= crate::engine::indexer::MASSIVE_VAULT_NOTES || explicit || !watched {
+        return true;
     }
-    let router_release = router.clone();
-    std::thread::spawn(move || {
-        let result = crate::engine::indexer::index_vault_incremental(&root, app.clone(), None);
-        if let Ok(outcome) = &result {
-            let conn = db::init_db(&app).ok();
-            emit_reconcile_diff(&app, conn.as_ref(), &root, &key, outcome);
+    let Some(last) = last else {
+        return true;
+    };
+    if last.generation != generation || last.epoch != epoch {
+        return true;
+    }
+    // Wall time, so time asleep counts. A clock set back counts as old.
+    now.duration_since(last.finished).map_or(true, |age| {
+        age > RESCAN_MIN_AGE.max(last.took.saturating_mul(RESCAN_AGE_FACTOR))
+    })
+}
+
+/// Per vault root, how often files may have changed without the index being
+/// told.
+static MISSED_CHANGES: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+
+fn missed_changes() -> std::sync::MutexGuard<'static, HashMap<String, u64>> {
+    MISSED_CHANGES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// The watcher of `root` lost events or stopped, or an app write did not update
+/// its tree. Passes over that vault started before this no longer count.
+pub(crate) fn note_missed_changes(root: &Path) {
+    *missed_changes().entry(vault_root_key(root)).or_default() += 1;
+}
+
+pub(crate) fn missed_changes_epoch(root: &Path) -> u64 {
+    missed_changes().get(&vault_root_key(root)).copied().unwrap_or(0)
+}
+
+/// Releases the reconcile claim on every path out of a run.
+struct ReconcileClaim<'a> {
+    router: &'a PathRouter,
+    key: &'a str,
+}
+
+impl Drop for ReconcileClaim<'_> {
+    fn drop(&mut self) {
+        self.router.release_reconcile(self.key);
+    }
+}
+
+/// Runs a claimed background index of one vault. `current` is the active scope
+/// while it still belongs to that vault. A run overtaken by a vault switch is
+/// not reported; it starts again if the same vault is active again by then
+/// (A -> B -> A), because the newer activation found the claim taken.
+fn drive_reconcile<T>(
+    router: &PathRouter,
+    key: &str,
+    current: impl Fn() -> Option<crate::knowledge::Scope>,
+    index: impl Fn() -> Result<T, String>,
+    finished: impl FnOnce(Result<T, String>),
+) {
+    loop {
+        let claim = ReconcileClaim { router, key };
+        let Some(scope) = current() else {
+            return;
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&index))
+            .unwrap_or_else(|_| Err("Indexing stopped unexpectedly".into()));
+        let superseded = current().is_none_or(|now| now.generation != scope.generation);
+        // Released before reporting, so the reads that follow start clean.
+        drop(claim);
+        if !superseded {
+            finished(result);
+            return;
         }
-        router_release.release_reconcile(&key);
+        if current().is_none() || !router.claim_reconcile(key) {
+            return;
+        }
+    }
+}
+
+/// An index whose vault folder could not be read is a failure, not an empty
+/// vault.
+fn index_active_vault(
+    app: &AppHandle,
+    root: &Path,
+) -> Result<crate::engine::indexer::IndexOutcome, String> {
+    let outcome = crate::engine::indexer::index_vault_incremental(root, app.clone(), None)?;
+    if outcome.root_failed {
+        return Err("The vault folder could not be read".into());
+    }
+    Ok(outcome)
+}
+
+/// Starts the background index for a claim the caller holds.
+fn spawn_claimed_index(app: AppHandle, root: PathBuf, key: String) {
+    std::thread::spawn(move || {
+        let runtime = app.state::<crate::knowledge::KnowledgeRuntime>();
+        let router = runtime.path_router.clone();
+        drive_reconcile(
+            &router,
+            &key,
+            || runtime.scope_for(&root).ok(),
+            || index_active_vault(&app, &root),
+            |result| {
+                let conn = db::init_db(&app).ok();
+                match result {
+                    Ok(outcome) => {
+                        emit_reconcile_diff(&app, conn.as_ref(), &root, &key, &outcome);
+                        crate::knowledge::jobs::resume_embeddings(app.clone());
+                    }
+                    Err(error) => {
+                        log::error!("Vault index failed: {error}");
+                        crate::engine::indexer::emit_index_failure(
+                            &app,
+                            &root.to_string_lossy(),
+                            &error,
+                        );
+                    }
+                }
+            },
+        );
     });
 }
 
@@ -1365,6 +1525,11 @@ pub(crate) fn emit_reconcile_diff_reason(
     outcome: &crate::engine::indexer::IndexOutcome,
     reason: &str,
 ) {
+    // The app learns the final size of a first index from this re-read.
+    if outcome.first_index {
+        emit_tree_resync(app, conn, root, key, reason);
+        return;
+    }
     if outcome.added_or_changed.is_empty()
         && outcome.removed_paths.is_empty()
         && outcome.added_folders.is_empty()
@@ -1436,13 +1601,45 @@ pub(crate) fn emit_reconcile_diff_reason(
 }
 
 #[tauri::command]
-pub fn get_vault_tree_snapshot(
+pub async fn get_vault_tree_snapshot(
     app: AppHandle,
     vault_path: String,
     parent_relative_path: Option<String>,
     offset: Option<usize>,
     limit: Option<usize>,
     cursor: Option<String>,
+    rescan: Option<bool>,
+) -> Result<VaultTreeSnapshot, String> {
+    // Off the main thread: counting a large vault or indexing a small one for
+    // the first time must not freeze the window.
+    tauri::async_runtime::spawn_blocking(move || {
+        let rescan = rescan.unwrap_or(false);
+        read_tree_snapshot(app, vault_path, parent_relative_path, offset, limit, cursor, rescan)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Whether the watcher is running on `root`.
+fn is_watched(app: &AppHandle, root: &Path) -> bool {
+    app.try_state::<crate::AppState>().is_some_and(|state| {
+        state
+            .watcher_path
+            .lock()
+            .ok()
+            .and_then(|path| path.clone())
+            .is_some_and(|path| crate::path_util::same_root(Path::new(&path), root))
+    })
+}
+
+fn read_tree_snapshot(
+    app: AppHandle,
+    vault_path: String,
+    parent_relative_path: Option<String>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    cursor: Option<String>,
+    rescan: bool,
 ) -> Result<VaultTreeSnapshot, String> {
     let vault_path = vault_path.trim().to_string();
     if vault_path.is_empty() {
@@ -1475,7 +1672,8 @@ pub fn get_vault_tree_snapshot(
         let root = scope.root.clone();
         let small = crate::engine::indexer::count_markdown_capped(&root, 501) <= 500;
         if small {
-            let _ = crate::engine::indexer::index_vault_incremental(&root, app.clone(), None);
+            index_active_vault(&app, &root)?;
+            crate::knowledge::jobs::resume_embeddings(app.clone());
             let folder_fallback = db::init_db(&app)
                 .ok()
                 .and_then(|c| snapshot_from_db(&c, &root, &root_key, &router, &parent, offset, limit).ok())
@@ -1494,7 +1692,12 @@ pub fn get_vault_tree_snapshot(
             snapshot.indexed_from_cache = true;
             return Ok(snapshot);
         }
-        spawn_background_index(app.clone(), root, root_key.clone());
+        if router.claim_reconcile(&root_key) {
+            // Before the thread starts, so no read can see rows without it.
+            set_first_index_state(&conn, &scope.vault_id, "running")
+                .map_err(|e| format!("STORAGE_ERROR: {e}"))?;
+            spawn_claimed_index(app.clone(), root, root_key.clone());
+        }
         return Ok(VaultTreeSnapshot {
             total_notes: 0,
             total_folders: 0,
@@ -1525,23 +1728,23 @@ pub fn get_vault_tree_snapshot(
             format!("STORAGE_ERROR: {e}")
         }
     })?;
-    snapshot.indexed_from_cache = true;
+    // Rows of an unfinished first index are only part of the vault.
+    let pending = first_index_pending(&conn, &scope.vault_id);
+    snapshot.indexed_from_cache = !pending;
     if parent.is_empty() && offset == 0 && cursor.is_none() {
-        let claimed = router.claim_reconcile(&root_key);
+        let due = pending
+            || rescan_due(
+                snapshot.total_notes,
+                rescan,
+                is_watched(&app, &scope.root),
+                router.completed_pass(&root_key).as_ref(),
+                &scope.generation,
+                missed_changes_epoch(&scope.root),
+                std::time::SystemTime::now(),
+            );
+        let claimed = due && router.claim_reconcile(&root_key);
         if claimed {
-            let app_clone = app.clone();
-            let root = scope.root.clone();
-            let key = root_key.clone();
-            let router_clone = router.clone();
-            std::thread::spawn(move || {
-                let result =
-                    crate::engine::indexer::index_vault_incremental(&root, app_clone.clone(), None);
-                if let Ok(outcome) = &result {
-                    let conn = db::init_db(&app_clone).ok();
-                    emit_reconcile_diff(&app_clone, conn.as_ref(), &root, &key, outcome);
-                }
-                router_clone.release_reconcile(&key);
-            });
+            spawn_claimed_index(app.clone(), scope.root.clone(), root_key.clone());
         }
         snapshot.reconciling = claimed || router.is_reconciling(&root_key);
     }
@@ -1551,6 +1754,162 @@ pub fn get_vault_tree_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_scope(generation: u32) -> crate::knowledge::Scope {
+        crate::knowledge::Scope {
+            vault_id: "v".into(),
+            root: PathBuf::from("/a"),
+            generation: generation.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_massive_vault_is_only_rescanned_when_something_calls_for_it() {
+        use std::time::{Duration, SystemTime};
+        const BIG: usize = crate::engine::indexer::MASSIVE_VAULT_NOTES + 1;
+        let now = SystemTime::now();
+        let pass = |age: u64, took: u64| CompletedPass {
+            generation: "g".into(),
+            finished: now - Duration::from_secs(age),
+            took: Duration::from_secs(took),
+            epoch: 7,
+        };
+        let due = |total, explicit, watched, last: Option<&CompletedPass>, generation: &str, epoch| {
+            rescan_due(total, explicit, watched, last, generation, epoch, now)
+        };
+        let recent = pass(30, 5);
+        assert!(!due(BIG, false, true, Some(&recent), "g", 7));
+        // Smaller vaults rescan on every root read, as before.
+        assert!(due(BIG - 1, false, true, Some(&recent), "g", 7));
+        assert!(due(BIG, false, true, None, "g", 7), "no pass yet");
+        assert!(due(BIG, false, true, Some(&recent), "newer", 7), "new activation");
+        assert!(due(BIG, true, true, Some(&recent), "g", 7), "refresh");
+        assert!(due(BIG, false, false, Some(&recent), "g", 7), "watcher off");
+        assert!(due(BIG, false, true, Some(&recent), "g", 8), "missed events");
+        // Older than max(10 minutes, 20 x its duration).
+        assert!(!due(BIG, false, true, Some(&pass(599, 5)), "g", 7));
+        assert!(due(BIG, false, true, Some(&pass(601, 5)), "g", 7));
+        assert!(!due(BIG, false, true, Some(&pass(1999, 100)), "g", 7));
+        assert!(due(BIG, false, true, Some(&pass(2001, 100)), "g", 7));
+    }
+
+    #[test]
+    fn missed_changes_of_one_vault_do_not_mark_another() {
+        let (a, b) = (Path::new("/missed/a"), Path::new("/missed/b"));
+        note_missed_changes(a);
+        assert_eq!((missed_changes_epoch(a), missed_changes_epoch(b)), (1, 0));
+    }
+
+    #[test]
+    fn a_failed_or_panicking_background_index_releases_the_claim_and_reports() {
+        let router = PathRouter::default();
+        for panics in [false, true] {
+            assert!(router.claim_reconcile("a"));
+            let mut reported = None;
+            drive_reconcile::<()>(
+                &router,
+                "a",
+                || Some(test_scope(1)),
+                || {
+                    assert!(!panics, "boom");
+                    Err("disk gone".into())
+                },
+                |result| reported = Some(result),
+            );
+            assert!(reported.unwrap().is_err());
+            assert!(!router.is_reconciling("a"));
+        }
+    }
+
+    #[test]
+    fn an_index_overtaken_by_a_switch_is_silent_and_reruns_when_the_vault_is_back() {
+        use std::cell::Cell;
+        let router = PathRouter::default();
+        // Left for another vault: stop, report nothing.
+        let active = Cell::new(Some(1));
+        assert!(router.claim_reconcile("a"));
+        drive_reconcile(
+            &router,
+            "a",
+            || active.get().map(test_scope),
+            || {
+                active.set(None);
+                Err::<(), String>("VAULT_CHANGED".into())
+            },
+            |_| panic!("a superseded run must not report"),
+        );
+        assert!(!router.is_reconciling("a"));
+        // A -> B -> A during the run: one more run, then one report.
+        let active = Cell::new(Some(1));
+        let runs = Cell::new(0);
+        let mut reports = 0;
+        assert!(router.claim_reconcile("a"));
+        drive_reconcile(
+            &router,
+            "a",
+            || active.get().map(test_scope),
+            || {
+                runs.set(runs.get() + 1);
+                active.set(Some(3));
+                Ok(())
+            },
+            |_| reports += 1,
+        );
+        assert_eq!((runs.get(), reports), (2, 1));
+        assert!(!router.is_reconciling("a"));
+    }
+
+    /// `cargo test --release open_and_first_page_scale -- --ignored --nocapture`
+    #[test]
+    #[ignore = "builds a 100,000 note database"]
+    fn open_and_first_page_scale() {
+        const NOTES: usize = 100_000;
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::path_util::resolve_vault_root(dir.path()).unwrap();
+        let db_path = root.join("scale.db");
+        let root_key = vault_root_key(&root);
+        let prefix = vault_path_prefix(&root_key);
+        {
+            let database = db::Database::open(&db_path).unwrap();
+            let c = &database.conn;
+            let id = crate::knowledge::vault(c, &root).unwrap();
+            c.execute_batch("BEGIN").unwrap();
+            let series = "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i+1 < ?1)";
+            // 2,000 notes in the root, the rest in 1,000 folders.
+            c.execute(
+                &format!("{series} INSERT INTO notes(id,title,path,updated_at,mtime_ns,size_bytes,parent_rel)
+                    SELECT ?2 || printf('n%07d.md', i), printf('Note %07d', i), ?2 || printf('n%07d.md', i), 0, 1, 1,
+                           CASE WHEN i < 2000 THEN '' ELSE printf('F%04d', i % 1000) END FROM n"),
+                params![NOTES as i64, prefix],
+            )
+            .unwrap();
+            c.execute(
+                &format!("{series} INSERT INTO knowledge_notes(id,vault_id,path,title,hash,revision)
+                    SELECT printf('k%07d', i), ?2, ?3 || printf('n%07d.md', i), printf('Note %07d', i), 'h', 1 FROM n"),
+                params![NOTES as i64, id, prefix],
+            )
+            .unwrap();
+            c.execute(
+                &format!("{series} INSERT INTO vault_folders(vault_root,rel_path,parent_rel,name,direct_folder_count,direct_note_count)
+                    SELECT ?2, printf('F%04d', i), '', printf('F%04d', i), 0, 98 FROM n"),
+                params![1000, root_key],
+            )
+            .unwrap();
+            c.execute_batch("COMMIT").unwrap();
+        }
+        let router = PathRouter::default();
+        for run in ["first", "warm"] {
+            let started = std::time::Instant::now();
+            let database = db::Database::open(&db_path).unwrap();
+            let (_, legacy) = crate::knowledge::prepare_activation(&database.conn, root.clone(), None).unwrap();
+            let opened = started.elapsed();
+            assert!(has_cached_rows(&database.conn, &root_key).unwrap());
+            let page = snapshot_from_db(&database.conn, &root, &root_key, &router, "", 0, 500).unwrap();
+            assert_eq!((page.total_notes, page.notes.len()), (NOTES, 500));
+            println!("{run}: open {opened:?}, open + first page {:?} (legacy tag pass pending: {legacy})", started.elapsed());
+            assert!(started.elapsed().as_secs_f64() < if cfg!(debug_assertions) { 15.0 } else { 1.5 });
+        }
+    }
 
     #[test]
     fn snapshot_serves_folders_counts_and_paged_notes_from_cache() {
