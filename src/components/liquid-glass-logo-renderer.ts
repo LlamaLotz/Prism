@@ -1,8 +1,118 @@
 import {
   liquidGlassLogoComposite,
   liquidGlassLogoRender,
+  liquidGlassLogoRenderLogo,
   liquidGlassLogoVertex,
 } from './liquid-glass-logo-shaders';
+
+const liquidGlassSpectralBands = 32;
+
+/** Smooth overlapping spectral sensitivities for one wavelength band. */
+function liquidGlassSpectralWeight(s: number): [number, number, number] {
+  const ease = (a: number, b: number, x: number) => {
+    const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
+    return t * t * (3 - 2 * t);
+  };
+  const mix = (a: number, b: number, t: number) => a + (b - a) * t;
+  const wavelength = 400 + 300 * s;
+  let r = 0;
+  let g = 0;
+  let b = 0;
+  if (wavelength < 440) {
+    r = (440 - wavelength) / 120;
+    b = 1;
+  } else if (wavelength < 490) {
+    g = (wavelength - 440) / 50;
+    b = 1;
+  } else if (wavelength < 510) {
+    g = 1;
+    b = (510 - wavelength) / 20;
+  } else if (wavelength < 580) {
+    r = (wavelength - 510) / 70;
+    g = 1;
+  } else if (wavelength < 645) {
+    r = 1;
+    g = (645 - wavelength) / 65;
+  } else {
+    r = 1;
+  }
+  const gain =
+    mix(0.2, 1, ease(400, 430, wavelength)) * mix(1, 0.65, ease(650, 700, wavelength));
+  return [r * gain, g * gain, b * gain];
+}
+
+/** The shader's 32 spectral sensitivities, uploaded as a uniform array. */
+const liquidGlassSpectrum = (() => {
+  const data = new Float32Array(liquidGlassSpectralBands * 3);
+  for (let i = 0; i < liquidGlassSpectralBands; i++) {
+    const [r, g, b] = liquidGlassSpectralWeight(i / (liquidGlassSpectralBands - 1));
+    data[i * 3] = r;
+    data[i * 3 + 1] = g;
+    data[i * 3 + 2] = b;
+  }
+  return data;
+})();
+
+const SPECTRAL_RIM_WIDTH = 256;
+const SPECTRAL_RIM_HEIGHT = 32;
+const SPECTRAL_RIM_RANGE = 0.05;
+const SPECTRAL_RIM_THICKNESS_MIN = 0.75;
+const SPECTRAL_RIM_THICKNESS_SPAN = 0.5;
+const spectralRimCache = new Map<number, Uint8Array>();
+
+/**
+ * The old shader summed 32 exp() rim bands per pixel, which made the HLSL
+ * compiler spend most of its link time on that loop. Precompute the identical
+ * sum over (rimSd / uUnit, thickness) in JS: a 256×32 RGBA texture is sampled
+ * with bilinear filtering, and the weights divide component-wise like the
+ * shader's normalized integration.
+ */
+function liquidGlassSpectralRimLut(dispersion: number): Uint8Array {
+  const cached = spectralRimCache.get(dispersion);
+  if (cached) return cached;
+  const bandsMinusOne = liquidGlassSpectralBands - 1;
+  const weights: Array<[number, number, number]> = [];
+  const weightSum = [0, 0, 0];
+  for (let i = 0; i < liquidGlassSpectralBands; i++) {
+    const w: [number, number, number] = [
+      liquidGlassSpectrum[i * 3],
+      liquidGlassSpectrum[i * 3 + 1],
+      liquidGlassSpectrum[i * 3 + 2],
+    ];
+    weights.push(w);
+    weightSum[0] += w[0];
+    weightSum[1] += w[1];
+    weightSum[2] += w[2];
+  }
+  const data = new Uint8Array(SPECTRAL_RIM_WIDTH * SPECTRAL_RIM_HEIGHT * 4);
+  for (let y = 0; y < SPECTRAL_RIM_HEIGHT; y++) {
+    const thickness =
+      SPECTRAL_RIM_THICKNESS_MIN + ((y + 0.5) / SPECTRAL_RIM_HEIGHT) * SPECTRAL_RIM_THICKNESS_SPAN;
+    const width = 0.002 * thickness;
+    for (let x = 0; x < SPECTRAL_RIM_WIDTH; x++) {
+      const rx = -SPECTRAL_RIM_RANGE + ((x + 0.5) / SPECTRAL_RIM_WIDTH) * (2 * SPECTRAL_RIM_RANGE);
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      for (let i = 0; i < liquidGlassSpectralBands; i++) {
+        const s = i / bandsMinusOne;
+        const arg = rx + (s - 0.5) * 0.011 * dispersion + 0.003;
+        const q = arg / width;
+        const bell = Math.exp(-q * q);
+        r += weights[i][0] * bell;
+        g += weights[i][1] * bell;
+        b += weights[i][2] * bell;
+      }
+      const offset = (y * SPECTRAL_RIM_WIDTH + x) * 4;
+      data[offset] = Math.max(0, Math.min(255, Math.round((r / weightSum[0]) * 255)));
+      data[offset + 1] = Math.max(0, Math.min(255, Math.round((g / weightSum[1]) * 255)));
+      data[offset + 2] = Math.max(0, Math.min(255, Math.round((b / weightSum[2]) * 255)));
+      data[offset + 3] = 255;
+    }
+  }
+  spectralRimCache.set(dispersion, data);
+  return data;
+}
 
 export type LiquidGlassLogoTuning = {
   /** Image URL (SVG, PNG, data URL…) for the logo. */
@@ -483,6 +593,8 @@ function parseColor(value: string): [number, number, number] {
   return [parts[0] / 255, parts[1] / 255, parts[2] / 255];
 }
 
+export type LiquidGlassUnavailableReason = 'no-webgl2' | 'shader-failed' | 'context-lost';
+
 export type LiquidGlassLogoRenderer = {
   update: (tuning: LiquidGlassLogoTuning) => void;
   replay: () => void;
@@ -492,76 +604,36 @@ export type LiquidGlassLogoRenderer = {
   dispose: () => void;
 };
 
+// WebGL contexts belong to their canvas. React StrictMode unmounts and remounts
+// effects synchronously on the same element, so only lose the context once no
+// newer renderer has claimed that canvas.
+const liveCanvasRenderers = new WeakMap<HTMLCanvasElement, symbol>();
+
 export function createLiquidGlassLogoRenderer(
   canvas: HTMLCanvasElement,
   initial: LiquidGlassLogoTuning,
   onReady?: () => void,
   onComplete?: () => void,
+  onUnavailable?: (reason: LiquidGlassUnavailableReason) => void,
 ): LiquidGlassLogoRenderer | null {
   const gl = canvas.getContext('webgl2', {
     premultipliedAlpha: true,
     alpha: true,
     antialias: false,
   });
-  if (!gl) return null;
-  const compile = (type: number, source: string) => {
-    const shader = gl.createShader(type)!;
-    gl.shaderSource(shader, source);
-    gl.compileShader(shader);
-    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-      const message = gl.getShaderInfoLog(shader);
-      gl.deleteShader(shader);
-      throw new Error(message ?? 'Liquid Glass Logo shader failed to compile.');
-    }
-    return shader;
+  if (!gl || gl.isContextLost()) return null;
+  const contextToken = Symbol('liquid-glass-context');
+  liveCanvasRenderers.set(canvas, contextToken);
+
+  const glShaders = new Set<WebGLShader>();
+  const glPrograms = new Set<WebGLProgram>();
+  const deleteShader = (shader: WebGLShader) => {
+    if (glShaders.delete(shader)) gl.deleteShader(shader);
   };
-  const link = (fragment: string) => {
-    const result = gl.createProgram()!;
-    const vertex = compile(gl.VERTEX_SHADER, liquidGlassLogoVertex);
-    const pixel = compile(gl.FRAGMENT_SHADER, fragment);
-    gl.attachShader(result, vertex);
-    gl.attachShader(result, pixel);
-    gl.bindAttribLocation(result, 0, 'aPosition');
-    gl.linkProgram(result);
-    gl.deleteShader(vertex);
-    gl.deleteShader(pixel);
-    if (!gl.getProgramParameter(result, gl.LINK_STATUS)) {
-      const message = gl.getProgramInfoLog(result);
-      gl.deleteProgram(result);
-      throw new Error(message ?? 'Liquid Glass Logo program failed to link.');
-    }
-    return result;
-  };
-  const program = link(liquidGlassLogoRender);
-  const composite = link(liquidGlassLogoComposite);
-  const compositeUniform = Object.fromEntries(
-    [
-      'uScene',
-      'uResolution',
-      'uDpr',
-      'uUnit',
-      'uSettle',
-      'uBloom',
-      'uTime',
-      'uFinish',
-      'uPageLight',
-    ].map((name) => [name, gl.getUniformLocation(composite, name)]),
-  );
-  const locations = new Map<string, WebGLUniformLocation | null>();
-  const uniform = (name: string) => {
-    if (!locations.has(name)) locations.set(name, gl.getUniformLocation(program, name));
-    return locations.get(name)!;
-  };
-  const quad = gl.createVertexArray();
-  gl.bindVertexArray(quad);
-  const buffer = gl.createBuffer();
-  gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
-  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
-  gl.enableVertexAttribArray(0);
-  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
 
   const texture = () => {
-    const value = gl.createTexture()!;
+    const value = gl.createTexture();
+    if (!value) throw new Error('Could not create texture');
     gl.bindTexture(gl.TEXTURE_2D, value);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
@@ -573,7 +645,47 @@ export function createLiquidGlassLogoRenderer(
   const logoTexture = texture();
   const textTexture = texture();
   const sceneTexture = texture();
-  const sceneFramebuffer = gl.createFramebuffer()!;
+  const createSpectralRimTexture = (dispersion: number) => {
+    const value = gl.createTexture();
+    if (!value) throw new Error('Could not create spectral rim texture');
+    gl.bindTexture(gl.TEXTURE_2D, value);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.RGBA,
+      SPECTRAL_RIM_WIDTH,
+      SPECTRAL_RIM_HEIGHT,
+      0,
+      gl.RGBA,
+      gl.UNSIGNED_BYTE,
+      liquidGlassSpectralRimLut(dispersion),
+    );
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    return value;
+  };
+  const spectralRimTexture = createSpectralRimTexture(initial.dispersion);
+  let lutDispersion = initial.dispersion;
+  let pendingLutData: Uint8Array | null = null;
+  const uploadSpectralRimLut = (data: Uint8Array) => {
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, spectralRimTexture);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.RGBA,
+      SPECTRAL_RIM_WIDTH,
+      SPECTRAL_RIM_HEIGHT,
+      0,
+      gl.RGBA,
+      gl.UNSIGNED_BYTE,
+      data,
+    );
+  };
+  const sceneFramebuffer = gl.createFramebuffer();
+  if (!sceneFramebuffer) throw new Error('Could not create framebuffer');
   gl.bindFramebuffer(gl.FRAMEBUFFER, sceneFramebuffer);
   gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, sceneTexture, 0);
   gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -605,6 +717,15 @@ export function createLiquidGlassLogoRenderer(
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
     gl.generateMipmap(gl.TEXTURE_2D);
   };
+  const quad = gl.createVertexArray();
+  if (!quad) throw new Error('Could not create vertex array');
+  gl.bindVertexArray(quad);
+  const buffer = gl.createBuffer();
+  if (!buffer) throw new Error('Could not create buffer');
+  gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
 
   let tuning = initial;
   let dpr = 1;
@@ -614,6 +735,7 @@ export function createLiquidGlassLogoRenderer(
   let textWidth = 0;
   let loaded = false;
   let disposed = false;
+  let failed = false;
   let rasterKey = '';
   let rasterVersion = 0;
   let logoCache: { key: string; raster: Raster } | null = null;
@@ -624,6 +746,40 @@ export function createLiquidGlassLogoRenderer(
   let frame = 0;
   const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)');
   let completed = false;
+  let program: WebGLProgram | null = null;
+  let composite: WebGLProgram | null = null;
+  let compositeUniform: Record<string, WebGLUniformLocation | null> | null = null;
+  let programsReady = false;
+  let readyNotified = false;
+  let resourcesCleaned = false;
+  let resizeObserver: ResizeObserver | null = null;
+  let visibility: IntersectionObserver | null = null;
+  // Shader work may still be running in the driver after the splash has
+  // decided to use CSS or the component has unmounted. While compilePending is
+  // true, the only WebGL calls allowed are COMPLETION_STATUS_KHR queries on
+  // the object currently being polled; every other GL call waits for it.
+  let compilePending = false;
+  let contextLost = false;
+  let pendingRelease = false;
+  let finalized = false;
+  let animationsStopped = false;
+  let canCleanupGl = true;
+  let pendingResize = false;
+  let pendingRaster = false;
+  let pendingUpload: {
+    logoCanvas: HTMLCanvasElement;
+    textCanvas: HTMLCanvasElement;
+    textBox: [number, number];
+    textWidth: number;
+  } | null = null;
+  let pendingCompiles: Array<
+    { kind: 'shader'; object: WebGLShader } | { kind: 'program'; object: WebGLProgram }
+  > = [];
+  const locations = new Map<string, WebGLUniformLocation | null>();
+  const uniform = (name: string) => {
+    if (!locations.has(name)) locations.set(name, gl.getUniformLocation(program!, name));
+    return locations.get(name) ?? null;
+  };
 
   const sequenceDuration = () =>
     tuning.ending === 'logo' ? logoFinishTime : liquidGlassLogoDuration;
@@ -641,7 +797,20 @@ export function createLiquidGlassLogoRenderer(
       height / (tuning.logoSize * 1.5),
     );
   const draw = () => {
-    if (!loaded || disposed) return;
+    if (
+      !loaded ||
+      disposed ||
+      failed ||
+      contextLost ||
+      compilePending ||
+      pendingRelease ||
+      !program ||
+      !composite ||
+      !compositeUniform
+    ) {
+      return;
+    }
+    const cu = compositeUniform;
     const scale = fit();
     resizeScene();
     gl.bindFramebuffer(gl.FRAMEBUFFER, sceneFramebuffer);
@@ -654,6 +823,9 @@ export function createLiquidGlassLogoRenderer(
     });
     gl.uniform1i(uniform('uLogo'), 0);
     gl.uniform1i(uniform('uText'), 1);
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, spectralRimTexture);
+    gl.uniform1i(uniform('uSpectralRim'), 2);
     gl.uniform2f(uniform('uResolution'), canvas.width, canvas.height);
     gl.uniform1f(uniform('uDpr'), canvas.width / width);
     gl.uniform1f(uniform('uUnit'), tuning.logoSize * scale);
@@ -667,6 +839,8 @@ export function createLiquidGlassLogoRenderer(
     const displayTime =
       tuning.ending === 'logo' ? Math.min(logoFinishTime, sequenceTime) : sequenceTime;
     gl.uniform1f(uniform('uTime'), displayTime);
+    gl.uniform1i(uniform('uBandCount'), liquidGlassSpectralBands);
+    gl.uniform3fv(uniform('uSpectrum[0]'), liquidGlassSpectrum);
     gl.uniform1f(uniform('uWordmarkEnabled'), tuning.ending === 'wordmark' ? 1 : 0);
     const settle =
       tuning.ending === 'logo' ? Math.max(0, Math.min(1, (sequenceTime - 1.16) / (1.4 - 1.16))) : 0;
@@ -730,16 +904,16 @@ export function createLiquidGlassLogoRenderer(
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, sceneTexture);
     gl.generateMipmap(gl.TEXTURE_2D);
-    gl.uniform1i(compositeUniform.uScene, 0);
-    gl.uniform2f(compositeUniform.uResolution, canvas.width, canvas.height);
-    gl.uniform1f(compositeUniform.uDpr, canvas.width / width);
-    gl.uniform1f(compositeUniform.uUnit, unitPx);
-    gl.uniform1f(compositeUniform.uSettle, settle);
-    gl.uniform1f(compositeUniform.uBloom, tuning.bloom);
-    gl.uniform1f(compositeUniform.uPageLight, pageLight);
-    gl.uniform1f(compositeUniform.uTime, displayTime);
+    gl.uniform1i(cu.uScene, 0);
+    gl.uniform2f(cu.uResolution, canvas.width, canvas.height);
+    gl.uniform1f(cu.uDpr, canvas.width / width);
+    gl.uniform1f(cu.uUnit, unitPx);
+    gl.uniform1f(cu.uSettle, settle);
+    gl.uniform1f(cu.uBloom, tuning.bloom);
+    gl.uniform1f(cu.uPageLight, pageLight);
+    gl.uniform1f(cu.uTime, displayTime);
     gl.uniform1f(
-      compositeUniform.uFinish,
+      cu.uFinish,
       tuning.ending === 'logo'
         ? Math.max(0, Math.min(1, (sequenceTime - 1.05) / (logoFinishTime - 1.05)))
         : Math.max(0, Math.min(1, (sequenceTime - 2.8) / (liquidGlassLogoDuration - 2.8))),
@@ -747,7 +921,58 @@ export function createLiquidGlassLogoRenderer(
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   };
 
+  const maybeReady = () => {
+    if (
+      readyNotified ||
+      disposed ||
+      failed ||
+      contextLost ||
+      compilePending ||
+      pendingRelease ||
+      !programsReady ||
+      !loaded
+    ) {
+      return;
+    }
+    readyNotified = true;
+    last = 0;
+    draw();
+    onReady?.();
+    // Reduced motion never advances the clock, so settle immediately.
+    if (reduced?.matches) markComplete();
+    request();
+  };
+
+  const flushPendingUpload = () => {
+    if (
+      !pendingUpload ||
+      compilePending ||
+      disposed ||
+      failed ||
+      contextLost ||
+      pendingRelease ||
+      !programsReady
+    ) {
+      return;
+    }
+    const prepared = pendingUpload;
+    pendingUpload = null;
+    upload(logoTexture, prepared.logoCanvas);
+    upload(textTexture, prepared.textCanvas);
+    textBox = prepared.textBox;
+    textWidth = prepared.textWidth;
+    if (!loaded) {
+      loaded = true;
+      last = 0;
+      maybeReady();
+      return;
+    }
+    draw();
+    request();
+  };
+
   const raster = async () => {
+    if (disposed || failed || contextLost) return;
     const key = JSON.stringify([
       tuning.logo,
       tuning.mark,
@@ -776,7 +1001,7 @@ export function createLiquidGlassLogoRenderer(
       markSource === options.logo ? null : loadImage(markSource),
       document.fonts?.load(font(options), options.text || 'x').catch(() => undefined),
     ]);
-    if (disposed || version !== rasterVersion) return;
+    if (disposed || failed || contextLost || version !== rasterVersion) return;
     const markImage = markSource === options.logo ? logo : mark;
     const logoKey = JSON.stringify([
       options.logo,
@@ -790,22 +1015,23 @@ export function createLiquidGlassLogoRenderer(
       logoCache?.key === logoKey ? logoCache.raster : rasterLogo(logo, options, dpr);
     logoCache = { key: logoKey, raster: logoRaster };
     const textRaster = rasterText(markSource ? markImage : null, options, dpr);
-    upload(logoTexture, logoRaster.canvas);
-    upload(textTexture, textRaster.canvas);
-    textBox = textRaster.box;
-    textWidth = textRaster.contentWidth;
-    if (!loaded) {
-      loaded = true;
-      last = 0;
-      onReady?.();
-    }
-    draw();
-    if (reduced?.matches) markComplete();
-    request();
+    // Only 2D canvas work happens here. Uploading to WebGL waits until the
+    // shader pipeline has finished, so nothing touches the context while the
+    // driver is still compiling.
+    pendingUpload = {
+      logoCanvas: logoRaster.canvas,
+      textCanvas: textRaster.canvas,
+      textBox: textRaster.box,
+      textWidth: textRaster.contentWidth,
+    };
+    if (!compilePending) flushPendingUpload();
   };
 
   const tick = (now: number) => {
     frame = 0;
+    if (disposed || failed || contextLost || compilePending || pendingRelease || !programsReady) {
+      return;
+    }
     // Cap the step so a stall or a restored window does not skip the whole
     // entrance. 250 ms keeps slow, software-rendered frames (about 4 fps)
     // advancing in real time instead of stretching the sequence.
@@ -826,52 +1052,384 @@ export function createLiquidGlassLogoRenderer(
     else last = 0;
   };
   function request() {
-    if (!frame && !disposed) frame = requestAnimationFrame(tick);
+    if (
+      !frame &&
+      !disposed &&
+      !failed &&
+      !contextLost &&
+      !compilePending &&
+      !pendingRelease &&
+      programsReady
+    ) {
+      frame = requestAnimationFrame(tick);
+    }
   }
 
+  const applyCanvasSize = () => {
+    if (compilePending || disposed || failed || contextLost) return;
+    const nextWidth = Math.max(1, Math.round(width * dpr));
+    const nextHeight = Math.max(1, Math.round(height * dpr));
+    if (canvas.width !== nextWidth) canvas.width = nextWidth;
+    if (canvas.height !== nextHeight) canvas.height = nextHeight;
+  };
+
   const resize = () => {
+    if (disposed || failed || contextLost) return;
     // CSS transforms can move and scale the preview without changing its layout.
     // Keep WebGL coordinates tied to that layout throughout the animation.
     const style = getComputedStyle(canvas);
     width = Math.max(1, Number.parseFloat(style.width) || canvas.clientWidth);
     height = Math.max(1, Number.parseFloat(style.height) || canvas.clientHeight);
     const nextDpr = Math.min(window.devicePixelRatio || 1, tuning.maxDpr);
-    canvas.width = Math.max(1, Math.round(width * nextDpr));
-    canvas.height = Math.max(1, Math.round(height * nextDpr));
+    if (compilePending) {
+      // Touching the canvas or GL here can make the browser wait on the
+      // in-flight shader compile. Apply the new layout once compilation ends.
+      pendingResize = true;
+      return;
+    }
     if (nextDpr !== dpr) {
       dpr = nextDpr;
       void raster();
     }
+    applyCanvasSize();
     draw();
     request();
   };
 
-  const resizeObserver = new ResizeObserver(resize);
+  const onMotion = () => {
+    last = 0;
+    request();
+  };
+
+  const cleanupObjects = () => {
+    if (resourcesCleaned) return;
+    resourcesCleaned = true;
+    // While the context is lost there is nothing to delete, and while a
+    // compile is unconfirmed (no parallel query) any GL call could stall on
+    // the driver, so leave the context alone in those cases.
+    if (!contextLost && canCleanupGl) {
+      for (const shader of [...glShaders]) gl.deleteShader(shader);
+      for (const item of [...glPrograms]) gl.deleteProgram(item);
+      gl.deleteTexture(logoTexture);
+      gl.deleteTexture(textTexture);
+      gl.deleteTexture(sceneTexture);
+      gl.deleteTexture(spectralRimTexture);
+      gl.deleteFramebuffer(sceneFramebuffer);
+      gl.deleteBuffer(buffer);
+      gl.deleteVertexArray(quad);
+    }
+    glShaders.clear();
+    glPrograms.clear();
+    program = null;
+    composite = null;
+    compositeUniform = null;
+    programsReady = false;
+    loaded = false;
+    locations.clear();
+  };
+
+  const releaseCanvasContext = () => {
+    const token = contextToken;
+    window.setTimeout(() => {
+      if (liveCanvasRenderers.get(canvas) !== token) return;
+      liveCanvasRenderers.delete(canvas);
+      gl.getExtension('WEBGL_lose_context')?.loseContext();
+    }, 0);
+  };
+
+  const stopAnimations = () => {
+    if (animationsStopped) return;
+    animationsStopped = true;
+    if (frame) {
+      cancelAnimationFrame(frame);
+      frame = 0;
+    }
+    resizeObserver?.disconnect();
+    resizeObserver = null;
+    visibility?.disconnect();
+    visibility = null;
+    reduced?.removeEventListener?.('change', onMotion);
+  };
+
+  const detachListeners = () => {
+    canvas.removeEventListener('webglcontextlost', onContextLost);
+  };
+
+  const finalizeRelease = () => {
+    if (finalized) return;
+    finalized = true;
+    pendingRelease = false;
+    pendingCompiles = [];
+    stopAnimations();
+    detachListeners();
+    if (!contextLost && canCleanupGl) {
+      cleanupObjects();
+      releaseCanvasContext();
+    } else {
+      resourcesCleaned = true;
+      glShaders.clear();
+      glPrograms.clear();
+      program = null;
+      composite = null;
+      compositeUniform = null;
+      programsReady = false;
+      loaded = false;
+      locations.clear();
+      if (liveCanvasRenderers.get(canvas) === contextToken) {
+        liveCanvasRenderers.delete(canvas);
+      }
+    }
+  };
+
+  function finishContextLostFromCompile() {
+    compilePending = false;
+    pendingCompiles = [];
+    finalizeRelease();
+  }
+
+  function finishAbandonedCompile(confirmed: boolean) {
+    compilePending = false;
+    pendingCompiles = [];
+    if (!confirmed) canCleanupGl = false;
+    if (!contextLost && (disposed || pendingRelease)) finalizeRelease();
+  }
+
+  function finishShaderFailure() {
+    compilePending = false;
+    pendingCompiles = [];
+    failed = true;
+    stopAnimations();
+    finalizeRelease();
+    if (!disposed) onUnavailable?.('shader-failed');
+  }
+
+  function onContextLost(event: Event) {
+    event.preventDefault();
+    if (contextLost) return;
+    contextLost = true;
+    failed = true;
+    stopAnimations();
+    pendingCompiles = [];
+    if (!disposed) onUnavailable?.('context-lost');
+    if (!compilePending) finalizeRelease();
+  }
+
+  // Compile and link without blocking the first paint. Poll the parallel
+  // completion queries one object at a time and never read COMPILE_STATUS /
+  // LINK_STATUS early. If the splash abandons the renderer mid-compile, this
+  // keeps polling quietly and only deletes/releases after completion.
+  const parallelExtension = gl.getExtension('KHR_parallel_shader_compile') as
+    | { COMPLETION_STATUS_KHR?: number }
+    | null;
+  const completionStatus = parallelExtension?.COMPLETION_STATUS_KHR ?? 0x91B1;
+  const COMPILE_POLL_MS = 100;
+  const wait = (ms: number) =>
+    new Promise<void>((resolve) => window.setTimeout(resolve, ms));
+  const waitForPaint = () =>
+    new Promise<void>((resolve) => {
+      if (typeof requestAnimationFrame !== 'function') {
+        window.setTimeout(resolve, 0);
+        return;
+      }
+      // Two frames: the CSS glass paints before any blocking fallback query.
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+    });
+  const pollCompletion = async (query: () => boolean, initialDelay: number) => {
+    if (!parallelExtension) {
+      // Without KHR_parallel_shader_compile the status query itself waits for
+      // the driver, so let the CSS glass paint before it can block.
+      await waitForPaint();
+      return !contextLost;
+    }
+    if (initialDelay > 0) await wait(initialDelay);
+    while (true) {
+      if (contextLost) return false;
+      if (query()) return !contextLost;
+      await wait(COMPILE_POLL_MS);
+    }
+  };
+  const drainPendingCompiles = async () => {
+    if (!parallelExtension) return !contextLost;
+    let first = true;
+    while (pendingCompiles.length > 0) {
+      if (contextLost) return false;
+      const item = pendingCompiles[0];
+      const completed = await pollCompletion(
+        () =>
+          item.kind === 'shader'
+            ? Boolean(gl.getShaderParameter(item.object, completionStatus))
+            : Boolean(gl.getProgramParameter(item.object, completionStatus)),
+        first ? COMPILE_POLL_MS : 0,
+      );
+      first = false;
+      if (!completed) return false;
+      pendingCompiles.shift();
+    }
+    return !contextLost;
+  };
+  const createShader = (type: number, source: string) => {
+    const shader = gl.createShader(type);
+    if (!shader) throw new Error('Could not create Liquid Glass Logo shader.');
+    glShaders.add(shader);
+    pendingCompiles.push({ kind: 'shader', object: shader });
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    return shader;
+  };
+
+  const runCompilePipeline = async () => {
+    compilePending = true;
+    try {
+      const vertexA = createShader(gl.VERTEX_SHADER, liquidGlassLogoVertex);
+      const pixelA = createShader(
+        gl.FRAGMENT_SHADER,
+        initial.ending === 'logo' ? liquidGlassLogoRenderLogo : liquidGlassLogoRender,
+      );
+      const vertexB = createShader(gl.VERTEX_SHADER, liquidGlassLogoVertex);
+      const pixelB = createShader(gl.FRAGMENT_SHADER, liquidGlassLogoComposite);
+      const shadersDone = await drainPendingCompiles();
+      if (!shadersDone || contextLost) {
+        finishContextLostFromCompile();
+        return;
+      }
+      if (disposed || pendingRelease) {
+        finishAbandonedCompile(Boolean(parallelExtension));
+        return;
+      }
+      if (!parallelExtension) pendingCompiles = [];
+      const created = [vertexA, pixelA, vertexB, pixelB];
+      const compileOk = created.map((shader) => Boolean(gl.getShaderParameter(shader, gl.COMPILE_STATUS)));
+      const failedShader = created.findIndex((_, index) => !compileOk[index]);
+      if (failedShader >= 0) {
+        const message = gl.getShaderInfoLog(created[failedShader]);
+        throw new Error(message ?? 'Liquid Glass Logo shader failed to compile.');
+      }
+      const linkProgram = (vertex: WebGLShader, pixel: WebGLShader) => {
+        const result = gl.createProgram();
+        if (!result) throw new Error('Could not create Liquid Glass Logo program.');
+        glPrograms.add(result);
+        pendingCompiles.push({ kind: 'program', object: result });
+        gl.attachShader(result, vertex);
+        gl.attachShader(result, pixel);
+        gl.bindAttribLocation(result, 0, 'aPosition');
+        gl.linkProgram(result);
+        return result;
+      };
+      const nextProgram = linkProgram(vertexA, pixelA);
+      const nextComposite = linkProgram(vertexB, pixelB);
+      const linksDone = await drainPendingCompiles();
+      if (!linksDone || contextLost) {
+        finishContextLostFromCompile();
+        return;
+      }
+      if (disposed || pendingRelease) {
+        finishAbandonedCompile(Boolean(parallelExtension));
+        return;
+      }
+      if (!parallelExtension) pendingCompiles = [];
+      const linked = [nextProgram, nextComposite];
+      const linkOk = linked.map((item) => Boolean(gl.getProgramParameter(item, gl.LINK_STATUS)));
+      const failedLink = linked.findIndex((_, index) => !linkOk[index]);
+      if (failedLink >= 0) {
+        const message = gl.getProgramInfoLog(linked[failedLink]);
+        throw new Error(message ?? 'Liquid Glass Logo program failed to link.');
+      }
+      for (const shader of created) deleteShader(shader);
+      program = nextProgram;
+      composite = nextComposite;
+      if (pendingLutData) {
+        uploadSpectralRimLut(pendingLutData);
+        pendingLutData = null;
+      }
+      locations.clear();
+      compositeUniform = Object.fromEntries(
+        [
+          'uScene',
+          'uResolution',
+          'uDpr',
+          'uUnit',
+          'uSettle',
+          'uBloom',
+          'uTime',
+          'uFinish',
+          'uPageLight',
+        ].map((name) => [name, gl.getUniformLocation(nextComposite, name)]),
+      );
+      programsReady = true;
+      compilePending = false;
+      if (pendingResize || pendingRaster) {
+        const needRaster = pendingRaster;
+        pendingResize = false;
+        pendingRaster = false;
+        resize();
+        if (needRaster) void raster();
+      }
+      flushPendingUpload();
+      maybeReady();
+    } catch (error) {
+      if (contextLost) {
+        finishContextLostFromCompile();
+        return;
+      }
+      if (parallelExtension && pendingCompiles.length > 0) {
+        const drained = await drainPendingCompiles();
+        if (!drained) {
+          finishContextLostFromCompile();
+          return;
+        }
+      }
+      if (disposed || pendingRelease) {
+        finishAbandonedCompile(
+          Boolean(parallelExtension) && pendingCompiles.length === 0,
+        );
+        return;
+      }
+      if (!parallelExtension && pendingCompiles.length > 0) canCleanupGl = false;
+      finishShaderFailure();
+    }
+  };
+
+  canvas.addEventListener('webglcontextlost', onContextLost, false);
+  resizeObserver = new ResizeObserver(resize);
   resizeObserver.observe(canvas);
-  const visibility = new IntersectionObserver(([entry]) => {
+  visibility = new IntersectionObserver(([entry]) => {
     visible = entry?.isIntersecting ?? true;
     last = 0;
     if (visible) request();
   });
   visibility.observe(canvas);
-  const onMotion = () => {
-    last = 0;
-    request();
-  };
   reduced?.addEventListener?.('change', onMotion);
   resize();
   void raster();
+  // Context setup, first sizing and 2D rasterization all run before shader
+  // compilation begins. From here until completion only completion queries
+  // touch the GL context.
+  void runCompilePipeline();
 
   return {
     update(next) {
+      if (disposed || failed || contextLost) return;
       const wasPlaying = playing;
+      const dispersionChanged = next.dispersion !== lutDispersion;
       tuning = next;
       playing = !next.paused;
       if (!wasPlaying && playing) last = 0;
+      if (dispersionChanged) {
+        lutDispersion = next.dispersion;
+        const data = liquidGlassSpectralRimLut(next.dispersion);
+        if (compilePending) pendingLutData = data;
+        else uploadSpectralRimLut(data);
+      }
+      if (compilePending) {
+        pendingResize = true;
+        pendingRaster = true;
+        return;
+      }
       resize();
       void raster();
     },
     replay() {
+      if (disposed || failed || contextLost) return;
       clock = 0;
       last = 0;
       completed = false;
@@ -881,6 +1439,7 @@ export function createLiquidGlassLogoRenderer(
       request();
     },
     seek(seconds) {
+      if (disposed || failed || contextLost) return;
       clock = Number.isFinite(seconds) ? Math.max(0, Math.min(3600, seconds)) : 0;
       last = 0;
       draw();
@@ -890,25 +1449,23 @@ export function createLiquidGlassLogoRenderer(
       last = 0;
     },
     play() {
+      if (disposed || failed || contextLost) return;
       playing = true;
       last = 0;
       request();
     },
     dispose() {
+      if (disposed) return;
       disposed = true;
       logoCache = null;
-      cancelAnimationFrame(frame);
-      resizeObserver.disconnect();
-      visibility.disconnect();
-      reduced?.removeEventListener?.('change', onMotion);
-      gl.deleteTexture(logoTexture);
-      gl.deleteTexture(textTexture);
-      gl.deleteTexture(sceneTexture);
-      gl.deleteFramebuffer(sceneFramebuffer);
-      gl.deleteBuffer(buffer);
-      gl.deleteVertexArray(quad);
-      gl.deleteProgram(program);
-      gl.deleteProgram(composite);
+      stopAnimations();
+      if (compilePending) {
+        // Never touch GL while the driver may still be compiling. The poll
+        // loop finishes quietly in the background, then releases everything.
+        pendingRelease = true;
+      } else {
+        finalizeRelease();
+      }
     },
   };
 }
