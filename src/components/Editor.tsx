@@ -61,6 +61,7 @@ import {
   listenVaultResync,
   findLoadedNotes,
   noteIndexKey,
+  mapMentionsThroughChanges,
 } from '../services/linkerService';
 import {
   findSemanticRelatedNotes,
@@ -1332,24 +1333,7 @@ export const Editor: React.FC<EditorProps> = ({
     if (current === snapshot) return mentions;
     const entries = docChangeLogRef.current.filter((entry) => entry.version > requestVersion);
     if (entries.length === 0) return [];
-    const mapped: LinkMention[] = [];
-    for (const mention of mentions) {
-      let start = mention.start;
-      let end = mention.end;
-      let valid = true;
-      for (const entry of entries) {
-        start = entry.changes.mapPos(start, 1);
-        end = entry.changes.mapPos(end, -1);
-        if (start < 0 || end < start) {
-          valid = false;
-          break;
-        }
-      }
-      if (!valid) continue;
-      if (current.slice(start, end) !== mention.matchedText) continue;
-      mapped.push({ ...mention, start, end });
-    }
-    return mapped;
+    return mapMentionsThroughChanges(mentions, current, entries.map((entry) => entry.changes));
   };
 
   // One mention scan request: stale replies (newer request, other note) are

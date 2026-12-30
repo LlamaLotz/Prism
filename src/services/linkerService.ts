@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import type { ChangeSet } from '@codemirror/state';
 import { listen } from '@tauri-apps/api/event';
 import { vaultPathsEqual, type NoteFile, type VaultTreeResync } from '../types';
 import type {
@@ -272,6 +273,33 @@ export function findLoadedNotes(notes: NoteFile[], query: string): NoteFile[] {
     loadedNoteIndexes.set(notes, index);
   }
   return index.get(noteIndexKey(query)) ?? [];
+}
+
+/**
+ * Moves mention offsets from a scanned snapshot to the current text. A mention
+ * whose text was edited, or that lies outside a change set (CRLF text is longer
+ * than the editor's copy), is dropped; the others survive.
+ */
+export function mapMentionsThroughChanges(
+  mentions: LinkMention[],
+  current: string,
+  changes: ChangeSet[],
+): LinkMention[] {
+  const mapped: LinkMention[] = [];
+  for (const mention of mentions) {
+    let { start, end } = mention;
+    try {
+      for (const change of changes) {
+        start = change.mapPos(start, 1);
+        end = change.mapPos(end, -1);
+      }
+    } catch {
+      continue;
+    }
+    if (start < 0 || end < start || current.slice(start, end) !== mention.matchedText) continue;
+    mapped.push({ ...mention, start, end });
+  }
+  return mapped;
 }
 
 const normalizeLinkMention = (raw: any): LinkMention => ({
