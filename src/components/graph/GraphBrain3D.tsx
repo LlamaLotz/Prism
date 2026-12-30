@@ -1219,11 +1219,11 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     // Binary graphs know only indices: fetch a node's record when it is needed,
     // one hover lookup at a time.
     let hoverLookup = false;
-    const lookupNode = async (index: number): Promise<GraphNode | undefined> => {
+    const lookupNode = async (index: number, urgent = false): Promise<GraphNode | undefined> => {
       const brain = binaryRef.current;
       if (!brain) return undefined;
       const target = nodesByIndexRef.current;
-      const node = await brain.resolveNode(index).catch(() => null);
+      const node = await brain.resolveNode(index, urgent).catch(() => null);
       if (!node || target !== nodesByIndexRef.current) return undefined;
       target[index] = node;
       return node;
@@ -1324,7 +1324,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       if (node) {
         selectPicked(node);
       } else if (index >= 0 && binaryRef.current) {
-        void lookupNode(index).then((found) => found && selectPicked(found));
+        void lookupNode(index, true).then((found) => found && selectPicked(found));
       } else {
         onClearFocusRef.current?.();
         onClearTraceRef.current?.();

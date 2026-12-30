@@ -61,3 +61,42 @@ test('a failed layout shows an error and Retry rebuilds the Brain', async ({ pag
   await expect(page.locator('[data-brain-graph]')).toHaveAttribute('data-brain-node-count', '20000', { timeout: 30000 });
   await expect(error).toHaveCount(0);
 });
+
+const bumpRepeatedly = async (page: Page, times: number) => {
+  for (let i = 0; i < times; i += 1) {
+    await page.evaluate(() => (window as any).fixtureBumpVersion());
+    await page.waitForTimeout(150);
+  }
+};
+
+test('a changing graph version does not reload the neighbourhood back to back', async ({ page }) => {
+  await page.goto(url);
+  await expect(page.locator('[data-graph-high-scale-banner]')).toBeVisible();
+  const loads = async () => (await commands(page, 'get_graph_neighborhood')).length;
+  const before = await loads();
+  await bumpRepeatedly(page, 12);
+  // About two seconds of changes with a one second minimum gap.
+  expect((await loads()) - before).toBeLessThanOrEqual(3);
+  // The newest version is still loaded in the end.
+  const total = await loads();
+  await expect.poll(loads, { timeout: 5000 }).toBeGreaterThanOrEqual(total);
+  await page.waitForTimeout(2000);
+  const last = await loads();
+  await page.waitForTimeout(1500);
+  expect(await loads()).toBe(last);
+  expect(last).toBeGreaterThan(before);
+});
+
+test('a changing graph version does not rebuild the Brain back to back', async ({ page }) => {
+  test.setTimeout(90000);
+  await page.goto(`${url}?view=brain`);
+  const brain = page.locator('[data-brain-graph]');
+  await expect(brain).toHaveAttribute('data-brain-node-count', '20000', { timeout: 30000 });
+  await bumpRepeatedly(page, 10);
+  expect((await commands(page, 'get_graph_binary')).length).toBe(1);
+  // The picture stays while the next load waits its turn.
+  await expect(brain).toHaveAttribute('data-brain-node-count', '20000');
+  await expect.poll(async () => (await commands(page, 'get_graph_binary')).length, { timeout: 60000 }).toBe(2);
+  await page.waitForTimeout(1000);
+  expect((await commands(page, 'get_graph_binary')).length).toBe(2);
+});

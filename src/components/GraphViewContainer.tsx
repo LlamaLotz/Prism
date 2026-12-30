@@ -350,7 +350,7 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
           maxNodes: MAX_INTERACTIVE_FORCE_NODES,
           includeTopics: params.includeTopics,
         });
-        if (disposed || params.vaultPath !== neighborhoodParamsRef.current.vaultPath) return;
+        if (disposed || params.vaultPath !== neighborhoodParamsRef.current.vaultPath) return false;
         // Throws on a malformed payload before it reaches a renderer.
         graphFromNeighborhood(payload);
         setNeighborhoodError(null);
@@ -360,7 +360,7 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
         console.warn('[graph] Neighbourhood load failed.', error);
         setNeighborhoodError(error instanceof Error ? error.message : String(error));
       }
-    });
+    }, { minGapMs: 1000, durationFactor: 5 });
     neighborhoodRunnerRef.current = runner;
     return () => {
       disposed = true;
@@ -371,7 +371,12 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
 
   useEffect(() => {
     neighborhoodRunnerRef.current?.schedule();
-  }, [neighborhoodActive, vaultPath, graphVersion, neighborhoodParams.activeNotePath, pinnedFocusId, showTopics]);
+  }, [neighborhoodActive, vaultPath, neighborhoodParams.activeNotePath, pinnedFocusId, showTopics]);
+
+  // Indexing moves the version continuously: those reloads are paced.
+  useEffect(() => {
+    neighborhoodRunnerRef.current?.scheduleAuto();
+  }, [graphVersion]);
 
   const backendPayload =
     neighborhoodActive && neighborhood?.vaultPath === vaultPath ? neighborhood.payload : null;

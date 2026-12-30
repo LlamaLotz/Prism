@@ -5,6 +5,7 @@
 // ?view=brain   3D Brain (default: 2D)
 // ?bad-binary   the first get_graph_binary answer is unreadable
 // ?stale        the first get_graph_nodes answer is stale
+import { useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { GraphViewContainer } from '../../src/components/GraphViewContainer';
 import '../../src/index.css';
@@ -17,6 +18,9 @@ let version = 5;
 let binaryRequests = 0;
 let staleLeft = query.has('stale') ? 1 : 0;
 Object.assign(window, { fixtureCalls: calls, fixtureSelected: selected });
+// As if indexing moved the graph on: a new backend version reaches the app.
+let showVersion = (_version: number) => {};
+Object.assign(window, { fixtureBumpVersion: () => showVersion((version += 1)) });
 
 function binaryGraph(): ArrayBuffer {
   const edges = count - 1;
@@ -96,25 +100,31 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
 });
 localStorage.clear();
 
-createRoot(document.getElementById('root')!).render(
-  <div style={{ height: '100%', display: 'flex' }}>
-    <GraphViewContainer
-      graphData={{ nodes: [], links: [] }}
-      vaultPath="/vault"
-      vaultNoteCount={count}
-      graphVersion={version}
-      activeNote={null}
-      onSelectNoteByTitle={(id) => selected.push(id)}
-      backgroundPattern="solid"
-      defaultGraphMode={query.get('view') === 'brain' ? '3d' : '2d'}
-      graph3dStyle="brain"
-      persistNodePositions={false}
-      autoRotateOnLoad={false}
-      autoRotateSpeed={0.67}
-      labelQuality="high"
-      nodeColor="#38BDF8"
-      themeStyle="industrial"
-      themeMode="dark"
-    />
-  </div>,
-);
+function Fixture() {
+  const [graphVersion, setGraphVersion] = useState(version);
+  showVersion = setGraphVersion;
+  return (
+    <div style={{ height: '100%', display: 'flex' }}>
+      <GraphViewContainer
+        graphData={{ nodes: [], links: [] }}
+        vaultPath="/vault"
+        vaultNoteCount={count}
+        graphVersion={graphVersion}
+        activeNote={null}
+        onSelectNoteByTitle={(id) => selected.push(id)}
+        backgroundPattern="solid"
+        defaultGraphMode={query.get('view') === 'brain' ? '3d' : '2d'}
+        graph3dStyle="brain"
+        persistNodePositions={false}
+        autoRotateOnLoad={false}
+        autoRotateSpeed={0.67}
+        labelQuality="high"
+        nodeColor="#38BDF8"
+        themeStyle="industrial"
+        themeMode="dark"
+      />
+    </div>
+  );
+}
+
+createRoot(document.getElementById('root')!).render(<Fixture />);

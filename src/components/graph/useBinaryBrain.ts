@@ -53,9 +53,13 @@ export interface BinaryBrain {
   activeIndex: number;
   focus: BinaryBrainFocus | null;
   trace: BinaryBrainTrace | null;
-  resolveNode: (index: number) => Promise<GraphNode | null>;
+  /** `urgent` (a click) reloads at once if the index turns out to be stale. */
+  resolveNode: (index: number, urgent?: boolean) => Promise<GraphNode | null>;
   tracts: (request: BinaryTractRequest) => Promise<BrainSynapticTracts>;
 }
+
+// While a large vault is indexed the version keeps moving: wait between rebuilds.
+const RELOAD_PACE = { minGapMs: 5000, durationFactor: 10 };
 
 const createLoader = () =>
   new BinaryBrainLoader({
@@ -85,6 +89,7 @@ export function useBinaryBrain(
   latestRef.current = { source, nodeColor, key };
   const forceRef = useRef(false);
   const staleReloadRef = useRef<number | null>(null);
+  const loadingRef = useRef(false);
   const loadCounterRef = useRef(0);
 
   // Indices of another vault or layer set number different nodes.
@@ -103,18 +108,19 @@ export function useBinaryBrain(
     loaderRef.current = loader;
     const runner = createCoalescedRunner(async () => {
       const { source: wanted, nodeColor: color, key: wantedKey } = latestRef.current;
-      if (!wanted) return;
+      if (!wanted) return false;
       const have = loadedRef.current;
       const force = forceRef.current;
       forceRef.current = false;
-      if (!force && have && have.color === color && have.layout.graphVersion === wanted.graphVersion) return;
+      if (!force && have && have.color === color && have.layout.graphVersion === wanted.graphVersion) return false;
+      loadingRef.current = true;
       try {
         const layout = await loader.load({
           includeFolders: wanted.includeFolders,
           includeTopics: wanted.includeTopics,
           nodeColor: color,
         });
-        if (!layout || latestRef.current.key !== wantedKey) return;
+        if (!layout || latestRef.current.key !== wantedKey) return false;
         const resolver = new GraphIndexResolver({
           version: layout.graphVersion,
           includeFolders: wanted.includeFolders,
@@ -124,7 +130,8 @@ export function useBinaryBrain(
           onStale: async () => {
             if (staleReloadRef.current !== layout.graphVersion) {
               staleReloadRef.current = layout.graphVersion;
-              reload();
+              forceRef.current = true;
+              runnerRef.current?.scheduleAuto();
             }
             return null;
           },
@@ -132,11 +139,13 @@ export function useBinaryBrain(
         setError(null);
         setLoaded({ id: ++loadCounterRef.current, key: wantedKey, color, layout, resolver });
       } catch (cause) {
-        if (latestRef.current.key !== wantedKey) return;
+        if (latestRef.current.key !== wantedKey) return false;
         console.warn('[brain] Binary graph layout failed.', cause);
         setError(cause instanceof Error ? cause.message : String(cause));
+      } finally {
+        loadingRef.current = false;
       }
-    });
+    }, RELOAD_PACE);
     runnerRef.current = runner;
     return () => {
       runner.dispose();
@@ -146,13 +155,19 @@ export function useBinaryBrain(
       setLoaded(null);
       setError(null);
     };
-  }, [enabled, reload]);
+  }, [enabled]);
 
   useEffect(() => {
     if (!enabled) return;
     setError(null);
     runnerRef.current?.schedule();
-  }, [enabled, key, source?.graphVersion, nodeColor]);
+  }, [enabled, key, nodeColor]);
+
+  useEffect(() => {
+    if (!enabled) return;
+    setError(null);
+    runnerRef.current?.scheduleAuto();
+  }, [enabled, source?.graphVersion]);
 
   // A vault or layer switch releases the old worker right away.
   useEffect(() => {
@@ -234,14 +249,15 @@ export function useBinaryBrain(
     };
   }, [current, trace?.active, trace?.nodes, trace?.edges, trace?.selected, trace?.queryAnchor, notes]);
 
-  const resolveNode = useCallback(async (index: number): Promise<GraphNode | null> => {
+  const resolveNode = useCallback(async (index: number, urgent = false): Promise<GraphNode | null> => {
     const load = loadedRef.current;
     if (!load) return null;
     const page = await load.resolver.getNodes([index]);
+    if (page.stale && urgent && loadedRef.current === load && !loadingRef.current) reload();
     if (page.stale || loadedRef.current !== load) return null;
     const record = page.items.find((item) => item.index === index);
     return record ? graphNodeFromRecord(record) : null;
-  }, []);
+  }, [reload]);
 
   const tracts = useCallback(
     (request: BinaryTractRequest) =>
