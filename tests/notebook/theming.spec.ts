@@ -1,4 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
+import { waitForAppRevealed } from './helpers/appRevealed';
 
 /**
  * The two appearances must be recognisably different, not just legible:
@@ -86,6 +87,7 @@ test('the retired Rounded archetype migrates to Liquid Gloss and persists', asyn
   // exercises the Rust-config migration path in App's settings load.
   await page.goto('/tests/notebook/app-harness.html?theme=glass&mode=dark&view=graph');
   await expect(page.locator('.sidebar')).toBeVisible({ timeout: 45000 });
+  await waitForAppRevealed(page);
 
   await expect.poll(() => page.evaluate(() =>
     document.documentElement.classList.contains('theme-gloss')

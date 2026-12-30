@@ -1,7 +1,9 @@
 import { test, expect, type Page } from '@playwright/test';
+import { waitForAppRevealed } from './helpers/appRevealed';
 
 const openSettingsAI = async (page: Page) => {
   await expect(page.locator('.sidebar')).toBeVisible({ timeout: 45000 });
+  await waitForAppRevealed(page);
   await page.getByRole('button', { name: 'Open Settings', exact: true }).click();
   const overlay = page.locator('.settings-page-overlay');
   await expect(overlay).toBeVisible();

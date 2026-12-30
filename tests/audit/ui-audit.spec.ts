@@ -1,4 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
+import { waitForAppRevealed } from '../notebook/helpers/appRevealed';
 
 /**
  * Visual/geometry audit harness. Screenshots land in test-results/audit and
@@ -224,6 +225,7 @@ for (const theme of THEMES) {
 async function bootApp(page: Page, theme: string, mode: AuditMode, view: string) {
   await page.goto(`/tests/notebook/app-harness.html?theme=${theme}&${modeParams(mode)}&view=${view}`);
   await expect(page.locator('.sidebar')).toBeVisible({ timeout: 45000 });
+  await waitForAppRevealed(page);
 }
 
 async function appOverflow(page: Page) {

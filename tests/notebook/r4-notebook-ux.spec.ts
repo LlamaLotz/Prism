@@ -1,5 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
 import { openConversationMenu } from './assistant-menu';
+import { waitForAppRevealed } from './helpers/appRevealed';
 
 const STUDY = '/tests/notebook/study-harness.html';
 const APP = '/tests/notebook/app-harness.html';
@@ -221,6 +222,7 @@ test.describe('Wave 2 notebook UX', () => {
     test.setTimeout(120000);
     await bootApp(page, '?view=editor&source-chooser&theme=industrial&mode=dark');
     await expect(page.locator('.sidebar')).toBeVisible();
+    await waitForAppRevealed(page);
     await page.locator('.sidebar').getByRole('button', { name: 'Research', exact: true }).click();
     await page.getByRole('menu', { name: 'Research options' }).getByRole('menuitem', { name: 'Deep Research', exact: true }).click();
     await expect(page.locator('.study-workspace')).toBeVisible({ timeout: 15000 });

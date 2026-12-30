@@ -1,4 +1,5 @@
 import { test, expect, type Locator, type Page } from '@playwright/test';
+import { waitForAppRevealed } from './helpers/appRevealed';
 
 test.setTimeout(120000);
 
@@ -87,6 +88,7 @@ async function bootEditor(page: Page, theme: string, mode: string) {
     `/tests/notebook/app-harness.html?view=editor&theme=${theme}&mode=${mode}&structure-model=ready`,
   );
   await expect(page.locator('.sidebar')).toBeVisible({ timeout: 45000 });
+  await waitForAppRevealed(page);
   await page.evaluate(() => {
     (window as any).fixtureNoteContents['/vault/Loose.md'] =
       '# Research\n\nIntro.\n\n## Alpha\n\nFirst topic paragraph with enough words.\n\n## Beta\n\nSecond topic paragraph with supporting detail.\n';

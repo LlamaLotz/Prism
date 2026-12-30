@@ -1,4 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
+import { waitForAppRevealed } from './helpers/appRevealed';
 test.setTimeout(90000);
 const boot = async (
   page: Page,
@@ -6,6 +7,7 @@ const boot = async (
 ) => {
   await page.goto("/tests/notebook/app-harness.html?view=editor&research");
   await expect(page.locator(".sidebar")).toBeVisible({ timeout: 45000 });
+  await waitForAppRevealed(page);
   await page.evaluate((text) => {
     (window as any).fixtureNoteContents["/vault/Loose.md"] = text;
   }, content);
@@ -947,6 +949,7 @@ for (const theme of ["industrial", "gloss"])
         `/tests/notebook/app-harness.html?theme=${theme}&mode=${mode}&view=editor&research`,
       );
       await expect(page.locator(".sidebar")).toBeVisible({ timeout: 45000 });
+      await waitForAppRevealed(page);
       await page.locator('[data-note-path="/vault/Loose.md"]').click();
       await page
         .getByRole("button", { name: "AI assistant", exact: true })
@@ -1331,6 +1334,7 @@ for (const theme of ['industrial', 'gloss']) {
     test(`PDF annotation colors and shapes in ${theme} ${mode}`, async ({ page }) => {
       await page.goto(`/tests/notebook/app-harness.html?theme=${theme}&mode=${mode}&view=editor&research`);
       await expect(page.locator('.sidebar')).toBeVisible({ timeout: 45000 });
+      await waitForAppRevealed(page);
       await page.evaluate((text) => {
         (window as any).fixtureNoteContents["/vault/Loose.md"] = text;
       }, "# Research\n\nA **bold** idea.\n");
