@@ -1,6 +1,7 @@
 //! Vault tree snapshot, durable folder counts, and incremental `vault-tree-delta`
 //! event helpers for large vaults.
 
+use base64::Engine as _;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -11,6 +12,10 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use crate::db;
 use crate::relocation::PathRouter;
+
+/// Above this many changed notes, callers emit one `vault-tree-resync` instead
+/// of per-note `vault-tree-delta` events.
+pub(crate) const BULK_RESYNC_THRESHOLD: usize = 500;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -158,6 +163,94 @@ const FOLDER_NOTES_ALL_SQL: &str =
      FROM notes
      WHERE parent_rel = ?1 AND id >= ?2 AND id < ?3
      ORDER BY title COLLATE NOCASE, id";
+const FOLDER_NOTES_CURSOR_SQL: &str =
+    "SELECT id, title, COALESCE(parent_rel,''), mtime_ns, updated_at
+     FROM notes
+     WHERE parent_rel = ?1 AND id >= ?2 AND id < ?3
+       AND (title COLLATE NOCASE > ?4
+            OR (title COLLATE NOCASE = ?4 AND id > ?5))
+     ORDER BY title COLLATE NOCASE, id
+     LIMIT ?6";
+
+#[derive(Debug, Serialize, Deserialize)]
+struct NotesCursor {
+    parent: String,
+    title: String,
+    id: String,
+}
+
+fn encode_cursor(parent: &str, title: &str, id: &str) -> String {
+    let payload = NotesCursor {
+        parent: parent.to_string(),
+        title: title.to_string(),
+        id: id.to_string(),
+    };
+    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn decode_cursor(raw: &str) -> Result<NotesCursor, String> {
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(raw)
+        .map_err(|_| "INVALID_INPUT: cursor is not valid".to_string())?;
+    serde_json::from_slice(&bytes).map_err(|_| "INVALID_INPUT: cursor is not valid".to_string())
+}
+
+static SNAPSHOT_TOTAL_CACHE: OnceLock<Mutex<HashMap<(String, String, u64, i64), (usize, usize)>>> =
+    OnceLock::new();
+
+fn connection_cache_key(conn: &Connection) -> String {
+    match conn.path() {
+        Some(path) if !path.is_empty() && path != ":memory:" => path.to_string(),
+        _ => format!("mem:{:p}", conn),
+    }
+}
+
+fn cached_totals(
+    conn: &Connection,
+    root_key: &str,
+    graph_version: u64,
+    prefix: &str,
+    prefix_upper: &str,
+) -> Result<(usize, usize), String> {
+    let cache = SNAPSHOT_TOTAL_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let changes: i64 = conn
+        .query_row("SELECT total_changes()", [], |r| r.get(0))
+        .unwrap_or(0);
+    let key = (
+        connection_cache_key(conn),
+        root_key.to_string(),
+        graph_version,
+        changes,
+    );
+    if let Ok(guard) = cache.lock() {
+        if let Some(total) = guard.get(&key) {
+            return Ok(*total);
+        }
+    }
+    let total_notes: i64 = conn
+        .query_row(
+            COUNT_VAULT_NOTES_SQL,
+            params![prefix, prefix_upper],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let total_folders: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM vault_folders WHERE vault_root=?1",
+            params![root_key],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let total = (total_notes.max(0) as usize, total_folders.max(0) as usize);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 256 {
+            guard.clear();
+        }
+        guard.insert(key, total);
+    }
+    Ok(total)
+}
 
 /// Normalizes a vault-relative path to `/`-separated form with no leading or
 /// trailing slash. Returns `None` for paths escaping the vault or absolute.
@@ -331,6 +424,26 @@ pub fn rebuild_vault_folders(
     folders: &[String],
     note_parents: &[String],
 ) -> Result<(), String> {
+    let mut note_counts: HashMap<String, i64> = HashMap::new();
+    for parent in note_parents {
+        let norm = parent.replace('\\', "/");
+        let norm = norm.trim_matches('/');
+        if !norm.is_empty() {
+            *note_counts.entry(norm.to_string()).or_insert(0) += 1;
+        }
+    }
+    rebuild_vault_folders_counts(conn, vault_root, folders, &note_counts)
+}
+
+/// Same as `rebuild_vault_folders` but takes pre-aggregated direct-note counts
+/// per parent folder, so a million-note scan never materializes a parent string
+/// per note.
+pub fn rebuild_vault_folders_counts(
+    conn: &Connection,
+    vault_root: &str,
+    folders: &[String],
+    note_counts: &HashMap<String, i64>,
+) -> Result<(), String> {
     let mut all_folders: BTreeSet<String> = BTreeSet::new();
     for folder in folders {
         let norm = folder.replace('\\', "/");
@@ -344,7 +457,7 @@ pub fn rebuild_vault_folders(
             all_folders.insert(parts[..depth].join("/"));
         }
     }
-    for parent in note_parents {
+    for parent in note_counts.keys() {
         let norm = parent.replace('\\', "/");
         let norm = norm.trim_matches('/');
         if norm.is_empty() {
@@ -361,14 +474,6 @@ pub fn rebuild_vault_folders(
         let parent = parent_rel_of(folder);
         if !parent.is_empty() {
             *folder_counts.entry(parent).or_insert(0) += 1;
-        }
-    }
-    let mut note_counts: HashMap<String, i64> = HashMap::new();
-    for parent in note_parents {
-        let norm = parent.replace('\\', "/");
-        let norm = norm.trim_matches('/');
-        if !norm.is_empty() {
-            *note_counts.entry(norm.to_string()).or_insert(0) += 1;
         }
     }
 
@@ -417,19 +522,21 @@ pub fn move_folder_rows(
     if old_rel.is_empty() || new_rel.is_empty() || old_rel == new_rel {
         return Ok(Vec::new());
     }
-    let prefix_pattern = format!("{}/", old_rel);
+    let child_prefix = format!("{old_rel}/");
+    let child_upper = prefix_upper_bound(&child_prefix);
     let rows: Vec<(String, String, String, i64, i64)> = {
         let mut stmt = conn
             .prepare(
                 "SELECT rel_path, parent_rel, name, direct_folder_count, direct_note_count
                  FROM vault_folders
-                 WHERE vault_root=?1 AND (rel_path=?2 OR substr(rel_path,1,?3)=?4)
+                 WHERE vault_root=?1
+                   AND (rel_path=?2 OR (rel_path >= ?3 AND rel_path < ?4))
                  ORDER BY rel_path",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(
-                params![vault_root, old_rel, prefix_pattern.chars().count() as i64, prefix_pattern],
+                params![vault_root, old_rel, child_prefix, child_upper],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .map_err(|e| e.to_string())?;
@@ -502,17 +609,19 @@ pub fn remove_folder_rows(
     if folder_rel.is_empty() {
         return Ok(Vec::new());
     }
-    let prefix_pattern = format!("{}/", folder_rel);
+    let child_prefix = format!("{folder_rel}/");
+    let child_upper = prefix_upper_bound(&child_prefix);
     let removed: Vec<String> = {
         let mut stmt = conn
             .prepare(
                 "SELECT rel_path FROM vault_folders
-                 WHERE vault_root=?1 AND (rel_path=?2 OR substr(rel_path,1,?3)=?4)",
+                 WHERE vault_root=?1
+                   AND (rel_path=?2 OR (rel_path >= ?3 AND rel_path < ?4))",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(
-                params![vault_root, folder_rel, prefix_pattern.chars().count() as i64, prefix_pattern],
+                params![vault_root, folder_rel, child_prefix, child_upper],
                 |r| r.get(0),
             )
             .map_err(|e| e.to_string())?;
@@ -524,8 +633,9 @@ pub fn remove_folder_rows(
     }
     conn.execute(
         "DELETE FROM vault_folders
-         WHERE vault_root=?1 AND (rel_path=?2 OR substr(rel_path,1,?3)=?4)",
-        params![vault_root, folder_rel, prefix_pattern.chars().count() as i64, prefix_pattern],
+         WHERE vault_root=?1
+           AND (rel_path=?2 OR (rel_path >= ?3 AND rel_path < ?4))",
+        params![vault_root, folder_rel, child_prefix, child_upper],
     )
     .map_err(|e| e.to_string())?;
     let parent = parent_rel_of(&folder_rel);
@@ -715,28 +825,56 @@ pub fn snapshot_from_db(
     offset: usize,
     limit: usize,
 ) -> Result<VaultTreeSnapshot, String> {
+    snapshot_from_db_with_cursor(
+        conn,
+        root,
+        root_key,
+        router,
+        parent_relative_path,
+        offset,
+        limit,
+        None,
+    )
+}
+
+/// Same as `snapshot_from_db` with an optional keyset cursor on
+/// `(title COLLATE NOCASE, id)`. When a cursor is present, `offset` is ignored.
+#[allow(clippy::too_many_arguments)]
+pub fn snapshot_from_db_with_cursor(
+    conn: &Connection,
+    root: &Path,
+    root_key: &str,
+    router: &PathRouter,
+    parent_relative_path: &str,
+    offset: usize,
+    limit: usize,
+    cursor: Option<&str>,
+) -> Result<VaultTreeSnapshot, String> {
     let limit = limit.clamp(1, 5000);
     let offset = offset;
     let prefix = vault_path_prefix(root_key);
     let prefix_upper = prefix_upper_bound(&prefix);
+    let graph_version = db::current_graph_version(Some(conn));
+    let (total_notes, total_folders) =
+        cached_totals(conn, root_key, graph_version, &prefix, &prefix_upper)?;
 
-    let total_notes: i64 = conn
-        .query_row(
-            COUNT_VAULT_NOTES_SQL,
-            params![prefix, prefix_upper],
-            |r| r.get(0),
-        )
-        .map_err(|e| e.to_string())?;
-    let total_folders: i64 = conn
-        .query_row(
-            "SELECT count(*) FROM vault_folders WHERE vault_root=?1",
-            params![root_key],
-            |r| r.get(0),
-        )
-        .map_err(|e| e.to_string())?;
+    let decoded_cursor = match cursor {
+        Some(raw) if !raw.trim().is_empty() => {
+            let decoded = decode_cursor(raw.trim())?;
+            let expected_parent = parent_relative_path.trim_matches('/');
+            if decoded.parent.trim_matches('/') != expected_parent {
+                return Err(
+                    "INVALID_INPUT: cursor does not match parentRelativePath".to_string(),
+                );
+            }
+            Some(decoded)
+        }
+        _ => None,
+    };
+    let using_cursor = decoded_cursor.is_some();
 
     let mut folders = Vec::new();
-    if parent_relative_path.is_empty() && offset == 0 {
+    if parent_relative_path.is_empty() && offset == 0 && !using_cursor {
         let mut stmt = conn
             .prepare(
                 "SELECT rel_path, parent_rel, name, direct_folder_count, direct_note_count
@@ -805,39 +943,80 @@ pub fn snapshot_from_db(
 
     let mut notes: Vec<VaultTreeNoteEntry> = Vec::new();
     let mut has_more = false;
+    let mut next_cursor: Option<String> = None;
     if parents.len() == 1 {
         let parent = &parents[0];
-        let mut stmt = conn
-            .prepare(FOLDER_NOTES_PAGE_SQL)
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(
-                params![
-                    parent,
-                    prefix,
-                    prefix_upper,
-                    (limit.saturating_add(1)).min(i64::MAX as usize) as i64,
-                    offset.min(i64::MAX as usize) as i64
-                ],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, Option<i64>>(3)?,
-                        r.get::<_, Option<i64>>(4)?,
-                    ))
-                },
-            )
-            .map_err(|e| e.to_string())?;
-        let mut collected = Vec::new();
-        for row in rows {
-            let (id, title, parent_rel, mtime_ns, updated_at) = row.map_err(|e| e.to_string())?;
-            if let Some((entry, logical_parent)) = note_entry_from_row(
-                root, root_key, router, &id, &title, &parent_rel, mtime_ns, updated_at,
-            ) {
-                if logical_parent == parent_relative_path {
-                    collected.push(entry);
+        let fetch_limit = (limit.saturating_add(1)).min(i64::MAX as usize) as i64;
+        let mut collected: Vec<(VaultTreeNoteEntry, String, String)> = Vec::new();
+        if let Some(cursor) = decoded_cursor.as_ref() {
+            let mut stmt = conn
+                .prepare(FOLDER_NOTES_CURSOR_SQL)
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(
+                    params![
+                        parent,
+                        prefix,
+                        prefix_upper,
+                        cursor.title,
+                        cursor.id,
+                        fetch_limit
+                    ],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, Option<i64>>(3)?,
+                            r.get::<_, Option<i64>>(4)?,
+                        ))
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let (id, title, parent_rel, mtime_ns, updated_at) =
+                    row.map_err(|e| e.to_string())?;
+                if let Some((entry, logical_parent)) = note_entry_from_row(
+                    root, root_key, router, &id, &title, &parent_rel, mtime_ns, updated_at,
+                ) {
+                    if logical_parent == parent_relative_path {
+                        collected.push((entry, id, title));
+                    }
+                }
+            }
+        } else {
+            let mut stmt = conn
+                .prepare(FOLDER_NOTES_PAGE_SQL)
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(
+                    params![
+                        parent,
+                        prefix,
+                        prefix_upper,
+                        fetch_limit,
+                        offset.min(i64::MAX as usize) as i64
+                    ],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, Option<i64>>(3)?,
+                            r.get::<_, Option<i64>>(4)?,
+                        ))
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let (id, title, parent_rel, mtime_ns, updated_at) =
+                    row.map_err(|e| e.to_string())?;
+                if let Some((entry, logical_parent)) = note_entry_from_row(
+                    root, root_key, router, &id, &title, &parent_rel, mtime_ns, updated_at,
+                ) {
+                    if logical_parent == parent_relative_path {
+                        collected.push((entry, id, title));
+                    }
                 }
             }
         }
@@ -845,10 +1024,15 @@ pub fn snapshot_from_db(
             has_more = true;
             collected.truncate(limit);
         }
-        notes = collected;
+        if has_more {
+            if let Some((_, id, title)) = collected.last() {
+                next_cursor = Some(encode_cursor(parent_relative_path, title, id));
+            }
+        }
+        notes = collected.into_iter().map(|(entry, _, _)| entry).collect();
     } else {
         let mut seen_ids = HashSet::new();
-        let mut all = Vec::new();
+        let mut all: Vec<(VaultTreeNoteEntry, String, String)> = Vec::new();
         for parent in &parents {
             let mut stmt = conn
                 .prepare(FOLDER_NOTES_ALL_SQL)
@@ -874,42 +1058,90 @@ pub fn snapshot_from_db(
                     root, root_key, router, &id, &title, &parent_rel, mtime_ns, updated_at,
                 ) {
                     if logical_parent == parent_relative_path {
-                        all.push(entry);
+                        all.push((entry, id, title));
                     }
                 }
             }
         }
         all.sort_by(|a, b| {
-            a.title
+            a.0.title
                 .to_lowercase()
-                .cmp(&b.title.to_lowercase())
-                .then_with(|| a.path.cmp(&b.path))
+                .cmp(&b.0.title.to_lowercase())
+                .then_with(|| a.0.path.cmp(&b.0.path))
         });
-        if all.len() > offset + limit {
-            has_more = true;
+        if let Some(cursor) = decoded_cursor.as_ref() {
+            let c_lower = cursor.title.to_lowercase();
+            all.retain(|(entry, _, _)| {
+                let t_lower = entry.title.to_lowercase();
+                t_lower > c_lower || (t_lower == c_lower && entry.path.as_str() > cursor.id.as_str())
+            });
         }
-        if offset < all.len() {
+        if using_cursor {
+            if all.len() > limit {
+                has_more = true;
+                all.truncate(limit);
+            }
+            if has_more {
+                if let Some((entry, id, title)) = all.last() {
+                    let cursor_id: &str = if entry.path.is_empty() {
+                        id.as_str()
+                    } else {
+                        entry.path.as_str()
+                    };
+                    next_cursor = Some(encode_cursor(
+                        parent_relative_path,
+                        title,
+                        cursor_id,
+                    ));
+                }
+            }
+            notes = all.into_iter().map(|(entry, _, _)| entry).collect();
+        } else {
+            if all.len() > offset + limit {
+                has_more = true;
+            }
             let end = (offset + limit).min(all.len());
-            notes = all[offset..end].to_vec();
+            if offset < all.len() {
+                let slice = &all[offset..end];
+                if has_more {
+                    if let Some((entry, id, title)) = slice.last() {
+                        let cursor_id: &str = if entry.path.is_empty() {
+                            id.as_str()
+                        } else {
+                            entry.path.as_str()
+                        };
+                        next_cursor = Some(encode_cursor(
+                            parent_relative_path,
+                            title,
+                            cursor_id,
+                        ));
+                    }
+                }
+                notes = slice.iter().map(|(entry, _, _)| entry.clone()).collect();
+            }
         }
     }
 
     let next_offset = if has_more {
-        Some(offset + limit)
+        Some(if using_cursor {
+            offset.saturating_add(notes.len())
+        } else {
+            offset.saturating_add(limit)
+        })
     } else {
         None
     };
 
     Ok(VaultTreeSnapshot {
-        total_notes: total_notes.max(0) as usize,
-        total_folders: total_folders.max(0) as usize,
+        total_notes,
+        total_folders,
         indexed_from_cache: true,
         reconciling: false,
-        graph_version: db::current_graph_version(Some(conn)),
+        graph_version,
         folders,
         notes,
         next_offset,
-        next_cursor: None,
+        next_cursor,
     })
 }
 
@@ -988,24 +1220,45 @@ pub fn emit_delta_best_effort(
     let _ = emit_delta(app, conn, vault_root, vault_key, draft);
 }
 
-fn count_cached_rows(conn: &Connection, root_key: &str) -> Result<i64, String> {
+/// Emits the single `vault-tree-resync` used when more than 500 notes changed.
+pub fn emit_tree_resync(
+    app: &AppHandle,
+    conn: Option<&Connection>,
+    vault_root: &Path,
+    vault_key: &str,
+    reason: &str,
+) {
+    let revision = next_delta_revision(conn, vault_key);
+    let payload = crate::scale_events::VaultTreeResync {
+        vault_path: normalized_abs(vault_root),
+        revision,
+        graph_version: db::current_graph_version(conn),
+        reason: reason.to_string(),
+    };
+    let _ = app.emit(crate::scale_events::VAULT_TREE_RESYNC_CHANNEL, payload);
+}
+
+fn has_cached_rows(conn: &Connection, root_key: &str) -> Result<bool, String> {
     let prefix = vault_path_prefix(root_key);
     let prefix_upper = prefix_upper_bound(&prefix);
-    let notes: i64 = conn
+    let has_notes: bool = conn
         .query_row(
-            COUNT_VAULT_NOTES_SQL,
+            "SELECT EXISTS(SELECT 1 FROM notes WHERE id >= ?1 AND id < ?2)",
             params![prefix, prefix_upper],
             |r| r.get(0),
         )
         .map_err(|e| e.to_string())?;
-    let folders: i64 = conn
+    if has_notes {
+        return Ok(true);
+    }
+    let has_folders: bool = conn
         .query_row(
-            "SELECT count(*) FROM vault_folders WHERE vault_root=?1",
+            "SELECT EXISTS(SELECT 1 FROM vault_folders WHERE vault_root=?1)",
             params![root_key],
             |r| r.get(0),
         )
         .map_err(|e| e.to_string())?;
-    Ok(notes + folders)
+    Ok(has_folders)
 }
 
 fn lookup_scope_and_router(
@@ -1046,11 +1299,32 @@ pub(crate) fn emit_reconcile_diff(
     key: &str,
     outcome: &crate::engine::indexer::IndexOutcome,
 ) {
+    emit_reconcile_diff_reason(app, conn, root, key, outcome, "bulk");
+}
+
+pub(crate) fn emit_reconcile_diff_reason(
+    app: &AppHandle,
+    conn: Option<&Connection>,
+    root: &Path,
+    key: &str,
+    outcome: &crate::engine::indexer::IndexOutcome,
+    reason: &str,
+) {
     if outcome.added_or_changed.is_empty()
         && outcome.removed_paths.is_empty()
         && outcome.added_folders.is_empty()
         && outcome.removed_folders.is_empty()
+        && outcome.changed_count == 0
+        && outcome.removed_count == 0
     {
+        return;
+    }
+    let changed_total = outcome
+        .changed_count
+        .max(outcome.added_or_changed.len());
+    let removed_total = outcome.removed_count.max(outcome.removed_paths.len());
+    if changed_total.saturating_add(removed_total) > BULK_RESYNC_THRESHOLD {
+        emit_tree_resync(app, conn, root, key, reason);
         return;
     }
     const DELTA_NOTE_CHUNK: usize = 5_000;
@@ -1115,7 +1389,6 @@ pub fn get_vault_tree_snapshot(
     limit: Option<usize>,
     cursor: Option<String>,
 ) -> Result<VaultTreeSnapshot, String> {
-    let _ = cursor;
     let vault_path = vault_path.trim().to_string();
     if vault_path.is_empty() {
         return Err("INVALID_INPUT: vaultPath is required".into());
@@ -1141,9 +1414,9 @@ pub fn get_vault_tree_snapshot(
     let limit = limit.unwrap_or(500).clamp(1, 5000);
     let conn = db::init_db(&app).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
     let root_key = vault_root_key(&scope.root);
-    let cached = count_cached_rows(&conn, &root_key).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
+    let cached = has_cached_rows(&conn, &root_key).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
 
-    if cached == 0 {
+    if !cached {
         let root = scope.root.clone();
         let small = crate::engine::indexer::count_markdown_capped(&root, 501) <= 500;
         if small {
@@ -1180,10 +1453,25 @@ pub fn get_vault_tree_snapshot(
         });
     }
 
-    let mut snapshot = snapshot_from_db(&conn, &scope.root, &root_key, &router, &parent, offset, limit)
-        .map_err(|e| format!("STORAGE_ERROR: {e}"))?;
+    let mut snapshot = snapshot_from_db_with_cursor(
+        &conn,
+        &scope.root,
+        &root_key,
+        &router,
+        &parent,
+        offset,
+        limit,
+        cursor.as_deref(),
+    )
+    .map_err(|e| {
+        if e.starts_with("INVALID_INPUT:") {
+            e
+        } else {
+            format!("STORAGE_ERROR: {e}")
+        }
+    })?;
     snapshot.indexed_from_cache = true;
-    if parent.is_empty() && offset == 0 {
+    if parent.is_empty() && offset == 0 && cursor.is_none() {
         let claimed = router.claim_reconcile(&root_key);
         if claimed {
             let app_clone = app.clone();
@@ -1356,6 +1644,109 @@ mod tests {
             )
             .unwrap();
         assert!(id_index.to_uppercase().contains("COLLATE NOCASE"), "{id_index}");
+    }
+
+    #[test]
+    fn snapshot_cursor_pages_stay_stable_when_notes_are_added_between_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        for title in ["A", "B", "C", "D"] {
+            std::fs::write(root.join(format!("{title}.md")), format!("# {title}")).unwrap();
+        }
+        let database = db::Database::open(":memory:").unwrap();
+        let conn = &database.conn;
+        let vault_id = crate::knowledge::vault(conn, &root).unwrap();
+        let scope = crate::knowledge::Scope {
+            vault_id,
+            root: root.clone(),
+            generation: "test".into(),
+        };
+        crate::engine::indexer::index_vault_with_conn(&root, conn, &scope, None).unwrap();
+        let root_key = vault_root_key(&root);
+        let router = PathRouter::default();
+
+        let first = snapshot_from_db_with_cursor(
+            conn, &root, &root_key, &router, "", 0, 2, None,
+        )
+        .unwrap();
+        let first_titles: Vec<String> = first.notes.iter().map(|n| n.title.clone()).collect();
+        assert_eq!(first_titles, vec!["A", "B"]);
+        let cursor = first.next_cursor.clone().expect("first page has a cursor");
+        assert_eq!(first.next_offset, Some(2));
+
+        // Insert a note that sorts between the cursor and later pages.
+        let added_path = crate::path_util::path_id(&root.join("BB.md"));
+        std::fs::write(root.join("BB.md"), "# BB").unwrap();
+        db::upsert_note_with_stat(
+            conn,
+            &added_path,
+            "BB",
+            &added_path,
+            &[],
+            Some(1),
+            Some(5),
+            Some(""),
+        )
+        .unwrap();
+        db::note_graph_changed();
+
+        let mut seen: Vec<String> = first_titles.clone();
+        let mut next = Some(cursor);
+        while let Some(cursor) = next {
+            let page = snapshot_from_db_with_cursor(
+                conn,
+                &root,
+                &root_key,
+                &router,
+                "",
+                0,
+                2,
+                Some(&cursor),
+            )
+            .unwrap();
+            for note in &page.notes {
+                assert!(
+                    !seen.contains(&note.title),
+                    "note {} repeated across cursor pages",
+                    note.title
+                );
+                seen.push(note.title.clone());
+            }
+            next = page.next_cursor;
+        }
+        for title in ["A", "B", "C", "D"] {
+            assert_eq!(
+                seen.iter().filter(|t| t.as_str() == title).count(),
+                1,
+                "original note {title} must appear exactly once: {seen:?}"
+            );
+        }
+        assert!(seen.contains(&"BB".to_string()), "{seen:?}");
+    }
+
+    #[test]
+    fn snapshot_cursor_query_uses_index_seek_without_scan_or_filesort() {
+        let database = db::Database::open(":memory:").unwrap();
+        let conn = &database.conn;
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {FOLDER_NOTES_CURSOR_SQL}"))
+            .unwrap();
+        let plan = stmt
+            .query_map(
+                params!["", "/vault/", "/vault0", "B", "/vault/B.md", 10i64],
+                |r| r.get::<_, String>(3),
+            )
+            .unwrap()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let upper = plan.to_uppercase();
+        assert!(upper.contains("SEARCH NOTES USING"), "cursor page must seek: {plan}");
+        assert!(!upper.contains("SCAN NOTES"), "cursor page must not scan: {plan}");
+        assert!(
+            !upper.contains("USE TEMP B-TREE FOR ORDER BY"),
+            "cursor page must not filesort: {plan}"
+        );
     }
 
     #[test]
