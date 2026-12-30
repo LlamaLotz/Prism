@@ -37,6 +37,8 @@ const {
 
 /** CSS glass cross-fade to WebGL; matches the 300ms opacity transition. */
 const CROSSFADE_MS = 300;
+/** How long boot waits for an in-flight shader before choosing the CSS glass. */
+const SHADER_GRACE_MS = 700;
 /** Length of the CSS glass fallback morph, matching the WebGL logo finish. */
 const CSS_MORPH_MS = logoFinishTime * 1000;
 
@@ -139,6 +141,16 @@ function SplashGlass({ logoSrc, unit, presentation, delayMs, accessible }: Splas
       <div className="splash-glass-echo" aria-hidden="true" />
       <div className="splash-glass-lens" aria-hidden="true">
         <div className="splash-glass-tile" />
+        <div className="splash-glass-depth" />
+        <div className="splash-glass-refraction">
+          <img
+            src={logoSrc}
+            alt=""
+            draggable={false}
+            decoding="sync"
+            fetchPriority="high"
+          />
+        </div>
         <img
           className="splash-glass-logo"
           src={logoSrc}
@@ -150,6 +162,33 @@ function SplashGlass({ logoSrc, unit, presentation, delayMs, accessible }: Splas
         <div className="splash-glass-glare" />
         <div className="splash-glass-rim" />
       </div>
+      <svg className="splash-glass-defs" width="0" height="0" aria-hidden="true" focusable="false">
+        <defs>
+          <filter
+            id="splash-glass-refract"
+            x="-20%"
+            y="-20%"
+            width="140%"
+            height="140%"
+            colorInterpolationFilters="sRGB"
+          >
+            <feTurbulence
+              type="fractalNoise"
+              baseFrequency="0.012 0.018"
+              numOctaves="2"
+              seed="7"
+              result="noise"
+            />
+            <feDisplacementMap
+              in="SourceGraphic"
+              in2="noise"
+              scale="14"
+              xChannelSelector="R"
+              yChannelSelector="G"
+            />
+          </filter>
+        </defs>
+      </svg>
     </div>
   );
 }
@@ -195,6 +234,7 @@ export function SplashScreen({ isLoading, onFadeStart, onFinish, logo }: SplashS
   const introStartRef = useRef(0);
   const crossfadeTimerRef = useRef<number | null>(null);
   const cssTimerRef = useRef<number | null>(null);
+  const graceTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     document.documentElement.classList.add('splash-mode');
@@ -230,6 +270,7 @@ export function SplashScreen({ isLoading, onFadeStart, onFinish, logo }: SplashS
     () => () => {
       clearTimerRef(crossfadeTimerRef);
       clearTimerRef(cssTimerRef);
+      clearTimerRef(graceTimerRef);
     },
     [],
   );
@@ -247,6 +288,7 @@ export function SplashScreen({ isLoading, onFadeStart, onFinish, logo }: SplashS
       const elapsed = Math.max(0, Math.min(logoFinishTime, elapsedSeconds));
       clearTimerRef(crossfadeTimerRef);
       clearTimerRef(cssTimerRef);
+      clearTimerRef(graceTimerRef);
       introSourceRef.current = 'css';
       introStartRef.current = performance.now() - elapsed * 1000;
       setCssDelayMs(-elapsed * 1000);
@@ -266,6 +308,7 @@ export function SplashScreen({ isLoading, onFadeStart, onFinish, logo }: SplashS
   const handleRendererReady = useCallback(() => {
     if (reducedRef.current) return;
     if (presentationRef.current !== 'waiting') return;
+    clearTimerRef(graceTimerRef);
     introSourceRef.current = 'webgl';
     introStartRef.current = performance.now();
     setPresentation('crossfade');
@@ -322,6 +365,7 @@ export function SplashScreen({ isLoading, onFadeStart, onFinish, logo }: SplashS
     if (introSourceRef.current === 'css' && presentationRef.current === 'css-rest') return;
     clearTimerRef(crossfadeTimerRef);
     clearTimerRef(cssTimerRef);
+    clearTimerRef(graceTimerRef);
     introSourceRef.current = 'css';
     setCssDelayMs(0);
     setPresentation('css-rest');
@@ -329,13 +373,21 @@ export function SplashScreen({ isLoading, onFadeStart, onFinish, logo }: SplashS
     setIntroDone(true);
   }, [prefersReducedMotion, setPresentation]);
 
-  // If boot finishes before the shader is ready, never hold the app back:
-  // play the CSS glass entrance from the start and let its timer finish it.
-  // Run in the layout phase so a splash that mounts already loaded never
-  // starts a WebGL entrance the CSS path would have to undo.
+  // Boot finishing before the shader gives the real glass a short grace
+  // window (never longer than SHADER_GRACE_MS). If it still is not ready, play
+  // the CSS glass entrance from the start and let its timer finish it.
   useLayoutEffect(() => {
-    if (prefersReducedMotion || isLoading) return;
-    if (presentationRef.current === 'waiting') startCssMorph(0);
+    if (prefersReducedMotion) return;
+    if (isLoading) {
+      clearTimerRef(graceTimerRef);
+      return;
+    }
+    if (presentationRef.current !== 'waiting') return;
+    if (graceTimerRef.current !== null) return;
+    graceTimerRef.current = window.setTimeout(() => {
+      graceTimerRef.current = null;
+      if (presentationRef.current === 'waiting') startCssMorph(0);
+    }, SHADER_GRACE_MS);
   }, [isLoading, prefersReducedMotion, startCssMorph]);
 
   // Dismiss only after the entrance is complete. If boot finished earlier the

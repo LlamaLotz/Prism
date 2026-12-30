@@ -73,6 +73,8 @@ export const LiquidGlassLogo = forwardRef<LiquidGlassLogoHandle, LiquidGlassLogo
   ) {
     const canvas = useRef<HTMLCanvasElement>(null);
     const engine = useRef<ReturnType<typeof createLiquidGlassLogoRenderer>>(null);
+    const engineVariant = useRef<'logo' | 'wordmark' | null>(null);
+    const disposeTimer = useRef<number | null>(null);
     const [ready, setReady] = useState(false);
     const [introComplete, setIntroComplete] = useState(false);
     const [unavailable, setUnavailable] = useState(false);
@@ -110,40 +112,68 @@ export const LiquidGlassLogo = forwardRef<LiquidGlassLogoHandle, LiquidGlassLogo
     );
     // Start compiling before the first paint. Compilation itself is async and
     // never blocks the browser frame; the canvas becomes visible on ready.
+    // React StrictMode tears down and immediately re-runs layout effects on the
+    // same canvas; deferring the real disposal lets the second setup keep the
+    // same renderer instead of compiling twice on one context.
+    const shaderVariant = tuning.ending === 'wordmark' ? 'wordmark' : 'logo';
     useLayoutEffect(() => {
       const node = canvas.current;
       if (!node) return;
-      let renderer: ReturnType<typeof createLiquidGlassLogoRenderer> = null;
-      try {
-        renderer = createLiquidGlassLogoRenderer(
-          node,
-          latest.current,
-          () => {
-            setReady(true);
-            onReadyRef.current?.();
-          },
-          () => {
-            setIntroComplete(true);
-            onCompleteRef.current?.();
-          },
-          (reason) => {
-            setUnavailable(true);
-            onUnavailableRef.current?.(reason);
-          },
-        );
-      } catch {
-        renderer = null;
+      if (disposeTimer.current !== null) {
+        window.clearTimeout(disposeTimer.current);
+        disposeTimer.current = null;
       }
-      if (!renderer) {
-        setUnavailable(true);
-        onUnavailableRef.current?.('no-webgl2');
-      }
-      engine.current = renderer;
-      return () => {
-        renderer?.dispose();
+      const activeVariant = latest.current.ending === 'wordmark' ? 'wordmark' : 'logo';
+      if (engine.current && engineVariant.current !== activeVariant) {
+        engine.current.dispose();
         engine.current = null;
+        engineVariant.current = null;
+        setReady(false);
+        setIntroComplete(false);
+        setUnavailable(false);
+      }
+      if (!engine.current) {
+        let renderer: ReturnType<typeof createLiquidGlassLogoRenderer> = null;
+        try {
+          renderer = createLiquidGlassLogoRenderer(
+            node,
+            latest.current,
+            () => {
+              setReady(true);
+              onReadyRef.current?.();
+            },
+            () => {
+              setIntroComplete(true);
+              onCompleteRef.current?.();
+            },
+            (reason) => {
+              setUnavailable(true);
+              onUnavailableRef.current?.(reason);
+            },
+          );
+        } catch {
+          renderer = null;
+        }
+        if (!renderer) {
+          setUnavailable(true);
+          onUnavailableRef.current?.('no-webgl2');
+        }
+        engine.current = renderer;
+        engineVariant.current = activeVariant;
+      }
+      const renderer = engine.current;
+      return () => {
+        if (!renderer) return;
+        disposeTimer.current = window.setTimeout(() => {
+          disposeTimer.current = null;
+          if (engine.current === renderer) {
+            renderer.dispose();
+            engine.current = null;
+            engineVariant.current = null;
+          }
+        }, 0);
       };
-    }, []);
+    }, [shaderVariant]);
     // Apply size and DPR changes before the resized canvas can be painted.
     useLayoutEffect(() => engine.current?.update(latest.current), [key]);
     const markSource = tuning.mark === 'logo' ? tuning.logo : tuning.mark;
