@@ -269,6 +269,11 @@ fn note_index_item(id: &str, title: &str, stored_path: &str, root: &Path) -> Val
     })
 }
 
+const NOTE_AT_SQL: &str =
+    "SELECT id,title,path FROM knowledge_notes WHERE vault_id=?1 AND deleted=0 AND path=?2 LIMIT 1";
+const NOTE_AT_ANY_CASE_SQL: &str = "SELECT id,title,path FROM knowledge_notes
+     WHERE vault_id=?1 AND deleted=0 AND path=?2 COLLATE NOCASE LIMIT 1";
+
 /// The indexed note at a logical absolute path. While a folder move is still
 /// draining, SQLite may hold the old path, so the move rules are undone too.
 fn indexed_note_at(
@@ -300,10 +305,10 @@ fn indexed_note_at(
             }
         }
     }
-    let mut sql = vec!["SELECT id,title,path FROM knowledge_notes WHERE vault_id=?1 AND deleted=0 AND path=?2 LIMIT 1"];
+    let mut sql = vec![NOTE_AT_SQL];
     // Windows paths are case-insensitive; retry folded when the spelling misses.
     if cfg!(windows) {
-        sql.push("SELECT id,title,path FROM knowledge_notes WHERE vault_id=?1 AND deleted=0 AND path=?2 COLLATE NOCASE LIMIT 1");
+        sql.push(NOTE_AT_ANY_CASE_SQL);
     }
     for sql in sql {
         let mut stmt = index.prepare_cached(sql).map_err(error)?;
@@ -357,6 +362,138 @@ fn decode_note_cursor(cursor: &str) -> Result<(String, String), String> {
         .ok_or("Invalid cursor")?
         .to_string();
     Ok((title, id))
+}
+
+/// Up to this many notes, the picker finds text anywhere inside a title or path.
+const SUBSTRING_SCAN_MAX_NOTES: i64 = if cfg!(test) { 200 } else { 20_000 };
+/// Word matches considered per keystroke in a larger vault.
+const WORD_MATCH_LIMIT: i64 = 2000;
+
+const TITLE_PREFIX_PAGE_SQL: &str = "SELECT id,title,path FROM knowledge_notes
+     WHERE vault_id=?1 AND deleted=0
+       AND title COLLATE NOCASE >= ?2 AND title COLLATE NOCASE < ?3
+       AND (title COLLATE NOCASE > ?4 OR (title COLLATE NOCASE = ?4 AND id > ?5) OR ?4 IS NULL)
+     ORDER BY title COLLATE NOCASE, id LIMIT ?6";
+const PATH_PREFIX_SQL: &str = "SELECT id,title,path FROM knowledge_notes
+     WHERE vault_id=?1 AND deleted=0
+       AND path COLLATE NOCASE >= ?2 AND path COLLATE NOCASE < ?3
+     ORDER BY path COLLATE NOCASE LIMIT ?4";
+const WORD_MATCH_SQL: &str = "SELECT n.id,n.title,n.path
+     FROM (SELECT rowid AS id, note_id FROM knowledge_fts
+           WHERE knowledge_fts MATCH ?1 LIMIT 20000) x
+     CROSS JOIN knowledge_note_meta m ON m.note_id=x.note_id AND m.fts_rowid=x.id
+     CROSS JOIN knowledge_notes n ON n.id=m.note_id
+     WHERE n.vault_id=?2 AND n.deleted=0
+     LIMIT ?3";
+
+fn has_more_notes(index: &Connection, s: &Scope, limit: i64) -> Result<bool, String> {
+    index
+        .query_row(
+            "SELECT count(*) FROM (SELECT 1 FROM knowledge_notes
+             WHERE vault_id=?1 AND deleted=0 LIMIT ?2)",
+            params![s.vault_id, limit + 1],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|count| count > limit)
+        .map_err(error)
+}
+
+type NoteRow = (String, String, String);
+
+fn note_rows(
+    index: &Connection,
+    sql: &str,
+    params: &[&dyn rusqlite::ToSql],
+) -> Result<Vec<NoteRow>, String> {
+    let mut stmt = index.prepare_cached(sql).map_err(error)?;
+    let rows = stmt
+        .query_map(params, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .map_err(error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(error)?;
+    Ok(rows)
+}
+
+/// Up to 101 notes of one page, ordered by title, scanning every note.
+fn scanned_note_page(
+    index: &Connection,
+    s: &Scope,
+    query: &str,
+    cursor: Option<&(String, String)>,
+    offset: i64,
+) -> Result<Vec<NoteRow>, String> {
+    let mut sql = String::from(
+        "SELECT id,title,path FROM knowledge_notes WHERE vault_id=?1 AND deleted=0",
+    );
+    let mut binds: Vec<&dyn rusqlite::ToSql> = vec![&s.vault_id];
+    if !query.is_empty() {
+        sql.push_str(" AND (instr(lower(title),?2)>0 OR instr(lower(path),?2)>0)");
+        binds.push(&query);
+    }
+    if let Some((title, id)) = cursor {
+        let title_slot = binds.len() + 1;
+        let id_slot = binds.len() + 2;
+        sql.push_str(&format!(
+            " AND title COLLATE NOCASE >= ?{title_slot}
+              AND (title COLLATE NOCASE > ?{title_slot} OR id > ?{id_slot})"
+        ));
+        binds.push(title);
+        binds.push(id);
+    }
+    sql.push_str(" ORDER BY title COLLATE NOCASE, id LIMIT 101");
+    if cursor.is_none() {
+        sql.push_str(&format!(" OFFSET ?{}", binds.len() + 1));
+        binds.push(&offset);
+    }
+    note_rows(index, &sql, &binds)
+}
+
+/// The same page from indexes only: title prefixes, path prefixes (a typed
+/// folder) and words inside titles. Text in the middle of a word is not found.
+fn indexed_note_matches(
+    index: &Connection,
+    s: &Scope,
+    query: &str,
+    cursor: Option<&(String, String)>,
+    offset: i64,
+) -> Result<Vec<NoteRow>, String> {
+    let offset = if cursor.is_some() { 0 } else { offset };
+    let wanted = offset.saturating_add(101);
+    let key = |title: &str, id: &str| (title.to_ascii_lowercase(), id.to_string());
+    let after = cursor.map(|(title, id)| key(title, id));
+    let (after_title, after_id) = (cursor.map(|c| &c.0), cursor.map(|c| &c.1));
+    let upper = crate::vault_tree::prefix_upper_bound(query);
+    let mut rows = note_rows(
+        index,
+        TITLE_PREFIX_PAGE_SQL,
+        &[&s.vault_id, &query, &upper, &after_title, &after_id, &wanted],
+    )?;
+    let root_key = crate::vault_tree::vault_root_key(&s.root);
+    let folder = query
+        .replace('\\', "/")
+        .trim_start_matches('/')
+        .replace('/', std::path::MAIN_SEPARATOR_STR);
+    let prefix = format!("{}{folder}", crate::vault_tree::vault_path_prefix(&root_key));
+    let prefix_upper = crate::vault_tree::prefix_upper_bound(&prefix);
+    rows.extend(note_rows(
+        index,
+        PATH_PREFIX_SQL,
+        &[&s.vault_id, &prefix, &prefix_upper, &WORD_MATCH_LIMIT],
+    )?);
+    let words = knowledge::search::fts_query(query);
+    if !words.is_empty() {
+        rows.extend(note_rows(
+            index,
+            WORD_MATCH_SQL,
+            &[&format!("title : ({words})"), &s.vault_id, &WORD_MATCH_LIMIT],
+        )?);
+    }
+    if let Some(after) = after {
+        rows.retain(|(id, title, _)| key(title, id) > after);
+    }
+    rows.sort_by_cached_key(|(id, title, _)| key(title, id));
+    rows.dedup_by(|a, b| a.0 == b.0);
+    Ok(rows.into_iter().skip(offset as usize).take(101).collect())
 }
 
 /// Exact vault-relative path lookup (plus paginated search over indexed notes).
@@ -415,35 +552,11 @@ fn notes_page_with_router(
         .map(str::trim)
         .filter(|value| !value.is_empty());
     let cursor = cursor_raw.map(decode_note_cursor).transpose()?;
-    let mut sql = String::from(
-        "SELECT id,title,path FROM knowledge_notes WHERE vault_id=?1 AND deleted=0",
-    );
-    let mut binds: Vec<&dyn rusqlite::ToSql> = vec![&s.vault_id];
-    if !query.is_empty() {
-        sql.push_str(" AND (instr(lower(title),?2)>0 OR instr(lower(path),?2)>0)");
-        binds.push(&query);
-    }
-    if let Some((title, id)) = &cursor {
-        let title_slot = binds.len() + 1;
-        let id_slot = binds.len() + 2;
-        sql.push_str(&format!(
-            " AND title COLLATE NOCASE >= ?{title_slot}
-              AND (title COLLATE NOCASE > ?{title_slot} OR id > ?{id_slot})"
-        ));
-        binds.push(title);
-        binds.push(id);
-    }
-    sql.push_str(" ORDER BY title COLLATE NOCASE, id LIMIT 101");
-    if cursor.is_none() {
-        sql.push_str(&format!(" OFFSET ?{}", binds.len() + 1));
-        binds.push(&offset);
-    }
-    let mut stmt = index.prepare(&sql).map_err(error)?;
-    let mut rows: Vec<(String, String, String)> = stmt
-        .query_map(binds.as_slice(), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .map_err(error)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(error)?;
+    let mut rows = if !query.is_empty() && has_more_notes(index, s, SUBSTRING_SCAN_MAX_NOTES)? {
+        indexed_note_matches(index, s, &query, cursor.as_ref(), offset)?
+    } else {
+        scanned_note_page(index, s, &query, cursor.as_ref(), offset)?
+    };
     let more = rows.len() > 100;
     rows.truncate(100);
     let next_cursor = if more {
@@ -484,105 +597,69 @@ fn folder_source_ids(
     let root_key = crate::vault_tree::vault_root_key(&s.root);
     let sep = if root_key.contains('\\') { '\\' } else { '/' };
     let root_prefix = crate::vault_tree::vault_path_prefix(&root_key);
-    let prefix = if folder.is_empty() {
-        root_prefix.clone()
-    } else {
-        let folder_native = if sep == '\\' {
-            folder.replace('/', "\\")
+    let range_of = |folder: &str| {
+        let prefix = if folder.is_empty() {
+            root_prefix.clone()
         } else {
-            folder.to_string()
+            let native = folder.replace('/', &sep.to_string());
+            format!("{root_prefix}{}{sep}", native.trim_matches(['/', '\\']))
         };
-        format!("{}{}{}", root_prefix, folder_native.trim_matches(['/', '\\']), sep)
+        let upper = crate::vault_tree::prefix_upper_bound(&prefix);
+        (prefix, upper)
     };
-    let upper = crate::vault_tree::prefix_upper_bound(&prefix);
-    // During an active folder relocation, SQLite may still store the old
-    // prefix while the UI works with the logical destination.
+    // While a folder move drains, notes are stored under the old or the new
+    // prefix, so both are read.
+    let mut folders = vec![folder.to_string()];
     if let Some(router) = router {
-        if !router.active_relocations().is_empty() && !folder.is_empty() {
-            let mut stored_prefix = prefix.clone();
-            for rule in router.active_relocations() {
-                if let Some(rest) = folder.strip_prefix(&format!("{}/", rule.new_rel.trim_matches('/'))) {
-                    let old_rel = if rest.is_empty() {
-                        rule.old_rel.clone()
-                    } else {
-                        format!("{}/{}", rule.old_rel.trim_matches('/'), rest)
-                    };
-                    let old_native = if sep == '\\' {
-                        old_rel.replace('/', "\\")
-                    } else {
-                        old_rel
-                    };
-                    stored_prefix = format!("{}{}{}", root_prefix, old_native, sep);
-                    break;
+        let mut rules = router.active_relocations();
+        rules.sort_by_key(|rule| std::cmp::Reverse(rule.seq));
+        for rule in rules {
+            let (old, new) = (rule.old_rel.trim_matches('/'), rule.new_rel.trim_matches('/'));
+            let mut stored = Vec::new();
+            for current in &folders {
+                if let Some(rest) = folder_rest(current, new) {
+                    stored.push(format!("{old}{rest}"));
+                } else if folder_rest(new, current).is_some() {
+                    stored.push(old.to_string());
                 }
             }
-            let stored_upper = crate::vault_tree::prefix_upper_bound(&stored_prefix);
-            let total: i64 = index
-                .query_row(
-                    "SELECT count(*) FROM knowledge_notes
-                     WHERE vault_id=?1 AND deleted=0 AND path >= ?2 AND path < ?3",
-                    params![s.vault_id, &stored_prefix, &stored_upper],
-                    |r| r.get(0),
-                )
-                .map_err(error)?;
-            let mut stmt = index
-                .prepare(
-                    "SELECT id,path FROM knowledge_notes
-                     WHERE vault_id=?1 AND deleted=0 AND path >= ?2 AND path < ?3
-                     ORDER BY path LIMIT ?4",
-                )
-                .map_err(error)?;
-            let rows = stmt
-                .query_map(params![s.vault_id, &stored_prefix, &stored_upper, limit], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })
-                .map_err(error)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(error)?;
-            let returned = rows.len() as i64;
-            let source_ids: Vec<String> = rows.iter().map(|(id, _)| normalize_key(id)).collect();
-            let paths: Vec<String> = rows
-                .iter()
-                .map(|(_, path)| {
-                    let logical = router.resolve_logical_path(&s.root, Path::new(path));
-                    vault_relative_display(&s.root, &logical.to_string_lossy())
-                })
-                .collect();
-            return Ok(json!({
-                "sourceIds": source_ids,
-                "paths": paths,
-                "totalInFolder": total.max(0),
-                "truncated": total > returned,
-            }));
+            folders.extend(stored);
         }
     }
-    let total: i64 = index
-        .query_row(
-            "SELECT count(*) FROM knowledge_notes
-             WHERE vault_id=?1 AND deleted=0 AND path >= ?2 AND path < ?3",
-            params![s.vault_id, &prefix, &upper],
-            |r| r.get(0),
-        )
-        .map_err(error)?;
-    let mut stmt = index
-        .prepare(
-            "SELECT id,path FROM knowledge_notes
-             WHERE vault_id=?1 AND deleted=0 AND path >= ?2 AND path < ?3
-             ORDER BY path LIMIT ?4",
-        )
-        .map_err(error)?;
-    let rows = stmt
-        .query_map(params![s.vault_id, &prefix, &upper, limit], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })
-        .map_err(error)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(error)?;
+    let mut ranges: Vec<(String, String)> = folders.iter().map(|f| range_of(f)).collect();
+    // Drop ranges inside another one, so no note is counted twice.
+    ranges.sort();
+    ranges.dedup_by(|next, kept| next.0 >= kept.0 && next.0 < kept.1);
+    let mut total = 0i64;
+    let mut rows: Vec<(String, String)> = Vec::new();
+    for (lower, upper) in &ranges {
+        total += index
+            .query_row(FOLDER_COUNT_SQL, params![s.vault_id, lower, upper], |r| {
+                r.get::<_, i64>(0)
+            })
+            .map_err(error)?;
+        let mut stmt = index.prepare_cached(FOLDER_PAGE_SQL).map_err(error)?;
+        let found = stmt
+            .query_map(
+                params![s.vault_id, lower, upper, limit - rows.len() as i64],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .map_err(error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(error)?;
+        rows.extend(found);
+    }
     let returned = rows.len() as i64;
     let source_ids: Vec<String> = rows.iter().map(|(id, _)| normalize_key(id)).collect();
     let paths: Vec<String> = rows
         .iter()
-        .map(|(_, path)| vault_relative_display(&s.root, path))
+        .map(|(_, path)| match router {
+            Some(router) => {
+                let logical = router.resolve_logical_path(&s.root, Path::new(path));
+                vault_relative_display(&s.root, &logical.to_string_lossy())
+            }
+            None => vault_relative_display(&s.root, path),
+        })
         .collect();
     Ok(json!({
         "sourceIds": source_ids,
@@ -590,6 +667,25 @@ fn folder_source_ids(
         "totalInFolder": total.max(0),
         "truncated": total > returned,
     }))
+}
+
+const FOLDER_COUNT_SQL: &str = "SELECT count(*) FROM knowledge_notes
+     WHERE vault_id=?1 AND deleted=0 AND path >= ?2 AND path < ?3";
+const FOLDER_PAGE_SQL: &str = "SELECT id,path FROM knowledge_notes
+     WHERE vault_id=?1 AND deleted=0 AND path >= ?2 AND path < ?3
+     ORDER BY path LIMIT ?4";
+
+/// What follows `ancestor` in `folder` (empty, or starting with `/`), when
+/// `folder` is `ancestor` or lies inside it. ASCII case is ignored; the vault
+/// root (empty) contains everything.
+fn folder_rest<'a>(folder: &'a str, ancestor: &str) -> Option<&'a str> {
+    if ancestor.is_empty() {
+        return Some(folder);
+    }
+    let head = folder.get(..ancestor.len())?;
+    let rest = &folder[ancestor.len()..];
+    (head.eq_ignore_ascii_case(ancestor) && (rest.is_empty() || rest.starts_with('/')))
+        .then_some(rest)
 }
 
 fn source_ids_for_paths(
@@ -1399,5 +1495,96 @@ mod scale_tests {
         let exact = notes_page_with_router(&c, &s, &json!({"path": "New/Same.md"}), Some(&router))
             .unwrap();
         assert_eq!(exact["items"][0]["id"], normalize_key(&moving));
+    }
+
+    fn moving_router(s: &Scope, old: &str, new: &str) -> crate::relocation::PathRouter {
+        let router = crate::relocation::PathRouter::default();
+        router.add_rule(crate::relocation::ActiveRelocation {
+            id: "r".into(),
+            vault_root: crate::vault_tree::vault_root_key(&s.root),
+            kind: "folder".into(),
+            old_rel: old.into(),
+            new_rel: new.into(),
+            seq: 0,
+        });
+        router
+    }
+
+    #[test]
+    fn folder_ids_include_the_folder_being_moved() {
+        let (_dir, s, c) = fixture();
+        add(&c, &s, "A/Old/one.md");
+        add(&c, &s, "A/Old/deep/two.md");
+        add(&c, &s, "B/New/three.md");
+        add(&c, &s, "Other/four.md");
+        let router = moving_router(&s, "A/Old", "B/New");
+        let ids = |folder: &str| {
+            let found = folder_source_ids(&c, &s, &json!({"folder": folder}), Some(&router)).unwrap();
+            assert_eq!(
+                found["totalInFolder"].as_u64().unwrap() as usize,
+                found["sourceIds"].as_array().unwrap().len(),
+                "{folder}"
+            );
+            found["sourceIds"].as_array().unwrap().len()
+        };
+        assert_eq!(ids("B/New"), 3);
+        assert_eq!(ids("b/new/deep"), 1);
+        assert_eq!(ids("B"), 3);
+        assert_eq!(ids(""), 4);
+    }
+
+    #[test]
+    fn a_large_vault_finds_notes_through_indexes() {
+        let (_dir, s, c) = fixture();
+        for i in 0..230 {
+            add(&c, &s, &format!("Bulk/Filler {i:03}.md"));
+        }
+        add(&c, &s, "Zed/Cell biology.md");
+        add(&c, &s, "Celery.md");
+        add(&c, &s, "Excel.md");
+        let titles = |query: &str| {
+            let page = notes_page(&c, &s, &json!({"query": query})).unwrap();
+            page["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["title"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(titles("cel"), ["Celery", "Cell biology"]);
+        assert_eq!(titles("biol"), ["Cell biology"]);
+        assert_eq!(titles("zed/"), ["Cell biology"]);
+        // The middle of a word is only found in small vaults.
+        assert!(titles("xcel").is_empty());
+        let first = notes_page(&c, &s, &json!({"query": "filler"})).unwrap();
+        let second = notes_page(&c, &s, &json!({"query": "filler", "cursor": first["nextCursor"]})).unwrap();
+        let third = notes_page(&c, &s, &json!({"query": "filler", "cursor": second["nextCursor"]})).unwrap();
+        assert_eq!(second["items"][0]["title"], "Filler 100");
+        assert_eq!(third["items"].as_array().unwrap().len(), 30);
+        assert!(third["nextCursor"].is_null());
+    }
+
+    #[test]
+    fn study_lookups_use_indexes() {
+        let (_dir, _s, c) = fixture();
+        for (sql, index) in [
+            (NOTE_AT_SQL, "INDEX"),
+            (NOTE_AT_ANY_CASE_SQL, "idx_knowledge_notes_path_nocase"),
+            (TITLE_PREFIX_PAGE_SQL, "idx_knowledge_notes_vault_title_nocase"),
+            (PATH_PREFIX_SQL, "idx_knowledge_notes_path_nocase"),
+            (FOLDER_COUNT_SQL, "INDEX"),
+            (FOLDER_PAGE_SQL, "INDEX"),
+        ] {
+            let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let params: Vec<String> = (0..stmt.parameter_count()).map(|_| "1".into()).collect();
+            let plan: Vec<String> = stmt
+                .query_map(rusqlite::params_from_iter(params), |r| r.get(3))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            let plan = plan.join("\n");
+            assert!(plan.contains(index), "{sql}: {plan}");
+            assert!(!plan.contains("SCAN knowledge_notes"), "{sql}: {plan}");
+        }
     }
 }
