@@ -85,8 +85,6 @@ pub struct PathRouter {
     rules: RwLock<Vec<ActiveRelocation>>,
     stripes: Vec<Mutex<()>>,
     reconciling: Mutex<HashSet<String>>,
-    /// Vaults whose first index has not finished: their size is not known yet.
-    first_index: Mutex<HashSet<String>>,
     /// Activations whose first index just ended; their next read needs no rescan.
     fresh: Mutex<HashSet<String>>,
     next_seq: AtomicU64,
@@ -98,7 +96,6 @@ impl Default for PathRouter {
             rules: RwLock::new(Vec::new()),
             stripes: (0..64).map(|_| Mutex::new(())).collect(),
             reconciling: Mutex::new(HashSet::new()),
-            first_index: Mutex::new(HashSet::new()),
             fresh: Mutex::new(HashSet::new()),
             next_seq: AtomicU64::new(1),
         }
@@ -212,22 +209,6 @@ impl PathRouter {
 
     pub fn is_reconciling(&self, vault_root: &str) -> bool {
         self.reconciling
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(vault_root)
-    }
-
-    pub fn set_first_index(&self, vault_root: &str, running: bool) {
-        let mut set = self.first_index.lock().unwrap_or_else(|e| e.into_inner());
-        if running {
-            set.insert(vault_root.to_string());
-        } else {
-            set.remove(vault_root);
-        }
-    }
-
-    pub fn is_first_index(&self, vault_root: &str) -> bool {
-        self.first_index
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains(vault_root)

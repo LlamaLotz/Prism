@@ -1130,6 +1130,21 @@ fn index_vault_with_conn_inner(
     ensure_unreadable_table(conn)?;
     let unreadable_stats = load_unreadable_stats(conn, &scope.vault_id)?;
     let old_folders = load_folder_set(conn, &root_key)?;
+    let prefix = crate::vault_tree::vault_path_prefix(&root_key);
+    let prefix_upper = crate::vault_tree::prefix_upper_bound(&prefix);
+    // Persisted, so a first index cut off by closing the app is still known to
+    // be unfinished at the next start.
+    let is_first_index = crate::vault_tree::first_index_pending(conn, &scope.vault_id)
+        || conn
+            .query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM notes WHERE id >= ?1 AND id < ?2)",
+                rusqlite::params![prefix, prefix_upper],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(false);
+    if is_first_index {
+        crate::vault_tree::set_first_index_state(conn, &scope.vault_id, "running")?;
+    }
 
     let vault_path_text = root.to_string_lossy().into_owned();
     if let Some(app) = app {
@@ -1173,22 +1188,12 @@ fn index_vault_with_conn_inner(
     }
 
     let total = scan.files.len();
-    let prefix = crate::vault_tree::vault_path_prefix(&root_key);
-    let prefix_upper = crate::vault_tree::prefix_upper_bound(&prefix);
     let failed_rel: Vec<String> = scan
         .failed_subtrees
         .iter()
         .filter_map(|abs| crate::vault_tree::relative_slashes_from_key(&root_key, abs))
         .filter(|rel| !rel.is_empty())
         .collect();
-    let is_first_index: bool = conn
-        .query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM notes WHERE id >= ?1 AND id < ?2)",
-            rusqlite::params![prefix, prefix_upper],
-            |r| r.get::<_, bool>(0),
-        )
-        .unwrap_or(false);
-
     // On a first index, write the folder tree (with scan-derived counts) right
     // away so the sidebar can render while note indexing continues.
     let mut early_folders_written = false;
@@ -1689,6 +1694,9 @@ fn index_vault_with_conn_inner(
         job.check()?;
         job.progress(1.0)?;
     }
+    if is_first_index {
+        crate::vault_tree::set_first_index_state(conn, &scope.vault_id, "done")?;
+    }
     if let Some(app) = app {
         emit_index_progress(app, &vault_path_text, "linking", total, total, None);
         emit_index_progress(app, &vault_path_text, "complete", total, total, None);
@@ -1744,7 +1752,7 @@ fn index_vault_with_conn_inner(
         failed_count: failures.count,
         failed_paths: failures.paths,
         root_failed: false,
-            first_index: false,
+            first_index: is_first_index,
     })
 }
 

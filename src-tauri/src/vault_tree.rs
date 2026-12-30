@@ -1328,9 +1328,34 @@ fn lookup_scope_and_router(
     Ok((scope, router))
 }
 
-/// True while the first index of a vault has started and not completed.
-pub(crate) fn first_index_pending(_conn: &Connection, _vault_id: &str) -> bool {
-    false
+const FIRST_INDEX_TASK: &str = "first_index";
+
+/// True while the first index of a vault has started and not completed. A vault
+/// without the row was indexed by an older build and counts as complete.
+pub(crate) fn first_index_pending(conn: &Connection, vault_id: &str) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM maintenance_state
+         WHERE vault_id=?1 AND task=?2 AND state='running')",
+        params![vault_id, FIRST_INDEX_TASK],
+        |r| r.get(0),
+    )
+    .unwrap_or(false)
+}
+
+pub(crate) fn set_first_index_state(
+    conn: &Connection,
+    vault_id: &str,
+    state: &str,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO maintenance_state(vault_id,task,state,cursor,updated_at)
+         VALUES (?1,?2,?3,NULL,unixepoch())
+         ON CONFLICT(vault_id,task) DO UPDATE SET
+           state=excluded.state, updated_at=excluded.updated_at",
+        params![vault_id, FIRST_INDEX_TASK, state],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// The last file-stat pass over a whole vault that completed.
@@ -1427,20 +1452,10 @@ fn spawn_claimed_index(app: AppHandle, root: PathBuf, key: String) {
             || runtime.scope_for(&root).ok(),
             || index_active_vault(&app, &root),
             |result| {
-                let first = router.is_first_index(&key);
-                router.set_first_index(&key, false);
                 let conn = db::init_db(&app).ok();
                 match result {
                     Ok(outcome) => {
-                        if first {
-                            // The app learns the final size from this re-read.
-                            if let Ok(scope) = runtime.scope_for(&root) {
-                                router.mark_fresh(&scope.generation);
-                            }
-                            emit_tree_resync(&app, conn.as_ref(), &root, &key, "bulk");
-                        } else {
-                            emit_reconcile_diff(&app, conn.as_ref(), &root, &key, &outcome);
-                        }
+                        emit_reconcile_diff(&app, conn.as_ref(), &root, &key, &outcome);
                         crate::knowledge::jobs::resume_embeddings(app.clone());
                     }
                     Err(error) => {
@@ -1475,6 +1490,11 @@ pub(crate) fn emit_reconcile_diff_reason(
     outcome: &crate::engine::indexer::IndexOutcome,
     reason: &str,
 ) {
+    // The app learns the final size of a first index from this re-read.
+    if outcome.first_index {
+        emit_tree_resync(app, conn, root, key, reason);
+        return;
+    }
     if outcome.added_or_changed.is_empty()
         && outcome.removed_paths.is_empty()
         && outcome.added_folders.is_empty()
@@ -1623,7 +1643,9 @@ fn read_tree_snapshot(
             return Ok(snapshot);
         }
         if router.claim_reconcile(&root_key) {
-            router.set_first_index(&root_key, true);
+            // Before the thread starts, so no read can see rows without it.
+            set_first_index_state(&conn, &scope.vault_id, "running")
+                .map_err(|e| format!("STORAGE_ERROR: {e}"))?;
             spawn_claimed_index(app.clone(), root, root_key.clone());
         }
         return Ok(VaultTreeSnapshot {
@@ -1656,8 +1678,8 @@ fn read_tree_snapshot(
             format!("STORAGE_ERROR: {e}")
         }
     })?;
-    // Rows of a running first index are only part of the vault.
-    snapshot.indexed_from_cache = !router.is_first_index(&root_key);
+    // Rows of an unfinished first index are only part of the vault.
+    snapshot.indexed_from_cache = !first_index_pending(&conn, &scope.vault_id);
     if parent.is_empty() && offset == 0 && cursor.is_none() {
         let claimed = !router.take_fresh(&scope.generation) && router.claim_reconcile(&root_key);
         if claimed {
