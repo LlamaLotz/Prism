@@ -70,6 +70,39 @@ if (query.has('stress-titles')) {
   collections = [{ ...collections[0], title: `${longArabic} · ${longAscii}` }, ...collections.slice(1)];
 }
 if (query.has('empty')) { vaultFiles = []; vaultFolders = []; }
+let extraResolvableNotes: Array<{ path: string; relativePath: string; name: string; title: string; updatedAt: number }> = [];
+if (query.has('duptopics')) {
+  const dupNotes = [
+    { path: '/vault/A/Shared.md', relativePath: 'A/Shared.md', name: 'Shared.md', title: 'Shared', updatedAt: 1 },
+    { path: '/vault/B/Shared.md', relativePath: 'B/Shared.md', name: 'Shared.md', title: 'Shared', updatedAt: 1 },
+  ];
+  vaultFiles = [...vaultFiles, ...dupNotes];
+  vaultFolders = [...vaultFolders, 'A', 'B'];
+  topicGroupsFixture = [
+    ...topicGroupsFixture,
+    ['dups', [[dupNotes[0].path, 'Shared'], [dupNotes[1].path, 'Shared']]],
+  ];
+}
+if (query.has('unloaded')) {
+  extraResolvableNotes = [
+    { path: '/vault/Archive/Hidden Note.md', relativePath: 'Archive/Hidden Note.md', name: 'Hidden Note.md', title: 'Hidden Note', updatedAt: 1 },
+  ];
+}
+if (query.has('manytopics')) {
+  const many: [string, [string, string][]][] = [];
+  for (let index = 0; index < 240; index += 1) {
+    const tag = `topic-${String(index).padStart(3, '0')}`;
+    many.push([tag, [[`/vault/Many/Note ${index}.md`, `Note ${index}`]]]);
+  }
+  many.push([
+    'big',
+    Array.from({ length: 260 }, (_, index) => {
+      const label = `Entry ${String(index).padStart(3, '0')}`;
+      return [`/vault/Big/${label}.md`, label] as [string, string];
+    }),
+  ]);
+  topicGroupsFixture = many;
+}
 if (query.has('source-chooser')) {
   sources.push(
     { id: 's3', title: 'Thiruvalluvar', path: 'Literature/Thiruvalluvar.md', text: 'Thiruvalluvar source.', hash: 'h3', missing: false },
@@ -700,10 +733,199 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
           ? [['/vault/Research/Field notes.md', 'Field notes'], ['/vault/Loose.md', 'Loose']]
           : [];
         case 'get_denied_links':
-        case 'get_backlinks_for_note':
         case 'get_incoming_backlinks':
         case 'find_semantic_related_notes':
         case 'find_block_related_notes': return [];
+        case 'get_backlinks_for_note': {
+          if (query.has('unloaded')) {
+            return [
+              { source_path: '/vault/Archive/Hidden Note.md', source_title: 'Hidden Note', start_line: 2, end_line: 2, matched_text: null },
+              { source_path: '/vault/Deleted.md', source_title: 'Deleted', start_line: 1, end_line: 1, matched_text: null },
+            ];
+          }
+          return [];
+        }
+        case 'get_incoming_mentions': {
+          if (topicFailActive) throw new Error('Topic index unavailable');
+          if (query.has('incoming')) {
+            return {
+              items: [
+                { sourcePath: '/vault/Research/Field notes.md', sourceTitle: 'Field notes', startLine: 3, endLine: 3, matchedText: 'Loose' },
+              ],
+              truncated: true,
+            };
+          }
+          if (query.has('unloaded')) {
+            return {
+              items: [
+                { sourcePath: '/vault/Archive/Hidden Note.md', sourceTitle: 'Hidden Note', startLine: 4, endLine: 4, matchedText: 'Loose' },
+              ],
+              truncated: false,
+            };
+          }
+          return { items: [], truncated: false };
+        }
+        case 'resolve_note_refs': {
+          const targets = Array.isArray(args.targets) ? args.targets.map((target: any) => String(target ?? '')) : [];
+          if (targets.length > 1000) {
+            throw new Error(`LIMIT: resolve_note_refs accepts at most 1000 targets (got ${targets.length})`);
+          }
+          const candidates = [...vaultFiles, ...extraResolvableNotes];
+          const bulkMode = query.has('bulklinks');
+          const normalize = (value: string) => String(value ?? '').replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
+          const stripMd = (value: string) => value.replace(/\.md$/i, '');
+          const from = normalize(String(args.fromPath ?? ''));
+          const fromDir = from.includes('/') ? from.slice(0, from.lastIndexOf('/')) : '';
+          const prepared = candidates.map((note) => ({
+            note,
+            path: normalize(note.path),
+            rel: normalize(note.relativePath),
+            title: String(note.title ?? '').toLowerCase(),
+          }));
+          const resolveOne = (query: string) => {
+            const raw = String(query ?? '');
+            const lower = normalize(raw);
+            const noMd = stripMd(lower);
+            if (!noMd) return { query: raw, exists: false, path: raw, relativePath: raw, title: raw };
+            if (bulkMode && /^bulk \d+$/i.test(raw.trim())) {
+              const label = raw.trim();
+              return {
+                query: raw,
+                exists: true,
+                path: `/vault/Bulk/${label}.md`,
+                relativePath: `Bulk/${label}.md`,
+                title: label,
+              };
+            }
+            let match = prepared.find((entry) => stripMd(entry.path) === noMd || stripMd(entry.rel) === noMd);
+            if (!match) {
+              const suffixMatches = prepared.filter(
+                (entry) => stripMd(entry.rel).endsWith(`/${noMd}`) || stripMd(entry.path).endsWith(`/${noMd}`),
+              );
+              if (suffixMatches.length) {
+                match = [...suffixMatches].sort((a, b) => b.rel.length - a.rel.length || a.rel.localeCompare(b.rel))[0];
+              }
+            }
+            if (!match) {
+              const titleMatches = prepared.filter((entry) => entry.title === noMd || stripMd(entry.title) === noMd);
+              if (titleMatches.length === 1) {
+                match = titleMatches[0];
+              } else if (titleMatches.length > 1) {
+                const score = (entry: typeof titleMatches[number]) => {
+                  const dir = entry.rel.includes('/') ? entry.rel.slice(0, entry.rel.lastIndexOf('/')) : '';
+                  if (dir === fromDir) return 1000;
+                  const fromParts = fromDir.split('/').filter(Boolean);
+                  const parts = dir.split('/').filter(Boolean);
+                  let common = 0;
+                  while (
+                    common < parts.length &&
+                    common < fromParts.length &&
+                    parts[parts.length - 1 - common] === fromParts[fromParts.length - 1 - common]
+                  ) {
+                    common += 1;
+                  }
+                  return common;
+                };
+                match = [...titleMatches].sort((a, b) => score(b) - score(a) || a.rel.localeCompare(b.rel))[0];
+              }
+            }
+            if (match) {
+              return {
+                query: raw,
+                exists: true,
+                path: match.note.path,
+                relativePath: match.note.relativePath,
+                title: match.note.title,
+              };
+            }
+            const fallbackTitle = lower.split('/').pop()?.replace(/\.md$/i, '') ?? raw;
+            return {
+              query: raw,
+              exists: false,
+              path: raw,
+              relativePath: raw.replace(/\\/g, '/'),
+              title: fallbackTitle,
+            };
+          };
+          return targets.map(resolveOne);
+        }
+        case 'scan_note_mentions': {
+          const delay = Number((window as any).fixtureMentionDelayMs || 0);
+          if (delay > 0) {
+            (window as any).fixtureMentionDelayMs = 0;
+            await new Promise<void>((resolve) => setTimeout(resolve, delay));
+          }
+          if ((window as any).fixtureHoldMentionCalls) {
+            await new Promise<void>((resolve) => {
+              const waiters = ((window as any).fixtureMentionWaiters ??= []) as Array<() => void>;
+              waiters.push(resolve);
+              (window as any).fixtureReleaseMentions = () => {
+                (window as any).fixtureHoldMentionCalls = false;
+                const pending = ((window as any).fixtureMentionWaiters ?? []) as Array<() => void>;
+                delete (window as any).fixtureMentionWaiters;
+                delete (window as any).fixtureReleaseMentions;
+                for (const release of pending) release();
+              };
+            });
+          }
+          if (!query.has('mentions') && !query.has('unloaded')) return [];
+          const content = String(args.content ?? '');
+          const notePath = String(args.notePath ?? '');
+          const candidates = [...vaultFiles, ...extraResolvableNotes];
+          const byTitle = new Map<string, { title: string; paths: string[] }>();
+          for (const note of candidates) {
+            const title = String(note.title ?? '').trim();
+            const key = title.toLowerCase();
+            if (!key) continue;
+            const entry = byTitle.get(key) ?? { title, paths: [] };
+            if (!entry.paths.includes(String(note.path))) entry.paths.push(String(note.path));
+            byTitle.set(key, entry);
+          }
+          const limit = Math.max(1, Math.min(5000, Number(args.limit ?? 500)));
+          const linkSpans: Array<[number, number]> = [];
+          for (const match of content.matchAll(/\[\[[^\]]*\]\]/g)) {
+            linkSpans.push([match.index ?? 0, (match.index ?? 0) + match[0].length]);
+          }
+          const haystack = content.toLowerCase();
+          const results: Array<{
+            targetNoteId: string;
+            targetTitle: string;
+            matchedText: string;
+            start: number;
+            end: number;
+            ambiguous: boolean;
+          }> = [];
+          for (const { title, paths } of byTitle.values()) {
+            const needle = title.toLowerCase();
+            if (!needle) continue;
+            const otherPaths = paths.filter((path) => path.toLowerCase() !== notePath.toLowerCase());
+            if (otherPaths.length === 0) continue;
+            const targetPath = otherPaths[0];
+            let from = 0;
+            while (from <= haystack.length - needle.length) {
+              const at = haystack.indexOf(needle, from);
+              if (at < 0) break;
+              from = at + needle.length;
+              const end = at + title.length;
+              if (linkSpans.some(([start, stop]) => at >= start && at < stop)) continue;
+              const before = at > 0 ? content[at - 1] : '';
+              const after = end < content.length ? content[end] : '';
+              if (/[A-Za-z0-9_@]/.test(before) || /[A-Za-z0-9_]/.test(after)) continue;
+              results.push({
+                targetNoteId: targetPath,
+                targetTitle: title,
+                matchedText: content.slice(at, at + title.length),
+                start: at,
+                end,
+                ambiguous: new Set(otherPaths).size > 1,
+              });
+              if (results.length >= limit) break;
+            }
+            if (results.length >= limit) break;
+          }
+          results.sort((a, b) => a.start - b.start || b.end - a.end);
+          return results.slice(0, limit);
+        }
         case 'scan_unlinked_mentions': {
           if (!query.has('mentions')) return [];
           const content = String(args.content ?? '');
@@ -1081,6 +1303,76 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
         case 'get_topic_groups': {
           if (topicFailActive) throw new Error('Topic index unavailable');
           return structuredClone(topicGroupsFixture);
+        }
+        case 'get_topic_summaries': {
+          if (topicFailActive) throw new Error('Topic index unavailable');
+          const filterRaw = String(args.filter ?? '').trim().replace(/^[@#]+/, '').toLowerCase();
+          const sortMode = String(args.sort ?? 'alpha');
+          if (sortMode !== 'alpha' && sortMode !== 'notes') {
+            throw new Error(`INVALID_INPUT: unsupported sort "${sortMode}"`);
+          }
+          const offset = Math.max(0, Number(args.offset ?? 0));
+          const limit = Math.max(1, Math.min(1000, Number(args.limit ?? 200)));
+          const summaries = topicGroupsFixture
+            .map(([tag, entries]) => ({
+              tag,
+              noteCount: new Set((entries ?? []).map(([path]) => path)).size,
+            }))
+            .filter((item) => !filterRaw || item.tag.toLowerCase().includes(filterRaw));
+          const sorted = [...summaries].sort((a, b) =>
+            sortMode === 'notes'
+              ? b.noteCount - a.noteCount || a.tag.localeCompare(b.tag)
+              : a.tag.localeCompare(b.tag),
+          );
+          const page = sorted.slice(offset, offset + limit);
+          return {
+            totalTopics: summaries.length,
+            totalTaggedNotes: summaries.reduce((sum, item) => sum + item.noteCount, 0),
+            items: page,
+            nextOffset: offset + page.length < sorted.length ? offset + page.length : null,
+          };
+        }
+        case 'get_topic_notes': {
+          if (topicFailActive) throw new Error('Topic index unavailable');
+          const rawTag = String(args.tag ?? '').replace(/^[@#]+/, '').trim();
+          const wantedTag = rawTag.toLowerCase();
+          const found = topicGroupsFixture.find(
+            ([tag]) => tag.replace(/^[@#]+/, '').trim().toLowerCase() === wantedTag,
+          );
+          const seen = new Set<string>();
+          const notes = (found ? found[1] : [])
+            .map(([path, title]) => {
+              const normalizedPath = String(path ?? '').replace(/\\/g, '/');
+              const relativePath = normalizedPath.startsWith('/vault/')
+                ? normalizedPath.slice('/vault/'.length)
+                : normalizedPath.replace(/^\/+/, '');
+              return { path: normalizedPath, relativePath, title: String(title ?? '') };
+            })
+            .filter((item) => {
+              const key = `${item.path}\u0000${item.title}`.toLowerCase();
+              if (seen.has(key)) return false;
+              seen.add(key);
+              return true;
+            })
+            .sort((a, b) => a.title.toLowerCase().localeCompare(b.title.toLowerCase()) || a.path.localeCompare(b.path));
+          const limit = Math.max(1, Math.min(1000, Number(args.limit ?? 200)));
+          let offset = 0;
+          if (typeof args.cursor === 'string' && args.cursor) {
+            try {
+              const parsed = JSON.parse(atob(args.cursor));
+              if (parsed && typeof parsed.offset === 'number') offset = Math.max(0, parsed.offset);
+            } catch {
+              if (/^\d+$/.test(args.cursor)) offset = Number(args.cursor);
+            }
+          }
+          const page = notes.slice(offset, offset + limit);
+          const nextOffset = offset + page.length;
+          return {
+            tag: wantedTag,
+            totalNotes: notes.length,
+            items: page,
+            nextCursor: nextOffset < notes.length ? btoa(JSON.stringify({ offset: nextOffset })) : null,
+          };
         }
         case 'list_chat_sessions':
           return query.has('chats')

@@ -1,15 +1,27 @@
 import { NoteLink } from './editor/NoteLink';
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Sparkles, Zap, Link2, RefreshCw, Info, Check, X, ExternalLink, EyeOff, Eye, ChevronDown, Anchor, Unlink } from './icons';
-import { NoteFile, WikiLink } from '../types';
-import { LinkMention, BacklinkInfo, DeniedLink } from '../services/linkerService';
+import { NoteFile, WikiLink, ResolvedNoteRef, IncomingMention } from '../types';
+import {
+  LinkMention,
+  BacklinkInfo,
+  DeniedLink,
+  resolveNoteRefsForNote,
+  createNoteRefCache,
+  clearNoteRefCache,
+  cachedRefsForNote,
+  type NoteRefCache,
+} from '../services/linkerService';
 import { SemanticMatch, BlockMatch } from '../services/semantic';
 import { ErrorDetails } from '../utils/errors';
 import { PrismButton, PrismInput } from './glisse';
+import { listen } from '@tauri-apps/api/event';
 
 interface LinkHubProps {
   mentions: LinkMention[];
   backlinks: BacklinkInfo[];
+  incomingMentions?: IncomingMention[];
+  incomingMentionsTruncated?: boolean;
   related: SemanticMatch[];
   blocks: BlockMatch[];
   outbound: WikiLink[];
@@ -18,7 +30,7 @@ interface LinkHubProps {
   onAddKeyword: (keyword: string) => void;
   onDeleteKeyword: (keyword: string) => void;
   notePath: string;
-  dictionary: [string, string][];
+  vaultPath?: string;
   allNotes: NoteFile[];
   activeContent?: string;
   isLoading: boolean;
@@ -28,7 +40,10 @@ interface LinkHubProps {
   deniedEntries: DeniedLink[];
   deniedLoaded: boolean;
   onWikiLinkClick: (targetTitle: string, blockId?: string, line?: number) => void;
-  onApproveMention: (mention: LinkMention) => void;
+  onApproveMention: (
+    mention: LinkMention,
+    target?: { path: string; relativePath: string; title: string },
+  ) => void;
   onApproveSemantic: (match: SemanticMatch) => void;
   onApproveBlock: (match: BlockMatch) => void;
   onUnlinkLink: (link: WikiLink) => void;
@@ -38,7 +53,7 @@ interface LinkHubProps {
   onCollapse: () => void;
 }
 
-type LinkKind = 'keyword' | 'semantic' | 'block' | 'backlink' | 'outbound';
+type LinkKind = 'keyword' | 'semantic' | 'block' | 'backlink' | 'outbound' | 'mention';
 
 const TAG_STYLES: Record<LinkKind, { label: string; cls: string; icon: React.ReactNode }> = {
   keyword: {
@@ -66,6 +81,11 @@ const TAG_STYLES: Record<LinkKind, { label: string; cls: string; icon: React.Rea
     cls: 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30',
     icon: <ExternalLink className="w-2.5 h-2.5" filled />,
   },
+  mention: {
+    label: 'Mention',
+    cls: 'bg-fuchsia-500/10 text-fuchsia-400 border-fuchsia-500/30',
+    icon: <Link2 className="w-2.5 h-2.5" filled />,
+  },
 };
 
 const CARD_CLS =
@@ -77,6 +97,72 @@ const APPROVE_CLS =
 const DENY_CLS =
   'flex items-center gap-1 px-2 py-1 text-xs font-bold rounded-md border transition-all bg-slate-800/50 border-slate-700 text-slate-400 hover:bg-red-500/10 hover:border-red-500/40 hover:text-red-400';
 
+const PAGE_SIZE = 100;
+const EMPTY_RESOLUTION: Map<string, ResolvedNoteRef | null> = new Map();
+
+const TagPill: React.FC<{ kind: LinkKind }> = ({ kind }) => {
+  const t = TAG_STYLES[kind];
+  return (
+    <span
+      className={`shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-xs font-bold uppercase tracking-wide ${t.cls}`}
+    >
+      {t.icon}
+      {t.label}
+    </span>
+  );
+};
+
+const ActionButtons: React.FC<{ onApprove?: () => void; onDeny: () => void }> = ({
+  onApprove,
+  onDeny,
+}) => (
+  <div className="shrink-0 flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+    {onApprove && (
+      <PrismButton
+        onClick={onApprove}
+        size="sm"
+        title="Approve: create the link"
+        aria-label="Approve suggestion"
+        className={APPROVE_CLS}
+        icon={<Check className="w-3 h-3" filled />}
+      >
+        Approve
+      </PrismButton>
+    )}
+    <PrismButton
+      onClick={onDeny}
+      size="sm"
+      title="Deny: dismiss this suggestion"
+      aria-label="Deny suggestion"
+      className={DENY_CLS}
+      icon={<X className="w-3 h-3" />}
+    >
+      Deny
+    </PrismButton>
+  </div>
+);
+
+const normalizePathLower = (value: string) =>
+  String(value ?? '').replace(/\\/g, '/').toLowerCase();
+const stripMdLower = (value: string) => value.replace(/\.md$/i, '');
+const normalizeQuery = (value: string) => normalizePathLower(String(value ?? '').trim());
+const basenameOf = (value: string) =>
+  String(value ?? '').replace(/\\/g, '/').split('/').pop()?.replace(/\.md$/i, '') ?? '';
+
+interface IncomingCandidate {
+  path: string;
+  relativePath: string;
+  title: string;
+}
+
+type ActiveEntry =
+  | { kind: 'outbound'; key: string; link: WikiLink }
+  | { kind: 'mention'; key: string; mention: LinkMention }
+  | { kind: 'semantic'; key: string; match: SemanticMatch }
+  | { kind: 'block'; key: string; match: BlockMatch }
+  | { kind: 'incoming'; key: string; mention: IncomingMention }
+  | { kind: 'backlink'; key: string; backlink: BacklinkInfo };
+
 /** One unified section for every kind of connection to the current note,
  *  differentiated by tag pills and driven by Approve / Deny / Refresh actions.
  *  Denied entries live in the Editor (props) so dismissing every suggestion
@@ -84,6 +170,8 @@ const DENY_CLS =
 export const LinkHub: React.FC<LinkHubProps> = ({
   mentions,
   backlinks,
+  incomingMentions = [],
+  incomingMentionsTruncated = false,
   related,
   blocks,
   outbound,
@@ -91,7 +179,7 @@ export const LinkHub: React.FC<LinkHubProps> = ({
   onAddKeyword,
   onDeleteKeyword,
   notePath,
-  dictionary,
+  vaultPath = '',
   allNotes,
   activeContent = '',
   isLoading,
@@ -108,13 +196,236 @@ export const LinkHub: React.FC<LinkHubProps> = ({
   onRefresh,
   onCollapse,
 }) => {
-  const previewContext = { notes: allNotes, notePath, activeContent, onOpen: onWikiLinkClick };
   // Three-tab navigation: active suggestions/links vs denied suggestions
   // (keyword/semantic/block) vs hidden applied links (outbound/backlink).
   const [activeTab, setActiveTab] = useState<'active' | 'denied' | 'hidden'>('active');
   // Manual local-keyword entry (hidden from the note, managed here).
   const [keywordInput, setKeywordInput] = useState('');
   const tabsRef = useRef<HTMLDivElement>(null);
+  const [activeLimit, setActiveLimit] = useState(PAGE_SIZE);
+  const [deniedLimit, setDeniedLimit] = useState(PAGE_SIZE);
+  const [hiddenLimit, setHiddenLimit] = useState(PAGE_SIZE);
+  const [mentionTargets, setMentionTargets] = useState<Record<string, string>>({});
+
+  // Per-note resolution cache + state, keyed by vault+note so duplicate-title
+  // tie-breaks never leak from one source note to another.
+  const cacheRef = useRef<NoteRefCache>(createNoteRefCache());
+  const resolutionScope = `${vaultPath.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()}\u0000${normalizePathLower(notePath)}`;
+  const [resolutionByScope, setResolutionByScope] = useState<
+    Map<string, Map<string, ResolvedNoteRef | null>>
+  >(new Map());
+  const [vaultRevision, setVaultRevision] = useState(0);
+  const resolveSeqRef = useRef(0);
+
+  useEffect(() => {
+    cacheRef.current.clear();
+    setResolutionByScope(new Map());
+    setVaultRevision((value) => value + 1);
+  }, [vaultPath]);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    listen('vault-changed', () => {
+      if (disposed) return;
+      clearNoteRefCache(cacheRef.current);
+      setResolutionByScope(new Map());
+      setVaultRevision((value) => value + 1);
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch((e) => console.error('LinkHub failed to listen for vault changes:', e));
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    setActiveLimit(PAGE_SIZE);
+    setDeniedLimit(PAGE_SIZE);
+    setHiddenLimit(PAGE_SIZE);
+    setMentionTargets({});
+  }, [notePath]);
+
+  const localPaths = useMemo(() => {
+    const paths = new Set<string>();
+    for (const note of allNotes) {
+      for (const value of [note.path, note.relativePath, note.name]) {
+        if (!value) continue;
+        const normalized = normalizePathLower(value);
+        paths.add(normalized);
+        paths.add(stripMdLower(normalized));
+      }
+    }
+    return paths;
+  }, [allNotes]);
+  const localTitles = useMemo(() => {
+    const titles = new Set<string>();
+    for (const note of allNotes) {
+      if (note.title) {
+        titles.add(note.title.trim().toLowerCase());
+        titles.add(stripMdLower(note.title.trim().toLowerCase()));
+      }
+    }
+    return titles;
+  }, [allNotes]);
+
+  const isLocallyKnown = useCallback(
+    (query: string) => {
+      const key = normalizeQuery(query);
+      if (!key) return false;
+      const noMd = stripMdLower(key);
+      return (
+        localPaths.has(key) ||
+        localPaths.has(noMd) ||
+        localTitles.has(key) ||
+        localTitles.has(noMd)
+      );
+    },
+    [localPaths, localTitles],
+  );
+
+  const mentionQuery = useCallback(
+    (mention: LinkMention) =>
+      (mention.targetTitle && mention.targetTitle.trim()) ||
+      String(mention.targetNoteId ?? '').trim(),
+    [],
+  );
+
+  const resolutionQueries = useMemo(() => {
+    const queries: string[] = [];
+    const seen = new Set<string>();
+    const add = (raw: string | undefined | null) => {
+      const query = String(raw ?? '').trim();
+      if (!query) return;
+      const key = normalizeQuery(query);
+      if (!key || seen.has(key) || isLocallyKnown(query)) return;
+      seen.add(key);
+      queries.push(query);
+    };
+    for (const link of outbound) add(link.targetTitle);
+    for (const mention of mentions) add(mentionQuery(mention));
+    for (const match of related) add(match.note_id);
+    for (const match of blocks) add(match.note_id);
+    for (const mention of incomingMentions) add(mention.sourcePath);
+    for (const backlink of backlinks) add(backlink.source_path);
+    return queries;
+  }, [outbound, mentions, related, blocks, incomingMentions, backlinks, isLocallyKnown, mentionQuery]);
+
+  useEffect(() => {
+    if (!vaultPath || !notePath) return;
+    const cached = cachedRefsForNote(cacheRef.current, vaultPath, notePath);
+    if (cached.size === 0) return;
+    setResolutionByScope((prev) => {
+      const existing = prev.get(resolutionScope);
+      const next = new Map(existing ?? []);
+      for (const [key, ref] of cached) {
+        if (!next.has(key)) next.set(key, ref.exists ? ref : null);
+      }
+      if (existing && next.size === existing.size) return prev;
+      const scopes = new Map(prev);
+      scopes.set(resolutionScope, next);
+      return scopes;
+    });
+  }, [resolutionScope, vaultPath, notePath, vaultRevision]);
+
+  useEffect(() => {
+    if (!vaultPath || !notePath || resolutionQueries.length === 0) return;
+    const seq = ++resolveSeqRef.current;
+    let cancelled = false;
+    resolveNoteRefsForNote(cacheRef.current, vaultPath, notePath, resolutionQueries, {
+      isCancelled: () => cancelled || seq !== resolveSeqRef.current,
+      onBatch: (refs) => {
+        if (cancelled || seq !== resolveSeqRef.current) return;
+        setResolutionByScope((prev) => {
+          const scopeMap = new Map(prev.get(resolutionScope) ?? []);
+          for (const ref of refs) {
+            const key = normalizeQuery(ref.query);
+            if (!key) continue;
+            const entry = ref.exists ? ref : null;
+            scopeMap.set(key, entry);
+            scopeMap.set(stripMdLower(key), entry);
+          }
+          const scopes = new Map(prev);
+          scopes.set(resolutionScope, scopeMap);
+          return scopes;
+        });
+      },
+    }).catch(() => {
+      // Browser mocks / offline environments: local existence still applies.
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [vaultPath, notePath, resolutionScope, resolutionQueries, vaultRevision]);
+
+  const currentResolution =
+    resolutionByScope.get(resolutionScope) ?? EMPTY_RESOLUTION;
+
+  const resolvedRefFor = useCallback(
+    (query: string): ResolvedNoteRef | null | undefined => {
+      const key = normalizeQuery(query);
+      if (!key) return undefined;
+      if (currentResolution.has(key)) return currentResolution.get(key);
+      const noMd = stripMdLower(key);
+      if (currentResolution.has(noMd)) return currentResolution.get(noMd);
+      return undefined;
+    },
+    [currentResolution],
+  );
+
+  const refForQuery = useCallback(
+    (query: string): ResolvedNoteRef | undefined => {
+      const key = normalizeQuery(query);
+      if (!key) return undefined;
+      if (isLocallyKnown(query)) {
+        const noMd = stripMdLower(key);
+        const note = allNotes.find((candidate) => {
+          const candidates = [
+            normalizePathLower(candidate.path),
+            normalizePathLower(candidate.relativePath),
+            normalizePathLower(candidate.name),
+            candidate.title.trim().toLowerCase(),
+          ];
+          return candidates.some(
+            (value) => value === key || stripMdLower(value) === noMd,
+          );
+        });
+        if (note) {
+          return {
+            query,
+            exists: true,
+            path: note.path,
+            relativePath: note.relativePath,
+            title: note.title,
+          };
+        }
+      }
+      const resolved = resolvedRefFor(query);
+      return resolved && resolved.exists ? resolved : undefined;
+    },
+    [allNotes, isLocallyKnown, resolvedRefFor],
+  );
+
+  const existsFor = useCallback(
+    (query: string): boolean => {
+      if (isLocallyKnown(query)) return true;
+      const resolved = resolvedRefFor(query);
+      return Boolean(resolved && resolved.exists);
+    },
+    [isLocallyKnown, resolvedRefFor],
+  );
+
+  const mentionExists = useCallback(
+    (mention: LinkMention): boolean => {
+      if (isLocallyKnown(String(mention.targetNoteId ?? ''))) return true;
+      return existsFor(mentionQuery(mention));
+    },
+    [existsFor, isLocallyKnown, mentionQuery],
+  );
 
   // Arrow keys move between tabs (WAI-ARIA tabs pattern); the active tab is
   // the only one in the page tab order, so Tab exits the tablist entirely.
@@ -144,10 +455,14 @@ export const LinkHub: React.FC<LinkHubProps> = ({
 
   // Stable keys (content-offset independent) so dismissals survive edits/refresh.
   const mentionKey = (m: LinkMention) => `keyword-${m.targetNoteId}-${m.matchedText}`;
+  const mentionStateKey = (m: LinkMention) =>
+    `${m.targetNoteId}:${m.start}:${m.end}:${m.matchedText}`;
   const semanticKey = (m: SemanticMatch) => `semantic-${m.note_id}`;
   const blockKey = (m: BlockMatch) => `block-${m.note_id}-${m.block_id}`;
   const outboundKey = (l: WikiLink) => `outbound-${l.targetTitle.toLowerCase()}`;
   const backlinkKey = (b: BacklinkInfo) => `backlink-${b.source_path.toLowerCase()}`;
+  const incomingKey = (m: IncomingMention) =>
+    `incoming-${m.sourcePath.toLowerCase()}-${m.startLine}-${m.matchedText}`;
   const deniedKey = (d: DeniedLink) =>
     d.kind === 'semantic'
       ? `semantic-${d.target}`
@@ -169,23 +484,35 @@ export const LinkHub: React.FC<LinkHubProps> = ({
     (d) => d.kind === 'outbound' || d.kind === 'backlink'
   );
 
-  const titleForId = (id: string) => {
-    const needle = String(id ?? '').toLowerCase();
-    const note = allNotes.find((n) =>
-      n.path.toLowerCase() === needle ||
-      n.relativePath.toLowerCase() === needle ||
-      n.title.toLowerCase() === needle
-    );
-    if (note) return note.title;
-    const entry = dictionary.find(([path, label]) =>
-      path?.toLowerCase() === needle || label?.toLowerCase() === needle
-    );
-    return entry?.[1] ?? id;
-  };
-  const titleByPath = (path: string) =>
-    allNotes.find((n) => n.path === path)?.title ??
-    path.split(/[\\/]/).pop()?.replace(/\.md$/i, '') ??
-    path;
+  const titleForId = useCallback(
+    (id: string) => {
+      const needle = normalizeQuery(id);
+      const note = allNotes.find((n) => {
+        const candidates = [
+          normalizePathLower(n.path),
+          normalizePathLower(n.relativePath),
+          n.title.trim().toLowerCase(),
+        ];
+        return candidates.some(
+          (value) => value === needle || stripMdLower(value) === stripMdLower(needle),
+        );
+      });
+      if (note) return note.title;
+      const ref = refForQuery(id);
+      if (ref?.title) return ref.title;
+      return basenameOf(id) || id;
+    },
+    [allNotes, refForQuery],
+  );
+  const titleByPath = useCallback(
+    (path: string) => {
+      const ref = refForQuery(path);
+      if (ref?.title) return ref.title;
+      const found = allNotes.find((n) => n.path === path || n.relativePath === path);
+      return found ? found.title : basenameOf(path) || path;
+    },
+    [allNotes, refForQuery],
+  );
   const labelForEntry = (d: DeniedLink) =>
     d.kind === 'keyword' ? d.matched_text ?? d.target : titleByPath(d.target) ?? d.target;
 
@@ -203,33 +530,41 @@ export const LinkHub: React.FC<LinkHubProps> = ({
   }, [outbound, deniedEntries]);
 
   // Only surface connections whose target/source note actually exists in the
-  // current vault (`allNotes`). Notes from other vaults — or notes that were
-  // deleted (stale SQLite rows) — would otherwise show as ghost suggestions.
-  const knownPaths = useMemo(
-    () => new Set(allNotes.map((n) => n.path.toLowerCase())),
-    [allNotes]
-  );
-  const knownTitles = useMemo(
-    () => new Set(allNotes.map((n) => n.title.toLowerCase())),
-    [allNotes]
-  );
-
+  // active vault: locally loaded notes are immediately trusted, and unloaded
+  // targets are verified through resolve_note_refs (which rejects deleted
+  // rows and entries from another vault). Unresolved targets stay hidden.
   const visibleOutbound = outbound.filter(
-    (l) => !denied.has(outboundKey(l)) && knownTitles.has(l.targetTitle.toLowerCase())
+    (l) => !denied.has(outboundKey(l)) && existsFor(l.targetTitle)
   );
 
   const visibleMentions = mentions.filter(
-    (m) => !denied.has(mentionKey(m)) && knownPaths.has(m.targetNoteId.toLowerCase())
+    (m) => !denied.has(mentionKey(m)) && mentionExists(m)
   );
   const visibleRelated = related.filter(
-    (m) => !denied.has(semanticKey(m)) && knownPaths.has(m.note_id.toLowerCase())
+    (m) => !denied.has(semanticKey(m)) && existsFor(m.note_id)
   );
   const visibleBlocks = blocks.filter(
-    (m) => !denied.has(blockKey(m)) && knownPaths.has(m.note_id.toLowerCase())
+    (m) => !denied.has(blockKey(m)) && existsFor(m.note_id)
   );
-  const visibleBacklinks = backlinks.filter(
-    (b) => !denied.has(backlinkKey(b)) && knownPaths.has(b.source_path.toLowerCase())
-  );
+  const visibleIncoming = incomingMentions.filter((m) => {
+    const key = `backlink-${m.sourcePath.toLowerCase()}`;
+    return !denied.has(key) && existsFor(m.sourcePath);
+  });
+  const visibleBacklinks = backlinks.filter((b) => {
+    if (denied.has(backlinkKey(b)) || !existsFor(b.source_path)) return false;
+    // Legacy backlink rows for unlinked mentions duplicate get_incoming_mentions.
+    if (
+      b.matched_text &&
+      incomingMentions.some(
+        (m) =>
+          normalizePathLower(m.sourcePath) === normalizePathLower(b.source_path) &&
+          m.startLine === b.start_line,
+      )
+    ) {
+      return false;
+    }
+    return true;
+  });
 
   // A note that is both an applied (outbound) link and an incoming backlink is
   // shown once — the backlink card gains the "Applied" pill + Unlink action and
@@ -243,59 +578,371 @@ export const LinkHub: React.FC<LinkHubProps> = ({
   const standaloneOutbound = visibleOutbound.filter(
     (l) => !backlinkTitleSet.has(l.targetTitle.toLowerCase())
   );
-  const total =
-    keywords.length +
-    visibleMentions.length +
-    visibleRelated.length +
-    visibleBlocks.length +
-    visibleBacklinks.length +
-    standaloneOutbound.length;
+
+  const activeEntries: ActiveEntry[] = [
+    ...standaloneOutbound.map((link, index) => ({
+      kind: 'outbound' as const,
+      key: `${outboundKey(link)}:${index}`,
+      link,
+    })),
+    ...visibleMentions.map((mention, index) => ({
+      kind: 'mention' as const,
+      key: `${mentionKey(mention)}:${mention.start}:${mention.end}:${index}`,
+      mention,
+    })),
+    ...visibleRelated.map((match, index) => ({
+      kind: 'semantic' as const,
+      key: `${semanticKey(match)}:${index}`,
+      match,
+    })),
+    ...visibleBlocks.map((match, index) => ({
+      kind: 'block' as const,
+      key: `${blockKey(match)}:${index}`,
+      match,
+    })),
+    ...visibleIncoming.map((mention, index) => ({
+      kind: 'incoming' as const,
+      key: `${incomingKey(mention)}:${index}`,
+      mention,
+    })),
+    ...visibleBacklinks.map((backlink, index) => ({
+      kind: 'backlink' as const,
+      key: `${backlinkKey(backlink)}:${index}`,
+      backlink,
+    })),
+  ];
+
+  const total = keywords.length + activeEntries.length;
 
   const handleRefresh = () => {
     onRefresh();
   };
 
-  const TagPill: React.FC<{ kind: LinkKind }> = ({ kind }) => {
-    const t = TAG_STYLES[kind];
-    return (
-      <span
-        className={`shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-xs font-bold uppercase tracking-wide ${t.cls}`}
-      >
-        {t.icon}
-        {t.label}
-      </span>
-    );
+  const previewContext = useMemo(() => {
+    const resolvedRefs = new Map<string, ResolvedNoteRef>();
+    for (const [key, ref] of currentResolution) {
+      if (ref && ref.exists) resolvedRefs.set(key, ref);
+    }
+    return { notes: allNotes, notePath, activeContent, onOpen: onWikiLinkClick, resolvedRefs };
+  }, [allNotes, notePath, activeContent, onWikiLinkClick, currentResolution]);
+
+  const mentionCandidates = useCallback(
+    (mention: LinkMention): IncomingCandidate[] => {
+      const titleKey = (mention.targetTitle ?? '').trim().toLowerCase();
+      const idKey = normalizeQuery(mention.targetNoteId);
+      const candidates = new Map<string, IncomingCandidate>();
+      for (const note of allNotes) {
+        const titleMatches = Boolean(
+          titleKey &&
+            (note.title.trim().toLowerCase() === titleKey ||
+              stripMdLower(basenameOf(note.name || note.relativePath)).toLowerCase() === titleKey),
+        );
+        const pathMatches = Boolean(
+          idKey &&
+            (normalizePathLower(note.path) === idKey ||
+              stripMdLower(normalizePathLower(note.path)) === stripMdLower(idKey) ||
+              normalizePathLower(note.relativePath) === idKey),
+        );
+        if (titleMatches || pathMatches) {
+          candidates.set(note.path.toLowerCase(), {
+            path: note.path,
+            relativePath: note.relativePath || note.path,
+            title: note.title,
+          });
+        }
+      }
+      const ref =
+        refForQuery(mentionQuery(mention)) ?? (mention.targetNoteId ? refForQuery(mention.targetNoteId) : undefined);
+      if (ref?.exists && ref.path) {
+        candidates.set(ref.path.toLowerCase(), {
+          path: ref.path,
+          relativePath: ref.relativePath || ref.path,
+          title: ref.title || mention.targetTitle || basenameOf(ref.path),
+        });
+      }
+      return [...candidates.values()].sort((a, b) =>
+        a.relativePath.localeCompare(b.relativePath),
+      );
+    },
+    [allNotes, mentionQuery, refForQuery],
+  );
+
+  const renderEntry = (entry: ActiveEntry) => {
+    switch (entry.kind) {
+      case 'outbound': {
+        const l = entry.link;
+        const targetRef = refForQuery(l.targetTitle);
+        return (
+          <div
+            key={entry.key}
+            className={CARD_CLS}
+            onClick={() => onWikiLinkClick(targetRef?.path || l.targetTitle, l.blockId)}
+          >
+            <TagPill kind="outbound" />
+            <div className="flex-1 min-w-0">
+              <div className="text-xs font-semibold text-slate-200 truncate">
+                <NoteLink raw={`${l.targetTitle}${l.blockId ? `#${l.blockId}` : ''}`} context={previewContext} />
+              </div>
+              <div className="text-xs text-slate-500 truncate">
+                {l.alias
+                  ? `Linked via \u201c${l.alias}\u201d`
+                  : l.blockId
+                    ? `Links to ${l.blockId}`
+                    : 'Existing wiki link'}
+              </div>
+            </div>
+            <PrismButton
+              onClick={(e) => {
+                e.stopPropagation();
+                onUnlinkLink(l);
+              }}
+              title="Unlink: remove the [[wikilink]] syntax, keep the text"
+              className="flex items-center gap-1 px-2 py-1 text-xs font-bold rounded-md border transition-all bg-slate-800/50 border-slate-700 text-slate-400 hover:bg-amber-500/10 hover:border-amber-500/40 hover:text-amber-400"
+              icon={<Unlink className="w-3 h-3" />}
+            >
+              Unlink
+            </PrismButton>
+            <PrismButton
+              onClick={(e) => {
+                e.stopPropagation();
+                onDeny('outbound', l.targetTitle);
+              }}
+              title="Hide this applied link"
+              className={DENY_CLS}
+              icon={<X className="w-3 h-3" />}
+            >
+              Hide
+            </PrismButton>
+          </div>
+        );
+      }
+      case 'mention': {
+        const m = entry.mention;
+        const title =
+          (m.targetTitle && m.targetTitle.trim()) ||
+          refForQuery(mentionQuery(m))?.title ||
+          titleForId(m.targetNoteId);
+        const stateKey = mentionStateKey(m);
+        const candidates = m.ambiguous ? mentionCandidates(m) : [];
+        const selectedPath = mentionTargets[stateKey] ?? '';
+        const chosen = selectedPath
+          ? candidates.find((candidate) => candidate.path === selectedPath)
+          : undefined;
+        const targetRef = refForQuery(mentionQuery(m)) ?? refForQuery(m.targetNoteId);
+        return (
+          <div
+            key={entry.key}
+            className={`${CARD_CLS} linkhub-mention${m.ambiguous ? ' linkhub-mention-ambiguous' : ''}`}
+            data-ambiguous={m.ambiguous ? 'true' : undefined}
+            onClick={() => onWikiLinkClick(targetRef?.path || title)}
+          >
+            <TagPill kind="keyword" />
+            <div className="flex-1 min-w-0">
+              <div className="text-xs font-semibold text-slate-200 truncate">
+                &ldquo;@{m.matchedText}&rdquo;
+              </div>
+              <div className="text-xs text-slate-500 truncate">
+                → <NoteLink raw={title} context={previewContext}/>
+              </div>
+              {m.ambiguous && candidates.length > 0 && (
+                <select
+                  aria-label={`Choose note for ${title}`}
+                  className="linkhub-mention-target mt-1 max-w-full rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-xs text-slate-300"
+                  value={selectedPath}
+                  onClick={(event) => event.stopPropagation()}
+                  onChange={(event) => {
+                    const value = event.target.value;
+                    setMentionTargets((prev) => ({ ...prev, [stateKey]: value }));
+                  }}
+                >
+                  <option value="">{title} (title link)</option>
+                  {candidates.map((candidate) => (
+                    <option key={candidate.path} value={candidate.path}>
+                      {candidate.relativePath || candidate.title}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+            <ActionButtons
+              onApprove={() => onApproveMention(m, chosen)}
+              onDeny={() => onDeny('keyword', m.targetNoteId, m.matchedText, m.start, m.end)}
+            />
+          </div>
+        );
+      }
+      case 'semantic': {
+        const m = entry.match;
+        const ref = refForQuery(m.note_id);
+        const title = ref?.title || titleByPath(m.note_id);
+        return (
+          <div key={entry.key} className={CARD_CLS} onClick={() => onWikiLinkClick(ref?.path || title)}>
+            <TagPill kind="semantic" />
+            <div className="flex-1 min-w-0">
+              <div className="text-xs font-semibold text-slate-200 truncate"><NoteLink raw={title} context={previewContext}/></div>
+              <div className="text-xs text-slate-500 truncate">
+                {Math.round(m.score * 100)}% similar
+              </div>
+              {m.matched_text && (
+                <div
+                  className="mt-1 text-xs text-brand-300/80 line-clamp-2 whitespace-normal border-l-2 border-brand-500/40 pl-2 cursor-pointer"
+                  title={
+                    m.matched_block_id
+                      ? 'Jump to the passage in this note that matched'
+                      : 'The passage in this note that best matched'
+                  }
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onWikiLinkClick(ref?.path || title, m.matched_block_id ? `^${m.matched_block_id}` : undefined);
+                  }}
+                >
+                  &ldquo;{m.matched_text.split('\n').join(' ').slice(0, 220)}
+                  {m.matched_text.length > 220 ? '…' : ''}&rdquo;
+                </div>
+              )}
+            </div>
+            <ActionButtons
+              onApprove={() => onApproveSemantic(m)}
+              onDeny={() => onDeny('semantic', m.note_id)}
+            />
+          </div>
+        );
+      }
+      case 'block': {
+        const m = entry.match;
+        const ref = refForQuery(m.note_id);
+        const title = ref?.title || titleByPath(m.note_id);
+        return (
+          <div
+            key={entry.key}
+            className={CARD_CLS}
+            onClick={() => onWikiLinkClick(ref?.path || title, `^${m.block_id}`)}
+          >
+            <TagPill kind="block" />
+            <div className="flex-1 min-w-0">
+              <div className="text-xs font-semibold text-slate-200 truncate"><NoteLink raw={title} context={previewContext}/></div>
+              <div className="text-xs text-slate-500 line-clamp-2 whitespace-normal">
+                {m.text.split('\n').join(' ')}
+              </div>
+              <div className="text-xs text-indigo-400/70 truncate">
+                {Math.round(m.score * 100)}% · #{m.block_id}
+              </div>
+            </div>
+            <ActionButtons
+              onApprove={() => onApproveBlock(m)}
+              onDeny={() => onDeny('block', m.note_id, m.block_id)}
+            />
+          </div>
+        );
+      }
+      case 'incoming': {
+        const m = entry.mention;
+        const ref = refForQuery(m.sourcePath);
+        return (
+          <div
+            key={entry.key}
+            className={`${CARD_CLS} linkhub-incoming-mention`}
+            onClick={() => onWikiLinkClick(ref?.path || m.sourcePath, undefined, m.startLine)}
+          >
+            <TagPill kind="mention" />
+            <div className="flex-1 min-w-0">
+              <div className="text-xs font-semibold text-slate-200 truncate">
+                <NoteLink raw={m.sourceTitle || basenameOf(m.sourcePath)} context={previewContext}/>
+              </div>
+              <div className="text-xs text-slate-500 truncate">
+                Mentioned via &ldquo;{m.matchedText}&rdquo; — not linked
+                {m.startLine > 0 && ` · line ${m.startLine}${m.endLine > m.startLine ? `–${m.endLine}` : ''}`}
+              </div>
+            </div>
+            <PrismButton
+              onClick={(e) => {
+                e.stopPropagation();
+                onDeny('backlink', m.sourcePath, m.matchedText);
+              }}
+              title="Hide this incoming mention"
+              className={DENY_CLS}
+              icon={<X className="w-3 h-3" />}
+            >
+              Hide
+            </PrismButton>
+          </div>
+        );
+      }
+      case 'backlink': {
+        const b = entry.backlink;
+        const mutual = outboundByTitle.get(b.source_title.toLowerCase());
+        const ref = refForQuery(b.source_path);
+        return (
+          <div
+            key={entry.key}
+            className={CARD_CLS}
+            onClick={() => onWikiLinkClick(ref?.path || b.source_path, undefined, b.start_line)}
+          >
+            {mutual && <TagPill kind="outbound" />}
+            <TagPill kind="backlink" />
+            <div className="flex-1 min-w-0">
+              <div className="text-xs font-semibold text-slate-200 truncate"><NoteLink raw={b.source_title} context={previewContext}/></div>
+              <div className="text-xs text-slate-500 truncate">
+                {b.matched_text
+                  ? `Mentioned via \u201c${b.matched_text}\u201d \u2014 not linked`
+                  : 'Links to this note'}
+                {b.start_line > 0 && ` · line ${b.start_line}${b.end_line > b.start_line ? `–${b.end_line}` : ''}`}
+              </div>
+            </div>
+            {mutual && (
+              <PrismButton
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onUnlinkLink(mutual);
+                }}
+                title="Unlink: remove the [[wikilink]] syntax, keep the text"
+                className="flex items-center gap-1 px-2 py-1 text-xs font-bold rounded-md border transition-all bg-slate-800/50 border-slate-700 text-slate-400 hover:bg-amber-500/10 hover:border-amber-500/40 hover:text-amber-400"
+                icon={<Unlink className="w-3 h-3" />}
+              >
+                Unlink
+              </PrismButton>
+            )}
+            <PrismButton
+              onClick={(e) => {
+                e.stopPropagation();
+                onDeny('backlink', b.source_path);
+              }}
+              title="Delete/hide this backlink"
+              className={DENY_CLS}
+              icon={<X className="w-3 h-3" />}
+            >
+              Delete
+            </PrismButton>
+          </div>
+        );
+      }
+    }
   };
 
-  const ActionButtons: React.FC<{ onApprove?: () => void; onDeny: () => void }> = ({
-    onApprove,
-    onDeny,
-  }) => (
-    <div className="shrink-0 flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
-      {onApprove && (
+  const renderPaging = (
+    shown: number,
+    totalCount: number,
+    onMore: () => void,
+    label: string,
+  ) => {
+    if (totalCount <= shown) return null;
+    const remaining = totalCount - shown;
+    return (
+      <div className="linkhub-paging flex items-center justify-between gap-2 pt-1">
+        <span className="text-xs text-slate-500" aria-live="polite">
+          Showing {shown} of {totalCount.toLocaleString()} {label}.
+        </span>
         <PrismButton
-          onClick={onApprove}
+          onClick={onMore}
           size="sm"
-          title="Approve: create the link"
-          aria-label="Approve suggestion"
-          className={APPROVE_CLS}
-          icon={<Check className="w-3 h-3" filled />}
+          aria-label={`Show more ${label} (${remaining} remaining)`}
+          className="text-xs font-semibold text-brand-400 hover:text-brand-300"
         >
-          Approve
+          Show more
         </PrismButton>
-      )}
-      <PrismButton
-        onClick={onDeny}
-        size="sm"
-        title="Deny: dismiss this suggestion"
-        aria-label="Deny suggestion"
-        className={DENY_CLS}
-        icon={<X className="w-3 h-3" />}
-      >
-        Deny
-      </PrismButton>
-    </div>
-  );
+      </div>
+    );
+  };
 
   return (
     <div className="linkhub-panel relative h-full flex flex-col overflow-hidden bg-panel rounded-t-2xl">
@@ -403,7 +1050,7 @@ export const LinkHub: React.FC<LinkHubProps> = ({
             </div>
           ) : (
             <div className="space-y-1.5">
-              {deniedSuggestions.map((d) => {
+              {deniedSuggestions.slice(0, deniedLimit).map((d) => {
                 const kind = d.kind as LinkKind;
                 const pillKind: LinkKind = kind === 'block' || kind === 'semantic' ? kind : 'keyword';
                 return (
@@ -430,6 +1077,7 @@ export const LinkHub: React.FC<LinkHubProps> = ({
                   </div>
                 );
               })}
+              {renderPaging(deniedLimit, deniedSuggestions.length, () => setDeniedLimit((limit) => limit + PAGE_SIZE), 'denied suggestions')}
             </div>
           )}
         </div>
@@ -465,7 +1113,7 @@ export const LinkHub: React.FC<LinkHubProps> = ({
             </div>
           ) : (
             <div className="space-y-1.5">
-              {hiddenLinks.map((d) => {
+              {hiddenLinks.slice(0, hiddenLimit).map((d) => {
                 const kind = d.kind as LinkKind;
                 const pillKind: LinkKind = kind === 'outbound' || kind === 'backlink' ? kind : 'keyword';
                 return (
@@ -492,6 +1140,7 @@ export const LinkHub: React.FC<LinkHubProps> = ({
                   </div>
                 );
               })}
+              {renderPaging(hiddenLimit, hiddenLinks.length, () => setHiddenLimit((limit) => limit + PAGE_SIZE), 'hidden links')}
             </div>
           )}
         </div>
@@ -563,6 +1212,16 @@ export const LinkHub: React.FC<LinkHubProps> = ({
           </div>
         </div>
 
+        {incomingMentionsTruncated && (
+          <div
+            role="status"
+            data-linkhub-truncated=""
+            className="linkhub-truncated-note mb-3 rounded-md border border-slate-800 bg-slate-900/60 px-3 py-2 text-xs text-slate-400"
+          >
+            Incoming mentions are truncated: showing the first {incomingMentions.length}. More unlinked mentions exist in this vault.
+          </div>
+        )}
+
         {error ? (
           <div className="text-xs text-slate-500 flex items-start gap-1.5 py-1">
             <Info className="w-3.5 h-3.5 text-slate-600 shrink-0 mt-0.5" />
@@ -588,178 +1247,9 @@ export const LinkHub: React.FC<LinkHubProps> = ({
             </span>
           </div>
         ) : (
-          <div className="space-y-2">
-            {standaloneOutbound.map((l) => (
-              <div
-                key={outboundKey(l)}
-                className={CARD_CLS}
-                onClick={() => onWikiLinkClick(l.targetTitle, l.blockId)}
-              >
-                <TagPill kind="outbound" />
-                <div className="flex-1 min-w-0">
-                  <div className="text-xs font-semibold text-slate-200 truncate">
-                    <NoteLink raw={`${l.targetTitle}${l.blockId ? `#${l.blockId}` : ''}`} context={previewContext} />
-                  </div>
-                  <div className="text-xs text-slate-500 truncate">
-                    {l.alias
-                      ? `Linked via \u201c${l.alias}\u201d`
-                      : l.blockId
-                        ? `Links to ${l.blockId}`
-                        : 'Existing wiki link'}
-                  </div>
-                </div>
-                <PrismButton
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onUnlinkLink(l);
-                  }}
-                  title="Unlink: remove the [[wikilink]] syntax, keep the text"
-                  className="flex items-center gap-1 px-2 py-1 text-xs font-bold rounded-md border transition-all bg-slate-800/50 border-slate-700 text-slate-400 hover:bg-amber-500/10 hover:border-amber-500/40 hover:text-amber-400"
-                  icon={<Unlink className="w-3 h-3" />}
-                >
-                  Unlink
-                </PrismButton>
-                <PrismButton
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onDeny('outbound', l.targetTitle);
-                  }}
-                  title="Hide this applied link"
-                  className={DENY_CLS}
-                  icon={<X className="w-3 h-3" />}
-                >
-                  Hide
-                </PrismButton>
-              </div>
-            ))}
-
-            {visibleMentions.map((m) => {
-              const title = titleForId(m.targetNoteId);
-              return (
-                <div key={`${mentionKey(m)}:${m.start}:${m.end}`} className={CARD_CLS} onClick={() => onWikiLinkClick(title)}>
-                  <TagPill kind="keyword" />
-                  <div className="flex-1 min-w-0">
-                    <div className="text-xs font-semibold text-slate-200 truncate">
-                      &ldquo;@{m.matchedText}&rdquo;
-                    </div>
-                    <div className="text-xs text-slate-500 truncate">→ <NoteLink raw={title} context={previewContext}/></div>
-                  </div>
-                  <ActionButtons
-                    onApprove={() => onApproveMention(m)}
-                    onDeny={() => onDeny('keyword', m.targetNoteId, m.matchedText, m.start, m.end)}
-                  />
-                </div>
-              );
-            })}
-
-            {visibleRelated.map((m) => {
-              const title = titleByPath(m.note_id);
-              return (
-                <div key={semanticKey(m)} className={CARD_CLS} onClick={() => onWikiLinkClick(title)}>
-                  <TagPill kind="semantic" />
-                  <div className="flex-1 min-w-0">
-                    <div className="text-xs font-semibold text-slate-200 truncate"><NoteLink raw={title} context={previewContext}/></div>
-                    <div className="text-xs text-slate-500 truncate">
-                      {Math.round(m.score * 100)}% similar
-                    </div>
-                    {m.matched_text && (
-                      <div
-                        className="mt-1 text-xs text-brand-300/80 line-clamp-2 whitespace-normal border-l-2 border-brand-500/40 pl-2 cursor-pointer"
-                        title={
-                          m.matched_block_id
-                            ? 'Jump to the passage in this note that matched'
-                            : 'The passage in this note that best matched'
-                        }
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onWikiLinkClick(title, m.matched_block_id ? `^${m.matched_block_id}` : undefined);
-                        }}
-                      >
-                        &ldquo;{m.matched_text.split('\n').join(' ').slice(0, 220)}
-                        {m.matched_text.length > 220 ? '…' : ''}&rdquo;
-                      </div>
-                    )}
-                  </div>
-                  <ActionButtons
-                    onApprove={() => onApproveSemantic(m)}
-                    onDeny={() => onDeny('semantic', m.note_id)}
-                  />
-                </div>
-              );
-            })}
-
-            {visibleBlocks.map((m) => {
-              const title = titleByPath(m.note_id);
-              return (
-                <div
-                  key={blockKey(m)}
-                  className={CARD_CLS}
-                  onClick={() => onWikiLinkClick(title, `^${m.block_id}`)}
-                >
-                  <TagPill kind="block" />
-                  <div className="flex-1 min-w-0">
-                    <div className="text-xs font-semibold text-slate-200 truncate"><NoteLink raw={title} context={previewContext}/></div>
-                    <div className="text-xs text-slate-500 line-clamp-2 whitespace-normal">
-                      {m.text.split('\n').join(' ')}
-                    </div>
-                    <div className="text-xs text-indigo-400/70 truncate">
-                      {Math.round(m.score * 100)}% · #{m.block_id}
-                    </div>
-                  </div>
-                  <ActionButtons
-                    onApprove={() => onApproveBlock(m)}
-                    onDeny={() => onDeny('block', m.note_id, m.block_id)}
-                  />
-                </div>
-              );
-            })}
-
-            {visibleBacklinks.map((b) => {
-              const mutual = outboundByTitle.get(b.source_title.toLowerCase());
-              return (
-              <div
-                key={backlinkKey(b)}
-                className={CARD_CLS}
-                onClick={() => onWikiLinkClick(b.source_title, undefined, b.start_line)}
-              >
-                {mutual && <TagPill kind="outbound" />}
-                <TagPill kind="backlink" />
-                <div className="flex-1 min-w-0">
-                  <div className="text-xs font-semibold text-slate-200 truncate"><NoteLink raw={b.source_title} context={previewContext}/></div>
-                  <div className="text-xs text-slate-500 truncate">
-                    {b.matched_text
-                      ? `Mentioned via \u201c${b.matched_text}\u201d \u2014 not linked`
-                      : 'Links to this note'}
-                    {b.start_line > 0 && ` · line ${b.start_line}${b.end_line > b.start_line ? `–${b.end_line}` : ''}`}
-                  </div>
-                </div>
-                {mutual && (
-                  <PrismButton
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onUnlinkLink(mutual);
-                    }}
-                    title="Unlink: remove the [[wikilink]] syntax, keep the text"
-                    className="flex items-center gap-1 px-2 py-1 text-xs font-bold rounded-md border transition-all bg-slate-800/50 border-slate-700 text-slate-400 hover:bg-amber-500/10 hover:border-amber-500/40 hover:text-amber-400"
-                    icon={<Unlink className="w-3 h-3" />}
-                  >
-                    Unlink
-                  </PrismButton>
-                )}
-                <PrismButton
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onDeny('backlink', b.source_path);
-                  }}
-                  title="Delete/hide this backlink"
-                  className={DENY_CLS}
-                  icon={<X className="w-3 h-3" />}
-                >
-                  Delete
-                </PrismButton>
-              </div>
-              );
-            })}
+          <div className="space-y-2 linkhub-list">
+            {activeEntries.slice(0, activeLimit).map(renderEntry)}
+            {renderPaging(activeLimit, activeEntries.length, () => setActiveLimit((limit) => limit + PAGE_SIZE), 'links')}
           </div>
         )}
       </div>

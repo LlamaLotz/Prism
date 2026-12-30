@@ -2,16 +2,12 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Tags, Link2, ChevronDown, ChevronRight, RefreshCw, Network, Pencil, Search, Copy, Columns2, Rows2, FileText, X } from './icons';
 import { listen } from '@tauri-apps/api/event';
 import { linkerService } from '../services/linkerService';
+import type { TopicNoteItem, TopicSummary } from '../types';
 import { renameTopicTag } from '../services/topicService';
 import { toast } from '../services/toast';
 import { copyText } from '../utils/clipboard';
 import { useContextMenu, type ContextMenuEntry } from '../services/contextMenuBus';
 import type { WorkspacePaneControls } from './NoteGraphWorkspace';
-
-interface TopicGroup {
-  tag: string;
-  notes: { note_id: string; title: string }[];
-}
 
 interface TopicsViewProps {
   onWikiLinkClick: (targetTitle: string, blockId?: string, line?: number) => void;
@@ -29,63 +25,226 @@ interface TopicsViewProps {
   splitControls?: WorkspacePaneControls;
 }
 
+interface TopicNotesState {
+  items: TopicNoteItem[];
+  nextCursor: string | null;
+  totalNotes: number;
+  loaded: boolean;
+  loading: boolean;
+  loadingMore: boolean;
+  error: string | null;
+}
+
+const SUMMARY_PAGE_SIZE = 200;
+const NOTES_PAGE_SIZE = 200;
+const FILTER_DEBOUNCE_MS = 250;
+// Small vaults keep the original responsive grid; long lists are virtualized.
+const VIRTUAL_TOPIC_THRESHOLD = 60;
+const VIRTUAL_NOTE_THRESHOLD = 80;
+const TOPIC_ROW_HEIGHT = 44;
+const NOTE_ROW_HEIGHT = 31;
+const VIRTUAL_OVERSCAN = 480;
+
+const emptyNotesState = (): TopicNotesState => ({
+  items: [],
+  nextCursor: null,
+  totalNotes: 0,
+  loaded: false,
+  loading: false,
+  loadingMore: false,
+  error: null,
+});
+
+const indexAtOffset = (prefix: number[], offset: number, count: number): number => {
+  let lo = 0;
+  let hi = count;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (prefix[mid] <= offset) lo = mid + 1;
+    else hi = mid;
+  }
+  return Math.max(0, Math.min(count - 1, lo - 1));
+};
+
 /** Vault-wide @topic groups: any note mentioning `@tag` (not glued to a
- *  preceding word char) joins that topic. Sorted by tag, expandable, with live
- *  filtering, sort toggle, inline rename/merge and View in Graph. */
+ *  preceding word char) joins that topic. Summaries and notes are paged from
+ *  the backend; long lists are virtualized, filtering runs server-side after a
+ *  debounce, and notes open by path so duplicate titles never collide. */
 export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewInGraph, onSearchTag, onOpenNoteInSplit, onVaultChanged, focusTag = null, splitControls }) => {
-  const [topicGroups, setTopicGroups] = useState<TopicGroup[]>([]);
+  const [topics, setTopics] = useState<TopicSummary[]>([]);
+  const [totalTopics, setTotalTopics] = useState(0);
+  const [totalTaggedNotes, setTotalTaggedNotes] = useState(0);
+  const [nextOffset, setNextOffset] = useState<number | null>(null);
   const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [expandedTags, setExpandedTags] = useState<Set<string>>(new Set());
+  const [notesByTag, setNotesByTag] = useState<Record<string, TopicNotesState>>({});
+  const notesByTagRef = useRef<Record<string, TopicNotesState>>({});
+  notesByTagRef.current = notesByTag;
   const [filter, setFilter] = useState('');
+  const [debouncedFilter, setDebouncedFilter] = useState('');
   const [sort, setSort] = useState<'alpha' | 'notes'>('alpha');
   const [editingTag, setEditingTag] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState('');
   const [renaming, setRenaming] = useState(false);
+  const [loadNonce, setLoadNonce] = useState(0);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(640);
   // Monotonic request id + mounted guard: overlapping/stale IPC responses can
   // never overwrite newer state or leave the list stuck in loading.
   const requestIdRef = useRef(0);
+  const notesRequestRef = useRef<Record<string, number>>({});
   const mountedRef = useRef(true);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       requestIdRef.current += 1;
+      notesRequestRef.current = {};
     };
   }, []);
 
   const loadTopics = useCallback(() => {
+    setLoadNonce((value) => value + 1);
+  }, []);
+
+  // Debounce server-side filter requests so keystrokes never flood IPC.
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedFilter(filter), FILTER_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [filter]);
+
+  const loadTopicNotes = useCallback((tag: string, cursor: string | null = null, append = false) => {
+    const key = tag.toLowerCase();
+    const seq = (notesRequestRef.current[key] ?? 0) + 1;
+    notesRequestRef.current[key] = seq;
+    setNotesByTag((prev) => {
+      const existing = prev[key];
+      return {
+        ...prev,
+        [key]: {
+          items: existing?.items ?? [],
+          nextCursor: existing?.nextCursor ?? null,
+          totalNotes: existing?.totalNotes ?? 0,
+          loaded: existing?.loaded ?? false,
+          loading: !append,
+          loadingMore: append,
+          error: null,
+        },
+      };
+    });
+    linkerService
+      .getTopicNotes({ tag, cursor, limit: NOTES_PAGE_SIZE })
+      .then((page) => {
+        if (!mountedRef.current || notesRequestRef.current[key] !== seq) return;
+        setNotesByTag((prev) => {
+          const existing = prev[key];
+          const incoming = append && existing ? [...existing.items, ...page.items] : page.items;
+          const seen = new Set<string>();
+          const items = incoming.filter((item) => {
+            const id = `${item.path}\u0000${item.relativePath}\u0000${item.title}`.toLowerCase();
+            if (seen.has(id)) return false;
+            seen.add(id);
+            return true;
+          });
+          return {
+            ...prev,
+            [key]: {
+              items,
+              nextCursor: page.nextCursor,
+              totalNotes: page.totalNotes,
+              loaded: true,
+              loading: false,
+              loadingMore: false,
+              error: null,
+            },
+          };
+        });
+      })
+      .catch((e) => {
+        if (!mountedRef.current || notesRequestRef.current[key] !== seq) return;
+        const message = String((e as Error)?.message ?? e).trim() || 'Could not load topic notes.';
+        setNotesByTag((prev) => {
+          const existing = prev[key];
+          return {
+            ...prev,
+            [key]: {
+              items: existing?.items ?? [],
+              nextCursor: existing?.nextCursor ?? null,
+              totalNotes: existing?.totalNotes ?? 0,
+              loaded: existing?.loaded ?? false,
+              loading: false,
+              loadingMore: false,
+              error: message,
+            },
+          };
+        });
+      });
+  }, []);
+
+  useEffect(() => {
     const requestId = ++requestIdRef.current;
     setLoading(true);
     setError(null);
+    const filterValue = debouncedFilter.trim().replace(/^[@#]+/, '');
     linkerService
-      .getTopicGroups()
-      .then((groups) => {
+      .getTopicSummaries({
+        filter: filterValue ? filterValue : null,
+        sort,
+        offset: 0,
+        limit: SUMMARY_PAGE_SIZE,
+      })
+      .then((page) => {
         if (!mountedRef.current || requestId !== requestIdRef.current) return;
-        setTopicGroups(
-          (groups ?? []).map(([tag, notes]) => ({
-            tag,
-            notes: (notes ?? []).map(([note_id, title]) => ({ note_id, title })),
-          }))
-        );
+        setTopics(page.items);
+        setTotalTopics(page.totalTopics);
+        setTotalTaggedNotes(page.totalTaggedNotes);
+        setNextOffset(page.nextOffset);
       })
       .catch((e) => {
         if (!mountedRef.current || requestId !== requestIdRef.current) return;
-        console.error('Failed to load topic groups:', e);
+        console.error('Failed to load topic summaries:', e);
         setError(String((e as Error)?.message ?? e).trim() || 'Could not load topics.');
       })
       .finally(() => {
         if (!mountedRef.current || requestId !== requestIdRef.current) return;
         setLoading(false);
       });
-  }, []);
+  }, [debouncedFilter, sort, loadNonce]);
 
-  useEffect(() => {
-    loadTopics();
-  }, [loadTopics]);
+  const loadMoreTopics = useCallback(async () => {
+    if (loading || loadingMore || nextOffset === null) return;
+    const requestId = requestIdRef.current;
+    const filterValue = debouncedFilter.trim().replace(/^[@#]+/, '');
+    setLoadingMore(true);
+    try {
+      const page = await linkerService.getTopicSummaries({
+        filter: filterValue ? filterValue : null,
+        sort,
+        offset: nextOffset,
+        limit: SUMMARY_PAGE_SIZE,
+      });
+      if (!mountedRef.current || requestId !== requestIdRef.current) return;
+      setTopics((prev) => {
+        const seen = new Set(prev.map((group) => group.tag.toLowerCase()));
+        return [...prev, ...page.items.filter((item) => !seen.has(item.tag.toLowerCase()))];
+      });
+      setTotalTopics(page.totalTopics);
+      setTotalTaggedNotes(page.totalTaggedNotes);
+      setNextOffset(page.nextOffset);
+    } catch (e) {
+      if (!mountedRef.current || requestId !== requestIdRef.current) return;
+      console.error('Failed to load more topics:', e);
+      setError(String((e as Error)?.message ?? e).trim() || 'Could not load topics.');
+    } finally {
+      if (mountedRef.current) setLoadingMore(false);
+    }
+  }, [debouncedFilter, sort, nextOffset, loading, loadingMore]);
 
-  // Re-fetch topic groups when the vault changes (external edits, renames,
+  // Re-fetch topic summaries when the vault changes (external edits, renames,
   // imports), debounced so rapid ingest/index events don't flood the backend.
   useEffect(() => {
     let disposed = false;
@@ -95,7 +254,11 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
       if (timer !== null) window.clearTimeout(timer);
       timer = window.setTimeout(() => {
         timer = null;
-        if (!disposed) loadTopics();
+        if (!disposed) {
+          setNotesByTag({});
+          setExpandedTags((prev) => new Set(prev));
+          loadTopics();
+        }
       }, 300);
     })
       .then((fn) => {
@@ -126,19 +289,6 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
     });
   };
 
-  const filteredGroups = useMemo(() => {
-    const needle = filter.trim().replace(/^[@#]+/, '').toLowerCase();
-    const rows = needle
-      ? topicGroups.filter((group) => group.tag.toLowerCase().includes(needle))
-      : [...topicGroups];
-    rows.sort((a, b) =>
-      sort === 'notes'
-        ? b.notes.length - a.notes.length || a.tag.localeCompare(b.tag)
-        : a.tag.localeCompare(b.tag)
-    );
-    return rows;
-  }, [topicGroups, filter, sort]);
-
   const beginRename = (tag: string) => {
     setEditingTag(tag);
     setRenameValue(tag);
@@ -163,6 +313,7 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
       const result = await renameTopicTag(oldTag, newTag);
       toast.success(`Renamed @${oldTag} to @${newTag} (${result.updatedNotes} note${result.updatedNotes === 1 ? '' : 's'} updated).`, { key: 'topics-notice' });
       setEditingTag(null);
+      setNotesByTag({});
       loadTopics();
       onVaultChanged?.();
     } catch (e) {
@@ -172,7 +323,72 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
     }
   };
 
-  const totalNotes = topicGroups.reduce((sum, g) => sum + g.notes.length, 0);
+  // Track virtual list viewport size.
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    setViewportHeight(el.clientHeight);
+    const observer = new ResizeObserver(() => {
+      if (scrollRef.current) setViewportHeight(scrollRef.current.clientHeight);
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  const virtualize = useMemo(() => {
+    if (topics.length > VIRTUAL_TOPIC_THRESHOLD) return true;
+    for (const tag of expandedTags) {
+      const state = notesByTag[tag.toLowerCase()];
+      if (state && state.items.length > VIRTUAL_NOTE_THRESHOLD) return true;
+    }
+    return false;
+  }, [topics, expandedTags, notesByTag]);
+
+  const topicMetrics = useMemo(() => {
+    const prefix: number[] = [0];
+    for (const group of topics) {
+      const key = group.tag.toLowerCase();
+      const open = expandedTags.has(group.tag);
+      let height = TOPIC_ROW_HEIGHT;
+      if (open) {
+        const state = notesByTag[key];
+        if (!state) {
+          height += 36;
+        } else {
+          height += 7 + state.items.length * NOTE_ROW_HEIGHT;
+          if (state.loading || state.loadingMore || state.error || state.nextCursor) height += 36;
+        }
+      }
+      prefix.push(prefix[prefix.length - 1] + height);
+    }
+    return { prefix, totalHeight: prefix[prefix.length - 1] ?? 0 };
+  }, [topics, expandedTags, notesByTag]);
+
+  const virtualStart = virtualize
+    ? indexAtOffset(topicMetrics.prefix, scrollTop - VIRTUAL_OVERSCAN, topics.length)
+    : 0;
+  const virtualEnd = virtualize
+    ? Math.min(
+        topics.length,
+        indexAtOffset(topicMetrics.prefix, scrollTop + viewportHeight + VIRTUAL_OVERSCAN, topics.length) + 2,
+      )
+    : topics.length;
+
+  // Load notes for expanded groups as they enter the rendered window (also
+  // covers Expand all without issuing one request per hidden topic).
+  useEffect(() => {
+    if (!mountedRef.current) return;
+    const visibleGroups = topics.slice(virtualStart, virtualEnd);
+    for (const group of visibleGroups) {
+      if (!expandedTags.has(group.tag)) continue;
+      const key = group.tag.toLowerCase();
+      const state = notesByTagRef.current[key];
+      if (state && (state.loaded || state.loading || state.loadingMore || state.error)) continue;
+      loadTopicNotes(group.tag, null, false);
+    }
+  }, [topics, expandedTags, notesByTag, virtualStart, virtualEnd, loadTopicNotes]);
+
+  const allVisibleExpanded = topics.length > 0 && topics.every((group) => expandedTags.has(group.tag));
 
   const splitMenuItems = (): ContextMenuEntry[] => {
     const items: ContextMenuEntry[] = [];
@@ -186,19 +402,21 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
     if (!target) return null;
     const noteRow = target.closest?.('.topics-note-row') as HTMLElement | null;
     if (noteRow) {
+      const path = noteRow.dataset.notePath || '';
       const title = noteRow.dataset.noteTitle || noteRow.querySelector('.topics-note-title')?.textContent || '';
-      if (!title) return 'suppress';
+      if (!path && !title) return 'suppress';
+      const ref = path || title;
       const extra = splitMenuItems();
       return {
         ariaLabel: 'Topic note actions',
         items: [
-          { kind: 'item', id: 'open', label: 'Open Note', icon: FileText, onSelect: () => onWikiLinkClick(title) },
+          { kind: 'item', id: 'open', label: 'Open Note', icon: FileText, onSelect: () => onWikiLinkClick(ref) },
           {
             kind: 'item',
             id: 'open-split',
             label: 'Open in Split View',
             icon: Columns2,
-            onSelect: () => onOpenNoteInSplit?.(title),
+            onSelect: () => onOpenNoteInSplit?.(ref),
           },
           { kind: 'item', id: 'copy-wikilink', label: 'Copy [[Wikilink]]', icon: Copy, onSelect: () => { void copyText(`[[${title}]]`); } },
           ...(extra.length ? [{ kind: 'separator' as const, id: 'sep-topic-note-extra' }, ...extra] : []),
@@ -228,6 +446,168 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
     return { ariaLabel: 'Topics actions', items: extra };
   });
 
+  const handleScroll = (event: React.UIEvent<HTMLDivElement>) => {
+    const el = event.currentTarget;
+    setScrollTop(el.scrollTop);
+    if (nextOffset !== null && !loading && !loadingMore) {
+      if (el.scrollTop + el.clientHeight >= el.scrollHeight - 320) {
+        void loadMoreTopics();
+      }
+    }
+  };
+
+  const renderTopicNotes = (tag: string, groupTop: number) => {
+    const key = tag.toLowerCase();
+    const state = notesByTag[key];
+    if (!state || state.loading || (!state.loaded && !state.error)) {
+      return (
+        <div className="topics-notes topics-notes-loading text-xs text-[var(--color-text-secondary)] italic">
+          Loading notes…
+        </div>
+      );
+    }
+    if (state.error) {
+      return (
+        <div className="topics-notes topics-notes-error text-xs text-[var(--color-text-secondary)] flex items-center gap-2">
+          <span className="min-w-0 break-words">Couldn’t load notes: {state.error}</span>
+          <button
+            type="button"
+            onClick={() => loadTopicNotes(tag, null, false)}
+            className="topics-action topics-action--accent text-xs font-semibold shrink-0"
+          >
+            Retry
+          </button>
+        </div>
+      );
+    }
+    const items = state.items;
+    if (items.length === 0) {
+      return <div className="topics-notes text-xs text-[var(--color-text-secondary)] italic">No notes found.</div>;
+    }
+    const virtualizeNotes = virtualize && items.length > VIRTUAL_NOTE_THRESHOLD;
+    let noteStart = 0;
+    let noteEnd = items.length;
+    if (virtualizeNotes) {
+      const notesTop = groupTop + TOPIC_ROW_HEIGHT;
+      const relativeStart = scrollTop - notesTop - VIRTUAL_OVERSCAN;
+      const relativeEnd = scrollTop + viewportHeight + VIRTUAL_OVERSCAN - notesTop;
+      noteStart = Math.max(0, Math.min(items.length, Math.floor(relativeStart / NOTE_ROW_HEIGHT)));
+      noteEnd = Math.max(noteStart, Math.min(items.length, Math.ceil(relativeEnd / NOTE_ROW_HEIGHT) + 1));
+    }
+    return (
+      <div className="topics-notes" data-topic-notes={tag}>
+        {virtualizeNotes && noteStart > 0 && (
+          <div aria-hidden="true" style={{ height: noteStart * NOTE_ROW_HEIGHT, flex: 'none' }} />
+        )}
+        {items.slice(noteStart, noteEnd).map((n) => (
+          <button
+            key={`${n.path || n.relativePath}\u0000${n.title}`}
+            data-topic-note={n.path || n.relativePath || n.title}
+            data-note-path={n.path || undefined}
+            data-note-relative-path={n.relativePath || undefined}
+            data-note-title={n.title}
+            onClick={() => onWikiLinkClick(n.path || n.relativePath || n.title)}
+            className="topics-note-row w-full flex items-center gap-2.5 text-left"
+          >
+            <Link2 className="w-3 h-3 text-[var(--color-text-secondary)] shrink-0" />
+            <span className="topics-note-title">{n.title}</span>
+          </button>
+        ))}
+        {virtualizeNotes && noteEnd < items.length && (
+          <div aria-hidden="true" style={{ height: (items.length - noteEnd) * NOTE_ROW_HEIGHT, flex: 'none' }} />
+        )}
+        {state.nextCursor && (
+          <button
+            type="button"
+            onClick={() => loadTopicNotes(tag, state.nextCursor, true)}
+            disabled={state.loadingMore}
+            className="topics-action topics-action--accent text-xs font-semibold self-start"
+          >
+            {state.loadingMore ? 'Loading more notes…' : `Load more notes (${items.length}/${state.totalNotes})`}
+          </button>
+        )}
+      </div>
+    );
+  };
+
+  const renderGroup = (g: TopicSummary, index: number) => {
+    const open = expandedTags.has(g.tag);
+    const isEditing = editingTag === g.tag;
+    return (
+      <div
+        key={g.tag}
+        className="topics-group"
+        data-topic-tag={g.tag}
+        style={virtualize && !open ? { height: TOPIC_ROW_HEIGHT } : undefined}
+      >
+        {isEditing ? (
+          <form
+            className="topics-group-row topics-rename-form w-full flex items-center gap-2"
+            onSubmit={(event) => { event.preventDefault(); void commitRename(g.tag); }}
+          >
+            <span className="topics-tag">@{g.tag}</span>
+            <input
+              type="text"
+              aria-label={`New tag for @${g.tag}`}
+              value={renameValue}
+              onChange={(event) => setRenameValue(event.target.value)}
+              disabled={renaming}
+              autoFocus
+              className="topics-rename-input text-xs bg-[var(--color-bg-tertiary)] border border-[var(--color-border)] rounded px-2 py-1 text-[var(--color-text-primary)]"
+            />
+            <button type="submit" disabled={renaming} className="topics-action topics-action--accent text-xs font-semibold">
+              {renaming ? 'Saving…' : 'Save tag'}
+            </button>
+            <button type="button" disabled={renaming} onClick={() => setEditingTag(null)} className="topics-action text-xs">
+              Cancel
+            </button>
+          </form>
+        ) : (
+          <div
+            className="topics-group-row w-full flex items-center gap-2.5"
+            style={virtualize ? { height: TOPIC_ROW_HEIGHT - 2, boxSizing: 'border-box' } : undefined}
+          >
+            <button
+              onClick={() => toggleTag(g.tag)}
+              aria-expanded={open}
+              aria-label={`@${g.tag}, ${g.noteCount} note${g.noteCount === 1 ? '' : 's'}`}
+              className="topics-group-toggle flex items-center gap-2.5 text-left flex-1 min-w-0"
+            >
+              {open ? (
+                <ChevronDown className="w-3.5 h-3.5 text-[var(--color-accent-text)] shrink-0" filled />
+              ) : (
+                <ChevronRight className="w-3.5 h-3.5 text-[var(--color-text-secondary)] shrink-0" />
+              )}
+              <span className="topics-tag" title={`@${g.tag}`}>
+                <span className="topics-tag__text">@{g.tag}</span>
+              </span>
+              <span className="topics-count">{g.noteCount}</span>
+            </button>
+            <button
+              type="button"
+              className="topics-group-action text-[var(--color-text-secondary)] hover:text-[var(--color-accent-text)]"
+              aria-label={`Rename or merge @${g.tag}`}
+              title="Rename or merge this tag"
+              onClick={() => beginRename(g.tag)}
+            >
+              <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="topics-group-action topics-view-graph text-[var(--color-accent-text)] hover:text-[var(--color-text-primary)]"
+              aria-label={`View @${g.tag} in Graph`}
+              title="View this topic in Graph"
+              onClick={() => onViewInGraph?.(g.tag)}
+            >
+              <Network className="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        )}
+        {open && renderTopicNotes(g.tag, topicMetrics.prefix[index] ?? 0)}
+      </div>
+    );
+  };
+
   return (
     <div
       data-region="topics"
@@ -239,7 +619,7 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
             <Tags className="w-3.5 h-3.5 text-[var(--color-accent-text)]" filled /> Topics
           </h3>
           <span className="text-xs text-[var(--color-text-secondary)]">
-            {loading ? 'Loading…' : `${filteredGroups.length}/${topicGroups.length} topics · ${totalNotes} notes`}
+            {loading ? 'Loading…' : `${topics.length}${nextOffset !== null ? '+' : ''}/${totalTopics} topics · ${totalTaggedNotes} notes`}
           </span>
         </div>
         <div className="flex items-center gap-2 flex-wrap justify-end">
@@ -267,18 +647,18 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
               </button>
             </>
           ) : null}
-          {topicGroups.length > 0 && (
+          {topics.length > 0 && (
             <button
               onClick={() =>
                 setExpandedTags(
-                  expandedTags.size === filteredGroups.length && filteredGroups.length > 0
+                  allVisibleExpanded && topics.length > 0
                     ? new Set()
-                    : new Set(filteredGroups.map((g) => g.tag))
+                    : new Set(topics.map((g) => g.tag))
                 )
               }
               className="topics-action topics-action--accent text-xs font-semibold"
             >
-              {expandedTags.size === filteredGroups.length && filteredGroups.length > 0 ? 'Collapse all' : 'Expand all'}
+              {allVisibleExpanded ? 'Collapse all' : 'Expand all'}
             </button>
           )}
           <button
@@ -306,18 +686,22 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
             type="button"
             className="topics-sort-button text-xs px-2 py-1 rounded-md border border-[var(--color-border)]"
             aria-pressed={sort === 'alpha'}
-            onClick={() => setSort('alpha')}
+            onClick={() => { setDebouncedFilter(filter); setSort('alpha'); }}
           >Alphabetical</button>
           <button
             type="button"
             className="topics-sort-button text-xs px-2 py-1 rounded-md border border-[var(--color-border)]"
             aria-pressed={sort === 'notes'}
-            onClick={() => setSort('notes')}
+            onClick={() => { setDebouncedFilter(filter); setSort('notes'); }}
           >Most Notes</button>
         </div>
       </div>
 
-      <div className="topics-scroll flex-1 overflow-y-auto py-4">
+      <div
+        ref={scrollRef}
+        className="topics-scroll flex-1 overflow-y-auto py-4"
+        onScroll={handleScroll}
+      >
         {error && (
           <div
             className="topics-error-banner mb-3 flex items-center justify-between gap-3 rounded-md border border-[var(--color-border)] bg-[var(--color-bg-tertiary)] px-3 py-2 text-xs"
@@ -336,108 +720,54 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
             </button>
           </div>
         )}
-        {loading && topicGroups.length === 0 ? (
+        {loading && topics.length === 0 ? (
           <div className="text-xs text-[var(--color-text-secondary)] italic">Loading topics…</div>
-        ) : error && topicGroups.length === 0 ? null : topicGroups.length === 0 ? (
+        ) : error && topics.length === 0 ? null : topics.length === 0 ? (
           <div className="text-xs text-[var(--color-text-secondary)] flex items-center gap-1.5 py-1">
             <Tags className="w-3.5 h-3.5 text-[var(--color-text-secondary)] shrink-0" />
             <span>
-              No @topic tags in the vault yet. Write <span className="text-[var(--color-accent-text)]">@topic</span>{' '}
-              anywhere in a note to group it.
+              {filter.trim()
+                ? <>No topics match “{filter}”.</>
+                : (
+                  <>
+                    No @topic tags in the vault yet. Write <span className="text-[var(--color-accent-text)]">@topic</span>{' '}
+                    anywhere in a note to group it.
+                  </>
+                )}
             </span>
           </div>
-        ) : filteredGroups.length === 0 ? (
-          <div className="text-xs text-[var(--color-text-secondary)] py-1">No topics match “{filter}”.</div>
         ) : (
-          <div className="topics-list">
-            {filteredGroups.map((g) => {
-              const open = expandedTags.has(g.tag);
-              const isEditing = editingTag === g.tag;
-              return (
+          <>
+            <div
+              className="topics-list"
+              style={virtualize ? { display: 'block', width: '100%' } : undefined}
+            >
+              {virtualize && virtualStart > 0 && (
+                <div aria-hidden="true" style={{ height: topicMetrics.prefix[virtualStart] }} />
+              )}
+              {topics
+                .slice(virtualStart, Math.max(virtualEnd, virtualStart))
+                .map((g, offset) => renderGroup(g, virtualStart + offset))}
+              {virtualize && virtualEnd < topics.length && (
                 <div
-                  key={g.tag}
-                  className="topics-group"
-                  data-topic-tag={g.tag}
+                  aria-hidden="true"
+                  style={{ height: topicMetrics.totalHeight - topicMetrics.prefix[virtualEnd] }}
+                />
+              )}
+            </div>
+            {nextOffset !== null && (
+              <div className="mt-3 flex justify-center">
+                <button
+                  type="button"
+                  onClick={() => { void loadMoreTopics(); }}
+                  disabled={loadingMore}
+                  className="topics-action topics-action--accent text-xs font-semibold"
                 >
-                  {isEditing ? (
-                    <form
-                      className="topics-group-row topics-rename-form w-full flex items-center gap-2"
-                      onSubmit={(event) => { event.preventDefault(); void commitRename(g.tag); }}
-                    >
-                      <span className="topics-tag">@{g.tag}</span>
-                      <input
-                        type="text"
-                        aria-label={`New tag for @${g.tag}`}
-                        value={renameValue}
-                        onChange={(event) => setRenameValue(event.target.value)}
-                        disabled={renaming}
-                        autoFocus
-                        className="topics-rename-input text-xs bg-[var(--color-bg-tertiary)] border border-[var(--color-border)] rounded px-2 py-1 text-[var(--color-text-primary)]"
-                      />
-                      <button type="submit" disabled={renaming} className="topics-action topics-action--accent text-xs font-semibold">
-                        {renaming ? 'Saving…' : 'Save tag'}
-                      </button>
-                      <button type="button" disabled={renaming} onClick={() => setEditingTag(null)} className="topics-action text-xs">
-                        Cancel
-                      </button>
-                    </form>
-                  ) : (
-                    <div className="topics-group-row w-full flex items-center gap-2.5">
-                      <button
-                        onClick={() => toggleTag(g.tag)}
-                        aria-expanded={open}
-                        className="topics-group-toggle flex items-center gap-2.5 text-left flex-1 min-w-0"
-                      >
-                        {open ? (
-                          <ChevronDown className="w-3.5 h-3.5 text-[var(--color-accent-text)] shrink-0" filled />
-                        ) : (
-                          <ChevronRight className="w-3.5 h-3.5 text-[var(--color-text-secondary)] shrink-0" />
-                        )}
-                        <span className="topics-tag" title={`@${g.tag}`}>
-                          <span className="topics-tag__text">@{g.tag}</span>
-                        </span>
-                        <span className="topics-count">{g.notes.length}</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="topics-group-action text-[var(--color-text-secondary)] hover:text-[var(--color-accent-text)]"
-                        aria-label={`Rename or merge @${g.tag}`}
-                        title="Rename or merge this tag"
-                        onClick={() => beginRename(g.tag)}
-                      >
-                        <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
-                      </button>
-                      <button
-                        type="button"
-                        className="topics-group-action topics-view-graph text-[var(--color-accent-text)] hover:text-[var(--color-text-primary)]"
-                        aria-label={`View @${g.tag} in Graph`}
-                        title="View this topic in Graph"
-                        onClick={() => onViewInGraph?.(g.tag)}
-                      >
-                        <Network className="w-3.5 h-3.5" aria-hidden="true" />
-                      </button>
-                    </div>
-                  )}
-                  {open && (
-                    <div className="topics-notes">
-                      {g.notes.map((n) => (
-                        <button
-                          key={n.note_id}
-                          data-topic-note={n.note_id}
-                          data-note-title={n.title}
-                          onClick={() => onWikiLinkClick(n.title)}
-                          className="topics-note-row w-full flex items-center gap-2.5 text-left"
-                        >
-                          <Link2 className="w-3 h-3 text-[var(--color-text-secondary)] shrink-0" />
-                          <span className="topics-note-title">{n.title}</span>
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
+                  {loadingMore ? 'Loading more topics…' : 'Load more topics'}
+                </button>
+              </div>
+            )}
+          </>
         )}
       </div>
     </div>
