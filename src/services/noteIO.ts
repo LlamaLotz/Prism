@@ -57,6 +57,21 @@ export async function writeNote(path: string, content: string): Promise<void> {
   try { await saving; } finally { if (saves.get(path) === saving) saves.delete(path); }
 }
 
+const saveKey = (path: string) => path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+
+/**
+ * Runs a delete or rename of a note or folder after the saves already queued
+ * under it, so an older save cannot recreate what was just removed.
+ */
+export async function afterSaves<T>(path: string, change: () => Promise<T>): Promise<T> {
+  const target = saveKey(path);
+  const pending = [...saves]
+    .filter(([saved]) => saveKey(saved) === target || saveKey(saved).startsWith(`${target}/`))
+    .map(([, save]) => save);
+  if (pending.length > 0) await Promise.allSettled(pending);
+  return change();
+}
+
 /** Serialize file relocation after queued saves; new saves wait for the destination. */
 export async function moveWithPendingSaves(oldPath:string,newPath:string,move:()=>Promise<void>){
  const previous=saves.get(oldPath)??Promise.resolve();

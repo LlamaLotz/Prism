@@ -1,4 +1,5 @@
-import { readNote, writeNote } from '../services/noteIO';
+import { afterSaves, readNote, writeNote } from '../services/noteIO';
+import { serialQueue } from '../services/serialQueue';
 import { invoke } from '@tauri-apps/api/core';
 
 // Contract mirrors for the offline structure commands. The service owns the
@@ -1223,6 +1224,9 @@ export interface AppSettings {
 }
 
 // Unified API Wrapper mapping frontend calls to Tauri Rust commands
+// Lines reach ingestion.log in the order they were logged.
+const appendIngestion = serialQueue();
+
 export const tauriAPI = {
   selectFile: async (): Promise<string | null> => {
     return await invoke<string | null>('select_file');
@@ -1416,11 +1420,13 @@ export const tauriAPI = {
   },
   renameFolder: async (data: { vaultPath: string; oldRelativePath: string; newRelativePath: string }): Promise<{ success: boolean; error?: string }> => {
     try {
-      await invoke('rename_folder', {
-        vaultPath: data.vaultPath,
-        oldRelativePath: data.oldRelativePath,
-        newRelativePath: data.newRelativePath,
-      });
+      await afterSaves(`${data.vaultPath}/${data.oldRelativePath}`, () =>
+        invoke('rename_folder', {
+          vaultPath: data.vaultPath,
+          oldRelativePath: data.oldRelativePath,
+          newRelativePath: data.newRelativePath,
+        }),
+      );
       return { success: true };
     } catch (err: any) {
       return { success: false, error: err.toString() };
@@ -1448,7 +1454,7 @@ export const tauriAPI = {
   },
   deleteFile: async (filePath: string): Promise<{ success: boolean; error?: string }> => {
     try {
-      await invoke('delete_file', { filePath });
+      await afterSaves(filePath, () => invoke('delete_file', { filePath }));
       return { success: true };
     } catch (err: any) {
       return { success: false, error: err.toString() };
@@ -1467,11 +1473,13 @@ export const tauriAPI = {
   },
   deleteFolder: async (data: { vaultPath: string; relativePath: string; onlyIfEmpty?: boolean }): Promise<{ success: boolean; error?: string }> => {
     try {
-      await invoke('delete_folder', {
-        vaultPath: data.vaultPath,
-        relativePath: data.relativePath,
-        onlyIfEmpty: data.onlyIfEmpty ?? false,
-      });
+      await afterSaves(`${data.vaultPath}/${data.relativePath}`, () =>
+        invoke('delete_folder', {
+          vaultPath: data.vaultPath,
+          relativePath: data.relativePath,
+          onlyIfEmpty: data.onlyIfEmpty ?? false,
+        }),
+      );
       return { success: true };
     } catch (err: any) {
       return { success: false, error: err.toString() };
@@ -1479,7 +1487,9 @@ export const tauriAPI = {
   },
   renameFile: async (data: { oldPath: string; newPath: string }): Promise<{ success: boolean; error?: string }> => {
     try {
-      await invoke('rename_file', { oldPath: data.oldPath, newPath: data.newPath });
+      await afterSaves(data.oldPath, () =>
+        invoke('rename_file', { oldPath: data.oldPath, newPath: data.newPath }),
+      );
       return { success: true };
     } catch (err: any) {
       return { success: false, error: err.toString() };
@@ -1537,7 +1547,7 @@ export const tauriAPI = {
   },
   appendIngestionLog: async (level: string, message: string): Promise<void> => {
     try {
-      await invoke('append_ingestion_log', { level, message });
+      await appendIngestion(() => invoke('append_ingestion_log', { level, message }));
     } catch (err) {
       console.error('Failed to append ingestion log file entry:', err);
     }
