@@ -291,8 +291,6 @@ export function placeBinaryGraphInBrain(
 export interface BrainBinaryTractOptions extends BrainTractOptions {
   /** Node indices whose links are promoted ahead of ambient tracts. */
   priorityIndices?: Iterable<number> | null;
-  /** Numeric endpoint-pair keys (`lo|hi`) for traced links. */
-  priorityPairs?: Iterable<string> | null;
   activeIndex?: number | null;
 }
 
@@ -378,10 +376,6 @@ export function buildBinarySynapticTracts(
       if (Number.isInteger(index) && index >= 0 && index < count) prioritySet.add(index);
     }
   }
-  const priorityPairSet = new Set<string>();
-  if (options.priorityPairs) {
-    for (const pair of options.priorityPairs) priorityPairSet.add(String(pair));
-  }
   const activeIndex =
     typeof options.activeIndex === 'number' &&
     Number.isInteger(options.activeIndex) &&
@@ -397,20 +391,19 @@ export function buildBinarySynapticTracts(
     if (linkKind === 2 || ka === NODE_KIND_TOPIC || kb === NODE_KIND_TOPIC) return 'topic';
     return 'wiki';
   };
-  const pairKey = (lo: number, hi: number): string => `${lo}|${hi}`;
   const pairHash = (a: number, b: number): number =>
     hash01(Math.min(a, b) + 1, Math.max(a, b) * 31 + 7);
   const prioritize = (lo: number, hi: number) => {
     const pa = prioritySet.has(lo);
     const pb = prioritySet.has(hi);
     const active = activeIndex >= 0 && (activeIndex === lo || activeIndex === hi);
-    const traced = priorityPairSet.size > 0 && priorityPairSet.has(pairKey(lo, hi));
-    return { priority: pa || pb || active || traced, active, both: pa && pb };
+    return { priority: pa || pb || active, active, both: pa && pb };
   };
 
   // Numeric pair key: hi < count, so lo * count + hi is collision-free for
-  // vaults up to a million nodes and far cheaper than allocating a string per edge.
-  const seenPrimary = new Set<number>();
+  // vaults up to a million nodes. Only the few chosen tracts are deduplicated: a
+  // per-edge Set would cost hundreds of MB on a multi-million-edge vault.
+  const chosenKeys = new Set<number>();
   const priorityCandidates: BinaryTractCandidate[] = [];
   const priorityCap = maxTracts * 4;
   const ambientCounts: Record<TractKind, number> = { wiki: 0, contains: 0, topic: 0 };
@@ -420,26 +413,24 @@ export function buildBinarySynapticTracts(
     if (rawA === rawB || rawA >= count || rawB >= count) continue;
     const lo = rawA < rawB ? rawA : rawB;
     const hi = rawA < rawB ? rawB : rawA;
-    const key = lo * count + hi;
-    if (seenPrimary.has(key)) continue;
-    seenPrimary.add(key);
     const kind = kindOf(edgeKind && l < edgeKind.length ? edgeKind[l] : 0, lo, hi);
     const state = prioritize(lo, hi);
-    if (state.priority) {
-      if (priorityCandidates.length < priorityCap) {
-        priorityCandidates.push({
-          a: lo,
-          b: hi,
-          priority: true,
-          active: state.active,
-          both: state.both,
-          hash: pairHash(lo, hi),
-          kind,
-        });
-      }
-    } else {
+    if (!state.priority) {
       ambientCounts[kind] += 1;
+      continue;
     }
+    const key = lo * count + hi;
+    if (priorityCandidates.length >= priorityCap || chosenKeys.has(key)) continue;
+    chosenKeys.add(key);
+    priorityCandidates.push({
+      a: lo,
+      b: hi,
+      priority: true,
+      active: state.active,
+      both: state.both,
+      hash: pairHash(lo, hi),
+      kind,
+    });
   }
 
   priorityCandidates.sort(
@@ -449,7 +440,6 @@ export function buildBinarySynapticTracts(
       x.hash - y.hash,
   );
   const chosen: BinaryTractCandidate[] = priorityCandidates.slice(0, maxTracts);
-  seenPrimary.clear();
 
   const remainingSlots = maxTracts - chosen.length;
   const ambientKinds: TractKind[] = ['wiki', 'contains', 'topic'];
@@ -486,7 +476,6 @@ export function buildBinarySynapticTracts(
         targetsByKind[kind].push(Math.floor(((k + 0.5) * total) / take));
       }
     }
-    const seenSecondary = new Set<number>();
     const ambientSeenByKind: Record<TractKind, number> = { wiki: 0, contains: 0, topic: 0 };
     const targetIdxByKind: Record<TractKind, number> = { wiki: 0, contains: 0, topic: 0 };
     let targetsLeft = Math.min(
@@ -499,24 +488,25 @@ export function buildBinarySynapticTracts(
       if (rawA === rawB || rawA >= count || rawB >= count) continue;
       const lo = rawA < rawB ? rawA : rawB;
       const hi = rawA < rawB ? rawB : rawA;
-      const key = lo * count + hi;
-      if (seenSecondary.has(key)) continue;
-      seenSecondary.add(key);
       if (prioritize(lo, hi).priority) continue;
       const kind = kindOf(edgeKind && l < edgeKind.length ? edgeKind[l] : 0, lo, hi);
       const seenCount = ambientSeenByKind[kind];
       const targets = targetsByKind[kind];
       let targetIdx = targetIdxByKind[kind];
       while (targetIdx < targets.length && targets[targetIdx] === seenCount) {
-        chosen.push({
-          a: lo,
-          b: hi,
-          priority: false,
-          active: false,
-          both: false,
-          hash: pairHash(lo, hi),
-          kind,
-        });
+        const key = lo * count + hi;
+        if (!chosenKeys.has(key)) {
+          chosenKeys.add(key);
+          chosen.push({
+            a: lo,
+            b: hi,
+            priority: false,
+            active: false,
+            both: false,
+            hash: pairHash(lo, hi),
+            kind,
+          });
+        }
         targetIdx += 1;
         targetsLeft -= 1;
       }
@@ -742,4 +732,50 @@ export function buildBinarySynapticTracts(
     pulseCount: tractCount,
     segmentCount: segments,
   };
+}
+
+/**
+ * Indices a hub or note spotlights, matching `buildGraphFocus`: a folder covers
+ * its whole subtree, a topic its tagged notes, a note its direct links.
+ */
+export function binaryFocusSet(
+  parsed: Pick<ParsedGraphBinary, 'nodeCount' | 'edgeSource' | 'edgeTarget' | 'edgeKind' | 'nodeKind'>,
+  hub: number,
+): Uint32Array {
+  const { nodeCount, edgeSource, edgeTarget, edgeKind, nodeKind } = parsed;
+  if (!Number.isInteger(hub) || hub < 0 || hub >= nodeCount) return new Uint32Array(0);
+  const seen = new Uint8Array(nodeCount);
+  seen[hub] = 1;
+  const members = [hub];
+  const add = (index: number) => {
+    if (index >= nodeCount || seen[index]) return;
+    seen[index] = 1;
+    members.push(index);
+  };
+  const edgeCount = edgeSource.length;
+  if (nodeKind[hub] === NODE_KIND_FOLDER) {
+    // Compressed adjacency over `contains` edges, then a walk down the subtree.
+    const starts = new Uint32Array(nodeCount + 1);
+    for (let l = 0; l < edgeCount; l += 1) {
+      if (edgeKind[l] === 1 && edgeSource[l] < nodeCount) starts[edgeSource[l] + 1] += 1;
+    }
+    for (let i = 0; i < nodeCount; i += 1) starts[i + 1] += starts[i];
+    const cursor = starts.slice(0, nodeCount);
+    const children = new Uint32Array(starts[nodeCount]);
+    for (let l = 0; l < edgeCount; l += 1) {
+      if (edgeKind[l] === 1 && edgeSource[l] < nodeCount) children[cursor[edgeSource[l]]++] = edgeTarget[l];
+    }
+    for (let next = 0; next < members.length; next += 1) {
+      const node = members[next];
+      for (let c = starts[node]; c < starts[node + 1]; c += 1) add(children[c]);
+    }
+  } else {
+    const wanted = nodeKind[hub] === NODE_KIND_TOPIC ? 2 : 0;
+    for (let l = 0; l < edgeCount; l += 1) {
+      if (edgeKind[l] !== wanted) continue;
+      const other = edgeSource[l] === hub ? edgeTarget[l] : edgeTarget[l] === hub ? edgeSource[l] : -1;
+      if (other >= 0 && other < nodeCount && nodeKind[other] !== NODE_KIND_FOLDER) add(other);
+    }
+  }
+  return Uint32Array.from(members);
 }

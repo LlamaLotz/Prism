@@ -1667,6 +1667,15 @@ export default function App() {
       await tauriAPI
         .getGraphVersion()
         .then((version) => {
+          // Very large vaults: the graph pane loads bounded or binary data
+          // itself, so only the version is tracked and nothing is held here.
+          if (massiveVaultRef.current && typeof version === 'number' && Number.isFinite(version)) {
+            loadedGraphVersionRef.current = null;
+            graphVersionRef.current = version;
+            setGraphVersion(version);
+            setGraphData((prev) => (prev.nodes.length || prev.links.length ? { nodes: [], links: [] } : prev));
+            return;
+          }
           if (typeof version === 'number' && Number.isFinite(version)) {
             if (loadedGraphVersionRef.current === version) {
               graphVersionRef.current = version;
@@ -6206,6 +6215,7 @@ export default function App() {
             <GraphViewContainer
               key={`${settings.appearance.themeStyle}|${settings.appearance.themeMode}|${settings.appearance.darkVariant ?? 'default'}`}
               graphData={graphData} notes={notes} folders={folders} onSelectFolder={revealFolder}
+              vaultPath={settings.vaultPath} vaultNoteCount={totalVaultNotes} graphVersion={graphVersion}
               onSelectTopic={handleGraphSelectTopic}
               onViewTopicView={showTopicView}
               onSearchTag={searchTopicInSidebar}

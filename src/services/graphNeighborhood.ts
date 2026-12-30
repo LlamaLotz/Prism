@@ -129,16 +129,3 @@ export function graphFromNeighborhood(payload: GraphNeighborhoodPayload): GraphN
     },
   };
 }
-
-/** Merges a backend neighborhood summary with the actually rendered subset. */
-export function mergeNeighborhoodInfo(
-  info: GraphNeighborhoodInfo,
-  renderedNodes: number,
-): GraphNeighborhoodInfo {
-  const shownNotes = Math.max(0, renderedNodes);
-  return {
-    ...info,
-    shownNotes,
-    hiddenNotes: Math.max(0, info.totalNodes - shownNotes),
-  };
-}

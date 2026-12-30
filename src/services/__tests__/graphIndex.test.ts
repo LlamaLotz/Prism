@@ -77,103 +77,63 @@ describe('GraphIndexResolver versioned lookups', () => {
     expect(matches.items).toHaveLength(ids.length);
   });
 
-  it('reloads once on stale: true and retries with the new version', async () => {
-    let currentVersion = 10;
-    const staleByVersion: Record<number, boolean> = { 10: true, 11: false };
-    const getNodes = vi.fn(async ({ graphVersion, indices }) => {
-      if (staleByVersion[graphVersion]) return { stale: true, items: [] };
-      return {
-        stale: false,
-        items: indices.map((index: number) => record(index, { title: `New ${index}` })),
-      };
-    });
-    const onStale = vi.fn(async () => {
-      currentVersion = 11;
-      return currentVersion;
-    });
+  it('reloads once on stale: true and never replays an index against the new version', async () => {
+    const getNodes = vi.fn(async () => ({ stale: true, items: [] }));
+    const onStale = vi.fn(async () => 11);
     const resolver = new GraphIndexResolver({
       version: 10,
-      includeFolders: true,
-      includeTopics: false,
-      lookup: {
-        getNodes,
-        findNodes: vi.fn(async () => ({ stale: false, items: [] })),
-      },
-      onStale,
-    });
-
-    const result = await resolver.getNodes([4]);
-    expect(onStale).toHaveBeenCalledTimes(1);
-    expect(resolver.version).toBe(11);
-    expect(result).toMatchObject({ stale: false, version: 11 });
-    expect(result.items).toEqual([expect.objectContaining({ index: 4, title: 'New 4' })]);
-    expect(getNodes.mock.calls.map((call: any[]) => call[0].graphVersion)).toEqual([10, 11]);
-  });
-
-  it('never returns items when reload fails or the retry is still stale', async () => {
-    const getNodes = vi.fn(async () => ({ stale: true, items: [] }));
-    const resolver = new GraphIndexResolver({
-      version: 3,
-      includeFolders: false,
-      includeTopics: false,
-      lookup: {
-        getNodes,
-        findNodes: vi.fn(async () => ({ stale: true, items: [] })),
-      },
-      onStale: vi.fn(async () => null),
-    });
-    const result = await resolver.getNodes([0]);
-    expect(result).toEqual({ stale: true, items: [], version: 3 });
-    await expect(resolver.resolveRecord(0)).resolves.toBeNull();
-
-    const alwaysStale = new GraphIndexResolver({
-      version: 5,
-      includeFolders: false,
-      includeTopics: false,
-      lookup: {
-        getNodes: vi.fn(async () => ({ stale: true, items: [] })),
-        findNodes: vi.fn(async () => ({ stale: true, items: [] })),
-      },
-      onStale: vi.fn(async () => 6),
-    });
-    const retried = await alwaysStale.getNodes([0]);
-    expect(retried.stale).toBe(true);
-    expect(retried.items).toEqual([]);
-    expect(alwaysStale.version).toBe(6);
-  });
-
-  it('coalesces concurrent stale reloads into a single reload', async () => {
-    let version = 1;
-    let resolveReload: (value: number) => void = () => {};
-    const onStale = vi.fn(
-      () =>
-        new Promise<number>((resolve) => {
-          resolveReload = (next) => {
-            version = next;
-            resolve(next);
-          };
-        }),
-    );
-    const getNodes = vi.fn(async ({ graphVersion, indices }) => {
-      if (graphVersion === 1) return { stale: true, items: [] };
-      return { stale: false, items: indices.map((index: number) => record(index)) };
-    });
-    const resolver = new GraphIndexResolver({
-      version: 1,
       includeFolders: true,
       includeTopics: false,
       lookup: { getNodes, findNodes: vi.fn(async () => ({ stale: false, items: [] })) },
       onStale,
     });
+    await expect(resolver.getNodes([4])).resolves.toEqual({ stale: true, items: [], version: 11 });
+    expect(onStale).toHaveBeenCalledTimes(1);
+    expect(getNodes.mock.calls.map((call: any[]) => call[0].graphVersion)).toEqual([10]);
+  });
+
+  it('coalesces concurrent stale reloads into a single reload', async () => {
+    let resolveReload: (value: number) => void = () => {};
+    const onStale = vi.fn(() => new Promise<number>((resolve) => { resolveReload = resolve; }));
+    const resolver = new GraphIndexResolver({
+      version: 1,
+      includeFolders: true,
+      includeTopics: false,
+      lookup: {
+        getNodes: vi.fn(async () => ({ stale: true, items: [] })),
+        findNodes: vi.fn(async () => ({ stale: false, items: [] })),
+      },
+      onStale,
+    });
     const pending = Promise.all([resolver.getNodes([1]), resolver.getNodes([2])]);
     await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(onStale).toHaveBeenCalledTimes(1);
     resolveReload(2);
     const [a, b] = await pending;
-    expect(a.items.map((item: any) => item.index)).toEqual([1]);
-    expect(b.items.map((item: any) => item.index)).toEqual([2]);
-    // First stale attempt for both + one retry each under version 2.
-    expect(getNodes.mock.calls.map((call: any[]) => call[0].graphVersion)).toEqual([1, 1, 2, 2]);
+    expect(onStale).toHaveBeenCalledTimes(1);
+    expect([a.stale, b.stale]).toEqual([true, true]);
+  });
+
+  it('resolveIds looks the ids up again when the records go stale in between', async () => {
+    const findNodes = vi.fn(async ({ graphVersion }: any) => ({
+      stale: false,
+      items: [{ id: 'A.md', index: graphVersion === 1 ? 3 : 8 }],
+    }));
+    const getNodes = vi.fn(async ({ graphVersion, indices }: any) =>
+      graphVersion === 1
+        ? { stale: true, items: [] }
+        : { stale: false, items: indices.map((index: number) => record(index)) },
+    );
+    const resolver = new GraphIndexResolver({
+      version: 1,
+      includeFolders: true,
+      includeTopics: false,
+      lookup: { getNodes, findNodes },
+      onStale: vi.fn(async () => 2),
+    });
+    const result = await resolver.resolveIds(['A.md']);
+    expect(result.stale).toBe(false);
+    expect(result.version).toBe(2);
+    expect(result.records.map((item: any) => item.index)).toEqual([8]);
   });
 
   it('findNodes resolves ids with graph version and retries stale searches', async () => {

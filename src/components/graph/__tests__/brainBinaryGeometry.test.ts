@@ -2,7 +2,7 @@
 import { describe, expect, it } from 'vitest';
 import { parseGraphBinary } from '../../../services/graphBinary';
 import { generateBrainScaffold, measureCorticalContainment } from '../brainGeometry';
-import { buildBinarySynapticTracts, placeBinaryGraphInBrain } from '../brainBinaryGeometry';
+import { binaryFocusSet, buildBinarySynapticTracts, placeBinaryGraphInBrain } from '../brainBinaryGeometry';
 
 interface BuildInput {
   nodeCount: number;
@@ -103,6 +103,19 @@ describe('binary-to-brain geometry', () => {
     expect(placement.count).toBe(nodeCount);
     expect(placement.positions.length).toBe(nodeCount * 3);
     expect(durationMs).toBeLessThan(8000);
+    const tractStarted = performance.now();
+    const tracts = buildBinarySynapticTracts(placement, parsed.edgeSource, parsed.edgeTarget, parsed.edgeKind, {
+      maxTracts: 1100,
+      segments: 14,
+    });
+    const tractMs = performance.now() - tractStarted;
+    expect(tracts.tractCount).toBeGreaterThan(1000);
+    expect(tractMs).toBeLessThan(8000);
+    console.log(
+      `1M nodes: placement ${durationMs.toFixed(0)} ms, tracts ${tractMs.toFixed(0)} ms, ` +
+        `placement arrays ${(Object.values(placement).reduce((n: number, v: any) => n + (ArrayBuffer.isView(v) ? v.byteLength : 0), 0) / 1048576).toFixed(1)} MB, ` +
+        `heap delta ${heapDeltaMb.toFixed(1)} MB, input ${(buffer.byteLength / 1048576).toFixed(1)} MB`,
+    );
     // Typed arrays only: no per-node ids/kinds string arrays, no JSON objects.
     expect('ids' in placement).toBe(false);
     expect('kinds' in placement).toBe(false);
@@ -167,5 +180,26 @@ describe('binary-to-brain geometry', () => {
     for (let i = 0; i < tracts.positions.length; i += 997) {
       expect(Number.isFinite(tracts.positions[i])).toBe(true);
     }
+  });
+
+  it('spotlights the same members as the object graph: subtree, tagged notes, neighbours', () => {
+    // 0 folder A, 1 folder A/B, 2 note in A, 3 note in A/B, 4 topic, 5 loose note
+    const edges: Array<[number, number, number]> = [
+      [0, 1, 1], [0, 2, 1], [1, 3, 1], [4, 3, 2], [4, 5, 2], [2, 5, 0],
+    ];
+    const parsed = parseGraphBinary(buildGraphBinary({
+      nodeCount: 6,
+      edgeCount: edges.length,
+      domainCount: 1,
+      edgeSource: (i) => edges[i][0],
+      edgeTarget: (i) => edges[i][1],
+      edgeKind: (i) => edges[i][2],
+      nodeKind: (i) => (i < 2 ? 1 : i === 4 ? 2 : 0),
+    }));
+    const members = (hub: number) => [...binaryFocusSet(parsed, hub)].sort((a, b) => a - b);
+    expect(members(0)).toEqual([0, 1, 2, 3]);
+    expect(members(4)).toEqual([3, 4, 5]);
+    expect(members(2)).toEqual([2, 5]);
+    expect(members(99)).toEqual([]);
   });
 });

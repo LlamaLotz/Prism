@@ -15,7 +15,7 @@ export const BRAIN_BINARY_NOTE_THRESHOLD = 10_000;
 
 /** Backend neighborhood summary rendered by the 2D / regular 3D banner. */
 export interface GraphHighScaleInfo {
-  totalNotes: number;
+  totalNodes: number;
   hiddenTopics: number;
   truncated: boolean;
 }

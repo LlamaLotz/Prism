@@ -98,14 +98,6 @@ export function collectTraceQueryIds(trace: TraceQuerySource | null | undefined)
   return [...ids];
 }
 
-export function graphLookupKey(value: unknown): string {
-  return String(value ?? '')
-    .toLowerCase()
-    .replace(/\\/g, '/')
-    .replace(/\.md$/, '')
-    .trim();
-}
-
 export class GraphIndexResolver {
   version: number;
   readonly includeFolders: boolean;
@@ -113,7 +105,6 @@ export class GraphIndexResolver {
   private readonly lookup: GraphIndexLookup;
   private readonly onStale?: () => Promise<number | null>;
   private records = new Map<number, GraphNodeRecord>();
-  private singleIdQueries = new Map<string, GraphNodeMatch | null>();
   private reloadPromise: Promise<number | null> | null = null;
 
   constructor(options: GraphIndexOptions) {
@@ -129,16 +120,10 @@ export class GraphIndexResolver {
     if (this.version === version) return;
     this.version = version;
     this.records.clear();
-    this.singleIdQueries.clear();
   }
 
   getCachedRecord(index: number): GraphNodeRecord | undefined {
     return this.records.get(index);
-  }
-
-  private clearCaches(): void {
-    this.records.clear();
-    this.singleIdQueries.clear();
   }
 
   private async reloadOnce(): Promise<number | null> {
@@ -149,7 +134,7 @@ export class GraphIndexResolver {
         const next = await this.onStale!();
         if (typeof next === 'number' && Number.isFinite(next)) {
           this.version = next;
-          this.clearCaches();
+          this.records.clear();
           return next;
         }
       } catch {
@@ -163,18 +148,6 @@ export class GraphIndexResolver {
     } finally {
       if (this.reloadPromise === pending) this.reloadPromise = null;
     }
-  }
-
-  private async runWithStaleRetry<T>(
-    run: (version: number) => Promise<{ stale: boolean; items: T[] }>,
-  ): Promise<{ stale: boolean; items: T[] }> {
-    const first = await run(this.version);
-    if (!first.stale) return first;
-    const nextVersion = await this.reloadOnce();
-    if (nextVersion === null) return { stale: true, items: [] };
-    const second = await run(this.version);
-    if (second.stale) return { stale: true, items: [] };
-    return second;
   }
 
   private async fetchNodes(indices: number[]): Promise<{ stale: boolean; items: GraphNodeRecord[] }> {
@@ -197,53 +170,35 @@ export class GraphIndexResolver {
   }
 
   /**
-   * Resolves node indices to records. Records are cached per graph version and
-   * only the missing indices are fetched. On `stale: true` the graph is
-   * reloaded once and the lookup is retried; a second stale response returns
-   * `stale: true` with no items so callers never act on an old index.
+   * Resolves node indices to records, cached per graph version. An index is only
+   * meaningful for the version it was read from, so on `stale: true` the graph
+   * is reloaded once and nothing is returned: replaying the index against the
+   * new version could open a different note.
    */
   async getNodes(indices: number[]): Promise<GraphIndexResult<GraphNodeRecord>> {
     const requested = unique(indices.filter((index) => Number.isInteger(index) && index >= 0));
-    if (requested.length === 0) {
-      return { stale: false, items: [], version: this.version };
-    }
-    const requestedVersion = this.version;
-    const result = await this.runWithStaleRetry(async () => {
-      const missing = requested.filter((index) => !this.records.has(index));
-      if (missing.length === 0) {
-        return {
-          stale: false,
-          items: requested
-            .map((index) => this.records.get(index))
-            .filter((record): record is GraphNodeRecord => !!record),
-        };
-      }
+    const version = this.version;
+    const missing = requested.filter((index) => !this.records.has(index));
+    if (missing.length > 0) {
       const fetched = await this.fetchNodes(missing);
-      if (fetched.stale) return fetched;
+      if (version !== this.version) return { stale: true, items: [], version: this.version };
+      if (fetched.stale) {
+        await this.reloadOnce();
+        return { stale: true, items: [], version: this.version };
+      }
       for (const record of fetched.items) {
         if (typeof record?.index === 'number') this.records.set(record.index, record);
       }
-      return {
-        stale: false,
-        items: requested
-          .map((index) => this.records.get(index))
-          .filter((record): record is GraphNodeRecord => !!record),
-      };
-    });
-    if (result.stale) return { stale: true, items: [], version: this.version };
-    if (this.version !== requestedVersion) {
-      // The retry resolved against the new version; callers can inspect version.
-      return { stale: false, items: result.items, version: this.version };
     }
-    return { stale: false, items: result.items, version: this.version };
+    const items = requested
+      .map((index) => this.records.get(index))
+      .filter((record): record is GraphNodeRecord => !!record);
+    return { stale: false, items, version };
   }
 
   async resolveRecord(index: number): Promise<GraphNodeRecord | null> {
-    const cached = this.records.get(index);
-    if (cached) return cached;
     const result = await this.getNodes([index]);
-    if (result.stale) return null;
-    return result.items.find((item) => item.index === index) ?? result.items[0] ?? null;
+    return result.stale ? null : result.items.find((item) => item.index === index) ?? null;
   }
 
   private async fetchIds(ids: string[]): Promise<{ stale: boolean; items: GraphNodeMatch[] }> {
@@ -267,48 +222,36 @@ export class GraphIndexResolver {
 
   /**
    * Resolves vault-relative/absolute paths and hub ids (`folder:`, `topic:`)
-   * to binary graph indices. Stale versions reload once and retry.
+   * to binary graph indices. Ids stay meaningful across versions, so a stale
+   * answer reloads once and retries against the new version.
    */
   async findNodes(ids: string[]): Promise<GraphIndexResult<GraphNodeMatch>> {
     const requested = unique(ids.map((id) => String(id ?? '')).filter(Boolean));
     if (requested.length === 0) return { stale: false, items: [], version: this.version };
-
-    if (requested.length === 1) {
-      const query = requested[0];
-      if (this.singleIdQueries.has(query)) {
-        const cached = this.singleIdQueries.get(query);
-        return { stale: false, items: cached ? [cached] : [], version: this.version };
-      }
-    }
-
-    const result = await this.runWithStaleRetry(async () => {
-      const missing = requested.filter((id) => !this.singleIdQueries.has(id));
-      if (missing.length === 0) {
-        return {
-          stale: false,
-          items: requested
-            .map((id) => this.singleIdQueries.get(id))
-            .filter((match): match is GraphNodeMatch => !!match),
-        };
-      }
-      const fetched = await this.fetchIds(missing);
-      if (fetched.stale) return fetched;
-      if (missing.length === 1 && fetched.items.length <= 1) {
-        this.singleIdQueries.set(missing[0], fetched.items[0] ?? null);
-      }
-      return { stale: false, items: fetched.items };
-    });
-
-    if (result.stale) return { stale: true, items: [], version: this.version };
-    if (requested.length === 1 && result.items.length <= 1) {
-      this.singleIdQueries.set(requested[0], result.items[0] ?? null);
+    let result = await this.fetchIds(requested);
+    if (result.stale) {
+      if ((await this.reloadOnce()) === null) return { stale: true, items: [], version: this.version };
+      result = await this.fetchIds(requested);
+      if (result.stale) return { stale: true, items: [], version: this.version };
     }
     return { stale: false, items: result.items, version: this.version };
   }
 
-  async resolveIndex(id: string): Promise<GraphNodeMatch | null> {
-    const result = await this.findNodes([id]);
-    if (result.stale) return null;
-    return result.items[0] ?? null;
+  /** Looks ids up and fetches their records, both under one graph version. */
+  async resolveIds(ids: string[]): Promise<{
+    stale: boolean;
+    matches: GraphNodeMatch[];
+    records: GraphNodeRecord[];
+    version: number;
+  }> {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const found = await this.findNodes(ids);
+      if (found.stale) break;
+      const page = await this.getNodes(found.items.map((item) => item.index));
+      if (!page.stale && page.version === found.version) {
+        return { stale: false, matches: found.items, records: page.items, version: page.version };
+      }
+    }
+    return { stale: true, matches: [], records: [], version: this.version };
   }
 }

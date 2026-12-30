@@ -17,6 +17,7 @@ import {
 } from './brainGeometry';
 import { parseGraphBinary, type ParsedGraphBinary } from '../../services/graphBinary';
 import {
+  binaryFocusSet,
   buildBinarySynapticTracts,
   placeBinaryGraphInBrain,
   type BinaryTractPlacement,
@@ -30,7 +31,6 @@ const ctx = globalThis as unknown as {
 let scaffold: BrainScaffold | null = null;
 let cachedLayout: { layoutId: number; placement: BrainNotePlacement } | null = null;
 let cachedBinary: {
-  layoutId: number;
   parsed: ParsedGraphBinary;
   /** Minimal private tract placement (positions/colors/kinds only). */
   tractPlacement: BinaryTractPlacement;
@@ -59,8 +59,8 @@ ctx.onmessage = (event: MessageEvent) => {
     basePointSize?: number;
     options?: BrainTractOptions;
     buffer?: ArrayBuffer;
-    priorityIndices?: number[];
-    priorityPairs?: string[];
+    priorityIndices?: number[] | Uint32Array;
+    index?: number;
     activeIndex?: number | null;
   };
   if (!msg || typeof msg !== 'object') return;
@@ -80,7 +80,6 @@ ctx.onmessage = (event: MessageEvent) => {
       // Keep only the arrays tracts need locally so transferring every output
       // buffer to the UI thread stays zero-copy for the large arrays.
       cachedBinary = {
-        layoutId: msg.layoutId ?? 0,
         parsed,
         tractPlacement: {
           count: placement.count,
@@ -124,12 +123,11 @@ ctx.onmessage = (event: MessageEvent) => {
         placement.domainRegions,
         placement.domainHemispheres,
       ]);
-      ctx.postMessage({ id, ok: true, layoutId: cachedBinary.layoutId, placement: payload }, transfer);
+      ctx.postMessage({ id, ok: true, placement: payload }, transfer);
       return;
     }
     if (msg.op === 'binaryTracts') {
       if (!cachedBinary) throw new Error('brain worker has no cached binary layout');
-      if (cachedBinary.layoutId !== msg.layoutId) throw new Error('brain worker layout id mismatch');
       const tracts: BrainSynapticTracts = buildBinarySynapticTracts(
         cachedBinary.tractPlacement,
         cachedBinary.parsed.edgeSource,
@@ -138,7 +136,6 @@ ctx.onmessage = (event: MessageEvent) => {
         {
           ...(msg.options ?? {}),
           priorityIndices: msg.priorityIndices ?? null,
-          priorityPairs: msg.priorityPairs ?? null,
           activeIndex: msg.activeIndex ?? null,
         },
       );
@@ -164,6 +161,12 @@ ctx.onmessage = (event: MessageEvent) => {
         tracts.ribbonIndices,
       ]);
       ctx.postMessage({ id, ok: true, tracts }, transfer);
+      return;
+    }
+    if (msg.op === 'binaryFocus') {
+      if (!cachedBinary) throw new Error('brain worker has no cached binary layout');
+      const indices = binaryFocusSet(cachedBinary.parsed, msg.index ?? -1);
+      ctx.postMessage({ id, ok: true, indices }, [indices.buffer as ArrayBuffer]);
       return;
     }
     if (msg.op === 'layout') {

@@ -167,9 +167,16 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
 }) => {
   // High-scale guard: cap the interactive force graph at 2,500 nodes (active
   // note + focused cluster + 2-hop neighborhood + top-degree hubs).
+  // A backend neighbourhood is already capped; capping it again would drop notes
+  // to make room for its folder hubs.
+  const bounded = !!highScaleInfo;
   const highScaleSubset = useMemo(
-    () => limitInteractiveGraph(fullGraphData, { activeNote, focus, maxNodes: MAX_INTERACTIVE_FORCE_NODES }),
-    [fullGraphData, activeNote, focus],
+    () => limitInteractiveGraph(fullGraphData, {
+      activeNote,
+      focus,
+      maxNodes: bounded ? Math.max(MAX_INTERACTIVE_FORCE_NODES, fullGraphData.nodes.length) : MAX_INTERACTIVE_FORCE_NODES,
+    }),
+    [fullGraphData, activeNote, focus, bounded],
   );
   const graphData = useMemo(
     () => (highScaleSubset.truncated ? { nodes: highScaleSubset.nodes, links: highScaleSubset.links } : fullGraphData),
@@ -1511,12 +1518,11 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       ),
     [graphData],
   );
-  const bannerVisible =
-    (highScaleInfo ? highScaleInfo.truncated || highScaleInfo.hiddenTopics > 0 : false) ||
-    highScaleSubset.truncated;
-  const bannerTotalNotes = highScaleInfo?.totalNotes ?? highScaleSubset.totalNodes;
-  const bannerShownNotes = highScaleInfo ? renderedNoteCount : highScaleSubset.renderedNodes;
-  const bannerHiddenNotes = Math.max(0, bannerTotalNotes - bannerShownNotes);
+  const bannerVisible = highScaleInfo
+    ? highScaleInfo.truncated || highScaleInfo.hiddenTopics > 0
+    : highScaleSubset.truncated;
+  const bannerTotalNotes = highScaleInfo?.totalNodes ?? highScaleSubset.totalNodes;
+  const bannerHiddenNotes = highScaleInfo ? Math.max(0, bannerTotalNotes - renderedNoteCount) : 0;
   const bannerHiddenTopics = highScaleInfo?.hiddenTopics ?? 0;
 
   return (
@@ -1578,10 +1584,19 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
             data-graph-hidden-topics={bannerHiddenTopics}
           >
             <span>
-              Showing {bannerShownNotes.toLocaleString()} of {bannerTotalNotes.toLocaleString()} notes
-              {bannerHiddenNotes > 0 && ` · ${bannerHiddenNotes.toLocaleString()} notes not shown`}
-              {bannerHiddenTopics > 0 && ` · ${bannerHiddenTopics.toLocaleString()} topics not shown`}
-              {' '}&middot; Switch to Brain 3D for full-vault view
+              {highScaleInfo ? (
+                <>
+                  Showing {renderedNoteCount.toLocaleString()} of {bannerTotalNotes.toLocaleString()} notes
+                  {bannerHiddenNotes > 0 && ` · ${bannerHiddenNotes.toLocaleString()} notes not shown`}
+                  {bannerHiddenTopics > 0 && ` · ${bannerHiddenTopics.toLocaleString()} topics not shown`}
+                </>
+              ) : (
+                <>
+                  Showing top {highScaleSubset.renderedNodes.toLocaleString()} connected hubs &amp; active
+                  neighborhood of {highScaleSubset.totalNodes.toLocaleString()} notes
+                </>
+              )}{' '}
+              &middot; Switch to Brain 3D for full-vault view
             </span>
             <button
               type="button"

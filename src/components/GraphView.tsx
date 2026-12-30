@@ -134,9 +134,16 @@ export const GraphView: React.FC<GraphViewProps> = ({
   // High-scale guard: force layouts stay interactive only up to 2,500 nodes.
   // The subset keeps the active note + focused cluster + 2-hop neighborhood +
   // top-degree hubs; node linksCount values remain exact full-vault degrees.
+  // A backend neighbourhood is already capped; capping it again would drop notes
+  // to make room for its folder hubs.
+  const bounded = !!highScaleInfo;
   const highScaleSubset = useMemo(
-    () => limitInteractiveGraph(fullGraphData, { activeNote, focus, maxNodes: MAX_INTERACTIVE_FORCE_NODES }),
-    [fullGraphData, activeNote, focus],
+    () => limitInteractiveGraph(fullGraphData, {
+      activeNote,
+      focus,
+      maxNodes: bounded ? Math.max(MAX_INTERACTIVE_FORCE_NODES, fullGraphData.nodes.length) : MAX_INTERACTIVE_FORCE_NODES,
+    }),
+    [fullGraphData, activeNote, focus, bounded],
   );
   const graphData = useMemo(
     () => (highScaleSubset.truncated ? { nodes: highScaleSubset.nodes, links: highScaleSubset.links } : fullGraphData),
@@ -1185,12 +1192,11 @@ export const GraphView: React.FC<GraphViewProps> = ({
       ),
     [graphData],
   );
-  const bannerVisible =
-    (highScaleInfo ? highScaleInfo.truncated || highScaleInfo.hiddenTopics > 0 : false) ||
-    highScaleSubset.truncated;
-  const bannerTotalNotes = highScaleInfo?.totalNotes ?? highScaleSubset.totalNodes;
-  const bannerShownNotes = highScaleInfo ? renderedNoteCount : highScaleSubset.renderedNodes;
-  const bannerHiddenNotes = Math.max(0, bannerTotalNotes - bannerShownNotes);
+  const bannerVisible = highScaleInfo
+    ? highScaleInfo.truncated || highScaleInfo.hiddenTopics > 0
+    : highScaleSubset.truncated;
+  const bannerTotalNotes = highScaleInfo?.totalNodes ?? highScaleSubset.totalNodes;
+  const bannerHiddenNotes = highScaleInfo ? Math.max(0, bannerTotalNotes - renderedNoteCount) : 0;
   const bannerHiddenTopics = highScaleInfo?.hiddenTopics ?? 0;
 
   return (
@@ -1250,10 +1256,19 @@ export const GraphView: React.FC<GraphViewProps> = ({
             data-graph-hidden-topics={bannerHiddenTopics}
           >
             <span>
-              Showing {bannerShownNotes.toLocaleString()} of {bannerTotalNotes.toLocaleString()} notes
-              {bannerHiddenNotes > 0 && ` · ${bannerHiddenNotes.toLocaleString()} notes not shown`}
-              {bannerHiddenTopics > 0 && ` · ${bannerHiddenTopics.toLocaleString()} topics not shown`}
-              {' '}&middot; Switch to Brain 3D for full-vault view
+              {highScaleInfo ? (
+                <>
+                  Showing {renderedNoteCount.toLocaleString()} of {bannerTotalNotes.toLocaleString()} notes
+                  {bannerHiddenNotes > 0 && ` · ${bannerHiddenNotes.toLocaleString()} notes not shown`}
+                  {bannerHiddenTopics > 0 && ` · ${bannerHiddenTopics.toLocaleString()} topics not shown`}
+                </>
+              ) : (
+                <>
+                  Showing top {highScaleSubset.renderedNodes.toLocaleString()} connected hubs &amp; active
+                  neighborhood of {highScaleSubset.totalNodes.toLocaleString()} notes
+                </>
+              )}{' '}
+              &middot; Switch to Brain 3D for full-vault view
             </span>
             <button
               type="button"
