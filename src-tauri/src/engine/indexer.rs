@@ -2151,7 +2151,10 @@ pub fn index_vault_subtrees(
     let scope = active_scope(&app_handle, &resolved)?;
     let conn = db::init_db(&app_handle)?;
     let ids: Vec<String> = folders.iter().map(|p| normalized_abs(p)).collect();
-    index_vault_subtrees_with_conn(&resolved, &conn, &scope, &ids, job, Some(&app_handle))
+    use tauri::Manager;
+    let runtime = app_handle.state::<crate::knowledge::KnowledgeRuntime>();
+    let stale = || !runtime.is_current(&scope);
+    index_vault_subtrees_while(&resolved, &conn, &scope, &ids, job, Some(&app_handle), &stale)
 }
 
 pub(crate) fn index_vault_subtrees_with_conn(
@@ -2162,6 +2165,21 @@ pub(crate) fn index_vault_subtrees_with_conn(
     job: Option<&crate::knowledge::jobs::JobContext>,
     app: Option<&tauri::AppHandle>,
 ) -> Result<IndexOutcome, String> {
+    index_vault_subtrees_while(root, conn, scope, folder_ids, job, app, &|| false)
+}
+
+/// Subtree index that ends between batches once `stale` says the vault is no
+/// longer active.
+fn index_vault_subtrees_while(
+    root: &Path,
+    conn: &rusqlite::Connection,
+    scope: &crate::knowledge::Scope,
+    folder_ids: &[String],
+    job: Option<&crate::knowledge::jobs::JobContext>,
+    app: Option<&tauri::AppHandle>,
+    stale: &dyn Fn() -> bool,
+) -> Result<IndexOutcome, String> {
+    stop_if_stale(stale)?;
     let root_key = crate::vault_tree::vault_root_key(&scope.root);
     ensure_unreadable_table(conn)?;
     let unreadable_stats = load_unreadable_stats(conn, &scope.vault_id)?;
@@ -2202,6 +2220,7 @@ pub(crate) fn index_vault_subtrees_with_conn(
         });
     }
     let scan = scan_subtrees(root, &root_key, &kept);
+    stop_if_stale(stale)?;
     // An unplugged drive makes every folder look deleted; never purge then.
     std::fs::read_dir(root).map_err(|e| format!("Vault folder is not readable: {e}"))?;
     let ranges = subtree_note_ranges(&root_key, &kept);
@@ -2278,6 +2297,7 @@ pub(crate) fn index_vault_subtrees_with_conn(
     let mut batch_bytes = 0usize;
     let mut batch_started = Instant::now();
     for file_idx in read_indices {
+        stop_if_stale(stale)?;
         if job.is_some_and(|j| j.check().is_err()) {
             break;
         }
@@ -2349,6 +2369,7 @@ pub(crate) fn index_vault_subtrees_with_conn(
             )?;
         }
     }
+    stop_if_stale(stale)?;
     if !batch.is_empty() {
         flush_note_batch(
             conn,
@@ -2379,6 +2400,7 @@ pub(crate) fn index_vault_subtrees_with_conn(
         if retry_paths.is_empty() {
             break;
         }
+        stop_if_stale(stale)?;
         retry_paths.sort();
         retry_paths.dedup();
         let pending_retry = std::mem::take(&mut retry_paths);
@@ -2441,6 +2463,7 @@ pub(crate) fn index_vault_subtrees_with_conn(
             &mut last_bulk_resync,
         )?;
     }
+    stop_if_stale(stale)?;
     purge_missing_subtree_notes(conn, scope, &scan.files, &scan.failed_subtrees, &ranges)?;
     let (added_folders, removed_folders) = {
         let _mutation = crate::knowledge::operations::lock()?;
@@ -2469,17 +2492,6 @@ pub(crate) fn index_vault_subtrees_with_conn(
         root_failed: false,
             first_index: false,
     })
-}
-
-/// Subtree index that ends once `stale` says the vault is no longer active.
-pub(crate) fn index_vault_subtrees_while(
-    root: &Path,
-    conn: &rusqlite::Connection,
-    scope: &crate::knowledge::Scope,
-    folder_ids: &[String],
-    _stale: &dyn Fn() -> bool,
-) -> Result<IndexOutcome, String> {
-    index_vault_subtrees_with_conn(root, conn, scope, folder_ids, None, None)
 }
 
 /// Times a whole-vault pass, so later root reads know it happened.
@@ -2658,7 +2670,7 @@ mod tests {
     fn a_subtree_index_of_a_vault_left_behind_stops() {
         let (_dir, root, database, scope) = scoped_vault(3);
         let folders = [normalized_abs(&root.join("Folder"))];
-        let error = index_vault_subtrees_while(&root, &database.conn, &scope, &folders, &|| true)
+        let error = index_vault_subtrees_while(&root, &database.conn, &scope, &folders, None, None, &|| true)
             .unwrap_err();
         assert!(error.starts_with("VAULT_CHANGED:"), "{error}");
         assert_eq!(note_count(&database), 0);
