@@ -423,8 +423,7 @@ pub(crate) fn start_index_maintenance<A: super::schema::IntoAppHandle>(app: A) {
     super::schema::start_index_maintenance(app);
 }
 
-/// Prunes terminal jobs in bounded batches while keeping the newest 1000 per
-/// vault for history and every `interrupted` row needed for resume flows.
+#[cfg(test)]
 pub(crate) fn prune_finished_jobs(
     c: &Connection,
     vault_id: &str,
@@ -438,8 +437,9 @@ pub(crate) fn prune_finished_jobs(
     })
 }
 
-/// Deletes batch by batch until nothing is left or `keep_going` returns false.
-/// The cutoff is found once and the table is walked once, by rowid.
+/// Prunes terminal jobs, keeping the newest 1000 per vault for history and every
+/// `interrupted` row needed for resume flows. Deletes batch by batch until
+/// nothing is left or `keep_going` returns false. The cutoff is found once and the table is walked once, by rowid.
 pub(crate) fn prune_finished_jobs_while(
     c: &Connection,
     vault_id: &str,

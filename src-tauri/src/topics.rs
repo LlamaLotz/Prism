@@ -972,4 +972,17 @@ mod tests {
             "no full tag scan for a single tag"
         );
     }
+
+    #[test]
+    fn single_topic_count_seeks_the_tag_index() {
+        let db = Database::open(":memory:").unwrap();
+        let plan = |sql: &str, values: &[&dyn rusqlite::ToSql]| -> String {
+            let mut stmt = db.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let rows = stmt.query_map(values, |r| r.get::<_, String>(3)).unwrap();
+            rows.map(Result::unwrap).collect::<Vec<_>>().join("\n")
+        };
+        let count = plan(&topic_count_sql(1), &[&"physics", &"/v/", &"/v0", &"v"]);
+        assert!(count.contains("idx_tags_name_nocase"), "{count}");
+        assert!(!count.contains("SCAN t") && !count.contains("SCAN n"), "{count}");
+    }
 }

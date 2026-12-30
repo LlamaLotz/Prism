@@ -1107,6 +1107,21 @@ mod tests {
     }
 
     #[test]
+    fn edge_target_batches_seek_by_rowid() {
+        let db = crate::db::Database::open(":memory:").unwrap();
+        let plan = |sql: &str, values: &[&dyn rusqlite::ToSql]| -> String {
+            let mut stmt = db.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let rows = stmt.query_map(values, |r| r.get::<_, String>(3)).unwrap();
+            rows.map(Result::unwrap).collect::<Vec<_>>().join("\n")
+        };
+        for sql in [EDGE_FILL_SQL, EDGE_CLEAN_SQL] {
+            let detail = plan(sql, &[&0i64, &2000i64]);
+            assert!(detail.contains("INTEGER PRIMARY KEY (rowid>?)"), "{detail}");
+            assert!(!detail.contains("SCAN e"), "{detail}");
+        }
+    }
+
+    #[test]
     fn failed_schema_rolls_back() {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch("CREATE TABLE knowledge_blocks(id TEXT)")

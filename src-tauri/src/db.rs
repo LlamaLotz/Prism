@@ -3708,6 +3708,7 @@ fn topic_rename_error(failures: &[(String, String)]) -> Option<String> {
 /// the tag index, in chunks of 200 with per-chunk transactions and a resumable
 /// journal. Returns the updated note paths; per-note failures are reported as
 /// an error after the remaining notes were still updated.
+#[cfg(test)]
 pub fn rename_topic_tag_in_vault(
     conn: &Connection,
     vault_id: &str,
@@ -3896,9 +3897,7 @@ pub(crate) fn prune_old_events(
 const PRUNE_NOTES_PAGE_SQL: &str = "SELECT rowid,id,path FROM knowledge_notes
      WHERE rowid>?2 AND +vault_id=?1 ORDER BY rowid LIMIT ?3";
 
-/// Deletes old deleted blocks, one transaction per page of notes. Keeps
-/// deletions that carry an explicit block anchor (`^anchor`) for anchor
-/// recovery and deletions still referenced by a document import source mapping.
+#[cfg(test)]
 pub(crate) fn prune_deleted_blocks(
     conn: &Connection,
     vault_id: &str,
@@ -3913,6 +3912,10 @@ pub(crate) fn prune_deleted_blocks(
     .map(|(removed, _)| removed)
 }
 
+/// Deletes old deleted blocks, one transaction per page of notes. Keeps
+/// deletions that carry an explicit block anchor (`^anchor`) for anchor
+/// recovery and deletions still referenced by a document import source mapping.
+///
 /// Walks the vault's notes once, `notes_per_page` at a time, until the end or
 /// until `keep_going` returns false. Returns `(blocks removed, notes visited)`.
 pub(crate) fn prune_deleted_blocks_while(
@@ -5466,5 +5469,19 @@ email@physics.com, foo/@bar, :@colon, =@equals, [x](@paren)
         locked_rx.recv().unwrap();
         crate::knowledge::sync(&db.conn, &v, "/vault/a.md", "saved").unwrap();
         blocker.join().unwrap();
+    }
+
+    #[test]
+    fn maintenance_and_variant_queries_seek() {
+        let db = Database::open(":memory:").unwrap();
+        let plan = |sql: &str, values: &[&dyn rusqlite::ToSql]| -> String {
+            let mut stmt = db.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let rows = stmt.query_map(values, |r| r.get::<_, String>(3)).unwrap();
+            rows.map(Result::unwrap).collect::<Vec<_>>().join("\n")
+        };
+        let names = plan(TAG_NEXT_NAME_SQL, &[&"a"]);
+        assert!(names.contains("SEARCH tags") && names.contains("idx_tags_name_nocase"), "{names}");
+        let notes = plan(PRUNE_NOTES_PAGE_SQL, &[&"v", &0i64, &500i64]);
+        assert!(notes.contains("SEARCH knowledge_notes"), "{notes}");
     }
 }

@@ -117,14 +117,14 @@ pub struct RenameTopicTagResponse {
 
 /// Renames a unified topic tag across the active vault: YAML frontmatter
 /// `tags:` and inline `@oldTag` mentions are rewritten atomically, SQLite tag
-/// rows re-synced, and `vault-changed` emitted for each modified note.
+/// rows re-synced, and one `vault-tree-resync` (`topic-rename`) emitted.
 #[tauri::command]
 async fn rename_topic_tag(
     app_handle: tauri::AppHandle,
     request: RenameTopicTagRequest,
 ) -> Result<RenameTopicTagResponse, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let _mutation = knowledge::operations::lock()?;
+        // The rename takes the operations lock itself, one chunk at a time.
         let scope = knowledge::current(&app_handle)
             .map_err(|_| "VAULT_CHANGED: Open a vault before renaming a topic tag.".to_string())?;
         let old_tag = db::normalize_tag(&request.old_tag)
@@ -132,8 +132,14 @@ async fn rename_topic_tag(
         let new_tag = db::normalize_tag(&request.new_tag)
             .ok_or_else(|| "INVALID_INPUT: newTag must not be empty".to_string())?;
         let conn = db::init_db(&app_handle)?;
-        let updated =
-            db::rename_topic_tag_in_vault(&conn, &scope.vault_id, &scope.root, &old_tag, &new_tag)?;
+        let updated = db::rename_topic_tag_in_vault_with_app(
+            &app_handle,
+            &conn,
+            &scope.vault_id,
+            &scope.root,
+            &old_tag,
+            &new_tag,
+        )?;
         if knowledge::current(&app_handle)
             .map(|current| current.generation != scope.generation)
             .unwrap_or(true)
@@ -141,15 +147,6 @@ async fn rename_topic_tag(
             return Err(
                 "VAULT_CHANGED: The active vault changed while renaming the tag. Reopen the vault and retry."
                     .into(),
-            );
-        }
-        for path in &updated {
-            let _ = app_handle.emit(
-                "vault-changed",
-                watcher::VaultChangePayload {
-                    path: path.clone(),
-                    kind: "modified".into(),
-                },
             );
         }
         Ok(RenameTopicTagResponse {
