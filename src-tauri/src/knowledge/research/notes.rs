@@ -317,7 +317,7 @@ pub fn research_create_notes(
     let _lock = operations::lock()?;
     let prepared = prepare_notes(&scope.root, &keys, &folder)?;
     // The new notes are masked from the watcher and get no tree rows here.
-    crate::vault_tree::note_missed_changes();
+    crate::vault_tree::note_missed_changes(&scope.root);
     for (path, content) in &prepared.writes {
         crate::knowledge::sync_file(&app, path, content)?;
     }

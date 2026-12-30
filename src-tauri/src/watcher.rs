@@ -97,7 +97,7 @@ fn queue_event(
     reconcile: &mut ReconcileState,
 ) -> bool {
     if ev.need_rescan() || matches!(ev.kind, EventKind::Other) {
-        crate::vault_tree::note_missed_changes();
+        crate::vault_tree::note_missed_changes(root);
         rename_state.break_adjacent(pending);
         reconcile.full = true;
         return true;
@@ -244,7 +244,7 @@ pub fn start_vault_watcher(
 
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
         let Ok(event) = res else {
-            crate::vault_tree::note_missed_changes();
+            crate::vault_tree::note_missed_changes(&root_cb);
             return;
         };
         if let Some(path) = event.paths.first() {
@@ -260,7 +260,7 @@ pub fn start_vault_watcher(
             Ok(()) => {}
             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                 overflow_cb.store(true, Ordering::SeqCst);
-                crate::vault_tree::note_missed_changes();
+                crate::vault_tree::note_missed_changes(&root_cb);
             }
             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
         }
@@ -294,7 +294,7 @@ pub fn start_vault_watcher(
                 biased;
                 _ = &mut stop_rx => {
                     // Nothing is seen from here until a watcher runs again.
-                    crate::vault_tree::note_missed_changes();
+                    crate::vault_tree::note_missed_changes(&root);
                     break;
                 }
                 _ = async {
@@ -336,7 +336,7 @@ pub fn start_vault_watcher(
                     // Windows drops events silently when its buffer overflows,
                     // so after a burst the index may be missing some.
                     if cfg!(windows) && std::mem::take(&mut burst) >= BURST_EVENTS {
-                        crate::vault_tree::note_missed_changes();
+                        crate::vault_tree::note_missed_changes(&root);
                     }
                     if batch.is_empty()
                         && paired.is_empty()
@@ -471,7 +471,7 @@ fn reconcile_vault(app: &AppHandle, root: &Path, reason: &str) {
             );
         }
         Err(error) => {
-            crate::vault_tree::note_missed_changes();
+            crate::vault_tree::note_missed_changes(root);
             log::error!("Watcher reconcile failed: {error}");
         }
     }
@@ -492,7 +492,7 @@ fn reconcile_folders(app: &AppHandle, root: &Path, folders: &[PathBuf], reason: 
             );
         }
         Err(error) => {
-            crate::vault_tree::note_missed_changes();
+            crate::vault_tree::note_missed_changes(root);
             log::error!("Watcher subtree reconcile failed: {error}");
         }
     }
@@ -806,7 +806,7 @@ fn process_batch(
     let _mutation = match crate::knowledge::operations::lock() {
         Ok(guard) => guard,
         Err(error) => {
-            crate::vault_tree::note_missed_changes();
+            crate::vault_tree::note_missed_changes(root);
             log::error!("Watcher batch skipped: {error}");
             return;
         }
@@ -814,7 +814,7 @@ fn process_batch(
     let mut tx = match crate::db::begin_immediate(&conn) {
         Ok(tx) => tx,
         Err(error) => {
-            crate::vault_tree::note_missed_changes();
+            crate::vault_tree::note_missed_changes(root);
             log::error!("Watcher batch transaction failed: {error}");
             return;
         }

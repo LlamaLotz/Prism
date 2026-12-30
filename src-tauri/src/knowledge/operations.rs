@@ -507,7 +507,7 @@ fn persist_payload(c: &Connection, id: &str, m: &Mutation) -> Result<(), String>
 /// Rebuild derived metadata idempotently after publication; keep history and IDs.
 fn reconcile(c: &Connection, scope: &Scope, m: &Mutation, undo: bool) -> Result<(), String> {
     if let Some(dest) = &m.destination {
-        crate::vault_tree::note_missed_changes();
+        crate::vault_tree::note_missed_changes(&scope.root);
         let (old, new) = if undo {
             (dest.as_str(), m.source.as_str())
         } else {
@@ -576,7 +576,7 @@ fn reconcile(c: &Connection, scope: &Scope, m: &Mutation, undo: bool) -> Result<
         for path in indexed {
             if !Path::new(&path).exists() {
                 super::remove(c, &path)?;
-                crate::vault_tree::note_missed_changes();
+                crate::vault_tree::note_missed_changes(&scope.root);
                 c.execute("DELETE FROM notes WHERE id=?1", [&path])
                     .map_err(persistence)?;
                 c.execute(
@@ -614,7 +614,7 @@ fn reconcile(c: &Connection, scope: &Scope, m: &Mutation, undo: bool) -> Result<
                 )
                 .map_err(persistence)?;
             if !in_tree || m.destination.is_some() {
-                crate::vault_tree::note_missed_changes();
+                crate::vault_tree::note_missed_changes(&scope.root);
             }
             crate::db::upsert_note(
                 c,
@@ -1019,9 +1019,9 @@ mod tests {
         std::fs::create_dir_all(s.root.join("Area")).unwrap();
         let path = crate::path_util::path_id(&s.root.join("Area").join("new.md"));
         let mutation = capture(&db.conn, &s, "create_note", &path, None, "", "body").unwrap();
-        let before = crate::vault_tree::missed_changes_epoch();
+        let before = crate::vault_tree::missed_changes_epoch(&s.root);
         apply(&db.conn, &s, &mutation).unwrap();
-        assert!(crate::vault_tree::missed_changes_epoch() > before);
+        assert!(crate::vault_tree::missed_changes_epoch(&s.root) > before);
     }
 
     #[test]

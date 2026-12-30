@@ -1565,7 +1565,7 @@ pub fn run_relocation_job(
     })();
     if result.is_err() {
         // The disk may have changed without the index following.
-        vault_tree::note_missed_changes();
+        vault_tree::note_missed_changes(vault_root);
     }
 
     if let Err(error) = result {

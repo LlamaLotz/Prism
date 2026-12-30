@@ -2501,10 +2501,10 @@ struct PassTimer {
 }
 
 impl PassTimer {
-    fn start() -> Self {
+    fn start(root: &Path) -> Self {
         Self {
             started: Instant::now(),
-            epoch: crate::vault_tree::missed_changes_epoch(),
+            epoch: crate::vault_tree::missed_changes_epoch(root),
         }
     }
 
@@ -2548,7 +2548,7 @@ pub fn index_vault_incremental(
     let conn = db::init_db(&app_handle)?;
     let runtime = app_handle.state::<crate::knowledge::KnowledgeRuntime>();
     let stale = || !runtime.is_current(&scope);
-    let pass = PassTimer::start();
+    let pass = PassTimer::start(&scope.root);
     let outcome =
         index_vault_with_conn_inner(&resolved, &conn, &scope, job, Some(&app_handle), None, &stale)?;
     if !outcome.root_failed {
@@ -2571,7 +2571,7 @@ pub fn index_vault(
     let conn = db::init_db(&app_handle)?;
     let runtime = app_handle.state::<crate::knowledge::KnowledgeRuntime>();
     let stale = || !runtime.is_current(&scope);
-    let pass = PassTimer::start();
+    let pass = PassTimer::start(&scope.root);
     let outcome = index_vault_with_conn_inner(
         &resolved,
         &conn,

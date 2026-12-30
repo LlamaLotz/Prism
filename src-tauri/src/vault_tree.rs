@@ -1399,17 +1399,25 @@ pub(crate) fn rescan_due(
     })
 }
 
-static MISSED_CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Per vault root, how often files may have changed without the index being
+/// told.
+static MISSED_CHANGES: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
 
-/// Files may have changed without the index being told: the watcher lost
-/// events or stopped, or an app write did not update the tree. Passes started
-/// before this no longer count.
-pub(crate) fn note_missed_changes() {
-    MISSED_CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+fn missed_changes() -> std::sync::MutexGuard<'static, HashMap<String, u64>> {
+    MISSED_CHANGES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
-pub(crate) fn missed_changes_epoch() -> u64 {
-    MISSED_CHANGES.load(std::sync::atomic::Ordering::SeqCst)
+/// The watcher of `root` lost events or stopped, or an app write did not update
+/// its tree. Passes over that vault started before this no longer count.
+pub(crate) fn note_missed_changes(root: &Path) {
+    *missed_changes().entry(vault_root_key(root)).or_default() += 1;
+}
+
+pub(crate) fn missed_changes_epoch(root: &Path) -> u64 {
+    missed_changes().get(&vault_root_key(root)).copied().unwrap_or(0)
 }
 
 /// Releases the reconcile claim on every path out of a run.
@@ -1731,7 +1739,7 @@ fn read_tree_snapshot(
                 is_watched(&app, &scope.root),
                 router.completed_pass(&root_key).as_ref(),
                 &scope.generation,
-                missed_changes_epoch(),
+                missed_changes_epoch(&scope.root),
                 std::time::SystemTime::now(),
             );
         let claimed = due && router.claim_reconcile(&root_key);
@@ -1783,6 +1791,13 @@ mod tests {
         assert!(due(BIG, false, true, Some(&pass(601, 5)), "g", 7));
         assert!(!due(BIG, false, true, Some(&pass(1999, 100)), "g", 7));
         assert!(due(BIG, false, true, Some(&pass(2001, 100)), "g", 7));
+    }
+
+    #[test]
+    fn missed_changes_of_one_vault_do_not_mark_another() {
+        let (a, b) = (Path::new("/missed/a"), Path::new("/missed/b"));
+        note_missed_changes(a);
+        assert_eq!((missed_changes_epoch(a), missed_changes_epoch(b)), (1, 0));
     }
 
     #[test]
