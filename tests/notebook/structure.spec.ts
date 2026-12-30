@@ -1,5 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
 import { parseStructureError, STRUCTURE_ERROR_CODES } from '../../src/services/structure';
+import { waitForAppRevealed } from './helpers/appRevealed';
 
 test.setTimeout(90000);
 
@@ -10,6 +11,7 @@ async function boot(page: Page, content: string, search = '') {
   page.on('pageerror', (error) => errors.push(error.message));
   await page.goto(`${url}${search}`);
   await expect(page.locator('.sidebar')).toBeVisible({ timeout: 45000 });
+  await waitForAppRevealed(page);
   await page.evaluate((text) => {
     (window as any).fixtureNoteContents['/vault/Loose.md'] = text;
   }, content);

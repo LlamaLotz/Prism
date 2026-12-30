@@ -23,9 +23,9 @@ import React, { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallba
 import { Eye, Edit2, Edit3, FileText, Calendar, Link2, ChevronUp, ChevronDown, X, Search, Anchor, Wand2, Info, Copy, Check, Scissors, History as HistoryIcon, RotateCcw, Sparkles, Paperclip, ClipboardPaste, Hash, ScanSearch } from './icons';
 import { useContextMenu, type ContextMenuEntry, type ContextMenuResolution } from '../services/contextMenuBus';
 import { copyText } from '../utils/clipboard';
-import { NoteFile, WikiLink, ReconstructedVersion, AppSettings, type ResolvedNoteRef } from '../types';
+import { NoteFile, WikiLink, ReconstructedVersion, AppSettings, type ResolvedNoteRef, type IncomingMention } from '../types';
 import { getNoteLookupIndex, resolveNote } from './editor/NoteLink';
-import { segmentContent, extractWikiLinks, findBlockLine, findLinkAtOffset, parseMarkdownLinkTarget } from '../utils/markdownParser';
+import { segmentContent, extractWikiLinks, findBlockLine, findLinkAtOffset, parseMarkdownLinkTarget, parseWikiLinkTarget } from '../utils/markdownParser';
 import { formatNote } from '../utils/formatter';
 import { planNoteSplit, sanitizeFolderName } from '../utils/splitter';
 import { markdownOutline, type OutlineEntry } from '../utils/structurePreview';
@@ -48,7 +48,21 @@ import { ResizeHandle } from './ResizeHandle';
 import { appController, type EditorBridgeHandlers } from '../services/appController';
 import { registerEditorDraftProvider } from '../services/editorDraft';
 import { toast } from '../services/toast';
-import { linkerService, LinkMention, BacklinkInfo, DeniedLink } from '../services/linkerService';
+import {
+  linkerService,
+  LinkMention,
+  BacklinkInfo,
+  DeniedLink,
+  resolveNoteRefsForNote,
+  resolveNoteRefsBatched,
+  createNoteRefCache,
+  cachedRefsForNote,
+  clearNoteRefCache,
+  listenVaultResync,
+  findLoadedNotes,
+  noteIndexKey,
+  mapMentionsThroughChanges,
+} from '../services/linkerService';
 import {
   findSemanticRelatedNotes,
   findSemanticBlockMatches,
@@ -59,7 +73,7 @@ import {
 import { listen } from '@tauri-apps/api/event';
 import { tauriAPI } from '../types';
 import { EditorView, keymap, lineNumbers, highlightActiveLine, Decoration, ViewUpdate, WidgetType } from '@codemirror/view';
-import { EditorState, StateEffect, StateField, Range, Text, Transaction, Compartment } from '@codemirror/state';
+import { EditorState, StateEffect, StateField, Range, Text, Transaction, Compartment, ChangeSet } from '@codemirror/state';
 import { history, historyKeymap, defaultKeymap, indentWithTab, undo, redo, undoDepth, redoDepth } from '@codemirror/commands';
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown';
 import { HighlightStyle, syntaxHighlighting, defaultHighlightStyle } from '@codemirror/language';
@@ -463,7 +477,7 @@ interface EditorProps {
   onVaultChanged?: () => void;
   /** Local-state-only sync after an atomic backend split persisted the parent. */
   onContentSynced?: (filePath: string, content: string) => void;
-  /** Total vault notes (enables large-vault lazy dictionary skipping). */
+  /** Total vault notes (retained for callers; mention scans are backend-side). */
   vaultNoteCount?: number;
   onEditorModeChange?: (mode: EditorMode) => void;
   paneControls?: WorkspacePaneControls;
@@ -564,14 +578,14 @@ export const Editor: React.FC<EditorProps> = ({
       setIsSaved(false);
     }
   }, [publishStudyDirty]);
-  const [dictionary, setDictionary] = useState<[string, string][]>([]);
-  const dictionaryRequestedRef = useRef(false);
-  const [dictionaryRequestNonce, setDictionaryRequestNonce] = useState(0);
   // Batch-resolved backend references for links missing from the locally
   // loaded notes (paged 1M-note mode).
   const [resolvedRefs, setResolvedRefs] = useState<Map<string, ResolvedNoteRef>>(new Map());
   const [pendingMentions, setPendingMentions] = useState<LinkMention[]>([]);
   const [incomingBacklinks, setIncomingBacklinks] = useState<BacklinkInfo[]>([]);
+  const [incomingMentions, setIncomingMentions] = useState<IncomingMention[]>([]);
+  const [incomingMentionsTruncated, setIncomingMentionsTruncated] = useState(false);
+  const [refResolutionVersion, setRefResolutionVersion] = useState(0);
   const [isScanning, setIsScanning] = useState(false);
   const [isLinkerReady, setIsLinkerReady] = useState(false);
   const [relatedMatches, setRelatedMatches] = useState<SemanticMatch[]>([]);
@@ -797,13 +811,19 @@ export const Editor: React.FC<EditorProps> = ({
   autoLinkOnSaveRef.current = settings.linking.autoLinkOnSave;
   const allNotesRef = useRef(allNotes);
   allNotesRef.current = allNotes;
-  const dictionaryRef = useRef(dictionary);
-  dictionaryRef.current = dictionary;
   const deniedEntriesRef = useRef(deniedEntries);
   deniedEntriesRef.current = deniedEntries;
   // Populated after `autoApplyMentions` is defined below; forceSave (defined
   // earlier) calls this ref at save time.
   const autoApplyMentionsRef = useRef<() => string | null>(() => null);
+  // Per-note resolved reference cache + document change log used to map
+  // in-flight mention scan replies through edits made while waiting.
+  const noteRefCacheRef = useRef(createNoteRefCache());
+  const docVersionRef = useRef(0);
+  const docChangeLogRef = useRef<Array<{ version: number; changes: ChangeSet }>>([]);
+  const suppressChangeLogRef = useRef(false);
+  const mentionScanSeqRef = useRef(0);
+  const previewViewportRef = useRef({ scrollTop: 0, height: 0 });
 
   // O(1) per-line title membership for preview links (lowercase set, memoized
   // once per notes array reference) + pre-indexed lookup for NoteLink/embeds.
@@ -857,7 +877,23 @@ export const Editor: React.FC<EditorProps> = ({
   // (the updateListener skips docs that already match contentRef) and without
   // polluting the undo history (opening a note must not create an undo step
   // back to an empty doc).
+  const recordDocChange = useCallback((changes: ChangeSet) => {
+    docVersionRef.current += 1;
+    if (suppressChangeLogRef.current) {
+      docChangeLogRef.current = [];
+      return;
+    }
+    docChangeLogRef.current.push({ version: docVersionRef.current, changes });
+    if (docChangeLogRef.current.length > 200) {
+      docChangeLogRef.current.splice(0, docChangeLogRef.current.length - 200);
+    }
+  }, []);
+
   const updateContent = useCallback((next: string) => {
+    const previous = contentRef.current;
+    if (previous !== next) {
+      recordDocChange(ChangeSet.of([{ from: 0, to: previous.length, insert: next }], previous.length));
+    }
     contentRef.current = next;
     setContent(next);
     const view = viewRef.current;
@@ -867,7 +903,7 @@ export const Editor: React.FC<EditorProps> = ({
         view.dispatch({ changes: { from: 0, to: current.length, insert: next }, annotations: Transaction.addToHistory.of(false) });
       }
     }
-  }, []);
+  }, [recordDocChange]);
 
   const pendingLargeDoc = useRef<{path: string; view: EditorView} | null>(null);
   const materializeLarge = (path: string) => {
@@ -925,6 +961,7 @@ export const Editor: React.FC<EditorProps> = ({
     el.scrollTop = previewScrollTopRef.current;
     const update = () => {
       previewScrollTopRef.current = el.scrollTop;
+      previewViewportRef.current = { scrollTop: el.scrollTop, height: el.clientHeight };
       if (largeNoteRef.current) {
         setPreviewScrollTop(el.scrollTop);
         setPreviewViewportHeight(el.clientHeight);
@@ -943,13 +980,12 @@ export const Editor: React.FC<EditorProps> = ({
     };
   }, [mode]);
 
-  // Initialize linker, then load and refresh the vault dictionary whenever the
-  // vault notes change (new/deleted/renamed notes must not leave stale alias
-  // entries in the linker dictionary).
+  // Initialize linker for legacy engine compatibility. Mention scanning itself
+  // uses scan_note_mentions, so no vault dictionary is built or sent.
   useEffect(() => {
     if (!vaultPath) {
       setIsLinkerReady(false);
-      setDictionary([]);
+      clearNoteRefCache(noteRefCacheRef.current);
       return;
     }
     let cancelled = false;
@@ -967,39 +1003,14 @@ export const Editor: React.FC<EditorProps> = ({
     };
   }, [vaultPath]);
 
-  const dictionaryNotesKey = useMemo(
-    () => allNotes.map((n) => `${n.path}\u0000${n.title}`).join('\u0001'),
-    [allNotes]
-  );
   useEffect(() => {
-    if (!vaultPath || !isLinkerReady) return;
-    // Wait until the vault count is known; avoids an initial dictionary pull
-    // racing ahead of the paged snapshot on a 1,000,000-note vault.
-    if (vaultNoteCount <= 0) return;
-    // Massive vaults (>25k notes): never pull the full 1M-tuple dictionary on
-    // note open. Fetch it only after the user explicitly invokes Link Suggest
-    // (or another dictionary-backed action).
-    if (vaultNoteCount > 25_000 && !dictionaryRequestedRef.current) {
-      setDictionary([]);
-      return;
-    }
-    let cancelled = false;
-    linkerService
-      .getVaultDictionary()
-      .then((dict) => {
-        if (!cancelled) setDictionary(dict);
-      })
-      .catch((e) => {
-        console.error('Linker dictionary refresh failed:', e);
-        appLogger.error('Linker dictionary refresh failed', e);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [vaultPath, isLinkerReady, dictionaryNotesKey, vaultNoteCount, dictionaryRequestNonce]);
+    clearNoteRefCache(noteRefCacheRef.current);
+  }, [vaultPath]);
 
   // Batch-resolve active-note link targets missing from local `notes` via
   // resolve_note_refs so links/previews/embeds are exact in paged 1M mode.
+  // Every target is resolved in 1000-target batches (never silently capped);
+  // targets in the visible viewport go first, and results are cached per note.
   useEffect(() => {
     if (!vaultPath || !note?.path) {
       setResolvedRefs(new Map());
@@ -1009,66 +1020,119 @@ export const Editor: React.FC<EditorProps> = ({
       setResolvedRefs(new Map());
       return;
     }
-    const targetSet = new Set<string>();
-    for (const link of extractWikiLinks(content)) {
-      if (link.targetTitle) targetSet.add(link.targetTitle);
-    }
-    const mdLinkRegex = /\[[^\]]+\]\(([^)]*)\)/g;
+    const cached = cachedRefsForNote(noteRefCacheRef.current, vaultPath, note.path);
+    setResolvedRefs(new Map(cached));
+
+    const occurrences: Array<{ target: string; offset: number; line: number }> = [];
+    let currentLine = 0;
+    let scanCursor = 0;
+    const linkRegex = /\[\[(.*?)\]\]|\[[^\]]+\]\(([^)]*)\)/g;
     let match: RegExpExecArray | null;
-    while ((match = mdLinkRegex.exec(content)) !== null) {
-      const parsed = parseMarkdownLinkTarget(match[1] ?? '');
-      if (!parsed.external && parsed.targetTitle) targetSet.add(parsed.targetTitle);
-      if (targetSet.size >= 1000) break;
+    while ((match = linkRegex.exec(content)) !== null) {
+      const index = match.index ?? 0;
+      let cursor = scanCursor;
+      while (cursor < index) {
+        const nl = content.indexOf('\n', cursor);
+        if (nl < 0 || nl >= index) break;
+        currentLine += 1;
+        cursor = nl + 1;
+      }
+      scanCursor = index;
+      let target = '';
+      if (match[1] !== undefined) {
+        target = parseWikiLinkTarget(match[1]).targetTitle;
+      } else {
+        const parsed = parseMarkdownLinkTarget(match[2] ?? '');
+        if (!parsed.external) target = parsed.targetTitle;
+      }
+      if (target.trim()) occurrences.push({ target: target.trim(), offset: index, line: currentLine });
     }
-    const missing: string[] = [];
-    for (const target of targetSet) {
-      if (!resolveNote(noteLookup, target, note.path)) missing.push(target);
-      if (missing.length >= 1000) break;
+    if (occurrences.length === 0) return;
+
+    let visibleLineStart = 0;
+    let visibleLineEnd = Number.POSITIVE_INFINITY;
+    let visibleFrom = 0;
+    let visibleTo = Number.POSITIVE_INFINITY;
+    if (mode === 'preview') {
+      const viewport = previewViewportRef.current;
+      const height = viewport.height || previewViewportHeight || 800;
+      const safeLineHeight = Math.max(previewLineHeight, 1);
+      visibleLineStart = Math.max(0, Math.floor(viewport.scrollTop / safeLineHeight) - 2);
+      visibleLineEnd = visibleLineStart + Math.ceil(height / safeLineHeight) + 4;
+    } else {
+      const viewport = viewRef.current?.viewport;
+      if (viewport) {
+        visibleFrom = viewport.from;
+        visibleTo = viewport.to;
+      }
     }
-    if (missing.length === 0) {
-      setResolvedRefs(new Map());
-      return;
-    }
+
+    const targets = new Map<string, { target: string; priority: number; order: number }>();
+    occurrences.forEach((occ, order) => {
+      const key = occ.target.toLowerCase();
+      const visible =
+        mode === 'preview'
+          ? occ.line >= visibleLineStart && occ.line <= visibleLineEnd
+          : occ.offset >= visibleFrom && occ.offset <= visibleTo;
+      const existing = targets.get(key);
+      if (!existing) {
+        targets.set(key, { target: occ.target, priority: visible ? 0 : 1, order });
+      } else if (visible && existing.priority > 0) {
+        existing.priority = 0;
+      }
+    });
+
+    const missing = [...targets.values()]
+      .filter((entry) => !resolveNote(noteLookup, entry.target, note.path))
+      .sort((a, b) => a.priority - b.priority || a.order - b.order)
+      .map((entry) => entry.target);
+    if (missing.length === 0) return;
+
     let cancelled = false;
     const timer = window.setTimeout(() => {
-      tauriAPI
-        .resolveNoteRefs({ vaultPath, fromPath: note.path, targets: missing })
-        .then((list) => {
-          if (cancelled || !Array.isArray(list)) return;
-          const next = new Map<string, ResolvedNoteRef>();
-          for (const ref of list) {
-            if (!ref || typeof ref.query !== 'string') continue;
-            next.set(ref.query.toLowerCase(), ref);
-          }
-          setResolvedRefs(next);
-        })
-        .catch(() => {
-          // Browser mocks / offline environments: keep local resolution.
-        });
+      resolveNoteRefsForNote(noteRefCacheRef.current, vaultPath, note.path, missing, {
+        isCancelled: () => cancelled,
+        onBatch: (refs) => {
+          if (cancelled) return;
+          setResolvedRefs((prev) => {
+            const next = new Map(prev);
+            for (const ref of refs) {
+              if (!ref || typeof ref.query !== 'string') continue;
+              next.set(ref.query.toLowerCase(), ref);
+              if (ref.exists) {
+                next.set(ref.query.replace(/\.md$/i, '').toLowerCase(), ref);
+              }
+            }
+            return next;
+          });
+        },
+      }).catch(() => {
+        // Browser mocks / offline environments: keep local resolution.
+      });
     }, 80);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [vaultPath, note?.path, content, noteLookup]);
+  }, [vaultPath, note?.path, content, noteLookup, mode, previewLineHeight, previewViewportHeight, refResolutionVersion]);
 
-  // Canonical note title resolution always prefers live allNotes metadata over
-  // the possibly out-of-date/alphabetic linker dictionary.
-  const resolveCanonicalTitle = useCallback((idOrPath: string): string => {
-    const needle = String(idOrPath ?? '').toLowerCase();
-    const note = allNotesRef.current.find(
-      (candidate) =>
-        candidate.path.toLowerCase() === needle ||
-        candidate.relativePath.toLowerCase() === needle ||
-        candidate.title.toLowerCase() === needle
-    );
-    if (note) return note.title;
-    const entry = dictionaryRef.current.find(
-      ([path, label]) => path?.toLowerCase() === needle || label?.toLowerCase() === needle
-    );
-    if (entry) return entry[1];
-    return idOrPath;
-  }, []);
+  // Canonical note title resolution prefers live allNotes metadata, then the
+  // targetTitle supplied by scan_note_mentions (unloaded notes included).
+  const resolveCanonicalTitle = useCallback(
+    (idOrPath: string, fallbackTitle?: string): string => {
+      const needle = String(idOrPath ?? '').toLowerCase();
+      const note = findLoadedNotes(allNotesRef.current, needle).find(
+        (candidate) =>
+          candidate.path.toLowerCase() === needle ||
+          candidate.relativePath.toLowerCase() === needle ||
+          candidate.title.toLowerCase() === needle
+      );
+      if (note) return note.title;
+      if (fallbackTitle && fallbackTitle.trim()) return fallbackTitle.trim();
+      return idOrPath;
+    },
+    []
+  );
 
   // Load persisted dismissals whenever the active note changes.
   useEffect(() => {
@@ -1164,7 +1228,6 @@ export const Editor: React.FC<EditorProps> = ({
     if (mentions.length === 0) return null;
 
     const denied = new Set(deniedEntriesRef.current.map(deniedEntryKey));
-    const knownPaths = new Set(allNotesRef.current.map((n) => n.path.toLowerCase()));
     const applied: LinkMention[] = [];
     const appliedEdits: Array<{ start: number; end: number; delta: number }> = [];
     let next = contentRef.current;
@@ -1172,7 +1235,7 @@ export const Editor: React.FC<EditorProps> = ({
     const sorted = [...mentions]
       .filter(
         (m) =>
-          knownPaths.has(m.targetNoteId.toLowerCase()) &&
+          !m.ambiguous &&
           !denied.has(mentionKey(m))
       )
       .sort((a, b) => b.start - a.start);
@@ -1180,7 +1243,7 @@ export const Editor: React.FC<EditorProps> = ({
     for (const m of sorted) {
       if (m.start < 0 || m.end > next.length) continue;
       if (next.slice(m.start, m.end) !== m.matchedText) continue; // stale offset
-      const title = resolveCanonicalTitle(m.targetNoteId);
+      const title = resolveCanonicalTitle(m.targetNoteId, m.targetTitle);
       const replacement =
         m.matchedText === title
           ? `[[${title}]]`
@@ -1214,23 +1277,84 @@ export const Editor: React.FC<EditorProps> = ({
   }, [updateContent, restoreDenied, resolveCanonicalTitle]);
   autoApplyMentionsRef.current = autoApplyMentions;
 
+  // Related/block targets that are not loaded but verified to exist, by the
+  // same rule the Link Hub applies to them.
+  const [verifiedSuggestionIds, setVerifiedSuggestionIds] = useState<ReadonlySet<string>>(new Set<string>());
+  useEffect(() => {
+    const unloaded = [...relatedMatches, ...blockMatches]
+      .map((match) => match.note_id)
+      .filter((id) => findLoadedNotes(allNotes, id).length === 0);
+    if (!vaultPath || !note?.path || unloaded.length === 0) {
+      setVerifiedSuggestionIds(new Set<string>());
+      return;
+    }
+    let cancelled = false;
+    resolveNoteRefsForNote(noteRefCacheRef.current, vaultPath, note.path, unloaded, {
+      isCancelled: () => cancelled,
+    })
+      .then((refs) => {
+        if (cancelled) return;
+        setVerifiedSuggestionIds(new Set(refs.filter((ref) => ref.exists).map((ref) => noteIndexKey(ref.query))));
+      })
+      .catch(() => {
+        // Browser mocks / offline environments: count loaded notes only.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [vaultPath, note?.path, relatedMatches, blockMatches, allNotes, refResolutionVersion]);
+
   // Visible suggestion counts (denied entries excluded) drive the Review badge.
-  // Suggestions pointing at notes outside the current vault (stale SQLite rows
-  // from another vault or deleted notes) are excluded so ghosts never count.
+  // Mentions come from scan_note_mentions (already scoped to the active vault),
+  // so unloaded notes are real targets; semantic/block rows must be loaded or
+  // verified to avoid stale ghosts.
   const visibleSuggestions = useMemo(() => {
     const denied = new Set(deniedEntries.map(deniedEntryKey));
-    const known = new Set(allNotes.map((n) => n.path.toLowerCase()));
-    const m = pendingMentions.filter(
-      (x) => !denied.has(mentionKey(x)) && known.has(x.targetNoteId.toLowerCase())
-    ).length;
+    const exists = (id: string) =>
+      findLoadedNotes(allNotes, id).length > 0 || verifiedSuggestionIds.has(noteIndexKey(id));
+    const m = pendingMentions.filter((x) => !denied.has(mentionKey(x))).length;
     const r = relatedMatches.filter(
-      (x) => !denied.has(semanticKey(x)) && known.has(x.note_id.toLowerCase())
+      (x) => !denied.has(semanticKey(x)) && exists(x.note_id)
     ).length;
     const b = blockMatches.filter(
-      (x) => !denied.has(blockKey(x)) && known.has(x.note_id.toLowerCase())
+      (x) => !denied.has(blockKey(x)) && exists(x.note_id)
     ).length;
     return { mentions: m, related: r, blocks: b, total: m + r + b };
-  }, [deniedEntries, pendingMentions, relatedMatches, blockMatches, allNotes]);
+  }, [deniedEntries, pendingMentions, relatedMatches, blockMatches, allNotes, verifiedSuggestionIds]);
+
+  // Map in-flight mention offsets through edits made while the reply was
+  // pending. If text inside a mention was edited the suggestion is dropped.
+  const mapMentionsToCurrent = (
+    mentions: LinkMention[],
+    requestVersion: number,
+    snapshot: string
+  ): LinkMention[] => {
+    const current = contentRef.current;
+    if (current === snapshot) return mentions;
+    const entries = docChangeLogRef.current.filter((entry) => entry.version > requestVersion);
+    if (entries.length === 0) return [];
+    return mapMentionsThroughChanges(mentions, current, entries.map((entry) => entry.changes));
+  };
+
+  // One mention scan request: stale replies (newer request, other note) are
+  // discarded and offsets are mapped through edits made while waiting.
+  const requestMentionScan = (notePath: string, snapshot: string): Promise<LinkMention[] | null> => {
+    const seq = ++mentionScanSeqRef.current;
+    const requestVersion = docVersionRef.current;
+    return tauriAPI.scanNoteMentions({ notePath, content: snapshot, limit: 500 }).then((list) => {
+      if (seq !== mentionScanSeqRef.current) return null;
+      if (!noteRef.current || noteRef.current.path !== notePath) return null;
+      const normalized: LinkMention[] = (Array.isArray(list) ? list : []).map((m: any) => ({
+        targetNoteId: String(m?.targetNoteId ?? m?.target_note_id ?? ''),
+        targetTitle: String(m?.targetTitle ?? m?.target_title ?? ''),
+        matchedText: String(m?.matchedText ?? m?.matched_text ?? ''),
+        start: Number(m?.start ?? 0),
+        end: Number(m?.end ?? 0),
+        ambiguous: Boolean(m?.ambiguous),
+      }));
+      return mapMentionsToCurrent(normalized, requestVersion, snapshot);
+    });
+  };
 
   // Unified scan: keyword mentions + backlinks + semantic related notes.
   // Oversized notes skip the keyword scan (no multi-MB IPC payload) and the
@@ -1240,6 +1364,7 @@ export const Editor: React.FC<EditorProps> = ({
   // SEMANTIC_SCAN_THROTTLE_MS so per-keystroke scans stay cheap.
   const runScan = async (overrideContent?: string, forceSemantic = false) => {
     if (!note) return;
+    const scanPath = note.path;
     const targetContent = overrideContent ?? content;
     setIsScanning(true);
     setSemanticLoading(true);
@@ -1254,13 +1379,16 @@ export const Editor: React.FC<EditorProps> = ({
       setLinkError(null);
       // Backlinks are a pure SQLite query — still served for large notes.
       linkerService
-        .getBacklinksForNote(note.path)
-        .then((bl) => setIncomingBacklinks(bl))
+        .getBacklinksForNote(scanPath)
+        .then((backlinks) => {
+          if (noteRef.current?.path === scanPath) setIncomingBacklinks(backlinks);
+        })
         .catch((e) => {
           console.error('Backlink fetch failed:', e);
-          appLogger.error(`Backlink fetch failed for ${note.path}`, e);
+          appLogger.error(`Backlink fetch failed for ${scanPath}`, e);
         })
         .finally(() => {
+          if (noteRef.current?.path !== scanPath) return;
           setIsScanning(false);
           setSemanticLoading(false);
         });
@@ -1276,29 +1404,29 @@ export const Editor: React.FC<EditorProps> = ({
         ? [findSemanticRelatedNotes(note.path, 8), findSemanticBlockMatches(note.path, 8)]
         : [Promise.resolve(null), Promise.resolve(null)];
     try {
-      const activeDictionary = dictionaryRef.current;
-      const keywordPromise =
-        activeDictionary.length > 0
-          ? linkerService.scanUnlinkedMentions(targetContent, note.path, activeDictionary)
-          : Promise.resolve<LinkMention[]>([]);
+      const keywordPromise = requestMentionScan(scanPath, targetContent);
 
       const [mentionsRes, backlinksRes, relatedRes, blocksRes] = await Promise.allSettled([
         keywordPromise,
-        linkerService.getBacklinksForNote(note.path),
+        linkerService.getBacklinksForNote(scanPath),
         semanticQueries[0],
         semanticQueries[1],
       ]);
 
-      if (mentionsRes.status === 'fulfilled') setPendingMentions(mentionsRes.value);
-      else {
+      if (mentionsRes.status === 'fulfilled') {
+        if (mentionsRes.value !== null && noteRef.current?.path === scanPath) {
+          setPendingMentions(mentionsRes.value);
+        }
+      } else {
         console.error('Link scan failed:', mentionsRes.reason);
-        appLogger.error(`Link scan failed for ${note.path}`, mentionsRes.reason);
+        appLogger.error(`Link scan failed for ${scanPath}`, mentionsRes.reason);
       }
 
-      if (backlinksRes.status === 'fulfilled') setIncomingBacklinks(backlinksRes.value);
-      else {
+      if (backlinksRes.status === 'fulfilled') {
+        if (noteRef.current?.path === scanPath) setIncomingBacklinks(backlinksRes.value);
+      } else {
         console.error('Backlink fetch failed:', backlinksRes.reason);
-        appLogger.error(`Backlink fetch failed for ${note.path}`, backlinksRes.reason);
+        appLogger.error(`Backlink fetch failed for ${scanPath}`, backlinksRes.reason);
       }
 
       if (semanticDue && relatedRes.status === 'fulfilled' && relatedRes.value) {
@@ -1344,28 +1472,42 @@ export const Editor: React.FC<EditorProps> = ({
         }
       }
     } finally {
-      setIsScanning(false);
-      setSemanticLoading(false);
+      if (noteRef.current?.path === scanPath) {
+        setIsScanning(false);
+        setSemanticLoading(false);
+      }
     }
   };
 
   const runScanRef = useRef(runScan);
   runScanRef.current = runScan;
 
-  // A refreshed dictionary means new/renamed notes or aliases can now match;
-  // re-run keyword suggestions against the active note.
-  useEffect(() => {
-    if (!dictionary.length || !noteRef.current) return;
-    void runScanRef.current(undefined, true);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dictionary]);
+  // Incoming mentions depend on other notes only, never on the open text, so
+  // they are fetched on note change, vault change and manual refresh.
+  const refreshIncomingMentions = (scanPath: string) => {
+    linkerService
+      .getIncomingMentions(scanPath, 500)
+      .then((page) => {
+        if (noteRef.current?.path !== scanPath) return;
+        setIncomingMentions(page.items);
+        setIncomingMentionsTruncated(page.truncated);
+      })
+      .catch((e) => {
+        console.error('Incoming mention fetch failed:', e);
+        appLogger.error(`Incoming mention fetch failed for ${scanPath}`, e);
+      });
+  };
 
   // Immediate scan when the active note changes
   useEffect(() => {
     if (!note) return;
     lastScannedPathRef.current = note.path;
+    mentionScanSeqRef.current += 1;
+    docChangeLogRef.current = [];
     setPendingMentions([]);
     setIncomingBacklinks([]);
+    setIncomingMentions([]);
+    setIncomingMentionsTruncated(false);
     setRelatedMatches([]);
     setBlockMatches([]);
     setLinkError(null);
@@ -1376,6 +1518,7 @@ export const Editor: React.FC<EditorProps> = ({
     setFormatDialog(null);
     setSplitDialog(null);
     runScan(note.content ?? '', true);
+    refreshIncomingMentions(note.path);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [note?.path]);
 
@@ -1397,18 +1540,55 @@ export const Editor: React.FC<EditorProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [content, note?.path]);
 
+  // Replaces the open text with the file on disk unless there are unsaved
+  // edits (made before or while reading). Returns the text now in the editor.
+  const reloadFromDisk = async (path: string): Promise<string> => {
+    const version = docVersionRef.current;
+    const disk = dirtyRef.current ? null : await tauriAPI.readFile(path);
+    if (disk === null || dirtyRef.current || docVersionRef.current !== version || noteRef.current?.path !== path) {
+      return contentRef.current;
+    }
+    updateContent(disk);
+    return disk;
+  };
+
+  // A bulk change names no notes: drop link caches and re-read everything shown.
+  const handleResync = async () => {
+    clearNoteRefCache(noteRefCacheRef.current);
+    setRefResolutionVersion((value) => value + 1);
+    const path = noteRef.current?.path;
+    if (!path) return;
+    let text = contentRef.current;
+    try {
+      text = await reloadFromDisk(path);
+    } catch (e) {
+      appLogger.error(`Failed to reload active note after vault resync: ${path}`, e);
+    }
+    if (noteRef.current?.path !== path) return;
+    refreshIncomingMentions(path);
+    void runScanRef.current(text);
+  };
+  const handleResyncRef = useRef(handleResync);
+  handleResyncRef.current = handleResync;
+  useEffect(() => {
+    if (!vaultPath) return;
+    return listenVaultResync(vaultPath, () => void handleResyncRef.current());
+  }, [vaultPath]);
+
   // Re-scan when files on disk change (saved / renamed / deleted via the app)
   useEffect(() => {
     const unlisten = listen('vault-changed', async (event) => {
       const payload = (event.payload ?? {}) as { path?: string; kind?: string };
       const changedPath = payload.path;
+      clearNoteRefCache(noteRefCacheRef.current);
+      setRefResolutionVersion((value) => value + 1);
 
       // If the change is for the note we're viewing, reload just that file
       // from disk (no full-vault re-read) and rescan with the latest content.
       if (note && changedPath && changedPath === note.path) {
         try {
-          const content = await tauriAPI.readFile(note.path);
-          updateContent(content);
+          const content = await reloadFromDisk(note.path);
+          refreshIncomingMentions(note.path);
           runScanRef.current(content);
           return;
         } catch (e) {
@@ -1421,17 +1601,22 @@ export const Editor: React.FC<EditorProps> = ({
       // stale entries vanish instead of lingering as ghosts.
       if (changedPath) {
         if (note) {
+          const scanPath = note.path;
           linkerService
-            .getBacklinksForNote(note.path)
-            .then((bl) => setIncomingBacklinks(bl))
+            .getBacklinksForNote(scanPath)
+            .then((bl) => {
+              if (noteRef.current?.path === scanPath) setIncomingBacklinks(bl);
+            })
             .catch((e) => {
               console.error('Backlink refresh failed:', e);
-              appLogger.error(`Backlink refresh failed for ${note.path}`, e);
+              appLogger.error(`Backlink refresh failed for ${scanPath}`, e);
             });
+          refreshIncomingMentions(scanPath);
         }
         return;
       }
       if (scanDebounceRef.current) clearTimeout(scanDebounceRef.current);
+      if (note) refreshIncomingMentions(note.path);
       runScanRef.current();
     });
     return () => {
@@ -1812,10 +1997,14 @@ export const Editor: React.FC<EditorProps> = ({
   // and other non-BMP text are safe. The live slice is validated first, and
   // remaining mentions are shifted by the replacement delta so approving
   // several mentions in a row never corrupts the note.
-  const approveMention = (mention: LinkMention) => {
+  const approveMention = async (
+    original: LinkMention,
+    chosen?: { path: string; relativePath: string; title: string },
+  ) => {
     if (!note) return;
-    const current = contentRef.current;
-    const title = resolveCanonicalTitle(mention.targetNoteId);
+    let mention = original;
+    let current = contentRef.current;
+    const title = chosen?.title || resolveCanonicalTitle(mention.targetNoteId, mention.targetTitle);
     if (
       mention.start < 0 ||
       mention.end < mention.start ||
@@ -1826,10 +2015,45 @@ export const Editor: React.FC<EditorProps> = ({
       void runScanRef.current(current, true);
       return;
     }
+    const chosenQuery = chosen
+      ? (chosen.relativePath || chosen.path || chosen.title).replace(/\\/g, '/').replace(/\.md$/i, '')
+      : '';
+    const linkTarget =
+      chosenQuery && chosenQuery.toLowerCase() !== title.toLowerCase() ? chosenQuery : title;
     const replacement =
-      mention.matchedText === title
+      linkTarget === title && mention.matchedText === title
         ? `[[${title}]]`
-        : `[[${title}|@${mention.matchedText}]]`;
+        : `[[${linkTarget}|@${mention.matchedText}]]`;
+    if (chosen) {
+      // A bare or partial path may resolve to another note with the same title.
+      const path = note.path;
+      const version = docVersionRef.current;
+      let resolved: ResolvedNoteRef | undefined;
+      try {
+        [resolved] = await resolveNoteRefsBatched(vaultPath ?? '', path, [linkTarget]);
+      } catch (e) {
+        appLogger.error(`Failed to verify the link ${linkTarget}`, e);
+      }
+      if (noteRef.current?.path !== path) return;
+      const samePath = (a: string, b: string) =>
+        normalizeAbsolutePath(a).toLowerCase() === normalizeAbsolutePath(b).toLowerCase();
+      if (!resolved?.exists || !samePath(resolved.path, chosen.path)) {
+        toast.error(
+          `[[${linkTarget}]] would open a different note than ${chosen.relativePath}, so no link was added.`,
+          { key: 'editor-link-choice', title: 'Link not added' },
+        );
+        return;
+      }
+      if (docVersionRef.current !== version) {
+        const [moved] = mapMentionsToCurrent([mention], version, current);
+        if (!moved) {
+          void runScanRef.current(contentRef.current, true);
+          return;
+        }
+        mention = moved;
+        current = contentRef.current;
+      }
+    }
     const delta = replacement.length - (mention.end - mention.start);
     const nextContent =
       current.slice(0, mention.start) + replacement + current.slice(mention.end);
@@ -1839,7 +2063,7 @@ export const Editor: React.FC<EditorProps> = ({
     setPendingMentions((prev) =>
       prev
         .filter((m) => !(
-          m === mention ||
+          m === original ||
           (mentionKey(m) === key && m.start === mention.start && m.end === mention.end)
         ))
         .map((m) =>
@@ -2973,6 +3197,7 @@ export const Editor: React.FC<EditorProps> = ({
 
   useEffect(() => {
     if (note) {
+      const pathChanged = lastNotePathRef.current !== note.path;
       // Reset the preview viewport + jump highlight when the note itself
       // changes (not on every content refresh of the same note).
       if (lastNotePathRef.current !== note.path) {
@@ -2985,6 +3210,7 @@ export const Editor: React.FC<EditorProps> = ({
         setWindowAnchorLine(null);
         setPreviewScrollTop(0);
         previewScrollTopRef.current = 0;
+        previewViewportRef.current = { ...previewViewportRef.current, scrollTop: 0 };
         setPreviewHighlight(null);
         const el = previewRef.current;
         if (el) el.scrollTop = 0;
@@ -2994,19 +3220,28 @@ export const Editor: React.FC<EditorProps> = ({
       // view is recreated per path with whatever content is available; the
       // toolbar status shows "Loading note…" until the text arrives.
       if (typeof note.content !== 'string') return;
+      const contentDiffers = contentRef.current !== note.content;
       // For oversized notes, skip the CodeMirror dispatch entirely: the CM
       // effect below re-creates the editor (plain-text, deps isLargeNote) with
       // the loaded content as its initial doc, so a 4MB full-doc replace into
       // a markdown editor (Lezer re-parse) never happens.
       if (new Blob([note.content]).size > LARGE_NOTE_BYTES) {
+        if (pathChanged) {
+          docVersionRef.current += 1;
+          docChangeLogRef.current = [];
+        }
         contentRef.current = note.content;
         setContent(note.content);
       } else {
+        if (pathChanged) suppressChangeLogRef.current = true;
         updateContent(note.content);
+        suppressChangeLogRef.current = false;
       }
       setIsSaved(true);
       if (note?.path) publishStudyDirty(note.path, false);
-      setPendingMentions([]);
+      // Autosave echoes the same content back through props; keep in-flight
+      // mention suggestions in that case and only clear on real content swaps.
+      if (pathChanged || contentDiffers) setPendingMentions([]);
     } else {
       updateContent('');
     }
@@ -3137,6 +3372,7 @@ const sidecarPath = (notePath: string): string => {
         if (isLargeNote) {
           const path = noteRef.current?.path;
           if (!path) return;
+          recordDocChange(u.changes);
           pendingLargeDoc.current = { path, view: u.view };
           if (searchRefreshTimerRef.current) clearTimeout(searchRefreshTimerRef.current);
           searchRefreshTimerRef.current = setTimeout(() => {
@@ -3155,6 +3391,7 @@ const sidecarPath = (notePath: string): string => {
         }
         const doc = u.state.doc.toString();
         if (doc === contentRef.current) return; // programmatic sync, not typing
+        recordDocChange(u.changes);
         contentRef.current = doc;
         setContent(doc);
         dirtyRef.current = true;
@@ -3706,10 +3943,6 @@ const sidecarPath = (notePath: string): string => {
   };
 
   const openAiAction = async (type: 'LINK_SUGGEST' | 'FORMAT' | 'AI_SCAN') => {
-    if (type === 'LINK_SUGGEST' && !dictionaryRequestedRef.current) {
-      dictionaryRequestedRef.current = true;
-      setDictionaryRequestNonce((value) => value + 1);
-    }
     // Persist unsaved edits first so the AI preview is generated against the
     // saved file and never fails with a stale-content CONFLICT.
     await forceSaveRef.current();
@@ -4067,9 +4300,12 @@ const sidecarPath = (notePath: string): string => {
       children: linkerToolActions({
         pendingCount: visibleSuggestions.total,
         isScanning,
-        isReady: isLinkerReady && dictionary.length > 0,
+        isReady: isLinkerReady,
         isPanelOpen: linkHubVisible,
-        onScan: () => void runScan(),
+        onScan: () => {
+          if (note) refreshIncomingMentions(note.path);
+          void runScan();
+        },
         onToggleLinks: () => toggleLinkHub(!linkHubVisible),
       }),
     },
@@ -4367,8 +4603,10 @@ const sidecarPath = (notePath: string): string => {
               onAddKeyword={addLocalKeyword}
               onDeleteKeyword={deleteLocalKeyword}
               notePath={note.path}
-              dictionary={dictionary}
+              vaultPath={vaultPath}
               allNotes={allNotes}
+              incomingMentions={incomingMentions}
+              incomingMentionsTruncated={incomingMentionsTruncated}
               isLoading={isScanning || semanticLoading}
               error={linkError}
               deniedEntries={deniedEntries}
@@ -4380,7 +4618,10 @@ const sidecarPath = (notePath: string): string => {
               onUnlinkLink={unlinkOutbound}
               onDeny={denyLink}
               onRestore={restoreDenied}
-              onRefresh={() => runScan(undefined, true)}
+              onRefresh={() => {
+                refreshIncomingMentions(note.path);
+                void runScan(undefined, true);
+              }}
               onCollapse={() => toggleLinkHub(false)}
             />
           </div>

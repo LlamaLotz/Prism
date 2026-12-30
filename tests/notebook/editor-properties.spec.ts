@@ -6,6 +6,7 @@ import {
   readProperties,
   removeInlineTag,
 } from "../../src/components/editor/properties";
+import { waitForAppRevealed } from './helpers/appRevealed';
 const apply = (
   text: string,
   key: Parameters<typeof propertyChange>[1],
@@ -101,6 +102,7 @@ test("typing @tag syncs Properties and removing it strips @ and frontmatter", as
   test.setTimeout(90000);
   await page.goto("/tests/notebook/app-harness.html?view=editor");
   await expect(page.locator(".sidebar")).toBeVisible({ timeout: 45000 });
+  await waitForAppRevealed(page);
   await page.locator('[data-note-path="/vault/Loose.md"]').click();
   const editor = page.locator("[data-region='editor'] .cm-content");
   await expect(editor).toBeVisible();

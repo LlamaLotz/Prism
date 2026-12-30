@@ -1,4 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
+import { waitForAppRevealed } from './helpers/appRevealed';
 
 const url = '/tests/notebook/app-harness.html';
 const graph = '[data-region="graph"]';
@@ -8,6 +9,7 @@ const boot = async (page: Page, search: string) => {
   page.on('pageerror', (error) => errors.push(error.message));
   await page.goto(`${url}${search}`);
   await expect(page.locator('.sidebar')).toBeVisible({ timeout: 45000 });
+  await waitForAppRevealed(page);
   return errors;
 };
 
