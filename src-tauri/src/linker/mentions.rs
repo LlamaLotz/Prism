@@ -151,14 +151,9 @@ fn ascii_common_prefix_len(a: &str, b: &str) -> (usize, usize) {
     (a_len, b_len)
 }
 
-fn ascii_eq(a: &str, b: &str) -> bool {
-    a.len() == b.len() && ascii_prefix_of(a, b)
-}
-
 #[derive(Debug, Clone)]
 struct ResolvedCandidate {
     target_note_id: String,
-    target_path: String,
     target_title: String,
     ambiguous: bool,
 }
@@ -318,10 +313,9 @@ fn resolve_candidate(
                 .then_with(|| a.1.cmp(&b.1))
                 .then_with(|| a.0.cmp(&b.0))
         });
-        let (id, path, title, _) = rows[0].clone();
+        let (id, _, title, _) = rows[0].clone();
         Some(ResolvedCandidate {
             target_note_id: id,
-            target_path: path,
             target_title: title,
             ambiguous,
         })
@@ -1137,5 +1131,19 @@ mod tests {
             })
             .collect();
         assert_eq!(actual_ids, expected_ids, "target notes must agree");
+    }
+
+    #[test]
+    fn a_longer_name_without_a_word_boundary_yields_to_a_shorter_one() {
+        let (_dir, conn, vault_id, root) = setup();
+        add_note(&conn, &vault_id, &root, "Cell.md", "a", &[]);
+        add_note(&conn, &vault_id, &root, "Cell Bio.md", "b", &[]);
+        let own = crate::path_util::path_id(&root.join("Own.md"));
+        let found = auto_link_candidates(&conn, &vault_id, &own, "Cell Biology, then Cell Bio.").unwrap();
+        let targets: Vec<bool> = found
+            .iter()
+            .map(|m| m.target_note_id.ends_with("Cell Bio.md"))
+            .collect();
+        assert_eq!(targets, [false, true]);
     }
 }

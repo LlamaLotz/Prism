@@ -593,7 +593,7 @@ pub(crate) fn lexical_with_cancel(
         if !super::table_exists(c, "tags") {
             return Ok(vec![]);
         }
-        let mut stmt = c
+        let stmt = c
             .prepare(
                 "SELECT n.id,n.path,n.title,
                         COALESCE((SELECT b.text FROM knowledge_blocks b
@@ -2887,6 +2887,58 @@ pub(crate) mod scale_timing {
         // The large vault keeps using the shared index.
         assert_eq!(fts_sql(&c, &big, FTS_BLOCK_SQL).unwrap(), FTS_BLOCK_SQL);
         assert!(!lexical(&c, &big, &query).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_newer_search_in_a_group_supersedes_the_older_one() {
+        let c = crate::db::Database::open(":memory:").unwrap().conn;
+        let vault = synthetic_vault(&c, "/big", 20, 1);
+        let query = SearchQuery {
+            text: "common".into(),
+            request_group: Some("picker-test".into()),
+            ..Default::default()
+        };
+        let older = begin_search_group(&c, &query);
+        let newer = begin_search_group(&c, &query);
+        assert!(is_group_cancelled(&older));
+        assert!(!is_group_cancelled(&newer));
+        let run = older.as_ref().unwrap();
+        assert_eq!(
+            lexical_with_cancel(&c, &vault, &query, Some(run.cancelled.as_ref())).unwrap_err(),
+            "CANCELLED: superseded"
+        );
+        // Dropping the older run must not forget the newer one.
+        drop(older);
+        assert!(search_groups().lock().unwrap().contains_key("picker-test"));
+    }
+
+    #[test]
+    fn relations_of_one_note_list_both_directions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let c = crate::db::Database::open(":memory:").unwrap().conn;
+        let vault = super::super::vault(&c, &root).unwrap();
+        let add = |name: &str, body: &str| {
+            let path = crate::path_util::path_id(&root.join(name));
+            std::fs::write(&path, body).unwrap();
+            super::super::sync(&c, &vault, &path, body).unwrap().0
+        };
+        let a = add("A.md", "[[B]]");
+        let b = add("B.md", "[[C]]");
+        add("C.md", "end");
+        let out = relations(
+            &c,
+            &vault,
+            &RelationQuery {
+                note_id: Some(b.clone()),
+                kinds: vec![],
+                offset: 0,
+                limit: 0,
+            },
+        )
+        .unwrap();
+        assert!(out.iter().any(|r| r.source == b), "outgoing");
+        assert!(out.iter().any(|r| r.source == a), "incoming");
     }
 
     #[test]
