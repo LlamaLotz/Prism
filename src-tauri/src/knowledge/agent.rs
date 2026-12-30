@@ -48,7 +48,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         ToolDefinition { name: "edit_note".into(), description: "Structured patch: replaceBlock, insertAfter/Before, deleteBlock, addTag, removeTag, addWikilink, append, replaceAll".into(), requires_approval: true, category: "write".into() },
         ToolDefinition { name: "rename_note".into(), description: "Rename/move a note within the vault".into(), requires_approval: true, category: "write".into() },
         ToolDefinition { name: "delete_note".into(), description: "Delete a note (moves to history tombstone)".into(), requires_approval: true, category: "write".into() },
-        ToolDefinition { name: "create_folder".into(), description: "Create a folder within the vault (max 5 levels)".into(), requires_approval: true, category: "write".into() },
+        ToolDefinition { name: "create_folder".into(), description: format!("Create a folder within the vault (max {} levels)", crate::MAX_VAULT_FOLDER_DEPTH), requires_approval: true, category: "write".into() },
         ToolDefinition { name: "move_folder".into(), description: "Move/rename a folder and all contained notes".into(), requires_approval: true, category: "write".into() },
         ToolDefinition { name: "add_wikilink".into(), description: "Insert [[target]] or [[target#^anchor]] into a block".into(), requires_approval: true, category: "write".into() },
         ToolDefinition { name: "add_tag".into(), description: "Add @tag to a note".into(), requires_approval: true, category: "write".into() },
@@ -215,10 +215,55 @@ fn join_candidate_path(root: &Path, relative: &Path) -> String {
     }
 }
 
+fn logical_path_with_router(
+    scope: &super::Scope,
+    router: Option<&crate::relocation::PathRouter>,
+    stored_or_logical: &str,
+) -> String {
+    let base = normalize_note_ref_path(scope, stored_or_logical);
+    if let Some(router) = router {
+        crate::path_util::path_id(&router.resolve_logical_path(
+            &scope.root,
+            Path::new(&base),
+        ))
+    } else {
+        base
+    }
+}
+
+fn physical_read_path(
+    scope: &super::Scope,
+    router: Option<&crate::relocation::PathRouter>,
+    logical_path: &str,
+) -> PathBuf {
+    match router {
+        Some(router) => router.resolve_physical_for_read(&scope.root, Path::new(logical_path)),
+        None => Path::new(logical_path).to_path_buf(),
+    }
+}
+
+fn read_note_text(
+    scope: &super::Scope,
+    router: Option<&crate::relocation::PathRouter>,
+    logical_path: &str,
+) -> Result<String, String> {
+    let physical = physical_read_path(scope, router, logical_path);
+    std::fs::read_to_string(&physical).map_err(|e| e.to_string())
+}
+
 fn resolve_note(
     conn: &rusqlite::Connection,
     scope: &super::Scope,
     note_ref: &str,
+) -> Result<(String, String), String> {
+    resolve_note_with_router(conn, scope, note_ref, None)
+}
+
+fn resolve_note_with_router(
+    conn: &rusqlite::Connection,
+    scope: &super::Scope,
+    note_ref: &str,
+    router: Option<&crate::relocation::PathRouter>,
 ) -> Result<(String, String), String> {
     let raw = note_ref.trim();
     if raw.is_empty() {
@@ -245,7 +290,7 @@ fn resolve_note(
         if crate::path_util::relative_to(&scope.root, Path::new(&path)).is_none() {
             return Err("Note is outside the active vault".into());
         }
-        return Ok((id, normalize_note_ref_path(scope, &path)));
+        return Ok((id, logical_path_with_router(scope, router, &path)));
     }
 
     let mut path_candidates: Vec<String> = Vec::new();
@@ -298,14 +343,65 @@ fn resolve_note(
         if crate::path_util::relative_to(&scope.root, Path::new(&path)).is_none() {
             return Err("Note is outside the active vault".into());
         }
-        return Ok((id, normalize_note_ref_path(scope, &path)));
+        return Ok((id, logical_path_with_router(scope, router, &path)));
+    }
+    // Logical destination overlay: during an in-flight folder move, a new
+    // path resolves to the still-old SQLite row (and the reverse for old paths).
+    if let Some(router) = router {
+        let relative_input = crate::vault_tree::relative_slashes(
+            &scope.root,
+            Path::new(&stripped),
+        )
+        .or_else(|| {
+            let candidate = stripped.trim_start_matches(['/', '\\']).replace('\\', "/");
+            (!candidate.is_empty() && !Path::new(&candidate).is_absolute())
+                .then_some(candidate)
+        });
+        if let Some(relative_input) = relative_input {
+            let forward = router.remap_logical_rel(&relative_input);
+            if forward != relative_input {
+                push_candidate(
+                    &mut path_candidates,
+                    join_candidate_path(&scope.root, Path::new(&forward)),
+                );
+            }
+            for rule in router.active_relocations() {
+                let new_rel = rule.new_rel.trim_matches('/');
+                let old_rel = rule.old_rel.trim_matches('/');
+                if new_rel.is_empty() {
+                    continue;
+                }
+                let rel_trim = relative_input.trim_matches('/');
+                let suffix = if rel_trim.eq_ignore_ascii_case(new_rel) {
+                    Some("".to_string())
+                } else if rel_trim.len() > new_rel.len()
+                    && rel_trim.as_bytes()[new_rel.len()] == b'/'
+                    && rel_trim[..new_rel.len()].eq_ignore_ascii_case(new_rel)
+                {
+                    Some(rel_trim[new_rel.len() + 1..].to_string())
+                } else {
+                    None
+                };
+                if let Some(suffix) = suffix {
+                    let old_candidate = if suffix.is_empty() {
+                        old_rel.to_string()
+                    } else {
+                        format!("{old_rel}/{suffix}")
+                    };
+                    push_candidate(
+                        &mut path_candidates,
+                        join_candidate_path(&scope.root, Path::new(&old_candidate)),
+                    );
+                }
+            }
+        }
     }
     for candidate in &path_candidates {
         if let Some((id, path)) = lookup_note_row(conn, &scope.vault_id, candidate)? {
             if crate::path_util::relative_to(&scope.root, Path::new(&path)).is_none() {
                 return Err("Note is outside the active vault".into());
             }
-            return Ok((id, normalize_note_ref_path(scope, &path)));
+            return Ok((id, logical_path_with_router(scope, router, &path)));
         }
     }
 
@@ -333,21 +429,32 @@ fn resolve_note(
     };
     for (id, path) in rows {
         let normalized = crate::path_util::path_id(Path::new(&path));
-        let matches_absolute = path_candidates
-            .iter()
-            .any(|candidate| keys_equal(candidate, &path) || keys_equal(candidate, &normalized));
+        let logical = logical_path_with_router(scope, router, &path);
+        let matches_absolute = path_candidates.iter().any(|candidate| {
+            keys_equal(candidate, &path)
+                || keys_equal(candidate, &normalized)
+                || keys_equal(candidate, &logical)
+        });
         let matches_relative = crate::path_util::relative_to(&scope.root, Path::new(&path))
             .is_some_and(|relative| {
                 let relative_text = relative.to_string_lossy().to_string();
                 relative_candidates
                     .iter()
                     .any(|candidate| keys_equal(candidate, &relative_text))
-            });
+            })
+            || crate::path_util::relative_to(&scope.root, Path::new(&logical)).is_some_and(
+                |relative| {
+                    let relative_text = relative.to_string_lossy().to_string();
+                    relative_candidates
+                        .iter()
+                        .any(|candidate| keys_equal(candidate, &relative_text))
+                },
+            );
         if matches_absolute || matches_relative {
             if crate::path_util::relative_to(&scope.root, Path::new(&path)).is_none() {
                 return Err("Note is outside the active vault".into());
             }
-            return Ok((id, normalize_note_ref_path(scope, &path)));
+            return Ok((id, logical));
         }
     }
     if posix_absolute && !absolute_inside {
@@ -816,7 +923,8 @@ fn read_note_blocking(
 ) -> Result<serde_json::Value, String> {
     let scope = super::current(&app)?;
     let conn = crate::db::init_db(&app)?;
-    let (id, path) = resolve_note(&conn, &scope, &note_ref)?;
+    let router = crate::relocation::router_from_app(&app);
+    let (id, path) = resolve_note_with_router(&conn, &scope, &note_ref, Some(&router))?;
     let abs = Path::new(&path);
     if crate::path_util::relative_to(&scope.root, abs)
         .filter(|relative| !relative.as_os_str().is_empty())
@@ -824,7 +932,7 @@ fn read_note_blocking(
     {
         return Err("Note is outside the active vault".into());
     }
-    let content = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let content = read_note_text(&scope, Some(&router), &path).map_err(|e| e.to_string())?;
     let title = Path::new(&path)
         .file_stem()
         .unwrap_or_default()
@@ -1159,8 +1267,9 @@ fn resolve_trace_anchor(
 ) -> Option<String> {
     let scope = super::current(app).ok()?;
     let conn = crate::db::init_db(app).ok()?;
+    let router = crate::relocation::router_from_app(app);
     if let Some(hint) = note_hint.map(str::trim).filter(|hint| !hint.is_empty()) {
-        if let Ok((_, path)) = resolve_note(&conn, &scope, hint) {
+        if let Ok((_, path)) = resolve_note_with_router(&conn, &scope, hint, Some(&router)) {
             return Some(path);
         }
     }
@@ -1193,7 +1302,9 @@ fn resolve_trace_anchor(
         let mut candidates = Vec::new();
         collect_paths(result, &mut candidates);
         for candidate in candidates {
-            if let Ok((_, path)) = resolve_note(&conn, &scope, &candidate) {
+            if let Ok((_, path)) =
+                resolve_note_with_router(&conn, &scope, &candidate, Some(&router))
+            {
                 return Some(path);
             }
         }
@@ -1336,6 +1447,20 @@ fn get_related_core(
     topic: Option<String>,
     limit: usize,
 ) -> Result<Vec<serde_json::Value>, String> {
+    get_related_core_with_router(conn, scope, engine, note_ref, query, topic, limit, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn get_related_core_with_router(
+    conn: &rusqlite::Connection,
+    scope: &super::Scope,
+    engine: Option<&crate::engine::embeddings::EmbeddingEngine>,
+    note_ref: Option<String>,
+    query: Option<String>,
+    topic: Option<String>,
+    limit: usize,
+    router: Option<&crate::relocation::PathRouter>,
+) -> Result<Vec<serde_json::Value>, String> {
     let limit = limit.clamp(1, 100);
     let query_clean = query
         .as_deref()
@@ -1354,7 +1479,7 @@ fn get_related_core(
     let mut base: Option<(String, String, String)> = None;
     if has_note_ref {
         let raw = note_ref.as_deref().unwrap_or("").trim();
-        let (id, path) = resolve_note(conn, scope, raw)?;
+        let (id, path) = resolve_note_with_router(conn, scope, raw, router)?;
         let title = conn
             .query_row(
                 "SELECT title FROM knowledge_notes WHERE id=?1 AND vault_id=?2 AND deleted=0",
@@ -1719,7 +1844,8 @@ fn get_related_blocking(
     let scope = super::current(&app)?;
     let conn = crate::db::init_db(&app)?;
     let engine = cached_embedding_engine(&app);
-    let items = get_related_core(
+    let router = crate::relocation::router_from_app(&app);
+    let items = get_related_core_with_router(
         &conn,
         &scope,
         engine.as_deref(),
@@ -1727,6 +1853,7 @@ fn get_related_blocking(
         query,
         topic,
         limit,
+        Some(&router),
     )?;
     Ok(serde_json::json!(items))
 }
@@ -1737,7 +1864,8 @@ fn get_backlinks_blocking(
 ) -> Result<serde_json::Value, String> {
     let scope = super::current(&app)?;
     let conn = crate::db::init_db(&app)?;
-    let (_, path) = resolve_note(&conn, &scope, &note_ref)?;
+    let router = crate::relocation::router_from_app(&app);
+    let (_, path) = resolve_note_with_router(&conn, &scope, &note_ref, Some(&router))?;
     let rows = super::search::backlinks(&conn, &scope.vault_id, &path)?;
     let items: Vec<_> = rows.into_iter().map(|b| serde_json::json!({
         "sourcePath": b.source_path, "relativePath": vault_relative(&scope, &b.source_path), "sourceTitle": b.source_title, "startLine": b.start_line, "endLine": b.end_line, "matchedText": b.matched_text
@@ -1858,6 +1986,7 @@ fn preview_edit_note(
 ) -> Result<PendingEdit, String> {
     let scope = super::current(&app)?;
     let conn = crate::db::init_db(&app)?;
+    let router = crate::relocation::router_from_app(&app);
     let note_ref = input
         .get("noteId")
         .or_else(|| input.get("note_id"))
@@ -1865,10 +1994,10 @@ fn preview_edit_note(
         .and_then(|v| v.as_str())
         .ok_or("edit_note requires noteId")?
         .to_string();
-    let (note_id, note_path) = resolve_note(&conn, &scope, &note_ref)?;
+    let (note_id, note_path) = resolve_note_with_router(&conn, &scope, &note_ref, Some(&router))?;
     ensure_inside_vault(&scope, Path::new(&note_path))?;
     let old_content =
-        std::fs::read_to_string(&note_path).map_err(|e| format!("PERSISTENCE: {e}"))?;
+        read_note_text(&scope, Some(&router), &note_path).map_err(|e| format!("PERSISTENCE: {e}"))?;
     if let Some(expected) = input.get("expectedHash").and_then(|v| v.as_str()) {
         if super::blocks::hash(&old_content) != expected {
             return Err("CONFLICT: Source changed. Generate a fresh preview.".into());
@@ -2014,17 +2143,20 @@ fn preview_delete_note(
 ) -> Result<PendingEdit, String> {
     let scope = super::current(&app)?;
     let conn = crate::db::init_db(&app)?;
+    let router = crate::relocation::router_from_app(&app);
     let note_ref = input
         .get("noteId")
         .or_else(|| input.get("path"))
         .and_then(|v| v.as_str())
         .ok_or("delete_note requires noteId")?
         .to_string();
-    let (note_id, note_path) = resolve_note(&conn, &scope, &note_ref)?;
+    let (note_id, note_path) = resolve_note_with_router(&conn, &scope, &note_ref, Some(&router))?;
     ensure_inside_vault(&scope, Path::new(&note_path))?;
     let old_content =
-        std::fs::read_to_string(&note_path).map_err(|e| format!("PERSISTENCE: {e}"))?;
-    if old_content.is_empty() && !Path::new(&note_path).exists() {
+        read_note_text(&scope, Some(&router), &note_path).map_err(|e| format!("PERSISTENCE: {e}"))?;
+    if old_content.is_empty()
+        && !physical_read_path(&scope, Some(&router), &note_path).exists()
+    {
         return Err("Note file does not exist".into());
     }
     create_pending(
@@ -2044,6 +2176,7 @@ fn preview_rename_note(
 ) -> Result<PendingEdit, String> {
     let scope = super::current(&app)?;
     let conn = crate::db::init_db(&app)?;
+    let router = crate::relocation::router_from_app(&app);
     let note_ref = input
         .get("noteId")
         .or_else(|| input.get("oldPath"))
@@ -2058,14 +2191,14 @@ fn preview_rename_note(
         .and_then(|v| v.as_str())
         .ok_or("rename_note requires newPath")?;
     let new_rel = crate::path_util::normalize_note_path(new_rel, true)?;
-    let (note_id, old_path) = resolve_note(&conn, &scope, &note_ref)?;
+    let (note_id, old_path) = resolve_note_with_router(&conn, &scope, &note_ref, Some(&router))?;
     ensure_inside_vault(&scope, Path::new(&old_path))?;
     let new_abs = ensure_inside_vault(&scope, &new_rel)?;
     if new_abs.exists() {
         return Err("A note already exists at the destination".into());
     }
     let old_content =
-        std::fs::read_to_string(&old_path).map_err(|e| format!("PERSISTENCE: {e}"))?;
+        read_note_text(&scope, Some(&router), &old_path).map_err(|e| format!("PERSISTENCE: {e}"))?;
     // For rename, preview is just the path change; new_content is same as old
     let mut pending = create_pending(
         &app,
@@ -2176,15 +2309,16 @@ fn preview_wikilink_or_tag(
 ) -> Result<PendingEdit, String> {
     let scope = super::current(&app)?;
     let conn = crate::db::init_db(&app)?;
+    let router = crate::relocation::router_from_app(&app);
     let note_ref = input
         .get("noteId")
         .or_else(|| input.get("path"))
         .and_then(|v| v.as_str())
         .ok_or(format!("{tool} requires noteId"))?
         .to_string();
-    let (note_id, note_path) = resolve_note(&conn, &scope, &note_ref)?;
+    let (note_id, note_path) = resolve_note_with_router(&conn, &scope, &note_ref, Some(&router))?;
     ensure_inside_vault(&scope, Path::new(&note_path))?;
-    let old_content = std::fs::read_to_string(&note_path).map_err(|e| e.to_string())?;
+    let old_content = read_note_text(&scope, Some(&router), &note_path).map_err(|e| e.to_string())?;
     super::sync(&conn, &scope.vault_id, &note_path, &old_content)?;
     let mut stmt = conn
         .prepare(
@@ -2254,16 +2388,17 @@ fn preview_format_note(
 ) -> Result<PendingEdit, String> {
     let scope = super::current(&app)?;
     let conn = crate::db::init_db(&app)?;
+    let router = crate::relocation::router_from_app(&app);
     let note_ref = input
         .get("noteId")
         .or_else(|| input.get("path"))
         .and_then(|v| v.as_str())
         .ok_or("format_note requires noteId")?
         .to_string();
-    let (note_id, note_path) = resolve_note(&conn, &scope, &note_ref)?;
+    let (note_id, note_path) = resolve_note_with_router(&conn, &scope, &note_ref, Some(&router))?;
     ensure_inside_vault(&scope, Path::new(&note_path))?;
     let old_content =
-        std::fs::read_to_string(&note_path).map_err(|e| format!("PERSISTENCE: {e}"))?;
+        read_note_text(&scope, Some(&router), &note_path).map_err(|e| format!("PERSISTENCE: {e}"))?;
     let new_content = crate::knowledge::models::format(&old_content);
     if new_content == old_content {
         return Err("Note is already formatted".into());

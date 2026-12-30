@@ -610,7 +610,7 @@ pub(crate) fn link_target_key(reference: &str) -> String {
 
 /// Records that this build can no longer vouch for the derived tables when the
 /// vault revision differs from the last one it wrote (an older Prism shares the
-/// database), and restarts the `edge_targets` task. `unwritten_is_stale` also
+/// database), and restarts the `edge_targets` and resolved edge tasks. `unwritten_is_stale` also
 /// treats an empty, never-stamped vault as stale.
 pub(crate) fn note_foreign_writes(
     conn: &Connection,
@@ -648,6 +648,14 @@ pub(crate) fn note_foreign_writes(
         )
         .map_err(|e| e.to_string())?
         .execute([vault_id])
+        .map_err(|e| e.to_string())?;
+        // Any state but `running` and `done` rebuilds the resolved edges.
+        conn.prepare_cached(
+            "UPDATE maintenance_state SET state='stale',cursor=NULL,updated_at=unixepoch()
+             WHERE vault_id=?1 AND task=?2",
+        )
+        .map_err(|e| e.to_string())?
+        .execute(params![vault_id, crate::resolver::RESOLVED_EDGES_TASK])
         .map_err(|e| e.to_string())?;
     }
     Ok(foreign)
