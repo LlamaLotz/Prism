@@ -450,7 +450,7 @@ fn build_note_graph_model(
     let router_idle = router
         .map(|router| router.active_relocations().is_empty())
         .unwrap_or(true);
-    if crate::resolver::resolved_edges_ready(conn, vault_id) && router_idle {
+    if crate::resolver::resolved_edges_current(conn, vault_id) && router_idle {
         let root_key = crate::vault_tree::vault_root_key(root);
         let mut notes: Vec<(String, String)> = Vec::new();
         {

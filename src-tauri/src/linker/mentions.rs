@@ -77,27 +77,20 @@ const TITLE_SEEK_LT_SQL: &str = "SELECT n.id, n.path, n.title
      WHERE n.vault_id=?1 AND n.deleted=0 AND n.title COLLATE NOCASE < ?2
      ORDER BY n.title COLLATE NOCASE DESC
      LIMIT 1";
-const ALIAS_SEEK_LE_SQL: &str = "SELECT a.note_id, a.alias, n.id, n.path, n.title
-     FROM aliases a INDEXED BY idx_aliases_alias_nocase
-     JOIN knowledge_notes n ON n.path=a.note_id AND n.vault_id=?1 AND n.deleted=0
-     WHERE a.alias COLLATE NOCASE <= ?2
-     ORDER BY a.alias COLLATE NOCASE DESC
+// The alias probes read only the alias index, whatever vault an alias belongs
+// to, so a seek never walks another vault's rows. Vault membership is checked
+// once, for a candidate that is a prefix of the text.
+const ALIAS_SEEK_LE_SQL: &str = "SELECT alias FROM aliases
+     WHERE alias COLLATE NOCASE <= ?1
+     ORDER BY alias COLLATE NOCASE DESC
      LIMIT 1";
-const ALIAS_SEEK_LT_SQL: &str = "SELECT a.note_id, a.alias, n.id, n.path, n.title
-     FROM aliases a INDEXED BY idx_aliases_alias_nocase
-     JOIN knowledge_notes n ON n.path=a.note_id AND n.vault_id=?1 AND n.deleted=0
-     WHERE a.alias COLLATE NOCASE < ?2
-     ORDER BY a.alias COLLATE NOCASE DESC
+const ALIAS_SEEK_LT_SQL: &str = "SELECT alias FROM aliases
+     WHERE alias COLLATE NOCASE < ?1
+     ORDER BY alias COLLATE NOCASE DESC
      LIMIT 1";
-const ALIAS_SEEK_LE_FALLBACK_SQL: &str = "SELECT a.note_id, a.alias, n.id, n.path, n.title
-     FROM aliases a JOIN knowledge_notes n ON n.path=a.note_id
-     WHERE n.vault_id=?1 AND n.deleted=0 AND a.alias COLLATE NOCASE <= ?2
-     ORDER BY a.alias COLLATE NOCASE DESC
-     LIMIT 1";
-const ALIAS_SEEK_LT_FALLBACK_SQL: &str = "SELECT a.note_id, a.alias, n.id, n.path, n.title
-     FROM aliases a JOIN knowledge_notes n ON n.path=a.note_id
-     WHERE n.vault_id=?1 AND n.deleted=0 AND a.alias COLLATE NOCASE < ?2
-     ORDER BY a.alias COLLATE NOCASE DESC
+const ALIAS_IN_VAULT_SQL: &str = "SELECT 1 FROM aliases a
+     CROSS JOIN knowledge_notes n ON n.path=a.note_id
+     WHERE a.alias=?2 COLLATE NOCASE AND n.vault_id=?1 AND n.deleted=0
      LIMIT 1";
 const TITLE_EXACT_SQL: &str = "SELECT n.id, n.path, n.title
      FROM knowledge_notes n INDEXED BY idx_knowledge_notes_vault_title_nocase
@@ -105,13 +98,7 @@ const TITLE_EXACT_SQL: &str = "SELECT n.id, n.path, n.title
      ORDER BY n.path, n.id
      LIMIT 60";
 const ALIAS_EXACT_SQL: &str = "SELECT n.id, n.path, n.title, a.alias
-     FROM aliases a INDEXED BY idx_aliases_alias_nocase
-     JOIN knowledge_notes n ON n.path=a.note_id
-     WHERE n.vault_id=?1 AND n.deleted=0 AND a.alias = ?2 COLLATE NOCASE
-     ORDER BY n.path, n.id
-     LIMIT 60";
-const ALIAS_EXACT_FALLBACK_SQL: &str = "SELECT n.id, n.path, n.title, a.alias
-     FROM aliases a JOIN knowledge_notes n ON n.path=a.note_id
+     FROM aliases a CROSS JOIN knowledge_notes n ON n.path=a.note_id
      WHERE n.vault_id=?1 AND n.deleted=0 AND a.alias = ?2 COLLATE NOCASE
      ORDER BY n.path, n.id
      LIMIT 60";
@@ -169,14 +156,6 @@ fn ascii_eq(a: &str, b: &str) -> bool {
 }
 
 #[derive(Debug, Clone)]
-struct SeekRow {
-    id: String,
-    path: String,
-    title: String,
-    text: String,
-}
-
-#[derive(Debug, Clone)]
 struct ResolvedCandidate {
     target_note_id: String,
     target_path: String,
@@ -184,110 +163,73 @@ struct ResolvedCandidate {
     ambiguous: bool,
 }
 
-fn seek_title(
+/// The greatest title (or alias) `<= bound`, or `< bound` when `strict`.
+fn seek_name(
     conn: &Connection,
     vault_id: &str,
     bound: &str,
     strict: bool,
-) -> Result<Option<SeekRow>, String> {
-    let sql = if strict {
-        TITLE_SEEK_LT_SQL
+    alias: bool,
+) -> Result<Option<String>, String> {
+    let result = if alias {
+        let sql = if strict { ALIAS_SEEK_LT_SQL } else { ALIAS_SEEK_LE_SQL };
+        conn.prepare_cached(sql)
+            .map_err(|e| e.to_string())?
+            .query_row([bound], |r| r.get::<_, String>(0))
+            .optional()
     } else {
-        TITLE_SEEK_LE_SQL
+        let sql = if strict { TITLE_SEEK_LT_SQL } else { TITLE_SEEK_LE_SQL };
+        conn.prepare_cached(sql)
+            .map_err(|e| e.to_string())?
+            .query_row(params![vault_id, bound], |r| r.get::<_, String>(2))
+            .optional()
     };
-    conn.query_row(sql, params![vault_id, bound], |r| {
-        let id: String = r.get(0)?;
-        let path: String = r.get(1)?;
-        let title: String = r.get(2)?;
-        Ok(SeekRow {
-            id,
-            path,
-            title: title.clone(),
-            text: title,
-        })
-    })
-    .optional()
-    .map_err(|e| e.to_string())
+    result.map_err(|e| e.to_string())
 }
 
-fn alias_index_available(conn: &Connection) -> bool {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_aliases_alias_nocase')",
-        [],
-        |r| r.get::<_, bool>(0),
-    )
-    .unwrap_or(false)
+fn alias_in_vault(conn: &Connection, vault_id: &str, alias: &str) -> Result<bool, String> {
+    conn.prepare_cached(ALIAS_IN_VAULT_SQL)
+        .map_err(|e| e.to_string())?
+        .exists(params![vault_id, alias])
+        .map_err(|e| e.to_string())
 }
 
-fn seek_alias(
-    conn: &Connection,
-    vault_id: &str,
-    bound: &str,
-    strict: bool,
-    indexed: bool,
-) -> Result<Option<SeekRow>, String> {
-    let sql = match (strict, indexed) {
-        (true, true) => ALIAS_SEEK_LT_SQL,
-        (false, true) => ALIAS_SEEK_LE_SQL,
-        (true, false) => ALIAS_SEEK_LT_FALLBACK_SQL,
-        (false, false) => ALIAS_SEEK_LE_FALLBACK_SQL,
-    };
-    conn.query_row(sql, params![vault_id, bound], |r| {
-        let id: String = r.get(2)?;
-        let path: String = r.get(3)?;
-        let title: String = r.get(4)?;
-        let alias: String = r.get(1)?;
-        Ok(SeekRow {
-            id,
-            path,
-            title,
-            text: alias,
-        })
-    })
-    .optional()
-    .map_err(|e| e.to_string())
-}
-
-/// Finds the longest link-worthy title/alias that is an ASCII
-/// case-insensitive prefix of `text` using at most a few index seeks.
+/// Finds the longest title/alias that is an ASCII case-insensitive prefix of
+/// `text` and that `accept` (given its byte length) allows, using a few index
+/// seeks.
 fn find_prefix_candidate(
     conn: &Connection,
     vault_id: &str,
     text: &str,
     alias: bool,
-    alias_indexed: bool,
-) -> Result<Option<SeekRow>, String> {
+    accept: &dyn Fn(usize) -> bool,
+) -> Result<Option<String>, String> {
     let mut bound = text.to_string();
     let mut strict = false;
     for _ in 0..MAX_SEEK_STEPS {
         if bound.is_empty() {
             return Ok(None);
         }
-        let candidate = if alias {
-            seek_alias(conn, vault_id, &bound, strict, alias_indexed)?
-        } else {
-            seek_title(conn, vault_id, &bound, strict)?
-        };
-        let Some(candidate) = candidate else {
+        let Some(candidate) = seek_name(conn, vault_id, &bound, strict, alias)? else {
             return Ok(None);
         };
-        if ascii_prefix_of(&candidate.text, &bound) {
-            if is_linkworthy(&candidate.text) && !candidate.text.trim().is_empty() {
+        if ascii_prefix_of(&candidate, text) {
+            if is_linkworthy(&candidate)
+                && accept(candidate.len())
+                && (!alias || alias_in_vault(conn, vault_id, &candidate)?)
+            {
                 return Ok(Some(candidate));
             }
-            // Skip low-information titles and keep looking strictly below it.
-            if strict && ascii_eq(&candidate.text, &bound) {
-                return Ok(None);
-            }
-            bound = candidate.text;
+            // Keep looking strictly below a rejected name.
+            bound = candidate;
             strict = true;
             continue;
         }
-        let (_, common_bound_len) = ascii_common_prefix_len(&candidate.text, &bound);
-        if common_bound_len == 0 || common_bound_len >= bound.len() {
+        let (_, common) = ascii_common_prefix_len(&candidate, &bound);
+        if common == 0 || common >= bound.len() {
             return Ok(None);
         }
-        bound.truncate(common_bound_len);
+        bound.truncate(common);
         strict = false;
     }
     Ok(None)
@@ -297,12 +239,11 @@ fn notes_matching_text(
     conn: &Connection,
     vault_id: &str,
     text: &str,
-    alias_indexed: bool,
 ) -> Result<Vec<(String, String, String, bool)>, String> {
     // (id, path, display title, display is alias)
     let mut out: Vec<(String, String, String, bool)> = Vec::new();
     let mut seen: HashMap<String, usize> = HashMap::new();
-    let mut stmt = conn.prepare(TITLE_EXACT_SQL).map_err(|e| e.to_string())?;
+    let mut stmt = conn.prepare_cached(TITLE_EXACT_SQL).map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map(params![vault_id, text], |r| {
             Ok((
@@ -318,40 +259,23 @@ fn notes_matching_text(
             out.push((id, path, title, false));
         }
     }
-    let has_aliases: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='aliases')",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(false);
-    if has_aliases {
-        let alias_sql = if alias_indexed {
-            ALIAS_EXACT_SQL
-        } else {
-            ALIAS_EXACT_FALLBACK_SQL
-        };
-        let mut stmt = conn.prepare(alias_sql).map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(params![vault_id, text], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            })
-            .map_err(|e| e.to_string())?;
-        for row in rows {
-            let (id, path, _title, alias) = row.map_err(|e| e.to_string())?;
-            if let Some(index) = seen.get(&id).copied() {
-                // Title display wins when the note matches both ways; keep the
-                // entry deterministic.
-                let _ = index;
-            } else {
-                seen.insert(id.clone(), out.len());
-                out.push((id, path, alias, true));
-            }
+    let mut stmt = conn
+        .prepare_cached(ALIAS_EXACT_SQL)
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![vault_id, text], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    for row in rows {
+        let (id, path, alias) = row.map_err(|e| e.to_string())?;
+        // A title match of the same note wins over its alias match.
+        if seen.insert(id.clone(), out.len()).is_none() {
+            out.push((id, path, alias, true));
         }
     }
     out.sort_by(|a, b| {
@@ -369,14 +293,13 @@ fn resolve_candidate(
     text: &str,
     current_id: Option<&str>,
     current_path_key: Option<&str>,
-    alias_indexed: bool,
     cache: &mut HashMap<String, Option<ResolvedCandidate>>,
 ) -> Result<Option<ResolvedCandidate>, String> {
     let key = ascii_lower(text);
     if let Some(hit) = cache.get(&key) {
         return Ok(hit.clone());
     }
-    let mut rows = notes_matching_text(conn, vault_id, text, alias_indexed)?;
+    let mut rows = notes_matching_text(conn, vault_id, text)?;
     rows.retain(|(id, path, _, _)| {
         let same_current = current_id.is_some_and(|cid| cid == id)
             || current_path_key.is_some_and(|key| {
@@ -442,7 +365,6 @@ fn scan_mentions_bytes(
                 .flatten()
         });
     let ignored = merge_ranges(extract_ignored_ranges(content));
-    let alias_indexed = alias_index_available(conn);
     let mut cache: HashMap<String, Option<ResolvedCandidate>> = HashMap::new();
     let mut raw: Vec<NoteMention> = Vec::new();
     let mut pos = 0usize;
@@ -474,63 +396,47 @@ fn scan_mentions_bytes(
             continue;
         }
         let probe = truncate_probe(content, pos);
-        let title_hit = find_prefix_candidate(conn, vault_id, probe, false, alias_indexed)?;
-        let alias_hit = find_prefix_candidate(conn, vault_id, probe, true, alias_indexed)?;
-        let chosen = match (title_hit, alias_hit) {
-            (Some(t), Some(a)) => {
-                if a.text.len() > t.text.len() {
-                    Some(a)
-                } else {
-                    Some(t)
-                }
+        // A name is only a candidate where it also ends on a boundary and
+        // stays out of ignored ranges; otherwise a shorter name may match.
+        let accept = |length: usize| {
+            let end = pos + length;
+            !overlaps_ignored(&ignored, pos, end) && is_word_boundary(content, pos, end)
+        };
+        let title_hit = find_prefix_candidate(conn, vault_id, probe, false, &accept)?;
+        let alias_hit = find_prefix_candidate(conn, vault_id, probe, true, &accept)?;
+        let candidate = match (title_hit, alias_hit) {
+            (Some(t), Some(a)) if a.len() > t.len() => a,
+            (Some(t), _) => t,
+            (None, Some(a)) => a,
+            (None, None) => {
+                pos = next_pos;
+                continue;
             }
-            (Some(t), None) => Some(t),
-            (None, Some(a)) => Some(a),
-            (None, None) => None,
         };
-        let Some(candidate) = chosen else {
-            pos = next_pos;
-            continue;
-        };
-        let end = pos + candidate.text.len();
-        if end > content.len() || !content.is_char_boundary(end) {
-            pos = next_pos;
-            continue;
-        }
-        // The matched text is the slice from the content (surface form).
-        if !ascii_prefix_of(&candidate.text, &content[pos..end]) {
-            pos = next_pos;
-            continue;
-        }
-        let matched_text = content[pos..end].to_string();
         let start = pos;
-        // Matches are consumed even when rejected, mirroring Aho-Corasick's
-        // non-overlapping find_iter.
-        pos = end;
+        let end = pos + candidate.len();
         if start > 0 && content.as_bytes()[start - 1] == b'@' {
-            continue;
-        }
-        if overlaps_ignored(&ignored, start, end) {
-            continue;
-        }
-        if !is_word_boundary(content, start, end) {
+            pos = next_pos;
             continue;
         }
         let Some(resolved) = resolve_candidate(
             conn,
             vault_id,
-            &candidate.text,
+            &candidate,
             current_id.as_deref(),
             Some(&current_key),
-            alias_indexed,
             &mut cache,
         )?
         else {
+            // The note's own name: it still consumes its text.
+            pos = end;
             continue;
         };
+        pos = end;
         if skip_ambiguous && resolved.ambiguous {
             continue;
         }
+        let matched_text = content[start..end].to_string();
         raw.push(NoteMention {
             target_note_id: resolved.target_note_id,
             target_title: resolved.target_title,
@@ -539,9 +445,6 @@ fn scan_mentions_bytes(
             end,
             ambiguous: resolved.ambiguous,
         });
-        let _ = &candidate.path;
-        let _ = &candidate.id;
-        let _ = &candidate.title;
     }
     Ok(raw)
 }
@@ -634,21 +537,19 @@ pub(crate) fn auto_link_candidates(
     vault_id: &str,
     path: &str,
     content: &str,
-) -> Vec<LinkMention> {
-    let Ok(mut mentions) = scan_mentions_bytes(
+) -> Result<Vec<LinkMention>, String> {
+    let mentions = scan_mentions_bytes(
         conn,
         vault_id,
         path,
         content,
         super::auto_linker::MAX_MENTIONS_PER_NOTE,
         true,
-    ) else {
-        return Vec::new();
-    };
+    )?;
     // Resolve the stored path for each unique target id, then emit LinkMention.
     let mut path_cache: HashMap<String, String> = HashMap::new();
     let mut out = Vec::with_capacity(mentions.len());
-    for mention in mentions.drain(..) {
+    for mention in mentions {
         let target_path = if let Some(existing) = path_cache.get(&mention.target_note_id) {
             existing.clone()
         } else {
@@ -668,7 +569,7 @@ pub(crate) fn auto_link_candidates(
             end: mention.end,
         });
     }
-    out
+    Ok(out)
 }
 
 #[tauri::command]
@@ -706,7 +607,7 @@ pub async fn scan_note_mentions(
 // Incoming mentions (FTS candidates verified with mention boundary rules)
 // ---------------------------------------------------------------------------
 
-const FTS_MENTION_CANDIDATES_SQL: &str = "SELECT n.id, n.path, n.title, b.id, b.text, b.start_line, b.end_line
+const FTS_MENTION_CANDIDATES_SQL: &str = "SELECT n.id, n.path, n.title, b.text, b.start_line
      FROM knowledge_fts f
      JOIN knowledge_notes n ON n.id=f.note_id
      JOIN knowledge_blocks b ON b.id=f.block_id AND b.deleted=0
@@ -716,15 +617,15 @@ const FTS_MENTION_CANDIDATES_SQL: &str = "SELECT n.id, n.path, n.title, b.id, b.
 fn fts_phrase_query(texts: &[String]) -> String {
     let mut clauses: Vec<String> = Vec::new();
     for text in texts {
-        let tokens = crate::knowledge::search::sanitize_tokens(text);
-        if tokens.is_empty() {
-            continue;
-        }
-        let phrase = tokens
-            .iter()
-            .map(|token| token.replace('"', "\"\""))
+        // Split like the unicode61 tokenizer does, so "a.b" stays two words.
+        let phrase = text
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|token| !token.is_empty())
             .collect::<Vec<_>>()
             .join(" ");
+        if phrase.is_empty() {
+            continue;
+        }
         let clause = format!("\"{phrase}\"");
         if !clauses.contains(&clause) {
             clauses.push(clause);
@@ -797,51 +698,6 @@ fn find_term_occurrences(
     found
 }
 
-fn explicit_link_sources(
-    conn: &Connection,
-    vault_id: &str,
-    target_id: &str,
-    target_path: &str,
-    target_title: &str,
-    aliases: &[String],
-) -> Result<std::collections::HashSet<String>, String> {
-    let mut out = std::collections::HashSet::new();
-    // 1. Fast path: resolved graph cache (when populated).
-    let has_resolved = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='resolved_graph_edges')",
-            [],
-            |r| r.get::<_, bool>(0),
-        )
-        .unwrap_or(false);
-    if has_resolved {
-        let mut stmt = conn
-            .prepare("SELECT DISTINCT source FROM resolved_graph_edges WHERE target=?1")
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([target_path], |r| r.get::<_, String>(0))
-            .map_err(|e| e.to_string())?;
-        for row in rows {
-            if let Ok(source) = row {
-                out.insert(source);
-            }
-        }
-    }
-    // 2. Verify candidate edges via knowledge_edge_targets/target refs.
-    let sources = crate::resolver::explicit_sources_for_target(
-        conn,
-        vault_id,
-        target_id,
-        target_path,
-        target_title,
-        aliases,
-    )?;
-    for source in sources {
-        out.insert(source);
-    }
-    Ok(out)
-}
-
 #[tauri::command]
 pub async fn get_incoming_mentions(
     app: tauri::AppHandle,
@@ -854,6 +710,7 @@ pub async fn get_incoming_mentions(
         let (abs_path, _relative) = normalize_note_path_in_vault(&scope, &note_path)?;
         let conn = crate::db::init_db(&app).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
         let limit = limit.unwrap_or(500).clamp(1, 5000);
+        crate::resolver::start_edge_maintenance(&app);
         incoming_mentions(&conn, &scope, &abs_path, limit)
             .map_err(|e| {
                 if e.starts_with("STORAGE_ERROR:") {
@@ -925,47 +782,40 @@ pub(crate) fn incoming_mentions(
             truncated: false,
         });
     }
-    let explicit = explicit_link_sources(
-        conn,
-        &scope.vault_id,
-        &target_id,
-        &target_path,
-        &title,
-        &aliases,
-    )?;
-    let candidate_cap = limit.saturating_mul(4).max(500).min(5000) as i64;
+    // One row past the cap tells whether blocks were left unread.
+    let candidate_cap = limit.saturating_mul(4).clamp(500, 5000);
     let mut items: Vec<IncomingMention> = Vec::new();
     let mut stmt = conn.prepare(FTS_MENTION_CANDIDATES_SQL).map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map(
-            params![&query, &scope.vault_id, &target_id, candidate_cap],
+            params![&query, &scope.vault_id, &target_id, candidate_cap as i64 + 1],
             |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, i64>(6)?,
+                    r.get::<_, i64>(4)?,
                 ))
             },
         )
         .map_err(|e| e.to_string())?;
+    let mut blocks_read = 0usize;
     for row in rows {
-        let (source_id, source_path, source_title, _block_id, text, start_line, end_line) =
+        let (source_id, source_path, source_title, text, block_line) =
             row.map_err(|e| e.to_string())?;
+        blocks_read += 1;
+        if blocks_read > candidate_cap || items.len() > limit {
+            break;
+        }
         if source_id == target_id || source_path == target_path {
             continue;
         }
-        if explicit.contains(&source_path) {
-            continue;
-        }
-        let _ = end_line;
+        // Explicit links are ignored ranges, so only plain text matches.
         for (start, end) in find_term_occurrences(&text, &terms) {
             let matched_text = text[start..end].to_string();
-            let start_line = block_line_for_offset(start_line, &text, start);
-            let end_line = block_line_for_offset(start_line, &text, end.saturating_sub(1));
+            let start_line = block_line_for_offset(block_line, &text, start);
+            let end_line = block_line_for_offset(block_line, &text, end.saturating_sub(1));
             items.push(IncomingMention {
                 source_path: source_path.clone(),
                 source_title: source_title.clone(),
@@ -982,7 +832,7 @@ pub(crate) fn incoming_mentions(
             .then_with(|| a.end_line.cmp(&b.end_line))
             .then_with(|| a.matched_text.cmp(&b.matched_text))
     });
-    let truncated = items.len() > limit;
+    let truncated = items.len() > limit || blocks_read > candidate_cap;
     items.truncate(limit);
     Ok(IncomingMentionsPage { items, truncated })
 }
@@ -1053,8 +903,8 @@ mod tests {
         let cases: [(&str, &str, &[&str], &str); 6] = [
             ("title seek <=", TITLE_SEEK_LE_SQL, &["v", "A"], "idx_knowledge_notes_vault_title_nocase"),
             ("title seek <", TITLE_SEEK_LT_SQL, &["v", "A"], "idx_knowledge_notes_vault_title_nocase"),
-            ("alias seek <=", ALIAS_SEEK_LE_SQL, &["v", "A"], "idx_aliases_alias_nocase"),
-            ("alias seek <", ALIAS_SEEK_LT_SQL, &["v", "A"], "idx_aliases_alias_nocase"),
+            ("alias seek <=", ALIAS_SEEK_LE_SQL, &["A"], "idx_aliases_alias_nocase"),
+            ("alias seek <", ALIAS_SEEK_LT_SQL, &["A"], "idx_aliases_alias_nocase"),
             ("title exact", TITLE_EXACT_SQL, &["v", "A"], "idx_knowledge_notes_vault_title_nocase"),
             ("alias exact", ALIAS_EXACT_SQL, &["v", "A"], "idx_aliases_alias_nocase"),
         ];
@@ -1183,7 +1033,8 @@ mod tests {
             &vault,
             &source_path,
             "Source and Shared and Osmosis",
-        );
+        )
+        .unwrap();
         assert_eq!(candidates.len(), 1, "{candidates:?}");
         assert_eq!(candidates[0].matched_text, "Osmosis");
         assert!(candidates[0].target_note_id.ends_with("Osmosis.md"));

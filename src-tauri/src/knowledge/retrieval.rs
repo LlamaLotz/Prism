@@ -290,7 +290,6 @@ fn backlink_sources(
         conn,
         vault_id,
         root,
-        active_id,
         active_path,
         active_title,
         &aliases,
