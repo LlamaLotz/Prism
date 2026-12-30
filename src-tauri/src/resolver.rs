@@ -1656,6 +1656,16 @@ fn in_write_tx<T>(
     Ok(out)
 }
 
+/// A write of background maintenance. Saves wait for it on the mutation lock,
+/// which wakes them at once, not in SQLite's busy handler, which sleeps.
+fn maintenance_tx<T>(
+    conn: &Connection,
+    f: impl FnOnce(&Connection) -> Result<T, String>,
+) -> Result<T, String> {
+    let _mutation = crate::knowledge::operations::lock_batch()?;
+    in_write_tx(conn, f)
+}
+
 /// Puts the connection's busy timeout back when dropped.
 struct NoWait<'a> {
     conn: &'a Connection,
@@ -2068,7 +2078,7 @@ fn catch_up_step(
             }
             refresh_source(conn, vault_id, root, router, id, path, *deleted)?;
             applied += 1;
-            if inline.is_none() && started.elapsed() >= STEP_BUDGET {
+            if inline.is_none() && step_over(started, applied) {
                 break;
             }
         }
@@ -2103,7 +2113,7 @@ fn catch_up_step(
     if inline.is_some() {
         try_write_tx(conn, apply)
     } else {
-        in_write_tx(conn, apply)
+        maintenance_tx(conn, apply)
     }
 }
 
@@ -2195,8 +2205,14 @@ pub(crate) fn rebuild_resolved_edges_step(
     build_edges_step(conn, vault_id, &root, router, &cursor, batch_size, build)
 }
 
-/// How long one step of background maintenance keeps a write transaction.
+/// How long one step of background maintenance keeps a write transaction, once
+/// it has done `STEP_MIN` items: a slow machine still makes progress.
 const STEP_BUDGET: Duration = Duration::from_millis(30);
+const STEP_MIN: usize = 16;
+
+fn step_over(started: Instant, done: usize) -> bool {
+    done >= STEP_MIN && started.elapsed() >= STEP_BUDGET
+}
 
 /// Empties the vault's edge cache before a full build, one bounded chunk per
 /// transaction. False while rows are left; the state then says "clearing".
@@ -2204,7 +2220,7 @@ fn clear_edge_cache_step(conn: &Connection, vault_id: &str, root: &Path) -> Resu
     let range = vault_path_range(root);
     let started = Instant::now();
     loop {
-        let removed = in_write_tx(conn, |conn| {
+        let more = maintenance_tx(conn, |conn| {
             let edges = conn
                 .prepare_cached(
                     "DELETE FROM resolved_graph_edges WHERE rowid IN (SELECT rowid
@@ -2213,23 +2229,26 @@ fn clear_edge_cache_step(conn: &Connection, vault_id: &str, root: &Path) -> Resu
                 .and_then(|mut stmt| stmt.execute(params![range.0, range.1]))
                 .map_err(|e| e.to_string())?;
             let mut removed = edges;
+            let mut more = edges == 500;
             for sql in [
                 "DELETE FROM graph_node_degree WHERE rowid IN
                  (SELECT rowid FROM graph_node_degree WHERE vault_id=?1 LIMIT 500)",
                 "DELETE FROM resolved_edge_notes WHERE rowid IN
                  (SELECT rowid FROM resolved_edge_notes WHERE vault_id=?1 LIMIT 500)",
             ] {
-                removed += conn
+                let rows = conn
                     .prepare_cached(sql)
                     .and_then(|mut stmt| stmt.execute([vault_id]))
                     .map_err(|e| e.to_string())?;
+                removed += rows;
+                more |= rows == 500;
             }
             if removed > 0 {
                 set_maintenance_state(conn, vault_id, "clearing", "")?;
             }
-            Ok(removed)
+            Ok(more)
         })?;
-        if removed == 0 {
+        if !more {
             return Ok(true);
         }
         if started.elapsed() >= STEP_BUDGET {
@@ -2324,7 +2343,7 @@ fn build_edges_step(
             Ok::<_, String>(built)
         })?
     };
-    in_write_tx(conn, |conn| {
+    maintenance_tx(conn, |conn| {
         let started = Instant::now();
         let mut written = 0;
         for note in &built {
@@ -2351,7 +2370,7 @@ fn build_edges_step(
                     .map_err(|e| e.to_string())?;
             }
             written += 1;
-            if started.elapsed() >= STEP_BUDGET {
+            if step_over(started, written) {
                 break;
             }
         }
@@ -2385,7 +2404,7 @@ fn count_degrees_step(
     let sources = !position.starts_with('t');
     let after = position.get(1..).unwrap_or("").to_string();
     let range = vault_path_range(root);
-    in_write_tx(conn, |conn| {
+    maintenance_tx(conn, |conn| {
         let started = Instant::now();
         let nodes = if sources {
             let from = if after.is_empty() { &range.0 } else { &after };
@@ -2398,21 +2417,32 @@ fn count_degrees_step(
         } else {
             query_strings(
                 conn,
-                "SELECT DISTINCT target FROM resolved_graph_edges t
-                 WHERE target>?1 AND NOT EXISTS(SELECT 1 FROM resolved_graph_edges s
-                   WHERE s.source=t.target AND s.source>=?2 AND s.source<?3)
-                 ORDER BY target LIMIT 500",
-                &[&after, &range.0, &range.1],
+                "SELECT DISTINCT target FROM resolved_graph_edges
+                 WHERE target>?1 ORDER BY target LIMIT 500",
+                &[&after],
             )?
         };
         let phase = if sources { 's' } else { 't' };
         let mut last = None;
         let mut counted = 0;
+        // A target that is also a source was counted with the sources.
+        let mut is_source = conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM resolved_graph_edges
+                 WHERE source=?1 AND ?1>=?2 AND ?1<?3)",
+            )
+            .map_err(|e| e.to_string())?;
         for node in &nodes {
-            update_graph_node_degree(conn, vault_id, &range, node)?;
+            let counted_before = !sources
+                && is_source
+                    .query_row(params![node, range.0, range.1], |r| r.get::<_, bool>(0))
+                    .map_err(|e| e.to_string())?;
+            if !counted_before {
+                update_graph_node_degree(conn, vault_id, &range, node)?;
+            }
             last = Some(node);
             counted += 1;
-            if started.elapsed() >= STEP_BUDGET {
+            if step_over(started, counted) {
                 break;
             }
         }
@@ -2442,7 +2472,41 @@ fn count_degrees_step(
     })
 }
 
-/// Runs `rebuild_resolved_edges_step` until the cache is current.
+/// Runs `rebuild_resolved_edges_step` until the cache is current or
+/// `keep_going` returns false, pausing between steps. Returns the notes
+/// processed.
+pub(crate) fn maintain_resolved_edges(
+    conn: &Connection,
+    vault_id: &str,
+    vault_root: &Path,
+    router: Option<&PathRouter>,
+    batch_size: usize,
+    pause: Duration,
+    mut keep_going: impl FnMut() -> Result<bool, String>,
+) -> Result<usize, String> {
+    let _cache = crate::db::BulkCache::new(conn)?;
+    let mut checkpoints = crate::engine::indexer::CheckpointsOutsideLock::new(conn)?;
+    // A step writes far more pages than the 4 MB at which a save would copy
+    // them itself.
+    checkpoints.saving_interval = Duration::ZERO;
+    let mut build = None;
+    let mut total = 0usize;
+    while keep_going()? {
+        let (processed, done) = rebuild_resolved_edges_step(
+            conn, vault_id, vault_root, router, batch_size, &mut build,
+        )?;
+        total += processed;
+        if done {
+            break;
+        }
+        // No read snapshot is open here, so the log can start over.
+        checkpoints.run();
+        // Let saves and the indexer take the write lock.
+        std::thread::sleep(pause);
+    }
+    Ok(total)
+}
+
 #[cfg(test)]
 pub(crate) fn rebuild_resolved_edges(
     conn: &Connection,
@@ -2451,18 +2515,9 @@ pub(crate) fn rebuild_resolved_edges(
     router: Option<&PathRouter>,
     batch_size: usize,
 ) -> Result<usize, String> {
-    let _cache = crate::db::BulkCache::new(conn)?;
-    let mut total = 0usize;
-    let mut build = None;
-    loop {
-        let (processed, done) = rebuild_resolved_edges_step(
-            conn, vault_id, vault_root, router, batch_size, &mut build,
-        )?;
-        total += processed;
-        if done {
-            return Ok(total);
-        }
-    }
+    maintain_resolved_edges(conn, vault_id, vault_root, router, batch_size, Duration::ZERO, || {
+        Ok(true)
+    })
 }
 
 /// Starts background maintenance of the active vault's edge cache. Cheap to
@@ -2482,23 +2537,18 @@ pub(crate) fn start_edge_maintenance(app: &tauri::AppHandle) {
                 let scope = crate::knowledge::current(&app)?;
                 let conn = crate::db::init_db(&app)?;
                 let router = crate::relocation::router_from_app(&app);
-                let _cache = crate::db::BulkCache::new(&conn)?;
-                let mut build = None;
-                while router.active_relocations().is_empty() {
-                    let (_, done) = rebuild_resolved_edges_step(
-                        &conn,
-                        &scope.vault_id,
-                        &scope.root,
-                        None,
-                        500,
-                        &mut build,
-                    )?;
-                    if done || crate::knowledge::current(&app)?.vault_id != scope.vault_id {
-                        break;
-                    }
-                    // Let saves and the indexer take the write lock.
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
+                maintain_resolved_edges(
+                    &conn,
+                    &scope.vault_id,
+                    &scope.root,
+                    None,
+                    500,
+                    Duration::from_millis(10),
+                    || {
+                        Ok(router.active_relocations().is_empty()
+                            && crate::knowledge::current(&app)?.vault_id == scope.vault_id)
+                    },
+                )?;
                 Ok(())
             })();
             if let Err(error) = result {
@@ -3606,6 +3656,17 @@ mod edge_cache_tests {
             assert_eq!(edge_cache(&v), expected, "batch {batch}");
             assert!(resolved_edges_current(&v.conn, &v.id));
         }
+        // Every step resumes from the stored cursor alone, as after a restart.
+        set_maintenance_state(&v.conn, &v.id, "stale", "").unwrap();
+        let mut steps = 0;
+        while !rebuild_resolved_edges_step(&v.conn, &v.id, &v.root, None, 2, &mut None)
+            .unwrap()
+            .1
+        {
+            steps += 1;
+            assert!(steps < 100);
+        }
+        assert_eq!(edge_cache(&v), expected);
     }
 
     #[test]

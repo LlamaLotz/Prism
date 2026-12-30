@@ -648,7 +648,12 @@ const BATCH_MAX_BYTES: usize = 8 * 1024 * 1024;
 const BATCH_MAX_MS: u64 = 250;
 /// Folder repairs per hold of the mutation lock; each is two indexed updates.
 const MISFILED_CHUNK: usize = 100;
+/// A checkpoint costs less the longer its pages are written over, but whoever
+/// commits next with more than 4 MB in the log runs one itself. So a short
+/// interval while saves arrive: for `SAVING_FOR` after the last one.
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1);
+const CHECKPOINT_INTERVAL_SAVING: Duration = Duration::from_millis(200);
+const SAVING_FOR: Duration = Duration::from_secs(5);
 const WAL_TRUNCATE_ABOVE: u64 = 32 * 1024 * 1024;
 const WAL_TRUNCATE_WAIT: Duration = Duration::from_millis(50);
 
@@ -886,14 +891,17 @@ fn stop_if_stale(stale: &dyn Fn() -> bool) -> Result<(), String> {
 /// which takes far longer than the commit. While this exists the connection
 /// leaves that to [`CheckpointsOutsideLock::run`], called between slices. One
 /// instance covers a whole pass, so the interval holds across short batches.
-struct CheckpointsOutsideLock<'a> {
+pub(crate) struct CheckpointsOutsideLock<'a> {
     conn: &'a rusqlite::Connection,
     wal: Option<PathBuf>,
     last: Instant,
+    lock_calls: usize,
+    saving_until: Instant,
+    pub(crate) saving_interval: Duration,
 }
 
 impl<'a> CheckpointsOutsideLock<'a> {
-    fn new(conn: &'a rusqlite::Connection) -> Result<Self, String> {
+    pub(crate) fn new(conn: &'a rusqlite::Connection) -> Result<Self, String> {
         conn.execute_batch("PRAGMA wal_autocheckpoint=0")
             .map_err(|e| e.to_string())?;
         Ok(Self {
@@ -903,13 +911,29 @@ impl<'a> CheckpointsOutsideLock<'a> {
                 .filter(|path| !path.is_empty())
                 .map(|path| PathBuf::from(format!("{path}-wal"))),
             last: Instant::now(),
+            lock_calls: crate::knowledge::operations::lock_calls(),
+            saving_until: Instant::now(),
+            saving_interval: CHECKPOINT_INTERVAL_SAVING,
         })
     }
 
     /// The caller does not hold the mutation lock.
-    fn run(&mut self) {
+    pub(crate) fn run(&mut self) {
         // Each call syncs the database to disk, so not after every slice.
-        if self.last.elapsed() < CHECKPOINT_INTERVAL {
+        let calls = crate::knowledge::operations::lock_calls();
+        if calls != self.lock_calls {
+            self.lock_calls = calls;
+            self.saving_until = Instant::now() + SAVING_FOR;
+        }
+        let interval = if Instant::now() < self.saving_until {
+            self.saving_interval
+        } else {
+            CHECKPOINT_INTERVAL
+        };
+        // A log already too large is not left for the longer interval.
+        if self.last.elapsed() < interval
+            && !(self.last.elapsed() >= CHECKPOINT_INTERVAL_SAVING && self.log_is_large())
+        {
             return;
         }
         self.checkpoint();
@@ -922,12 +946,7 @@ impl<'a> CheckpointsOutsideLock<'a> {
         self.pragma("PRAGMA wal_checkpoint(PASSIVE)");
         // A log that readers were using cannot start over, so under steady
         // readers it only grows. Past this size, wait a moment for them.
-        let large = self
-            .wal
-            .as_ref()
-            .and_then(|wal| std::fs::metadata(wal).ok())
-            .is_some_and(|meta| meta.len() > WAL_TRUNCATE_ABOVE);
-        if !large {
+        if !self.log_is_large() {
             return;
         }
         let Ok(timeout) = self
@@ -943,6 +962,13 @@ impl<'a> CheckpointsOutsideLock<'a> {
                 .conn
                 .busy_timeout(Duration::from_millis(timeout.max(0) as u64));
         }
+    }
+
+    fn log_is_large(&self) -> bool {
+        self.wal
+            .as_ref()
+            .and_then(|wal| std::fs::metadata(wal).ok())
+            .is_some_and(|meta| meta.len() > WAL_TRUNCATE_ABOVE)
     }
 
     fn pragma(&self, pragma: &str) {
