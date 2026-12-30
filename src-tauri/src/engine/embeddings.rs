@@ -3414,6 +3414,10 @@ pub(crate) fn initialize_safely<T>(
 }
 
 #[cfg(test)]
+#[path = "scale_tests.rs"]
+mod scale_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::db::{save_block_embedding, save_note_embedding};

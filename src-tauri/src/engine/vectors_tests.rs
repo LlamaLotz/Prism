@@ -3,7 +3,7 @@ use std::path::Path;
 use super::*;
 use crate::db::{save_block_embedding, save_note_embedding, Database};
 use crate::engine::embeddings::cosine_similarity;
-use crate::engine::signatures::{BLOCK_BITS, NOTE_BITS};
+use crate::engine::signatures::{Probe, BLOCK_BITS, NOTE_BITS};
 
 const MODEL: &str = "test-model:v1";
 const DIMS: usize = 768;
@@ -545,6 +545,99 @@ fn a_failed_build_is_retried_and_reported() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert_eq!(top_note(&index, &db.conn, &synthetic(1, 4)), Some("a".into()));
+}
+
+/// Unit vectors with the neighbour structure of real EmbeddingGemma vectors:
+/// 128 latent factors of slowly falling weight, a shared offset and noise.
+/// Fitted to 16,000 embedded prose passages: the share of true top-10 among the
+/// 200 nearest of 10,000 by 256-bit Hamming distance (0.69 real, 0.69 here),
+/// by 768 bits (0.95, 0.97) and by the second score among 50 (0.92, 0.92).
+fn lifelike(count: usize) -> Vec<Vec<f32>> {
+    const LATENT: usize = 128;
+    let mut state = 0x11fe_u64;
+    let mut gaussian = move || {
+        let mut uniform = || {
+            state = splitmix(state);
+            ((state >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+        };
+        ((-2.0 * uniform().ln()).sqrt() * (std::f64::consts::TAU * uniform()).cos()) as f32
+    };
+    let unit = |v: &mut Vec<f32>| {
+        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        v.iter_mut().for_each(|x| *x /= norm);
+    };
+    let width = (DIMS as f32).sqrt();
+    let basis: Vec<Vec<f32>> = (0..LATENT)
+        .map(|_| (0..DIMS).map(|_| gaussian() / width).collect())
+        .collect();
+    let mut weights: Vec<f32> = (1..=LATENT).map(|k| (k as f32).powf(-0.3)).collect();
+    unit(&mut weights);
+    let mut common: Vec<f32> = (0..DIMS).map(|_| gaussian()).collect();
+    unit(&mut common);
+    (0..count)
+        .map(|_| {
+            let mut v: Vec<f32> = common.iter().map(|c| 0.5 * c).collect();
+            for (factor, weight) in basis.iter().zip(&weights) {
+                let z = gaussian() * weight;
+                v.iter_mut().zip(factor).for_each(|(x, b)| *x += z * b);
+            }
+            v.iter_mut().for_each(|x| *x += 0.3 * gaussian() / width);
+            unit(&mut v);
+            v
+        })
+        .collect()
+}
+
+/// The quality gate at scale. Ten thousand items cannot show a pool that is too
+/// small for millions, so the production minimums are scaled down with the
+/// corpus: the coarse pool twentyfold, the exact pool as it is. 256-bit block
+/// signatures, or pools a quarter of the size, fail it.
+#[test]
+fn the_smallest_pools_keep_recall_on_a_lifelike_corpus() {
+    const ITEMS: usize = 10_000;
+    const QUERIES: usize = 40;
+    let mut items = lifelike(ITEMS + QUERIES);
+    let queries = items.split_off(ITEMS);
+    let truth: Vec<Vec<u64>> = queries
+        .iter()
+        .map(|query| {
+            let mut scored: Vec<(f32, u64)> = items
+                .iter()
+                .zip(0..)
+                .map(|(v, i)| (dot(query, v), i))
+                .collect();
+            scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+            scored.iter().take(10).map(|x| x.1).collect()
+        })
+        .collect();
+    let recall = |bits: usize, coarse: usize, pool: usize| {
+        let mut store = Store::memory(Format {
+            name: "blocks",
+            bits,
+            dims: DIMS,
+            model: MODEL.into(),
+        });
+        for (i, v) in items.iter().enumerate() {
+            store.set(i as u64, signature(v, bits));
+        }
+        let probes: Vec<Probe> = queries.iter().map(|q| Probe::new(q, bits)).collect();
+        let found = store.search(&probes, coarse, pool, &HashSet::new());
+        let kept: usize = truth
+            .iter()
+            .zip(&found)
+            .map(|(truth, found)| truth.iter().filter(|t| found.contains(t)).count())
+            .sum();
+        kept as f32 / (10 * QUERIES) as f32
+    };
+    let (coarse, pool) = (MIN_COARSE / 20, MIN_POOL);
+    let kept = recall(BLOCK_BITS, coarse, pool);
+    println!("lifelike recall@10 at the smallest pools: {kept:.3}");
+    assert!(kept >= 0.95, "recall@10 {kept}");
+    // The corpus is hard enough to tell: these settings do not pass.
+    let (narrow, small) = (recall(256, coarse, pool), recall(BLOCK_BITS, coarse / 4, pool / 4));
+    println!("256 bits {narrow:.3}, quarter pools {small:.3}");
+    assert!(narrow < 0.95, "256-bit signatures: {narrow}");
+    assert!(small < 0.95, "quarter pools: {small}");
 }
 
 /// An older build decides what to embed from `block` provenance and reads only
