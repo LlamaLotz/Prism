@@ -2,6 +2,9 @@ import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type Keyb
 import { Check, ChevronDown, FolderOpen } from './icons';
 
 /** Uses vault-relative paths; the empty path always means the vault root. */
+const FOLDER_PICKER_ROW_HEIGHT = 32;
+const FOLDER_PICKER_OVERSCAN = 6;
+
 export function FolderPicker({folders=[],value,onChange,label='Vault folder',allowCreate=false}:{folders?:string[];value:string;onChange:(path:string)=>void;label?:string;allowCreate?:boolean}) {
   const [open,setOpen]=useState(false);
   const [query,setQuery]=useState('');
@@ -20,12 +23,22 @@ export function FolderPicker({folders=[],value,onChange,label='Vault folder',all
   const triggerId=`${id}-trigger`;
   const triggerRef=useRef<HTMLButtonElement>(null);
   const popoverRef=useRef<HTMLDivElement>(null);
+  const listboxRef=useRef<HTMLDivElement>(null);
   const inputRef=useRef<HTMLInputElement>(null);
   const [activeIndex,setActiveIndex]=useState(0);
-  const optionRefs=useRef<Array<HTMLDivElement|null>>([]);
   const active=activeIndex>=0&&activeIndex<matching.length?activeIndex:Math.max(0,matching.indexOf(value));
   const optionId=(index:number)=>`${id}-option-${index}`;
   const [pos,setPos]=useState({left:0,top:0,width:240});
+  const [viewport,setViewport]=useState({scrollTop:0,height:220});
+
+  const syncViewport=()=>{
+    const box=listboxRef.current;
+    if(!box)return;
+    setViewport(previous=>{
+      const next={scrollTop:box.scrollTop,height:box.clientHeight||previous.height||220};
+      return previous.scrollTop===next.scrollTop&&previous.height===next.height?previous:next;
+    });
+  };
 
   const close=(restoreFocus=true)=>{
     setOpen(false);
@@ -35,6 +48,7 @@ export function FolderPicker({folders=[],value,onChange,label='Vault folder',all
   const openPopover=()=>{
     setQuery('');
     setActiveIndex(Math.max(0,paths.indexOf(value)));
+    setViewport({scrollTop:0,height:220});
     setOpen(true);
   };
 
@@ -67,6 +81,16 @@ export function FolderPicker({folders=[],value,onChange,label='Vault folder',all
     };
   },[open,matching.length]);
 
+  useLayoutEffect(()=>{
+    if(!open)return;
+    const box=listboxRef.current;
+    if(!box)return;
+    syncViewport();
+    const observer=typeof ResizeObserver!=='undefined'?new ResizeObserver(syncViewport):null;
+    observer?.observe(box);
+    return()=>observer?.disconnect();
+  },[open]);
+
   useEffect(()=>{
     if(!open)return;
     const frame=requestAnimationFrame(()=>{inputRef.current?.focus();inputRef.current?.select();});
@@ -82,10 +106,41 @@ export function FolderPicker({folders=[],value,onChange,label='Vault folder',all
     };
   },[open]);
 
+  // Keep the virtualized window centered on the active row; only visible rows
+  // are rendered, so large folder sets stay fast while keyboard navigation
+  // still exposes aria-activedescendant and the exact active option.
   useEffect(()=>{
-    if(!open||active<0)return;
-    optionRefs.current[active]?.scrollIntoView({block:'nearest'});
-  },[open,active,matching.length]);
+    if(!open)return;
+    const box=listboxRef.current;
+    if(!box)return;
+    if(active<0||active>=matching.length){
+      if(viewport.scrollTop!==0){box.scrollTop=0;syncViewport();}
+      return;
+    }
+    const unavailableHeight=unavailable?FOLDER_PICKER_ROW_HEIGHT:0;
+    const rowTop=unavailableHeight+active*FOLDER_PICKER_ROW_HEIGHT;
+    const rowBottom=rowTop+FOLDER_PICKER_ROW_HEIGHT;
+    const height=box.clientHeight||viewport.height||220;
+    let nextTop=box.scrollTop;
+    if(rowTop<nextTop)nextTop=rowTop;
+    else if(rowBottom>nextTop+height)nextTop=rowBottom-height;
+    if(nextTop!==box.scrollTop){
+      box.scrollTop=Math.max(0,nextTop);
+      syncViewport();
+    }else if(viewport.scrollTop!==box.scrollTop){
+      syncViewport();
+    }
+  },[open,active,matching.length,unavailable,viewport.height]);
+
+  // Query changes reset the virtual list to the top.
+  useEffect(()=>{
+    if(!open)return;
+    const box=listboxRef.current;
+    if(box&&box.scrollTop!==0){
+      box.scrollTop=0;
+      syncViewport();
+    }
+  },[query,open]);
 
   const choose=(path:string,index:number)=>{
     setActiveIndex(index);
@@ -134,6 +189,14 @@ export function FolderPicker({folders=[],value,onChange,label='Vault folder',all
     }
   };
 
+  const totalHeight=matching.length*FOLDER_PICKER_ROW_HEIGHT;
+  const startIndex=Math.max(0,Math.floor(viewport.scrollTop/FOLDER_PICKER_ROW_HEIGHT)-FOLDER_PICKER_OVERSCAN);
+  const endIndex=Math.min(
+    matching.length,
+    Math.ceil((viewport.scrollTop+Math.max(1,viewport.height))/FOLDER_PICKER_ROW_HEIGHT)+FOLDER_PICKER_OVERSCAN,
+  );
+  const visibleOptions=matching.slice(startIndex,endIndex);
+
   return <div className="runtime-settings folder-picker" data-open={open||undefined}>
     <label className="folder-picker-label" htmlFor={triggerId}>{label}</label>
     <button ref={triggerRef} id={triggerId} type="button" role="combobox" aria-label={label} aria-expanded={open} aria-haspopup="listbox" aria-controls={open?listboxId:undefined} className="folder-picker-trigger" onClick={()=>{if(open)close(false);else openPopover();}} onKeyDown={onTriggerKeyDown}>
@@ -147,15 +210,18 @@ export function FolderPicker({folders=[],value,onChange,label='Vault folder',all
           <label className="sr-only" htmlFor={`${id}-search`}>Search {label.toLowerCase()}</label>
           <input ref={inputRef} id={`${id}-search`} type="text" role="combobox" aria-label={`Search ${label.toLowerCase()}`} aria-expanded="true" aria-controls={listboxId} aria-autocomplete="list" aria-activedescendant={matching[active]===undefined?undefined:optionId(active)} placeholder="Search folders…" value={query} onChange={event=>{setQuery(event.target.value);setActiveIndex(0);}} onKeyDown={onInputKeyDown}/>
         </div>
-        <div id={listboxId} className="folder-picker-listbox" role="listbox" aria-label={label}>
-          {unavailable&&<div className="folder-picker-option folder-picker-option-unavailable" role="option" aria-selected={true} aria-disabled="true">{value||'Vault root'} {allowCreate?'(will be created)':'(unavailable)'}</div>}
-          {matching.map((path,index)=>{
-            const selected=path===value;
-            return <div key={path?`folder:${path}`:'vault-root'} ref={element=>{optionRefs.current[index]=element;}} className="folder-picker-option" role="option" aria-selected={selected} data-active={index===active} data-path={path} id={optionId(index)} onClick={()=>choose(path,index)} onMouseDown={event=>event.preventDefault()}>
-              <span className="folder-picker-option-name">{path||'Vault root'}</span>
-              {selected&&<Check className="folder-picker-check" size={14} aria-hidden="true" filled/>}
-            </div>;
-          })}
+        <div ref={listboxRef} id={listboxId} className="folder-picker-listbox" role="listbox" aria-label={label} onScroll={syncViewport}>
+          {unavailable&&<div className="folder-picker-option folder-picker-option-unavailable" role="option" aria-selected={true} aria-disabled="true" style={{height:FOLDER_PICKER_ROW_HEIGHT,minHeight:FOLDER_PICKER_ROW_HEIGHT}}>{value||'Vault root'} {allowCreate?'(will be created)':'(unavailable)'}</div>}
+          <div role="presentation" data-folder-picker-virtual="" style={{position:'relative',height:totalHeight}}>
+            {visibleOptions.map((path,offset)=>{
+              const index=startIndex+offset;
+              const selected=path===value;
+              return <div key={path?`folder:${path}`:'vault-root'} className="folder-picker-option" role="option" aria-selected={selected} aria-posinset={index+1} aria-setsize={matching.length} data-active={index===active} data-path={path} id={optionId(index)} style={{position:'absolute',top:index*FOLDER_PICKER_ROW_HEIGHT,left:0,right:0,height:FOLDER_PICKER_ROW_HEIGHT,minHeight:FOLDER_PICKER_ROW_HEIGHT}} onClick={()=>choose(path,index)} onMouseDown={event=>event.preventDefault()}>
+                <span className="folder-picker-option-name">{path||'Vault root'}</span>
+                {selected&&<Check className="folder-picker-check" size={14} aria-hidden="true" filled/>}
+              </div>;
+            })}
+          </div>
           {normalized!==''&&!hasFolderMatch&&<p className="folder-picker-empty">No folders match.</p>}
         </div>
       </div>

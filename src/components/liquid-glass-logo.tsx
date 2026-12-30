@@ -2,9 +2,8 @@
 
 import {
   forwardRef,
-  useEffect,
-  useLayoutEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useRef,
   useState,
   type CSSProperties,
@@ -15,6 +14,7 @@ import {
   liquidGlassLogoThemes,
   normalizeLiquidGlassLogo,
   type LiquidGlassLogoTuning,
+  type LiquidGlassUnavailableReason,
 } from './liquid-glass-logo-renderer';
 import './liquid-glass-logo.css';
 
@@ -40,6 +40,14 @@ export type LiquidGlassLogoProps = Partial<LiquidGlassLogoTuning> & {
   style?: CSSProperties;
   /** Accessible name; defaults to "Logo" or the visible wordmark text. */
   'aria-label'?: string;
+  /** Render the built-in image fallback when WebGL is unavailable. Defaults to true. */
+  renderFallback?: boolean;
+  /** Fired once the WebGL scene has compiled and drawn its first frame. */
+  onReady?: () => void;
+  /** Fired when the one-shot sequence reaches its resting frame. */
+  onComplete?: () => void;
+  /** Fired when WebGL2 is unavailable, shader setup fails, or the context is lost. */
+  onUnavailable?: (reason: LiquidGlassUnavailableReason) => void;
 };
 
 export const LiquidGlassLogo = forwardRef<LiquidGlassLogoHandle, LiquidGlassLogoProps>(
@@ -55,15 +63,27 @@ export const LiquidGlassLogo = forwardRef<LiquidGlassLogoHandle, LiquidGlassLogo
       className = '',
       style,
       'aria-label': label,
+      renderFallback = true,
+      onReady,
+      onComplete,
+      onUnavailable,
       ...overrides
     },
     ref,
   ) {
     const canvas = useRef<HTMLCanvasElement>(null);
     const engine = useRef<ReturnType<typeof createLiquidGlassLogoRenderer>>(null);
+    const engineVariant = useRef<'logo' | 'wordmark' | null>(null);
+    const disposeTimer = useRef<number | null>(null);
     const [ready, setReady] = useState(false);
     const [introComplete, setIntroComplete] = useState(false);
-    const [fallback, setFallback] = useState(false);
+    const [unavailable, setUnavailable] = useState(false);
+    const onReadyRef = useRef(onReady);
+    onReadyRef.current = onReady;
+    const onCompleteRef = useRef(onComplete);
+    onCompleteRef.current = onComplete;
+    const onUnavailableRef = useRef(onUnavailable);
+    onUnavailableRef.current = onUnavailable;
     // A theme supplies the colors; any color passed explicitly still wins.
     const theme = liquidGlassLogoThemes[overrides.theme === 'light' ? 'light' : 'dark'];
     // Over a background image the plate is see-through: the glass keeps its
@@ -90,26 +110,70 @@ export const LiquidGlassLogo = forwardRef<LiquidGlassLogoHandle, LiquidGlassLogo
       }),
       [],
     );
-    useEffect(() => {
-      if (!canvas.current) return;
-      let renderer: ReturnType<typeof createLiquidGlassLogoRenderer> = null;
-      try {
-        renderer = createLiquidGlassLogoRenderer(
-          canvas.current,
-          latest.current,
-          () => setReady(true),
-          () => setIntroComplete(true),
-        );
-      } catch {
-        renderer = null;
+    // Start compiling before the first paint. Compilation itself is async and
+    // never blocks the browser frame; the canvas becomes visible on ready.
+    // React StrictMode tears down and immediately re-runs layout effects on the
+    // same canvas; deferring the real disposal lets the second setup keep the
+    // same renderer instead of compiling twice on one context.
+    const shaderVariant = tuning.ending === 'wordmark' ? 'wordmark' : 'logo';
+    useLayoutEffect(() => {
+      const node = canvas.current;
+      if (!node) return;
+      if (disposeTimer.current !== null) {
+        window.clearTimeout(disposeTimer.current);
+        disposeTimer.current = null;
       }
-      if (!renderer) setFallback(true);
-      engine.current = renderer;
-      return () => {
-        renderer?.dispose();
+      const activeVariant = latest.current.ending === 'wordmark' ? 'wordmark' : 'logo';
+      if (engine.current && engineVariant.current !== activeVariant) {
+        engine.current.dispose();
         engine.current = null;
+        engineVariant.current = null;
+        setReady(false);
+        setIntroComplete(false);
+        setUnavailable(false);
+      }
+      if (!engine.current) {
+        let renderer: ReturnType<typeof createLiquidGlassLogoRenderer> = null;
+        try {
+          renderer = createLiquidGlassLogoRenderer(
+            node,
+            latest.current,
+            () => {
+              setReady(true);
+              onReadyRef.current?.();
+            },
+            () => {
+              setIntroComplete(true);
+              onCompleteRef.current?.();
+            },
+            (reason) => {
+              setUnavailable(true);
+              onUnavailableRef.current?.(reason);
+            },
+          );
+        } catch {
+          renderer = null;
+        }
+        if (!renderer) {
+          setUnavailable(true);
+          onUnavailableRef.current?.('no-webgl2');
+        }
+        engine.current = renderer;
+        engineVariant.current = activeVariant;
+      }
+      const renderer = engine.current;
+      return () => {
+        if (!renderer) return;
+        disposeTimer.current = window.setTimeout(() => {
+          disposeTimer.current = null;
+          if (engine.current === renderer) {
+            renderer.dispose();
+            engine.current = null;
+            engineVariant.current = null;
+          }
+        }, 0);
       };
-    }, []);
+    }, [shaderVariant]);
     // Apply size and DPR changes before the resized canvas can be painted.
     useLayoutEffect(() => engine.current?.update(latest.current), [key]);
     const markSource = tuning.mark === 'logo' ? tuning.logo : tuning.mark;
@@ -125,6 +189,7 @@ export const LiquidGlassLogo = forwardRef<LiquidGlassLogoHandle, LiquidGlassLogo
         aria-label={label ?? (tuning.ending === 'logo' ? 'Logo' : tuning.text)}
         data-liquid-glass-ready={ready || undefined}
         data-liquid-glass-intro-complete={introComplete || undefined}
+        data-liquid-glass-unavailable={unavailable || undefined}
       >
         {backgroundImage && (
           <>
@@ -147,7 +212,7 @@ export const LiquidGlassLogo = forwardRef<LiquidGlassLogoHandle, LiquidGlassLogo
           </>
         )}
         <canvas ref={canvas} aria-hidden="true" />
-        {fallback && (
+        {renderFallback && unavailable && (
           <span
             className="liquid-glass-logo-fallback"
             aria-hidden="true"
