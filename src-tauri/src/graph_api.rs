@@ -1,10 +1,11 @@
 //! Paged, binary, and indexed graph read commands for 1M-note vaults.
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use crate::db::{GraphLinkMeta, GraphNodeMeta};
 use crate::relocation::PathRouter;
@@ -730,7 +731,7 @@ fn build_graph_model(
     }
     let topic_groups = query_topic_groups(conn, vault_id)?;
     let topic_count = topic_groups.len();
-    let mut hidden_topic_count = if include_topics { 0 } else { topic_count };
+    let hidden_topic_count = if include_topics { 0 } else { topic_count };
     if include_topics {
         // Topic note references use stored absolute vault paths; resolve them
         // to the note node ids through the vault root.
@@ -778,8 +779,6 @@ fn build_graph_model(
                 nodes[note_idx as usize].degree += 1;
             }
         }
-    } else if hidden_topic_count > 0 {
-        // Topic count already computed; no nodes added.
     }
     edges.sort_by_key(|edge| (edge.source, edge.target, edge.kind));
     Ok(GraphModel {
@@ -794,19 +793,10 @@ fn build_graph_model(
 // Binary encoding
 // ---------------------------------------------------------------------------
 
-fn write_u32(out: &mut Vec<u8>, value: u32) {
-    out.extend_from_slice(&value.to_le_bytes());
-}
-
-fn write_u64(out: &mut Vec<u8>, value: u64) {
-    out.extend_from_slice(&value.to_le_bytes());
-}
-
-pub(crate) fn encode_graph_binary(model: &GraphModel, include_topics: bool) -> Vec<u8> {
+fn encode_graph_binary(model: &GraphModel) -> Vec<u8> {
     let node_count = model.nodes.len() as u32;
     let edge_count = model.edges.len() as u32;
     let (domain, domain_hash) = compute_domains(&model.nodes, &model.edges);
-    let _ = include_topics;
     let domain_count = domain_hash.len() as u32;
     let align4 = |value: usize| (value + 3) / 4 * 4;
     let edge_source_off = 32usize;
@@ -851,44 +841,54 @@ pub(crate) fn encode_graph_binary(model: &GraphModel, include_topics: bool) -> V
 // Graph binary lookup cache
 // ---------------------------------------------------------------------------
 
-#[derive(Clone)]
 struct CachedNode {
-    id: String,
-    title: String,
+    id: Box<str>,
+    /// `None` when the title is the file name of `id`.
+    title: Option<Box<str>>,
     kind: u8,
     exists: bool,
     degree: u32,
 }
 
+impl CachedNode {
+    fn from_model(node: ModelNode) -> Self {
+        let title = (node.title != default_title(&node.id)).then(|| node.title.into());
+        Self {
+            id: node.id.into(),
+            title,
+            kind: node.kind,
+            exists: node.exists,
+            degree: node.degree,
+        }
+    }
+
+    fn title(&self) -> String {
+        match &self.title {
+            Some(title) => title.to_string(),
+            None => default_title(&self.id).to_string(),
+        }
+    }
+}
+
+fn default_title(id: &str) -> &str {
+    let name = id.rsplit('/').next().unwrap_or(id);
+    name.strip_suffix(".md").unwrap_or(name)
+}
+
+/// Node table of the last binary graph sent to the UI. Only one is kept: a
+/// lookup for any other vault, version or layer set is stale.
 struct GraphBinaryCache {
     vault_id: String,
     root_key: String,
     graph_version: u64,
-    vault_revision: i64,
     include_folders: bool,
     include_topics: bool,
-    nodes: Vec<CachedNode>,
+    nodes: Arc<Vec<CachedNode>>,
 }
 
-fn vault_revision(conn: &Connection, vault_id: &str) -> i64 {
-    conn.query_row(
-        "SELECT COALESCE(revision,0) FROM knowledge_vaults WHERE id=?1",
-        [vault_id],
-        |r| r.get::<_, i64>(0),
-    )
-    .unwrap_or(0)
-}
-
-fn graph_cache() -> &'static Mutex<HashMap<String, GraphBinaryCache>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, GraphBinaryCache>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn cache_entry_for<'a>(
-    guard: &'a HashMap<String, GraphBinaryCache>,
-    vault_id: &str,
-) -> Option<&'a GraphBinaryCache> {
-    guard.get(vault_id)
+fn graph_cache() -> &'static Mutex<Option<GraphBinaryCache>> {
+    static CACHE: OnceLock<Mutex<Option<GraphBinaryCache>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
 }
 
 fn kind_name(kind: u8) -> &'static str {
@@ -905,11 +905,11 @@ fn node_abs_path(root: &Path, node: &CachedNode) -> String {
         let rel = if node.kind == NODE_KIND_FOLDER {
             node.id.strip_prefix("folder:").unwrap_or(&node.id)
         } else {
-            node.id.as_str()
+            &node.id
         };
         crate::path_util::path_id(&root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR)))
     } else {
-        node.id.clone()
+        node.id.to_string()
     }
 }
 
@@ -917,124 +917,29 @@ fn root_key_of(root: &Path) -> String {
     crate::vault_tree::vault_root_key(root)
 }
 
-fn ensure_graph_cache(
-    conn: &Connection,
-    vault_id: &str,
-    root: &Path,
-    router: Option<&PathRouter>,
-    include_folders: bool,
-    include_topics: bool,
-    expected_version: Option<u64>,
-) -> Result<bool, String> {
-    let root_key = root_key_of(root);
-    let current_version = crate::db::current_graph_version(Some(conn));
-    let revision = vault_revision(conn, vault_id);
-    if let Some(expected) = expected_version {
-        if expected != current_version {
-            return Ok(false);
-        }
-    }
-    {
-        let guard = graph_cache().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cache) = cache_entry_for(&guard, vault_id) {
-            if cache.root_key == root_key
-                && cache.graph_version == current_version
-                && cache.vault_revision == revision
-                && cache.include_folders == include_folders
-                && cache.include_topics == include_topics
-            {
-                return Ok(true);
-            }
-        }
-    }
-    let model = build_graph_model(conn, vault_id, root, router, include_folders, include_topics)?;
-    let nodes = model
-        .nodes
-        .iter()
-        .map(|node| CachedNode {
-            id: node.id.clone(),
-            title: node.title.clone(),
-            kind: node.kind,
-            exists: node.exists,
-            degree: node.degree,
-        })
-        .collect();
-    let mut guard = graph_cache().lock().unwrap_or_else(|e| e.into_inner());
-    guard.insert(
-        vault_id.to_string(),
-        GraphBinaryCache {
-            vault_id: vault_id.to_string(),
-            root_key,
-            graph_version: current_version,
-            vault_revision: revision,
-            include_folders,
-            include_topics,
-            nodes,
-        },
-    );
-    Ok(true)
-}
-
-/// Looks up the current cache for a versioned request. Returns `Ok(None)`
-/// when the graph version (or vault/layer identity) is stale.
+/// The node table for a versioned request, or `None` when it is stale.
 fn lookup_cache(
-    conn: &Connection,
     vault_id: &str,
     root: &Path,
-    router: Option<&PathRouter>,
     graph_version: u64,
+    current_version: u64,
     include_folders: bool,
     include_topics: bool,
-) -> Result<Option<Vec<CachedNode>>, String> {
-    let current = crate::db::current_graph_version(Some(conn));
-    let revision = vault_revision(conn, vault_id);
-    let root_key = root_key_of(root);
-    {
-        let guard = graph_cache().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cache) = cache_entry_for(&guard, vault_id) {
-            // A cached graph with different layer flags can never resolve
-            // these indices: treat the version as stale.
-            if cache.root_key != root_key
-                || cache.graph_version != graph_version
-                || cache.include_folders != include_folders
-                || cache.include_topics != include_topics
-            {
-                return Ok(None);
-            }
-            if graph_version != current {
-                // Another vault may have advanced the process-wide counter
-                // while this vault's own revision is unchanged.
-                if cache.vault_revision != revision {
-                    return Ok(None);
-                }
-            }
-            return Ok(Some(cache.nodes.clone()));
-        }
-        if graph_version != current {
-            return Ok(None);
-        }
-        // Switching vaults makes a previously loaded graphVersion stale even
-        // if both vaults happen to share the same numeric revision.
-        if guard
-            .values()
-            .any(|cache| cache.graph_version == graph_version)
-        {
-            return Ok(None);
-        }
-    }
-    if !ensure_graph_cache(
-        conn,
-        vault_id,
-        root,
-        router,
-        include_folders,
-        include_topics,
-        Some(graph_version),
-    )? {
-        return Ok(None);
+) -> Option<Arc<Vec<CachedNode>>> {
+    if graph_version != current_version {
+        return None;
     }
     let guard = graph_cache().lock().unwrap_or_else(|e| e.into_inner());
-    Ok(cache_entry_for(&guard, vault_id).map(|cache| cache.nodes.clone()))
+    guard
+        .as_ref()
+        .filter(|cache| {
+            cache.vault_id == vault_id
+                && cache.root_key == root_key_of(root)
+                && cache.graph_version == graph_version
+                && cache.include_folders == include_folders
+                && cache.include_topics == include_topics
+        })
+        .map(|cache| cache.nodes.clone())
 }
 
 fn normalize_lookup_id(root: &Path, raw: &str) -> String {
@@ -1087,7 +992,23 @@ pub fn get_graph_neighborhood_impl(
 ) -> Result<GraphNeighborhoodPayload, String> {
     let include_topics = include_topics.unwrap_or(false);
     let max_nodes = max_nodes.unwrap_or(2500).clamp(1, 2500);
-    let model = build_graph_model(conn, vault_id, root, router, true, include_topics)?;
+    let router_idle = router.is_none_or(|router| router.active_relocations().is_empty());
+    if router_idle && crate::resolver::resolved_edges_current(conn, vault_id) {
+        let notes = note_count(conn, vault_id)?;
+        if notes > max_nodes {
+            return neighborhood_from_edges(
+                conn,
+                vault_id,
+                root,
+                active_note_path.as_deref(),
+                focus_id.as_deref(),
+                max_nodes,
+                include_topics,
+                notes,
+            );
+        }
+    }
+    let model = build_graph_model(conn, vault_id, root, router, false, include_topics)?;
     let total_nodes = model.nodes.len();
     let total_links = model.edges.len();
     let hidden_topic_count = model.hidden_topic_count;
@@ -1108,7 +1029,7 @@ pub fn get_graph_neighborhood_impl(
     let mut selected: Vec<usize> = Vec::new();
     let mut selected_set: HashSet<usize> = HashSet::new();
     let mut queue: Vec<(usize, usize)> = Vec::new();
-    let mut add_seed = |idx: usize,
+    let add_seed = |idx: usize,
                         depth: usize,
                         selected: &mut Vec<usize>,
                         selected_set: &mut HashSet<usize>,
@@ -1255,40 +1176,26 @@ pub(crate) fn graph_binary_bytes(
     include_topics: bool,
 ) -> Result<Vec<u8>, String> {
     let model = build_graph_model(conn, vault_id, root, router, include_folders, include_topics)?;
-    let bytes = encode_graph_binary(&model, include_topics);
-    let cached_nodes = model
-        .nodes
-        .iter()
-        .map(|node| CachedNode {
-            id: node.id.clone(),
-            title: node.title.clone(),
-            kind: node.kind,
-            exists: node.exists,
-            degree: node.degree,
-        })
-        .collect();
-    let mut guard = graph_cache().lock().unwrap_or_else(|e| e.into_inner());
-    guard.insert(
-        vault_id.to_string(),
-        GraphBinaryCache {
-            vault_id: vault_id.to_string(),
-            root_key: root_key_of(root),
-            graph_version: model.version,
-            vault_revision: vault_revision(conn, vault_id),
-            include_folders,
-            include_topics,
-            nodes: cached_nodes,
-        },
-    );
+    let bytes = encode_graph_binary(&model);
+    let version = model.version;
+    drop(model.edges);
+    let nodes = Arc::new(model.nodes.into_iter().map(CachedNode::from_model).collect());
+    *graph_cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(GraphBinaryCache {
+        vault_id: vault_id.to_string(),
+        root_key: root_key_of(root),
+        graph_version: version,
+        include_folders,
+        include_topics,
+        nodes,
+    });
     Ok(bytes)
 }
 
 pub(crate) fn graph_nodes_page(
-    conn: &Connection,
     vault_id: &str,
     root: &Path,
-    router: Option<&PathRouter>,
     graph_version: u64,
+    current_version: u64,
     indices: Vec<u32>,
     include_folders: bool,
     include_topics: bool,
@@ -1300,15 +1207,13 @@ pub(crate) fn graph_nodes_page(
         ));
     }
     let Some(nodes) = lookup_cache(
-        conn,
         vault_id,
         root,
-        router,
         graph_version,
+        current_version,
         include_folders,
         include_topics,
-    )?
-    else {
+    ) else {
         return Ok(GraphNodesPage {
             stale: true,
             items: Vec::new(),
@@ -1321,9 +1226,9 @@ pub(crate) fn graph_nodes_page(
         };
         items.push(GraphNodeRecord {
             index,
-            id: node.id.clone(),
+            id: node.id.to_string(),
             path: node_abs_path(root, node),
-            title: node.title.clone(),
+            title: node.title(),
             kind: kind_name(node.kind).to_string(),
             exists: node.exists,
             links_count: node.degree as usize,
@@ -1336,11 +1241,10 @@ pub(crate) fn graph_nodes_page(
 }
 
 pub(crate) fn find_graph_nodes_page(
-    conn: &Connection,
     vault_id: &str,
     root: &Path,
-    router: Option<&PathRouter>,
     graph_version: u64,
+    current_version: u64,
     ids: Vec<String>,
     include_folders: bool,
     include_topics: bool,
@@ -1352,15 +1256,13 @@ pub(crate) fn find_graph_nodes_page(
         ));
     }
     let Some(nodes) = lookup_cache(
-        conn,
         vault_id,
         root,
-        router,
         graph_version,
+        current_version,
         include_folders,
         include_topics,
-    )?
-    else {
+    ) else {
         return Ok(GraphNodeMatchesPage {
             stale: true,
             items: Vec::new(),
@@ -1383,7 +1285,7 @@ pub(crate) fn find_graph_nodes_page(
             if let Some(&index) = index_by_key.get(&key) {
                 if seen.insert(index) {
                     items.push(GraphNodeMatch {
-                        id: nodes[index as usize].id.clone(),
+                        id: nodes[index as usize].id.to_string(),
                         index,
                     });
                 }
@@ -1394,6 +1296,360 @@ pub(crate) fn find_graph_nodes_page(
     Ok(GraphNodeMatchesPage {
         stale: false,
         items,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Neighbourhood of a large vault, read from the resolved edge cache
+// ---------------------------------------------------------------------------
+
+const NEIGHBORS_SQL: &str = "SELECT x.node, COALESCE(d.degree,0) AS deg FROM (
+        SELECT target AS node FROM resolved_graph_edges WHERE source=?1
+        UNION
+        SELECT source FROM resolved_graph_edges WHERE target=?1 AND source>=?2 AND source<?3
+     ) x LEFT JOIN graph_node_degree d ON d.vault_id=?4 AND d.note_id=x.node
+     ORDER BY deg DESC, x.node LIMIT ?5";
+const TOP_DEGREE_SQL: &str = "SELECT note_id FROM graph_node_degree
+     WHERE vault_id=?1 ORDER BY degree DESC LIMIT ?2";
+const NOTE_TITLE_SQL: &str =
+    "SELECT title FROM knowledge_notes WHERE vault_id=?1 AND path=?2 AND deleted=0";
+/// Above this many directed edges, a link and its reverse count twice in
+/// `totalLinks` rather than being paired up.
+const EXACT_LINK_TOTAL: i64 = 200_000;
+
+fn note_count(conn: &Connection, vault_id: &str) -> Result<usize, String> {
+    conn.query_row(
+        "SELECT count(*) FROM knowledge_notes WHERE vault_id=?1 AND deleted=0",
+        [vault_id],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|count| count as usize)
+    .map_err(|e| e.to_string())
+}
+
+/// Number of distinct topics in the vault. Counting reads every tag row, so
+/// the value is reused for up to a minute while the vault keeps changing.
+fn topic_total(conn: &Connection, vault_id: &str) -> Result<usize, String> {
+    type Entry = (i64, Instant, usize);
+    static CACHE: OnceLock<Mutex<HashMap<String, Entry>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if !crate::knowledge::table_exists(conn, "tags") {
+        return Ok(0);
+    }
+    let revision: i64 = conn
+        .query_row(
+            "SELECT revision FROM knowledge_vaults WHERE id=?1",
+            [vault_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let key = format!("{}|{vault_id}", conn.path().unwrap_or_default());
+    if let Some((seen, at, total)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        if *seen == revision || at.elapsed().as_secs() < 60 {
+            return Ok(*total);
+        }
+    }
+    let total: i64 = conn
+        .query_row(
+            "SELECT count(DISTINCT lower(trim(ltrim(t.tag_name,'@# '))))
+             FROM tags t JOIN knowledge_notes n ON n.path=t.note_id
+             WHERE n.vault_id=?1 AND n.deleted=0",
+            [vault_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, (revision, Instant::now(), total as usize));
+    Ok(total as usize)
+}
+
+struct Picked {
+    /// Stored edge endpoint (note path or missing target) or `topic:<tag>`.
+    key: String,
+    meta: GraphNodeMeta,
+    kind: u8,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn neighborhood_from_edges(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+    active_note_path: Option<&str>,
+    focus_id: Option<&str>,
+    max_nodes: usize,
+    include_topics: bool,
+    notes: usize,
+) -> Result<GraphNeighborhoodPayload, String> {
+    let range = crate::resolver::vault_path_range(root);
+    let in_vault = |key: &str| key >= range.0.as_str() && key < range.1.as_str();
+    let error = |e: rusqlite::Error| e.to_string();
+    let version = crate::db::current_graph_version(Some(conn));
+    let root_key = crate::vault_tree::vault_root_key(root);
+
+    let ghosts: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM (SELECT DISTINCT target FROM resolved_graph_edges
+             WHERE source>=?1 AND source<?2 AND (target<?1 OR target>=?2))",
+            params![range.0, range.1],
+            |r| r.get(0),
+        )
+        .map_err(error)?;
+    let mut total_links: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM resolved_graph_edges WHERE source>=?1 AND source<?2",
+            params![range.0, range.1],
+            |r| r.get(0),
+        )
+        .map_err(error)?;
+    if total_links <= EXACT_LINK_TOTAL {
+        total_links -= conn
+            .query_row(
+                "SELECT count(*) FROM resolved_graph_edges e
+                 WHERE e.source>=?1 AND e.source<?2 AND e.source>e.target
+                   AND EXISTS(SELECT 1 FROM resolved_graph_edges r
+                              WHERE r.source=e.target AND r.target=e.source)",
+                params![range.0, range.1],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(error)?;
+    }
+    let topics = topic_total(conn, vault_id)?;
+
+    let mut degree_of = conn
+        .prepare("SELECT degree FROM graph_node_degree WHERE vault_id=?1 AND note_id=?2")
+        .map_err(error)?;
+    let mut title_of = conn.prepare(NOTE_TITLE_SQL).map_err(error)?;
+    // Leave room for topic hubs among the selected notes.
+    let note_cap = if include_topics {
+        max_nodes - (max_nodes / 10).min(topics)
+    } else {
+        max_nodes
+    };
+    let mut picked: Vec<Picked> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    // Adds a node when it still exists; returns whether it was new.
+    let mut add = |key: String,
+                   picked: &mut Vec<Picked>,
+                   seen: &mut HashSet<String>|
+     -> Result<bool, String> {
+        if picked.len() >= note_cap || seen.contains(&key) {
+            return Ok(false);
+        }
+        let degree: i64 = degree_of
+            .query_row(params![vault_id, key], |r| r.get(0))
+            .optional()
+            .map_err(|e| e.to_string())?
+            .unwrap_or(0);
+        let (id, title, exists) = if in_vault(&key) {
+            let Some(title) = title_of
+                .query_row(params![vault_id, key], |r| r.get::<_, String>(0))
+                .optional()
+                .map_err(|e| e.to_string())?
+            else {
+                return Ok(false);
+            };
+            let Some(id) = crate::vault_tree::relative_slashes(root, Path::new(&key))
+                .or_else(|| crate::vault_tree::relative_slashes_from_key(&root_key, &key))
+            else {
+                return Ok(false);
+            };
+            (id, title, true)
+        } else if degree > 0 {
+            (key.clone(), key.clone(), false)
+        } else {
+            return Ok(false);
+        };
+        seen.insert(key.clone());
+        picked.push(Picked {
+            key,
+            kind: if exists {
+                NODE_KIND_NOTE
+            } else {
+                NODE_KIND_MISSING
+            },
+            meta: GraphNodeMeta {
+                id,
+                title,
+                exists,
+                links_count: Some(degree as usize),
+            },
+        });
+        Ok(true)
+    };
+
+    // Seeds: the active note and the focused hub.
+    let mut find_note = conn
+        .prepare(
+            "SELECT path FROM knowledge_notes
+             WHERE vault_id=?1 AND deleted=0 AND path=?2 COLLATE NOCASE",
+        )
+        .map_err(error)?;
+    for seed in [active_note_path, focus_id].into_iter().flatten() {
+        let relative = crate::vault_tree::relative_slashes(root, Path::new(seed))
+            .unwrap_or_else(|| seed.trim().replace('\\', "/").trim_matches('/').to_string());
+        for candidate in [relative.clone(), format!("{relative}.md")] {
+            let path = crate::path_util::path_id(
+                &root.join(candidate.replace('/', std::path::MAIN_SEPARATOR_STR)),
+            );
+            if let Some(found) = find_note
+                .query_row(params![vault_id, path], |r| r.get::<_, String>(0))
+                .optional()
+                .map_err(error)?
+            {
+                add(found, &mut picked, &mut seen)?;
+                break;
+            }
+        }
+    }
+
+    let mut neighbors = conn.prepare(NEIGHBORS_SQL).map_err(error)?;
+    let mut frontier: Vec<String> = picked.iter().map(|node| node.key.clone()).collect();
+    for _depth in 0..2 {
+        let mut next = Vec::new();
+        for node in frontier {
+            if picked.len() >= note_cap {
+                break;
+            }
+            let found = neighbors
+                .query_map(
+                    params![node, range.0, range.1, vault_id, max_nodes as i64],
+                    |r| r.get::<_, String>(0),
+                )
+                .map_err(error)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(error)?;
+            for key in found {
+                if add(key.clone(), &mut picked, &mut seen)? {
+                    next.push(key);
+                }
+            }
+        }
+        frontier = next;
+    }
+
+    // Fill with the highest-degree notes, then with unlinked ones.
+    if picked.len() < note_cap {
+        let mut top = conn.prepare(TOP_DEGREE_SQL).map_err(error)?;
+        let keys = top
+            .query_map(params![vault_id, (max_nodes * 2) as i64], |r| {
+                r.get::<_, String>(0)
+            })
+            .map_err(error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(error)?;
+        for key in keys {
+            add(key, &mut picked, &mut seen)?;
+        }
+    }
+    if picked.len() < note_cap {
+        let mut rest = conn
+            .prepare(
+                "SELECT path FROM knowledge_notes
+                 WHERE vault_id=?1 AND deleted=0 ORDER BY path LIMIT ?2",
+            )
+            .map_err(error)?;
+        let keys = rest
+            .query_map(params![vault_id, (max_nodes * 2) as i64], |r| {
+                r.get::<_, String>(0)
+            })
+            .map_err(error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(error)?;
+        for key in keys {
+            add(key, &mut picked, &mut seen)?;
+        }
+    }
+
+    // Links among the selected notes, each pair once.
+    let index: HashMap<String, usize> = picked
+        .iter()
+        .enumerate()
+        .map(|(i, node)| (node.key.clone(), i))
+        .collect();
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    let mut paired: HashSet<(usize, usize)> = HashSet::new();
+    let mut targets = conn
+        .prepare("SELECT target FROM resolved_graph_edges WHERE source=?1")
+        .map_err(error)?;
+    for (source, node) in picked.iter().enumerate() {
+        if node.kind != NODE_KIND_NOTE {
+            continue;
+        }
+        let rows = targets
+            .query_map([&node.key], |r| r.get::<_, String>(0))
+            .map_err(error)?;
+        for target in rows {
+            if let Some(&target) = index.get(&target.map_err(error)?) {
+                if source != target && paired.insert((source.min(target), source.max(target))) {
+                    pairs.push((source, target));
+                }
+            }
+        }
+    }
+
+    let mut topic_nodes = 0usize;
+    if include_topics && topics > 0 {
+        let mut tags = conn
+            .prepare("SELECT tag_name FROM tags WHERE note_id=?1")
+            .map_err(error)?;
+        // Lowercase tag -> (display, selected notes carrying it).
+        let mut groups: HashMap<String, (String, Vec<usize>)> = HashMap::new();
+        for (i, node) in picked.iter().enumerate() {
+            if node.kind != NODE_KIND_NOTE {
+                continue;
+            }
+            let rows = tags
+                .query_map([&node.key], |r| r.get::<_, String>(0))
+                .map_err(error)?;
+            for row in rows {
+                let Some(display) = crate::db::normalize_tag(&row.map_err(error)?) else {
+                    continue;
+                };
+                let group = groups
+                    .entry(display.to_lowercase())
+                    .or_insert_with(|| (display, Vec::new()));
+                if group.1.last() != Some(&i) {
+                    group.1.push(i);
+                }
+            }
+        }
+        let mut groups: Vec<_> = groups.into_iter().collect();
+        groups.sort_by(|a, b| b.1 .1.len().cmp(&a.1 .1.len()).then_with(|| a.0.cmp(&b.0)));
+        for (tag, (display, members)) in groups.into_iter().take(max_nodes - picked.len()) {
+            let topic = picked.len();
+            pairs.extend(members.iter().map(|&note| (topic, note)));
+            picked.push(Picked {
+                key: format!("topic:{tag}"),
+                kind: NODE_KIND_TOPIC,
+                meta: GraphNodeMeta {
+                    id: format!("topic:{tag}"),
+                    title: format!("@{display}"),
+                    exists: true,
+                    links_count: Some(members.len()),
+                },
+            });
+            topic_nodes += 1;
+        }
+    }
+
+    let links = pairs
+        .iter()
+        .map(|&(source, target)| GraphLinkMeta {
+            source: picked[source].meta.id.clone(),
+            target: picked[target].meta.id.clone(),
+        })
+        .collect();
+    Ok(GraphNeighborhoodPayload {
+        version,
+        total_nodes: notes + ghosts as usize + if include_topics { topics } else { 0 },
+        total_links: total_links as usize,
+        truncated: true,
+        hidden_topics: topics - topic_nodes.min(topics),
+        nodes: picked.into_iter().map(|node| node.meta).collect(),
+        links,
     })
 }
 
@@ -1410,6 +1666,7 @@ pub async fn get_graph_neighborhood(
             .map_err(|_| "VAULT_CHANGED: Open a vault before reading the graph".to_string())?;
         let conn = crate::db::init_db(&app).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
         let router = crate::relocation::router_from_app(&app);
+        crate::resolver::start_edge_maintenance(&app);
         get_graph_neighborhood_impl(
             &conn,
             &scope.vault_id,
@@ -1443,6 +1700,7 @@ pub async fn get_graph_binary(
             .map_err(|_| "VAULT_CHANGED: Open a vault before reading the graph".to_string())?;
         let conn = crate::db::init_db(&app).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
         let router = crate::relocation::router_from_app(&app);
+        crate::resolver::start_edge_maintenance(&app);
         let bytes = graph_binary_bytes(
             &conn,
             &scope.vault_id,
@@ -1476,13 +1734,11 @@ pub async fn get_graph_nodes(
         let scope = crate::knowledge::current(&app)
             .map_err(|_| "VAULT_CHANGED: Open a vault before reading the graph".to_string())?;
         let conn = crate::db::init_db(&app).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
-        let router = crate::relocation::router_from_app(&app);
         graph_nodes_page(
-            &conn,
             &scope.vault_id,
             &scope.root,
-            Some(&router),
             graph_version,
+            crate::db::current_graph_version(Some(&conn)),
             indices,
             include_folders.unwrap_or(true),
             include_topics.unwrap_or(false),
@@ -1511,13 +1767,11 @@ pub async fn find_graph_nodes(
         let scope = crate::knowledge::current(&app)
             .map_err(|_| "VAULT_CHANGED: Open a vault before reading the graph".to_string())?;
         let conn = crate::db::init_db(&app).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
-        let router = crate::relocation::router_from_app(&app);
         find_graph_nodes_page(
-            &conn,
             &scope.vault_id,
             &scope.root,
-            Some(&router),
             graph_version,
+            crate::db::current_graph_version(Some(&conn)),
             ids,
             include_folders.unwrap_or(true),
             include_topics.unwrap_or(false),
@@ -1538,6 +1792,7 @@ pub async fn find_graph_nodes(
 mod tests {
     use super::*;
     use crate::knowledge;
+    use std::path::PathBuf;
 
     fn fixture() -> (tempfile::TempDir, Connection, String, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
@@ -1587,7 +1842,6 @@ mod tests {
         let (_dir, conn, vault_id, root) = fixture();
         add_note(&conn, &vault_id, &root, "FolderA/Intro.md", "# Intro\n\n[[FolderB/Methods]] [[FolderA/Missing]]", &[]);
         add_note(&conn, &vault_id, &root, "FolderB/Methods.md", "# Methods\n\nBody", &[]);
-        let version = crate::db::current_graph_version(Some(&conn));
         let bytes = graph_binary_bytes(
             &conn,
             &vault_id,
@@ -1597,6 +1851,7 @@ mod tests {
             false,
         )
         .unwrap();
+        let version = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
         assert_eq!(&bytes[0..4], b"PRG1");
         let format_version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
         assert_eq!(format_version, 1);
@@ -1608,10 +1863,9 @@ mod tests {
         assert!(edge_count >= 1);
         assert!(domain_count >= 1);
         let nodes = graph_nodes_page(
-            &conn,
             &vault_id,
             &root,
-            None,
+            version,
             version,
             (0..node_count as u32).collect(),
             true,
@@ -1633,10 +1887,9 @@ mod tests {
             .unwrap()
             .index;
         let found = find_graph_nodes_page(
-            &conn,
             &vault_id,
             &root,
-            None,
+            version,
             version,
             vec![
                 "FolderA/Intro.md".into(),
@@ -1673,11 +1926,10 @@ mod tests {
             .any(|item| item.id == "FolderA/Missing"));
         // Stale graph version.
         let stale = graph_nodes_page(
-            &conn,
             &vault_id,
             &root,
-            None,
             version + 1,
+            version,
             vec![0],
             true,
             false,
@@ -1687,10 +1939,9 @@ mod tests {
         assert!(stale.items.is_empty());
         // Layer option mismatch is stale (indices are only meaningful together).
         let mismatched = graph_nodes_page(
-            &conn,
             &vault_id,
             &root,
-            None,
+            version,
             version,
             vec![0],
             false,
@@ -1704,11 +1955,10 @@ mod tests {
         let after = crate::db::current_graph_version(Some(&conn));
         assert!(after > version);
         let old_lookup = graph_nodes_page(
-            &conn,
             &vault_id,
             &root,
-            None,
             version,
+            after,
             vec![0],
             true,
             false,
@@ -1728,10 +1978,9 @@ mod tests {
         let vault_b = knowledge::vault(&conn, &root_b).unwrap();
         add_note(&conn, &vault_b, &root_b, "Other.md", "# Other", &[]);
         let stale = graph_nodes_page(
-            &conn,
             &vault_b,
             &root_b,
-            None,
+            version,
             version,
             vec![0],
             true,
@@ -1833,7 +2082,7 @@ mod tests {
             edges: Vec::new(),
             hidden_topic_count: 0,
         };
-        let bytes = encode_graph_binary(&model, false);
+        let bytes = encode_graph_binary(&model);
         let domain_count = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
         assert!(domain_count > 65_535, "{domain_count}");
         // Locate domain array: header + edgeSource(0) + edgeTarget(0) + degree.
@@ -1844,5 +2093,57 @@ mod tests {
                 .unwrap(),
         );
         assert!(last > 65_535, "domain values must exceed u16: {last}");
+    }
+
+    fn ready_edges(conn: &Connection, vault_id: &str, root: &Path) {
+        crate::resolver::mark_edge_targets_ready(conn, vault_id);
+        crate::resolver::rebuild_resolved_edges(conn, vault_id, root, None, 3).unwrap();
+    }
+
+    #[test]
+    fn neighborhood_from_edges_matches_the_full_model() {
+        let (_dir, conn, vault_id, root) = fixture();
+        // A hub with two spokes, a second hop, a missing target and a few
+        // unlinked notes that only fill spare slots.
+        add_note(&conn, &vault_id, &root, "Hub.md", "[[A]] [[B]] [[Ghost]]", &[]);
+        add_note(&conn, &vault_id, &root, "F/A.md", "[[C]] [[Hub]]", &[]);
+        add_note(&conn, &vault_id, &root, "B.md", "x", &[]);
+        add_note(&conn, &vault_id, &root, "C.md", "x", &[]);
+        for i in 0..6 {
+            add_note(&conn, &vault_id, &root, &format!("Z{i}.md"), "x", &[]);
+        }
+        let active = crate::path_util::path_id(&root.join("Hub.md"));
+        let run = |max: usize| {
+            get_graph_neighborhood_impl(
+                &conn,
+                &vault_id,
+                &root,
+                None,
+                Some(active.clone()),
+                None,
+                Some(max),
+                Some(false),
+            )
+            .unwrap()
+        };
+        let model = run(5);
+        ready_edges(&conn, &vault_id, &root);
+        assert!(crate::resolver::resolved_edges_current(&conn, &vault_id));
+        let fast = run(5);
+        let ids = |payload: &GraphNeighborhoodPayload| {
+            let mut ids: Vec<String> = payload.nodes.iter().map(|n| n.id.clone()).collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(ids(&fast), ids(&model));
+        assert_eq!(fast.total_nodes, model.total_nodes);
+        assert_eq!(fast.total_links, model.total_links);
+        assert_eq!(fast.links.len(), model.links.len());
+        assert!(fast.truncated);
+        for node in &fast.nodes {
+            let same = model.nodes.iter().find(|n| n.id == node.id).unwrap();
+            assert_eq!(node.links_count, same.links_count, "{}", node.id);
+            assert_eq!(node.exists, same.exists, "{}", node.id);
+        }
     }
 }
