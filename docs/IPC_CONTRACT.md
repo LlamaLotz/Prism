@@ -2023,6 +2023,26 @@ interface VaultRelocationProgress {
 }
 ```
 
+### open_vault
+
+- Status: draft
+- Rust: `async fn open_vault(app_handle: AppHandle, vault_path: String, sequence: Option<u64>) -> Result<OpenedVault, String>`
+- Request: `invoke('open_vault', { vaultPath, sequence })`
+- Response: `{ "vaultPath": "C:/Vault" }`, the canonical vault root. Persist it when it differs.
+- Makes the vault active without reading its notes or listing them. Call it before `get_vault_tree_snapshot`, `start_watching_vault` and the graph commands. The legacy tag pass of old vaults runs in the background.
+- `sequence`: a number that increases with every call of the app. A request older than one already received is refused.
+- Errors: `SUPERSEDED: …` (a newer request replaced this one; ignore it), otherwise a readable message (folder missing, drive unavailable, storage error) that the app shows with a retry.
+- Indexing never activates a vault. Background and watcher indexing of a vault that is no longer active stops.
+- Background failures arrive as `vault-index-progress` with `phase: "error"` and `error: string` (`null` for every other phase).
+- `index_vault` response additions: `totalNotes: number` and `truncated: boolean`. Above 10,000 notes `truncated` is `true` and `files` and `folders` are empty; page through `get_vault_tree_snapshot` instead.
+- TypeScript:
+
+```ts
+interface OpenedVault {
+  vaultPath: string;
+}
+```
+
 ### get_vault_tree_snapshot
 
 - Status: draft
@@ -2077,8 +2097,9 @@ interface VaultRelocationProgress {
 ```
 
 - `totalNotes` / `totalFolders`: total notes and folders in the vault index.
-- `indexedFromCache`: `true` when the snapshot was served from the SQLite cache.
+- `indexedFromCache`: `false` while the first index of a vault runs: `totalNotes`, `folders` and `notes` then cover only what is written so far. When that index ends the backend emits `vault-tree-resync`.
 - `reconciling`: `true` while background stat-first `(mtime_ns, size_bytes)` reconciliation is scheduled or running for the vault.
+- A failed background index emits `vault-index-progress` with `phase: "error"` (see `open_vault`). A first index of up to 500 notes runs inside this command and returns its error instead.
 - `graphVersion`: monotonic graph structural version (`u64`), matching `get_graph_version`.
 - `folders[]`: folder entries with `relativePath` (`/`-separated vault-relative path), `parentRelativePath` (`""` for direct children of the vault root), `name` (folder basename), `directFolderCount`, `directNoteCount`, and `directItemCount`.
 - `directItemCount` equals `directFolderCount + directNoteCount` and counts direct children only: direct subfolders plus direct `.md` notes, excluding `.prism`, `.git`, `note metadata`, and dotfiles.
