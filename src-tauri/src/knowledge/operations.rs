@@ -532,6 +532,7 @@ fn reconcile(c: &Connection, scope: &Scope, m: &Mutation, undo: bool) -> Result<
                 ("tags", "note_id"),
                 ("embeddings", "note_id"),
                 ("block_embeddings", "note_id"),
+                ("block_vectors_i8", "note_id"),
                 ("backlinks", "source_path"),
                 ("backlinks", "target_path"),
                 ("links", "source"),

@@ -1,0 +1,803 @@
+//! Vector search over SQLite: signatures nominate candidates, the exact vectors
+//! (fetched by rowid) rank them.
+//!
+//! Three source tables feed the two signature files of a vault: note vectors
+//! (`embeddings`), legacy f32 block vectors (`block_embeddings`) and int8 block
+//! vectors (`block_vectors_i8`). A note's f32 block rows, when present, win
+//! over its int8 rows: this build deletes them when it writes int8, so they can
+//! only come from an older Prism that wrote later.
+//!
+//! Changes are found through indexed `updated_at` / rowid watermarks, so rows
+//! written by an older build are picked up without any cooperation from it;
+//! deleted rows are dropped when a search next nominates them.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use rusqlite::{params, Connection, OptionalExtension};
+
+use super::signatures::{signature, Format, Mark, Store, Writer, BLOCK_BITS, NOTE_BITS};
+
+const NOTES: usize = 0;
+const BLOCKS_F32: usize = 1;
+const BLOCKS_I8: usize = 2;
+const TABLES: [&str; 3] = ["embeddings", "block_embeddings", "block_vectors_i8"];
+/// Marks a signature key as a `block_vectors_i8` rowid.
+const I8_KEY: u64 = 1 << 63;
+/// Above this largest rowid, files and indexes are built in the background.
+const INLINE_LIMIT: i64 = 20_000;
+const BUILD_PAGE: i64 = 2_000;
+const FETCH_CHUNK: usize = 500;
+/// Exact comparisons per search, shared between its query vectors.
+const POOL_BUDGET: usize = 2_000;
+const MIN_POOL: usize = 200;
+
+const INDEXES: [(&str, &str); 4] = [
+    ("idx_embeddings_updated", "embeddings(updated_at)"),
+    ("idx_block_embeddings_updated", "block_embeddings(updated_at)"),
+    ("idx_block_vectors_i8_updated", "block_vectors_i8(updated_at)"),
+    (
+        "idx_knowledge_notes_vault_updated",
+        "knowledge_notes(vault_id, deleted, updated_at, id)",
+    ),
+];
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NoteHit {
+    pub note_id: String,
+    pub score: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlockHit {
+    pub note_id: String,
+    pub block_id: String,
+    pub score: f32,
+}
+
+/// One stored block of a note. `text` is `None` for int8 rows, which keep no
+/// copy of the text.
+#[derive(Clone, Debug)]
+pub struct StoredBlock {
+    pub block_id: String,
+    pub text: Option<String>,
+    pub vector: Vec<f32>,
+}
+
+/// Which rows of the shared database belong to this index.
+#[derive(Clone, Debug, Default)]
+pub struct Scope {
+    /// Vault root as a path id; empty means every row (tests, no vault).
+    pub root: String,
+    /// Model signature the provenance rows must carry; `None` skips the check.
+    pub model: Option<String>,
+    pub dims: usize,
+}
+
+impl Scope {
+    /// Half-open path range of the vault.
+    fn range(&self) -> Option<(String, String)> {
+        if self.root.is_empty() {
+            return None;
+        }
+        let separator = if self.root.contains('\\') { '\\' } else { '/' };
+        let prefix = format!("{}{separator}", self.root.trim_end_matches(['/', '\\']));
+        let end = crate::vault_tree::prefix_upper_bound(&prefix);
+        Some((prefix, end))
+    }
+}
+
+fn error(e: rusqlite::Error) -> String {
+    format!("STORAGE_ERROR: {e}")
+}
+
+fn blob_vector(blob: &[u8]) -> Vec<f32> {
+    blob.chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect()
+}
+
+/// Int8 form of a vector: `value ~= byte as i8 * scale`.
+pub fn quantize(vector: &[f32]) -> (f32, Vec<u8>) {
+    let largest = vector.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    let scale = if largest > 0.0 { largest / 127.0 } else { 1.0 };
+    let bytes = vector
+        .iter()
+        .map(|v| (v / scale).round().clamp(-127.0, 127.0) as i8 as u8)
+        .collect();
+    (scale, bytes)
+}
+
+pub fn dequantize(scale: f32, bytes: &[u8]) -> Vec<f32> {
+    bytes.iter().map(|&b| b as i8 as f32 * scale).collect()
+}
+
+/// Adds the two nullable columns this engine needs on `block_vectors_i8`.
+pub fn ensure_columns(conn: &Connection) -> Result<(), String> {
+    for (column, kind) in [("updated_at", "INTEGER"), ("source_hash", "TEXT")] {
+        let present: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('block_vectors_i8') WHERE name=?1)",
+                [column],
+                |r| r.get(0),
+            )
+            .map_err(error)?;
+        if !present {
+            let added = conn.execute_batch(&format!(
+                "ALTER TABLE block_vectors_i8 ADD COLUMN {column} {kind}"
+            ));
+            if let Err(e) = added {
+                // Another connection may have added it first.
+                if !e.to_string().contains("duplicate column") {
+                    return Err(error(e));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn index_exists(conn: &Connection, name: &str) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1)",
+        [name],
+        |r| r.get(0),
+    )
+    .unwrap_or(false)
+}
+
+fn create_indexes(conn: &Connection) -> Result<(), String> {
+    for (name, on) in INDEXES {
+        if index_exists(conn, name) {
+            continue;
+        }
+        let _building = crate::db::IndexBuildGuard::new();
+        let tx = crate::db::begin_immediate(conn)?;
+        tx.execute_batch(&format!("CREATE INDEX IF NOT EXISTS {name} ON {on}"))
+            .map_err(error)?;
+        tx.commit().map_err(error)?;
+    }
+    Ok(())
+}
+
+fn max_rowid(conn: &Connection, table: &str) -> Result<i64, String> {
+    conn.query_row(
+        &format!("SELECT COALESCE(MAX(rowid),0) FROM {table}"),
+        [],
+        |r| r.get(0),
+    )
+    .map_err(error)
+}
+
+fn unix_now(conn: &Connection) -> Result<i64, String> {
+    conn.query_row("SELECT unixepoch()", [], |r| r.get(0))
+        .map_err(error)
+}
+
+fn key_of(source: usize, rowid: i64) -> u64 {
+    rowid as u64 | if source == BLOCKS_I8 { I8_KEY } else { 0 }
+}
+
+/// `(note_id, vector)` columns of one source table, int8 rows dequantized.
+fn read_vector(row: &rusqlite::Row<'_>, source: usize) -> rusqlite::Result<Vec<f32>> {
+    let blob: Vec<u8> = row.get("vector")?;
+    Ok(if source == BLOCKS_I8 {
+        dequantize(row.get::<_, f64>("scale")? as f32, &blob)
+    } else {
+        blob_vector(&blob)
+    })
+}
+
+/// SQL testing that row `t` was produced by the current model (and, for int8
+/// rows, from the content the provenance row records).
+fn valid_sql(source: usize) -> &'static str {
+    match source {
+        NOTES => "EXISTS(SELECT 1 FROM knowledge_embedding_provenance p
+                    WHERE p.path=t.note_id AND p.kind='note' AND p.model=?2)",
+        BLOCKS_F32 => "EXISTS(SELECT 1 FROM knowledge_embedding_provenance p
+                    WHERE p.path=t.note_id AND p.kind='block' AND p.model=?2)",
+        _ => "EXISTS(SELECT 1 FROM knowledge_embedding_provenance p
+                    WHERE p.path=t.note_id AND p.kind='block' AND p.model=?2
+                      AND (t.source_hash IS NULL OR p.hash=t.source_hash))
+              AND NOT EXISTS(SELECT 1 FROM block_embeddings b WHERE b.note_id=t.note_id)",
+    }
+}
+
+/// Query for the rows named by a JSON array of rowids.
+fn fetch_sql(source: usize, checked: bool) -> String {
+    let columns = match source {
+        NOTES => "t.rowid, t.note_id, '' AS block_id, t.vector",
+        BLOCKS_F32 => "t.rowid, t.note_id, t.block_id, t.vector",
+        _ => "t.rowid, t.note_id, t.block_id, t.scale, t.vector",
+    };
+    let valid = match (checked, source) {
+        (true, _) => valid_sql(source),
+        // The shadowing rule holds even without a model to compare.
+        (false, BLOCKS_I8) => {
+            "?2 IS NULL AND NOT EXISTS(SELECT 1 FROM block_embeddings b WHERE b.note_id=t.note_id)"
+        }
+        (false, _) => "?2 IS NULL",
+    };
+    format!(
+        "SELECT {columns}, ({valid}) AS valid FROM {} t
+         WHERE t.rowid IN (SELECT value FROM json_each(?1))",
+        TABLES[source]
+    )
+}
+
+/// Changed rows of a source since its mark: both branches seek an index.
+fn changes_sql(source: usize) -> String {
+    let table = TABLES[source];
+    format!(
+        "SELECT rowid, updated_at FROM {table} WHERE updated_at >= ?1
+         UNION SELECT rowid, updated_at FROM {table} WHERE rowid > ?2"
+    )
+}
+
+/// One page of a source table in rowid order, restricted to the vault.
+fn page_sql(source: usize) -> String {
+    let scale = if source == BLOCKS_I8 { "scale," } else { "" };
+    format!(
+        "SELECT rowid, note_id, {scale} vector FROM {}
+         WHERE rowid > ?1 AND +note_id >= ?2 AND (?3 IS NULL OR +note_id < ?3)
+         ORDER BY rowid LIMIT ?4",
+        TABLES[source]
+    )
+}
+
+pub struct VectorIndex {
+    notes: Mutex<Store>,
+    blocks: Mutex<Store>,
+    scope: Scope,
+    /// False until files and indexes exist; searches then see only the
+    /// candidates their caller passes in.
+    ready: AtomicBool,
+}
+
+fn lock(store: &Mutex<Store>) -> MutexGuard<'_, Store> {
+    store.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl VectorIndex {
+    fn formats(scope: &Scope) -> (Format, Format) {
+        let format = |name, bits| Format {
+            name,
+            bits,
+            dims: scope.dims,
+            model: scope.model.clone().unwrap_or_default(),
+        };
+        (format("notes", NOTE_BITS), format("blocks", BLOCK_BITS))
+    }
+
+    fn with_stores(scope: Scope, notes: Store, blocks: Store, ready: bool) -> Self {
+        VectorIndex {
+            notes: Mutex::new(notes),
+            blocks: Mutex::new(blocks),
+            scope,
+            ready: AtomicBool::new(ready),
+        }
+    }
+
+    /// An index held entirely in memory (in-memory databases).
+    pub fn in_memory(conn: &Connection, scope: Scope) -> Result<Arc<Self>, String> {
+        ensure_columns(conn)?;
+        create_indexes(conn)?;
+        let (notes, blocks) = Self::formats(&scope);
+        let index = Arc::new(Self::with_stores(
+            scope,
+            Store::memory(notes),
+            Store::memory(blocks),
+            true,
+        ));
+        index.sync(conn)?;
+        Ok(index)
+    }
+
+    /// Opens the signature files under `dir`, rebuilding missing or damaged
+    /// ones: at once for small vaults, on a background thread otherwise.
+    pub fn open(conn: &Connection, dir: &Path, scope: Scope) -> Result<Arc<Self>, String> {
+        ensure_columns(conn)?;
+        let (notes, blocks) = Self::formats(&scope);
+        let (notes, notes_reason) = Store::open(dir, notes);
+        let (blocks, blocks_reason) = Store::open(dir, blocks);
+        for reason in [&notes_reason, &blocks_reason].into_iter().flatten() {
+            log::info!("semantic signatures will be rebuilt: {reason}");
+        }
+        let stale = [notes_reason.is_some(), blocks_reason.is_some()];
+        let missing_index = INDEXES.iter().any(|(name, _)| !index_exists(conn, name));
+        let mut largest = 0;
+        for table in TABLES {
+            largest = largest.max(max_rowid(conn, table)?);
+        }
+        let inline = largest <= INLINE_LIMIT || (!missing_index && stale == [false, false]);
+        let index = Arc::new(Self::with_stores(scope, notes, blocks, false));
+        if inline {
+            index.prepare(conn, stale)?;
+        } else {
+            let database = PathBuf::from(conn.path().unwrap_or_default());
+            let worker = index.clone();
+            std::thread::Builder::new()
+                .name("prism-semantic-index".into())
+                .spawn(move || {
+                    let result = Connection::open(&database)
+                        .map_err(error)
+                        .and_then(|conn| {
+                            conn.busy_timeout(std::time::Duration::from_secs(120))
+                                .map_err(error)?;
+                            worker.prepare(&conn, stale)
+                        });
+                    if let Err(e) = result {
+                        log::warn!("semantic index build: {e}");
+                    }
+                })
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(index)
+    }
+
+    fn prepare(&self, conn: &Connection, stale: [bool; 2]) -> Result<(), String> {
+        create_indexes(conn)?;
+        if stale[0] {
+            self.rebuild(conn, &self.notes, &[NOTES])?;
+        }
+        if stale[1] {
+            self.rebuild(conn, &self.blocks, &[BLOCKS_F32, BLOCKS_I8])?;
+        }
+        self.ready.store(true, Ordering::SeqCst);
+        self.sync(conn)
+    }
+
+    pub fn ready(&self) -> bool {
+        self.ready.load(Ordering::SeqCst)
+    }
+
+    /// Streams the source tables into a new generation. The store is only
+    /// locked to publish it.
+    fn rebuild(
+        &self,
+        conn: &Connection,
+        store: &Mutex<Store>,
+        sources: &[usize],
+    ) -> Result<(), String> {
+        let (dir, format, mut marks) = {
+            let store = lock(store);
+            let Some(dir) = store.dir().map(Path::to_path_buf) else {
+                return Ok(());
+            };
+            (dir, store.format().clone(), store.marks)
+        };
+        let mut writer = Writer::create(&dir, &format)?;
+        let (start, end) = self.scope.range().map_or((String::new(), None), |(s, e)| (s, Some(e)));
+        for &source in sources {
+            // Rows written from here on are picked up by the next sync.
+            marks[source] = Mark {
+                since: unix_now(conn)?,
+                rowid: max_rowid(conn, TABLES[source])?,
+            };
+            let mut after = 0i64;
+            loop {
+                let mut stmt = conn.prepare_cached(&page_sql(source)).map_err(error)?;
+                let mut rows = stmt
+                    .query(params![after, start, end, BUILD_PAGE])
+                    .map_err(error)?;
+                let mut seen = 0;
+                while let Some(row) = rows.next().map_err(error)? {
+                    after = row.get(0).map_err(error)?;
+                    seen += 1;
+                    let vector = read_vector(row, source).map_err(error)?;
+                    if vector.len() == format.dims {
+                        writer.push(key_of(source, after), &signature(&vector, format.bits))?;
+                    }
+                }
+                if seen < BUILD_PAGE {
+                    break;
+                }
+            }
+        }
+        lock(store).publish(writer, marks)
+    }
+
+    /// Folds rows written since the last call into the signature delta.
+    pub fn sync(&self, conn: &Connection) -> Result<(), String> {
+        if !self.ready() {
+            return Ok(());
+        }
+        for (source, store) in [
+            (NOTES, &self.notes),
+            (BLOCKS_F32, &self.blocks),
+            (BLOCKS_I8, &self.blocks),
+        ] {
+            self.sync_source(conn, store, source)?;
+        }
+        Ok(())
+    }
+
+    fn sync_source(
+        &self,
+        conn: &Connection,
+        store: &Mutex<Store>,
+        source: usize,
+    ) -> Result<(), String> {
+        let (mark, format) = {
+            let store = lock(store);
+            (store.marks[source], store.format().clone())
+        };
+        let now = unix_now(conn)?;
+        let mut stmt = conn.prepare_cached(&changes_sql(source)).map_err(error)?;
+        let changed = stmt
+            .query_map(params![mark.since, mark.rowid], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?))
+            })
+            .map_err(error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(error)?;
+        if changed.is_empty() {
+            return Ok(());
+        }
+        let mut next = mark;
+        for &(rowid, updated) in &changed {
+            next.rowid = next.rowid.max(rowid);
+            // Stay at the current second: more rows may still land in it.
+            next.since = next.since.max(updated.map_or(0, |u| (u + 1).min(now)));
+        }
+        let range = self.scope.range();
+        let rowids: Vec<i64> = changed.into_iter().map(|(rowid, _)| rowid).collect();
+        let mut fetch = conn
+            .prepare_cached(&fetch_sql(source, false))
+            .map_err(error)?;
+        for chunk in rowids.chunks(FETCH_CHUNK) {
+            let json = serde_json::to_string(chunk).map_err(|e| e.to_string())?;
+            let mut updates: Vec<(u64, Option<Vec<u64>>)> = Vec::with_capacity(chunk.len());
+            let mut rows = fetch
+                .query(params![json, rusqlite::types::Null])
+                .map_err(error)?;
+            while let Some(row) = rows.next().map_err(error)? {
+                let rowid: i64 = row.get("rowid").map_err(error)?;
+                let note: String = row.get("note_id").map_err(error)?;
+                let vector = read_vector(row, source).map_err(error)?;
+                let inside = range
+                    .as_ref()
+                    .is_none_or(|(start, end)| note >= *start && note < *end);
+                let keep = inside
+                    && vector.len() == format.dims
+                    && row.get::<_, bool>("valid").map_err(error)?;
+                updates.push((
+                    key_of(source, rowid),
+                    keep.then(|| signature(&vector, format.bits)),
+                ));
+            }
+            let mut store = lock(store);
+            for (key, update) in updates {
+                match update {
+                    Some(signature) => store.set(key, signature),
+                    None => store.remove(key),
+                }
+            }
+            store.merge_if_large()?;
+        }
+        lock(store).marks[source] = next;
+        Ok(())
+    }
+
+    fn pool(k: usize, queries: usize) -> usize {
+        k.saturating_mul(8)
+            .max(POOL_BUDGET / queries.max(1))
+            .max(MIN_POOL)
+    }
+
+    fn skip_keys(
+        conn: &Connection,
+        sources: &[usize],
+        note: Option<&str>,
+    ) -> Result<HashSet<u64>, String> {
+        let mut skip = HashSet::new();
+        let Some(note) = note else { return Ok(skip) };
+        for &source in sources {
+            let mut stmt = conn
+                .prepare_cached(&format!(
+                    "SELECT rowid FROM {} WHERE note_id=?1",
+                    TABLES[source]
+                ))
+                .map_err(error)?;
+            let rows = stmt
+                .query_map([note], |r| r.get::<_, i64>(0))
+                .map_err(error)?;
+            for row in rows {
+                skip.insert(key_of(source, row.map_err(error)?));
+            }
+        }
+        Ok(skip)
+    }
+
+    /// Exact-scores the nominated keys against every query.
+    /// Returns, per candidate, its note, block and per-query scores.
+    fn score(
+        &self,
+        conn: &Connection,
+        store: &Mutex<Store>,
+        sources: &[usize],
+        queries: &[&[f32]],
+        k: usize,
+        skip_note: Option<&str>,
+    ) -> Result<Vec<(String, String, Vec<f32>)>, String> {
+        let mut keys: HashSet<u64> = HashSet::new();
+        if self.ready() {
+            let skip = Self::skip_keys(conn, sources, skip_note)?;
+            let store = lock(store);
+            let signatures: Vec<Vec<u64>> = queries
+                .iter()
+                .map(|q| signature(q, store.format().bits))
+                .collect();
+            for found in store.scan(&signatures, Self::pool(k, queries.len()), &skip) {
+                keys.extend(found);
+            }
+        }
+        let range = self.scope.range();
+        let mut out = Vec::with_capacity(keys.len());
+        let mut gone: Vec<u64> = Vec::new();
+        for &source in sources {
+            let mut rowids: Vec<i64> = keys
+                .iter()
+                .filter(|&&key| (key & I8_KEY != 0) == (source == BLOCKS_I8))
+                .map(|&key| (key & !I8_KEY) as i64)
+                .collect();
+            rowids.sort_unstable();
+            if rowids.is_empty() {
+                continue;
+            }
+            let mut stmt = conn
+                .prepare_cached(&fetch_sql(source, self.scope.model.is_some()))
+                .map_err(error)?;
+            for chunk in rowids.chunks(FETCH_CHUNK) {
+                let json = serde_json::to_string(chunk).map_err(|e| e.to_string())?;
+                let mut missing: HashSet<i64> = chunk.iter().copied().collect();
+                let mut rows = stmt
+                    .query(params![json, self.scope.model])
+                    .map_err(error)?;
+                while let Some(row) = rows.next().map_err(error)? {
+                    let rowid: i64 = row.get("rowid").map_err(error)?;
+                    missing.remove(&rowid);
+                    let note: String = row.get("note_id").map_err(error)?;
+                    let inside = range
+                        .as_ref()
+                        .is_none_or(|(start, end)| note >= *start && note < *end);
+                    if !inside
+                        || skip_note == Some(note.as_str())
+                        || !row.get::<_, bool>("valid").map_err(error)?
+                    {
+                        continue;
+                    }
+                    let vector = read_vector(row, source).map_err(error)?;
+                    let scores = queries
+                        .iter()
+                        .map(|query| {
+                            super::embeddings::cosine_similarity(query, &vector).clamp(0.0, 1.0)
+                        })
+                        .collect();
+                    out.push((note, row.get("block_id").map_err(error)?, scores));
+                }
+                gone.extend(missing.into_iter().map(|rowid| key_of(source, rowid)));
+            }
+        }
+        if !gone.is_empty() {
+            let mut store = lock(store);
+            for key in gone {
+                store.remove(key);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The `k` best candidates of every query, with each candidate's best score.
+    fn best_per_query(
+        candidates: &[(String, String, Vec<f32>)],
+        queries: usize,
+        k: usize,
+    ) -> Vec<(usize, f32)> {
+        let mut best: HashMap<usize, f32> = HashMap::new();
+        for query in 0..queries {
+            let mut order: Vec<usize> = (0..candidates.len()).collect();
+            let rank = |a: &usize, b: &usize| {
+                let (x, y) = (&candidates[*a], &candidates[*b]);
+                y.2[query]
+                    .total_cmp(&x.2[query])
+                    .then_with(|| x.0.cmp(&y.0))
+                    .then_with(|| x.1.cmp(&y.1))
+            };
+            if order.len() > k {
+                order.select_nth_unstable_by(k, rank);
+                order.truncate(k);
+            }
+            for index in order {
+                let score = candidates[index].2[query];
+                let entry = best.entry(index).or_insert(score);
+                *entry = entry.max(score);
+            }
+        }
+        best.into_iter().collect()
+    }
+
+    /// Notes nearest to any of `queries`: the best `k` per query, each with its
+    /// best score, sorted by score.
+    pub fn search_notes(
+        &self,
+        conn: &Connection,
+        queries: &[&[f32]],
+        k: usize,
+        skip_note: Option<&str>,
+    ) -> Result<Vec<NoteHit>, String> {
+        if k == 0 || queries.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.sync(conn)?;
+        let candidates = self.score(conn, &self.notes, &[NOTES], queries, k, skip_note)?;
+        let mut hits: Vec<NoteHit> = Self::best_per_query(&candidates, queries.len(), k)
+            .into_iter()
+            .map(|(index, score)| NoteHit {
+                note_id: candidates[index].0.clone(),
+                score,
+            })
+            .collect();
+        hits.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.note_id.cmp(&b.note_id))
+        });
+        Ok(hits)
+    }
+
+    /// Blocks nearest to any of `queries`: the best `k` per query, each with its
+    /// best score, sorted by score.
+    pub fn search_blocks(
+        &self,
+        conn: &Connection,
+        queries: &[&[f32]],
+        k: usize,
+        skip_note: Option<&str>,
+    ) -> Result<Vec<BlockHit>, String> {
+        if k == 0 || queries.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.sync(conn)?;
+        let candidates = self.score(
+            conn,
+            &self.blocks,
+            &[BLOCKS_F32, BLOCKS_I8],
+            queries,
+            k,
+            skip_note,
+        )?;
+        let mut hits: Vec<BlockHit> = Self::best_per_query(&candidates, queries.len(), k)
+            .into_iter()
+            .map(|(index, score)| BlockHit {
+                note_id: candidates[index].0.clone(),
+                block_id: candidates[index].1.clone(),
+                score,
+            })
+            .collect();
+        hits.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.note_id.cmp(&b.note_id))
+                .then_with(|| a.block_id.cmp(&b.block_id))
+        });
+        Ok(hits)
+    }
+
+    pub fn note_vector(&self, conn: &Connection, note_id: &str) -> Result<Option<Vec<f32>>, String> {
+        Ok(self
+            .rows_of(conn, NOTES, note_id)?
+            .into_iter()
+            .next()
+            .map(|block| block.vector))
+    }
+
+    /// Stored blocks of a note in insertion order.
+    pub fn note_blocks(&self, conn: &Connection, note_id: &str) -> Result<Vec<StoredBlock>, String> {
+        let legacy = self.rows_of(conn, BLOCKS_F32, note_id)?;
+        if !legacy.is_empty() {
+            return Ok(legacy);
+        }
+        self.rows_of(conn, BLOCKS_I8, note_id)
+    }
+
+    fn rows_of(
+        &self,
+        conn: &Connection,
+        source: usize,
+        note_id: &str,
+    ) -> Result<Vec<StoredBlock>, String> {
+        let columns = match source {
+            NOTES => "'' AS block_id, NULL AS text, t.vector",
+            BLOCKS_F32 => "t.block_id, t.text, t.vector",
+            _ => "t.block_id, NULL AS text, t.scale, t.vector",
+        };
+        let valid = if self.scope.model.is_some() {
+            valid_sql(source)
+        } else {
+            "?2 IS NULL"
+        };
+        let mut stmt = conn
+            .prepare_cached(&format!(
+                "SELECT {columns} FROM {} t WHERE t.note_id=?1 AND ({valid}) ORDER BY t.rowid",
+                TABLES[source]
+            ))
+            .map_err(error)?;
+        let rows = stmt
+            .query_map(params![note_id, self.scope.model], |row| {
+                Ok(StoredBlock {
+                    block_id: row.get("block_id")?,
+                    text: row.get("text")?,
+                    vector: read_vector(row, source)?,
+                })
+            })
+            .map_err(error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(error)?;
+        Ok(rows)
+    }
+}
+
+/// Replaces a note's block vectors with int8 rows and records their provenance,
+/// in one transaction.
+pub fn write_blocks(
+    conn: &Connection,
+    note_id: &str,
+    blocks: &[(String, Vec<f32>)],
+    content_hash: &str,
+    model: &str,
+) -> Result<(), String> {
+    ensure_columns(conn)?;
+    let tx = crate::db::begin_immediate(conn)?;
+    for table in ["block_embeddings", "block_vectors_i8"] {
+        tx.execute(&format!("DELETE FROM {table} WHERE note_id=?1"), [note_id])
+            .map_err(error)?;
+    }
+    {
+        let mut insert = tx
+            .prepare_cached(
+                "INSERT OR REPLACE INTO block_vectors_i8
+                   (note_id,block_id,scale,vector,updated_at,source_hash)
+                 VALUES (?1,?2,?3,?4,unixepoch(),?5)",
+            )
+            .map_err(error)?;
+        for (block_id, vector) in blocks {
+            let (scale, bytes) = quantize(vector);
+            insert
+                .execute(params![note_id, block_id, scale as f64, bytes, content_hash])
+                .map_err(error)?;
+        }
+    }
+    tx.execute(
+        "INSERT INTO knowledge_embedding_provenance(path,kind,hash,model) VALUES (?1,'block',?2,?3)
+         ON CONFLICT(path,kind) DO UPDATE SET hash=excluded.hash,model=excluded.model",
+        params![note_id, content_hash, model],
+    )
+    .map_err(error)?;
+    tx.commit().map_err(error)
+}
+
+/// Folder holding the signature files of a vault, beside the database.
+pub fn signature_dir(conn: &Connection, root: &str) -> Option<PathBuf> {
+    let database = conn.path().filter(|path| !path.is_empty() && *path != ":memory:")?;
+    let vault: String = conn
+        .query_row(
+            "SELECT id FROM knowledge_vaults WHERE root=?1",
+            [root],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()?;
+    // Ids are UUIDs; refuse anything that could leave the folder.
+    if vault.is_empty() || !vault.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return None;
+    }
+    Some(Path::new(database).parent()?.join("semantic").join(vault))
+}
+
+#[cfg(test)]
+#[path = "vectors_tests.rs"]
+mod tests;

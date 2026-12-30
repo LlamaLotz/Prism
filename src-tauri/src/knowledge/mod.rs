@@ -1311,6 +1311,7 @@ fn rekey_legacy_path(tx: &Connection, old: &str, new: &str) -> Result<(), String
         ("tags", "note_id"),
         ("embeddings", "note_id"),
         ("block_embeddings", "note_id"),
+        ("block_vectors_i8", "note_id"),
         ("backlinks", "source_path"),
         ("backlinks", "target_path"),
         ("links", "source"),

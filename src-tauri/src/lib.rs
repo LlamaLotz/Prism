@@ -1007,58 +1007,7 @@ async fn find_block_related_notes(
 async fn backfill_embeddings(app_handle: tauri::AppHandle) -> Result<usize, String> {
     tauri::async_runtime::spawn_blocking(move || {
         knowledge::jobs::run(&app_handle, "EMBED_BACKFILL", 0, "embedding-backfill", serde_json::json!({}), |job| {
-            let conn = db::init_db(&app_handle)?;
-            let state = app_handle.state::<AppState>();
-            let engine = get_embedding_engine(&state, &app_handle)?;
-            // Keyset pagination over note ids: notes drop out of the result set
-            // once embedded, so OFFSET would skip rows; an id cursor cannot.
-            let mut last_id: Option<String> = None;
-            let mut total = 0;
-            loop {
-                job.check()?;
-                // Select only notes with missing or stale provenance before
-                // touching the filesystem: an already-embedded vault performs
-                // zero unnecessary disk reads on startup. `knowledge_notes.hash`
-                // is the same content hash stored in the provenance table.
-                let entries: Vec<(String, String)> = {
-                    let mut stmt = conn.prepare(
-                        "SELECT n.id, n.path FROM knowledge_notes n
-                         WHERE n.vault_id=?1 AND n.deleted=0
-                           AND (?3 IS NULL OR n.id > ?3)
-                           AND (
-                             NOT EXISTS (
-                               SELECT 1 FROM knowledge_embedding_provenance p
-                               WHERE p.path=n.path AND p.kind='note' AND p.model=?2 AND p.hash=n.hash
-                             )
-                             OR NOT EXISTS (
-                               SELECT 1 FROM knowledge_embedding_provenance p
-                               WHERE p.path=n.path AND p.kind='block' AND p.model=?2 AND p.hash=n.hash
-                             )
-                           )
-                         ORDER BY n.id LIMIT 32",
-                    ).map_err(|e|e.to_string())?;
-                    let rows = stmt.query_map(params![job.scope.vault_id, crate::structure::gemma::MODEL_SIGNATURE, last_id], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e|e.to_string())?;
-                    rows.collect::<Result<_,_>>().map_err(|e|e.to_string())?
-                };
-                if entries.is_empty() {break;}
-                last_id = entries.last().map(|(id, _)| id.clone());
-                for (_, path) in entries {
-                    job.check()?;
-                    let content = fs::read_to_string(&path).map_err(|e|e.to_string())?;
-                    // Each note and inference batch releases the shared model lease.
-                    // Whole-note embeddings truncate to the model context; the
-                    // block splitter chunks arbitrarily large notes cleanly.
-                    engine.generate_and_store(&conn, &path, &content)?;
-                    job.check()?;
-                    engine.generate_and_store_blocks(&conn, &path, &content)?;
-                    total += 1;
-                    job.yield_background()?;
-                    // Gentle pacing keeps background backfill from spiking
-                    // CPU thermals/fans on large vaults.
-                    std::thread::sleep(std::time::Duration::from_millis(25));
-                }
-            }
-            Ok(total)
+            engine::backfill::run_job(&app_handle, job)
         })
     }).await.map_err(|e|e.to_string())?
 }
@@ -4226,7 +4175,7 @@ pub fn run() {
                     let idle = config::load_runtime_config(&lifecycle_app).unwrap_or_default().models.idle_seconds.max(30);
                     let state = lifecycle_app.state::<AppState>();
                     let Ok(mut slot) = state.embeddings.lock() else { continue; };
-                    if slot.as_ref().and_then(|r|r.as_ref().ok()).is_some_and(|engine| Arc::strong_count(engine)==1 && engine.idle_for().as_secs()>=idle) { *slot=None; }
+                    if slot.as_ref().and_then(|r|r.as_ref().ok()).is_some_and(|engine| Arc::strong_count(engine)==1 && engine.idle_for().as_secs()>=idle) { *slot=None; structure::gemma::unload(); }
                 }
             });
             // Build the native application menu bar (File / Edit / View).

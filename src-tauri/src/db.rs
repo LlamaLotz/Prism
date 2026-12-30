@@ -2271,6 +2271,11 @@ pub fn prune_stale_denied_links(
              SELECT 1 FROM block_embeddings be
              WHERE be.note_id = denied_links.target
                AND be.block_id = denied_links.matched_text
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM block_vectors_i8 bv
+             WHERE bv.note_id = denied_links.target
+               AND bv.block_id = denied_links.matched_text
            )",
         params![note_path],
     )
@@ -2497,7 +2502,7 @@ fn section_key(text: &str) -> Option<String> {
 /// body chunks to fill the budget. Standalone headings, reference lists and
 /// trailing boilerplate are skipped; recency never biases selection toward the
 /// tail of the note.
-fn select_representative_indices_impl(
+pub(crate) fn select_representative_indices_impl(
     texts: &[&str],
     _updated_at: &[i64],
     _ordinals: &[usize],
@@ -2562,71 +2567,6 @@ fn select_representative_indices(rows: &[NoteBlockRow], limit: usize) -> Vec<usi
     let updated_at: Vec<i64> = rows.iter().map(|row| row.updated_at).collect();
     let ordinals: Vec<usize> = rows.iter().map(|row| row.ordinal).collect();
     select_representative_indices_impl(&texts, &updated_at, &ordinals, limit)
-}
-
-/// One selected representative chunk of a note (text + vector + block id).
-#[derive(Debug, Clone)]
-pub struct SelectedNoteBlock {
-    pub block_id: String,
-    pub text: String,
-    pub vector: Vec<f32>,
-}
-
-/// Returns up to `limit` representative prose chunks (block id, text, vector)
-/// for `note_id`: intro, section-diverse body chunks, and evenly spread fill.
-pub fn get_representative_block_embeddings(
-    conn: &Connection,
-    note_id: &str,
-    limit: usize,
-) -> Result<Vec<SelectedNoteBlock>, String> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT block_id, text, vector, updated_at FROM block_embeddings
-             WHERE note_id = ?1 ORDER BY rowid",
-        )
-        .map_err(|e| e.to_string())?;
-    let raw = stmt
-        .query_map(params![note_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Vec<u8>>(2)?,
-                row.get::<_, Option<i64>>(3)?,
-            ))
-        })
-        .map_err(|e| e.to_string())?;
-    let mut rows: Vec<SelectedNoteBlock> = Vec::new();
-    let mut updated_at: Vec<i64> = Vec::new();
-    let mut ordinals: Vec<usize> = Vec::new();
-    for (ordinal, row) in raw.enumerate() {
-        let (block_id, text, blob, updated) = row.map_err(|e| e.to_string())?;
-        rows.push(SelectedNoteBlock {
-            block_id,
-            text,
-            vector: blob_to_vector(&blob)?,
-        });
-        updated_at.push(updated.unwrap_or(0));
-        ordinals.push(ordinal);
-    }
-    let texts: Vec<&str> = rows.iter().map(|row| row.text.as_str()).collect();
-    let indices = select_representative_indices_impl(&texts, &updated_at, &ordinals, limit);
-    Ok(indices
-        .into_iter()
-        .map(|index| rows[index].clone())
-        .collect())
-}
-
-/// Returns up to `limit` representative block vectors for `note_id`. Used as
-/// topical query units for related-note search.
-pub fn get_note_block_vectors(
-    conn: &Connection,
-    note_id: &str,
-    limit: usize,
-) -> Result<Vec<Vec<f32>>, String> {
-    Ok(get_representative_block_embeddings(conn, note_id, limit)?
-        .into_iter()
-        .map(|block| block.vector)
-        .collect())
 }
 
 /// One lexical (FTS5 BM25) candidate note. `score` is SQLite's raw `bm25()`
@@ -2703,27 +2643,6 @@ pub fn fts_bm25_candidates(
     Ok(out)
 }
 
-/// Loads every (note_id, vector) pair stored in the database.
-pub fn load_all_embeddings(conn: &Connection) -> Result<Vec<(String, Vec<f32>)>, String> {
-    let mut stmt = conn
-        .prepare("SELECT note_id, vector FROM embeddings")
-        .map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map([], |row| {
-            let note_id: String = row.get(0)?;
-            let blob: Vec<u8> = row.get(1)?;
-            Ok((note_id, blob))
-        })
-        .map_err(|e| e.to_string())?;
-
-    let mut entries = Vec::new();
-    for row in rows {
-        let (note_id, blob) = row.map_err(|e| e.to_string())?;
-        entries.push((note_id, blob_to_vector(&blob)?));
-    }
-    Ok(entries)
-}
-
 /// Stores (or replaces) a single block embedding for a note.
 pub fn save_block_embedding(
     conn: &Connection,
@@ -2753,32 +2672,9 @@ pub fn clear_block_embeddings(conn: &Connection, note_id: &str) -> Result<(), St
         params![note_id],
     )
     .map_err(|e| e.to_string())?;
+    conn.execute("DELETE FROM block_vectors_i8 WHERE note_id = ?1", params![note_id])
+        .map_err(|e| e.to_string())?;
     Ok(())
-}
-
-/// Loads every block embedding as (note_id, block_id, text, vector).
-pub fn load_all_block_embeddings(
-    conn: &Connection,
-) -> Result<Vec<(String, String, String, Vec<f32>)>, String> {
-    let mut stmt = conn
-        .prepare("SELECT note_id, block_id, text, vector FROM block_embeddings")
-        .map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map([], |row| {
-            let note_id: String = row.get(0)?;
-            let block_id: String = row.get(1)?;
-            let text: String = row.get(2)?;
-            let blob: Vec<u8> = row.get(3)?;
-            Ok((note_id, block_id, text, blob))
-        })
-        .map_err(|e| e.to_string())?;
-
-    let mut entries = Vec::new();
-    for row in rows {
-        let (note_id, block_id, text, blob) = row.map_err(|e| e.to_string())?;
-        entries.push((note_id, block_id, text, blob_to_vector(&blob)?));
-    }
-    Ok(entries)
 }
 
 /// Loads every (block_id, text, vector) row for a single note. Used to reuse
