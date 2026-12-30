@@ -547,6 +547,14 @@ const FTS_BLOCK_SQL: &str = "SELECT f.rowid,f.note_id,f.block_id,bm25(knowledge_
      FROM knowledge_fts f
      WHERE knowledge_fts MATCH ?1 AND f.block_id IS NOT NULL AND f.block_id!='__meta__'";
 
+/// `FTS_BLOCK_SQL` for a filtered search or a database of several vaults, where
+/// most matches may be of notes that are not wanted: those are dropped by a
+/// join, which costs far less than asking for each note in turn.
+const FTS_BLOCK_WANTED_SQL: &str = "SELECT f.rowid,f.note_id,f.block_id,bm25(knowledge_fts,0,0,3,1)
+     FROM knowledge_fts f CROSS JOIN knowledge_notes n ON n.id=f.note_id
+     WHERE knowledge_fts MATCH ?1 AND f.block_id IS NOT NULL AND f.block_id!='__meta__'
+       AND n.vault_id=?2 AND n.deleted=0 AND (?3 IS NULL OR instr(n.path,?3)=1){tag_clause}";
+
 /// The note of a matching row, when it is in the vault and passes the filters.
 const ROW_FILTER_SQL: &str = "SELECT n.path,n.title FROM knowledge_notes n
      WHERE n.id=?1 AND n.vault_id=?2 AND n.deleted=0
@@ -830,13 +838,7 @@ fn plan_scan(
         None
     };
     // Whether a row of the index may belong to another vault or be filtered out.
-    let scoped = lookup.tag.is_some()
-        || lookup.folder.is_some()
-        || c.query_row(
-            "SELECT count(*)>1 FROM (SELECT 1 FROM knowledge_vaults LIMIT 2)",
-            [],
-            |r| r.get::<_, bool>(0),
-        )?;
+    let scoped = lookup.tag.is_some() || lookup.folder.is_some() || several_vaults(c)?;
     let step = span / SAMPLE_STRETCHES;
     let stretch_rows = |stretch: i64| {
         let start = first + step * stretch;
@@ -942,6 +944,14 @@ fn plan_scan(
         filtered,
         stretches,
     }))
+}
+
+fn several_vaults(c: &Connection) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT count(*)>1 FROM (SELECT 1 FROM knowledge_vaults LIMIT 2)",
+        [],
+        |r| r.get(0),
+    )
 }
 
 /// The notes a tag or folder filter allows, when there are few of them.
@@ -1790,7 +1800,16 @@ pub(crate) fn lexical_with_cancel(
             return Err(cancelled_error());
         }
         if broad.is_none() {
-            let mut sql = point_for(c, vault, FTS_BLOCK_SQL)?;
+            let wanted_only = tag_normalized.is_some()
+                || folder.is_some()
+                || several_vaults(c).map_err(map_err)?;
+            let template = if wanted_only {
+                let tag_slot = tag_normalized.is_some().then_some(4usize);
+                build_dynamic_sql(FTS_BLOCK_WANTED_SQL, tag_slot, 0)
+            } else {
+                FTS_BLOCK_SQL.to_string()
+            };
+            let mut sql = point_for(c, vault, &template)?;
             let matches: i64 = c
                 .query_row(
                     &point_for(c, vault, FTS_MATCH_COUNT_SQL)?,
@@ -1810,7 +1829,15 @@ pub(crate) fn lexical_with_cancel(
                 FTS_BLOCK_ENOUGH
             };
             let mut stmt = c.prepare(&sql).map_err(map_err)?;
-            let mut rows = stmt.query([&fts]).map_err(map_err)?;
+            let mut binds: Vec<&dyn rusqlite::ToSql> = vec![&fts];
+            if wanted_only {
+                binds.push(&vault);
+                binds.push(&folder);
+                if let Some(tag) = &tag_normalized {
+                    binds.push(tag);
+                }
+            }
+            let mut rows = stmt.query(binds.as_slice()).map_err(map_err)?;
             let mut seen = 0usize;
             let mut read = 0usize;
             while !(seen >= enough && blocks.len() >= FTS_BLOCK_NOTES)
@@ -3867,7 +3894,8 @@ pub(crate) mod scale_timing {
         let c = crate::db::Database::open(":memory:").unwrap().conn;
         let meta = build_dynamic_sql(FTS_META_SQL, None, 4);
         let block = build_dynamic_sql(FTS_BLOCK_SQL, None, 4);
-        for sql in [meta.as_str(), block.as_str(), MENTION_CANDIDATES_SQL] {
+        let wanted = build_dynamic_sql(FTS_BLOCK_WANTED_SQL, Some(4), 0);
+        for sql in [meta.as_str(), block.as_str(), wanted.as_str(), MENTION_CANDIDATES_SQL] {
             let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
             let params: Vec<String> = (0..stmt.parameter_count()).map(|_| "1".into()).collect();
             let plan: Vec<String> = stmt
@@ -4424,21 +4452,21 @@ pub(crate) mod scale_timing {
         if !fresh {
             return;
         }
-        let first = synthetic_vault(&c, "/first", 60_000, 1);
-        let late = synthetic_vault(&c, "/late", 40_000, 1);
+        let first = synthetic_vault(&c, "/first", 300_000, 1);
+        let late = synthetic_vault(&c, "/late", 200_000, 1);
         let run = |sql: &str, vault: &str| {
             c.execute(sql, [vault]).unwrap();
         };
         run(
             "UPDATE knowledge_notes SET path=replace(path,'/first/','/first/late/')
-             WHERE vault_id=?1 AND title>='Note 0040000'",
+             WHERE vault_id=?1 AND title>='Note 0120000'",
             &first,
         );
         // `journal` only in that folder, `zephyr` only in the later vault.
         run(
             "UPDATE knowledge_fts SET text=text||' journal' WHERE rowid IN (
                  SELECT b.fts_rowid FROM knowledge_notes n JOIN knowledge_blocks b ON b.note_id=n.id
-                 WHERE n.vault_id=?1 AND n.title>='Note 0040000')",
+                 WHERE n.vault_id=?1 AND n.title>='Note 0120000')",
             &first,
         );
         run(
@@ -4454,9 +4482,9 @@ pub(crate) mod scale_timing {
         .unwrap();
         // A large late tag, a large thin one and a small one.
         for (tag, filter) in [
-            ("late", "title>='Note 0030000'"),
-            ("thin", "title>='Note 0030000' AND title LIKE '%0'"),
-            ("small", "title>='Note 0030000' AND title LIKE '%00'"),
+            ("late", "title>='Note 0200000'"),
+            ("thin", "title>='Note 0200000' AND title LIKE '%0'"),
+            ("small", "title>='Note 0200000' AND title LIKE '%00'"),
         ] {
             run(
                 &format!(
