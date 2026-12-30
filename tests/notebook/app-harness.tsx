@@ -254,6 +254,7 @@ const settings = {
     brainDisplay: query.get('braindisplay') || 'living',
   },
   linking: { backfillOnVaultOpen: query.has('slow-backfill') },
+  ...(query.has('slowsave') ? { editor: { autosaveDebounceMs: 60_000 } } : {}),
   system: { watchVault: false, syncH1OnStartup: query.has('h1-sync'), versionRetentionDays: 0 },
   omniRoute: { provider: 'fixture', apiKey: 'fixture-key', baseUrl: 'https://fixture.example/v1', model: 'default-model', temperature: 0.7, injectUserProfile: false, userProfile: '' },
   models: {
@@ -856,6 +857,11 @@ const fixtureResolveNoteRefs = (args: any) => {
 };
 Object.assign(window, {
   fixtureEmit: emitEvent,
+  fixtureAddResolvable: (note: typeof extraResolvableNotes[number]) => {
+    extraResolvableNotes.push(structuredClone(note));
+  },
+  fixtureSetTopicGroups: (next: typeof topicGroupsFixture) => { topicGroupsFixture = structuredClone(next); },
+  fixtureTopicGroups: () => structuredClone(topicGroupsFixture),
   fixtureEventCount: (event: string) => eventHandlers[event]?.size ?? 0,
   fixtureVaultFiles: () => structuredClone(vaultFiles),
   fixtureSetVaultFiles: (next: typeof vaultFiles) => { vaultFiles = structuredClone(next); },
