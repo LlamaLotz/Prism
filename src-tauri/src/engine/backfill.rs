@@ -36,7 +36,7 @@ const PENDING: &str = "(NOT EXISTS (SELECT 1 FROM knowledge_embedding_provenance
           AND (p.kind='block' OR NOT EXISTS (SELECT 1 FROM knowledge_embedding_provenance q
               WHERE q.path=n.path AND q.kind='block'))))";
 
-fn page_sql() -> String {
+pub(crate) fn page_sql() -> String {
     format!(
         "SELECT n.id, n.path, n.updated_at, {PENDING} FROM knowledge_notes n
          WHERE n.vault_id=?1 AND n.deleted=0 AND (n.updated_at, n.id) < (?3, ?4)

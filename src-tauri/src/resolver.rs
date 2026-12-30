@@ -1765,8 +1765,9 @@ fn ensure_edge_schema(conn: &Connection) -> Result<(), String> {
         "CREATE TABLE IF NOT EXISTS resolved_edge_notes(
             note_id TEXT PRIMARY KEY, vault_id TEXT NOT NULL, path TEXT NOT NULL,
             sig TEXT NOT NULL, targets TEXT NOT NULL DEFAULT '[]');
-         CREATE INDEX IF NOT EXISTS idx_knowledge_notes_vault_updated
-            ON knowledge_notes(vault_id, updated_at, id);",
+         CREATE INDEX IF NOT EXISTS idx_knowledge_notes_vault_changed
+            ON knowledge_notes(vault_id, updated_at, id);
+         DROP INDEX IF EXISTS idx_knowledge_notes_vault_updated;",
     )
     .map_err(|e| e.to_string())
 }
@@ -3859,6 +3860,117 @@ mod edge_cache_tests {
                 assert!(
                     !plan.lines().any(|line| line == format!("SCAN {table}")),
                     "{sql}: {plan}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod index_name_tests {
+    use super::*;
+
+    /// Each creator's index, by name and columns.
+    const CHANGED: (&str, &str) = ("idx_knowledge_notes_vault_changed", "vault_id, updated_at, id");
+    const LIVE: (&str, &str) = (
+        "idx_knowledge_notes_vault_live_updated",
+        "vault_id, deleted, updated_at, id",
+    );
+    const OLD: &str = "idx_knowledge_notes_vault_updated";
+
+    fn columns(conn: &Connection, name: &str) -> Option<String> {
+        conn.query_row(
+            "SELECT group_concat(name, ', ') FROM (SELECT name FROM pragma_index_info(?1) ORDER BY seqno)",
+            [name],
+            |r| r.get(0),
+        )
+        .ok()
+        .flatten()
+    }
+
+    fn index_named(conn: &Connection, name: &str) -> bool {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1)",
+            [name],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    /// A database as it may already be: the old name in one of its two shapes, or none.
+    fn database_with_old(old: Option<&str>) -> Connection {
+        let conn = crate::db::Database::open(":memory:").unwrap().conn;
+        if let Some(columns) = old {
+            conn.execute_batch(&format!(
+                "CREATE INDEX {OLD} ON knowledge_notes({columns})"
+            ))
+            .unwrap();
+        }
+        conn
+    }
+
+    /// Runs both creators in the given order.
+    fn create_both(conn: &Connection, resolver_first: bool) {
+        crate::engine::vectors::ensure_columns(conn).unwrap();
+        if resolver_first {
+            ensure_edge_schema(conn).unwrap();
+            crate::engine::vectors::create_indexes(conn).unwrap();
+        } else {
+            crate::engine::vectors::create_indexes(conn).unwrap();
+            ensure_edge_schema(conn).unwrap();
+        }
+    }
+
+    const OLD_SHAPES: [Option<&str>; 3] = [
+        None,
+        Some("vault_id, updated_at, id"),
+        Some("vault_id, deleted, updated_at, id"),
+    ];
+
+    /// Plan lines of `sql` with `count` parameters bound to `1`.
+    fn plan(conn: &Connection, sql: &str) -> String {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let count = stmt.parameter_count();
+        let values: Vec<String> = (0..count).map(|_| "1".to_string()).collect();
+        let lines: Vec<String> = stmt
+            .query_map(rusqlite::params_from_iter(values), |r| r.get(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        lines.join("\n")
+    }
+
+    #[test]
+    fn each_creator_gets_its_own_index_name_in_any_order() {
+        for old in OLD_SHAPES {
+            for resolver_first in [true, false] {
+                let conn = database_with_old(old);
+                create_both(&conn, resolver_first);
+                let label = format!("old {old:?} resolver first {resolver_first}");
+                assert_eq!(columns(&conn, CHANGED.0).as_deref(), Some(CHANGED.1), "{label}");
+                assert_eq!(columns(&conn, LIVE.0).as_deref(), Some(LIVE.1), "{label}");
+                assert!(!index_named(&conn, OLD), "old name still present: {label}");
+            }
+        }
+    }
+
+    #[test]
+    fn changed_notes_and_backfill_pages_search_their_own_index() {
+        for old in OLD_SHAPES {
+            for resolver_first in [true, false] {
+                let conn = database_with_old(old);
+                create_both(&conn, resolver_first);
+                let label = format!("old {old:?} resolver first {resolver_first}");
+                let changed = plan(&conn, CHANGED_NOTES_SQL);
+                assert!(
+                    changed.contains(&format!("SEARCH knowledge_notes USING INDEX {}", CHANGED.0))
+                        && changed.contains("updated_at>?"),
+                    "{label}: {changed}"
+                );
+                let page = plan(&conn, &crate::engine::backfill::page_sql());
+                assert!(
+                    page.contains(&format!("USING INDEX {}", LIVE.0)),
+                    "{label}: {page}"
                 );
             }
         }

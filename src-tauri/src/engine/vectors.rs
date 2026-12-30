@@ -57,7 +57,7 @@ const INDEXES: [(&str, &str); 4] = [
     ("idx_block_embeddings_updated", "block_embeddings(updated_at)"),
     ("idx_block_vectors_i8_updated", "block_vectors_i8(updated_at)"),
     (
-        "idx_knowledge_notes_vault_updated",
+        "idx_knowledge_notes_vault_live_updated",
         "knowledge_notes(vault_id, deleted, updated_at, id)",
     ),
 ];
@@ -166,7 +166,7 @@ fn index_exists(conn: &Connection, name: &str) -> bool {
     .unwrap_or(false)
 }
 
-fn create_indexes(conn: &Connection) -> Result<(), String> {
+pub(crate) fn create_indexes(conn: &Connection) -> Result<(), String> {
     for (name, on) in INDEXES {
         if index_exists(conn, name) {
             continue;
