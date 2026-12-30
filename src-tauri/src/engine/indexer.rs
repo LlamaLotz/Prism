@@ -1019,21 +1019,20 @@ impl<'a> CheckpointsOutsideLock<'a> {
     fn checkpoint(&mut self) {
         // Passive: it never waits for another connection, and what it cannot
         // copy now stays in the log for the next call.
-        let frames = self.conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
-            r.get::<_, i64>(1)
-        });
-        let frames = match frames {
-            Ok(frames) => frames,
-            Err(error) => {
-                log::warn!("Index checkpoint failed: {error}");
-                return;
-            }
+        let Some(mut frames) = self.copy_log() else {
+            return;
         };
         let round = self.log_round();
         let held = matches!(
             (self.at_last, round),
             (Some((salts, before)), Some((now, true))) if salts == now && frames > before
         );
+        // What a save commits while that copy runs also keeps the log from
+        // starting over, and is no sign of a reader. A short second copy takes
+        // it in.
+        if !held && matches!(round, Some((_, true))) {
+            frames = self.copy_log().unwrap_or(frames);
+        }
         self.at_last = round.map(|(salts, _)| (salts, frames));
         // A pass that ends leaves no large file behind.
         if !(held || self.closing && self.log_length() > WAL_TRUNCATE_ABOVE) {
@@ -1058,6 +1057,15 @@ impl<'a> CheckpointsOutsideLock<'a> {
                 .conn
                 .busy_timeout(Duration::from_millis(timeout.max(0) as u64));
         }
+    }
+
+    /// Copies what it can of the log into the database, and says how many
+    /// frames the log held.
+    fn copy_log(&self) -> Option<i64> {
+        self.conn
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| r.get(1))
+            .inspect_err(|error| log::warn!("Index checkpoint failed: {error}"))
+            .ok()
     }
 
     fn log_length(&self) -> u64 {
