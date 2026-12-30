@@ -34,6 +34,8 @@ pub const MARKS: usize = 3;
 /// twentieth of the file, whichever is larger).
 const MERGE_MIN: usize = 4_096;
 const SCAN_THREADS: usize = 4;
+/// Unused files younger than this may belong to another running process.
+const LEFTOVER_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
 /// Records below this count are scanned on the calling thread.
 const PARALLEL_MIN: usize = 20_000;
 
@@ -184,7 +186,8 @@ pub struct Writer {
     format: Format,
     dir: PathBuf,
     temp: PathBuf,
-    file: BufWriter<File>,
+    /// Taken when the file is sealed.
+    file: Option<BufWriter<File>>,
     count: u64,
     checksum: u64,
 }
@@ -199,7 +202,7 @@ impl Writer {
             format: format.clone(),
             dir: dir.to_path_buf(),
             temp,
-            file,
+            file: Some(file),
             count: 0,
             checksum: CHECKSUM_SEED,
         })
@@ -207,9 +210,9 @@ impl Writer {
 
     pub fn push(&mut self, key: u64, signature: &[u64]) -> Result<(), String> {
         self.checksum = mix(mix(self.checksum, &[key]), signature);
+        let file = self.file.as_mut().ok_or("generation already sealed")?;
         for word in std::iter::once(&key).chain(signature) {
-            self.file
-                .write_all(&word.to_le_bytes())
+            file.write_all(&word.to_le_bytes())
                 .map_err(|e| e.to_string())?;
         }
         self.count += 1;
@@ -220,11 +223,11 @@ impl Writer {
     /// no reader uses until the pointer names it.
     fn seal(mut self, marks: &[Mark; MARKS]) -> Result<PathBuf, String> {
         let header = self.format.header(self.count, self.checksum, marks);
-        self.file
-            .seek(SeekFrom::Start(0))
-            .and_then(|_| self.file.write_all(&header))
+        let mut file = self.file.take().ok_or("generation already sealed")?;
+        file.seek(SeekFrom::Start(0))
+            .and_then(|_| file.write_all(&header))
             .map_err(|e| e.to_string())?;
-        let file = self.file.into_inner().map_err(|e| e.to_string())?;
+        let file = file.into_inner().map_err(|e| e.to_string())?;
         file.sync_all().map_err(|e| e.to_string())?;
         drop(file);
         let generation = generations(&self.dir, self.format.name)
@@ -241,6 +244,36 @@ impl Writer {
     }
 }
 
+impl Drop for Writer {
+    fn drop(&mut self) {
+        // A sealed generation has been renamed away already.
+        self.file = None;
+        let _ = std::fs::remove_file(&self.temp);
+    }
+}
+
+/// Removes temp files and unnamed generations that a crash or a failed build
+/// left behind, once they are old enough to be nobody's work in progress.
+fn remove_leftovers(dir: &Path, name: &str) {
+    let current = std::fs::read_to_string(pointer_path(dir, name)).unwrap_or_default();
+    let prefix = format!("{name}.");
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let file = entry.file_name();
+        let Some(file) = file.to_str() else { continue };
+        let unused = file.starts_with(&prefix)
+            && (file.ends_with(".tmp") || (file.ends_with(".sig") && file != current.trim()));
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|at| at.elapsed().ok())
+            .is_some_and(|age| age > LEFTOVER_AGE);
+        if unused && old {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 fn pointer_path(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{name}.ptr"))
 }
@@ -252,7 +285,10 @@ fn swap_pointer(dir: &Path, name: &str, target: &Path) -> Result<(), String> {
         .ok_or("invalid generation name")?;
     let temp = dir.join(format!("{name}.{}.tmp", uuid::Uuid::new_v4()));
     std::fs::write(&temp, file_name).map_err(|e| e.to_string())?;
-    std::fs::rename(&temp, pointer_path(dir, name)).map_err(|e| e.to_string())
+    std::fs::rename(&temp, pointer_path(dir, name)).map_err(|e| {
+        let _ = std::fs::remove_file(&temp);
+        e.to_string()
+    })
 }
 
 fn generations(dir: &Path, name: &str) -> Vec<(u64, PathBuf)> {
@@ -301,6 +337,7 @@ impl Store {
     pub fn open(dir: &Path, format: Format) -> (Self, Option<String>) {
         let mut store = Store::memory(format);
         store.dir = Some(dir.to_path_buf());
+        remove_leftovers(dir, store.format.name);
         let loaded = std::fs::read_to_string(pointer_path(dir, store.format.name))
             .map_err(|_| "no signature file yet".to_string())
             .and_then(|name| store.format.open(&dir.join(name.trim())));
@@ -647,6 +684,55 @@ mod tests {
         let store = built(dir.path(), 0..3);
         assert_eq!(store.len(), 3);
         assert_eq!(generations(dir.path(), "notes").len(), 1);
+    }
+
+    #[test]
+    fn an_abandoned_writer_leaves_no_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = Writer::create(dir.path(), &format("m1")).unwrap();
+        writer.push(1, &sig(1)).unwrap();
+        drop(writer);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn opening_removes_only_old_leftovers() {
+        let dir = tempfile::tempdir().unwrap();
+        built(dir.path(), 0..10);
+        let live = current_file(dir.path());
+        let leave = |name: &str, hours: u64| {
+            let file = File::create(dir.path().join(name)).unwrap();
+            let age = std::time::Duration::from_secs(hours * 3600);
+            file.set_modified(std::time::SystemTime::now() - age).unwrap();
+        };
+        leave("notes.dead.tmp", 2);
+        leave("notes.77.sig", 2);
+        leave("notes.busy.tmp", 0);
+        leave("notes.78.sig", 0);
+        leave("blocks.other.tmp", 2);
+        File::options()
+            .write(true)
+            .open(&live)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7200))
+            .unwrap();
+        let (store, reason) = Store::open(dir.path(), format("m1"));
+        assert_eq!((reason, store.len()), (None, 10));
+        let mut left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        let live = live.file_name().unwrap().to_str().unwrap().to_string();
+        let mut expected = vec![
+            "blocks.other.tmp".to_string(),
+            live,
+            "notes.78.sig".into(),
+            "notes.busy.tmp".into(),
+            "notes.ptr".into(),
+        ];
+        expected.sort();
+        assert_eq!(left, expected);
     }
 
     #[test]
