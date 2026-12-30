@@ -1011,53 +1011,60 @@ pub fn move_path(conn: &Connection, old: &str, new: &str) -> Result<(), String> 
     Ok(())
 }
 pub fn remove(conn: &Connection, path: &str) -> Result<(), String> {
-    let path = crate::path_util::path_id(Path::new(path));
-    let path = path.as_str();
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    record_path_change(&tx, path, "note_deleted")?;
-    let note: Option<(String, String)> = tx
+    remove_in_tx(&tx, path)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    crate::topics::invalidate_topic_cache();
+    crate::db::note_graph_changed();
+    Ok(())
+}
+
+/// Marks a note deleted inside the caller's transaction. Shared by `remove`
+/// and batched writers (watcher batches) so SQL is not duplicated.
+pub(crate) fn remove_in_tx(conn: &Connection, path: &str) -> Result<(), String> {
+    let path = crate::path_util::path_id(Path::new(path));
+    let path = path.as_str();
+    record_path_change(conn, path, "note_deleted")?;
+    let note: Option<(String, String)> = conn
         .prepare_cached("SELECT id,vault_id FROM knowledge_notes WHERE path=?1 LIMIT 1")
         .map_err(|e| e.to_string())?
         .query_row([path], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()
         .map_err(|e| e.to_string())?;
     if let Some((id, vault_id)) = note.as_ref() {
-        delete_note_fts_rows(&tx, id)?;
-        tx.prepare_cached(
+        delete_note_fts_rows(conn, id)?;
+        conn.prepare_cached(
             "DELETE FROM knowledge_edges WHERE source=?1 OR source=?2 OR source_block IN (SELECT id FROM knowledge_blocks WHERE note_id=?1)",
         )
         .map_err(|e| e.to_string())?
         .execute(params![id, path])
         .map_err(|e| e.to_string())?;
-        tx.prepare_cached(
+        conn.prepare_cached(
             "DELETE FROM knowledge_edge_targets WHERE source=?1 OR source=?2 OR source_block IN (SELECT id FROM knowledge_blocks WHERE note_id=?1)",
         )
         .map_err(|e| e.to_string())?
         .execute(params![id, path])
         .map_err(|e| e.to_string())?;
-        tx.prepare_cached("DELETE FROM block_vectors_i8 WHERE note_id=?1 OR note_id=?2")
+        conn.prepare_cached("DELETE FROM block_vectors_i8 WHERE note_id=?1 OR note_id=?2")
             .map_err(|e| e.to_string())?
             .execute(params![id, path])
             .map_err(|e| e.to_string())?;
-        tx.prepare_cached("DELETE FROM graph_node_degree WHERE vault_id=?1 AND (note_id=?2 OR note_id=?3)")
+        conn.prepare_cached("DELETE FROM graph_node_degree WHERE vault_id=?1 AND (note_id=?2 OR note_id=?3)")
             .map_err(|e| e.to_string())?
             .execute(params![vault_id, id, path])
             .map_err(|e| e.to_string())?;
-        tx.prepare_cached("DELETE FROM knowledge_chunk_blocks WHERE note_id=?1")
+        conn.prepare_cached("DELETE FROM knowledge_chunk_blocks WHERE note_id=?1")
             .map_err(|e| e.to_string())?
             .execute([id])
             .map_err(|e| e.to_string())?;
     }
-    tx.prepare_cached(
+    conn.prepare_cached(
         "UPDATE knowledge_notes SET deleted=1,empty_fts_rowid=NULL,revision=revision+1,updated_at=unixepoch() WHERE path=?1 AND deleted=0",
     )
     .map_err(|e| e.to_string())?
     .execute([path])
     .map_err(|e| e.to_string())?;
-    tx.commit().map_err(|e| e.to_string())?;
-    crate::topics::invalidate_topic_cache();
-    crate::db::note_graph_changed();
     Ok(())
 }
 

@@ -45,42 +45,46 @@ uniform vec4 uDrop;
 uniform vec4 uDropLens;
 // Second drop: ripple phase, share of ripples inside the core, dispersion, unused.
 uniform vec4 uDropWave;
+// Spectral integration band count and precomputed band weights, passed as
+// uniforms so the HLSL compiler does not unroll or inline a branchy spectral
+// function into every band of every loop at link time.
+uniform int uBandCount;
+uniform vec3 uSpectrum[32];
+// Precomputed spectral rim sum over rimSd/uUnit (-0.05..0.05) and thickness
+// (0.75..1.25), so the fragment shader does not compile another 32-band loop.
+uniform sampler2D uSpectralRim;
 out vec4 outColor;
 const float PI = 3.14159265359;
-const int BANDS = 32;
 
 float sq(float x) { return x * x; }
 float bell(float x, float width) { return exp(-sq(x / max(width, 0.001))); }
 float ease(float a, float b, float x) { return smoothstep(a, b, x); }
 
-// Smooth overlapping spectral sensitivities, normalized in the integration below.
-vec3 spectrum(float s) {
-  float wavelength = 400.0 + 300.0 * s;
-  vec3 rgb = vec3(0.0);
-  if (wavelength < 440.0) rgb = vec3((440.0 - wavelength) / 120.0, 0.0, 1.0);
-  else if (wavelength < 490.0) rgb = vec3(0.0, (wavelength - 440.0) / 50.0, 1.0);
-  else if (wavelength < 510.0) rgb = vec3(0.0, 1.0, (510.0 - wavelength) / 20.0);
-  else if (wavelength < 580.0) rgb = vec3((wavelength - 510.0) / 70.0, 1.0, 0.0);
-  else if (wavelength < 645.0) rgb = vec3(1.0, (645.0 - wavelength) / 65.0, 0.0);
-  else rgb = vec3(1.0, 0.0, 0.0);
-  return rgb * mix(0.2, 1.0, ease(400.0, 430.0, wavelength)) * mix(1.0, 0.65, ease(650.0, 700.0, wavelength));
-}
 float glassIor(float s, float spread) {
   float wavelength = 0.4 + 0.3 * s;
   return 1.38 + (0.04 / (wavelength * wavelength) - 0.12) * spread;
 }
 
-vec4 imageAt(sampler2D image, vec2 p, vec2 box) {
-  vec2 uv = 0.5 + p / box;
+float imageLod(sampler2D image, vec2 box) {
   // Transparent outside the image, including images that touch their texture edges.
-  // Explicit LOD is stable inside the back-face branch; implicit derivatives are
-  // undefined there and can make the same sought frame change after another draw.
+  // Explicit LOD is stable inside loops and back-face branches; implicit
+  // derivatives there are undefined and can make a sought frame change after
+  // another draw.
   vec2 footprint = vec2(textureSize(image, 0)) / max(box * uDpr, vec2(1.0));
   float lod = max(0.0, log2(max(footprint.x, footprint.y)));
   // The first sphere comes into focus as it flattens into a plate.
   lod += (1.0 - ease(0.20, 0.36, uTime)) * 2.2;
+  return lod;
+}
+
+vec4 imageAtLod(sampler2D image, vec2 p, vec2 box, float lod) {
+  vec2 uv = 0.5 + p / box;
   vec4 ink = textureLod(image, uv, lod);
   return ink * step(0.0, uv.x) * step(0.0, uv.y) * step(uv.x, 1.0) * step(uv.y, 1.0);
+}
+
+vec4 imageAt(sampler2D image, vec2 p, vec2 box) {
+  return imageAtLod(image, p, box, imageLod(image, box));
 }
 
 float superRadius(vec2 p, float n) {
@@ -193,38 +197,47 @@ vec4 refractedLogo(vec2 p, vec2 normalXY, float lensScale, float glass, float ch
   float spread = uDispersion * chromaticScale * mix(0.85, mix(2.2, 1.5, ease(0.28, 0.9, uTime)), ease(0.25, 0.33, uTime));
   vec3 neutralRay = refract(vec3(0.0, 0.0, -1.0), normal, 1.0 / glassIor(0.5, spread));
   vec2 neutralOffset = neutralRay.xy / max(-neutralRay.z, 0.25) * uUnit * uDepth * 0.80 * lensScale;
-  for (int i = 0; i < BANDS; i++) {
-    float s = float(i) / float(BANDS - 1);
+  // Loop-invariant optics: the artwork box, focus, and LOD stay fixed while
+  // the bands sample different refracted source points.
+  vec2 logoBox = uLogoBox * uArtScale;
+  float logoLod = imageLod(uLogo, logoBox);
+  float sphereRadius = uUnit * lensScale * 0.5;
+  float sphereFocus = 1.0 - ease(0.225, 0.335, uTime);
+  float bubbleQ = min(length(p) / max(sphereRadius, 1.0), 1.0);
+  float openingFocus = 1.0 - ease(0.19, 0.265, uTime);
+  float focusProfile = mix(0.7 + 0.6 * sq(bubbleQ), 1.0 - 0.9 * sq(bubbleQ), openingFocus);
+  vec2 focusBase = p * focusProfile;
+  float bubbleLensFactor = mix(0.35, 0.12, openingFocus);
+  vec2 bubbleShift = vec2(0.025, 0.10) * uUnit * openingFocus;
+  float bubbleOffsetFactor = openingFocus * 1.6;
+  float apertureFade = mix(1.0, 1.0 - ease(0.72, 0.86, bubbleQ), openingFocus);
+  float edgeWidth = 0.8 / uDpr;
+  float bandsMinusOne = max(float(uBandCount - 1), 1.0);
+  for (int i = 0; i < uBandCount; i++) {
+    float s = float(i) / bandsMinusOne;
     // Shorter wavelengths bend more. Dispersion is intentionally visible at the bevel.
     // The young sphere splits light only at its rim; the settled bevel splits it strongly.
     float ior = glassIor(s, spread);
     vec3 ray = refract(vec3(0.0, 0.0, -1.0), normal, 1.0 / ior);
     vec2 offset = ray.xy / max(-ray.z, 0.25) * uUnit * uDepth * 0.80 * lensScale;
-    // Measured artwork scale over time; see artworkScale in the renderer.
-    float artworkScale = uArtScale;
-    float magnification = 1.0;
     // The opening focus folds the edge of the image into a partial crescent.
     // It opens into barrel distortion before the sphere flattens into the plate.
-    float sphereRadius = uUnit * lensScale * 0.5;
-    float sphereFocus = 1.0 - ease(0.225, 0.335, uTime);
-    float bubbleQ = min(length(p) / max(sphereRadius, 1.0), 1.0);
-    float openingFocus = 1.0 - ease(0.19, 0.265, uTime);
-    float focusProfile = mix(0.7 + 0.6 * sq(bubbleQ), 1.0 - 0.9 * sq(bubbleQ), openingFocus);
-    vec2 bubbleSample = p * focusProfile + offset * mix(0.35, 0.12, openingFocus);
-    bubbleSample += vec2(0.025, 0.10) * uUnit * openingFocus;
-    bubbleSample += (offset - neutralOffset) * openingFocus * 1.6;
+    // (All of this geometry is invariant across bands; only the ray offset moves.)
+    vec2 bubbleSample = focusBase + offset * bubbleLensFactor;
+    bubbleSample += bubbleShift;
+    bubbleSample += (offset - neutralOffset) * bubbleOffsetFactor;
     vec2 sourcePoint = mix(p + offset, bubbleSample, sphereFocus);
-    vec4 ink = imageAt(uLogo, sourcePoint, uLogoBox * artworkScale * magnification);
+    vec4 ink = imageAtLod(uLogo, sourcePoint, logoBox, logoLod);
     // Focus is inside the young dome, leaving clear glass between the enlarged
     // fragment and the rim. The aperture opens as the rest of the logo appears.
-    ink *= mix(1.0, 1.0 - ease(0.72, 0.86, bubbleQ), openingFocus);
+    ink *= apertureFade;
     // The rim is an optical aperture too. Giving each wavelength its own boundary
     // creates a red/yellow outer edge and cyan/blue inner edge without tinting the ink.
     float edgeShift = (s - 0.5) * uUnit * lensScale * 0.018 * uDispersion * chromaticScale;
-    ink *= 1.0 - smoothstep(-0.8 / uDpr, 0.8 / uDpr, surfaceDistance - edgeShift);
+    ink *= 1.0 - smoothstep(-edgeWidth, edgeWidth, surfaceDistance - edgeShift);
     minCoverage = min(minCoverage, ink.a);
     maxCoverage = max(maxCoverage, ink.a);
-    vec3 w = spectrum(s);
+    vec3 w = uSpectrum[i];
     color += ink.rgb * w;
     alpha += ink.a * (w.r + w.g + w.b);
     refractedCoverage += ink.a * w;
@@ -368,9 +381,11 @@ vec4 iconLens(vec2 p) {
     vec3 backRay = refract(vec3(0.0, 0.0, -1.0), normalize(vec3(backNormal * backSlope, 1.0)), 1.0 / 1.38);
     vec2 landing = insetPoint + backRay.xy / max(-backRay.z, 0.25) * uUnit * uDepth * 0.80 * lensScale;
     float reach = 0.0;
+    vec2 searchBox = uLogoBox * uArtScale;
+    float searchLod = imageLod(uLogo, searchBox);
     for (int i = 0; i < 20; i++) {
       reach = float(i) * uUnit * lensScale * 0.03;
-      if (imageAt(uLogo, landing + inward * reach, uLogoBox * uArtScale).a > 0.2) break;
+      if (imageAtLod(uLogo, landing + inward * reach, searchBox, searchLod).a > 0.2) break;
     }
     vec4 backImage = refractedLogo(insetPoint + inward * reach, backNormal * backSlope, lensScale, glass, 1.6, sd);
     backFace = backImage.rgb * vec3(0.03, 0.65, 1.0) * echoMask * 0.48 * uRelief * (1.0 - 0.70 * ease(0.75, 1.12, t));
@@ -433,15 +448,14 @@ vec4 iconLens(vec2 p) {
   bubbles += specks(arc, insetSd, speckSize * 0.9, 191.0) * 0.5 * centerFade;
   rimLight += bubbles * (0.04 + key * 0.5 + lowerRight * 0.45);
   rimLight = rimLight * (1.0 - pores.x * 0.35) + pores.y * (key * 0.16 + lowerRight * 0.12);
-  vec3 spectralRim = vec3(0.0);
-  vec3 spectralWeights = vec3(0.0);
-  for (int i = 0; i < BANDS; i++) {
-    float s = float(i) / float(BANDS - 1);
-    vec3 w = spectrum(s);
-    spectralRim += w * bell(rimSd + (s - 0.5) * uUnit * 0.011 * uDispersion + uUnit * 0.003, uUnit * 0.002 * thickness);
-    spectralWeights += w;
-  }
-  spectralRim /= spectralWeights;
+  vec3 spectralRim = textureLod(
+    uSpectralRim,
+    vec2(
+      clamp((rimSd / uUnit + 0.05) / 0.1, 0.0, 1.0),
+      clamp((thickness - 0.75) / 0.5, 0.0, 1.0)
+    ),
+    0.0
+  ).rgb;
   vec3 reflection = (vec3(0.6, 0.76, 0.9) * rimLight * 1.15 + spectralRim * (0.02 + ink.a * 0.32)) * uHighlights * glass * mix(rimVisibility, 1.2, key);
   float sphericalRim = (
     bell(sd + uUnit * lensScale * 0.008, uUnit * lensScale * 0.009) * 0.60 +
@@ -517,11 +531,13 @@ vec4 wordmarkLens(vec2 p) {
   vec3 weights = vec3(0.0);
   float alpha = 0.0;
   float opacity = ease(1.46, 1.49, t);
-  for (int i = 0; i < BANDS; i++) {
-    float s = float(i) / float(BANDS - 1);
+  float wordmarkLod = imageLod(uText, uTextBox);
+  float wordmarkBandsMinusOne = max(float(uBandCount - 1), 1.0);
+  for (int i = 0; i < uBandCount; i++) {
+    float s = float(i) / wordmarkBandsMinusOne;
     vec2 source = p + bend * (1.0 + spread * (s - 0.5));
-    vec4 ink = imageAt(uText, source, uTextBox);
-    vec3 w = spectrum(s);
+    vec4 ink = imageAtLod(uText, source, uTextBox, wordmarkLod);
+    vec3 w = uSpectrum[i];
     color += ink.rgb * w;
     alpha += ink.a * (w.r + w.g + w.b);
     weights += w;
@@ -581,6 +597,21 @@ void main() {
   outColor = vec4(clamp(result.rgb + dither * result.a, vec3(0.0), vec3(result.a)), result.a);
 }
 `;
+
+// The logo-only variant drops the wordmark lens: the splash finishes on the
+// logo (uWordmarkEnabled is always 0), so compiling that dead branch only
+// lengthens the cold shader link. The rendered logo path is identical.
+const logoWordmarkStart = liquidGlassLogoRender.indexOf('// The second drop is a radial lens');
+const logoMainStart = liquidGlassLogoRender.indexOf('void main() {');
+export const liquidGlassLogoRenderLogo =
+  logoWordmarkStart > 0 && logoMainStart > logoWordmarkStart
+    ? `${liquidGlassLogoRender.slice(0, logoWordmarkStart)}${liquidGlassLogoRender
+        .slice(logoMainStart)
+        .replace(
+          'vec4 icon = iconLens(p);\n  vec4 wordmark = wordmarkLens(p);\n  vec4 result = wordmark + icon * (1.0 - wordmark.a);',
+          'vec4 result = iconLens(p);',
+        )}`
+    : liquidGlassLogoRender;
 
 // The photographic finish is independent of the logo and uses premultiplied coverage.
 export const liquidGlassLogoComposite = `#version 300 es
