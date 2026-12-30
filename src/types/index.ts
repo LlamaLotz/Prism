@@ -994,12 +994,27 @@ export interface NotebookSourceChooserState {
   webSources: NotebookWebSource[];
 }
 
+export interface NotebookSourceTreeInvalidation {
+  token: number;
+  clearAll: boolean;
+  /** Folders whose recursive source id cache changed (includes ancestors). */
+  folders: string[];
+  /** Folders whose descendant folder caches/paths may have changed (moved/removed/added folders). */
+  folderPrefixes: string[];
+  removedPaths: string[];
+  addedPaths: string[];
+  movedNotes: Array<{ oldRelativePath: string; newRelativePath: string }>;
+  movedFolders: Array<{ oldRelativePath: string; newRelativePath: string }>;
+  removedFolders: string[];
+  addedFolders: string[];
+}
+
 export interface NotebookSourceChooserActions {
   toggleNoteSource: (notePathOrId: string, checked: boolean) => void;
   removeSource: (sourceId: string) => void;
   previewSource: (sourceId: string) => Promise<NotebookWebSourcePreview | null>;
   /** Resolve stable source ids for the visible note rows via `sourceIdsForPaths`. */
-  requestSourceIdsForPaths?: (paths: string[]) => void;
+  requestSourceIdsForPaths?: (paths: string[]) => void | Promise<boolean>;
   /** Resolve every note source id below a folder via recursive `folderSourceIds`. */
   resolveFolderSourceIds?: (folder: string) => Promise<StudyFolderSourceIdsResponse | null>;
   /** Add/remove all notes in a folder atomically, enforcing the 500-source limit. */

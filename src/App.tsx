@@ -50,6 +50,7 @@ import type {
   VaultTreeResync,
   EmbeddingProgress,
   IndexMaintenanceProgress,
+  NotebookSourceTreeInvalidation,
   RelocateVaultEntryResponse,
   ResolvedNoteRef,
 } from './types';
@@ -70,6 +71,7 @@ import {
   mergeFolderOrderIntoStoredOrder,
   readStoredVaultOrder,
   reorderNoteWithinFolder,
+  vaultRelativePathForOrder,
   writeStoredVaultOrder,
 } from './utils/vaultOrder';
 import { currentEditorDraft, discardEditorDraft } from './services/editorDraft';
@@ -289,6 +291,50 @@ interface VaultIndexingState {
   error: string | null;
 }
 
+interface DeletedNoteDraft {
+  vaultPath: string;
+  path: string;
+  title: string;
+  relativePath?: string;
+  content?: string;
+}
+
+function deletedDraftStorageKey(vaultPath: string): string {
+  return `prism_deleted_draft_${vaultPath}`;
+}
+
+function readStoredDeletedDraft(vaultPath: string): DeletedNoteDraft | null {
+  if (!vaultPath || typeof localStorage === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem(deletedDraftStorageKey(vaultPath));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<DeletedNoteDraft> | null;
+    if (!parsed || typeof parsed.path !== 'string' || !parsed.path) return null;
+    return {
+      vaultPath: typeof parsed.vaultPath === 'string' ? parsed.vaultPath : vaultPath,
+      path: parsed.path,
+      title: typeof parsed.title === 'string' ? parsed.title : baseNameOf(parsed.path).replace(/\.md$/i, ''),
+      relativePath: typeof parsed.relativePath === 'string' ? parsed.relativePath : undefined,
+      content: typeof parsed.content === 'string' ? parsed.content : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredDeletedDraft(draft: DeletedNoteDraft | null): void {
+  if (!draft?.vaultPath || typeof localStorage === 'undefined') return;
+  try {
+    if (typeof draft.content === 'string') {
+      localStorage.setItem(deletedDraftStorageKey(draft.vaultPath), JSON.stringify(draft));
+    } else {
+      localStorage.removeItem(deletedDraftStorageKey(draft.vaultPath));
+    }
+  } catch {
+    // Storage unavailable — the draft stays in memory for this session.
+  }
+}
+
 /** Large vaults skip the sequential read+rewrite startup H1 pass. */
 const H1_SYNC_MAX_NOTES = 2000;
 
@@ -394,9 +440,24 @@ export default function App() {
   const graphLoadInFlightRef = useRef(false);
   const graphReloadQueuedRef = useRef(false);
   const snapshotFetchedAtRef = useRef(0);
-  const [deletedActiveNote, setDeletedActiveNote] = useState<{ path: string; title: string } | null>(null);
-  const deletedActiveNoteRef = useRef<{ path: string; title: string } | null>(null);
+  const [deletedActiveNote, setDeletedActiveNote] = useState<DeletedNoteDraft | null>(null);
+  const deletedActiveNoteRef = useRef<DeletedNoteDraft | null>(null);
   deletedActiveNoteRef.current = deletedActiveNote;
+  const previousActivePathRef = useRef('');
+  const handleRestoreDeletedNoteRef = useRef<(() => Promise<void>) | null>(null);
+  const [sourceInvalidation, setSourceInvalidation] = useState<NotebookSourceTreeInvalidation>({
+    token: 0,
+    clearAll: false,
+    folders: [],
+    folderPrefixes: [],
+    removedPaths: [],
+    addedPaths: [],
+    movedNotes: [],
+    movedFolders: [],
+    removedFolders: [],
+    addedFolders: [],
+  });
+  const sourceInvalidationTokenRef = useRef(0);
   const [embeddingProgress, setEmbeddingProgress] = useState<EmbeddingProgress | null>(null);
   const [indexMaintenanceProgress, setIndexMaintenanceProgress] = useState<IndexMaintenanceProgress | null>(null);
   // Every folder under the vault (incl. empty ones), POSIX-style relative
@@ -412,6 +473,10 @@ export default function App() {
   foldersRef.current = folders;
   const vaultPathRef = useRef(settings.vaultPath);
   vaultPathRef.current = settings.vaultPath;
+  const vaultGenerationRef = useRef(0);
+  const visibleFoldersRef = useRef<Set<string>>(new Set());
+  const vaultDeltaQueueRef = useRef<VaultTreeDelta[]>([]);
+  const vaultDeltaFlushRef = useRef<number | null>(null);
   const [vaultIndexing, setVaultIndexing] = useState<VaultIndexingState>({
     active: false,
     phase: 'idle',
@@ -490,13 +555,16 @@ export default function App() {
       notes.find(note => note.title.toLowerCase() === clean.toLowerCase());
     const relativePath = file ? file.relativePath.replace(/\\/g, '/') : clean.replace(/\\/g, '/').replace(/^\/+/, '');
     const relNorm = normalizeSourcePath(relativePath);
+    const cachedSourceId =
+      notebookSourceChooser.sourceIdByPath.get(relNorm) ??
+      (targetRel ? notebookSourceChooser.sourceIdByPath.get(normalizeSourcePath(targetRel)) : undefined);
     const studyNote =
       vaultStudyNotes.find(entry => normalizeSourcePath(entry.path) === relNorm) ??
       vaultStudyNotes.find(entry => normalizeSourcePath(entry.id) === relNorm || normalizeSourcePath(entry.id) === targetRel) ??
       vaultStudyNotes.find(entry => entry.title.toLowerCase() === (file?.title ?? clean).toLowerCase());
-    const sourceId = studyNote?.id ?? (targetRel || relativePath);
+    const sourceId = cachedSourceId ?? studyNote?.id ?? (targetRel || relativePath);
     return { relativePath, sourceId, sourceKey: normalizeSourceKey(sourceId), title: studyNote?.title ?? file?.title ?? clean };
-  }, [notes, vaultStudyNotes, settings.vaultPath]);
+  }, [notes, vaultStudyNotes, notebookSourceChooser.sourceIdByPath, settings.vaultPath]);
   const resolveNoteRecordRef = useRef(resolveNoteRecord); resolveNoteRecordRef.current = resolveNoteRecord;
   const persistNotebookUpdate = useCallback(async (row: Collection) => {
     setNotebooks(rows => rows.some(c => c.id === row.id) ? rows.map(c => c.id === row.id ? row : c) : [...rows, row]);
@@ -567,7 +635,10 @@ export default function App() {
     sourceChooserActions.current?.removeSource(sourceId);
   }, []);
   const requestSourceIdsForPaths = useCallback((paths: string[]) => {
-    sourceChooserActions.current?.requestSourceIdsForPaths?.(paths);
+    return sourceChooserActions.current?.requestSourceIdsForPaths?.(paths);
+  }, []);
+  const handleVisibleFoldersChange = useCallback((folders: string[]) => {
+    visibleFoldersRef.current = new Set(folders);
   }, []);
   const resolveFolderSourceIds = useCallback((folder: string) => {
     return sourceChooserActions.current?.resolveFolderSourceIds?.(folder) ?? Promise.resolve(null);
@@ -849,7 +920,39 @@ export default function App() {
     };
   }, [settings.appearance, customFonts]);
 
-  useEffect(() => {setSelectedFolder('');setMoveTarget(null);setFolderReveal(null);setDeletedActiveNote(null);return()=>sharedStudy.cancelAgents(settings.vaultPath);}, [settings.vaultPath]);
+  useEffect(() => {
+    // One generation per active vault: every async read checks it after each
+    // await so responses from the previous vault can never be applied here.
+    vaultGenerationRef.current += 1;
+    folderLoadingRef.current.clear();
+    setFolderLoading(new Set());
+    vaultDeltaQueueRef.current = [];
+    if (vaultDeltaFlushRef.current !== null) {
+      cancelAnimationFrame(vaultDeltaFlushRef.current);
+      vaultDeltaFlushRef.current = null;
+    }
+    if (vaultResyncTimerRef.current !== null) {
+      window.clearTimeout(vaultResyncTimerRef.current);
+      vaultResyncTimerRef.current = null;
+    }
+    vaultResyncQueuedRef.current = null;
+    vaultResyncRunningRef.current = false;
+    setSelectedFolder('');
+    setMoveTarget(null);
+    setFolderReveal(null);
+    const previousDraft = deletedActiveNoteRef.current;
+    if (previousDraft && previousDraft.vaultPath && previousDraft.vaultPath !== settings.vaultPath) {
+      const liveDraft = currentEditorDraft();
+      const content = liveDraft && pathToNoteKey(liveDraft.path) === pathToNoteKey(previousDraft.path)
+        ? liveDraft.content
+        : previousDraft.content;
+      writeStoredDeletedDraft({ ...previousDraft, content });
+    }
+    const storedDraft = readStoredDeletedDraft(settings.vaultPath);
+    deletedActiveNoteRef.current = storedDraft;
+    setDeletedActiveNote(storedDraft);
+    return () => sharedStudy.cancelAgents(settings.vaultPath);
+  }, [settings.vaultPath]);
   const isRounded = settings.appearance.themeStyle === 'gloss';
 
 
@@ -1025,7 +1128,7 @@ export default function App() {
       // Notes clicked from Graph: split beside the graph whenever a note is
       // selected (or the vault has notes to choose from); an empty vault
       // lands on the single Notes view.
-      if (hasNote || notes.length > 0) {
+      if (hasNote || notes.length > 0 || totalVaultNotesRef.current > 0) {
         syncWorkspaceState('split', 'editor+graph');
       } else {
         syncWorkspaceState('editor');
@@ -1371,7 +1474,8 @@ export default function App() {
   }, [splashGone, vaultReady, settings.vaultPath, settings.linking.backfillOnVaultOpen]);
 
   // Startup H1 sync is deferred until the splash has faded; large vaults skip
-  // the sequential read/write pass entirely.
+  // the sequential read/write pass entirely. Small vaults still cover every
+  // note, including folders whose sidebar page has not been opened yet.
   useEffect(() => {
     if (!splashGone || !vaultReady) return;
     const vaultPath = settings.vaultPath;
@@ -1383,14 +1487,92 @@ export default function App() {
       return;
     }
     let cancelled = false;
+    const generation = vaultGenerationRef.current;
+    const isStale = () =>
+      cancelled ||
+      generation !== vaultGenerationRef.current ||
+      !vaultPathsEqual(vaultPath, vaultPathRef.current);
+    const collectAllNotes = async (): Promise<VaultTreeNoteEntry[]> => {
+      const limit = 5000;
+      const entries: VaultTreeNoteEntry[] = [];
+      const fetchFolderPages = async (folder: string, first?: VaultTreeSnapshot) => {
+        let snapshot = first ?? await tauriAPI.getVaultTreeSnapshot({
+          vaultPath,
+          parentRelativePath: folder,
+          offset: 0,
+          limit,
+          cursor: null,
+        });
+        if (isStale()) return;
+        if (!snapshot || !Array.isArray(snapshot.notes)) return;
+        entries.push(...snapshot.notes);
+        let nextCursor = snapshot.nextCursor ?? null;
+        let nextOffset = snapshot.nextOffset ?? null;
+        let guard = 0;
+        while ((nextCursor != null || nextOffset != null) && guard < 100) {
+          guard += 1;
+          const page = await tauriAPI.getVaultTreeSnapshot({
+            vaultPath,
+            parentRelativePath: folder,
+            offset: nextOffset ?? 0,
+            limit,
+            cursor: nextCursor,
+          });
+          if (isStale()) return;
+          if (!page || !Array.isArray(page.notes)) break;
+          entries.push(...page.notes);
+          const pageCursor = page.nextCursor ?? null;
+          const pageOffset = page.nextOffset ?? null;
+          if (pageCursor == null && pageOffset == null) break;
+          if (pageCursor == null && pageOffset != null && nextOffset != null && pageOffset <= nextOffset) break;
+          nextCursor = pageCursor;
+          nextOffset = pageOffset;
+        }
+      };
+      const root = await tauriAPI.getVaultTreeSnapshot({
+        vaultPath,
+        parentRelativePath: '',
+        offset: 0,
+        limit,
+        cursor: null,
+      });
+      if (isStale()) return [];
+      if (!root || !Array.isArray(root.notes) || !Array.isArray(root.folders)) {
+        return notesRef.current.map((note) => ({
+          path: note.path,
+          relativePath: note.relativePath,
+          title: note.title,
+          updatedAt: note.updatedAt,
+        }));
+      }
+      await fetchFolderPages('', root);
+      if (isStale()) return [];
+      for (const folder of root.folders) {
+        if (!folder?.relativePath) continue;
+        await fetchFolderPages(folder.relativePath);
+        if (isStale()) return [];
+      }
+      const seen = new Set<string>();
+      const unique: VaultTreeNoteEntry[] = [];
+      for (const entry of entries) {
+        if (!entry?.path) continue;
+        const key = entry.path.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        unique.push(entry);
+      }
+      return unique;
+    };
     const timer = window.setTimeout(() => {
-      if (cancelled || h1SyncRanRef.current === vaultPath) return;
+      if (isStale() || h1SyncRanRef.current === vaultPath) return;
       h1SyncRanRef.current = vaultPath;
-      const targets = notesRef.current.slice();
       void (async () => {
+        const targets = await collectAllNotes();
+        if (isStale()) return;
         for (const n of targets) {
-          if (cancelled || !n.title) continue;
+          if (isStale() || !n.title) continue;
           const c = await tauriAPI.readFile(n.path).catch(() => '');
+          if (isStale()) return;
           if (c && !noteTitleMatches(c, n.title)) {
             const formatted = syncNoteTitle(c, n.title);
             if (formatted !== c) {
@@ -2008,6 +2190,99 @@ export default function App() {
     return false;
   };
 
+  const setDeletedDraftState = (draft: DeletedNoteDraft | null) => {
+    const previous = deletedActiveNoteRef.current;
+    if (previous?.vaultPath && (!draft || previous.vaultPath !== draft.vaultPath)) {
+      try {
+        localStorage.removeItem(deletedDraftStorageKey(previous.vaultPath));
+      } catch {
+        // Storage unavailable — clearing memory state still applies.
+      }
+    }
+    deletedActiveNoteRef.current = draft;
+    setDeletedActiveNote(draft);
+    writeStoredDeletedDraft(draft);
+  };
+
+  const rememberDeletedDraft = (
+    note: { path: string; title: string; relativePath?: string },
+    content?: string,
+  ): DeletedNoteDraft => {
+    const vaultPath = vaultPathRef.current || settings.vaultPath;
+    const existing = deletedActiveNoteRef.current;
+    const samePath = !!existing && pathToNoteKey(existing.path) === pathToNoteKey(note.path);
+    const nextContent = typeof content === 'string' ? content : samePath ? existing?.content : undefined;
+    const next: DeletedNoteDraft = {
+      vaultPath,
+      path: note.path,
+      title: note.title,
+      relativePath: note.relativePath,
+      ...(typeof nextContent === 'string' ? { content: nextContent } : {}),
+    };
+    if (
+      existing &&
+      existing.vaultPath === next.vaultPath &&
+      existing.path === next.path &&
+      existing.title === next.title &&
+      existing.relativePath === next.relativePath &&
+      existing.content === next.content
+    ) {
+      deletedActiveNoteRef.current = existing;
+      return existing;
+    }
+    setDeletedDraftState(next);
+    return next;
+  };
+
+  const captureDeletedDraft = (matchPath?: string, explicitContent?: string): DeletedNoteDraft | null => {
+    const pending = deletedActiveNoteRef.current;
+    if (!pending) return null;
+    if (matchPath && pathToNoteKey(pending.path) !== pathToNoteKey(matchPath)) return pending;
+    let content = explicitContent;
+    if (typeof content !== 'string') {
+      const draft = currentEditorDraft();
+      if (draft && pathToNoteKey(draft.path) === pathToNoteKey(pending.path)) content = draft.content;
+    }
+    if (typeof content !== 'string') {
+      const active = activeNoteRef.current;
+      if (active && pathToNoteKey(active.path) === pathToNoteKey(pending.path) && typeof active.content === 'string') {
+        content = active.content;
+      }
+    }
+    if (typeof content === 'string') {
+      const next = pending.content === content && pending.vaultPath === (vaultPathRef.current || pending.vaultPath)
+        ? pending
+        : { ...pending, vaultPath: pending.vaultPath || vaultPathRef.current, content };
+      if (next !== pending) setDeletedDraftState(next);
+      const active = activeNoteRef.current;
+      if (active && pathToNoteKey(active.path) === pathToNoteKey(next.path) && active.content !== content) {
+        const nextActive = { ...active, content };
+        activeNoteRef.current = nextActive;
+        setActiveNote(nextActive);
+      }
+    }
+    return deletedActiveNoteRef.current;
+  };
+
+  useEffect(() => {
+    const persistDraft = () => {
+      const pending = deletedActiveNoteRef.current;
+      if (!pending) return;
+      const draft = currentEditorDraft();
+      if (draft && pathToNoteKey(draft.path) === pathToNoteKey(pending.path) && typeof draft.content === 'string') {
+        writeStoredDeletedDraft({ ...pending, vaultPath: pending.vaultPath || vaultPathRef.current, content: draft.content });
+      } else if (typeof pending.content === 'string') {
+        writeStoredDeletedDraft(pending);
+      }
+    };
+    window.addEventListener('beforeunload', persistDraft);
+    window.addEventListener('pagehide', persistDraft);
+    return () => {
+      window.removeEventListener('beforeunload', persistDraft);
+      window.removeEventListener('pagehide', persistDraft);
+    };
+  }, []);
+
   const commitNoteList = (next: NoteFile[]) => {
     const map = notesByPathRef.current;
     map.clear();
@@ -2453,10 +2728,11 @@ export default function App() {
    * unsaved edits are never dropped; the dropped folder reloads its first page
    * when it becomes visible again.
    */
-  const trimLoadedNotePages = () => {
+  const trimLoadedNotePages = (protectFolder?: string) => {
     if (notesByPathRef.current.size <= MAX_LOADED_VAULT_NOTES) return;
     const vaultPath = vaultPathRef.current;
     const activeNote = activeNoteRef.current;
+    const protectedFolderLower = protectFolder ? normalizeVaultRelativePath(protectFolder).toLowerCase() : '';
     const activeFolder = activeNote
       ? folderKeyForNote(vaultPath, activeNote.path).toLowerCase()
       : normalizeVaultRelativePath(selectedFolderRef.current).toLowerCase();
@@ -2487,6 +2763,10 @@ export default function App() {
         seen: folderSeenRef.current.get(folder) ?? 0,
       }))
       .filter((entry) => (folderKeys.get(entry.lower)?.length ?? 0) > 0)
+      // Never unload a folder whose rows are currently in the viewport or the
+      // folder whose page was just loaded, even if the total stays above cap.
+      .filter((entry) => !visibleFoldersRef.current.has(entry.lower))
+      .filter((entry) => !protectedFolderLower || entry.lower !== protectedFolderLower)
       .sort((a, b) => b.distance - a.distance || a.seen - b.seen);
     if (loadedFolderKeys.length === 0) return;
     const removedKeys = new Set<string>();
@@ -2533,6 +2813,9 @@ export default function App() {
   const loadFolderPage = async (rawRelativePath: string, offset = 0): Promise<void> => {
     const vaultPath = vaultPathRef.current;
     const rel = normalizeVaultRelativePath(rawRelativePath);
+    const generation = vaultGenerationRef.current;
+    const isStale = () =>
+      generation !== vaultGenerationRef.current || !vaultPathsEqual(vaultPath, vaultPathRef.current);
     if (!vaultPath || folderLoadingRef.current.has(rel)) return;
     if (offset === 0 && folderLoadedRef.current.has(rel)) return;
     folderSeenRef.current.set(rel.toLowerCase(), Date.now());
@@ -2547,6 +2830,7 @@ export default function App() {
         limit: VAULT_PAGE_SIZE,
         cursor,
       });
+      if (isStale()) return;
       if (!snapshotIsValid(snapshot)) {
         folderLoadedRef.current.add(rel);
         return;
@@ -2590,13 +2874,16 @@ export default function App() {
         }
         if (foldersChanged) publishFolderEntries();
       }
-      trimLoadedNotePages();
+      trimLoadedNotePages(rel);
     } catch (error) {
+      if (isStale()) return;
       console.error('Failed to load folder page:', error);
       appLogger.error(`Failed to load folder page: ${rel}`, error);
     } finally {
-      folderLoadingRef.current.delete(rel);
-      setFolderLoading(new Set(folderLoadingRef.current));
+      if (generation === vaultGenerationRef.current) {
+        folderLoadingRef.current.delete(rel);
+        setFolderLoading(new Set(folderLoadingRef.current));
+      }
     }
   };
 
@@ -2612,27 +2899,142 @@ export default function App() {
     void loadFolderPage(relativePath, offset);
   };
 
-  const applyVaultDelta = (delta: VaultTreeDelta) => {
+  interface SourceChangeSet {
+    folders: Set<string>;
+    folderPrefixes: Set<string>;
+    removedPaths: Set<string>;
+    addedPaths: Set<string>;
+    movedNotes: Array<{ oldRelativePath: string; newRelativePath: string }>;
+    movedFolders: Array<{ oldRelativePath: string; newRelativePath: string }>;
+    removedFolders: Set<string>;
+    addedFolders: Set<string>;
+  }
+
+  const createSourceChangeSet = (): SourceChangeSet => ({
+    folders: new Set(),
+    folderPrefixes: new Set(),
+    removedPaths: new Set(),
+    addedPaths: new Set(),
+    movedNotes: [],
+    movedFolders: [],
+    removedFolders: new Set(),
+    addedFolders: new Set(),
+  });
+
+  const addSourceFolderChain = (change: SourceChangeSet, rawFolder: string) => {
+    let folder = normalizeVaultRelativePath(rawFolder);
+    while (folder) {
+      change.folders.add(folder);
+      folder = parentRelativePathOf(folder);
+    }
+  };
+
+  const hasSourceChange = (change: SourceChangeSet): boolean =>
+    change.folders.size > 0 ||
+    change.folderPrefixes.size > 0 ||
+    change.removedPaths.size > 0 ||
+    change.addedPaths.size > 0 ||
+    change.movedNotes.length > 0 ||
+    change.movedFolders.length > 0 ||
+    change.removedFolders.size > 0 ||
+    change.addedFolders.size > 0;
+
+  const emitSourceInvalidation = (change: SourceChangeSet | null, clearAll = false) => {
+    if (!clearAll && (!change || !hasSourceChange(change))) return;
+    const token = ++sourceInvalidationTokenRef.current;
+    setSourceInvalidation({
+      token,
+      clearAll,
+      folders: change ? Array.from(change.folders) : [],
+      folderPrefixes: change ? Array.from(change.folderPrefixes) : [],
+      removedPaths: change ? Array.from(change.removedPaths) : [],
+      addedPaths: change ? Array.from(change.addedPaths) : [],
+      movedNotes: change ? change.movedNotes : [],
+      movedFolders: change ? change.movedFolders : [],
+      removedFolders: change ? Array.from(change.removedFolders) : [],
+      addedFolders: change ? Array.from(change.addedFolders) : [],
+    });
+  };
+
+  const emitDeltaSourceInvalidation = (deltas: VaultTreeDelta[]) => {
+    const change = createSourceChangeSet();
+    for (const delta of deltas) {
+      for (const entry of delta.addedNotes ?? []) {
+        if (!entry) continue;
+        const rel = normalizeVaultRelativePath(entry.relativePath || toVaultRelative(entry.path));
+        if (!rel) continue;
+        change.addedPaths.add(rel);
+        addSourceFolderChain(change, parentRelativePathOf(rel));
+      }
+      for (const removedRaw of delta.removedPaths ?? []) {
+        if (!removedRaw) continue;
+        const rel = normalizeVaultRelativePath(toVaultRelative(removedRaw));
+        change.removedPaths.add(rel);
+        addSourceFolderChain(change, parentRelativePathOf(rel));
+      }
+      for (const move of delta.movedEntries ?? []) {
+        if (!move?.oldRelativePath || !move?.newRelativePath) continue;
+        const oldRel = normalizeVaultRelativePath(move.oldRelativePath);
+        const newRel = normalizeVaultRelativePath(move.newRelativePath);
+        if (!oldRel || !newRel || oldRel === newRel) continue;
+        if (move.kind === 'folder') {
+          change.movedFolders.push({ oldRelativePath: oldRel, newRelativePath: newRel });
+          change.folderPrefixes.add(oldRel);
+          change.folderPrefixes.add(newRel);
+          addSourceFolderChain(change, oldRel);
+          addSourceFolderChain(change, newRel);
+        } else {
+          change.movedNotes.push({ oldRelativePath: oldRel, newRelativePath: newRel });
+          addSourceFolderChain(change, parentRelativePathOf(oldRel));
+          addSourceFolderChain(change, parentRelativePathOf(newRel));
+        }
+      }
+      for (const folderRaw of delta.addedFolders ?? []) {
+        if (!folderRaw) continue;
+        const rel = normalizeVaultRelativePath(folderRaw);
+        if (!rel) continue;
+        change.addedFolders.add(rel);
+        addSourceFolderChain(change, rel);
+      }
+      for (const folderRaw of delta.removedFolders ?? []) {
+        if (!folderRaw) continue;
+        const rel = normalizeVaultRelativePath(folderRaw);
+        if (!rel) continue;
+        change.removedFolders.add(rel);
+        change.folderPrefixes.add(rel);
+        addSourceFolderChain(change, rel);
+      }
+    }
+    emitSourceInvalidation(change);
+  };
+
+  interface VaultDeltaBatchState {
+    changedKeys: Set<string>;
+    addedKeys: Set<string>;
+    removedKeys: Set<string>;
+    foldersChanged: boolean;
+    graphVersionChanged: boolean;
+    graphVersion: number | null;
+  }
+
+  const applyVaultDeltaCore = (delta: VaultTreeDelta, batch: VaultDeltaBatchState) => {
     if (!delta || typeof delta !== 'object') return;
     const vaultPath = vaultPathRef.current;
     if (!vaultPath || !vaultPathsEqual(delta.vaultPath, vaultPath)) return;
-    if (typeof delta.revision === 'number' && Number.isFinite(delta.revision)) {
-      if (delta.revision <= lastDeltaRevisionRef.current) return;
-      lastDeltaRevisionRef.current = delta.revision;
-    }
     let graphVersionChanged = false;
     if (typeof delta.graphVersion === 'number' && Number.isFinite(delta.graphVersion)) {
       if (graphVersionRef.current !== delta.graphVersion) graphVersionChanged = true;
       graphVersionRef.current = delta.graphVersion;
-      setGraphVersion(delta.graphVersion);
+      batch.graphVersion = delta.graphVersion;
+      if (graphVersionChanged) batch.graphVersionChanged = true;
     }
 
     // Mutate the live maps in place; only changed entries get new references.
     const folderMap = folderEntriesRef.current;
     const noteMap = notesByPathRef.current;
-    const changedKeys = new Set<string>();
-    const addedKeys = new Set<string>();
-    const removedKeys = new Set<string>();
+    const changedKeys = batch.changedKeys;
+    const addedKeys = batch.addedKeys;
+    const removedKeys = batch.removedKeys;
     let foldersChanged = false;
 
     for (const removedRaw of delta.removedPaths ?? []) {
@@ -2653,7 +3055,22 @@ export default function App() {
         if (hasUnsaved) {
           // Keep the editor open with its draft; mark the note as missing on
           // disk and offer Restore / Discard instead of silently closing it.
-          setDeletedActiveNote({ path: active.path, title: active.title });
+          const liveDraft = currentEditorDraft();
+          const content =
+            liveDraft && pathToNoteKey(liveDraft.path) === pathToNoteKey(active.path)
+              ? liveDraft.content
+              : typeof active.content === 'string'
+                ? active.content
+                : undefined;
+          rememberDeletedDraft(
+            { path: active.path, title: active.title, relativePath: active.relativePath },
+            content,
+          );
+          if (typeof content === 'string' && active.content !== content) {
+            const nextActive = { ...active, content };
+            activeNoteRef.current = nextActive;
+            setActiveNote(nextActive);
+          }
         } else {
           activeNoteRef.current = null;
           setActiveNote(null);
@@ -2676,8 +3093,6 @@ export default function App() {
           foldersChanged = true;
         }
       }
-      const deleted = deletedActiveNoteRef.current;
-      if (deleted && pathToNoteKey(deleted.path) === key) setDeletedActiveNote(null);
     }
 
     for (const move of delta.movedEntries ?? []) {
@@ -2851,20 +3266,71 @@ export default function App() {
       }
     }
 
-    if (foldersChanged) publishFolderEntries();
-    if (changedKeys.size || addedKeys.size || removedKeys.size) {
-      patchNotesFromMap(changedKeys, addedKeys, removedKeys);
+    if (foldersChanged) batch.foldersChanged = true;
+  };
+
+  const flushVaultDeltas = () => {
+    const queued = vaultDeltaQueueRef.current;
+    vaultDeltaQueueRef.current = [];
+    if (!queued.length) return;
+    const batch: VaultDeltaBatchState = {
+      changedKeys: new Set(),
+      addedKeys: new Set(),
+      removedKeys: new Set(),
+      foldersChanged: false,
+      graphVersionChanged: false,
+      graphVersion: null,
+    };
+    let maxRevision = lastDeltaRevisionRef.current;
+    const processed: VaultTreeDelta[] = [];
+    for (const item of queued) {
+      if (!item || typeof item !== 'object') continue;
+      if (!vaultPathsEqual(item.vaultPath, vaultPathRef.current)) continue;
+      if (typeof item.revision === 'number' && Number.isFinite(item.revision)) {
+        if (item.revision <= maxRevision) continue;
+        maxRevision = item.revision;
+      }
+      applyVaultDeltaCore(item, batch);
+      processed.push(item);
     }
-    if (addedKeys.size) trimLoadedNotePages();
-    if (graphVersionChanged) {
+    lastDeltaRevisionRef.current = maxRevision;
+    if (batch.foldersChanged) publishFolderEntries();
+    if (batch.changedKeys.size || batch.addedKeys.size || batch.removedKeys.size) {
+      patchNotesFromMap(batch.changedKeys, batch.addedKeys, batch.removedKeys);
+    }
+    if (batch.addedKeys.size) trimLoadedNotePages();
+    if (processed.length) emitDeltaSourceInvalidation(processed);
+    if (batch.graphVersionChanged) {
+      if (batch.graphVersion !== null) setGraphVersion(batch.graphVersion);
       loadedGraphVersionRef.current = null;
-      // Only fires when a graph pane is visible; hidden panes stay lazy.
       loadGraph();
     }
   };
 
+  const enqueueVaultDelta = (delta: VaultTreeDelta) => {
+    if (!delta || typeof delta !== 'object') return;
+    vaultDeltaQueueRef.current.push(delta);
+    if (vaultDeltaFlushRef.current !== null) return;
+    const run = () => {
+      vaultDeltaFlushRef.current = null;
+      flushVaultDeltas();
+    };
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      vaultDeltaFlushRef.current = window.requestAnimationFrame(run);
+    } else {
+      vaultDeltaFlushRef.current = window.setTimeout(run, 16);
+    }
+  };
+
+  const applyVaultDelta = (delta: VaultTreeDelta) => {
+    enqueueVaultDelta(delta);
+  };
+
   const refreshVaultFromSnapshot = async (options: { fallbackToIndex?: boolean } = {}): Promise<boolean> => {
     const path = vaultPathRef.current;
+    const generation = vaultGenerationRef.current;
+    const isStale = () =>
+      generation !== vaultGenerationRef.current || !vaultPathsEqual(path, vaultPathRef.current);
     if (!path) return false;
     try {
       const snapshot = await tauriAPI.getVaultTreeSnapshot({
@@ -2874,6 +3340,7 @@ export default function App() {
         limit: VAULT_PAGE_SIZE,
         cursor: null,
       });
+      if (isStale()) return false;
       if (!snapshotIsValid(snapshot)) {
         if (options.fallbackToIndex) return false;
         return false;
@@ -2945,7 +3412,12 @@ export default function App() {
    */
   const resyncVaultPages = async (payload: VaultTreeResync) => {
     const vaultPath = vaultPathRef.current;
+    const generation = vaultGenerationRef.current;
+    const isStale = () =>
+      generation !== vaultGenerationRef.current || !vaultPathsEqual(payload.vaultPath, vaultPathRef.current);
     if (!vaultPath || !vaultPathsEqual(payload.vaultPath, vaultPath)) return;
+    // A resync invalidates every cached folder/source-path summary.
+    emitSourceInvalidation(null, true);
     const targets = Array.from(folderLoadedRef.current).map((folder) => ({
       folder,
       pages: Math.max(1, folderPagesLoadedRef.current.get(folder) ?? 1),
@@ -2972,6 +3444,7 @@ export default function App() {
           limit: VAULT_PAGE_SIZE,
           cursor,
         });
+        if (isStale()) return;
         if (!snapshotIsValid(snapshot)) break;
         valid = true;
         if (target.folder === '' && pages === 0) rootFirst = snapshot;
@@ -2995,6 +3468,7 @@ export default function App() {
       }
     }
 
+    if (isStale()) return;
     if (rootFirst) {
       snapshotFetchedAtRef.current = performance.now();
       if (rootFirst.totalNotes !== totalVaultNotesRef.current) {
@@ -3080,11 +3554,8 @@ export default function App() {
 
   const scheduleVaultResync = (payload: VaultTreeResync) => {
     if (!payload || !vaultPathsEqual(payload.vaultPath, vaultPathRef.current)) return;
-    if (typeof payload.revision === 'number' && Number.isFinite(payload.revision)) {
-      if (payload.revision <= lastDeltaRevisionRef.current) return;
-      const queued = vaultResyncQueuedRef.current;
-      if (queued && typeof queued.revision === 'number' && payload.revision < queued.revision) return;
-    }
+    // Resync only re-reads current state, so its revision may trail delta
+    // revisions; never drop it. Coalesce bursts into the latest payload.
     vaultResyncQueuedRef.current = payload;
     if (vaultResyncTimerRef.current !== null) return;
     vaultResyncTimerRef.current = window.setTimeout(() => {
@@ -3134,20 +3605,51 @@ export default function App() {
         patchNotesFromMap(new Set([key]));
       }
     } else {
-      // Insert in title order without rebuilding the map or cloning notes.
-      let low = 0;
-      let high = current.length;
-      while (low < high) {
-        const mid = (low + high) >> 1;
-        if (current[mid].title.localeCompare(normalized.title) <= 0) low = mid + 1;
-        else high = mid;
+      const vaultPath = vaultPathRef.current;
+      const folderPath = parentRelativePathOf(rel);
+      const newFolder = folderPath.toLowerCase();
+      const storedOrder = readStoredVaultOrder(typeof localStorage !== 'undefined' ? localStorage : undefined, vaultPath);
+      const storedIndex = new Map<string, number>();
+      storedOrder.forEach((storedPath, index) => {
+        storedIndex.set(vaultRelativePathForOrder(vaultPath, storedPath).toLowerCase(), index);
+      });
+      const orderKey = (path: string) => vaultRelativePathForOrder(vaultPath, path).toLowerCase();
+      const folderOf = (candidate: NoteFile) =>
+        parentRelativePathOf(normalizeVaultRelativePath(candidate.relativePath || candidate.path)).toLowerCase();
+      const compareFolderNotes = (a: NoteFile, b: NoteFile): number => {
+        const rankA = storedIndex.get(orderKey(a.path));
+        const rankB = storedIndex.get(orderKey(b.path));
+        if (rankA !== undefined || rankB !== undefined) {
+          if (rankA === undefined) return 1;
+          if (rankB === undefined) return -1;
+          return rankA - rankB;
+        }
+        return a.title.localeCompare(b.title) || a.path.localeCompare(b.path);
+      };
+      // Insert relative to the same folder's loaded notes (the array is a
+      // sequence of folder pages, not globally title-sorted) and respect any
+      // saved custom order for that folder.
+      let insertIndex = -1;
+      let lastSameFolderIndex = -1;
+      for (let index = 0; index < current.length; index += 1) {
+        const candidate = current[index];
+        if (folderOf(candidate) !== newFolder) continue;
+        lastSameFolderIndex = index;
+        if (compareFolderNotes(normalized, candidate) < 0) {
+          insertIndex = index;
+          break;
+        }
       }
+      if (insertIndex < 0) insertIndex = lastSameFolderIndex >= 0 ? lastSameFolderIndex + 1 : current.length;
       const next = current.slice();
-      next.splice(low, 0, normalized);
+      next.splice(insertIndex, 0, normalized);
       notesRef.current = next;
       noteArrayKeysRef.current.add(key);
       setNotes(next);
-      const folderPath = parentRelativePathOf(rel);
+      const change = createSourceChangeSet();
+      change.addedPaths.add(rel);
+      addSourceFolderChain(change, folderPath);
+      emitSourceInvalidation(change);
       if (folderPath) {
         if (folderEntriesRef.current.size > 0) {
           const folderMap = folderEntriesRef.current;
@@ -3184,6 +3686,11 @@ export default function App() {
         publishFolderEntries();
       }
     }
+    const rel = normalizeVaultRelativePath(note.relativePath || note.path);
+    const change = createSourceChangeSet();
+    change.removedPaths.add(rel);
+    addSourceFolderChain(change, parentRelativePathOf(rel));
+    emitSourceInvalidation(change);
     return note;
   };
 
@@ -3195,6 +3702,10 @@ export default function App() {
     } else {
       ensureFoldersList([rel]);
     }
+    const change = createSourceChangeSet();
+    change.addedFolders.add(rel);
+    addSourceFolderChain(change, rel);
+    emitSourceInvalidation(change);
     return rel;
   };
 
@@ -3247,6 +3758,11 @@ export default function App() {
     if (folderNextOffsetsRef.current.size !== folderNextOffsets.size) {
       setFolderOffsetsState(new Map(folderNextOffsetsRef.current));
     }
+    const change = createSourceChangeSet();
+    change.removedFolders.add(rel);
+    change.folderPrefixes.add(rel);
+    addSourceFolderChain(change, rel);
+    emitSourceInvalidation(change);
   };
 
   const applyLocalNoteRelocation = (
@@ -3305,6 +3821,13 @@ export default function App() {
       activeNoteRef.current = nextActive;
       setActiveNote(nextActive);
     }
+    const change = createSourceChangeSet();
+    if (oldRel !== newRel) {
+      change.movedNotes.push({ oldRelativePath: oldRel, newRelativePath: newRel });
+      addSourceFolderChain(change, parentRelativePathOf(oldRel));
+      addSourceFolderChain(change, parentRelativePathOf(newRel));
+      emitSourceInvalidation(change);
+    }
     return nextNote;
   };
 
@@ -3329,6 +3852,13 @@ export default function App() {
     }
     remapLoadedNotePaths(oldRel, newRel);
     updateFolderPageKeysAfterMove(oldRel, newRel);
+    const change = createSourceChangeSet();
+    change.movedFolders.push({ oldRelativePath: oldRel, newRelativePath: newRel });
+    change.folderPrefixes.add(oldRel);
+    change.folderPrefixes.add(newRel);
+    addSourceFolderChain(change, oldRel);
+    addSourceFolderChain(change, newRel);
+    emitSourceInvalidation(change);
     return true;
   };
 
@@ -3460,6 +3990,10 @@ export default function App() {
   // 3. Fetch files from designated Notes Directory when vaultPath or settings change
   const fetchNotes = async (customPath?: string, options: { preferIndexVault?: boolean } = {}) => {
     const path = customPath !== undefined ? customPath : settings.vaultPath;
+    const generation = vaultGenerationRef.current;
+    const isStale = () =>
+      generation !== vaultGenerationRef.current ||
+      (!!path && !vaultPathsEqual(path, vaultPathRef.current));
     if (!path) {
       notesByPathRef.current.clear();
       noteArrayKeysRef.current.clear();
@@ -3511,7 +4045,6 @@ export default function App() {
         folderNextOffsetsRef.current = new Map();
         setFolderNextOffsets(new Map());
         folderSeenRef.current.clear();
-        setDeletedActiveNote(null);
         setTotalVaultNotes(0);
         totalVaultNotesRef.current = 0;
       }
@@ -3529,10 +4062,13 @@ export default function App() {
           limit: VAULT_PAGE_SIZE,
           cursor: null,
         });
+        if (isStale()) return;
         if (snapshotIsValid(candidate)) snapshot = candidate;
       } catch {
+        if (isStale()) return;
         // Command unavailable in browser/mock harness - fall back to index_vault.
       }
+      if (isStale()) return;
       const currentActive = activeNoteRef.current;
       let finalNotes: NoteFile[] = [];
       const preferSnapshot =
@@ -3600,6 +4136,7 @@ export default function App() {
         // lightweight metadata (no contents) - no IPC flood, no full-vault
         // buffering. Note contents are lazy-loaded when opened.
         const { files, folders: vaultFolders, vaultPath: resolvedVaultPath } = await tauriAPI.indexVault(path);
+        if (isStale()) return;
         if (resolvedVaultPath && resolvedVaultPath !== settings.vaultPath) {
           // Canonicalize legacy/mapped/symlinked selections once so every later
           // command and event uses the same vault identity as the index.
@@ -3649,6 +4186,7 @@ export default function App() {
         appLogger.info(`Vault indexed: ${sorted.length} notes (${path})`);
       }
 
+      if (isStale()) return;
       // Final result is authoritative: drop any pending streamed batch timer so
       // it cannot overwrite the sorted/reconciled list.
       streamNotesRef.current = null;
@@ -3679,6 +4217,7 @@ export default function App() {
         if (watcherStartedRef.current !== path) {
           try {
             await linkerService.startWatchingVault(path);
+            if (isStale()) return;
             watcherStartedRef.current = path;
           } catch (err) {
             console.error('Failed to start vault watcher:', err);
@@ -3687,11 +4226,13 @@ export default function App() {
       } else {
         try {
           await linkerService.stopWatchingVault();
+          if (isStale()) return;
           watcherStartedRef.current = null;
         } catch (err) {
           console.error('Failed to stop vault watcher:', err);
         }
       }
+      if (isStale()) return;
 
       // Keep activeNote updated with refreshed files without ever downgrading
       // its loaded content to undefined for an unchanged note.
@@ -3711,13 +4252,29 @@ export default function App() {
             setActiveNote(nextActive);
           }
         } else if (isUnsavedPath(currentActive.path)) {
-          setDeletedActiveNote({ path: currentActive.path, title: currentActive.title });
+          const liveDraft = currentEditorDraft();
+          const content =
+            liveDraft && pathToNoteKey(liveDraft.path) === pathToNoteKey(currentActive.path)
+              ? liveDraft.content
+              : typeof currentActive.content === 'string'
+                ? currentActive.content
+                : undefined;
+          rememberDeletedDraft(
+            { path: currentActive.path, title: currentActive.title, relativePath: currentActive.relativePath },
+            content,
+          );
+          if (typeof content === 'string' && currentActive.content !== content) {
+            const nextActive = { ...currentActive, content };
+            activeNoteRef.current = nextActive;
+            setActiveNote(nextActive);
+          }
         } else {
           activeNoteRef.current = null;
           setActiveNote(null);
         }
       }
     } catch (err) {
+      if (isStale()) return;
       console.error('Error reading vault files:', err);
       streamNotesRef.current = null;
       if (streamFlushTimerRef.current !== null) {
@@ -3733,9 +4290,11 @@ export default function App() {
       });
     } finally {
       // First sidebar page (success or failure) unblocks the splash screen.
-      vaultReadyRef.current = true;
-      setVaultReady(true);
-      markBootReady();
+      if (generation === vaultGenerationRef.current) {
+        vaultReadyRef.current = true;
+        setVaultReady(true);
+        markBootReady();
+      }
     }
   };
 
@@ -4060,6 +4619,7 @@ export default function App() {
 
   // 4. Folder Select Trigger
   const handleSelectVault = async () => {
+    captureDeletedDraft();
     const path = await tauriAPI.selectFolder();
     if (path) {
       const updated = { ...settings, vaultPath: path };
@@ -4182,6 +4742,7 @@ export default function App() {
     // pending; the editor keeps its draft and stays dirty until the user picks.
     const deletedPending = deletedActiveNoteRef.current;
     if (deletedPending && pathToNoteKey(deletedPending.path) === pathToNoteKey(filePath)) {
+      captureDeletedDraft(filePath, content);
       throw new Error('Note was deleted on disk. Restore or discard it before saving.');
     }
     const result = await tauriAPI.writeFile({ filePath, content });
@@ -4595,35 +5156,57 @@ export default function App() {
   // without letting the editor's delayed save recreate the file).
   const handleRestoreDeletedNote = async () => {
     const deleted = deletedActiveNoteRef.current;
+    if (!deleted) return;
     const active = activeNoteRef.current;
-    if (!deleted || !active || pathToNoteKey(deleted.path) !== pathToNoteKey(active.path)) return;
+    const activeMatches = !!active && pathToNoteKey(deleted.path) === pathToNoteKey(active.path);
     try {
       const draft = currentEditorDraft();
-      const content =
-        draft && pathToNoteKey(draft.path) === pathToNoteKey(active.path)
+      let content: string | undefined =
+        draft && pathToNoteKey(draft.path) === pathToNoteKey(deleted.path)
           ? draft.content
-          : typeof active.content === 'string'
-            ? active.content
-            : '';
-      const result = await tauriAPI.writeFile({ filePath: active.path, content });
+          : deleted.content;
+      if (typeof content !== 'string' && activeMatches && typeof active?.content === 'string') {
+        content = active.content;
+      }
+      if (typeof content !== 'string') content = '';
+      const result = await tauriAPI.writeFile({ filePath: deleted.path, content });
       if (!result.success) {
         await alert(errorDialogMessage(createRawErrorDetails(result.error ?? 'unknown error', 'Could not restore the note.')), {
           title: 'Could not restore note',
         });
         return;
       }
-      const restored: NoteFile = {
-        ...active,
-        content,
-        updatedAt: Math.floor(Date.now() / 1000),
-      };
-      activeNoteRef.current = restored;
-      setActiveNote(restored);
+      const rel = normalizeVaultRelativePath(deleted.relativePath || toVaultRelative(deleted.path));
+      const updatedAt = Math.floor(Date.now() / 1000);
+      const restored: NoteFile = activeMatches && active
+        ? {
+            ...active,
+            path: deleted.path,
+            relativePath: rel,
+            name: baseNameOf(rel),
+            title: deleted.title,
+            content,
+            updatedAt,
+          }
+        : {
+            path: deleted.path,
+            relativePath: rel,
+            name: baseNameOf(rel),
+            title: deleted.title,
+            content,
+            updatedAt,
+          };
+      if (activeMatches) {
+        activeNoteRef.current = restored;
+        setActiveNote(restored);
+      }
       addLocalNoteEntry(restored);
-      setDeletedActiveNote(null);
+      setDeletedDraftState(null);
       // Disk now matches the editor draft; clear the dirty flag without a
       // second save or a stale version snapshot.
       discardEditorDraft(restored.path);
+      toast.dismissKey(`deleted-draft-${deleted.path}`);
+      toast.success(`Restored “${deleted.title}”.`, { key: 'deleted-note-restored' });
       appLogger.info(`Note restored: ${restored.title} (${restored.path})`);
     } catch (error) {
       await alert(errorDialogMessage(createRawErrorDetails(error, 'Could not restore the note.')), {
@@ -4631,6 +5214,7 @@ export default function App() {
       });
     }
   };
+  handleRestoreDeletedNoteRef.current = handleRestoreDeletedNote;
 
   const handleDiscardDeletedNote = () => {
     const deleted = deletedActiveNoteRef.current;
@@ -4645,15 +5229,39 @@ export default function App() {
       activeNoteRef.current = null;
       setActiveNote(null);
     }
-    setDeletedActiveNote(null);
+    setDeletedDraftState(null);
+    toast.dismissKey(`deleted-draft-${path}`);
     appLogger.info(`Discarded unsaved text for deleted note: ${path}`);
   };
 
   useEffect(() => {
-    const deleted = deletedActiveNoteRef.current;
-    if (!deleted) return;
-    if (!activeNote || pathToNoteKey(deleted.path) !== pathToNoteKey(activeNote.path)) {
-      setDeletedActiveNote(null);
+    const previous = previousActivePathRef.current;
+    const currentPath = activeNote?.path ?? '';
+    previousActivePathRef.current = currentPath;
+    const pending = deletedActiveNoteRef.current;
+    if (!pending) return;
+    const pendingKey = pathToNoteKey(pending.path);
+    const previousWasPending = !!previous && pathToNoteKey(previous) === pendingKey;
+    const currentIsPending = !!currentPath && pathToNoteKey(currentPath) === pendingKey;
+    if (previousWasPending && !currentIsPending) {
+      // The user left the deleted note: keep the captured draft and offer it
+      // again via a persistent toast (the banner also stays available).
+      const captured = captureDeletedDraft(pending.path);
+      const title = captured?.title ?? pending.title;
+      toast.show(`“${title}” was deleted on disk. Your unsaved draft is kept.`, {
+        key: `deleted-draft-${pending.path}`,
+        title: 'Unsaved draft kept',
+        tone: 'warning',
+        action: {
+          label: 'Restore',
+          onClick: () => { void handleRestoreDeletedNoteRef.current?.(); },
+        },
+      });
+    }
+    if (currentIsPending && typeof pending.content === 'string' && activeNote && activeNote.content !== pending.content) {
+      const nextActive = { ...activeNote, content: pending.content };
+      activeNoteRef.current = nextActive;
+      setActiveNote(nextActive);
     }
   }, [activeNote?.path]);
 
@@ -4858,7 +5466,17 @@ export default function App() {
   // Search results pass a blockId to jump directly to the matching block.
   const handleSelectNote = (note: NoteFile, blockId?: string | null) => {
     setScrollRequest(null);
-    const live = notesByPathRef.current.get(pathToNoteKey(note.path)) ?? note;
+    captureDeletedDraft();
+    let live = notesByPathRef.current.get(pathToNoteKey(note.path)) ?? note;
+    const pendingDraft = deletedActiveNoteRef.current;
+    if (
+      pendingDraft &&
+      pathToNoteKey(pendingDraft.path) === pathToNoteKey(live.path) &&
+      typeof pendingDraft.content === 'string' &&
+      live.content !== pendingDraft.content
+    ) {
+      live = { ...live, content: pendingDraft.content };
+    }
     activeNoteRef.current = live;
     setActiveNote(live);
     navigateWorkspace('editor', true);
@@ -4883,7 +5501,17 @@ export default function App() {
 
   const handleOpenNoteInSplit = (note: NoteFile) => {
     setScrollRequest(null);
-    const live = notesByPathRef.current.get(pathToNoteKey(note.path)) ?? note;
+    captureDeletedDraft();
+    let live = notesByPathRef.current.get(pathToNoteKey(note.path)) ?? note;
+    const pendingDraft = deletedActiveNoteRef.current;
+    if (
+      pendingDraft &&
+      pathToNoteKey(pendingDraft.path) === pathToNoteKey(live.path) &&
+      typeof pendingDraft.content === 'string' &&
+      live.content !== pendingDraft.content
+    ) {
+      live = { ...live, content: pendingDraft.content };
+    }
     activeNoteRef.current = live;
     setActiveNote(live);
     syncWorkspaceState('split', 'editor+graph');
@@ -5036,6 +5664,7 @@ export default function App() {
     }
 
     if (matched) {
+      captureDeletedDraft();
       const live = notesByPathRef.current.get(pathToNoteKey(matched.path)) ?? matched;
       activeNoteRef.current = live;
       setActiveNote(live);
@@ -5089,6 +5718,47 @@ export default function App() {
     }
   };
 
+  // Open any note by path/title/reference, including notes whose sidebar page
+  // has not been loaded into the local `notes` array (paged vaults).
+  const openNoteByRef = async (rawRef: string): Promise<NoteFile | null> => {
+    const clean = String(rawRef ?? '').trim();
+    if (!clean) return null;
+    let note = findNoteByRef(clean);
+    if (!note && settings.vaultPath) {
+      try {
+        const rawQuery = clean.replace(/\\/g, '/');
+        const relativeQuery = normalizeVaultRelativePath(toVaultRelative(rawQuery));
+        const query = rawQuery.startsWith('/') || /^[A-Za-z]:\//.test(rawQuery)
+          ? relativeQuery || rawQuery
+          : clean.replace(/\.md$/i, '');
+        const refs = await tauriAPI.resolveNoteRefs({
+          vaultPath: settings.vaultPath,
+          fromPath: activeNoteRef.current?.path ?? null,
+          targets: [query],
+        });
+        const ref = Array.isArray(refs)
+          ? (refs.find((entry) => entry && typeof entry.query === 'string') ?? refs[0])
+          : null;
+        if (ref?.exists && ref.path) {
+          const rel = normalizeVaultRelativePath(ref.relativePath || toVaultRelative(ref.path));
+          note =
+            notesByPathRef.current.get(pathToNoteKey(ref.path)) ?? {
+              path: ref.path,
+              relativePath: rel,
+              name: baseNameOf(rel),
+              title: ref.title || clean.replace(/\.md$/i, ''),
+              updatedAt: 0,
+            };
+        }
+      } catch {
+        // Command unavailable or failed: fall through to "not found".
+      }
+    }
+    if (!note) return null;
+    handleSelectNote(note);
+    return note;
+  };
+
   // Cross-surface chat navigation for the shared library. Either side drops a
   // request here; the target consumes it once (then clears it via callback).
   const [copilotOpenRequest, setCopilotOpenRequest] = useState<{ sessionId: string; ts: number } | null>(null);
@@ -5130,6 +5800,7 @@ export default function App() {
     setIngestionHidden,
     navigateWorkspace,
     handleSelectNote,
+    openNoteByRef,
     handleNewNote,
     handleNewFolder,
     openSettings,
@@ -5155,10 +5826,11 @@ export default function App() {
     },
     openNote: async (ref) => {
       const live = appBridgeLiveRef.current;
-      const wanted = [ref.path, ref.relativePath, ref.title, ref.note]
+      const candidates = [ref.path, ref.relativePath, ref.title, ref.note]
         .filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
-        .map((value) => value.trim().toLowerCase());
-      if (!wanted.length) throw new Error('A note title or path is required.');
+        .map((value) => value.trim());
+      if (!candidates.length) throw new Error('A note title or path is required.');
+      const wanted = candidates.map((value) => value.toLowerCase());
       const list = live.notes as NoteFile[];
       const find = (matcher: (note: NoteFile) => boolean) => list.find(matcher);
       const normalize = (value: string) => value.replace(/\\/g, '/').replace(/\.md$/i, '').toLowerCase();
@@ -5173,9 +5845,15 @@ export default function App() {
         );
         if (note) break;
       }
-      if (!note) throw new Error(`Note "${ref.title ?? ref.path ?? ref.relativePath ?? ref.note}" was not found.`);
-      live.handleSelectNote(note);
-      return { note: { path: note.path, title: note.title } };
+      if (note) {
+        live.handleSelectNote(note);
+        return { note: { path: note.path, title: note.title } };
+      }
+      for (const candidate of candidates) {
+        const opened = await live.openNoteByRef(candidate) as NoteFile | null;
+        if (opened) return { note: { path: opened.path, title: opened.title } };
+      }
+      throw new Error(`Note "${ref.title ?? ref.path ?? ref.relativePath ?? ref.note}" was not found.`);
     },
     closeNote: async () => {
       const live = appBridgeLiveRef.current;
@@ -5362,6 +6040,8 @@ export default function App() {
             onRequestSourceIdsForPaths={requestSourceIdsForPaths}
             resolveFolderSourceIds={resolveFolderSourceIds}
             onToggleFolderSource={toggleFolderSource}
+            onVisibleFoldersChange={handleVisibleFoldersChange}
+            sourceInvalidation={sourceInvalidation}
             embeddingProgress={embeddingProgress}
             indexMaintenanceProgress={indexMaintenanceProgress}
           />
@@ -5376,16 +6056,16 @@ export default function App() {
       <div className="workspace-shell" inert={expandedAI} aria-hidden={expandedAI} style={{ width: panels.workspaceWidth, marginLeft: expandedAI ? 0 : layoutSize.gap }}>
       <MaterialSurface className="min-w-0 flex flex-col h-full overflow-hidden" as="div">
       <div data-region="workspace" className="flex-1 min-w-0 flex flex-col h-full overflow-hidden">
-        {deletedActiveNote &&
-          activeNote &&
-          pathToNoteKey(deletedActiveNote.path) === pathToNoteKey(activeNote.path) && (
+        {deletedActiveNote && (
           <div
             role="alert"
             data-note-deleted-banner=""
             className="flex items-center gap-2 border-b border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-100"
           >
             <span className="min-w-0 flex-1 truncate">
-              “{deletedActiveNote.title}” was deleted on disk. Your unsaved text is still here.
+              {activeNote && pathToNoteKey(deletedActiveNote.path) === pathToNoteKey(activeNote.path)
+                ? `“${deletedActiveNote.title}” was deleted on disk. Your unsaved text is still here.`
+                : `“${deletedActiveNote.title}” was deleted on disk. Your unsaved draft is kept.`}
             </span>
             <button
               type="button"
@@ -5521,13 +6201,14 @@ export default function App() {
               <ErrorBoundary fallbackTitle="Notebook encountered an error">
                 <StudyWorkspace config={settings.omniRoute} modelPicker={chatModelPicker} onVaultChanged={handleAgentVaultChanged} onConfigChange={handleProviderConfigChange} unsavedPaths={studyUnsavedPaths} key={settings.vaultPath} vaultPath={settings.vaultPath}
                   workspaceOpen={layout === 'notebook'}
+                  sourceInvalidation={sourceInvalidation}
                   onImport={() => setIsIngestModalOpen(true)} onOpenSettings={() => openSettings('ai')}
                   onSourceChooserStateChange={handleSourceChooserState}
                   registerSourceChooserActions={registerSourceChooserActions}
                   onRevealSourcesSidebar={revealSourcesSidebar}
                   researchRequest={notebookResearchRequest}
                   onResearchRequestHandled={clearNotebookResearchRequest}
-                  onOpenNote={path => { const found = notes.find(n => n.relativePath === path); if (found) handleSelectNote(found); }} />
+                  onOpenNote={path => { void openNoteByRef(path); }} />
               </ErrorBoundary>
             </div>
           )}

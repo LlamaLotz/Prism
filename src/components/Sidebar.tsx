@@ -10,7 +10,7 @@ import {
 import { parseTagSearch } from '../utils/tagSearch';
 import { copyText } from '../utils/clipboard';
 import { appController } from '../services/appController';
-import { NoteFile, tauriAPI, type EmbeddingProgress, type IndexMaintenanceProgress, type NotebookWebSource, type NotebookWebSourcePreview, type StudyFolderSourceIdsResponse } from '../types';
+import { NoteFile, tauriAPI, type EmbeddingProgress, type IndexMaintenanceProgress, type NotebookSourceTreeInvalidation, type NotebookWebSource, type NotebookWebSourcePreview, type StudyFolderSourceIdsResponse } from '../types';
 import { useIngestion } from '../services/ingestionStore';
 import { knowledge, type SearchHit, type SearchPage } from '../services/knowledge';
 import type { Collection } from '../services/study';
@@ -27,6 +27,8 @@ import {
   folderItemCount,
   folderItemLabel,
   formatItemCount,
+  normalizeVaultRelativePath,
+  parentRelativePathOf,
   type VaultFolderNode,
   type VaultTreeFolderEntry,
 } from '../utils/vaultTree';
@@ -129,7 +131,7 @@ interface SidebarProps {
   /** Increment to expand the sidebar and focus the Notebook Sources bar. */
   sourcesReveal?: number | null;
   /** Resolve stable source ids for the visible note rows via sourceIdsForPaths. */
-  onRequestSourceIdsForPaths?: (paths: string[]) => void;
+  onRequestSourceIdsForPaths?: (paths: string[]) => void | Promise<boolean>;
   /** Resolve all note source ids below a folder via recursive folderSourceIds. */
   resolveFolderSourceIds?: (folder: string) => Promise<StudyFolderSourceIdsResponse | null>;
   /** Add/remove every note in a folder via folderSourceIds (limit-aware). */
@@ -137,6 +139,8 @@ interface SidebarProps {
   notebookId?: string | null;
   embeddingProgress?: EmbeddingProgress | null;
   indexMaintenanceProgress?: IndexMaintenanceProgress | null;
+  onVisibleFoldersChange?: (folders: string[]) => void;
+  sourceInvalidation?: NotebookSourceTreeInvalidation | null;
 }
 
 type FolderNode = VaultFolderNode;
@@ -293,6 +297,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   notebookId = null,
   embeddingProgress = null,
   indexMaintenanceProgress = null,
+  onVisibleFoldersChange,
+  sourceInvalidation = null,
 }) => {
   const gloss = useGlisseTheme().active;
   const [search, setSearch] = useState('');
@@ -582,7 +588,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         Math.ceil((virtualScroll.top + virtualScroll.height) / SIDEBAR_ROW_HEIGHT) + SIDEBAR_OVERSCAN,
       )
     : 0;
-  const loadingMoreRef = useRef<Set<string>>(new Set());
+  const loadingMoreRef = useRef<Map<string, { offset: number; at: number }>>(new Map());
   useEffect(() => {
     if (!virtualWindowActive) return;
     const el = treeScrollRef.current;
@@ -643,11 +649,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
     if (!target) return;
     const rel = target.relativePath;
     const nextOffset = folderNextOffsets.get(rel);
-    if (nextOffset == null || folderLoading?.has(rel) || loadingMoreRef.current.has(rel)) return;
-    loadingMoreRef.current.add(rel);
+    if (nextOffset == null || folderLoading?.has(rel)) return;
+    const previous = loadingMoreRef.current.get(rel);
+    const now = Date.now();
+    if (previous && previous.offset === nextOffset && now - previous.at < 600) return;
+    loadingMoreRef.current.set(rel, { offset: nextOffset, at: now });
     onLoadMoreNotes(rel, nextOffset);
-    const timer = window.setTimeout(() => loadingMoreRef.current.delete(rel), 600);
-    return () => window.clearTimeout(timer);
   }, [useVirtualTree, virtualEnd, flatRows, folderNextOffsets, folderLoading, onLoadMoreNotes]);
   const allFolderPaths = useMemo(() => {
     const paths: string[] = [];
@@ -810,8 +817,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const folderSourceMapRef = useRef(folderSourceMap);
   folderSourceMapRef.current = folderSourceMap;
   const folderSourcePendingRef = useRef<Set<string>>(new Set());
+  const folderRequestSeqRef = useRef<Map<string, number>>(new Map());
+  const folderRequestSeqCounterRef = useRef(0);
   const sourceRequestEpochRef = useRef(0);
   const requestedSourcePathsRef = useRef<Set<string>>(new Set());
+  const [sourceRetryTick, setSourceRetryTick] = useState(0);
+  const sourceRetryTimerRef = useRef<number | null>(null);
   const visibleFolderPaths = useMemo(() => {
     if (!sourceChooserMode) return [] as string[];
     const folders: string[] = [];
@@ -826,12 +837,118 @@ export const Sidebar: React.FC<SidebarProps> = ({
     return folders;
   }, [sourceChooserMode, visibleFlatRows]);
 
+  // Tell App which folders/notes are currently visible so trimming never drops
+  // the folder being viewed.
+  useEffect(() => {
+    if (!onVisibleFoldersChange) return;
+    const folders = new Set<string>();
+    for (const row of visibleFlatRows) {
+      if (row.kind === 'folder') {
+        const normalized = normalizeVaultRelativePath(row.folder.relativePath).toLowerCase();
+        if (normalized) folders.add(normalized);
+      } else if (row.kind === 'note') {
+        const parent = parentRelativePathOf(normalizeVaultRelativePath(row.note.relativePath || row.note.path)).toLowerCase();
+        if (parent) folders.add(parent);
+      }
+    }
+    if (hasSearch) {
+      for (const entry of searchResults) {
+        const parent = parentRelativePathOf(normalizeVaultRelativePath(entry.note.relativePath || entry.note.path)).toLowerCase();
+        if (parent) folders.add(parent);
+      }
+    }
+    onVisibleFoldersChange(Array.from(folders));
+  }, [onVisibleFoldersChange, visibleFlatRows, hasSearch, searchResults]);
+
   useEffect(() => {
     sourceRequestEpochRef.current += 1;
     folderSourcePendingRef.current.clear();
+    folderRequestSeqRef.current.clear();
     requestedSourcePathsRef.current.clear();
+    if (sourceRetryTimerRef.current !== null) {
+      window.clearTimeout(sourceRetryTimerRef.current);
+      sourceRetryTimerRef.current = null;
+    }
     setFolderSourceMap(new Map());
   }, [vaultPath, notebookId, notebookTitle]);
+
+  useEffect(() => () => {
+    if (sourceRetryTimerRef.current !== null) {
+      window.clearTimeout(sourceRetryTimerRef.current);
+      sourceRetryTimerRef.current = null;
+    }
+  }, []);
+
+  // Invalidate only the affected folder caches/requested paths when the vault
+  // tree changes; a resync clears everything.
+  useEffect(() => {
+    if (!sourceInvalidation || !sourceInvalidation.token) return;
+    if (sourceInvalidation.clearAll) {
+      sourceRequestEpochRef.current += 1;
+      folderSourcePendingRef.current.clear();
+      folderRequestSeqRef.current.clear();
+      requestedSourcePathsRef.current.clear();
+      setFolderSourceMap(previous => (previous.size ? new Map() : previous));
+      return;
+    }
+    const clearFolders = new Set<string>();
+    const addFolderWithAncestors = (raw: string) => {
+      let folder = normalizeSourcePath(raw);
+      while (folder) {
+        clearFolders.add(folder);
+        folder = parentRelativePathOf(folder);
+      }
+    };
+    for (const folder of sourceInvalidation.folders) addFolderWithAncestors(folder);
+    const prefixes = sourceInvalidation.folderPrefixes.map(folder => normalizeSourcePath(folder)).filter(Boolean);
+    for (const move of sourceInvalidation.movedFolders) {
+      addFolderWithAncestors(move.oldRelativePath);
+      addFolderWithAncestors(move.newRelativePath);
+    }
+    for (const folder of sourceInvalidation.removedFolders) addFolderWithAncestors(folder);
+    for (const folder of sourceInvalidation.addedFolders) addFolderWithAncestors(folder);
+    const shouldClearFolder = (folder: string) => {
+      const lower = normalizeSourcePath(folder);
+      if (clearFolders.has(lower)) return true;
+      return prefixes.some(prefix => lower === prefix || lower.startsWith(`${prefix}/`));
+    };
+    setFolderSourceMap(previous => {
+      if (previous.size === 0) return previous;
+      let changed = false;
+      const next = new Map(previous);
+      for (const folder of Array.from(next.keys())) {
+        if (shouldClearFolder(folder)) {
+          next.delete(folder);
+          changed = true;
+        }
+      }
+      return changed ? next : previous;
+    });
+    for (const folder of Array.from(folderSourcePendingRef.current)) {
+      if (shouldClearFolder(folder)) folderSourcePendingRef.current.delete(folder);
+    }
+    for (const folder of Array.from(folderRequestSeqRef.current.keys())) {
+      if (shouldClearFolder(folder)) folderRequestSeqRef.current.delete(folder);
+    }
+    const touchedPaths = new Set<string>();
+    for (const raw of sourceInvalidation.removedPaths) touchedPaths.add(normalizeSourcePath(raw));
+    for (const raw of sourceInvalidation.addedPaths) touchedPaths.add(normalizeSourcePath(raw));
+    for (const move of sourceInvalidation.movedNotes) {
+      touchedPaths.add(normalizeSourcePath(move.oldRelativePath));
+      touchedPaths.add(normalizeSourcePath(move.newRelativePath));
+    }
+    const pathPrefixes = [
+      ...prefixes,
+      ...sourceInvalidation.movedFolders.flatMap(move => [normalizeSourcePath(move.oldRelativePath), normalizeSourcePath(move.newRelativePath)]),
+      ...sourceInvalidation.removedFolders.map(normalizeSourcePath),
+      ...sourceInvalidation.addedFolders.map(normalizeSourcePath),
+    ].filter(Boolean);
+    for (const path of Array.from(requestedSourcePathsRef.current)) {
+      if (touchedPaths.has(path) || pathPrefixes.some(prefix => path === prefix || path.startsWith(`${prefix}/`))) {
+        requestedSourcePathsRef.current.delete(path);
+      }
+    }
+  }, [sourceInvalidation]);
 
   useEffect(() => {
     if (!sourceChooserMode || !onRequestSourceIdsForPaths || !visibleSourcePathsKey) return;
@@ -843,8 +960,24 @@ export const Sidebar: React.FC<SidebarProps> = ({
       requestedSourcePathsRef.current.add(key);
       pending.push(rawPath);
     }
-    if (pending.length) onRequestSourceIdsForPaths(pending);
-  }, [sourceChooserMode, onRequestSourceIdsForPaths, visibleSourcePathsKey]);
+    if (!pending.length) return;
+    const retry = () => {
+      for (const rawPath of pending) requestedSourcePathsRef.current.delete(normalizeSourcePath(rawPath));
+      if (sourceRetryTimerRef.current !== null) return;
+      sourceRetryTimerRef.current = window.setTimeout(() => {
+        sourceRetryTimerRef.current = null;
+        setSourceRetryTick(tick => tick + 1);
+      }, 500);
+    };
+    try {
+      const result = onRequestSourceIdsForPaths(pending);
+      if (result && typeof (result as Promise<boolean>).then === 'function') {
+        void Promise.resolve(result).then(ok => { if (ok === false) retry(); }).catch(retry);
+      }
+    } catch {
+      retry();
+    }
+  }, [sourceChooserMode, onRequestSourceIdsForPaths, visibleSourcePathsKey, sourceRetryTick]);
 
   useEffect(() => {
     if (!sourceChooserMode || !resolveFolderSourceIds || visibleFolderPaths.length === 0) return;
@@ -852,8 +985,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
     for (const folder of visibleFolderPaths) {
       if (folderSourceMapRef.current.has(folder) || folderSourcePendingRef.current.has(folder)) continue;
       folderSourcePendingRef.current.add(folder);
+      const seq = ++folderRequestSeqCounterRef.current;
+      folderRequestSeqRef.current.set(folder, seq);
       void resolveFolderSourceIds(folder)
         .then((response) => {
+          if (folderRequestSeqRef.current.get(folder) !== seq) return;
+          folderRequestSeqRef.current.delete(folder);
           folderSourcePendingRef.current.delete(folder);
           if (!response || epoch !== sourceRequestEpochRef.current) return;
           setFolderSourceMap((previous) => {
@@ -864,10 +1001,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
           });
         })
         .catch(() => {
-          folderSourcePendingRef.current.delete(folder);
+          if (folderRequestSeqRef.current.get(folder) === seq) {
+            folderRequestSeqRef.current.delete(folder);
+            folderSourcePendingRef.current.delete(folder);
+          }
         });
     }
-  }, [sourceChooserMode, resolveFolderSourceIds, visibleFolderPaths, folderSourceMap]);
+  }, [sourceChooserMode, resolveFolderSourceIds, visibleFolderPaths, folderSourceMap, sourceInvalidation]);
 
   const isNoteSourceSelected = (note: NoteFile) => {
     if (!sourceChooserMode) return false;

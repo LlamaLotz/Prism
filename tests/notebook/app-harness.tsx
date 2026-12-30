@@ -135,7 +135,39 @@ if (query.has('paged-sources')) {
   // while sourceIdsForPaths can still resolve the rest for visible rows.
   collections = [{ id: 'c1', title: 'Learning across disciplines', sourceIds: ['s1', 's4'], revision: 1 }];
 }
+const vaultTwoFiles = [
+  { path: '/vault2/Research/Two.md', relativePath: 'Research/Two.md', name: 'Two.md', title: 'Two', updatedAt: 1 },
+];
+const vaultTwoFolders = ['Research'];
+let pendingVaultOneFolderResolvers: Array<() => void> = [];
+if (query.has('huge-folder')) {
+  vaultFolders = ['Big'];
+  vaultFiles = Array.from({ length: 24_000 }, (_, index) => {
+    const title = `Note ${String(index + 1).padStart(5, '0')}`;
+    return {
+      path: `/vault/Big/${title}.md`,
+      relativePath: `Big/${title}.md`,
+      name: `${title}.md`,
+      title,
+      updatedAt: 1,
+    };
+  });
+}
+if (query.has('many-root-notes')) {
+  vaultFolders = [];
+  vaultFiles = Array.from({ length: 3_000 }, (_, index) => {
+    const title = `Note ${String(index + 1).padStart(5, '0')}`;
+    return {
+      path: `/vault/${title}.md`,
+      relativePath: `${title}.md`,
+      name: `${title}.md`,
+      title,
+      updatedAt: 1,
+    };
+  });
+}
 let readFailuresLeft = query.has('readfail') ? 2 : query.has('readfail-once') ? 1 : 0;
+let sourceIdsFailuresLeft = query.has('source-fail-first') ? 1 : 0;
 let topicFailActive = query.has('topicfail');
 const artifacts = query.has('empty') ? [] : [{
   id: 'a1', collectionId: 'c1', kind: 'flashcards' as const, title: 'Thirukkural structure', version: 1,
@@ -168,7 +200,7 @@ const settings = {
     brainDisplay: query.get('braindisplay') || 'living',
   },
   linking: { backfillOnVaultOpen: query.has('slow-backfill') },
-  system: { watchVault: false, syncH1OnStartup: false, versionRetentionDays: 0 },
+  system: { watchVault: false, syncH1OnStartup: query.has('h1-sync'), versionRetentionDays: 0 },
   omniRoute: { provider: 'fixture', apiKey: 'fixture-key', baseUrl: 'https://fixture.example/v1', model: 'default-model', temperature: 0.7, injectUserProfile: false, userProfile: '' },
   models: {
     privacy: 'ask_before_cloud',
@@ -205,6 +237,9 @@ if (query.has('credential')) {
 }
 
 const noteContents: Record<string,string> = {};
+if (query.has('h1-sync')) {
+  noteContents['/vault/Research/Field notes.md'] = '# Wrong heading\n\nBody text\n';
+}
 let localQwenInstalled = query.has('qwen-ready');
 let localQwenRunning = false;
 let localQwenTier = 'qwen3.5-9b';
@@ -622,7 +657,7 @@ const fixtureParentFolder = (path: string) => {
   const slash = rel.lastIndexOf('/');
   return slash >= 0 ? rel.slice(0, slash) : '';
 };
-const fixtureFoldersWithDescendants = () => {
+const fixtureFoldersWithDescendants = (files = vaultFiles, folders = vaultFolders) => {
   const set = new Set<string>();
   const addChain = (rel: string) => {
     const parts = normalizeFixtureRel(rel).split('/').filter(Boolean);
@@ -632,22 +667,22 @@ const fixtureFoldersWithDescendants = () => {
       set.add(acc);
     }
   };
-  for (const folder of vaultFolders) addChain(folder);
-  for (const file of vaultFiles) {
+  for (const folder of folders) addChain(folder);
+  for (const file of files) {
     const parent = fixtureParentFolder(file.relativePath ?? file.path);
     if (parent) addChain(parent);
   }
   return Array.from(set).sort((a, b) => a.localeCompare(b));
 };
-const fixtureFolderEntries = () => {
-  const allFolders = fixtureFoldersWithDescendants();
+const fixtureFolderEntries = (files = vaultFiles, folders = vaultFolders) => {
+  const allFolders = fixtureFoldersWithDescendants(files, folders);
   const folderSet = new Set(allFolders);
   return allFolders
     .map((relativePath) => {
       const parentRelativePath = fixtureParentFolder(relativePath);
       const name = relativePath.split('/').pop() ?? relativePath;
       const directFolderCount = allFolders.filter((folder) => fixtureParentFolder(folder) === relativePath).length;
-      const directNoteCount = vaultFiles.filter(
+      const directNoteCount = files.filter(
         (file) => fixtureParentFolder(file.relativePath ?? file.path) === relativePath,
       ).length;
       return {
@@ -661,7 +696,11 @@ const fixtureFolderEntries = () => {
     })
     .filter((entry) => folderSet.has(entry.relativePath));
 };
-const fixtureSnapshot = (args: any) => {
+const fixtureSnapshot = async (args: any) => {
+  const requestedVault = String(args.vaultPath ?? '').replace(/\\/g, '/').replace(/\/+$/, '');
+  const isVaultTwo = requestedVault === '/vault2';
+  const files = isVaultTwo ? vaultTwoFiles : vaultFiles;
+  const foldersList = isVaultTwo ? vaultTwoFolders : vaultFolders;
   const parent = normalizeFixtureRel(args.parentRelativePath);
   const limit = Math.min(5000, Math.max(1, Number(args.limit ?? 500) || 500));
   let offset = Math.max(0, Number(args.offset ?? 0) || 0);
@@ -669,7 +708,13 @@ const fixtureSnapshot = (args: any) => {
     ? Number(args.cursor.slice('mock:'.length))
     : null;
   if (cursor !== null && Number.isFinite(cursor)) offset = Math.max(0, cursor);
-  const allNotes = vaultFiles
+  if (query.has('vault-switch') && !isVaultTwo && parent === 'Research') {
+    await new Promise<void>((resolve) => pendingVaultOneFolderResolvers.push(resolve));
+  }
+  if (query.has('slow-folders') && !isVaultTwo && parent !== '') {
+    await new Promise<void>((resolve) => setTimeout(resolve, 700));
+  }
+  const allNotes = files
     .filter((file) => fixtureParentFolder(file.relativePath ?? file.path) === parent)
     .map((file) => ({
       path: file.path,
@@ -680,9 +725,9 @@ const fixtureSnapshot = (args: any) => {
     .sort((a, b) => a.title.toLowerCase().localeCompare(b.title.toLowerCase()) || a.path.localeCompare(b.path));
   const page = allNotes.slice(offset, offset + limit);
   const hasMore = offset + limit < allNotes.length;
-  const folders = fixtureFolderEntries();
+  const folders = fixtureFolderEntries(files, foldersList);
   return {
-    totalNotes: vaultFiles.length,
+    totalNotes: files.length,
     totalFolders: folders.length,
     indexedFromCache: true,
     reconciling: false,
@@ -697,11 +742,76 @@ const fixtureSourceForPath = (path: string) => {
   const wanted = normalizeFixtureRel(path).toLowerCase();
   return sources.find((source) => normalizeFixtureRel(source.path).toLowerCase() === wanted);
 };
+const fixtureResolveNoteRefs = (args: any) => {
+  const requestedVault = String(args.vaultPath ?? '').replace(/\\/g, '/').replace(/\/+$/, '');
+  const isVaultTwo = requestedVault === '/vault2';
+  const files = isVaultTwo ? vaultTwoFiles : vaultFiles;
+  const rootRel = isVaultTwo ? 'vault2' : 'vault';
+  const fromPath = normalizeFixtureRel(String(args.fromPath ?? '').replace(/^\/+/, ''));
+  const fromRel = fromPath.startsWith(`${rootRel}/`) ? fromPath.slice(rootRel.length + 1) : fromPath;
+  const fromFolder = fixtureParentFolder(fromRel);
+  const targets = Array.isArray(args.targets) ? args.targets as string[] : [];
+  return targets.map((queryText) => {
+    const raw = normalizeFixtureRel(String(queryText ?? '').replace(/^\/+/, ''));
+    const absolute = raw.toLowerCase();
+    const relInput = absolute.startsWith(`${rootRel}/`) ? raw.slice(rootRel.length + 1) : raw;
+    const relLower = relInput.toLowerCase();
+    const stem = relLower.replace(/\.md$/i, '');
+    const match = (file: typeof files[number]) => {
+      const rel = normalizeFixtureRel(file.relativePath ?? file.path).toLowerCase();
+      const abs = normalizeFixtureRel(file.path).toLowerCase();
+      return abs === absolute || rel === relLower || rel.replace(/\.md$/i, '') === stem;
+    };
+    let file = files.find(match);
+    if (!file) {
+      const suffixMatches = files.filter((candidate) => {
+        const rel = normalizeFixtureRel(candidate.relativePath ?? candidate.path).toLowerCase();
+        return rel.endsWith(`/${relLower}`) || rel.replace(/\.md$/i, '').endsWith(`/${stem}`);
+      });
+      file = suffixMatches.length === 1 ? suffixMatches[0] : suffixMatches.find((candidate) =>
+        fixtureParentFolder(normalizeFixtureRel(candidate.relativePath ?? candidate.path)) === fromFolder);
+    }
+    if (!file) {
+      const base = stem.split('/').pop() ?? stem;
+      const titleMatches = files.filter((candidate) =>
+        String(candidate.title ?? '').toLowerCase() === base ||
+        normalizeFixtureRel(candidate.relativePath ?? candidate.path).replace(/\.md$/i, '').split('/').pop()?.toLowerCase() === base);
+      const sameFolder = titleMatches.filter((candidate) =>
+        fixtureParentFolder(normalizeFixtureRel(candidate.relativePath ?? candidate.path)) === fromFolder);
+      file = sameFolder.length === 1 ? sameFolder[0] : (titleMatches.length === 1 ? titleMatches[0] : sameFolder[0] ?? titleMatches[0]);
+    }
+    if (file) {
+      const relativePath = normalizeFixtureRel(file.relativePath ?? file.path);
+      return {
+        query: String(queryText ?? ''),
+        exists: true,
+        path: file.path,
+        relativePath,
+        title: file.title,
+      };
+    }
+    const fallbackRel = relInput ? (relInput.toLowerCase().endsWith('.md') ? relInput : `${relInput}.md`) : '';
+    return {
+      query: String(queryText ?? ''),
+      exists: false,
+      path: fallbackRel ? `/${rootRel}/${fallbackRel}` : raw,
+      relativePath: fallbackRel || raw,
+      title: fallbackRel.split('/').pop()?.replace(/\.md$/i, '') || String(queryText ?? ''),
+    };
+  });
+};
 Object.assign(window, {
   fixtureEmit: emitEvent,
   fixtureEventCount: (event: string) => eventHandlers[event]?.size ?? 0,
   fixtureVaultFiles: () => structuredClone(vaultFiles),
   fixtureSetVaultFiles: (next: typeof vaultFiles) => { vaultFiles = structuredClone(next); },
+  fixtureAddSource: (source: typeof sources[number]) => {
+    sources.push(structuredClone(source));
+  },
+  fixtureReleaseVaultOne: () => {
+    for (const resolve of pendingVaultOneFolderResolvers) resolve();
+    pendingVaultOneFolderResolvers = [];
+  },
   fixtureRecoverTopics: () => {
     topicFailActive = false;
   },
@@ -743,7 +853,9 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
           return structuredClone(annotationFile);
         }
         case 'write_file': noteContents[args.filePath] = args.content; return null;
-        case 'get_vault_tree_snapshot': return fixtureSnapshot(args);
+        case 'get_vault_tree_snapshot': return await fixtureSnapshot(args);
+        case 'resolve_note_refs': return fixtureResolveNoteRefs(args);
+        case 'select_folder': return query.has('vault-switch') ? '/vault2' : null;
         case 'get_graph_version': return graphVersion;
         case 'get_embedding_progress': return { state: 'idle', embeddedNotes: 0, totalNotes: vaultFiles.length, failedNotes: 0, reason: null };
         case 'backfill_embeddings': return query.has('slow-backfill') ? new Promise(() => {}) : 0;
@@ -1221,7 +1333,9 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
         case 'model_service_status': return { state: 'ready', command: '', message: 'Ready' };
         case 'study_chat': return true;
         case 'study_export': return true;
-        case 'study_save_as_note': return { relativePath: 'Notebook/Learning/Saved Material.md' };
+        case 'study_save_as_note': return query.has('many-root-notes')
+          ? { relativePath: 'Note 03000.md' }
+          : { relativePath: 'Notebook/Learning/Saved Material.md' };
         case 'agent_list_tools': return [{ name: 'read_note', description: 'Read a note', requiresApproval: false }];
         case 'study_request': {
           const payload = args.payload ?? {};
@@ -1254,6 +1368,10 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
               return { items: byQuery(items), nextOffset: null };
             }
             case 'sourceIdsForPaths': {
+              if (sourceIdsFailuresLeft > 0) {
+                sourceIdsFailuresLeft -= 1;
+                throw new Error('STORAGE_ERROR: fixture sourceIdsForPaths failed');
+              }
               const paths = Array.isArray(payload.paths) ? payload.paths as string[] : [];
               return {
                 items: paths.flatMap((path) => {
