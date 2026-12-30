@@ -919,7 +919,9 @@ fn a_million_notes_scan_time_recall_and_memory() {
     }
     // The other blocks only have to cost what real ones cost.
     for i in NOTES..BLOCKS {
-        let words: Vec<u64> = (0..4).map(|w| splitmix(i * 4 + w)).collect();
+        let words: Vec<u64> = (0..BLOCK_BITS as u64 / 64)
+            .map(|w| splitmix(i * 12 + w))
+            .collect();
         block_writer.push(i, &words).unwrap();
     }
     notes.publish(note_writer, Default::default()).unwrap();
