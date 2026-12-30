@@ -185,10 +185,10 @@ pub fn reconcile_tags(conn: &Connection, vault_id: &str) -> Result<usize, String
             if removed == 0 {
                 break;
             }
+            crate::db::bump_tag_generation(conn)?;
             batches += 1;
         }
     }
-    crate::topics::invalidate_topic_cache();
     Ok(synced)
 }
 
@@ -1052,6 +1052,10 @@ pub(crate) fn sync_in_tx(
         }
     }
     refresh_meta_fts(&tx, path)?;
+    // Added, revived or retitled: topic counts and lists change.
+    if title_changed {
+        crate::db::bump_tag_generation(tx)?;
+    }
     bump_vault_revision(tx, vault_id)?;
     crate::db::note_graph_changed();
     Ok((id, true))
@@ -1071,6 +1075,10 @@ pub(crate) fn record_path_change(c: &Connection, path: &str, kind: &str) -> Resu
     };
     for vault_id in &vaults {
         bump_vault_revision(c, vault_id)?;
+    }
+    // Every caller removes or moves the note.
+    if !vaults.is_empty() {
+        crate::db::bump_tag_generation(c)?;
     }
     c.execute("INSERT INTO knowledge_events(vault_id,kind,entity_id) SELECT vault_id,?2,id FROM knowledge_notes WHERE path=?1 AND deleted=0", params![path,kind]).map_err(|e|e.to_string())?;
     Ok(())
@@ -1131,7 +1139,6 @@ pub fn remove(conn: &Connection, path: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     remove_in_tx(&tx, path)?;
     tx.commit().map_err(|e| e.to_string())?;
-    crate::topics::invalidate_topic_cache();
     crate::db::note_graph_changed();
     Ok(())
 }
@@ -1283,6 +1290,7 @@ pub fn reconcile_paths(conn: &Connection, vault_id: &str) -> Result<usize, Strin
             .map_err(|e| e.to_string())?;
     }
 
+    crate::db::bump_tag_generation(&tx)?;
     tx.commit().map_err(|e| e.to_string())?;
     crate::db::note_graph_changed();
     Ok(stale.len())
@@ -1542,6 +1550,7 @@ pub fn reconcile_vault_aliases(
             .map_err(|e| e.to_string())?;
         count += 1;
     }
+    crate::db::bump_tag_generation(&tx)?;
     bump_vault_revision(&tx, vault_id)?;
     tx.commit().map_err(|e| e.to_string())?;
     for path in rewritten_paths {

@@ -63,7 +63,6 @@ struct CachedTopicEntry {
     key: String,
     tag: String,
     note_count: usize,
-    variants: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -80,8 +79,8 @@ fn topic_cache() -> &'static Mutex<HashMap<String, Arc<CachedTopicSet>>> {
     TOPIC_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Drops all cached topic counts; called whenever tag/publication state changes
-/// or a vault is activated.
+/// Drops all cached topic counts when a vault is activated; changes made while
+/// running are tracked by `db::bump_tag_generation`.
 pub(crate) fn invalidate_topic_cache() {
     if let Some(cache) = TOPIC_CACHE.get() {
         cache
@@ -125,7 +124,6 @@ const TOPIC_SCAN_SQL: &str =
 
 struct TopicScan {
     counts: HashMap<String, (String, usize)>,
-    variants: HashMap<String, Vec<String>>,
     total_tagged: usize,
 }
 
@@ -143,7 +141,6 @@ fn scan_vault_tags(
         .query(params![prefix, upper, vault_id])
         .map_err(|e| e.to_string())?;
     let mut counts: HashMap<String, (String, usize)> = HashMap::new();
-    let mut variants: HashMap<String, Vec<String>> = HashMap::new();
     let mut total_tagged = 0usize;
     let mut current_note: Option<String> = None;
     let mut seen: HashSet<String> = HashSet::new();
@@ -171,12 +168,6 @@ fn scan_vault_tags(
         let Some(key) = crate::db::tag_key(&raw) else {
             continue;
         };
-        if filter.is_none() {
-            let list = variants.entry(key.clone()).or_default();
-            if !list.iter().any(|existing| existing == &raw) && list.len() < 64 {
-                list.push(raw.clone());
-            }
-        }
         if !seen.insert(key.clone()) {
             continue;
         }
@@ -199,23 +190,22 @@ fn scan_vault_tags(
     }
     Ok(TopicScan {
         counts,
-        variants,
         total_tagged,
     })
 }
 
 fn cache_identity(conn: &Connection, vault_id: &str) -> Result<(String, String), String> {
     let path = conn.path().unwrap_or("").to_string();
-    let revision: i64 = conn
+    let generation: i64 = conn
         .query_row(
-            "SELECT COALESCE(revision,0) FROM knowledge_vaults WHERE id=?1",
-            [vault_id],
+            "SELECT CAST(cursor AS INTEGER) FROM maintenance_state
+             WHERE vault_id='' AND task='tag_generation'",
+            [],
             |r| r.get(0),
         )
         .optional()
         .map_err(|e| e.to_string())?
         .unwrap_or(0);
-    let graph = crate::db::current_graph_version(Some(conn));
     let total_changes: i64 = conn
         .query_row("SELECT total_changes()", [], |r| r.get(0))
         .unwrap_or(0);
@@ -224,7 +214,8 @@ fn cache_identity(conn: &Connection, vault_id: &str) -> Result<(String, String),
     } else {
         format!("{path}|{vault_id}")
     };
-    let key = format!("{scope}|{revision}|{graph}|{total_changes}");
+    // `total_changes` only matters to a connection that writes and then reads.
+    let key = format!("{scope}|{generation}|{total_changes}");
     Ok((scope, key))
 }
 
@@ -245,24 +236,14 @@ fn load_topic_cache(
         }
     }
     let (prefix, upper) = vault_path_range(root);
-    let mut scan = scan_vault_tags(conn, vault_id, &prefix, &upper, None)?;
+    let scan = scan_vault_tags(conn, vault_id, &prefix, &upper, None)?;
     let mut entries: Vec<CachedTopicEntry> = scan
         .counts
         .into_iter()
-        .map(|(key, (tag, note_count))| {
-            let variants = scan.variants.remove(&key).unwrap_or_else(|| {
-                vec![
-                    key.clone(),
-                    format!("@{key}"),
-                    format!("#{key}"),
-                ]
-            });
-            CachedTopicEntry {
-                key,
-                tag,
-                note_count,
-                variants,
-            }
+        .map(|(key, (tag, note_count))| CachedTopicEntry {
+            key,
+            tag,
+            note_count,
         })
         .collect();
     entries.sort_by(|a, b| a.key.cmp(&b.key));
@@ -457,6 +438,107 @@ fn topic_notes_sql(variant_count: usize) -> String {
     )
 }
 
+#[derive(Clone)]
+struct SingleTopic {
+    count: usize,
+    tag: Option<String>,
+    variants: Vec<String>,
+}
+
+type SingleTopics = HashMap<String, (String, HashMap<String, SingleTopic>)>;
+static SINGLE_TOPICS: OnceLock<Mutex<SingleTopics>> = OnceLock::new();
+
+fn topic_count_sql(variant_count: usize) -> String {
+    let clauses: Vec<String> = (0..variant_count.max(1))
+        .map(|index| {
+            let first = index * 3 + 1;
+            format!(
+                "SELECT t.note_id FROM tags t WHERE t.tag_name = ?{first} COLLATE NOCASE \
+                 AND t.note_id >= ?{} AND t.note_id < ?{}",
+                first + 1,
+                first + 2
+            )
+        })
+        .collect();
+    let vault_param = variant_count.max(1) * 3 + 1;
+    format!(
+        "WITH matched(note_id) AS ({})
+         SELECT count(*), min(m.note_id) FROM matched m
+         LEFT JOIN notes n ON n.id = m.note_id
+         LEFT JOIN knowledge_notes kn ON kn.path = m.note_id AND kn.vault_id = ?{vault_param}
+         WHERE (n.id IS NOT NULL OR (kn.id IS NOT NULL AND kn.deleted = 0))
+           AND COALESCE(kn.deleted, 0) = 0",
+        clauses.join(" UNION ")
+    )
+}
+
+/// Count, display spelling and stored spellings of one topic, from the tag
+/// index alone. Cached until the tag generation moves.
+fn single_topic(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+    key: &str,
+) -> Result<SingleTopic, String> {
+    let (scope, cache_key) = cache_identity(conn, vault_id)?;
+    let cache = SINGLE_TOPICS.get_or_init(Default::default);
+    if let Some((stamp, topics)) = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&scope)
+    {
+        if *stamp == cache_key {
+            if let Some(topic) = topics.get(key) {
+                return Ok(topic.clone());
+            }
+        }
+    }
+    let variants = crate::db::tag_variants(conn, key)?;
+    let (prefix, upper) = vault_path_range(root);
+    let mut values: Vec<rusqlite::types::Value> = Vec::new();
+    for variant in &variants {
+        values.push(variant.clone().into());
+        values.push(prefix.clone().into());
+        values.push(upper.clone().into());
+    }
+    values.push(vault_id.to_string().into());
+    let (count, first): (i64, Option<String>) = conn
+        .query_row(
+            &topic_count_sql(variants.len()),
+            rusqlite::params_from_iter(values.iter()),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|e| e.to_string())?;
+    let mut tag = None;
+    if let Some(note_id) = first {
+        let mut stmt = conn
+            .prepare_cached("SELECT tag_name FROM tags WHERE note_id=?1 ORDER BY tag_name")
+            .map_err(|e| e.to_string())?;
+        for name in stmt
+            .query_map([&note_id], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+        {
+            let name = name.map_err(|e| e.to_string())?;
+            if crate::db::tag_key(&name).as_deref() == Some(key) {
+                tag = crate::db::normalize_tag(&name);
+                break;
+            }
+        }
+    }
+    let topic = SingleTopic {
+        count: count as usize,
+        tag,
+        variants,
+    };
+    let mut guard = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let entry = guard.entry(scope).or_default();
+    if entry.0 != cache_key {
+        *entry = (cache_key, HashMap::new());
+    }
+    entry.1.insert(key.to_string(), topic.clone());
+    Ok(topic)
+}
+
 pub(crate) fn get_topic_notes_for(
     conn: &Connection,
     vault_id: &str,
@@ -474,12 +556,9 @@ pub(crate) fn get_topic_notes_for(
         Some(cursor) => Some(decode_topic_cursor(cursor)?),
         None => None,
     };
-    let cache = load_topic_cache(conn, vault_id, root)?;
-    let cached_entry = cache.entries.iter().find(|entry| entry.key == key);
-    let total_notes = cached_entry.map(|entry| entry.note_count).unwrap_or(0);
-    let response_tag = cached_entry
-        .map(|entry| entry.tag.clone())
-        .unwrap_or(normalized_tag);
+    let topic = single_topic(conn, vault_id, root, &key)?;
+    let total_notes = topic.count;
+    let response_tag = topic.tag.unwrap_or(normalized_tag);
     if total_notes == 0 {
         return Ok(TopicNotesPage {
             tag: response_tag,
@@ -489,10 +568,7 @@ pub(crate) fn get_topic_notes_for(
         });
     }
     let (prefix, upper) = vault_path_range(root);
-    let variants: Vec<String> = cached_entry
-        .map(|entry| entry.variants.clone())
-        .filter(|variants| !variants.is_empty())
-        .unwrap_or_else(|| vec![key.clone(), format!("@{key}"), format!("#{key}")]);
+    let variants = topic.variants;
     let sql = topic_notes_sql(variants.len());
     let mut values: Vec<rusqlite::types::Value> = Vec::new();
     for variant in &variants {
@@ -851,6 +927,49 @@ mod tests {
         assert!(
             !notes.to_uppercase().contains("SCAN NOTES"),
             "topic notes must not scan notes: {notes}"
+        );
+    }
+
+    #[test]
+    fn only_tag_or_note_set_changes_invalidate_topic_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("topics.db");
+        let reader = Database::open(&path).unwrap();
+        let writer = Database::open(&path).unwrap();
+        let v = crate::knowledge::vault(&writer.conn, Path::new("/vault-a")).unwrap();
+        let note = "/vault-a/n.md";
+        add_note(&writer.conn, note, "n", &[]);
+        let save = |content: &str| {
+            crate::knowledge::sync(&writer.conn, &v, note, content).unwrap();
+        };
+        let identity = || cache_identity(&reader.conn, &v).unwrap().1;
+        save("---\ntags: [physics]\n---\none");
+        let first = identity();
+        save("---\ntags: [physics]\n---\ntwo, body only");
+        assert_eq!(identity(), first, "a body edit must not recount topics");
+        save("---\ntags: [math]\n---\ntwo");
+        let second = identity();
+        assert_ne!(second, first, "a tag change must recount");
+        crate::knowledge::remove(&writer.conn, note).unwrap();
+        assert_ne!(identity(), second, "a removed note must recount");
+    }
+
+    #[test]
+    fn cold_topic_notes_count_one_tag_without_a_full_scan() {
+        let db = Database::open(":memory:").unwrap();
+        let v = crate::knowledge::vault(&db.conn, Path::new("/vault-a")).unwrap();
+        add_note(&db.conn, "/vault-a/a.md", "a", &["Économie"]);
+        add_note(&db.conn, "/vault-a/b.md", "b", &["ÉCONOMIE", "other"]);
+        add_note(&db.conn, "/vault-b/c.md", "c", &["Économie"]);
+        let root = Path::new("/vault-a");
+        let page = get_topic_notes_for(&db.conn, &v, root, "économie".into(), None, None).unwrap();
+        assert_eq!(page.total_notes, 2);
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.tag, "Économie");
+        let scope = cache_identity(&db.conn, &v).unwrap().0;
+        assert!(
+            !topic_cache().lock().unwrap().contains_key(&scope),
+            "no full tag scan for a single tag"
         );
     }
 }

@@ -187,6 +187,22 @@ pub(crate) fn begin_immediate(conn: &Connection) -> Result<rusqlite::Transaction
         .map_err(|e| e.to_string())
 }
 
+/// Advances the tag generation inside the caller's transaction, so readers see
+/// it exactly when they see the change. Called only when tag rows really change
+/// or the set or titles of notes do.
+pub(crate) fn bump_tag_generation(conn: &Connection) -> Result<(), String> {
+    conn.prepare_cached(
+        "INSERT INTO maintenance_state(vault_id,task,state,cursor,updated_at)
+         VALUES ('','tag_generation','done','1',unixepoch())
+         ON CONFLICT(vault_id,task) DO UPDATE SET
+           cursor=CAST(cursor AS INTEGER)+1,updated_at=excluded.updated_at",
+    )
+    .map_err(|e| e.to_string())?
+    .execute([])
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Runs the full first-open setup (WAL mode + schema migrations). Only called
 /// once per database path per process (and for in-memory databases).
 fn initialize_connection(conn: &Connection) -> Result<(), String> {
@@ -1089,9 +1105,9 @@ pub(crate) fn sync_note_tags_in_tx(
                     .map_err(|e| e.to_string())?;
             }
         }
+        bump_tag_generation(tx)?;
     }
     crate::knowledge::refresh_meta_fts(&tx, note_id)?;
-    crate::topics::invalidate_topic_cache();
     Ok(())
 }
 
@@ -1243,6 +1259,15 @@ pub(crate) fn upsert_note_with_stat_in_tx(
     parent_rel: Option<&str>,
 ) -> Result<(), String> {
     let tx = conn;
+    let known_title: Option<String> = tx
+        .prepare_cached("SELECT title FROM notes WHERE id=?1")
+        .map_err(|e| e.to_string())?
+        .query_row([id], |r| r.get(0))
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if known_title.as_deref() != Some(title) {
+        bump_tag_generation(tx)?;
+    }
     tx.prepare_cached(
         "INSERT INTO notes (id, title, path, updated_at, mtime_ns, size_bytes, parent_rel)
          VALUES (?1, ?2, ?3, strftime('%s','now'), ?4, ?5, COALESCE(?6, ''))
@@ -1426,7 +1451,6 @@ pub fn rename_folder_paths(
     }
 
     tx.commit().map_err(|e| e.to_string())?;
-    crate::topics::invalidate_topic_cache();
     note_graph_changed();
     Ok(())
 }
@@ -1464,6 +1488,7 @@ fn vault_id_for_path(conn: &Connection, path: &str) -> Option<String> {
 /// their `ON DELETE CASCADE` when the `notes` row goes.
 pub fn purge_stale_notes(conn: &Connection, existing: &HashSet<String>) -> Result<(), String> {
     const BATCH: usize = 500;
+    let mut removed_any = false;
 
     // Legacy `notes` rows.
     let mut cursor = String::new();
@@ -1496,6 +1521,7 @@ pub fn purge_stale_notes(conn: &Connection, existing: &HashSet<String>) -> Resul
                 .map_err(|e| e.to_string())?
                 .execute([&stale_json])
                 .map_err(|e| e.to_string())?;
+            bump_tag_generation(&tx)?;
             tx.commit().map_err(|e| e.to_string())?;
         }
         if page_len < BATCH {
@@ -1656,10 +1682,13 @@ pub fn purge_stale_notes(conn: &Connection, existing: &HashSet<String>) -> Resul
         if removed == 0 {
             break;
         }
+        removed_any = true;
         batches += 1;
     }
 
-    crate::topics::invalidate_topic_cache();
+    if removed_any {
+        bump_tag_generation(conn)?;
+    }
     note_graph_changed();
     Ok(())
 }
@@ -3165,15 +3194,63 @@ fn write_atomic_note(path: &Path, content: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Atomically puts `original` back, but only while the file still holds exactly
+/// what this rename wrote. Returns whether it restored.
+fn restore_note_if_unchanged(path: &Path, written: &str, original: &str) -> Result<bool, String> {
+    if std::fs::read_to_string(path).map_err(|e| e.to_string())? != written {
+        return Ok(false);
+    }
+    write_atomic_note(path, original)?;
+    Ok(true)
+}
+
 const TOPIC_RENAME_CHUNK: usize = 200;
 
-fn topic_rename_variants(old_key: &str) -> [String; 3] {
-    [
-        old_key.to_string(),
-        format!("@{old_key}"),
-        format!("#{old_key}"),
-    ]
+/// Every spelling under which a tag with `key` may be stored. `NOCASE` folds
+/// ASCII only, so non-ASCII case variants are collected from the stored names:
+/// one representative per `NOCASE` class, by skipping along the tag index.
+pub(crate) fn tag_variants(conn: &Connection, key: &str) -> Result<Vec<String>, String> {
+    let error = |e: rusqlite::Error| e.to_string();
+    let mut variants = vec![key.to_string(), format!("@{key}"), format!("#{key}")];
+    let indexed: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_tags_name_nocase')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(error)?;
+    let mut keep = |name: String| {
+        if tag_key(&name).as_deref() == Some(key)
+            && !variants.iter().any(|known| known.eq_ignore_ascii_case(&name))
+        {
+            variants.push(name);
+        }
+    };
+    if indexed {
+        let mut next = conn.prepare_cached(TAG_NEXT_NAME_SQL).map_err(error)?;
+        let mut last = String::new();
+        while let Some(name) = next
+            .query_row([&last], |r| r.get::<_, String>(0))
+            .optional()
+            .map_err(error)?
+        {
+            keep(name.clone());
+            last = name;
+        }
+    } else {
+        // The index is still being built: one pass instead of a scan per name.
+        let mut stmt = conn
+            .prepare_cached("SELECT DISTINCT tag_name FROM tags")
+            .map_err(error)?;
+        for name in stmt.query_map([], |r| r.get::<_, String>(0)).map_err(error)? {
+            keep(name.map_err(error)?);
+        }
+    }
+    Ok(variants)
 }
+
+const TAG_NEXT_NAME_SQL: &str = "SELECT tag_name FROM tags
+     WHERE tag_name > ?1 COLLATE NOCASE ORDER BY tag_name COLLATE NOCASE LIMIT 1";
 
 fn vault_path_range(root: &Path) -> (String, String) {
     let root_key = crate::vault_tree::vault_root_key(root);
@@ -3192,14 +3269,14 @@ const TOPIC_TAG_PAGE_SQL: &str =
 fn topic_tag_paths(
     conn: &Connection,
     root: &Path,
-    old_key: &str,
+    variants: &[String],
     cursor: &str,
     limit: usize,
 ) -> Result<Vec<String>, String> {
     let (prefix, upper) = vault_path_range(root);
     let mut merged: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    for variant in topic_rename_variants(old_key) {
+    for variant in variants {
         let mut stmt = conn
             .prepare_cached(TOPIC_TAG_PAGE_SQL)
             .map_err(|e| e.to_string())?;
@@ -3313,6 +3390,7 @@ struct TopicRenamePlan {
     changed: bool,
 }
 
+#[cfg(test)]
 fn run_topic_rename_chunk(
     conn: &Connection,
     vault_id: &str,
@@ -3323,7 +3401,25 @@ fn run_topic_rename_chunk(
     cursor: Option<&str>,
     chunk_size: usize,
 ) -> Result<TopicRenameChunkOutcome, String> {
-    let paths = topic_tag_paths(conn, root, old_key, cursor.unwrap_or(""), chunk_size)?;
+    let variants = tag_variants(conn, old_key)?;
+    rename_topic_chunk(
+        conn, vault_id, root, journal_id, old_key, &variants, new_tag, cursor, chunk_size,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rename_topic_chunk(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+    journal_id: &str,
+    old_key: &str,
+    variants: &[String],
+    new_tag: &str,
+    cursor: Option<&str>,
+    chunk_size: usize,
+) -> Result<TopicRenameChunkOutcome, String> {
+    let paths = topic_tag_paths(conn, root, variants, cursor.unwrap_or(""), chunk_size)?;
     if paths.is_empty() {
         conn.prepare_cached(
             "UPDATE topic_rename_journal SET state='done', cursor=NULL WHERE id=?1",
@@ -3413,8 +3509,15 @@ fn run_topic_rename_chunk(
                 }
                 Err(error) => {
                     let _ = savepoint.rollback();
+                    let mut error = error;
                     if note.changed {
-                        let _ = std::fs::write(&note.path, &note.old_content);
+                        if let Err(restore) = restore_note_if_unchanged(
+                            Path::new(&note.path),
+                            &note.content,
+                            &note.old_content,
+                        ) {
+                            error = format!("{error}; could not restore the file: {restore}");
+                        }
                     }
                     failures.push((note.path.clone(), error));
                 }
@@ -3447,6 +3550,7 @@ fn run_topic_journal(
     root: &Path,
     journal: &TopicRenameJournal,
     lock_per_chunk: bool,
+    keep_going: &dyn Fn() -> bool,
 ) -> Result<(Vec<String>, Vec<(String, String)>), String> {
     let old_key = tag_key(&journal.old_key).unwrap_or_else(|| journal.old_key.clone());
     let new_tag = normalize_tag(&journal.new_tag).unwrap_or_else(|| journal.new_tag.clone());
@@ -3457,34 +3561,31 @@ fn run_topic_journal(
             .map_err(|e| e.to_string())?;
         return Err("INVALID_INPUT: topic rename journal has an empty tag".into());
     }
+    let variants = tag_variants(conn, &old_key)?;
     let mut cursor = journal.cursor.clone();
     let mut updated = Vec::new();
     let mut failures = Vec::new();
     loop {
-        let chunk = if lock_per_chunk {
-            let _lock = crate::knowledge::operations::lock()?;
-            run_topic_rename_chunk(
-                conn,
-                vault_id,
-                root,
-                &journal.id,
-                &old_key,
-                &new_tag,
-                cursor.as_deref(),
-                TOPIC_RENAME_CHUNK,
-            )?
+        let _lock = if lock_per_chunk {
+            Some(crate::knowledge::operations::lock()?)
         } else {
-            run_topic_rename_chunk(
-                conn,
-                vault_id,
-                root,
-                &journal.id,
-                &old_key,
-                &new_tag,
-                cursor.as_deref(),
-                TOPIC_RENAME_CHUNK,
-            )?
+            None
         };
+        // The journal stays running, so the next open of this vault resumes it.
+        if !keep_going() {
+            break;
+        }
+        let chunk = rename_topic_chunk(
+            conn,
+            vault_id,
+            root,
+            &journal.id,
+            &old_key,
+            &variants,
+            &new_tag,
+            cursor.as_deref(),
+            TOPIC_RENAME_CHUNK,
+        )?;
         updated.extend(chunk.updated);
         failures.extend(chunk.failures);
         if chunk.done {
@@ -3505,6 +3606,7 @@ fn rename_topic_tag_core(
     old_tag: &str,
     new_tag: &str,
     lock_per_chunk: bool,
+    keep_going: &dyn Fn() -> bool,
 ) -> Result<(Vec<String>, Vec<(String, String)>), String> {
     let old_key =
         tag_key(old_tag).ok_or_else(|| "INVALID_INPUT: oldTag must not be empty".to_string())?;
@@ -3522,16 +3624,17 @@ fn rename_topic_tag_core(
             matched_requested = true;
         }
         let (journal_updated, journal_failures) =
-            run_topic_journal(conn, vault_id, root, &journal, lock_per_chunk)?;
+            run_topic_journal(conn, vault_id, root, &journal, lock_per_chunk, keep_going)?;
         updated.extend(journal_updated);
         failures.extend(journal_failures);
     }
     if !matched_requested
-        && !topic_tag_paths(conn, root, &old_key, "", 1)?.is_empty()
+        && keep_going()
+        && !topic_tag_paths(conn, root, &tag_variants(conn, &old_key)?, "", 1)?.is_empty()
     {
         let journal = start_topic_journal(conn, vault_id, &old_key, &new_clean)?;
         let (journal_updated, journal_failures) =
-            run_topic_journal(conn, vault_id, root, &journal, lock_per_chunk)?;
+            run_topic_journal(conn, vault_id, root, &journal, lock_per_chunk, keep_going)?;
         updated.extend(journal_updated);
         failures.extend(journal_failures);
     }
@@ -3567,11 +3670,15 @@ pub fn rename_topic_tag_in_vault(
     new_tag: &str,
 ) -> Result<Vec<String>, String> {
     let (updated, failures) =
-        rename_topic_tag_core(conn, vault_id, root, old_tag, new_tag, false)?;
+        rename_topic_tag_core(conn, vault_id, root, old_tag, new_tag, false, &|| true)?;
     if let Some(error) = topic_rename_error(&failures) {
         return Err(error);
     }
     Ok(updated)
+}
+
+pub(crate) fn vault_is_active(app: &tauri::AppHandle, vault_id: &str) -> bool {
+    crate::knowledge::current(app).is_ok_and(|scope| scope.vault_id == vault_id)
 }
 
 fn emit_topic_rename_resync(
@@ -3609,8 +3716,16 @@ pub(crate) fn rename_topic_tag_in_vault_with_app<A: crate::knowledge::schema::In
     new_tag: &str,
 ) -> Result<Vec<String>, String> {
     let app = app.into_app_handle();
-    let (updated, failures) =
-        rename_topic_tag_core(conn, vault_id, root, old_tag, new_tag, true)?;
+    let still_active = || vault_is_active(&app, vault_id);
+    let (updated, failures) = rename_topic_tag_core(
+        conn,
+        vault_id,
+        root,
+        old_tag,
+        new_tag,
+        true,
+        &still_active,
+    )?;
     if !updated.is_empty() {
         emit_topic_rename_resync(&app, conn, vault_id, root);
     }
@@ -3649,8 +3764,15 @@ pub(crate) fn resume_topic_renames_best_effort<A: crate::knowledge::schema::Into
             }
             let mut any_updated = false;
             for journal in journals {
-                let (updated, failures) =
-                    run_topic_journal(&conn, &scope.vault_id, &scope.root, &journal, true)?;
+                let still_active = || vault_is_active(&app, &scope.vault_id);
+                let (updated, failures) = run_topic_journal(
+                    &conn,
+                    &scope.vault_id,
+                    &scope.root,
+                    &journal,
+                    true,
+                    &still_active,
+                )?;
                 if !updated.is_empty() {
                     any_updated = true;
                 }
@@ -5107,5 +5229,84 @@ email@physics.com, foo/@bar, :@colon, =@equals, [x](@paren)
             rows.map(Result::unwrap).collect()
         };
         assert_eq!(other_tags, vec!["oldtag".to_string()]);
+    }
+
+    fn topic_note(c: &Connection, vault_id: &str, root: &Path, name: &str, content: &str) -> String {
+        let path = crate::path_util::path_id(&root.join(name));
+        std::fs::write(&path, content).unwrap();
+        crate::knowledge::sync(c, vault_id, &path, content).unwrap();
+        upsert_note(c, &path, name.trim_end_matches(".md"), &path, &[]).unwrap();
+        sync_note_tags(c, &path, content).unwrap();
+        path
+    }
+
+    #[test]
+    fn topic_rename_finds_non_ascii_case_variants() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let db = Database::open(":memory:").unwrap();
+        let c = &db.conn;
+        let v = crate::knowledge::vault(c, &root).unwrap();
+        for (index, (old, stored)) in [
+            ("économie", ["Économie", "ÉCONOMIE"]),
+            ("экономика", ["Экономика", "ЭКОНОМИКА"]),
+            ("İstanbul", ["İstanbul", "İSTANBUL"]),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let paths: Vec<String> = stored
+                .iter()
+                .enumerate()
+                .map(|(n, tag)| {
+                    let content = format!("---\ntags: [{tag}]\n---\nbody\n");
+                    topic_note(c, &v, &root, &format!("{index}-{n}.md"), &content)
+                })
+                .collect();
+            let renamed = format!("renamed{index}");
+            let updated = rename_topic_tag_in_vault(c, &v, &root, old, &renamed).unwrap();
+            assert_eq!(updated.len(), 2, "{old}: {updated:?}");
+            for path in paths {
+                let content = std::fs::read_to_string(&path).unwrap();
+                assert!(content.contains(&renamed), "{old}: {content}");
+            }
+        }
+    }
+
+    #[test]
+    fn restoring_after_a_failed_rename_never_overwrites_newer_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("n.md");
+        std::fs::write(&path, "newer text from the user").unwrap();
+        assert!(!restore_note_if_unchanged(&path, "renamed", "original").unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "newer text from the user");
+        std::fs::write(&path, "renamed").unwrap();
+        assert!(restore_note_if_unchanged(&path, "renamed", "original").unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
+    }
+
+    #[test]
+    fn topic_rename_stops_between_chunks_when_the_vault_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let db = Database::open(":memory:").unwrap();
+        let c = &db.conn;
+        let v = crate::knowledge::vault(c, &root).unwrap();
+        for index in 0..TOPIC_RENAME_CHUNK + 1 {
+            topic_note(c, &v, &root, &format!("{index:04}.md"), "@oldtag");
+        }
+        let journal = start_topic_journal(c, &v, "oldtag", "newtag").unwrap();
+        let chunks = std::cell::Cell::new(0);
+        let keep_going = || {
+            chunks.set(chunks.get() + 1);
+            chunks.get() == 1
+        };
+        let (updated, _) = run_topic_journal(c, &v, &root, &journal, false, &keep_going).unwrap();
+        assert_eq!(updated.len(), TOPIC_RENAME_CHUNK);
+        assert_eq!(load_running_topic_journals(c, &v).unwrap().len(), 1);
+        let journal = load_running_topic_journals(c, &v).unwrap().remove(0);
+        let (updated, _) = run_topic_journal(c, &v, &root, &journal, false, &|| true).unwrap();
+        assert_eq!(updated.len(), 1);
+        assert!(load_running_topic_journals(c, &v).unwrap().is_empty());
     }
 }
