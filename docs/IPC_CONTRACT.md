@@ -708,10 +708,12 @@ Example response:
   "tag": null,
   "offset": 0,
   "limit": 100,
-  "traceId": "client-generated-uuid-or-null"
+  "traceId": "client-generated-uuid-or-null",
+  "requestGroup": null
 }
 ```
 
+- `requestGroup`: optional `string | null`; a newer search in the same group cancels older ones, which reject with `CANCELLED: superseded`.
 - `text`: may be empty when `tag` is supplied; an empty `text` with a non-empty `tag` performs a tag-only lookup.
 - `mode`: `""` | `lexical` | `semantic` | `hybrid`. An empty mode is treated as lexical by the existing callers; the UI sends `hybrid`.
   - `lexical`: runs a fast SQLite-only FTS5 prefix query (`"term"*`) plus alias/tag/anchor search, without loading ONNX embeddings.
@@ -2024,15 +2026,16 @@ interface VaultRelocationProgress {
 ### get_vault_tree_snapshot
 
 - Status: draft
-- Rust: `fn get_vault_tree_snapshot(app: AppHandle, vault_path: String, parent_relative_path: Option<String>, offset: Option<usize>, limit: Option<usize>) -> Result<VaultTreeSnapshot, String>`
-- Request (`invoke('get_vault_tree_snapshot', { vaultPath, parentRelativePath, offset, limit })`):
+- Rust: `fn get_vault_tree_snapshot(app: AppHandle, vault_path: String, parent_relative_path: Option<String>, offset: Option<usize>, limit: Option<usize>, cursor: Option<String>) -> Result<VaultTreeSnapshot, String>`
+- Request (`invoke('get_vault_tree_snapshot', { vaultPath, parentRelativePath, offset, limit, cursor })`):
 
 ```json
 {
   "vaultPath": "C:/Vault",
   "parentRelativePath": null,
   "offset": 0,
-  "limit": 500
+  "limit": 500,
+  "cursor": null
 }
 ```
 
@@ -2040,6 +2043,7 @@ interface VaultRelocationProgress {
 - `parentRelativePath`: optional `string | null`; `null` or `""` queries vault root direct notes.
 - `offset`: optional `number | null`, default `0`.
 - `limit`: optional `number | null`, default `500`, server-clamped `1..=5000`.
+- `cursor`: optional opaque `string | null` from a previous page's `nextCursor`; when present, `offset` is ignored. Pages never skip or repeat notes when the vault changes between pages.
 - Response (`VaultTreeSnapshot`, `camelCase`):
 
 ```json
@@ -2067,7 +2071,8 @@ interface VaultRelocationProgress {
       "updatedAt": 1735000000
     }
   ],
-  "nextOffset": null
+  "nextOffset": null,
+  "nextCursor": null
 }
 ```
 
@@ -2080,6 +2085,7 @@ interface VaultRelocationProgress {
 - `folders` is populated when querying the root (`parentRelativePath` is `null` or `""`) at `offset == 0` so the sidebar can render the full folder tree and `"items"` badges immediately (`< 50 ms`) from the SQLite cache; `folders` is omitted or empty (`[]`) for child-folder queries or `offset > 0` note pages.
 - `notes[]`: paged direct notes of the requested folder (or vault root): `{ path, relativePath, title, updatedAt }`; `path` is normalized absolute, `relativePath` uses `/` separators, and `updatedAt` is the last-modified Unix timestamp in seconds.
 - `nextOffset`: next `offset` for `notes`, or `null` when this page is the last.
+- `nextCursor`: opaque cursor for the next page, or `null` when this page is the last.
 - On root open, spawns non-blocking stat-first `(mtime_ns, size_bytes)` background reconciliation when needed, reading only changed files (never full vault contents) and emitting `vault-tree-delta` with `kind: "reconciled"` if changes are discovered.
 - Errors: `INVALID_INPUT: …` (missing/invalid `vaultPath` or `parentRelativePath` escaping the vault), `VAULT_CHANGED: …` (vault no longer matches the active vault scope), `STORAGE_ERROR: …` (SQLite index read failed).
 - TypeScript:
@@ -2110,6 +2116,7 @@ interface VaultTreeSnapshot {
   folders: VaultTreeFolderEntry[];
   notes: VaultTreeNoteEntry[];
   nextOffset: number | null;
+  nextCursor: string | null;
 }
 ```
 
@@ -2377,5 +2384,666 @@ interface GraphPayload {
   version: number;
   nodes: GraphNodeMeta[];
   links: GraphLinkMeta[];
+}
+```
+
+### scan_note_mentions
+
+- Status: draft
+- Rust: `async fn scan_note_mentions(app: AppHandle, note_path: String, content: String, limit: Option<usize>) -> Result<Vec<NoteMention>, String>`
+- Request (flat Tauri arguments: `invoke('scan_note_mentions', { notePath, content, limit })`):
+
+```json
+{
+  "notePath": "C:/Vault/FolderA/Source.md",
+  "content": "Osmosis moves water across membranes.",
+  "limit": 500
+}
+```
+
+- `notePath`: active vault note path the content belongs to (normalized absolute or vault-relative).
+- `content`: note body to scan.
+- `limit`: optional maximum number of mentions; default `500`, server-clamped `1..=5000`.
+- Response (`NoteMention[]`, `camelCase`):
+
+```json
+[
+  {
+    "targetNoteId": "note-uuid",
+    "targetTitle": "Osmosis",
+    "matchedText": "Osmosis",
+    "start": 0,
+    "end": 7,
+    "ambiguous": false
+  }
+]
+```
+
+- `targetNoteId`: stable ID of the matched note.
+- `targetTitle`: display title (or alias text) of the matched note.
+- `matchedText`: exact text slice from `content` that matched.
+- `start` is inclusive and `end` is exclusive; both are UTF-16 code-unit indices into `content`, so `content.slice(start, end)` and CodeMirror offsets are safe for emoji and other non-BMP Unicode text.
+- `ambiguous`: `true` when more than one note in the active vault has that title/alias.
+- Longest match wins at each position; mentions are ordered by `start` ascending.
+- Read-only: it never writes backlinks.
+- Errors: `INVALID_INPUT: …`, `VAULT_CHANGED: …`, `STORAGE_ERROR: …`
+- TypeScript:
+
+```ts
+interface NoteMention {
+  targetNoteId: string;
+  targetTitle: string;
+  matchedText: string;
+  start: number;
+  end: number;
+  ambiguous: boolean;
+}
+
+interface ScanNoteMentionsRequest {
+  notePath: string;
+  content: string;
+  limit?: number | null;
+}
+```
+
+### get_incoming_mentions
+
+- Status: draft
+- Rust: `async fn get_incoming_mentions(app: AppHandle, note_path: String, limit: Option<usize>) -> Result<IncomingMentionsPage, String>`
+- Request (flat Tauri arguments: `invoke('get_incoming_mentions', { notePath, limit })`):
+
+```json
+{
+  "notePath": "C:/Vault/FolderA/Osmosis.md",
+  "limit": 500
+}
+```
+
+- `notePath`: active vault note whose incoming unlinked mentions are requested.
+- `limit`: optional maximum number of mentions; default `500`, server-clamped `1..=5000`.
+- Response (`IncomingMentionsPage`, `camelCase`):
+
+```json
+{
+  "items": [
+    {
+      "sourcePath": "C:/Vault/FolderB/Transport.md",
+      "sourceTitle": "Transport",
+      "startLine": 12,
+      "endLine": 12,
+      "matchedText": "Osmosis"
+    }
+  ],
+  "truncated": true
+}
+```
+
+- `items`: unlinked text mentions of the target note's title/aliases in other notes.
+- `sourcePath` / `sourceTitle`: normalized absolute path and title of the mentioning note.
+- `startLine` / `endLine`: 1-based start and end line of the matched mention in the source note.
+- `matchedText`: exact text slice that matched.
+- `truncated`: `true` when more mentions exist than `limit` returned.
+- Errors: `INVALID_INPUT: …`, `VAULT_CHANGED: …`, `STORAGE_ERROR: …`
+- TypeScript:
+
+```ts
+interface IncomingMention {
+  sourcePath: string;
+  sourceTitle: string;
+  startLine: number;
+  endLine: number;
+  matchedText: string;
+}
+
+interface IncomingMentionsPage {
+  items: IncomingMention[];
+  truncated: boolean;
+}
+```
+
+### get_topic_summaries
+
+- Status: draft
+- Rust: `async fn get_topic_summaries(app: AppHandle, filter: Option<String>, sort: Option<String>, offset: Option<usize>, limit: Option<usize>) -> Result<TopicSummariesPage, String>`
+- Request (flat Tauri arguments: `invoke('get_topic_summaries', { filter, sort, offset, limit })`):
+
+```json
+{
+  "filter": "bio",
+  "sort": "notes",
+  "offset": 0,
+  "limit": 200
+}
+```
+
+- `filter`: optional case-insensitive topic filter; `null` returns all topics.
+- `sort`: optional `"alpha"` (default) or `"notes"`.
+- `offset`: optional page offset; default `0`.
+- `limit`: optional page size; default `200`, server-clamped `1..=1000`.
+- Response (`TopicSummariesPage`, `camelCase`):
+
+```json
+{
+  "totalTopics": 42,
+  "totalTaggedNotes": 310,
+  "items": [
+    { "tag": "biology", "noteCount": 18 }
+  ],
+  "nextOffset": null
+}
+```
+
+- `totalTopics` / `totalTaggedNotes`: full-vault totals after applying `filter`.
+- `items[]`: `{ tag, noteCount }` topic summaries where `noteCount` is the number of distinct notes in the active vault carrying that tag.
+- `nextOffset`: next `offset`, or `null` when this is the last page.
+- Errors: `INVALID_INPUT: …` (unsupported `sort`), `VAULT_CHANGED: …`, `STORAGE_ERROR: …`
+- TypeScript:
+
+```ts
+type TopicSummariesSort = 'alpha' | 'notes';
+
+interface TopicSummary {
+  tag: string;
+  noteCount: number;
+}
+
+interface TopicSummariesPage {
+  totalTopics: number;
+  totalTaggedNotes: number;
+  items: TopicSummary[];
+  nextOffset: number | null;
+}
+
+interface GetTopicSummariesRequest {
+  filter?: string | null;
+  sort?: TopicSummariesSort | null;
+  offset?: number | null;
+  limit?: number | null;
+}
+```
+
+### get_topic_notes
+
+- Status: draft
+- Rust: `async fn get_topic_notes(app: AppHandle, tag: String, cursor: Option<String>, limit: Option<usize>) -> Result<TopicNotesPage, String>`
+- Request (flat Tauri arguments: `invoke('get_topic_notes', { tag, cursor, limit })`):
+
+```json
+{
+  "tag": "biology",
+  "cursor": null,
+  "limit": 200
+}
+```
+
+- `tag`: topic tag to list notes for (leading `@`/`#` tolerated, matched case-insensitively).
+- `cursor`: opaque cursor returned as `nextCursor` by the previous page; `null` starts at the first page.
+- `limit`: optional page size; default `200`, server-clamped `1..=1000`.
+- Response (`TopicNotesPage`, `camelCase`):
+
+```json
+{
+  "tag": "biology",
+  "totalNotes": 18,
+  "items": [
+    {
+      "path": "C:/Vault/Biology/Cell.md",
+      "relativePath": "Biology/Cell.md",
+      "title": "Cell"
+    }
+  ],
+  "nextCursor": null
+}
+```
+
+- Ordered by `title` then `path` (both ascending, case-insensitive title order).
+- `cursor` / `nextCursor` are opaque; clients must not parse or construct them.
+- `nextCursor`: cursor for the next page, or `null` when this is the last page.
+- Errors: `INVALID_INPUT: …`, `VAULT_CHANGED: …`, `STORAGE_ERROR: …`
+- TypeScript:
+
+```ts
+interface TopicNoteItem {
+  path: string;
+  relativePath: string;
+  title: string;
+}
+
+interface TopicNotesPage {
+  tag: string;
+  totalNotes: number;
+  items: TopicNoteItem[];
+  nextCursor: string | null;
+}
+
+interface GetTopicNotesRequest {
+  tag: string;
+  cursor?: string | null;
+  limit?: number | null;
+}
+```
+
+### duplicate_note
+
+- Status: draft
+- Rust: `async fn duplicate_note(app: AppHandle, vault_path: String, source_path: String, content: Option<String>) -> Result<VaultTreeNoteEntry, String>`
+- Request (flat Tauri arguments: `invoke('duplicate_note', { vaultPath, sourcePath, content })`):
+
+```json
+{
+  "vaultPath": "C:/Vault",
+  "sourcePath": "C:/Vault/Note.md",
+  "content": "# Note\n\nUnsaved editor text"
+}
+```
+
+- `vaultPath`: active vault path.
+- `sourcePath`: source note path (normalized absolute or vault-relative).
+- `content`: optional editor's current text; when present it wins over the source file on disk. When `null` or omitted, the source file content is copied.
+- Response (`VaultTreeNoteEntry`, `camelCase`):
+
+```json
+{
+  "path": "C:/Vault/Note copy.md",
+  "relativePath": "Note copy.md",
+  "title": "Note copy",
+  "updatedAt": 1735000000
+}
+```
+
+- Creates `<title> copy.md`, `<title> copy 2.md`, ... in the source note's folder using exclusive file creation so concurrent calls never overwrite each other.
+- Indexes the new note and emits `vault-tree-delta` with `kind: "created"`.
+- Errors: `INVALID_INPUT: …`, `CONFLICT: …` (could not exclusively create a copy), `NOT_FOUND: …` (source note missing), `VAULT_CHANGED: …`, `STORAGE_ERROR: …`
+- TypeScript:
+
+```ts
+interface DuplicateNoteRequest {
+  vaultPath: string;
+  sourcePath: string;
+  content?: string | null;
+}
+```
+
+### get_graph_neighborhood
+
+- Status: draft
+- Rust: `async fn get_graph_neighborhood(app: AppHandle, active_note_path: Option<String>, focus_id: Option<String>, max_nodes: Option<usize>, include_topics: Option<bool>) -> Result<GraphNeighborhoodPayload, String>`
+- Request (flat Tauri arguments: `invoke('get_graph_neighborhood', { activeNotePath, focusId, maxNodes, includeTopics })`):
+
+```json
+{
+  "activeNotePath": "C:/Vault/FolderA/Intro.md",
+  "focusId": null,
+  "maxNodes": 2500,
+  "includeTopics": false
+}
+```
+
+- `activeNotePath`: optional active note path included as a seed.
+- `focusId`: optional focused hub node ID included as a seed.
+- `maxNodes`: optional node cap; default and max `2500`.
+- `includeTopics`: optional; when `false`, topic nodes are excluded and counted in `hiddenTopics`. Defaults to `false` on large graphs.
+- Response (`GraphNeighborhoodPayload`, `camelCase`):
+
+```json
+{
+  "version": 19,
+  "totalNodes": 1000000,
+  "totalLinks": 2400000,
+  "truncated": true,
+  "hiddenTopics": 14,
+  "nodes": [
+    {
+      "id": "FolderA/Intro.md",
+      "title": "Intro",
+      "exists": true,
+      "linksCount": 3
+    }
+  ],
+  "links": [
+    {
+      "source": "FolderA/Intro.md",
+      "target": "FolderB/Methods.md"
+    }
+  ]
+}
+```
+
+- `nodes` / `links` use the `GraphPayload` shape.
+- `version`: monotonic graph version for the snapshot.
+- `totalNodes` / `totalLinks`: full-vault totals.
+- `truncated`: `true` when the returned subgraph was capped by `maxNodes`.
+- `hiddenTopics`: count of topic nodes omitted because `includeTopics` is `false` (or omitted from the capped subgraph).
+- Selection order: active note, focused hub, their 2-hop neighbourhood, then highest-degree notes until `maxNodes` is reached.
+- `linksCount` is the full-vault degree, not the degree within the returned subgraph.
+- Errors: `VAULT_CHANGED: …`, `STORAGE_ERROR: …`
+- TypeScript:
+
+```ts
+interface GraphNeighborhoodPayload {
+  version: number;
+  totalNodes: number;
+  totalLinks: number;
+  truncated: boolean;
+  hiddenTopics: number;
+  nodes: GraphNodeMeta[];
+  links: GraphLinkMeta[];
+}
+
+interface GetGraphNeighborhoodRequest {
+  activeNotePath?: string | null;
+  focusId?: string | null;
+  maxNodes?: number | null;
+  includeTopics?: boolean | null;
+}
+```
+
+### get_graph_binary
+
+- Status: draft
+- Rust: `async fn get_graph_binary(app: AppHandle, include_folders: Option<bool>, include_topics: Option<bool>) -> Result<tauri::ipc::Response, String>`
+- Request (flat Tauri arguments: `invoke('get_graph_binary', { includeFolders, includeTopics })`):
+
+```json
+{
+  "includeFolders": true,
+  "includeTopics": false
+}
+```
+
+- Response: raw bytes (`tauri::ipc::Response`), no JSON envelope. Little-endian binary layout:
+  - Header, 32 bytes: magic `PRG1` (4 bytes), `formatVersion` `u32` = 1, `graphVersion` `u64`, `nodeCount` `u32`, `edgeCount` `u32`, `domainCount` `u32`, `flags` `u32` = 0.
+  - Then, each section padded with zero bytes to a multiple of 4 bytes:
+    - `edgeSource` `u32[edgeCount]`
+    - `edgeTarget` `u32[edgeCount]`
+    - `degree` `u32[nodeCount]`
+    - `domain` `u32[nodeCount]`
+    - `domainHash` `u32[domainCount]`
+    - `edgeKind` `u8[edgeCount]` (`0` link, `1` contains, `2` topic)
+    - `nodeKind` `u8[nodeCount]` (`0` note, `1` folder, `2` topic, `3` missing note)
+  - `domain` is `u32` because a vault can have more than 65,535 domains. No strings are included.
+  - Node index is the position in the arrays and is only valid for that `graphVersion`.
+- Errors: `STORAGE_ERROR: …`
+- TypeScript: `getGraphBinary(...): Promise<ArrayBuffer>`; parse with `parseGraphBinary` from `src/services/graphBinary.ts`.
+
+```ts
+interface GetGraphBinaryRequest {
+  includeFolders?: boolean | null;
+  includeTopics?: boolean | null;
+}
+
+interface ParsedGraphBinary {
+  formatVersion: number;
+  graphVersion: number;
+  nodeCount: number;
+  edgeCount: number;
+  domainCount: number;
+  flags: number;
+  edgeSource: Uint32Array;
+  edgeTarget: Uint32Array;
+  degree: Uint32Array;
+  domain: Uint32Array;
+  domainHash: Uint32Array;
+  edgeKind: Uint8Array;
+  nodeKind: Uint8Array;
+}
+```
+
+### get_graph_nodes
+
+- Status: draft
+- Rust: `async fn get_graph_nodes(app: AppHandle, graph_version: u64, indices: Vec<u32>) -> Result<GraphNodesPage, String>`
+- Request (flat Tauri arguments: `invoke('get_graph_nodes', { graphVersion, indices })`):
+
+```json
+{
+  "graphVersion": 19,
+  "indices": [0, 4, 12]
+}
+```
+
+- `graphVersion`: graph version the indices were read from.
+- `indices`: node indices to resolve; at most `2000` (larger requests fail with `LIMIT: …`).
+- Response (`GraphNodesPage`, `camelCase`):
+
+```json
+{
+  "stale": false,
+  "items": [
+    {
+      "index": 4,
+      "id": "FolderA/Intro.md",
+      "path": "C:/Vault/FolderA/Intro.md",
+      "title": "Intro",
+      "kind": "note",
+      "exists": true,
+      "linksCount": 3
+    }
+  ]
+}
+```
+
+- `stale`: `true` with empty `items` when `graphVersion` no longer matches the current graph version; callers reload with `get_graph_binary`.
+- `kind`: `"note" | "folder" | "topic" | "missing"`.
+- `path`: normalized absolute path for notes/folders, or the canonical ID for topics/missing targets.
+- Errors: `LIMIT: …`, `STORAGE_ERROR: …`
+- TypeScript:
+
+```ts
+type GraphNodeKind = 'note' | 'folder' | 'topic' | 'missing';
+
+interface GraphNodeRecord {
+  index: number;
+  id: string;
+  path: string;
+  title: string;
+  kind: GraphNodeKind;
+  exists: boolean;
+  linksCount: number;
+}
+
+interface GraphNodesPage {
+  stale: boolean;
+  items: GraphNodeRecord[];
+}
+```
+
+### find_graph_nodes
+
+- Status: draft
+- Rust: `async fn find_graph_nodes(app: AppHandle, graph_version: u64, ids: Vec<String>) -> Result<GraphNodeMatchesPage, String>`
+- Request (flat Tauri arguments: `invoke('find_graph_nodes', { graphVersion, ids })`):
+
+```json
+{
+  "graphVersion": 19,
+  "ids": ["FolderA/Intro.md", "C:/Vault/FolderB/Methods.md", "folder:FolderA", "topic:biology"]
+}
+```
+
+- `ids`: vault-relative or absolute paths, `folder:<rel>`, and `topic:<tag>`; at most `5000` (larger requests fail with `LIMIT: …`).
+- Response (`GraphNodeMatchesPage`, `camelCase`):
+
+```json
+{
+  "stale": false,
+  "items": [
+    { "id": "FolderA/Intro.md", "index": 4 }
+  ]
+}
+```
+
+- `stale`: `true` with empty `items` when `graphVersion` no longer matches the current graph version.
+- `items[]`: resolved `{ id, index }` pairs; unmatched IDs are omitted.
+- Errors: `LIMIT: …`, `STORAGE_ERROR: …`
+- TypeScript:
+
+```ts
+interface GraphNodeMatch {
+  id: string;
+  index: number;
+}
+
+interface GraphNodeMatchesPage {
+  stale: boolean;
+  items: GraphNodeMatch[];
+}
+```
+
+### get_embedding_progress
+
+- Status: draft
+- Rust: `async fn get_embedding_progress(app: AppHandle) -> Result<EmbeddingProgress, String>`
+- Request: none (`invoke('get_embedding_progress')`)
+- Response (`EmbeddingProgress`, `camelCase`):
+
+```json
+{
+  "state": "running",
+  "embeddedNotes": 1200,
+  "totalNotes": 1000000,
+  "failedNotes": 3,
+  "reason": null
+}
+```
+
+- `state`: `"idle" | "running" | "paused" | "unavailable"`.
+- `embeddedNotes` / `totalNotes` / `failedNotes`: non-negative counts for the active vault.
+- `reason`: `null` unless progress is paused or unavailable, in which case a human-readable explanation.
+- Errors: `STORAGE_ERROR: …`
+- TypeScript:
+
+```ts
+type EmbeddingProgressState = 'idle' | 'running' | 'paused' | 'unavailable';
+
+interface EmbeddingProgress {
+  state: EmbeddingProgressState;
+  embeddedNotes: number;
+  totalNotes: number;
+  failedNotes: number;
+  reason: string | null;
+}
+```
+
+### Additive changes to existing commands
+
+- `get_vault_tree_snapshot`: request gains optional `cursor: string | null`; response gains `nextCursor: string | null`. When `cursor` is present, `offset` is ignored. Pages never skip or repeat notes when the vault changes between pages. `offset` / `nextOffset` keep working for existing callers.
+  - TypeScript additions: `GetVaultTreeSnapshotRequest.cursor?: string | null`; `VaultTreeSnapshot.nextCursor: string | null` (additive; older backends may omit it and clients treat missing as `null`).
+- `search_knowledge`: request gains optional `query.requestGroup: string | null`. A newer search in the same group cancels older ones, which reject with `CANCELLED: superseded`.
+  - TypeScript addition: `SearchKnowledgeRequest.requestGroup?: string | null`.
+- `study_request` action `folderSourceIds`: payload `{ folder: string, limit?: number }`; response `{ sourceIds: string[], paths: string[], totalInFolder: number, truncated: boolean }`. Recursive. `limit` default and max `500`. The UI must never apply a truncated result silently.
+  - TypeScript:
+
+```ts
+interface StudyFolderSourceIdsRequest {
+  folder: string;
+  limit?: number;
+}
+
+interface StudyFolderSourceIdsResponse {
+  sourceIds: string[];
+  paths: string[];
+  totalInFolder: number;
+  truncated: boolean;
+}
+```
+
+- `study_request` action `sourceIdsForPaths`: payload `{ paths: string[] }` (max `1000`); response `{ items: [{ path, sourceId }] }`.
+  - TypeScript:
+
+```ts
+interface StudySourceIdsForPathsRequest {
+  paths: string[];
+}
+
+interface StudySourceIdEntry {
+  path: string;
+  sourceId: string;
+}
+
+interface StudySourceIdsForPathsResponse {
+  items: StudySourceIdEntry[];
+}
+```
+
+- `vault-changed` with several files: emit one event with `kind: "batch"` and `path: ""` instead of one event per file.
+
+### Events (high-scale additions)
+
+#### vault-tree-resync
+
+- Emitted by: vault mutations and background reconciliation when more than 500 notes changed at once.
+- Channel: `vault-tree-resync`
+- Sent INSTEAD of `vault-tree-delta` when more than 500 notes changed at once. The UI re-reads the pages it is showing.
+- Payload (`camelCase`):
+
+```json
+{
+  "vaultPath": "C:/Vault",
+  "revision": 43,
+  "graphVersion": 20,
+  "reason": "bulk"
+}
+```
+
+- `reason`: `"bulk" | "overflow" | "topic-rename"`.
+- TypeScript:
+
+```ts
+type VaultTreeResyncReason = 'bulk' | 'overflow' | 'topic-rename';
+
+interface VaultTreeResync {
+  vaultPath: string;
+  revision: number;
+  graphVersion: number;
+  reason: VaultTreeResyncReason;
+}
+```
+
+#### embedding-progress
+
+- Emitted by: background embedding/indexing work while it progresses, at most twice per second.
+- Channel: `embedding-progress`
+- Payload: same shape as `get_embedding_progress` (`EmbeddingProgress`, `camelCase`).
+
+```json
+{
+  "state": "running",
+  "embeddedNotes": 1200,
+  "totalNotes": 1000000,
+  "failedNotes": 3,
+  "reason": null
+}
+```
+
+#### index-maintenance-progress
+
+- Emitted by: long-running index maintenance tasks (deferred index build, backfills, reconciliation).
+- Channel: `index-maintenance-progress`
+- Payload (`camelCase`):
+
+```json
+{
+  "stage": "deferred_indexes",
+  "done": 2,
+  "total": 5,
+  "state": "running",
+  "message": null
+}
+```
+
+- `state`: `"running" | "done" | "failed"`.
+- `message`: `null` unless `state` is `"failed"`, in which case a human-readable failure message.
+- TypeScript:
+
+```ts
+type IndexMaintenanceProgressState = 'running' | 'done' | 'failed';
+
+interface IndexMaintenanceProgress {
+  stage: string;
+  done: number;
+  total: number;
+  state: IndexMaintenanceProgressState;
+  message: string | null;
 }
 ```
