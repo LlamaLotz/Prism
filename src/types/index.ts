@@ -114,6 +114,8 @@ export interface GetVaultTreeSnapshotRequest {
   offset?: number | null;
   limit?: number | null;
   cursor?: string | null;
+  /** The user's Refresh: rescan the files even of a very large vault. */
+  rescan?: boolean;
 }
 
 export interface VaultTreeDelta {
@@ -1256,6 +1258,7 @@ export const tauriAPI = {
       offset: request.offset ?? 0,
       limit: request.limit ?? 500,
       cursor: request.cursor ?? null,
+      rescan: request.rescan === true,
     });
   },
   // Instant virtual relocation (folder/note move or rename). Accepts the

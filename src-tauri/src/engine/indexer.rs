@@ -2482,6 +2482,33 @@ pub(crate) fn index_vault_subtrees_while(
     index_vault_subtrees_with_conn(root, conn, scope, folder_ids, None, None)
 }
 
+/// Times a whole-vault pass, so later root reads know it happened.
+struct PassTimer {
+    started: Instant,
+    epoch: u64,
+}
+
+impl PassTimer {
+    fn start() -> Self {
+        Self {
+            started: Instant::now(),
+            epoch: crate::vault_tree::missed_changes_epoch(),
+        }
+    }
+
+    fn record(self, router: &crate::relocation::PathRouter, scope: &crate::knowledge::Scope) {
+        router.record_pass(
+            &crate::vault_tree::vault_root_key(&scope.root),
+            crate::vault_tree::CompletedPass {
+                generation: scope.generation.clone(),
+                finished: std::time::SystemTime::now(),
+                took: self.started.elapsed(),
+                epoch: self.epoch,
+            },
+        );
+    }
+}
+
 /// The active scope for `vault_path`. Indexing never activates a vault: a late
 /// run for a vault the user has left must not bring it back.
 fn active_scope(
@@ -2509,7 +2536,13 @@ pub fn index_vault_incremental(
     let conn = db::init_db(&app_handle)?;
     let runtime = app_handle.state::<crate::knowledge::KnowledgeRuntime>();
     let stale = || !runtime.is_current(&scope);
-    index_vault_with_conn_inner(&resolved, &conn, &scope, job, Some(&app_handle), None, &stale)
+    let pass = PassTimer::start();
+    let outcome =
+        index_vault_with_conn_inner(&resolved, &conn, &scope, job, Some(&app_handle), None, &stale)?;
+    if !outcome.root_failed {
+        pass.record(&runtime.path_router, &scope);
+    }
+    Ok(outcome)
 }
 
 /// Public full-vault index returning note metadata + folder list, without the
@@ -2526,6 +2559,7 @@ pub fn index_vault(
     let conn = db::init_db(&app_handle)?;
     let runtime = app_handle.state::<crate::knowledge::KnowledgeRuntime>();
     let stale = || !runtime.is_current(&scope);
+    let pass = PassTimer::start();
     let outcome = index_vault_with_conn_inner(
         &resolved,
         &conn,
@@ -2535,6 +2569,9 @@ pub fn index_vault(
         Some(MASSIVE_VAULT_NOTES),
         &stale,
     )?;
+    if !outcome.root_failed {
+        pass.record(&runtime.path_router, &scope);
+    }
     Ok(outcome.vault.unwrap_or(IndexedVault {
         files: Vec::new(),
         folders: Vec::new(),

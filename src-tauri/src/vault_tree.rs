@@ -1367,22 +1367,49 @@ pub(crate) struct CompletedPass {
     pub epoch: u64,
 }
 
+/// A massive vault is rescanned again once its last pass is this old, or
+/// `RESCAN_AGE_FACTOR` times as long as that pass took.
+const RESCAN_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(600);
+const RESCAN_AGE_FACTOR: u32 = 20;
+
+/// Whether a read of the vault root must start a file-stat pass. Smaller vaults
+/// always do. Above `MASSIVE_VAULT_NOTES` a pass costs too much to repeat for
+/// nothing, so it needs a reason.
 pub(crate) fn rescan_due(
-    _total_notes: usize,
-    _explicit: bool,
-    _watched: bool,
-    _last: Option<&CompletedPass>,
-    _generation: &str,
-    _epoch: u64,
-    _now: std::time::SystemTime,
+    total_notes: usize,
+    explicit: bool,
+    watched: bool,
+    last: Option<&CompletedPass>,
+    generation: &str,
+    epoch: u64,
+    now: std::time::SystemTime,
 ) -> bool {
-    true
+    if total_notes <= crate::engine::indexer::MASSIVE_VAULT_NOTES || explicit || !watched {
+        return true;
+    }
+    let Some(last) = last else {
+        return true;
+    };
+    if last.generation != generation || last.epoch != epoch {
+        return true;
+    }
+    // Wall time, so time asleep counts. A clock set back counts as old.
+    now.duration_since(last.finished).map_or(true, |age| {
+        age > RESCAN_MIN_AGE.max(last.took.saturating_mul(RESCAN_AGE_FACTOR))
+    })
 }
 
-pub(crate) fn note_missed_changes() {}
+static MISSED_CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Files may have changed without the index being told: the watcher lost
+/// events or stopped, or an app write did not update the tree. Passes started
+/// before this no longer count.
+pub(crate) fn note_missed_changes() {
+    MISSED_CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
 
 pub(crate) fn missed_changes_epoch() -> u64 {
-    0
+    MISSED_CHANGES.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// Releases the reconcile claim on every path out of a run.
@@ -1573,14 +1600,28 @@ pub async fn get_vault_tree_snapshot(
     offset: Option<usize>,
     limit: Option<usize>,
     cursor: Option<String>,
+    rescan: Option<bool>,
 ) -> Result<VaultTreeSnapshot, String> {
     // Off the main thread: counting a large vault or indexing a small one for
     // the first time must not freeze the window.
     tauri::async_runtime::spawn_blocking(move || {
-        read_tree_snapshot(app, vault_path, parent_relative_path, offset, limit, cursor)
+        let rescan = rescan.unwrap_or(false);
+        read_tree_snapshot(app, vault_path, parent_relative_path, offset, limit, cursor, rescan)
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Whether the watcher is running on `root`.
+fn is_watched(app: &AppHandle, root: &Path) -> bool {
+    app.try_state::<crate::AppState>().is_some_and(|state| {
+        state
+            .watcher_path
+            .lock()
+            .ok()
+            .and_then(|path| path.clone())
+            .is_some_and(|path| crate::path_util::same_root(Path::new(&path), root))
+    })
 }
 
 fn read_tree_snapshot(
@@ -1590,6 +1631,7 @@ fn read_tree_snapshot(
     offset: Option<usize>,
     limit: Option<usize>,
     cursor: Option<String>,
+    rescan: bool,
 ) -> Result<VaultTreeSnapshot, String> {
     let vault_path = vault_path.trim().to_string();
     if vault_path.is_empty() {
@@ -1679,9 +1721,20 @@ fn read_tree_snapshot(
         }
     })?;
     // Rows of an unfinished first index are only part of the vault.
-    snapshot.indexed_from_cache = !first_index_pending(&conn, &scope.vault_id);
+    let pending = first_index_pending(&conn, &scope.vault_id);
+    snapshot.indexed_from_cache = !pending;
     if parent.is_empty() && offset == 0 && cursor.is_none() {
-        let claimed = !router.take_fresh(&scope.generation) && router.claim_reconcile(&root_key);
+        let due = pending
+            || rescan_due(
+                snapshot.total_notes,
+                rescan,
+                is_watched(&app, &scope.root),
+                router.completed_pass(&root_key).as_ref(),
+                &scope.generation,
+                missed_changes_epoch(),
+                std::time::SystemTime::now(),
+            );
+        let claimed = due && router.claim_reconcile(&root_key);
         if claimed {
             spawn_claimed_index(app.clone(), scope.root.clone(), root_key.clone());
         }

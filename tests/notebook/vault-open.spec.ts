@@ -89,3 +89,16 @@ test('switching A -> B -> A quickly ends on A with only its rows', async ({ page
   await expect(page.locator('.sidebar-index-status__error')).toHaveCount(0);
   expect(await calls(page, 'index_vault')).toBe(0);
 });
+
+test('only the Refresh action asks the backend to rescan the vault', async ({ page }) => {
+  await open(page, '');
+  await settled(page);
+  await expect(loose(page)).toBeVisible();
+  const rescans = () => page.evaluate(() => (window as any).fixtureCalls.filter(
+    (call: any) => call.command === 'get_vault_tree_snapshot' && call.args.rescan).length);
+  await page.evaluate(() => (window as any).fixtureEmit('vault-tree-resync', { vaultPath: '/vault', revision: 2, graphVersion: 1, reason: 'bulk' }));
+  await page.waitForTimeout(600);
+  expect(await rescans()).toBe(0);
+  await page.locator('.sidebar').getByRole('button', { name: 'Sync / Refresh Notes' }).click();
+  await expect.poll(rescans).toBe(1);
+});

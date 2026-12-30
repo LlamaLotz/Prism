@@ -17,6 +17,8 @@ use crate::engine::indexer::{
 
 const DEBOUNCE_MS: u64 = 500;
 const MAX_DEBOUNCE_MS: u64 = 2_000;
+/// Events in one debounce window from which some may have been lost.
+const BURST_EVENTS: usize = 100;
 const EVENT_CHANNEL_CAPACITY: usize = 8192;
 const MAX_FOLDER_RECONCILES: usize = 50;
 const MAX_BATCH_FILES: usize = 250;
@@ -95,6 +97,7 @@ fn queue_event(
     reconcile: &mut ReconcileState,
 ) -> bool {
     if ev.need_rescan() || matches!(ev.kind, EventKind::Other) {
+        crate::vault_tree::note_missed_changes();
         rename_state.break_adjacent(pending);
         reconcile.full = true;
         return true;
@@ -241,6 +244,7 @@ pub fn start_vault_watcher(
 
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
         let Ok(event) = res else {
+            crate::vault_tree::note_missed_changes();
             return;
         };
         if let Some(path) = event.paths.first() {
@@ -256,6 +260,7 @@ pub fn start_vault_watcher(
             Ok(()) => {}
             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                 overflow_cb.store(true, Ordering::SeqCst);
+                crate::vault_tree::note_missed_changes();
             }
             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
         }
@@ -276,6 +281,7 @@ pub fn start_vault_watcher(
         let mut reconcile = ReconcileState::default();
         let mut first_event: Option<tokio::time::Instant> = None;
         let mut last_event: Option<tokio::time::Instant> = None;
+        let mut burst = 0usize;
 
         loop {
             let deadline = first_event.map(|first| {
@@ -286,7 +292,11 @@ pub fn start_vault_watcher(
 
             tokio::select! {
                 biased;
-                _ = &mut stop_rx => break,
+                _ = &mut stop_rx => {
+                    // Nothing is seen from here until a watcher runs again.
+                    crate::vault_tree::note_missed_changes();
+                    break;
+                }
                 _ = async {
                     match deadline {
                         Some(at) => tokio::time::sleep_until(at).await,
@@ -309,6 +319,7 @@ pub fn start_vault_watcher(
                                     &mut reconcile,
                                 );
                                 drained += 1;
+                                burst += 1;
                             }
                             Err(_) => break,
                         }
@@ -322,6 +333,11 @@ pub fn start_vault_watcher(
                     let overflowed = overflow.swap(false, Ordering::SeqCst);
                     first_event = None;
                     last_event = None;
+                    // Windows drops events silently when its buffer overflows,
+                    // so after a burst the index may be missing some.
+                    if cfg!(windows) && std::mem::take(&mut burst) >= BURST_EVENTS {
+                        crate::vault_tree::note_missed_changes();
+                    }
                     if batch.is_empty()
                         && paired.is_empty()
                         && affected_folders.is_empty()
@@ -378,6 +394,7 @@ pub fn start_vault_watcher(
                 event = rx.recv() => {
                     match event {
                         Some(ev) => {
+                            burst += 1;
                             let now = tokio::time::Instant::now();
                             let queued = queue_event(
                                 ev,
@@ -453,7 +470,10 @@ fn reconcile_vault(app: &AppHandle, root: &Path, reason: &str) {
                 reason,
             );
         }
-        Err(error) => log::error!("Watcher reconcile failed: {error}"),
+        Err(error) => {
+            crate::vault_tree::note_missed_changes();
+            log::error!("Watcher reconcile failed: {error}");
+        }
     }
 }
 
@@ -471,7 +491,10 @@ fn reconcile_folders(app: &AppHandle, root: &Path, folders: &[PathBuf], reason: 
                 reason,
             );
         }
-        Err(error) => log::error!("Watcher subtree reconcile failed: {error}"),
+        Err(error) => {
+            crate::vault_tree::note_missed_changes();
+            log::error!("Watcher subtree reconcile failed: {error}");
+        }
     }
 }
 
@@ -783,6 +806,7 @@ fn process_batch(
     let _mutation = match crate::knowledge::operations::lock() {
         Ok(guard) => guard,
         Err(error) => {
+            crate::vault_tree::note_missed_changes();
             log::error!("Watcher batch skipped: {error}");
             return;
         }
@@ -790,6 +814,7 @@ fn process_batch(
     let mut tx = match crate::db::begin_immediate(&conn) {
         Ok(tx) => tx,
         Err(error) => {
+            crate::vault_tree::note_missed_changes();
             log::error!("Watcher batch transaction failed: {error}");
             return;
         }

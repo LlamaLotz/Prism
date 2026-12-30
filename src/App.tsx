@@ -4116,7 +4116,8 @@ export default function App() {
   }, [settings.vaultPath]);
 
   // 3. Fetch files from designated Notes Directory when vaultPath or settings change
-  const fetchNotes = async (customPath?: string, options: { preferIndexVault?: boolean } = {}) => {
+  // `rescan` is the user's Refresh: check the files even of a very large vault.
+  const fetchNotes = async (customPath?: string, options: { preferIndexVault?: boolean; rescan?: boolean } = {}) => {
     const path = customPath !== undefined ? customPath : settings.vaultPath;
     const generation = vaultGenerationRef.current;
     const isStale = () =>
@@ -4220,6 +4221,7 @@ export default function App() {
           offset: 0,
           limit: VAULT_PAGE_SIZE,
           cursor: null,
+          rescan: options.rescan,
         });
         if (isStale()) return;
         flushPendingVaultDeltas();
@@ -6170,7 +6172,7 @@ export default function App() {
             vaultPath={settings.vaultPath}
             indexing={vaultIndexing}
             onSelectVault={handleSelectVault}
-            onRefresh={() => fetchNotes()}
+            onRefresh={() => fetchNotes(undefined, { rescan: true })}
             onRunIngest={() => setIsIngestModalOpen(true)}
             isIngesting={isIngesting}
             onOpenSettings={() => openSettings()}
