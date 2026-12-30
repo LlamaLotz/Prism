@@ -4621,6 +4621,16 @@ email@physics.com, foo/@bar, :@colon, =@equals, [x](@paren)
         );
         let id_plan = explain(NOTES_ID_SCOPE_SQL, &[&"id", &"/vault/", &"/vault0"]);
         assert!(id_plan.contains("SEARCH"), "id lookup must seek: {id_plan}");
+        let rename_page_plan = explain(
+            "SELECT path FROM knowledge_notes
+             WHERE path >= ?1 AND path < ?2 AND deleted=0 AND path > ?3
+             ORDER BY path LIMIT 1000",
+            &[&"/vault/Area/", &"/vault/Area0", &""],
+        );
+        assert!(
+            rename_page_plan.contains("SEARCH"),
+            "folder rename page must seek the path index: {rename_page_plan}"
+        );
 
         for (table, col) in [
             ("knowledge_notes", "path"),

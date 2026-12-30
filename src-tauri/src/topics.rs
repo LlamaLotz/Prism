@@ -818,6 +818,10 @@ mod tests {
             !scan.to_uppercase().contains("SCAN TAGS"),
             "topic scan must not scan tags: {scan}"
         );
+        assert!(
+            !scan.to_uppercase().contains("SCAN NOTES"),
+            "topic scan must not scan notes: {scan}"
+        );
         let notes_sql = topic_notes_sql(3);
         let values: Vec<rusqlite::types::Value> = vec![
             "physics".to_string().into(),
@@ -843,6 +847,10 @@ mod tests {
         assert!(
             notes.contains("idx_tags_name_nocase"),
             "topic notes should use the tag index: {notes}"
+        );
+        assert!(
+            !notes.to_uppercase().contains("SCAN NOTES"),
+            "topic notes must not scan notes: {notes}"
         );
     }
 }
