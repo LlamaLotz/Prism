@@ -39,6 +39,8 @@ pub struct GetGraphBinaryRequest {
 #[serde(rename_all = "camelCase")]
 pub struct GetGraphNodesRequest {
     pub graph_version: u64,
+    pub include_folders: Option<bool>,
+    pub include_topics: Option<bool>,
     pub indices: Vec<u32>,
 }
 
@@ -66,6 +68,8 @@ pub struct GraphNodesPage {
 #[serde(rename_all = "camelCase")]
 pub struct FindGraphNodesRequest {
     pub graph_version: u64,
+    pub include_folders: Option<bool>,
+    pub include_topics: Option<bool>,
     pub ids: Vec<String>,
 }
 
@@ -110,8 +114,10 @@ pub async fn get_graph_nodes(
     app: tauri::AppHandle,
     graph_version: u64,
     indices: Vec<u32>,
+    include_folders: Option<bool>,
+    include_topics: Option<bool>,
 ) -> Result<GraphNodesPage, String> {
-    let _ = (app, graph_version, indices);
+    let _ = (app, graph_version, indices, include_folders, include_topics);
     Err("NOT_IMPLEMENTED: get_graph_nodes".into())
 }
 
@@ -120,7 +126,9 @@ pub async fn find_graph_nodes(
     app: tauri::AppHandle,
     graph_version: u64,
     ids: Vec<String>,
+    include_folders: Option<bool>,
+    include_topics: Option<bool>,
 ) -> Result<GraphNodeMatchesPage, String> {
-    let _ = (app, graph_version, ids);
+    let _ = (app, graph_version, ids, include_folders, include_topics);
     Err("NOT_IMPLEMENTED: find_graph_nodes".into())
 }

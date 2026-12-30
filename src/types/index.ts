@@ -315,6 +315,9 @@ export type { ParsedGraphBinary } from '../services/graphBinary';
 export interface GetGraphNodesRequest {
   graphVersion: number;
   indices: number[];
+  /** Must match the options the binary was loaded with: they change the numbering. */
+  includeFolders?: boolean | null;
+  includeTopics?: boolean | null;
 }
 
 export type GraphNodeKind = 'note' | 'folder' | 'topic' | 'missing';
@@ -337,6 +340,9 @@ export interface GraphNodesPage {
 export interface FindGraphNodesRequest {
   graphVersion: number;
   ids: string[];
+  /** Must match the options the binary was loaded with: they change the numbering. */
+  includeFolders?: boolean | null;
+  includeTopics?: boolean | null;
 }
 
 export interface GraphNodeMatch {
@@ -1291,12 +1297,16 @@ export const tauriAPI = {
     return await invoke<GraphNodesPage>('get_graph_nodes', {
       graphVersion: request.graphVersion,
       indices: request.indices,
+      includeFolders: request.includeFolders ?? null,
+      includeTopics: request.includeTopics ?? null,
     });
   },
   findGraphNodes: async (request: FindGraphNodesRequest): Promise<GraphNodeMatchesPage> => {
     return await invoke<GraphNodeMatchesPage>('find_graph_nodes', {
       graphVersion: request.graphVersion,
       ids: request.ids,
+      includeFolders: request.includeFolders ?? null,
+      includeTopics: request.includeTopics ?? null,
     });
   },
   getEmbeddingProgress: async (): Promise<EmbeddingProgress> => {

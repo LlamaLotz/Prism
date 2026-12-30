@@ -2762,7 +2762,7 @@ interface GetGraphNeighborhoodRequest {
     - `edgeKind` `u8[edgeCount]` (`0` link, `1` contains, `2` topic)
     - `nodeKind` `u8[nodeCount]` (`0` note, `1` folder, `2` topic, `3` missing note)
   - `domain` is `u32` because a vault can have more than 65,535 domains. No strings are included.
-  - Node index is the position in the arrays and is only valid for that `graphVersion`.
+  - Node index is the position in the arrays and is only valid for that vault, `graphVersion`, `includeFolders` and `includeTopics`.
 - Errors: `STORAGE_ERROR: …`
 - TypeScript: `getGraphBinary(...): Promise<ArrayBuffer>`; parse with `parseGraphBinary` from `src/services/graphBinary.ts`.
 
@@ -2792,17 +2792,21 @@ interface ParsedGraphBinary {
 ### get_graph_nodes
 
 - Status: draft
-- Rust: `async fn get_graph_nodes(app: AppHandle, graph_version: u64, indices: Vec<u32>) -> Result<GraphNodesPage, String>`
-- Request (flat Tauri arguments: `invoke('get_graph_nodes', { graphVersion, indices })`):
+- Rust: `async fn get_graph_nodes(app: AppHandle, graph_version: u64, indices: Vec<u32>, include_folders: Option<bool>, include_topics: Option<bool>) -> Result<GraphNodesPage, String>`
+- Request (flat Tauri arguments: `invoke('get_graph_nodes', { graphVersion, indices, includeFolders, includeTopics })`):
 
 ```json
 {
   "graphVersion": 19,
-  "indices": [0, 4, 12]
+  "indices": [0, 4, 12],
+  "includeFolders": true,
+  "includeTopics": false
 }
 ```
 
 - `graphVersion`: graph version the indices were read from.
+- `includeFolders` / `includeTopics`: must equal the options the binary was loaded with, because they change the node numbering.
+- Switching vaults also makes a `graphVersion` stale: a lookup must never resolve against another vault.
 - `indices`: node indices to resolve; at most `2000` (larger requests fail with `LIMIT: …`).
 - Response (`GraphNodesPage`, `camelCase`):
 
@@ -2851,16 +2855,20 @@ interface GraphNodesPage {
 ### find_graph_nodes
 
 - Status: draft
-- Rust: `async fn find_graph_nodes(app: AppHandle, graph_version: u64, ids: Vec<String>) -> Result<GraphNodeMatchesPage, String>`
-- Request (flat Tauri arguments: `invoke('find_graph_nodes', { graphVersion, ids })`):
+- Rust: `async fn find_graph_nodes(app: AppHandle, graph_version: u64, ids: Vec<String>, include_folders: Option<bool>, include_topics: Option<bool>) -> Result<GraphNodeMatchesPage, String>`
+- Request (flat Tauri arguments: `invoke('find_graph_nodes', { graphVersion, ids, includeFolders, includeTopics })`):
 
 ```json
 {
   "graphVersion": 19,
-  "ids": ["FolderA/Intro.md", "C:/Vault/FolderB/Methods.md", "folder:FolderA", "topic:biology"]
+  "ids": ["FolderA/Intro.md", "C:/Vault/FolderB/Methods.md", "folder:FolderA", "topic:biology"],
+  "includeFolders": true,
+  "includeTopics": true
 }
 ```
 
+- `includeFolders` / `includeTopics`: must equal the options the binary was loaded with, because they change the node numbering.
+- Switching vaults also makes a `graphVersion` stale: a lookup must never resolve against another vault.
 - `ids`: vault-relative or absolute paths, `folder:<rel>`, and `topic:<tag>`; at most `5000` (larger requests fail with `LIMIT: …`).
 - Response (`GraphNodeMatchesPage`, `camelCase`):
 
