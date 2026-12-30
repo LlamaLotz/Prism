@@ -692,6 +692,29 @@ fn apply_relocation_updates_in_tx(
         }
     }
     clear_stale_relocation_destinations(conn)?;
+    // A move is a change readers of derived data must see: stamp the moved
+    // notes and advance the revision of their vaults.
+    let vaults: Vec<String> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT vault_id FROM knowledge_notes
+                 WHERE path IN (SELECT old FROM _reloc_map)",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
+    };
+    for vault_id in &vaults {
+        crate::knowledge::bump_vault_revision(conn, vault_id)?;
+    }
+    conn.execute(
+        "UPDATE knowledge_notes SET revision=revision+1,updated_at=unixepoch()
+         WHERE path IN (SELECT old FROM _reloc_map)",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
     // Update title/parent columns while rows still carry their old paths.
     conn.execute(
         "UPDATE notes SET
@@ -2382,5 +2405,53 @@ mod tests {
             .unwrap();
         assert_eq!(after, kn_id, "case-only relocation keeps the note UUID");
         assert!(root.join("Note.md").exists());
+    }
+
+    #[test]
+    fn a_moved_note_keeps_resolved_edges_and_degrees_right() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let database = crate::db::Database::open(":memory:").unwrap();
+        let conn = &database.conn;
+        let vault_id = crate::knowledge::vault(conn, &root).unwrap();
+        let path = |rel: &str| {
+            crate::path_util::path_id(&root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR)))
+        };
+        std::fs::create_dir_all(root.join("Old")).unwrap();
+        std::fs::create_dir_all(root.join("New")).unwrap();
+        for (rel, body) in [("A.md", "[[Old/B]]"), ("Old/B.md", "[[A]]"), ("C.md", "[[B]]")] {
+            std::fs::write(path(rel), body).unwrap();
+            let title = Path::new(rel).file_stem().unwrap().to_string_lossy().to_string();
+            crate::db::upsert_note_with_stat(
+                conn,
+                &path(rel),
+                &title,
+                &path(rel),
+                &[],
+                None,
+                None,
+                Some(&parent_rel_of(rel)),
+            )
+            .unwrap();
+            crate::knowledge::sync(conn, &vault_id, &path(rel), body).unwrap();
+        }
+        // Older than the watermark, so only the move itself can be noticed.
+        conn.execute("UPDATE knowledge_notes SET updated_at=updated_at-100", [])
+            .unwrap();
+        crate::resolver::checked_edge_cache(conn, &vault_id, &root);
+        std::fs::rename(path("Old/B.md"), path("New/B.md")).unwrap();
+        apply_note_relocation_immediate(
+            conn,
+            &crate::vault_tree::vault_root_key(&root),
+            &root,
+            "Old/B.md",
+            "New/B.md",
+            Path::new(&path("Old/B.md")),
+            Path::new(&path("New/B.md")),
+        )
+        .unwrap();
+        let (edges, degrees) = crate::resolver::checked_edge_cache(conn, &vault_id, &root);
+        assert!(edges.contains(&(path("C.md"), path("New/B.md"))), "{edges:?}");
+        assert!(degrees.iter().all(|(node, _)| node != &path("Old/B.md")));
     }
 }

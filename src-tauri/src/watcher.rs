@@ -788,10 +788,7 @@ fn process_batch(
             return;
         }
     };
-    let mut tx = match rusqlite::Transaction::new_unchecked(
-        &conn,
-        rusqlite::TransactionBehavior::Immediate,
-    ) {
+    let mut tx = match crate::db::begin_immediate(&conn) {
         Ok(tx) => tx,
         Err(error) => {
             log::error!("Watcher batch transaction failed: {error}");
@@ -1170,10 +1167,6 @@ fn apply_note_content_in_tx(
     }
     db::update_links_flat_in_tx(conn, path_id, &db::extract_applied_links(content))?;
     let _ = crate::update_save_mentions(app_handle, conn, &scope.vault_id, path_id, content);
-    let _ = conn.execute(
-        "DELETE FROM resolved_graph_edges WHERE source=?1",
-        params![path_id],
-    );
     let added_folders = if !existed {
         crate::vault_tree::adjust_folder_note_count(conn, root_key, &parent_rel, 1)
             .unwrap_or_default()
@@ -1366,10 +1359,6 @@ fn apply_rename_in_tx(
     let _ = db::sync_note_tags_in_tx(conn, new_id, &rename.content);
     db::update_links_flat_in_tx(conn, new_id, &db::extract_applied_links(&rename.content))?;
     let _ = crate::update_save_mentions(app_handle, conn, &scope.vault_id, new_id, &rename.content);
-    let _ = conn.execute(
-        "DELETE FROM resolved_graph_edges WHERE source=?1",
-        params![new_id],
-    );
     let added_folders = if old_parent != new_parent {
         let mut added =
             crate::vault_tree::adjust_folder_note_count(conn, root_key, &old_parent, -1)
@@ -1774,5 +1763,41 @@ mod tests {
         let sources = rename_sources(conn, &scope, &old_id, "Old", "Old.md").unwrap();
         let source_id = crate::path_util::path_id(&root.join("Source.md"));
         assert!(sources.contains(&source_id), "{sources:?}");
+    }
+
+    #[test]
+    fn a_removed_note_leaves_the_resolved_edges_right() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let database = crate::db::Database::open(":memory:").unwrap();
+        let conn = &database.conn;
+        let vault_id = crate::knowledge::vault(conn, &root).unwrap();
+        let mut paths = Vec::new();
+        for (name, body) in [("A.md", "[[B]]"), ("B.md", "[[C]]"), ("C.md", "[[B]]")] {
+            let path = crate::path_util::path_id(&root.join(name));
+            std::fs::write(&path, body).unwrap();
+            let title = name.trim_end_matches(".md");
+            crate::db::upsert_note_with_stat(
+                conn, &path, title, &path, &[], None, None, Some(""),
+            )
+            .unwrap();
+            crate::knowledge::sync(conn, &vault_id, &path, body).unwrap();
+            paths.push(path);
+        }
+        crate::resolver::checked_edge_cache(conn, &vault_id, &root);
+        std::fs::remove_file(&paths[1]).unwrap();
+        let tx = crate::db::begin_immediate(conn).unwrap();
+        apply_remove_in_tx(&tx, &crate::vault_tree::vault_root_key(&root), &paths[1]).unwrap();
+        tx.commit().unwrap();
+        let (edges, degrees) = crate::resolver::checked_edge_cache(conn, &vault_id, &root);
+        assert_eq!(
+            edges,
+            vec![
+                (paths[0].clone(), "B".to_string()),
+                (paths[2].clone(), "B".to_string())
+            ]
+        );
+        assert!(degrees.iter().all(|(node, _)| node != &paths[1]));
+        assert!(degrees.contains(&("B".to_string(), 2)));
     }
 }

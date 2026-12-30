@@ -31,7 +31,7 @@ const STOP_WORDS: &[&str] = &[
 
 /// True when a title/alias is worth matching as a link target: not empty, not a
 /// single character, and not a common English stop word.
-fn is_linkworthy(text: &str) -> bool {
+pub(crate) fn is_linkworthy(text: &str) -> bool {
     let t = text.trim();
     if t.is_empty() || t.chars().count() <= 1 {
         return false;
@@ -125,7 +125,7 @@ impl NoteLinker {
 /// Sorts ranges by start and merges overlaps, so overlap tests can binary
 /// search instead of scanning every range per match (big notes have hundreds
 /// of headings/links/code spans).
-fn merge_ranges(mut ranges: Vec<TextRange>) -> Vec<TextRange> {
+pub(crate) fn merge_ranges(mut ranges: Vec<TextRange>) -> Vec<TextRange> {
     ranges.sort_by_key(|r| r.start);
     let mut merged: Vec<TextRange> = Vec::with_capacity(ranges.len());
     for r in ranges {
@@ -144,7 +144,7 @@ fn merge_ranges(mut ranges: Vec<TextRange>) -> Vec<TextRange> {
 
 /// True when [start, end) overlaps any merged ignored range. With non-overlapping
 /// sorted ranges, only the range before and after `start` can overlap the match.
-fn overlaps_ignored(ranges: &[TextRange], start: usize, end: usize) -> bool {
+pub(crate) fn overlaps_ignored(ranges: &[TextRange], start: usize, end: usize) -> bool {
     let idx = ranges.partition_point(|r| r.start <= start);
     for &r in [idx.checked_sub(1), Some(idx)].iter().flatten() {
         if let Some(range) = ranges.get(r) {
@@ -281,7 +281,7 @@ pub fn convert_mentions_to_utf16(content: &str, mentions: &mut [LinkMention]) {
     }
 }
 
-fn is_word_boundary(content: &str, start: usize, end: usize) -> bool {
+pub(crate) fn is_word_boundary(content: &str, start: usize, end: usize) -> bool {
     let bytes = content.as_bytes();
     // `_` counts as a word character: `my_note` must NOT match the title `note`.
     let is_word_char = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
