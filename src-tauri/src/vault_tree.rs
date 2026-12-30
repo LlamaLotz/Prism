@@ -2,7 +2,7 @@
 //! event helpers for large vaults.
 
 use base64::Engine as _;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -423,6 +423,102 @@ pub fn adjust_folder_note_count(
     .map_err(|e| e.to_string())?;
     db::note_graph_changed();
     Ok(created)
+}
+
+/// Moves one note's direct count between two folders.
+pub fn move_folder_note_count(
+    conn: &Connection,
+    vault_root: &str,
+    old_parent: &str,
+    new_parent: &str,
+) -> Result<(), String> {
+    if old_parent != new_parent {
+        adjust_folder_note_count(conn, vault_root, old_parent, -1)?;
+        adjust_folder_note_count(conn, vault_root, new_parent, 1)?;
+    } else {
+        ensure_folder_chain(conn, vault_root, new_parent)?;
+    }
+    Ok(())
+}
+
+/// Carries every index row of a folder that moved on disk to its new place.
+/// Returns the moved folder relative paths. Safe to repeat.
+pub fn move_folder_tree_rows(
+    conn: &Connection,
+    vault_root: &str,
+    old_prefix: &str,
+    new_prefix: &str,
+    old_rel: &str,
+    new_rel: &str,
+) -> Result<Vec<String>, String> {
+    // The parents are rewritten while the rows still carry their old paths.
+    rewrite_notes_parent_rel(conn, vault_root, old_prefix, new_prefix)?;
+    db::rename_folder_paths(conn, old_prefix, new_prefix)?;
+    move_folder_rows(conn, vault_root, old_rel, new_rel)
+}
+
+/// Writes the row of a note the app itself wrote, in its folder, with that
+/// folder's row and count, so no full pass has to find it.
+pub(crate) fn place_note(
+    conn: &Connection,
+    root: &Path,
+    vault_id: &str,
+    id: &str,
+    title: &str,
+    aliases: &[String],
+) -> Result<(), String> {
+    let root_key = vault_root_key(root);
+    let parent = note_parent_rel(root, id);
+    // One transaction: a repeated call sees the new parent and counts nothing.
+    let tx = db::begin_immediate(conn)?;
+    let stored: Option<String> = tx
+        .query_row("SELECT parent_rel FROM notes WHERE id=?1", [id], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(|e| e.to_string())?;
+    // A known note keeps its stat, so the next pass still checks its content.
+    let (mtime_ns, size_bytes) = if stored.is_none() {
+        stat_for_path(Path::new(id))
+    } else {
+        (None, None)
+    };
+    db::upsert_note_with_stat_in_tx(
+        &tx,
+        id,
+        title,
+        id,
+        aliases,
+        mtime_ns,
+        size_bytes,
+        Some(&parent),
+    )?;
+    db::set_knowledge_note_stat_in_tx(&tx, vault_id, id, mtime_ns, size_bytes, Some(&parent))?;
+    match stored {
+        Some(old) => move_folder_note_count(&tx, &root_key, &old, &parent)?,
+        None => {
+            adjust_folder_note_count(&tx, &root_key, &parent, 1)?;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())
+}
+
+/// Deletes the row of a note that is gone from disk and takes it off its
+/// folder's count.
+pub(crate) fn drop_note(conn: &Connection, root: &Path, id: &str) -> Result<(), String> {
+    let tx = db::begin_immediate(conn)?;
+    let parent: Option<String> = tx
+        .query_row("SELECT parent_rel FROM notes WHERE id=?1", [id], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if let Some(parent) = parent {
+        tx.execute("DELETE FROM notes WHERE id=?1", [id])
+            .map_err(|e| e.to_string())?;
+        adjust_folder_note_count(&tx, &vault_root_key(root), &parent, -1)?;
+    }
+    tx.commit().map_err(|e| e.to_string())
 }
 
 /// Rebuilds every `vault_folders` row for a vault from a fresh tree scan.

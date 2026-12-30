@@ -3222,6 +3222,9 @@ mod edge_cache_tests {
         v.write("Target.md", "x");
         v.build();
         v.write("Second.md", "[[Target]]");
+        // A new connection gets 120 s while an index build is running in this
+        // process (any test may hold one), so pin a distinctive timeout here.
+        v.conn.busy_timeout(std::time::Duration::from_millis(4321)).unwrap();
         let expected = vec![(v.path("Second.md"), 1), (v.path("Source.md"), 1)];
         let writer = db::Database::open(&db_file).unwrap().conn;
         writer.execute_batch("BEGIN IMMEDIATE").unwrap();
@@ -3241,7 +3244,7 @@ mod edge_cache_tests {
             .conn
             .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(timeout, 5000);
+        assert_eq!(timeout, 4321);
     }
 
     #[test]

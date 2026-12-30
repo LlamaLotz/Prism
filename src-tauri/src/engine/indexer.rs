@@ -1231,10 +1231,12 @@ fn index_vault_with_conn_inner(
     let mut read_indices: Vec<usize> = Vec::new();
     let mut removed_paths: Vec<String> = Vec::new();
     let mut removed_count = 0usize;
+    // Unchanged notes whose stored folder is wrong: (id, folder).
+    let mut misfiled: Vec<(String, String)> = Vec::new();
     {
         let mut stmt = conn
             .prepare(
-                "SELECT n.id, n.mtime_ns, n.size_bytes
+                "SELECT n.id, n.mtime_ns, n.size_bytes, n.parent_rel
                  FROM notes n
                  JOIN knowledge_notes k ON k.path = n.id AND k.deleted=0 AND k.vault_id=?3
                  WHERE n.mtime_ns IS NOT NULL AND n.size_bytes IS NOT NULL
@@ -1248,12 +1250,13 @@ fn index_vault_with_conn_inner(
                     r.get::<_, String>(0)?,
                     r.get::<_, i64>(1)?,
                     r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
                 ))
             })
             .map_err(|e| e.to_string())?;
         let mut file_idx = 0usize;
         for row in rows {
-            let (id, mtime_ns, size_bytes) = row.map_err(|e| e.to_string())?;
+            let (id, mtime_ns, size_bytes, stored_parent) = row.map_err(|e| e.to_string())?;
             while file_idx < scan.files.len() && scan.files[file_idx].path.as_str() < id.as_str()
             {
                 let file = &scan.files[file_idx];
@@ -1270,6 +1273,11 @@ fn index_vault_with_conn_inner(
                         != Some(&(file.mtime_ns, file.size_bytes))
                 {
                     read_indices.push(file_idx);
+                } else if !stat_changed {
+                    let parent = file.parent_rel(&root_key);
+                    if parent != stored_parent {
+                        misfiled.push((id, parent));
+                    }
                 }
                 file_idx += 1;
             } else if !under_any_prefix(&id, &scan.failed_subtrees) {
@@ -1286,6 +1294,28 @@ fn index_vault_with_conn_inner(
             }
             file_idx += 1;
         }
+    }
+
+    // Correct wrong folders in place; the content is unchanged and stays unread.
+    for chunk in misfiled.chunks(BATCH_MAX_NOTES) {
+        stop_if_stale(stale)?;
+        let _mutation = crate::knowledge::operations::lock()?;
+        let tx = db::begin_immediate(conn)?;
+        for (id, parent) in chunk {
+            tx.prepare_cached("UPDATE notes SET parent_rel=?2 WHERE id=?1")
+                .and_then(|mut stmt| stmt.execute(rusqlite::params![id, parent]))
+                .map_err(|e| e.to_string())?;
+            db::set_knowledge_note_stat_in_tx(
+                &tx,
+                &scope.vault_id,
+                id,
+                None,
+                None,
+                Some(parent),
+            )?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        db::note_graph_changed();
     }
 
     let suppress_batches = read_indices
@@ -1663,6 +1693,7 @@ fn index_vault_with_conn_inner(
         }
     }
     let need_rebuild_folders = removed_count > 0
+        || !misfiled.is_empty()
         || (!early_folders_written
             && (changed_count > 0
                 || !failed_rel.is_empty()
@@ -1700,9 +1731,11 @@ fn index_vault_with_conn_inner(
     if let Some(app) = app {
         emit_index_progress(app, &vault_path_text, "linking", total, total, None);
         emit_index_progress(app, &vault_path_text, "complete", total, total, None);
-        if include_full_vault
-            && !bulk_resync_emitted
-            && changed_count.saturating_add(removed_count) > BATCH_MAX_NOTES
+        // Corrected notes are in no change list: the sidebar reloads its pages.
+        if !misfiled.is_empty()
+            || (include_full_vault
+                && !bulk_resync_emitted
+                && changed_count.saturating_add(removed_count) > BATCH_MAX_NOTES)
         {
             crate::vault_tree::emit_tree_resync(
                 app,
@@ -2634,6 +2667,55 @@ mod tests {
             .conn
             .query_row("SELECT count(*) FROM notes", [], |r| r.get(0))
             .unwrap()
+    }
+
+    #[test]
+    fn a_full_pass_moves_a_wrongly_filed_note_back_without_reading_it() {
+        let (_dir, root, database, scope) = scoped_vault(2);
+        let run = || index_vault_with_conn(&root, &database.conn, &scope, None).unwrap();
+        run();
+        let placed = || -> Vec<String> {
+            database
+                .conn
+                .prepare("SELECT parent_rel FROM notes ORDER BY id")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        let count = || -> i64 {
+            database
+                .conn
+                .query_row(
+                    "SELECT direct_note_count FROM vault_folders WHERE rel_path='Folder'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        let writes = || -> i64 {
+            database
+                .conn
+                .query_row("SELECT total_changes()", [], |r| r.get(0))
+                .unwrap()
+        };
+        // What the old agent move left behind.
+        database
+            .conn
+            .execute_batch(
+                "UPDATE notes SET parent_rel='Gone' WHERE id LIKE '%n0.md';
+                 UPDATE vault_folders SET direct_note_count=1;",
+            )
+            .unwrap();
+        let healed = run();
+        assert_eq!(placed(), ["Folder", "Folder"]);
+        assert_eq!(count(), 2);
+        assert_eq!(healed.changed_count, 0, "the file was read again");
+
+        let before = writes();
+        run();
+        assert_eq!(writes(), before, "an unchanged pass wrote to the database");
     }
 
     #[test]
