@@ -515,6 +515,38 @@ fn a_large_backlog_is_caught_up_in_the_background() {
     assert_eq!(top_note(&index, &db.conn, &synthetic(7, 4)), Some(path(7)));
 }
 
+/// A build that fails (disk full, database busy) is tried again, and says why
+/// meanwhile.
+#[test]
+fn a_failed_build_is_retried_and_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path().join("vault.db").to_str().unwrap()).unwrap();
+    ensure_columns(&db.conn).unwrap();
+    let scope = Scope {
+        root: String::new(),
+        model: None,
+        dims: DIMS,
+    };
+    db.conn
+        .execute("INSERT INTO notes(id,title,path,updated_at) VALUES ('a','a','a',0)", [])
+        .unwrap();
+    save_note_embedding(&db.conn, "a", &synthetic(1, 4)).unwrap();
+    // A file where the folder belongs makes every write fail.
+    let blocked = dir.path().join("semantic");
+    std::fs::write(&blocked, "x").unwrap();
+    let index = VectorIndex::open(&db.conn, &blocked, scope).unwrap();
+    assert!(!index.ready());
+    assert!(index.failure().is_some());
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    std::fs::remove_file(&blocked).unwrap();
+    let waiting = std::time::Instant::now();
+    while index.failure().is_some() || !index.ready() {
+        assert!(waiting.elapsed().as_secs() < 30, "no retry");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(top_note(&index, &db.conn, &synthetic(1, 4)), Some("a".into()));
+}
+
 /// An older build decides what to embed from `block` provenance and reads only
 /// `block_embeddings`, so int8 rows must not claim to be `block`.
 #[test]

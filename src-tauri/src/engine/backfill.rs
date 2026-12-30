@@ -3,6 +3,7 @@
 //! restart resumes where it stopped and nothing is inferred twice.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -20,6 +21,12 @@ const SMALL_BACKLOG: u64 = 200;
 const IDLE_BEFORE_WORK: Duration = Duration::from_secs(15);
 const EMIT_EVERY: Duration = Duration::from_millis(500);
 const FAILED_TASK: &str = "embedding_failed";
+const TOTALS_TASK: &str = "embedding_totals";
+/// Vaults up to this size are counted on request. Larger ones answer from the
+/// stored totals: counting a million notes takes some 18 seconds.
+const COUNT_NOW: i64 = 10_000;
+/// Stored totals older than this are counted again in the background.
+const TOTALS_MAX_AGE: i64 = 300;
 
 /// Pending: no current-model provenance for the note or its blocks.
 const PENDING: &str = "(NOT EXISTS (SELECT 1 FROM knowledge_embedding_provenance p
@@ -97,6 +104,78 @@ fn counts(conn: &Connection, vault_id: &str, model: &str) -> Result<(u64, u64), 
         )
         .map_err(error)?;
     Ok((embedded.max(0) as u64, total.max(0) as u64))
+}
+
+fn store_totals(conn: &Connection, vault_id: &str, totals: (u64, u64)) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO maintenance_state(vault_id,task,state,cursor,updated_at)
+         VALUES (?1,?2,'done',?3,unixepoch())
+         ON CONFLICT(vault_id,task) DO UPDATE SET
+           cursor=excluded.cursor,updated_at=excluded.updated_at",
+        params![vault_id, TOTALS_TASK, format!("{},{}", totals.0, totals.1)],
+    )
+    .map_err(error)?;
+    Ok(())
+}
+
+/// `(embedded, total)` without counting a large vault: `None` when nothing is
+/// stored yet. The flag asks for a background recount.
+fn quick_totals(
+    conn: &Connection,
+    vault_id: &str,
+    model: &str,
+    count_now: i64,
+) -> Result<(Option<(u64, u64)>, bool), String> {
+    let size: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM (SELECT 1 FROM knowledge_notes
+              WHERE vault_id=?1 AND deleted=0 LIMIT ?2)",
+            params![vault_id, count_now + 1],
+            |r| r.get(0),
+        )
+        .map_err(error)?;
+    if size <= count_now {
+        return Ok((Some(counts(conn, vault_id, model)?), false));
+    }
+    let stored: Option<(String, bool)> = conn
+        .query_row(
+            "SELECT cursor, updated_at < unixepoch() - ?3 FROM maintenance_state
+             WHERE vault_id=?1 AND task=?2 AND cursor IS NOT NULL",
+            params![vault_id, TOTALS_TASK, TOTALS_MAX_AGE],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(error)?;
+    let totals = stored.as_ref().and_then(|(cursor, _)| {
+        let (embedded, total) = cursor.split_once(',')?;
+        Some((embedded.parse().ok()?, total.parse().ok()?))
+    });
+    let recount = totals.is_none() || stored.is_some_and(|(_, old)| old);
+    Ok((totals, recount))
+}
+
+/// Counts on a thread of its own (one at a time), stores and announces totals.
+fn recount_behind(app: &tauri::AppHandle, vault_id: &str) {
+    static COUNTING: AtomicBool = AtomicBool::new(false);
+    if COUNTING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let (app, vault_id) = (app.clone(), vault_id.to_string());
+    std::thread::spawn(move || {
+        let counted = crate::db::init_db(&app)
+            .map_err(|e| e.to_string())
+            .and_then(|conn| {
+                let totals = counts(&conn, &vault_id, gemma::MODEL_SIGNATURE)?;
+                store_totals(&conn, &vault_id, totals)
+            });
+        COUNTING.store(false, Ordering::SeqCst);
+        match counted.and_then(|()| progress(&app)) {
+            Ok(progress) => {
+                let _ = app.emit(EMBEDDING_PROGRESS_CHANNEL, progress);
+            }
+            Err(e) => log::warn!("could not count embedded notes: {e}"),
+        }
+    });
 }
 
 struct Run<'a, H: Host> {
@@ -221,6 +300,7 @@ impl<H: Host> Run<'_, H> {
 pub fn run(conn: &Connection, vault_id: &str, host: &impl Host) -> Result<usize, String> {
     let model = gemma::MODEL_SIGNATURE;
     let (embedded, total) = counts(conn, vault_id, model)?;
+    store_totals(conn, vault_id, (embedded, total))?;
     let mut run = Run {
         conn,
         vault_id,
@@ -239,6 +319,13 @@ pub fn run(conn: &Connection, vault_id: &str, host: &impl Host) -> Result<usize,
     let result = run.all(model);
     run.progress.state = "idle".into();
     run.progress.reason = None;
+    if let Err(e) = store_totals(
+        conn,
+        vault_id,
+        (run.progress.embedded_notes, run.progress.total_notes),
+    ) {
+        log::warn!("could not store embedding totals: {e}");
+    }
     let _ = conn.execute(
         "INSERT INTO maintenance_state(vault_id,task,state,cursor,updated_at)
          VALUES (?1,?2,'done',?3,unixepoch())
@@ -265,16 +352,31 @@ pub fn progress(app: &tauri::AppHandle) -> Result<EmbeddingProgress, String> {
     let Ok(scope) = crate::knowledge::current(app) else {
         return Ok(idle);
     };
-    if let Some(live) = running()
+    let index_failure = app
+        .try_state::<crate::AppState>()
+        .and_then(|state| {
+            let slot = state.embeddings.lock().ok()?;
+            slot.as_ref()?.as_ref().ok()?.index_failure()
+        })
+        .map(|e| format!("The semantic index could not be built; retrying. {e}"));
+    if let Some(mut live) = running()
         .lock()
         .ok()
         .and_then(|map| map.get(&scope.vault_id).cloned())
     {
+        live.reason = live.reason.or(index_failure);
         return Ok(live);
     }
     let conn = crate::db::init_db(app).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
-    (idle.embedded_notes, idle.total_notes) =
-        counts(&conn, &scope.vault_id, gemma::MODEL_SIGNATURE)?;
+    let (totals, recount) =
+        quick_totals(&conn, &scope.vault_id, gemma::MODEL_SIGNATURE, COUNT_NOW)?;
+    match totals {
+        Some((embedded, total)) => (idle.embedded_notes, idle.total_notes) = (embedded, total),
+        None => idle.reason = Some("Counting notes.".into()),
+    }
+    if recount {
+        recount_behind(app, &scope.vault_id);
+    }
     idle.failed_notes = conn
         .query_row(
             "SELECT cursor FROM maintenance_state WHERE vault_id=?1 AND task=?2",
@@ -292,6 +394,7 @@ pub fn progress(app: &tauri::AppHandle) -> Result<EmbeddingProgress, String> {
     });
     let availability = gemma::availability(app).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
     let unavailable = engine_error
+        .or(index_failure)
         .or_else(|| (availability.state != "ready").then_some(availability.message));
     if let Some(reason) = unavailable {
         idle.state = "unavailable".into();

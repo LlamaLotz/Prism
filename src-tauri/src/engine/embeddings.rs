@@ -1155,6 +1155,11 @@ impl EmbeddingEngine {
         map_chunks(conn, note_id, &chunk_pairs, &self.model_signature)
     }
 
+    /// Why the search index is behind or missing, while that is so.
+    pub(crate) fn index_failure(&self) -> Option<String> {
+        self.vectors.failure()
+    }
+
     /// Returns the top-K semantically matching blocks from other notes for
     /// `note_id`, using representative query units.
     pub fn find_block_matches(

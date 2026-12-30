@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::time::Duration;
 
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -32,6 +33,9 @@ const INLINE_LIMIT: i64 = 20_000;
 const BUILD_PAGE: i64 = 2_000;
 const FETCH_CHUNK: usize = 500;
 /// Exact comparisons per search, shared between its query vectors.
+/// Wait before building the index again, doubled after each failure.
+const RETRY_FIRST: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 5_000 });
+const RETRY_MAX: Duration = Duration::from_secs(300);
 const POOL_BUDGET: usize = 2_000;
 const MIN_POOL: usize = 200;
 
@@ -324,6 +328,8 @@ pub struct VectorIndex {
     /// The index itself, for the catch-up thread.
     me: Weak<VectorIndex>,
     catching_up: AtomicBool,
+    /// Why the last build or catch-up failed, until one succeeds.
+    failure: Mutex<Option<String>>,
     inline_limit: AtomicUsize,
     /// Vectors `sync` has loaded, on the caller's thread and on its own.
     loaded_inline: AtomicUsize,
@@ -353,6 +359,7 @@ impl VectorIndex {
             ready: AtomicBool::new(ready),
             me: me.clone(),
             catching_up: AtomicBool::new(false),
+            failure: Mutex::new(None),
             inline_limit: AtomicUsize::new(INLINE_LIMIT as usize),
             loaded_inline: AtomicUsize::new(0),
             loaded_behind: AtomicUsize::new(0),
@@ -387,28 +394,71 @@ impl VectorIndex {
         }
         let inline = largest <= INLINE_LIMIT || (!missing_index && stale == [false, false]);
         let index = Self::with_stores(scope, notes, blocks, false);
+        let database = conn.path().filter(|p| !p.is_empty()).map(PathBuf::from);
+        let mut failed = false;
         if inline {
-            index.prepare(conn, stale)?;
-        } else {
-            let database = PathBuf::from(conn.path().unwrap_or_default());
-            let worker = index.clone();
-            std::thread::Builder::new()
-                .name("prism-semantic-index".into())
-                .spawn(move || {
-                    let result = Connection::open(&database)
-                        .map_err(error)
-                        .and_then(|conn| {
-                            conn.busy_timeout(std::time::Duration::from_secs(120))
-                                .map_err(error)?;
-                            worker.prepare(&conn, stale)
-                        });
-                    if let Err(e) = result {
-                        log::warn!("semantic index build: {e}");
+            match index.prepare(conn, stale) {
+                // A search syncs again and reports what goes wrong then.
+                Ok(()) => {
+                    if let Err(e) = index.sync(conn) {
+                        log::warn!("semantic index sync: {e}");
                     }
-                })
-                .map_err(|e| e.to_string())?;
+                    return Ok(index);
+                }
+                Err(e) if database.is_some() => {
+                    index.record(Some(e));
+                    failed = true;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if let Some(database) = database {
+            Self::prepare_behind(Arc::downgrade(&index), database, stale, failed)?;
         }
         Ok(index)
+    }
+
+    /// Builds on a thread of its own, trying again with a growing delay until it
+    /// works or the index is dropped.
+    fn prepare_behind(
+        index: Weak<Self>,
+        database: PathBuf,
+        stale: [bool; 2],
+        mut wait_first: bool,
+    ) -> Result<(), String> {
+        std::thread::Builder::new()
+            .name("prism-semantic-index".into())
+            .spawn(move || {
+                let mut delay = RETRY_FIRST;
+                loop {
+                    if std::mem::replace(&mut wait_first, true) {
+                        std::thread::sleep(delay);
+                        delay = (delay * 2).min(RETRY_MAX);
+                    }
+                    let Some(index) = index.upgrade() else { break };
+                    let built = Connection::open(&database)
+                        .map_err(error)
+                        .and_then(|conn| {
+                            conn.busy_timeout(Duration::from_secs(120))
+                                .map_err(error)?;
+                            index.prepare(&conn, stale)?;
+                            index.record(None);
+                            if let Err(e) = index.sync(&conn) {
+                                log::warn!("semantic index sync: {e}");
+                            }
+                            Ok(())
+                        });
+                    match built {
+                        Ok(()) => break,
+                        Err(e) => {
+                            log::warn!("semantic index build: {e}");
+                            index.record(Some(e));
+                        }
+                    }
+                }
+            })
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 
     fn prepare(&self, conn: &Connection, stale: [bool; 2]) -> Result<(), String> {
@@ -420,7 +470,18 @@ impl VectorIndex {
             self.rebuild(conn, &self.blocks, &[BLOCKS_F32, BLOCKS_I8])?;
         }
         self.ready.store(true, Ordering::SeqCst);
-        self.sync(conn)
+        Ok(())
+    }
+
+    fn record(&self, failure: Option<String>) {
+        if let Ok(mut slot) = self.failure.lock() {
+            *slot = failure;
+        }
+    }
+
+    /// Why the signature index is behind or missing, while that is so.
+    pub fn failure(&self) -> Option<String> {
+        self.failure.lock().ok().and_then(|slot| slot.clone())
     }
 
     pub fn ready(&self) -> bool {
@@ -524,7 +585,7 @@ impl VectorIndex {
                 let result = Connection::open(&database)
                     .map_err(error)
                     .and_then(|conn| {
-                        conn.busy_timeout(std::time::Duration::from_secs(120))
+                        conn.busy_timeout(Duration::from_secs(120))
                             .map_err(error)?;
                         for source in [NOTES, BLOCKS_F32, BLOCKS_I8] {
                             me.sync_source(&conn, source, &me.loaded_behind)?;
@@ -535,9 +596,11 @@ impl VectorIndex {
                         }
                         Ok(())
                     });
-                if let Err(e) = result {
+                if let Err(e) = &result {
                     log::warn!("semantic index catch-up: {e}");
                 }
+                // The next search starts another.
+                me.record(result.err());
                 me.catching_up.store(false, Ordering::SeqCst);
             })
             .map(|_| ())

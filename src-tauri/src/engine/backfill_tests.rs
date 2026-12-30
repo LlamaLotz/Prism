@@ -166,6 +166,24 @@ fn backfill_orders_skips_pauses_and_resumes() {
 }
 
 #[test]
+fn large_vaults_answer_progress_from_stored_totals() {
+    let setup = Setup::new();
+    let conn = &setup.db.conn;
+    let model = gemma::MODEL_SIGNATURE;
+    for i in 0..3 {
+        setup.note(&format!("n{i}"), i, None);
+    }
+    let quick = |count_now| quick_totals(conn, &setup.vault, model, count_now).unwrap();
+    assert_eq!(quick(10), (Some((0, 3)), false), "a small vault is counted");
+    assert_eq!(quick(2), (None, true), "a large one is not");
+    store_totals(conn, &setup.vault, (1, 2)).unwrap();
+    assert_eq!(quick(2), (Some((1, 2)), false));
+    conn.execute("UPDATE maintenance_state SET updated_at=0", [])
+        .unwrap();
+    assert_eq!(quick(2), (Some((1, 2)), true), "old totals are recounted");
+}
+
+#[test]
 fn backfill_queries_use_indexes() {
     let setup = Setup::new();
     let conn = &setup.db.conn;
@@ -189,5 +207,38 @@ fn backfill_queries_use_indexes() {
             lines.iter().all(|l| !l.contains("TEMP B-TREE")),
             "{lines:?}"
         );
+    }
+}
+
+#[test]
+#[ignore = "measurement: run in release with --nocapture"]
+fn counting_progress_over_a_million_notes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path().join("vault.db").to_str().unwrap()).unwrap();
+    let vault = crate::knowledge::vault(&db.conn, dir.path()).unwrap();
+    let c = &db.conn;
+    c.execute_batch("BEGIN").unwrap();
+    for i in 0..1_000_000 {
+        let path = format!("{}/folder{:03}/note-{i:07}.md", dir.path().display(), i % 1000);
+        c.prepare_cached(
+            "INSERT INTO knowledge_notes(id,vault_id,path,title,hash) VALUES (?1,?2,?1,?1,'hash')",
+        )
+        .unwrap()
+        .execute(params![path, vault])
+        .unwrap();
+        for kind in ["note", "block_i8"] {
+            c.prepare_cached(
+                "INSERT INTO knowledge_embedding_provenance(path,kind,hash,model) VALUES (?1,?2,'hash',?3)",
+            )
+            .unwrap()
+            .execute(params![path, kind, gemma::MODEL_SIGNATURE])
+            .unwrap();
+        }
+    }
+    c.execute_batch("COMMIT").unwrap();
+    for _ in 0..3 {
+        let started = Instant::now();
+        let counted = counts(c, &vault, gemma::MODEL_SIGNATURE).unwrap();
+        println!("progress counts {counted:?} in {:?}", started.elapsed());
     }
 }
