@@ -334,9 +334,14 @@ const NAME_QUERY_LIMIT: usize = 200;
 // Matching blocks are read unranked until this many have been seen and they
 // cover `FTS_BLOCK_NOTES` notes, so a query with fewer matches ranks them all
 // and a common word does not rank every block of a large vault.
-const FTS_BLOCK_ENOUGH: usize = 5_000;
+const FTS_BLOCK_ENOUGH: usize = 2_000;
 const FTS_BLOCK_NOTES: usize = 100;
 const FTS_BLOCK_LIMIT: usize = 120_000;
+/// `bm25` reads every match of a query to weigh its words, so a query matching
+/// more blocks than this is ordered by the other signals only.
+const FTS_RANKED_MATCHES: i64 = 20_000;
+const FTS_MATCH_COUNT_SQL: &str = "SELECT count(*) FROM
+     (SELECT 1 FROM knowledge_fts f WHERE knowledge_fts MATCH ?1 LIMIT ?2)";
 const FTS_META_LIMIT: usize = 200;
 
 /// A vault with at most this many indexed rows is searched through a private
@@ -1075,7 +1080,19 @@ pub(crate) fn lexical_with_cancel(
         let tag_slot = has_tag.then_some(4usize);
         let limit_slot = if has_tag { 5 } else { 4 };
         let sql = build_dynamic_sql(FTS_BLOCK_SQL, tag_slot, limit_slot);
-        let sql = fts_sql(c, vault, &sql)?;
+        let mut sql = fts_sql(c, vault, &sql)?.into_owned();
+        let matches: i64 = c
+            .query_row(
+                &fts_sql(c, vault, FTS_MATCH_COUNT_SQL)?,
+                params![fts, FTS_RANKED_MATCHES + 1],
+                |r| r.get(0),
+            )
+            .map_err(map_err)?;
+        if matches > FTS_RANKED_MATCHES {
+            sql = sql
+                .replace("bm25(knowledge_fts,0,0,3,1)", "0.0")
+                .replace("bm25(scoped_fts,0,0,3,1)", "0.0");
+        }
         let mut stmt = c.prepare(&sql).map_err(map_err)?;
         let mut binds: Vec<&dyn rusqlite::ToSql> = vec![&fts, &vault, &q.folder];
         if let Some(tag) = &tag_normalized {
