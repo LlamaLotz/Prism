@@ -105,6 +105,7 @@ export interface VaultTreeSnapshot {
   folders: VaultTreeFolderEntry[];
   notes: VaultTreeNoteEntry[];
   nextOffset: number | null;
+  nextCursor: string | null;
 }
 
 export interface GetVaultTreeSnapshotRequest {
@@ -112,6 +113,7 @@ export interface GetVaultTreeSnapshotRequest {
   parentRelativePath?: string | null;
   offset?: number | null;
   limit?: number | null;
+  cursor?: string | null;
 }
 
 export interface VaultTreeDelta {
@@ -201,6 +203,213 @@ export interface ApplyNoteSplitResponse {
   createdPaths: string[];
   sectionDir: string;
   graphVersion: number;
+}
+
+// ---------------------------------------------------------------------------
+// High-Scale Vault, Relocation & Graph Accuracy — additive commands/events
+// ---------------------------------------------------------------------------
+
+export interface ScanNoteMentionsRequest {
+  notePath: string;
+  content: string;
+  limit?: number | null;
+}
+
+export interface NoteMention {
+  targetNoteId: string;
+  targetTitle: string;
+  matchedText: string;
+  start: number;
+  end: number;
+  ambiguous: boolean;
+}
+
+export interface GetIncomingMentionsRequest {
+  notePath: string;
+  limit?: number | null;
+}
+
+export interface IncomingMention {
+  sourcePath: string;
+  sourceTitle: string;
+  startLine: number;
+  endLine: number;
+  matchedText: string;
+}
+
+export interface IncomingMentionsPage {
+  items: IncomingMention[];
+  truncated: boolean;
+}
+
+export type TopicSummariesSort = 'alpha' | 'notes';
+
+export interface GetTopicSummariesRequest {
+  filter?: string | null;
+  sort?: TopicSummariesSort | null;
+  offset?: number | null;
+  limit?: number | null;
+}
+
+export interface TopicSummary {
+  tag: string;
+  noteCount: number;
+}
+
+export interface TopicSummariesPage {
+  totalTopics: number;
+  totalTaggedNotes: number;
+  items: TopicSummary[];
+  nextOffset: number | null;
+}
+
+export interface GetTopicNotesRequest {
+  tag: string;
+  cursor?: string | null;
+  limit?: number | null;
+}
+
+export interface TopicNoteItem {
+  path: string;
+  relativePath: string;
+  title: string;
+}
+
+export interface TopicNotesPage {
+  tag: string;
+  totalNotes: number;
+  items: TopicNoteItem[];
+  nextCursor: string | null;
+}
+
+export interface DuplicateNoteRequest {
+  vaultPath: string;
+  sourcePath: string;
+  content?: string | null;
+}
+
+export interface GetGraphNeighborhoodRequest {
+  activeNotePath?: string | null;
+  focusId?: string | null;
+  maxNodes?: number | null;
+  includeTopics?: boolean | null;
+}
+
+export interface GraphNeighborhoodPayload {
+  version: number;
+  totalNodes: number;
+  totalLinks: number;
+  truncated: boolean;
+  hiddenTopics: number;
+  nodes: GraphNodeMeta[];
+  links: GraphLinkMeta[];
+}
+
+export interface GetGraphBinaryRequest {
+  includeFolders?: boolean | null;
+  includeTopics?: boolean | null;
+}
+
+export type { ParsedGraphBinary } from '../services/graphBinary';
+
+export interface GetGraphNodesRequest {
+  graphVersion: number;
+  indices: number[];
+  /** Must match the options the binary was loaded with: they change the numbering. */
+  includeFolders?: boolean | null;
+  includeTopics?: boolean | null;
+}
+
+export type GraphNodeKind = 'note' | 'folder' | 'topic' | 'missing';
+
+export interface GraphNodeRecord {
+  index: number;
+  id: string;
+  path: string;
+  title: string;
+  kind: GraphNodeKind;
+  exists: boolean;
+  linksCount: number;
+}
+
+export interface GraphNodesPage {
+  stale: boolean;
+  items: GraphNodeRecord[];
+}
+
+export interface FindGraphNodesRequest {
+  graphVersion: number;
+  ids: string[];
+  /** Must match the options the binary was loaded with: they change the numbering. */
+  includeFolders?: boolean | null;
+  includeTopics?: boolean | null;
+}
+
+export interface GraphNodeMatch {
+  id: string;
+  index: number;
+}
+
+export interface GraphNodeMatchesPage {
+  stale: boolean;
+  items: GraphNodeMatch[];
+}
+
+export type EmbeddingProgressState = 'idle' | 'running' | 'paused' | 'unavailable';
+
+export interface EmbeddingProgress {
+  state: EmbeddingProgressState;
+  embeddedNotes: number;
+  totalNotes: number;
+  failedNotes: number;
+  reason: string | null;
+}
+
+export type VaultTreeResyncReason = 'bulk' | 'overflow' | 'topic-rename';
+
+export interface VaultTreeResync {
+  vaultPath: string;
+  revision: number;
+  graphVersion: number;
+  reason: VaultTreeResyncReason;
+}
+
+export interface IndexMaintenanceProgress {
+  stage: string;
+  done: number;
+  total: number;
+  state: 'running' | 'done' | 'failed';
+  message: string | null;
+}
+
+export interface StudyFolderSourceIdsRequest {
+  folder: string;
+  limit?: number;
+}
+
+export interface StudyFolderSourceIdsResponse {
+  sourceIds: string[];
+  paths: string[];
+  totalInFolder: number;
+  truncated: boolean;
+}
+
+export interface StudySourceIdsForPathsRequest {
+  paths: string[];
+}
+
+export interface StudySourceIdEntry {
+  path: string;
+  sourceId: string;
+}
+
+export interface StudySourceIdsForPathsResponse {
+  items: StudySourceIdEntry[];
+}
+
+export interface VaultChangedEvent {
+  path: string;
+  kind: 'created' | 'modified' | 'deleted' | 'batch' | string;
 }
 
 export interface GraphLink {
@@ -601,6 +810,13 @@ export interface SearchKnowledgeRequest {
   offset?: number;
   limit?: number;
   traceId?: string | null;
+  requestGroup?: string | null;
+}
+
+export interface SearchKnowledgePage {
+  items: SearchHit[];
+  degraded: string | null;
+  nextOffset: number | null;
 }
 
 export interface StudyChatRequest {
@@ -1005,6 +1221,7 @@ export const tauriAPI = {
       parentRelativePath: request.parentRelativePath ?? null,
       offset: request.offset ?? 0,
       limit: request.limit ?? 500,
+      cursor: request.cursor ?? null,
     });
   },
   // Instant virtual relocation (folder/note move or rename). Accepts the
@@ -1026,6 +1243,108 @@ export const tauriAPI = {
   // them, emits a vault-tree-delta, and returns the created paths.
   applyNoteSplit: async (request: ApplyNoteSplitRequest): Promise<ApplyNoteSplitResponse> => {
     return await invoke<ApplyNoteSplitResponse>('apply_note_split', { request });
+  },
+  scanNoteMentions: async (request: ScanNoteMentionsRequest): Promise<NoteMention[]> => {
+    return await invoke<NoteMention[]>('scan_note_mentions', {
+      notePath: request.notePath,
+      content: request.content,
+      limit: request.limit ?? null,
+    });
+  },
+  getIncomingMentions: async (request: GetIncomingMentionsRequest): Promise<IncomingMentionsPage> => {
+    return await invoke<IncomingMentionsPage>('get_incoming_mentions', {
+      notePath: request.notePath,
+      limit: request.limit ?? null,
+    });
+  },
+  getTopicSummaries: async (request: GetTopicSummariesRequest = {}): Promise<TopicSummariesPage> => {
+    return await invoke<TopicSummariesPage>('get_topic_summaries', {
+      filter: request.filter ?? null,
+      sort: request.sort ?? null,
+      offset: request.offset ?? null,
+      limit: request.limit ?? null,
+    });
+  },
+  getTopicNotes: async (request: GetTopicNotesRequest): Promise<TopicNotesPage> => {
+    return await invoke<TopicNotesPage>('get_topic_notes', {
+      tag: request.tag,
+      cursor: request.cursor ?? null,
+      limit: request.limit ?? null,
+    });
+  },
+  duplicateNote: async (request: DuplicateNoteRequest): Promise<VaultTreeNoteEntry> => {
+    return await invoke<VaultTreeNoteEntry>('duplicate_note', {
+      vaultPath: request.vaultPath,
+      sourcePath: request.sourcePath,
+      content: request.content ?? null,
+    });
+  },
+  getGraphNeighborhood: async (request: GetGraphNeighborhoodRequest = {}): Promise<GraphNeighborhoodPayload> => {
+    return await invoke<GraphNeighborhoodPayload>('get_graph_neighborhood', {
+      activeNotePath: request.activeNotePath ?? null,
+      focusId: request.focusId ?? null,
+      maxNodes: request.maxNodes ?? null,
+      includeTopics: request.includeTopics ?? null,
+    });
+  },
+  getGraphBinary: async (request: GetGraphBinaryRequest = {}): Promise<ArrayBuffer> => {
+    return await invoke<ArrayBuffer>('get_graph_binary', {
+      includeFolders: request.includeFolders ?? null,
+      includeTopics: request.includeTopics ?? null,
+    });
+  },
+  getGraphNodes: async (request: GetGraphNodesRequest): Promise<GraphNodesPage> => {
+    return await invoke<GraphNodesPage>('get_graph_nodes', {
+      graphVersion: request.graphVersion,
+      indices: request.indices,
+      includeFolders: request.includeFolders ?? null,
+      includeTopics: request.includeTopics ?? null,
+    });
+  },
+  findGraphNodes: async (request: FindGraphNodesRequest): Promise<GraphNodeMatchesPage> => {
+    return await invoke<GraphNodeMatchesPage>('find_graph_nodes', {
+      graphVersion: request.graphVersion,
+      ids: request.ids,
+      includeFolders: request.includeFolders ?? null,
+      includeTopics: request.includeTopics ?? null,
+    });
+  },
+  getEmbeddingProgress: async (): Promise<EmbeddingProgress> => {
+    return await invoke<EmbeddingProgress>('get_embedding_progress');
+  },
+  searchKnowledge: async (request: SearchKnowledgeRequest): Promise<SearchKnowledgePage> => {
+    return await invoke<SearchKnowledgePage>('search_knowledge', {
+      query: {
+        text: request.text,
+        mode: request.mode ?? 'hybrid',
+        folder: request.folder ?? null,
+        tag: request.tag ?? null,
+        offset: request.offset ?? 0,
+        limit: request.limit ?? 100,
+        traceId: request.traceId ?? null,
+        requestGroup: request.requestGroup ?? null,
+      },
+    });
+  },
+  studyFolderSourceIds: async (
+    vaultPath: string,
+    request: StudyFolderSourceIdsRequest,
+  ): Promise<StudyFolderSourceIdsResponse> => {
+    return await invoke<StudyFolderSourceIdsResponse>('study_request', {
+      vaultPath,
+      action: 'folderSourceIds',
+      payload: { folder: request.folder, limit: request.limit },
+    });
+  },
+  studySourceIdsForPaths: async (
+    vaultPath: string,
+    request: StudySourceIdsForPathsRequest,
+  ): Promise<StudySourceIdsForPathsResponse> => {
+    return await invoke<StudySourceIdsForPathsResponse>('study_request', {
+      vaultPath,
+      action: 'sourceIdsForPaths',
+      payload: { paths: request.paths },
+    });
   },
   readFile: async (filePath: string): Promise<string> => {
     return await readNote(filePath);

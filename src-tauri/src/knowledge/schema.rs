@@ -71,6 +71,46 @@ fn ensure_knowledge_columns(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+/// Indexes on pre-existing tables that are safe to create immediately only for
+/// small vaults. Large vaults get them from a background maintenance task.
+pub(crate) const DEFERRED_INDEXES: &[(&str, &str)] = &[
+    (
+        "idx_knowledge_notes_vault_hash",
+        "CREATE INDEX IF NOT EXISTS idx_knowledge_notes_vault_hash ON knowledge_notes(vault_id, hash)",
+    ),
+    (
+        "idx_knowledge_edges_target",
+        "CREATE INDEX IF NOT EXISTS idx_knowledge_edges_target ON knowledge_edges(target_ref COLLATE NOCASE)",
+    ),
+    (
+        "idx_knowledge_chunk_blocks_block",
+        "CREATE INDEX IF NOT EXISTS idx_knowledge_chunk_blocks_block ON knowledge_chunk_blocks(block_id)",
+    ),
+    (
+        "idx_links_target",
+        "CREATE INDEX IF NOT EXISTS idx_links_target ON links(target)",
+    ),
+    (
+        "idx_tags_name_nocase",
+        "CREATE INDEX IF NOT EXISTS idx_tags_name_nocase ON tags(tag_name COLLATE NOCASE, note_id)",
+    ),
+];
+
+/// Creates `DEFERRED_INDEXES` right away when `knowledge_notes` holds at most
+/// 20,000 rows. Larger databases defer index creation to a background builder.
+pub(crate) fn create_deferred_indexes_if_small(conn: &Connection) -> Result<(), String> {
+    let rows: i64 = conn
+        .query_row("SELECT count(*) FROM knowledge_notes", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if rows > 20_000 {
+        return Ok(());
+    }
+    for (_, sql) in DEFERRED_INDEXES {
+        conn.execute_batch(sql).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// Additive scale tables/columns/indexes (idempotent).
 const SCALE_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS vault_folders (
@@ -91,6 +131,23 @@ CREATE INDEX IF NOT EXISTS idx_knowledge_notes_parent_rel ON knowledge_notes(vau
 CREATE INDEX IF NOT EXISTS idx_knowledge_notes_title_nocase ON knowledge_notes(title COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_knowledge_notes_vault_title_nocase ON knowledge_notes(vault_id, deleted, title COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_knowledge_notes_path_nocase ON knowledge_notes(vault_id, deleted, path COLLATE NOCASE);
+CREATE TABLE IF NOT EXISTS knowledge_edge_targets (
+ source_block TEXT NOT NULL, target_ref TEXT NOT NULL, source TEXT NOT NULL, target_key TEXT NOT NULL,
+ PRIMARY KEY(source_block, target_ref));
+CREATE INDEX IF NOT EXISTS idx_knowledge_edge_targets_key ON knowledge_edge_targets(target_key, source);
+CREATE TABLE IF NOT EXISTS graph_node_degree (
+ vault_id TEXT NOT NULL, note_id TEXT NOT NULL, degree INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(vault_id, note_id));
+CREATE INDEX IF NOT EXISTS idx_graph_node_degree_vault ON graph_node_degree(vault_id, degree DESC);
+CREATE TABLE IF NOT EXISTS block_vectors_i8 (
+ note_id TEXT NOT NULL, block_id TEXT NOT NULL, scale REAL NOT NULL, vector BLOB NOT NULL,
+ PRIMARY KEY(note_id, block_id));
+CREATE TABLE IF NOT EXISTS maintenance_state (
+ vault_id TEXT NOT NULL, task TEXT NOT NULL, state TEXT NOT NULL, cursor TEXT,
+ updated_at INTEGER NOT NULL, PRIMARY KEY(vault_id, task));
+CREATE TABLE IF NOT EXISTS topic_rename_journal (
+ id TEXT PRIMARY KEY, vault_id TEXT NOT NULL, old_key TEXT NOT NULL, new_tag TEXT NOT NULL,
+ cursor TEXT, state TEXT NOT NULL, created_at INTEGER NOT NULL);
 "#;
 
 /// Tracks the synthetic `__meta__` FTS row per note so alias/tag/folder/anchor
@@ -214,6 +271,201 @@ mod tests {
             1
         );
     }
+    #[test]
+    fn v5_database_gains_scale_tables_and_deferred_indexes_without_losing_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("existing-v5.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(SCHEMA).unwrap();
+            c.execute_batch(DOCUMENTS).unwrap();
+            c.execute_batch(JOURNAL).unwrap();
+            c.execute_batch(
+                "PRAGMA user_version=5;
+                 INSERT INTO knowledge_vaults(id,root) VALUES('v','/vault');
+                 INSERT INTO knowledge_notes(id,vault_id,path,title,hash,revision,deleted)
+                   VALUES('n1','v','/vault/A.md','A','h1',1,0),
+                         ('n2','v','/vault/B.md','B','h2',1,0);
+                 INSERT INTO knowledge_blocks(id,note_id,text,kind,heading_path,hash,ordinal,start_line,end_line)
+                   VALUES('b1','n1','keep me','paragraph','[]','bh',0,1,1);
+                 INSERT INTO knowledge_edges(source,source_block,target_ref,start_line)
+                   VALUES('/vault/A.md','b1','B',1);
+                 INSERT INTO knowledge_chunk_blocks(note_id,chunk_id,block_id,input_hash,model)
+                   VALUES('n1','c1','b1','ih','m');",
+            )
+            .unwrap();
+        }
+        {
+            let db = crate::db::Database::open(&path).unwrap();
+            assert_eq!(
+                db.conn
+                    .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                5
+            );
+            assert_eq!(
+                db.conn
+                    .query_row("SELECT count(*) FROM knowledge_notes", [], |r| r
+                        .get::<_, i64>(0))
+                    .unwrap(),
+                2
+            );
+            assert_eq!(
+                db.conn
+                    .query_row("SELECT text FROM knowledge_blocks WHERE id='b1'", [], |r| r
+                        .get::<_, String>(0))
+                    .unwrap(),
+                "keep me"
+            );
+            assert_eq!(
+                db.conn
+                    .query_row("SELECT count(*) FROM knowledge_edges", [], |r| r
+                        .get::<_, i64>(0))
+                    .unwrap(),
+                1
+            );
+            assert_eq!(
+                db.conn
+                    .query_row("SELECT count(*) FROM knowledge_chunk_blocks", [], |r| r
+                        .get::<_, i64>(0))
+                    .unwrap(),
+                1
+            );
+            for table in [
+                "knowledge_edge_targets",
+                "graph_node_degree",
+                "block_vectors_i8",
+                "maintenance_state",
+                "topic_rename_journal",
+            ] {
+                let exists: bool = db
+                    .conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                        [table],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert!(exists, "missing table {table}");
+            }
+            for (name, _) in DEFERRED_INDEXES {
+                let exists: bool = db
+                    .conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1)",
+                        [name],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert!(exists, "missing deferred index {name}");
+            }
+            for table in [
+                "knowledge_edge_targets",
+                "graph_node_degree",
+                "block_vectors_i8",
+                "maintenance_state",
+                "topic_rename_journal",
+            ] {
+                assert_eq!(
+                    db.conn
+                        .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                            .get::<_, i64>(0))
+                        .unwrap(),
+                    0,
+                    "new table {table} starts empty"
+                );
+            }
+        }
+        crate::db::reset_db_init_cache_for_test();
+        {
+            let db = crate::db::Database::open(&path).unwrap();
+            assert_eq!(
+                db.conn
+                    .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                5
+            );
+            assert_eq!(
+                db.conn
+                    .query_row("SELECT count(*) FROM knowledge_notes", [], |r| r
+                        .get::<_, i64>(0))
+                    .unwrap(),
+                2
+            );
+            for (name, _) in DEFERRED_INDEXES {
+                let exists: bool = db
+                    .conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1)",
+                        [name],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert!(exists, "deferred index {name} disappeared on reopen");
+            }
+        }
+    }
+
+    #[test]
+    fn deferred_indexes_are_created_only_up_to_twenty_thousand_rows() {
+        fn build(rows: usize) -> Connection {
+            let c = Connection::open_in_memory().unwrap();
+            c.execute_batch(SCHEMA).unwrap();
+            c.execute_batch(
+                "CREATE TABLE links(source TEXT, target TEXT);
+                 CREATE TABLE tags(note_id TEXT, tag_name TEXT);
+                 INSERT INTO knowledge_vaults(id,root) VALUES('v','/vault');",
+            )
+            .unwrap();
+            c.execute_batch("BEGIN").unwrap();
+            {
+                let mut stmt = c
+                    .prepare(
+                        "INSERT INTO knowledge_notes(id,vault_id,path,title,hash,revision,deleted)
+                         VALUES(?1,'v',?2,?3,?4,1,0)",
+                    )
+                    .unwrap();
+                for index in 0..rows {
+                    stmt.execute(rusqlite::params![
+                        format!("n{index}"),
+                        format!("/vault/{index}.md"),
+                        format!("T{index}"),
+                        format!("h{index}")
+                    ])
+                    .unwrap();
+                }
+            }
+            c.execute_batch("COMMIT").unwrap();
+            c
+        }
+        fn created_count(c: &Connection) -> i64 {
+            c.query_row(
+                "SELECT count(*) FROM sqlite_master
+                 WHERE type='index' AND name IN (
+                   'idx_knowledge_notes_vault_hash',
+                   'idx_knowledge_edges_target',
+                   'idx_knowledge_chunk_blocks_block',
+                   'idx_links_target',
+                   'idx_tags_name_nocase'
+                 )",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        }
+
+        let small = build(20_000);
+        create_deferred_indexes_if_small(&small).unwrap();
+        assert_eq!(created_count(&small), 5);
+        // Running again is a no-op.
+        create_deferred_indexes_if_small(&small).unwrap();
+        assert_eq!(created_count(&small), 5);
+
+        let large = build(20_001);
+        create_deferred_indexes_if_small(&large).unwrap();
+        assert_eq!(created_count(&large), 0);
+    }
+
     #[test]
     fn failed_schema_rolls_back() {
         let c = Connection::open_in_memory().unwrap();

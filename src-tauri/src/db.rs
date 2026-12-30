@@ -568,6 +568,8 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
     ensure_column(conn, "notes", "parent_rel", "TEXT NOT NULL DEFAULT ''")?;
     ensure_notes_parent_rel_schema(conn)?;
     ensure_notes_indexes(conn)?;
+    // links/tags are created above, so deferred indexes can run only after them.
+    crate::knowledge::schema::create_deferred_indexes_if_small(conn)?;
     Ok(())
 }
 

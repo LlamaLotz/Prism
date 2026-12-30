@@ -1,5 +1,6 @@
 pub mod auto_linker;
 pub mod differ;
+pub mod mentions;
 pub mod scanner;
 pub mod writer;
 

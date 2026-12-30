@@ -43,6 +43,8 @@ pub struct VaultTreeSnapshot {
     pub folders: Vec<VaultTreeFolderEntry>,
     pub notes: Vec<VaultTreeNoteEntry>,
     pub next_offset: Option<usize>,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -907,6 +909,7 @@ pub fn snapshot_from_db(
         folders,
         notes,
         next_offset,
+        next_cursor: None,
     })
 }
 
@@ -1110,7 +1113,9 @@ pub fn get_vault_tree_snapshot(
     parent_relative_path: Option<String>,
     offset: Option<usize>,
     limit: Option<usize>,
+    cursor: Option<String>,
 ) -> Result<VaultTreeSnapshot, String> {
+    let _ = cursor;
     let vault_path = vault_path.trim().to_string();
     if vault_path.is_empty() {
         return Err("INVALID_INPUT: vaultPath is required".into());
@@ -1155,6 +1160,7 @@ pub fn get_vault_tree_snapshot(
                     folders: Vec::new(),
                     notes: Vec::new(),
                     next_offset: None,
+                    next_cursor: None,
                 });
             let mut snapshot = folder_fallback;
             snapshot.indexed_from_cache = true;
@@ -1170,6 +1176,7 @@ pub fn get_vault_tree_snapshot(
             folders: Vec::new(),
             notes: Vec::new(),
             next_offset: None,
+            next_cursor: None,
         });
     }
 
