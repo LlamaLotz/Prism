@@ -448,6 +448,15 @@ export default function App() {
   const totalVaultNotesRef = useRef(0);
   totalVaultNotesRef.current = totalVaultNotes;
   const massiveVaultRef = useRef(false);
+  // The vault the backend has activated and reported a size for ('' when none is
+  // configured). Graph commands answer for the active vault, so nothing graph
+  // related is loaded while this differs from the selected one.
+  const [graphVaultPath, setGraphVaultPath] = useState<string | null>(null);
+  const graphVaultRef = useRef<string | null>(null);
+  const confirmGraphVault = (path: string | null) => {
+    graphVaultRef.current = path;
+    setGraphVaultPath(path);
+  };
   const [folderEntries, setFolderEntries] = useState<VaultTreeFolderEntry[]>([]);
   const folderEntriesRef = useRef<Map<string, VaultTreeFolderEntry>>(new Map());
   const [folderNextOffsets, setFolderNextOffsets] = useState<Map<string, number | null>>(new Map());
@@ -1631,11 +1640,15 @@ export default function App() {
       graphReloadQueuedRef.current = true;
       return;
     }
+    const loadVault = graphVaultRef.current;
+    if (loadVault === null || !vaultPathsEqual(loadVault, vaultPathRef.current ?? '')) return;
     graphLoadInFlightRef.current = true;
     let keepQueued = false;
     try {
       const fetchGraph = () =>
         tauriAPI.getGraph().then((payload) => {
+          // The vault changed while this was on its way.
+          if (graphVaultRef.current !== loadVault) return;
           if (!payload || !Array.isArray(payload.nodes) || !Array.isArray(payload.links)) return;
           const incomingVersion =
             typeof payload.version === 'number' && Number.isFinite(payload.version)
@@ -1649,7 +1662,7 @@ export default function App() {
             graphVersionRef.current = incomingVersion;
             setGraphVersion(incomingVersion);
           }
-          const next = buildGraphFromPayload(payload, settings.vaultPath);
+          const next = buildGraphFromPayload(payload, vaultPathRef.current);
           setGraphData((prev) => {
             if (incomingVersion === null) {
               // Legacy/mock payloads without `version`: keep the small-graph
@@ -1663,13 +1676,17 @@ export default function App() {
         });
       // O(1) version probe first so note switches never refetch a giant graph
       // snapshot when the structure is unchanged; falls back to getGraph when
-      // the command is unavailable (browser mocks).
+      // the command is unavailable (browser mocks). `get_graph` is never used
+      // for a very large vault.
+      const isMassive = () => massiveVaultRef.current || totalVaultNotesRef.current > MASSIVE_VAULT_THRESHOLD;
       await tauriAPI
         .getGraphVersion()
         .then((version) => {
+          if (graphVaultRef.current !== loadVault) return;
           // Very large vaults: the graph pane loads bounded or binary data
           // itself, so only the version is tracked and nothing is held here.
-          if (massiveVaultRef.current && typeof version === 'number' && Number.isFinite(version)) {
+          if (isMassive()) {
+            if (typeof version !== 'number' || !Number.isFinite(version)) return;
             loadedGraphVersionRef.current = null;
             graphVersionRef.current = version;
             setGraphVersion(version);
@@ -1684,7 +1701,7 @@ export default function App() {
           }
           return fetchGraph();
         })
-        .catch(() => fetchGraph());
+        .catch(() => (isMassive() ? undefined : fetchGraph()));
     } catch (e) {
       console.error('Failed to load graph:', e);
       appLogger.error('Failed to load graph', e);
@@ -1733,6 +1750,11 @@ export default function App() {
       loadGraph();
     }, 1000);
   }, [activeNote, notes, showGraphPane, splashGone]);
+
+  // A vault was activated: load its graph.
+  useEffect(() => {
+    if (graphVaultPath !== null) loadGraph();
+  }, [graphVaultPath]);
 
   // Load once the graph pane becomes visible (or once the splash is gone while
   // the graph pane was already visible). Hidden graph panes never fetch.
@@ -3427,6 +3449,7 @@ export default function App() {
         graphVersionRef.current = snapshot.graphVersion;
         setGraphVersion(snapshot.graphVersion);
       }
+      if (snapshot.indexedFromCache !== false) confirmGraphVault(path);
       applySnapshotFolderList(snapshot.folders);
       folderLoadedRef.current.add('');
       folderPagesLoadedRef.current.set('', 1);
@@ -3547,6 +3570,7 @@ export default function App() {
         setTotalVaultNotes(rootFirst.totalNotes);
       }
       massiveVaultRef.current = rootFirst.totalNotes > MASSIVE_VAULT_THRESHOLD;
+      if (rootFirst.indexedFromCache !== false) confirmGraphVault(vaultPath);
       if (typeof rootFirst.graphVersion === 'number') {
         if (graphVersionRef.current !== rootFirst.graphVersion) loadedGraphVersionRef.current = null;
         graphVersionRef.current = rootFirst.graphVersion;
@@ -4074,6 +4098,7 @@ export default function App() {
       folderEntriesRef.current.clear();
       setFolderEntries([]);
       setVaultIndexing({ active: false, phase: 'idle', processed: 0, total: 0, error: null });
+      confirmGraphVault('');
       vaultReadyRef.current = true;
       setVaultReady(true);
       markBootReady();
@@ -4118,6 +4143,10 @@ export default function App() {
         folderSeenRef.current.clear();
         setTotalVaultNotes(0);
         totalVaultNotesRef.current = 0;
+        // Drop the previous vault's graph until this one is activated.
+        confirmGraphVault(null);
+        loadedGraphVersionRef.current = null;
+        setGraphData((prev) => (prev.nodes.length || prev.links.length ? { nodes: [], links: [] } : prev));
       }
       let usedSnapshot = false;
       // Prefer the paged SQLite tree snapshot. Massive vaults (>10k notes)
@@ -4201,6 +4230,7 @@ export default function App() {
           setNotes(ordered);
         }
         finalNotes = notesRef.current;
+        if (snapshot.indexedFromCache !== false) confirmGraphVault(path);
         appLogger.info(`Vault snapshot: ${snapshot.totalNotes} notes (${path})`);
       } else {
         massiveVaultRef.current = false;
@@ -4224,6 +4254,7 @@ export default function App() {
         setFolders(cleanFolders);
         totalVaultNotesRef.current = files.length;
         setTotalVaultNotes(files.length);
+        confirmGraphVault(resolvedVaultPath || path);
         folderEntriesRef.current.clear();
         setFolderEntries([]);
         folderNextOffsetsRef.current = new Map();
@@ -6219,7 +6250,8 @@ export default function App() {
             <GraphViewContainer
               key={`${settings.appearance.themeStyle}|${settings.appearance.themeMode}|${settings.appearance.darkVariant ?? 'default'}`}
               graphData={graphData} notes={notes} folders={folders} onSelectFolder={revealFolder}
-              vaultPath={settings.vaultPath} vaultNoteCount={totalVaultNotes} graphVersion={graphVersion}
+              vaultPath={settings.vaultPath} graphVersion={graphVersion}
+              vaultNoteCount={graphVaultPath !== null && vaultPathsEqual(graphVaultPath, settings.vaultPath) ? totalVaultNotes : 0}
               onSelectTopic={handleGraphSelectTopic}
               onViewTopicView={showTopicView}
               onSearchTag={searchTopicInSidebar}
