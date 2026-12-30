@@ -643,6 +643,8 @@ fn apply_relocation_updates_in_tx(
         ("resolved_graph_edges", "target"),
         ("embeddings", "note_id"),
         ("block_embeddings", "note_id"),
+        ("note_embeddings", "note_id"),
+        ("block_vectors_i8", "note_id"),
         ("tags", "note_id"),
         ("denied_links", "note_path"),
         ("note_history_deltas", "note_path"),
