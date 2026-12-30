@@ -407,6 +407,7 @@ fn query_topic_groups(conn: &Connection, vault_id: &str) -> Result<Vec<TopicGrou
         key: String,
         display: String,
         paths: Vec<String>,
+        seen: HashSet<String>,
     }
     let mut groups: HashMap<String, Group> = HashMap::new();
     for row in rows {
@@ -422,8 +423,9 @@ fn query_topic_groups(conn: &Connection, vault_id: &str) -> Result<Vec<TopicGrou
             key,
             display,
             paths: Vec::new(),
+            seen: HashSet::new(),
         });
-        if !group.paths.contains(&note_path) {
+        if group.seen.insert(note_path.clone()) {
             group.paths.push(note_path);
         }
     }
@@ -441,18 +443,22 @@ fn query_topic_groups(conn: &Connection, vault_id: &str) -> Result<Vec<TopicGrou
     Ok(out)
 }
 
+/// Notes and links, plus the lowercase node id lookup used to add layers.
+type NoteGraph = (Vec<ModelNode>, Vec<ModelEdge>, u64, HashMap<String, u32>);
+
 fn build_note_graph_model(
     conn: &Connection,
     vault_id: &str,
     root: &Path,
     router: Option<&PathRouter>,
-) -> Result<(Vec<ModelNode>, Vec<ModelEdge>, u64), String> {
+) -> Result<NoteGraph, String> {
     let version = crate::db::current_graph_version(Some(conn));
     let router_idle = router
         .map(|router| router.active_relocations().is_empty())
         .unwrap_or(true);
     if crate::resolver::resolved_edges_current(conn, vault_id) && router_idle {
         let root_key = crate::vault_tree::vault_root_key(root);
+        let prefix = crate::resolver::vault_path_range(root).0;
         let mut notes: Vec<(String, String)> = Vec::new();
         {
             let mut stmt = conn
@@ -468,9 +474,7 @@ fn build_note_graph_model(
                 .map_err(|e| e.to_string())?;
             for row in rows {
                 let (path, title) = row.map_err(|e| e.to_string())?;
-                if let Some(rel) = crate::vault_tree::relative_slashes(root, Path::new(&path))
-                    .or_else(|| crate::vault_tree::relative_slashes_from_key(&root_key, &path))
-                {
+                if let Some(rel) = vault_relative(root, &root_key, &prefix, &path) {
                     notes.push((rel, title));
                 }
             }
@@ -478,10 +482,10 @@ fn build_note_graph_model(
         if !notes.is_empty() {
             notes.sort_by(|a, b| a.0.cmp(&b.0));
             let mut nodes: Vec<ModelNode> = notes
-                .iter()
+                .into_iter()
                 .map(|(rel, title)| ModelNode {
-                    id: rel.clone(),
-                    title: title.clone(),
+                    id: rel,
+                    title,
                     exists: true,
                     kind: NODE_KIND_NOTE,
                     folder_path: None,
@@ -489,96 +493,9 @@ fn build_note_graph_model(
                     degree: 0,
                 })
                 .collect();
-            let existing_lower: HashMap<String, usize> = notes
-                .iter()
-                .enumerate()
-                .map(|(i, (rel, _))| (rel.to_lowercase(), i))
-                .collect();
-            let mut ghost_ids: HashMap<String, String> = HashMap::new();
-            let mut raw_edges: Vec<(String, String)> = Vec::new();
-            let mut seen_edges: HashSet<(String, String)> = HashSet::new();
-            for (source_abs, target_raw) in crate::resolver::resolved_edges_for_vault(conn, root)? {
-                let Some(source_rel) =
-                    crate::vault_tree::relative_slashes(root, Path::new(&source_abs))
-                        .or_else(|| {
-                            crate::vault_tree::relative_slashes_from_key(&root_key, &source_abs)
-                        })
-                else {
-                    continue;
-                };
-                let Some(source_idx) = existing_lower.get(&source_rel.to_lowercase()) else {
-                    continue;
-                };
-                let target_id = if let Some(target_rel) =
-                    crate::vault_tree::relative_slashes(root, Path::new(&target_raw))
-                        .or_else(|| {
-                            crate::vault_tree::relative_slashes_from_key(&root_key, &target_raw)
-                        })
-                {
-                    match existing_lower.get(&target_rel.to_lowercase()) {
-                        Some(_) => target_rel,
-                        None => {
-                            let key = target_rel.to_lowercase();
-                            ghost_ids
-                                .entry(key)
-                                .or_insert_with(|| target_rel.clone())
-                                .clone()
-                        }
-                    }
-                } else {
-                    let key = target_raw.to_lowercase();
-                    ghost_ids
-                        .entry(key)
-                        .or_insert_with(|| target_raw.clone())
-                        .clone()
-                };
-                let source_id = nodes[*source_idx].id.clone();
-                if source_id == target_id {
-                    continue;
-                }
-                let pair = if source_id <= target_id {
-                    (source_id.clone(), target_id.clone())
-                } else {
-                    (target_id.clone(), source_id.clone())
-                };
-                if seen_edges.insert(pair) {
-                    raw_edges.push((source_id, target_id));
-                }
-            }
-            let mut ghosts: Vec<String> = ghost_ids.into_values().collect();
-            ghosts.sort();
-            for ghost in &ghosts {
-                nodes.push(ModelNode {
-                    id: ghost.clone(),
-                    title: ghost.clone(),
-                    exists: false,
-                    kind: NODE_KIND_MISSING,
-                    folder_path: None,
-                    tag: None,
-                    degree: 0,
-                });
-            }
-            let mut index: HashMap<String, u32> = HashMap::new();
-            for (i, node) in nodes.iter().enumerate() {
-                index.insert(node.id.to_lowercase(), i as u32);
-            }
-            let mut edges: Vec<ModelEdge> = Vec::new();
-            for (source, target) in raw_edges {
-                let Some(&source_idx) = index.get(&source.to_lowercase()) else {
-                    continue;
-                };
-                let Some(&target_idx) = index.get(&target.to_lowercase()) else {
-                    continue;
-                };
-                edges.push(ModelEdge {
-                    source: source_idx,
-                    target: target_idx,
-                    kind: EDGE_KIND_LINK,
-                });
-                nodes[source_idx as usize].degree += 1;
-                nodes[target_idx as usize].degree += 1;
-            }
-            return Ok((nodes, edges, version));
+            let mut index = lowercase_index(&nodes);
+            let edges = link_edges(conn, root, &root_key, &mut nodes, &mut index)?;
+            return Ok((nodes, edges, version, index));
         }
     }
     let payload = crate::resolver::build_graph(conn, Some(vault_id), Some(root), router)?;
@@ -599,10 +516,7 @@ fn build_note_graph_model(
             degree: 0,
         })
         .collect();
-    let mut index: HashMap<String, u32> = HashMap::new();
-    for (i, node) in nodes.iter().enumerate() {
-        index.insert(node.id.to_lowercase(), i as u32);
-    }
+    let index = lowercase_index(&nodes);
     let mut edges: Vec<ModelEdge> = Vec::new();
     let mut seen: HashSet<(u32, u32)> = HashSet::new();
     for link in &payload.links {
@@ -630,7 +544,128 @@ fn build_note_graph_model(
             nodes[target as usize].degree += 1;
         }
     }
-    Ok((nodes, edges, version))
+    Ok((nodes, edges, version, index))
+}
+
+fn lowercase_index(nodes: &[ModelNode]) -> HashMap<String, u32> {
+    nodes
+        .iter()
+        .enumerate()
+        .map(|(i, node)| (node.id.to_lowercase(), i as u32))
+        .collect()
+}
+
+/// Vault-relative spelling of a stored absolute path. Stored paths start with
+/// the vault prefix; comparing path components for each of millions of rows is
+/// what made the large build slow.
+fn vault_relative(root: &Path, root_key: &str, prefix: &str, abs: &str) -> Option<String> {
+    match abs.strip_prefix(prefix) {
+        Some(rest) => Some(rest.replace('\\', "/")),
+        None => crate::vault_tree::relative_slashes(root, Path::new(abs))
+            .or_else(|| crate::vault_tree::relative_slashes_from_key(root_key, abs)),
+    }
+}
+
+/// Streams the resolved rows into index pairs, one per linked pair of nodes.
+/// Missing targets are appended to `nodes` in id order.
+fn link_edges(
+    conn: &Connection,
+    root: &Path,
+    root_key: &str,
+    nodes: &mut Vec<ModelNode>,
+    index: &mut HashMap<String, u32>,
+) -> Result<Vec<ModelEdge>, String> {
+    let note_count = nodes.len() as u32;
+    let range = crate::resolver::vault_path_range(root);
+    let relative = |abs: &str| vault_relative(root, root_key, &range.0, abs);
+    // Lowercase id -> position in `ghosts`, in order of first appearance.
+    let mut ghost_index: HashMap<String, u32> = HashMap::new();
+    let mut ghosts: Vec<String> = Vec::new();
+    let mut pairs: Vec<(u32, u32)> = Vec::new();
+    let mut stmt = conn
+        .prepare(
+            "SELECT source, target FROM resolved_graph_edges
+             WHERE source>=?1 AND source<?2 ORDER BY source, target",
+        )
+        .map_err(|e| e.to_string())?;
+    let mut rows = stmt
+        .query(params![range.0, range.1])
+        .map_err(|e| e.to_string())?;
+    // Rows come ordered by source, so each source is resolved once.
+    let mut current = String::new();
+    let mut source: Option<u32> = None;
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let source_abs = row
+            .get_ref(0)
+            .and_then(|v| Ok(v.as_str()?))
+            .map_err(|e| e.to_string())?;
+        if source_abs != current {
+            source = relative(source_abs).and_then(|rel| index.get(&rel.to_lowercase()).copied());
+            current.clear();
+            current.push_str(source_abs);
+        }
+        let Some(source) = source else {
+            continue;
+        };
+        let raw: String = row.get(1).map_err(|e| e.to_string())?;
+        let target_rel = relative(&raw);
+        let in_vault = target_rel.is_some();
+        let id = target_rel.unwrap_or(raw);
+        let key = id.to_lowercase();
+        let note = in_vault.then(|| index.get(&key).copied()).flatten();
+        let target = note.unwrap_or_else(|| {
+            note_count
+                + *ghost_index.entry(key).or_insert_with(|| {
+                    ghosts.push(id);
+                    ghosts.len() as u32 - 1
+                })
+        });
+        if source != target {
+            pairs.push((source, target));
+        }
+    }
+
+    let mut order: Vec<u32> = (0..ghosts.len() as u32).collect();
+    order.sort_by(|&a, &b| ghosts[a as usize].cmp(&ghosts[b as usize]));
+    let mut position = vec![0u32; ghosts.len()];
+    for (new, &old) in order.iter().enumerate() {
+        position[old as usize] = note_count + new as u32;
+    }
+    for (key, old) in ghost_index {
+        index.insert(key, position[old as usize]);
+    }
+    for &old in &order {
+        let id = std::mem::take(&mut ghosts[old as usize]);
+        nodes.push(ModelNode {
+            title: id.clone(),
+            id,
+            exists: false,
+            kind: NODE_KIND_MISSING,
+            folder_path: None,
+            tag: None,
+            degree: 0,
+        });
+    }
+    for pair in &mut pairs {
+        if pair.1 >= note_count {
+            pair.1 = position[(pair.1 - note_count) as usize];
+        }
+    }
+    // Stable, so the first direction seen is the one kept.
+    let undirected = |&(a, b): &(u32, u32)| (a.min(b), a.max(b));
+    pairs.sort_by_key(undirected);
+    pairs.dedup_by_key(|pair| undirected(pair));
+    let mut edges = Vec::with_capacity(pairs.len());
+    for (source, target) in pairs {
+        edges.push(ModelEdge {
+            source,
+            target,
+            kind: EDGE_KIND_LINK,
+        });
+        nodes[source as usize].degree += 1;
+        nodes[target as usize].degree += 1;
+    }
+    Ok(edges)
 }
 
 fn build_graph_model(
@@ -641,12 +676,9 @@ fn build_graph_model(
     include_folders: bool,
     include_topics: bool,
 ) -> Result<GraphModel, String> {
-    let (mut nodes, mut edges, version) = build_note_graph_model(conn, vault_id, root, router)?;
+    let (mut nodes, mut edges, version, mut index) =
+        build_note_graph_model(conn, vault_id, root, router)?;
     let note_count = nodes.len();
-    let mut index: HashMap<String, u32> = HashMap::new();
-    for (i, node) in nodes.iter().enumerate() {
-        index.insert(node.id.to_lowercase(), i as u32);
-    }
     if include_folders {
         let root_key = crate::vault_tree::vault_root_key(root);
         let mut folder_paths: HashSet<String> = HashSet::new();
@@ -738,6 +770,7 @@ fn build_graph_model(
         let root_key = crate::vault_tree::vault_root_key(root);
         for group in topic_groups {
             let mut resolved: Vec<u32> = Vec::new();
+            let mut listed: HashSet<u32> = HashSet::new();
             for note_path in &group.note_ids {
                 let Some(rel) = crate::vault_tree::relative_slashes(root, Path::new(note_path))
                     .or_else(|| {
@@ -749,7 +782,7 @@ fn build_graph_model(
                 if let Some(&idx) = index.get(&rel.to_lowercase()) {
                     if nodes[idx as usize].kind == NODE_KIND_NOTE
                         && nodes[idx as usize].exists
-                        && !resolved.contains(&idx)
+                        && listed.insert(idx)
                     {
                         resolved.push(idx);
                     }
@@ -994,8 +1027,7 @@ pub fn get_graph_neighborhood_impl(
     let max_nodes = max_nodes.unwrap_or(2500).clamp(1, 2500);
     let router_idle = router.is_none_or(|router| router.active_relocations().is_empty());
     if router_idle && crate::resolver::resolved_edges_current(conn, vault_id) {
-        let notes = note_count(conn, vault_id)?;
-        if notes > max_nodes {
+        if has_more_notes_than(conn, vault_id, max_nodes)? {
             return neighborhood_from_edges(
                 conn,
                 vault_id,
@@ -1004,7 +1036,6 @@ pub fn get_graph_neighborhood_impl(
                 focus_id.as_deref(),
                 max_nodes,
                 include_topics,
-                notes,
             );
         }
     }
@@ -1268,35 +1299,55 @@ pub(crate) fn find_graph_nodes_page(
             items: Vec::new(),
         });
     };
-    let mut index_by_key: HashMap<String, u32> = HashMap::new();
+    Ok(GraphNodeMatchesPage {
+        stale: false,
+        items: match_nodes(&nodes, &ids, root).0,
+    })
+}
+
+/// Looks the requested ids up in one pass over the node table. For each id the
+/// exact key wins over the key without `.md`, and the first node wins. Also
+/// returns how many nodes were read.
+fn match_nodes(nodes: &[CachedNode], ids: &[String], root: &Path) -> (Vec<GraphNodeMatch>, usize) {
+    let requests: Vec<Vec<String>> = ids.iter().map(|raw| lookup_keys_for(raw, root)).collect();
+    let mut found: HashMap<&str, Option<u32>> = requests
+        .iter()
+        .flatten()
+        .map(|key| (key.as_str(), None))
+        .collect();
+    // The scan can stop once every first choice is known.
+    let first: HashSet<&str> = requests.iter().map(|keys| keys[0].as_str()).collect();
+    let mut missing = first.len();
+    let mut scanned = 0usize;
     for (i, node) in nodes.iter().enumerate() {
-        let key = node.id.to_lowercase();
-        index_by_key.entry(key.clone()).or_insert(i as u32);
-        if node.kind == NODE_KIND_NOTE {
-            index_by_key
-                .entry(strip_md_lower(&key))
-                .or_insert(i as u32);
+        if missing == 0 {
+            break;
         }
-    }
-    let mut items = Vec::new();
-    let mut seen: HashSet<u32> = HashSet::new();
-    for raw in ids {
-        for key in lookup_keys_for(&raw, root) {
-            if let Some(&index) = index_by_key.get(&key) {
-                if seen.insert(index) {
-                    items.push(GraphNodeMatch {
-                        id: nodes[index as usize].id.to_string(),
-                        index,
-                    });
+        scanned += 1;
+        let key = node.id.to_lowercase();
+        let bare = (node.kind == NODE_KIND_NOTE)
+            .then(|| key.strip_suffix(".md"))
+            .flatten();
+        for key in [Some(key.as_str()), bare].into_iter().flatten() {
+            if let Some(slot @ None) = found.get_mut(key) {
+                *slot = Some(i as u32);
+                if first.contains(key) {
+                    missing -= 1;
                 }
-                break;
             }
         }
     }
-    Ok(GraphNodeMatchesPage {
-        stale: false,
-        items,
-    })
+    let mut seen: HashSet<u32> = HashSet::new();
+    let items = requests
+        .iter()
+        .filter_map(|keys| keys.iter().find_map(|key| found[key.as_str()]))
+        .filter(|index| seen.insert(*index))
+        .map(|index| GraphNodeMatch {
+            id: nodes[index as usize].id.to_string(),
+            index,
+        })
+        .collect();
+    (items, scanned)
 }
 
 // ---------------------------------------------------------------------------
@@ -1316,53 +1367,98 @@ const NOTE_TITLE_SQL: &str =
 /// Above this many directed edges, a link and its reverse count twice in
 /// `totalLinks` rather than being paired up.
 const EXACT_LINK_TOTAL: i64 = 200_000;
+const FIND_NOTE_SQL: &str = "SELECT path FROM knowledge_notes
+     WHERE vault_id=?1 AND deleted=0 AND path=?2 COLLATE NOCASE";
 
-fn note_count(conn: &Connection, vault_id: &str) -> Result<usize, String> {
+/// Whether the vault has more than `limit` notes, reading at most that many.
+fn has_more_notes_than(conn: &Connection, vault_id: &str, limit: usize) -> Result<bool, String> {
     conn.query_row(
-        "SELECT count(*) FROM knowledge_notes WHERE vault_id=?1 AND deleted=0",
-        [vault_id],
+        "SELECT count(*) FROM (SELECT 1 FROM knowledge_notes
+         WHERE vault_id=?1 AND deleted=0 LIMIT ?2)",
+        params![vault_id, limit as i64 + 1],
         |r| r.get::<_, i64>(0),
     )
-    .map(|count| count as usize)
+    .map(|count| count as usize > limit)
     .map_err(|e| e.to_string())
 }
 
-/// Number of distinct topics in the vault. Counting reads every tag row, so
-/// the value is reused for up to a minute while the vault keeps changing.
-fn topic_total(conn: &Connection, vault_id: &str) -> Result<usize, String> {
-    type Entry = (i64, Instant, usize);
+#[derive(Clone, Copy)]
+struct VaultTotals {
+    notes: usize,
+    ghosts: usize,
+    links: usize,
+    topics: usize,
+}
+
+/// Whole-vault counts for the neighbourhood header. Counting reads every note,
+/// edge and tag row, so the values are reused for up to a minute while the
+/// vault keeps changing, and as long as it does not.
+fn vault_totals(conn: &Connection, vault_id: &str, root: &Path) -> Result<VaultTotals, String> {
+    type Entry = (i64, Instant, VaultTotals);
     static CACHE: OnceLock<Mutex<HashMap<String, Entry>>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
-    if !crate::knowledge::table_exists(conn, "tags") {
-        return Ok(0);
-    }
+    let error = |e: rusqlite::Error| e.to_string();
     let revision: i64 = conn
         .query_row(
             "SELECT revision FROM knowledge_vaults WHERE id=?1",
             [vault_id],
             |r| r.get(0),
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(error)?;
     let key = format!("{}|{vault_id}", conn.path().unwrap_or_default());
-    if let Some((seen, at, total)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+    if let Some((seen, at, totals)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         if *seen == revision || at.elapsed().as_secs() < 60 {
-            return Ok(*total);
+            return Ok(*totals);
         }
     }
-    let total: i64 = conn
-        .query_row(
+    let range = crate::resolver::vault_path_range(root);
+    let count = |sql: &str, params: &[&dyn rusqlite::ToSql]| {
+        conn.query_row(sql, params, |r| r.get::<_, i64>(0))
+            .map_err(error)
+    };
+    let notes = count(
+        "SELECT count(*) FROM knowledge_notes WHERE vault_id=?1 AND deleted=0",
+        &[&vault_id],
+    )?;
+    let ghosts = count(
+        "SELECT count(*) FROM (SELECT DISTINCT target FROM resolved_graph_edges
+         WHERE source>=?1 AND source<?2 AND (target<?1 OR target>=?2))",
+        &[&range.0, &range.1],
+    )?;
+    let mut links = count(
+        "SELECT count(*) FROM resolved_graph_edges WHERE source>=?1 AND source<?2",
+        &[&range.0, &range.1],
+    )?;
+    if links <= EXACT_LINK_TOTAL {
+        links -= count(
+            "SELECT count(*) FROM resolved_graph_edges e
+             WHERE e.source>=?1 AND e.source<?2 AND e.source>e.target
+               AND EXISTS(SELECT 1 FROM resolved_graph_edges r
+                          WHERE r.source=e.target AND r.target=e.source)",
+            &[&range.0, &range.1],
+        )?;
+    }
+    let topics = if crate::knowledge::table_exists(conn, "tags") {
+        count(
             "SELECT count(DISTINCT lower(trim(ltrim(t.tag_name,'@# '))))
              FROM tags t JOIN knowledge_notes n ON n.path=t.note_id
              WHERE n.vault_id=?1 AND n.deleted=0",
-            [vault_id],
-            |r| r.get(0),
-        )
-        .map_err(|e| e.to_string())?;
+            &[&vault_id],
+        )?
+    } else {
+        0
+    };
+    let totals = VaultTotals {
+        notes: notes as usize,
+        ghosts: ghosts as usize,
+        links: links as usize,
+        topics: topics as usize,
+    };
     cache
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(key, (revision, Instant::now(), total as usize));
-    Ok(total as usize)
+        .insert(key, (revision, Instant::now(), totals));
+    Ok(totals)
 }
 
 struct Picked {
@@ -1381,7 +1477,6 @@ fn neighborhood_from_edges(
     focus_id: Option<&str>,
     max_nodes: usize,
     include_topics: bool,
-    notes: usize,
 ) -> Result<GraphNeighborhoodPayload, String> {
     let range = crate::resolver::vault_path_range(root);
     let in_vault = |key: &str| key >= range.0.as_str() && key < range.1.as_str();
@@ -1389,34 +1484,12 @@ fn neighborhood_from_edges(
     let version = crate::db::current_graph_version(Some(conn));
     let root_key = crate::vault_tree::vault_root_key(root);
 
-    let ghosts: i64 = conn
-        .query_row(
-            "SELECT count(*) FROM (SELECT DISTINCT target FROM resolved_graph_edges
-             WHERE source>=?1 AND source<?2 AND (target<?1 OR target>=?2))",
-            params![range.0, range.1],
-            |r| r.get(0),
-        )
-        .map_err(error)?;
-    let mut total_links: i64 = conn
-        .query_row(
-            "SELECT count(*) FROM resolved_graph_edges WHERE source>=?1 AND source<?2",
-            params![range.0, range.1],
-            |r| r.get(0),
-        )
-        .map_err(error)?;
-    if total_links <= EXACT_LINK_TOTAL {
-        total_links -= conn
-            .query_row(
-                "SELECT count(*) FROM resolved_graph_edges e
-                 WHERE e.source>=?1 AND e.source<?2 AND e.source>e.target
-                   AND EXISTS(SELECT 1 FROM resolved_graph_edges r
-                              WHERE r.source=e.target AND r.target=e.source)",
-                params![range.0, range.1],
-                |r| r.get::<_, i64>(0),
-            )
-            .map_err(error)?;
-    }
-    let topics = topic_total(conn, vault_id)?;
+    let VaultTotals {
+        notes,
+        ghosts,
+        links: total_links,
+        topics,
+    } = vault_totals(conn, vault_id, root)?;
 
     let mut degree_of = conn
         .prepare("SELECT degree FROM graph_node_degree WHERE vault_id=?1 AND note_id=?2")
@@ -1482,10 +1555,7 @@ fn neighborhood_from_edges(
 
     // Seeds: the active note and the focused hub.
     let mut find_note = conn
-        .prepare(
-            "SELECT path FROM knowledge_notes
-             WHERE vault_id=?1 AND deleted=0 AND path=?2 COLLATE NOCASE",
-        )
+        .prepare(FIND_NOTE_SQL)
         .map_err(error)?;
     for seed in [active_note_path, focus_id].into_iter().flatten() {
         let relative = crate::vault_tree::relative_slashes(root, Path::new(seed))
@@ -1644,8 +1714,8 @@ fn neighborhood_from_edges(
         .collect();
     Ok(GraphNeighborhoodPayload {
         version,
-        total_nodes: notes + ghosts as usize + if include_topics { topics } else { 0 },
-        total_links: total_links as usize,
+        total_nodes: notes + ghosts + if include_topics { topics } else { 0 },
+        total_links,
         truncated: true,
         hidden_topics: topics - topic_nodes.min(topics),
         nodes: picked.into_iter().map(|node| node.meta).collect(),
@@ -2145,5 +2215,418 @@ mod tests {
             assert_eq!(node.links_count, same.links_count, "{}", node.id);
             assert_eq!(node.exists, same.exists, "{}", node.id);
         }
+    }
+
+    /// The string-pair construction the streamed one replaces, kept to prove
+    /// that both give the same graph.
+    fn reference_model(
+        conn: &Connection,
+        vault_id: &str,
+        root: &Path,
+    ) -> (Vec<ModelNode>, Vec<ModelEdge>) {
+        let root_key = crate::vault_tree::vault_root_key(root);
+        let mut stmt = conn
+            .prepare("SELECT path, title FROM knowledge_notes WHERE vault_id=?1 AND deleted=0")
+            .unwrap();
+        let mut notes: Vec<(String, String)> = stmt
+            .query_map([vault_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .filter_map(|(path, title)| {
+                crate::vault_tree::relative_slashes(root, Path::new(&path)).map(|rel| (rel, title))
+            })
+            .collect();
+        notes.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut nodes: Vec<ModelNode> = notes
+            .iter()
+            .map(|(rel, title)| ModelNode {
+                id: rel.clone(),
+                title: title.clone(),
+                exists: true,
+                kind: NODE_KIND_NOTE,
+                folder_path: None,
+                tag: None,
+                degree: 0,
+            })
+            .collect();
+            let existing_lower: HashMap<String, usize> = notes
+                .iter()
+                .enumerate()
+                .map(|(i, (rel, _))| (rel.to_lowercase(), i))
+                .collect();
+            let mut ghost_ids: HashMap<String, String> = HashMap::new();
+            let mut raw_edges: Vec<(String, String)> = Vec::new();
+            let mut seen_edges: HashSet<(String, String)> = HashSet::new();
+            for (source_abs, target_raw) in crate::resolver::resolved_edges_for_vault(conn, root).unwrap() {
+                let Some(source_rel) =
+                    crate::vault_tree::relative_slashes(root, Path::new(&source_abs))
+                        .or_else(|| {
+                            crate::vault_tree::relative_slashes_from_key(&root_key, &source_abs)
+                        })
+                else {
+                    continue;
+                };
+                let Some(source_idx) = existing_lower.get(&source_rel.to_lowercase()) else {
+                    continue;
+                };
+                let target_id = if let Some(target_rel) =
+                    crate::vault_tree::relative_slashes(root, Path::new(&target_raw))
+                        .or_else(|| {
+                            crate::vault_tree::relative_slashes_from_key(&root_key, &target_raw)
+                        })
+                {
+                    match existing_lower.get(&target_rel.to_lowercase()) {
+                        Some(_) => target_rel,
+                        None => {
+                            let key = target_rel.to_lowercase();
+                            ghost_ids
+                                .entry(key)
+                                .or_insert_with(|| target_rel.clone())
+                                .clone()
+                        }
+                    }
+                } else {
+                    let key = target_raw.to_lowercase();
+                    ghost_ids
+                        .entry(key)
+                        .or_insert_with(|| target_raw.clone())
+                        .clone()
+                };
+                let source_id = nodes[*source_idx].id.clone();
+                if source_id == target_id {
+                    continue;
+                }
+                let pair = if source_id <= target_id {
+                    (source_id.clone(), target_id.clone())
+                } else {
+                    (target_id.clone(), source_id.clone())
+                };
+                if seen_edges.insert(pair) {
+                    raw_edges.push((source_id, target_id));
+                }
+            }
+            let mut ghosts: Vec<String> = ghost_ids.into_values().collect();
+            ghosts.sort();
+            for ghost in &ghosts {
+                nodes.push(ModelNode {
+                    id: ghost.clone(),
+                    title: ghost.clone(),
+                    exists: false,
+                    kind: NODE_KIND_MISSING,
+                    folder_path: None,
+                    tag: None,
+                    degree: 0,
+                });
+            }
+            let mut index: HashMap<String, u32> = HashMap::new();
+            for (i, node) in nodes.iter().enumerate() {
+                index.insert(node.id.to_lowercase(), i as u32);
+            }
+            let mut edges: Vec<ModelEdge> = Vec::new();
+            for (source, target) in raw_edges {
+                let Some(&source_idx) = index.get(&source.to_lowercase()) else {
+                    continue;
+                };
+                let Some(&target_idx) = index.get(&target.to_lowercase()) else {
+                    continue;
+                };
+                edges.push(ModelEdge {
+                    source: source_idx,
+                    target: target_idx,
+                    kind: EDGE_KIND_LINK,
+                });
+                nodes[source_idx as usize].degree += 1;
+                nodes[target_idx as usize].degree += 1;
+            }
+        (nodes, edges)
+    }
+
+    /// Makes hand-written edge rows count as current.
+    fn trust_edges(conn: &Connection, vault_id: &str) {
+        let revision: i64 = conn
+            .query_row("SELECT revision FROM knowledge_vaults WHERE id=?1", [vault_id], |r| r.get(0))
+            .unwrap();
+        for (task, cursor) in [("edge_targets", String::new()), ("resolved_graph_edges", format!("{revision}|0|"))] {
+            conn.execute(
+                "INSERT OR REPLACE INTO maintenance_state(vault_id,task,state,cursor,updated_at)
+                 VALUES(?1,?2,'done',?3,0)",
+                params![vault_id, task, cursor],
+            )
+            .unwrap();
+        }
+    }
+
+    /// `notes` rows without files, `edges` as `(source number, target string)`.
+    fn synthetic(
+        conn: &Connection,
+        vault_id: &str,
+        root: &Path,
+        rels: &[String],
+        edges: &[(usize, String)],
+    ) -> Vec<String> {
+        let paths: Vec<String> = rels
+            .iter()
+            .map(|rel| {
+                crate::path_util::path_id(&root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR)))
+            })
+            .collect();
+        conn.execute_batch("BEGIN").unwrap();
+        for (i, (rel, path)) in rels.iter().zip(&paths).enumerate() {
+            let title = Path::new(rel).file_stem().unwrap().to_string_lossy();
+            conn.prepare_cached(
+                "INSERT INTO knowledge_notes(id,vault_id,path,title,hash) VALUES(?1,?2,?3,?4,'h')",
+            )
+            .unwrap()
+            .execute(params![format!("{vault_id}-{i}"), vault_id, path, title])
+            .unwrap();
+        }
+        for (source, target) in edges {
+            conn.prepare_cached("INSERT OR IGNORE INTO resolved_graph_edges(source,target) VALUES(?1,?2)")
+                .unwrap()
+                .execute(params![paths[*source], target])
+                .unwrap();
+        }
+        conn.execute_batch("COMMIT").unwrap();
+        trust_edges(conn, vault_id);
+        paths
+    }
+
+    fn comparable(nodes: &[ModelNode], edges: &[ModelEdge]) -> (Vec<(String, String, bool, u8, u32)>, Vec<(u32, u32, u8)>) {
+        let mut edges: Vec<(u32, u32, u8)> = edges.iter().map(|e| (e.source, e.target, e.kind)).collect();
+        edges.sort_unstable();
+        let nodes = nodes
+            .iter()
+            .map(|n| (n.id.clone(), n.title.clone(), n.exists, n.kind, n.degree))
+            .collect();
+        (nodes, edges)
+    }
+
+    #[test]
+    fn streamed_edge_model_is_identical_to_the_string_pair_one() {
+        let (_dir, conn, vault_id, root) = fixture();
+        let rels: Vec<String> = ["b.md", "a.md", "Sub/Deep/c.md", "Sub/d.md", "\u{c9}t\u{e9}.md", "Z.md"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let abs = |rel: &str| {
+            crate::path_util::path_id(&root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR)))
+        };
+        let edges: Vec<(usize, String)> = vec![
+            (0, abs("a.md")),
+            (1, abs("b.md")),
+            (0, abs("b.md")),
+            (2, "Ghost".into()),
+            (3, "ghost".into()),
+            (0, "GHOST".into()),
+            (3, "\u{e9}TUDE".into()),
+            (4, "\u{c9}tude".into()),
+            (4, abs("Sub/Deep/c.md")),
+            (2, abs("\u{c9}t\u{e9}.md")),
+            (5, abs("Sub/missing.md")),
+            (1, abs("sub/MISSING.md")),
+        ];
+        synthetic(&conn, &vault_id, &root, &rels, &edges);
+        assert!(crate::resolver::resolved_edges_current(&conn, &vault_id));
+        let (nodes, edges, _) = build_note_graph_model(&conn, &vault_id, &root, None).map(|m| (m.0, m.1, m.2)).unwrap();
+        let (old_nodes, old_edges) = reference_model(&conn, &vault_id, &root);
+        assert_eq!(comparable(&nodes, &edges), comparable(&old_nodes, &old_edges));
+        assert!(old_edges.len() >= 7);
+    }
+
+    #[test]
+    fn one_tag_on_many_notes_grows_about_linearly() {
+        let time = |count: usize| {
+            let (_dir, conn, vault_id, root) = fixture();
+            let rels: Vec<String> = (0..count).map(|i| format!("n{i:06}.md")).collect();
+            let paths = synthetic(&conn, &vault_id, &root, &rels, &[]);
+            conn.execute_batch("BEGIN").unwrap();
+            for path in &paths {
+                conn.prepare_cached("INSERT INTO notes(id,title,path) VALUES(?1,'n',?1)")
+                    .unwrap()
+                    .execute([path])
+                    .unwrap();
+                conn.prepare_cached("INSERT INTO tags(note_id,tag_name) VALUES(?1,'@big')")
+                    .unwrap()
+                    .execute([path])
+                    .unwrap();
+            }
+            conn.execute_batch("COMMIT").unwrap();
+            let started = std::time::Instant::now();
+            let model = build_graph_model(&conn, &vault_id, &root, None, false, true).unwrap();
+            assert_eq!(model.edges.len(), count);
+            started.elapsed()
+        };
+        let small = time(5_000);
+        let large = time(50_000);
+        // Ten times the notes: linear work stays far below the 100x of a
+        // quadratic loop.
+        assert!(
+            large < small * 30 + std::time::Duration::from_millis(500),
+            "{small:?} -> {large:?}"
+        );
+    }
+
+    #[test]
+    fn a_neighbourhood_call_reuses_the_vault_totals() {
+        let (_dir, conn, vault_id, root) = fixture();
+        let rels: Vec<String> = (0..8).map(|i| format!("n{i}.md")).collect();
+        synthetic(&conn, &vault_id, &root, &rels, &[(0, "Ghost".into()), (1, "Ghost".into())]);
+        let call = || {
+            get_graph_neighborhood_impl(&conn, &vault_id, &root, None, None, None, Some(3), Some(false))
+                .unwrap()
+        };
+        let first = call();
+        assert_eq!((first.total_nodes, first.total_links), (9, 2));
+        conn.execute("DELETE FROM resolved_graph_edges", []).unwrap();
+        let second = call();
+        assert_eq!((second.total_nodes, second.total_links), (9, 2));
+    }
+
+    #[test]
+    fn neighbourhood_lookups_use_indexes() {
+        let (_dir, conn, _vault_id, _root) = fixture();
+        for sql in [NEIGHBORS_SQL, TOP_DEGREE_SQL, NOTE_TITLE_SQL, FIND_NOTE_SQL] {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let params: Vec<String> = (0..stmt.parameter_count()).map(|_| "1".into()).collect();
+            let plan: Vec<String> = stmt
+                .query_map(rusqlite::params_from_iter(params), |r| r.get(3))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            let plan = plan.join("\n");
+            assert!(plan.contains("INDEX"), "{sql}: {plan}");
+            assert!(
+                !plan.lines().any(|l| l.starts_with("SCAN") && !l.starts_with("SCAN x")),
+                "{sql}: {plan}"
+            );
+        }
+        let plan: String = conn
+            .query_row(&format!("EXPLAIN QUERY PLAN {FIND_NOTE_SQL}"), ["1", "1"], |r| r.get(3))
+            .unwrap();
+        assert!(plan.contains("idx_knowledge_notes_path_nocase"), "{plan}");
+    }
+
+    #[test]
+    fn finding_ids_keeps_precedence_and_stops_early() {
+        let node = |id: &str, kind: u8| CachedNode {
+            id: id.into(),
+            title: None,
+            kind,
+            exists: true,
+            degree: 0,
+        };
+        let nodes = vec![
+            node("x.md", NODE_KIND_NOTE),
+            node("X", NODE_KIND_MISSING),
+            node("Y.md", NODE_KIND_NOTE),
+            node("y.md", NODE_KIND_NOTE),
+            node("z.md", NODE_KIND_NOTE),
+        ];
+        let root = Path::new("/vault");
+        let ids: Vec<String> = ["y", "x", "X.md", "y.md", "nope"].iter().map(|s| s.to_string()).collect();
+        let (found, _) = match_nodes(&nodes, &ids, root);
+        let found: Vec<(&str, u32)> = found.iter().map(|m| (m.id.as_str(), m.index)).collect();
+        // "x" is the note's name without `.md`, seen before the ghost "X".
+        assert_eq!(found, [("Y.md", 2), ("x.md", 0)]);
+        let (_, scanned) = match_nodes(&nodes, &["x.md".to_string(), "y.md".to_string()], root);
+        assert_eq!(scanned, 3);
+    }
+
+
+    #[cfg(windows)]
+    fn peak_working_set_mb() -> u64 {
+        use windows_sys::Win32::System::ProcessStatus::{
+            K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) };
+        counters.PeakWorkingSetSize as u64 / (1024 * 1024)
+    }
+
+    #[cfg(not(windows))]
+    fn peak_working_set_mb() -> u64 {
+        0
+    }
+
+    /// Run alone, so the peak belongs to it:
+    /// `cargo test --lib graph_at_scale -- --ignored --nocapture`
+    #[test]
+    #[ignore = "timing and memory report"]
+    fn graph_at_scale() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        // On disk, so the peak is not mostly the database itself.
+        let db_file = root.join("graph.db").to_string_lossy().to_string();
+        let conn = crate::db::Database::open(&db_file).unwrap().conn;
+        crate::knowledge::schema::create_deferred_indexes_if_small(&conn).unwrap();
+        let vault_id = knowledge::vault(&conn, &root).unwrap();
+        let count = 200_000usize;
+        let rels: Vec<String> = (0..count)
+            .map(|i| format!("d{:03}/n{i:06}.md", i % 500))
+            .collect();
+        let paths: Vec<String> = rels
+            .iter()
+            .map(|rel| {
+                crate::path_util::path_id(&root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR)))
+            })
+            .collect();
+        let edges: Vec<(usize, String)> = (0..count)
+            .flat_map(|i| (1..=5).map(move |k| (i, (i * 7 + k * 7919) % count)))
+            .map(|(i, j)| (i, paths[j].clone()))
+            .collect();
+        synthetic(&conn, &vault_id, &root, &rels, &edges);
+        conn.execute(
+            "INSERT INTO graph_node_degree(vault_id,note_id,degree)
+             SELECT ?1, node, count(*) FROM (
+                 SELECT source AS node FROM resolved_graph_edges
+                 UNION ALL SELECT target FROM resolved_graph_edges) GROUP BY node",
+            [&vault_id],
+        )
+        .unwrap();
+        drop((edges, paths, rels));
+        let before = peak_working_set_mb();
+        let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
+        let neighbourhood = || {
+            let t = Instant::now();
+            let page = get_graph_neighborhood_impl(
+                &conn,
+                &vault_id,
+                &root,
+                None,
+                Some(crate::path_util::path_id(&root.join("d007").join("n000007.md"))),
+                None,
+                Some(500),
+                Some(false),
+            )
+            .unwrap();
+            (page.nodes.len(), ms(t))
+        };
+        let (nodes, first_ms) = neighbourhood();
+        let (_, next_ms) = neighbourhood();
+        let t = Instant::now();
+        let bytes = graph_binary_bytes(&conn, &vault_id, &root, None, false, false).unwrap();
+        let binary_ms = ms(t);
+        let version = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+        let edge_count = u32::from_le_bytes(bytes[20..24].try_into().unwrap());
+        let t = Instant::now();
+        let found = find_graph_nodes_page(
+            &vault_id,
+            &root,
+            version,
+            version,
+            vec!["d499/n199999.md".into(), "d000/n000000".into()],
+            false,
+            false,
+        )
+        .unwrap();
+        let find_ms = ms(t);
+        assert_eq!(found.items.len(), 2);
+        println!(
+            "notes={count} edges={edge_count} binary={binary_ms:.0}ms peak_before={before}MB \
+             peak_after={}MB neighbourhood({nodes}) first={first_ms:.0}ms next={next_ms:.1}ms find={find_ms:.0}ms",
+            peak_working_set_mb()
+        );
     }
 }
