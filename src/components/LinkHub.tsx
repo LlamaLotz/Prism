@@ -9,6 +9,7 @@ import {
   resolveNoteRefsForNote,
   createNoteRefCache,
   clearNoteRefCache,
+  listenVaultResync,
   cachedRefsForNote,
   type NoteRefCache,
 } from '../services/linkerService';
@@ -223,14 +224,19 @@ export const LinkHub: React.FC<LinkHubProps> = ({
     setVaultRevision((value) => value + 1);
   }, [vaultPath]);
 
+  const dropResolutions = useCallback(() => {
+    clearNoteRefCache(cacheRef.current);
+    setResolutionByScope(new Map());
+    setVaultRevision((value) => value + 1);
+  }, []);
+
+  useEffect(() => listenVaultResync(vaultPath || null, dropResolutions), [vaultPath, dropResolutions]);
+
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
     listen('vault-changed', () => {
-      if (disposed) return;
-      clearNoteRefCache(cacheRef.current);
-      setResolutionByScope(new Map());
-      setVaultRevision((value) => value + 1);
+      if (!disposed) dropResolutions();
     })
       .then((fn) => {
         if (disposed) fn();
@@ -241,7 +247,7 @@ export const LinkHub: React.FC<LinkHubProps> = ({
       disposed = true;
       unlisten?.();
     };
-  }, []);
+  }, [dropResolutions]);
 
   useEffect(() => {
     setActiveLimit(PAGE_SIZE);

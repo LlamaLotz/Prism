@@ -57,6 +57,7 @@ import {
   createNoteRefCache,
   cachedRefsForNote,
   clearNoteRefCache,
+  listenVaultResync,
 } from '../services/linkerService';
 import {
   findSemanticRelatedNotes,
@@ -1488,6 +1489,22 @@ export const Editor: React.FC<EditorProps> = ({
   const runScanRef = useRef(runScan);
   runScanRef.current = runScan;
 
+  // Incoming mentions depend on other notes only, never on the open text, so
+  // they are fetched on note change, vault change and manual refresh.
+  const refreshIncomingMentions = (scanPath: string) => {
+    linkerService
+      .getIncomingMentions(scanPath, 500)
+      .then((page) => {
+        if (noteRef.current?.path !== scanPath) return;
+        setIncomingMentions(page.items);
+        setIncomingMentionsTruncated(page.truncated);
+      })
+      .catch((e) => {
+        console.error('Incoming mention fetch failed:', e);
+        appLogger.error(`Incoming mention fetch failed for ${scanPath}`, e);
+      });
+  };
+
   // Immediate scan when the active note changes
   useEffect(() => {
     if (!note) return;
@@ -1529,6 +1546,41 @@ export const Editor: React.FC<EditorProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [content, note?.path]);
 
+  // Replaces the open text with the file on disk unless there are unsaved
+  // edits (made before or while reading). Returns the text now in the editor.
+  const reloadFromDisk = async (path: string): Promise<string> => {
+    const version = docVersionRef.current;
+    const disk = dirtyRef.current ? null : await tauriAPI.readFile(path);
+    if (disk === null || dirtyRef.current || docVersionRef.current !== version || noteRef.current?.path !== path) {
+      return contentRef.current;
+    }
+    updateContent(disk);
+    return disk;
+  };
+
+  // A bulk change names no notes: drop link caches and re-read everything shown.
+  const handleResync = async () => {
+    clearNoteRefCache(noteRefCacheRef.current);
+    setRefResolutionVersion((value) => value + 1);
+    const path = noteRef.current?.path;
+    if (!path) return;
+    let text = contentRef.current;
+    try {
+      text = await reloadFromDisk(path);
+    } catch (e) {
+      appLogger.error(`Failed to reload active note after vault resync: ${path}`, e);
+    }
+    if (noteRef.current?.path !== path) return;
+    refreshIncomingMentions(path);
+    void runScanRef.current(text);
+  };
+  const handleResyncRef = useRef(handleResync);
+  handleResyncRef.current = handleResync;
+  useEffect(() => {
+    if (!vaultPath) return;
+    return listenVaultResync(vaultPath, () => void handleResyncRef.current());
+  }, [vaultPath]);
+
   // Re-scan when files on disk change (saved / renamed / deleted via the app)
   useEffect(() => {
     const unlisten = listen('vault-changed', async (event) => {
@@ -1541,8 +1593,7 @@ export const Editor: React.FC<EditorProps> = ({
       // from disk (no full-vault re-read) and rescan with the latest content.
       if (note && changedPath && changedPath === note.path) {
         try {
-          const content = await tauriAPI.readFile(note.path);
-          updateContent(content);
+          const content = await reloadFromDisk(note.path);
           runScanRef.current(content);
           return;
         } catch (e) {

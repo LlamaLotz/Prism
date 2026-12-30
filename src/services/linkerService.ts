@@ -1,4 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+import { vaultPathsEqual, type VaultTreeResync } from '../types';
 import type {
   IncomingMention,
   IncomingMentionsPage,
@@ -217,6 +219,30 @@ export async function resolveNoteRefsForNote(
     output[index] = resolvedByKey.get(key) ?? resolvedByKey.get(stripMdKey(key)) ?? null;
   }
   return output.filter((ref): ref is ResolvedNoteRef => !!ref);
+}
+
+/**
+ * Bulk changes (topic renames, more than 500 notes) arrive as
+ * `vault-tree-resync` instead of `vault-changed`. Calls `onResync` once per
+ * burst; without `vaultPath` every resync counts. Returns the unsubscribe.
+ */
+export function listenVaultResync(vaultPath: string | null, onResync: () => void): () => void {
+  let disposed = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const unlisten = listen<VaultTreeResync>('vault-tree-resync', (event) => {
+    if (disposed || (vaultPath && !vaultPathsEqual(event.payload?.vaultPath, vaultPath))) return;
+    if (timer !== null) return;
+    timer = setTimeout(() => {
+      timer = null;
+      if (!disposed) onResync();
+    }, 300);
+  });
+  unlisten.catch((e) => console.error('Failed to listen for vault resyncs:', e));
+  return () => {
+    disposed = true;
+    if (timer !== null) clearTimeout(timer);
+    void unlisten.then((fn) => fn()).catch(() => {});
+  };
 }
 
 const normalizeLinkMention = (raw: any): LinkMention => ({

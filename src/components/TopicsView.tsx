@@ -1,8 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Tags, Link2, ChevronDown, ChevronRight, RefreshCw, Network, Pencil, Search, Copy, Columns2, Rows2, FileText, X } from './icons';
 import { listen } from '@tauri-apps/api/event';
-import { linkerService } from '../services/linkerService';
-import type { TopicNoteItem, TopicSummary } from '../types';
+import { linkerService, listenVaultResync } from '../services/linkerService';
+import type { TopicNoteItem, TopicNotesPage, TopicSummariesPage, TopicSummary } from '../types';
 import { renameTopicTag } from '../services/topicService';
 import { toast } from '../services/toast';
 import { copyText } from '../utils/clipboard';
@@ -89,6 +89,11 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
   const [renameValue, setRenameValue] = useState('');
   const [renaming, setRenaming] = useState(false);
   const [loadNonce, setLoadNonce] = useState(0);
+  const [refreshNonce, setRefreshNonce] = useState(0);
+  const topicCountRef = useRef(0);
+  topicCountRef.current = topics.length;
+  const expandedTagsRef = useRef(expandedTags);
+  expandedTagsRef.current = expandedTags;
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(640);
   // Monotonic request id + mounted guard: overlapping/stale IPC responses can
@@ -244,9 +249,83 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
     }
   }, [debouncedFilter, sort, nextOffset, loading, loadingMore]);
 
-  // Re-fetch topic summaries when the vault changes (external edits, renames,
-  // imports), debounced so rapid ingest/index events don't flood the backend.
+  // Silent reload after a vault change: the current rows stay on screen while
+  // as many pages as were loaded are fetched again, then both lists swap at
+  // once, so scroll position and expansion survive.
   useEffect(() => {
+    if (refreshNonce === 0) return;
+    const requestId = ++requestIdRef.current;
+    const stale = () => !mountedRef.current || requestId !== requestIdRef.current;
+    const filterValue = debouncedFilter.trim().replace(/^[@#]+/, '') || null;
+    const reloadSummaries = async () => {
+      const wanted = Math.max(topicCountRef.current, 1);
+      const items: TopicSummary[] = [];
+      let offset: number | null = 0;
+      let totals = { topics: 0, notes: 0 };
+      while (offset !== null && items.length < wanted && !stale()) {
+        const page: TopicSummariesPage = await linkerService.getTopicSummaries({ filter: filterValue, sort, offset, limit: SUMMARY_PAGE_SIZE });
+        items.push(...page.items);
+        totals = { topics: page.totalTopics, notes: page.totalTaggedNotes };
+        offset = page.nextOffset;
+      }
+      return { items, nextOffset: offset, totals };
+    };
+    const reloadNotes = async (tag: string) => {
+      const key = tag.toLowerCase();
+      const wanted = notesByTagRef.current[key]?.items.length ?? 0;
+      const seq = (notesRequestRef.current[key] ?? 0) + 1;
+      notesRequestRef.current[key] = seq;
+      const items: TopicNoteItem[] = [];
+      let cursor: string | null = null;
+      let totalNotes = 0;
+      do {
+        const page: TopicNotesPage = await linkerService.getTopicNotes({ tag, cursor, limit: NOTES_PAGE_SIZE });
+        items.push(...page.items);
+        cursor = page.nextCursor;
+        totalNotes = page.totalNotes;
+      } while (cursor !== null && items.length < wanted && !stale());
+      return { key, seq, state: { items, nextCursor: cursor, totalNotes, loaded: true, loading: false, loadingMore: false, error: null } };
+    };
+    const expanded = [...expandedTagsRef.current].filter((tag) => notesByTagRef.current[tag.toLowerCase()]);
+    void Promise.all([reloadSummaries(), Promise.allSettled(expanded.map(reloadNotes))])
+      .then(([summaries, notes]) => {
+        if (stale()) return;
+        setTopics(summaries.items);
+        setTotalTopics(summaries.totals.topics);
+        setTotalTaggedNotes(summaries.totals.notes);
+        setNextOffset(summaries.nextOffset);
+        setError(null);
+        setLoading(false);
+        const open = new Set([...expandedTagsRef.current].map((tag) => tag.toLowerCase()));
+        setNotesByTag((prev) => {
+          const next: Record<string, TopicNotesState> = {};
+          // Collapsed topics drop their rows and reload when reopened.
+          for (const [key, state] of Object.entries(prev)) {
+            if (open.has(key)) next[key] = { ...state, loading: state.loading && !state.loaded, loadingMore: false };
+          }
+          for (const result of notes) {
+            if (result.status !== 'fulfilled') continue;
+            const { key, seq, state } = result.value;
+            if (next[key] && notesRequestRef.current[key] === seq) next[key] = state;
+          }
+          return next;
+        });
+      })
+      .catch((e) => {
+        if (stale()) return;
+        console.error('Failed to refresh topics:', e);
+        setLoading(false);
+      });
+    // Filter and sort changes are handled by the load effect above.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refreshNonce]);
+
+  // Re-fetch when the vault changes (external edits, renames, imports, bulk
+  // resyncs), debounced so rapid ingest/index events don't flood the backend.
+  useEffect(() => {
+    const refresh = () => setRefreshNonce((value) => value + 1);
+    // App does not pass the vault path here; a reload is harmless either way.
+    const stopResync = listenVaultResync(null, refresh);
     let disposed = false;
     let unlisten: (() => void) | undefined;
     let timer: number | null = null;
@@ -254,11 +333,7 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
       if (timer !== null) window.clearTimeout(timer);
       timer = window.setTimeout(() => {
         timer = null;
-        if (!disposed) {
-          setNotesByTag({});
-          setExpandedTags((prev) => new Set(prev));
-          loadTopics();
-        }
+        if (!disposed) refresh();
       }, 300);
     })
       .then((fn) => {
@@ -268,10 +343,11 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
       .catch((e) => console.error('Failed to listen for vault changes:', e));
     return () => {
       disposed = true;
+      stopResync();
       if (timer !== null) window.clearTimeout(timer);
       unlisten?.();
     };
-  }, [loadTopics]);
+  }, []);
 
   useEffect(() => {
     if (!focusTag?.ts) return;
