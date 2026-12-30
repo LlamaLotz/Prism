@@ -183,7 +183,7 @@ test.describe('startup splash', () => {
     await page.waitForFunction(
       () => {
         const glass = document.querySelector('.splash-glass') as HTMLElement | null;
-        return glass !== null && Number(getComputedStyle(glass).opacity) <= 0.01;
+        return glass !== null && getComputedStyle(glass).opacity === '0';
       },
       null,
       { timeout: 2000 },
@@ -354,6 +354,7 @@ test.describe('startup splash', () => {
 
   test('loading already finished plays the CSS glass morph and fades', async ({ page }) => {
     test.setTimeout(45000);
+    await installSlowShader(page);
     await installProbe(page);
     await page.goto(`${HARNESS}?loading=0&logo=blue-ac`);
     await page.waitForFunction(() => (window as any).__firstFrame?.containerAt != null);
