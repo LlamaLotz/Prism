@@ -174,6 +174,7 @@ async fn duplicate_note(
     source_path: String,
     content: Option<String>,
 ) -> Result<vault_tree::VaultTreeNoteEntry, String> {
+    let _writing = crate::offload::writing();
     tauri::async_runtime::spawn_blocking(move || {
         duplicate_note_impl(&app, &vault_path, &source_path, content)
     })
@@ -958,6 +959,7 @@ async fn index_note(
     path: String,
     aliases: Vec<String>,
 ) -> Result<(), String> {
+    let _writing = crate::offload::writing();
     tauri::async_runtime::spawn_blocking(move || {
         let conn = db::init_db(&app_handle)?;
         db::upsert_note(&conn, &id, &title, &path, &aliases)
@@ -1167,6 +1169,7 @@ async fn add_denied_link(
     target: String,
     matched_text: Option<String>,
 ) -> Result<(), String> {
+    let _writing = crate::offload::writing();
     tauri::async_runtime::spawn_blocking(move || {
         let conn = db::init_db(&app_handle)?;
         db::add_denied_link(&conn, &note_path, &kind, &target, matched_text.as_deref())
@@ -1200,6 +1203,7 @@ async fn remove_denied_link(
     target: Option<String>,
     matched_text: Option<String>,
 ) -> Result<(), String> {
+    let _writing = crate::offload::writing();
     tauri::async_runtime::spawn_blocking(move || {
         let conn = db::init_db(&app_handle)?;
         db::remove_denied_link(
@@ -1475,6 +1479,7 @@ async fn write_file(
     file_path: String,
     content: String,
 ) -> Result<(), String> {
+    let _writing = crate::offload::writing();
     tauri::async_runtime::spawn_blocking(move || {
         let _mutation = knowledge::operations::lock()?;
         let scope = knowledge::current(&app_handle)?;
@@ -3906,6 +3911,7 @@ async fn record_note_version(
     note_path: String,
     content: String,
 ) -> Result<Option<i64>, String> {
+    let _writing = crate::offload::writing();
     // Version recording reconstructs the latest content (applying every delta)
     // and runs a Myers diff — on a large formatted note that's a real CPU
     // spike, so it must not run on the main thread (it froze the UI on the
@@ -4064,6 +4070,7 @@ async fn save_runtime_config(
     app: tauri::AppHandle,
     mut config: config::RuntimeConfig,
 ) -> Result<config::SettingsSaveResult, String> {
+    let _writing = crate::offload::writing();
     tauri::async_runtime::spawn_blocking(move || {
         let _settings = config::lock_settings();
         config.vault_path = normalize_vault_path_setting(&config.vault_path);
@@ -4110,6 +4117,7 @@ async fn create_chat_session(
     title: String,
     origin: String,
 ) -> Result<db::chat::ChatSession, String> {
+    let _writing = crate::offload::writing();
     tauri::async_runtime::spawn_blocking(move || {
         let scope = knowledge::current(&app_handle)?;
         let conn = db::init_db(&app_handle)?;
@@ -4147,6 +4155,7 @@ async fn rename_chat_session(
     id: String,
     title: String,
 ) -> Result<db::chat::ChatSession, String> {
+    let _writing = crate::offload::writing();
     tauri::async_runtime::spawn_blocking(move || {
         let scope = knowledge::current(&app_handle)?;
         let conn = db::init_db(&app_handle)?;
@@ -4158,6 +4167,7 @@ async fn rename_chat_session(
 
 #[tauri::command]
 async fn delete_chat_session(app_handle: tauri::AppHandle, id: String) -> Result<bool, String> {
+    let _writing = crate::offload::writing();
     tauri::async_runtime::spawn_blocking(move || {
         let scope = knowledge::current(&app_handle)?;
         let conn = db::init_db(&app_handle)?;
@@ -4197,6 +4207,7 @@ async fn append_chat_message(
     content: String,
     metadata: Option<String>,
 ) -> Result<db::chat::ChatMessage, String> {
+    let _writing = crate::offload::writing();
     tauri::async_runtime::spawn_blocking(move || {
         let scope = knowledge::current(&app_handle)?;
         let conn = db::init_db(&app_handle)?;
@@ -4219,6 +4230,7 @@ async fn replace_chat_transcript(
     session_id: String,
     messages: Vec<(String, String, Option<String>)>,
 ) -> Result<usize, String> {
+    let _writing = crate::offload::writing();
     tauri::async_runtime::spawn_blocking(move || {
         let scope = knowledge::current(&app_handle)?;
         let conn = db::init_db(&app_handle)?;
@@ -4236,6 +4248,7 @@ async fn unlink_notebook_session(
     app_handle: tauri::AppHandle,
     notebook_session_id: String,
 ) -> Result<bool, String> {
+    let _writing = crate::offload::writing();
     tauri::async_runtime::spawn_blocking(move || {
         let scope = knowledge::current(&app_handle)?;
         let conn = db::init_db(&app_handle)?;

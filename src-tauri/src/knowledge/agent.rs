@@ -3151,6 +3151,7 @@ pub async fn agent_resolve_pending(
     id: String,
     approved: bool,
 ) -> Result<serde_json::Value, String> {
+    let _writing = crate::offload::writing();
     let scope = super::current(&app)?;
     let pending = {
         let mut map = pending_map().lock().unwrap();

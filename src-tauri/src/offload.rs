@@ -9,7 +9,7 @@ use std::{
 static WRITING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
 
 /// One write in progress; [`drain`] waits for it.
-struct Writing;
+pub(crate) struct Writing;
 
 impl Writing {
     fn start() -> Self {
@@ -23,6 +23,12 @@ impl Drop for Writing {
         *WRITING.0.lock().unwrap_or_else(|p| p.into_inner()) -= 1;
         WRITING.1.notify_all();
     }
+}
+
+/// For a command that offloads its own write: hold the value until it ends, and
+/// [`drain`] waits for it as for [`write`].
+pub(crate) fn writing() -> Writing {
+    Writing::start()
 }
 
 /// Runs a command body that changes nothing on a blocking thread.
@@ -164,6 +170,66 @@ mod tests {
         });
         assert!(started.elapsed() >= Duration::from_millis(1500));
         holder.join().unwrap();
+    }
+
+    /// Commands that were `async` before and write notes, settings or the
+    /// index. Closing the window must not kill them half way.
+    const EXIT_WAITS_FOR: &[&str] = &[
+        "add_denied_link",
+        "agent_resolve_pending",
+        "append_chat_message",
+        "apply_note_split",
+        "cancel_knowledge_job",
+        "create_chat_session",
+        "delete_chat_session",
+        "duplicate_note",
+        "finish_note_save",
+        "index_note",
+        "record_note_version",
+        "relocate_vault_entry",
+        "remove_denied_link",
+        "rename_chat_session",
+        "replace_chat_transcript",
+        "save_runtime_config",
+        "study_request",
+        "study_save_as_note",
+        "unlink_notebook_session",
+        "web_search_mcp_set_enabled",
+        "write_file",
+    ];
+
+    fn sources(dir: &Path, found: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                sources(&path, found);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                found.push(std::fs::read_to_string(&path).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn exit_waits_for_every_user_write() {
+        let mut files = Vec::new();
+        sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        let untracked: Vec<&str> = EXIT_WAITS_FOR
+            .iter()
+            .copied()
+            .filter(|name| {
+                let signature = format!("async fn {name}(");
+                let body = files
+                    .iter()
+                    .find_map(|source| source.split_once(&signature))
+                    .unwrap_or_else(|| panic!("no command {name}"))
+                    .1;
+                // Up to the next command of the file.
+                let body = body.split("#[tauri::command").next().unwrap();
+                // `offload::write` or a guard from `offload::writing`.
+                !body.contains("offload::writ")
+            })
+            .collect();
+        assert!(untracked.is_empty(), "exit does not wait for {untracked:?}");
     }
 
     #[test]

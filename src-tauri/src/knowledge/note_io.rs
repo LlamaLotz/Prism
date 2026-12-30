@@ -99,6 +99,7 @@ fn append_note_save_blocking(
 }
 #[tauri::command]
 pub async fn finish_note_save(app:tauri::AppHandle,id:String)->Result<String,String>{
+    let _writing = crate::offload::writing();
     tauri::async_runtime::spawn_blocking(move||{
         let upload=uploads().lock().map_err(|_|"Save queue unavailable")?.remove(&id).ok_or("Save expired")?;let _guard=operations::lock()?;let scope=super::current(&app)?;let _upload_revision_guard=UploadRevisionGuard{id:id.clone()};
         let router=crate::relocation::router_from_app(&app);

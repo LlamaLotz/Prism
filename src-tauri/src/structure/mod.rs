@@ -1548,6 +1548,7 @@ pub async fn apply_note_split(
     app: tauri::AppHandle,
     request: ApplyNoteSplitRequest,
 ) -> Result<ApplyNoteSplitResponse, String> {
+    let _writing = crate::offload::writing();
     tauri::async_runtime::spawn_blocking(move || {
         let _mutation = crate::knowledge::operations::lock()?;
         let scope = crate::knowledge::current(&app)

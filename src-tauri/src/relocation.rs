@@ -1832,6 +1832,7 @@ pub async fn relocate_vault_entry(
     app: AppHandle,
     request: RelocateVaultEntryRequest,
 ) -> Result<RelocateVaultEntryResponse, String> {
+    let _writing = crate::offload::writing();
     tauri::async_runtime::spawn_blocking(move || relocate_vault_entry_sync(&app, request))
         .await
         .map_err(|e| e.to_string())?
