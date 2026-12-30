@@ -85,6 +85,10 @@ pub struct PathRouter {
     rules: RwLock<Vec<ActiveRelocation>>,
     stripes: Vec<Mutex<()>>,
     reconciling: Mutex<HashSet<String>>,
+    /// Vaults whose first index has not finished: their size is not known yet.
+    first_index: Mutex<HashSet<String>>,
+    /// Vaults just indexed for the first time; the next read needs no rescan.
+    fresh: Mutex<HashSet<String>>,
     next_seq: AtomicU64,
 }
 
@@ -94,6 +98,8 @@ impl Default for PathRouter {
             rules: RwLock::new(Vec::new()),
             stripes: (0..64).map(|_| Mutex::new(())).collect(),
             reconciling: Mutex::new(HashSet::new()),
+            first_index: Mutex::new(HashSet::new()),
+            fresh: Mutex::new(HashSet::new()),
             next_seq: AtomicU64::new(1),
         }
     }
@@ -209,6 +215,37 @@ impl PathRouter {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains(vault_root)
+    }
+
+    pub fn set_first_index(&self, vault_root: &str, running: bool) {
+        let mut set = self.first_index.lock().unwrap_or_else(|e| e.into_inner());
+        if running {
+            set.insert(vault_root.to_string());
+        } else {
+            set.remove(vault_root);
+        }
+    }
+
+    pub fn is_first_index(&self, vault_root: &str) -> bool {
+        self.first_index
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(vault_root)
+    }
+
+    pub fn mark_fresh(&self, vault_root: &str) {
+        self.fresh
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(vault_root.to_string());
+    }
+
+    /// True once after `mark_fresh`.
+    pub fn take_fresh(&self, vault_root: &str) -> bool {
+        self.fresh
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(vault_root)
     }
 
     /// Maps a not-yet-updated SQLite relative path through every active rule

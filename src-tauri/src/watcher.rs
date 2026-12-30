@@ -699,12 +699,11 @@ fn process_batch(
     batch: HashMap<PathBuf, EventKind>,
     paired_renames: Vec<(PathBuf, PathBuf)>,
 ) {
+    // Events still queued for a vault the user has left are dropped; opening
+    // that vault again reconciles it.
     let scope = match crate::knowledge::current(app_handle) {
         Ok(scope) if crate::path_util::same_root(&scope.root, root) => scope,
-        _ => match crate::knowledge::activate(app_handle, root) {
-            Ok(scope) => scope,
-            Err(_) => return,
-        },
+        _ => return,
     };
     let Ok(conn) = db::init_db(app_handle) else {
         return;

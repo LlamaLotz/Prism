@@ -35,6 +35,9 @@ pub struct KnowledgeRuntime {
     pub approvals: Mutex<HashMap<String, models::Approval>>,
     /// In-memory logical path overlay for in-flight virtual relocations.
     pub path_router: std::sync::Arc<crate::relocation::PathRouter>,
+    /// Number of the newest request to open a vault. An older request that
+    /// only now reaches activation must not replace the newer vault.
+    latest_open: std::sync::atomic::AtomicU64,
 }
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -44,27 +47,57 @@ pub struct Scope {
     pub generation: String,
 }
 
-pub fn activate(app: &tauri::AppHandle, root: &Path) -> Result<Scope, String> {
-    let _mutation = operations::lock()?;
-    let root = crate::path_util::resolve_vault_root(root)?;
-    let state = app.state::<KnowledgeRuntime>();
-    let mut active = state.active.lock().map_err(|_| "Runtime unavailable")?;
-    if let Some(s) = active.as_ref().filter(|s| s.root == root) {
-        jobs::record_vault_generation(s);
-        return Ok(s.clone());
+impl KnowledgeRuntime {
+    /// Registers a request to open a vault. `sequence` is the caller's own
+    /// increasing number, so requests keep their order even when the backend
+    /// runs them out of order.
+    pub(crate) fn request_open(&self, sequence: Option<u64>) -> u64 {
+        use std::sync::atomic::Ordering::SeqCst;
+        match sequence {
+            Some(sequence) => {
+                self.latest_open.fetch_max(sequence, SeqCst);
+                sequence
+            }
+            None => self.latest_open.fetch_add(1, SeqCst) + 1,
+        }
     }
-    let conn = crate::db::init_db(app)?;
-    let id = vault(&conn, &root)?;
+
+    pub(crate) fn latest_open(&self) -> u64 {
+        self.latest_open.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The active scope, only if it belongs to `root`. Background work uses
+    /// this instead of activating, so it can never bring an old vault back.
+    pub(crate) fn scope_for(&self, root: &Path) -> Result<Scope, String> {
+        self.active
+            .lock()
+            .map_err(|_| "Runtime unavailable")?
+            .clone()
+            .filter(|scope| crate::path_util::same_root(&scope.root, root))
+            .ok_or_else(|| "VAULT_CHANGED: The vault is no longer active".to_string())
+    }
+
+    /// Whether `scope` is still the active activation.
+    pub(crate) fn is_current(&self, scope: &Scope) -> bool {
+        self.active
+            .lock()
+            .ok()
+            .and_then(|active| active.as_ref().map(|s| s.generation == scope.generation))
+            .unwrap_or(false)
+    }
+}
+
+/// Everything activation reads from the database. None of it depends on the
+/// number of notes. The flag asks for the one-time legacy tag pass, which does.
+pub(crate) fn prepare_activation(conn: &Connection, root: PathBuf) -> Result<(Scope, bool), String> {
+    let id = vault(conn, &root)?;
     let scope = Scope {
         vault_id: id,
         root,
         generation: uuid::Uuid::new_v4().to_string(),
     };
-    operations::recover(&conn, &scope)?;
-    documents::recover_batches(&conn, &scope)?;
-    // Legacy vaults are tag-reconciled once; subsequent activations skip the
-    // full-disk pass entirely using the persisted per-vault stamp. This also
-    // keeps large/network vault startup fast after the one-time migration.
+    operations::recover(conn, &scope)?;
+    documents::recover_batches(conn, &scope)?;
     let reconciled: i64 = conn
         .query_row(
             "SELECT COALESCE(tags_reconciled_v1,0) FROM knowledge_vaults WHERE id=?1",
@@ -72,14 +105,80 @@ pub fn activate(app: &tauri::AppHandle, root: &Path) -> Result<Scope, String> {
             |r| r.get(0),
         )
         .unwrap_or(0);
-    if reconciled == 0 {
-        reconcile_tags(&conn, &scope.vault_id)?;
+    Ok((scope, reconciled == 0))
+}
+
+/// Runs the legacy tag pass on its own thread, once per vault at a time. It
+/// reads every note of the vault, so it must not delay opening it.
+fn start_legacy_tag_reconcile(app: &tauri::AppHandle, scope: &Scope) {
+    static RUNNING: std::sync::OnceLock<Mutex<HashSet<String>>> = std::sync::OnceLock::new();
+    let running = RUNNING.get_or_init(Default::default);
+    if !running
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(scope.vault_id.clone())
+    {
+        return;
+    }
+    let app = app.clone();
+    let scope = scope.clone();
+    std::thread::spawn(move || {
+        let result = crate::db::init_db(&app).and_then(|conn| {
+            reconcile_legacy_tags(&conn, &scope.vault_id, || {
+                app.state::<KnowledgeRuntime>().scope_for(&scope.root).is_ok()
+            })
+        });
+        if let Err(error) = result {
+            log::warn!("legacy tag reconcile: {error}");
+        }
+        running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&scope.vault_id);
+    });
+}
+
+/// Legacy vaults are tag-reconciled once; the per-vault stamp is only written
+/// after a complete pass, so an interrupted one runs again next time.
+pub(crate) fn reconcile_legacy_tags(
+    conn: &Connection,
+    vault_id: &str,
+    keep_going: impl Fn() -> bool,
+) -> Result<(), String> {
+    if reconcile_tags_while(conn, vault_id, keep_going)?.is_some() {
         conn.execute(
             "UPDATE knowledge_vaults SET tags_reconciled_v1=1 WHERE id=?1",
-            [&scope.vault_id],
+            [vault_id],
         )
         .map_err(|e| e.to_string())?;
     }
+    Ok(())
+}
+
+pub fn activate(app: &tauri::AppHandle, root: &Path) -> Result<Scope, String> {
+    activate_if(app, root, || true)
+}
+
+/// Activates `root` unless `wanted` says a newer request has replaced this one.
+pub(crate) fn activate_if(
+    app: &tauri::AppHandle,
+    root: &Path,
+    wanted: impl Fn() -> bool,
+) -> Result<Scope, String> {
+    // Resolved before the lock: a slow network drive must not block saves.
+    let root = crate::path_util::resolve_vault_root(root)?;
+    let _mutation = operations::lock()?;
+    if !wanted() {
+        return Err("SUPERSEDED: A newer vault was opened".into());
+    }
+    let state = app.state::<KnowledgeRuntime>();
+    let mut active = state.active.lock().map_err(|_| "Runtime unavailable")?;
+    if let Some(s) = active.as_ref().filter(|s| s.root == root) {
+        jobs::record_vault_generation(s);
+        return Ok(s.clone());
+    }
+    let conn = crate::db::init_db(app)?;
+    let (scope, legacy_tags) = prepare_activation(&conn, root)?;
     *active = Some(scope.clone());
     drop(active);
     crate::relocation::recover_pending(app, &conn, &scope)?;
@@ -89,20 +188,37 @@ pub fn activate(app: &tauri::AppHandle, root: &Path) -> Result<Scope, String> {
     crate::topics::invalidate_topic_cache();
     crate::db::start_index_maintenance(app);
     crate::db::resume_topic_renames_best_effort(app);
+    if legacy_tags {
+        start_legacy_tag_reconcile(app, &scope);
+    }
     Ok(scope)
 }
 /// Re-synchronizes topic tags for existing vault notes from disk.
 ///
-/// Kept for explicit maintenance/tests; activation no longer runs this
-/// full-file scan because large or network vaults would block startup.
+/// Activation runs this on a background thread, once per legacy vault.
 pub fn reconcile_tags(conn: &Connection, vault_id: &str) -> Result<usize, String> {
+    reconcile_tags_while(conn, vault_id, || true).map(Option::unwrap_or_default)
+}
+
+/// `None` when `keep_going` stopped the pass before it was complete. Each chunk
+/// holds the mutation lock, so a concurrent save is never overwritten by the
+/// older content read here.
+fn reconcile_tags_while(
+    conn: &Connection,
+    vault_id: &str,
+    keep_going: impl Fn() -> bool,
+) -> Result<Option<usize>, String> {
     if !table_exists(conn, "tags") || !table_exists(conn, "notes") {
-        return Ok(0);
+        return Ok(Some(0));
     }
     const CHUNK: usize = 200;
     let mut cursor = String::new();
     let mut synced = 0usize;
     loop {
+        if !keep_going() {
+            return Ok(None);
+        }
+        let _mutation = operations::lock()?;
         let paths: Vec<String> = {
             let mut stmt = conn
                 .prepare_cached(
@@ -166,6 +282,10 @@ pub fn reconcile_tags(conn: &Connection, vault_id: &str) -> Result<usize, String
         let upper = crate::vault_tree::prefix_upper_bound(&prefix);
         let mut batches = 0usize;
         while batches < 1000 {
+            if !keep_going() {
+                return Ok(None);
+            }
+            let _mutation = operations::lock()?;
             let removed = conn
                 .execute(
                     "DELETE FROM tags WHERE rowid IN (
@@ -184,7 +304,7 @@ pub fn reconcile_tags(conn: &Connection, vault_id: &str) -> Result<usize, String
             batches += 1;
         }
     }
-    Ok(synced)
+    Ok(Some(synced))
 }
 
 pub fn current(app: &tauri::AppHandle) -> Result<Scope, String> {
@@ -2291,6 +2411,64 @@ mod vault_alias_tests {
 #[cfg(test)]
 mod tag_reconcile_tests {
     use super::*;
+
+    #[test]
+    fn preparing_activation_reads_no_note_and_the_tag_pass_runs_separately() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::path_util::resolve_vault_root(dir.path()).unwrap();
+        let note = root.join("a.md");
+        std::fs::write(&note, "---\ntags: [legacy]\n---\nbody").unwrap();
+        let database = crate::db::Database::open(":memory:").unwrap();
+        let c = &database.conn;
+        let id = vault(c, &root).unwrap();
+        let path = crate::path_util::path_id(&note);
+        c.execute(
+            "INSERT INTO knowledge_notes(id,vault_id,path,title,hash,revision) VALUES ('n',?1,?2,'a','h',1)",
+            params![id, path],
+        )
+        .unwrap();
+        let tags = || -> i64 { c.query_row("SELECT count(*) FROM tags", [], |r| r.get(0)).unwrap() };
+        let stamped = || -> i64 {
+            c.query_row(
+                "SELECT COALESCE(tags_reconciled_v1,0) FROM knowledge_vaults WHERE id=?1",
+                [&id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let (scope, needs_tag_pass) = prepare_activation(c, root.clone()).unwrap();
+        assert_eq!(scope.vault_id, id);
+        assert!(needs_tag_pass);
+        assert_eq!((tags(), stamped()), (0, 0));
+        // Stopped early (the user left): not stamped, so it runs again.
+        reconcile_legacy_tags(c, &id, || false).unwrap();
+        assert_eq!((tags(), stamped()), (0, 0));
+        reconcile_legacy_tags(c, &id, || true).unwrap();
+        assert_eq!((tags(), stamped()), (1, 1));
+        assert!(!prepare_activation(c, root).unwrap().1);
+    }
+
+    #[test]
+    fn late_work_and_late_open_requests_cannot_bring_back_an_old_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        let runtime = KnowledgeRuntime::default();
+        let scope = |root: &Path, generation: &str| Scope {
+            vault_id: generation.into(),
+            root: root.to_path_buf(),
+            generation: generation.into(),
+        };
+        let first_a = scope(&a, "1");
+        *runtime.active.lock().unwrap() = Some(scope(&b, "2"));
+        assert!(runtime.scope_for(&a).err().unwrap().starts_with("VAULT_CHANGED:"));
+        assert!(!runtime.is_current(&first_a));
+        assert_eq!(runtime.scope_for(&b).unwrap().generation, "2");
+        // A -> B -> A: the last request wins whatever order they arrive in.
+        let third = runtime.request_open(Some(30));
+        let second = runtime.request_open(Some(20));
+        assert_eq!(runtime.latest_open(), third);
+        assert_ne!(runtime.latest_open(), second);
+    }
 
     #[test]
     fn reconcile_tags_heals_previously_polluted_vault_tags() {
