@@ -221,7 +221,8 @@ fn research_read_blocking(
     f.read_exact(&mut b).map_err(err)?;
     Ok(tauri::ipc::Response::new(b))
 }
-fn pdf_copy(s: &Scope, source: &Path, expected: Option<&str>) -> Result<(PathBuf, String), String> {
+/// Reads and hashes a PDF. Up to 256 MiB, so without the mutation lock.
+fn read_pdf(source: &Path, expected: Option<&str>) -> Result<(Vec<u8>, String), String> {
     let mut f = fs::File::open(source).map_err(err)?;
     if f.metadata().map_err(err)?.len() > MAX_PDF {
         return Err("PDF exceeds 256 MiB".into());
@@ -238,6 +239,15 @@ fn pdf_copy(s: &Scope, source: &Path, expected: Option<&str>) -> Result<(PathBuf
     if expected.is_some_and(|e| e != id) {
         return Err("This is a different PDF. Choose the identical original.".into());
     }
+    Ok((bytes, id))
+}
+/// Keeps what [`read_pdf`] read with the vault. The caller holds the mutation lock.
+fn store_pdf(
+    s: &Scope,
+    source: &Path,
+    bytes: Vec<u8>,
+    id: String,
+) -> Result<(PathBuf, String), String> {
     let dir = directory(s, ".prism/research")?;
     let reference = dir.join(format!("{id}.source.json"));
     operations::validate(&s.root, &reference)?;
@@ -273,6 +283,11 @@ fn pdf_copy(s: &Scope, source: &Path, expected: Option<&str>) -> Result<(PathBuf
         !reference.exists(),
     )?;
     Ok((path, id))
+}
+#[cfg(test)]
+fn pdf_copy(s: &Scope, source: &Path, expected: Option<&str>) -> Result<(PathBuf, String), String> {
+    let (bytes, id) = read_pdf(source, expected)?;
+    store_pdf(s, source, bytes, id)
 }
 #[tauri::command]
 pub async fn research_open_pdf(
@@ -312,12 +327,20 @@ fn open_pdf_blocking(
     block_id: Option<String>,
     attachment_handle: Option<String>,
 ) -> Result<Option<AssetInfo>, String> {
-    let _guard = operations::lock()?;
-    if knowledge::current(&app)?.generation != scope.generation {
-        return Err("Vault changed".into());
+    // Reading and hashing the PDF happens before the lock; only the writes
+    // into the vault need it.
+    enum Found {
+        /// A PDF to keep with the vault.
+        New(PathBuf, Vec<u8>, String),
+        /// The stored copy of a known document.
+        Stored(PathBuf, String),
     }
-    let (path, id) = if let Some(p) = selected {
-        pdf_copy(&scope, &p, document_id.as_deref())?
+    let new = |source: PathBuf, expected: Option<&str>| -> Result<Found, String> {
+        let (bytes, id) = read_pdf(&source, expected)?;
+        Ok(Found::New(source, bytes, id))
+    };
+    let found = if let Some(p) = selected {
+        new(p, document_id.as_deref())?
     } else if let Some(id) = document_id {
         if !id_valid(&id) {
             return Err("Invalid document ID".into());
@@ -342,13 +365,20 @@ fn open_pdf_blocking(
         {
             return Err("Source changed. Relink the identical PDF.".into());
         }
-        (path, id)
+        Found::Stored(path, id)
     } else if let Some(handle) = attachment_handle {
-        let a = resolve(&app, &handle)?;
-        pdf_copy(&scope, &a.path, None)?
+        new(resolve(&app, &handle)?.path, None)?
     } else {
-        let path = knowledge::documents::pdf_source_path(&app, &block_id.ok_or("Missing source")?)?;
-        pdf_copy(&scope, &path, None)?
+        let block = block_id.ok_or("Missing source")?;
+        new(knowledge::documents::pdf_source_path(&app, &block)?, None)?
+    };
+    let _guard = operations::lock()?;
+    if knowledge::current(&app)?.generation != scope.generation {
+        return Err("Vault changed".into());
+    }
+    let (path, id) = match found {
+        Found::New(source, bytes, id) => store_pdf(&scope, &source, bytes, id)?,
+        Found::Stored(path, id) => (path, id),
     };
     Ok(Some(asset(&app, path, Some(id))?))
 }
@@ -522,14 +552,17 @@ fn research_save_annotations_blocking(
     expected_revision: u64,
     entries: Vec<Annotation>,
 ) -> Result<Annotations, String> {
-    let _guard = operations::lock()?;
-    let a = resolve(&app, &handle)?;
-    if a.document_id.as_deref() != Some(&document_id) {
+    // Hashed before the lock. The second `resolve` refuses a file whose size or
+    // time differs from what the handle was opened with.
+    let opened = resolve(&app, &handle)?;
+    if opened.document_id.as_deref() != Some(&document_id) {
         return Err("Document mismatch".into());
     }
-    if knowledge::documents::file_hash(&a.path)? != document_id {
+    if knowledge::documents::file_hash(&opened.path)? != document_id {
         return Err("Source changed".into());
     }
+    let _guard = operations::lock()?;
+    let a = resolve(&app, &handle)?;
     let old = load(&a.scope, &document_id)?;
     if old.revision != expected_revision {
         return Err("CONFLICT: Annotations changed. Keep your draft and reopen to review the saved version.".into());

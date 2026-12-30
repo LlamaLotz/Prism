@@ -2998,7 +2998,9 @@ pub async fn agent_call_tool(
             let app2 = app.clone();
             let pending_result =
                 tauri::async_runtime::spawn_blocking(move || -> Result<PendingEdit, String> {
-                    let _guard = super::operations::lock()?;
+                    // No mutation lock: a preview writes nothing and reading a folder
+                    // can take long. `apply` compares every file with the snapshot
+                    // taken here before it changes anything.
                     let runtime_app = app2.clone();
                     let mut pending = match tool_clone.as_str() {
                         "edit_note" => preview_edit_note(app2, input),

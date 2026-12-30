@@ -219,14 +219,15 @@ fn reconcile_tags_while(
     if !table_exists(conn, "tags") || !table_exists(conn, "notes") {
         return Ok(Some(0));
     }
-    const CHUNK: usize = 200;
+    // Read and written under one hold of the mutation lock, so kept small.
+    const CHUNK: usize = 20;
     let mut cursor = String::new();
     let mut synced = 0usize;
     loop {
         if !keep_going() {
             return Ok(None);
         }
-        let _mutation = operations::lock()?;
+        let _mutation = operations::lock_batch()?;
         let paths: Vec<String> = {
             let mut stmt = conn
                 .prepare_cached(
@@ -289,18 +290,18 @@ fn reconcile_tags_while(
         let prefix = crate::vault_tree::vault_path_prefix(&root);
         let upper = crate::vault_tree::prefix_upper_bound(&prefix);
         let mut batches = 0usize;
-        while batches < 1000 {
+        while batches < 10_000 {
             if !keep_going() {
                 return Ok(None);
             }
-            let _mutation = operations::lock()?;
+            let _mutation = operations::lock_batch()?;
             let removed = conn
                 .execute(
                     "DELETE FROM tags WHERE rowid IN (
                        SELECT rowid FROM tags
                        WHERE note_id >= ?1 AND note_id < ?2
                          AND note_id NOT IN (SELECT id FROM notes)
-                       LIMIT 1000
+                       LIMIT 100
                      )",
                     params![&prefix, &upper],
                 )

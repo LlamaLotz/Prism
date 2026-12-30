@@ -21,7 +21,7 @@ const MAX_DEBOUNCE_MS: u64 = 2_000;
 const BURST_EVENTS: usize = 100;
 const EVENT_CHANNEL_CAPACITY: usize = 8192;
 const MAX_FOLDER_RECONCILES: usize = 50;
-const MAX_BATCH_FILES: usize = 250;
+const MAX_BATCH_FILES: usize = 50;
 
 /// Directory-prefix self-write mask with TTL (used by relocation moves to
 /// suppress the OS `notify` event storm for large folder moves).
@@ -377,12 +377,13 @@ pub fn start_vault_watcher(
                         }
                         // Bounded pieces, so a save never waits behind a
                         // transaction covering thousands of files.
-                        let mut paired = Some(paired);
+                        let mut paired = paired.into_iter();
                         let mut batch = batch.into_iter();
                         loop {
                             let piece: HashMap<PathBuf, EventKind> =
                                 batch.by_ref().take(MAX_BATCH_FILES).collect();
-                            let renames = paired.take().unwrap_or_default();
+                            let renames: Vec<_> =
+                                paired.by_ref().take(MAX_BATCH_FILES).collect();
                             if piece.is_empty() && renames.is_empty() {
                                 break;
                             }
@@ -803,7 +804,7 @@ fn process_batch(
     }
 
     // ---- one transaction per batch, one savepoint per touched file ----
-    let _mutation = match crate::knowledge::operations::lock() {
+    let _mutation = match crate::knowledge::operations::lock_batch() {
         Ok(guard) => guard,
         Err(error) => {
             crate::vault_tree::note_missed_changes(root);
