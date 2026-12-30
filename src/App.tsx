@@ -44,6 +44,8 @@ import type {
   LocalLlmTierId,
   LocalLlmTierStatus,
   VaultTreeSnapshot,
+  OpenedVault,
+  IndexedVault,
   VaultTreeFolderEntry,
   VaultTreeNoteEntry,
   VaultTreeDelta,
@@ -274,6 +276,8 @@ interface VaultIndexProgressPayload {
   processed: number;
   total: number;
   folders?: string[] | null;
+  /** Set with phase `error` when a background index failed. */
+  error?: string | null;
 }
 
 interface VaultIndexBatchPayload {
@@ -448,6 +452,9 @@ export default function App() {
   const totalVaultNotesRef = useRef(0);
   totalVaultNotesRef.current = totalVaultNotes;
   const massiveVaultRef = useRef(false);
+  // True while a first index runs, so the size is not known yet.
+  const sizePendingRef = useRef(false);
+  const openSequenceRef = useRef(0);
   // The vault the backend has activated and reported a size for ('' when none is
   // configured). Graph commands answer for the active vault, so nothing graph
   // related is loaded while this differs from the selected one.
@@ -1522,6 +1529,8 @@ export default function App() {
     if (!splashGone || !vaultReady) return;
     const vaultPath = settings.vaultPath;
     if (!vaultPath || !settings.system.syncH1OnStartup) return;
+    // The sweep needs the real size; a running first index does not know it.
+    if (graphVaultPath === null || !vaultPathsEqual(graphVaultPath, vaultPath)) return;
     if (h1SyncRanRef.current === vaultPath) return;
     if (totalVaultNotesRef.current > H1_SYNC_MAX_NOTES) {
       h1SyncRanRef.current = vaultPath;
@@ -1632,7 +1641,7 @@ export default function App() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [splashGone, vaultReady, settings.vaultPath, settings.system.syncH1OnStartup]);
+  }, [splashGone, vaultReady, settings.vaultPath, settings.system.syncH1OnStartup, graphVaultPath]);
 
   const runGraphLoad = async () => {
     if (!graphVisibleRef.current || !splashGoneRef.current) return;
@@ -2903,6 +2912,9 @@ export default function App() {
     const isStale = () =>
       generation !== vaultGenerationRef.current || !vaultPathsEqual(vaultPath, vaultPathRef.current);
     if (!vaultPath || folderLoadingRef.current.has(rel)) return;
+    // Right after a switch the sidebar still shows the previous vault's rows.
+    // Folders are only asked for once this vault's root page is in.
+    if (!folderLoadedRef.current.has('')) return;
     if (offset === 0 && folderLoadedRef.current.has(rel)) return;
     folderSeenRef.current.set(rel.toLowerCase(), Date.now());
     folderLoadingRef.current.add(rel);
@@ -3417,6 +3429,22 @@ export default function App() {
     enqueueVaultDelta(delta);
   };
 
+  // While a first index runs, a snapshot only counts the rows written so far,
+  // so it must never make the vault look smaller.
+  const applyVaultSize = (snapshot: VaultTreeSnapshot) => {
+    const pending = snapshot.indexedFromCache === false;
+    const total = pending ? Math.max(snapshot.totalNotes, totalVaultNotesRef.current) : snapshot.totalNotes;
+    if (sizePendingRef.current && !pending) {
+      setVaultIndexing((previous) =>
+        previous.phase === 'error' ? previous : { active: false, phase: 'complete', processed: total, total, error: null },
+      );
+    }
+    sizePendingRef.current = pending;
+    massiveVaultRef.current = total > MASSIVE_VAULT_THRESHOLD;
+    totalVaultNotesRef.current = total;
+    setTotalVaultNotes(total);
+  };
+
   const refreshVaultFromSnapshot = async (options: { fallbackToIndex?: boolean } = {}): Promise<boolean> => {
     const path = vaultPathRef.current;
     const generation = vaultGenerationRef.current;
@@ -3438,10 +3466,7 @@ export default function App() {
         return false;
       }
       snapshotFetchedAtRef.current = performance.now();
-      const massive = snapshot.totalNotes > MASSIVE_VAULT_THRESHOLD;
-      massiveVaultRef.current = massive;
-      totalVaultNotesRef.current = snapshot.totalNotes;
-      setTotalVaultNotes(snapshot.totalNotes);
+      applyVaultSize(snapshot);
       if (typeof snapshot.graphVersion === 'number') {
         if (graphVersionRef.current !== snapshot.graphVersion) {
           loadedGraphVersionRef.current = null;
@@ -3565,11 +3590,7 @@ export default function App() {
     flushPendingVaultDeltas();
     if (rootFirst) {
       snapshotFetchedAtRef.current = performance.now();
-      if (rootFirst.totalNotes !== totalVaultNotesRef.current) {
-        totalVaultNotesRef.current = rootFirst.totalNotes;
-        setTotalVaultNotes(rootFirst.totalNotes);
-      }
-      massiveVaultRef.current = rootFirst.totalNotes > MASSIVE_VAULT_THRESHOLD;
+      applyVaultSize(rootFirst);
       if (rootFirst.indexedFromCache !== false) confirmGraphVault(vaultPath);
       if (typeof rootFirst.graphVersion === 'number') {
         if (graphVersionRef.current !== rootFirst.graphVersion) loadedGraphVersionRef.current = null;
@@ -4018,7 +4039,19 @@ export default function App() {
         }
       }
       if (Array.isArray(payload.folders) && !massiveVaultRef.current) setFolders(payload.folders);
+      if (payload.phase === 'error') {
+        setVaultIndexing({
+          active: false,
+          phase: 'error',
+          processed: 0,
+          total: 0,
+          error: payload.error || 'The vault could not be indexed.',
+        });
+        return;
+      }
       if (payload.phase === 'complete') {
+        // A first index ends when its size arrives with the re-read that follows.
+        if (sizePendingRef.current) return;
         setVaultIndexing(previous => ({
           ...previous,
           active: false,
@@ -4143,16 +4176,42 @@ export default function App() {
         folderSeenRef.current.clear();
         setTotalVaultNotes(0);
         totalVaultNotesRef.current = 0;
+        massiveVaultRef.current = false;
+        sizePendingRef.current = false;
         // Drop the previous vault's graph until this one is activated.
         confirmGraphVault(null);
         loadedGraphVersionRef.current = null;
         setGraphData((prev) => (prev.nodes.length || prev.links.length ? { nodes: [], links: [] } : prev));
       }
       let usedSnapshot = false;
-      // Prefer the paged SQLite tree snapshot. Massive vaults (>10k notes)
-      // never call index_vault (which would pull 1,000,000 metadata rows into
-      // JS); only the root note page + authoritative folder summaries load.
-      // Browser mocks that don't implement the command return null -> fallback.
+      // Persists the canonical spelling of a legacy/mapped/symlinked selection,
+      // so every later command and event uses the identity of the index.
+      const saveCanonicalVaultPath = (resolvedVaultPath: string) => {
+        const migrated = { ...settings, vaultPath: resolvedVaultPath };
+        setSettings(migrated);
+        void tauriAPI.saveRuntimeConfig(migrated).catch((e) => {
+          console.error('Failed to persist canonical vault path:', e);
+          appLogger.error('Failed to persist canonical vault path', e);
+        });
+      };
+      // Activate the vault; this reads no notes. `null` means a backend without
+      // the command (browser mocks). Any other failure is shown as it is.
+      openSequenceRef.current = Math.max(Date.now(), openSequenceRef.current + 1);
+      let opened: OpenedVault | null = null;
+      try {
+        opened = await tauriAPI.openVault(path, openSequenceRef.current);
+      } catch (err) {
+        // A newer call opens the vault and finishes the load.
+        if (isStale() || String(err).includes('SUPERSEDED')) return;
+        if (!/unknown command|command \S+ not found/i.test(String(err))) throw err;
+      }
+      if (isStale()) return;
+      if (opened?.vaultPath && opened.vaultPath !== path) {
+        // The settings change runs this again with the canonical path.
+        saveCanonicalVaultPath(opened.vaultPath);
+        return;
+      }
+      // The paged SQLite tree snapshot: folder summaries and one page of notes.
       let snapshot: VaultTreeSnapshot | null = null;
       try {
         const candidate = await tauriAPI.getVaultTreeSnapshot({
@@ -4165,26 +4224,39 @@ export default function App() {
         if (isStale()) return;
         flushPendingVaultDeltas();
         if (snapshotIsValid(candidate)) snapshot = candidate;
-      } catch {
+        else if (opened) throw new Error('The vault tree could not be read.');
+      } catch (err) {
         if (isStale()) return;
-        // Command unavailable in browser/mock harness - fall back to index_vault.
+        // Only a backend without these commands falls back to index_vault.
+        if (opened) throw err;
       }
       if (isStale()) return;
       const currentActive = activeNoteRef.current;
       let finalNotes: NoteFile[] = [];
+      // The full list is only for backends without a snapshot and for watcher
+      // refreshes of a vault known to be small.
       const preferSnapshot =
         !!snapshot &&
         !(
           options.preferIndexVault === true &&
+          snapshot.indexedFromCache !== false &&
           snapshot.totalNotes <= MASSIVE_VAULT_THRESHOLD
         );
+      let indexed: IndexedVault | null = null;
+      if (!preferSnapshot) {
+        indexed = await tauriAPI.indexVault(path);
+        if (isStale()) return;
+        if (indexed.truncated) {
+          if (!snapshot) throw new Error('This vault is too large to load as one list.');
+          snapshot = { ...snapshot, totalNotes: indexed.totalNotes ?? snapshot.totalNotes };
+          indexed = null;
+        }
+      }
 
-      if (snapshot && preferSnapshot) {
+      if (snapshot && !indexed) {
         usedSnapshot = true;
-        massiveVaultRef.current = snapshot.totalNotes > MASSIVE_VAULT_THRESHOLD;
         snapshotFetchedAtRef.current = performance.now();
-        totalVaultNotesRef.current = snapshot.totalNotes;
-        setTotalVaultNotes(snapshot.totalNotes);
+        applyVaultSize(snapshot);
         if (typeof snapshot.graphVersion === 'number') {
           if (graphVersionRef.current !== snapshot.graphVersion) loadedGraphVersionRef.current = null;
           graphVersionRef.current = snapshot.graphVersion;
@@ -4232,22 +4304,13 @@ export default function App() {
         finalNotes = notesRef.current;
         if (snapshot.indexedFromCache !== false) confirmGraphVault(path);
         appLogger.info(`Vault snapshot: ${snapshot.totalNotes} notes (${path})`);
-      } else {
+      } else if (indexed) {
         massiveVaultRef.current = false;
-        // Rust streams the vault through a bounded worker pool and returns
-        // lightweight metadata (no contents) - no IPC flood, no full-vault
-        // buffering. Note contents are lazy-loaded when opened.
-        const { files, folders: vaultFolders, vaultPath: resolvedVaultPath } = await tauriAPI.indexVault(path);
-        if (isStale()) return;
+        sizePendingRef.current = false;
+        // Lightweight metadata (no contents); note contents are lazy-loaded.
+        const { files, folders: vaultFolders, vaultPath: resolvedVaultPath } = indexed;
         if (resolvedVaultPath && resolvedVaultPath !== settings.vaultPath) {
-          // Canonicalize legacy/mapped/symlinked selections once so every later
-          // command and event uses the same vault identity as the index.
-          const migrated = { ...settings, vaultPath: resolvedVaultPath };
-          setSettings(migrated);
-          void tauriAPI.saveRuntimeConfig(migrated).catch((e) => {
-            console.error('Failed to persist canonical vault path:', e);
-            appLogger.error('Failed to persist canonical vault path', e);
-          });
+          saveCanonicalVaultPath(resolvedVaultPath);
         }
         const cleanFolders = sanitizeVaultFolders(vaultFolders ?? []);
         foldersRef.current = cleanFolders;
@@ -4300,13 +4363,15 @@ export default function App() {
       if (!usedSnapshot) commitNoteList(finalNotes);
       const loadedCount = notesRef.current.length;
       const totalCount = totalVaultNotesRef.current || loadedCount;
-      setVaultIndexing({
-        active: false,
-        phase: 'complete',
-        processed: loadedCount,
-        total: totalCount,
-        error: null,
-      });
+      // A running first index keeps reporting through its events, and a failure
+      // reported meanwhile stays visible.
+      if (!sizePendingRef.current) {
+        setVaultIndexing((previous) =>
+          previous.phase === 'error'
+            ? previous
+            : { active: false, phase: 'complete', processed: loadedCount, total: totalCount, error: null },
+        );
+      }
       // Settings + the first sidebar page are in: release the splash now;
       // watcher setup / indexing / embedding continue in the background.
       vaultReadyRef.current = true;
@@ -4429,6 +4494,7 @@ export default function App() {
           // vaults use the paged snapshot and never index_vault.
           if (
             !massiveVaultRef.current &&
+            !sizePendingRef.current &&
             totalVaultNotesRef.current > 0 &&
             totalVaultNotesRef.current <= MASSIVE_VAULT_THRESHOLD &&
             settings.vaultPath
