@@ -2136,6 +2136,8 @@ pub(crate) fn index_vault_subtrees_with_conn(
         });
     }
     let scan = scan_subtrees(root, &root_key, &kept);
+    // An unplugged drive makes every folder look deleted; never purge then.
+    std::fs::read_dir(root).map_err(|e| format!("Vault folder is not readable: {e}"))?;
     let ranges = subtree_note_ranges(&root_key, &kept);
     let mut existing: HashMap<String, (i64, i64)> = HashMap::new();
     for (lower, upper) in &ranges {

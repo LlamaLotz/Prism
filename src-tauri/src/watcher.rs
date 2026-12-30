@@ -18,6 +18,8 @@ use crate::engine::indexer::{
 const DEBOUNCE_MS: u64 = 500;
 const MAX_DEBOUNCE_MS: u64 = 2_000;
 const EVENT_CHANNEL_CAPACITY: usize = 8192;
+const MAX_FOLDER_RECONCILES: usize = 50;
+const MAX_BATCH_FILES: usize = 250;
 
 /// Directory-prefix self-write mask with TTL (used by relocation moves to
 /// suppress the OS `notify` event storm for large folder moves).
@@ -130,7 +132,10 @@ fn queue_event(
         if !is_markdown(&from) || !is_markdown(&to) {
             return broke;
         }
-        renames.push((from, to));
+        // Linux reports From, To and Both for one rename; pair it once.
+        if !renames.last().is_some_and(|last| last.0 == from && last.1 == to) {
+            renames.push((from, to));
+        }
         return true;
     }
     if matches!(
@@ -145,13 +150,11 @@ fn queue_event(
         }
         let broke = rename_state.break_adjacent(pending);
         if !is_markdown(&from) {
-            // Folder remove/rename-from events arrive without a type on
-            // Windows; an extension-less path is treated as a folder move.
-            if from.extension().is_none() {
-                push_reconcile_folder(reconcile, &from);
-                return true;
-            }
-            return broke;
+            // Rename-from events carry no type on Windows and the path is gone,
+            // so this may be a folder (whose name can contain a dot). Paths
+            // the index does not know are filtered out before reconciling.
+            push_reconcile_folder(reconcile, &from);
+            return true;
         }
         if let Some(tracker) = ev.tracker() {
             if let Some(prev) = rename_state.tracked.insert(tracker, from) {
@@ -213,7 +216,7 @@ fn queue_event(
         return broke;
     }
     if !is_markdown(&path) {
-        if path.extension().is_none() && matches!(ev.kind, EventKind::Remove(_)) {
+        if matches!(ev.kind, EventKind::Remove(kind) if kind != RemoveKind::File) {
             push_reconcile_folder(reconcile, &path);
             return true;
         }
@@ -327,8 +330,6 @@ pub fn start_vault_watcher(
                     {
                         continue;
                     }
-                    let need_full =
-                        overflowed || full_reconcile || affected_folders.len() > 50;
                     let app = app_handle.clone();
                     let root_clone = root.clone();
                     let reason = if overflowed {
@@ -337,15 +338,39 @@ pub fn start_vault_watcher(
                         "bulk"
                     };
                     let _ = tauri::async_runtime::spawn_blocking(move || {
-                        if need_full {
+                        if overflowed || full_reconcile {
                             reconcile_vault(&app, &root_clone, reason);
+                            return;
+                        }
+                        let affected_folders = if affected_folders.is_empty() {
+                            affected_folders
                         } else {
-                            if !affected_folders.is_empty() {
-                                reconcile_folders(&app, &root_clone, &affected_folders, reason);
+                            match db::init_db(&app) {
+                                Ok(conn) => {
+                                    known_affected_folders(&conn, &root_clone, affected_folders)
+                                }
+                                Err(_) => affected_folders,
                             }
-                            if !batch.is_empty() || !paired.is_empty() {
-                                process_batch(&app, &root_clone, batch, paired);
+                        };
+                        if affected_folders.len() > MAX_FOLDER_RECONCILES {
+                            reconcile_vault(&app, &root_clone, reason);
+                            return;
+                        }
+                        if !affected_folders.is_empty() {
+                            reconcile_folders(&app, &root_clone, &affected_folders, reason);
+                        }
+                        // Bounded pieces, so a save never waits behind a
+                        // transaction covering thousands of files.
+                        let mut paired = Some(paired);
+                        let mut batch = batch.into_iter();
+                        loop {
+                            let piece: HashMap<PathBuf, EventKind> =
+                                batch.by_ref().take(MAX_BATCH_FILES).collect();
+                            let renames = paired.take().unwrap_or_default();
+                            if piece.is_empty() && renames.is_empty() {
+                                break;
                             }
+                            process_batch(&app, &root_clone, piece, renames);
                         }
                     })
                     .await;
@@ -377,6 +402,41 @@ pub fn start_vault_watcher(
     });
 
     Ok(())
+}
+
+/// Drops paths that are neither a folder on disk nor known to the index, such
+/// as deleted attachments, whose events look the same as deleted folders.
+fn known_affected_folders(
+    conn: &rusqlite::Connection,
+    root: &Path,
+    folders: Vec<PathBuf>,
+) -> Vec<PathBuf> {
+    let root_key = crate::vault_tree::vault_root_key(root);
+    folders
+        .into_iter()
+        .filter(|folder| {
+            if folder.is_dir() {
+                return true;
+            }
+            let id = crate::path_util::path_id(folder);
+            let Some(rel) = crate::vault_tree::relative_slashes_from_key(&root_key, &id) else {
+                return false;
+            };
+            let prefix = format!("{id}{}", if id.contains('\\') { '\\' } else { '/' });
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM vault_folders WHERE vault_root=?1 AND rel_path=?2)
+                     OR EXISTS(SELECT 1 FROM notes WHERE id >= ?3 AND id < ?4)",
+                params![
+                    root_key,
+                    rel,
+                    prefix,
+                    crate::vault_tree::prefix_upper_bound(&prefix)
+                ],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(true)
+        })
+        .collect()
 }
 
 fn reconcile_vault(app: &AppHandle, root: &Path, reason: &str) {
@@ -418,6 +478,7 @@ fn reconcile_folders(app: &AppHandle, root: &Path, folders: &[PathBuf], reason: 
 struct PendingChange {
     path: PathBuf,
     content: String,
+    stat: (Option<i64>, Option<i64>),
 }
 
 struct PendingRemove {
@@ -668,8 +729,9 @@ fn process_batch(
         match kind {
             EventKind::Remove(_) => removes.push(PendingRemove { path }),
             EventKind::Create(_) | EventKind::Modify(_) | EventKind::Any => {
+                let stat = crate::vault_tree::stat_for_path(&path);
                 if let Ok(content) = fs::read_to_string(&path) {
-                    changes.push(PendingChange { path, content });
+                    changes.push(PendingChange { path, content, stat });
                 }
             }
             _ => {}
@@ -904,9 +966,19 @@ fn process_batch(
         }
     }
 
-    for change in &changes {
+    for change in &mut changes {
         let path_id = crate::path_util::path_id(&change.path);
-        let (mtime_ns, size_bytes) = crate::vault_tree::stat_for_path(&change.path);
+        // Saved again while this batch waited for the lock: index the text
+        // that is on disk now, never the older copy.
+        let current = crate::vault_tree::stat_for_path(&change.path);
+        if current != change.stat {
+            let Ok(content) = fs::read_to_string(&change.path) else {
+                continue;
+            };
+            change.content = content;
+            change.stat = current;
+        }
+        let (mtime_ns, size_bytes) = change.stat;
         let outcome = {
             let mut savepoint = match tx.savepoint() {
                 Ok(sp) => sp,
@@ -1423,6 +1495,41 @@ mod tests {
             &mut reconcile
         ));
         assert_eq!(renames, vec![(old_note, new_note)]);
+    }
+
+    #[test]
+    fn moved_out_folders_are_reconciled_but_unknown_deleted_files_are_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir_all(root.join("Release v1.0")).unwrap();
+        fs::write(root.join("Release v1.0/Note.md"), "# Note").unwrap();
+        let database = db::Database::open(":memory:").unwrap();
+        let conn = &database.conn;
+        let scope = crate::knowledge::Scope {
+            vault_id: crate::knowledge::vault(conn, &root).unwrap(),
+            root: root.clone(),
+            generation: "test".into(),
+        };
+        crate::engine::indexer::index_vault_with_conn(&root, conn, &scope, None).unwrap();
+        fs::remove_dir_all(root.join("Release v1.0")).unwrap();
+
+        let mut pending = HashMap::new();
+        let mut renames = Vec::new();
+        let mut rename_state = RenameState::default();
+        let mut reconcile = ReconcileState::default();
+        for name in ["Release v1.0", "photo.png"] {
+            queue_event(
+                Event::new(EventKind::Remove(RemoveKind::Any)).add_path(root.join(name)),
+                &root,
+                &mut pending,
+                &mut renames,
+                &mut rename_state,
+                &mut reconcile,
+            );
+        }
+        let folders = known_affected_folders(conn, &root, reconcile.folders.into_iter().collect());
+        assert_eq!(folders.len(), 1, "{folders:?}");
+        assert!(folders[0].ends_with("Release v1.0"), "{folders:?}");
     }
 
     #[test]
