@@ -193,7 +193,7 @@ fn recall_at_10_against_brute_force_on_synthetic_vectors() {
                 params![path, scale as f64, bytes],
             )
             .unwrap();
-        provenance(&vault.db.conn, &path, "block", MODEL);
+        provenance(&vault.db.conn, &path, "block_i8", MODEL);
         blocks.push((path.clone(), dequantize(scale, &bytes)));
         notes.push((path, v));
     }
@@ -346,6 +346,7 @@ fn an_older_build_writing_f32_rows_wins_over_int8_rows() {
 
     // What the older build does on save: it knows only `block_embeddings`.
     save_block_embedding(&vault.db.conn, &a, "theirs", "text", &new).unwrap();
+    provenance(&vault.db.conn, &a, "block", MODEL);
     let hits = index.search_blocks(&vault.db.conn, &[&new], 5, None).unwrap();
     assert_eq!(hits.len(), 1, "stale int8 rows are not served: {hits:?}");
     assert_eq!(hits[0].block_id, "theirs");
@@ -453,6 +454,34 @@ fn hot_queries_never_scan_a_table() {
             );
         }
     }
+}
+
+/// An older build decides what to embed from `block` provenance and reads only
+/// `block_embeddings`, so int8 rows must not claim to be `block`.
+#[test]
+fn int8_rows_leave_an_older_build_nothing_to_mistake_for_f32_blocks() {
+    let vault = Vault::new();
+    let a = vault.add("a");
+    save_block_embedding(&vault.db.conn, &a, "old", "text", &synthetic(1, 4)).unwrap();
+    provenance(&vault.db.conn, &a, "block", MODEL);
+    vault.blocks(&a, &[("new".into(), synthetic(2, 4))]);
+    let kinds: Vec<String> = vault
+        .db
+        .conn
+        .prepare("SELECT kind FROM knowledge_embedding_provenance WHERE path=?1 ORDER BY kind")
+        .unwrap()
+        .query_map([&a], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(kinds, ["block_i8"]);
+
+    // The older build re-embeds and finds no chunks: it leaves only its own
+    // provenance, which retires the int8 rows.
+    let index = vault.index();
+    assert_eq!(index.note_blocks(&vault.db.conn, &a).unwrap().len(), 1);
+    provenance(&vault.db.conn, &a, "block", MODEL);
+    assert!(index.note_blocks(&vault.db.conn, &a).unwrap().is_empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -590,7 +619,7 @@ fn recall_at_10_on_real_model_vectors() {
                 params![path, scale as f64, bytes],
             )
             .unwrap();
-        provenance(&vault.db.conn, &path, "block", MODEL);
+        provenance(&vault.db.conn, &path, "block_i8", MODEL);
         note_items.push((path.clone(), notes[i].clone()));
         block_items.push((path, blocks[i].clone()));
     }

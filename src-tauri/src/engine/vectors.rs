@@ -199,8 +199,10 @@ fn valid_sql(source: usize) -> &'static str {
         BLOCKS_F32 => "EXISTS(SELECT 1 FROM knowledge_embedding_provenance p
                     WHERE p.path=t.note_id AND p.kind='block' AND p.model=?2)",
         _ => "EXISTS(SELECT 1 FROM knowledge_embedding_provenance p
-                    WHERE p.path=t.note_id AND p.kind='block' AND p.model=?2
+                    WHERE p.path=t.note_id AND p.kind='block_i8' AND p.model=?2
                       AND (t.source_hash IS NULL OR p.hash=t.source_hash))
+              AND NOT EXISTS(SELECT 1 FROM knowledge_embedding_provenance p
+                    WHERE p.path=t.note_id AND p.kind='block')
               AND NOT EXISTS(SELECT 1 FROM block_embeddings b WHERE b.note_id=t.note_id)",
     }
 }
@@ -785,6 +787,11 @@ impl VectorIndex {
 
 /// Replaces a note's block vectors with int8 rows and records their provenance,
 /// in one transaction.
+///
+/// The provenance kind is `block_i8`. Older builds on the same database read
+/// only `block` and `block_embeddings`, so they see the note as not embedded
+/// and embed it again. A `block` row therefore means such a build handled the
+/// note later, and retires the int8 rows.
 pub fn write_blocks(
     conn: &Connection,
     note_id: &str,
@@ -814,7 +821,12 @@ pub fn write_blocks(
         }
     }
     tx.execute(
-        "INSERT INTO knowledge_embedding_provenance(path,kind,hash,model) VALUES (?1,'block',?2,?3)
+        "DELETE FROM knowledge_embedding_provenance WHERE path=?1 AND kind='block'",
+        [note_id],
+    )
+    .map_err(error)?;
+    tx.execute(
+        "INSERT INTO knowledge_embedding_provenance(path,kind,hash,model) VALUES (?1,'block_i8',?2,?3)
          ON CONFLICT(path,kind) DO UPDATE SET hash=excluded.hash,model=excluded.model",
         params![note_id, content_hash, model],
     )

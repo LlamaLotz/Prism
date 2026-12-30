@@ -2403,6 +2403,8 @@ pub fn clear_all_embeddings(conn: &Connection) -> Result<(), String> {
 pub fn clear_all_block_embeddings(conn: &Connection) -> Result<(), String> {
     conn.execute("DELETE FROM block_embeddings", [])
         .map_err(|e| e.to_string())?;
+    conn.execute("DELETE FROM block_vectors_i8", [])
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 

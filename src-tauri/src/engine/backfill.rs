@@ -25,7 +25,9 @@ const FAILED_TASK: &str = "embedding_failed";
 const PENDING: &str = "(NOT EXISTS (SELECT 1 FROM knowledge_embedding_provenance p
         WHERE p.path=n.path AND p.kind='note' AND p.model=?2 AND p.hash=n.hash)
     OR NOT EXISTS (SELECT 1 FROM knowledge_embedding_provenance p
-        WHERE p.path=n.path AND p.kind='block' AND p.model=?2 AND p.hash=n.hash))";
+        WHERE p.path=n.path AND p.kind IN ('block','block_i8') AND p.model=?2 AND p.hash=n.hash
+          AND (p.kind='block' OR NOT EXISTS (SELECT 1 FROM knowledge_embedding_provenance q
+              WHERE q.path=n.path AND q.kind='block'))))";
 
 fn page_sql() -> String {
     format!(

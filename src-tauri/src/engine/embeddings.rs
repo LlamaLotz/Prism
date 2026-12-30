@@ -513,7 +513,7 @@ fn note_vector_from_stored_blocks(
     content: &str,
     signature: &str,
 ) -> Result<Option<Vec<f32>>, String> {
-    if !input_matches(conn, note_id, "block", content, signature) {
+    if !input_matches(conn, note_id, block_kind(conn, note_id), content, signature) {
         return Ok(None);
     }
     let vectors: Vec<Vec<f32>> = stored_block_vectors(conn, note_id)?
@@ -1088,7 +1088,8 @@ impl EmbeddingEngine {
     ) -> Result<(), String> {
         let title = note_title(conn, note_id);
         let chunks = split_into_sections(content, &title);
-        if input_matches(conn, note_id, "block", content, &self.model_signature)
+        let kind = block_kind(conn, note_id);
+        if input_matches(conn, note_id, kind, content, &self.model_signature)
             && (chunks.is_empty() || !stored_block_vectors(conn, note_id)?.is_empty())
         {
             return Ok(());
@@ -1097,7 +1098,7 @@ impl EmbeddingEngine {
         // Reuse vectors of blocks whose embedding input is unchanged.
         let mut by_key: HashMap<String, Vec<f32>> = HashMap::new();
         let mut by_anchor: HashMap<String, Vec<f32>> = HashMap::new();
-        if known_model(conn, note_id, "block", &self.model_signature) {
+        if known_model(conn, note_id, kind, &self.model_signature) {
             for (block_id, vector) in stored_block_vectors(conn, note_id)? {
                 match input_key(&block_id) {
                     Some(key) => by_key.insert(key.to_string(), vector),
@@ -2930,35 +2931,82 @@ fn known_model(conn: &Connection, path: &str, kind: &str, signature: &str) -> bo
     .unwrap_or(false)
 }
 
+/// Which provenance row speaks for a note's blocks: `block` (f32 rows, also
+/// what an older build writes) when present, else `block_i8`.
+fn block_kind(conn: &Connection, path: &str) -> &'static str {
+    let f32_rows = conn
+        .prepare_cached(
+            "SELECT 1 FROM knowledge_embedding_provenance WHERE path=?1 AND kind='block'",
+        )
+        .and_then(|mut stmt| stmt.exists([path]))
+        .unwrap_or(false);
+    if f32_rows {
+        "block"
+    } else {
+        "block_i8"
+    }
+}
+
+/// Rows examined per purge transaction, so saving is never blocked for long.
+const PURGE_BATCH: i64 = 5_000;
+
+/// Deletes the rows of `table` matching `condition` (which uses `?3` for the
+/// model signature), one short transaction per `batch` rows.
+fn delete_in_batches(
+    conn: &Connection,
+    table: &str,
+    condition: &str,
+    signature: &str,
+    batch: i64,
+) -> Result<usize, String> {
+    let end = format!("SELECT rowid FROM {table} WHERE rowid > ?1 ORDER BY rowid LIMIT 1 OFFSET ?2");
+    let delete = format!("DELETE FROM {table} WHERE rowid > ?1 AND rowid <= ?2 AND {condition}");
+    let mut after = i64::MIN;
+    let mut removed = 0;
+    loop {
+        let tx = crate::db::begin_immediate(conn)?;
+        let last: Option<i64> = tx
+            .query_row(&end, params![after, batch - 1], |r| r.get(0))
+            .optional()
+            .map_err(|e| e.to_string())?;
+        removed += tx
+            .execute(&delete, params![after, last.unwrap_or(i64::MAX), signature])
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        match last {
+            Some(last) => after = last,
+            None => return Ok(removed),
+        }
+    }
+}
+
+/// Deletes vectors and provenance of other models. Vector tables go first: they
+/// are judged by the provenance rows.
 fn purge_stale_embeddings(conn: &Connection, signature: &str) -> Result<usize, String> {
-    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-    let mut removed = 0usize;
-    removed += tx
-        .execute(
-            "DELETE FROM embeddings WHERE note_id NOT IN
-             (SELECT path FROM knowledge_embedding_provenance WHERE kind='note' AND model=?1)",
-            params![signature],
-        )
-        .map_err(|e| e.to_string())?;
-    removed += tx
-        .execute(
-            "DELETE FROM block_embeddings WHERE note_id NOT IN
-             (SELECT path FROM knowledge_embedding_provenance WHERE kind='block' AND model=?1)",
-            params![signature],
-        )
-        .map_err(|e| e.to_string())?;
-    let _ = tx.execute(
-        "DELETE FROM knowledge_chunk_blocks WHERE model != ?1",
-        params![signature],
-    );
-    removed += tx
-        .execute(
-            "DELETE FROM knowledge_embedding_provenance
-             WHERE kind IN ('note','block') AND model != ?1",
-            params![signature],
-        )
-        .map_err(|e| e.to_string())?;
-    tx.commit().map_err(|e| e.to_string())?;
+    purge_stale_in_batches(conn, signature, PURGE_BATCH)
+}
+
+fn purge_stale_in_batches(conn: &Connection, signature: &str, batch: i64) -> Result<usize, String> {
+    let mut removed = 0;
+    for (table, kind) in [
+        ("embeddings", "note"),
+        ("block_embeddings", "block"),
+        ("block_vectors_i8", "block_i8"),
+    ] {
+        let condition = format!(
+            "NOT EXISTS (SELECT 1 FROM knowledge_embedding_provenance p
+               WHERE p.path={table}.note_id AND p.kind='{kind}' AND p.model=?3)"
+        );
+        removed += delete_in_batches(conn, table, &condition, signature, batch)?;
+    }
+    delete_in_batches(conn, "knowledge_chunk_blocks", "model != ?3", signature, batch)?;
+    removed += delete_in_batches(
+        conn,
+        "knowledge_embedding_provenance",
+        "kind IN ('note','block','block_i8') AND model != ?3",
+        signature,
+        batch,
+    )?;
     Ok(removed)
 }
 
@@ -3831,6 +3879,45 @@ mod tests {
                 .unwrap(),
             1
         );
+    }
+
+    #[test]
+    fn a_model_change_purges_int8_rows_too() {
+        let db = crate::db::Database::open(":memory:").unwrap();
+        let conn = &db.conn;
+        vectors::ensure_columns(conn).unwrap();
+        for (path, model) in [("/v/stale.md", "old:v1"), ("/v/current.md", gemma::MODEL_SIGNATURE)] {
+            vectors::write_blocks(conn, path, &[("b".into(), vec![1.0, 0.0])], "h", model).unwrap();
+        }
+        assert_eq!(purge_stale_embeddings(conn, gemma::MODEL_SIGNATURE).unwrap(), 2);
+        let left: Vec<String> = conn
+            .prepare(
+                "SELECT note_id FROM block_vectors_i8
+                 UNION ALL SELECT path FROM knowledge_embedding_provenance",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(left, ["/v/current.md", "/v/current.md"]);
+    }
+
+    #[test]
+    fn purging_in_small_batches_removes_every_stale_row() {
+        let db = crate::db::Database::open(":memory:").unwrap();
+        let conn = &db.conn;
+        vectors::ensure_columns(conn).unwrap();
+        for i in 0..23 {
+            let model = if i % 3 == 0 { gemma::MODEL_SIGNATURE } else { "old:v1" };
+            let path = format!("/v/{i}.md");
+            vectors::write_blocks(conn, &path, &[("b".into(), vec![1.0, 0.0])], "h", model).unwrap();
+        }
+        assert_eq!(purge_stale_in_batches(conn, gemma::MODEL_SIGNATURE, 4).unwrap(), 30);
+        let left: i64 = conn
+            .query_row("SELECT count(*) FROM block_vectors_i8", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 8);
     }
 
     #[test]
