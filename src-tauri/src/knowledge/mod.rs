@@ -1416,6 +1416,34 @@ pub(crate) fn remove_in_tx(conn: &Connection, path: &str) -> Result<(), String> 
     Ok(())
 }
 
+/// Applies `apply` to every item under the mutation lock, a slice at a time,
+/// each slice in one write transaction that `finish` closes. A repair stopped
+/// part-way is taken up again by the next pass, which finds what is left.
+fn in_write_slices<T>(
+    conn: &Connection,
+    items: Vec<T>,
+    mut apply: impl FnMut(&Connection, &T) -> Result<(), String>,
+    mut finish: impl FnMut(&Connection) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut items = items.iter().peekable();
+    while items.peek().is_some() {
+        let _guard = operations::lock_batch()?;
+        let started = std::time::Instant::now();
+        let tx = crate::db::begin_immediate(conn)?;
+        tx.execute_batch("PRAGMA defer_foreign_keys=ON")
+            .map_err(|e| e.to_string())?;
+        for item in items.by_ref() {
+            apply(&tx, item)?;
+            if started.elapsed() >= operations::BATCH_SLICE {
+                break;
+            }
+        }
+        finish(&tx)?;
+        tx.commit().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// Removes index rows whose stored path is not the canonical path identity.
 ///
 /// Older builds wrote the same note as `C:\vault\Note.md`, a mixed-separator
@@ -1442,20 +1470,17 @@ pub fn reconcile_paths(conn: &Connection, vault_id: &str) -> Result<usize, Strin
         return Ok(0);
     }
 
-    let tx = crate::db::begin_immediate(conn)?;
-    tx.execute_batch("PRAGMA defer_foreign_keys=ON")
-        .map_err(|e| e.to_string())?;
-
-    for (id, path) in &stale {
+    let repaired = stale.len();
+    let apply = |tx: &Connection, (id, path): &(String, String)| -> Result<(), String> {
         // Knowledge tables keyed by the note UUID and/or path.
         tx.execute(
             "DELETE FROM knowledge_chunk_blocks WHERE note_id=?1 OR note_id=?2",
             params![id, path],
         )
         .map_err(|e| e.to_string())?;
-        delete_note_fts_rows(&tx, id)?;
-        delete_note_edges(&tx, id, path)?;
-        delete_edges_targeting(&tx, path)?;
+        delete_note_fts_rows(tx, id)?;
+        delete_note_edges(tx, id, path)?;
+        delete_edges_targeting(tx, path)?;
         tx.execute(
             "DELETE FROM block_vectors_i8 WHERE note_id=?1 OR note_id=?2",
             params![id, path],
@@ -1504,12 +1529,11 @@ pub fn reconcile_paths(conn: &Connection, vault_id: &str) -> Result<usize, Strin
 
         tx.execute("DELETE FROM knowledge_notes WHERE id=?1", params![id])
             .map_err(|e| e.to_string())?;
-    }
-
-    crate::db::bump_tag_generation(&tx)?;
-    tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    };
+    in_write_slices(conn, stale, apply, |tx| crate::db::bump_tag_generation(tx))?;
     crate::db::note_graph_changed();
-    Ok(stale.len())
+    Ok(repaired)
 }
 
 fn rekey_legacy_path(tx: &Connection, old: &str, new: &str) -> Result<(), String> {
@@ -1680,45 +1704,50 @@ pub fn reconcile_vault_aliases(
     if rewrites.is_empty() && unresolved.is_empty() {
         return Ok(0);
     }
-    let tx = crate::db::begin_immediate(conn)?;
-    tx.execute_batch("PRAGMA defer_foreign_keys=ON")
-        .map_err(|e| e.to_string())?;
-    let mut rewritten_paths = Vec::new();
-    let mut count = 0usize;
-    for (id, old, new) in rewrites {
-        let existing: Option<String> = tx
-            .query_row(
-                "SELECT id FROM knowledge_notes WHERE path=?1",
-                [new.as_str()],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| e.to_string())?;
-        match existing {
-            None => {
-                tx.execute(
-                    "UPDATE knowledge_notes SET path=?1,revision=revision+1,updated_at=unixepoch() WHERE id=?2",
-                    params![new, id],
+    // Rewrites come first: an entry without a new spelling is to be dropped.
+    let changes: Vec<(String, String, Option<String>)> = rewrites
+        .into_iter()
+        .map(|(id, old, new)| (id, old, Some(new)))
+        .chain(unresolved.into_iter().map(|(id, path)| (id, path, None)))
+        .collect();
+    let count = changes.len();
+    let apply = |tx: &Connection,
+                 (id, path, new): &(String, String, Option<String>)|
+     -> Result<(), String> {
+        if let Some(new) = new {
+            let old = path;
+            let existing: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM knowledge_notes WHERE path=?1",
+                    [new.as_str()],
+                    |r| r.get(0),
                 )
+                .optional()
                 .map_err(|e| e.to_string())?;
-                rekey_legacy_path(&tx, &old, &new)?;
-                rewritten_paths.push(new);
+            match existing {
+                None => {
+                    tx.execute(
+                        "UPDATE knowledge_notes SET path=?1,revision=revision+1,updated_at=unixepoch() WHERE id=?2",
+                        params![new, id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    rekey_legacy_path(tx, old, new)?;
+                    let _ = refresh_meta_fts(tx, new);
+                }
+                Some(other) if other == *id => {}
+                Some(_) => {
+                    merge_duplicate_note(tx, id, old, new)?;
+                    let _ = refresh_meta_fts(tx, new);
+                }
             }
-            Some(other) if other == id => {}
-            Some(_) => {
-                merge_duplicate_note(&tx, &id, &old, &new)?;
-                rewritten_paths.push(new);
-            }
+            return Ok(());
         }
-        count += 1;
-    }
-    // Rows still pointing at an unmounted drive or dead symlink belong to this
-    // vault but can no longer be resolved; drop them so they don't linger as
-    // duplicate graph ghosts beside the canonical rows the reindex creates.
-    for (id, path) in unresolved {
-        delete_note_fts_rows(&tx, &id)?;
-        delete_note_edges(&tx, &id, &path)?;
-        delete_edges_targeting(&tx, &path)?;
+        // Rows still pointing at an unmounted drive or dead symlink belong to this
+        // vault but can no longer be resolved; drop them so they don't linger as
+        // duplicate graph ghosts beside the canonical rows the reindex creates.
+        delete_note_fts_rows(tx, id)?;
+        delete_note_edges(tx, id, path)?;
+        delete_edges_targeting(tx, path)?;
         for sql in [
             "DELETE FROM knowledge_chunk_blocks WHERE note_id=?1 OR note_id=?2",
             "DELETE FROM block_vectors_i8 WHERE note_id=?1 OR note_id=?2",
@@ -1726,9 +1755,9 @@ pub fn reconcile_vault_aliases(
             "DELETE FROM knowledge_blocks WHERE note_id=?1",
         ] {
             let binds: Vec<&dyn rusqlite::ToSql> = match sql {
-                s if s.contains("?3") => vec![&vault_id, &id, &path],
-                s if s.contains("?2") => vec![&id, &path],
-                _ => vec![&id],
+                s if s.contains("?3") => vec![&vault_id, id, path],
+                s if s.contains("?2") => vec![id, path],
+                _ => vec![id],
             };
             tx.execute(sql, binds.as_slice())
                 .map_err(|e| e.to_string())?;
@@ -1763,14 +1792,12 @@ pub fn reconcile_vault_aliases(
         .map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM knowledge_notes WHERE id=?1", [id])
             .map_err(|e| e.to_string())?;
-        count += 1;
-    }
-    crate::db::bump_tag_generation(&tx)?;
-    bump_vault_revision(&tx, vault_id)?;
-    tx.commit().map_err(|e| e.to_string())?;
-    for path in rewritten_paths {
-        let _ = refresh_meta_fts(conn, &path);
-    }
+        Ok(())
+    };
+    in_write_slices(conn, changes, apply, |tx| {
+        crate::db::bump_tag_generation(tx)?;
+        bump_vault_revision(tx, vault_id)
+    })?;
     Ok(count)
 }
 
@@ -2505,6 +2532,77 @@ mod vault_alias_tests {
             )
             .unwrap();
         assert!(tags > 0);
+    }
+}
+
+#[cfg(test)]
+mod repair_slice_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const ROWS: usize = 3000;
+
+    /// Runs `repair` over `ROWS` notes stored under `prefix` and checks that the
+    /// mutation lock was free while only some of them were repaired.
+    fn repairs_in_slices(prefix: &str, repair: fn(&Connection, &str, &Path) -> usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let root = crate::path_util::resolve_vault_root(dir.path()).unwrap();
+        let db_path = data.path().join("prism.db");
+        let database = crate::db::Database::open(&db_path).unwrap();
+        let reader = crate::db::Database::open(&db_path).unwrap();
+        let vault_id = vault(&database.conn, &root).unwrap();
+        database.conn.execute_batch("BEGIN").unwrap();
+        for i in 0..ROWS {
+            database
+                .conn
+                .execute(
+                    "INSERT INTO knowledge_notes(id,vault_id,path,title,hash) VALUES(?1,?2,?3,'n','h')",
+                    params![format!("k{i:05}"), vault_id, format!("{prefix}n{i:05}.md")],
+                )
+                .unwrap();
+        }
+        database.conn.execute_batch("COMMIT").unwrap();
+        let left = || -> usize {
+            reader
+                .conn
+                .query_row("SELECT count(*) FROM knowledge_notes", [], |r| r.get(0))
+                .unwrap()
+        };
+        let done = AtomicBool::new(false);
+        let mut half_done = false;
+        std::thread::scope(|threads| {
+            let (done_, vault_id_, root_) = (&done, &vault_id, &root);
+            let worker = threads.spawn(move || {
+                let repaired = repair(&database.conn, vault_id_, root_);
+                done_.store(true, Ordering::SeqCst);
+                repaired
+            });
+            while !done.load(Ordering::SeqCst) {
+                let guard = operations::lock().unwrap();
+                let count = left();
+                half_done |= count > 0 && count < ROWS;
+                drop(guard);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert_eq!(worker.join().unwrap(), ROWS);
+        });
+        assert_eq!(left(), 0);
+        assert!(half_done, "the lock was never free while the repair was half done");
+    }
+
+    #[test]
+    fn old_path_spellings_are_removed_in_slices_that_let_saves_in() {
+        repairs_in_slices("/vault//", |conn, vault_id, _| {
+            reconcile_paths(conn, vault_id).unwrap()
+        });
+    }
+
+    #[test]
+    fn unreachable_notes_are_dropped_in_slices_that_let_saves_in() {
+        repairs_in_slices("/no-such-drive/", |conn, vault_id, root| {
+            reconcile_vault_aliases(conn, vault_id, root).unwrap()
+        });
     }
 }
 
