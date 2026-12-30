@@ -656,6 +656,14 @@ const CHECKPOINT_INTERVAL_SAVING: Duration = Duration::from_millis(200);
 const SAVING_FOR: Duration = Duration::from_secs(5);
 const WAL_TRUNCATE_ABOVE: u64 = 32 * 1024 * 1024;
 const WAL_TRUNCATE_WAIT: Duration = Duration::from_millis(50);
+/// How many [`CheckpointsOutsideLock`] exist.
+static BULK_WRITERS: AtomicUsize = AtomicUsize::new(0);
+
+/// While bulk work runs it checkpoints its own log. A connection opened then
+/// must not do that in the middle of a save.
+pub(crate) fn bulk_writes_running() -> bool {
+    BULK_WRITERS.load(Ordering::SeqCst) > 0
+}
 
 #[cfg(test)]
 thread_local! {
@@ -898,12 +906,16 @@ pub(crate) struct CheckpointsOutsideLock<'a> {
     lock_calls: usize,
     saving_until: Instant,
     pub(crate) saving_interval: Duration,
+    /// Size of the log after the last checkpoint.
+    log_after_last: u64,
+    closing: bool,
 }
 
 impl<'a> CheckpointsOutsideLock<'a> {
     pub(crate) fn new(conn: &'a rusqlite::Connection) -> Result<Self, String> {
         conn.execute_batch("PRAGMA wal_autocheckpoint=0")
             .map_err(|e| e.to_string())?;
+        BULK_WRITERS.fetch_add(1, Ordering::SeqCst);
         Ok(Self {
             conn,
             wal: conn
@@ -914,6 +926,8 @@ impl<'a> CheckpointsOutsideLock<'a> {
             lock_calls: crate::knowledge::operations::lock_calls(),
             saving_until: Instant::now(),
             saving_interval: CHECKPOINT_INTERVAL_SAVING,
+            log_after_last: 0,
+            closing: false,
         })
     }
 
@@ -930,9 +944,9 @@ impl<'a> CheckpointsOutsideLock<'a> {
         } else {
             CHECKPOINT_INTERVAL
         };
-        // A log already too large is not left for the longer interval.
+        // A large log that keeps growing is not left for the longer interval.
         if self.last.elapsed() < interval
-            && !(self.last.elapsed() >= CHECKPOINT_INTERVAL_SAVING && self.log_is_large())
+            && !(self.last.elapsed() >= CHECKPOINT_INTERVAL_SAVING && self.log_is_growing())
         {
             return;
         }
@@ -940,13 +954,18 @@ impl<'a> CheckpointsOutsideLock<'a> {
         self.last = Instant::now();
     }
 
-    fn checkpoint(&self) {
+    fn checkpoint(&mut self) {
         // Passive: it never waits for another connection, and what it cannot
         // copy now stays in the log for the next call.
         self.pragma("PRAGMA wal_checkpoint(PASSIVE)");
         // A log that readers were using cannot start over, so under steady
-        // readers it only grows. Past this size, wait a moment for them.
-        if !self.log_is_large() {
+        // readers it only grows. Past this size, wait a moment for them. One
+        // that stopped growing is being written over, and truncating it would
+        // hold up saves for the length of a sync.
+        let length = self.log_length();
+        let grew = self.log_after_last > WAL_TRUNCATE_ABOVE && length > self.log_after_last;
+        self.log_after_last = length;
+        if length <= WAL_TRUNCATE_ABOVE || !(grew || self.closing) {
             return;
         }
         let Ok(timeout) = self
@@ -964,11 +983,17 @@ impl<'a> CheckpointsOutsideLock<'a> {
         }
     }
 
-    fn log_is_large(&self) -> bool {
+    fn log_length(&self) -> u64 {
         self.wal
             .as_ref()
             .and_then(|wal| std::fs::metadata(wal).ok())
-            .is_some_and(|meta| meta.len() > WAL_TRUNCATE_ABOVE)
+            .map_or(0, |meta| meta.len())
+    }
+
+    /// Past the size limit, and longer than the last checkpoint left it.
+    fn log_is_growing(&self) -> bool {
+        let length = self.log_length();
+        length > WAL_TRUNCATE_ABOVE && length > self.log_after_last
     }
 
     fn pragma(&self, pragma: &str) {
@@ -981,7 +1006,9 @@ impl<'a> CheckpointsOutsideLock<'a> {
 impl Drop for CheckpointsOutsideLock<'_> {
     fn drop(&mut self) {
         // Also after a pass that failed or became stale.
+        self.closing = true;
         self.checkpoint();
+        BULK_WRITERS.fetch_sub(1, Ordering::SeqCst);
         let _ = self.conn.execute_batch("PRAGMA wal_autocheckpoint=1000");
     }
 }
@@ -3104,6 +3131,54 @@ mod tests {
         let largest = largest_wal_during_short_batches(2);
         println!("largest WAL with readers {} KiB", largest / 1024);
         assert!(largest < WAL_BOUND, "the WAL reached {} MiB", largest >> 20);
+    }
+
+    fn automatic_checkpoint_pages(conn: &rusqlite::Connection) -> i64 {
+        conn.query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_save_during_bulk_work_does_not_copy_the_bulk_log_into_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prism.db");
+        let bulk = crate::db::Database::open(&path).unwrap();
+        let checkpoints = CheckpointsOutsideLock::new(&bulk.conn).unwrap();
+        // The app opens a connection for each command.
+        let save = crate::db::Database::open(&path).unwrap();
+        let pages = automatic_checkpoint_pages(&save.conn);
+        assert!(pages >= 8000, "a commit checkpoints after {pages} pages");
+        drop(checkpoints);
+        // Other tests of this process may be doing bulk work right now.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while automatic_checkpoint_pages(&crate::db::Database::open(&path).unwrap().conn) != 1000 {
+            assert!(Instant::now() < deadline, "automatic checkpoints stayed rare");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_large_log_that_starts_over_is_not_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = crate::db::Database::open(&dir.path().join("prism.db")).unwrap();
+        let conn = &database.conn;
+        let mut checkpoints = CheckpointsOutsideLock::new(conn).unwrap();
+        let wal = checkpoints.wal.clone().unwrap();
+        let length = || std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+        conn.execute_batch(
+            "CREATE TABLE filler(data BLOB); INSERT INTO filler VALUES(zeroblob(36000000));",
+        )
+        .unwrap();
+        let written = length();
+        assert!(written > WAL_TRUNCATE_ABOVE);
+        checkpoints.checkpoint();
+        // Truncating holds the write lock while it syncs, so saves wait. A log
+        // that was copied whole is written over from its start instead.
+        assert_eq!(length(), written);
+        conn.execute_batch("INSERT INTO filler VALUES(zeroblob(1000));")
+            .unwrap();
+        checkpoints.checkpoint();
+        assert_eq!(length(), written);
     }
 
     #[test]

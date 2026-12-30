@@ -183,7 +183,14 @@ fn configure_connection(conn: &Connection) -> Result<(), String> {
          PRAGMA mmap_size=134217728;
          PRAGMA journal_size_limit=67108864;",
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    // A commit past 1000 logged pages copies them all into the database. While
+    // bulk work writes, that would be its pages, in the middle of a save.
+    if crate::engine::indexer::bulk_writes_running() {
+        conn.execute_batch("PRAGMA wal_autocheckpoint=16000")
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// Page cache of a connection that does bulk work over a whole vault, in KiB.
