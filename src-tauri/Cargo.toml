@@ -66,7 +66,6 @@ tokio = { version = "1", features = ["time", "sync", "macros"] }
 # endpoint instead of failing with `RelativeUrlWithoutBase`. See
 # vendor/hf-hub/src/api/sync.rs.
 fastembed = { path = "vendor/fastembed", features = ["ort-download-binaries", "ort-copy-dylibs", "online"] }
-hnsw_rs = "0.3"
 rayon = "1.10"
 # Direct ONNX Runtime access for the EmbeddingGemma 300M q8 semantic splitter.
 # `tokenizers` must be 0.23.x: the pinned tokenizer.json fails to deserialize

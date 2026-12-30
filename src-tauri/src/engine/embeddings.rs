@@ -605,16 +605,6 @@ impl EmbeddingEngine {
         })
     }
 
-    /// False while the signature files are still being built.
-    pub fn index_ready(&self) -> bool {
-        self.vectors.ready()
-    }
-
-    /// Model signature recorded with every vector this engine writes.
-    pub fn model_signature(&self) -> &str {
-        &self.model_signature
-    }
-
     pub fn idle_for(&self) -> std::time::Duration {
         self.last_used.lock().unwrap().elapsed()
     }
@@ -3702,6 +3692,67 @@ mod tests {
         assert_eq!(hits[0].0, "/v/c.md");
         assert_eq!(hits[1].0, "/v/b.md");
         assert!(hits[0].2 > hits[1].2);
+    }
+
+    #[test]
+    fn unknown_size_keeps_a_note_and_a_small_known_size_drops_it() {
+        let db = crate::db::Database::open(":memory:").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let vault = crate::knowledge::vault(&db.conn, dir.path()).unwrap();
+        for (path, size) in [("/v/unknown.md", None), ("/v/small.md", Some(3i64)), ("/v/big.md", Some(900))] {
+            db.conn
+                .execute(
+                    "INSERT INTO knowledge_notes(id,vault_id,path,title,hash,size_bytes)
+                     VALUES (?1,?2,?1,?1,'h',?3)",
+                    params![path, vault, size],
+                )
+                .unwrap();
+        }
+        assert!(!is_empty_note(&db.conn, "/v/unknown.md"));
+        assert!(is_empty_note(&db.conn, "/v/small.md"));
+        assert!(!is_empty_note(&db.conn, "/v/big.md"));
+        assert!(!is_empty_note(&db.conn, "/v/not-indexed.md"));
+    }
+
+    #[test]
+    fn int8_block_text_and_representatives_come_from_the_note_file() {
+        let db = crate::db::Database::open(":memory:").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("note.md");
+        let content = "# Topic\n\nOsmosis moves water across a selectively permeable membrane.\n";
+        std::fs::write(&file, content).unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let scope = Scope { root: String::new(), model: None, dims: 4 };
+        let vectors = VectorIndex::in_memory(&db.conn, scope).unwrap();
+        let chunks = split_into_sections(content, "note");
+        let id = chunks[0].id.clone();
+        vectors::write_blocks(&db.conn, &path, &[(id.clone(), vec![1.0, 0.0, 0.0, 0.0])], "h", "m")
+            .unwrap();
+        let texts = block_texts(&db.conn, &[(path.clone(), id.clone())]).unwrap();
+        assert_eq!(texts[&(path.clone(), id.clone())], chunks[0].text);
+        // A block that moved keeps its input hash and is still found.
+        let moved = format!("{}-7", input_key(&id).unwrap());
+        let texts = block_texts(&db.conn, &[(path.clone(), moved.clone())]).unwrap();
+        assert_eq!(texts[&(path.clone(), moved)], chunks[0].text);
+        let chosen = representative_blocks(&db.conn, &vectors, &path, 4).unwrap();
+        assert_eq!(chosen.len(), 1);
+        assert_eq!(chosen[0].1, chunks[0].text);
+        assert_eq!(input_key("my-anchor"), None);
+    }
+
+    #[test]
+    fn rerank_helpers_use_indexes() {
+        let db = crate::db::Database::open(":memory:").unwrap();
+        for sql in [TARGET_NOTES_SQL, TAG_NEIGHBOURS_SQL] {
+            let mut stmt = db.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let nulls = vec![rusqlite::types::Null; stmt.parameter_count()];
+            let lines: Vec<String> = stmt
+                .query_map(rusqlite::params_from_iter(nulls), |r| r.get(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert!(lines.iter().all(|l| !l.starts_with("SCAN")), "{lines:?}");
+        }
     }
 
     #[test]

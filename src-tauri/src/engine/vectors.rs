@@ -247,6 +247,34 @@ fn page_sql(source: usize) -> String {
     )
 }
 
+/// Dot product in eight independent lanes, which the compiler vectorizes.
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let mut lanes = [0.0f32; 8];
+    let (a_chunks, b_chunks) = (a.chunks_exact(8), b.chunks_exact(8));
+    let tail: f32 = a_chunks
+        .remainder()
+        .iter()
+        .zip(b_chunks.remainder())
+        .map(|(x, y)| x * y)
+        .sum();
+    for (x, y) in a_chunks.zip(b_chunks) {
+        for i in 0..8 {
+            lanes[i] += x[i] * y[i];
+        }
+    }
+    lanes.iter().sum::<f32>() + tail
+}
+
+/// `1 / |v|`, or zero for a zero vector so its cosine comes out as zero.
+fn inverse_norm(v: &[f32]) -> f32 {
+    let norm = dot(v, v).sqrt();
+    if norm > 0.0 {
+        1.0 / norm
+    } else {
+        0.0
+    }
+}
+
 pub struct VectorIndex {
     notes: Mutex<Store>,
     blocks: Mutex<Store>,
@@ -535,6 +563,7 @@ impl VectorIndex {
             }
         }
         let range = self.scope.range();
+        let norms: Vec<f32> = queries.iter().map(|q| inverse_norm(q)).collect();
         let mut out = Vec::with_capacity(keys.len());
         let mut gone: Vec<u64> = Vec::new();
         for &source in sources {
@@ -570,10 +599,15 @@ impl VectorIndex {
                         continue;
                     }
                     let vector = read_vector(row, source).map_err(error)?;
+                    let norm = inverse_norm(&vector);
                     let scores = queries
                         .iter()
-                        .map(|query| {
-                            super::embeddings::cosine_similarity(query, &vector).clamp(0.0, 1.0)
+                        .zip(&norms)
+                        .map(|(query, query_norm)| {
+                            if query.len() != vector.len() {
+                                return 0.0;
+                            }
+                            (dot(query, &vector) * query_norm * norm).clamp(0.0, 1.0)
                         })
                         .collect();
                     out.push((note, row.get("block_id").map_err(error)?, scores));
@@ -709,6 +743,15 @@ impl VectorIndex {
         source: usize,
         note_id: &str,
     ) -> Result<Vec<StoredBlock>, String> {
+        // Callers pass candidates from vault-wide text and tag queries, so a
+        // note of another vault must come back empty.
+        if self
+            .scope
+            .range()
+            .is_some_and(|(start, end)| note_id < start.as_str() || note_id >= end.as_str())
+        {
+            return Ok(Vec::new());
+        }
         let columns = match source {
             NOTES => "'' AS block_id, NULL AS text, t.vector",
             BLOCKS_F32 => "t.block_id, t.text, t.vector",
