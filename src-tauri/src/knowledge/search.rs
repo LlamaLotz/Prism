@@ -2028,6 +2028,7 @@ const ROW_NOTE_SQL: &str = "SELECT n.path
 /// The best `limit` notes among the matches of `query`, which must be few
 /// enough to rank them all. Rows are ranked first and their notes read in rank
 /// order, so only as many rows are fetched as it takes to name `limit` notes.
+/// Among equal ranks the older row wins.
 fn ranked_notes(
     c: &Connection,
     scoped: bool,
@@ -2052,8 +2053,7 @@ fn ranked_notes(
     let mut seen = HashSet::new();
     let mut hits: Vec<(String, f64)> = Vec::new();
     for (row, score) in rows {
-        // Notes tied with the last one still compete for its place, by path.
-        if seen.len() >= limit && hits.last().is_some_and(|last| last.1 < score) {
+        if seen.len() >= limit {
             break;
         }
         let path = note
@@ -3021,7 +3021,7 @@ pub(crate) mod scale_timing {
     }
 
     /// Reading notes only for the best rows must name the notes that joining
-    /// every match and sorting did.
+    /// every match and sorting did, up to which of equally ranked notes.
     #[test]
     fn ranked_keyword_notes_match_a_full_join() {
         let c = crate::db::Database::open(":memory:").unwrap().conn;
@@ -3051,11 +3051,12 @@ pub(crate) mod scale_timing {
                     hits.iter()
                         .filter(|hit| seen.insert(hit.0.clone()))
                         .take(limit)
-                        .map(|hit| hit.0.clone())
+                        .map(|hit| hit.1)
                         .collect::<Vec<_>>()
                 };
                 let mut ranked =
                     ranked_notes(&c, false, query, &big, &exclude, limit).unwrap();
+                assert!(ranked.iter().all(|hit| joined.contains(hit)), "{query} {limit}");
                 assert_eq!(best(&mut ranked), best(&mut joined), "{query} {limit}");
             }
         }
