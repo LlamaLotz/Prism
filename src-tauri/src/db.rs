@@ -2153,16 +2153,34 @@ pub fn prune_stale_denied_links(
     .map_err(|e| e.to_string())?;
 
     // outbound: the applied link must still exist (target stored by title)
-    conn.execute(
-        "DELETE FROM denied_links
-         WHERE note_path = ?1 AND kind = 'outbound'
-           AND NOT EXISTS (
-             SELECT 1 FROM links l JOIN notes n ON n.id = l.target
-             WHERE l.source = ?1 AND lower(n.title) = lower(denied_links.target)
-           )",
-        params![note_path],
-    )
-    .map_err(|e| e.to_string())?;
+    if let Some((prefix, upper)) = vault_scope_for_path(conn, note_path) {
+        conn.prepare_cached(
+            "DELETE FROM denied_links
+             WHERE note_path = ?1 AND kind = 'outbound'
+               AND NOT EXISTS (
+                 SELECT 1 FROM links l JOIN notes n ON n.id = l.target
+                 WHERE l.source = ?1
+                   AND n.title = denied_links.target COLLATE NOCASE
+                   AND n.id >= ?2 AND n.id < ?3
+               )",
+        )
+        .map_err(|e| e.to_string())?
+        .execute(params![note_path, prefix, upper])
+        .map_err(|e| e.to_string())?;
+    } else {
+        conn.prepare_cached(
+            "DELETE FROM denied_links
+             WHERE note_path = ?1 AND kind = 'outbound'
+               AND NOT EXISTS (
+                 SELECT 1 FROM links l JOIN notes n ON n.id = l.target
+                 WHERE l.source = ?1
+                   AND n.title = denied_links.target COLLATE NOCASE
+               )",
+        )
+        .map_err(|e| e.to_string())?
+        .execute([note_path])
+        .map_err(|e| e.to_string())?;
+    }
 
     // block: the block must still exist in the target note
     conn.execute(
@@ -3202,16 +3220,16 @@ fn note_exists_in_vault(
     vault_id: &str,
     path: &str,
 ) -> Result<bool, String> {
-    let in_knowledge: bool = conn
+    let knowledge_deleted: Option<i64> = conn
         .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM knowledge_notes
-             WHERE vault_id=?1 AND path=?2 AND deleted=0)",
+            "SELECT deleted FROM knowledge_notes WHERE vault_id=?1 AND path=?2 LIMIT 1",
         )
         .map_err(|e| e.to_string())?
         .query_row(params![vault_id, path], |r| r.get(0))
+        .optional()
         .map_err(|e| e.to_string())?;
-    if in_knowledge {
-        return Ok(true);
+    if let Some(deleted) = knowledge_deleted {
+        return Ok(deleted == 0);
     }
     conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM notes WHERE id=?1)")
         .map_err(|e| e.to_string())?

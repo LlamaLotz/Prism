@@ -1025,16 +1025,16 @@ pub fn remove(conn: &Connection, path: &str) -> Result<(), String> {
     if let Some((id, vault_id)) = note.as_ref() {
         delete_note_fts_rows(&tx, id)?;
         tx.prepare_cached(
-            "DELETE FROM knowledge_edges WHERE source=?1 OR source_block IN (SELECT id FROM knowledge_blocks WHERE note_id=?1)",
+            "DELETE FROM knowledge_edges WHERE source=?1 OR source=?2 OR source_block IN (SELECT id FROM knowledge_blocks WHERE note_id=?1)",
         )
         .map_err(|e| e.to_string())?
-        .execute([id])
+        .execute(params![id, path])
         .map_err(|e| e.to_string())?;
         tx.prepare_cached(
-            "DELETE FROM knowledge_edge_targets WHERE source=?1 OR source_block IN (SELECT id FROM knowledge_blocks WHERE note_id=?1)",
+            "DELETE FROM knowledge_edge_targets WHERE source=?1 OR source=?2 OR source_block IN (SELECT id FROM knowledge_blocks WHERE note_id=?1)",
         )
         .map_err(|e| e.to_string())?
-        .execute([id])
+        .execute(params![id, path])
         .map_err(|e| e.to_string())?;
         tx.prepare_cached("DELETE FROM block_vectors_i8 WHERE note_id=?1 OR note_id=?2")
             .map_err(|e| e.to_string())?
