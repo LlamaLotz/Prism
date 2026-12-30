@@ -2758,13 +2758,26 @@ fn rank_related(
         .iter()
         .map(|term| term.text.clone())
         .collect();
-    let bm25_hits = crate::db::fts_bm25_candidates(
-        conn,
-        &salient_strings,
-        note_id,
-        MAX_BM25_CANDIDATES.max(candidate_k.min(200)),
-    )
-    .unwrap_or_default();
+    // A note outside the index has no vault to search.
+    let vault: Option<String> = conn
+        .query_row(
+            "SELECT vault_id FROM knowledge_notes WHERE path=?1",
+            [note_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let bm25_hits = match vault {
+        Some(vault) => crate::db::fts_bm25_vault_candidates(
+            conn,
+            &salient_strings,
+            &vault,
+            note_id,
+            MAX_BM25_CANDIDATES.max(candidate_k.min(200)),
+        )
+        .unwrap_or_default(),
+        None => Vec::new(),
+    };
     let mut bm25_rank: HashMap<String, usize> = HashMap::new();
     for (position, hit) in bm25_hits.iter().enumerate() {
         bm25_rank.entry(hit.note_path.clone()).or_insert(position + 1);

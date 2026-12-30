@@ -2579,6 +2579,93 @@ pub struct Bm25NoteHit {
     pub score: f64,
 }
 
+/// The `OR` of quoted terms/phrases used by the lexical candidate queries.
+fn fts_terms_query(terms: &[String]) -> Option<String> {
+    let filtered: Vec<String> = terms
+        .iter()
+        .map(|term| term.trim())
+        .filter(|term| !term.is_empty() && term.chars().any(|c| c.is_alphanumeric()))
+        .take(16)
+        .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
+        .collect();
+    (!filtered.is_empty()).then(|| filtered.join(" OR "))
+}
+
+/// `bm25` reads every match of a query to weigh its words, so a query with more
+/// matching rows than this is not ranked, and no more rows than this are read.
+const FTS_VAULT_MATCHES: i64 = 20_000;
+
+fn fts_vault_sql(ranked: bool) -> String {
+    let relevance = if ranked {
+        "bm25(knowledge_fts, 0, 0, 3, 1)"
+    } else {
+        "0.0"
+    };
+    format!(
+        "WITH matches AS MATERIALIZED (
+             SELECT f.note_id AS id, {relevance} AS relevance FROM knowledge_fts f
+             WHERE knowledge_fts MATCH ?1 LIMIT ?4
+         )
+         SELECT n.path, m.relevance FROM matches m
+         CROSS JOIN knowledge_notes n ON n.id = m.id
+         WHERE n.vault_id = ?2 AND n.deleted = 0 AND n.path != ?3
+         ORDER BY m.relevance, n.path"
+    )
+}
+
+/// Keyword candidates from one vault, reading a bounded number of matches.
+pub fn fts_bm25_vault_candidates(
+    conn: &Connection,
+    terms: &[String],
+    vault_id: &str,
+    exclude_note_id: &str,
+    limit: usize,
+) -> Result<Vec<Bm25NoteHit>, String> {
+    fts_vault_candidates_bounded(conn, terms, vault_id, exclude_note_id, limit, FTS_VAULT_MATCHES)
+}
+
+fn fts_vault_candidates_bounded(
+    conn: &Connection,
+    terms: &[String],
+    vault_id: &str,
+    exclude_note_id: &str,
+    limit: usize,
+    bound: i64,
+) -> Result<Vec<Bm25NoteHit>, String> {
+    let Some(query) = fts_terms_query(terms).filter(|_| limit > 0) else {
+        return Ok(Vec::new());
+    };
+    let matches: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM
+               (SELECT 1 FROM knowledge_fts WHERE knowledge_fts MATCH ?1 LIMIT ?2)",
+            params![query, bound + 1],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let mut stmt = conn
+        .prepare(&fts_vault_sql(matches <= bound))
+        .map_err(|e| e.to_string())?;
+    let mut rows = stmt
+        .query(params![query, vault_id, exclude_note_id, bound])
+        .map_err(|e| e.to_string())?;
+    let mut out: Vec<Bm25NoteHit> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        if out.len() >= limit {
+            break;
+        }
+        let note_path: String = row.get(0).map_err(|e| e.to_string())?;
+        if seen.insert(note_path.clone()) {
+            out.push(Bm25NoteHit {
+                note_path,
+                score: row.get(1).map_err(|e| e.to_string())?,
+            });
+        }
+    }
+    Ok(out)
+}
+
 /// Queries `knowledge_fts` with an `OR` of quoted salient terms/phrases and
 /// returns note paths ordered by best (lowest) BM25 score. Rows with an empty
 /// query or unsupported FTS schema return an empty list at callers' discretion;
@@ -2592,17 +2679,9 @@ pub fn fts_bm25_candidates(
     if limit == 0 {
         return Ok(Vec::new());
     }
-    let filtered: Vec<String> = terms
-        .iter()
-        .map(|term| term.trim())
-        .filter(|term| !term.is_empty() && term.chars().any(|c| c.is_alphanumeric()))
-        .take(16)
-        .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
-        .collect();
-    if filtered.is_empty() {
+    let Some(query) = fts_terms_query(terms) else {
         return Ok(Vec::new());
-    }
-    let query = filtered.join(" OR ");
+    };
     // FTS5 auxiliary functions (bm25) only work in a direct MATCH query, not
     // inside aggregates, so rank block rows in a materialized CTE and fold
     // multiple blocks per note in Rust (first hit per note is its best score).
@@ -5381,5 +5460,57 @@ email@physics.com, foo/@bar, :@colon, =@equals, [x](@paren)
         assert!(names.contains("SEARCH tags") && names.contains("idx_tags_name_nocase"), "{names}");
         let notes = plan(PRUNE_NOTES_PAGE_SQL, &[&"v", &0i64, &500i64]);
         assert!(notes.contains("SEARCH knowledge_notes"), "{notes}");
+    }
+}
+
+#[cfg(test)]
+mod vault_keyword_tests {
+    use super::*;
+
+    #[test]
+    fn keyword_candidates_stay_in_the_vault_and_bounded() {
+        let db = Database::open(":memory:").unwrap();
+        let c = &db.conn;
+        for i in 0..6 {
+            let vault = if i < 3 { "a" } else { "b" };
+            c.execute(
+                "INSERT OR IGNORE INTO knowledge_vaults(id,root) VALUES (?1,?1)",
+                [vault],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO knowledge_notes(id,vault_id,path,title,hash) VALUES (?1,?2,?1,?1,'h')",
+                params![format!("n{i}"), vault],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO knowledge_fts(block_id,note_id,title,text) VALUES (?1,?1,?1,'zebra')",
+                [format!("n{i}")],
+            )
+            .unwrap();
+        }
+        let terms = ["zebra".to_string()];
+        let paths = |hits: Vec<Bm25NoteHit>| {
+            hits.into_iter().map(|h| h.note_path).collect::<Vec<_>>()
+        };
+        let hits = fts_bm25_vault_candidates(c, &terms, "a", "n0", 10).unwrap();
+        assert!(hits.iter().all(|hit| hit.score < 0.0), "ranked: {hits:?}");
+        assert_eq!(paths(hits), ["n1", "n2"]);
+        // More matches than the bound: unranked, and only that many rows read.
+        let hits = fts_vault_candidates_bounded(c, &terms, "a", "n0", 10, 2).unwrap();
+        assert_eq!(paths(hits), ["n1"]);
+        for ranked in [true, false] {
+            let lines: Vec<String> = c
+                .prepare(&format!("EXPLAIN QUERY PLAN {}", fts_vault_sql(ranked)))
+                .unwrap()
+                .query_map(params!["zebra", "a", "n0", 2], |r| r.get(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert!(
+                lines.iter().any(|l| l.starts_with("SEARCH n ")),
+                "notes are looked up by id: {lines:?}"
+            );
+        }
     }
 }
