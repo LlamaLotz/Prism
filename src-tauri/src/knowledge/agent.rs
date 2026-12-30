@@ -1056,6 +1056,7 @@ fn search_vault_blocking(
         offset,
         limit,
         trace_id: None,
+        request_group: None,
     };
     if mode == "blocks" {
         return search_vault_blocks(&app, &conn, &scope, &q);
@@ -1560,6 +1561,7 @@ fn get_related_core(
                     offset: 0,
                     limit: lexical_limit,
                     trace_id: None,
+                    request_group: None,
                 },
             )
         };
@@ -4007,6 +4009,7 @@ fn discover_candidates_with_engine(
                 offset: 0,
                 limit: 30,
                 trace_id: None,
+                request_group: None,
             },
         )?;
         if !hits.is_empty() {
@@ -4025,6 +4028,7 @@ fn discover_candidates_with_engine(
                 offset: 0,
                 limit: 20,
                 trace_id: None,
+                request_group: None,
             },
         )?;
         if !hits.is_empty() {

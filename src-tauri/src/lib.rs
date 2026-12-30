@@ -20,16 +20,19 @@ mod config;
 mod db;
 mod engine;
 mod fonts;
+mod graph_api;
 mod knowledge;
 mod local_llm;
 mod mcp_search;
 mod relocation;
 mod resolver;
+pub mod scale_events;
 mod search;
 pub mod linker;
 pub mod menu;
 mod path_util;
 mod structure;
+mod topics;
 mod vault_tree;
 mod watcher;
 
@@ -152,6 +155,26 @@ async fn rename_topic_tag(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateNoteRequest {
+    pub vault_path: String,
+    pub source_path: String,
+    pub content: Option<String>,
+}
+
+/// Duplicates a note into `<title> copy.md`, `<title> copy 2.md`, ...
+#[tauri::command]
+async fn duplicate_note(
+    app: tauri::AppHandle,
+    vault_path: String,
+    source_path: String,
+    content: Option<String>,
+) -> Result<vault_tree::VaultTreeNoteEntry, String> {
+    let _ = (app, vault_path, source_path, content);
+    Err("NOT_IMPLEMENTED: duplicate_note".into())
 }
 
 #[tauri::command]
@@ -3862,6 +3885,16 @@ pub fn run() {
             get_graph_version,
             resolve_note_refs,
             vault_tree::get_vault_tree_snapshot,
+            linker::mentions::scan_note_mentions,
+            linker::mentions::get_incoming_mentions,
+            topics::get_topic_summaries,
+            topics::get_topic_notes,
+            duplicate_note,
+            graph_api::get_graph_neighborhood,
+            graph_api::get_graph_binary,
+            graph_api::get_graph_nodes,
+            graph_api::find_graph_nodes,
+            engine::embeddings::get_embedding_progress,
             relocation::relocate_vault_entry,
             index_vault,
             select_file,

@@ -790,6 +790,7 @@ fn stress_10k_note_vault_reconcile_and_lexical_search_p95() {
             folder: None,
             tag: None,
             trace_id: None,
+            request_group: None,
         },
     )
     .unwrap();
@@ -808,6 +809,7 @@ fn stress_10k_note_vault_reconcile_and_lexical_search_p95() {
                 folder: None,
                 tag: None,
                 trace_id: None,
+                request_group: None,
             },
         )
         .unwrap();

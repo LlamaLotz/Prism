@@ -3502,6 +3502,15 @@ pub fn get_embedding_model_status(
     })
 }
 
+/// Reports background embedding progress for the active vault.
+#[tauri::command]
+pub async fn get_embedding_progress(
+    app: tauri::AppHandle,
+) -> Result<crate::scale_events::EmbeddingProgress, String> {
+    let _ = app;
+    Err("NOT_IMPLEMENTED: get_embedding_progress".into())
+}
+
 // ---------------------------------------------------------------------------
 // ONNX runtime loading
 // ---------------------------------------------------------------------------

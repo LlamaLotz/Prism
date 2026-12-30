@@ -17,6 +17,9 @@ pub struct SearchQuery {
     /// Client-generated retrieval-trace ID. When present, `search_knowledge`
     /// emits `retrieval-trace` events for this search.
     pub trace_id: Option<String>,
+    /// Optional cancellation group: a newer search in the same group
+    /// supersedes older ones (`CANCELLED: superseded`).
+    pub request_group: Option<String>,
 }
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
