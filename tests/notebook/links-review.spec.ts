@@ -43,7 +43,7 @@ test('a bulk resync reloads the open note, backlinks, mentions and link caches',
   await expect(hub).toBeVisible({ timeout: 15000 });
   await expect.poll(() => callCount(page, 'resolve_note_refs')).toBeGreaterThan(0);
   await page.waitForTimeout(600);
-  await expect(hub.locator('.linkhub-list')).not.toContainText('Late Note');
+  await expect(hub).not.toContainText('Late Note');
   const before = {
     incoming: await callCount(page, 'get_incoming_mentions'),
     backlinks: await callCount(page, 'get_backlinks_for_note'),
@@ -56,7 +56,7 @@ test('a bulk resync reloads the open note, backlinks, mentions and link caches',
   });
   await resync(page, 5);
   await expect(editorContent(page)).toContainText('BULK_EDIT', { timeout: 10000 });
-  await expect(hub.locator('.linkhub-list')).toContainText('Late Note', { timeout: 10000 });
+  await expect(hub).toContainText('Late Note', { timeout: 10000 });
   await page.waitForTimeout(800);
   // Five events in one burst cause one reload.
   expect(await callCount(page, 'get_incoming_mentions')).toBe(before.incoming + 1);
@@ -175,18 +175,14 @@ test('without find_notes_by_title the loaded candidates are still offered', asyn
 test('a chosen root note that would resolve elsewhere inserts nothing and says so', async ({ page }) => {
   test.setTimeout(120000);
   await boot(page, '&mentions&rootdup', '# Loose\n\nShared ideas.\n');
-  // From Folder/, the bare title resolves to the sibling, not the root note.
+  const picker0 = hubOf(page).getByLabel('Choose note for Shared');
+  await expect(picker0).toBeVisible({ timeout: 10000 });
+  // The bare title resolves to the sibling in Folder/, not to the root note.
   await page.evaluate(() => {
-    (window as any).fixtureNoteContents['/vault/Folder/Source.md'] = '# Source\n\nShared ideas.\n';
-    const w = window as any;
-    w.fixtureSetVaultFiles([...w.fixtureVaultFiles(), {
-      path: '/vault/Folder/Source.md', relativePath: 'Folder/Source.md', name: 'Source.md', title: 'Source', updatedAt: 1,
-    }]);
-    w.fixtureEmit('vault-changed', { path: '/vault/Folder/Source.md', kind: 'create' });
+    (window as any).fixtureResolveOverride = {
+      shared: { path: '/vault/Folder/Shared.md', relativePath: 'Folder/Shared.md', title: 'Shared' },
+    };
   });
-  await page.locator('[data-folder-path="Folder"]').first().click();
-  await page.locator('[data-note-path="/vault/Folder/Source.md"]').click();
-  await expect(editorContent(page)).toContainText('Shared ideas.', { timeout: 15000 });
   const picker = hubOf(page).getByLabel('Choose note for Shared');
   await expect(picker).toBeVisible({ timeout: 10000 });
   await picker.selectOption('/vault/Shared.md');

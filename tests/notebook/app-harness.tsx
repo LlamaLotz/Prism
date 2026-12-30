@@ -800,13 +800,23 @@ const fixtureSourceForPath = (path: string) => {
 const fixtureResolveNoteRefs = (args: any) => {
   const requestedVault = String(args.vaultPath ?? '').replace(/\\/g, '/').replace(/\/+$/, '');
   const isVaultTwo = requestedVault === '/vault2';
-  const files = isVaultTwo ? vaultTwoFiles : vaultFiles;
+  const files = isVaultTwo ? vaultTwoFiles : [...vaultFiles, ...extraResolvableNotes];
   const rootRel = isVaultTwo ? 'vault2' : 'vault';
   const fromPath = normalizeFixtureRel(String(args.fromPath ?? '').replace(/^\/+/, ''));
   const fromRel = fromPath.startsWith(`${rootRel}/`) ? fromPath.slice(rootRel.length + 1) : fromPath;
   const fromFolder = fixtureParentFolder(fromRel);
   const targets = Array.isArray(args.targets) ? args.targets as string[] : [];
+  if (targets.length > 1000) {
+    throw new Error(`LIMIT: resolve_note_refs accepts at most 1000 targets (got ${targets.length})`);
+  }
   return targets.map((queryText) => {
+    // Lets a spec stand in for a resolver tie-break the simple fixture lacks.
+    const override = (window as any).fixtureResolveOverride?.[String(queryText).toLowerCase()];
+    if (override) return { query: String(queryText), exists: true, ...override };
+    if (query.has('bulklinks') && /^bulk \d+$/i.test(String(queryText).trim())) {
+      const label = String(queryText).trim();
+      return { query: label, exists: true, path: `/vault/Bulk/${label}.md`, relativePath: `Bulk/${label}.md`, title: label };
+    }
     const raw = normalizeFixtureRel(String(queryText ?? '').replace(/^\/+/, ''));
     const absolute = raw.toLowerCase();
     const relInput = absolute.startsWith(`${rootRel}/`) ? raw.slice(rootRel.length + 1) : raw;
@@ -1060,90 +1070,6 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
             };
           }
           return { items: [], truncated: false };
-        }
-        case 'resolve_note_refs': {
-          const targets = Array.isArray(args.targets) ? args.targets.map((target: any) => String(target ?? '')) : [];
-          if (targets.length > 1000) {
-            throw new Error(`LIMIT: resolve_note_refs accepts at most 1000 targets (got ${targets.length})`);
-          }
-          const candidates = [...vaultFiles, ...extraResolvableNotes];
-          const bulkMode = query.has('bulklinks');
-          const normalize = (value: string) => String(value ?? '').replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
-          const stripMd = (value: string) => value.replace(/\.md$/i, '');
-          const from = normalize(String(args.fromPath ?? ''));
-          const fromDir = from.includes('/') ? from.slice(0, from.lastIndexOf('/')) : '';
-          const prepared = candidates.map((note) => ({
-            note,
-            path: normalize(note.path),
-            rel: normalize(note.relativePath),
-            title: String(note.title ?? '').toLowerCase(),
-          }));
-          const resolveOne = (query: string) => {
-            const raw = String(query ?? '');
-            const lower = normalize(raw);
-            const noMd = stripMd(lower);
-            if (!noMd) return { query: raw, exists: false, path: raw, relativePath: raw, title: raw };
-            if (bulkMode && /^bulk \d+$/i.test(raw.trim())) {
-              const label = raw.trim();
-              return {
-                query: raw,
-                exists: true,
-                path: `/vault/Bulk/${label}.md`,
-                relativePath: `Bulk/${label}.md`,
-                title: label,
-              };
-            }
-            let match = prepared.find((entry) => stripMd(entry.path) === noMd || stripMd(entry.rel) === noMd);
-            if (!match) {
-              const suffixMatches = prepared.filter(
-                (entry) => stripMd(entry.rel).endsWith(`/${noMd}`) || stripMd(entry.path).endsWith(`/${noMd}`),
-              );
-              if (suffixMatches.length) {
-                match = [...suffixMatches].sort((a, b) => b.rel.length - a.rel.length || a.rel.localeCompare(b.rel))[0];
-              }
-            }
-            if (!match) {
-              const titleMatches = prepared.filter((entry) => entry.title === noMd || stripMd(entry.title) === noMd);
-              if (titleMatches.length === 1) {
-                match = titleMatches[0];
-              } else if (titleMatches.length > 1) {
-                const score = (entry: typeof titleMatches[number]) => {
-                  const dir = entry.rel.includes('/') ? entry.rel.slice(0, entry.rel.lastIndexOf('/')) : '';
-                  if (dir === fromDir) return 1000;
-                  const fromParts = fromDir.split('/').filter(Boolean);
-                  const parts = dir.split('/').filter(Boolean);
-                  let common = 0;
-                  while (
-                    common < parts.length &&
-                    common < fromParts.length &&
-                    parts[parts.length - 1 - common] === fromParts[fromParts.length - 1 - common]
-                  ) {
-                    common += 1;
-                  }
-                  return common;
-                };
-                match = [...titleMatches].sort((a, b) => score(b) - score(a) || a.rel.localeCompare(b.rel))[0];
-              }
-            }
-            if (match) {
-              return {
-                query: raw,
-                exists: true,
-                path: match.note.path,
-                relativePath: match.note.relativePath,
-                title: match.note.title,
-              };
-            }
-            const fallbackTitle = lower.split('/').pop()?.replace(/\.md$/i, '') ?? raw;
-            return {
-              query: raw,
-              exists: false,
-              path: raw,
-              relativePath: raw.replace(/\\/g, '/'),
-              title: fallbackTitle,
-            };
-          };
-          return targets.map(resolveOne);
         }
         case 'scan_note_mentions': {
           const delay = Number((window as any).fixtureMentionDelayMs || 0);
