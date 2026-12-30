@@ -494,7 +494,7 @@ const NOTE_BLOCKS_SQL: &str = "SELECT b.note_id,b.id,b.kind,b.anchor,b.heading_p
 /// Every row of a stretch of the index, for words too common to match through
 /// it.
 const WINDOW_ROWS_SQL: &str = "SELECT f.rowid,f.note_id,f.block_id,f.title,f.text,0.0
-     FROM knowledge_fts f WHERE f.rowid>=?1 AND f.rowid<?2 ORDER BY f.rowid";
+     FROM knowledge_fts f WHERE f.rowid>=?1 ORDER BY f.rowid LIMIT ?2";
 
 /// The rows matching the rarer words of a query, to be checked for the common
 /// ones.
@@ -523,14 +523,17 @@ const FTS_META_SQL: &str = "SELECT m.note_id,n.path,n.title
 /// them before the first row, and `bm25` reads them all to weigh the word), so
 /// rows are read from the index's own table and checked for it instead.
 const BROAD_WORD_ROWS: f64 = 150_000.0;
+/// ...and in at least this share of the rows, so that reading rows finds enough
+/// of them quickly.
+const BROAD_WORD_SHARE: f64 = 0.015;
 /// Stretches of the index, and rows in each, a word's frequency is judged from.
 const SAMPLE_STRETCHES: i64 = 8;
 const SAMPLE_ROWS: i64 = 200;
-const SAMPLE_SQL: &str =
-    "SELECT f.title,f.text FROM knowledge_fts f WHERE f.rowid>=?1 AND f.rowid<?2";
+const SAMPLE_SQL: &str = "SELECT f.title,f.text FROM knowledge_fts f
+     WHERE f.rowid>=?1 ORDER BY f.rowid LIMIT ?2";
 /// Index rows read when every word is broad. Such words are in enough rows to
 /// fill the result long before this; words that rarely meet stop here.
-const BROAD_SCAN_ROWS: i64 = 150_000;
+const BROAD_SCAN_ROWS: i64 = 100_000;
 /// Rows read for names in the metadata rows: of a stretch of the index, and of
 /// the matches of the rarer words.
 const BROAD_META_ROWS: usize = 60_000;
@@ -540,6 +543,39 @@ const RARE_META_ROWS: usize = 4_000;
 const FILTERED_NOTES: usize = 2_000;
 /// Matching rows looked at for names in the metadata rows, as in `FTS_META_SQL`.
 const FTS_META_MATCHES: usize = 20_000;
+
+/// `BROAD_WORD_ROWS` and `BROAD_SCAN_ROWS`, which tests make small so that a
+/// vault of a few thousand notes shows how a large one is read.
+#[derive(Clone, Copy)]
+struct Limits {
+    broad_word_rows: f64,
+    scan_rows: i64,
+}
+
+const LIMITS: Limits = Limits {
+    broad_word_rows: BROAD_WORD_ROWS,
+    scan_rows: BROAD_SCAN_ROWS,
+};
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LIMITS: std::cell::Cell<Option<Limits>> = const { std::cell::Cell::new(None) };
+    /// Index rows stepped through by the searches of this thread.
+    static ROWS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn limits() -> Limits {
+    #[cfg(test)]
+    if let Some(limits) = TEST_LIMITS.with(|limits| limits.get()) {
+        return limits;
+    }
+    LIMITS
+}
+
+fn count_row() {
+    #[cfg(test)]
+    ROWS_READ.with(|rows| rows.set(rows.get() + 1));
+}
 
 /// A word of a query, as it is indexed.
 struct Word {
@@ -612,7 +648,8 @@ fn plan_scan(c: &Connection, tokens: &[String]) -> rusqlite::Result<Option<Broad
         return Ok(None);
     };
     let span = last - first + 1;
-    if (span as f64) <= BROAD_WORD_ROWS {
+    let broad_rows = limits().broad_word_rows;
+    if (span as f64) <= broad_rows {
         return Ok(None);
     }
     // A token of several words is a phrase, which the index answers.
@@ -634,9 +671,10 @@ fn plan_scan(c: &Connection, tokens: &[String]) -> rusqlite::Result<Option<Broad
     let mut sample = c.prepare(SAMPLE_SQL)?;
     for stretch in 0..SAMPLE_STRETCHES {
         let start = first + span / SAMPLE_STRETCHES * stretch;
-        let mut rows = sample.query([start, start + SAMPLE_ROWS])?;
+        let mut rows = sample.query([start, SAMPLE_ROWS])?;
         while let Some(row) = rows.next()? {
             read += 1;
+            count_row();
             let title = row.get_ref(0)?.as_str()?;
             let text = row.get_ref(1)?.as_str()?;
             for (word, count) in words.iter().zip(&mut found) {
@@ -649,8 +687,9 @@ fn plan_scan(c: &Connection, tokens: &[String]) -> rusqlite::Result<Option<Broad
     let mut broad = Vec::new();
     let mut rare = Vec::new();
     for ((token, word), count) in tokens.iter().zip(words).zip(found) {
+        let share = count as f64 / read.max(1) as f64;
         match word {
-            Some(word) if count as f64 / read.max(1) as f64 * span as f64 > BROAD_WORD_ROWS => {
+            Some(word) if share >= BROAD_WORD_SHARE && share * span as f64 > broad_rows => {
                 broad.push(word)
             }
             _ => rare.push(fts_query(token)),
@@ -1240,7 +1279,7 @@ pub(crate) fn lexical_with_cancel(
                     .map_err(map_err)?
                     .unwrap_or(0);
                 stmt = c.prepare(WINDOW_ROWS_SQL).map_err(map_err)?;
-                stmt.query([first, first.saturating_add(BROAD_SCAN_ROWS)])
+                stmt.query([first, limits().scan_rows])
                     .map_err(map_err)?
             }
         };
@@ -1260,6 +1299,7 @@ pub(crate) fn lexical_with_cancel(
                 break;
             };
             read += 1;
+            count_row();
             if read % 1024 == 0 && is_cancelled() {
                 return Err(cancelled_error());
             }
@@ -1503,6 +1543,7 @@ pub(crate) fn lexical_with_cancel(
                     break;
                 };
                 read += 1;
+                count_row();
                 if read % 1024 == 0 && is_cancelled() {
                     return Err(cancelled_error());
                 }
@@ -3587,6 +3628,163 @@ pub(crate) mod scale_timing {
             assert_eq!(small_hits, 3);
         }
     }
+    fn read_with<T>(limits: Option<Limits>, f: impl FnOnce() -> T) -> (T, usize) {
+        TEST_LIMITS.with(|cell| cell.set(limits));
+        ROWS_READ.with(|rows| rows.set(0));
+        let value = f();
+        TEST_LIMITS.with(|cell| cell.set(None));
+        (value, ROWS_READ.with(|rows| rows.get()))
+    }
+
+    fn outline(hits: &[SearchHit]) -> Vec<(String, Option<String>, Option<String>, String)> {
+        hits.iter()
+            .map(|hit| {
+                (
+                    hit.path.clone(),
+                    hit.match_kind.clone(),
+                    hit.block_id.clone(),
+                    hit.snippet.clone(),
+                )
+            })
+            .collect()
+    }
+
+    fn text_query(text: &str) -> SearchQuery {
+        SearchQuery {
+            text: text.into(),
+            ..Default::default()
+        }
+    }
+
+    const SMALL_LIMITS: Limits = Limits {
+        broad_word_rows: 1_000.0,
+        scan_rows: 6_000,
+    };
+
+    #[test]
+    fn rows_read_for_a_common_word_do_not_grow_with_the_vault() {
+        let queries = [
+            "common",
+            "com",
+            "common filler",
+            "comm subj",
+            "common number17",
+            "zzzznotfound",
+        ];
+        let read = |count: usize| {
+            let c = crate::db::Database::open(":memory:").unwrap().conn;
+            let vault = synthetic_vault(&c, "/big", count, 1);
+            queries.map(|text| {
+                let (hits, rows) = read_with(Some(SMALL_LIMITS), || {
+                    lexical(&c, &vault, &text_query(text)).unwrap()
+                });
+                assert_eq!(hits.is_empty(), text == "zzzznotfound", "{text}");
+                rows
+            })
+        };
+        let small = read(4_000);
+        let large = read(16_000);
+        for ((text, small), large) in queries.iter().zip(small).zip(large) {
+            // The sample and at most one stretch of the index.
+            let bound = (SAMPLE_STRETCHES * SAMPLE_ROWS) as usize + 6_000;
+            assert!(small <= bound && large <= bound, "{text}: {small} then {large}");
+            assert!(large <= small + small / 10 + 50, "{text}: {small} then {large}");
+        }
+    }
+
+    /// Reading rows for a common word must name what matching it through the
+    /// index does.
+    #[test]
+    fn common_words_read_from_rows_match_the_index() {
+        let c = crate::db::Database::open(":memory:").unwrap().conn;
+        let vault = synthetic_vault(&c, "/big", 1_500, 1);
+        synthetic_vault(&c, "/other", 100, 1);
+        c.execute(
+            "INSERT OR IGNORE INTO notes(id,title,path) SELECT path,title,path FROM knowledge_notes",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO tags(note_id,tag_name)
+             SELECT path,'Few' FROM knowledge_notes WHERE title LIKE '%7' AND vault_id=?1",
+            [&vault],
+        )
+        .unwrap();
+        // Words inside a multi-word alias are only in a metadata row, and an
+        // accented word is indexed without its accent.
+        c.execute(
+            "UPDATE knowledge_fts SET text='the common Caf\u{e9} alias'
+             WHERE rowid IN (SELECT fts_rowid FROM knowledge_note_meta WHERE note_id=?1)",
+            [format!("{vault}-9")],
+        )
+        .unwrap();
+        for text in ["common", "com", "common filler", "comm subj", "common number17", "cafe common"] {
+            for tag in [None, Some("few")] {
+                let query = SearchQuery {
+                    tag: tag.map(str::to_string),
+                    ..text_query(text)
+                };
+                let index = lexical(&c, &vault, &query).unwrap();
+                let (rows, read) =
+                    read_with(Some(SMALL_LIMITS), || lexical(&c, &vault, &query).unwrap());
+                assert!(read > 0, "{text}");
+                assert_eq!(outline(&rows), outline(&index), "{text} {tag:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn words_are_folded_like_the_index_folds_them() {
+        let word = |text: &str, prefix| Word {
+            text: text.into(),
+            prefix,
+        };
+        assert!(has_word("Un CAF\u{c9} noir", &word("cafe", false)));
+        assert!(has_word("snake_case-name", &word("case", false)));
+        assert!(has_word("neuroscience", &word("neuro", true)));
+        assert!(!has_word("neuroscience", &word("neuro", false)));
+        assert!(!has_word("aneuro", &word("neuro", true)));
+    }
+
+    #[test]
+    fn row_reads_and_filters_use_their_keys() {
+        let c = crate::db::Database::open(":memory:").unwrap().conn;
+        c.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_tags_name_nocase ON tags(tag_name COLLATE NOCASE, note_id)",
+        )
+        .unwrap();
+        let plan = |sql: &str| -> String {
+            let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let unbound = vec![rusqlite::types::Value::Null; stmt.parameter_count()];
+            stmt.query_map(rusqlite::params_from_iter(unbound), |r| r.get::<_, String>(3))
+                .unwrap()
+                .map(|row| row.unwrap())
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+        // A rowid range on the index, not a scan of all of it.
+        for sql in [SAMPLE_SQL, WINDOW_ROWS_SQL] {
+            let plan = plan(sql);
+            assert!(plan.contains("VIRTUAL TABLE INDEX") && plan.contains(":>"), "{sql}: {plan}");
+            assert!(!plan.contains("TEMP B-TREE"), "{sql}: {plan}");
+        }
+        let rare = plan(RARE_ROWS_SQL);
+        assert!(rare.contains("VIRTUAL TABLE INDEX 0:M"), "{rare}");
+        let filter = plan(&build_dynamic_sql(ROW_FILTER_SQL, Some(4), 0));
+        assert!(filter.contains("SEARCH n "), "{filter}");
+        let blocks = plan(NOTE_BLOCKS_SQL);
+        assert!(blocks.contains("knowledge_blocks_note"), "{blocks}");
+        let meta = plan(META_ROW_SQL);
+        assert!(meta.contains("SEARCH knowledge_note_meta"), "{meta}");
+        let tagged = plan(TAGGED_NOTES_SQL);
+        assert!(tagged.contains("idx_tags_name_nocase (tag_name=?"), "{tagged}");
+        let folder = plan(FOLDER_NOTES_SQL);
+        assert!(folder.contains("path>? AND path<?"), "{folder}");
+        let rows = plan(NOTE_ROWS_SQL);
+        assert!(rows.contains("knowledge_blocks_note"), "{rows}");
+        assert!(rows.contains("VIRTUAL TABLE INDEX 0:="), "{rows}");
+    }
+
     /// A database of several vaults with folders and tags, for comparing
     /// results; written once so two builds read the very same rows.
     fn comparison_database(path: &str) {
