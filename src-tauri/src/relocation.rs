@@ -584,6 +584,82 @@ struct RelocationUpdate {
     new_title: Option<String>,
 }
 
+fn relocation_table_has_column(conn: &Connection, table: &str, column: &str) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+        params![table, column],
+        |r| r.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
+/// Removes leftover rows keyed to a relocation destination path that does not
+/// belong to a live note, so moving source rows there cannot hit stale unique
+/// keys (tags, edges, backlinks, provenance, deleted knowledge ghosts).
+fn clear_stale_relocation_destinations(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS _reloc_dead(new TEXT PRIMARY KEY);
+         DELETE FROM _reloc_dead;
+         INSERT OR IGNORE INTO _reloc_dead(new)
+           SELECT DISTINCT new FROM _reloc_map
+           WHERE NOT EXISTS (SELECT 1 FROM notes WHERE id = new OR path = new)
+             AND NOT EXISTS (
+               SELECT 1 FROM knowledge_notes k
+               WHERE k.path = new AND k.deleted = 0
+             );",
+    )
+    .map_err(|e| e.to_string())?;
+    for (table, column) in [
+        ("aliases", "note_id"),
+        ("tags", "note_id"),
+        ("embeddings", "note_id"),
+        ("block_embeddings", "note_id"),
+        ("note_embeddings", "note_id"),
+        ("block_vectors_i8", "note_id"),
+        ("backlinks", "source_path"),
+        ("backlinks", "target_path"),
+        ("links", "source"),
+        ("links", "target"),
+        ("resolved_graph_edges", "source"),
+        ("resolved_graph_edges", "target"),
+        ("denied_links", "note_path"),
+        ("note_history_deltas", "note_path"),
+        ("note_history_base", "note_path"),
+        ("knowledge_embedding_provenance", "path"),
+        ("document_outputs", "path"),
+    ] {
+        if !relocation_table_has_column(conn, table, column) {
+            continue;
+        }
+        conn.execute(
+            &format!(
+                "DELETE FROM {table}
+                 WHERE {column} IN (SELECT new FROM _reloc_dead)"
+            ),
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    // Remove deleted knowledge ghost rows at dead destination paths (their
+    // UNIQUE path would block moving the source row there).
+    for sql in [
+        "DELETE FROM knowledge_chunk_blocks WHERE note_id IN (SELECT id FROM knowledge_notes WHERE path IN (SELECT new FROM _reloc_dead) AND deleted<>0)",
+        "DELETE FROM knowledge_fts WHERE note_id IN (SELECT id FROM knowledge_notes WHERE path IN (SELECT new FROM _reloc_dead) AND deleted<>0)",
+        "DELETE FROM knowledge_note_meta WHERE note_id IN (SELECT id FROM knowledge_notes WHERE path IN (SELECT new FROM _reloc_dead) AND deleted<>0)",
+        "DELETE FROM knowledge_edges WHERE source IN (SELECT id FROM knowledge_notes WHERE path IN (SELECT new FROM _reloc_dead) AND deleted<>0) OR target_ref IN (SELECT new FROM _reloc_dead)",
+        "DELETE FROM knowledge_blocks WHERE note_id IN (SELECT id FROM knowledge_notes WHERE path IN (SELECT new FROM _reloc_dead) AND deleted<>0)",
+    ] {
+        conn.execute(sql, []).map_err(|e| e.to_string())?;
+    }
+    conn.execute(
+        "DELETE FROM knowledge_notes
+         WHERE path IN (SELECT new FROM _reloc_dead) AND deleted<>0",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 fn apply_relocation_updates_in_tx(
     conn: &Connection,
     updates: &[RelocationUpdate],
@@ -615,6 +691,7 @@ fn apply_relocation_updates_in_tx(
                 .map_err(|e| e.to_string())?;
         }
     }
+    clear_stale_relocation_destinations(conn)?;
     // Update title/parent columns while rows still carry their old paths.
     conn.execute(
         "UPDATE notes SET
@@ -731,6 +808,20 @@ pub fn rewrite_wikilinks(
     old_stem: &str,
     new_stem: &str,
 ) -> String {
+    rewrite_wikilinks_matching(content, kind, old_rel, new_rel, old_stem, new_stem, |_| true)
+}
+
+/// Like `rewrite_wikilinks` but only rewrites links whose raw target satisfies
+/// `allow` (used to keep duplicate-title links that resolve elsewhere intact).
+pub(crate) fn rewrite_wikilinks_matching(
+    content: &str,
+    kind: &str,
+    old_rel: &str,
+    new_rel: &str,
+    old_stem: &str,
+    new_stem: &str,
+    mut allow: impl FnMut(&str) -> bool,
+) -> String {
     let old_rel = normalize_rel(old_rel);
     let new_rel = normalize_rel(new_rel);
     let mut out = String::with_capacity(content.len());
@@ -757,60 +848,61 @@ pub fn rewrite_wikilinks(
         let target_original = leading_dot.trim_matches('/');
         let target_lower = target_original.to_lowercase();
         let mut new_target: Option<String> = None;
-        if kind == "folder" {
-            if let Some(suffix) = strip_rel_prefix(target_original, &old_rel) {
-                let rebuilt = if suffix.is_empty() {
-                    new_rel.clone()
-                } else {
-                    format!("{}/{}", new_rel, suffix)
-                };
-                new_target = Some(rebuilt);
-            }
-        } else {
-            let old_without_ext = old_rel
-                .strip_suffix(".md")
-                .or_else(|| old_rel.strip_suffix(".markdown"))
-                .unwrap_or(&old_rel);
-            let new_without_ext = new_rel
-                .strip_suffix(".md")
-                .or_else(|| new_rel.strip_suffix(".markdown"))
-                .unwrap_or(&new_rel);
-            if target_lower == old_rel.to_lowercase()
-                || target_lower == old_without_ext.to_lowercase()
-            {
-                let had_ext = target_lower.ends_with(".md") || target_lower.ends_with(".markdown");
-                new_target = Some(if had_ext {
-                    if new_rel.to_lowercase().ends_with(".md") {
-                        new_rel.clone()
-                    } else {
-                        format!("{new_rel}.md")
-                    }
-                } else {
-                    new_without_ext.to_string()
-                });
-            } else if !old_stem.is_empty()
-                && old_stem.to_lowercase() != new_stem.to_lowercase()
-                && target_lower == old_stem.to_lowercase()
-            {
-                new_target = Some(new_stem.to_string());
-            } else if target_lower != new_without_ext.to_lowercase()
-                && target_lower != new_rel.to_lowercase()
-            {
-                // Path-qualified links whose target sits inside the moved
-                // folder should follow the folder prefix as well.
+        if allow(target_original) {
+            if kind == "folder" {
                 if let Some(suffix) = strip_rel_prefix(target_original, &old_rel) {
-                    new_target = Some(if suffix.is_empty() {
+                    let rebuilt = if suffix.is_empty() {
                         new_rel.clone()
                     } else {
                         format!("{}/{}", new_rel, suffix)
+                    };
+                    new_target = Some(rebuilt);
+                }
+            } else {
+                let old_without_ext = old_rel
+                    .strip_suffix(".md")
+                    .or_else(|| old_rel.strip_suffix(".markdown"))
+                    .unwrap_or(&old_rel);
+                let new_without_ext = new_rel
+                    .strip_suffix(".md")
+                    .or_else(|| new_rel.strip_suffix(".markdown"))
+                    .unwrap_or(&new_rel);
+                if target_lower == old_rel.to_lowercase()
+                    || target_lower == old_without_ext.to_lowercase()
+                {
+                    let had_ext = target_lower.ends_with(".md")
+                        || target_lower.ends_with(".markdown");
+                    new_target = Some(if had_ext {
+                        if new_rel.to_lowercase().ends_with(".md") {
+                            new_rel.clone()
+                        } else {
+                            format!("{new_rel}.md")
+                        }
+                    } else {
+                        new_without_ext.to_string()
                     });
+                } else if !old_stem.is_empty()
+                    && old_stem.to_lowercase() != new_stem.to_lowercase()
+                    && target_lower == old_stem.to_lowercase()
+                {
+                    new_target = Some(new_stem.to_string());
+                } else if target_lower != new_without_ext.to_lowercase()
+                    && target_lower != new_rel.to_lowercase()
+                {
+                    // Path-qualified links whose target sits inside the moved
+                    // folder should follow the folder prefix as well.
+                    if let Some(suffix) = strip_rel_prefix(target_original, &old_rel) {
+                        new_target = Some(if suffix.is_empty() {
+                            new_rel.clone()
+                        } else {
+                            format!("{}/{}", new_rel, suffix)
+                        });
+                    }
                 }
             }
         }
         if let Some(replacement) = new_target {
-            let prefix = if target_part.starts_with(char::is_whitespace) { "" } else { "" };
             out.push_str("[[");
-            out.push_str(prefix);
             out.push_str(&replacement);
             out.push_str(anchor_part);
             out.push_str(alias_part);
@@ -1067,28 +1159,6 @@ fn collect_rewrite_sources(
     Ok(sources)
 }
 
-fn atomic_write_text(path: &Path, content: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let tmp = path.with_file_name(format!(
-        ".{}.{}.prism-tmp",
-        path.file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "note".into()),
-        uuid::Uuid::new_v4().simple()
-    ));
-    fs::write(&tmp, content).map_err(|e| e.to_string())?;
-    match fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            let result = fs::write(path, content).map_err(|e| e.to_string());
-            let _ = fs::remove_file(&tmp);
-            result
-        }
-    }
-}
-
 fn rewrite_phase(
     conn: &Connection,
     vault_id: &str,
@@ -1128,7 +1198,7 @@ fn rewrite_phase(
             }
             crate::engine::indexer::suppress_self_write(&physical, crate::engine::indexer::SELF_WRITE_MASK_MS);
             crate::engine::indexer::suppress_self_write(&logical, crate::engine::indexer::SELF_WRITE_MASK_MS);
-            atomic_write_text(&physical, &updated)?;
+            crate::atomic_write_note_file(&physical, &updated)?;
             // Refresh derived link state for the rewritten source note.
             let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
             let path_id = crate::path_util::path_id(&logical);
@@ -1491,11 +1561,11 @@ fn validate_relocate_paths(
             "INVALID_INPUT: Folders can be nested up to {max_depth} levels deep"
         ));
     }
-    if kind == "folder"
-        && (new_rel.eq_ignore_ascii_case(&old_rel)
-            || rel_under(&new_rel, &old_rel))
-    {
-        return Err("CONFLICT: A folder cannot be moved into itself or a descendant".into());
+    if kind == "folder" {
+        let case_only = new_rel != old_rel && new_rel.eq_ignore_ascii_case(&old_rel);
+        if new_rel == old_rel || (!case_only && rel_under(&new_rel, &old_rel)) {
+            return Err("CONFLICT: A folder cannot be moved into itself or a descendant".into());
+        }
     }
     if kind == "note" && old_rel == new_rel {
         return Err("CONFLICT: Source and destination are the same".into());
@@ -1535,7 +1605,7 @@ pub fn relocate_vault_entry_sync(
     let new_physical = router.resolve_physical_for_read(&scope.root, &new_abs);
     let old_key = crate::path_util::path_id(&old_abs);
     let new_key = crate::path_util::path_id(&new_abs);
-    let same_note_identity = kind == "note"
+    let same_note_identity = (kind == "note" || kind == "folder")
         && old_key != new_key
         && crate::path_util::compare_key(&old_key) == crate::path_util::compare_key(&new_key);
     let new_physical_key = crate::path_util::path_id(&new_physical);
@@ -2174,6 +2244,106 @@ mod tests {
         assert!(result.is_err(), "failed SQL update must propagate");
         let row = get_relocation_row(conn, "reloc_fail").unwrap().unwrap();
         assert_eq!(row.state, "failed");
+    }
+
+    #[test]
+    fn relocation_clears_stale_destination_rows_before_updating() {
+        let (_dir, database, scope, root_key, root) =
+            setup_vault(&[("A/Note.md", "# Note\n\n@topic")]);
+        let conn = &database.conn;
+        let old_note = crate::path_util::path_id(&root.join("A/Note.md"));
+        let new_note = crate::path_util::path_id(&root.join("Archive/A/Note.md"));
+        conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        conn.execute(
+            "INSERT INTO tags(note_id,tag_name) VALUES (?1,'topic')",
+            params![new_note],
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+        conn.execute(
+            "INSERT INTO resolved_graph_edges(source,target) VALUES (?1,?2)",
+            params![new_note, new_note],
+        )
+        .unwrap();
+        let row = RelocationRow {
+            id: "reloc_stale".into(),
+            vault_root: root_key.clone(),
+            kind: "folder".into(),
+            old_rel: "A".into(),
+            new_rel: "Archive/A".into(),
+            state: "pending".into(),
+            fs_done: false,
+            total_items: 3,
+            moved_items: 0,
+            error: None,
+        };
+        run_relocation_job(conn, &scope.vault_id, &root, &PathRouter::default(), row, &|_| {})
+            .expect("stale destination rows must not fail relocation");
+        let new_tags: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM tags WHERE note_id=?1 AND tag_name='topic'",
+                params![new_note],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(new_tags, 1);
+        let old_rows: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM tags WHERE note_id=?1",
+                params![old_note],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(old_rows, 0);
+    }
+
+    #[test]
+    fn case_only_folder_relocation_is_allowed_and_preserves_identity() {
+        assert!(validate_relocate_paths("folder", "NoteFolder", "notefolder").is_ok());
+        let (_dir, database, scope, root_key, root) =
+            setup_vault(&[("NoteFolder/Note.md", "# Note")]);
+        let conn = &database.conn;
+        let old_note = crate::path_util::path_id(&root.join("NoteFolder/Note.md"));
+        let kn_id: String = conn
+            .query_row(
+                "SELECT id FROM knowledge_notes WHERE vault_id=?1 AND path=?2",
+                params![scope.vault_id, old_note],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let row = RelocationRow {
+            id: "reloc_folder_case".into(),
+            vault_root: root_key.clone(),
+            kind: "folder".into(),
+            old_rel: "NoteFolder".into(),
+            new_rel: "notefolder".into(),
+            state: "pending".into(),
+            fs_done: false,
+            total_items: 2,
+            moved_items: 0,
+            error: None,
+        };
+        run_relocation_job(conn, &scope.vault_id, &root, &PathRouter::default(), row, &|_| {})
+            .unwrap();
+        assert!(root.join("notefolder/Note.md").exists());
+        let new_note = crate::path_util::path_id(&root.join("notefolder/Note.md"));
+        let moved: Option<String> = conn
+            .query_row(
+                "SELECT id FROM knowledge_notes WHERE vault_id=?1 AND path=?2 AND deleted=0",
+                params![scope.vault_id, new_note],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(moved.as_deref(), Some(kn_id.as_str()));
+        let folder_kind: String = conn
+            .query_row(
+                "SELECT rel_path FROM vault_folders WHERE vault_root=?1 LIMIT 1",
+                params![root_key],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(folder_kind.eq_ignore_ascii_case("notefolder"), "{folder_kind}");
     }
 
     #[test]

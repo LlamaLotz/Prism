@@ -194,33 +194,54 @@ fn temp_sibling_path(target: &Path) -> PathBuf {
     ))
 }
 
-fn has_crlf(bytes: &[u8]) -> bool {
-    bytes.windows(2).any(|w| w == b"\r\n")
-}
-
-fn has_lf(bytes: &[u8]) -> bool {
-    bytes.iter().any(|b| *b == b'\n')
-}
-
-fn match_existing_line_endings(content: &str, existing: Option<&[u8]>) -> String {
-    let Some(existing) = existing else {
-        return content.to_string();
+fn resolve_write_target(path: &Path) -> PathBuf {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return path.to_path_buf();
     };
-    if has_crlf(existing) {
-        let lf = content.replace("\r\n", "\n");
-        lf.replace('\n', "\r\n")
-    } else if has_lf(existing) {
-        content.replace("\r\n", "\n")
+    if !meta.file_type().is_symlink() {
+        return path.to_path_buf();
+    }
+    let Ok(link) = fs::read_link(path) else {
+        return path.to_path_buf();
+    };
+    let resolved = if link.is_absolute() {
+        link
     } else {
-        content.to_string()
+        path.parent().unwrap_or_else(|| Path::new(".")).join(link)
+    };
+    crate::path_util::canonical_path(&resolved).unwrap_or(resolved)
+}
+
+#[cfg(windows)]
+fn set_windows_file_attributes(path: &Path, attrs: u32) {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetFileAttributesW(file_name: *const u16, file_attributes: u32) -> i32;
+    }
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        SetFileAttributesW(wide.as_ptr(), attrs);
     }
 }
 
-/// Writes `content` to a temp file in the target's folder, flushes it to disk,
-/// then atomically replaces the target. Read-only targets return an error
-/// instead of being replaced, and existing CRLF/LF style is preserved.
-fn write_atomic_note(path: &Path, content: &str, existing: Option<&[u8]>) -> Result<(), String> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
+/// Shared atomic note writer: writes a temp file in the same folder, flushes
+/// and syncs it, preserves permissions, resolves symlinks to their target, and
+/// replaces the target. On Windows rename can fail while another program has
+/// the file open; retries for ~250 ms then falls back to an in-place write.
+pub(crate) fn atomic_write_note_file(path: &Path, content: &str) -> Result<(), String> {
+    let target = resolve_write_target(path);
+    let target_meta = fs::metadata(&target).ok();
+    #[cfg(windows)]
+    let target_attributes = target_meta.as_ref().map(|meta| {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes()
+    });
+    if let Some(meta) = &target_meta {
         if meta.permissions().readonly() {
             return Err(format!(
                 "Failed to write '{}': Permission denied (file is read-only)",
@@ -228,25 +249,63 @@ fn write_atomic_note(path: &Path, content: &str, existing: Option<&[u8]>) -> Res
             ));
         }
     }
-    let bytes = match_existing_line_endings(content, existing);
-    let tmp = temp_sibling_path(path);
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    let tmp = temp_sibling_path(&target);
     let write_result = (|| -> Result<(), String> {
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&tmp)
             .map_err(|e| e.to_string())?;
-        file.write_all(bytes.as_bytes()).map_err(|e| e.to_string())?;
+        file.write_all(content.as_bytes()).map_err(|e| e.to_string())?;
         file.flush().map_err(|e| e.to_string())?;
         file.sync_all().map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        if let Ok(meta) = fs::metadata(path) {
+        if let Some(meta) = &target_meta {
             let _ = fs::set_permissions(&tmp, meta.permissions());
         }
-        if let Err(error) = fs::rename(&tmp, path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(error.to_string());
+        let mut last_error: Option<std::io::Error> = None;
+        for attempt in 0..=5 {
+            match fs::rename(&tmp, &target) {
+                Ok(()) => {
+                    #[cfg(windows)]
+                    if let Some(attrs) = target_attributes {
+                        set_windows_file_attributes(&target, attrs);
+                    }
+                    return Ok(());
+                }
+                Err(error) => {
+                    last_error = Some(error);
+                    if attempt < 5 {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                }
+            }
         }
+        // Fall back to the old in-place write (needed when Windows denies a
+        // rename because another program holds the file open without delete
+        // sharing).
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&target)
+            .map_err(|error| {
+                format!(
+                    "{}: {error}",
+                    last_error
+                        .as_ref()
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "rename failed".into())
+                )
+            })?;
+        file.write_all(content.as_bytes()).map_err(|e| e.to_string())?;
+        file.flush().map_err(|e| e.to_string())?;
+        let _ = file.sync_all();
+        let _ = fs::remove_file(&tmp);
         Ok(())
     })();
     if write_result.is_err() {
@@ -1457,14 +1516,9 @@ async fn write_file(
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
         }
-        let existing_bytes = if physical.is_file() {
-            Some(fs::read(&physical).map_err(|e| e.to_string())?)
-        } else {
-            None
-        };
         suppress_self_write(&physical, SELF_WRITE_MASK_MS);
         suppress_self_write(&logical, SELF_WRITE_MASK_MS);
-        write_atomic_note(&physical, &content, existing_bytes.as_deref())?;
+        atomic_write_note_file(&physical, &content)?;
 
         knowledge::sync_file(&app_handle, Path::new(&file_id), &content)?;
 
@@ -2015,8 +2069,13 @@ fn rename_folder(
     {
         return Err("Cannot rename the app-managed 'note metadata' folder".to_string());
     }
-    // The new path must not collide with an existing entry.
-    if new_dir.exists() {
+    let old_dir_key = path_util::path_id(&old_dir);
+    let new_dir_key = path_util::path_id(&new_dir);
+    let same_identity = old_dir_key != new_dir_key
+        && path_util::compare_key(&old_dir_key) == path_util::compare_key(&new_dir_key);
+    // The new path must not collide with an existing entry (case-only rename
+    // names the same directory on Windows and is allowed).
+    if new_dir.exists() && !same_identity {
         return Err(format!(
             "A folder named '{}' already exists",
             new_relative_path
@@ -2032,7 +2091,16 @@ fn rename_folder(
     suppress_self_write(&new_dir, SELF_WRITE_MASK_MS);
     engine::indexer::suppress_prefix_self_write(&old_dir, 10_000);
     engine::indexer::suppress_prefix_self_write(&new_dir, 10_000);
-    fs::rename(&old_dir, &new_dir).map_err(|e| e.to_string())?;
+    if same_identity {
+        let tmp = temp_sibling_path(&new_dir);
+        fs::rename(&old_dir, &tmp).map_err(|e| e.to_string())?;
+        if let Err(error) = fs::rename(&tmp, &new_dir) {
+            let _ = fs::rename(&tmp, &old_dir);
+            return Err(error.to_string());
+        }
+    } else {
+        fs::rename(&old_dir, &new_dir).map_err(|e| e.to_string())?;
+    }
 
     // Re-point every DB row under the old path to the new path so
     // embeddings, history and graph edges survive the move.
@@ -4363,24 +4431,64 @@ mod scale_files_tests {
     use super::*;
 
     #[test]
-    fn atomic_write_preserves_crlf_and_rejects_readonly_targets() {
+    fn atomic_write_keeps_exact_content_and_rejects_readonly_targets() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("Note.md");
         fs::write(&path, "a\r\nb\r\n").unwrap();
-        let existing = fs::read(&path).unwrap();
-        write_atomic_note(&path, "x\ny\n", Some(&existing)).unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), "x\r\ny\r\n");
+        atomic_write_note_file(&path, "x\ny\n").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "x\ny\n");
 
         let mut perms = fs::metadata(&path).unwrap().permissions();
         perms.set_readonly(true);
         fs::set_permissions(&path, perms).unwrap();
-        let error = write_atomic_note(&path, "changed", None).unwrap_err();
+        let error = atomic_write_note_file(&path, "changed").unwrap_err();
         assert!(error.contains("read-only"), "{error}");
-        assert_eq!(fs::read_to_string(&path).unwrap(), "x\r\ny\r\n");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "x\ny\n");
         let mut perms = fs::metadata(&path).unwrap().permissions();
         #[allow(clippy::permissions_set_readonly_false)]
         perms.set_readonly(false);
         fs::set_permissions(&path, perms).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn atomic_write_retries_then_falls_back_when_file_is_open_without_delete_sharing() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Open.md");
+        fs::write(&path, "old").unwrap();
+        let holder = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0x1 | 0x2)
+            .open(&path)
+            .unwrap();
+        let start = std::time::Instant::now();
+        atomic_write_note_file(&path, "new").unwrap();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= std::time::Duration::from_millis(150),
+            "should retry rename before falling back ({elapsed:?})"
+        );
+        drop(holder);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_preserves_symlinks_and_permissions() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("Target.md");
+        let link = dir.path().join("Link.md");
+        fs::write(&target, "old").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&target, &link).unwrap();
+        atomic_write_note_file(&link, "new").unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+        let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "permissions must be preserved");
     }
 
     #[test]

@@ -167,8 +167,8 @@ const FOLDER_NOTES_CURSOR_SQL: &str =
     "SELECT id, title, COALESCE(parent_rel,''), mtime_ns, updated_at
      FROM notes
      WHERE parent_rel = ?1 AND id >= ?2 AND id < ?3
-       AND (title COLLATE NOCASE > ?4
-            OR (title COLLATE NOCASE = ?4 AND id > ?5))
+       AND title COLLATE NOCASE >= ?4
+       AND (title COLLATE NOCASE > ?4 OR id > ?5)
      ORDER BY title COLLATE NOCASE, id
      LIMIT ?6";
 
@@ -196,7 +196,7 @@ fn decode_cursor(raw: &str) -> Result<NotesCursor, String> {
     serde_json::from_slice(&bytes).map_err(|_| "INVALID_INPUT: cursor is not valid".to_string())
 }
 
-static SNAPSHOT_TOTAL_CACHE: OnceLock<Mutex<HashMap<(String, String, u64, i64), (usize, usize)>>> =
+static SNAPSHOT_TOTAL_CACHE: OnceLock<Mutex<HashMap<(String, String, u64, i64), usize>>> =
     OnceLock::new();
 
 fn connection_cache_key(conn: &Connection) -> String {
@@ -223,18 +223,33 @@ fn cached_totals(
         graph_version,
         changes,
     );
-    if let Ok(guard) = cache.lock() {
-        if let Some(total) = guard.get(&key) {
-            return Ok(*total);
+    let total_notes = if let Ok(guard) = cache.lock() {
+        guard.get(&key).copied()
+    } else {
+        None
+    };
+    let total_notes = match total_notes {
+        Some(total) => total,
+        None => {
+            let total_notes: i64 = conn
+                .query_row(
+                    COUNT_VAULT_NOTES_SQL,
+                    params![prefix, prefix_upper],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            let total = total_notes.max(0) as usize;
+            if let Ok(mut guard) = cache.lock() {
+                if guard.len() > 256 {
+                    guard.clear();
+                }
+                guard.insert(key, total);
+            }
+            total
         }
-    }
-    let total_notes: i64 = conn
-        .query_row(
-            COUNT_VAULT_NOTES_SQL,
-            params![prefix, prefix_upper],
-            |r| r.get(0),
-        )
-        .map_err(|e| e.to_string())?;
+    };
+    // Folder rows are few (thousands even at 1M notes) and folder create/delete
+    // does not always bump the graph version, so never cache this count.
     let total_folders: i64 = conn
         .query_row(
             "SELECT count(*) FROM vault_folders WHERE vault_root=?1",
@@ -242,14 +257,7 @@ fn cached_totals(
             |r| r.get(0),
         )
         .map_err(|e| e.to_string())?;
-    let total = (total_notes.max(0) as usize, total_folders.max(0) as usize);
-    if let Ok(mut guard) = cache.lock() {
-        if guard.len() > 256 {
-            guard.clear();
-        }
-        guard.insert(key, total);
-    }
-    Ok(total)
+    Ok((total_notes, total_folders.max(0) as usize))
 }
 
 /// Normalizes a vault-relative path to `/`-separated form with no leading or
@@ -444,29 +452,66 @@ pub fn rebuild_vault_folders_counts(
     folders: &[String],
     note_counts: &HashMap<String, i64>,
 ) -> Result<(), String> {
-    let mut all_folders: BTreeSet<String> = BTreeSet::new();
-    for folder in folders {
-        let norm = folder.replace('\\', "/");
-        let norm = norm.trim_matches('/');
-        if norm.is_empty() {
-            continue;
-        }
-        // Include implied ancestors so a folder always has its full chain.
-        let parts: Vec<&str> = norm.split('/').filter(|p| !p.is_empty()).collect();
-        for depth in 1..=parts.len() {
-            all_folders.insert(parts[..depth].join("/"));
+    rebuild_vault_folders_preserving_subtrees(conn, vault_root, folders, note_counts, &[])
+}
+
+/// Rebuilds folder rows from a scan while keeping the previous rows under
+/// failed/unreadable relative prefixes untouched (including their counts).
+pub fn rebuild_vault_folders_preserving_subtrees(
+    conn: &Connection,
+    vault_root: &str,
+    folders: &[String],
+    note_counts: &HashMap<String, i64>,
+    preserved_prefixes: &[String],
+) -> Result<(), String> {
+    let mut preserved: HashMap<String, (i64, i64)> = HashMap::new();
+    if !preserved_prefixes.is_empty() {
+        let mut stmt = conn
+            .prepare(
+                "SELECT rel_path, direct_folder_count, direct_note_count
+                 FROM vault_folders WHERE vault_root=?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![vault_root], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (rel, dfc, dnc) = row.map_err(|e| e.to_string())?;
+            if preserved_prefixes
+                .iter()
+                .any(|prefix| !prefix.is_empty() && rel_under(&rel, prefix))
+            {
+                preserved.insert(rel, (dfc.max(0), dnc.max(0)));
+            }
         }
     }
-    for parent in note_counts.keys() {
-        let norm = parent.replace('\\', "/");
+
+    let mut all_folders: BTreeSet<String> = BTreeSet::new();
+    let add_chain = |all: &mut BTreeSet<String>, value: &str| {
+        let norm = value.replace('\\', "/");
         let norm = norm.trim_matches('/');
         if norm.is_empty() {
-            continue;
+            return;
         }
         let parts: Vec<&str> = norm.split('/').filter(|p| !p.is_empty()).collect();
         for depth in 1..=parts.len() {
-            all_folders.insert(parts[..depth].join("/"));
+            all.insert(parts[..depth].join("/"));
         }
+    };
+    for folder in folders {
+        add_chain(&mut all_folders, folder);
+    }
+    for parent in note_counts.keys() {
+        add_chain(&mut all_folders, parent);
+    }
+    for rel in preserved.keys() {
+        add_chain(&mut all_folders, rel);
     }
 
     let mut folder_counts: HashMap<String, i64> = HashMap::new();
@@ -475,6 +520,12 @@ pub fn rebuild_vault_folders_counts(
         if !parent.is_empty() {
             *folder_counts.entry(parent).or_insert(0) += 1;
         }
+    }
+    for (rel, (dfc, dnc)) in &preserved {
+        folder_counts.insert(rel.clone(), *dfc);
+        // Preserved rows keep their old note count, and their own chain is
+        // present in `note_counts` override below.
+        let _ = dnc;
     }
 
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
@@ -493,13 +544,17 @@ pub fn rebuild_vault_folders_counts(
         for folder in &all_folders {
             let parent = parent_rel_of(folder);
             let name = folder_name_of(folder);
+            let note_count = preserved
+                .get(folder)
+                .map(|(_, dnc)| *dnc)
+                .unwrap_or_else(|| note_counts.get(folder).copied().unwrap_or(0));
             stmt.execute(params![
                 vault_root,
                 folder,
                 parent,
                 name,
                 folder_counts.get(folder).copied().unwrap_or(0),
-                note_counts.get(folder).copied().unwrap_or(0),
+                note_count,
             ])
             .map_err(|e| e.to_string())?;
         }
@@ -1742,10 +1797,58 @@ mod tests {
             .join("\n");
         let upper = plan.to_uppercase();
         assert!(upper.contains("SEARCH NOTES USING"), "cursor page must seek: {plan}");
+        assert!(
+            plan.to_lowercase().contains("title>"),
+            "cursor page must seek on title, not just parent_rel: {plan}"
+        );
         assert!(!upper.contains("SCAN NOTES"), "cursor page must not scan: {plan}");
         assert!(
             !upper.contains("USE TEMP B-TREE FOR ORDER BY"),
             "cursor page must not filesort: {plan}"
+        );
+    }
+
+    #[test]
+    fn snapshot_folder_total_reflects_external_folder_row_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("index.db");
+        let database = db::Database::open(&db_path).unwrap();
+        let other = db::Database::open(&db_path).unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let root_key = vault_root_key(&root);
+        let router = PathRouter::default();
+        let first = snapshot_from_db(
+            &database.conn,
+            &root,
+            &root_key,
+            &router,
+            "",
+            0,
+            10,
+        )
+        .unwrap();
+        assert_eq!(first.total_folders, 0);
+        other
+            .conn
+            .execute(
+                "INSERT INTO vault_folders(vault_root,rel_path,parent_rel,name,direct_folder_count,direct_note_count)
+                 VALUES (?1,'New','','New',0,0)",
+                params![root_key],
+            )
+            .unwrap();
+        let second = snapshot_from_db(
+            &database.conn,
+            &root,
+            &root_key,
+            &router,
+            "",
+            0,
+            10,
+        )
+        .unwrap();
+        assert_eq!(
+            second.total_folders, 1,
+            "folder count must not be stale after external folder row change"
         );
     }
 

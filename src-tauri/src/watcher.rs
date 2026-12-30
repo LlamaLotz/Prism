@@ -3,7 +3,6 @@ use notify::{Event, EventKind, RecursiveMode, Watcher};
 use rusqlite::{params, OptionalExtension};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -48,21 +47,65 @@ fn is_folder_event(kind: &EventKind) -> bool {
     )
 }
 
+#[derive(Default)]
+struct RenameState {
+    adjacent_from: Option<PathBuf>,
+    tracked: HashMap<usize, PathBuf>,
+}
+
+impl RenameState {
+    fn break_adjacent(&mut self, pending: &mut HashMap<PathBuf, EventKind>) -> bool {
+        if let Some(old) = self.adjacent_from.take() {
+            pending.insert(old, EventKind::Remove(RemoveKind::File));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn flush_all(&mut self, pending: &mut HashMap<PathBuf, EventKind>) {
+        let _ = self.break_adjacent(pending);
+        for (_, old) in self.tracked.drain() {
+            pending.insert(old, EventKind::Remove(RemoveKind::File));
+        }
+    }
+}
+
+#[derive(Default)]
+struct ReconcileState {
+    full: bool,
+    folders: HashSet<PathBuf>,
+}
+
+fn push_reconcile_folder(state: &mut ReconcileState, path: &Path) {
+    let id = crate::path_util::path_id(path);
+    if !id.is_empty() {
+        state.folders.insert(PathBuf::from(id));
+    }
+}
+
 fn queue_event(
     ev: Event,
     root: &Path,
     pending: &mut HashMap<PathBuf, EventKind>,
     renames: &mut Vec<(PathBuf, PathBuf)>,
-    rename_from_open: &mut Vec<PathBuf>,
-    rescan: &mut bool,
+    rename_state: &mut RenameState,
+    reconcile: &mut ReconcileState,
 ) -> bool {
     if ev.need_rescan() || matches!(ev.kind, EventKind::Other) {
-        *rescan = true;
+        rename_state.break_adjacent(pending);
+        reconcile.full = true;
         return true;
     }
     if is_folder_event(&ev.kind) {
-        *rescan = true;
-        return true;
+        let broke = rename_state.break_adjacent(pending);
+        if let Some(path) = ev.paths.first() {
+            if !is_self_write(path) && !is_hidden_under(root, path) {
+                push_reconcile_folder(reconcile, path);
+                return true;
+            }
+        }
+        return broke;
     }
     if matches!(
         ev.kind,
@@ -71,20 +114,21 @@ fn queue_event(
     {
         let from = ev.paths[0].clone();
         let to = ev.paths[ev.paths.len() - 1].clone();
+        let broke = rename_state.break_adjacent(pending);
         if is_self_write(&from)
             || is_self_write(&to)
             || is_hidden_under(root, &from)
             || is_hidden_under(root, &to)
         {
-            return false;
+            return broke;
         }
         if from.is_dir() || to.is_dir() {
-            *rescan = true;
+            push_reconcile_folder(reconcile, &from);
+            push_reconcile_folder(reconcile, &to);
             return true;
         }
         if !is_markdown(&from) || !is_markdown(&to) {
-            *rescan = true;
-            return true;
+            return broke;
         }
         renames.push((from, to));
         return true;
@@ -97,19 +141,25 @@ fn queue_event(
             return false;
         };
         if is_self_write(&from) || is_hidden_under(root, &from) {
-            return false;
+            return rename_state.break_adjacent(pending);
         }
+        let broke = rename_state.break_adjacent(pending);
         if !is_markdown(&from) {
             // Folder remove/rename-from events arrive without a type on
-            // Windows; the matching To event handles renames, and an
-            // extension-less path is treated as a possible folder move.
+            // Windows; an extension-less path is treated as a folder move.
             if from.extension().is_none() {
-                *rescan = true;
+                push_reconcile_folder(reconcile, &from);
                 return true;
             }
-            return false;
+            return broke;
         }
-        rename_from_open.push(from);
+        if let Some(tracker) = ev.tracker() {
+            if let Some(prev) = rename_state.tracked.insert(tracker, from) {
+                pending.insert(prev, EventKind::Remove(RemoveKind::File));
+            }
+        } else {
+            rename_state.adjacent_from = Some(from);
+        }
         return true;
     }
     if matches!(
@@ -120,44 +170,54 @@ fn queue_event(
             return false;
         };
         if is_self_write(&to) || is_hidden_under(root, &to) {
-            return false;
+            return rename_state.break_adjacent(pending);
         }
         if to.is_dir() {
-            *rescan = true;
+            rename_state.break_adjacent(pending);
+            push_reconcile_folder(reconcile, &to);
             return true;
         }
         if !is_markdown(&to) {
-            return false;
+            return rename_state.break_adjacent(pending);
         }
-        if !rename_from_open.is_empty() {
-            let from = rename_from_open.remove(0);
+        if let Some(tracker) = ev.tracker() {
+            let _ = rename_state.break_adjacent(pending);
+            if let Some(from) = rename_state.tracked.remove(&tracker) {
+                renames.push((from, to));
+            } else {
+                pending.insert(to, ev.kind);
+            }
+            return true;
+        }
+        if let Some(from) = rename_state.adjacent_from.take() {
             renames.push((from, to));
         } else {
             pending.insert(to, ev.kind);
         }
         return true;
     }
+    let broke = rename_state.break_adjacent(pending);
     let Some(path) = ev.paths.first().cloned() else {
-        return false;
+        return broke;
     };
     if is_self_write(&path) || is_hidden_under(root, &path) {
-        return false;
+        return broke;
     }
     if path.is_dir() {
-        *rescan = true;
-        return true;
-    }
-    if !is_markdown(&path) {
-        if path.extension().is_none()
-            && matches!(
-                ev.kind,
-                EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
-            )
-        {
-            *rescan = true;
+        // Folder create/remove events can arrive as Any; Modify events on a
+        // directory are metadata noise (e.g. a child save touching mtime).
+        if matches!(ev.kind, EventKind::Create(_) | EventKind::Remove(_)) {
+            push_reconcile_folder(reconcile, &path);
             return true;
         }
-        return false;
+        return broke;
+    }
+    if !is_markdown(&path) {
+        if path.extension().is_none() && matches!(ev.kind, EventKind::Remove(_)) {
+            push_reconcile_folder(reconcile, &path);
+            return true;
+        }
+        return broke;
     }
     pending.insert(path, ev.kind);
     true
@@ -209,8 +269,8 @@ pub fn start_vault_watcher(
         let _watcher = watcher;
         let mut pending: HashMap<PathBuf, EventKind> = HashMap::new();
         let mut renames: Vec<(PathBuf, PathBuf)> = Vec::new();
-        let mut rename_from_open: Vec<PathBuf> = Vec::new();
-        let mut rescan = false;
+        let mut rename_state = RenameState::default();
+        let mut reconcile = ReconcileState::default();
         let mut first_event: Option<tokio::time::Instant> = None;
         let mut last_event: Option<tokio::time::Instant> = None;
 
@@ -242,30 +302,33 @@ pub fn start_vault_watcher(
                                     &root,
                                     &mut pending,
                                     &mut renames,
-                                    &mut rename_from_open,
-                                    &mut rescan,
+                                    &mut rename_state,
+                                    &mut reconcile,
                                 );
                                 drained += 1;
                             }
                             Err(_) => break,
                         }
                     }
-                    for old in rename_from_open.drain(..) {
-                        pending.insert(old, EventKind::Remove(RemoveKind::File));
-                    }
+                    rename_state.flush_all(&mut pending);
                     let batch = std::mem::take(&mut pending);
                     let paired = std::mem::take(&mut renames);
-                    let rescan_now = std::mem::take(&mut rescan);
+                    let full_reconcile = std::mem::take(&mut reconcile.full);
+                    let affected_folders: Vec<PathBuf> =
+                        std::mem::take(&mut reconcile.folders).into_iter().collect();
                     let overflowed = overflow.swap(false, Ordering::SeqCst);
                     first_event = None;
                     last_event = None;
-                    if batch.is_empty() && paired.is_empty() && !rescan_now && !overflowed {
+                    if batch.is_empty()
+                        && paired.is_empty()
+                        && affected_folders.is_empty()
+                        && !full_reconcile
+                        && !overflowed
+                    {
                         continue;
                     }
-                    let reconcile = overflowed
-                        || rescan_now
-                        || batch.len() + paired.len()
-                            > crate::vault_tree::BULK_RESYNC_THRESHOLD;
+                    let need_full =
+                        overflowed || full_reconcile || affected_folders.len() > 50;
                     let app = app_handle.clone();
                     let root_clone = root.clone();
                     let reason = if overflowed {
@@ -274,10 +337,15 @@ pub fn start_vault_watcher(
                         "bulk"
                     };
                     let _ = tauri::async_runtime::spawn_blocking(move || {
-                        if reconcile {
+                        if need_full {
                             reconcile_vault(&app, &root_clone, reason);
                         } else {
-                            process_batch(&app, &root_clone, batch, paired);
+                            if !affected_folders.is_empty() {
+                                reconcile_folders(&app, &root_clone, &affected_folders, reason);
+                            }
+                            if !batch.is_empty() || !paired.is_empty() {
+                                process_batch(&app, &root_clone, batch, paired);
+                            }
                         }
                     })
                     .await;
@@ -291,8 +359,8 @@ pub fn start_vault_watcher(
                                 &root,
                                 &mut pending,
                                 &mut renames,
-                                &mut rename_from_open,
-                                &mut rescan,
+                                &mut rename_state,
+                                &mut reconcile,
                             );
                             if queued || overflow.load(Ordering::SeqCst) {
                                 if first_event.is_none() {
@@ -329,6 +397,24 @@ fn reconcile_vault(app: &AppHandle, root: &Path, reason: &str) {
     }
 }
 
+fn reconcile_folders(app: &AppHandle, root: &Path, folders: &[PathBuf], reason: &str) {
+    match crate::engine::indexer::index_vault_subtrees(root, app.clone(), None, folders) {
+        Ok(outcome) => {
+            let root_key = crate::vault_tree::vault_root_key(root);
+            let conn = db::init_db(app).ok();
+            crate::vault_tree::emit_reconcile_diff_reason(
+                app,
+                conn.as_ref(),
+                root,
+                &root_key,
+                &outcome,
+                reason,
+            );
+        }
+        Err(error) => log::error!("Watcher subtree reconcile failed: {error}"),
+    }
+}
+
 struct PendingChange {
     path: PathBuf,
     content: String,
@@ -345,39 +431,14 @@ struct SourceRewrite {
 }
 
 struct PendingRename {
-    from: PathBuf,
     to: PathBuf,
     old_id: String,
     new_id: String,
+    old_title: String,
     new_title: String,
+    old_rel: String,
+    new_rel: String,
     content: String,
-    sources: Vec<SourceRewrite>,
-}
-
-fn atomic_write_text(path: &Path, content: &str) -> Result<(), String> {
-    let tmp = path.with_file_name(format!(
-        ".{}.{}.prism-tmp",
-        path.file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "note".into()),
-        uuid::Uuid::new_v4().simple()
-    ));
-    let result = (|| -> Result<(), String> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .map_err(|e| e.to_string())?;
-        file.write_all(content.as_bytes()).map_err(|e| e.to_string())?;
-        file.flush().map_err(|e| e.to_string())?;
-        file.sync_all().map_err(|e| e.to_string())?;
-        fs::rename(&tmp, path).map_err(|e| e.to_string())?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
 }
 
 fn table_exists(conn: &rusqlite::Connection, name: &str) -> bool {
@@ -474,6 +535,103 @@ fn rename_sources(
     Ok(sources)
 }
 
+fn wiki_link_targets_for_rewrite(content: &str) -> Vec<String> {
+    let mut targets = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut cursor = 0usize;
+    while let Some(offset) = content[cursor..].find("[[") {
+        let start = cursor + offset;
+        let Some(close) = content[start + 2..].find("]]") else {
+            break;
+        };
+        let end = start + 2 + close;
+        cursor = end + 2;
+        let inner = &content[start + 2..end];
+        let before_alias = inner.split('|').next().unwrap_or(inner);
+        let before_anchor = before_alias.split('#').next().unwrap_or(before_alias);
+        let trimmed = before_anchor.trim();
+        let normalized = trimmed.replace('\\', "/");
+        let leading_dot = normalized.strip_prefix("./").unwrap_or(&normalized);
+        let target = leading_dot.trim_matches('/');
+        if !target.is_empty() && seen.insert(target.to_string()) {
+            targets.push(target.to_string());
+        }
+    }
+    targets
+}
+
+/// Computes the rewritten content for a source note only if the specific link
+/// targets in it resolved to the renamed note before the rename.
+#[allow(clippy::too_many_arguments)]
+fn compute_rename_source_rewrite(
+    conn: &rusqlite::Connection,
+    scope: &crate::knowledge::Scope,
+    router: &crate::relocation::PathRouter,
+    old_id: &str,
+    old_title: &str,
+    old_rel: &str,
+    new_rel: &str,
+    new_title: &str,
+    source_id: &str,
+) -> Result<Option<String>, String> {
+    let physical = router.resolve_physical_for_read(&scope.root, Path::new(source_id));
+    let Ok(existing) = fs::read_to_string(&physical) else {
+        return Ok(None);
+    };
+    let targets = wiki_link_targets_for_rewrite(&existing);
+    if targets.is_empty() {
+        return Ok(None);
+    }
+    let resolved = crate::resolver::resolve_note_refs_with_conn(
+        conn,
+        &scope.vault_id,
+        &scope.root,
+        Some(source_id),
+        &targets,
+        Some(router),
+    )?;
+    let old_key = crate::path_util::compare_key(&crate::path_util::path_id(Path::new(old_id)));
+    let mut allowed: HashSet<String> = HashSet::new();
+    for (target, hit) in targets.iter().zip(resolved.iter()) {
+        if hit.exists
+            && crate::path_util::compare_key(&crate::path_util::path_id(Path::new(&hit.path)))
+                == old_key
+        {
+            allowed.insert(target.clone());
+        }
+    }
+    if allowed.is_empty() {
+        return Ok(None);
+    }
+    let updated = crate::relocation::rewrite_wikilinks_matching(
+        &existing,
+        "note",
+        old_rel,
+        new_rel,
+        old_title,
+        new_title,
+        |target| allowed.contains(target),
+    );
+    if updated == existing {
+        Ok(None)
+    } else {
+        Ok(Some(updated))
+    }
+}
+
+fn record_note_changed_event(
+    conn: &rusqlite::Connection,
+    vault_id: &str,
+    entity_id: &str,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO knowledge_events(vault_id,kind,entity_id) VALUES (?1,'note_changed',?2)",
+        params![vault_id, entity_id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 fn process_batch(
     app_handle: &AppHandle,
     root: &Path,
@@ -490,10 +648,10 @@ fn process_batch(
     let Ok(conn) = db::init_db(app_handle) else {
         return;
     };
-    let root = root;
     let root_key = crate::vault_tree::vault_root_key(&scope.root);
+    let router = crate::relocation::router_from_app(app_handle);
 
-    // ---- prepare (all filesystem reads happen before the write lock) ----
+    // ---- prepare file content before taking the write lock ----
     let mut changes: Vec<PendingChange> = Vec::new();
     let mut removes: Vec<PendingRemove> = Vec::new();
     let mut renames_planned: Vec<PendingRename> = Vec::new();
@@ -548,38 +706,15 @@ fn process_batch(
         let Ok(content) = fs::read_to_string(&to) else {
             continue;
         };
-        let mut sources = Vec::new();
-        if let Ok(source_paths) = rename_sources(&conn, &scope, &old_id, &old_title, &old_rel) {
-            for source in source_paths {
-                let source_path = PathBuf::from(&source);
-                let Ok(existing) = fs::read_to_string(&source_path) else {
-                    continue;
-                };
-                let updated = crate::relocation::rewrite_wikilinks(
-                    &existing, "note", &old_rel, &new_rel, &old_title, &new_title,
-                );
-                if updated == existing {
-                    continue;
-                }
-                suppress_self_write(&source_path, SELF_WRITE_MASK_MS);
-                suppress_self_write(Path::new(&source), SELF_WRITE_MASK_MS);
-                if atomic_write_text(&source_path, &updated).is_ok() {
-                    sources.push(SourceRewrite {
-                        path: source_path,
-                        path_id: source,
-                        content: updated,
-                    });
-                }
-            }
-        }
         renames_planned.push(PendingRename {
-            from,
             to,
             old_id,
             new_id,
+            old_title,
             new_title,
+            old_rel,
+            new_rel,
             content,
-            sources,
         });
     }
 
@@ -608,10 +743,48 @@ fn process_batch(
     let mut moved_entries: Vec<crate::vault_tree::VaultTreeDeltaMove> = Vec::new();
     let mut added_folders: Vec<String> = Vec::new();
     let mut changed_paths: Vec<(String, String)> = Vec::new();
+    let mut event_paths: Vec<String> = Vec::new();
     let mut dictionary_dirty = false;
     let mut changed_count = 0usize;
 
     for rename in &renames_planned {
+        // Read, resolve, rewrite and write each source under the operations
+        // lock so a concurrent save cannot be overwritten by link rewriting.
+        let mut sources: Vec<SourceRewrite> = Vec::new();
+        if let Ok(source_paths) = rename_sources(
+            &conn,
+            &scope,
+            &rename.old_id,
+            &rename.old_title,
+            &rename.old_rel,
+        ) {
+            for source in source_paths {
+                let Ok(Some(updated)) = compute_rename_source_rewrite(
+                    &conn,
+                    &scope,
+                    &router,
+                    &rename.old_id,
+                    &rename.old_title,
+                    &rename.old_rel,
+                    &rename.new_rel,
+                    &rename.new_title,
+                    &source,
+                ) else {
+                    continue;
+                };
+                let physical = router.resolve_physical_for_read(&scope.root, Path::new(&source));
+                suppress_self_write(&physical, SELF_WRITE_MASK_MS);
+                suppress_self_write(Path::new(&source), SELF_WRITE_MASK_MS);
+                if crate::atomic_write_note_file(&physical, &updated).is_ok() {
+                    sources.push(SourceRewrite {
+                        path: physical,
+                        path_id: source,
+                        content: updated,
+                    });
+                }
+            }
+        }
+
         let outcome = {
             let mut savepoint = match tx.savepoint() {
                 Ok(sp) => sp,
@@ -638,18 +811,15 @@ fn process_batch(
         if let Some(outcome) = outcome {
             changed_count += 1;
             changed_paths.push((outcome.path.clone(), "renamed".to_string()));
-            let old_rel = crate::vault_tree::relative_slashes(&scope.root, &rename.from)
-                .unwrap_or_default();
-            let new_rel = crate::vault_tree::relative_slashes(&scope.root, &rename.to)
-                .unwrap_or_default();
+            event_paths.push(rename.new_id.clone());
             moved_entries.push(crate::vault_tree::VaultTreeDeltaMove {
                 kind: "note".to_string(),
-                old_relative_path: old_rel,
-                new_relative_path: new_rel,
+                old_relative_path: rename.old_rel.clone(),
+                new_relative_path: rename.new_rel.clone(),
             });
             added_folders.extend(outcome.added_folders);
             dictionary_dirty |= outcome.dictionary_dirty;
-            for source in &rename.sources {
+            for source in &sources {
                 let source_outcome = {
                     let mut savepoint = match tx.savepoint() {
                         Ok(sp) => sp,
@@ -690,6 +860,9 @@ fn process_batch(
                     if let Some(note) = outcome.added_note {
                         added_notes.push(note);
                     }
+                    if outcome.event_changed {
+                        event_paths.push(source.path_id.clone());
+                    }
                     dictionary_dirty |= outcome.dictionary_dirty;
                 }
             }
@@ -722,6 +895,7 @@ fn process_batch(
             }
         };
         if let Some(outcome) = outcome {
+            event_paths.push(path_id.clone());
             if outcome.existed {
                 changed_count += 1;
                 removed_paths.push(path_id.clone());
@@ -772,6 +946,9 @@ fn process_batch(
             if let Some(note) = outcome.added_note {
                 added_notes.push(note);
             }
+            if outcome.event_changed {
+                event_paths.push(path_id);
+            }
             dictionary_dirty |= outcome.dictionary_dirty;
         }
     }
@@ -783,6 +960,14 @@ fn process_batch(
     drop(_mutation);
     if dictionary_dirty {
         crate::bump_dictionary_revision(app_handle);
+    }
+    if changed_count > 0 || !event_paths.is_empty() {
+        crate::db::note_graph_changed();
+    }
+    event_paths.sort();
+    event_paths.dedup();
+    for path in &event_paths {
+        let _ = crate::knowledge::publish_path_change(app_handle, &conn, path);
     }
 
     added_folders.sort();
@@ -836,6 +1021,7 @@ struct NoteOutcome {
     added_folders: Vec<String>,
     dictionary_dirty: bool,
     added_note: Option<crate::vault_tree::VaultTreeDeltaNote>,
+    event_changed: bool,
 }
 
 struct RemoveOutcome {
@@ -894,8 +1080,11 @@ fn apply_note_content_in_tx(
         size_bytes,
         Some(&parent_rel),
     )?;
-    let (_, changed) =
+    let (knowledge_id, changed) =
         crate::knowledge::sync_in_tx(conn, &scope.vault_id, path_id, content)?;
+    if changed {
+        record_note_changed_event(conn, &scope.vault_id, &knowledge_id)?;
+    }
     db::set_knowledge_note_stat_in_tx(
         conn,
         &scope.vault_id,
@@ -943,6 +1132,7 @@ fn apply_note_content_in_tx(
         added_folders,
         dictionary_dirty,
         added_note,
+        event_changed: changed,
     })
 }
 
@@ -960,27 +1150,7 @@ fn apply_remove_in_tx(
         .optional()
         .map_err(|e| e.to_string())?;
     let existed = parent_rel.is_some();
-    crate::knowledge::record_path_change(conn, path_id, "note_deleted")?;
-    conn.execute(
-        "DELETE FROM knowledge_fts WHERE note_id IN (SELECT id FROM knowledge_notes WHERE path=?1)",
-        params![path_id],
-    )
-    .map_err(|e| e.to_string())?;
-    conn.execute(
-        "DELETE FROM knowledge_note_meta WHERE note_id IN (SELECT id FROM knowledge_notes WHERE path=?1)",
-        params![path_id],
-    )
-    .map_err(|e| e.to_string())?;
-    conn.execute(
-        "UPDATE knowledge_blocks SET fts_rowid=NULL WHERE note_id IN (SELECT id FROM knowledge_notes WHERE path=?1)",
-        params![path_id],
-    )
-    .map_err(|e| e.to_string())?;
-    conn.execute(
-        "UPDATE knowledge_notes SET deleted=1,empty_fts_rowid=NULL,revision=revision+1,updated_at=unixepoch() WHERE path=?1 AND deleted=0",
-        params![path_id],
-    )
-    .map_err(|e| e.to_string())?;
+    crate::knowledge::remove_in_tx(conn, path_id)?;
     conn.execute(
         "DELETE FROM notes WHERE id=?1 OR path=?1",
         params![path_id],
@@ -998,26 +1168,6 @@ fn apply_remove_in_tx(
     .map_err(|e| e.to_string())?;
     conn.execute(
         "DELETE FROM resolved_graph_edges WHERE source=?1 OR target=?1",
-        params![path_id],
-    )
-    .map_err(|e| e.to_string())?;
-    conn.execute(
-        "DELETE FROM denied_links WHERE note_path=?1",
-        params![path_id],
-    )
-    .map_err(|e| e.to_string())?;
-    conn.execute(
-        "DELETE FROM note_history_deltas WHERE note_path=?1",
-        params![path_id],
-    )
-    .map_err(|e| e.to_string())?;
-    conn.execute(
-        "DELETE FROM note_history_base WHERE note_path=?1",
-        params![path_id],
-    )
-    .map_err(|e| e.to_string())?;
-    conn.execute(
-        "DELETE FROM knowledge_embedding_provenance WHERE path=?1",
         params![path_id],
     )
     .map_err(|e| e.to_string())?;
@@ -1128,7 +1278,11 @@ fn apply_rename_in_tx(
             params![old_id, new_id],
         );
     }
-    crate::knowledge::sync_in_tx(conn, &scope.vault_id, new_id, &rename.content)?;
+    let (knowledge_id, changed) =
+        crate::knowledge::sync_in_tx(conn, &scope.vault_id, new_id, &rename.content)?;
+    if changed {
+        record_note_changed_event(conn, &scope.vault_id, &knowledge_id)?;
+    }
     db::set_knowledge_note_stat_in_tx(
         conn,
         &scope.vault_id,
@@ -1190,8 +1344,8 @@ mod tests {
         let note = root.join("Note.md");
         let mut pending = HashMap::new();
         let mut renames = Vec::new();
-        let mut rename_from_open = Vec::new();
-        let mut rescan = false;
+        let mut rename_state = RenameState::default();
+        let mut reconcile = ReconcileState::default();
 
         let event = Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)))
             .add_path(note.clone());
@@ -1200,8 +1354,8 @@ mod tests {
             &root,
             &mut pending,
             &mut renames,
-            &mut rename_from_open,
-            &mut rescan
+            &mut rename_state,
+            &mut reconcile
         ));
         assert!(pending.contains_key(&note));
 
@@ -1213,12 +1367,12 @@ mod tests {
             &root,
             &mut pending,
             &mut renames,
-            &mut rename_from_open,
-            &mut rescan
+            &mut rename_state,
+            &mut reconcile
         ));
         assert!(pending.is_empty());
 
-        rescan = false;
+        reconcile = ReconcileState::default();
         let folder = Event::new(EventKind::Create(CreateKind::Folder))
             .add_path(root.join("Folder"));
         assert!(queue_event(
@@ -1226,28 +1380,28 @@ mod tests {
             &root,
             &mut pending,
             &mut renames,
-            &mut rename_from_open,
-            &mut rescan
+            &mut rename_state,
+            &mut reconcile
         ));
         assert!(pending.is_empty());
-        assert!(rescan, "folder events trigger a reconcile");
+        assert_eq!(reconcile.folders.len(), 1, "folder events reconcile only that folder");
 
-        rescan = false;
+        reconcile = ReconcileState::default();
         let rescan_event = Event::new(EventKind::Other).set_flag(Flag::Rescan);
         assert!(queue_event(
             rescan_event,
             &root,
             &mut pending,
             &mut renames,
-            &mut rename_from_open,
-            &mut rescan
+            &mut rename_state,
+            &mut reconcile
         ));
-        assert!(rescan);
+        assert!(reconcile.full);
 
         // Windows emits From then To separately; pair them into a rename.
         let old_note = root.join("Old.md");
         let new_note = root.join("New.md");
-        rescan = false;
+        reconcile = ReconcileState::default();
         let from = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
             .add_path(old_note.clone());
         let to = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To)))
@@ -1257,18 +1411,240 @@ mod tests {
             &root,
             &mut pending,
             &mut renames,
-            &mut rename_from_open,
-            &mut rescan
+            &mut rename_state,
+            &mut reconcile
         ));
         assert!(queue_event(
             to,
             &root,
             &mut pending,
             &mut renames,
-            &mut rename_from_open,
-            &mut rescan
+            &mut rename_state,
+            &mut reconcile
         ));
         assert_eq!(renames, vec![(old_note, new_note)]);
+    }
+
+    #[test]
+    fn removing_a_note_keeps_version_history() {
+        let database = db::Database::open(":memory:").unwrap();
+        let conn = &database.conn;
+        conn.execute(
+            "INSERT INTO notes(id,title,path,updated_at) VALUES ('/v/live.md','live','/v/live.md',1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO note_history_base(note_path,original_content) VALUES ('/v/live.md','v0')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO note_history_deltas(note_path,delta_patch) VALUES ('/v/live.md','delta')",
+            [],
+        )
+        .unwrap();
+        apply_remove_in_tx(conn, "/v", "/v/live.md").unwrap();
+        let base: i64 = conn
+            .query_row("SELECT count(*) FROM note_history_base", [], |r| r.get(0))
+            .unwrap();
+        let deltas: i64 = conn
+            .query_row("SELECT count(*) FROM note_history_deltas", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!((base, deltas), (1, 1), "watcher delete must keep history");
+    }
+
+    #[test]
+    fn modify_on_directory_does_not_rescan_and_renames_need_tracker_or_adjacency() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("vault");
+        let folder = root.join("Folder");
+        fs::create_dir_all(&folder).unwrap();
+        let mut pending = HashMap::new();
+        let mut renames = Vec::new();
+        let mut rename_state = RenameState::default();
+        let mut reconcile = ReconcileState::default();
+
+        let folder_modify =
+            Event::new(EventKind::Modify(ModifyKind::Any)).add_path(folder.clone());
+        assert!(!queue_event(
+            folder_modify,
+            &root,
+            &mut pending,
+            &mut renames,
+            &mut rename_state,
+            &mut reconcile
+        ));
+        assert!(
+            !reconcile.full && reconcile.folders.is_empty(),
+            "Modify on a directory must be ignored, not reconciled"
+        );
+        assert!(pending.is_empty());
+
+        // A From and To separated by another event must not be paired.
+        let from_a = root.join("A.md");
+        let from = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+            .add_path(from_a.clone());
+        let other = Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)))
+            .add_path(root.join("Other.md"));
+        let to_b = root.join("B.md");
+        let to = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To)))
+            .add_path(to_b.clone());
+        assert!(queue_event(
+            from,
+            &root,
+            &mut pending,
+            &mut renames,
+            &mut rename_state,
+            &mut reconcile
+        ));
+        assert!(queue_event(
+            other,
+            &root,
+            &mut pending,
+            &mut renames,
+            &mut rename_state,
+            &mut reconcile
+        ));
+        assert!(queue_event(
+            to,
+            &root,
+            &mut pending,
+            &mut renames,
+            &mut rename_state,
+            &mut reconcile
+        ));
+        assert!(
+            renames.is_empty(),
+            "non-adjacent From/To must not be paired: {renames:?}"
+        );
+        assert!(pending.contains_key(&from_a));
+        assert!(pending.contains_key(&to_b));
+
+        // Tracker mismatch must not pair even when adjacent.
+        renames.clear();
+        pending.clear();
+        rename_state = RenameState::default();
+        let from_tracked = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+            .add_path(root.join("C.md"))
+            .set_tracker(1);
+        let to_other_tracker = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To)))
+            .add_path(root.join("D.md"))
+            .set_tracker(2);
+        queue_event(
+            from_tracked,
+            &root,
+            &mut pending,
+            &mut renames,
+            &mut rename_state,
+            &mut reconcile,
+        );
+        queue_event(
+            to_other_tracker,
+            &root,
+            &mut pending,
+            &mut renames,
+            &mut rename_state,
+            &mut reconcile,
+        );
+        assert!(renames.is_empty(), "tracker mismatch must not pair: {renames:?}");
+
+        // Matching trackers may pair across an intervening event.
+        renames.clear();
+        pending.clear();
+        rename_state = RenameState::default();
+        let from_tracked = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+            .add_path(root.join("E.md"))
+            .set_tracker(7);
+        let other = Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)))
+            .add_path(root.join("Other.md"));
+        let to_tracked = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To)))
+            .add_path(root.join("F.md"))
+            .set_tracker(7);
+        queue_event(
+            from_tracked,
+            &root,
+            &mut pending,
+            &mut renames,
+            &mut rename_state,
+            &mut reconcile,
+        );
+        queue_event(
+            other,
+            &root,
+            &mut pending,
+            &mut renames,
+            &mut rename_state,
+            &mut reconcile,
+        );
+        queue_event(
+            to_tracked,
+            &root,
+            &mut pending,
+            &mut renames,
+            &mut rename_state,
+            &mut reconcile,
+        );
+        assert_eq!(
+            renames,
+            vec![(root.join("E.md"), root.join("F.md"))],
+            "matching tracker should pair"
+        );
+    }
+
+    #[test]
+    fn duplicate_title_rename_only_rewrites_links_that_resolved_to_the_renamed_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join("FolderA")).unwrap();
+        std::fs::create_dir_all(root.join("FolderB")).unwrap();
+        std::fs::write(root.join("FolderA/Old.md"), "# Old A").unwrap();
+        std::fs::write(root.join("FolderB/Old.md"), "# Old B").unwrap();
+        std::fs::write(root.join("FolderA/SourceA.md"), "See [[Old]].").unwrap();
+        std::fs::write(root.join("FolderB/SourceB.md"), "See [[Old]].").unwrap();
+        let database = db::Database::open(":memory:").unwrap();
+        let conn = &database.conn;
+        let vault_id = crate::knowledge::vault(conn, &root).unwrap();
+        let scope = crate::knowledge::Scope {
+            vault_id,
+            root: root.clone(),
+            generation: "test".into(),
+        };
+        crate::engine::indexer::index_vault_with_conn(&root, conn, &scope, None).unwrap();
+        let router = crate::relocation::PathRouter::default();
+        let old_id = crate::path_util::path_id(&root.join("FolderA/Old.md"));
+        let source_a = crate::path_util::path_id(&root.join("FolderA/SourceA.md"));
+        let source_b = crate::path_util::path_id(&root.join("FolderB/SourceB.md"));
+        let rewritten = compute_rename_source_rewrite(
+            conn,
+            &scope,
+            &router,
+            &old_id,
+            "Old",
+            "FolderA/Old.md",
+            "FolderA/New.md",
+            "New",
+            &source_a,
+        )
+        .unwrap()
+        .expect("same-folder link should be rewritten");
+        assert!(rewritten.contains("[[New]]"), "{rewritten}");
+        let untouched = compute_rename_source_rewrite(
+            conn,
+            &scope,
+            &router,
+            &old_id,
+            "Old",
+            "FolderA/Old.md",
+            "FolderA/New.md",
+            "New",
+            &source_b,
+        )
+        .unwrap();
+        assert!(
+            untouched.is_none(),
+            "link resolving to FolderB/Old must not be rewritten"
+        );
     }
 
     #[test]
