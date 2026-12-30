@@ -32,6 +32,14 @@ export default defineConfig({
     alias: {
       '@': path.resolve(import.meta.dirname, './src'),
     },
+    // One copy of React, whatever else lives in the checkout.
+    dedupe: ['react', 'react-dom'],
+  },
+  optimizeDeps: {
+    // Without this, Vite scans every HTML file under the root. An untracked side
+    // project (e.g. `video/`) then supplies its own react-dom and the app crashes
+    // with two copies of React before the splash can render.
+    entries: ['index.html', 'tests/**/*.html'],
   },
   base: '/',
   build: {
