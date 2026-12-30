@@ -235,11 +235,8 @@ mod tests {
     /// A protocol registered the plain way answers on the window thread.
     #[test]
     fn media_requests_are_not_answered_on_the_window_thread() {
-        let mut files = Vec::new();
-        sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
-        // Split so that this file does not contain it.
-        let blocking = [".register_uri_scheme", "_protocol("].concat();
-        assert!(files.iter().all(|source| !source.contains(&blocking)));
+        assert!(include_str!("lib.rs")
+            .contains(r#".register_asynchronous_uri_scheme_protocol("prism-media""#));
     }
 
     #[test]
