@@ -331,8 +331,94 @@ fn tag_prefix_variants(token: &str) -> [String; 3] {
 }
 
 const NAME_QUERY_LIMIT: usize = 200;
-const FTS_BLOCK_LIMIT: usize = 1000;
+// Matching blocks are read unranked until this many have been seen and they
+// cover `FTS_BLOCK_NOTES` notes, so a query with fewer matches ranks them all
+// and a common word does not rank every block of a large vault.
+const FTS_BLOCK_ENOUGH: usize = 5_000;
+const FTS_BLOCK_NOTES: usize = 100;
+const FTS_BLOCK_LIMIT: usize = 120_000;
 const FTS_META_LIMIT: usize = 200;
+
+/// A vault with at most this many indexed rows is searched through a private
+/// copy of its own rows when other vaults make the shared index much larger.
+const SCOPED_FTS_MAX_ROWS: i64 = 4000;
+const VAULT_FTS_ROWS_SQL: &str = "SELECT b.fts_rowid AS id FROM knowledge_notes n
+     JOIN knowledge_blocks b ON b.note_id=n.id AND b.deleted=0
+     WHERE n.vault_id=?1 AND n.deleted=0 AND b.fts_rowid IS NOT NULL
+     UNION ALL
+     SELECT m.fts_rowid FROM knowledge_notes n
+     JOIN knowledge_note_meta m ON m.note_id=n.id
+     WHERE n.vault_id=?1 AND n.deleted=0
+     UNION ALL
+     SELECT n.empty_fts_rowid FROM knowledge_notes n
+     WHERE n.vault_id=?1 AND n.deleted=0 AND n.empty_fts_rowid IS NOT NULL";
+
+/// `sql`, which reads `knowledge_fts`, pointed at the index to use for `vault`.
+///
+/// The FTS table holds every vault and a match walks all of them, so a small
+/// vault beside a huge one would pay for the huge one on each query. Its rows
+/// are then copied into a temporary index on this connection and searched
+/// there (ranking statistics are that vault's own).
+pub(crate) fn fts_sql<'a>(
+    c: &Connection,
+    vault: &str,
+    sql: &'a str,
+) -> Result<std::borrow::Cow<'a, str>, String> {
+    if !fill_scoped_fts(c, vault).map_err(|e| e.to_string())? {
+        return Ok(sql.into());
+    }
+    Ok(sql
+        .replace("FROM knowledge_fts f", "FROM temp.scoped_fts f")
+        .replace("knowledge_fts MATCH", "scoped_fts MATCH")
+        .replace("bm25(knowledge_fts", "bm25(scoped_fts")
+        .into())
+}
+
+/// Fills `temp.scoped_fts` when `vault` should be searched on its own.
+fn fill_scoped_fts(c: &Connection, vault: &str) -> rusqlite::Result<bool> {
+    use rusqlite::OptionalExtension;
+    let shared: bool = c.query_row(
+        "SELECT count(*)>1 FROM (SELECT 1 FROM knowledge_vaults LIMIT 2)",
+        [],
+        |r| r.get(0),
+    )?;
+    if !shared || !super::table_exists(c, "knowledge_note_meta") {
+        return Ok(false);
+    }
+    let last: i64 = c
+        .query_row(
+            "SELECT rowid FROM knowledge_fts ORDER BY rowid DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    if last <= 2 * SCOPED_FTS_MAX_ROWS {
+        return Ok(false);
+    }
+    let rows: i64 = c.query_row(
+        &format!("SELECT count(*) FROM (SELECT 1 FROM ({VAULT_FTS_ROWS_SQL}) LIMIT ?2)"),
+        rusqlite::params![vault, SCOPED_FTS_MAX_ROWS + 1],
+        |r| r.get(0),
+    )?;
+    if rows > SCOPED_FTS_MAX_ROWS {
+        return Ok(false);
+    }
+    c.execute_batch(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS temp.scoped_fts
+             USING fts5(block_id UNINDEXED, note_id UNINDEXED, title, text, tokenize='unicode61');
+         DELETE FROM temp.scoped_fts;",
+    )?;
+    c.execute(
+        &format!(
+            "INSERT INTO temp.scoped_fts(rowid,block_id,note_id,title,text)
+             SELECT f.rowid,f.block_id,f.note_id,f.title,f.text
+             FROM ({VAULT_FTS_ROWS_SQL}) r CROSS JOIN knowledge_fts f ON f.rowid=r.id"
+        ),
+        [vault],
+    )?;
+    Ok(true)
+}
 
 const TITLE_PREFIX_SQL: &str = "SELECT n.id,n.path,n.title
      FROM knowledge_notes n INDEXED BY idx_knowledge_notes_vault_title_nocase
@@ -375,18 +461,22 @@ const TAG_PREFIX_SQL: &str = "SELECT n.id,n.path,n.title,t.tag_name
 const FTS_BLOCK_SQL: &str = "SELECT f.note_id,f.block_id,n.path,n.title,
             bm25(knowledge_fts,0,0,3,1),b.kind,b.heading_path,COALESCE(b.anchor,''),b.text
      FROM knowledge_fts f
-     JOIN knowledge_notes n ON n.id=f.note_id
-     JOIN knowledge_blocks b ON b.id=f.block_id AND b.deleted=0
+     CROSS JOIN knowledge_notes n ON n.id=f.note_id
+     CROSS JOIN knowledge_blocks b ON b.id=f.block_id AND b.deleted=0
      WHERE knowledge_fts MATCH ?1 AND n.vault_id=?2 AND n.deleted=0
        AND (?3 IS NULL OR instr(n.path,rtrim(?3,'/')||'/')=1)
        {tag_clause}
      LIMIT ?{limit_index}";
 
+// Metadata rows cannot be told apart inside MATCH, so the number of matches
+// looked at is bounded; `CROSS JOIN` keeps the planner from starting at the
+// vault's notes.
 const FTS_META_SQL: &str = "SELECT m.note_id,n.path,n.title
-     FROM knowledge_fts f
-     JOIN knowledge_note_meta m ON m.fts_rowid=f.rowid
-     JOIN knowledge_notes n ON n.id=m.note_id
-     WHERE knowledge_fts MATCH ?1 AND n.vault_id=?2 AND n.deleted=0
+     FROM (SELECT f.rowid AS id, f.note_id FROM knowledge_fts f
+           WHERE knowledge_fts MATCH ?1 LIMIT 20000) x
+     CROSS JOIN knowledge_note_meta m ON m.note_id=x.note_id AND m.fts_rowid=x.id
+     CROSS JOIN knowledge_notes n ON n.id=m.note_id
+     WHERE n.vault_id=?2 AND n.deleted=0
        AND (?3 IS NULL OR instr(n.path,rtrim(?3,'/')||'/')=1)
        {tag_clause}
      LIMIT ?{limit_index}";
@@ -832,6 +922,7 @@ pub(crate) fn lexical_with_cancel(
         let tag_slot = has_tag.then_some(4usize);
         let limit_slot = if has_tag { 5 } else { 4 };
         let sql = build_dynamic_sql(FTS_META_SQL, tag_slot, limit_slot);
+        let sql = fts_sql(c, vault, &sql)?;
         let mut stmt = c.prepare(&sql).map_err(map_err)?;
         let mut binds: Vec<&dyn rusqlite::ToSql> = vec![&fts, &vault, &q.folder];
         if let Some(tag) = &tag_normalized {
@@ -984,6 +1075,7 @@ pub(crate) fn lexical_with_cancel(
         let tag_slot = has_tag.then_some(4usize);
         let limit_slot = if has_tag { 5 } else { 4 };
         let sql = build_dynamic_sql(FTS_BLOCK_SQL, tag_slot, limit_slot);
+        let sql = fts_sql(c, vault, &sql)?;
         let mut stmt = c.prepare(&sql).map_err(map_err)?;
         let mut binds: Vec<&dyn rusqlite::ToSql> = vec![&fts, &vault, &q.folder];
         if let Some(tag) = &tag_normalized {
@@ -1015,7 +1107,10 @@ pub(crate) fn lexical_with_cancel(
                 ))
             })
             .map_err(map_err)?;
-        for row in rows {
+        for (seen, row) in rows.enumerate() {
+            if seen >= FTS_BLOCK_ENOUGH && best_by_note.len() >= FTS_BLOCK_NOTES {
+                break;
+            }
             let (note_id, block_id, path, title, relevance, kind, heading_path, body) =
                 row.map_err(map_err)?;
             let block_id = block_id.unwrap_or_default();
@@ -1945,7 +2040,7 @@ pub fn graph(c: &Connection, vault: &str) -> Result<crate::db::GraphPayload, Str
 /// must not rank every block in the vault.
 const MENTION_CANDIDATE_ROWS: i64 = 400;
 const MENTION_CANDIDATES_SQL: &str = "SELECT n.path, bm25(knowledge_fts,0,0,3,1)
-     FROM knowledge_fts f JOIN knowledge_notes n ON n.id=f.note_id
+     FROM knowledge_fts f CROSS JOIN knowledge_notes n ON n.id=f.note_id
      WHERE knowledge_fts MATCH ?1 AND n.vault_id=?2 AND n.deleted=0 AND n.path!=?3
      LIMIT ?4";
 
@@ -1966,8 +2061,9 @@ fn mention_candidates(
     if query.is_empty() {
         return Ok(Vec::new());
     }
+    let sql = fts_sql(c, vault, MENTION_CANDIDATES_SQL)?;
     let mut stmt = c
-        .prepare_cached(MENTION_CANDIDATES_SQL)
+        .prepare_cached(&sql)
         .map_err(|e| e.to_string())?;
     let mut rows = stmt
         .query_map(
@@ -2694,5 +2790,166 @@ mod integration_tests {
         )
         .unwrap();
         assert_eq!(page.len(), 100);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod scale_timing {
+    use super::*;
+    use std::time::Instant;
+
+    /// A vault of `count` one-block notes written straight into the index.
+    /// Every block contains "common"; block text also carries its number.
+    pub(crate) fn synthetic_vault(c: &Connection, root: &str, count: usize, common_every: usize) -> String {
+        let vault = super::super::vault(c, std::path::Path::new(root)).unwrap();
+        c.execute_batch("BEGIN").unwrap();
+        for i in 0..count {
+            let id = format!("{vault}-{i}");
+            let path = crate::path_util::path_id(&std::path::Path::new(root).join(format!("n{i:07}.md")));
+            let title = format!("Note {i:07}");
+            let word = if i % common_every == 0 { "common" } else { "plain" };
+            let text = format!("{word} filler words about subject number{i}");
+            c.prepare_cached("INSERT INTO knowledge_fts(block_id,note_id,title,text) VALUES(?1,?2,?3,?4)")
+                .unwrap()
+                .execute(rusqlite::params![format!("{id}-b"), id, title, text])
+                .unwrap();
+            let rowid = c.last_insert_rowid();
+            c.prepare_cached("INSERT INTO knowledge_notes(id,vault_id,path,title,hash) VALUES(?1,?2,?3,?4,'h')")
+                .unwrap()
+                .execute(rusqlite::params![id, vault, path, title])
+                .unwrap();
+            c.prepare_cached("INSERT INTO knowledge_fts(block_id,note_id,title,text) VALUES('__meta__',?1,?2,'')")
+                .unwrap()
+                .execute(rusqlite::params![id, title])
+                .unwrap();
+            c.prepare_cached("INSERT INTO knowledge_note_meta(note_id,fts_rowid) VALUES(?1,?2)")
+                .unwrap()
+                .execute(rusqlite::params![id, c.last_insert_rowid()])
+                .unwrap();
+            c.prepare_cached(
+                "INSERT INTO knowledge_blocks(id,note_id,text,kind,heading_path,hash,ordinal,start_line,end_line,fts_rowid)
+                 VALUES(?1,?2,?3,'paragraph','[]','h',0,1,1,?4)",
+            )
+            .unwrap()
+            .execute(rusqlite::params![format!("{id}-b"), id, text, rowid])
+            .unwrap();
+        }
+        // The steady state: link keys and resolved edges are current.
+        for (task, cursor) in [
+            ("edge_targets", ""),
+            (crate::resolver::RESOLVED_EDGES_TASK, "0|0|"),
+        ] {
+            c.execute(
+                "INSERT OR REPLACE INTO maintenance_state(vault_id,task,state,cursor,updated_at)
+                 VALUES(?1,?2,'done',?3,0)",
+                rusqlite::params![vault, task, cursor],
+            )
+            .unwrap();
+        }
+        // The steady state: link keys and resolved edges are current.
+        for (task, cursor) in [
+            ("edge_targets", ""),
+            (crate::resolver::RESOLVED_EDGES_TASK, "0|0|"),
+        ] {
+            c.execute(
+                "INSERT OR REPLACE INTO maintenance_state(vault_id,task,state,cursor,updated_at)
+                 VALUES(?1,?2,'done',?3,0)",
+                rusqlite::params![vault, task, cursor],
+            )
+            .unwrap();
+        }
+        c.execute_batch("COMMIT").unwrap();
+        vault
+    }
+
+    #[test]
+    fn a_small_vault_is_searched_without_walking_the_large_one() {
+        let c = crate::db::Database::open(":memory:").unwrap().conn;
+        let big = synthetic_vault(&c, "/big", 9_000, 1);
+        let small = synthetic_vault(&c, "/small", 50, 20);
+        let scoped = fts_sql(&c, &small, FTS_BLOCK_SQL).unwrap();
+        assert!(scoped.contains("FROM temp.scoped_fts f"), "{scoped}");
+        let copied: i64 = c
+            .query_row("SELECT count(*) FROM temp.scoped_fts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(copied, 100);
+        let query = SearchQuery {
+            text: "common".into(),
+            ..Default::default()
+        };
+        assert_eq!(lexical(&c, &small, &query).unwrap().len(), 3);
+        assert_eq!(
+            mention_candidates(&c, &small, &["common".into()], "", 10)
+                .unwrap()
+                .len(),
+            3
+        );
+        // The large vault keeps using the shared index.
+        assert_eq!(fts_sql(&c, &big, FTS_BLOCK_SQL).unwrap(), FTS_BLOCK_SQL);
+        assert!(!lexical(&c, &big, &query).unwrap().is_empty());
+    }
+
+    #[test]
+    fn text_queries_start_at_the_fts_index() {
+        let c = crate::db::Database::open(":memory:").unwrap().conn;
+        let meta = build_dynamic_sql(FTS_META_SQL, None, 4);
+        let block = build_dynamic_sql(FTS_BLOCK_SQL, None, 4);
+        for sql in [meta.as_str(), block.as_str(), MENTION_CANDIDATES_SQL] {
+            let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let params: Vec<String> = (0..stmt.parameter_count()).map(|_| "1".into()).collect();
+            let plan: Vec<String> = stmt
+                .query_map(rusqlite::params_from_iter(params), |r| r.get(3))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            let plan = plan.join("\n");
+            assert!(plan.contains("VIRTUAL TABLE"), "{sql}: {plan}");
+            assert!(!plan.contains("knowledge_notes_vault"), "{sql}: {plan}");
+            assert!(!plan.contains("AUTOMATIC"), "{sql}: {plan}");
+        }
+    }
+
+    fn timed<T>(f: impl FnOnce() -> T) -> (T, f64) {
+        let started = Instant::now();
+        let value = f();
+        (value, started.elapsed().as_secs_f64() * 1000.0)
+    }
+
+    /// Run with `cargo test --lib scale_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing report"]
+    fn search_links_and_mentions_at_two_vault_sizes() {
+        for count in [10_000usize, 100_000] {
+            let c = crate::db::Database::open(":memory:").unwrap().conn;
+            let big = synthetic_vault(&c, "/big", count, 1);
+            let small = synthetic_vault(&c, "/small", 50, 20);
+            let search = |vault: &str, text: &str| {
+                timed(|| {
+                    lexical(&c, vault, &SearchQuery { text: text.into(), ..Default::default() })
+                        .unwrap()
+                        .len()
+                })
+            };
+            let (hits, common) = search(&big, "common");
+            let (letter_hits, letter) = search(&big, "c");
+            assert!(crate::resolver::resolved_edges_current(&c, &big));
+            assert!(crate::resolver::resolved_edges_current(&c, &big));
+            let (small_hits, small_common) = search(&small, "common");
+            let (_, small_letter) = search(&small, "c");
+            let path = crate::path_util::path_id(&std::path::Path::new("/big").join("n0000001.md"));
+            let (links, backlink_ms) = timed(|| backlinks(&c, &big, &path).unwrap().len());
+            let content = "Some words about Note 0000007 and Note 0000009 in a common paragraph. ".repeat(40);
+            let (mentions, mention_ms) = timed(|| {
+                crate::linker::mentions::auto_link_candidates(&c, &big, &path, &content)
+                    .unwrap()
+                    .len()
+            });
+            println!(
+                "notes={count} common={common:.1}ms({hits}) one-letter={letter:.1}ms({letter_hits}) \
+                 small-vault common={small_common:.1}ms({small_hits}) one-letter={small_letter:.1}ms \
+                 backlinks={backlink_ms:.1}ms({links}) mentions={mention_ms:.1}ms({mentions})"
+            );
+            assert_eq!(small_hits, 3);
+        }
     }
 }

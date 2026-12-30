@@ -609,8 +609,8 @@ pub async fn scan_note_mentions(
 
 const FTS_MENTION_CANDIDATES_SQL: &str = "SELECT n.id, n.path, n.title, b.text, b.start_line
      FROM knowledge_fts f
-     JOIN knowledge_notes n ON n.id=f.note_id
-     JOIN knowledge_blocks b ON b.id=f.block_id AND b.deleted=0
+     CROSS JOIN knowledge_notes n ON n.id=f.note_id
+     CROSS JOIN knowledge_blocks b ON b.id=f.block_id AND b.deleted=0
      WHERE knowledge_fts MATCH ?1 AND n.vault_id=?2 AND n.deleted=0 AND n.id != ?3
      LIMIT ?4";
 
@@ -785,7 +785,8 @@ pub(crate) fn incoming_mentions(
     // One row past the cap tells whether blocks were left unread.
     let candidate_cap = limit.saturating_mul(4).clamp(500, 5000);
     let mut items: Vec<IncomingMention> = Vec::new();
-    let mut stmt = conn.prepare(FTS_MENTION_CANDIDATES_SQL).map_err(|e| e.to_string())?;
+    let sql = crate::knowledge::search::fts_sql(conn, &scope.vault_id, FTS_MENTION_CANDIDATES_SQL)?;
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map(
             params![&query, &scope.vault_id, &target_id, candidate_cap as i64 + 1],
