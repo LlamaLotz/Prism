@@ -32,6 +32,8 @@ mod path_util;
 mod structure;
 mod vault_tree;
 mod watcher;
+#[cfg(test)]
+mod scale_bench;
 
 use linker::{LinkMention, LinkerEngine, NoteLinker};
 use std::sync::atomic::AtomicU64;
