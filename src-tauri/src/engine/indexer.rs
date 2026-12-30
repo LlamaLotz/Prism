@@ -38,9 +38,6 @@ pub const SELF_WRITE_MASK_MS: u64 = 600;
 /// Default TTL for directory-prefix masks (bulk moves/relocations).
 pub const PREFIX_MASK_MS: u64 = 600_000;
 
-/// Above this note count, bulk autosaves skip the giant Aho-Corasick mention
-/// scan; `get_backlinks_for_note` discovers unlinked mentions on demand.
-pub const MENTION_INDEX_LIMIT: usize = 25_000;
 
 /// Thread-safe set of paths the app itself is about to (or just did) write.
 /// The watcher drops events for these paths; entries are cleared by
@@ -697,11 +694,6 @@ fn apply_note_in_tx(
     if note.was_unreadable {
         clear_unreadable_stat(conn, &scope.vault_id, &note.path_str);
     }
-    // Keep the deterministic resolved edge cache in sync for this note.
-    let _ = conn.execute(
-        "DELETE FROM resolved_graph_edges WHERE source=?1",
-        rusqlite::params![note.path_str],
-    );
     Ok(())
 }
 
@@ -761,8 +753,7 @@ fn write_index_batch(
             retry: Vec::new(),
         });
     }
-    let mut tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
-        .map_err(|e| e.to_string())?;
+    let mut tx = crate::db::begin_immediate(conn)?;
     let mut changed = Vec::new();
     let mut retry = Vec::new();
     for note in batch {
@@ -2894,5 +2885,48 @@ mod tests {
             .query_row("SELECT count(*) FROM backlinks", [], |r| r.get(0))
             .unwrap();
         assert_eq!(backlinks, 0, "bulk indexing must not build mention backlinks");
+    }
+
+    #[test]
+    fn reindexing_and_purging_keep_resolved_edges_right() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(root.join("A.md"), "[[B]] [[C]]").unwrap();
+        std::fs::write(root.join("B.md"), "[[A]]").unwrap();
+        std::fs::write(root.join("C.md"), "end").unwrap();
+        let database = db::Database::open(":memory:").unwrap();
+        let conn = &database.conn;
+        let vault_id = crate::knowledge::vault(conn, &root).unwrap();
+        let scope = crate::knowledge::Scope {
+            vault_id: vault_id.clone(),
+            root: root.clone(),
+            generation: "g".into(),
+        };
+        index_vault_with_conn(&root, conn, &scope, None).unwrap();
+        let before = crate::resolver::checked_edge_cache(conn, &vault_id, &root);
+        assert_eq!(before.0.len(), 3);
+
+        // Same content, newer file time: the rows must survive as they are.
+        let a = std::fs::File::options()
+            .write(true)
+            .open(root.join("A.md"))
+            .unwrap();
+        a.set_modified(std::time::SystemTime::now() + Duration::from_secs(30))
+            .unwrap();
+        drop(a);
+        let outcome = index_vault_with_conn(&root, conn, &scope, None).unwrap();
+        assert_eq!(outcome.added_or_changed.len(), 1);
+        assert!(crate::resolver::resolved_edges_current(conn, &vault_id));
+        assert_eq!(
+            crate::resolver::resolved_edges_for_vault(conn, &root).unwrap(),
+            before.0
+        );
+
+        std::fs::remove_file(root.join("C.md")).unwrap();
+        index_vault_with_conn(&root, conn, &scope, None).unwrap();
+        let (edges, degrees) = crate::resolver::checked_edge_cache(conn, &vault_id, &root);
+        // The link to the deleted note now points at a missing target.
+        assert!(edges.iter().any(|(_, target)| target == "C"), "{edges:?}");
+        assert_eq!(degrees.len(), 3);
     }
 }
