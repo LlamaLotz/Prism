@@ -8,6 +8,7 @@
 //! 5. YAML alias match (same tie-breaker)
 //! 6. uncreated ghost target
 
+use crate::knowledge::{derived_data_stale, edge_targets_ready, link_target_key};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1453,45 +1454,6 @@ pub fn resolve_note_refs_with_conn(
 }
 
 // ---------------------------------------------------------------------------
-// MERGE: replaced by knowledge::{link_target_key, edge_targets_ready,
-// derived_data_stale} from agent/1m-db. Delete this block at the merge and
-// point the callers at `crate::knowledge::...`.
-// ---------------------------------------------------------------------------
-
-/// Last path segment (split on `/` and `\`), without a trailing `.md` in any
-/// case, trimmed and ASCII-lowercased.
-pub(crate) fn link_target_key(target: &str) -> String {
-    let segment = target.rsplit(['/', '\\']).next().unwrap_or(target).trim();
-    let stem = if segment.len() >= 3
-        && segment.as_bytes()[segment.len() - 3..].eq_ignore_ascii_case(b".md")
-    {
-        &segment[..segment.len() - 3]
-    } else {
-        segment
-    };
-    stem.trim().to_ascii_lowercase()
-}
-
-/// True when `knowledge_edge_targets.target_key` is complete for the vault.
-pub(crate) fn edge_targets_ready(conn: &Connection, vault_id: &str) -> bool {
-    maintenance_state_is(conn, vault_id, "edge_targets", "done")
-}
-
-/// True when another (older) writer left the derived tables behind.
-pub(crate) fn derived_data_stale(conn: &Connection, vault_id: &str) -> bool {
-    maintenance_state_is(conn, vault_id, "derived_data", "stale")
-}
-
-fn maintenance_state_is(conn: &Connection, vault_id: &str, task: &str, state: &str) -> bool {
-    conn.query_row(
-        "SELECT 1 FROM maintenance_state WHERE vault_id=?1 AND task=?2 AND state=?3",
-        params![vault_id, task, state],
-        |_| Ok(()),
-    )
-    .is_ok()
-}
-
-// ---------------------------------------------------------------------------
 // Resolved graph edge cache, degrees and maintenance
 //
 // The cache is filled by a resumable rebuild and then kept current by
@@ -2466,32 +2428,45 @@ pub async fn find_notes_by_title(
     .map_err(|e| e.to_string())?
 }
 
-/// Test stand-in for the database branch: complete `target_key` rows.
 #[cfg(test)]
 pub(crate) fn mark_edge_targets_ready(conn: &Connection, vault_id: &str) {
-    let edges: Vec<(String, String, String)> = {
+    crate::knowledge::schema::run_edge_targets(conn, vault_id, 1000, || true, |_| {}).unwrap();
+}
+
+/// What background maintenance does: link keys first, then resolved edges.
+#[cfg(test)]
+pub(crate) fn finish_maintenance(conn: &Connection, vault_id: &str, root: &Path) {
+    mark_edge_targets_ready(conn, vault_id);
+    rebuild_resolved_edges(conn, vault_id, root, None, 100).unwrap();
+}
+
+/// Runs maintenance and checks that the incrementally kept edges and degrees
+/// equal a rebuild from scratch. Returns `(edges, degrees)`.
+#[cfg(test)]
+pub(crate) fn checked_edge_cache(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+) -> (Vec<(String, String)>, Vec<(String, i64)>) {
+    let snapshot = || {
+        assert!(resolved_edges_current(conn, vault_id));
+        let edges = resolved_edges_for_vault(conn, root).unwrap();
         let mut stmt = conn
-            .prepare("SELECT source_block, target_ref, source FROM knowledge_edges")
+            .prepare("SELECT note_id,degree FROM graph_node_degree WHERE vault_id=?1 ORDER BY 1")
             .unwrap();
-        let rows = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .unwrap();
-        rows.map(Result::unwrap).collect()
+        let degrees: Vec<(String, i64)> = stmt
+            .query_map([vault_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        (edges, degrees)
     };
-    for (block, target, source) in edges {
-        conn.execute(
-            "INSERT OR REPLACE INTO knowledge_edge_targets(source_block,target_ref,source,target_key)
-             VALUES(?1,?2,?3,?4)",
-            params![block, target, source, link_target_key(&clean_ref_target(&target))],
-        )
-        .unwrap();
-    }
-    conn.execute(
-        "INSERT OR REPLACE INTO maintenance_state(vault_id,task,state,updated_at)
-         VALUES(?1,'edge_targets','done',0)",
-        [vault_id],
-    )
-    .unwrap();
+    finish_maintenance(conn, vault_id, root);
+    let kept = snapshot();
+    set_maintenance_state(conn, vault_id, "stale", "").unwrap();
+    finish_maintenance(conn, vault_id, root);
+    assert_eq!(kept, snapshot(), "incremental maintenance differs from a rebuild");
+    kept
 }
 
 #[cfg(test)]
@@ -3009,10 +2984,6 @@ mod edge_cache_tests {
             db::upsert_note_with_stat(&self.conn, &path, &title, &path, &[], None, None, Some(""))
                 .unwrap();
             crate::knowledge::sync(&self.conn, &self.id, &path, content).unwrap();
-            // What the database branch does for every indexed note.
-            if maintenance_state_is(&self.conn, &self.id, "edge_targets", "done") {
-                mark_edge_targets_ready(&self.conn, &self.id);
-            }
             path
         }
 
@@ -3191,23 +3162,19 @@ mod edge_cache_tests {
         v.write("B.md", "x");
         v.write("C.md", "x3");
         v.build();
+        // An older build advances the revision without stamping it.
         v.conn
-            .execute(
-                "INSERT INTO maintenance_state(vault_id,task,state,updated_at)
-                 VALUES(?1,'derived_data','stale',0)",
-                [&v.id],
-            )
+            .execute("UPDATE knowledge_vaults SET revision=revision+1", [])
             .unwrap();
         assert!(!resolved_edges_current(&v.conn, &v.id));
+        assert_eq!(
+            rebuild_resolved_edges_step(&v.conn, &v.id, &v.root, None, 2).unwrap(),
+            (0, true)
+        );
         v.conn
             .execute("DELETE FROM resolved_graph_edges", [])
             .unwrap();
-        v.conn
-            .execute(
-                "DELETE FROM maintenance_state WHERE task='derived_data'",
-                [],
-            )
-            .unwrap();
+        mark_edge_targets_ready(&v.conn, &v.id);
         assert!(!resolved_edges_current(&v.conn, &v.id));
         let step = rebuild_resolved_edges_step(&v.conn, &v.id, &v.root, None, 2).unwrap();
         assert_eq!(step, (2, false));
@@ -3261,11 +3228,7 @@ mod edge_cache_tests {
         for stale in [false, true] {
             if stale {
                 writer
-                    .execute(
-                        "INSERT INTO maintenance_state(vault_id,task,state,updated_at)
-                         VALUES(?1,'derived_data','stale',0)",
-                        [&v.id],
-                    )
+                    .execute("UPDATE knowledge_vaults SET revision=revision+1", [])
                     .unwrap();
                 writer.execute_batch("COMMIT; BEGIN IMMEDIATE").unwrap();
             }
@@ -3299,6 +3262,35 @@ mod edge_cache_tests {
         rebuild_resolved_edges(&v.conn, &v.id, &v.root, None, 100).unwrap();
         assert_eq!(v.targets("One.md"), vec![later.clone()]);
         assert_eq!(v.targets("Two.md"), vec![later]);
+    }
+
+    #[test]
+    fn links_written_by_an_older_build_are_picked_up() {
+        let v = Vault::new();
+        let a = v.write("A.md", "no links yet");
+        let b = v.write("B.md", "x");
+        // Older than the watermark: only the reset can bring them back.
+        v.conn
+            .execute("UPDATE knowledge_notes SET updated_at=updated_at-100", [])
+            .unwrap();
+        finish_maintenance(&v.conn, &v.id, &v.root);
+        v.conn
+            .execute(
+                "INSERT INTO knowledge_edges(source,source_block,target_ref,target_anchor,start_line)
+                 SELECT id,'old-block','B',NULL,1 FROM knowledge_notes WHERE path=?1",
+                [&a],
+            )
+            .unwrap();
+        v.conn
+            .execute("UPDATE knowledge_vaults SET revision=revision+1", [])
+            .unwrap();
+        let (edges, degrees) = {
+            finish_maintenance(&v.conn, &v.id, &v.root);
+            checked_edge_cache(&v.conn, &v.id, &v.root)
+        };
+        assert_eq!(edges, vec![(a.clone(), b.clone())]);
+        assert_eq!(degrees.len(), 2);
+        assert_eq!(v.backlinks("B.md"), vec![(a, 1)]);
     }
 
     #[test]

@@ -2341,19 +2341,16 @@ mod tests {
         (nodes, edges)
     }
 
-    /// Makes hand-written edge rows count as current.
+    /// Makes hand-written edge rows count as current. A real rebuild would
+    /// replace them, so only the edge task's row is written by hand.
     fn trust_edges(conn: &Connection, vault_id: &str) {
-        let revision: i64 = conn
-            .query_row("SELECT revision FROM knowledge_vaults WHERE id=?1", [vault_id], |r| r.get(0))
-            .unwrap();
-        for (task, cursor) in [("edge_targets", String::new()), ("resolved_graph_edges", format!("{revision}|0|"))] {
-            conn.execute(
-                "INSERT OR REPLACE INTO maintenance_state(vault_id,task,state,cursor,updated_at)
-                 VALUES(?1,?2,'done',?3,0)",
-                params![vault_id, task, cursor],
-            )
-            .unwrap();
-        }
+        crate::resolver::mark_edge_targets_ready(conn, vault_id);
+        conn.execute(
+            "INSERT OR REPLACE INTO maintenance_state(vault_id,task,state,cursor,updated_at)
+             SELECT id,?2,'done',revision||'|0|',0 FROM knowledge_vaults WHERE id=?1",
+            params![vault_id, crate::resolver::RESOLVED_EDGES_TASK],
+        )
+        .unwrap();
     }
 
     /// `notes` rows without files, `edges` as `(source number, target string)`.

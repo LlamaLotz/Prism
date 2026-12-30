@@ -2851,31 +2851,8 @@ pub(crate) mod scale_timing {
             .execute(rusqlite::params![format!("{id}-b"), id, text, rowid])
             .unwrap();
         }
-        // The steady state: link keys and resolved edges are current.
-        for (task, cursor) in [
-            ("edge_targets", ""),
-            (crate::resolver::RESOLVED_EDGES_TASK, "0|0|"),
-        ] {
-            c.execute(
-                "INSERT OR REPLACE INTO maintenance_state(vault_id,task,state,cursor,updated_at)
-                 VALUES(?1,?2,'done',?3,0)",
-                rusqlite::params![vault, task, cursor],
-            )
-            .unwrap();
-        }
-        // The steady state: link keys and resolved edges are current.
-        for (task, cursor) in [
-            ("edge_targets", ""),
-            (crate::resolver::RESOLVED_EDGES_TASK, "0|0|"),
-        ] {
-            c.execute(
-                "INSERT OR REPLACE INTO maintenance_state(vault_id,task,state,cursor,updated_at)
-                 VALUES(?1,?2,'done',?3,0)",
-                rusqlite::params![vault, task, cursor],
-            )
-            .unwrap();
-        }
         c.execute_batch("COMMIT").unwrap();
+        crate::resolver::mark_edge_targets_ready(c, &vault);
         vault
     }
 
@@ -2992,6 +2969,12 @@ pub(crate) mod scale_timing {
             let c = crate::db::Database::open(":memory:").unwrap().conn;
             let big = synthetic_vault(&c, "/big", count, 1);
             let small = synthetic_vault(&c, "/small", 50, 20);
+            // The steady state: resolved edges are current too.
+            for (vault, root) in [(&big, "/big"), (&small, "/small")] {
+                crate::resolver::rebuild_resolved_edges(&c, vault, std::path::Path::new(root), None, 2000)
+                    .unwrap();
+                assert!(crate::resolver::resolved_edges_current(&c, vault));
+            }
             let search = |vault: &str, text: &str| {
                 timed(|| {
                     lexical(&c, vault, &SearchQuery { text: text.into(), ..Default::default() })
