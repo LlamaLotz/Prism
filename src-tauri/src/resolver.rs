@@ -2193,6 +2193,9 @@ pub(crate) fn rebuild_resolved_edges_step(
             }
             let start = format!("{}|{}|", vault_revision(conn, vault_id), unix_now() - 1);
             set_maintenance_state(conn, vault_id, "running", &start)?;
+            // Keys kept from an earlier build lack the notes added since, and
+            // the catch-up of this build does not replay those.
+            *build = None;
             start
         }
     };
@@ -3667,6 +3670,34 @@ mod edge_cache_tests {
             assert!(steps < 100);
         }
         assert_eq!(edge_cache(&v), expected);
+    }
+
+    #[test]
+    fn a_build_that_starts_over_loads_the_keys_again() {
+        let v = Vault::new();
+        v.write("A.md", "[[Later]]");
+        v.write("B.md", "[[A]]");
+        v.write("C.md", "x");
+        mark_edge_targets_ready(&v.conn, &v.id);
+        let mut build = None;
+        let step = |build: &mut Option<EdgeBuild>| {
+            rebuild_resolved_edges_step(&v.conn, &v.id, &v.root, None, 2, build).unwrap()
+        };
+        assert_eq!(step(&mut build), (2, false));
+        // Added before the next build starts, so no catch-up replays it.
+        let later = v.write("Later.md", "y");
+        v.conn
+            .execute(
+                "UPDATE knowledge_notes SET updated_at=unixepoch()-100 WHERE path=?1",
+                [&later],
+            )
+            .unwrap();
+        set_maintenance_state(&v.conn, &v.id, "stale", "").unwrap();
+        while !step(&mut build).1 {}
+        assert_eq!(v.targets("A.md"), vec![later]);
+        let built = edge_cache(&v);
+        build_note_by_note(&v);
+        assert_eq!(built, edge_cache(&v));
     }
 
     #[test]
