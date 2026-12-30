@@ -72,6 +72,7 @@ export interface SearchOptions {
   folder?: string | null;
   mode?: SearchKnowledgeMode;
   limit?: number;
+  requestGroup?: string | null;
 }
 
 // Inline approval ownership: when a study/research surface already renders an
@@ -114,6 +115,7 @@ export const knowledge = {
       offset,
       limit: options.limit ?? 100,
       traceId: traceId ?? null,
+      requestGroup: options.requestGroup ?? null,
     },
   }),
   /** Upgraded `get_related_notes` tool input: { noteId?, query?, topic?, limit? }. */
