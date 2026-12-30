@@ -1,4 +1,5 @@
 import { test, expect, type Locator, type Page } from '@playwright/test';
+import { waitForAppRevealed } from './helpers/appRevealed';
 
 /**
  * Regression gates for the QA visual/contrast bug-bash findings:
@@ -397,6 +398,7 @@ for (const t of ALL_THEMES) {
     // startup probe log an error. That background error must NOT reveal the
     // floating ingestion pill (or push the toast center up).
     await expect(page.locator('.sidebar')).toBeVisible({ timeout: 45000 });
+    await waitForAppRevealed(page);
     await expect(page.locator('button[title="Open ingestion log (drag to move)"]')).toHaveCount(0);
     expect(await page.evaluate(() => document.documentElement.dataset.ingestionLog ?? null)).toBeNull();
 

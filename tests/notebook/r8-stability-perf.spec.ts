@@ -1,4 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
+import { waitForAppRevealed } from './helpers/appRevealed';
 
 const appUrl = '/tests/notebook/app-harness.html';
 
@@ -175,6 +176,7 @@ test('Back to notebooks after a Research request stays open in the Notebook Libr
   await page.goto(`${appUrl}?view=notebook&source-chooser&theme=industrial&mode=dark`);
   await waitSettled(page);
   await expect(page.locator('.sidebar')).toBeVisible({ timeout: 45000 });
+  await waitForAppRevealed(page);
   await page.getByRole('button', { name: 'Open notebook', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Back to notebooks' })).toBeVisible();
 
@@ -317,6 +319,7 @@ for (const [theme, mode] of [
       `${appUrl}?view=notebook&source-chooser&mixed-ids&theme=${theme}&mode=${mode}`,
     );
     await expect(page.locator('.sidebar')).toBeVisible({ timeout: 45000 });
+    await waitForAppRevealed(page);
     await page.getByRole('button', { name: 'Open notebook', exact: true }).click();
     await expect(page.getByRole('button', { name: 'Back to notebooks' })).toBeVisible();
 

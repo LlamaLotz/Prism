@@ -1,4 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
+import { waitForAppRevealed } from './helpers/appRevealed';
 
 const url = '/tests/notebook/app-harness.html';
 const graph = '[data-region="graph"]';
@@ -8,10 +9,7 @@ const boot = async (page: Page, search: string) => {
   page.on('pageerror', (error) => errors.push(error.message));
   await page.goto(`${url}${search}`);
   await expect(page.locator('.sidebar')).toBeVisible({ timeout: 45000 });
-  // The shell mounts behind the splash, so wait until the splash is gone and
-  // the shell is revealed and settled: that is when a user can act.
-  await expect(page.locator('.splash-screen-container')).toHaveCount(0, { timeout: 45000 });
-  await expect(page.locator('.app-shell-reveal[data-revealed="settled"]')).toHaveCount(1, { timeout: 45000 });
+  await waitForAppRevealed(page);
   return errors;
 };
 

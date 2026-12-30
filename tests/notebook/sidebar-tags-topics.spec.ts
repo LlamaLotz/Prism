@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { waitForAppRevealed } from './helpers/appRevealed';
 
 test('Sidebar omnisearch parses @tag/#tag, runs lexical live search and conditional Show in graph', async ({ page }) => {
   test.setTimeout(120000);
@@ -6,6 +7,7 @@ test('Sidebar omnisearch parses @tag/#tag, runs lexical live search and conditio
   page.on('pageerror', (error) => errors.push(error.message));
   await page.goto('/tests/notebook/app-harness.html?view=editor');
   await expect(page.locator('.sidebar')).toBeVisible({ timeout: 45000 });
+  await waitForAppRevealed(page);
 
   // Pure parser assertions (also cover normalizeVaultPath).
   const parsed = await page.evaluate(async () => {
@@ -106,6 +108,7 @@ test('TopicsView filters, sorts, renames/merges tags and jumps to Graph focus', 
   await page.goto('/tests/notebook/app-harness.html?view=topics');
   const region = page.locator('[data-region="topics"]');
   await expect(region).toBeVisible({ timeout: 45000 });
+  await waitForAppRevealed(page);
 
   // Live filter + sorting.
   const researchToggle = region.locator('.topics-group-toggle').filter({ hasText: '@research' });

@@ -1,4 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
+import { waitForAppRevealed } from './helpers/appRevealed';
 
 const URL = '/tests/notebook/app-harness.html';
 
@@ -278,6 +279,7 @@ test('sidebar search is stable across note changes, uses requestGroup sidebar an
 test('notebook source chooser resolves paged source ids and folder totals', async ({ page }) => {
   const errors = await boot(page, '?view=notebook&source-chooser&paged-sources');
   await expect(page.locator('.sidebar')).toBeVisible();
+  await waitForAppRevealed(page);
   await page.getByRole('button', { name: 'Open notebook', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Back to notebooks' })).toBeVisible();
   await expect(page.locator('[data-note-path="/vault/Loose.md"]')).toBeVisible();
@@ -363,6 +365,7 @@ test('the 15s hard limit releases the splash through its normal fade', async ({ 
   await expect(splash).toHaveCount(0, { timeout: 22000 });
   expect(await page.evaluate(() => (window as any).__splashFaded)).toBe(true);
   await expect(page.locator('.sidebar')).toBeVisible({ timeout: 10000 });
+  await waitForAppRevealed(page);
   expect(errors).toEqual([]);
 });
 
