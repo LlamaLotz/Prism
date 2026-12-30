@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Tags, Link2, ChevronDown, ChevronRight, RefreshCw, Network, Pencil, Search, Copy, Columns2, Rows2, FileText, X } from './icons';
 import { listen } from '@tauri-apps/api/event';
 import { linkerService, listenVaultResync } from '../services/linkerService';
-import type { TopicNoteItem, TopicNotesPage, TopicSummariesPage, TopicSummary } from '../types';
+import { tauriAPI, type TopicNoteItem, type TopicNotesPage, type TopicSummariesPage, type TopicSummary } from '../types';
 import { renameTopicTag } from '../services/topicService';
 import { toast } from '../services/toast';
 import { copyText } from '../utils/clipboard';
@@ -356,6 +356,27 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
     setExpandedTags((previous) => new Set(previous).add(tag));
   }, [focusTag?.ts, focusTag?.tag]);
 
+  // A bare title is ambiguous when several notes carry it: copy the path then.
+  const copyWikiLink = async (path: string, relativePath: string, title: string) => {
+    const wanted = title.toLowerCase();
+    let repeated = Object.values(notesByTagRef.current).some((state) =>
+      state.items.some((item) => item.title.toLowerCase() === wanted && item.path !== path),
+    );
+    if (!repeated) {
+      try {
+        repeated = (await tauriAPI.findNotesByTitle({ title, limit: 2 })).length > 1;
+      } catch {
+        // Command unavailable: only the loaded topic rows can tell.
+      }
+    }
+    const qualified = relativePath.replace(/\\/g, '/').replace(/\.md$/i, '');
+    const target = repeated && qualified ? qualified : title;
+    await copyText(`[[${target}]]`);
+    if (repeated && !target.includes('/')) {
+      toast.warning(`Several notes are titled “${title}”; [[${target}]] may open another one.`, { key: 'topics-notice' });
+    }
+  };
+
   const toggleTag = (tag: string) => {
     setExpandedTags((prev) => {
       const next = new Set(prev);
@@ -482,6 +503,7 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
       const title = noteRow.dataset.noteTitle || noteRow.querySelector('.topics-note-title')?.textContent || '';
       if (!path && !title) return 'suppress';
       const ref = path || title;
+      const relativePath = noteRow.dataset.noteRelativePath || '';
       const extra = splitMenuItems();
       return {
         ariaLabel: 'Topic note actions',
@@ -494,7 +516,7 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
             icon: Columns2,
             onSelect: () => onOpenNoteInSplit?.(ref),
           },
-          { kind: 'item', id: 'copy-wikilink', label: 'Copy [[Wikilink]]', icon: Copy, onSelect: () => { void copyText(`[[${title}]]`); } },
+          { kind: 'item', id: 'copy-wikilink', label: 'Copy [[Wikilink]]', icon: Copy, onSelect: () => { void copyWikiLink(path, relativePath, title); } },
           ...(extra.length ? [{ kind: 'separator' as const, id: 'sep-topic-note-extra' }, ...extra] : []),
         ],
       };
