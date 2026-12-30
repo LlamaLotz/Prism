@@ -1014,6 +1014,8 @@ fn search_vault_blocks(
     };
     let _lock = crate::embed_guard(&state);
     let hits = engine.search_blocks(conn, &q.text, 200)?;
+    let folder = super::search::folder_prefix(conn, &scope.vault_id, q.folder.as_deref())
+        .map_err(|e| e.to_string())?;
     let mut items = Vec::new();
     for hit in hits {
         let mapped: Option<(String, String, String, String, Option<i64>, Option<String>)> = conn
@@ -1066,11 +1068,8 @@ fn search_vault_blocks(
                 (None, path, title, None, None, None)
             }
         };
-        if let Some(folder) = q.folder.as_ref() {
-            let prefix = format!("{}/", folder.trim_end_matches('/'));
-            if !path.starts_with(&prefix) {
-                continue;
-            }
+        if !keeps_block_folder(&folder, &path) {
+            continue;
         }
         if let Some(tag) = q.tag.as_ref() {
             let key = super::search::normalized_tag(tag);
@@ -2828,25 +2827,12 @@ pub async fn agent_call_tool(
             let generation = scope.generation.clone();
             let offset = request.input["offset"].as_u64().unwrap_or(0) as usize;
             let limit = request.input["limit"].as_u64().unwrap_or(100).clamp(1, 200) as usize;
-            let folder = request.input["folder"]
-                .as_str()
-                .unwrap_or("")
-                .trim_matches('/')
-                .to_owned();
-            let res = tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value,String> {
-                let mut entries=Vec::new();
-                for entry in walkdir::WalkDir::new(&scope.root).follow_links(false).sort_by_file_name().into_iter().filter_entry(|e|e.depth()==0 || !e.file_name().to_string_lossy().starts_with('.')) {
-                    let entry=entry.map_err(|e|e.to_string())?;
-                    if entry.depth()==0 || entry.file_type().is_symlink(){continue;}
-                    let path=crate::path_util::relative_to(&scope.root,entry.path()).ok_or("Path is outside the active vault")?.to_string_lossy().replace('\\',"/");
-                    if !folder.is_empty() && path!=folder && !path.starts_with(&(folder.clone()+"/")){continue;}
-                    let is_folder=entry.file_type().is_dir();
-                    if !is_folder && !crate::path_util::is_markdown_path(entry.path()){continue;}
-                    entries.push(serde_json::json!({"path":path,"kind":if is_folder {"folder"}else{"note"},"name":entry.file_name().to_string_lossy()}));
-                }
-                let total=entries.len();let page=entries.into_iter().skip(offset).take(limit).collect::<Vec<_>>();
-                Ok(serde_json::json!({"entries":page,"total":total,"nextOffset":if offset+limit<total{Some(offset+limit)}else{None}}))
-            }).await.map_err(|e|e.to_string())?;
+            let folder = request.input["folder"].as_str().unwrap_or("").to_owned();
+            let res = tauri::async_runtime::spawn_blocking(move || {
+                list_vault_entries(&scope.root, &folder, offset, limit)
+            })
+            .await
+            .map_err(|e| e.to_string())?;
             if super::current(&app)?.generation != generation {
                 return Err("Vault changed".into());
             }
@@ -4698,5 +4684,510 @@ mod related_tests {
             "active note Beta relates to Alpha: expected {:?} for path {b_path}",
             targets(&items)
         );
+    }
+
+    /// Block hits are kept by the folder filter as the notes are stored: with
+    /// Windows separators for a vault at `C:\vault`, and with `/` elsewhere.
+    #[test]
+    fn block_search_folder_filter_accepts_native_relative_and_absolute_paths() {
+        use super::super::search::{folder_prefix, scale_timing::synthetic_vault};
+        for (root, sep) in [("C:\\vault", "\\"), ("/home/vault", "/")] {
+            let c = crate::db::Database::open(":memory:").unwrap().conn;
+            let vault = synthetic_vault(&c, root, 30, 1);
+            let stored: String = c
+                .query_row("SELECT root FROM knowledge_vaults WHERE id=?1", [&vault], |r| r.get(0))
+                .unwrap();
+            // Notes 0..10 in `Folder`, 10..20 in `Other`, 20..30 in `Folder\Sub`.
+            let folder_of = |i: usize| match i / 10 {
+                0 => "Folder".to_string(),
+                1 => "Other".to_string(),
+                _ => format!("Folder{sep}Sub"),
+            };
+            let paths: Vec<String> = (0..30)
+                .map(|i| format!("{stored}{sep}{}{sep}n{i}.md", folder_of(i)))
+                .collect();
+            let kept = |folder: &str| -> Vec<usize> {
+                let prefix = folder_prefix(&c, &vault, Some(folder)).unwrap();
+                (0..30)
+                    .filter(|i| keeps_block_folder(&prefix, &paths[*i]))
+                    .collect()
+            };
+            let folder_notes: Vec<usize> = (0..10).chain(20..30).collect();
+            for folder in [
+                "Folder".to_string(),
+                "Folder/".to_string(),
+                "Folder\\".to_string(),
+                format!("{stored}{sep}Folder"),
+                format!("{stored}{sep}Folder{sep}"),
+            ] {
+                assert_eq!(kept(&folder), folder_notes, "{folder}");
+            }
+            assert_eq!(kept("Folder\\Sub"), (20..30).collect::<Vec<_>>());
+            assert_eq!(kept("Folder/Sub/"), (20..30).collect::<Vec<_>>());
+            assert_eq!(kept("Other"), (10..20).collect::<Vec<_>>());
+            assert_eq!(kept(&stored), (0..30).collect::<Vec<_>>());
+            assert_eq!(kept(""), (0..30).collect::<Vec<_>>());
+            for outside in ["/elsewhere/Folder", "D:\\Folder", "../Folder", "Fold"] {
+                assert_eq!(kept(outside), Vec::<usize>::new(), "{outside}");
+            }
+        }
+    }
+}
+
+/// Whether a block hit stored at `path` is inside the folder filter `folder`
+/// (as made by `folder_prefix`, `None` for no filter).
+fn keeps_block_folder(folder: &Option<String>, path: &str) -> bool {
+    folder.as_deref().map_or(true, |prefix| path.starts_with(prefix))
+}
+
+/// Where the listing starts: the vault, a folder, or a single file.
+enum ListStart {
+    Vault,
+    Dir(PathBuf),
+    File(PathBuf),
+}
+
+/// The name on disk of the child of `dir` called `name`, compared exactly.
+fn real_child_name(dir: &Path, name: &str) -> Result<Option<std::ffi::OsString>, String> {
+    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if entry.file_name() == std::ffi::OsStr::new(name) {
+            return Ok(Some(entry.file_name()));
+        }
+    }
+    Ok(None)
+}
+
+/// Resolves `folder` (relative or absolute, `/` or `\` separators, "" for the
+/// whole vault) to a path inside `root`. `None` when it is outside the vault,
+/// has `..`, is hidden, is missing, or goes through a symlink. Each part is
+/// checked against the real name on disk, so case must match.
+fn resolve_list_start(root: &Path, folder: &str) -> Result<Option<ListStart>, String> {
+    let parts: Vec<String> = if Path::new(folder).is_absolute() {
+        let Some(rel) = crate::path_util::relative_to(root, Path::new(folder)) else {
+            return Ok(None);
+        };
+        rel.components()
+            .filter_map(|part| match part {
+                std::path::Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect()
+    } else {
+        let mut parts = Vec::new();
+        for part in folder.split(['/', '\\']).filter(|part| !part.is_empty()) {
+            if part == ".." {
+                return Ok(None);
+            }
+            parts.push(part.to_owned());
+        }
+        parts
+    };
+    let mut dir = root.to_path_buf();
+    for (index, part) in parts.iter().enumerate() {
+        if part.starts_with('.') {
+            return Ok(None);
+        }
+        let Some(name) = real_child_name(&dir, part)? else {
+            return Ok(None);
+        };
+        let child = dir.join(name);
+        let file_type = match std::fs::symlink_metadata(&child) {
+            Ok(meta) => meta.file_type(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
+        if file_type.is_symlink() {
+            return Ok(None);
+        }
+        if file_type.is_dir() {
+            dir = child;
+        } else if file_type.is_file() && index + 1 == parts.len() {
+            return Ok(Some(ListStart::File(child)));
+        } else {
+            return Ok(None);
+        }
+    }
+    Ok(Some(if parts.is_empty() {
+        ListStart::Vault
+    } else {
+        ListStart::Dir(dir)
+    }))
+}
+
+/// Lists the vault at `root` below `folder`, in walk order (folders and
+/// Markdown notes, hidden names and symlinks left out): one page of entries,
+/// the total and the next offset. JSON is built for the page only.
+pub(crate) fn list_vault_entries(
+    root: &Path,
+    folder: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<serde_json::Value, String> {
+    let (walk_root, include_start) = match resolve_list_start(root, folder)? {
+        None => {
+            return Ok(serde_json::json!({"entries": [], "total": 0, "nextOffset": null}));
+        }
+        Some(ListStart::Vault) => (root.to_path_buf(), false),
+        Some(ListStart::Dir(path)) | Some(ListStart::File(path)) => (path, true),
+    };
+    let end = offset.saturating_add(limit);
+    let mut total = 0usize;
+    let mut page = Vec::new();
+    for entry in walkdir::WalkDir::new(&walk_root)
+        .follow_links(false)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|e| e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.'))
+    {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if (entry.depth() == 0 && !include_start) || entry.file_type().is_symlink() {
+            continue;
+        }
+        let rel = crate::path_util::relative_to(root, entry.path())
+            .ok_or("Path is outside the active vault")?;
+        let is_folder = entry.file_type().is_dir();
+        if !is_folder && !crate::path_util::is_markdown_path(entry.path()) {
+            continue;
+        }
+        if (offset..end).contains(&total) {
+            page.push(serde_json::json!({
+                "path": rel.to_string_lossy().replace('\\', "/"),
+                "kind": if is_folder { "folder" } else { "note" },
+                "name": entry.file_name().to_string_lossy()
+            }));
+        }
+        total += 1;
+    }
+    Ok(serde_json::json!({
+        "entries": page,
+        "total": total,
+        "nextOffset": if end < total { Some(end) } else { None }
+    }))
+}
+
+#[cfg(test)]
+mod vault_listing_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// The listing as it was written in the tool, kept as the reference.
+    fn old_listing(
+        root: &Path,
+        folder: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<serde_json::Value, String> {
+        let folder = folder.trim_matches('/').to_owned();
+        let mut entries = Vec::new();
+        for entry in walkdir::WalkDir::new(root)
+            .follow_links(false)
+            .sort_by_file_name()
+            .into_iter()
+            .filter_entry(|e| e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.'))
+        {
+            let entry = entry.map_err(|e| e.to_string())?;
+            if entry.depth() == 0 || entry.file_type().is_symlink() {
+                continue;
+            }
+            let path = crate::path_util::relative_to(root, entry.path())
+                .ok_or("Path is outside the active vault")?
+                .to_string_lossy()
+                .replace('\\', "/");
+            if !folder.is_empty() && path != folder && !path.starts_with(&(folder.clone() + "/")) {
+                continue;
+            }
+            let is_folder = entry.file_type().is_dir();
+            if !is_folder && !crate::path_util::is_markdown_path(entry.path()) {
+                continue;
+            }
+            entries.push(serde_json::json!({
+                "path": path,
+                "kind": if is_folder { "folder" } else { "note" },
+                "name": entry.file_name().to_string_lossy()
+            }));
+        }
+        let total = entries.len();
+        let page = entries.into_iter().skip(offset).take(limit).collect::<Vec<_>>();
+        Ok(serde_json::json!({
+            "entries": page,
+            "total": total,
+            "nextOffset": if offset + limit < total { Some(offset + limit) } else { None }
+        }))
+    }
+
+    /// A scratch folder with `vault` and a sibling `outside`, removed on drop.
+    /// The scratch folder, and the links made in it (removed before the tree).
+    struct Scratch(PathBuf, std::cell::RefCell<Vec<PathBuf>>);
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+            let base = std::env::temp_dir()
+                .join(format!("prism-listing-{tag}-{}-{nanos}", std::process::id()));
+            let scratch = Scratch(base, Default::default());
+            for file in [
+                "vault/a.md",
+                "vault/notes.txt",
+                "vault/zeta.markdown",
+                "vault/.hidden.md",
+                "vault/.hiddendir/x.md",
+                "vault/Folder/n1.md",
+                "vault/Folder/n2.txt",
+                "vault/Folder/.hiddenfile.md",
+                "vault/Folder/Sub/s1.md",
+                "vault/Folder/Sub/s2.MD",
+                "vault/Folder/Sub/Deep/deep.md",
+                "vault/Folder/Sub/.dot/d.md",
+                "vault/Other/o1.md",
+                "outside/secret.md",
+            ] {
+                touch(&scratch.0.join(file));
+            }
+            for i in 0..25 {
+                touch(&scratch.0.join(format!("vault/Bulk/b{i:02}.md")));
+            }
+            std::fs::create_dir_all(scratch.0.join("vault/Empty")).unwrap();
+            scratch
+        }
+
+        fn vault(&self) -> PathBuf {
+            self.0.join("vault")
+        }
+
+        fn outside(&self) -> PathBuf {
+            self.0.join("outside")
+        }
+    }
+
+    impl Scratch {
+        /// Makes a folder link at `link` to `target` and remembers it.
+        fn link(&self, target: &Path, link: &Path) -> std::io::Result<()> {
+            link_dir(target, link)?;
+            self.1.borrow_mut().push(link.to_path_buf());
+            Ok(())
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            // Links go first, each removed as a link, so no target is emptied.
+            for link in self.1.borrow().iter() {
+                unlink(link);
+            }
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn touch(path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "x").unwrap();
+    }
+
+    /// A symlink to `target` at `link`. On Windows a directory junction is the
+    /// fallback, since it needs no privilege.
+    fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
+        #[cfg(windows)]
+        {
+            match std::os::windows::fs::symlink_dir(target, link) {
+                Ok(()) => Ok(()),
+                Err(_) => {
+                    let out = std::process::Command::new("cmd")
+                        .args(["/C", "mklink", "/J"])
+                        .arg(link)
+                        .arg(target)
+                        .output()?;
+                    if out.status.success() {
+                        Ok(())
+                    } else {
+                        Err(std::io::Error::other(format!(
+                            "mklink /J failed: {}",
+                            String::from_utf8_lossy(&out.stdout)
+                        )))
+                    }
+                }
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link)
+        }
+    }
+
+    /// Removes a link itself, never what it points to.
+    fn unlink(link: &Path) {
+        #[cfg(windows)]
+        let _ = std::fs::remove_dir(link);
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(link);
+    }
+
+    fn empty_page() -> serde_json::Value {
+        serde_json::json!({"entries": [], "total": 0, "nextOffset": null})
+    }
+
+    #[test]
+    fn listing_matches_the_old_walk_for_every_page() {
+        let s = Scratch::new("same");
+        let root = s.vault();
+        for folder in [
+            "", "Folder", "Folder/Sub", "Folder/Sub/Deep", "Bulk", "Empty", "Other", "a.md",
+            "Nope", ".hiddendir", "Folder/.dot", "folder",
+        ] {
+            for limit in [0usize, 1, 3, 7, 200] {
+                for offset in 0..=45 {
+                    let old = old_listing(&root, folder, offset, limit).unwrap();
+                    let new = list_vault_entries(&root, folder, offset, limit).unwrap();
+                    assert_eq!(new, old, "folder {folder:?} offset {offset} limit {limit}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_folder_entry_comes_first_and_hidden_names_are_left_out() {
+        let s = Scratch::new("first");
+        let root = s.vault();
+        let page = list_vault_entries(&root, "Folder", 0, 200).unwrap();
+        let paths: Vec<&str> = page["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(paths[0], "Folder");
+        assert!(paths.iter().all(|p| !p.contains("/.")), "{paths:?}");
+        assert!(paths.contains(&"Folder/Sub/Deep/deep.md"));
+    }
+
+    #[test]
+    fn folder_spellings_and_absolute_paths_list_the_same_folder() {
+        let s = Scratch::new("spell");
+        let root = s.vault();
+        let expected = old_listing(&root, "Folder/Sub", 0, 200).unwrap();
+        assert_eq!(expected["total"], 5);
+        let absolute = root.join("Folder").join("Sub");
+        for folder in [
+            "Folder\\Sub".to_string(),
+            "Folder/Sub/".to_string(),
+            "Folder\\Sub\\".to_string(),
+            absolute.to_string_lossy().into_owned(),
+        ] {
+            assert_eq!(
+                list_vault_entries(&root, &folder, 0, 200).unwrap(),
+                expected,
+                "{folder}"
+            );
+        }
+        assert_eq!(
+            list_vault_entries(&root, &root.to_string_lossy(), 0, 200).unwrap(),
+            old_listing(&root, "", 0, 200).unwrap()
+        );
+    }
+
+    #[test]
+    fn folders_outside_the_vault_list_nothing() {
+        let s = Scratch::new("outside");
+        let root = s.vault();
+        let outside = s.outside();
+        for folder in [
+            outside.to_string_lossy().into_owned(),
+            outside.join("secret.md").to_string_lossy().into_owned(),
+            "../outside".to_string(),
+            "Folder/../../outside".to_string(),
+            "Folder/..".to_string(),
+            "..".to_string(),
+            "D:\\elsewhere".to_string(),
+        ] {
+            assert_eq!(
+                list_vault_entries(&root, &folder, 0, 200).unwrap(),
+                empty_page(),
+                "{folder}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_and_hidden_folders_list_nothing() {
+        let s = Scratch::new("missing");
+        let root = s.vault();
+        for folder in ["Nope", "Nope/Deeper", "folder", ".hiddendir", ".hiddendir/x.md", "Folder/.dot", "."] {
+            assert_eq!(
+                list_vault_entries(&root, folder, 0, 200).unwrap(),
+                empty_page(),
+                "{folder}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_folder_that_is_a_file_lists_that_note() {
+        let s = Scratch::new("file");
+        let root = s.vault();
+        for folder in ["a.md", "notes.txt"] {
+            assert_eq!(
+                list_vault_entries(&root, folder, 0, 200).unwrap(),
+                old_listing(&root, folder, 0, 200).unwrap(),
+                "{folder}"
+            );
+        }
+    }
+
+    #[test]
+    fn symlinked_folders_are_not_followed() {
+        let s = Scratch::new("links");
+        let root = s.vault();
+        let links = [
+            (s.vault().join("Folder").join("Sub"), root.join("Link")),
+            (s.outside(), root.join("Out")),
+            (root.join("Folder").join("Sub").join("Deep"), root.join("Folder").join("LinkDeep")),
+        ];
+        for (target, link) in &links {
+            if let Err(e) = s.link(target, link) {
+                if cfg!(windows) {
+                    panic!("could not make a symlink or junction at {link:?}: {e}");
+                }
+                eprintln!("skipping symlink test: the OS refused the link ({e})");
+                return;
+            }
+        }
+        let whole = list_vault_entries(&root, "", 0, 500).unwrap();
+        assert_eq!(whole, old_listing(&root, "", 0, 500).unwrap());
+        let text = whole.to_string();
+        assert!(!text.contains("Link") && !text.contains("secret"), "{text}");
+        for folder in ["Link", "Link/Deep", "Out", "Folder/LinkDeep", "Folder/LinkDeep/deep.md"] {
+            assert_eq!(
+                list_vault_entries(&root, folder, 0, 200).unwrap(),
+                empty_page(),
+                "{folder}"
+            );
+        }
+    }
+
+    /// A link target outside the scratch folder must survive the scratch
+    /// folder's removal: the links are removed as links, never through.
+    #[test]
+    fn scratch_removal_does_not_empty_a_link_target() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let sentinel = std::env::temp_dir().join(format!(
+            "prism-listing-sentinel-{}-{nanos}",
+            std::process::id()
+        ));
+        touch(&sentinel.join("keep.md"));
+        let s = Scratch::new("sentinel");
+        if let Err(e) = s.link(&sentinel, &s.vault().join("Sentinel")) {
+            let _ = std::fs::remove_dir_all(&sentinel);
+            if cfg!(windows) {
+                panic!("could not make a symlink or junction: {e}");
+            }
+            eprintln!("skipping sentinel test: the OS refused the link ({e})");
+            return;
+        }
+        let listed = list_vault_entries(&s.vault(), "", 0, 500).unwrap().to_string();
+        assert!(!listed.contains("Sentinel"), "{listed}");
+        drop(s);
+        let kept = sentinel.join("keep.md").exists();
+        let _ = std::fs::remove_dir_all(&sentinel);
+        assert!(kept, "the link target was emptied when the scratch folder was removed");
     }
 }
