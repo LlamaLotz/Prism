@@ -29,7 +29,7 @@ const TIER_FOR_KIND: Record<ToolKind, 'quick'|'standard'|'heavy'> = { flashcards
 const TIER_LABEL: Record<'quick'|'standard'|'heavy', string> = { quick: 'Quick', standard: 'Standard', heavy: 'Heavy' };
 const STUDY_TOOL_ICONS = {table:Table2,quiz:ListChecks,flashcards:Layers,podcast:Headphones,slides:Presentation,mindmap:Network};
 
-export function StudyWorkspace({vaultPath,onImport,onOpenNote,onOpenSettings,unsavedPaths=[],config,modelPicker,onVaultChanged,onConfigChange,onSourceChooserStateChange,registerSourceChooserActions,onRevealSourcesSidebar,researchRequest,onResearchRequestHandled}:{vaultPath:string;onImport:()=>void;onOpenNote:(path:string)=>void;onOpenSettings:()=>void;unsavedPaths?:string[];config:OmniRouteConfig;modelPicker?:ChatModelPicker;onVaultChanged?:()=>void;onConfigChange?:(patch:Partial<OmniRouteConfig>)=>void|Promise<unknown>;onSourceChooserStateChange?:(state:NotebookSourceChooserState)=>void;registerSourceChooserActions?:(actions:NotebookSourceChooserActions|null)=>void;onRevealSourcesSidebar?:()=>void;researchRequest?:NotebookResearchRequest|null;onResearchRequestHandled?:()=>void}){
+export function StudyWorkspace({vaultPath,onImport,onOpenNote,onOpenSettings,unsavedPaths=[],config,modelPicker,onVaultChanged,onConfigChange,onSourceChooserStateChange,registerSourceChooserActions,onRevealSourcesSidebar,researchRequest,onResearchRequestHandled,workspaceOpen=true}:{vaultPath:string;onImport:()=>void;onOpenNote:(path:string)=>void;onOpenSettings:()=>void;unsavedPaths?:string[];config:OmniRouteConfig;modelPicker?:ChatModelPicker;onVaultChanged?:()=>void;onConfigChange?:(patch:Partial<OmniRouteConfig>)=>void|Promise<unknown>;onSourceChooserStateChange?:(state:NotebookSourceChooserState)=>void;registerSourceChooserActions?:(actions:NotebookSourceChooserActions|null)=>void;onRevealSourcesSidebar?:()=>void;researchRequest?:NotebookResearchRequest|null;onResearchRequestHandled?:()=>void;workspaceOpen?:boolean}){
  const [library,setLibrary]=useState(true);const [allMaterials,setAllMaterials]=useState<Artifact[]>([]);
  const dialogs=useDialog();const shared=useSharedStudy(vaultPath);
  const [collections,setCollections]=useState<Collection[]>([]);const [selected,setSelected]=useState('');const [sources,setSources]=useState<StudySource[]>([]);const [notes,setNotes]=useState<StudySource[]>([]);const [pane,setPane]=useState<StudyPane>('chat');
@@ -59,7 +59,7 @@ export function StudyWorkspace({vaultPath,onImport,onOpenNote,onOpenSettings,uns
  },[researchMenu]);
  const isWebSource=(source:StudySource)=>source.kind==='web'||source.id.startsWith('web:');
  useEffect(()=>{if(configure){generationDialog.current?.showModal();return()=>generationDialog.current?.close();}},[configure]);
- const alive=useRef(true);const current=useRef(selected);current.current=selected;const operation=useRef(0);const previewOperation=useRef(0);const notesRevision=useRef(0);
+ const alive=useRef(true);const workspaceActiveRef=useRef(workspaceOpen);workspaceActiveRef.current=workspaceOpen;const current=useRef(selected);current.current=selected;const operation=useRef(0);const previewOperation=useRef(0);const notesRevision=useRef(0);
  const addImportsRef=useRef<(found:StudySource[])=>Promise<void>>(async()=>{});
  useEffect(()=>{alive.current=true;return()=>{alive.current=false;operation.current++;justCreatedTimers.current.forEach(timer=>window.clearTimeout(timer));justCreatedTimers.current.clear();};},[]);
  function notifyError(e:unknown){if(alive.current)toast.error(String((e as Error)?.message??e),{key:'study-error',title:'Notebook error'});}
@@ -157,7 +157,21 @@ export function StudyWorkspace({vaultPath,onImport,onOpenNote,onOpenSettings,uns
  useEffect(()=>{const timer=setTimeout(()=>void loadNotes().catch(e=>notifyError(e)),180);return()=>clearTimeout(timer);},[loadNotes]);
  const refreshSelection=useCallback(async()=>{if(!selected){setSources([]);setArtifacts([]);return;}const [sourceRows,materials]=await Promise.all([study.request<StudySource[]>(vaultPath,'sources',{collectionId:selected}),study.request<Artifact[]>(vaultPath,'artifacts',{collectionId:selected})]);if(alive.current&&current.current===selected){setSources(sourceRows);setArtifacts(materials);}},[vaultPath,selected]);
  useEffect(()=>{operation.current++;previewOperation.current++;setDetail(viewers[artifactByNotebook[selected]]??null);setSourcePreview(null);void refreshSelection().catch(e=>notifyError(e));},[refreshSelection]);
- useEffect(()=>{const subscription=listen('knowledge-event',()=>{void loadNotes().catch(()=>{});void refreshSelection().catch(()=>{});if(detail)void openArtifact(detail.artifact.id).catch(()=>{});});return()=>{void subscription.then(stop=>stop()).catch(()=>{});};},[loadNotes,refreshSelection,detail?.artifact.id]);
+ useEffect(()=>{
+  let timer:number|null=null;
+  const subscription=listen('knowledge-event',()=>{
+   if(!workspaceActiveRef.current)return;
+   if(timer!==null)window.clearTimeout(timer);
+   timer=window.setTimeout(()=>{
+    timer=null;
+    if(!workspaceActiveRef.current)return;
+    void loadNotes().catch(()=>{});
+    void refreshSelection().catch(()=>{});
+    if(detail)void openArtifact(detail.artifact.id).catch(()=>{});
+   },300);
+  });
+  return()=>{if(timer!==null)window.clearTimeout(timer);void subscription.then(stop=>stop()).catch(()=>{});};
+ },[loadNotes,refreshSelection,detail?.artifact.id]);
  useEffect(()=>{
   const handler=(event:Event)=>{
    const {paths,vault}=(event as CustomEvent<{paths:string[];vault:string}>).detail;
@@ -392,8 +406,9 @@ export function StudyWorkspace({vaultPath,onImport,onOpenNote,onOpenSettings,uns
   if(!collection){notifyError(new Error('Open a notebook before changing sources.'));return;}
   try{
    const info=await resolveFolderSourceIdsList(folder,cid);
-   if(!info||info.truncated){
-    showSourceLimitNotice(`This folder has more than the 500-source limit. Narrow the selection to a smaller folder; nothing was changed.`);
+   const complete=!!info&&!info.truncated&&info.sourceIds.length>=info.totalInFolder;
+   if(!complete){
+    showSourceLimitNotice('This folder has more than the 500-source limit or an incomplete source list. Narrow the selection to a smaller folder; nothing was changed.');
     return;
    }
    const folderIds=new Set(info.sourceIds.map(normalizeSourceId).filter(Boolean));
@@ -401,8 +416,8 @@ export function StudyWorkspace({vaultPath,onImport,onOpenNote,onOpenSettings,uns
    const current=latest.sourceIds.map(normalizeSourceId).filter(Boolean);
    if(checked){
     const union=Array.from(new Set([...current,...folderIds]));
-    if(union.length>500){
-     showSourceLimitNotice(`Selecting this folder would exceed the 500-source notebook limit (${union.length} sources including those already selected). Nothing was changed.`);
+    if(info.totalInFolder>500||union.length>500){
+     showSourceLimitNotice(`Selecting this folder would exceed the 500-source notebook limit (${Math.max(union.length,info.totalInFolder)} sources including those already selected). Nothing was changed.`);
      return;
     }
     applyOptimisticSourceIds(cid,union);

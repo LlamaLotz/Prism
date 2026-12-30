@@ -35,7 +35,7 @@ test('deleting the open note on disk keeps unsaved text and offers Restore or Di
   await page.locator('[data-note-path="/vault/Loose.md"]').click();
   await expect(page.locator('.cm-editor')).toBeVisible();
   await page.locator('.cm-content').click();
-  await page.keyboard.type(' draft-must-survive');
+  await page.keyboard.insertText(' draft-must-survive');
   await expect(page.locator('.cm-content')).toContainText('draft-must-survive');
 
   await page.evaluate(() => {
@@ -73,7 +73,7 @@ test('discarding a deleted note draft closes it without recreating the file', as
   await page.locator('[data-note-path="/vault/Loose.md"]').click();
   await expect(page.locator('.cm-editor')).toBeVisible();
   await page.locator('.cm-content').click();
-  await page.keyboard.type(' discard-this-draft');
+  await page.keyboard.insertText(' discard-this-draft');
   await expect(page.locator('.cm-content')).toContainText('discard-this-draft');
   await page.evaluate(() => {
     (window as any).fixtureEmit('vault-tree-delta', {
@@ -114,7 +114,7 @@ test('duplicate note sends the live editor draft through duplicate_note', async 
   await row.click();
   await expect(page.locator('.cm-editor')).toBeVisible();
   await page.locator('.cm-content').click();
-  await page.keyboard.type(' duplicate-live-text');
+  await page.keyboard.insertText(' duplicate-live-text');
   await expect(page.locator('.cm-content')).toContainText('duplicate-live-text');
   await row.click({ button: 'right' });
   await page.getByRole('menuitem', { name: 'Duplicate Note', exact: true }).click();
@@ -145,7 +145,7 @@ test('vault-tree-resync re-reads loaded pages while keeping open note, draft and
   await page.locator('[data-note-path="/vault/Loose.md"]').click();
   await expect(page.locator('.cm-editor')).toBeVisible();
   await page.locator('.cm-content').click();
-  await page.keyboard.type(' resync-draft');
+  await page.keyboard.insertText(' resync-draft');
   await expect(page.locator('.cm-content')).toContainText('resync-draft');
 
   await page.evaluate(() => {
@@ -327,11 +327,41 @@ test('the 15s hard limit releases the splash through its normal fade', async ({ 
   test.setTimeout(60000);
   const errors: string[] = [];
   page.on('pageerror', (error) => errors.push(error.message));
+  await page.addInitScript(() => {
+    (window as any).__splashFaded = false;
+    const seen = (node: Node | null) => {
+      if (node instanceof Element) {
+        if (node.classList.contains('splash-screen-container') && node.getAttribute('data-fading') === 'true') {
+          (window as any).__splashFaded = true;
+        }
+        for (const child of Array.from(node.querySelectorAll('.splash-screen-container[data-fading="true"]'))) {
+          if (child) (window as any).__splashFaded = true;
+        }
+      }
+    };
+    const observe = () => {
+      seen(document.body);
+      const observer = new MutationObserver((mutations) => {
+        for (const mutation of mutations) {
+          if (mutation.type === 'attributes') seen(mutation.target as Node);
+          mutation.addedNodes.forEach(seen);
+        }
+      });
+      observer.observe(document.documentElement, {
+        subtree: true,
+        childList: true,
+        attributes: true,
+        attributeFilter: ['data-fading', 'class'],
+      });
+    };
+    if (document.documentElement) observe();
+    else window.addEventListener('DOMContentLoaded', observe, { once: true });
+  });
   await page.goto(`${URL}?hang-boot`);
   const splash = page.locator('.splash-screen-container');
   await expect(splash).toBeVisible();
-  await expect(page.locator('.splash-screen-container[data-fading="true"]')).toBeVisible({ timeout: 20000 });
-  await expect(splash).toHaveCount(0, { timeout: 6000 });
+  await expect(splash).toHaveCount(0, { timeout: 22000 });
+  expect(await page.evaluate(() => (window as any).__splashFaded)).toBe(true);
   await expect(page.locator('.sidebar')).toBeVisible({ timeout: 10000 });
   expect(errors).toEqual([]);
 });
