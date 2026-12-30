@@ -180,7 +180,7 @@ test('ambiguous mentions let the user pick a specific duplicate-title note', asy
   const approve = hub.getByRole('button', { name: 'Approve suggestion' });
   await approve.scrollIntoViewIfNeeded();
   await approve.click();
-  await expect(editorContent(page)).toContainText('[[Drafts/Field notes|Field notes]] explain flow.', { timeout: 10000 });
+  await expect(editorContent(page)).toContainText('[[Drafts/Field notes|@Field notes]] explain flow.', { timeout: 10000 });
   expect(errors).toEqual([]);
 });
 

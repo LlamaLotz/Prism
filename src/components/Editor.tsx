@@ -54,6 +54,7 @@ import {
   BacklinkInfo,
   DeniedLink,
   resolveNoteRefsForNote,
+  resolveNoteRefsBatched,
   createNoteRefCache,
   cachedRefsForNote,
   clearNoteRefCache,
@@ -2012,12 +2013,13 @@ export const Editor: React.FC<EditorProps> = ({
   // and other non-BMP text are safe. The live slice is validated first, and
   // remaining mentions are shifted by the replacement delta so approving
   // several mentions in a row never corrupts the note.
-  const approveMention = (
-    mention: LinkMention,
+  const approveMention = async (
+    original: LinkMention,
     chosen?: { path: string; relativePath: string; title: string },
   ) => {
     if (!note) return;
-    const current = contentRef.current;
+    let mention = original;
+    let current = contentRef.current;
     const title = chosen?.title || resolveCanonicalTitle(mention.targetNoteId, mention.targetTitle);
     if (
       mention.start < 0 ||
@@ -2032,14 +2034,42 @@ export const Editor: React.FC<EditorProps> = ({
     const chosenQuery = chosen
       ? (chosen.relativePath || chosen.path || chosen.title).replace(/\\/g, '/').replace(/\.md$/i, '')
       : '';
+    const linkTarget =
+      chosenQuery && chosenQuery.toLowerCase() !== title.toLowerCase() ? chosenQuery : title;
     const replacement =
-      chosenQuery && chosenQuery.toLowerCase() !== title.toLowerCase()
-        ? mention.matchedText === title
-          ? `[[${chosenQuery}|${title}]]`
-          : `[[${chosenQuery}|${mention.matchedText}]]`
-        : mention.matchedText === title
-          ? `[[${title}]]`
-          : `[[${title}|@${mention.matchedText}]]`;
+      linkTarget === title && mention.matchedText === title
+        ? `[[${title}]]`
+        : `[[${linkTarget}|@${mention.matchedText}]]`;
+    if (chosen) {
+      // A bare or partial path may resolve to another note with the same title.
+      const path = note.path;
+      const version = docVersionRef.current;
+      let resolved: ResolvedNoteRef | undefined;
+      try {
+        [resolved] = await resolveNoteRefsBatched(vaultPath ?? '', path, [linkTarget]);
+      } catch (e) {
+        appLogger.error(`Failed to verify the link ${linkTarget}`, e);
+      }
+      if (noteRef.current?.path !== path) return;
+      const samePath = (a: string, b: string) =>
+        normalizeAbsolutePath(a).toLowerCase() === normalizeAbsolutePath(b).toLowerCase();
+      if (!resolved?.exists || !samePath(resolved.path, chosen.path)) {
+        toast.error(
+          `[[${linkTarget}]] would open a different note than ${chosen.relativePath}, so no link was added.`,
+          { key: 'editor-link-choice', title: 'Link not added' },
+        );
+        return;
+      }
+      if (docVersionRef.current !== version) {
+        const [moved] = mapMentionsToCurrent([mention], version, current);
+        if (!moved) {
+          void runScanRef.current(contentRef.current, true);
+          return;
+        }
+        mention = moved;
+        current = contentRef.current;
+      }
+    }
     const delta = replacement.length - (mention.end - mention.start);
     const nextContent =
       current.slice(0, mention.start) + replacement + current.slice(mention.end);
@@ -2049,7 +2079,7 @@ export const Editor: React.FC<EditorProps> = ({
     setPendingMentions((prev) =>
       prev
         .filter((m) => !(
-          m === mention ||
+          m === original ||
           (mentionKey(m) === key && m.start === mention.start && m.end === mention.end)
         ))
         .map((m) =>

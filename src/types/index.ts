@@ -288,8 +288,6 @@ export interface NoteTitleMatch {
   title: string;
 }
 
-export type FindNotesByTitleResult = NoteTitleMatch;
-
 export interface FindNotesByTitleRequest {
   title: string;
   limit?: number | null;

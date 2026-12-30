@@ -1,7 +1,7 @@
 import { NoteLink } from './editor/NoteLink';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Sparkles, Zap, Link2, RefreshCw, Info, Check, X, ExternalLink, EyeOff, Eye, ChevronDown, Anchor, Unlink } from './icons';
-import { NoteFile, WikiLink, ResolvedNoteRef, IncomingMention } from '../types';
+import { NoteFile, WikiLink, ResolvedNoteRef, IncomingMention, NoteTitleMatch, tauriAPI } from '../types';
 import {
   LinkMention,
   BacklinkInfo,
@@ -100,6 +100,8 @@ const DENY_CLS =
   'flex items-center gap-1 px-2 py-1 text-xs font-bold rounded-md border transition-all bg-slate-800/50 border-slate-700 text-slate-400 hover:bg-red-500/10 hover:border-red-500/40 hover:text-red-400';
 
 const PAGE_SIZE = 100;
+/** Most notes offered in the picker of an ambiguous mention. */
+const TITLE_MATCH_LIMIT = 50;
 const EMPTY_RESOLUTION: Map<string, ResolvedNoteRef | null> = new Map();
 
 const TagPill: React.FC<{ kind: LinkKind }> = ({ kind }) => {
@@ -218,15 +220,22 @@ export const LinkHub: React.FC<LinkHubProps> = ({
   >(new Map());
   const [vaultRevision, setVaultRevision] = useState(0);
   const resolveSeqRef = useRef(0);
+  // Notes sharing an ambiguous mention's title, loaded or not (lowercase title).
+  const [titleMatches, setTitleMatches] = useState<Map<string, NoteTitleMatch[]>>(new Map());
+  const titleLookupsRef = useRef(new Set<string>());
 
   useEffect(() => {
     cacheRef.current.clear();
+    titleLookupsRef.current = new Set();
+    setTitleMatches(new Map());
     setResolutionByScope(new Map());
     setVaultRevision((value) => value + 1);
   }, [vaultPath]);
 
   const dropResolutions = useCallback(() => {
     clearNoteRefCache(cacheRef.current);
+    titleLookupsRef.current = new Set();
+    setTitleMatches(new Map());
     setResolutionByScope(new Map());
     setVaultRevision((value) => value + 1);
   }, []);
@@ -268,6 +277,27 @@ export const LinkHub: React.FC<LinkHubProps> = ({
       String(mention.targetNoteId ?? '').trim(),
     [],
   );
+
+  useEffect(() => {
+    const lookups = titleLookupsRef.current;
+    for (const mention of mentions) {
+      if (!mention.ambiguous) continue;
+      const title = mentionQuery(mention);
+      const key = title.toLowerCase();
+      if (!key || lookups.has(key)) continue;
+      lookups.add(key);
+      // One more than shown, to know whether the list is complete.
+      tauriAPI
+        .findNotesByTitle({ title, limit: TITLE_MATCH_LIMIT + 1 })
+        .then((matches) => {
+          if (titleLookupsRef.current !== lookups || !Array.isArray(matches)) return;
+          setTitleMatches((prev) => new Map(prev).set(key, matches));
+        })
+        .catch(() => {
+          // Command unavailable: the picker keeps the loaded candidates.
+        });
+    }
+  }, [mentions, mentionQuery, vaultRevision]);
 
   const resolutionQueries = useMemo(() => {
     const queries: string[] = [];
@@ -683,7 +713,13 @@ export const LinkHub: React.FC<LinkHubProps> = ({
           refForQuery(mentionQuery(m))?.title ||
           titleForId(m.targetNoteId);
         const stateKey = mentionStateKey(m);
-        const candidates = m.ambiguous ? mentionCandidates(m) : [];
+        const found = m.ambiguous ? titleMatches.get(mentionQuery(m).toLowerCase()) : undefined;
+        const hasMore = (found?.length ?? 0) > TITLE_MATCH_LIMIT;
+        const candidates = !m.ambiguous
+          ? []
+          : found?.length
+            ? found.slice(0, TITLE_MATCH_LIMIT).sort((a, b) => a.relativePath.localeCompare(b.relativePath))
+            : mentionCandidates(m);
         const selectedPath = mentionTargets[stateKey] ?? '';
         const chosen = selectedPath
           ? candidates.find((candidate) => candidate.path === selectedPath)
@@ -721,6 +757,11 @@ export const LinkHub: React.FC<LinkHubProps> = ({
                       {candidate.relativePath || candidate.title}
                     </option>
                   ))}
+                  {hasMore && (
+                    <option disabled value="more">
+                      More than {TITLE_MATCH_LIMIT} notes have this title; only {TITLE_MATCH_LIMIT} are listed.
+                    </option>
+                  )}
                 </select>
               )}
             </div>
