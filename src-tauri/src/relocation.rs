@@ -87,7 +87,7 @@ pub struct PathRouter {
     reconciling: Mutex<HashSet<String>>,
     /// Vaults whose first index has not finished: their size is not known yet.
     first_index: Mutex<HashSet<String>>,
-    /// Vaults just indexed for the first time; the next read needs no rescan.
+    /// Activations whose first index just ended; their next read needs no rescan.
     fresh: Mutex<HashSet<String>>,
     next_seq: AtomicU64,
 }
@@ -233,19 +233,19 @@ impl PathRouter {
             .contains(vault_root)
     }
 
-    pub fn mark_fresh(&self, vault_root: &str) {
+    pub fn mark_fresh(&self, generation: &str) {
         self.fresh
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(vault_root.to_string());
+            .insert(generation.to_string());
     }
 
     /// True once after `mark_fresh`.
-    pub fn take_fresh(&self, vault_root: &str) -> bool {
+    pub fn take_fresh(&self, generation: &str) -> bool {
         self.fresh
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(vault_root)
+            .remove(generation)
     }
 
     /// Maps a not-yet-updated SQLite relative path through every active rule

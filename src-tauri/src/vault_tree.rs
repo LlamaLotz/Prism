@@ -1402,7 +1402,9 @@ fn spawn_claimed_index(app: AppHandle, root: PathBuf, key: String) {
                     Ok(outcome) => {
                         if first {
                             // The app learns the final size from this re-read.
-                            router.mark_fresh(&key);
+                            if let Ok(scope) = runtime.scope_for(&root) {
+                                router.mark_fresh(&scope.generation);
+                            }
                             emit_tree_resync(&app, conn.as_ref(), &root, &key, "bulk");
                         } else {
                             emit_reconcile_diff(&app, conn.as_ref(), &root, &key, &outcome);
@@ -1625,7 +1627,7 @@ fn read_tree_snapshot(
     // Rows of a running first index are only part of the vault.
     snapshot.indexed_from_cache = !router.is_first_index(&root_key);
     if parent.is_empty() && offset == 0 && cursor.is_none() {
-        let claimed = !router.take_fresh(&root_key) && router.claim_reconcile(&root_key);
+        let claimed = !router.take_fresh(&scope.generation) && router.claim_reconcile(&root_key);
         if claimed {
             spawn_claimed_index(app.clone(), scope.root.clone(), root_key.clone());
         }
