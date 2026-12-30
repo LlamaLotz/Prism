@@ -4298,7 +4298,13 @@ pub fn run() {
     tauri::Builder::default()
         .manage(knowledge::KnowledgeRuntime::default())
         .manage(research::Assets::default())
-        .register_uri_scheme_protocol("prism-media", |ctx, request| research::response(ctx.app_handle(), request))
+        // Asynchronous: a media request reads up to 32 MiB from disk.
+        .register_asynchronous_uri_scheme_protocol("prism-media", |ctx, request, responder| {
+            let app = ctx.app_handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                responder.respond(research::response(&app, request));
+            });
+        })
         // Rust-backed fetch (reqwest) so the AI Co-Pilot's OpenAI SDK calls
         // don't depend on the webview's network stack (see Cargo.toml note).
         .plugin(tauri_plugin_http::init())

@@ -232,6 +232,16 @@ mod tests {
         assert!(untracked.is_empty(), "exit does not wait for {untracked:?}");
     }
 
+    /// A protocol registered the plain way answers on the window thread.
+    #[test]
+    fn media_requests_are_not_answered_on_the_window_thread() {
+        let mut files = Vec::new();
+        sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        // Split so that this file does not contain it.
+        let blocking = [".register_uri_scheme", "_protocol("].concat();
+        assert!(files.iter().all(|source| !source.contains(&blocking)));
+    }
+
     #[test]
     fn exit_waits_for_writes_but_not_for_ever() {
         let (release, held) = std::sync::mpsc::channel::<()>();
