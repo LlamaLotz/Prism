@@ -59,6 +59,7 @@ import {
   clearNoteRefCache,
   listenVaultResync,
   findLoadedNotes,
+  noteIndexKey,
 } from '../services/linkerService';
 import {
   findSemanticRelatedNotes,
@@ -1274,22 +1275,50 @@ export const Editor: React.FC<EditorProps> = ({
   }, [updateContent, restoreDenied, resolveCanonicalTitle]);
   autoApplyMentionsRef.current = autoApplyMentions;
 
+  // Related/block targets that are not loaded but verified to exist, by the
+  // same rule the Link Hub applies to them.
+  const [verifiedSuggestionIds, setVerifiedSuggestionIds] = useState<ReadonlySet<string>>(new Set<string>());
+  useEffect(() => {
+    const unloaded = [...relatedMatches, ...blockMatches]
+      .map((match) => match.note_id)
+      .filter((id) => findLoadedNotes(allNotes, id).length === 0);
+    if (!vaultPath || !note?.path || unloaded.length === 0) {
+      setVerifiedSuggestionIds(new Set<string>());
+      return;
+    }
+    let cancelled = false;
+    resolveNoteRefsForNote(noteRefCacheRef.current, vaultPath, note.path, unloaded, {
+      isCancelled: () => cancelled,
+    })
+      .then((refs) => {
+        if (cancelled) return;
+        setVerifiedSuggestionIds(new Set(refs.filter((ref) => ref.exists).map((ref) => noteIndexKey(ref.query))));
+      })
+      .catch(() => {
+        // Browser mocks / offline environments: count loaded notes only.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [vaultPath, note?.path, relatedMatches, blockMatches, allNotes, refResolutionVersion]);
+
   // Visible suggestion counts (denied entries excluded) drive the Review badge.
   // Mentions come from scan_note_mentions (already scoped to the active vault),
-  // so unloaded notes are real targets; semantic/block rows still must exist
-  // among loaded notes to avoid stale ghosts.
+  // so unloaded notes are real targets; semantic/block rows must be loaded or
+  // verified to avoid stale ghosts.
   const visibleSuggestions = useMemo(() => {
     const denied = new Set(deniedEntries.map(deniedEntryKey));
-    const known = new Set(allNotes.map((n) => n.path.toLowerCase()));
+    const exists = (id: string) =>
+      findLoadedNotes(allNotes, id).length > 0 || verifiedSuggestionIds.has(noteIndexKey(id));
     const m = pendingMentions.filter((x) => !denied.has(mentionKey(x))).length;
     const r = relatedMatches.filter(
-      (x) => !denied.has(semanticKey(x)) && known.has(x.note_id.toLowerCase())
+      (x) => !denied.has(semanticKey(x)) && exists(x.note_id)
     ).length;
     const b = blockMatches.filter(
-      (x) => !denied.has(blockKey(x)) && known.has(x.note_id.toLowerCase())
+      (x) => !denied.has(blockKey(x)) && exists(x.note_id)
     ).length;
     return { mentions: m, related: r, blocks: b, total: m + r + b };
-  }, [deniedEntries, pendingMentions, relatedMatches, blockMatches, allNotes]);
+  }, [deniedEntries, pendingMentions, relatedMatches, blockMatches, allNotes, verifiedSuggestionIds]);
 
   // Map in-flight mention offsets through edits made while the reply was
   // pending. If text inside a mention was edited the suggestion is dropped.
