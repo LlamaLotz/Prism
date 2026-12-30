@@ -4917,14 +4917,15 @@ mod vault_listing_tests {
     }
 
     /// A scratch folder with `vault` and a sibling `outside`, removed on drop.
-    struct Scratch(PathBuf);
+    /// The scratch folder, and the links made in it (removed before the tree).
+    struct Scratch(PathBuf, std::cell::RefCell<Vec<PathBuf>>);
 
     impl Scratch {
         fn new(tag: &str) -> Self {
             let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
             let base = std::env::temp_dir()
                 .join(format!("prism-listing-{tag}-{}-{nanos}", std::process::id()));
-            let scratch = Scratch(base);
+            let scratch = Scratch(base, Default::default());
             for file in [
                 "vault/a.md",
                 "vault/notes.txt",
@@ -4959,8 +4960,21 @@ mod vault_listing_tests {
         }
     }
 
+    impl Scratch {
+        /// Makes a folder link at `link` to `target` and remembers it.
+        fn link(&self, target: &Path, link: &Path) -> std::io::Result<()> {
+            link_dir(target, link)?;
+            self.1.borrow_mut().push(link.to_path_buf());
+            Ok(())
+        }
+    }
+
     impl Drop for Scratch {
         fn drop(&mut self) {
+            // Links go first, each removed as a link, so no target is emptied.
+            for link in self.1.borrow().iter() {
+                unlink(link);
+            }
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
@@ -4970,10 +4984,29 @@ mod vault_listing_tests {
         std::fs::write(path, "x").unwrap();
     }
 
+    /// A symlink to `target` at `link`. On Windows a directory junction is the
+    /// fallback, since it needs no privilege.
     fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
         #[cfg(windows)]
         {
-            std::os::windows::fs::symlink_dir(target, link)
+            match std::os::windows::fs::symlink_dir(target, link) {
+                Ok(()) => Ok(()),
+                Err(_) => {
+                    let out = std::process::Command::new("cmd")
+                        .args(["/C", "mklink", "/J"])
+                        .arg(link)
+                        .arg(target)
+                        .output()?;
+                    if out.status.success() {
+                        Ok(())
+                    } else {
+                        Err(std::io::Error::other(format!(
+                            "mklink /J failed: {}",
+                            String::from_utf8_lossy(&out.stdout)
+                        )))
+                    }
+                }
+            }
         }
         #[cfg(unix)]
         {
@@ -4981,6 +5014,7 @@ mod vault_listing_tests {
         }
     }
 
+    /// Removes a link itself, never what it points to.
     fn unlink(link: &Path) {
         #[cfg(windows)]
         let _ = std::fs::remove_dir(link);
@@ -5108,17 +5142,13 @@ mod vault_listing_tests {
             (s.outside(), root.join("Out")),
             (root.join("Folder").join("Sub").join("Deep"), root.join("Folder").join("LinkDeep")),
         ];
-        let mut made = Vec::new();
         for (target, link) in &links {
-            match link_dir(target, link) {
-                Ok(()) => made.push(link.clone()),
-                Err(e) => {
-                    eprintln!("skipping symlink test: the OS refused the link ({e})");
-                    for link in &made {
-                        unlink(link);
-                    }
-                    return;
+            if let Err(e) = s.link(target, link) {
+                if cfg!(windows) {
+                    panic!("could not make a symlink or junction at {link:?}: {e}");
                 }
+                eprintln!("skipping symlink test: the OS refused the link ({e})");
+                return;
             }
         }
         let whole = list_vault_entries(&root, "", 0, 500).unwrap();
@@ -5132,8 +5162,32 @@ mod vault_listing_tests {
                 "{folder}"
             );
         }
-        for (_, link) in &links {
-            unlink(link);
+    }
+
+    /// A link target outside the scratch folder must survive the scratch
+    /// folder's removal: the links are removed as links, never through.
+    #[test]
+    fn scratch_removal_does_not_empty_a_link_target() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let sentinel = std::env::temp_dir().join(format!(
+            "prism-listing-sentinel-{}-{nanos}",
+            std::process::id()
+        ));
+        touch(&sentinel.join("keep.md"));
+        let s = Scratch::new("sentinel");
+        if let Err(e) = s.link(&sentinel, &s.vault().join("Sentinel")) {
+            let _ = std::fs::remove_dir_all(&sentinel);
+            if cfg!(windows) {
+                panic!("could not make a symlink or junction: {e}");
+            }
+            eprintln!("skipping sentinel test: the OS refused the link ({e})");
+            return;
         }
+        let listed = list_vault_entries(&s.vault(), "", 0, 500).unwrap().to_string();
+        assert!(!listed.contains("Sentinel"), "{listed}");
+        drop(s);
+        let kept = sentinel.join("keep.md").exists();
+        let _ = std::fs::remove_dir_all(&sentinel);
+        assert!(kept, "the link target was emptied when the scratch folder was removed");
     }
 }
