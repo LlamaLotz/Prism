@@ -802,7 +802,9 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
         case 'inspect_note_structure': return fixtureStructureInspect(args.request);
         case 'preview_note_format': return fixturePreviewFormat(args.request);
         case 'plan_note_split': return fixturePlanSplit(args.request);
-        case 'get_runtime_config': return structuredClone(settings);
+        case 'get_runtime_config':
+          if (query.has('hang-boot')) return new Promise(() => {});
+          return structuredClone(settings);
         case 'save_runtime_config':
           if (query.has('settings-save-error')) throw new Error('Disk unavailable');
           return { settings: structuredClone(args.config), runtimeWarning: query.has('runtime-warning') ? 'ONNX dependency unavailable (Windows error 126)' : null };

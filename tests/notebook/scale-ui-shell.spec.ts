@@ -323,6 +323,19 @@ test('notebook source chooser resolves paged source ids and folder totals', asyn
   expect(errors).toEqual([]);
 });
 
+test('the 15s hard limit releases the splash through its normal fade', async ({ page }) => {
+  test.setTimeout(60000);
+  const errors: string[] = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  await page.goto(`${URL}?hang-boot`);
+  const splash = page.locator('.splash-screen-container');
+  await expect(splash).toBeVisible();
+  await expect(page.locator('.splash-screen-container[data-fading="true"]')).toBeVisible({ timeout: 20000 });
+  await expect(splash).toHaveCount(0, { timeout: 6000 });
+  await expect(page.locator('.sidebar')).toBeVisible({ timeout: 10000 });
+  expect(errors).toEqual([]);
+});
+
 test('splash is ready without waiting for embedding backfill and shows background progress', async ({ page }) => {
   const errors: string[] = [];
   page.on('pageerror', (error) => errors.push(error.message));

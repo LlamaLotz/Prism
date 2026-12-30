@@ -2566,7 +2566,11 @@ export default function App() {
       } else {
         folderPagesLoadedRef.current.set(rel, Math.max(1, folderPagesLoadedRef.current.get(rel) ?? 1) + 1);
       }
-      folderNextOffsetsRef.current.set(rel, snapshot.nextOffset ?? null);
+      folderNextOffsetsRef.current.set(
+        rel,
+        snapshot.nextOffset ??
+          (snapshot.nextCursor != null ? offset + (snapshot.notes?.length ?? VAULT_PAGE_SIZE) : null),
+      );
       folderNextCursorsRef.current.set(rel, snapshot.nextCursor ?? null);
       setFolderOffsetsState(new Map(folderNextOffsetsRef.current));
       if (snapshot.folders?.length) {
@@ -2880,7 +2884,10 @@ export default function App() {
       applySnapshotFolderList(snapshot.folders);
       folderLoadedRef.current.add('');
       folderPagesLoadedRef.current.set('', 1);
-      folderNextOffsetsRef.current.set('', snapshot.nextOffset ?? null);
+      folderNextOffsetsRef.current.set(
+        '',
+        snapshot.nextOffset ?? (snapshot.nextCursor != null ? snapshot.notes?.length ?? VAULT_PAGE_SIZE : null),
+      );
       folderNextCursorsRef.current.set('', snapshot.nextCursor ?? null);
       setFolderOffsetsState(new Map(folderNextOffsetsRef.current));
 
@@ -2960,8 +2967,10 @@ export default function App() {
         valid = true;
         if (target.folder === '' && pages === 0) rootFirst = snapshot;
         entries.push(...(snapshot.notes ?? []));
-        nextOffset = snapshot.nextOffset ?? null;
         nextCursor = snapshot.nextCursor ?? null;
+        nextOffset =
+          snapshot.nextOffset ??
+          (nextCursor != null ? offset + (snapshot.notes?.length ?? VAULT_PAGE_SIZE) : null);
         pages += 1;
         if (pages >= target.pages || (nextCursor == null && nextOffset == null)) break;
         if (nextCursor != null) {
@@ -3538,7 +3547,10 @@ export default function App() {
         applySnapshotFolderList(snapshot.folders);
         folderLoadedRef.current.add('');
         folderPagesLoadedRef.current.set('', 1);
-        folderNextOffsetsRef.current.set('', snapshot.nextOffset ?? null);
+        folderNextOffsetsRef.current.set(
+          '',
+          snapshot.nextOffset ?? (snapshot.nextCursor != null ? snapshot.notes?.length ?? VAULT_PAGE_SIZE : null),
+        );
         folderNextCursorsRef.current.set('', snapshot.nextCursor ?? null);
         setFolderOffsetsState(new Map(folderNextOffsetsRef.current));
         const changedKeys = new Set<string>();
@@ -3645,6 +3657,11 @@ export default function App() {
         total: totalCount,
         error: null,
       });
+      // Settings + the first sidebar page are in: release the splash now;
+      // watcher setup / indexing / embedding continue in the background.
+      vaultReadyRef.current = true;
+      setVaultReady(true);
+      markBootReady();
 
       // Keep the index in sync reactively as files change on disk (gated by
       // the System setting `watchVault`). The command replaces an existing

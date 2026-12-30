@@ -571,11 +571,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
     () => flattenSidebarRows(rootNotes, folders, collapsed, folderNextOffsets ?? undefined),
     [rootNotes, folders, collapsed, folderNextOffsets],
   );
-  const useVirtualTree = !hasSearch && themeStyle !== 'gloss' && flatRows.length > SIDEBAR_VIRTUAL_THRESHOLD;
-  const virtualStart = useVirtualTree
+  const virtualWindowActive = !hasSearch && flatRows.length > SIDEBAR_VIRTUAL_THRESHOLD;
+  const useVirtualTree = virtualWindowActive && themeStyle !== 'gloss';
+  const virtualStart = virtualWindowActive
     ? Math.max(0, Math.floor(virtualScroll.top / SIDEBAR_ROW_HEIGHT) - SIDEBAR_OVERSCAN)
     : 0;
-  const virtualEnd = useVirtualTree
+  const virtualEnd = virtualWindowActive
     ? Math.min(
         flatRows.length,
         Math.ceil((virtualScroll.top + virtualScroll.height) / SIDEBAR_ROW_HEIGHT) + SIDEBAR_OVERSCAN,
@@ -583,7 +584,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     : 0;
   const loadingMoreRef = useRef<Set<string>>(new Set());
   useEffect(() => {
-    if (!useVirtualTree) return;
+    if (!virtualWindowActive) return;
     const el = treeScrollRef.current;
     if (!el) return;
     const sync = () => setVirtualScroll({ top: el.scrollTop, height: el.clientHeight || 640 });
@@ -604,7 +605,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       el.removeEventListener('scroll', onScroll);
       observer?.disconnect();
     };
-  }, [useVirtualTree]);
+  }, [virtualWindowActive]);
 
   // Lazily fetch direct notes for expanded folders currently in the viewport
   // (massive paged vaults; App no-ops for small vaults).
@@ -784,8 +785,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   // checkmarks on paged vaults, and folderSourceIds gives recursive folder
   // total/counts including notes whose page is not loaded in JS.
   const visibleFlatRows = useMemo(
-    () => (hasSearch ? [] : useVirtualTree ? flatRows.slice(virtualStart, virtualEnd) : flatRows),
-    [hasSearch, useVirtualTree, flatRows, virtualStart, virtualEnd],
+    () => (hasSearch ? [] : virtualWindowActive ? flatRows.slice(virtualStart, virtualEnd) : flatRows),
+    [hasSearch, virtualWindowActive, flatRows, virtualStart, virtualEnd],
   );
   const visibleSourcePathsKey = useMemo(() => {
     if (!sourceChooserMode) return '';
