@@ -1,7 +1,9 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
 
 pub mod chat;
@@ -165,10 +167,87 @@ fn db_cache_key(path: &Path) -> PathBuf {
 /// Lightweight per-connection settings. Safe to run on every open and does not
 /// touch the schema or take a schema write lock.
 fn configure_connection(conn: &Connection) -> Result<(), String> {
-    conn.busy_timeout(std::time::Duration::from_secs(5))
-        .map_err(|e| e.to_string())?;
-    conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")
-        .map_err(|e| e.to_string())
+    let busy_timeout = if INDEX_BUILDS.load(Ordering::SeqCst) > 0 {
+        INDEX_BUILD_WAIT
+    } else {
+        Duration::from_secs(5)
+    };
+    conn.busy_timeout(busy_timeout).map_err(|e| e.to_string())?;
+    // Modest per-connection cache: app commands open many short-lived
+    // connections and must not reserve a large cache each. mmap is shared by
+    // the OS and capped at 128 MiB (contract limit is 256 MiB).
+    conn.execute_batch(
+        "PRAGMA synchronous=NORMAL;
+         PRAGMA foreign_keys=ON;
+         PRAGMA cache_size=-4096;
+         PRAGMA mmap_size=134217728;
+         PRAGMA journal_size_limit=67108864;",
+    )
+    .map_err(|e| e.to_string())
+}
+
+static INDEX_BUILDS: AtomicUsize = AtomicUsize::new(0);
+/// Moves whenever a build starts or ends, so a writer that timed out while one
+/// finished still retries.
+static INDEX_BUILD_EPOCH: AtomicUsize = AtomicUsize::new(0);
+const INDEX_BUILD_WAIT: Duration = Duration::from_secs(120);
+
+/// Held while this process builds an index, which keeps the write lock until it
+/// finishes: writers wait up to `INDEX_BUILD_WAIT` instead of failing.
+pub(crate) struct IndexBuildGuard(());
+
+impl IndexBuildGuard {
+    pub(crate) fn new() -> Self {
+        INDEX_BUILDS.fetch_add(1, Ordering::SeqCst);
+        INDEX_BUILD_EPOCH.fetch_add(1, Ordering::SeqCst);
+        Self(())
+    }
+}
+
+impl Drop for IndexBuildGuard {
+    fn drop(&mut self) {
+        INDEX_BUILDS.fetch_sub(1, Ordering::SeqCst);
+        INDEX_BUILD_EPOCH.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Starts a write transaction. Retries `SQLITE_BUSY` around an index build, for
+/// connections opened with the normal timeout just before it began.
+pub(crate) fn begin_immediate(conn: &Connection) -> Result<rusqlite::Transaction<'_>, String> {
+    let started = Instant::now();
+    loop {
+        let epoch = INDEX_BUILD_EPOCH.load(Ordering::SeqCst);
+        let error = match rusqlite::Transaction::new_unchecked(
+            conn,
+            rusqlite::TransactionBehavior::Immediate,
+        ) {
+            Ok(tx) => return Ok(tx),
+            Err(error) => error,
+        };
+        let building = INDEX_BUILDS.load(Ordering::SeqCst) > 0
+            || INDEX_BUILD_EPOCH.load(Ordering::SeqCst) != epoch;
+        let busy = error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy);
+        if !(busy && building && started.elapsed() < INDEX_BUILD_WAIT) {
+            return Err(error.to_string());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Advances the tag generation inside the caller's transaction, so readers see
+/// it exactly when they see the change. Called only when tag rows really change
+/// or the set or titles of notes do.
+pub(crate) fn bump_tag_generation(conn: &Connection) -> Result<(), String> {
+    conn.prepare_cached(
+        "INSERT INTO maintenance_state(vault_id,task,state,cursor,updated_at)
+         VALUES ('','tag_generation','done','1',unixepoch())
+         ON CONFLICT(vault_id,task) DO UPDATE SET
+           cursor=CAST(cursor AS INTEGER)+1,updated_at=excluded.updated_at",
+    )
+    .map_err(|e| e.to_string())?
+    .execute([])
+    .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// Runs the full first-open setup (WAL mode + schema migrations). Only called
@@ -183,6 +262,7 @@ fn initialize_connection(conn: &Connection) -> Result<(), String> {
 
 fn open_database(path: &Path, create_parent: bool) -> Result<Connection, String> {
     if path == Path::new(":memory:") {
+        crate::topics::clear_memory_topic_cache();
         let conn = Connection::open(path).map_err(|e| e.to_string())?;
         configure_connection(&conn)?;
         initialize_connection(&conn)?;
@@ -204,6 +284,7 @@ fn open_database(path: &Path, create_parent: bool) -> Result<Connection, String>
         if let Ok(mut initialized) = initialized_dbs().lock() {
             initialized.remove(&key);
         }
+        crate::topics::invalidate_topic_cache();
     }
 
     let conn = Connection::open(path).map_err(|e| e.to_string())?;
@@ -290,6 +371,11 @@ pub fn db_path(app_handle: &AppHandle) -> Result<PathBuf, String> {
         .app_data_dir()
         .map_err(|e| e.to_string())?;
     Ok(data_dir.join(DB_FILENAME))
+}
+
+/// Starts background deferred-index maintenance for the active database.
+pub(crate) fn start_index_maintenance<A: crate::knowledge::schema::IntoAppHandle>(app: A) {
+    crate::knowledge::schema::start_index_maintenance(app);
 }
 
 /// Initializes (or connects to) `prism_vault.db` in the app data directory.
@@ -386,7 +472,6 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         PRAGMA foreign_keys = ON;
         PRAGMA journal_mode = WAL;
         PRAGMA synchronous = NORMAL;
-        PRAGMA busy_timeout = 5000;
 
         CREATE TABLE IF NOT EXISTS schema_meta (
             key TEXT PRIMARY KEY,
@@ -995,7 +1080,7 @@ fn is_reserved_inline_at_keyword(tag: &str) -> bool {
 /// content are never treated as tags. Reserved CSS/JS/JSDoc at-keywords are
 /// filtered out.
 pub fn sync_note_tags(conn: &Connection, note_id: &str, content: &str) -> Result<(), String> {
-    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let tx = begin_immediate(conn)?;
     sync_note_tags_in_tx(&tx, note_id, content)?;
     tx.commit().map_err(|e| e.to_string())
 }
@@ -1007,9 +1092,6 @@ pub(crate) fn sync_note_tags_in_tx(
     content: &str,
 ) -> Result<(), String> {
     let tx = conn;
-    tx.execute("DELETE FROM tags WHERE note_id = ?1", params![note_id])
-        .map_err(|e| e.to_string())?;
-
     let mut seen: HashMap<String, String> = HashMap::new();
     let mut ordered: Vec<String> = Vec::new();
     let mut add = |raw: &str| {
@@ -1043,12 +1125,33 @@ pub(crate) fn sync_note_tags_in_tx(
             add(tag.as_str());
         }
     }
-    for tag in ordered {
-        tx.execute(
-            "INSERT OR IGNORE INTO tags (note_id, tag_name) VALUES (?1, ?2)",
-            params![note_id, tag],
-        )
-        .map_err(|e| e.to_string())?;
+    let existing: std::collections::HashSet<String> = {
+        let mut stmt = tx
+            .prepare_cached("SELECT tag_name FROM tags WHERE note_id = ?1")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![note_id], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
+    };
+    let unchanged = existing.len() == ordered.len()
+        && ordered.iter().all(|tag| existing.contains(tag));
+    if !unchanged {
+        tx.prepare_cached("DELETE FROM tags WHERE note_id = ?1")
+            .map_err(|e| e.to_string())?
+            .execute(params![note_id])
+            .map_err(|e| e.to_string())?;
+        if !ordered.is_empty() {
+            let mut insert = tx
+                .prepare_cached("INSERT OR IGNORE INTO tags (note_id, tag_name) VALUES (?1, ?2)")
+                .map_err(|e| e.to_string())?;
+            for tag in ordered {
+                insert
+                    .execute(params![note_id, tag])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        bump_tag_generation(tx)?;
     }
     crate::knowledge::refresh_meta_fts(&tx, note_id)?;
     Ok(())
@@ -1154,7 +1257,7 @@ pub fn upsert_note(
     path: &str,
     aliases: &[String],
 ) -> Result<(), String> {
-    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let tx = begin_immediate(conn)?;
     upsert_note_in_tx(&tx, id, title, path, aliases)?;
     tx.commit().map_err(|e| e.to_string())
 }
@@ -1182,7 +1285,7 @@ pub fn upsert_note_with_stat(
     size_bytes: Option<i64>,
     parent_rel: Option<&str>,
 ) -> Result<(), String> {
-    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let tx = begin_immediate(conn)?;
     upsert_note_with_stat_in_tx(
         &tx, id, title, path, aliases, mtime_ns, size_bytes, parent_rel,
     )?;
@@ -1202,7 +1305,16 @@ pub(crate) fn upsert_note_with_stat_in_tx(
     parent_rel: Option<&str>,
 ) -> Result<(), String> {
     let tx = conn;
-    tx.execute(
+    let known_title: Option<String> = tx
+        .prepare_cached("SELECT title FROM notes WHERE id=?1")
+        .map_err(|e| e.to_string())?
+        .query_row([id], |r| r.get(0))
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if known_title.as_deref() != Some(title) {
+        bump_tag_generation(tx)?;
+    }
+    tx.prepare_cached(
         "INSERT INTO notes (id, title, path, updated_at, mtime_ns, size_bytes, parent_rel)
          VALUES (?1, ?2, ?3, strftime('%s','now'), ?4, ?5, COALESCE(?6, ''))
          ON CONFLICT(id) DO UPDATE SET
@@ -1212,23 +1324,29 @@ pub(crate) fn upsert_note_with_stat_in_tx(
             mtime_ns = COALESCE(excluded.mtime_ns, notes.mtime_ns),
             size_bytes = COALESCE(excluded.size_bytes, notes.size_bytes),
             parent_rel = CASE WHEN ?6 IS NULL THEN notes.parent_rel ELSE excluded.parent_rel END",
-        params![id, title, path, mtime_ns, size_bytes, parent_rel],
     )
+    .map_err(|e| e.to_string())?
+    .execute(params![id, title, path, mtime_ns, size_bytes, parent_rel])
     .map_err(|e| e.to_string())?;
 
-    tx.execute("DELETE FROM aliases WHERE note_id = ?1", params![id])
+    tx.prepare_cached("DELETE FROM aliases WHERE note_id = ?1")
+        .map_err(|e| e.to_string())?
+        .execute(params![id])
         .map_err(|e| e.to_string())?;
 
-    for alias in aliases {
-        let alias = alias.trim();
-        if alias.is_empty() {
-            continue;
+    {
+        let mut insert = tx
+            .prepare_cached("INSERT INTO aliases (alias, note_id) VALUES (?1, ?2)")
+            .map_err(|e| e.to_string())?;
+        for alias in aliases {
+            let alias = alias.trim();
+            if alias.is_empty() {
+                continue;
+            }
+            insert
+                .execute(params![alias, id])
+                .map_err(|e| e.to_string())?;
         }
-        tx.execute(
-            "INSERT INTO aliases (alias, note_id) VALUES (?1, ?2)",
-            params![alias, id],
-        )
-        .map_err(|e| e.to_string())?;
     }
 
     crate::knowledge::refresh_meta_fts(&tx, path)?;
@@ -1263,6 +1381,13 @@ pub(crate) fn set_knowledge_note_stat_in_tx(
 /// the watcher: notes, aliases, backlinks, applied links, embeddings, block
 /// embeddings, tags, denied links and version history all follow the move so
 /// semantic/block suggestions and history survive a folder rename.
+fn repoint_paths_sql(table: &str, col: &str) -> String {
+    format!(
+        "UPDATE {table} SET {col} = ?2 || substr({col}, length(?1)+1) \
+         WHERE {col} >= ?1 AND {col} < ?3"
+    )
+}
+
 pub fn rename_folder_paths(
     conn: &Connection,
     old_prefix: &str,
@@ -1289,36 +1414,58 @@ pub fn rename_folder_paths(
             std::path::MAIN_SEPARATOR
         }
     );
-    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let old_upper = crate::vault_tree::prefix_upper_bound(&old_prefix);
+    let tx = begin_immediate(conn)?;
     tx.execute_batch("PRAGMA defer_foreign_keys = ON")
         .map_err(|e| e.to_string())?;
 
-    // Prefix-match without LIKE (paths can contain `%`/`_`).
-    let re_point = |tx: &rusqlite::Transaction, table: &str, col: &str| -> Result<(), String> {
-        tx.execute(
-            &format!(
-                "UPDATE {table} SET {col} = ?2 || substr({col}, length(?1)+1) \
-                 WHERE substr({col}, 1, length(?1)) = ?1"
-            ),
-            params![old_prefix, new_prefix],
-        )
+    // Record moves in bounded pages instead of loading every moved path.
+    let mut cursor = String::new();
+    loop {
+        let paths: Vec<String> = {
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT path FROM knowledge_notes
+                     WHERE path >= ?1 AND path < ?2 AND deleted=0 AND path > ?3
+                     ORDER BY path LIMIT 1000",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![&old_prefix, &old_upper, &cursor], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
+        };
+        if paths.is_empty() {
+            break;
+        }
+        let page_len = paths.len();
+        if let Some(last) = paths.last() {
+            cursor = last.clone();
+        }
+        for path in &paths {
+            crate::knowledge::record_path_change(&tx, path, "note_moved")?;
+        }
+        if page_len < 1000 {
+            break;
+        }
+    }
+    tx.prepare_cached("UPDATE knowledge_notes SET revision=revision+1,updated_at=unixepoch() WHERE path >= ?1 AND path < ?2")
+        .map_err(|e| e.to_string())?
+        .execute(params![&old_prefix, &old_upper])
         .map_err(|e| e.to_string())?;
+
+    // Range seeks instead of substr() scans: `_`/`%` in folder names are plain
+    // characters here, and the exclusive upper bound keeps siblings such as
+    // `Area 2`/`Area2` out of `Area`'s range.
+    let re_point = |tx: &Connection, table: &str, col: &str| -> Result<(), String> {
+        let sql = repoint_paths_sql(table, col);
+        tx.prepare_cached(&sql)
+            .map_err(|e| e.to_string())?
+            .execute(params![&old_prefix, &new_prefix, &old_upper])
+            .map_err(|e| e.to_string())?;
         Ok(())
     };
-
-    let paths: Vec<String> = {
-        let mut stmt = tx
-            .prepare("SELECT path FROM knowledge_notes WHERE instr(path,?1)=1 AND deleted=0")
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([&old_prefix], |r| r.get(0))
-            .map_err(|e| e.to_string())?;
-        rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
-    };
-    for path in paths {
-        crate::knowledge::record_path_change(&tx, &path, "note_moved")?;
-    }
-    tx.execute("UPDATE knowledge_notes SET revision=revision+1,updated_at=unixepoch() WHERE instr(path,?1)=1",[&old_prefix]).map_err(|e|e.to_string())?;
     re_point(&tx, "knowledge_notes", "path")?;
     re_point(&tx, "knowledge_embedding_provenance", "path")?;
     re_point(&tx, "notes", "id")?;
@@ -1334,16 +1481,47 @@ pub fn rename_folder_paths(
     re_point(&tx, "resolved_graph_edges", "target")?;
     re_point(&tx, "embeddings", "note_id")?;
     re_point(&tx, "block_embeddings", "note_id")?;
+    re_point(&tx, "block_vectors_i8", "note_id")?;
     re_point(&tx, "tags", "note_id")?;
     re_point(&tx, "denied_links", "note_path")?;
     re_point(&tx, "note_history_base", "note_path")?;
     re_point(&tx, "note_history_deltas", "note_path")?;
-
-    tx.execute_batch("PRAGMA foreign_keys = ON")
+    if let Some(vault_id) = vault_id_for_path(&tx, &old_prefix) {
+        tx.prepare_cached(
+            "UPDATE graph_node_degree SET note_id = ?2 || substr(note_id, length(?1)+1)
+             WHERE vault_id = ?4 AND note_id >= ?1 AND note_id < ?3",
+        )
+        .map_err(|e| e.to_string())?
+        .execute(params![&old_prefix, &new_prefix, &old_upper, &vault_id])
         .map_err(|e| e.to_string())?;
+    }
+
     tx.commit().map_err(|e| e.to_string())?;
     note_graph_changed();
     Ok(())
+}
+
+fn vault_id_for_path(conn: &Connection, path: &str) -> Option<String> {
+    let mut stmt = conn
+        .prepare_cached("SELECT id,root FROM knowledge_vaults")
+        .ok()?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .ok()?;
+    let mut best: Option<(usize, String)> = None;
+    for row in rows.flatten() {
+        let prefix = crate::vault_tree::vault_path_prefix(&row.1);
+        if path.starts_with(&prefix)
+            && best
+                .as_ref()
+                .map_or(true, |(length, _)| prefix.len() > *length)
+        {
+            best = Some((prefix.len(), row.0));
+        }
+    }
+    best.map(|(_, id)| id)
 }
 
 /// Removes every index entry whose path no longer exists on disk.
@@ -1355,55 +1533,91 @@ pub fn rename_folder_paths(
 /// the mention dictionary. Embeddings/block embeddings are cleaned up by
 /// their `ON DELETE CASCADE` when the `notes` row goes.
 pub fn purge_stale_notes(conn: &Connection, existing: &HashSet<String>) -> Result<(), String> {
-    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    const BATCH: usize = 500;
+    let mut removed_any = false;
 
-    {
-        let mut stmt = tx
-            .prepare("DELETE FROM notes WHERE id = ?1")
-            .map_err(|e| e.to_string())?;
+    // Legacy `notes` rows.
+    let mut cursor = String::new();
+    loop {
         let ids: Vec<String> = {
-            let mut q = tx
-                .prepare("SELECT id FROM notes")
+            let mut stmt = conn
+                .prepare_cached("SELECT id FROM notes WHERE id > ?1 ORDER BY id LIMIT ?2")
                 .map_err(|e| e.to_string())?;
-            let rows = q
-                .query_map([], |row| row.get(0))
+            let rows = stmt
+                .query_map(params![&cursor, BATCH as i64], |r| r.get::<_, String>(0))
                 .map_err(|e| e.to_string())?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(|e| e.to_string())?);
-            }
-            out
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
         };
-        for id in ids {
-            if !existing.contains(&id) {
-                stmt.execute(params![id]).map_err(|e| e.to_string())?;
-            }
+        if ids.is_empty() {
+            break;
+        }
+        let page_len = ids.len();
+        if let Some(last) = ids.last() {
+            cursor = last.clone();
+        }
+        let stale: Vec<String> = ids
+            .into_iter()
+            .filter(|id| !existing.contains(id))
+            .collect();
+        if !stale.is_empty() {
+            let tx = begin_immediate(conn)?;
+            let stale_json = serde_json::to_string(&stale).map_err(|e| e.to_string())?;
+            tx.prepare_cached("DELETE FROM notes WHERE id IN (SELECT value FROM json_each(?1))")
+                .map_err(|e| e.to_string())?
+                .execute([&stale_json])
+                .map_err(|e| e.to_string())?;
+            bump_tag_generation(&tx)?;
+            tx.commit().map_err(|e| e.to_string())?;
+        }
+        if page_len < BATCH {
+            break;
         }
     }
 
-    {
-        let mut stmt = tx
-            .prepare("DELETE FROM backlinks WHERE source_path = ?1 OR target_path = ?1")
-            .map_err(|e| e.to_string())?;
-        let paths: Vec<String> = {
-            let mut q = tx
-                .prepare(
-                    "SELECT DISTINCT source_path FROM backlinks \
-                     UNION SELECT DISTINCT target_path FROM backlinks",
-                )
-                .map_err(|e| e.to_string())?;
-            let rows = q
-                .query_map([], |row| row.get(0))
-                .map_err(|e| e.to_string())?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(|e| e.to_string())?);
+    // Backlinks by source path then target path, keyset paginated.
+    for column in ["source_path", "target_path"] {
+        let mut cursor = String::new();
+        loop {
+            let paths: Vec<String> = {
+                let mut stmt = conn
+                    .prepare_cached(&format!(
+                        "SELECT DISTINCT {column} FROM backlinks
+                         WHERE {column} > ?1 ORDER BY {column} LIMIT ?2"
+                    ))
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![&cursor, BATCH as i64], |r| r.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?;
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?
+            };
+            if paths.is_empty() {
+                break;
             }
-            out
-        };
-        for p in paths {
-            if !existing.contains(&p) {
-                stmt.execute(params![p]).map_err(|e| e.to_string())?;
+            let page_len = paths.len();
+            if let Some(last) = paths.last() {
+                cursor = last.clone();
+            }
+            let stale: Vec<String> = paths
+                .into_iter()
+                .filter(|path| !existing.contains(path))
+                .collect();
+            if !stale.is_empty() {
+                let tx = begin_immediate(conn)?;
+                let stale_json = serde_json::to_string(&stale).map_err(|e| e.to_string())?;
+                tx.prepare_cached(
+                    "DELETE FROM backlinks
+                     WHERE source_path IN (SELECT value FROM json_each(?1))
+                        OR target_path IN (SELECT value FROM json_each(?1))",
+                )
+                .map_err(|e| e.to_string())?
+                .execute([&stale_json])
+                .map_err(|e| e.to_string())?;
+                tx.commit().map_err(|e| e.to_string())?;
+            }
+            if page_len < BATCH {
+                break;
             }
         }
     }
@@ -1412,59 +1626,115 @@ pub fn purge_stale_notes(conn: &Connection, existing: &HashSet<String>) -> Resul
         // `links.target` stores a raw title (not a path) — uncreated notes are
         // legitimately represented as non-existent nodes, so only purge edges
         // whose SOURCE note is gone.
-        let mut stmt = tx
-            .prepare("DELETE FROM links WHERE source = ?1")
-            .map_err(|e| e.to_string())?;
-        let sources: Vec<String> = {
-            let mut q = tx
-                .prepare("SELECT DISTINCT source FROM links")
-                .map_err(|e| e.to_string())?;
-            let rows = q
-                .query_map([], |row| row.get(0))
-                .map_err(|e| e.to_string())?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(|e| e.to_string())?);
+        let mut cursor = String::new();
+        loop {
+            let sources: Vec<String> = {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT DISTINCT source FROM links
+                         WHERE source IS NOT NULL AND source > ?1 ORDER BY source LIMIT ?2",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![&cursor, BATCH as i64], |r| r.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?;
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?
+            };
+            if sources.is_empty() {
+                break;
             }
-            out
-        };
-        for s in sources {
-            if !existing.contains(&s) {
-                stmt.execute(params![s]).map_err(|e| e.to_string())?;
+            let page_len = sources.len();
+            if let Some(last) = sources.last() {
+                cursor = last.clone();
+            }
+            let stale: Vec<String> = sources
+                .into_iter()
+                .filter(|source| !existing.contains(source))
+                .collect();
+            if !stale.is_empty() {
+                let tx = begin_immediate(conn)?;
+                let stale_json = serde_json::to_string(&stale).map_err(|e| e.to_string())?;
+                tx.prepare_cached("DELETE FROM links WHERE source IN (SELECT value FROM json_each(?1))")
+                    .map_err(|e| e.to_string())?
+                    .execute([&stale_json])
+                    .map_err(|e| e.to_string())?;
+                tx.commit().map_err(|e| e.to_string())?;
+            }
+            if page_len < BATCH {
+                break;
             }
         }
     }
 
     {
-        let mut stmt = tx
-            .prepare("DELETE FROM denied_links WHERE note_path = ?1")
-            .map_err(|e| e.to_string())?;
-        let note_paths: Vec<String> = {
-            let mut q = tx
-                .prepare("SELECT DISTINCT note_path FROM denied_links")
-                .map_err(|e| e.to_string())?;
-            let rows = q
-                .query_map([], |row| row.get(0))
-                .map_err(|e| e.to_string())?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(|e| e.to_string())?);
+        let mut cursor = String::new();
+        loop {
+            let note_paths: Vec<String> = {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT DISTINCT note_path FROM denied_links
+                         WHERE note_path > ?1 ORDER BY note_path LIMIT ?2",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![&cursor, BATCH as i64], |r| r.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?;
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?
+            };
+            if note_paths.is_empty() {
+                break;
             }
-            out
-        };
-        for p in note_paths {
-            if !existing.contains(&p) {
-                stmt.execute(params![p]).map_err(|e| e.to_string())?;
+            let page_len = note_paths.len();
+            if let Some(last) = note_paths.last() {
+                cursor = last.clone();
+            }
+            let stale: Vec<String> = note_paths
+                .into_iter()
+                .filter(|path| !existing.contains(path))
+                .collect();
+            if !stale.is_empty() {
+                let tx = begin_immediate(conn)?;
+                let stale_json = serde_json::to_string(&stale).map_err(|e| e.to_string())?;
+                tx.prepare_cached(
+                    "DELETE FROM denied_links WHERE note_path IN (SELECT value FROM json_each(?1))",
+                )
+                .map_err(|e| e.to_string())?
+                .execute([&stale_json])
+                .map_err(|e| e.to_string())?;
+                tx.commit().map_err(|e| e.to_string())?;
+            }
+            if page_len < BATCH {
+                break;
             }
         }
     }
 
     // Orphan tag rows can survive legacy schemas or manual DB edits; prune any
-    // tag whose note is no longer indexed.
-    tx.execute("DELETE FROM tags WHERE note_id NOT IN (SELECT id FROM notes)", [])
-        .map_err(|e| e.to_string())?;
+    // tag whose note is no longer indexed in bounded batches.
+    let mut batches = 0usize;
+    while batches < 1000 {
+        let removed = conn
+            .execute(
+                "DELETE FROM tags WHERE rowid IN (
+                   SELECT rowid FROM tags
+                   WHERE note_id NOT IN (SELECT id FROM notes)
+                   LIMIT 1000
+                 )",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+        if removed == 0 {
+            break;
+        }
+        removed_any = true;
+        batches += 1;
+    }
 
-    tx.commit().map_err(|e| e.to_string())?;
+    if removed_any {
+        bump_tag_generation(conn)?;
+    }
     note_graph_changed();
     Ok(())
 }
@@ -1494,6 +1764,123 @@ fn line_number(line_starts: &[usize], offset: usize) -> i64 {
     idx as i64 + 1
 }
 
+const NOTES_TITLE_SCOPE_SQL: &str =
+    "SELECT id FROM notes WHERE title = ?1 COLLATE NOCASE AND id >= ?2 AND id < ?3";
+const NOTES_ID_SCOPE_SQL: &str =
+    "SELECT id FROM notes WHERE id = ?1 AND id >= ?2 AND id < ?3";
+const NOTES_TITLE_LEGACY_SQL: &str = "SELECT id FROM notes WHERE title = ?1 COLLATE NOCASE";
+const NOTES_ID_LEGACY_SQL: &str = "SELECT id FROM notes WHERE id = ?1";
+
+/// Returns the `[prefix, upper_bound)` path range of the vault owning `path`.
+/// Falls back to scanning the small `knowledge_vaults` table when the note is
+/// not (yet) present in `knowledge_notes`.
+fn vault_scope_for_path(conn: &Connection, path: &str) -> Option<(String, String)> {
+    let root: Option<String> = conn
+        .prepare_cached(
+            "SELECT v.root FROM knowledge_notes n JOIN knowledge_vaults v ON v.id=n.vault_id
+             WHERE n.path=?1 LIMIT 1",
+        )
+        .ok()?
+        .query_row([path], |r| r.get(0))
+        .optional()
+        .ok()
+        .flatten();
+    let root = match root {
+        Some(root) => Some(root),
+        None => {
+            let roots: Vec<String> = conn
+                .prepare_cached("SELECT root FROM knowledge_vaults")
+                .ok()?
+                .query_map([], |r| r.get::<_, String>(0))
+                .ok()?
+                .filter_map(Result::ok)
+                .collect();
+            roots
+                .into_iter()
+                .filter(|root| {
+                    let prefix = crate::vault_tree::vault_path_prefix(root);
+                    path.starts_with(&prefix)
+                })
+                .max_by_key(|root| root.len())
+        }
+    }?;
+    let prefix = crate::vault_tree::vault_path_prefix(&root);
+    let upper = crate::vault_tree::prefix_upper_bound(&prefix);
+    Some((prefix, upper))
+}
+
+fn resolve_backlink_targets(
+    conn: &Connection,
+    target: &str,
+    scope: Option<&(String, String)>,
+) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    match scope {
+        Some((prefix, upper)) => {
+            {
+                let mut stmt = conn
+                    .prepare_cached(NOTES_TITLE_SCOPE_SQL)
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![target, prefix, upper], |r| r.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?;
+                for row in rows {
+                    let id = row.map_err(|e| e.to_string())?;
+                    if seen.insert(id.clone()) {
+                        out.push(id);
+                    }
+                }
+            }
+            {
+                let mut stmt = conn
+                    .prepare_cached(NOTES_ID_SCOPE_SQL)
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![target, prefix, upper], |r| r.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?;
+                for row in rows {
+                    let id = row.map_err(|e| e.to_string())?;
+                    if seen.insert(id.clone()) {
+                        out.push(id);
+                    }
+                }
+            }
+        }
+        None => {
+            {
+                let mut stmt = conn
+                    .prepare_cached(NOTES_TITLE_LEGACY_SQL)
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map([target], |r| r.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?;
+                for row in rows {
+                    let id = row.map_err(|e| e.to_string())?;
+                    if seen.insert(id.clone()) {
+                        out.push(id);
+                    }
+                }
+            }
+            {
+                let mut stmt = conn
+                    .prepare_cached(NOTES_ID_LEGACY_SQL)
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map([target], |r| r.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?;
+                for row in rows {
+                    let id = row.map_err(|e| e.to_string())?;
+                    if seen.insert(id.clone()) {
+                        out.push(id);
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Clears old backlinks for `source_path` and inserts newly discovered matches
 /// in a single atomic transaction. Self-links (source == target) are always
 /// excluded. Each mention stores its source line range so backlinks support
@@ -1504,7 +1891,7 @@ pub fn update_backlinks(
     mentions: &[LinkMention],
     content: &str,
 ) -> Result<(), String> {
-    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let tx = begin_immediate(conn)?;
     update_backlinks_in_tx(&tx, source_path, mentions, content)?;
     tx.commit().map_err(|e| e.to_string())
 }
@@ -1526,6 +1913,7 @@ pub(crate) fn update_backlinks_in_tx(
     // Precompute newline offsets once; every mention then resolves its line via
     // binary search instead of rescaming the note prefix.
     let line_starts = build_line_starts(content);
+    let scope = vault_scope_for_path(tx, source_path);
     let mut per_target: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut total = 0usize;
     // Targets already stored as mention backlinks. A note that is BOTH a
@@ -1536,6 +1924,11 @@ pub(crate) fn update_backlinks_in_tx(
     for mention in mentions {
         if mention.target_note_id == source_path {
             continue;
+        }
+        if let Some((prefix, _)) = scope.as_ref() {
+            if !mention.target_note_id.starts_with(prefix.as_str()) {
+                continue;
+            }
         }
         if total >= MAX_BACKLINKS_PER_NOTE {
             break;
@@ -1551,17 +1944,18 @@ pub(crate) fn update_backlinks_in_tx(
         inserted.insert(mention.target_note_id.clone());
         let start_line = line_number(&line_starts, mention.start);
         let end_line = line_number(&line_starts, mention.end);
-        tx.execute(
+        tx.prepare_cached(
             "INSERT INTO backlinks (source_path, target_path, target_block_id, start_line, end_line, matched_text)
              VALUES (?1, ?2, NULL, ?3, ?4, ?5)",
-            params![
-                source_path,
-                mention.target_note_id,
-                start_line,
-                end_line,
-                mention.matched_text,
-            ],
         )
+        .map_err(|e| e.to_string())?
+        .execute(params![
+            source_path,
+            mention.target_note_id,
+            start_line,
+            end_line,
+            mention.matched_text,
+        ])
         .map_err(|e| e.to_string())?;
     }
 
@@ -1572,18 +1966,11 @@ pub(crate) fn update_backlinks_in_tx(
     // Target titles are resolved back to note ids (paths — id == path) via
     // the notes table; `matched_text` stays NULL for these rows.
     {
-        let mut resolve = tx
-            .prepare("SELECT id FROM notes WHERE lower(title) = lower(?1) OR id = ?1")
-            .map_err(|e| e.to_string())?;
         for target in extract_applied_links(content) {
             if total >= MAX_BACKLINKS_PER_NOTE {
                 break;
             }
-            let ids: Vec<String> = resolve
-                .query_map(params![target], |row| row.get::<_, String>(0))
-                .map_err(|e| e.to_string())?
-                .filter_map(Result::ok)
-                .collect();
+            let ids = resolve_backlink_targets(tx, &target, scope.as_ref())?;
             for id in ids {
                 if id == source_path || inserted.contains(&id) {
                     continue;
@@ -1595,11 +1982,12 @@ pub(crate) fn update_backlinks_in_tx(
                 *count += 1;
                 total += 1;
                 inserted.insert(id.clone());
-                tx.execute(
+                tx.prepare_cached(
                     "INSERT INTO backlinks (source_path, target_path, target_block_id, start_line, end_line, matched_text)
                      VALUES (?1, ?2, NULL, 1, 1, NULL)",
-                    params![source_path, id],
                 )
+                .map_err(|e| e.to_string())?
+                .execute(params![source_path, id])
                 .map_err(|e| e.to_string())?;
             }
         }
@@ -1685,7 +2073,7 @@ pub fn update_links_flat(
     source: &str,
     targets: &[String],
 ) -> Result<(), String> {
-    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let tx = begin_immediate(conn)?;
     update_links_flat_in_tx(&tx, source, targets)?;
     tx.commit().map_err(|e| e.to_string())
 }
@@ -1846,16 +2234,34 @@ pub fn prune_stale_denied_links(
     .map_err(|e| e.to_string())?;
 
     // outbound: the applied link must still exist (target stored by title)
-    conn.execute(
-        "DELETE FROM denied_links
-         WHERE note_path = ?1 AND kind = 'outbound'
-           AND NOT EXISTS (
-             SELECT 1 FROM links l JOIN notes n ON n.id = l.target
-             WHERE l.source = ?1 AND lower(n.title) = lower(denied_links.target)
-           )",
-        params![note_path],
-    )
-    .map_err(|e| e.to_string())?;
+    if let Some((prefix, upper)) = vault_scope_for_path(conn, note_path) {
+        conn.prepare_cached(
+            "DELETE FROM denied_links
+             WHERE note_path = ?1 AND kind = 'outbound'
+               AND NOT EXISTS (
+                 SELECT 1 FROM links l JOIN notes n ON n.id = l.target
+                 WHERE l.source = ?1
+                   AND n.title = denied_links.target COLLATE NOCASE
+                   AND n.id >= ?2 AND n.id < ?3
+               )",
+        )
+        .map_err(|e| e.to_string())?
+        .execute(params![note_path, prefix, upper])
+        .map_err(|e| e.to_string())?;
+    } else {
+        conn.prepare_cached(
+            "DELETE FROM denied_links
+             WHERE note_path = ?1 AND kind = 'outbound'
+               AND NOT EXISTS (
+                 SELECT 1 FROM links l JOIN notes n ON n.id = l.target
+                 WHERE l.source = ?1
+                   AND n.title = denied_links.target COLLATE NOCASE
+               )",
+        )
+        .map_err(|e| e.to_string())?
+        .execute([note_path])
+        .map_err(|e| e.to_string())?;
+    }
 
     // block: the block must still exist in the target note
     conn.execute(
@@ -2834,9 +3240,475 @@ fn write_atomic_note(path: &Path, content: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Applies a topic-tag rename across every vault note, atomically rewriting
-/// files (rolling back earlier writes if a later write fails) and re-syncing
-/// SQLite knowledge + tag rows. Returns the updated note paths.
+/// Atomically puts `original` back, but only while the file still holds exactly
+/// what this rename wrote. Returns whether it restored.
+fn restore_note_if_unchanged(path: &Path, written: &str, original: &str) -> Result<bool, String> {
+    if std::fs::read_to_string(path).map_err(|e| e.to_string())? != written {
+        return Ok(false);
+    }
+    write_atomic_note(path, original)?;
+    Ok(true)
+}
+
+const TOPIC_RENAME_CHUNK: usize = 200;
+
+/// Every spelling under which a tag with `key` may be stored. `NOCASE` folds
+/// ASCII only, so non-ASCII case variants are collected from the stored names:
+/// one representative per `NOCASE` class, by skipping along the tag index.
+pub(crate) fn tag_variants(conn: &Connection, key: &str) -> Result<Vec<String>, String> {
+    let error = |e: rusqlite::Error| e.to_string();
+    let mut variants = vec![key.to_string(), format!("@{key}"), format!("#{key}")];
+    let indexed: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_tags_name_nocase')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(error)?;
+    let mut keep = |name: String| {
+        if tag_key(&name).as_deref() == Some(key)
+            && !variants.iter().any(|known| known.eq_ignore_ascii_case(&name))
+        {
+            variants.push(name);
+        }
+    };
+    if indexed {
+        let mut next = conn.prepare_cached(TAG_NEXT_NAME_SQL).map_err(error)?;
+        let mut last = String::new();
+        while let Some(name) = next
+            .query_row([&last], |r| r.get::<_, String>(0))
+            .optional()
+            .map_err(error)?
+        {
+            keep(name.clone());
+            last = name;
+        }
+    } else {
+        // The index is still being built: one pass instead of a scan per name.
+        let mut stmt = conn
+            .prepare_cached("SELECT DISTINCT tag_name FROM tags")
+            .map_err(error)?;
+        for name in stmt.query_map([], |r| r.get::<_, String>(0)).map_err(error)? {
+            keep(name.map_err(error)?);
+        }
+    }
+    Ok(variants)
+}
+
+const TAG_NEXT_NAME_SQL: &str = "SELECT tag_name FROM tags
+     WHERE tag_name > ?1 COLLATE NOCASE ORDER BY tag_name COLLATE NOCASE LIMIT 1";
+
+fn vault_path_range(root: &Path) -> (String, String) {
+    let root_key = crate::vault_tree::vault_root_key(root);
+    let prefix = crate::vault_tree::vault_path_prefix(&root_key);
+    let upper = crate::vault_tree::prefix_upper_bound(&prefix);
+    (prefix, upper)
+}
+
+const TOPIC_TAG_PAGE_SQL: &str =
+    "SELECT DISTINCT t.note_id FROM tags t
+     WHERE t.tag_name = ?1 COLLATE NOCASE
+       AND t.note_id >= ?2 AND t.note_id < ?3
+       AND t.note_id > ?4
+     ORDER BY t.note_id LIMIT ?5";
+
+fn topic_tag_paths(
+    conn: &Connection,
+    root: &Path,
+    variants: &[String],
+    cursor: &str,
+    limit: usize,
+) -> Result<Vec<String>, String> {
+    let (prefix, upper) = vault_path_range(root);
+    let mut merged: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for variant in variants {
+        let mut stmt = conn
+            .prepare_cached(TOPIC_TAG_PAGE_SQL)
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(
+                params![variant, &prefix, &upper, cursor, limit as i64],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let path = row.map_err(|e| e.to_string())?;
+            if seen.insert(path.clone()) {
+                merged.push(path);
+            }
+        }
+    }
+    merged.sort();
+    merged.truncate(limit);
+    Ok(merged)
+}
+
+fn note_exists_in_vault(
+    conn: &Connection,
+    vault_id: &str,
+    path: &str,
+) -> Result<bool, String> {
+    let knowledge_deleted: Option<i64> = conn
+        .prepare_cached(
+            "SELECT deleted FROM knowledge_notes WHERE vault_id=?1 AND path=?2 LIMIT 1",
+        )
+        .map_err(|e| e.to_string())?
+        .query_row(params![vault_id, path], |r| r.get(0))
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if let Some(deleted) = knowledge_deleted {
+        return Ok(deleted == 0);
+    }
+    conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM notes WHERE id=?1)")
+        .map_err(|e| e.to_string())?
+        .query_row([path], |r| r.get(0))
+        .map_err(|e| e.to_string())
+}
+
+#[derive(Clone)]
+struct TopicRenameJournal {
+    id: String,
+    old_key: String,
+    new_tag: String,
+    cursor: Option<String>,
+}
+
+fn load_running_topic_journals(
+    conn: &Connection,
+    vault_id: &str,
+) -> Result<Vec<TopicRenameJournal>, String> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT id,old_key,new_tag,cursor FROM topic_rename_journal
+             WHERE vault_id=?1
+               AND state NOT IN ('done','completed','failed','cancelled')
+             ORDER BY created_at, id",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([vault_id], |row| {
+            Ok(TopicRenameJournal {
+                id: row.get(0)?,
+                old_key: row.get(1)?,
+                new_tag: row.get(2)?,
+                cursor: row.get(3)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
+}
+
+fn start_topic_journal(
+    conn: &Connection,
+    vault_id: &str,
+    old_key: &str,
+    new_tag: &str,
+) -> Result<TopicRenameJournal, String> {
+    let id = uuid::Uuid::new_v4().to_string();
+    conn.prepare_cached(
+        "INSERT INTO topic_rename_journal(id,vault_id,old_key,new_tag,cursor,state,created_at)
+         VALUES (?1,?2,?3,?4,NULL,'running',unixepoch())",
+    )
+    .map_err(|e| e.to_string())?
+    .execute(params![&id, vault_id, old_key, new_tag])
+    .map_err(|e| e.to_string())?;
+    Ok(TopicRenameJournal {
+        id,
+        old_key: old_key.to_string(),
+        new_tag: new_tag.to_string(),
+        cursor: None,
+    })
+}
+
+struct TopicRenameChunkOutcome {
+    next_cursor: Option<String>,
+    done: bool,
+    updated: Vec<String>,
+    failures: Vec<(String, String)>,
+}
+
+struct TopicRenamePlan {
+    path: String,
+    old_content: String,
+    content: String,
+    changed: bool,
+}
+
+#[cfg(test)]
+fn run_topic_rename_chunk(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+    journal_id: &str,
+    old_key: &str,
+    new_tag: &str,
+    cursor: Option<&str>,
+    chunk_size: usize,
+) -> Result<TopicRenameChunkOutcome, String> {
+    let variants = tag_variants(conn, old_key)?;
+    rename_topic_chunk(
+        conn, vault_id, root, journal_id, old_key, &variants, new_tag, cursor, chunk_size,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rename_topic_chunk(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+    journal_id: &str,
+    old_key: &str,
+    variants: &[String],
+    new_tag: &str,
+    cursor: Option<&str>,
+    chunk_size: usize,
+) -> Result<TopicRenameChunkOutcome, String> {
+    let paths = topic_tag_paths(conn, root, variants, cursor.unwrap_or(""), chunk_size)?;
+    if paths.is_empty() {
+        conn.prepare_cached(
+            "UPDATE topic_rename_journal SET state='done', cursor=NULL WHERE id=?1",
+        )
+        .map_err(|e| e.to_string())?
+        .execute([journal_id])
+        .map_err(|e| e.to_string())?;
+        return Ok(TopicRenameChunkOutcome {
+            next_cursor: None,
+            done: true,
+            updated: Vec::new(),
+            failures: Vec::new(),
+        });
+    }
+    let chunk_last = paths.last().cloned().unwrap_or_default();
+    let mut prepared: Vec<TopicRenamePlan> = Vec::with_capacity(paths.len());
+    let mut failures: Vec<(String, String)> = Vec::new();
+    for path in paths {
+        if !note_exists_in_vault(conn, vault_id, &path)? {
+            continue;
+        }
+        let content_before = match std::fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(error) => {
+                failures.push((
+                    path.clone(),
+                    format!("PERSISTENCE: could not read {path}: {error}"),
+                ));
+                continue;
+            }
+        };
+        match rewrite_note_tags(&content_before, old_key, new_tag) {
+            Some(new_content) if new_content != content_before => {
+                match write_atomic_note(Path::new(&path), &new_content) {
+                    Ok(()) => prepared.push(TopicRenamePlan {
+                        path,
+                        old_content: content_before,
+                        content: new_content,
+                        changed: true,
+                    }),
+                    Err(error) => failures.push((
+                        path.clone(),
+                        format!("PERSISTENCE: could not update {path}: {error}"),
+                    )),
+                }
+            }
+            _ => {
+                // File already carries the new tag (e.g. resuming after a crash
+                // before the DB commit): still sync SQLite tags from disk.
+                prepared.push(TopicRenamePlan {
+                    path,
+                    old_content: content_before.clone(),
+                    content: content_before,
+                    changed: false,
+                });
+            }
+        }
+    }
+    let mut updated = Vec::new();
+    if !prepared.is_empty() {
+        let mut tx = begin_immediate(conn)?;
+        for note in &prepared {
+            let mut savepoint = tx.savepoint().map_err(|e| e.to_string())?;
+            let result = (|| -> Result<(), String> {
+                crate::knowledge::sync_in_tx(&savepoint, vault_id, &note.path, &note.content)
+                    .map_err(|e| e.to_string())?;
+                let title = Path::new(&note.path)
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string();
+                let aliases = crate::note_properties::list(&note.content, "aliases");
+                upsert_note_in_tx(
+                    &savepoint,
+                    &note.path,
+                    &title,
+                    &note.path,
+                    &aliases,
+                )?;
+                sync_note_tags_in_tx(&savepoint, &note.path, &note.content)?;
+                Ok(())
+            })();
+            match result {
+                Ok(()) => {
+                    savepoint.commit().map_err(|e| e.to_string())?;
+                    updated.push(note.path.clone());
+                }
+                Err(error) => {
+                    let _ = savepoint.rollback();
+                    let mut error = error;
+                    if note.changed {
+                        if let Err(restore) = restore_note_if_unchanged(
+                            Path::new(&note.path),
+                            &note.content,
+                            &note.old_content,
+                        ) {
+                            error = format!("{error}; could not restore the file: {restore}");
+                        }
+                    }
+                    failures.push((note.path.clone(), error));
+                }
+            }
+        }
+        tx.prepare_cached("UPDATE topic_rename_journal SET cursor=?2 WHERE id=?1")
+            .map_err(|e| e.to_string())?
+            .execute(params![journal_id, &chunk_last])
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+    } else {
+        let tx = begin_immediate(conn)?;
+        tx.prepare_cached("UPDATE topic_rename_journal SET cursor=?2 WHERE id=?1")
+            .map_err(|e| e.to_string())?
+            .execute(params![journal_id, &chunk_last])
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+    }
+    Ok(TopicRenameChunkOutcome {
+        next_cursor: Some(chunk_last),
+        done: false,
+        updated,
+        failures,
+    })
+}
+
+fn run_topic_journal(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+    journal: &TopicRenameJournal,
+    lock_per_chunk: bool,
+    keep_going: &dyn Fn() -> bool,
+) -> Result<(Vec<String>, Vec<(String, String)>), String> {
+    let old_key = tag_key(&journal.old_key).unwrap_or_else(|| journal.old_key.clone());
+    let new_tag = normalize_tag(&journal.new_tag).unwrap_or_else(|| journal.new_tag.clone());
+    if old_key.is_empty() || new_tag.is_empty() {
+        conn.prepare_cached("UPDATE topic_rename_journal SET state='failed' WHERE id=?1")
+            .map_err(|e| e.to_string())?
+            .execute([&journal.id])
+            .map_err(|e| e.to_string())?;
+        return Err("INVALID_INPUT: topic rename journal has an empty tag".into());
+    }
+    let variants = tag_variants(conn, &old_key)?;
+    let mut cursor = journal.cursor.clone();
+    let mut updated = Vec::new();
+    let mut failures = Vec::new();
+    loop {
+        let _lock = if lock_per_chunk {
+            Some(crate::knowledge::operations::lock()?)
+        } else {
+            None
+        };
+        // The journal stays running, so the next open of this vault resumes it.
+        if !keep_going() {
+            break;
+        }
+        let chunk = rename_topic_chunk(
+            conn,
+            vault_id,
+            root,
+            &journal.id,
+            &old_key,
+            &variants,
+            &new_tag,
+            cursor.as_deref(),
+            TOPIC_RENAME_CHUNK,
+        )?;
+        updated.extend(chunk.updated);
+        failures.extend(chunk.failures);
+        if chunk.done {
+            break;
+        }
+        cursor = chunk.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    Ok((updated, failures))
+}
+
+fn rename_topic_tag_core(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+    old_tag: &str,
+    new_tag: &str,
+    lock_per_chunk: bool,
+    keep_going: &dyn Fn() -> bool,
+) -> Result<(Vec<String>, Vec<(String, String)>), String> {
+    let old_key =
+        tag_key(old_tag).ok_or_else(|| "INVALID_INPUT: oldTag must not be empty".to_string())?;
+    let new_clean = normalize_tag(new_tag)
+        .ok_or_else(|| "INVALID_INPUT: newTag must not be empty".to_string())?;
+    let requested_new_key = new_clean.to_lowercase();
+    let mut updated = Vec::new();
+    let mut failures = Vec::new();
+    let mut matched_requested = false;
+    for journal in load_running_topic_journals(conn, vault_id)? {
+        let journal_old_key = tag_key(&journal.old_key).unwrap_or_else(|| journal.old_key.clone());
+        let journal_new_key = tag_key(&journal.new_tag)
+            .unwrap_or_else(|| journal.new_tag.to_lowercase());
+        if journal_old_key == old_key && journal_new_key == requested_new_key {
+            matched_requested = true;
+        }
+        let (journal_updated, journal_failures) =
+            run_topic_journal(conn, vault_id, root, &journal, lock_per_chunk, keep_going)?;
+        updated.extend(journal_updated);
+        failures.extend(journal_failures);
+    }
+    if !matched_requested
+        && keep_going()
+        && !topic_tag_paths(conn, root, &tag_variants(conn, &old_key)?, "", 1)?.is_empty()
+    {
+        let journal = start_topic_journal(conn, vault_id, &old_key, &new_clean)?;
+        let (journal_updated, journal_failures) =
+            run_topic_journal(conn, vault_id, root, &journal, lock_per_chunk, keep_going)?;
+        updated.extend(journal_updated);
+        failures.extend(journal_failures);
+    }
+    Ok((updated, failures))
+}
+
+fn topic_rename_error(failures: &[(String, String)]) -> Option<String> {
+    if failures.is_empty() {
+        return None;
+    }
+    let details = failures
+        .iter()
+        .take(5)
+        .map(|(path, error)| format!("{path}: {error}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    Some(format!(
+        "PERSISTENCE: {} note(s) could not be updated during topic rename: {}",
+        failures.len(),
+        details
+    ))
+}
+
+/// Applies a topic-tag rename across every vault note that carries the tag via
+/// the tag index, in chunks of 200 with per-chunk transactions and a resumable
+/// journal. Returns the updated note paths; per-note failures are reported as
+/// an error after the remaining notes were still updated.
+#[cfg(test)]
 pub fn rename_topic_tag_in_vault(
     conn: &Connection,
     vault_id: &str,
@@ -2844,83 +3716,281 @@ pub fn rename_topic_tag_in_vault(
     old_tag: &str,
     new_tag: &str,
 ) -> Result<Vec<String>, String> {
-    let old_key =
-        tag_key(old_tag).ok_or_else(|| "INVALID_INPUT: oldTag must not be empty".to_string())?;
-    let new_clean =
-        normalize_tag(new_tag).ok_or_else(|| "INVALID_INPUT: newTag must not be empty".to_string())?;
-    let mut paths: Vec<String> = Vec::new();
-    {
-        let mut seen = HashSet::new();
-        let mut push_path = |path: String, paths: &mut Vec<String>| {
-            if crate::path_util::relative_to(root, Path::new(&path)).is_none() {
-                return;
-            }
-            if seen.insert(path.clone()) {
-                paths.push(path);
-            }
-        };
-        {
-            let mut stmt = conn
-                .prepare("SELECT path FROM knowledge_notes WHERE vault_id=?1 AND deleted=0")
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map([vault_id], |row| row.get::<_, String>(0))
-                .map_err(|e| e.to_string())?;
-            for row in rows {
-                push_path(row.map_err(|e| e.to_string())?, &mut paths);
-            }
-        }
-        {
-            let mut stmt = conn
-                .prepare("SELECT path FROM notes WHERE path!='' AND id=path")
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map([], |row| row.get::<_, String>(0))
-                .map_err(|e| e.to_string())?;
-            for row in rows {
-                push_path(row.map_err(|e| e.to_string())?, &mut paths);
-            }
-        }
-    }
-    paths.sort();
-    let mut planned: Vec<(String, String, String)> = Vec::new();
-    for path in paths {
-        let Ok(old_content) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        if let Some(new_content) = rewrite_note_tags(&old_content, &old_key, &new_clean) {
-            if new_content != old_content {
-                planned.push((path, old_content, new_content));
-            }
-        }
-    }
-    if planned.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut written: Vec<(String, String)> = Vec::new();
-    for (path, old_content, new_content) in &planned {
-        if let Err(error) = write_atomic_note(Path::new(path), new_content) {
-            for (previous_path, previous_content) in written.iter().rev() {
-                let _ = std::fs::write(previous_path, previous_content);
-            }
-            return Err(format!("PERSISTENCE: could not update {path}: {error}"));
-        }
-        written.push((path.clone(), old_content.clone()));
-    }
-    let mut updated = Vec::with_capacity(planned.len());
-    for (path, _old, new_content) in &planned {
-        crate::knowledge::sync(conn, vault_id, path, new_content)?;
-        let title = Path::new(path)
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-        let aliases = crate::note_properties::list(new_content, "aliases");
-        let _ = upsert_note(conn, path, &title, path, &aliases);
-        sync_note_tags(conn, path, new_content)?;
-        updated.push(path.clone());
+    let (updated, failures) =
+        rename_topic_tag_core(conn, vault_id, root, old_tag, new_tag, false, &|| true)?;
+    if let Some(error) = topic_rename_error(&failures) {
+        return Err(error);
     }
     Ok(updated)
+}
+
+pub(crate) fn vault_is_active(app: &tauri::AppHandle, vault_id: &str) -> bool {
+    crate::knowledge::current(app).is_ok_and(|scope| scope.vault_id == vault_id)
+}
+
+fn emit_topic_rename_resync(
+    app: &tauri::AppHandle,
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+) {
+    use tauri::Emitter;
+    let revision: u64 = conn
+        .query_row(
+            "SELECT COALESCE(revision,0) FROM knowledge_vaults WHERE id=?1",
+            [vault_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        .max(0) as u64;
+    let payload = crate::scale_events::VaultTreeResync {
+        vault_path: crate::vault_tree::normalized_abs(root),
+        revision,
+        graph_version: current_graph_version(Some(conn)),
+        reason: "topic-rename".into(),
+    };
+    let _ = app.emit(crate::scale_events::VAULT_TREE_RESYNC_CHANNEL, payload);
+}
+
+/// Command-facing topic rename: releases the operations lock between chunks
+/// and emits a single `vault-tree-resync` (`topic-rename`) when notes changed.
+pub(crate) fn rename_topic_tag_in_vault_with_app<A: crate::knowledge::schema::IntoAppHandle>(
+    app: A,
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+    old_tag: &str,
+    new_tag: &str,
+) -> Result<Vec<String>, String> {
+    let app = app.into_app_handle();
+    let still_active = || vault_is_active(&app, vault_id);
+    let (updated, failures) = rename_topic_tag_core(
+        conn,
+        vault_id,
+        root,
+        old_tag,
+        new_tag,
+        true,
+        &still_active,
+    )?;
+    if !updated.is_empty() {
+        emit_topic_rename_resync(&app, conn, vault_id, root);
+    }
+    if let Some(error) = topic_rename_error(&failures) {
+        return Err(error);
+    }
+    Ok(updated)
+}
+
+/// Resumes unfinished topic-rename journals for the active vault on a
+/// background thread so a crash between chunks never leaves a half-renamed
+/// vault once it is reopened.
+pub(crate) fn resume_topic_renames_best_effort<A: crate::knowledge::schema::IntoAppHandle>(
+    app: A,
+) {
+    let app = app.into_app_handle();
+    let Ok(scope) = crate::knowledge::current(&app) else {
+        return;
+    };
+    static RESUME_RUNNING: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let running = RESUME_RUNNING.get_or_init(|| Mutex::new(HashSet::new()));
+    {
+        let mut guard = running
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !guard.insert(scope.vault_id.clone()) {
+            return;
+        }
+    }
+    std::thread::spawn(move || {
+        let result = (|| -> Result<bool, String> {
+            let conn = crate::db::init_db(&app)?;
+            let journals = load_running_topic_journals(&conn, &scope.vault_id)?;
+            if journals.is_empty() {
+                return Ok(false);
+            }
+            let mut any_updated = false;
+            for journal in journals {
+                let still_active = || vault_is_active(&app, &scope.vault_id);
+                let (updated, failures) = run_topic_journal(
+                    &conn,
+                    &scope.vault_id,
+                    &scope.root,
+                    &journal,
+                    true,
+                    &still_active,
+                )?;
+                if !updated.is_empty() {
+                    any_updated = true;
+                }
+                if let Some(error) = topic_rename_error(&failures) {
+                    log::warn!("topic rename resume: {error}");
+                }
+            }
+            if any_updated {
+                emit_topic_rename_resync(&app, &conn, &scope.vault_id, &scope.root);
+            }
+            Ok(any_updated)
+        })();
+        if let Err(error) = result {
+            log::warn!("topic rename resume: {error}");
+        }
+        running
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&scope.vault_id);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Bounded pruning for generated rows
+// ---------------------------------------------------------------------------
+
+/// Keeps the last 7 days or newest 1000 events per vault (and always the newest
+/// sequence per vault so `knowledge_snapshot` stays monotonic). Deletes in
+/// bounded batches with one short transaction per batch.
+pub(crate) fn prune_old_events(
+    conn: &Connection,
+    vault_id: &str,
+    batch: usize,
+    max_batches: usize,
+) -> Result<usize, String> {
+    if vault_id.is_empty() {
+        return Ok(0);
+    }
+    let batch = batch.max(1) as i64;
+    let cutoff = "unixepoch() - 7*86400";
+    let mut removed_total = 0usize;
+    for _ in 0..max_batches.max(1) {
+        let tx = begin_immediate(conn)?;
+        let removed = tx
+            .execute(
+                &format!(
+                    "DELETE FROM knowledge_events
+                     WHERE vault_id = ?1 AND sequence IN (
+                       SELECT sequence FROM knowledge_events
+                       WHERE vault_id = ?1
+                         AND sequence < (SELECT COALESCE(MAX(sequence),0) FROM knowledge_events WHERE vault_id = ?1)
+                         AND (
+                           created_at < {cutoff}
+                           OR sequence < COALESCE((
+                             SELECT sequence FROM knowledge_events
+                             WHERE vault_id = ?1
+                             ORDER BY sequence DESC LIMIT 1 OFFSET 999
+                           ), 0)
+                         )
+                       LIMIT ?2
+                     )"
+                ),
+                params![vault_id, batch],
+            )
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        removed_total += removed;
+        if removed == 0 {
+            break;
+        }
+    }
+    Ok(removed_total)
+}
+
+const PRUNE_NOTES_PAGE_SQL: &str = "SELECT rowid,id,path FROM knowledge_notes
+     WHERE rowid>?2 AND +vault_id=?1 ORDER BY rowid LIMIT ?3";
+
+#[cfg(test)]
+pub(crate) fn prune_deleted_blocks(
+    conn: &Connection,
+    vault_id: &str,
+    batch: usize,
+    max_batches: usize,
+) -> Result<usize, String> {
+    let mut pages = 0usize;
+    prune_deleted_blocks_while(conn, vault_id, batch, || {
+        pages += 1;
+        pages <= max_batches.max(1)
+    })
+    .map(|(removed, _)| removed)
+}
+
+/// Deletes old deleted blocks, one transaction per page of notes. Keeps
+/// deletions that carry an explicit block anchor (`^anchor`) for anchor
+/// recovery and deletions still referenced by a document import source mapping.
+///
+/// Walks the vault's notes once, `notes_per_page` at a time, until the end or
+/// until `keep_going` returns false. Returns `(blocks removed, notes visited)`.
+pub(crate) fn prune_deleted_blocks_while(
+    conn: &Connection,
+    vault_id: &str,
+    notes_per_page: usize,
+    mut keep_going: impl FnMut() -> bool,
+) -> Result<(usize, usize), String> {
+    let error = |e: rusqlite::Error| e.to_string();
+    let (mut removed, mut visited, mut after) = (0usize, 0usize, 0i64);
+    while !vault_id.is_empty() && keep_going() {
+        let notes: Vec<(i64, String, String)> = {
+            let mut stmt = conn.prepare_cached(PRUNE_NOTES_PAGE_SQL).map_err(error)?;
+            let rows = stmt
+                .query_map(
+                    params![vault_id, after, notes_per_page.max(1) as i64],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .map_err(error)?;
+            rows.collect::<Result<_, _>>().map_err(error)?
+        };
+        let Some(last) = notes.last() else {
+            break;
+        };
+        after = last.0;
+        visited += notes.len();
+        let mut found: Vec<(&str, &str, String)> = Vec::new();
+        for (_, note_id, path) in &notes {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT id FROM knowledge_blocks b
+                     WHERE note_id=?1 AND deleted=1 AND (anchor IS NULL OR trim(anchor)='')
+                       AND NOT EXISTS (SELECT 1 FROM document_block_sources p WHERE p.block_id=b.id)",
+                )
+                .map_err(error)?;
+            let ids: Vec<String> = stmt
+                .query_map([note_id], |r| r.get(0))
+                .map_err(error)?
+                .collect::<Result<_, _>>()
+                .map_err(error)?;
+            if !ids.is_empty() {
+                removed += ids.len();
+                let json = serde_json::to_string(&ids).map_err(|e| e.to_string())?;
+                found.push((note_id, path, json));
+            }
+        }
+        if found.is_empty() {
+            continue;
+        }
+        let tx = begin_immediate(conn)?;
+        let run = |sql: &str, values: &[&dyn rusqlite::ToSql]| {
+            tx.prepare_cached(sql)
+                .and_then(|mut stmt| stmt.execute(values))
+                .map_err(error)
+        };
+        for (note_id, path, ids) in &found {
+            run(
+                "DELETE FROM knowledge_chunk_blocks WHERE note_id=?1 AND block_id IN (SELECT value FROM json_each(?2))",
+                params![note_id, ids],
+            )?;
+            run(
+                "DELETE FROM block_vectors_i8 WHERE note_id IN (?1,?2) AND block_id IN (SELECT value FROM json_each(?3))",
+                params![note_id, path, ids],
+            )?;
+            for sql in [
+                "DELETE FROM knowledge_edges WHERE source_block IN (SELECT value FROM json_each(?1))",
+                "DELETE FROM knowledge_edge_targets WHERE source_block IN (SELECT value FROM json_each(?1))",
+                "DELETE FROM knowledge_blocks WHERE id IN (SELECT value FROM json_each(?1))",
+            ] {
+                run(sql, params![ids])?;
+            }
+        }
+        tx.commit().map_err(error)?;
+    }
+    Ok((removed, visited))
 }
 
 #[cfg(test)]
@@ -3708,5 +4778,710 @@ email@physics.com, foo/@bar, :@colon, =@equals, [x](@paren)
         let errors = errors.lock().unwrap();
         assert!(errors.is_empty(), "concurrent opens failed: {errors:?}");
         assert!(!errors.iter().any(|e| e.to_lowercase().contains("busy")));
+    }
+
+    #[test]
+    fn connection_settings_are_lightweight_and_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.db");
+        let db = Database::open(&path).unwrap();
+        let pragma = |name: &str| -> i64 {
+            db.conn
+                .query_row(&format!("PRAGMA {name}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        let cache = pragma("cache_size");
+        assert!(cache < 0 && cache >= -16_384, "cache_size={cache}");
+        let mmap = pragma("mmap_size");
+        assert!(mmap > 0 && mmap <= 256 * 1024 * 1024, "mmap_size={mmap}");
+        // File-backed temp store: large sorts and index builds must not sit in RAM.
+        assert_eq!(pragma("temp_store"), 0);
+        assert!(pragma("journal_size_limit") > 0);
+    }
+
+    #[test]
+    fn hot_db_queries_use_index_seeks() {
+        let db = Database::open(":memory:").unwrap();
+        let c = &db.conn;
+        let explain = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> String {
+            let mut stmt = c
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap_or_else(|e| panic!("prepare failed for {sql}: {e}"));
+            let details = stmt
+                .query_map(params, |r| r.get::<_, String>(3))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect::<Vec<_>>();
+            details.join("\n")
+        };
+        let rename_plan = explain(
+            "SELECT id,path FROM knowledge_notes WHERE vault_id=?1 AND hash=?2 LIMIT 2",
+            &[&"v", &"h"],
+        );
+        assert!(
+            rename_plan.contains("idx_knowledge_notes_vault_hash"),
+            "rename detection must use (vault_id, hash): {rename_plan}"
+        );
+        let title_plan = explain(
+            NOTES_TITLE_SCOPE_SQL,
+            &[&"Shared", &"/vault/", &"/vault0"],
+        );
+        assert!(
+            title_plan.contains("SEARCH") && title_plan.contains("idx_notes_title_nocase"),
+            "title lookup must seek the NOCASE index: {title_plan}"
+        );
+        assert!(
+            !title_plan.to_uppercase().contains("SCAN NOTES"),
+            "title lookup must not scan notes: {title_plan}"
+        );
+        let id_plan = explain(NOTES_ID_SCOPE_SQL, &[&"id", &"/vault/", &"/vault0"]);
+        assert!(id_plan.contains("SEARCH"), "id lookup must seek: {id_plan}");
+        let rename_page_plan = explain(
+            "SELECT path FROM knowledge_notes
+             WHERE path >= ?1 AND path < ?2 AND deleted=0 AND path > ?3
+             ORDER BY path LIMIT 1000",
+            &[&"/vault/Area/", &"/vault/Area0", &""],
+        );
+        assert!(
+            rename_page_plan.contains("SEARCH"),
+            "folder rename page must seek the path index: {rename_page_plan}"
+        );
+
+        for (table, col) in [
+            ("knowledge_notes", "path"),
+            ("notes", "id"),
+            ("notes", "path"),
+            ("aliases", "note_id"),
+            ("backlinks", "source_path"),
+            ("backlinks", "target_path"),
+            ("tags", "note_id"),
+            ("embeddings", "note_id"),
+            ("block_embeddings", "note_id"),
+            ("block_vectors_i8", "note_id"),
+            ("denied_links", "note_path"),
+            ("note_history_base", "note_path"),
+            ("note_history_deltas", "note_path"),
+            ("resolved_graph_edges", "source"),
+            ("knowledge_embedding_provenance", "path"),
+        ] {
+            let sql = repoint_paths_sql(table, col);
+            let plan = explain(&sql, &[&"/vault/Area/", &"/vault/New/", &"/vault/Area0"]);
+            assert!(plan.contains("SEARCH"), "{table}.{col} must seek: {plan}");
+            assert!(
+                !plan.to_uppercase().contains(&format!("SCAN {table}")),
+                "{table}.{col} must not scan: {plan}"
+            );
+        }
+    }
+
+    fn insert_path_rows(c: &Connection, vault_id: &str, id: &str, path: &str, title: &str) {
+        c.execute(
+            "INSERT INTO knowledge_notes(id,vault_id,path,title,hash) VALUES(?1,?2,?3,?4,'h')",
+            params![id, vault_id, path, title],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO notes(id,title,path,updated_at,parent_rel) VALUES(?1,?2,?3,0,'')",
+            params![id, title, path],
+        )
+        .unwrap();
+        c.execute("INSERT INTO aliases(alias,note_id) VALUES('alias',?1)", [id])
+            .unwrap();
+        c.execute("INSERT INTO tags(note_id,tag_name) VALUES(?1,'tag')", [id])
+            .unwrap();
+        c.execute("INSERT INTO embeddings(note_id,vector,updated_at) VALUES(?1,x'00000000',0)", [id])
+            .unwrap();
+        c.execute("INSERT INTO block_embeddings(note_id,block_id,text,vector) VALUES(?1,'b','t',x'00000000')", [id])
+            .unwrap();
+        c.execute("INSERT INTO block_vectors_i8(note_id,block_id,scale,vector) VALUES(?1,'b',1.0,x'00')", [id])
+            .unwrap();
+        c.execute("INSERT INTO denied_links(note_path,kind,target) VALUES(?1,'k','t')", [id])
+            .unwrap();
+        c.execute("INSERT INTO note_history_base(note_path,original_content) VALUES(?1,'x')", [id])
+            .unwrap();
+        c.execute("INSERT INTO note_history_deltas(note_path,delta_patch) VALUES(?1,'p')", [id])
+            .unwrap();
+        c.execute("INSERT INTO links(source,target) VALUES(?1,?1)", [id])
+            .unwrap();
+        c.execute("INSERT INTO resolved_graph_edges(source,target) VALUES(?1,?1)", [id])
+            .unwrap();
+        c.execute("INSERT INTO knowledge_embedding_provenance(path,kind,hash,model) VALUES(?1,'note','h','m')", [id])
+            .unwrap();
+        c.execute(
+            "INSERT INTO graph_node_degree(vault_id,note_id,degree) VALUES(?1,?2,3)",
+            params![vault_id, id],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO backlinks(source_path,target_path) VALUES(?1,?1)",
+            [id],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn rename_folder_paths_uses_ranges_and_preserves_wildcards_and_siblings() {
+        let db = Database::open(":memory:").unwrap();
+        let c = &db.conn;
+        let v = crate::knowledge::vault(c, Path::new("/vault")).unwrap();
+        let paths = [
+            "/vault/Area/a.md",
+            "/vault/Area 2/b.md",
+            "/vault/Area_x/c.md",
+            "/vault/Area%x/d.md",
+            "/vault/Area%x2/e.md",
+            "/vault/AreaX/f.md",
+        ];
+        for (index, path) in paths.iter().enumerate() {
+            insert_path_rows(c, &v, path, path, &format!("T{index}"));
+        }
+        rename_folder_paths(c, "/vault/Area", "/vault/Archive/Area").unwrap();
+        let current: Vec<String> = {
+            let mut stmt = c
+                .prepare("SELECT path FROM knowledge_notes ORDER BY path")
+                .unwrap();
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+        assert!(current.contains(&"/vault/Archive/Area/a.md".to_string()), "{current:?}");
+        for untouched in [
+            "/vault/Area 2/b.md",
+            "/vault/Area_x/c.md",
+            "/vault/Area%x/d.md",
+            "/vault/Area%x2/e.md",
+            "/vault/AreaX/f.md",
+        ] {
+            assert!(current.contains(&untouched.to_string()), "{untouched} moved: {current:?}");
+        }
+        rename_folder_paths(c, "/vault/Area_x", "/vault/Area_y").unwrap();
+        rename_folder_paths(c, "/vault/Area%x", "/vault/Moved%x").unwrap();
+        let current: Vec<String> = {
+            let mut stmt = c
+                .prepare("SELECT path FROM knowledge_notes ORDER BY path")
+                .unwrap();
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+        for expected in [
+            "/vault/Archive/Area/a.md",
+            "/vault/Area 2/b.md",
+            "/vault/Area_y/c.md",
+            "/vault/Moved%x/d.md",
+            "/vault/Area%x2/e.md",
+            "/vault/AreaX/f.md",
+        ] {
+            assert!(current.contains(&expected.to_string()), "missing {expected}: {current:?}");
+        }
+        // Every path-keyed table followed the wildcard rename for id3 only.
+        let mappings: Vec<(&str, &str)> = vec![
+            ("notes", "id"),
+            ("notes", "path"),
+            ("aliases", "note_id"),
+            ("tags", "note_id"),
+            ("embeddings", "note_id"),
+            ("block_embeddings", "note_id"),
+            ("block_vectors_i8", "note_id"),
+            ("denied_links", "note_path"),
+            ("note_history_base", "note_path"),
+            ("note_history_deltas", "note_path"),
+            ("links", "source"),
+            ("links", "target"),
+            ("resolved_graph_edges", "source"),
+            ("resolved_graph_edges", "target"),
+            ("knowledge_embedding_provenance", "path"),
+            ("graph_node_degree", "note_id"),
+            ("backlinks", "source_path"),
+            ("backlinks", "target_path"),
+        ];
+        let old_path = "/vault/Area%x/d.md";
+        let new_path = "/vault/Moved%x/d.md";
+        for (table, col) in mappings {
+            let count: i64 = c
+                .query_row(
+                    &format!("SELECT count(*) FROM {table} WHERE {col}=?1"),
+                    [old_path],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 0, "{table}.{col} still holds old path {old_path}");
+            let count: i64 = c
+                .query_row(
+                    &format!("SELECT count(*) FROM {table} WHERE {col}=?1"),
+                    [new_path],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(count >= 1, "{table}.{col} missing new path {new_path}");
+        }
+    }
+
+    #[test]
+    fn backlinks_scope_title_lookup_to_the_active_vault() {
+        let db = Database::open(":memory:").unwrap();
+        let c = &db.conn;
+        crate::knowledge::vault(c, Path::new("/vault-a")).unwrap();
+        crate::knowledge::vault(c, Path::new("/vault-b")).unwrap();
+        upsert_note(c, "/vault-a/one/Shared.md", "Shared", "/vault-a/one/Shared.md", &[]).unwrap();
+        upsert_note(c, "/vault-a/two/Shared.md", "Shared", "/vault-a/two/Shared.md", &[]).unwrap();
+        upsert_note(c, "/vault-a/src.md", "Source", "/vault-a/src.md", &[]).unwrap();
+        upsert_note(c, "/vault-b/shared.md", "Shared", "/vault-b/shared.md", &[]).unwrap();
+        update_backlinks(c, "/vault-a/src.md", &[], "See [[Shared]]").unwrap();
+        let mut stmt = c
+            .prepare("SELECT target_path FROM backlinks WHERE source_path='/vault-a/src.md' ORDER BY target_path")
+            .unwrap();
+        let targets: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            targets,
+            vec![
+                "/vault-a/one/Shared.md".to_string(),
+                "/vault-a/two/Shared.md".to_string()
+            ]
+        );
+        let mention = LinkMention {
+            target_note_id: "/vault-b/shared.md".to_string(),
+            matched_text: "shared".to_string(),
+            start: 0,
+            end: 6,
+        };
+        update_backlinks(c, "/vault-a/src.md", &[mention], "shared body").unwrap();
+        let count: i64 = c
+            .query_row(
+                "SELECT count(*) FROM backlinks WHERE target_path LIKE '/vault-b/%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0, "cross-vault mention must not create a backlink");
+    }
+
+    #[test]
+    fn sync_edge_targets_vectors_and_degree_are_maintained_and_cleaned() {
+        let db = Database::open(":memory:").unwrap();
+        let c = &db.conn;
+        let v = crate::knowledge::vault(c, Path::new("/vault")).unwrap();
+        let path = "/vault/a.md";
+        let (id, _) = crate::knowledge::sync(c, &v, path, "See [[Target One]] and [[Target Two#^a]]").unwrap();
+        let keys: Vec<(String, String, String)> = {
+            let mut stmt = c
+                .prepare("SELECT source_block,target_ref,target_key FROM knowledge_edge_targets ORDER BY target_key")
+                .unwrap();
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap();
+            rows.collect::<Result<_, _>>().unwrap()
+        };
+        assert_eq!(keys.len(), 2, "{keys:?}");
+        assert!(keys.iter().all(|(_, _, key)| key.starts_with("target ")));
+        assert!(keys.iter().any(|(_, reference, _)| reference == "Target Two"));
+        c.execute(
+            "INSERT INTO block_vectors_i8(note_id,block_id,scale,vector) VALUES(?1,'b',1.0,x'00')",
+            [&id],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO graph_node_degree(vault_id,note_id,degree) VALUES(?1,?2,4)",
+            params![v, &id],
+        )
+        .unwrap();
+        crate::knowledge::sync(c, &v, path, "No links now").unwrap();
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM knowledge_edge_targets", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM knowledge_edges", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        crate::knowledge::sync(c, &v, path, "See [[Target Three]]").unwrap();
+        crate::knowledge::remove(c, path).unwrap();
+        for table in ["knowledge_edge_targets", "knowledge_edges", "block_vectors_i8", "graph_node_degree"] {
+            assert_eq!(
+                c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                0,
+                "{table} not cleaned on remove"
+            );
+        }
+    }
+
+    #[test]
+    fn pruning_keeps_anchors_document_sources_interrupted_jobs_and_latest_events() {
+        let db = Database::open(":memory:").unwrap();
+        let c = &db.conn;
+        let v = crate::knowledge::vault(c, Path::new("/vault")).unwrap();
+        let path = "/vault/a.md";
+        let (id, _) = crate::knowledge::sync(c, &v, path, "Block one\n\nBlock two").unwrap();
+        let block_ids: Vec<String> = {
+            let mut stmt = c
+                .prepare("SELECT id FROM knowledge_blocks WHERE note_id=?1 ORDER BY ordinal")
+                .unwrap();
+            let rows = stmt.query_map([&id], |r| r.get(0)).unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+        // Mark both deleted: one anchored, one plain referenced by a document.
+        c.execute(
+            "UPDATE knowledge_blocks SET deleted=1, anchor=CASE WHEN id=?2 THEN 'keep' ELSE NULL END WHERE note_id=?1",
+            params![&id, &block_ids[0]],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO document_block_sources(block_id,document_id,revision,document_block_id,content_hash) VALUES(?1,'d','r','b','h')",
+            [&block_ids[1]],
+        )
+        .unwrap();
+        // Add a third deleted anchorless block that should be pruned.
+        c.execute(
+            "INSERT INTO knowledge_blocks(id,note_id,text,kind,heading_path,hash,ordinal,start_line,end_line,deleted)
+             VALUES('prune-me',?1,'gone','paragraph','[]','h',9,1,1,1)",
+            [&id],
+        )
+        .unwrap();
+        c.execute("INSERT INTO knowledge_edges(source,source_block,target_ref,start_line) VALUES(?1,'prune-me','X',1)", [&id]).unwrap();
+        c.execute("INSERT INTO knowledge_edge_targets(source_block,target_ref,source,target_key) VALUES('prune-me','X',?1,'x')", [&id]).unwrap();
+        prune_deleted_blocks(c, &v, 10, 10).unwrap();
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM knowledge_blocks WHERE id='prune-me'", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM knowledge_blocks WHERE id=?1 AND deleted=1", [&block_ids[0]], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1,
+            "anchored deleted block kept"
+        );
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM knowledge_blocks WHERE id=?1 AND deleted=1", [&block_ids[1]], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1,
+            "document-referenced deleted block kept"
+        );
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM knowledge_edge_targets WHERE source_block='prune-me'", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+
+        for sequence in 1..=3000i64 {
+            c.execute(
+                "INSERT INTO knowledge_events(sequence,vault_id,kind,entity_id,created_at)
+                 VALUES(?1,'v','k','e',unixepoch()-30*86400)",
+                [sequence],
+            )
+            .unwrap();
+        }
+        prune_old_events(c, "v", 500, 10).unwrap();
+        let remaining: i64 = c
+            .query_row("SELECT count(*) FROM knowledge_events WHERE vault_id='v'", [], |r| r.get(0))
+            .unwrap();
+        let max_sequence: i64 = c
+            .query_row("SELECT max(sequence) FROM knowledge_events WHERE vault_id='v'", [], |r| r.get(0))
+            .unwrap();
+        assert!(remaining <= 1000, "events were not batched down: {remaining}");
+        assert_eq!(max_sequence, 3000);
+
+        for index in 0..1100 {
+            c.execute(
+                "INSERT INTO knowledge_jobs(id,vault_id,kind,dedup,priority,state,payload,created_at,updated_at)
+                 VALUES(?1,'v','INDEX',?1,0,'succeeded','{}',unixepoch()-30*86400,unixepoch()-30*86400)",
+                [format!("job{index}")],
+            )
+            .unwrap();
+        }
+        c.execute(
+            "INSERT INTO knowledge_jobs(id,vault_id,kind,dedup,priority,state,payload)
+             VALUES('keep-interrupted','v','EMBED','k',0,'interrupted','{}')",
+            [],
+        )
+        .unwrap();
+        crate::knowledge::jobs::prune_finished_jobs(c, "v", 500, 10).unwrap();
+        let jobs: i64 = c
+            .query_row("SELECT count(*) FROM knowledge_jobs WHERE vault_id='v' AND state='succeeded'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(jobs, 1000);
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM knowledge_jobs WHERE id='keep-interrupted'", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn topic_rename_resumes_after_partial_chunk_and_keeps_concurrent_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let db_path = dir.path().join("topics.db");
+        let (vault_id, paths) = {
+            let db = Database::open(&db_path).unwrap();
+            let c = &db.conn;
+            let vault_id = crate::knowledge::vault(c, &root).unwrap();
+            let mut paths = Vec::new();
+            for name in ["a.md", "m.md", "z.md"] {
+                let path = crate::path_util::path_id(&root.join(name));
+                std::fs::write(&path, "---\ntags: [physics]\n---\nBody @Physics\n").unwrap();
+                crate::knowledge::sync(c, &vault_id, &path, "---\ntags: [physics]\n---\nBody @Physics\n").unwrap();
+                upsert_note(c, &path, name.trim_end_matches(".md"), &path, &[]).unwrap();
+                sync_note_tags(c, &path, "---\ntags: [physics]\n---\nBody @Physics\n").unwrap();
+                paths.push(path);
+            }
+            let old_key = tag_key("physics").unwrap();
+            let journal = start_topic_journal(c, &vault_id, &old_key, "life-sciences").unwrap();
+            let first = run_topic_rename_chunk(
+                c,
+                &vault_id,
+                &root,
+                &journal.id,
+                &old_key,
+                "life-sciences",
+                None,
+                1,
+            )
+            .unwrap();
+            assert_eq!(first.updated, vec![paths[0].clone()]);
+            assert!(!first.done);
+            let cursor: String = c
+                .query_row(
+                    "SELECT cursor FROM topic_rename_journal WHERE id=?1",
+                    [&journal.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(cursor, paths[0]);
+            (vault_id, paths)
+        };
+        // Reopen the database (simulating a restart) and save a new note while
+        // the rename is still unfinished.
+        let db = Database::open(&db_path).unwrap();
+        let c = &db.conn;
+        let saved_path = crate::path_util::path_id(&root.join("z-saved.md"));
+        let saved_content = "---\ntags: [physics]\n---\nFresh body @physics\n";
+        std::fs::write(&saved_path, saved_content).unwrap();
+        crate::knowledge::sync(c, &vault_id, &saved_path, saved_content).unwrap();
+        upsert_note(c, &saved_path, "z-saved", &saved_path, &[]).unwrap();
+        sync_note_tags(c, &saved_path, saved_content).unwrap();
+        let updated = rename_topic_tag_in_vault(c, &vault_id, &root, "@Physics", "#life-sciences").unwrap();
+        assert!(updated.len() >= 3, "{updated:?}");
+        for path in paths.iter().chain(std::iter::once(&saved_path)) {
+            let content = std::fs::read_to_string(path).unwrap();
+            assert!(content.contains("life-sciences"), "{path}: {content}");
+            assert!(!content.contains("@Physics") && !content.contains("@physics"), "{path}: {content}");
+        }
+        assert!(std::fs::read_to_string(&saved_path).unwrap().contains("Fresh body"));
+        let state: String = c
+            .query_row("SELECT state FROM topic_rename_journal ORDER BY created_at DESC LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(state, "done");
+    }
+
+    #[test]
+    fn topic_rename_updates_only_active_vault_and_reports_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_a = std::fs::canonicalize(dir.path()).unwrap();
+        let root_b_raw = dir.path().join("vault-b");
+        std::fs::create_dir_all(&root_b_raw).unwrap();
+        let root_b = std::fs::canonicalize(&root_b_raw).unwrap();
+        let db = Database::open(":memory:").unwrap();
+        let c = &db.conn;
+        let va = crate::knowledge::vault(c, &root_a).unwrap();
+        let vb = crate::knowledge::vault(c, &root_b).unwrap();
+        let write = |vault: &str, root: &Path, name: &str, content: &str| -> String {
+            let path = crate::path_util::path_id(&root.join(name));
+            std::fs::write(&path, content).unwrap();
+            crate::knowledge::sync(c, vault, &path, content).unwrap();
+            upsert_note(c, &path, name.trim_end_matches(".md"), &path, &[]).unwrap();
+            sync_note_tags(c, &path, content).unwrap();
+            path
+        };
+        let good = write(&va, &root_a, "good.md", "@oldtag body");
+        let bad = crate::path_util::path_id(&root_a.join("bad.md"));
+        std::fs::create_dir_all(&bad).unwrap();
+        c.execute("INSERT INTO notes(id,title,path,updated_at) VALUES(?1,'bad',?1,0)", [&bad]).unwrap();
+        c.execute("INSERT INTO tags(note_id,tag_name) VALUES(?1,'oldtag')", [&bad]).unwrap();
+        let other = write(&vb, &root_b, "other.md", "@oldtag body");
+        let error = rename_topic_tag_in_vault(c, &va, &root_a, "oldtag", "newtag").unwrap_err();
+        assert!(error.contains(&bad), "failure should name the note: {error}");
+        assert!(std::fs::read_to_string(&good).unwrap().contains("@newtag"));
+        assert!(std::fs::read_to_string(&other).unwrap().contains("@oldtag"));
+        let other_tags: Vec<String> = {
+            let mut stmt = c
+                .prepare("SELECT tag_name FROM tags WHERE note_id=?1")
+                .unwrap();
+            let rows = stmt.query_map([&other], |r| r.get(0)).unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+        assert_eq!(other_tags, vec!["oldtag".to_string()]);
+    }
+
+    fn topic_note(c: &Connection, vault_id: &str, root: &Path, name: &str, content: &str) -> String {
+        let path = crate::path_util::path_id(&root.join(name));
+        std::fs::write(&path, content).unwrap();
+        crate::knowledge::sync(c, vault_id, &path, content).unwrap();
+        upsert_note(c, &path, name.trim_end_matches(".md"), &path, &[]).unwrap();
+        sync_note_tags(c, &path, content).unwrap();
+        path
+    }
+
+    #[test]
+    fn topic_rename_finds_non_ascii_case_variants() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let db = Database::open(":memory:").unwrap();
+        let c = &db.conn;
+        let v = crate::knowledge::vault(c, &root).unwrap();
+        for (index, (old, stored)) in [
+            ("économie", ["Économie", "ÉCONOMIE"]),
+            ("экономика", ["Экономика", "ЭКОНОМИКА"]),
+            ("İstanbul", ["İstanbul", "İSTANBUL"]),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let paths: Vec<String> = stored
+                .iter()
+                .enumerate()
+                .map(|(n, tag)| {
+                    let content = format!("---\ntags: [{tag}]\n---\nbody\n");
+                    topic_note(c, &v, &root, &format!("{index}-{n}.md"), &content)
+                })
+                .collect();
+            let renamed = format!("renamed{index}");
+            let updated = rename_topic_tag_in_vault(c, &v, &root, old, &renamed).unwrap();
+            assert_eq!(updated.len(), 2, "{old}: {updated:?}");
+            for path in paths {
+                let content = std::fs::read_to_string(&path).unwrap();
+                assert!(content.contains(&renamed), "{old}: {content}");
+            }
+        }
+    }
+
+    #[test]
+    fn restoring_after_a_failed_rename_never_overwrites_newer_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("n.md");
+        std::fs::write(&path, "newer text from the user").unwrap();
+        assert!(!restore_note_if_unchanged(&path, "renamed", "original").unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "newer text from the user");
+        std::fs::write(&path, "renamed").unwrap();
+        assert!(restore_note_if_unchanged(&path, "renamed", "original").unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
+    }
+
+    #[test]
+    fn topic_rename_stops_between_chunks_when_the_vault_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let db = Database::open(":memory:").unwrap();
+        let c = &db.conn;
+        let v = crate::knowledge::vault(c, &root).unwrap();
+        for index in 0..TOPIC_RENAME_CHUNK + 1 {
+            topic_note(c, &v, &root, &format!("{index:04}.md"), "@oldtag");
+        }
+        let journal = start_topic_journal(c, &v, "oldtag", "newtag").unwrap();
+        let chunks = std::cell::Cell::new(0);
+        let keep_going = || {
+            chunks.set(chunks.get() + 1);
+            chunks.get() == 1
+        };
+        let (updated, _) = run_topic_journal(c, &v, &root, &journal, false, &keep_going).unwrap();
+        assert_eq!(updated.len(), TOPIC_RENAME_CHUNK);
+        assert_eq!(load_running_topic_journals(c, &v).unwrap().len(), 1);
+        let journal = load_running_topic_journals(c, &v).unwrap().remove(0);
+        let (updated, _) = run_topic_journal(c, &v, &root, &journal, false, &|| true).unwrap();
+        assert_eq!(updated.len(), 1);
+        assert!(load_running_topic_journals(c, &v).unwrap().is_empty());
+    }
+
+    #[test]
+    fn prune_deleted_blocks_visits_every_note_once() {
+        let db = Database::open(":memory:").unwrap();
+        let c = &db.conn;
+        let v = crate::knowledge::vault(c, Path::new("/vault")).unwrap();
+        for index in 0..7 {
+            let path = format!("/vault/{index}.md");
+            crate::knowledge::sync(c, &v, &path, "one\n\ntwo").unwrap();
+            crate::knowledge::sync(c, &v, &path, "three").unwrap();
+        }
+        let (removed, visited) = prune_deleted_blocks_while(c, &v, 1, || true).unwrap();
+        assert_eq!(visited, 7);
+        assert_eq!(removed, 14);
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM knowledge_blocks WHERE deleted=1", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn job_pruning_runs_until_nothing_is_left_or_it_is_told_to_stop() {
+        let db = Database::open(":memory:").unwrap();
+        let c = &db.conn;
+        for index in 0..1030 {
+            c.execute(
+                "INSERT INTO knowledge_jobs(id,vault_id,kind,dedup,priority,state,payload,created_at)
+                 VALUES(?1,'v','INDEX',?1,0,'succeeded','{}',?2)",
+                params![format!("job{index:05}"), index],
+            )
+            .unwrap();
+        }
+        let mut calls = 0;
+        let removed = crate::knowledge::jobs::prune_finished_jobs_while(c, "v", 10, || {
+            calls += 1;
+            calls <= 1
+        })
+        .unwrap();
+        assert_eq!(removed, 10);
+        let removed =
+            crate::knowledge::jobs::prune_finished_jobs_while(c, "v", 10, || true).unwrap();
+        assert_eq!(removed, 20);
+    }
+
+    #[test]
+    fn writers_wait_out_an_index_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("busy.db");
+        let db = Database::open(&path).unwrap();
+        let v = crate::knowledge::vault(&db.conn, Path::new("/vault")).unwrap();
+        // A connection opened before the build keeps its short timeout.
+        db.conn.busy_timeout(std::time::Duration::from_millis(20)).unwrap();
+        let _building = IndexBuildGuard::new();
+        let opened_during = Database::open(&path).unwrap();
+        let timeout: i64 = opened_during
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(timeout, 120_000);
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let blocker_path = path.clone();
+        let blocker = std::thread::spawn(move || {
+            let c = Connection::open(blocker_path).unwrap();
+            c.execute_batch("BEGIN IMMEDIATE").unwrap();
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            c.execute_batch("COMMIT").unwrap();
+        });
+        locked_rx.recv().unwrap();
+        crate::knowledge::sync(&db.conn, &v, "/vault/a.md", "saved").unwrap();
+        blocker.join().unwrap();
+    }
+
+    #[test]
+    fn maintenance_and_variant_queries_seek() {
+        let db = Database::open(":memory:").unwrap();
+        let plan = |sql: &str, values: &[&dyn rusqlite::ToSql]| -> String {
+            let mut stmt = db.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let rows = stmt.query_map(values, |r| r.get::<_, String>(3)).unwrap();
+            rows.map(Result::unwrap).collect::<Vec<_>>().join("\n")
+        };
+        let names = plan(TAG_NEXT_NAME_SQL, &[&"a"]);
+        assert!(names.contains("SEARCH tags") && names.contains("idx_tags_name_nocase"), "{names}");
+        let notes = plan(PRUNE_NOTES_PAGE_SQL, &[&"v", &0i64, &500i64]);
+        assert!(notes.contains("SEARCH knowledge_notes"), "{notes}");
     }
 }
