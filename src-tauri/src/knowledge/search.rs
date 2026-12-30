@@ -218,6 +218,74 @@ fn tag_clause(column: &str, placeholder: usize) -> String {
     )
 }
 
+/// No stored path starts with this.
+const NOWHERE: &str = "\u{1}";
+
+/// `folder`, absolute or relative to the vault at `root` and with either
+/// separator, as the start of the paths stored for the notes in it.
+fn stored_folder(root: &str, folder: &str) -> String {
+    let root = crate::path_util::strip_verbatim_str(root);
+    let folder = crate::path_util::strip_verbatim_str(folder);
+    let drive = |path: &str| path.as_bytes().get(1) == Some(&b':');
+    let windows = drive(&root) || root.starts_with(r"\\");
+    let separator = if windows { '\\' } else { '/' };
+    let parts = |path: &str| -> Vec<String> {
+        path.split(['/', '\\'])
+            .filter(|part| !part.is_empty() && *part != ".")
+            .map(str::to_string)
+            .collect()
+    };
+    let mut rest = parts(&folder);
+    if rest.iter().any(|part| part == "..") {
+        return NOWHERE.into();
+    }
+    if folder.starts_with(['/', '\\']) || drive(&folder) {
+        let base = parts(&root);
+        let inside = rest.len() >= base.len()
+            && base.iter().zip(&rest).all(|(a, b)| {
+                if windows {
+                    a.eq_ignore_ascii_case(b)
+                } else {
+                    a == b
+                }
+            });
+        if !inside {
+            return NOWHERE.into();
+        }
+        rest.drain(..base.len());
+    }
+    let mut stored = root.trim_end_matches(['/', '\\']).to_string();
+    for part in rest {
+        stored.push(separator);
+        stored.push_str(&part);
+    }
+    stored.push(separator);
+    stored
+}
+
+/// The folder filter of a query in the form paths are compared with; `None`
+/// when there is none.
+fn folder_prefix(
+    c: &Connection,
+    vault: &str,
+    folder: Option<&str>,
+) -> rusqlite::Result<Option<String>> {
+    let Some(folder) = folder.filter(|folder| !folder.is_empty()) else {
+        return Ok(None);
+    };
+    let root: Option<String> = c
+        .query_row(
+            "SELECT root FROM knowledge_vaults WHERE id=?1",
+            [vault],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(Some(match root {
+        Some(root) => stored_folder(&root, folder),
+        None => NOWHERE.into(),
+    }))
+}
+
 pub(crate) fn eligible(
     c: &Connection,
     path: &str,
@@ -229,6 +297,7 @@ pub(crate) fn eligible(
         .as_deref()
         .filter(|tag| !tag.trim_matches(['@', '#', ' ']).is_empty())
         .map(normalized_tag);
+    let folder = folder_prefix(c, vault, q.folder.as_deref()).map_err(|e| e.to_string())?;
     let tag_sql = if tag.is_some() {
         " AND EXISTS(SELECT 1 FROM tags t WHERE t.note_id=n.path AND lower(trim(ltrim(t.tag_name,'@# ')))=?4)"
     } else {
@@ -237,10 +306,10 @@ pub(crate) fn eligible(
     let sql = format!(
         "SELECT n.id,n.title FROM knowledge_notes n
          WHERE n.path=?1 AND n.vault_id=?2 AND n.deleted=0
-           AND (?3 IS NULL OR instr(n.path,rtrim(?3,'/')||'/')=1){tag_sql}"
+           AND (?3 IS NULL OR instr(n.path,?3)=1){tag_sql}"
     );
     let mut stmt = c.prepare(&sql).map_err(|e| e.to_string())?;
-    let mut params_vec: Vec<&dyn rusqlite::ToSql> = vec![&path, &vault, &q.folder];
+    let mut params_vec: Vec<&dyn rusqlite::ToSql> = vec![&path, &vault, &folder];
     if let Some(tag) = &tag {
         params_vec.push(tag);
     }
@@ -438,7 +507,7 @@ const TITLE_PREFIX_SQL: &str = "SELECT n.id,n.path,n.title
      FROM knowledge_notes n INDEXED BY idx_knowledge_notes_vault_title_nocase
      WHERE n.vault_id=?1 AND n.deleted=0
        AND n.title COLLATE NOCASE >= ?2 AND n.title COLLATE NOCASE < ?3
-       AND (?4 IS NULL OR instr(n.path,rtrim(?4,'/')||'/')=1)
+       AND (?4 IS NULL OR instr(n.path,?4)=1)
        {tag_clause}
      ORDER BY n.title COLLATE NOCASE, n.id
      LIMIT ?{limit_index}";
@@ -447,7 +516,7 @@ const TITLE_PREFIX_FALLBACK_SQL: &str = "SELECT n.id,n.path,n.title
      FROM knowledge_notes n
      WHERE n.vault_id=?1 AND n.deleted=0
        AND n.title COLLATE NOCASE >= ?2 AND n.title COLLATE NOCASE < ?3
-       AND (?4 IS NULL OR instr(n.path,rtrim(?4,'/')||'/')=1)
+       AND (?4 IS NULL OR instr(n.path,?4)=1)
        {tag_clause}
      ORDER BY n.title COLLATE NOCASE, n.id
      LIMIT ?{limit_index}";
@@ -457,7 +526,7 @@ const ALIAS_PREFIX_SQL: &str = "SELECT n.id,n.path,n.title,a.alias
      JOIN knowledge_notes n ON n.path=a.note_id
      WHERE a.alias COLLATE NOCASE >= ?1 AND a.alias COLLATE NOCASE < ?2
        AND n.vault_id=?3 AND n.deleted=0
-       AND (?4 IS NULL OR instr(n.path,rtrim(?4,'/')||'/')=1)
+       AND (?4 IS NULL OR instr(n.path,?4)=1)
        {tag_clause}
      ORDER BY a.alias COLLATE NOCASE, n.path
      LIMIT ?{limit_index}";
@@ -467,7 +536,7 @@ const TAG_PREFIX_SQL: &str = "SELECT n.id,n.path,n.title,t.tag_name
      JOIN knowledge_notes n ON n.path=t.note_id
      WHERE t.tag_name COLLATE NOCASE >= ?1 AND t.tag_name COLLATE NOCASE < ?2
        AND n.vault_id=?3 AND n.deleted=0
-       AND (?4 IS NULL OR instr(n.path,rtrim(?4,'/')||'/')=1)
+       AND (?4 IS NULL OR instr(n.path,?4)=1)
        {tag_clause}
      ORDER BY t.tag_name COLLATE NOCASE, n.path
      LIMIT ?{limit_index}";
@@ -481,7 +550,7 @@ const FTS_BLOCK_SQL: &str = "SELECT f.rowid,f.note_id,f.block_id,bm25(knowledge_
 /// The note of a matching row, when it is in the vault and passes the filters.
 const ROW_FILTER_SQL: &str = "SELECT n.path,n.title FROM knowledge_notes n
      WHERE n.id=?1 AND n.vault_id=?2 AND n.deleted=0
-       AND (?3 IS NULL OR instr(n.path,rtrim(?3,'/')||'/')=1){tag_clause}";
+       AND (?3 IS NULL OR instr(n.path,?3)=1){tag_clause}";
 
 /// The blocks of the notes still being classified that are looked at: the
 /// matching ones, headings and anchored blocks, in one pass over those notes.
@@ -494,7 +563,10 @@ const NOTE_BLOCKS_SQL: &str = "SELECT b.note_id,b.id,b.kind,b.anchor,b.heading_p
 /// Every row of a stretch of the index, for words too common to match through
 /// it.
 const WINDOW_ROWS_SQL: &str = "SELECT f.rowid,f.note_id,f.block_id,f.title,f.text,0.0
-     FROM knowledge_fts f WHERE f.rowid>=?1 ORDER BY f.rowid LIMIT ?2";
+     FROM json_each(?1) AS s
+     CROSS JOIN knowledge_fts f
+       ON f.rowid>=json_extract(s.value,'$[0]') AND f.rowid<json_extract(s.value,'$[1]')
+     LIMIT ?2";
 
 /// The rows matching the rarer words of a query, to be checked for the common
 /// ones.
@@ -514,7 +586,7 @@ const FTS_META_SQL: &str = "SELECT m.note_id,n.path,n.title
      CROSS JOIN knowledge_note_meta m ON m.note_id=x.note_id AND m.fts_rowid=x.id
      CROSS JOIN knowledge_notes n ON n.id=m.note_id
      WHERE x.block_id='__meta__' AND n.vault_id=?2 AND n.deleted=0
-       AND (?3 IS NULL OR instr(n.path,rtrim(?3,'/')||'/')=1)
+       AND (?3 IS NULL OR instr(n.path,?3)=1)
        {tag_clause}
      LIMIT ?{limit_index}";
 
@@ -527,10 +599,10 @@ const BROAD_WORD_ROWS: f64 = 150_000.0;
 /// of them quickly.
 const BROAD_WORD_SHARE: f64 = 0.015;
 /// Stretches of the index, and rows in each, a word's frequency is judged from.
-const SAMPLE_STRETCHES: i64 = 8;
-const SAMPLE_ROWS: i64 = 200;
-const SAMPLE_SQL: &str = "SELECT f.title,f.text FROM knowledge_fts f
-     WHERE f.rowid>=?1 ORDER BY f.rowid LIMIT ?2";
+const SAMPLE_STRETCHES: i64 = 16;
+const SAMPLE_ROWS: i64 = 100;
+const SAMPLE_SQL: &str = "SELECT f.title,f.text,f.note_id,f.block_id FROM knowledge_fts f
+     WHERE f.rowid>=?1 AND f.rowid<?2 ORDER BY f.rowid LIMIT ?3";
 /// Index rows read when every word is broad. Such words are in enough rows to
 /// fill the result long before this; words that rarely meet stop here.
 const BROAD_SCAN_ROWS: i64 = 100_000;
@@ -565,6 +637,7 @@ thread_local! {
     static TEST_LIMITS: std::cell::Cell<Option<Limits>> = const { std::cell::Cell::new(None) };
     /// Index rows stepped through by the searches of this thread.
     static ROWS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FALLBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn limits() -> Limits {
@@ -573,6 +646,12 @@ fn limits() -> Limits {
         return limits;
     }
     LIMITS
+}
+
+/// A search whose rows did not fill the result, answered by the index instead.
+fn count_fallback() {
+    #[cfg(test)]
+    FALLBACKS.with(|count| count.set(count.get() + 1));
 }
 
 fn count_row() {
@@ -592,52 +671,130 @@ struct BroadScan {
     broad: Vec<Word>,
     /// The query of the other words, when there are any.
     rare: Option<String>,
+    /// The notes the filters allow, when they are few enough to read theirs.
+    filtered: Option<Vec<String>>,
+    /// Ranges of index rows where the sample found the words, read when there
+    /// are no other words and no short list of notes.
+    stretches: Vec<(i64, i64)>,
 }
 
-/// Folds a character the way the index's tokenizer does: lower case, without
-/// the marks of Latin letters.
-fn fold_char(ch: char) -> char {
+/// What the index's tokenizer makes of a character.
+#[derive(Clone, Copy)]
+enum CharClass {
+    /// Ends a word.
+    Separator,
+    /// Left out of the word it is in, as a combining accent is.
+    Dropped,
+    /// Part of a word, stored as this.
+    Letter(char),
+}
+
+thread_local! {
+    static CHAR_CLASSES: std::cell::RefCell<HashMap<char, CharClass>> = Default::default();
+}
+
+/// Asks the tokenizer about `ch`, once: a table written by hand would differ
+/// from it somewhere, and each difference would lose matches.
+fn char_class(c: &Connection, ch: char) -> rusqlite::Result<CharClass> {
     if ch.is_ascii() {
-        return ch.to_ascii_lowercase();
+        return Ok(if ch.is_ascii_alphanumeric() {
+            CharClass::Letter(ch.to_ascii_lowercase())
+        } else {
+            CharClass::Separator
+        });
     }
-    let lower = ch.to_lowercase().next().unwrap_or(ch);
-    match lower {
-        'à'..='å' | 'ā' | 'ă' | 'ą' => 'a',
-        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => 'c',
-        'ď' => 'd',
-        'è'..='ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => 'e',
-        'ĝ' | 'ğ' | 'ġ' | 'ģ' => 'g',
-        'ĥ' => 'h',
-        'ì'..='ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' => 'i',
-        'ĵ' => 'j',
-        'ķ' => 'k',
-        'ĺ' | 'ļ' | 'ľ' => 'l',
-        'ñ' | 'ń' | 'ņ' | 'ň' => 'n',
-        'ò'..='ö' | 'ō' | 'ŏ' | 'ő' => 'o',
-        'ŕ' | 'ŗ' | 'ř' => 'r',
-        'ś' | 'ŝ' | 'ş' | 'š' => 's',
-        'ţ' | 'ť' => 't',
-        'ù'..='ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => 'u',
-        'ŵ' => 'w',
-        'ý' | 'ÿ' | 'ŷ' => 'y',
-        'ź' | 'ż' | 'ž' => 'z',
-        other => other,
+    if let Some(class) = CHAR_CLASSES.with(|classes| classes.borrow().get(&ch).copied()) {
+        return Ok(class);
     }
+    c.prepare_cached(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS temp.char_probe USING fts5(text, tokenize='unicode61')",
+    )?
+    .execute([])?;
+    c.prepare_cached(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS temp.char_probe_words
+             USING fts5vocab(temp, char_probe, instance)",
+    )?
+    .execute([])?;
+    c.prepare_cached("DELETE FROM temp.char_probe")?.execute([])?;
+    c.prepare_cached("INSERT INTO temp.char_probe(text) VALUES(?1)")?
+        .execute([format!("q{ch}q")])?;
+    let words: Vec<String> = c
+        .prepare_cached("SELECT term FROM temp.char_probe_words ORDER BY \"offset\"")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let class = match words.as_slice() {
+        [word] => word
+            .chars()
+            .nth(1)
+            .filter(|_| word.chars().count() == 3)
+            .map_or(CharClass::Dropped, CharClass::Letter),
+        _ => CharClass::Separator,
+    };
+    CHAR_CLASSES.with(|classes| classes.borrow_mut().insert(ch, class));
+    Ok(class)
 }
 
-/// True when `text` has `word`, or a word starting with it, between the
-/// separators the index splits on.
-fn has_word(text: &str, word: &Word) -> bool {
-    text.split(|ch: char| !ch.is_alphanumeric()).any(|candidate| {
-        let mut chars = candidate.chars().map(fold_char);
-        !candidate.is_empty()
-            && word.text.chars().all(|wanted| chars.next() == Some(wanted))
-            && (word.prefix || chars.next().is_none())
-    })
+/// The words `text` is indexed as.
+fn row_words(c: &Connection, text: &str) -> rusqlite::Result<Vec<String>> {
+    let mut words = vec![String::new()];
+    for ch in text.chars() {
+        match char_class(c, ch)? {
+            CharClass::Separator => words.push(String::new()),
+            CharClass::Dropped => {}
+            CharClass::Letter(letter) => {
+                if let Some(word) = words.last_mut() {
+                    word.push(letter);
+                }
+            }
+        }
+    }
+    words.retain(|word| !word.is_empty());
+    Ok(words)
 }
 
-/// `None` when no word of the query is broad, so the index can answer it.
-fn plan_scan(c: &Connection, tokens: &[String]) -> rusqlite::Result<Option<BroadScan>> {
+/// True when `text` is indexed with `word`, or a word starting with it.
+fn has_word(c: &Connection, text: &str, word: &Word) -> rusqlite::Result<bool> {
+    let mut wanted = word.text.chars();
+    let mut next = wanted.next();
+    let (mut in_word, mut alike) = (false, true);
+    for ch in text.chars() {
+        match char_class(c, ch)? {
+            CharClass::Separator => {
+                if in_word && alike && next.is_none() {
+                    return Ok(true);
+                }
+                wanted = word.text.chars();
+                next = wanted.next();
+                (in_word, alike) = (false, true);
+            }
+            CharClass::Dropped => {}
+            CharClass::Letter(letter) => {
+                in_word = true;
+                if !alike {
+                    continue;
+                }
+                if next == Some(letter) {
+                    next = wanted.next();
+                    if next.is_none() && word.prefix {
+                        return Ok(true);
+                    }
+                } else {
+                    alike = false;
+                }
+            }
+        }
+    }
+    Ok(in_word && alike && next.is_none())
+}
+
+/// `None` when the index should answer the query: no word of it is broad, or
+/// rows read in order would not fill the result.
+fn plan_scan(
+    c: &Connection,
+    tokens: &[String],
+    lookup: &mut NoteLookup<'_>,
+    with_meta: bool,
+) -> rusqlite::Result<Option<BroadScan>> {
     let ends: Option<(i64, i64)> = c
         .query_row(
             "SELECT (SELECT rowid FROM knowledge_fts ORDER BY rowid LIMIT 1),
@@ -656,25 +813,47 @@ fn plan_scan(c: &Connection, tokens: &[String]) -> rusqlite::Result<Option<Broad
         return Ok(None);
     }
     // A token of several words is a phrase, which the index answers.
-    let words: Vec<Option<Word>> = tokens
-        .iter()
-        .map(|token| {
-            let mut parts = token
-                .split(|ch: char| !ch.is_alphanumeric())
-                .filter(|part| !part.is_empty());
-            let text = parts.next()?.chars().map(fold_char).collect();
-            parts.next().is_none().then_some(Word {
-                text,
-                prefix: token.chars().count() >= 2,
-            })
-        })
-        .collect();
-    // Which words each sampled row has, one bit a word.
-    let mut sampled: Vec<u32> = Vec::new();
+    let mut words: Vec<Option<Word>> = Vec::with_capacity(tokens.len());
+    for token in tokens {
+        let mut parts = row_words(c, token)?;
+        words.push((parts.len() == 1).then(|| Word {
+            text: parts.remove(0),
+            prefix: token.chars().count() >= 2,
+        }));
+    }
+    if words.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    let filtered = if with_meta {
+        filtered_notes(c, lookup.vault, lookup.tag, lookup.folder)?
+    } else {
+        None
+    };
+    // Whether a row of the index may belong to another vault or be filtered out.
+    let scoped = lookup.tag.is_some()
+        || lookup.folder.is_some()
+        || c.query_row(
+            "SELECT count(*)>1 FROM (SELECT 1 FROM knowledge_vaults LIMIT 2)",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?;
+    let step = span / SAMPLE_STRETCHES;
+    let stretch_rows = |stretch: i64| {
+        let start = first + step * stretch;
+        let end = if stretch + 1 == SAMPLE_STRETCHES {
+            i64::MAX
+        } else {
+            start + step
+        };
+        (start, end)
+    };
+    // For each sampled row: its stretch, which words it has, one bit a word,
+    // and whether it may be in the results.
+    let mut sampled: Vec<(i64, u32, bool)> = Vec::new();
     let mut sample = c.prepare(SAMPLE_SQL)?;
     for stretch in 0..SAMPLE_STRETCHES {
-        let start = first + span / SAMPLE_STRETCHES * stretch;
-        let mut rows = sample.query([start, SAMPLE_ROWS])?;
+        let (start, end) = stretch_rows(stretch);
+        let mut rows = sample.query([start, end, SAMPLE_ROWS])?;
         while let Some(row) = rows.next()? {
             count_row();
             let title = row.get_ref(0)?.as_str()?;
@@ -682,16 +861,30 @@ fn plan_scan(c: &Connection, tokens: &[String]) -> rusqlite::Result<Option<Broad
             let mut has = 0u32;
             for (bit, word) in words.iter().enumerate() {
                 if let Some(word) = word {
-                    has |= u32::from(has_word(title, word) || has_word(text, word)) << bit;
+                    let found = has_word(c, title, word)? || has_word(c, text, word)?;
+                    has |= u32::from(found) << bit;
                 }
             }
-            sampled.push(has);
+            let mut usable = has != 0 && row.get_ref(3)?.as_str_or_null()?.is_some();
+            if usable && scoped && filtered.is_none() {
+                let note_id: String = row.get(2)?;
+                usable = lookup.get(&note_id)?.is_some();
+            }
+            sampled.push((stretch, has, usable));
         }
     }
+    let rows = sampled.len().max(1) as f64;
     let share = |mask: u32| {
-        sampled.iter().filter(|has| **has & mask == mask).count() as f64
-            / sampled.len().max(1) as f64
+        sampled.iter().filter(|(_, has, _)| has & mask == mask).count() as f64 / rows
     };
+    let usable_share = |mask: u32| {
+        sampled
+            .iter()
+            .filter(|(_, has, usable)| *usable && has & mask == mask)
+            .count() as f64
+            / rows
+    };
+    // How common a word is in the whole index is what matching it costs.
     let mut common: Vec<(usize, f64)> = words
         .iter()
         .enumerate()
@@ -699,16 +892,40 @@ fn plan_scan(c: &Connection, tokens: &[String]) -> rusqlite::Result<Option<Broad
         .map(|(bit, _)| (bit, share(1 << bit)))
         .filter(|(_, share)| *share >= BROAD_WORD_SHARE && share * span as f64 > broad_rows)
         .collect();
-    // Common words that seldom meet would not fill the result from a stretch of
-    // rows: the index then finds the rows of the least common one.
+    let together =
+        |common: &[(usize, f64)]| common.iter().fold(0u32, |mask, (bit, _)| mask | 1 << bit);
+    let scan_rows = limits().scan_rows as f64;
+    // Common words that seldom meet would not fill the result from the rows
+    // read: the index then finds the rows of the least common one.
     let mut others = words.len() - common.len();
-    if others == 0 && common.len() > 1 {
-        let together = common.iter().fold(0u32, |mask, (bit, _)| mask | 1 << bit);
-        if share(together) * (limits().scan_rows as f64) < FTS_BLOCK_ENOUGH as f64 {
-            common.sort_by(|a, b| b.1.total_cmp(&a.1));
-            common.pop();
-            others = 1;
+    if filtered.is_none()
+        && others == 0
+        && common.len() > 1
+        && usable_share(together(&common)) * scan_rows < FTS_BLOCK_ENOUGH as f64
+    {
+        common.sort_by(|a, b| b.1.total_cmp(&a.1));
+        common.pop();
+        others = 1;
+    }
+    if common.is_empty() {
+        return Ok(None);
+    }
+    // What fills the result is how common the words are among the rows of this
+    // vault and these filters.
+    let mut stretches = Vec::new();
+    if others == 0 && filtered.is_none() {
+        let mask = together(&common);
+        if usable_share(mask) * scan_rows < FTS_BLOCK_SOME as f64 {
+            return Ok(None);
         }
+        stretches = (0..SAMPLE_STRETCHES)
+            .filter(|stretch| {
+                sampled
+                    .iter()
+                    .any(|(at, has, usable)| at == stretch && *usable && has & mask == mask)
+            })
+            .map(stretch_rows)
+            .collect();
     }
     let mut broad = Vec::new();
     let mut rare = Vec::new();
@@ -719,9 +936,11 @@ fn plan_scan(c: &Connection, tokens: &[String]) -> rusqlite::Result<Option<Broad
         }
     }
     debug_assert_eq!(rare.len(), others);
-    Ok((!broad.is_empty()).then(|| BroadScan {
+    Ok(Some(BroadScan {
         broad,
         rare: (!rare.is_empty()).then(|| rare.join(" AND ")),
+        filtered,
+        stretches,
     }))
 }
 
@@ -741,18 +960,26 @@ fn filtered_notes(
                 .collect::<Result<_, _>>()?
         }
         (None, Some(folder)) => {
-            let folder = folder.trim_end_matches('/');
+            let after = crate::vault_tree::prefix_upper_bound(folder);
             c.prepare(FOLDER_NOTES_SQL)?
-                .query_map(
-                    params![vault, format!("{folder}/"), format!("{folder}0"), limit],
-                    |r| r.get(0),
-                )?
+                .query_map(params![vault, folder, after, limit], |r| r.get(0))?
                 .collect::<Result<_, _>>()?
         }
         _ => return Ok(None),
     };
-    Ok((ids.len() <= FILTERED_NOTES).then_some(ids))
+    if ids.len() > FILTERED_NOTES {
+        return Ok(None);
+    }
+    // Blocks indexed without a pointer to their row can only be found through
+    // the index.
+    let list = serde_json::to_string(&ids).unwrap_or_default();
+    let unlisted: bool = c.query_row(UNLISTED_ROWS_SQL, [list], |r| r.get(0))?;
+    Ok((!unlisted).then_some(ids))
 }
+
+const UNLISTED_ROWS_SQL: &str = "SELECT EXISTS(SELECT 1 FROM json_each(?1) AS ids
+     CROSS JOIN knowledge_blocks b ON b.note_id=ids.value AND b.deleted=0
+     WHERE b.fts_rowid IS NULL)";
 
 const TAGGED_NOTES_SQL: &str = "SELECT DISTINCT n.id
      FROM tags t INDEXED BY idx_tags_name_nocase
@@ -907,6 +1134,7 @@ pub(crate) fn lexical_with_cancel(
         .map(str::trim)
         .filter(|tag| !tag.trim_matches(['@', '#', ' ']).is_empty())
         .map(|_| normalized_tag(q.tag.as_deref().unwrap_or("")));
+    let folder = folder_prefix(c, vault, q.folder.as_deref()).map_err(map_err)?;
     if q.text.trim().is_empty() {
         let Some(tag) = tag_normalized else {
             return Ok(vec![]);
@@ -927,7 +1155,7 @@ pub(crate) fn lexical_with_cancel(
                  JOIN knowledge_notes n ON n.path=t.note_id
                  WHERE n.vault_id=?1 AND n.deleted=0
                    AND t.tag_name COLLATE NOCASE IN (?2,'@'||?2,'#'||?2)
-                   AND (?3 IS NULL OR instr(n.path,rtrim(?3,'/')||'/')=1)
+                   AND (?3 IS NULL OR instr(n.path,?3)=1)
                  GROUP BY n.id ORDER BY n.title COLLATE NOCASE,n.id LIMIT 1000",
             );
         let mut stmt = match stmt {
@@ -944,13 +1172,13 @@ pub(crate) fn lexical_with_cancel(
                      FROM tags t JOIN knowledge_notes n ON n.path=t.note_id
                      WHERE n.vault_id=?1 AND n.deleted=0
                        AND lower(trim(ltrim(t.tag_name,'@# ')))=?2
-                       AND (?3 IS NULL OR instr(n.path,rtrim(?3,'/')||'/')=1)
+                       AND (?3 IS NULL OR instr(n.path,?3)=1)
                      GROUP BY n.id ORDER BY n.title COLLATE NOCASE,n.id LIMIT 1000",
                 )
                 .map_err(|e| e.to_string())?,
         };
         let rows = stmt
-            .query_map(params![vault, tag, q.folder], |r| {
+            .query_map(params![vault, tag, folder], |r| {
                 let excerpt: String = r.get(3)?;
                 Ok(SearchHit {
                     note_id: r.get(0)?,
@@ -1020,7 +1248,7 @@ pub(crate) fn lexical_with_cancel(
             let sql = build_dynamic_sql(template, tag_slot, limit_slot);
             let mut stmt = c.prepare(&sql).map_err(map_err)?;
             let mut binds: Vec<&dyn rusqlite::ToSql> =
-                vec![&vault, &lower, &upper, &q.folder];
+                vec![&vault, &lower, &upper, &folder];
             if let Some(tag) = &tag_normalized {
                 binds.push(tag);
             }
@@ -1081,7 +1309,7 @@ pub(crate) fn lexical_with_cancel(
                 let sql = build_dynamic_sql(ALIAS_PREFIX_SQL, tag_slot, limit_slot);
                 let mut stmt = c.prepare(&sql).map_err(map_err)?;
                 let mut binds: Vec<&dyn rusqlite::ToSql> =
-                    vec![&lower, &upper, &vault, &q.folder];
+                    vec![&lower, &upper, &vault, &folder];
                 if let Some(tag) = &tag_normalized {
                     binds.push(tag);
                 }
@@ -1125,11 +1353,11 @@ pub(crate) fn lexical_with_cancel(
                 "SELECT n.id,n.path,n.title,a.alias
                  FROM aliases a CROSS JOIN knowledge_notes n ON n.path=a.note_id
                  WHERE n.vault_id=?1 AND n.deleted=0
-                   AND (?2 IS NULL OR instr(n.path,rtrim(?2,'/')||'/')=1){alias_filters}{clause}
+                   AND (?2 IS NULL OR instr(n.path,?2)=1){alias_filters}{clause}
                  ORDER BY n.id, a.alias COLLATE NOCASE LIMIT 1000"
             );
             let mut stmt = c.prepare(&sql).map_err(map_err)?;
-            let mut params_vec: Vec<&dyn rusqlite::ToSql> = vec![&vault, &q.folder];
+            let mut params_vec: Vec<&dyn rusqlite::ToSql> = vec![&vault, &folder];
             for token in &alias_params {
                 params_vec.push(token);
             }
@@ -1169,7 +1397,7 @@ pub(crate) fn lexical_with_cancel(
                     let sql = build_dynamic_sql(TAG_PREFIX_SQL, tag_slot, limit_slot);
                     let mut stmt = c.prepare(&sql).map_err(map_err)?;
                     let mut binds: Vec<&dyn rusqlite::ToSql> =
-                        vec![&prefix, &upper, &vault, &q.folder];
+                        vec![&prefix, &upper, &vault, &folder];
                     if let Some(tag) = &tag_normalized {
                         binds.push(tag);
                     }
@@ -1216,11 +1444,11 @@ pub(crate) fn lexical_with_cancel(
                 "SELECT n.id,n.path,n.title,t.tag_name
                  FROM tags t CROSS JOIN knowledge_notes n ON n.path=t.note_id
                  WHERE n.vault_id=?1 AND n.deleted=0
-                   AND (?2 IS NULL OR instr(n.path,rtrim(?2,'/')||'/')=1){tag_filters}{clause}
+                   AND (?2 IS NULL OR instr(n.path,?2)=1){tag_filters}{clause}
                  ORDER BY n.id, t.tag_name COLLATE NOCASE LIMIT 1000"
             );
             let mut stmt = c.prepare(&sql).map_err(map_err)?;
-            let mut params_vec: Vec<&dyn rusqlite::ToSql> = vec![&vault, &q.folder];
+            let mut params_vec: Vec<&dyn rusqlite::ToSql> = vec![&vault, &folder];
             for token in &tag_params {
                 params_vec.push(token);
             }
@@ -1244,20 +1472,6 @@ pub(crate) fn lexical_with_cancel(
     }
 
     lap.mark("tag prefix");
-    // A query with a common word is matched by reading rows; a small vault
-    // searched through its own copy of them never is.
-    let broad = if super::table_exists(c, "knowledge_fts")
-        && fts_sql(c, vault, FTS_MATCH_COUNT_SQL)? == FTS_MATCH_COUNT_SQL
-    {
-        if is_cancelled() {
-            return Err(cancelled_error());
-        }
-        plan_scan(c, &tokens).map_err(map_err)?
-    } else {
-        None
-    };
-    lap.mark("plan");
-
     // Rows of notes in the vault that pass the filters, by note, and the
     // matching metadata rows, when they are found by reading rows.
     let mut lookup = {
@@ -1267,22 +1481,32 @@ pub(crate) fn lexical_with_cancel(
         NoteLookup {
             filter,
             vault,
-            folder: q.folder.as_deref(),
+            folder: folder.as_deref(),
             tag: tag_normalized.as_deref(),
             notes: HashMap::new(),
         }
     };
+    // A query with a common word is matched by reading rows; a small vault
+    // searched through its own copy of them never is.
+    let with_meta = super::table_exists(c, "knowledge_note_meta");
+    let mut broad = if super::table_exists(c, "knowledge_fts")
+        && fts_sql(c, vault, FTS_MATCH_COUNT_SQL)? == FTS_MATCH_COUNT_SQL
+    {
+        if is_cancelled() {
+            return Err(cancelled_error());
+        }
+        plan_scan(c, &tokens, &mut lookup, with_meta).map_err(map_err)?
+    } else {
+        None
+    };
+    lap.mark("plan");
+
     let mut blocks: HashMap<String, Vec<(f64, String)>> = HashMap::new();
     let mut named: Vec<(String, String, String)> = Vec::new();
+    // Set when the rows read did not fill the result and others were left.
+    let mut short = false;
     if let Some(scan) = &broad {
-        let with_meta = super::table_exists(c, "knowledge_note_meta");
-        let filtered = match scan.rare {
-            None if with_meta => {
-                filtered_notes(c, vault, tag_normalized.as_deref(), q.folder.as_deref())
-                    .map_err(map_err)?
-            }
-            _ => None,
-        };
+        let filtered = scan.filtered.as_ref().filter(|_| scan.rare.is_none());
         let meta_rows = match scan.rare {
             Some(_) => RARE_META_ROWS,
             None if filtered.is_some() => usize::MAX,
@@ -1294,25 +1518,20 @@ pub(crate) fn lexical_with_cancel(
                 stmt = c.prepare(RARE_ROWS_SQL).map_err(map_err)?;
                 stmt.query([rare]).map_err(map_err)?
             }
-            None if filtered.is_some() => {
-                let ids = serde_json::to_string(&filtered).map_err(|e| e.to_string())?;
-                stmt = c.prepare(NOTE_ROWS_SQL).map_err(map_err)?;
-                stmt.query([ids]).map_err(map_err)?
-            }
-            None => {
-                let first: i64 = c
-                    .query_row(
-                        "SELECT rowid FROM knowledge_fts ORDER BY rowid LIMIT 1",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(map_err)?
-                    .unwrap_or(0);
-                stmt = c.prepare(WINDOW_ROWS_SQL).map_err(map_err)?;
-                stmt.query([first, limits().scan_rows])
-                    .map_err(map_err)?
-            }
+            None => match filtered {
+                Some(ids) => {
+                    let ids = serde_json::to_string(ids).map_err(|e| e.to_string())?;
+                    stmt = c.prepare(NOTE_ROWS_SQL).map_err(map_err)?;
+                    stmt.query([ids]).map_err(map_err)?
+                }
+                None => {
+                    let ranges =
+                        serde_json::to_string(&scan.stretches).map_err(|e| e.to_string())?;
+                    stmt = c.prepare(WINDOW_ROWS_SQL).map_err(map_err)?;
+                    stmt.query(params![ranges, limits().scan_rows])
+                        .map_err(map_err)?
+                }
+            },
         };
         let mut meta = c.prepare(if with_meta { META_ROW_SQL } else { "SELECT 0 WHERE ?1=?2" }).map_err(map_err)?;
         let (mut seen, mut matched, mut read) = (0usize, 0usize, 0usize);
@@ -1352,11 +1571,15 @@ pub(crate) fn lexical_with_cancel(
             }
             let title = row.get_ref(3).map_err(map_err)?.as_str().map_err(|e| e.to_string())?;
             let text = row.get_ref(4).map_err(map_err)?.as_str().map_err(|e| e.to_string())?;
-            if !scan
-                .broad
-                .iter()
-                .all(|word| has_word(title, word) || has_word(text, word))
-            {
+            let mut all = true;
+            for word in &scan.broad {
+                all = has_word(c, title, word).map_err(map_err)?
+                    || has_word(c, text, word).map_err(map_err)?;
+                if !all {
+                    break;
+                }
+            }
+            if !all {
                 continue;
             }
             matched += 1;
@@ -1380,8 +1603,26 @@ pub(crate) fn lexical_with_cancel(
                     .push((row.get(5).map_err(map_err)?, block_id.to_string()));
             }
         }
+        // Stretches that leave no gap, read to their end, are the whole index.
+        if scan.rare.is_none() && filtered.is_none() {
+            let filled = (seen >= FTS_BLOCK_SOME
+                && read >= BROAD_PATIENCE_ROWS
+                && blocks.len() >= FTS_BLOCK_NOTES)
+                || (seen >= FTS_BLOCK_ENOUGH && blocks.len() >= FTS_BLOCK_NOTES)
+                || seen >= FTS_BLOCK_LIMIT;
+            let whole = scan.stretches.len() as i64 == SAMPLE_STRETCHES
+                && (read as i64) < limits().scan_rows;
+            short = !filled && !whole;
+        }
     }
     lap.mark("broad rows");
+    if short {
+        count_fallback();
+        blocks.clear();
+        named.clear();
+        broad = None;
+        lap.mark("gave up");
+    }
 
     // 4. Bounded FTS metadata pass: words inside multi-word titles/aliases,
     // tags stored with punctuation, and synthetic metadata (aliases/tags).
@@ -1396,7 +1637,7 @@ pub(crate) fn lexical_with_cancel(
             let sql = build_dynamic_sql(FTS_META_SQL, tag_slot, limit_slot);
             let sql = fts_sql(c, vault, &sql)?;
             let mut stmt = c.prepare(&sql).map_err(map_err)?;
-            let mut binds: Vec<&dyn rusqlite::ToSql> = vec![&fts, &vault, &q.folder];
+            let mut binds: Vec<&dyn rusqlite::ToSql> = vec![&fts, &vault, &folder];
             if let Some(tag) = &tag_normalized {
                 binds.push(tag);
             }
@@ -3698,6 +3939,10 @@ pub(crate) mod scale_timing {
         (value, ROWS_READ.with(|rows| rows.get()))
     }
 
+    fn fallbacks() -> usize {
+        FALLBACKS.with(|count| count.replace(0))
+    }
+
     fn outline(hits: &[SearchHit]) -> Vec<(String, Option<String>, Option<String>, String)> {
         hits.iter()
             .map(|hit| {
@@ -3806,8 +4051,9 @@ pub(crate) mod scale_timing {
         )
         .unwrap();
         for text in ["common", "com", "common filler", "comm subj", "common number17", "cafe common"] {
-            for tag in [None, Some("few")] {
+            for (tag, folder) in [(None, None), (Some("few"), None), (None, Some("/big"))] {
                 let query = SearchQuery {
+                    folder: folder.map(str::to_string),
                     tag: tag.map(str::to_string),
                     ..text_query(text)
                 };
@@ -3816,6 +4062,205 @@ pub(crate) mod scale_timing {
                     read_with(Some(SMALL_LIMITS), || lexical(&c, &vault, &query).unwrap());
                 assert!(read > 0, "{text}");
                 assert_eq!(outline(&rows), outline(&index), "{text} {tag:?}");
+            }
+        }
+    }
+
+    /// Reading rows for a common word must not lose matches that sit late in
+    /// the index, as the notes of one folder or of a later vault do.
+    #[test]
+    fn common_words_stored_late_are_found() {
+        let found = |c: &Connection, vault: &str, query: &SearchQuery| {
+            let index = lexical(c, vault, query).unwrap();
+            let (rows, _) = read_with(Some(SMALL_LIMITS), || lexical(c, vault, query).unwrap());
+            assert!(!index.is_empty());
+            assert_eq!(rows.len(), index.len(), "{} {:?}", query.text, query.tag);
+            assert!(rows.iter().all(|hit| hit.note_id.starts_with(vault)));
+        };
+
+        // A word only in the last third of one vault.
+        let c = crate::db::Database::open(":memory:").unwrap().conn;
+        let vault = synthetic_vault(&c, "/big", 9_000, 1);
+        c.execute(
+            "UPDATE knowledge_fts SET text=replace(text,'common','journal')
+             WHERE rowid>12000 AND block_id!='__meta__'",
+            [],
+        )
+        .unwrap();
+        found(&c, &vault, &text_query("journal"));
+
+        // A second vault stored after a first one, and the first one.
+        let c = crate::db::Database::open(":memory:").unwrap().conn;
+        let first = synthetic_vault(&c, "/first", 6_000, 1);
+        let second = synthetic_vault(&c, "/second", 6_000, 1);
+        for vault in [&first, &second] {
+            found(&c, vault, &text_query("common"));
+        }
+
+        // A filter allowing more than `FILTERED_NOTES` notes, all stored late.
+        c.execute(
+            "INSERT OR IGNORE INTO notes(id,title,path) SELECT path,title,path FROM knowledge_notes",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO tags(note_id,tag_name) SELECT path,'late' FROM knowledge_notes
+             WHERE vault_id=?1 AND title>='Note 0003500'",
+            [&first],
+        )
+        .unwrap();
+        found(
+            &c,
+            &first,
+            &SearchQuery {
+                tag: Some("late".into()),
+                ..text_query("common")
+            },
+        );
+    }
+
+    /// Rows are read for common words only as far as they can fill the result;
+    /// a word the sample misses, or finds too rarely, goes through the index.
+    #[test]
+    fn a_short_row_read_is_answered_by_the_index() {
+        // The word is in the sampled rows' stretches but in too few rows of
+        // them to fill the result.
+        let c = crate::db::Database::open(":memory:").unwrap().conn;
+        let vault = synthetic_vault(&c, "/big", 9_000, 1);
+        c.execute(
+            "UPDATE knowledge_fts SET text=replace(text,'common','journal')
+             WHERE block_id!='__meta__' AND (rowid%3=1 AND rowid<1200 OR rowid>15000)",
+            [],
+        )
+        .unwrap();
+        let query = text_query("journal");
+        let index = lexical(&c, &vault, &query).unwrap();
+        let (rows, _) = read_with(Some(SMALL_LIMITS), || lexical(&c, &vault, &query).unwrap());
+        assert_eq!(rows.len(), index.len());
+
+        // Where the sample looks the word is in every row, and nowhere else:
+        // the rows read do not fill the result and the index is asked.
+        let c = crate::db::Database::open(":memory:").unwrap().conn;
+        let vault = synthetic_vault(&c, "/big", 9_000, 1);
+        let step = 18_000 / SAMPLE_STRETCHES;
+        c.execute(
+            "UPDATE knowledge_fts SET text=replace(text,'common','journal')
+             WHERE block_id!='__meta__' AND (rowid-1)%?1<?2",
+            params![step, SAMPLE_ROWS],
+        )
+        .unwrap();
+        let index = lexical(&c, &vault, &query).unwrap();
+        fallbacks();
+        let (rows, _) = read_with(Some(SMALL_LIMITS), || lexical(&c, &vault, &query).unwrap());
+        assert_eq!(fallbacks(), 1);
+        assert_eq!(outline(&rows), outline(&index));
+    }
+
+    /// The row reader splits and folds text as the index does, for every
+    /// character of the basic plane.
+    #[test]
+    fn row_words_are_the_words_of_the_index() {
+        let c = crate::db::Database::open(":memory:").unwrap().conn;
+        c.execute_batch(
+            "CREATE VIRTUAL TABLE temp.folded USING fts5(text, tokenize='unicode61');
+             CREATE VIRTUAL TABLE temp.folded_words USING fts5vocab(temp, folded, instance);
+             BEGIN",
+        )
+        .unwrap();
+        let text = |ch: char| format!("ab{ch}cd");
+        let chars: Vec<char> = (0u32..=0xFFFF).filter_map(char::from_u32).collect();
+        let mut insert = c.prepare("INSERT INTO temp.folded(rowid,text) VALUES(?1,?2)").unwrap();
+        for ch in &chars {
+            insert.execute(params![*ch as u32, text(*ch)]).unwrap();
+        }
+        let mut terms: HashMap<u32, Vec<String>> = HashMap::new();
+        let mut stmt = c
+            .prepare("SELECT doc,term FROM temp.folded_words ORDER BY doc,\"offset\"")
+            .unwrap();
+        for row in stmt
+            .query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?)))
+            .unwrap()
+        {
+            let (doc, term) = row.unwrap();
+            terms.entry(doc).or_default().push(term);
+        }
+        let mut wrong = Vec::new();
+        for ch in chars {
+            let text = text(ch);
+            let found = terms.get(&(ch as u32)).cloned().unwrap_or_default();
+            let ours = row_words(&c, &text).unwrap();
+            if ours != found {
+                wrong.push(format!("U+{:04X} {ours:?} {found:?}", ch as u32));
+            }
+        }
+        assert!(wrong.is_empty(), "{} differ: {:?}", wrong.len(), &wrong[..wrong.len().min(20)]);
+        // A decomposed accent, as macOS file names have it.
+        let cafe = Word {
+            text: "cafe".into(),
+            prefix: false,
+        };
+        assert!(has_word(&c, "Cafe\u{301} noir", &cafe).unwrap());
+    }
+
+    #[test]
+    fn folder_filters_accept_native_relative_and_absolute_paths() {
+        for (root, sep) in [("C:\\vault", "\\"), ("/home/vault", "/")] {
+            let c = crate::db::Database::open(":memory:").unwrap().conn;
+            let vault = synthetic_vault(&c, root, 40, 1);
+            let stored: String = c
+                .query_row("SELECT root FROM knowledge_vaults WHERE id=?1", [&vault], |r| r.get(0))
+                .unwrap();
+            // Notes 0..10 in `a_%`, 10..20 in `aX1`, 20..30 in `a_%\sub`.
+            for i in 0..30 {
+                let folder = match i / 10 {
+                    0 => "a_%".to_string(),
+                    1 => "aX1".to_string(),
+                    _ => format!("a_%{sep}sub"),
+                };
+                c.execute(
+                    "UPDATE knowledge_notes SET path=?2 WHERE id=?1",
+                    params![format!("{vault}-{i}"), format!("{stored}{sep}{folder}{sep}n{i}.md")],
+                )
+                .unwrap();
+            }
+            let count = |folder: String| {
+                let query = SearchQuery {
+                    folder: Some(folder),
+                    limit: 100,
+                    ..text_query("common")
+                };
+                let hits = lexical(&c, &vault, &query).unwrap();
+                let eligible_hits = (0..40)
+                    .filter(|i| {
+                        let path: String = c
+                            .query_row(
+                                "SELECT path FROM knowledge_notes WHERE id=?1",
+                                [format!("{vault}-{i}")],
+                                |r| r.get(0),
+                            )
+                            .unwrap();
+                        eligible(&c, &path, &vault, &query).unwrap().is_some()
+                    })
+                    .count();
+                assert_eq!(hits.len(), eligible_hits, "{:?}", query.folder);
+                hits.len()
+            };
+            for folder in [
+                "a_%".to_string(),
+                "a_%/".to_string(),
+                "a_%\\".to_string(),
+                format!("{stored}{sep}a_%"),
+                format!("{stored}{sep}a_%{sep}"),
+                format!("{stored}/a_%"),
+            ] {
+                assert_eq!(count(folder.clone()), 20, "{folder}");
+            }
+            assert_eq!(count("a_%/sub".into()), 10);
+            assert_eq!(count("a_%\\sub\\".into()), 10);
+            assert_eq!(count(stored.clone()), 40);
+            assert_eq!(count(String::new()), 40);
+            for outside in ["/elsewhere/a_%", "D:\\a_%", "../a_%", "a_", "nothing"] {
+                assert_eq!(count(outside.into()), 0, "{outside}");
             }
         }
     }
@@ -3843,10 +4288,12 @@ pub(crate) mod scale_timing {
 
     #[test]
     fn words_are_folded_like_the_index_folds_them() {
+        let c = Connection::open_in_memory().unwrap();
         let word = |text: &str, prefix| Word {
             text: text.into(),
             prefix,
         };
+        let has_word = |text: &str, word: &Word| has_word(&c, text, word).unwrap();
         assert!(has_word("Un CAF\u{c9} noir", &word("cafe", false)));
         assert!(has_word("snake_case-name", &word("case", false)));
         assert!(has_word("neuroscience", &word("neuro", true)));
@@ -3884,6 +4331,8 @@ pub(crate) mod scale_timing {
         assert!(blocks.contains("knowledge_blocks_note"), "{blocks}");
         let meta = plan(META_ROW_SQL);
         assert!(meta.contains("SEARCH knowledge_note_meta"), "{meta}");
+        let unlisted = plan(UNLISTED_ROWS_SQL);
+        assert!(unlisted.contains("knowledge_blocks_note"), "{unlisted}");
         let tagged = plan(TAGGED_NOTES_SQL);
         assert!(tagged.contains("idx_tags_name_nocase (tag_name=?"), "{tagged}");
         let folder = plan(FOLDER_NOTES_SQL);
@@ -3966,6 +4415,76 @@ pub(crate) mod scale_timing {
             c.execute_batch("COMMIT").unwrap();
         }
     }
+
+    /// Words, a tag and a folder that sit together late in the index, and a
+    /// vault stored after another one, as folder-by-folder indexing leaves them.
+    fn clustered_database(path: &str) {
+        let fresh = !std::path::Path::new(path).exists();
+        let c = crate::db::Database::open(path).unwrap().conn;
+        if !fresh {
+            return;
+        }
+        let first = synthetic_vault(&c, "/first", 60_000, 1);
+        let late = synthetic_vault(&c, "/late", 40_000, 1);
+        let run = |sql: &str, vault: &str| {
+            c.execute(sql, [vault]).unwrap();
+        };
+        run(
+            "UPDATE knowledge_notes SET path=replace(path,'/first/','/first/late/')
+             WHERE vault_id=?1 AND title>='Note 0040000'",
+            &first,
+        );
+        // `journal` only in that folder, `zephyr` only in the later vault.
+        run(
+            "UPDATE knowledge_fts SET text=text||' journal' WHERE rowid IN (
+                 SELECT b.fts_rowid FROM knowledge_notes n JOIN knowledge_blocks b ON b.note_id=n.id
+                 WHERE n.vault_id=?1 AND n.title>='Note 0040000')",
+            &first,
+        );
+        run(
+            "UPDATE knowledge_fts SET text=text||' zephyr' WHERE rowid IN (
+                 SELECT b.fts_rowid FROM knowledge_notes n JOIN knowledge_blocks b ON b.note_id=n.id
+                 WHERE n.vault_id=?1)",
+            &late,
+        );
+        c.execute(
+            "INSERT OR IGNORE INTO notes(id,title,path) SELECT path,title,path FROM knowledge_notes",
+            [],
+        )
+        .unwrap();
+        // A large late tag, a large thin one and a small one.
+        for (tag, filter) in [
+            ("late", "title>='Note 0030000'"),
+            ("thin", "title>='Note 0030000' AND title LIKE '%0'"),
+            ("small", "title>='Note 0030000' AND title LIKE '%00'"),
+        ] {
+            run(
+                &format!(
+                    "INSERT INTO tags(note_id,tag_name)
+                     SELECT path,'{tag}' FROM knowledge_notes WHERE vault_id=?1 AND {filter}"
+                ),
+                &first,
+            );
+        }
+    }
+
+    const CLUSTERED: [Case; 15] = [
+        ("clustered", "/first", "common", None, None),
+        ("clustered", "/first", "journal", None, None),
+        ("clustered", "/first", "common journal", None, None),
+        ("clustered", "/first", "journal", None, Some("/first/late")),
+        ("clustered", "/first", "common", None, Some("/first/late")),
+        ("clustered", "/first", "common", Some("late"), None),
+        ("clustered", "/first", "common", Some("thin"), None),
+        ("clustered", "/first", "journal", Some("thin"), None),
+        ("clustered", "/first", "common", Some("small"), None),
+        ("clustered", "/first", "comm fill", None, None),
+        ("clustered", "/first", "zephyr", None, None),
+        ("clustered", "/late", "common", None, None),
+        ("clustered", "/late", "zephyr", None, None),
+        ("clustered", "/late", "zephyr common", None, None),
+        ("clustered", "/late", "journal", None, None),
+    ];
 
     /// (label, vault root suffix, text, tag, folder)
     type Case = (&'static str, &'static str, &'static str, Option<&'static str>, Option<&'static str>);
@@ -4082,6 +4601,16 @@ pub(crate) mod scale_timing {
             }
             for (text, tag) in [("amber", "topic42"), ("", "topic42"), ("details", "topic7"), ("a", "topic7")] {
                 run(&c, "tag", &vault, &query(text, Some(tag), None), false);
+            }
+        }
+        if let Some(path) = env("PRISM_SEARCH_CLUSTERED") {
+            clustered_database(&path);
+            let c = crate::db::Database::open(&path).unwrap().conn;
+            for (label, root, text, tag, folder) in CLUSTERED {
+                let vault: String = c
+                    .query_row("SELECT id FROM knowledge_vaults WHERE root LIKE '%' || ?1", [&root[1..]], |r| r.get(0))
+                    .unwrap();
+                run(&c, label, &vault, &query(text, tag, folder), true);
             }
         }
         if let Some(path) = env("PRISM_SEARCH_MULTI") {
