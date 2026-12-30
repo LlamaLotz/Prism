@@ -1,4 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
+import { waitForAppRevealed } from './helpers/appRevealed';
 
 const URL = '/tests/notebook/app-harness.html';
 
@@ -195,6 +196,7 @@ test('folder source state refreshes after notes are added to the folder', async 
   test.setTimeout(90000);
   const errors = await boot(page, '?view=notebook&source-chooser');
   await expect(page.locator('.sidebar')).toBeVisible();
+  await waitForAppRevealed(page);
   await page.getByRole('button', { name: 'Open notebook', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Back to notebooks' })).toBeVisible();
   const literature = page.getByRole('checkbox', { name: 'Include all notes in Literature as notebook sources' });
@@ -307,6 +309,7 @@ test('opening an unloaded note from the notebook resolves and opens it', async (
   test.setTimeout(90000);
   const errors = await boot(page, '?view=notebook&many-root-notes');
   await expect(page.locator('.sidebar')).toBeVisible();
+  await waitForAppRevealed(page);
   await page.getByRole('button', { name: 'Open notebook', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Back to notebooks' })).toBeVisible();
   const artifact = page.locator('[data-artifact-id="a1"]');
@@ -336,6 +339,7 @@ test('sourceIdsForPaths is retried after a transient failure', async ({ page }) 
   test.setTimeout(90000);
   const errors = await boot(page, '?view=notebook&source-chooser&paged-sources&source-fail-first');
   await expect(page.locator('.sidebar')).toBeVisible();
+  await waitForAppRevealed(page);
   await page.getByRole('button', { name: 'Open notebook', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Back to notebooks' })).toBeVisible();
   await expect(page.locator('[data-note-path="/vault/Loose.md"]')).toBeVisible();

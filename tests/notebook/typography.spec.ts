@@ -1,4 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
+import { waitForAppRevealed } from './helpers/appRevealed';
 
 /**
  * Theme typography contract:
@@ -117,6 +118,7 @@ test.describe('theme typography', () => {
         `/tests/notebook/app-harness.html?theme=${theme}&mode=dark&view=editor`,
       );
       await expect(page.locator('.sidebar')).toBeVisible({ timeout: 45000 });
+      await waitForAppRevealed(page);
       await page.locator('[data-note-path="/vault/Loose.md"]').click();
       const editor = page.locator('[data-region="editor"]');
       await expect(editor.locator('.cm-content')).toContainText('Loose');

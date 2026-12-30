@@ -1,4 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
+import { waitForAppRevealed } from './helpers/appRevealed';
 
 const contextPrevented = (page: Page, selector: string) =>
   page.evaluate((targetSelector) => {
@@ -35,6 +36,7 @@ test('Settings chrome is suppressed while editable text inputs keep the native p
   test.setTimeout(120000);
   await page.goto('/tests/notebook/app-harness.html?view=editor');
   await expect(page.locator('.sidebar')).toBeVisible({ timeout: 45000 });
+  await waitForAppRevealed(page);
   await waitSettled(page);
 
   // Titlebar right-click is suppressed without a generic menu.
@@ -63,6 +65,7 @@ test('Sidebar panels expose note, folder and empty-vault menus without generic e
   test.setTimeout(120000);
   await page.goto('/tests/notebook/app-harness.html?view=editor');
   await expect(page.locator('.sidebar')).toBeVisible({ timeout: 45000 });
+  await waitForAppRevealed(page);
   await waitSettled(page);
 
   await page.locator('[data-note-path="/vault/Loose.md"]').click({ button: 'right' });
@@ -99,6 +102,7 @@ test('Editor source and read views render mode-specific menus', async ({ page })
   test.setTimeout(120000);
   await page.goto('/tests/notebook/app-harness.html?view=editor');
   await expect(page.locator('.sidebar')).toBeVisible({ timeout: 45000 });
+  await waitForAppRevealed(page);
   await waitSettled(page);
   await page.locator('[data-note-path="/vault/Loose.md"]').click();
   await expect(page.locator('.cm-editor')).toBeVisible();

@@ -1,4 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
+import { waitForAppRevealed } from './helpers/appRevealed';
 
 const editor = '[data-workspace-pane="editor"]';
 const graph = '[data-workspace-pane="graph"]';
@@ -6,6 +7,7 @@ const divider = (page: Page) => page.getByRole('separator', { name: 'Resize note
 async function boot(page: Page, theme = 'industrial', mode = 'dark', view = 'editor') {
   await page.goto(`/tests/notebook/app-harness.html?theme=${theme}&mode=${mode}&view=${view}`);
   await expect(page.locator('.sidebar')).toBeVisible({ timeout: 45000 });
+  await waitForAppRevealed(page);
   await page.keyboard.press('Control+Shift+A');
 }
 async function note(page: Page) { await page.locator('[data-note-path="/vault/Loose.md"]').click(); }
@@ -141,6 +143,7 @@ for (const theme of ['industrial', 'gloss']) for (const mode of ['light', 'dark'
     const stored = await page.evaluate(() => localStorage.getItem('prism_note_graph_layout'));
     await page.reload();
     await expect(page.locator('.sidebar')).toBeVisible({ timeout: 45000 });
+    await waitForAppRevealed(page);
     await page.keyboard.press('Control+4');
     await expect(divider(page)).toHaveAttribute('aria-orientation', 'horizontal');
     expect(await page.evaluate(() => localStorage.getItem('prism_note_graph_layout'))).toBe(stored);
@@ -283,6 +286,7 @@ test('graph Show menu toggles folder and topic layers and persists them', async 
 
   await page.reload();
   await expect(page.locator('.sidebar')).toBeVisible({ timeout: 45000 });
+  await waitForAppRevealed(page);
   await page.keyboard.press('Control+Shift+A');
   await expect(noteNodes.first()).toBeVisible();
   await expect(folderNodes).toHaveCount(0);
@@ -311,6 +315,7 @@ test('graph Show menu toggles folder and topic layers and persists them', async 
 
   await page.reload();
   await expect(page.locator('.sidebar')).toBeVisible({ timeout: 45000 });
+  await waitForAppRevealed(page);
   await page.keyboard.press('Control+Shift+A');
   await expect(topicResearch).toBeVisible();
   await expect(topicLoose).toBeVisible();
