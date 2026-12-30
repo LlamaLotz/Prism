@@ -19,6 +19,13 @@ static MUTATIONS: Mutex<()> = Mutex::new(());
 static WAITING: AtomicUsize = AtomicUsize::new(0);
 /// How long a batch loop keeps the lock before it lets others in.
 pub(crate) const BATCH_SLICE: Duration = Duration::from_millis(30);
+/// The longest a slice grows to while nobody is waiting.
+pub(crate) const IDLE_BATCH_SLICE: Duration = Duration::from_millis(250);
+
+/// Whether a loop that started its slice this long ago should end it.
+pub(crate) fn slice_over(elapsed: Duration) -> bool {
+    elapsed >= IDLE_BATCH_SLICE || (elapsed >= BATCH_SLICE && WAITING.load(Ordering::SeqCst) > 0)
+}
 
 fn acquire() -> Result<MutexGuard<'static, ()>, String> {
     MUTATIONS

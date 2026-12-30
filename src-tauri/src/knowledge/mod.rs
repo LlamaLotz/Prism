@@ -626,13 +626,15 @@ pub(crate) fn delete_note_fts_rows(conn: &Connection, note_id: &str) -> Result<(
 pub fn refresh_meta_fts(conn: &Connection, path: &str) -> Result<(), String> {
     let path = crate::path_util::path_id(Path::new(path));
     let row: Option<(String, String, String, String)> = conn
-        .query_row(
+        .prepare_cached(
             "SELECT n.id,n.title,n.path,v.root
              FROM knowledge_notes n JOIN knowledge_vaults v ON v.id=n.vault_id
              WHERE n.path=?1 AND n.deleted=0",
-            [&path],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
+        .map_err(|e| e.to_string())?
+        .query_row([&path], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
         .optional()
         .map_err(|e| e.to_string())?;
     let Some((note_id, title, note_path, root)) = row else {
@@ -844,6 +846,19 @@ pub(crate) fn bump_vault_revision(conn: &Connection, vault_id: &str) -> Result<(
         .map_err(|e| e.to_string())?
         .execute([vault_id])
         .map_err(|e| e.to_string())?;
+    // The upsert below costs far more, and all but the first call only update.
+    let stamped = conn
+        .prepare_cached(
+            "UPDATE maintenance_state SET updated_at=unixepoch(),
+               cursor=(SELECT CAST(revision AS TEXT) FROM knowledge_vaults WHERE id=?1)
+             WHERE vault_id=?1 AND task='derived_revision'",
+        )
+        .map_err(|e| e.to_string())?
+        .execute([vault_id])
+        .map_err(|e| e.to_string())?;
+    if stamped > 0 {
+        return Ok(());
+    }
     conn.prepare_cached(
         "INSERT INTO maintenance_state(vault_id,task,state,cursor,updated_at)
          SELECT id,'derived_revision','done',CAST(revision AS TEXT),unixepoch()
@@ -941,6 +956,8 @@ pub(crate) fn sync_in_tx(
     let title_changed = existing
         .as_ref()
         .map_or(true, |e| e.3 != title || e.2 != 0);
+    // A note with a new id has no rows of its own to compare or clear.
+    let mut new_id = false;
     let id = match existing {
         Some((id, _, _, _)) => id,
         None => {
@@ -962,7 +979,9 @@ pub(crate) fn sync_in_tx(
             if candidates.len() == 1 && !Path::new(&candidates[0].1).exists() {
                 candidates[0].0.clone()
             } else {
-                uuid::Uuid::new_v4().to_string()
+                new_id = true;
+                // Time ordered, so the indexes on ids grow at one end.
+                uuid::Uuid::now_v7().to_string()
             }
         }
     };
@@ -970,7 +989,9 @@ pub(crate) fn sync_in_tx(
         .map_err(|e| e.to_string())?
         .execute(params![id, vault_id, path, title, digest])
         .map_err(|e| e.to_string())?;
-    let old: Vec<(String, Option<String>, String, String, String)> = {
+    let old: Vec<(String, Option<String>, String, String, String)> = if new_id {
+        Vec::new()
+    } else {
         let mut stmt = tx
             .prepare_cached(
                 "SELECT id,anchor,text,kind,heading_path FROM knowledge_blocks WHERE note_id=?1 AND deleted=0 ORDER BY ordinal",
@@ -1114,27 +1135,29 @@ pub(crate) fn sync_in_tx(
             .map_err(|e| e.to_string())?;
         }
     }
-    let empty_rowid: Option<i64> = tx
-        .prepare_cached("SELECT empty_fts_rowid FROM knowledge_notes WHERE id=?1")
-        .map_err(|e| e.to_string())?
-        .query_row([&id], |r| r.get(0))
-        .optional()
-        .map_err(|e| e.to_string())?
-        .flatten();
-    if let Some(rowid) = empty_rowid {
-        tx.prepare_cached("DELETE FROM knowledge_fts WHERE rowid=?1")
+    if !new_id {
+        let empty_rowid: Option<i64> = tx
+            .prepare_cached("SELECT empty_fts_rowid FROM knowledge_notes WHERE id=?1")
             .map_err(|e| e.to_string())?
-            .execute([rowid])
+            .query_row([&id], |r| r.get(0))
+            .optional()
+            .map_err(|e| e.to_string())?
+            .flatten();
+        if let Some(rowid) = empty_rowid {
+            tx.prepare_cached("DELETE FROM knowledge_fts WHERE rowid=?1")
+                .map_err(|e| e.to_string())?
+                .execute([rowid])
+                .map_err(|e| e.to_string())?;
+        }
+        tx.prepare_cached("UPDATE knowledge_notes SET empty_fts_rowid=NULL WHERE id=?1")
+            .map_err(|e| e.to_string())?
+            .execute([&id])
+            .map_err(|e| e.to_string())?;
+        tx.prepare_cached("DELETE FROM knowledge_chunk_blocks WHERE note_id=?1")
+            .map_err(|e| e.to_string())?
+            .execute([&id])
             .map_err(|e| e.to_string())?;
     }
-    tx.prepare_cached("UPDATE knowledge_notes SET empty_fts_rowid=NULL WHERE id=?1")
-        .map_err(|e| e.to_string())?
-        .execute([&id])
-        .map_err(|e| e.to_string())?;
-    tx.prepare_cached("DELETE FROM knowledge_chunk_blocks WHERE note_id=?1")
-        .map_err(|e| e.to_string())?
-        .execute([&id])
-        .map_err(|e| e.to_string())?;
     for (i, b) in parsed.iter().enumerate() {
         if matched[i].is_some_and(|j| {
             !title_changed
@@ -1157,12 +1180,24 @@ pub(crate) fn sync_in_tx(
         }
         let bid = matched[i]
             .map(|j| old[j].0.clone())
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
         let bh = blocks::hash(&b.text);
         let heading = &heading_jsons[i];
-        tx.prepare_cached("INSERT INTO knowledge_blocks(id,note_id,anchor,text,kind,heading_path,hash,ordinal,start_line,end_line) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(id) DO UPDATE SET text=excluded.text,kind=excluded.kind,heading_path=excluded.heading_path,hash=excluded.hash,ordinal=excluded.ordinal,start_line=excluded.start_line,end_line=excluded.end_line,deleted=0,updated_at=unixepoch()")
+        tx.prepare_cached(
+            "INSERT INTO knowledge_fts(block_id,note_id,title,text) VALUES (?1,?2,?3,?4)",
+        )
+        .map_err(|e| e.to_string())?
+        .execute(params![
+            &bid,
+            &id,
+            &title,
+            indexed_block_text(heading, &b.text)
+        ])
+        .map_err(|e| e.to_string())?;
+        let fts_rowid = tx.last_insert_rowid();
+        tx.prepare_cached("INSERT INTO knowledge_blocks(id,note_id,anchor,text,kind,heading_path,hash,ordinal,start_line,end_line,fts_rowid) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(id) DO UPDATE SET text=excluded.text,kind=excluded.kind,heading_path=excluded.heading_path,hash=excluded.hash,ordinal=excluded.ordinal,start_line=excluded.start_line,end_line=excluded.end_line,fts_rowid=excluded.fts_rowid,deleted=0,updated_at=unixepoch()")
             .map_err(|e| e.to_string())?
-            .execute(params![&bid, &id, &b.anchor, &b.text, &b.kind, heading, bh, i as i64, b.start_line as i64, b.end_line as i64])
+            .execute(params![&bid, &id, &b.anchor, &b.text, &b.kind, heading, bh, i as i64, b.start_line as i64, b.end_line as i64, fts_rowid])
             .map_err(|e| e.to_string())?;
         if b.kind != "code" {
             for link in blocks::wiki_links(&b.text) {
@@ -1182,26 +1217,13 @@ pub(crate) fn sync_in_tx(
                     .map_err(|e| e.to_string())?;
             }
         }
-        tx.prepare_cached(
-            "INSERT INTO knowledge_fts(block_id,note_id,title,text) VALUES (?1,?2,?3,?4)",
-        )
-        .map_err(|e| e.to_string())?
-        .execute(params![
-            &bid,
-            &id,
-            &title,
-            indexed_block_text(heading, &b.text)
-        ])
-        .map_err(|e| e.to_string())?;
-        tx.prepare_cached("UPDATE knowledge_blocks SET fts_rowid=?2 WHERE id=?1")
+    }
+    if !new_id {
+        tx.prepare_cached("UPDATE knowledge_blocks SET source_id=NULL,source_page=NULL,source_bbox=NULL WHERE note_id=?1 AND id IN (SELECT p.block_id FROM document_block_sources p WHERE p.content_hash!=knowledge_blocks.hash)")
             .map_err(|e| e.to_string())?
-            .execute(params![&bid, tx.last_insert_rowid()])
+            .execute([&id])
             .map_err(|e| e.to_string())?;
     }
-    tx.prepare_cached("UPDATE knowledge_blocks SET source_id=NULL,source_page=NULL,source_bbox=NULL WHERE note_id=?1 AND id IN (SELECT p.block_id FROM document_block_sources p WHERE p.content_hash!=knowledge_blocks.hash)")
-        .map_err(|e| e.to_string())?
-        .execute([&id])
-        .map_err(|e| e.to_string())?;
     if parsed.is_empty() {
         tx.prepare_cached(
             "INSERT INTO knowledge_fts(block_id,note_id,title,text) VALUES (NULL,?1,?2,'')",
@@ -1217,6 +1239,7 @@ pub(crate) fn sync_in_tx(
     // Keep tags live in the same sync transaction so batch/index callers get a
     // single metadata refresh with aliases, tags and anchors together. Legacy
     // `notes` rows are required by the tags FK; schema-only fixtures skip this.
+    let mut tags_synced = false;
     if table_exists(tx, "tags") && table_exists(tx, "notes") {
         let notes_row_exists: bool = {
             let mut stmt = tx
@@ -1224,11 +1247,15 @@ pub(crate) fn sync_in_tx(
                 .map_err(|e| e.to_string())?;
             stmt.query_row([path], |r| r.get(0)).unwrap_or(false)
         };
-        if notes_row_exists {
+        tags_synced = notes_row_exists;
+        if tags_synced {
             crate::db::sync_note_tags_in_tx(tx, path, content)?;
         }
     }
-    refresh_meta_fts(&tx, path)?;
+    // Syncing the tags refreshed the metadata row already.
+    if !tags_synced {
+        refresh_meta_fts(&tx, path)?;
+    }
     // Added, revived or retitled: topic counts and lists change.
     if title_changed {
         crate::db::bump_tag_generation(tx)?;

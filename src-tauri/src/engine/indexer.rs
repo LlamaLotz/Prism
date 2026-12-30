@@ -648,7 +648,7 @@ const BATCH_MAX_BYTES: usize = 8 * 1024 * 1024;
 const BATCH_MAX_MS: u64 = 250;
 /// Folder repairs per hold of the mutation lock; each is two indexed updates.
 const MISFILED_CHUNK: usize = 100;
-const CHECKPOINT_INTERVAL: Duration = Duration::from_millis(200);
+const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1);
 const WAL_TRUNCATE_ABOVE: u64 = 32 * 1024 * 1024;
 const WAL_TRUNCATE_WAIT: Duration = Duration::from_millis(50);
 
@@ -744,7 +744,8 @@ fn apply_note_in_tx(
         Some(note.size_bytes),
         Some(&note.parent_rel),
     )?;
-    if changed {
+    // `sync_in_tx` synced the tags of the path it stores.
+    if changed && crate::path_util::path_id(Path::new(&note.path_str)) != note.path_str {
         let _ = db::sync_note_tags_in_tx(conn, &note.path_str, &note.content);
     }
     db::update_links_flat_in_tx(conn, &note.path_str, &note.targets)?;
@@ -795,10 +796,15 @@ struct BatchWriteResult {
     retry: Vec<String>,
 }
 
-/// Applies one batch of note upserts/syncs in a single transaction with a
-/// savepoint per note, so one bad note never fails the batch or the run.
-/// A note whose file stat changed (or vanished) since it was read is skipped
-/// and returned for a fresh re-read instead of overwriting a newer save.
+/// Applies one batch of note upserts/syncs in a single transaction, so one bad
+/// note never fails the batch or the run. A note whose file stat changed (or
+/// vanished) since it was read is skipped and returned for a fresh re-read
+/// instead of overwriting a newer save.
+///
+/// A savepoint makes the full-text index write its pending terms to the
+/// database, several times the cost of the note itself. So notes are applied
+/// without one, and only a slice in which a note failed is undone and applied
+/// again with a savepoint per note.
 fn write_index_batch(
     conn: &rusqlite::Connection,
     scope: &crate::knowledge::Scope,
@@ -807,30 +813,43 @@ fn write_index_batch(
     failures: &mut FailureSummary,
 ) -> Result<BatchWriteResult, String> {
     let started = Instant::now();
-    let mut tx = crate::db::begin_immediate(conn)?;
-    let mut changed = Vec::new();
+    let tx = crate::db::begin_immediate(conn)?;
+    let mut applied = Vec::new();
     let mut retry = Vec::new();
+    let mut failed = false;
     for note in batch {
         if !file_stat_matches(&note.path_str, note.mtime_ns, note.size_bytes) {
             retry.push(note.path_str);
             continue;
         }
-        let mut savepoint = tx.savepoint().map_err(|e| e.to_string())?;
-        match apply_note_in_tx(&savepoint, scope, &note) {
-            Ok(()) => {
-                savepoint.commit().map_err(|e| e.to_string())?;
-                changed.push(indexed_from_note(&note, root_key));
-            }
-            Err(error) => {
-                let _ = savepoint.rollback();
-                failures.record(note.path_str.clone(), error);
-            }
-        }
-        if started.elapsed() >= crate::knowledge::operations::BATCH_SLICE {
+        failed = apply_note_in_tx(&tx, scope, &note).is_err();
+        applied.push(note);
+        if failed || crate::knowledge::operations::slice_over(started.elapsed()) {
             break;
         }
     }
-    tx.commit().map_err(|e| e.to_string())?;
+    let mut changed = Vec::new();
+    if failed {
+        tx.rollback().map_err(|e| e.to_string())?;
+        let mut tx = crate::db::begin_immediate(conn)?;
+        for note in &applied {
+            let mut savepoint = tx.savepoint().map_err(|e| e.to_string())?;
+            match apply_note_in_tx(&savepoint, scope, note) {
+                Ok(()) => {
+                    savepoint.commit().map_err(|e| e.to_string())?;
+                    changed.push(indexed_from_note(note, root_key));
+                }
+                Err(error) => {
+                    let _ = savepoint.rollback();
+                    failures.record(note.path_str.clone(), error);
+                }
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+    } else {
+        tx.commit().map_err(|e| e.to_string())?;
+        changed.extend(applied.iter().map(|note| indexed_from_note(note, root_key)));
+    }
     Ok(BatchWriteResult { changed, retry })
 }
 
@@ -1255,6 +1274,7 @@ fn index_vault_with_conn_inner(
             .unwrap_or(false);
     if is_first_index {
         crate::vault_tree::set_first_index_state(conn, &scope.vault_id, "running")?;
+        crate::knowledge::schema::mark_new_vault_edge_targets(conn, &scope.vault_id)?;
     }
 
     let vault_path_text = root.to_string_lossy().into_owned();
@@ -1446,6 +1466,7 @@ fn index_vault_with_conn_inner(
     let mut retry_paths: Vec<String> = Vec::new();
     let read_counter = CONTENT_READS.with(|counter| counter.borrow().clone());
 
+    let _cache = db::BulkCache::new(conn)?;
     let mut checkpoints = CheckpointsOutsideLock::new(conn)?;
     if !read_indices.is_empty() {
         let (tx, rx) = std_mpsc::sync_channel::<NoteWork>(4);
@@ -2447,6 +2468,7 @@ fn index_vault_subtrees_while(
     let mut batch: Vec<PreparedNote> = Vec::new();
     let mut batch_bytes = 0usize;
     let mut batch_started = Instant::now();
+    let _cache = db::BulkCache::new(conn)?;
     let mut checkpoints = CheckpointsOutsideLock::new(conn)?;
     for file_idx in read_indices {
         stop_if_stale(stale)?;
@@ -2853,6 +2875,128 @@ mod tests {
         // Other tests of this process take the same lock, so the limits are wide.
         assert!(at(50) < Duration::from_millis(100), "p50 {:?}", at(50));
         assert!(at(95) < Duration::from_millis(500), "p95 {:?}", at(95));
+    }
+
+    /// Every row of the tables an index writes, with random ids replaced by
+    /// what they name and without timestamps.
+    fn index_dump(conn: &rusqlite::Connection) -> Vec<String> {
+        let note = "(SELECT path FROM knowledge_notes WHERE id=";
+        let block = "(SELECT n.path||'#'||b.ordinal||'#'||b.deleted FROM knowledge_blocks b
+                      JOIN knowledge_notes n ON n.id=b.note_id WHERE b.id=";
+        let queries = [
+            "SELECT quote(id)||quote(title)||quote(path)||quote(mtime_ns)||quote(size_bytes)||quote(parent_rel) FROM notes".to_string(),
+            "SELECT quote(path)||quote(title)||quote(hash)||quote(revision)||quote(deleted)||quote(mtime_ns)||quote(parent_rel) FROM knowledge_notes".to_string(),
+            format!("SELECT quote({note}note_id))||quote(anchor)||quote(text)||quote(kind)||quote(heading_path)||quote(hash)||quote(ordinal)||quote(start_line)||quote(end_line)||quote(deleted)
+                     ||quote(fts_rowid IN (SELECT rowid FROM knowledge_fts f WHERE f.block_id=b.id)) FROM knowledge_blocks b"),
+            format!("SELECT quote({note}source))||quote({block}source_block))||quote(target_ref)||quote(target_anchor)||quote(start_line) FROM knowledge_edges"),
+            format!("SELECT quote({note}source))||quote({block}source_block))||quote(target_ref)||quote(target_key) FROM knowledge_edge_targets"),
+            format!("SELECT quote({block}block_id))||quote({note}note_id))||quote(title)||quote(text) FROM knowledge_fts"),
+            format!("SELECT quote({note}note_id))||quote((SELECT text FROM knowledge_fts f WHERE f.rowid=m.fts_rowid AND f.note_id=m.note_id)) FROM knowledge_note_meta m"),
+            "SELECT quote(source)||quote(target) FROM links".to_string(),
+            "SELECT quote(note_id)||quote(tag_name) FROM tags".to_string(),
+            "SELECT quote(note_id)||quote(alias) FROM aliases".to_string(),
+            "SELECT quote(revision) FROM knowledge_vaults".to_string(),
+            "SELECT quote(task)||quote(state)||quote(cursor) FROM maintenance_state WHERE task IN ('derived_revision','tag_generation')".to_string(),
+        ];
+        let mut out = Vec::new();
+        for (table, sql) in queries.iter().enumerate() {
+            let mut stmt = conn.prepare(sql).unwrap();
+            let mut rows: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .map(|row| format!("{table} {}", row.unwrap()))
+                .collect();
+            rows.sort();
+            out.extend(rows);
+        }
+        out
+    }
+
+    #[test]
+    fn an_index_writes_what_saving_each_note_writes_and_undoes_a_failed_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let files = [
+            ("100%/a_b/Same.md", "---\naliases: [other]\ntags: [x]\n---\n# H\n\nSee [[Same]] and [[missing|m]]. #y\n"),
+            ("Same.md", "[[100%/a_b/Same#H]] ^anchor\n\n```\n[[code]]\n```\n"),
+            ("copy one.md", "twin [[Same]]"),
+            ("copy two.md", "twin [[Same]]"),
+            ("empty.md", ""),
+            ("bad.md", "# Bad\n\n[[Same]] #z\n"),
+        ];
+        for (rel, text) in files {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let open = || {
+            let database = crate::db::Database::open(":memory:").unwrap();
+            let vault_id = crate::knowledge::vault(&database.conn, &root).unwrap();
+            let scope = crate::knowledge::Scope {
+                vault_id,
+                root: root.clone(),
+                generation: "g".into(),
+            };
+            (database, scope)
+        };
+
+        let (indexed, scope) = open();
+        // Fails on the last statements of one note, after its other rows.
+        indexed
+            .conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_bad BEFORE INSERT ON links
+                 WHEN new.source LIKE '%bad.md' BEGIN SELECT RAISE(ABORT, 'no'); END",
+            )
+            .unwrap();
+        let outcome = index_vault_with_conn(&root, &indexed.conn, &scope, None).unwrap();
+        assert_eq!(outcome.failed_count, 1);
+
+        let (saved, scope) = open();
+        let root_key = crate::vault_tree::vault_root_key(&root);
+        let mut paths: Vec<String> = files
+            .iter()
+            .filter(|(rel, _)| *rel != "bad.md")
+            .map(|(rel, _)| {
+                crate::path_util::path_id(&root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR)))
+            })
+            .collect();
+        paths.sort();
+        for id in &paths {
+            let content = std::fs::read_to_string(id).unwrap();
+            let (mtime_ns, size_bytes) = file_mtime_size(&std::fs::metadata(id).unwrap());
+            let file = TreeFile {
+                path: id.clone(),
+                mtime_ns,
+                size_bytes,
+            };
+            let parent = file.parent_rel(&root_key);
+            let aliases = crate::watcher::extract_aliases(&content);
+            db::upsert_note_with_stat(
+                &saved.conn,
+                id,
+                &file.title(),
+                id,
+                &aliases,
+                Some(mtime_ns),
+                Some(size_bytes),
+                Some(&parent),
+            )
+            .unwrap();
+            crate::knowledge::sync(&saved.conn, &scope.vault_id, id, &content).unwrap();
+            db::set_knowledge_note_stat_in_tx(
+                &saved.conn,
+                &scope.vault_id,
+                id,
+                Some(mtime_ns),
+                Some(size_bytes),
+                Some(&parent),
+            )
+            .unwrap();
+            db::sync_note_tags(&saved.conn, id, &content).unwrap();
+            db::update_links_flat(&saved.conn, id, &db::extract_applied_links(&content)).unwrap();
+        }
+        assert_eq!(index_dump(&indexed.conn), index_dump(&saved.conn));
     }
 
     /// Writes `notes` small notes and opens a file database for them.

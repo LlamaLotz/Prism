@@ -186,6 +186,42 @@ fn configure_connection(conn: &Connection) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
+/// Page cache of a connection that does bulk work over a whole vault, in KiB.
+const BULK_CACHE_KIB: i64 = 128 * 1024;
+
+/// A larger page and statement cache, and fewer automatic checkpoints, while one
+/// connection works through many notes. All are given back when dropped.
+pub(crate) struct BulkCache<'a> {
+    conn: &'a rusqlite::Connection,
+    previous: i64,
+}
+
+impl<'a> BulkCache<'a> {
+    pub(crate) fn new(conn: &'a rusqlite::Connection) -> Result<Self, String> {
+        let previous = conn
+            .query_row("PRAGMA cache_size", [], |r| r.get::<_, i64>(0))
+            .map_err(|e| e.to_string())?;
+        // Each automatic checkpoint syncs the database, so not every 4 MB.
+        conn.execute_batch(&format!(
+            "PRAGMA cache_size=-{BULK_CACHE_KIB}; PRAGMA wal_autocheckpoint=4000;"
+        ))
+            .map_err(|e| e.to_string())?;
+        conn.set_prepared_statement_cache_capacity(128);
+        Ok(Self { conn, previous })
+    }
+}
+
+impl Drop for BulkCache<'_> {
+    fn drop(&mut self) {
+        self.conn.flush_prepared_statement_cache();
+        self.conn.set_prepared_statement_cache_capacity(16);
+        let _ = self.conn.execute_batch(&format!(
+            "PRAGMA cache_size={}; PRAGMA wal_autocheckpoint=1000; PRAGMA shrink_memory;",
+            self.previous
+        ));
+    }
+}
+
 static INDEX_BUILDS: AtomicUsize = AtomicUsize::new(0);
 /// Moves whenever a build starts or ends, so a writer that timed out while one
 /// finished still retries.
@@ -1363,14 +1399,15 @@ pub(crate) fn set_knowledge_note_stat_in_tx(
     size_bytes: Option<i64>,
     parent_rel: Option<&str>,
 ) -> Result<(), String> {
-    conn.execute(
+    conn.prepare_cached(
         "UPDATE knowledge_notes SET
             mtime_ns=COALESCE(?3, mtime_ns),
             size_bytes=COALESCE(?4, size_bytes),
             parent_rel=COALESCE(?5, parent_rel)
          WHERE vault_id=?1 AND path=?2 AND deleted=0",
-        params![vault_id, path, mtime_ns, size_bytes, parent_rel],
     )
+    .map_err(|e| e.to_string())?
+    .execute(params![vault_id, path, mtime_ns, size_bytes, parent_rel])
     .map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -2085,15 +2122,18 @@ pub(crate) fn update_links_flat_in_tx(
     targets: &[String],
 ) -> Result<(), String> {
     let tx = conn;
-    tx.execute("DELETE FROM links WHERE source = ?1", params![source])
+    tx.prepare_cached("DELETE FROM links WHERE source = ?1")
+        .map_err(|e| e.to_string())?
+        .execute(params![source])
         .map_err(|e| e.to_string())?;
 
-    for target in targets {
-        tx.execute(
-            "INSERT OR IGNORE INTO links (source, target) VALUES (?1, ?2)",
-            params![source, target],
-        )
+    let mut insert = tx
+        .prepare_cached("INSERT OR IGNORE INTO links (source, target) VALUES (?1, ?2)")
         .map_err(|e| e.to_string())?;
+    for target in targets {
+        insert
+            .execute(params![source, target])
+            .map_err(|e| e.to_string())?;
     }
 
     note_graph_changed();

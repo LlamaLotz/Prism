@@ -326,6 +326,23 @@ fn write_task_state(
     Ok(())
 }
 
+/// A vault without notes has no edges yet, and `sync` writes the link key of
+/// every edge it adds, so there is nothing for `run_edge_targets` to fill. An
+/// older Prism that writes later resets the task, as always.
+pub(crate) fn mark_new_vault_edge_targets(conn: &Connection, vault_id: &str) -> Result<(), String> {
+    let has_notes: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM knowledge_notes WHERE vault_id=?1)",
+            [vault_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if has_notes {
+        return Ok(());
+    }
+    write_task_state(conn, vault_id, EDGE_TARGETS_TASK, "done", None)
+}
+
 const EDGE_FILL_SQL: &str = "SELECT rowid,source,source_block,target_ref FROM knowledge_edges
      WHERE rowid>?1 ORDER BY rowid LIMIT ?2";
 const EDGE_CLEAN_SQL: &str = "SELECT rowid, NOT EXISTS(SELECT 1 FROM knowledge_edges e
@@ -423,11 +440,14 @@ pub(crate) fn run_edge_targets(
     };
     progress(0, "running");
     let mut batches = 0usize;
+    // Rows per transaction, adjusted so one takes about 30 ms.
+    let mut rows = batch.min(200);
     loop {
         if !keep_going() {
             return Ok(());
         }
         let tx = crate::db::begin_immediate(conn)?;
+        let started = std::time::Instant::now();
         // Read inside the transaction: a foreign write may have reset the task.
         let cursor: Option<String> = tx
             .query_row(
@@ -441,7 +461,7 @@ pub(crate) fn run_edge_targets(
             .and_then(|c| c.split_once(':'))
             .and_then(|(phase, rowid)| Some((phase.to_string(), rowid.parse::<i64>().ok()?)))
             .unwrap_or_else(|| ("fill".into(), 0));
-        let next = edge_targets_batch(&tx, &phase, after, batch)?;
+        let next = edge_targets_batch(&tx, &phase, after, rows)?;
         if let Some((phase, rowid)) = next {
             write_task_state(
                 &tx,
@@ -451,6 +471,8 @@ pub(crate) fn run_edge_targets(
                 Some(&format!("{phase}:{rowid}")),
             )?;
             tx.commit().map_err(|e| e.to_string())?;
+            let took = started.elapsed().as_millis().max(1) as i64;
+            rows = (rows.saturating_mul(30) / took).min(rows.saturating_mul(2)).clamp(1, batch.max(1));
             batches += 1;
             if phase == "fill" && batches % 25 == 0 {
                 progress(rowid, "running");
