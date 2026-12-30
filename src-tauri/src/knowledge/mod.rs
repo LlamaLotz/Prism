@@ -155,10 +155,6 @@ pub(crate) fn reconcile_legacy_tags(
     Ok(())
 }
 
-pub fn activate(app: &tauri::AppHandle, root: &Path) -> Result<Scope, String> {
-    activate_if(app, root, || true)
-}
-
 /// Activates `root` unless `wanted` says a newer request has replaced this one.
 pub(crate) fn activate_if(
     app: &tauri::AppHandle,
@@ -195,7 +191,8 @@ pub(crate) fn activate_if(
 }
 /// Re-synchronizes topic tags for existing vault notes from disk.
 ///
-/// Activation runs this on a background thread, once per legacy vault.
+/// The whole pass in one call; activation uses the stoppable form.
+#[cfg(test)]
 pub fn reconcile_tags(conn: &Connection, vault_id: &str) -> Result<usize, String> {
     reconcile_tags_while(conn, vault_id, || true).map(Option::unwrap_or_default)
 }
