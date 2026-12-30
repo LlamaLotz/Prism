@@ -204,7 +204,25 @@ fn scale_bench() {
         crate::engine::indexer::index_vault_with_conn(&root, &conn, &scope, None).unwrap().total_notes
     });
 
+    // What the app does in the background after indexing.
+    timed(n, "deferred_indexes", 1, |_| {
+        let disk = crate::knowledge::schema::DiskSpace::default();
+        crate::knowledge::schema::run_deferred_index_build(&conn, &vault_id, disk, |_| {}).unwrap();
+    });
+    timed(n, "edge_targets", 1, |_| {
+        crate::knowledge::schema::run_edge_targets(&conn, &vault_id, 500, || true, |_| {}).unwrap();
+    });
+    timed(n, "resolved_edges", 1, |_| {
+        crate::resolver::rebuild_resolved_edges(&conn, &vault_id, &root, None, 500).unwrap()
+    });
+
     let router = crate::relocation::PathRouter::default();
+    timed(n, "open_known_vault", 10, |_| {
+        let conn = crate::db::Database::open(&db_file).unwrap().conn;
+        let id = crate::knowledge::vault(&conn, &root).unwrap();
+        assert!(!crate::vault_tree::first_index_pending(&conn, &id));
+        crate::vault_tree::snapshot_from_db(&conn, &root, &root_key, &router, "", 0, 500).unwrap()
+    });
     let page = |folder: &str, offset: usize| {
         crate::vault_tree::snapshot_from_db(&conn, &root, &root_key, &router, folder, offset, 500).unwrap()
     };
@@ -231,6 +249,27 @@ fn scale_bench() {
         let p = path_of(2000 + i * 13 + 5);
         crate::knowledge::sync(&conn, &vault_id, &p, &format!("{}\nedited {i}\n", body(2005 + i * 13, n))).unwrap();
     });
+    timed(n, "outgoing_mentions", 10, |i| {
+        let at = 3000 + i * 17 + 5;
+        crate::linker::mentions::scan_mentions(&conn, &vault_id, &path_of(at), &body(at, n), 500).unwrap().len()
+    });
+    timed(n, "incoming_mentions", 10, |i| {
+        crate::linker::mentions::incoming_mentions(&conn, &scope, &path_of(1500 + i * 19 + 5), 500).unwrap().items.len()
+    });
+    timed(n, "title_lookup", 10, |i| {
+        crate::resolver::notes_by_title(&conn, &vault_id, &root, &title(1200 + i * 11 + 5), 50).unwrap().len()
+    });
+    timed(n, "graph_neighborhood", 5, |i| {
+        let active = Some(path_of(1000 + i * 7 + 5));
+        crate::graph_api::get_graph_neighborhood_impl(&conn, &vault_id, &root, None, active, None, Some(300), Some(false))
+            .unwrap()
+            .nodes
+            .len()
+    });
+    let bytes = timed(n, "graph_binary", 2, |_| {
+        crate::graph_api::graph_binary_bytes(&conn, &vault_id, &root, None, true, false).unwrap().len()
+    });
+    println!("BENCH notes={n} step=graph_binary_mb value={}", bytes >> 20);
     timed(n, "topic_groups", 1, |_| crate::db::get_topic_groups(&conn).unwrap().len());
     timed(n, "linker_dictionary", 1, |_| {
         crate::linker::NoteLinker::new(crate::knowledge::dictionary(&conn, &vault_id).unwrap());
