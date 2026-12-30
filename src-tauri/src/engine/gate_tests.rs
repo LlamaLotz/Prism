@@ -230,10 +230,10 @@ fn related_notes_on_real_passages() {
     let every = recall((0, 0));
     println!("top 10 against full exact search: every nomination read {every:.4}");
     let mut chosen = 0.0;
-    for shortlist in [(25, 50), (50, 100), (100, 200), (200, 400), (400, 800)] {
+    for shortlist in [(25, 50), (50, 100), (100, 200), (200, 500), (400, 800)] {
         let got = recall(shortlist);
         println!("  shortlist of {} notes, {} blocks: {got:.4}", shortlist.0, shortlist.1);
-        if shortlist == (200, 400) {
+        if shortlist == (200, 500) {
             chosen = got;
         }
     }
