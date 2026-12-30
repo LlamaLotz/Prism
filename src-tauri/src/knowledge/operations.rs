@@ -1013,15 +1013,144 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&path).unwrap(), "before");
         }
     }
+    fn root_key(s: &Scope) -> String {
+        crate::vault_tree::vault_root_key(&s.root)
+    }
+    fn folder_counts(c: &Connection, s: &Scope) -> Vec<(String, i64, i64)> {
+        let mut stmt = c
+            .prepare("SELECT rel_path,direct_folder_count,direct_note_count FROM vault_folders WHERE vault_root=?1 ORDER BY rel_path")
+            .unwrap();
+        let rows = stmt
+            .query_map([root_key(s)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        rows
+    }
+    /// Titles on the snapshot page of one folder.
+    fn page(c: &Connection, s: &Scope, folder: &str) -> Vec<String> {
+        let router = crate::relocation::PathRouter::default();
+        crate::vault_tree::snapshot_from_db(c, &s.root, &root_key(s), &router, folder, 0, 100)
+            .unwrap()
+            .notes
+            .into_iter()
+            .map(|n| n.title)
+            .collect()
+    }
+    fn parent_of(c: &Connection, path: &str) -> String {
+        c.query_row("SELECT parent_rel FROM notes WHERE id=?1", [path], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    }
+    fn indexed_folders() -> (tempfile::TempDir, crate::db::Database, Scope) {
+        let (dir, db, s) = fixture();
+        for name in ["Old/a.md", "Old/stay.md", "New/b.md"] {
+            let p = s.root.join(name);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "body").unwrap();
+        }
+        crate::engine::indexer::index_vault_with_conn(&s.root, &db.conn, &s, None).unwrap();
+        (dir, db, s)
+    }
+    fn id_of(s: &Scope, folder: &str, name: &str) -> String {
+        crate::path_util::path_id(&s.root.join(folder).join(name))
+    }
+    fn assert_placed(c: &Connection, s: &Scope, path: &str, folder: &str) {
+        assert_eq!(parent_of(c, path), folder);
+        let (old, new): (&[&str], &[&str]) = if folder == "Old" {
+            (&["a", "stay"], &["b"])
+        } else {
+            (&["stay"], &["a", "b"])
+        };
+        assert_eq!(page(c, s, "Old"), old);
+        assert_eq!(page(c, s, "New"), new);
+        assert_eq!(
+            folder_counts(c, s),
+            vec![
+                ("New".to_string(), 0, new.len() as i64),
+                ("Old".to_string(), 0, old.len() as i64),
+            ]
+        );
+    }
     #[test]
-    fn a_new_note_in_a_folder_asks_for_the_next_rescan() {
-        let (_dir, db, s) = fixture();
-        std::fs::create_dir_all(s.root.join("Area")).unwrap();
-        let path = crate::path_util::path_id(&s.root.join("Area").join("new.md"));
-        let mutation = capture(&db.conn, &s, "create_note", &path, None, "", "body").unwrap();
+    fn a_moved_note_leaves_its_old_folder_and_undo_brings_it_back() {
+        let (_dir, db, s) = indexed_folders();
+        let (from, to) = (id_of(&s, "Old", "a.md"), id_of(&s, "New", "a.md"));
+        let m = capture(&db.conn, &s, "rename_note", &from, Some(to.clone()), "body", "body").unwrap();
+        let id = apply(&db.conn, &s, &m).unwrap();
+        assert_placed(&db.conn, &s, &to, "New");
+        undo(&db.conn, &s, &id).unwrap();
+        assert_placed(&db.conn, &s, &from, "Old");
+    }
+    #[test]
+    fn crash_recovery_of_a_move_places_the_note_in_its_new_folder() {
+        let (_dir, db, s) = indexed_folders();
+        let (from, to) = (id_of(&s, "Old", "a.md"), id_of(&s, "New", "a.md"));
+        let m = capture(&db.conn, &s, "rename_note", &from, Some(to.clone()), "body", "body").unwrap();
+        db.conn.execute_batch("CREATE TRIGGER fail_sync BEFORE UPDATE ON knowledge_notes BEGIN SELECT RAISE(FAIL,'injected'); END").unwrap();
+        assert!(apply(&db.conn, &s, &m).is_err());
+        db.conn.execute_batch("DROP TRIGGER fail_sync").unwrap();
+        let id: String = db
+            .conn
+            .query_row("SELECT id FROM knowledge_operations", [], |r| r.get(0))
+            .unwrap();
+        recheck(&db.conn, &s, &id).unwrap();
+        assert_placed(&db.conn, &s, &to, "New");
+    }
+    #[test]
+    fn a_moved_folder_takes_its_rows_along_and_undo_brings_them_back() {
+        let (_dir, db, s) = indexed_folders();
+        let from = crate::path_util::path_id(&s.root.join("Old"));
+        let to = crate::path_util::path_id(&s.root.join("New").join("Old"));
+        let m = capture(&db.conn, &s, "move_folder", &from, Some(to), "", "").unwrap();
+        let id = apply(&db.conn, &s, &m).unwrap();
+        assert_eq!(page(&db.conn, &s, "New/Old"), ["a", "stay"]);
+        assert_eq!(
+            folder_counts(&db.conn, &s),
+            vec![("New".to_string(), 1, 1), ("New/Old".to_string(), 0, 2)]
+        );
+        undo(&db.conn, &s, &id).unwrap();
+        assert_eq!(page(&db.conn, &s, "Old"), ["a", "stay"]);
+        assert_eq!(
+            folder_counts(&db.conn, &s),
+            vec![("New".to_string(), 0, 1), ("Old".to_string(), 0, 2)]
+        );
+    }
+    #[test]
+    fn a_new_note_gets_its_folder_row_and_needs_no_rescan() {
+        let (_dir, db, s) = indexed_folders();
+        let path = id_of(&s, "Fresh", "c.md");
+        let m = capture(&db.conn, &s, "create_note", &path, None, "", "body").unwrap();
         let before = crate::vault_tree::missed_changes_epoch(&s.root);
-        apply(&db.conn, &s, &mutation).unwrap();
-        assert!(crate::vault_tree::missed_changes_epoch(&s.root) > before);
+        let id = apply(&db.conn, &s, &m).unwrap();
+        assert_eq!(parent_of(&db.conn, &path), "Fresh");
+        assert_eq!(page(&db.conn, &s, "Fresh"), ["c"]);
+        assert_eq!(folder_counts(&db.conn, &s)[0], ("Fresh".to_string(), 0, 1));
+        undo(&db.conn, &s, &id).unwrap();
+        assert_eq!(
+            folder_counts(&db.conn, &s),
+            vec![("New".to_string(), 0, 1), ("Old".to_string(), 0, 2)]
+        );
+        assert_eq!(crate::vault_tree::missed_changes_epoch(&s.root), before);
+    }
+    #[test]
+    fn a_deleted_note_leaves_its_folder_count_and_a_new_folder_gets_a_row() {
+        let (_dir, db, s) = indexed_folders();
+        let path = id_of(&s, "Old", "a.md");
+        let m = capture(&db.conn, &s, "delete_note", &path, None, "body", "").unwrap();
+        apply(&db.conn, &s, &m).unwrap();
+        let folder = crate::path_util::path_id(&s.root.join("Empty"));
+        let m = capture(&db.conn, &s, "create_folder", &folder, None, "", "").unwrap();
+        apply(&db.conn, &s, &m).unwrap();
+        assert_eq!(
+            folder_counts(&db.conn, &s),
+            vec![
+                ("Empty".to_string(), 0, 0),
+                ("New".to_string(), 0, 1),
+                ("Old".to_string(), 0, 1)
+            ]
+        );
     }
 
     #[test]
