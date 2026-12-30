@@ -8,13 +8,58 @@ use std::{
     collections::BTreeMap,
     io::Write,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex, MutexGuard,
+    },
+    time::{Duration, Instant},
 };
 static MUTATIONS: Mutex<()> = Mutex::new(());
-pub fn lock() -> Result<MutexGuard<'static, ()>, String> {
+/// Callers of [`lock`] that do not have it yet.
+static WAITING: AtomicUsize = AtomicUsize::new(0);
+/// How long a batch loop keeps the lock before it lets others in.
+pub(crate) const BATCH_SLICE: Duration = Duration::from_millis(30);
+
+fn acquire() -> Result<MutexGuard<'static, ()>, String> {
     MUTATIONS
         .lock()
         .map_err(|_| "RECOVERY_REQUIRED: mutation coordinator unavailable".into())
+}
+pub fn lock() -> Result<MutexGuard<'static, ()>, String> {
+    WAITING.fetch_add(1, Ordering::SeqCst);
+    let guard = acquire();
+    WAITING.fetch_sub(1, Ordering::SeqCst);
+    guard
+}
+/// For a loop that takes the lock again and again. The mutex has no order, so
+/// such a loop first lets every [`lock`] caller go ahead of it. It waits a
+/// second at most, so it cannot be starved.
+pub(crate) fn lock_batch() -> Result<MutexGuard<'static, ()>, String> {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while WAITING.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    acquire()
+}
+/// Applies `apply` to every item under the mutation lock, releasing it between
+/// slices of about [`BATCH_SLICE`]. `apply` must check again whatever may have
+/// changed since the items were collected.
+pub(crate) fn in_slices<T>(
+    items: impl IntoIterator<Item = T>,
+    mut apply: impl FnMut(T) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut items = items.into_iter().peekable();
+    while items.peek().is_some() {
+        let _guard = lock_batch()?;
+        let started = Instant::now();
+        for item in items.by_ref() {
+            apply(item)?;
+            if started.elapsed() >= BATCH_SLICE {
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 /// `None` while a mutation holds the lock.
 pub fn try_lock() -> Result<Option<MutexGuard<'static, ()>>, String> {

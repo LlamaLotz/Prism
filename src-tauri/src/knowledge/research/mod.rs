@@ -149,7 +149,20 @@ fn job_cancelled(app: &tauri::AppHandle, job_id: &str) -> bool {
 }
 
 #[tauri::command]
-pub fn research_start(
+pub async fn research_start(
+    app: tauri::AppHandle,
+    vault_path: String,
+    collection_id: Option<String>,
+    query: String,
+    depth: String,
+    include_web: bool,
+    use_sources: bool,
+    request_id: Option<String>,
+) -> Result<ResearchStart, String> {
+    crate::offload::write(move || research_start_blocking(app, vault_path, collection_id, query, depth, include_web, use_sources, request_id)).await
+}
+
+fn research_start_blocking(
     app: tauri::AppHandle,
     vault_path: String,
     collection_id: Option<String>,
@@ -267,18 +280,47 @@ pub fn research_start(
 }
 
 #[tauri::command]
-pub fn research_cancel(app: tauri::AppHandle, job_id: String) -> Result<(), String> {
+pub async fn research_cancel(
+    app: tauri::AppHandle,
+    job_id: String,
+) -> Result<(), String> {
+    crate::offload::write(move || research_cancel_blocking(app, job_id)).await
+}
+
+fn research_cancel_blocking(
+    app: tauri::AppHandle,
+    job_id: String,
+) -> Result<(), String> {
     jobs::cancel_knowledge_job_sync(&app, &job_id).map(|_| ())
 }
 
 #[tauri::command]
-pub fn research_get(app: tauri::AppHandle, session_id: String) -> Result<ResearchSession, String> {
+pub async fn research_get(
+    app: tauri::AppHandle,
+    session_id: String,
+) -> Result<ResearchSession, String> {
+    crate::offload::read(move || research_get_blocking(app, session_id)).await
+}
+
+fn research_get_blocking(
+    app: tauri::AppHandle,
+    session_id: String,
+) -> Result<ResearchSession, String> {
     let scope = knowledge::current(&app)?;
     load_session(&scope.root, &session_id)
 }
 
 #[tauri::command]
-pub fn research_add_sources(
+pub async fn research_add_sources(
+    app: tauri::AppHandle,
+    vault_path: String,
+    collection_id: String,
+    keys: Vec<String>,
+) -> Result<Value, String> {
+    crate::offload::write(move || research_add_sources_blocking(app, vault_path, collection_id, keys)).await
+}
+
+fn research_add_sources_blocking(
     app: tauri::AppHandle,
     vault_path: String,
     collection_id: String,
@@ -289,6 +331,7 @@ pub fn research_add_sources(
     }
     let scope = crate::study::scope(&app, &vault_path)?;
     let _lock = operations::lock()?;
+    crate::study::check(&app, &scope)?;
     let library = crate::study::db(&scope)?;
     crate::study::collection(&library, &collection_id)?;
     let mut normalized = Vec::new();
@@ -311,19 +354,19 @@ pub fn research_add_sources(
     crate::study::append_source_ids(&library, &collection_id, &normalized)
 }
 
-#[tauri::command]
-pub async fn research_add_url(
-    app: tauri::AppHandle,
-    vault_path: String,
-    collection_id: String,
-    url: String,
-) -> Result<Value, String> {
-    let scope = crate::study::scope(&app, &vault_path)?;
-    let normalized_url = dedupe::normalize_url(&url).ok_or("Enter a valid http(s) URL")?;
+/// Refuses a URL that is already a source of the notebook.
+fn check_new_url(
+    app: &tauri::AppHandle,
+    vault_path: &str,
+    collection_id: &str,
+    url: &str,
+) -> Result<crate::knowledge::Scope, String> {
+    let scope = crate::study::scope(app, vault_path)?;
+    let normalized_url = dedupe::normalize_url(url).ok_or("Enter a valid http(s) URL")?;
     {
         let library = crate::study::db(&scope)?;
-        crate::study::collection(&library, &collection_id)?;
-        for key in crate::study::source_ids(&library, &collection_id)? {
+        crate::study::collection(&library, collection_id)?;
+        for key in crate::study::source_ids(&library, collection_id)? {
             let Some(sha) = store::key_sha(&key) else {
                 continue;
             };
@@ -341,6 +384,22 @@ pub async fn research_add_url(
         }
     }
 
+    Ok(scope)
+}
+
+#[tauri::command]
+pub async fn research_add_url(
+    app: tauri::AppHandle,
+    vault_path: String,
+    collection_id: String,
+    url: String,
+) -> Result<Value, String> {
+    let (checked_app, checked_collection, checked_url) =
+        (app.clone(), collection_id.clone(), url.clone());
+    let scope = crate::offload::read(move || {
+        check_new_url(&checked_app, &vault_path, &checked_collection, &checked_url)
+    })
+    .await?;
     let page = fetch::fetch_page(&app, &url, &url).await?;
     let meta = store::SourceMeta {
         url: page.url.clone(),
@@ -350,20 +409,33 @@ pub async fn research_add_url(
         extractor: store::EXTRACTOR.into(),
         hash: page.hash.clone(),
     };
-    let _lock = operations::lock()?;
-    let library = crate::study::db(&scope)?;
-    crate::study::collection(&library, &collection_id)?;
-    store::write_cache(&scope.root, &meta, &page.text)?;
-    store::promote(&scope.root, &page.hash)?;
-    crate::study::append_source_ids(
-        &library,
-        &collection_id,
-        &[store::web_key(&page.hash)],
-    )
+    crate::offload::write(move || {
+        let _lock = operations::lock()?;
+        let library = crate::study::db(&scope)?;
+        crate::study::collection(&library, &collection_id)?;
+        store::write_cache(&scope.root, &meta, &page.text)?;
+        store::promote(&scope.root, &page.hash)?;
+        crate::study::append_source_ids(
+            &library,
+            &collection_id,
+            &[store::web_key(&page.hash)],
+        )
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn research_preview(app: tauri::AppHandle, key: String) -> Result<ResearchPreview, String> {
+pub async fn research_preview(
+    app: tauri::AppHandle,
+    key: String,
+) -> Result<ResearchPreview, String> {
+    crate::offload::read(move || research_preview_blocking(app, key)).await
+}
+
+fn research_preview_blocking(
+    app: tauri::AppHandle,
+    key: String,
+) -> Result<ResearchPreview, String> {
     let scope = knowledge::current(&app)?;
     let preview = store::preview(&scope.root, &key, 20_000)?;
     Ok(ResearchPreview {

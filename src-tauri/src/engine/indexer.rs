@@ -646,6 +646,26 @@ fn clear_unreadable_stat(conn: &rusqlite::Connection, vault_id: &str, path: &str
 const BATCH_MAX_NOTES: usize = 500;
 const BATCH_MAX_BYTES: usize = 8 * 1024 * 1024;
 const BATCH_MAX_MS: u64 = 250;
+/// Folder repairs per hold of the mutation lock; each is two indexed updates.
+const MISFILED_CHUNK: usize = 100;
+const CHECKPOINT_INTERVAL: Duration = Duration::from_millis(200);
+const WAL_TRUNCATE_ABOVE: u64 = 32 * 1024 * 1024;
+const WAL_TRUNCATE_WAIT: Duration = Duration::from_millis(50);
+
+#[cfg(test)]
+thread_local! {
+    /// Lets a test cut a pass into many short batches.
+    static TEST_BATCH_NOTES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(BATCH_MAX_NOTES) };
+}
+
+/// Notes after which the pass commits a batch.
+fn batch_max_notes() -> usize {
+    #[cfg(test)]
+    return TEST_BATCH_NOTES.with(|notes| notes.get());
+    #[cfg(not(test))]
+    BATCH_MAX_NOTES
+}
 /// Cap on changed/removed detail carried in `IndexOutcome`; above 500 changes
 /// callers emit a single `vault-tree-resync` instead of per-note deltas.
 const OUTCOME_DETAIL_CAP: usize = 501;
@@ -783,15 +803,10 @@ fn write_index_batch(
     conn: &rusqlite::Connection,
     scope: &crate::knowledge::Scope,
     root_key: &str,
-    batch: Vec<PreparedNote>,
+    batch: impl IntoIterator<Item = PreparedNote>,
     failures: &mut FailureSummary,
 ) -> Result<BatchWriteResult, String> {
-    if batch.is_empty() {
-        return Ok(BatchWriteResult {
-            changed: Vec::new(),
-            retry: Vec::new(),
-        });
-    }
+    let started = Instant::now();
     let mut tx = crate::db::begin_immediate(conn)?;
     let mut changed = Vec::new();
     let mut retry = Vec::new();
@@ -810,6 +825,9 @@ fn write_index_batch(
                 let _ = savepoint.rollback();
                 failures.record(note.path_str.clone(), error);
             }
+        }
+        if started.elapsed() >= crate::knowledge::operations::BATCH_SLICE {
+            break;
         }
     }
     tx.commit().map_err(|e| e.to_string())?;
@@ -845,6 +863,84 @@ fn stop_if_stale(stale: &dyn Fn() -> bool) -> Result<(), String> {
     Ok(())
 }
 
+/// A commit that fills the write-ahead log also copies it into the database,
+/// which takes far longer than the commit. While this exists the connection
+/// leaves that to [`CheckpointsOutsideLock::run`], called between slices. One
+/// instance covers a whole pass, so the interval holds across short batches.
+struct CheckpointsOutsideLock<'a> {
+    conn: &'a rusqlite::Connection,
+    wal: Option<PathBuf>,
+    last: Instant,
+}
+
+impl<'a> CheckpointsOutsideLock<'a> {
+    fn new(conn: &'a rusqlite::Connection) -> Result<Self, String> {
+        conn.execute_batch("PRAGMA wal_autocheckpoint=0")
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            conn,
+            wal: conn
+                .path()
+                .filter(|path| !path.is_empty())
+                .map(|path| PathBuf::from(format!("{path}-wal"))),
+            last: Instant::now(),
+        })
+    }
+
+    /// The caller does not hold the mutation lock.
+    fn run(&mut self) {
+        // Each call syncs the database to disk, so not after every slice.
+        if self.last.elapsed() < CHECKPOINT_INTERVAL {
+            return;
+        }
+        self.checkpoint();
+        self.last = Instant::now();
+    }
+
+    fn checkpoint(&self) {
+        // Passive: it never waits for another connection, and what it cannot
+        // copy now stays in the log for the next call.
+        self.pragma("PRAGMA wal_checkpoint(PASSIVE)");
+        // A log that readers were using cannot start over, so under steady
+        // readers it only grows. Past this size, wait a moment for them.
+        let large = self
+            .wal
+            .as_ref()
+            .and_then(|wal| std::fs::metadata(wal).ok())
+            .is_some_and(|meta| meta.len() > WAL_TRUNCATE_ABOVE);
+        if !large {
+            return;
+        }
+        let Ok(timeout) = self
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get::<_, i64>(0))
+        else {
+            return;
+        };
+        // Writers wait while this waits for the readers, hence so short.
+        if self.conn.busy_timeout(WAL_TRUNCATE_WAIT).is_ok() {
+            self.pragma("PRAGMA wal_checkpoint(TRUNCATE)");
+            let _ = self
+                .conn
+                .busy_timeout(Duration::from_millis(timeout.max(0) as u64));
+        }
+    }
+
+    fn pragma(&self, pragma: &str) {
+        if let Err(error) = self.conn.query_row(pragma, [], |_| Ok(())) {
+            log::warn!("Index checkpoint failed: {error}");
+        }
+    }
+}
+
+impl Drop for CheckpointsOutsideLock<'_> {
+    fn drop(&mut self) {
+        // Also after a pass that failed or became stale.
+        self.checkpoint();
+        let _ = self.conn.execute_batch("PRAGMA wal_autocheckpoint=1000");
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn flush_note_batch(
     conn: &rusqlite::Connection,
@@ -868,6 +964,7 @@ fn flush_note_batch(
     last_progress: &mut Instant,
     last_batch_emit: &mut Instant,
     last_bulk_resync: &mut Instant,
+    checkpoints: &mut CheckpointsOutsideLock,
 ) -> Result<(), String> {
     if batch.is_empty() {
         return Ok(());
@@ -876,10 +973,23 @@ fn flush_note_batch(
         job.check()?;
     }
     let batch_len = batch.len();
-    let result = {
-        let _mutation = crate::knowledge::operations::lock()?;
-        write_index_batch(conn, scope, root_key, batch, failures)?
+    let mut result = BatchWriteResult {
+        changed: Vec::new(),
+        retry: Vec::new(),
     };
+    let mut batch = batch.into_iter().peekable();
+    while batch.peek().is_some() {
+        if let Some(job) = job {
+            job.check()?;
+        }
+        let slice = {
+            let _mutation = crate::knowledge::operations::lock_batch()?;
+            write_index_batch(conn, scope, root_key, batch.by_ref(), failures)?
+        };
+        checkpoints.run();
+        result.changed.extend(slice.changed);
+        result.retry.extend(slice.retry);
+    }
     retry_paths.extend(result.retry);
     *changed_count += result.changed.len();
     *processed_notes += batch_len;
@@ -1053,10 +1163,9 @@ fn purge_missing_notes(
         if missing.is_empty() {
             continue;
         }
-        let _mutation = crate::knowledge::operations::lock()?;
-        for id in missing {
-            purge_missing_path(conn, &scope.vault_id, &id)?;
-        }
+        crate::knowledge::operations::in_slices(missing, |id| {
+            purge_missing_path(conn, &scope.vault_id, &id)
+        })?;
     }
 
     // Knowledge rows can exist without a legacy `notes` counterpart.
@@ -1095,10 +1204,12 @@ fn purge_missing_notes(
         if missing.is_empty() {
             continue;
         }
-        let _mutation = crate::knowledge::operations::lock()?;
-        for path in missing {
-            crate::knowledge::remove(conn, &path)?;
-        }
+        crate::knowledge::operations::in_slices(missing, |path| {
+            if !file_is_definitely_missing(&path) {
+                return Ok(());
+            }
+            crate::knowledge::remove(conn, &path)
+        })?;
     }
     Ok(())
 }
@@ -1297,9 +1408,9 @@ fn index_vault_with_conn_inner(
     }
 
     // Correct wrong folders in place; the content is unchanged and stays unread.
-    for chunk in misfiled.chunks(BATCH_MAX_NOTES) {
+    for chunk in misfiled.chunks(MISFILED_CHUNK) {
         stop_if_stale(stale)?;
-        let _mutation = crate::knowledge::operations::lock()?;
+        let _mutation = crate::knowledge::operations::lock_batch()?;
         let tx = db::begin_immediate(conn)?;
         for (id, parent) in chunk {
             tx.prepare_cached("UPDATE notes SET parent_rel=?2 WHERE id=?1")
@@ -1335,6 +1446,7 @@ fn index_vault_with_conn_inner(
     let mut retry_paths: Vec<String> = Vec::new();
     let read_counter = CONTENT_READS.with(|counter| counter.borrow().clone());
 
+    let mut checkpoints = CheckpointsOutsideLock::new(conn)?;
     if !read_indices.is_empty() {
         let (tx, rx) = std_mpsc::sync_channel::<NoteWork>(4);
         let next = std::sync::atomic::AtomicUsize::new(0);
@@ -1404,7 +1516,7 @@ fn index_vault_with_conn_inner(
                 loop {
                     stop_if_stale(stale)?;
                     if !batch.is_empty()
-                        && (batch.len() >= BATCH_MAX_NOTES
+                        && (batch.len() >= batch_max_notes()
                             || batch_bytes >= BATCH_MAX_BYTES
                             || batch_started.elapsed() >= Duration::from_millis(BATCH_MAX_MS))
                     {
@@ -1433,6 +1545,7 @@ fn index_vault_with_conn_inner(
                             &mut last_progress,
                             &mut last_batch_emit,
                             &mut last_bulk_resync,
+                            &mut checkpoints,
                         )?;
                     }
                     let received = if batch.is_empty() {
@@ -1495,6 +1608,7 @@ fn index_vault_with_conn_inner(
                                 &mut last_progress,
                                 &mut last_batch_emit,
                                 &mut last_bulk_resync,
+                                &mut checkpoints,
                             )?;
                         }
                     }
@@ -1594,6 +1708,7 @@ fn index_vault_with_conn_inner(
                     &mut last_progress,
                     &mut last_batch_emit,
                     &mut last_bulk_resync,
+                    &mut checkpoints,
                 )?;
             }
         }
@@ -1620,9 +1735,11 @@ fn index_vault_with_conn_inner(
                 &mut last_progress,
                 &mut last_batch_emit,
                 &mut last_bulk_resync,
+                &mut checkpoints,
             )?;
         }
     }
+    drop(checkpoints);
     if !retry_paths.is_empty() {
         log::warn!(
             "index_vault: {} note(s) still changing after retries",
@@ -1941,10 +2058,9 @@ fn purge_missing_subtree_notes(
             if missing.is_empty() {
                 continue;
             }
-            let _mutation = crate::knowledge::operations::lock()?;
-            for id in missing {
-                purge_missing_path(conn, &scope.vault_id, &id)?;
-            }
+            crate::knowledge::operations::in_slices(missing, |id| {
+                purge_missing_path(conn, &scope.vault_id, &id)
+            })?;
         }
         let mut last_path = String::new();
         loop {
@@ -1981,10 +2097,12 @@ fn purge_missing_subtree_notes(
             if missing.is_empty() {
                 continue;
             }
-            let _mutation = crate::knowledge::operations::lock()?;
-            for path in missing {
-                crate::knowledge::remove(conn, &path)?;
-            }
+            crate::knowledge::operations::in_slices(missing, |path| {
+                if !file_is_definitely_missing(&path) {
+                    return Ok(());
+                }
+                crate::knowledge::remove(conn, &path)
+            })?;
         }
     }
     Ok(())
@@ -2329,6 +2447,7 @@ fn index_vault_subtrees_while(
     let mut batch: Vec<PreparedNote> = Vec::new();
     let mut batch_bytes = 0usize;
     let mut batch_started = Instant::now();
+    let mut checkpoints = CheckpointsOutsideLock::new(conn)?;
     for file_idx in read_indices {
         stop_if_stale(stale)?;
         if job.is_some_and(|j| j.check().is_err()) {
@@ -2399,6 +2518,7 @@ fn index_vault_subtrees_while(
                 &mut last_progress,
                 &mut last_batch_emit,
                 &mut last_bulk_resync,
+                &mut checkpoints,
             )?;
         }
     }
@@ -2426,6 +2546,7 @@ fn index_vault_subtrees_while(
             &mut last_progress,
             &mut last_batch_emit,
             &mut last_bulk_resync,
+            &mut checkpoints,
         )?;
     }
     // Bounded retry for files that changed before commit.
@@ -2494,8 +2615,10 @@ fn index_vault_subtrees_while(
             &mut last_progress,
             &mut last_batch_emit,
             &mut last_bulk_resync,
+            &mut checkpoints,
         )?;
     }
+    drop(checkpoints);
     stop_if_stale(stale)?;
     purge_missing_subtree_notes(conn, scope, &scan.files, &scan.failed_subtrees, &ranges)?;
     let (added_folders, removed_folders) = {
@@ -2660,6 +2783,184 @@ mod tests {
         let within = run(3);
         assert!(!within.truncated);
         assert_eq!((within.files.len(), within.folders.len(), within.total_notes), (3, 1, 3));
+    }
+
+    /// Saves made while a first index of 5,000 files runs. Run with
+    /// `--nocapture` to see the measured times.
+    #[test]
+    fn a_save_during_a_running_index_does_not_wait_for_it() {
+        const NOTES: usize = 5_000;
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        for i in 0..NOTES {
+            let folder = root.join(format!("f{}", i % 50));
+            std::fs::create_dir_all(&folder).unwrap();
+            let text = format!(
+                "# Note {i}\n\n## Part\n\nLinks [[n{}]] and [[n{}]].\n\n#tag{} {}\n",
+                (i + 1) % NOTES,
+                (i + 7) % NOTES,
+                i % 20,
+                "words that fill a paragraph of the note. ".repeat(20),
+            );
+            std::fs::write(folder.join(format!("n{i}.md")), text).unwrap();
+        }
+        let data = tempfile::tempdir().unwrap();
+        let db_path = data.path().join("index.sqlite");
+        let database = crate::db::Database::open(&db_path).unwrap();
+        let vault_id = crate::knowledge::vault(&database.conn, &root).unwrap();
+        let scope = crate::knowledge::Scope {
+            vault_id,
+            root: root.clone(),
+            generation: "g".into(),
+        };
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let mut times = Vec::new();
+        std::thread::scope(|threads| {
+            let index = threads.spawn(|| {
+                let index = crate::db::Database::open(&db_path).unwrap();
+                let started = Instant::now();
+                let result = index_vault_with_conn(&root, &index.conn, &scope, None);
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+                result.unwrap();
+                println!("indexed {NOTES} notes in {:?}", started.elapsed());
+            });
+            let path = root.join("saved.md");
+            let id = crate::path_util::path_id(&path);
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                let content = format!("# Saved {}\n\nText.\n", times.len());
+                let started = Instant::now();
+                {
+                    let _guard = crate::knowledge::operations::lock().unwrap();
+                    std::fs::write(&path, &content).unwrap();
+                    crate::knowledge::sync(&database.conn, &scope.vault_id, &id, &content).unwrap();
+                    crate::db::upsert_note(&database.conn, &id, "saved", &id, &[]).unwrap();
+                }
+                times.push(started.elapsed());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            index.join().unwrap();
+        });
+        assert_eq!(note_count(&database), NOTES as i64 + 1);
+        times.sort();
+        let at = |percent: usize| times[(times.len() - 1) * percent / 100];
+        println!(
+            "{} saves during the index: p50 {:?}, p95 {:?}, max {:?}",
+            times.len(),
+            at(50),
+            at(95),
+            at(100),
+        );
+        // Other tests of this process take the same lock, so the limits are wide.
+        assert!(at(50) < Duration::from_millis(100), "p50 {:?}", at(50));
+        assert!(at(95) < Duration::from_millis(500), "p95 {:?}", at(95));
+    }
+
+    /// Writes `notes` small notes and opens a file database for them.
+    fn wal_vault(
+        notes: usize,
+    ) -> (tempfile::TempDir, tempfile::TempDir, std::path::PathBuf, std::path::PathBuf, crate::knowledge::Scope) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        for i in 0..notes {
+            let text = format!("# Note {i}\n\nLinks [[n{}]].\n\n#tag{}\n", i + 1, i % 20);
+            std::fs::write(root.join(format!("n{i}.md")), text).unwrap();
+        }
+        let data = tempfile::tempdir().unwrap();
+        let db_path = data.path().join("index.sqlite");
+        let database = crate::db::Database::open(&db_path).unwrap();
+        let vault_id = crate::knowledge::vault(&database.conn, &root).unwrap();
+        let scope = crate::knowledge::Scope {
+            vault_id,
+            root: root.clone(),
+            generation: "g".into(),
+        };
+        (dir, data, root, db_path, scope)
+    }
+
+    /// Indexes in batches of 4 and returns the largest write-ahead log seen,
+    /// while `readers` threads keep overlapping read transactions open.
+    fn largest_wal_during_short_batches(readers: usize) -> u64 {
+        const NOTES: usize = 4_000;
+        let (_dir, _data, root, db_path, scope) = wal_vault(NOTES);
+        let wal = db_path.with_extension("sqlite-wal");
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let running = || !done.load(std::sync::atomic::Ordering::SeqCst);
+        let mut largest = 0;
+        std::thread::scope(|threads| {
+            let index = threads.spawn(|| {
+                TEST_BATCH_NOTES.with(|n| n.set(4));
+                let index = crate::db::Database::open(&db_path).unwrap();
+                let result = index_vault_with_conn(&root, &index.conn, &scope, None);
+                TEST_BATCH_NOTES.with(|n| n.set(BATCH_MAX_NOTES));
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+                result.unwrap();
+            });
+            for reader in 0..readers {
+                let (running, db_path) = (&running, &db_path);
+                threads.spawn(move || {
+                    let conn = rusqlite::Connection::open(db_path).unwrap();
+                    conn.busy_timeout(Duration::from_secs(5)).unwrap();
+                    std::thread::sleep(Duration::from_millis(15 * reader as u64));
+                    while running() {
+                        let tx = conn.unchecked_transaction().unwrap();
+                        let _: i64 = tx
+                            .query_row("SELECT count(*) FROM notes", [], |r| r.get(0))
+                            .unwrap();
+                        std::thread::sleep(Duration::from_millis(30));
+                        tx.commit().unwrap();
+                    }
+                });
+            }
+            while running() {
+                largest = largest.max(std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            index.join().unwrap();
+        });
+        largest
+    }
+
+    const WAL_BOUND: u64 = 48 * 1024 * 1024;
+
+    #[test]
+    fn short_batches_do_not_let_the_write_ahead_log_grow() {
+        let largest = largest_wal_during_short_batches(0);
+        println!("largest WAL {} KiB", largest / 1024);
+        assert!(largest < WAL_BOUND, "the WAL reached {} MiB", largest >> 20);
+    }
+
+    #[test]
+    fn steady_readers_do_not_let_the_write_ahead_log_grow() {
+        let largest = largest_wal_during_short_batches(2);
+        println!("largest WAL with readers {} KiB", largest / 1024);
+        assert!(largest < WAL_BOUND, "the WAL reached {} MiB", largest >> 20);
+    }
+
+    #[test]
+    fn a_stopped_pass_restores_automatic_checkpoints() {
+        let (_dir, _data, root, db_path, scope) = wal_vault(200);
+        let database = crate::db::Database::open(&db_path).unwrap();
+        TEST_BATCH_NOTES.with(|n| n.set(4));
+        let checks = std::cell::Cell::new(0);
+        let result = index_vault_with_conn_inner(
+            &root,
+            &database.conn,
+            &scope,
+            None,
+            None,
+            None,
+            &|| {
+                checks.set(checks.get() + 1);
+                checks.get() > 100
+            },
+        );
+        TEST_BATCH_NOTES.with(|n| n.set(BATCH_MAX_NOTES));
+        assert!(result.unwrap_err().contains("VAULT_CHANGED"));
+        let automatic: i64 = database
+            .conn
+            .query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(automatic, 1000);
     }
 
     fn note_count(database: &crate::db::Database) -> i64 {

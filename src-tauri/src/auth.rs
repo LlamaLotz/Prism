@@ -1079,7 +1079,14 @@ pub async fn auth_start_oauth(
 }
 
 #[tauri::command]
-pub fn auth_disconnect(
+pub async fn auth_disconnect(
+    app: tauri::AppHandle,
+    request: AuthDisconnectRequest,
+) -> Result<AuthDisconnectResponse, String> {
+    crate::offload::write(move || auth_disconnect_blocking(app, request)).await
+}
+
+fn auth_disconnect_blocking(
     app: tauri::AppHandle,
     request: AuthDisconnectRequest,
 ) -> Result<AuthDisconnectResponse, String> {
@@ -1091,7 +1098,7 @@ pub fn auth_disconnect(
     if !reference.is_empty() {
         delete_keychain(reference)?;
         // Clearing any saved metadata bound to this reference is best-effort.
-        if let Some(mut cfg) = crate::config::load_runtime_config(&app) {
+        let _ = crate::config::update_runtime_config(&app, |cfg| {
             let mut changed = false;
             let clear = |config: &mut crate::config::OmniRouteConfig| {
                 if config.credential_ref == reference {
@@ -1109,10 +1116,8 @@ pub fn auth_disconnect(
             for profile in &mut cfg.models.providers {
                 changed |= clear(&mut profile.config);
             }
-            if changed {
-                let _ = crate::config::save_runtime_config(&app, &cfg);
-            }
-        }
+            changed
+        });
     }
     Ok(AuthDisconnectResponse { ok: true })
 }

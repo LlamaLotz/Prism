@@ -29,10 +29,16 @@ export interface PdfRequest {
   page?: number;
   annotation?: string;
 }
+// Annotation saves in flight, so closing the document does not overtake them.
+const saving = new Map<string, Promise<unknown>>();
 export const research = {
   asset: (notePath: string, target: string) =>
     invoke<ResearchAsset>("research_asset", { notePath, target }),
-  close: (handle: string) => invoke<void>("research_close", { handle }),
+  close: (handle: string): Promise<void> => {
+    const close = () => invoke<void>("research_close", { handle });
+    const pending = saving.get(handle);
+    return pending ? pending.then(close, close) : close();
+  },
   read: async (handle: string, offset: number, length: number) =>
     new Uint8Array(
       await invoke<ArrayBuffer>("research_read", { handle, offset, length }),
@@ -50,13 +56,20 @@ export const research = {
       handle: asset.handle,
       documentId: asset.documentId,
     }),
-  save: (asset: ResearchAsset, revision: number, entries: PdfAnnotation[]) =>
-    invoke<AnnotationFile>("research_save_annotations", {
+  save: (asset: ResearchAsset, revision: number, entries: PdfAnnotation[]) => {
+    const saved = invoke<AnnotationFile>("research_save_annotations", {
       handle: asset.handle,
       documentId: asset.documentId,
       expectedRevision: revision,
       entries,
-    }),
+    });
+    const forget = () => {
+      if (saving.get(asset.handle) === saved) saving.delete(asset.handle);
+    };
+    saving.set(asset.handle, saved);
+    saved.then(forget, forget);
+    return saved;
+  },
   attach: async (notePath: string, file?: File) => {
     if (file && file.size > 16 * 1024 * 1024)
       throw new Error(

@@ -411,7 +411,7 @@ Example response:
 ### get_structure_model_status
 
 - Status: draft
-- Rust: `fn get_structure_model_status(app: AppHandle) -> Result<StructureModelStatus, String>`
+- Rust: `async fn get_structure_model_status(app: AppHandle) -> Result<StructureModelStatus, String>`
 - Request: none (`invoke('get_structure_model_status')`)
 - Response:
 
@@ -444,7 +444,7 @@ Example response:
 ### inspect_note_structure
 
 - Status: draft
-- Rust: `fn inspect_note_structure(request: StructureInspectRequest) -> Result<StructureInspection, String>`
+- Rust: `async fn inspect_note_structure(request: StructureInspectRequest) -> Result<StructureInspection, String>`
 - Request:
 
 ```json
@@ -979,7 +979,7 @@ Example response:
 ### auth_disconnect
 
 - Status: draft
-- Rust: `fn auth_disconnect(app: AppHandle, request: AuthDisconnectRequest) -> Result<AuthDisconnectResponse, String>`
+- Rust: `async fn auth_disconnect(app: AppHandle, request: AuthDisconnectRequest) -> Result<AuthDisconnectResponse, String>`
 - Request:
 
 ```json
@@ -1123,7 +1123,7 @@ Example response:
 ### local_llm_status
 
 - Status: draft
-- Rust: `fn local_llm_status(app: AppHandle) -> Result<LocalLlmStatus, String>`
+- Rust: `async fn local_llm_status(app: AppHandle) -> Result<LocalLlmStatus, String>`
 - Request: none (`invoke('local_llm_status')`)
 - Response:
 
@@ -1209,7 +1209,7 @@ Example response:
 ### local_llm_download
 
 - Status: draft
-- Rust: `fn local_llm_download(app: AppHandle, request: LocalLlmDownloadRequest) -> Result<LocalLlmDownloadResponse, String>`
+- Rust: `async fn local_llm_download(app: AppHandle, request: LocalLlmDownloadRequest) -> Result<LocalLlmDownloadResponse, String>`
 - Request:
 
 ```json
@@ -1237,7 +1237,7 @@ Example response:
 ### local_llm_cancel_download
 
 - Status: draft
-- Rust: `fn local_llm_cancel_download(app: AppHandle) -> Result<LocalLlmCancelDownloadResponse, String>`
+- Rust: `async fn local_llm_cancel_download(app: AppHandle) -> Result<LocalLlmCancelDownloadResponse, String>`
 - Request: none (`invoke('local_llm_cancel_download')`)
 - Response:
 
@@ -1253,7 +1253,7 @@ Example response:
 ### local_llm_delete
 
 - Status: draft
-- Rust: `fn local_llm_delete(app: AppHandle, request: Option<LocalLlmDeleteRequest>) -> Result<LocalLlmDeleteResponse, String>`
+- Rust: `async fn local_llm_delete(app: AppHandle, request: Option<LocalLlmDeleteRequest>) -> Result<LocalLlmDeleteResponse, String>`
 - Request (optional; omitted is equivalent to `{ "tierId": null }`):
 
 ```json
@@ -1305,7 +1305,7 @@ Example response:
 ### local_llm_stop
 
 - Status: draft
-- Rust: `fn local_llm_stop(app: AppHandle) -> Result<LocalLlmStopResponse, String>`
+- Rust: `async fn local_llm_stop(app: AppHandle) -> Result<LocalLlmStopResponse, String>`
 - Request: none (`invoke('local_llm_stop')`)
 - Response:
 
@@ -1321,7 +1321,7 @@ Example response:
 ### web_search_mcp_status
 
 - Status: draft
-- Rust: `fn web_search_mcp_status(app: AppHandle) -> Result<WebSearchMcpStatus, String>`
+- Rust: `async fn web_search_mcp_status(app: AppHandle) -> Result<WebSearchMcpStatus, String>`
 - Request: none (`invoke('web_search_mcp_status')`)
 - Response:
 
@@ -1390,7 +1390,7 @@ Example response:
 ### research_start
 
 - Status: draft
-- Rust: `fn research_start(app: AppHandle, vault_path: String, collection_id: Option<String>, query: String, depth: String, include_web: bool, use_sources: bool, request_id: Option<String>) -> Result<ResearchStart, String>`
+- Rust: `async fn research_start(app: AppHandle, vault_path: String, collection_id: Option<String>, query: String, depth: String, include_web: bool, use_sources: bool, request_id: Option<String>) -> Result<ResearchStart, String>`
 - Request (flat Tauri arguments):
 
 ```json
@@ -1427,7 +1427,7 @@ Example response:
 ### get_embedding_model_status
 
 - Status: draft
-- Rust: `fn get_embedding_model_status(app: AppHandle) -> Result<EmbeddingModelStatus, String>`
+- Rust: `async fn get_embedding_model_status(app: AppHandle) -> Result<EmbeddingModelStatus, String>`
 - Request: none (`invoke('get_embedding_model_status')`)
 - Response:
 
@@ -1574,7 +1574,7 @@ Applies to `get_podcast_tts_status`, `study_preview_voice`, and `study_generate_
 ### get_podcast_tts_status
 
 - Status: draft
-- Rust: `fn get_podcast_tts_status(app: AppHandle) -> Result<PodcastTtsStatus, String>`
+- Rust: `async fn get_podcast_tts_status(app: AppHandle) -> Result<PodcastTtsStatus, String>`
 - Request: none (`invoke('get_podcast_tts_status')`)
 - Response:
 
@@ -1813,7 +1813,7 @@ Shared entry shape used by `list_custom_fonts` and returned by `import_custom_fo
 ### list_custom_fonts
 
 - Status: draft
-- Rust: `fn list_custom_fonts(app: AppHandle) -> Result<CustomFontListResponse, String>`
+- Rust: `async fn list_custom_fonts(app: AppHandle) -> Result<CustomFontListResponse, String>`
 - Request (no args; `invoke('list_custom_fonts')`):
 
 ```json
@@ -1888,7 +1888,7 @@ null
 ### read_custom_font_data
 
 - Status: draft
-- Rust: `fn read_custom_font_data(app: AppHandle, request: ReadCustomFontDataRequest) -> Result<CustomFontData, String>`
+- Rust: `async fn read_custom_font_data(app: AppHandle, request: ReadCustomFontDataRequest) -> Result<CustomFontData, String>`
 - Request:
 
 ```json
@@ -1915,7 +1915,7 @@ null
 ### delete_custom_font
 
 - Status: draft
-- Rust: `fn delete_custom_font(app: AppHandle, request: DeleteCustomFontRequest) -> Result<CustomFontDeleteResponse, String>`
+- Rust: `async fn delete_custom_font(app: AppHandle, request: DeleteCustomFontRequest) -> Result<CustomFontDeleteResponse, String>`
 - Request:
 
 ```json
@@ -2256,7 +2256,7 @@ interface RelocateVaultEntryResponse {
 ### resolve_note_refs
 
 - Status: implemented
-- Rust: `fn resolve_note_refs(app: AppHandle, vault_path: String, from_path: Option<String>, targets: Vec<String>) -> Result<Vec<ResolvedNoteRef>, String>`
+- Rust: `async fn resolve_note_refs(app: AppHandle, vault_path: String, from_path: Option<String>, targets: Vec<String>) -> Result<Vec<ResolvedNoteRef>, String>`
 - Request (`invoke('resolve_note_refs', { vaultPath, fromPath, targets })`):
 
 ```json
@@ -2376,7 +2376,7 @@ interface ApplyNoteSplitResponse {
 ### get_graph_version
 
 - Status: implemented
-- Rust: `fn get_graph_version(app: AppHandle) -> Result<u64, String>`
+- Rust: `async fn get_graph_version(app: AppHandle) -> Result<u64, String>`
 - Request: none (`invoke('get_graph_version')`)
 - Response: a single `number` (`u64` monotonic graph structural version counter):
 
