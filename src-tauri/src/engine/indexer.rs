@@ -947,8 +947,10 @@ pub(crate) struct CheckpointsOutsideLock<'a> {
     lock_calls: usize,
     saving_until: Instant,
     pub(crate) saving_interval: Duration,
-    /// Size of the log after the last checkpoint.
-    log_after_last: u64,
+    /// The log's salts and number of frames at the last checkpoint.
+    at_last: Option<([u8; 8], i64)>,
+    /// Readers did not let go in time for the last truncation.
+    truncate_failed: bool,
     closing: bool,
 }
 
@@ -967,7 +969,8 @@ impl<'a> CheckpointsOutsideLock<'a> {
             lock_calls: crate::knowledge::operations::lock_calls(),
             saving_until: Instant::now(),
             saving_interval: CHECKPOINT_INTERVAL_SAVING,
-            log_after_last: 0,
+            at_last: None,
+            truncate_failed: false,
             closing: false,
         })
     }
@@ -985,28 +988,51 @@ impl<'a> CheckpointsOutsideLock<'a> {
         } else {
             CHECKPOINT_INTERVAL
         };
-        // A large log that keeps growing is not left for the longer interval.
-        if self.last.elapsed() < interval
-            && !(self.last.elapsed() >= CHECKPOINT_INTERVAL_SAVING && self.log_is_growing())
-        {
+        // A round of the log that passed the size limit is not left for the
+        // interval, or what a fast disk writes meanwhile would set its size.
+        let over = self.log_round().is_some_and(|(_, over)| over)
+            && (!self.truncate_failed || self.last.elapsed() >= CHECKPOINT_INTERVAL_SAVING);
+        if !over && self.last.elapsed() < interval {
             return;
         }
         self.checkpoint();
         self.last = Instant::now();
     }
 
+    /// The log starts over at its first write after a checkpoint that copied
+    /// all of it, unless a reader still uses it. So one that was checkpointed,
+    /// written to again and has not started over is held back by readers, and
+    /// only a truncation, which waits for them, ends that. One that starts over
+    /// is left alone: truncating holds the write lock for the length of a sync.
+    ///
+    /// With readers that are always active the log therefore holds at most
+    /// `WAL_TRUNCATE_ABOVE` plus what is written between two calls of
+    /// [`Self::run`] twice over: up to the call that first finds it past the
+    /// limit, and up to the one that finds it held. That does not depend on how
+    /// long the pass runs, and on the disk only through how much one slice
+    /// writes. A single reader that stays for longer than
+    /// `WAL_TRUNCATE_WAIT` lets the log grow for as long as it stays.
     fn checkpoint(&mut self) {
         // Passive: it never waits for another connection, and what it cannot
         // copy now stays in the log for the next call.
-        self.pragma("PRAGMA wal_checkpoint(PASSIVE)");
-        // A log that readers were using cannot start over, so under steady
-        // readers it only grows. Past this size, wait a moment for them. One
-        // that stopped growing is being written over, and truncating it would
-        // hold up saves for the length of a sync.
-        let length = self.log_length();
-        let grew = self.log_after_last > WAL_TRUNCATE_ABOVE && length > self.log_after_last;
-        self.log_after_last = length;
-        if length <= WAL_TRUNCATE_ABOVE || !(grew || self.closing) {
+        let frames = self.conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+            r.get::<_, i64>(1)
+        });
+        let frames = match frames {
+            Ok(frames) => frames,
+            Err(error) => {
+                log::warn!("Index checkpoint failed: {error}");
+                return;
+            }
+        };
+        let round = self.log_round();
+        let held = matches!(
+            (self.at_last, round),
+            (Some((salts, before)), Some((now, true))) if salts == now && frames > before
+        );
+        self.at_last = round.map(|(salts, _)| (salts, frames));
+        // A pass that ends leaves no large file behind.
+        if !(held || self.closing && self.log_length() > WAL_TRUNCATE_ABOVE) {
             return;
         }
         let Ok(timeout) = self
@@ -1017,7 +1043,13 @@ impl<'a> CheckpointsOutsideLock<'a> {
         };
         // Writers wait while this waits for the readers, hence so short.
         if self.conn.busy_timeout(WAL_TRUNCATE_WAIT).is_ok() {
-            self.pragma("PRAGMA wal_checkpoint(TRUNCATE)");
+            let busy = self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                r.get::<_, i64>(0)
+            });
+            self.truncate_failed = !matches!(busy, Ok(0));
+            if !self.truncate_failed {
+                self.at_last = None;
+            }
             let _ = self
                 .conn
                 .busy_timeout(Duration::from_millis(timeout.max(0) as u64));
@@ -1031,16 +1063,24 @@ impl<'a> CheckpointsOutsideLock<'a> {
             .map_or(0, |meta| meta.len())
     }
 
-    /// Past the size limit, and longer than the last checkpoint left it.
-    fn log_is_growing(&self) -> bool {
-        let length = self.log_length();
-        length > WAL_TRUNCATE_ABOVE && length > self.log_after_last
-    }
-
-    fn pragma(&self, pragma: &str) {
-        if let Err(error) = self.conn.query_row(pragma, [], |_| Ok(())) {
-            log::warn!("Index checkpoint failed: {error}");
-        }
+    /// The salts of the log's current round, which change when it starts over,
+    /// and whether this round has written past the size limit. The file length
+    /// says neither: a log that started over keeps its old length.
+    fn log_round(&self) -> Option<([u8; 8], bool)> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = std::fs::File::open(self.wal.as_ref()?).ok()?;
+        // Header: the page size at 8, the salts at 16. Each frame is a header of
+        // 24 bytes, with the salts of its round at 8, and one page.
+        let mut header = [0; 32];
+        file.read_exact(&mut header).ok()?;
+        let salts: [u8; 8] = header[16..24].try_into().ok()?;
+        let frame = 24 + u64::from(u32::from_be_bytes(header[8..12].try_into().ok()?));
+        let at_limit = 32 + WAL_TRUNCATE_ABOVE / frame * frame;
+        let mut there = [0; 8];
+        let over = file.seek(SeekFrom::Start(at_limit + 8)).is_ok()
+            && file.read_exact(&mut there).is_ok()
+            && there == salts;
+        Some((salts, over))
     }
 }
 
@@ -3173,6 +3213,31 @@ mod tests {
         let largest = largest_wal_during_short_batches(2);
         println!("largest WAL with readers {} KiB", largest / 1024);
         assert!(largest < WAL_BOUND, "the WAL reached {} MiB", largest >> 20);
+    }
+
+    #[test]
+    fn a_log_that_readers_hold_is_truncated_without_waiting_for_the_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prism.db");
+        let database = crate::db::Database::open(&path).unwrap();
+        let reader = crate::db::Database::open(&path).unwrap();
+        let conn = &database.conn;
+        let mut checkpoints = CheckpointsOutsideLock::new(conn).unwrap();
+        let wal = checkpoints.wal.clone().unwrap();
+        conn.execute_batch("CREATE TABLE filler(data BLOB)").unwrap();
+        let read = reader.conn.unchecked_transaction().unwrap();
+        let _: i64 = read
+            .query_row("SELECT count(*) FROM filler", [], |r| r.get(0))
+            .unwrap();
+        conn.execute_batch("INSERT INTO filler VALUES(zeroblob(36000000));")
+            .unwrap();
+        checkpoints.run();
+        // The next commit is appended: the reader keeps the log from starting over.
+        conn.execute_batch("INSERT INTO filler VALUES(zeroblob(1000));")
+            .unwrap();
+        read.commit().unwrap();
+        checkpoints.run();
+        assert_eq!(std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0), 0);
     }
 
     fn automatic_checkpoint_pages(conn: &rusqlite::Connection) -> i64 {
