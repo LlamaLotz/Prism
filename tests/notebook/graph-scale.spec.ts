@@ -100,3 +100,50 @@ test('a changing graph version does not rebuild the Brain back to back', async (
   await page.waitForTimeout(1000);
   expect((await commands(page, 'get_graph_binary')).length).toBe(2);
 });
+
+const openBrain = async (page: Page, search = '') => {
+  await page.goto(`${url}?view=brain${search}`);
+  await expect(page.locator('[data-brain-graph]')).toHaveAttribute('data-brain-node-count', /^\d{5}$/, { timeout: 30000 });
+  return canvasCenter(page);
+};
+
+test('hovering a node in the binary Brain shows its title', async ({ page }) => {
+  test.setTimeout(90000);
+  const center = await openBrain(page);
+  await page.mouse.move(center.x, center.y);
+  await expect(page.locator('[data-brain-graph]').getByText(/^Note \d+$/)).toBeVisible({ timeout: 30000 });
+  await expect(page.locator('[data-brain-graph]').getByText('2 connections')).toBeVisible();
+});
+
+test('right-clicking a node that is not looked up yet opens its menu once it arrives', async ({ page }) => {
+  test.setTimeout(90000);
+  const center = await openBrain(page, '&slow-nodes');
+  await page.mouse.click(center.x, center.y, { button: 'right' });
+  const menu = page.getByRole('menu', { name: 'Graph actions' });
+  await expect(menu).toBeVisible({ timeout: 30000 });
+  const lookup = (await commands(page, 'get_graph_nodes'))[0].args;
+  await menu.getByRole('menuitem', { name: 'Open Note'  }).click();
+  expect(await page.evaluate(() => (window as any).fixtureSelected)).toEqual([`Note ${lookup.indices[0]}.md`]);
+});
+
+test('no menu appears when the pointer left the node before it arrived', async ({ page }) => {
+  test.setTimeout(90000);
+  const center = await openBrain(page, '&slow-nodes');
+  await page.mouse.click(center.x, center.y, { button: 'right' });
+  await page.mouse.move(center.x + 60, center.y + 40);
+  await page.waitForTimeout(2000);
+  await expect(page.getByRole('menu', { name: 'Graph actions' })).toHaveCount(0);
+});
+
+test('a hub in the binary Brain can be previewed and pinned as focus', async ({ page }) => {
+  test.setTimeout(90000);
+  const center = await openBrain(page, '&hubs&nodes=10500');
+  await page.mouse.move(center.x, center.y);
+  const chip = page.locator('[data-graph-focus-chip]');
+  await expect(chip).toContainText(/Preview: Area \d+/, { timeout: 30000 });
+  await page.mouse.click(center.x, center.y);
+  await expect(chip).toHaveAttribute('data-graph-focus-pinned', 'true');
+  await expect.poll(async () => (await commands(page, 'find_graph_nodes')).length).toBeGreaterThan(0);
+  await chip.getByRole('button', { name: 'Clear graph focus' }).press('Enter');
+  await expect(chip).toHaveCount(0);
+});

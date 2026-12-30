@@ -5,7 +5,16 @@
 // ?view=brain   3D Brain (default: 2D)
 // ?bad-binary   the first get_graph_binary answer is unreadable
 // ?stale        the first get_graph_nodes answer is stale
-import { useState } from 'react';
+// ?slow-nodes   get_graph_nodes takes 800 ms
+// ?hubs         every looked-up node is a folder hub
+import { useEffect, useState } from 'react';
+import { ContextMenu } from '../../src/components/ContextMenu';
+import {
+  closeContextMenu,
+  openContextMenu,
+  resolveContextMenu,
+  useContextMenuState,
+} from '../../src/services/contextMenuBus';
 import { createRoot } from 'react-dom/client';
 import { GraphViewContainer } from '../../src/components/GraphViewContainer';
 import '../../src/index.css';
@@ -67,6 +76,7 @@ async function invoke(command: string, args: any = {}) {
       binaryRequests += 1;
       return query.has('bad-binary') && binaryRequests === 1 ? new ArrayBuffer(48) : binaryGraph();
     case 'get_graph_nodes': {
+      if (query.has('slow-nodes')) await new Promise((resolve) => setTimeout(resolve, 800));
       if (staleLeft > 0) {
         staleLeft -= 1;
         version += 1;
@@ -77,17 +87,23 @@ async function invoke(command: string, args: any = {}) {
         stale: false,
         items: args.indices.map((index: number) => ({
           index,
-          id: `Note ${index}.md`,
+          id: query.has('hubs') ? `folder:Area ${index}` : `Note ${index}.md`,
           path: `/vault/Note ${index}.md`,
-          title: `Note ${index}`,
-          kind: 'note',
+          title: query.has('hubs') ? `Area ${index}` : `Note ${index}`,
+          kind: query.has('hubs') ? 'folder' : 'note',
           exists: true,
           linksCount: 2,
         })),
       };
     }
     case 'find_graph_nodes':
-      return { stale: false, items: [] };
+      return {
+        stale: false,
+        items: (args.ids as string[]).flatMap((id) => {
+          const hub = /^folder:Area (\d+)$/.exec(id);
+          return hub ? [{ id, index: Number(hub[1]) }] : [];
+        }),
+      };
     default:
       return 0;
   }
@@ -100,11 +116,35 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
 });
 localStorage.clear();
 
+// The app shell's part of the context menu: ask the panel, then show the menu.
+function Menu() {
+  const menu = useContextMenuState();
+  useEffect(() => {
+    const open = (event: MouseEvent) => {
+      const target = event.target as Element;
+      const region = target.closest('[data-region]')?.getAttribute('data-region');
+      if (!region) return;
+      const resolution = resolveContextMenu(region, event, target);
+      if (resolution === 'native') return;
+      event.preventDefault();
+      if (resolution && resolution !== 'suppress') {
+        openContextMenu({ x: event.clientX, y: event.clientY, ...resolution });
+      } else {
+        closeContextMenu();
+      }
+    };
+    window.addEventListener('contextmenu', open);
+    return () => window.removeEventListener('contextmenu', open);
+  }, []);
+  return menu ? <ContextMenu {...menu} onClose={closeContextMenu} /> : null;
+}
+
 function Fixture() {
   const [graphVersion, setGraphVersion] = useState(version);
   showVersion = setGraphVersion;
   return (
     <div style={{ height: '100%', display: 'flex' }}>
+      <Menu />
       <GraphViewContainer
         graphData={{ nodes: [], links: [] }}
         vaultPath="/vault"

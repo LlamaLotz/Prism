@@ -16,7 +16,7 @@ import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPa
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { GraphNode, GraphLink, NoteFile } from '../../types';
 import type { GraphFocus } from '../../services/graphFocus';
-import { useContextMenu, type ContextMenuEntry } from '../../services/contextMenuBus';
+import { openContextMenu, useContextMenu, type ContextMenuEntry } from '../../services/contextMenuBus';
 import { Network, Home, Orbit, X } from '../icons';
 import { mixHex, normalizeAccent } from '../../utils/accentColor';
 import { usePrefersReducedMotion } from '../../utils/usePrefersReducedMotion';
@@ -756,6 +756,9 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
   } | null>(null);
   const sizeRef = useRef({ width: 0, height: 0 });
   const pickAtRef = useRef<((clientX: number, clientY: number) => number) | null>(null);
+  const lookupNodeRef = useRef<((index: number) => Promise<GraphNode | undefined>) | null>(null);
+  const pendingMenuRef = useRef<(() => void) | null>(null);
+  useEffect(() => () => pendingMenuRef.current?.(), []);
   const lastTooltipKeyRef = useRef('');
   const shaderTimeRef = useRef(0);
 
@@ -1228,6 +1231,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       target[index] = node;
       return node;
     };
+    lookupNodeRef.current = (index) => lookupNode(index, true);
     const lookupHovered = () => {
       const index = hoveredIndexRef.current;
       if (!binaryRef.current || hoverLookup || index < 0 || nodesByIndexRef.current[index]) return;
@@ -1674,6 +1678,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       contentGroupRef.current = null;
       tractGroupRef.current = null;
       pickAtRef.current = null;
+      lookupNodeRef.current = null;
       resetAnimRef.current = null;
       hoveredIndexRef.current = -1;
       renderer.dispose();
@@ -2537,14 +2542,43 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     ];
   };
 
+  // A right click on a binary node whose record is still on its way: look it up
+  // and open the menu there, unless the user has done something else meanwhile.
+  const openMenuWhenFound = (index: number, x: number, y: number) => {
+    let live = true;
+    const events = ['pointerdown', 'wheel', 'keydown', 'contextmenu', 'blur', 'resize'] as const;
+    const onMove = (event: PointerEvent) => {
+      if (Math.hypot(event.clientX - x, event.clientY - y) > 6) cancel();
+    };
+    const cancel = () => {
+      live = false;
+      events.forEach((type) => window.removeEventListener(type, cancel, true));
+      window.removeEventListener('pointermove', onMove, true);
+    };
+    events.forEach((type) => window.addEventListener(type, cancel, true));
+    window.addEventListener('pointermove', onMove, true);
+    pendingMenuRef.current = cancel;
+    void lookupNodeRef.current?.(index).then((node) => {
+      const wanted = live;
+      cancel();
+      // No node: the lookup was stale or the graph was replaced.
+      if (!wanted || !node || !buildNodeContextMenu) return;
+      openContextMenu({ x, y, ariaLabel: 'Graph actions', items: withPaneClose(buildNodeContextMenu(node)) });
+    });
+  };
+
   useContextMenu('graph', (event, target) => {
+    pendingMenuRef.current?.();
     if (!target) return null;
     if (!target.closest?.('.graph-canvas') || target.closest?.('button, a')) return 'suppress';
     const mouse = event as MouseEvent;
     const index = pickAtRef.current?.(mouse.clientX, mouse.clientY) ?? -1;
     const node = index >= 0 ? nodesByIndexRef.current[index] : undefined;
     // Not looked up yet (hovering normally does it): no menu for the wrong node.
-    if (!node && index >= 0 && isBinary) return 'suppress';
+    if (!node && index >= 0 && isBinary) {
+      openMenuWhenFound(index, mouse.clientX, mouse.clientY);
+      return 'suppress';
+    }
     if (node && buildNodeContextMenu) {
       return { ariaLabel: 'Graph actions', items: withPaneClose(buildNodeContextMenu(node)) };
     }
