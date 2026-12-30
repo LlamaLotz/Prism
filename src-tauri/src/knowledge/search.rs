@@ -372,11 +372,13 @@ pub(crate) fn fts_sql<'a>(
     if !fill_scoped_fts(c, vault).map_err(|e| e.to_string())? {
         return Ok(sql.into());
     }
-    Ok(sql
-        .replace("FROM knowledge_fts f", "FROM temp.scoped_fts f")
+    Ok(point_at_scoped(sql).into())
+}
+
+fn point_at_scoped(sql: &str) -> String {
+    sql.replace("FROM knowledge_fts f", "FROM temp.scoped_fts f")
         .replace("knowledge_fts MATCH", "scoped_fts MATCH")
         .replace("bm25(knowledge_fts", "bm25(scoped_fts")
-        .into())
 }
 
 /// Fills `temp.scoped_fts` when `vault` should be searched on its own.
@@ -2010,6 +2012,93 @@ pub fn relations(c: &Connection, vault: &str, q: &RelationQuery) -> Result<Vec<R
         .take(if q.limit == 0 { 100 } else { q.limit.min(500) })
         .collect())
 }
+/// Matching rows `keyword_candidates` will rank. Each ranked row costs two
+/// random reads, and the rarest words are the ones that mark related notes.
+const RELATED_MATCHES: i64 = 2_000;
+
+/// Notes of `vault` sharing words with `terms`, best first, for relatedness.
+///
+/// `bm25` reads every match of the words it weighs, so the rarest words are
+/// taken while their matches stay within `RELATED_MATCHES`: a word left out
+/// is common enough to say little. When even the rarest is more common than
+/// that, the first matches are returned unranked.
+pub(crate) fn keyword_candidates(
+    c: &Connection,
+    vault: &str,
+    terms: &[String],
+    exclude: &str,
+    limit: usize,
+) -> Result<Vec<String>, String> {
+    let phrases: Vec<String> = terms
+        .iter()
+        .map(|term| term.trim())
+        .filter(|term| term.chars().any(char::is_alphanumeric))
+        .take(16)
+        .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
+        .collect();
+    if phrases.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let error = |e: rusqlite::Error| e.to_string();
+    let mut sql = fts_sql(c, vault, MENTION_CANDIDATES_SQL)?.into_owned();
+    // The temporary index is filled once, above.
+    let count_sql = if sql == MENTION_CANDIDATES_SQL {
+        FTS_MATCH_COUNT_SQL.to_string()
+    } else {
+        point_at_scoped(FTS_MATCH_COUNT_SQL)
+    };
+    let mut count = c.prepare(&count_sql).map_err(error)?;
+    let mut counted = Vec::with_capacity(phrases.len());
+    for phrase in &phrases {
+        let matches: i64 = count
+            .query_row(params![phrase, RELATED_MATCHES + 1], |r| r.get(0))
+            .map_err(error)?;
+        if matches > 0 {
+            counted.push((matches, phrase.as_str()));
+        }
+    }
+    counted.sort_unstable();
+    let mut total = 0;
+    let rare: Vec<&str> = counted
+        .iter()
+        .take_while(|(matches, _)| {
+            total += matches;
+            total <= RELATED_MATCHES
+        })
+        .map(|(_, phrase)| *phrase)
+        .collect();
+    let query = if rare.is_empty() {
+        sql = sql
+            .replace("bm25(knowledge_fts,0,0,3,1)", "0.0")
+            .replace("bm25(scoped_fts,0,0,3,1)", "0.0");
+        phrases.join(" OR ")
+    } else {
+        rare.join(" OR ")
+    };
+    // Ranked queries read every match; unranked ones stop at enough rows.
+    let rows = if rare.is_empty() {
+        limit.saturating_mul(16)
+    } else {
+        RELATED_MATCHES as usize
+    };
+    let mut stmt = c.prepare(&sql).map_err(error)?;
+    let mut hits = stmt
+        .query_map(params![query, vault, exclude, rows as i64], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+        })
+        .map_err(error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(error)?;
+    hits.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    let mut seen = HashSet::new();
+    Ok(hits
+        .into_iter()
+        .filter(|(path, _)| seen.insert(path.clone()))
+        .take(limit)
+        .map(|(path, _)| path)
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2854,6 +2943,29 @@ pub(crate) mod scale_timing {
         c.execute_batch("COMMIT").unwrap();
         crate::resolver::mark_edge_targets_ready(c, &vault);
         vault
+    }
+
+    #[test]
+    fn keyword_candidates_reach_a_small_vault_beside_a_huge_one() {
+        let c = crate::db::Database::open(":memory:").unwrap().conn;
+        // Every note of the big vault says "common"; few of the small one do.
+        let big = synthetic_vault(&c, "/big", 21_000, 1);
+        let small = synthetic_vault(&c, "/small", 50, 20);
+        let terms = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        let found = keyword_candidates(&c, &small, &terms(&["common"]), "", 10).unwrap();
+        assert_eq!(found.len(), 3, "{found:?}");
+        assert!(found.iter().all(|path| path.contains("small")), "{found:?}");
+        // Too common to rank in the big vault: bounded, still from that vault.
+        let found = keyword_candidates(&c, &big, &terms(&["common"]), "", 10).unwrap();
+        assert_eq!(found.len(), 10);
+        assert!(found.iter().all(|path| path.contains("big")), "{found:?}");
+        // A rare word still ranks beside a word that is in every note.
+        let found =
+            keyword_candidates(&c, &big, &terms(&["common", "number17000"]), "", 10).unwrap();
+        assert!(found[0].ends_with("n0017000.md"), "{found:?}");
+        let own = found[0].clone();
+        let again = keyword_candidates(&c, &big, &terms(&["number17000"]), &own, 10).unwrap();
+        assert!(again.is_empty(), "the note itself is excluded: {again:?}");
     }
 
     #[test]

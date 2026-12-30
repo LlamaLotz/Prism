@@ -113,6 +113,15 @@ pub fn load(app: &tauri::AppHandle) -> Result<Arc<GemmaEmbedder>, String> {
     Ok(embedder)
 }
 
+/// Frees the cached model once nothing else holds it; `load` brings it back.
+pub fn unload() {
+    if let Ok(mut guard) = cache().lock() {
+        if guard.as_ref().is_some_and(|model| Arc::strong_count(model) == 1) {
+            *guard = None;
+        }
+    }
+}
+
 fn env_dir() -> Option<PathBuf> {
     std::env::var_os("PRISM_GEMMA_MODEL_DIR").map(PathBuf::from)
 }

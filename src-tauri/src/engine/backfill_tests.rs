@@ -1,0 +1,244 @@
+use std::cell::{Cell, RefCell};
+
+use super::*;
+use crate::db::Database;
+
+struct Fake<'a> {
+    conn: &'a Connection,
+    embedded: RefCell<Vec<String>>,
+    /// Calls of `wait` left before `blocked` clears; negative never blocks.
+    blocked_for: Cell<i32>,
+    cancel_after: Cell<usize>,
+    events: RefCell<Vec<EmbeddingProgress>>,
+}
+
+impl<'a> Fake<'a> {
+    fn new(conn: &'a Connection) -> Self {
+        Fake {
+            conn,
+            embedded: RefCell::new(Vec::new()),
+            blocked_for: Cell::new(-1),
+            cancel_after: Cell::new(usize::MAX),
+            events: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.embedded.borrow().clone()
+    }
+}
+
+impl Host for Fake<'_> {
+    fn check(&self) -> Result<(), String> {
+        if self.embedded.borrow().len() >= self.cancel_after.get() {
+            return Err("Operation cancelled".into());
+        }
+        Ok(())
+    }
+
+    fn embed(&self, path: &str, content: &str) -> Result<(), String> {
+        if content == "bad" {
+            return Err("model refused".into());
+        }
+        for kind in ["note", "block"] {
+            self.conn
+                .execute(
+                    "INSERT OR REPLACE INTO knowledge_embedding_provenance(path,kind,hash,model)
+                     VALUES (?1,?2,'hash',?3)",
+                    params![path, kind, gemma::MODEL_SIGNATURE],
+                )
+                .unwrap();
+        }
+        let name = std::path::Path::new(path).file_stem().unwrap();
+        self.embedded
+            .borrow_mut()
+            .push(name.to_string_lossy().into_owned());
+        Ok(())
+    }
+
+    fn blocked(&self) -> Option<String> {
+        (self.blocked_for.get() > 0).then(|| "busy".to_string())
+    }
+
+    fn wait(&self) -> Result<(), String> {
+        self.blocked_for.set(self.blocked_for.get() - 1);
+        Ok(())
+    }
+
+    fn emit(&self, progress: &EmbeddingProgress) {
+        self.events.borrow_mut().push(progress.clone());
+    }
+}
+
+struct Setup {
+    db: Database,
+    dir: tempfile::TempDir,
+    vault: String,
+}
+
+impl Setup {
+    fn new() -> Self {
+        let db = Database::open(":memory:").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let vault = crate::knowledge::vault(&db.conn, dir.path()).unwrap();
+        Setup { db, dir, vault }
+    }
+
+    /// `content` of `None` leaves the file missing.
+    fn note(&self, name: &str, updated: i64, content: Option<&str>) -> String {
+        let file = self.dir.path().join(format!("{name}.md"));
+        if let Some(content) = content {
+            std::fs::write(&file, content).unwrap();
+        }
+        let path = file.to_string_lossy().into_owned();
+        self.db
+            .conn
+            .execute(
+                "INSERT INTO knowledge_notes(id,vault_id,path,title,hash,updated_at)
+                 VALUES (?1,?2,?1,?1,'hash',?3)",
+                params![path, self.vault, updated],
+            )
+            .unwrap();
+        path
+    }
+}
+
+/// The open-note slot is process wide, so these run as one test.
+#[test]
+fn backfill_orders_skips_pauses_and_resumes() {
+    let setup = Setup::new();
+    let conn = &setup.db.conn;
+    setup.note("old", 10, Some("text"));
+    let opened_note = setup.note("open", 5, Some("text"));
+    setup.note("recent", 30, Some("text"));
+    setup.note("missing", 25, None);
+    setup.note("refused", 20, Some("bad"));
+    note_opened(&opened_note);
+
+    let host = Fake::new(conn);
+    assert_eq!(run(conn, &setup.vault, &host).unwrap(), 3);
+    assert_eq!(host.names(), ["open", "recent", "old"]);
+    let last = host.events.borrow().last().cloned().unwrap();
+    assert_eq!(last.state, "idle");
+    assert_eq!(
+        (last.embedded_notes, last.total_notes, last.failed_notes),
+        (3, 5, 2)
+    );
+
+    // A restart redoes only what failed.
+    let host = Fake::new(conn);
+    assert_eq!(run(conn, &setup.vault, &host).unwrap(), 0);
+    assert!(host.names().is_empty());
+
+    // Small backlogs run at once even while blocked.
+    setup.note("late", 40, Some("text"));
+    let host = Fake::new(conn);
+    host.blocked_for.set(5);
+    assert_eq!(run(conn, &setup.vault, &host).unwrap(), 1);
+    assert!(host.events.borrow().iter().all(|e| e.state != "paused"));
+
+    // A large one waits, reports why, then continues page by page.
+    conn.execute_batch("BEGIN").unwrap();
+    for i in 0..600 {
+        setup.note(&format!("bulk{i:03}"), 100 + i, Some("text"));
+    }
+    conn.execute_batch("COMMIT").unwrap();
+    let host = Fake::new(conn);
+    host.blocked_for.set(3);
+    host.cancel_after.set(10);
+    assert!(
+        run(conn, &setup.vault, &host).is_err(),
+        "cancellation stops it"
+    );
+    assert!(host
+        .events
+        .borrow()
+        .iter()
+        .any(|e| e.state == "paused" && e.reason.as_deref() == Some("busy")));
+    assert_eq!(host.names()[0], "bulk599", "newest first");
+
+    let host = Fake::new(conn);
+    assert_eq!(run(conn, &setup.vault, &host).unwrap(), 590);
+    let mut names = host.names();
+    names.sort();
+    names.dedup();
+    assert_eq!(names.len(), 590, "nothing is embedded twice");
+}
+
+#[test]
+fn large_vaults_answer_progress_from_stored_totals() {
+    let setup = Setup::new();
+    let conn = &setup.db.conn;
+    let model = gemma::MODEL_SIGNATURE;
+    for i in 0..3 {
+        setup.note(&format!("n{i}"), i, None);
+    }
+    let quick = |count_now| quick_totals(conn, &setup.vault, model, count_now).unwrap();
+    assert_eq!(quick(10), (Some((0, 3)), false), "a small vault is counted");
+    assert_eq!(quick(2), (None, true), "a large one is not");
+    store_totals(conn, &setup.vault, (1, 2)).unwrap();
+    assert_eq!(quick(2), (Some((1, 2)), false));
+    conn.execute("UPDATE maintenance_state SET updated_at=0", [])
+        .unwrap();
+    assert_eq!(quick(2), (Some((1, 2)), true), "old totals are recounted");
+}
+
+#[test]
+fn backfill_queries_use_indexes() {
+    let setup = Setup::new();
+    let conn = &setup.db.conn;
+    let scope = crate::engine::vectors::Scope {
+        root: String::new(),
+        model: None,
+        dims: 4,
+    };
+    // Creates the engine's indexes.
+    crate::engine::vectors::VectorIndex::in_memory(conn, scope).unwrap();
+    for sql in [page_sql(), open_note_sql()] {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let nulls = vec![rusqlite::types::Null; stmt.parameter_count()];
+        let lines: Vec<String> = stmt
+            .query_map(rusqlite::params_from_iter(nulls), |r| r.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(lines.iter().all(|l| !l.starts_with("SCAN")), "{lines:?}");
+        assert!(
+            lines.iter().all(|l| !l.contains("TEMP B-TREE")),
+            "{lines:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "measurement: run in release with --nocapture"]
+fn counting_progress_over_a_million_notes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path().join("vault.db").to_str().unwrap()).unwrap();
+    let vault = crate::knowledge::vault(&db.conn, dir.path()).unwrap();
+    let c = &db.conn;
+    c.execute_batch("BEGIN").unwrap();
+    for i in 0..1_000_000 {
+        let path = format!("{}/folder{:03}/note-{i:07}.md", dir.path().display(), i % 1000);
+        c.prepare_cached(
+            "INSERT INTO knowledge_notes(id,vault_id,path,title,hash) VALUES (?1,?2,?1,?1,'hash')",
+        )
+        .unwrap()
+        .execute(params![path, vault])
+        .unwrap();
+        for kind in ["note", "block_i8"] {
+            c.prepare_cached(
+                "INSERT INTO knowledge_embedding_provenance(path,kind,hash,model) VALUES (?1,?2,'hash',?3)",
+            )
+            .unwrap()
+            .execute(params![path, kind, gemma::MODEL_SIGNATURE])
+            .unwrap();
+        }
+    }
+    c.execute_batch("COMMIT").unwrap();
+    for _ in 0..3 {
+        let started = Instant::now();
+        let counted = counts(c, &vault, gemma::MODEL_SIGNATURE).unwrap();
+        println!("progress counts {counted:?} in {:?}", started.elapsed());
+    }
+}

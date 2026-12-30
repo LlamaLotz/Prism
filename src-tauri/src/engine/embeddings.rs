@@ -1,31 +1,26 @@
-//! Local semantic embeddings + HNSW vector search.
+//! Local semantic embeddings and vector search.
 //!
 //! Uses the shared EmbeddingGemma 300M q8 ONNX embedder
 //! (`crate::structure::gemma`) to produce 768-dimensional embeddings, and
-//! `hnsw_rs` for logarithmic-time approximate nearest neighbour search at both
-//! note and block granularity. The legacy `fastembed` BGE model is retained
-//! only as an offline fallback for the structure layer when EmbeddingGemma
-//! cannot be loaded.
+//! `engine::vectors` for nearest-neighbour search at both note and block
+//! granularity: binary signatures nominate candidates and the exact vectors in
+//! SQLite rank them, so memory does not grow with the vault. The legacy
+//! `fastembed` BGE model is retained only as an offline fallback for the
+//! structure layer when EmbeddingGemma cannot be loaded.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use fastembed::{EmbeddingModel, InitOptions, TextEmbedding};
-use hnsw_rs::prelude::*;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::db::{
-    clear_block_embeddings, clear_note_embedding, get_block_texts, load_all_block_embeddings,
-    load_all_embeddings, load_block_embeddings_for_note, save_block_embedding,
-    save_note_embedding, BlockEmbedding, SemanticMatch,
+    get_block_texts, load_block_embeddings_for_note, save_note_embedding, BlockEmbedding,
+    SemanticMatch,
 };
+use crate::engine::vectors::{self, BlockHit, NoteHit, Scope, VectorIndex};
 use crate::structure::gemma::{self, GemmaEmbedder};
-
-/// Graph construction parameters (accuracy/speed trade-off).
-const HNSW_MAX_CONNECTION: usize = 24;
-const HNSW_EF_CONSTRUCTION: usize = 200;
-const HNSW_EF_SEARCH: usize = 128;
 
 /// Calibrated EmbeddingGemma minimum similarity for a LinkHub match.
 /// Runtime-configurable through `linking.similarityThreshold`.
@@ -64,6 +59,8 @@ const RRF_RANK_CONSTANT: f32 = 60.0;
 /// Candidate notes reranked with exact chunk × chunk cosine similarity.
 const MAX_RERANK_CANDIDATES: usize = 48;
 const MAX_BM25_CANDIDATES: usize = 32;
+/// Notes sharing a tag with the query note that join the rerank set.
+const MAX_TAG_CANDIDATES: usize = 32;
 
 /// Retained for compatibility with the file-size gates: note-level embeddings
 /// truncate to the model context, and blocks handle everything else.
@@ -124,344 +121,71 @@ pub fn mean_pool_l2_normalized(vectors: &[Vec<f32>]) -> Option<Vec<f32>> {
     Some(mean.into_iter().map(|value| value as f32).collect())
 }
 
-fn next_pow2(n: usize) -> usize {
-    let mut v = n.max(2);
-    while v & (v - 1) != 0 {
-        v &= v - 1;
-    }
-    v << 1
-}
-
-fn hnsw_capacity_for(count: usize) -> usize {
-    if count == 0 {
-        16
-    } else {
-        next_pow2(count).max(16)
-    }
-}
-
-fn hnsw_max_layer(capacity: usize) -> usize {
-    16.min((capacity as f32).ln().trunc() as usize).max(1)
-}
-
-fn build_hnsw(pairs: &[(&Vec<f32>, usize)]) -> Hnsw<'static, f32, DistCosine> {
-    let capacity = hnsw_capacity_for(pairs.len());
-    let hnsw = Hnsw::<f32, DistCosine>::new(
-        HNSW_MAX_CONNECTION,
-        capacity,
-        hnsw_max_layer(capacity),
-        HNSW_EF_CONSTRUCTION,
-        DistCosine {},
-    );
-    // Small graphs are inserted sequentially for deterministic connectivity;
-    // large vault indexes use the parallel builder.
-    if pairs.len() <= 64 {
-        for (vector, id) in pairs {
-            hnsw.insert((vector.as_slice(), *id));
-        }
-    } else {
-        hnsw.parallel_insert(pairs);
-    }
-    hnsw
-}
-
-/// In-memory note-level vector index.
-struct EmbeddingIndex {
-    hnsw: Hnsw<'static, f32, DistCosine>,
-    points: Vec<Option<(String, Vec<f32>)>>,
-    id_map: HashMap<String, usize>,
-    stale_count: usize,
-    min_similarity: f32,
-}
-
-impl EmbeddingIndex {
-    fn from_embeddings(entries: Vec<(String, Vec<f32>)>, min_similarity: f32) -> Self {
-        let pairs: Vec<(&Vec<f32>, usize)> = entries
-            .iter()
-            .enumerate()
-            .map(|(id, (_, vec))| (vec, id))
-            .collect();
-        let hnsw = build_hnsw(&pairs);
-        let mut id_map = HashMap::with_capacity(entries.len());
-        let points = entries
-            .into_iter()
-            .enumerate()
-            .map(|(id, (note_id, vec))| {
-                id_map.insert(note_id.clone(), id);
-                Some((note_id, vec))
-            })
-            .collect();
-        EmbeddingIndex {
-            hnsw,
-            points,
-            id_map,
-            stale_count: 0,
-            min_similarity,
-        }
-    }
-
-    fn insert_new(&mut self, note_id: String, vector: Vec<f32>) {
-        let id = self.points.len();
-        self.hnsw.insert((vector.as_slice(), id));
-        self.id_map.insert(note_id.clone(), id);
-        self.points.push(Some((note_id, vector)));
-    }
-
-    fn rebuild(&mut self) {
-        let live: Vec<(String, Vec<f32>)> = self.points.iter().flatten().cloned().collect();
-        let pairs: Vec<(&Vec<f32>, usize)> = live
-            .iter()
-            .enumerate()
-            .map(|(id, (_, vec))| (vec, id))
-            .collect();
-        self.hnsw = build_hnsw(&pairs);
-        self.id_map.clear();
-        self.points = live
-            .into_iter()
-            .enumerate()
-            .map(|(id, (note_id, vec))| {
-                self.id_map.insert(note_id.clone(), id);
-                Some((note_id, vec))
-            })
-            .collect();
-        self.stale_count = 0;
-    }
-
-    fn upsert(&mut self, note_id: &str, vector: Vec<f32>) {
-        if let Some(&old_id) = self.id_map.get(note_id) {
-            if let Some(slot) = self.points.get_mut(old_id) {
-                *slot = None;
-                self.stale_count += 1;
-            }
-            if self.stale_count > self.points.len() / 2 && self.stale_count > 32 {
-                self.rebuild();
-            }
-        }
-        self.insert_new(note_id.to_string(), vector);
-    }
-
-    /// Whole-note vector for `note_id`, when indexed.
-    fn vector_for(&self, note_id: &str) -> Option<&Vec<f32>> {
-        let id = *self.id_map.get(note_id)?;
-        self.points.get(id)?.as_ref().map(|(_, vector)| vector)
-    }
-
-    fn remove(&mut self, note_id: &str) {
-        if let Some(&old_id) = self.id_map.get(note_id) {
-            if let Some(slot) = self.points.get_mut(old_id) {
-                *slot = None;
-                self.stale_count += 1;
-            }
-            self.id_map.remove(note_id);
-            if self.stale_count > self.points.len() / 2 && self.stale_count > 32 {
-                self.rebuild();
-            }
-        }
-    }
-
-    fn search(&self, query: &[f32], top_k: usize, exclude_note_id: &str) -> Vec<SemanticMatch> {
-        let candidates = self
-            .hnsw
-            .search(query, top_k.max(8) * 4, HNSW_EF_SEARCH);
-        let best =
-            self.collect_matches(&candidates, exclude_note_id, Some(self.min_similarity));
-        let mut matches: Vec<SemanticMatch> = best
-            .into_iter()
-            .map(|(note_id, score)| SemanticMatch {
-                note_id,
-                score,
-                matched_text: None,
-                matched_block_id: None,
-            })
-            .collect();
-        matches.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.note_id.cmp(&b.note_id)));
-        matches.truncate(top_k);
-        matches
-    }
-
-    /// Candidate note scores without applying the LinkHub threshold yet.
-    fn raw_search(
+/// Where ranking gets its candidates and their exact vectors.
+trait Lookup {
+    fn block_hits(
         &self,
-        query: &[f32],
-        candidate_k: usize,
-        exclude_note_id: &str,
-    ) -> Vec<(String, f32)> {
-        let candidates = self
-            .hnsw
-            .search(query, candidate_k.max(8), HNSW_EF_SEARCH);
-        let best = self.collect_matches(&candidates, exclude_note_id, None);
-        let mut out: Vec<(String, f32)> = best.into_iter().collect();
-        out.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        out
-    }
-
-    fn collect_matches(
-        &self,
-        candidates: &[Neighbour],
-        exclude_note_id: &str,
-        min_score: Option<f32>,
-    ) -> HashMap<String, f32> {
-        let mut best: HashMap<String, f32> = HashMap::with_capacity(candidates.len());
-        for neighbour in candidates {
-            let ext_id = neighbour.get_origin_id();
-            let slot = match self.points.get(ext_id) {
-                Some(Some(slot)) => slot,
-                _ => continue,
-            };
-            if slot.0 == exclude_note_id {
-                continue;
-            }
-            let score = (1.0 - neighbour.get_distance()).clamp(0.0, 1.0);
-            if let Some(min) = min_score {
-                if score < min {
-                    continue;
-                }
-            }
-            let entry = best.entry(slot.0.clone()).or_insert(0.0);
-            if score > *entry {
-                *entry = score;
-            }
-        }
-        best
-    }
-}
-
-#[derive(Clone, Debug)]
-struct BlockPoint {
-    note_id: String,
-    block_id: String,
-    vector: Vec<f32>,
-}
-
-/// In-memory HNSW index over block embeddings (paragraph/section chunks).
-/// LinkHub queries this instead of scanning every block vector linearly.
-struct BlockIndex {
-    hnsw: Hnsw<'static, f32, DistCosine>,
-    points: Vec<Option<BlockPoint>>,
-    id_map: HashMap<(String, String), usize>,
-    note_slots: HashMap<String, Vec<usize>>,
-    stale_count: usize,
-}
-
-impl BlockIndex {
-    fn build(points: Vec<BlockPoint>) -> Self {
-        let pairs: Vec<(&Vec<f32>, usize)> = points
-            .iter()
-            .enumerate()
-            .map(|(id, point)| (&point.vector, id))
-            .collect();
-        let hnsw = build_hnsw(&pairs);
-        let mut id_map = HashMap::with_capacity(points.len());
-        let mut note_slots: HashMap<String, Vec<usize>> = HashMap::new();
-        let stored = points
-            .into_iter()
-            .enumerate()
-            .map(|(id, point)| {
-                id_map.insert((point.note_id.clone(), point.block_id.clone()), id);
-                note_slots.entry(point.note_id.clone()).or_default().push(id);
-                Some(point)
-            })
-            .collect();
-        BlockIndex {
-            hnsw,
-            points: stored,
-            id_map,
-            note_slots,
-            stale_count: 0,
-        }
-    }
-
-    fn insert_point(&mut self, point: BlockPoint) {
-        let id = self.points.len();
-        self.hnsw.insert((point.vector.as_slice(), id));
-        self.id_map
-            .insert((point.note_id.clone(), point.block_id.clone()), id);
-        self.note_slots
-            .entry(point.note_id.clone())
-            .or_default()
-            .push(id);
-        self.points.push(Some(point));
-    }
-
-    fn replace_note(&mut self, note_id: &str, points: Vec<BlockPoint>) {
-        if let Some(slots) = self.note_slots.remove(note_id) {
-            for id in slots {
-                if let Some(slot) = self.points.get_mut(id).and_then(|slot| slot.take()) {
-                    self.id_map.remove(&(slot.note_id, slot.block_id));
-                    self.stale_count += 1;
-                }
-            }
-        }
-        for point in points {
-            self.insert_point(point);
-        }
-        if self.stale_count > self.points.len().max(1) / 2 && self.stale_count > 32 {
-            self.rebuild();
-        }
-    }
-
-    fn rebuild(&mut self) {
-        let live: Vec<BlockPoint> = self.points.iter().filter_map(|point| point.clone()).collect();
-        *self = Self::build(live);
-    }
-
-    /// All live `(block_id, vector)` chunks stored for `note_id`.
-    fn chunks_for_note(&self, note_id: &str) -> Vec<(String, Vec<f32>)> {
-        let Some(slots) = self.note_slots.get(note_id) else {
-            return Vec::new();
-        };
-        slots
-            .iter()
-            .filter_map(|&slot| self.points.get(slot).and_then(|point| point.as_ref()))
-            .map(|point| (point.block_id.clone(), point.vector.clone()))
-            .collect()
-    }
-
-    /// HNSW search returning `(note_id, block_id, score)` for live points,
-    /// sorted by descending cosine similarity, best per `(note, block)`.
-    fn search(
-        &self,
-        query: &[f32],
-        limit: usize,
+        conn: &Connection,
+        queries: &[&[f32]],
+        k: usize,
         exclude_note_id: Option<&str>,
-    ) -> Vec<(String, String, f32)> {
-        if limit == 0 || self.points.is_empty() {
-            return Vec::new();
-        }
-        let candidate_k = limit.saturating_mul(4).max(16);
-        let candidates = self.hnsw.search(query, candidate_k, HNSW_EF_SEARCH);
-        let mut best: HashMap<(String, String), f32> = HashMap::with_capacity(candidates.len());
-        for neighbour in candidates {
-            let ext_id = neighbour.get_origin_id();
-            let Some(point) = self.points.get(ext_id).and_then(|point| point.as_ref()) else {
-                continue;
-            };
-            if exclude_note_id.is_some_and(|excluded| excluded == point.note_id) {
-                continue;
-            }
-            let score = (1.0 - neighbour.get_distance()).clamp(0.0, 1.0);
-            let entry = best
-                .entry((point.note_id.clone(), point.block_id.clone()))
-                .or_insert(0.0);
-            if score > *entry {
-                *entry = score;
-            }
-        }
-        let mut out: Vec<(String, String, f32)> = best
+    ) -> Result<Vec<BlockHit>, String>;
+    fn note_hits(
+        &self,
+        conn: &Connection,
+        queries: &[&[f32]],
+        k: usize,
+        exclude_note_id: Option<&str>,
+    ) -> Result<Vec<NoteHit>, String>;
+    /// All stored `(block_id, vector)` chunks of a note.
+    fn chunks_for_note(
+        &self,
+        conn: &Connection,
+        note_id: &str,
+    ) -> Result<Vec<(String, Vec<f32>)>, String>;
+    /// Whole-note vector, when stored.
+    fn vector_for(&self, conn: &Connection, note_id: &str) -> Result<Option<Vec<f32>>, String>;
+}
+
+impl Lookup for VectorIndex {
+    fn block_hits(
+        &self,
+        conn: &Connection,
+        queries: &[&[f32]],
+        k: usize,
+        exclude_note_id: Option<&str>,
+    ) -> Result<Vec<BlockHit>, String> {
+        self.search_blocks(conn, queries, k, exclude_note_id)
+    }
+
+    fn note_hits(
+        &self,
+        conn: &Connection,
+        queries: &[&[f32]],
+        k: usize,
+        exclude_note_id: Option<&str>,
+    ) -> Result<Vec<NoteHit>, String> {
+        self.search_notes(conn, queries, k, exclude_note_id)
+    }
+
+    fn chunks_for_note(
+        &self,
+        conn: &Connection,
+        note_id: &str,
+    ) -> Result<Vec<(String, Vec<f32>)>, String> {
+        Ok(self
+            .note_blocks(conn, note_id)?
             .into_iter()
-            .map(|((note_id, block_id), score)| (note_id, block_id, score))
-            .collect();
-        out.sort_by(|a, b| {
-            b.2.total_cmp(&a.2)
-                .then(a.0.cmp(&b.0))
-                .then(a.1.cmp(&b.1))
-        });
-        out.truncate(limit);
-        out
+            .map(|block| (block.block_id, block.vector))
+            .collect())
+    }
+
+    fn vector_for(&self, conn: &Connection, note_id: &str) -> Result<Option<Vec<f32>>, String> {
+        self.note_vector(conn, note_id)
     }
 }
 
-/// On-disk path of a note (via the notes table), if resolvable.
+/// On-disk path of a note (via the notes table)/// On-disk path of a note (via the notes table), if resolvable.
 fn note_path(conn: &Connection, note_id: &str) -> Option<String> {
     conn.query_row(
         "SELECT path FROM notes WHERE id = ?1",
@@ -478,10 +202,6 @@ fn note_path(conn: &Connection, note_id: &str) -> Option<String> {
         .ok()
     })
     .or_else(|| Path::new(note_id).is_file().then(|| note_id.to_string()))
-}
-
-fn note_byte_len(conn: &Connection, note_id: &str) -> Option<u64> {
-    std::fs::metadata(&note_path(conn, note_id)?).ok().map(|m| m.len())
 }
 
 fn note_title(conn: &Connection, note_id: &str) -> String {
@@ -571,8 +291,151 @@ fn is_embeddable_content(content: &str) -> bool {
     !content.trim().is_empty()
 }
 
+/// True only when the indexed size proves the note too small to mean anything;
+/// an unknown size keeps the note.
 fn is_empty_note(conn: &Connection, note_id: &str) -> bool {
-    matches!(note_byte_len(conn, note_id), Some(len) if len < MIN_BLOCK_CHARS as u64)
+    conn.prepare_cached("SELECT size_bytes FROM knowledge_notes WHERE path=?1 AND deleted=0")
+        .and_then(|mut stmt| {
+            stmt.query_row([note_id], |row| row.get::<_, Option<i64>>(0))
+                .optional()
+        })
+        .ok()
+        .flatten()
+        .flatten()
+        .is_some_and(|size| size < MIN_BLOCK_CHARS as i64)
+}
+
+/// Both branches seek an index; a disjunction with `lower()` scanned every note.
+const TARGET_NOTES_SQL: &str = "SELECT id FROM notes WHERE id = ?1
+     UNION SELECT id FROM notes WHERE title = ?1 COLLATE NOCASE";
+
+/// Notes sharing a tag with `note_id`, as extra rerank candidates.
+const TAG_NEIGHBOURS_SQL: &str = "SELECT DISTINCT other.note_id FROM tags mine
+     JOIN tags other ON other.tag_name = mine.tag_name
+     WHERE mine.note_id = ?1 AND other.note_id <> ?1 LIMIT ?2";
+
+fn tag_neighbours(conn: &Connection, note_id: &str) -> Result<Vec<String>, String> {
+    let mut stmt = conn
+        .prepare_cached(TAG_NEIGHBOURS_SQL)
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![note_id, MAX_TAG_CANDIDATES as i64], |row| row.get(0))
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
+}
+
+/// The part of a generated block id that hashes the embedding input, so a block
+/// that only moved keeps its vector. `None` for hand-written anchors.
+fn input_key(block_id: &str) -> Option<&str> {
+    let (key, index) = block_id.rsplit_once('-')?;
+    let hash = key.strip_prefix("block-")?;
+    (hash.len() == 8
+        && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        && !index.is_empty()
+        && index.bytes().all(|b| b.is_ascii_digit()))
+    .then_some(key)
+}
+
+/// Chunks of a note as it is on disk now.
+fn current_chunks(conn: &Connection, note_id: &str) -> Vec<BlockChunk> {
+    note_path(conn, note_id)
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .map(|content| split_into_sections(&content, &note_title(conn, note_id)))
+        .unwrap_or_default()
+}
+
+/// Text of each block. Int8 rows keep none, so it is re-derived from the note.
+fn block_texts(
+    conn: &Connection,
+    pairs: &[(String, String)],
+) -> Result<HashMap<(String, String), String>, String> {
+    let mut texts = get_block_texts(conn, pairs)?;
+    let mut missing: HashMap<&str, Vec<&str>> = HashMap::new();
+    for pair in pairs {
+        if !texts.contains_key(pair) {
+            missing.entry(&pair.0).or_default().push(&pair.1);
+        }
+    }
+    for (note_id, block_ids) in missing {
+        let chunks = current_chunks(conn, note_id);
+        for block_id in block_ids {
+            let found = chunks.iter().find(|c| c.id == block_id).or_else(|| {
+                let key = input_key(block_id)?;
+                chunks.iter().find(|c| input_key(&c.id) == Some(key))
+            });
+            if let Some(chunk) = found {
+                texts.insert(
+                    (note_id.to_string(), block_id.to_string()),
+                    chunk.text.clone(),
+                );
+            }
+        }
+    }
+    Ok(texts)
+}
+
+/// Up to `limit` representative prose chunks of a note with their vectors.
+fn representative_blocks(
+    conn: &Connection,
+    vectors: &VectorIndex,
+    note_id: &str,
+    limit: usize,
+) -> Result<Vec<(String, String, Vec<f32>)>, String> {
+    let blocks = vectors.note_blocks(conn, note_id)?;
+    let chunks = if blocks.iter().any(|b| b.text.is_none()) {
+        current_chunks(conn, note_id)
+    } else {
+        Vec::new()
+    };
+    let by_id: HashMap<&str, &str> = chunks
+        .iter()
+        .map(|c| (c.id.as_str(), c.text.as_str()))
+        .collect();
+    let texts: Vec<&str> = blocks
+        .iter()
+        .map(|block| match &block.text {
+            Some(text) => text.as_str(),
+            None => by_id.get(block.block_id.as_str()).copied().unwrap_or(""),
+        })
+        .collect();
+    Ok(
+        crate::db::select_representative_indices_impl(&texts, &[], &[], limit)
+            .into_iter()
+            .map(|i| {
+                (
+                    blocks[i].block_id.clone(),
+                    texts[i].to_string(),
+                    blocks[i].vector.clone(),
+                )
+            })
+            .collect(),
+    )
+}
+
+/// Block vectors of a note, from the f32 rows or else the int8 rows.
+fn stored_block_vectors(
+    conn: &Connection,
+    note_id: &str,
+) -> Result<Vec<(String, Vec<f32>)>, String> {
+    let legacy = load_block_embeddings_for_note(conn, note_id)?;
+    if !legacy.is_empty() {
+        return Ok(legacy.into_iter().map(|(id, _, v)| (id, v)).collect());
+    }
+    vectors::ensure_columns(conn)?;
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT block_id, scale, vector FROM block_vectors_i8 WHERE note_id=?1 ORDER BY rowid",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([note_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                vectors::dequantize(row.get::<_, f64>(1)? as f32, &row.get::<_, Vec<u8>>(2)?),
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
 }
 
 fn excluded_note_ids(
@@ -598,7 +461,7 @@ fn excluded_note_ids(
         .query_map(params![note_id], |row| row.get::<_, String>(0))
         .map_err(|e| e.to_string())?;
     let mut title_resolver = conn
-        .prepare("SELECT id FROM notes WHERE lower(title) = lower(?1) OR id = ?1")
+        .prepare(TARGET_NOTES_SQL)
         .map_err(|e| e.to_string())?;
     for row in rows {
         let target = row.map_err(|e| e.to_string())?;
@@ -650,12 +513,12 @@ fn note_vector_from_stored_blocks(
     content: &str,
     signature: &str,
 ) -> Result<Option<Vec<f32>>, String> {
-    if !input_matches(conn, note_id, "block", content, signature) {
+    if !input_matches(conn, note_id, block_kind(conn, note_id), content, signature) {
         return Ok(None);
     }
-    let vectors: Vec<Vec<f32>> = load_block_embeddings_for_note(conn, note_id)?
+    let vectors: Vec<Vec<f32>> = stored_block_vectors(conn, note_id)?
         .into_iter()
-        .map(|(_, _, vector)| vector)
+        .map(|(_, vector)| vector)
         .collect();
     Ok(mean_pool_l2_normalized(&vectors))
 }
@@ -685,94 +548,60 @@ impl NoteAggregate {
     }
 }
 
-/// The semantic engine: shared EmbeddingGemma model + mutable HNSW indexes.
+/// The semantic engine: shared EmbeddingGemma model + on-disk vector index.
 pub struct EmbeddingEngine {
     inference: Mutex<()>,
     foreground_waiters: std::sync::atomic::AtomicUsize,
     last_used: Mutex<std::time::Instant>,
     embedder: Arc<GemmaEmbedder>,
     model_signature: String,
-    index: Mutex<EmbeddingIndex>,
-    blocks: Mutex<BlockIndex>,
+    vectors: Arc<VectorIndex>,
+    database: String,
     min_similarity: Mutex<f32>,
     backfill_batch_size: Mutex<usize>,
-    last_embedded_hash: Mutex<HashMap<String, u64>>,
 }
 
 impl EmbeddingEngine {
-    /// Uses the already-loaded shared EmbeddingGemma embedder and rebuilds the
-    /// HNSW indexes from SQLite. Stale vectors from other model signatures are
-    /// purged here; notes are never modified, and backfill re-embeds them in
-    /// the background.
+    /// Uses the already-loaded shared EmbeddingGemma embedder and opens the
+    /// vault's signature files. Vectors from other model signatures are purged
+    /// once per model change; notes are never modified, and backfill re-embeds
+    /// them in the background.
     pub fn new(
         conn: &Connection,
         embedder: Arc<GemmaEmbedder>,
         config: &crate::config::RuntimeConfig,
     ) -> Result<Self, String> {
         let model_signature = gemma::MODEL_SIGNATURE.to_string();
-        let stale = purge_stale_embeddings(conn, &model_signature)?;
+        let stale = purge_on_model_change(conn, &model_signature)?;
         if stale > 0 {
             println!(
                 "[embeddings] purged {stale} embedding row(s) from a previous model; background re-index will refresh them"
             );
         }
-
-        // Drop stored embeddings for empty/near-empty notes and mismatched
-        // vectors. Stale-provenance rows were already removed above.
-        let stored = load_all_embeddings(conn)?;
-        let entries = stored
-            .into_iter()
-            .filter(|(note_id, vector)| {
-                if is_empty_note(conn, note_id) {
-                    let _ = clear_note_embedding(conn, note_id);
-                    false
-                } else {
-                    vector.len() == gemma::DIMENSIONS
-                        && known_model(conn, note_id, "note", &model_signature)
-                        && (config.vault_path.is_empty()
-                            || crate::path_util::relative_to(
-                                Path::new(&config.vault_path),
-                                Path::new(note_id),
-                            )
-                            .is_some())
-                }
-            })
-            .collect();
-        let min_similarity = config.linking.similarity_threshold.clamp(0.0, 1.0);
-        let index = EmbeddingIndex::from_embeddings(entries, min_similarity);
-
-        let block_points: Vec<BlockPoint> = load_all_block_embeddings(conn)?
-            .into_iter()
-            .filter(|(note_id, _, _, vector)| {
-                vector.len() == gemma::DIMENSIONS
-                    && !is_empty_note(conn, note_id)
-                    && known_model(conn, note_id, "block", &model_signature)
-                    && (config.vault_path.is_empty()
-                        || crate::path_util::relative_to(
-                            Path::new(&config.vault_path),
-                            Path::new(note_id),
-                        )
-                        .is_some())
-            })
-            .map(|(note_id, block_id, _text, vector)| BlockPoint {
-                note_id,
-                block_id,
-                vector,
-            })
-            .collect();
-        let blocks = BlockIndex::build(block_points);
-
+        let root = if config.vault_path.is_empty() {
+            String::new()
+        } else {
+            crate::path_util::path_id(Path::new(&config.vault_path))
+        };
+        let scope = Scope {
+            root: root.clone(),
+            model: Some(model_signature.clone()),
+            dims: gemma::DIMENSIONS,
+        };
+        let vectors = match vectors::signature_dir(conn, &root) {
+            Some(dir) => VectorIndex::open(conn, &dir, scope)?,
+            None => VectorIndex::in_memory(conn, scope)?,
+        };
         Ok(EmbeddingEngine {
             inference: Mutex::new(()),
             foreground_waiters: std::sync::atomic::AtomicUsize::new(0),
             last_used: Mutex::new(std::time::Instant::now()),
             embedder,
             model_signature,
-            index: Mutex::new(index),
-            blocks: Mutex::new(blocks),
-            min_similarity: Mutex::new(min_similarity),
+            vectors,
+            database: conn.path().unwrap_or_default().to_string(),
+            min_similarity: Mutex::new(config.linking.similarity_threshold.clamp(0.0, 1.0)),
             backfill_batch_size: Mutex::new(config.linking.embedding_batch_size.max(1)),
-            last_embedded_hash: Mutex::new(HashMap::new()),
         })
     }
 
@@ -838,14 +667,27 @@ impl EmbeddingEngine {
             return Ok(vec![]);
         }
         let vector = self.search_query_vector(text)?;
+        let conn = Connection::open(&self.database).map_err(|e| e.to_string())?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|e| e.to_string())?;
+        let limit = limit.min(1000);
+        let min_similarity = self.min_similarity();
         Ok(self
-            .index
-            .lock()
-            .unwrap()
-            .search(&vector, limit.min(1000), ""))
+            .vectors
+            .search_notes(&conn, &[&vector], limit, None)?
+            .into_iter()
+            .filter(|hit| hit.score >= min_similarity)
+            .take(limit)
+            .map(|hit| SemanticMatch {
+                note_id: hit.note_id,
+                score: hit.score,
+                matched_text: None,
+                matched_block_id: None,
+            })
+            .collect())
     }
 
-    /// Semantic query -> indexed blocks via the block HNSW graph.
+    /// Semantic query -> indexed blocks.
     pub fn search_blocks(
         &self,
         conn: &Connection,
@@ -856,19 +698,17 @@ impl EmbeddingEngine {
             return Ok(vec![]);
         }
         let vector = self.search_query_vector(text)?;
-        let hits = self
-            .blocks
-            .lock()
-            .unwrap()
-            .search(&vector, limit.min(1000), None);
+        let limit = limit.min(1000);
+        let mut hits = self.vectors.search_blocks(conn, &[&vector], limit, None)?;
+        hits.truncate(limit);
         let pairs: Vec<(String, String)> = hits
             .iter()
-            .map(|(note_id, block_id, _)| (note_id.clone(), block_id.clone()))
+            .map(|hit| (hit.note_id.clone(), hit.block_id.clone()))
             .collect();
-        let texts = get_block_texts(conn, &pairs)?;
+        let texts = block_texts(conn, &pairs)?;
         Ok(hits
             .into_iter()
-            .map(|(note_id, block_id, score)| BlockEmbedding {
+            .map(|BlockHit { note_id, block_id, score }| BlockEmbedding {
                 text: texts
                     .get(&(note_id.clone(), block_id.clone()))
                     .cloned()
@@ -907,13 +747,8 @@ impl EmbeddingEngine {
             .backfill_batch_size
             .lock()
             .map_err(|_| "Embedding settings unavailable; restart Prism")?;
-        let mut index = self
-            .index
-            .lock()
-            .map_err(|_| "Embedding index unavailable; restart Prism")?;
         *similarity = threshold;
         *batch_size = batch;
-        index.min_similarity = threshold;
         println!(
             "[embeddings] applied runtime config: similarity_threshold={threshold}, backfill_batch={batch}"
         );
@@ -957,11 +792,11 @@ impl EmbeddingEngine {
             .ok_or_else(|| "Embedding model returned no note vectors.".to_string())
     }
 
-    /// Embeds `content` (whole-note document embedding) and persists it to
-    /// SQLite + the in-memory note HNSW graph. Markdown/web chrome is cleaned
-    /// first; the full note is chunked and mean-pooled so late sections are not
-    /// front-truncated, and already-current block embeddings are reused with
-    /// zero duplicate inference.
+    /// Embeds `content` (whole-note document embedding) and persists it.
+    /// Markdown/web chrome is cleaned first; the full note is chunked and
+    /// mean-pooled so late sections are not front-truncated. The chunks are the
+    /// note's blocks, so they are stored as blocks first and never inferred
+    /// twice.
     pub fn generate_and_store(
         &self,
         conn: &Connection,
@@ -971,23 +806,17 @@ impl EmbeddingEngine {
         let cleaned = clean_markdown_for_embedding(content);
         if !is_embeddable_content(&cleaned) {
             crate::db::clear_note_embedding(conn, note_id)?;
-            self.index.lock().unwrap().remove(note_id);
-            self.last_embedded_hash.lock().unwrap().remove(note_id);
             println!("[embeddings] purged embedding for empty note: {note_id}");
+            // Recorded so the backfill does not revisit it until it changes.
+            return provenance(conn, note_id, "note", content, &self.model_signature);
+        }
+        if input_matches(conn, note_id, "note", content, &self.model_signature)
+            && crate::db::get_note_embedding(conn, note_id)?.is_some()
+        {
             return Ok(());
         }
 
-        let hash = fnv1a64(content.as_bytes());
-        {
-            let memo = self.last_embedded_hash.lock().unwrap();
-            if memo.get(note_id) == Some(&hash)
-                && input_matches(conn, note_id, "note", content, &self.model_signature)
-            {
-                return Ok(());
-            }
-        }
-
-        let title = note_title(conn, note_id);
+        self.generate_and_store_blocks(conn, note_id, content)?;
         let vector = match note_vector_from_stored_blocks(
             conn,
             note_id,
@@ -995,29 +824,29 @@ impl EmbeddingEngine {
             &self.model_signature,
         )? {
             Some(vector) => vector,
-            None => self.embed_note_chunk_average(&title, content)?,
+            None => self.embed_note_chunk_average(&note_title(conn, note_id), content)?,
         };
         crate::knowledge::jobs::checkpoint()?;
         ensure_current(note_id, content)?;
         save_note_embedding(conn, note_id, &vector)?;
-        provenance(conn, note_id, "note", content, &self.model_signature)?;
-        self.index.lock().unwrap().upsert(note_id, vector);
-        self.last_embedded_hash
-            .lock()
-            .unwrap()
-            .insert(note_id.to_string(), hash);
-        Ok(())
+        provenance(conn, note_id, "note", content, &self.model_signature)
     }
 
     fn note_query_units(&self, conn: &Connection, note_id: &str) -> Result<Vec<Vec<f32>>, String> {
-        let whole = crate::db::get_note_embedding(conn, note_id)?
+        let whole = self
+            .vectors
+            .note_vector(conn, note_id)?
             .filter(|vector| vector.len() == gemma::DIMENSIONS);
         let block_limit = if whole.is_some() {
             QUERY_UNIT_LIMIT.saturating_sub(1)
         } else {
             QUERY_UNIT_LIMIT
         };
-        let mut units = crate::db::get_note_block_vectors(conn, note_id, block_limit)?;
+        let mut units: Vec<Vec<f32>> =
+            representative_blocks(conn, &self.vectors, note_id, block_limit)?
+                .into_iter()
+                .map(|(_, _, vector)| vector)
+                .collect();
         if let Some(whole) = whole {
             units.insert(0, whole);
         }
@@ -1037,24 +866,18 @@ impl EmbeddingEngine {
         let candidate_k = top_k.max(8).saturating_mul(4);
         let mut block_scores: HashMap<(String, String), f32> = HashMap::new();
         let mut note_scores: HashMap<String, f32> = HashMap::new();
+        let queries: Vec<&[f32]> = units.iter().map(Vec::as_slice).collect();
+        for hit in self
+            .vectors
+            .search_blocks(conn, &queries, candidate_k, exclude_note_id)?
         {
-            let blocks = self.blocks.lock().unwrap();
-            let index = self.index.lock().unwrap();
-            for unit in units {
-                for (note_id, block_id, score) in blocks.search(unit, candidate_k, exclude_note_id)
-                {
-                    let entry = block_scores.entry((note_id, block_id)).or_insert(0.0);
-                    if score > *entry {
-                        *entry = score;
-                    }
-                }
-                for (note_id, score) in index.raw_search(unit, candidate_k, exclude_note_id.unwrap_or("")) {
-                    let entry = note_scores.entry(note_id).or_insert(0.0);
-                    if score > *entry {
-                        *entry = score;
-                    }
-                }
-            }
+            block_scores.insert((hit.note_id, hit.block_id), hit.score);
+        }
+        for hit in self
+            .vectors
+            .search_notes(conn, &queries, candidate_k, exclude_note_id)?
+        {
+            note_scores.insert(hit.note_id, hit.score);
         }
         let mut by_note: HashMap<String, Vec<(f32, String)>> = HashMap::new();
         for ((note_id, block_id), score) in block_scores {
@@ -1116,9 +939,6 @@ impl EmbeddingEngine {
             {
                 continue;
             }
-            if !Path::new(&candidate_id).is_file() {
-                continue;
-            }
             let candidate_title = note_title(conn, &candidate_id);
             let candidate_tags = tags_for_note(conn, &candidate_id);
             let boost = title_tag_boost(
@@ -1139,7 +959,11 @@ impl EmbeddingEngine {
             });
         }
         matches.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.note_id.cmp(&b.note_id)));
-        matches.truncate(top_k);
+        // Only the notes about to be returned are checked on disk.
+        let matches_on_disk = matches
+            .into_iter()
+            .filter(|m| Path::new(&m.note_id).is_file());
+        let mut matches: Vec<SemanticMatch> = matches_on_disk.take(top_k).collect();
 
         let keys: Vec<(String, String)> = matches
             .iter()
@@ -1150,7 +974,7 @@ impl EmbeddingEngine {
             })
             .collect();
         if !keys.is_empty() {
-            let texts = get_block_texts(conn, &keys)?;
+            let texts = block_texts(conn, &keys)?;
             for m in matches.iter_mut() {
                 if let Some(block_id) = &m.matched_block_id {
                     m.matched_text = texts.get(&(m.note_id.clone(), block_id.clone())).cloned();
@@ -1165,21 +989,18 @@ impl EmbeddingEngine {
         conn: &Connection,
         note_id: &str,
     ) -> Result<Vec<QueryChunk>, String> {
-        let mut chunks: Vec<QueryChunk> = crate::db::get_representative_block_embeddings(
-            conn,
-            note_id,
-            QUERY_UNIT_LIMIT,
-        )?
-        .into_iter()
-        .filter(|block| !block.vector.is_empty())
-        .map(|block| QueryChunk {
-            block_id: Some(block.block_id),
-            text: block.text,
-            vector: block.vector,
-        })
-        .collect();
+        let mut chunks: Vec<QueryChunk> =
+            representative_blocks(conn, &self.vectors, note_id, QUERY_UNIT_LIMIT)?
+                .into_iter()
+                .filter(|(_, _, vector)| !vector.is_empty())
+                .map(|(block_id, text, vector)| QueryChunk {
+                    block_id: Some(block_id),
+                    text,
+                    vector,
+                })
+                .collect();
         if chunks.is_empty() {
-            if let Some(vector) = crate::db::get_note_embedding(conn, note_id)? {
+            if let Some(vector) = self.vectors.note_vector(conn, note_id)? {
                 if !vector.is_empty() {
                     chunks.push(QueryChunk {
                         block_id: None,
@@ -1202,6 +1023,7 @@ impl EmbeddingEngine {
         note_id: &str,
         top_k: usize,
     ) -> Result<Vec<SemanticMatch>, String> {
+        crate::engine::backfill::note_opened(note_id);
         if is_empty_note(conn, note_id) || is_short_note(conn, note_id) {
             return Ok(vec![]);
         }
@@ -1215,16 +1037,14 @@ impl EmbeddingEngine {
             .unwrap_or_default();
         let query_cleaned = clean_markdown_for_embedding(&raw_content);
         let query_tags = tags_for_note(conn, note_id);
-        let blocks = self.blocks.lock().unwrap();
-        let index = self.index.lock().unwrap();
         rank_related(
             conn,
             note_id,
             &query_title,
             &query_cleaned,
             &query_chunks,
-            &blocks,
-            &index,
+            self.vectors.as_ref(),
+            self.vectors.as_ref(),
             top_k,
             self.min_similarity(),
             &query_tags,
@@ -1232,7 +1052,7 @@ impl EmbeddingEngine {
     }
 
     /// Finds notes semantically related to free-text (query/topic/LINK_SUGGEST)
-    /// using representative block+note HNSW aggregation. Uses the requested
+    /// using representative block+note aggregation. Uses the requested
     /// EmbeddingGemma task prefix: sentence similarity for note/topic
     /// relatedness, search result for search-style queries.
     pub(crate) fn find_related_text(
@@ -1259,43 +1079,45 @@ impl EmbeddingEngine {
     }
 
     /// Embeds a note's blocks with heading-aware chunking and replaces its
-    /// block embeddings + block HNSW points.
+    /// stored block vectors.
     pub fn generate_and_store_blocks(
         &self,
         conn: &Connection,
         note_id: &str,
         content: &str,
     ) -> Result<(), String> {
-        let hash = fnv1a64(content.as_bytes());
+        let title = note_title(conn, note_id);
+        let chunks = split_into_sections(content, &title);
+        let kind = block_kind(conn, note_id);
+        if input_matches(conn, note_id, kind, content, &self.model_signature)
+            && (chunks.is_empty() || !stored_block_vectors(conn, note_id)?.is_empty())
         {
-            let memo = self.last_embedded_hash.lock().unwrap();
-            if memo.get(note_id) == Some(&hash)
-                && input_matches(conn, note_id, "block", content, &self.model_signature)
-            {
-                return Ok(());
+            return Ok(());
+        }
+
+        // Reuse vectors of blocks whose embedding input is unchanged.
+        let mut by_key: HashMap<String, Vec<f32>> = HashMap::new();
+        let mut by_anchor: HashMap<String, Vec<f32>> = HashMap::new();
+        if known_model(conn, note_id, kind, &self.model_signature) {
+            for (block_id, vector) in stored_block_vectors(conn, note_id)? {
+                match input_key(&block_id) {
+                    Some(key) => by_key.insert(key.to_string(), vector),
+                    None => by_anchor.insert(block_id, vector),
+                };
             }
         }
 
-        let title = note_title(conn, note_id);
-        let chunks = split_into_sections(content, &title);
-
-        // Reuse vectors for blocks whose raw text/metadata (and therefore
-        // block id, which hashes the document input) are unchanged.
-        let existing: HashMap<(String, String), Vec<f32>> =
-            if known_model(conn, note_id, "block", &self.model_signature) {
-                load_block_embeddings_for_note(conn, note_id)?
-            } else {
-                vec![]
-            }
-            .into_iter()
-            .map(|(block_id, text, vector)| ((block_id, text), vector))
-            .collect();
-
-        let mut reused: Vec<(BlockChunk, Vec<f32>)> = Vec::new();
-        let mut to_embed: Vec<BlockChunk> = Vec::new();
-        for chunk in chunks {
-            match existing.get(&(chunk.id.clone(), chunk.text.clone())) {
-                Some(vector) => reused.push((chunk, vector.clone())),
+        let mut rows: Vec<(String, Vec<f32>)> = Vec::with_capacity(chunks.len());
+        let mut to_embed: Vec<&BlockChunk> = Vec::new();
+        for chunk in &chunks {
+            let reused = match input_key(&chunk.id) {
+                Some(key) => by_key.get(key),
+                None => by_anchor
+                    .get(&chunk.id)
+                    .filter(|_| anchor_unchanged(conn, note_id, chunk)),
+            };
+            match reused {
+                Some(vector) => rows.push((chunk.id.clone(), vector.clone())),
                 None => to_embed.push(chunk),
             }
         }
@@ -1315,62 +1137,38 @@ impl EmbeddingEngine {
                 to_embed.len()
             ));
         }
+        rows.extend(to_embed.iter().map(|c| c.id.clone()).zip(new_vectors));
 
         crate::knowledge::jobs::checkpoint()?;
         ensure_current(note_id, content)?;
-        {
-            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-            tx.execute(
-                "DELETE FROM block_embeddings WHERE note_id = ?1",
-                params![note_id],
-            )
-            .map_err(|e| e.to_string())?;
-            for (chunk, vector) in &reused {
-                save_block_embedding(&tx, note_id, &chunk.id, &chunk.text, vector)?;
-            }
-            for (chunk, vector) in to_embed.iter().zip(&new_vectors) {
-                save_block_embedding(&tx, note_id, &chunk.id, &chunk.text, vector)?;
-            }
-            tx.commit().map_err(|e| e.to_string())?;
-        }
+        vectors::write_blocks(
+            conn,
+            note_id,
+            &rows,
+            &crate::knowledge::blocks::hash(content),
+            &self.model_signature,
+        )?;
+        let chunk_pairs: Vec<(String, String)> = chunks
+            .into_iter()
+            .map(|chunk| (chunk.id, chunk.text))
+            .collect();
+        map_chunks(conn, note_id, &chunk_pairs, &self.model_signature)
+    }
 
-        let mut points: Vec<BlockPoint> = Vec::with_capacity(reused.len() + to_embed.len());
-        let mut chunk_pairs: Vec<(String, String)> = Vec::with_capacity(reused.len() + to_embed.len());
-        for (chunk, vector) in &reused {
-            points.push(BlockPoint {
-                note_id: note_id.to_string(),
-                block_id: chunk.id.clone(),
-                vector: vector.clone(),
-            });
-            chunk_pairs.push((chunk.id.clone(), chunk.text.clone()));
-        }
-        for (chunk, vector) in to_embed.iter().zip(&new_vectors) {
-            points.push(BlockPoint {
-                note_id: note_id.to_string(),
-                block_id: chunk.id.clone(),
-                vector: vector.clone(),
-            });
-            chunk_pairs.push((chunk.id.clone(), chunk.text.clone()));
-        }
-        self.blocks.lock().unwrap().replace_note(note_id, points);
-
-        provenance(conn, note_id, "block", content, &self.model_signature)?;
-        map_chunks(conn, note_id, &chunk_pairs, &self.model_signature)?;
-        self.last_embedded_hash
-            .lock()
-            .unwrap()
-            .insert(note_id.to_string(), hash);
-        Ok(())
+    /// Why the search index is behind or missing, while that is so.
+    pub(crate) fn index_failure(&self) -> Option<String> {
+        self.vectors.failure()
     }
 
     /// Returns the top-K semantically matching blocks from other notes for
-    /// `note_id`, using the block HNSW index and representative query units.
+    /// `note_id`, using representative query units.
     pub fn find_block_matches(
         &self,
         conn: &Connection,
         note_id: &str,
         top_k: usize,
     ) -> Result<Vec<BlockEmbedding>, String> {
+        crate::engine::backfill::note_opened(note_id);
         if is_empty_note(conn, note_id) || is_short_note(conn, note_id) {
             return Ok(vec![]);
         }
@@ -1381,41 +1179,34 @@ impl EmbeddingEngine {
         let excluded = excluded_note_ids(conn, note_id, "block")?;
         let min_sim = self.min_similarity();
         let candidate_k = top_k.max(8).saturating_mul(4);
-        let mut best: HashMap<(String, String), f32> = HashMap::new();
-        {
-            let blocks = self.blocks.lock().unwrap();
-            for unit in &units {
-                for (candidate_id, block_id, score) in
-                    blocks.search(unit, candidate_k, Some(note_id))
-                {
-                    if score < min_sim || excluded.contains(&candidate_id) {
-                        continue;
-                    }
-                    let entry = best.entry((candidate_id, block_id)).or_insert(0.0);
-                    if score > *entry {
-                        *entry = score;
-                    }
-                }
-            }
-        }
-        let mut scored: Vec<((String, String), f32)> = best
+        let queries: Vec<&[f32]> = units.iter().map(Vec::as_slice).collect();
+        let best: HashMap<(String, String), f32> = self
+            .vectors
+            .search_blocks(conn, &queries, candidate_k, Some(note_id))?
             .into_iter()
-            .filter(|((note_id, _), _)| {
-                !is_empty_note(conn, note_id) && Path::new(note_id).is_file()
-            })
+            .filter(|hit| hit.score >= min_sim && !excluded.contains(&hit.note_id))
+            .map(|hit| ((hit.note_id, hit.block_id), hit.score))
             .collect();
+        let mut scored: Vec<((String, String), f32)> = best.into_iter().collect();
         scored.sort_by(|a, b| {
             b.1.total_cmp(&a.1)
                 .then(a.0 .0.cmp(&b.0 .0))
                 .then(a.0 .1.cmp(&b.0 .1))
         });
-        scored.truncate(top_k);
+        // Only the blocks about to be returned are checked on disk.
+        let scored: Vec<((String, String), f32)> = scored
+            .into_iter()
+            .filter(|((note_id, _), _)| {
+                !is_empty_note(conn, note_id) && Path::new(note_id).is_file()
+            })
+            .take(top_k)
+            .collect();
 
         let pairs: Vec<(String, String)> = scored
             .iter()
             .map(|((note_id, block_id), _)| (note_id.clone(), block_id.clone()))
             .collect();
-        let texts = get_block_texts(conn, &pairs)?;
+        let texts = block_texts(conn, &pairs)?;
         Ok(scored
             .into_iter()
             .map(|((note_id, block_id), score)| BlockEmbedding {
@@ -1428,96 +1219,6 @@ impl EmbeddingEngine {
                 score,
             })
             .collect())
-    }
-
-    /// Embeds whole notes for backfill in configurable batches.
-    pub fn backfill(
-        &self,
-        conn: &Connection,
-        pending: Vec<(String, String)>,
-    ) -> Result<usize, String> {
-        let mut count = 0usize;
-        let batch_size = *self.backfill_batch_size.lock().unwrap();
-        let eligible: Vec<&(String, String)> = pending
-            .iter()
-            .filter(|(_, content)| is_embeddable_content(content))
-            .collect();
-        for chunk in eligible.chunks(batch_size.max(1)) {
-            let mut inputs: Vec<String> = Vec::new();
-            let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(chunk.len());
-            for (id, content) in chunk.iter().copied() {
-                let title = note_title(conn, id);
-                let start = inputs.len();
-                inputs.extend(note_embedding_inputs(content, &title));
-                ranges.push((start, inputs.len()));
-            }
-            let embeddings = if inputs.is_empty() {
-                Vec::new()
-            } else {
-                self.embed_inputs_serial(inputs)?
-            };
-            let mut index = self.index.lock().unwrap();
-            let mut memo = self.last_embedded_hash.lock().unwrap();
-            for ((id, content), (start, end)) in chunk.iter().copied().zip(ranges) {
-                let Some(vector) = mean_pool_l2_normalized(&embeddings[start..end]) else {
-                    continue;
-                };
-                save_note_embedding(conn, id, &vector)?;
-                provenance(conn, id, "note", content, &self.model_signature)?;
-                index.upsert(id, vector);
-                memo.insert(id.clone(), fnv1a64(content.as_bytes()));
-                count += 1;
-            }
-        }
-        Ok(count)
-    }
-
-    /// Embeds blocks for every pending note (first-run/upgrade backfill).
-    pub fn backfill_blocks(
-        &self,
-        conn: &Connection,
-        pending: Vec<(String, String)>,
-    ) -> Result<usize, String> {
-        let mut count = 0usize;
-        for (note_id, content) in &pending {
-            let title = note_title(conn, note_id);
-            let chunks = split_into_sections(content, &title);
-            clear_block_embeddings(conn, note_id)?;
-            if chunks.is_empty() {
-                self.blocks.lock().unwrap().replace_note(note_id, Vec::new());
-                self.last_embedded_hash.lock().unwrap().remove(note_id);
-                continue;
-            }
-            let inputs: Vec<String> = chunks
-                .iter()
-                .map(|chunk| gemma::document_input(&title, &chunk.heading_path, &chunk.text))
-                .collect();
-            let vectors = self.embed_inputs_serial(inputs)?;
-            let mut points = Vec::with_capacity(chunks.len());
-            let mut pairs = Vec::with_capacity(chunks.len());
-            {
-                let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-                for (chunk, vector) in chunks.iter().zip(vectors) {
-                    save_block_embedding(&tx, note_id, &chunk.id, &chunk.text, &vector)?;
-                    points.push(BlockPoint {
-                        note_id: note_id.clone(),
-                        block_id: chunk.id.clone(),
-                        vector,
-                    });
-                    pairs.push((chunk.id.clone(), chunk.text.clone()));
-                    count += 1;
-                }
-                tx.commit().map_err(|e| e.to_string())?;
-            }
-            self.blocks.lock().unwrap().replace_note(note_id, points);
-            provenance(conn, note_id, "block", content, &self.model_signature)?;
-            map_chunks(conn, note_id, &pairs, &self.model_signature)?;
-            self.last_embedded_hash
-                .lock()
-                .unwrap()
-                .insert(note_id.clone(), fnv1a64(content.as_bytes()));
-        }
-        Ok(count)
     }
 }
 
@@ -1972,16 +1673,6 @@ fn fnv1a32(bytes: &[u8]) -> u32 {
     for &b in bytes {
         hash ^= b as u32;
         hash = hash.wrapping_mul(0x01000193);
-    }
-    hash
-}
-
-/// FNV-1a 64-bit content hash for the last-embedded memo.
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
     }
     hash
 }
@@ -3037,8 +2728,8 @@ fn rank_related(
     query_title: &str,
     query_cleaned: &str,
     query_chunks: &[QueryChunk],
-    blocks: &BlockIndex,
-    index: &EmbeddingIndex,
+    blocks: &impl Lookup,
+    index: &impl Lookup,
     top_k: usize,
     min_similarity: f32,
     query_tags: &HashSet<String>,
@@ -3048,22 +2739,21 @@ fn rank_related(
     }
     let candidate_k = top_k.max(8).saturating_mul(4);
 
-    // 1. Dense candidate discovery via the block and note HNSW graphs.
+    // 1. Dense candidate discovery over block and note vectors.
+    let queries: Vec<&[f32]> = query_chunks.iter().map(|c| c.vector.as_slice()).collect();
     let mut dense_approx: HashMap<String, f32> = HashMap::new();
-    for chunk in query_chunks {
-        for (candidate, _block_id, score) in
-            blocks.search(&chunk.vector, candidate_k, Some(note_id))
-        {
-            let entry = dense_approx.entry(candidate).or_insert(0.0);
-            if score > *entry {
-                *entry = score;
-            }
-        }
-        for (candidate, score) in index.raw_search(&chunk.vector, candidate_k, note_id) {
-            let entry = dense_approx.entry(candidate).or_insert(0.0);
-            if score > *entry {
-                *entry = score;
-            }
+    let block_hits = blocks
+        .block_hits(conn, &queries, candidate_k, Some(note_id))?
+        .into_iter()
+        .map(|hit| (hit.note_id, hit.score));
+    let note_hits = index
+        .note_hits(conn, &queries, candidate_k.max(8), Some(note_id))?
+        .into_iter()
+        .map(|hit| (hit.note_id, hit.score));
+    for (candidate, score) in block_hits.chain(note_hits) {
+        let entry = dense_approx.entry(candidate).or_insert(0.0);
+        if score > *entry {
+            *entry = score;
         }
     }
 
@@ -3073,16 +2763,29 @@ fn rank_related(
         .iter()
         .map(|term| term.text.clone())
         .collect();
-    let bm25_hits = crate::db::fts_bm25_candidates(
-        conn,
-        &salient_strings,
-        note_id,
-        MAX_BM25_CANDIDATES.max(candidate_k.min(200)),
-    )
-    .unwrap_or_default();
+    // A note outside the index has no vault to search.
+    let vault: Option<String> = conn
+        .query_row(
+            "SELECT vault_id FROM knowledge_notes WHERE path=?1",
+            [note_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let bm25_hits = match vault {
+        Some(vault) => crate::knowledge::search::keyword_candidates(
+            conn,
+            &vault,
+            &salient_strings,
+            note_id,
+            MAX_BM25_CANDIDATES.max(candidate_k.min(200)),
+        )
+        .unwrap_or_default(),
+        None => Vec::new(),
+    };
     let mut bm25_rank: HashMap<String, usize> = HashMap::new();
     for (position, hit) in bm25_hits.iter().enumerate() {
-        bm25_rank.entry(hit.note_path.clone()).or_insert(position + 1);
+        bm25_rank.entry(hit.clone()).or_insert(position + 1);
     }
 
     // 3. Union of dense and lexical candidates, bounded for exact reranking.
@@ -3096,8 +2799,14 @@ fn rank_related(
     let mut candidates: Vec<String> = dense_candidates;
     let mut seen_candidates: HashSet<String> = candidates.iter().cloned().collect();
     for hit in &bm25_hits {
-        if seen_candidates.insert(hit.note_path.clone()) {
-            candidates.push(hit.note_path.clone());
+        if seen_candidates.insert(hit.clone()) {
+            candidates.push(hit.clone());
+        }
+    }
+
+    for neighbour in tag_neighbours(conn, note_id)? {
+        if seen_candidates.insert(neighbour.clone()) {
+            candidates.push(neighbour);
         }
     }
 
@@ -3120,14 +2829,14 @@ fn rank_related(
         }
         let mut candidate_block_ids: Vec<Option<String>> = Vec::new();
         let mut candidate_vectors: Vec<Vec<f32>> = Vec::new();
-        for (block_id, vector) in blocks.chunks_for_note(&candidate) {
+        for (block_id, vector) in blocks.chunks_for_note(conn, &candidate)? {
             candidate_block_ids.push(Some(block_id));
             candidate_vectors.push(vector);
         }
         if candidate_vectors.is_empty() {
-            if let Some(vector) = index.vector_for(&candidate) {
+            if let Some(vector) = index.vector_for(conn, &candidate)? {
                 candidate_block_ids.push(None);
-                candidate_vectors.push(vector.clone());
+                candidate_vectors.push(vector);
             }
         }
         if candidate_vectors.is_empty() {
@@ -3216,7 +2925,7 @@ fn rank_related(
         })
         .collect();
     if !keys.is_empty() {
-        let texts = get_block_texts(conn, &keys)?;
+        let texts = block_texts(conn, &keys)?;
         for m in matches.iter_mut() {
             if let Some(block_id) = &m.matched_block_id {
                 m.matched_text = texts.get(&(m.note_id.clone(), block_id.clone())).cloned();
@@ -3240,36 +2949,125 @@ fn known_model(conn: &Connection, path: &str, kind: &str, signature: &str) -> bo
     .unwrap_or(false)
 }
 
+/// Which provenance row speaks for a note's blocks: `block` (f32 rows, also
+/// what an older build writes) when present, else `block_i8`.
+fn block_kind(conn: &Connection, path: &str) -> &'static str {
+    let f32_rows = conn
+        .prepare_cached(
+            "SELECT 1 FROM knowledge_embedding_provenance WHERE path=?1 AND kind='block'",
+        )
+        .and_then(|mut stmt| stmt.exists([path]))
+        .unwrap_or(false);
+    if f32_rows {
+        "block"
+    } else {
+        "block_i8"
+    }
+}
+
+/// Rows examined per purge transaction, so saving is never blocked for long.
+const PURGE_BATCH: i64 = 5_000;
+
+/// Deletes the rows of `table` matching `condition` (which uses `?3` for the
+/// model signature), one short transaction per `batch` rows.
+fn delete_in_batches(
+    conn: &Connection,
+    table: &str,
+    condition: &str,
+    signature: &str,
+    batch: i64,
+) -> Result<usize, String> {
+    let end = format!("SELECT rowid FROM {table} WHERE rowid > ?1 ORDER BY rowid LIMIT 1 OFFSET ?2");
+    let delete = format!("DELETE FROM {table} WHERE rowid > ?1 AND rowid <= ?2 AND {condition}");
+    let mut after = i64::MIN;
+    let mut removed = 0;
+    loop {
+        let tx = crate::db::begin_immediate(conn)?;
+        let last: Option<i64> = tx
+            .query_row(&end, params![after, batch - 1], |r| r.get(0))
+            .optional()
+            .map_err(|e| e.to_string())?;
+        removed += tx
+            .execute(&delete, params![after, last.unwrap_or(i64::MAX), signature])
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        match last {
+            Some(last) => after = last,
+            None => return Ok(removed),
+        }
+    }
+}
+
+/// Deletes vectors and provenance of other models. Vector tables go first: they
+/// are judged by the provenance rows.
 fn purge_stale_embeddings(conn: &Connection, signature: &str) -> Result<usize, String> {
-    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-    let mut removed = 0usize;
-    removed += tx
-        .execute(
-            "DELETE FROM embeddings WHERE note_id NOT IN
-             (SELECT path FROM knowledge_embedding_provenance WHERE kind='note' AND model=?1)",
-            params![signature],
-        )
-        .map_err(|e| e.to_string())?;
-    removed += tx
-        .execute(
-            "DELETE FROM block_embeddings WHERE note_id NOT IN
-             (SELECT path FROM knowledge_embedding_provenance WHERE kind='block' AND model=?1)",
-            params![signature],
-        )
-        .map_err(|e| e.to_string())?;
-    let _ = tx.execute(
-        "DELETE FROM knowledge_chunk_blocks WHERE model != ?1",
-        params![signature],
-    );
-    removed += tx
-        .execute(
-            "DELETE FROM knowledge_embedding_provenance
-             WHERE kind IN ('note','block') AND model != ?1",
-            params![signature],
-        )
-        .map_err(|e| e.to_string())?;
-    tx.commit().map_err(|e| e.to_string())?;
+    purge_stale_in_batches(conn, signature, PURGE_BATCH)
+}
+
+fn purge_stale_in_batches(conn: &Connection, signature: &str, batch: i64) -> Result<usize, String> {
+    let mut removed = 0;
+    for (table, kind) in [
+        ("embeddings", "note"),
+        ("block_embeddings", "block"),
+        ("block_vectors_i8", "block_i8"),
+    ] {
+        let condition = format!(
+            "NOT EXISTS (SELECT 1 FROM knowledge_embedding_provenance p
+               WHERE p.path={table}.note_id AND p.kind='{kind}' AND p.model=?3)"
+        );
+        removed += delete_in_batches(conn, table, &condition, signature, batch)?;
+    }
+    delete_in_batches(conn, "knowledge_chunk_blocks", "model != ?3", signature, batch)?;
+    removed += delete_in_batches(
+        conn,
+        "knowledge_embedding_provenance",
+        "kind IN ('note','block','block_i8') AND model != ?3",
+        signature,
+        batch,
+    )?;
     Ok(removed)
+}
+
+/// The purge scans every stored vector, so it runs once per model change.
+fn purge_on_model_change(conn: &Connection, signature: &str) -> Result<usize, String> {
+    let recorded: Option<String> = conn
+        .query_row(
+            "SELECT cursor FROM maintenance_state WHERE vault_id='' AND task='semantic_model'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .flatten();
+    if recorded.as_deref() == Some(signature) {
+        return Ok(0);
+    }
+    let removed = purge_stale_embeddings(conn, signature)?;
+    conn.execute(
+        "INSERT INTO maintenance_state(vault_id,task,state,cursor,updated_at)
+         VALUES ('','semantic_model','done',?1,unixepoch())
+         ON CONFLICT(vault_id,task) DO UPDATE SET
+           cursor=excluded.cursor,updated_at=excluded.updated_at",
+        [signature],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(removed)
+}
+
+/// Whether a hand-anchored block still has the text it was embedded from.
+fn anchor_unchanged(conn: &Connection, path: &str, chunk: &BlockChunk) -> bool {
+    conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM knowledge_chunk_blocks b
+           JOIN knowledge_notes n ON n.id=b.note_id
+           WHERE n.path=?1 AND b.chunk_id=?2 AND b.input_hash=?3)",
+    )
+    .and_then(|mut stmt| {
+        stmt.query_row(
+            params![path, chunk.id, crate::knowledge::blocks::hash(&chunk.text)],
+            |r| r.get(0),
+        )
+    })
+    .unwrap_or(false)
 }
 
 fn provenance(
@@ -3479,9 +3277,13 @@ pub fn get_embedding_model_status(
                 .map_err(|e| format!("STORAGE_ERROR: {e}"))?;
             let blocks: i64 = conn
                 .query_row(
-                    "SELECT count(*) FROM block_embeddings b
-                     JOIN knowledge_notes n ON n.path=b.note_id
-                     WHERE n.vault_id=?1 AND n.deleted=0",
+                    "SELECT (SELECT count(*) FROM block_embeddings b
+                       JOIN knowledge_notes n ON n.path=b.note_id
+                       WHERE n.vault_id=?1 AND n.deleted=0)
+                     + (SELECT count(*) FROM block_vectors_i8 v
+                       JOIN knowledge_notes n ON n.path=v.note_id
+                       WHERE n.vault_id=?1 AND n.deleted=0
+                         AND NOT EXISTS(SELECT 1 FROM block_embeddings b WHERE b.note_id=v.note_id))",
                     params![scope.vault_id],
                     |row| row.get(0),
                 )
@@ -3507,8 +3309,9 @@ pub fn get_embedding_model_status(
 pub async fn get_embedding_progress(
     app: tauri::AppHandle,
 ) -> Result<crate::scale_events::EmbeddingProgress, String> {
-    let _ = app;
-    Err("NOT_IMPLEMENTED: get_embedding_progress".into())
+    tauri::async_runtime::spawn_blocking(move || crate::engine::backfill::progress(&app))
+        .await
+        .map_err(|e| format!("STORAGE_ERROR: {e}"))?
 }
 
 // ---------------------------------------------------------------------------
@@ -3611,8 +3414,135 @@ pub(crate) fn initialize_safely<T>(
 }
 
 #[cfg(test)]
+#[path = "scale_tests.rs"]
+mod scale_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::{save_block_embedding, save_note_embedding};
+
+    #[derive(Clone, Debug)]
+    struct BlockPoint {
+        note_id: String,
+        block_id: String,
+        vector: Vec<f32>,
+    }
+
+    /// The production index over its own in-memory database.
+    struct MemoryIndex {
+        db: crate::db::Database,
+        vectors: Arc<VectorIndex>,
+    }
+
+    impl MemoryIndex {
+        fn new(dims: usize, fill: impl FnOnce(&Connection)) -> Self {
+            let db = crate::db::Database::open(":memory:").unwrap();
+            fill(&db.conn);
+            let scope = Scope {
+                root: String::new(),
+                model: None,
+                dims,
+            };
+            let vectors = VectorIndex::in_memory(&db.conn, scope).unwrap();
+            MemoryIndex { db, vectors }
+        }
+
+        fn add_note(conn: &Connection, id: &str) {
+            conn.execute(
+                "INSERT OR IGNORE INTO notes (id,title,path,updated_at) VALUES (?1,?1,?1,0)",
+                [id],
+            )
+            .unwrap();
+        }
+    }
+
+    struct BlockIndex(MemoryIndex);
+
+    impl BlockIndex {
+        fn build(points: Vec<BlockPoint>) -> Self {
+            let dims = points.first().map_or(0, |p| p.vector.len());
+            BlockIndex(MemoryIndex::new(dims, |conn| {
+                for p in &points {
+                    MemoryIndex::add_note(conn, &p.note_id);
+                    save_block_embedding(conn, &p.note_id, &p.block_id, "", &p.vector).unwrap();
+                }
+            }))
+        }
+
+        fn search(
+            &self,
+            query: &[f32],
+            limit: usize,
+            exclude_note_id: Option<&str>,
+        ) -> Vec<(String, String, f32)> {
+            let mut hits = self
+                .0
+                .vectors
+                .search_blocks(&self.0.db.conn, &[query], limit, exclude_note_id)
+                .unwrap();
+            hits.truncate(limit);
+            hits.into_iter()
+                .map(|h| (h.note_id, h.block_id, h.score))
+                .collect()
+        }
+    }
+
+    struct EmbeddingIndex(MemoryIndex);
+
+    impl EmbeddingIndex {
+        fn from_embeddings(entries: Vec<(String, Vec<f32>)>, _min_similarity: f32) -> Self {
+            let dims = entries.first().map_or(0, |(_, v)| v.len());
+            EmbeddingIndex(MemoryIndex::new(dims, |conn| {
+                for (note_id, vector) in &entries {
+                    MemoryIndex::add_note(conn, note_id);
+                    save_note_embedding(conn, note_id, vector).unwrap();
+                }
+            }))
+        }
+    }
+
+    /// Both wrappers answer from their own database, not the ranking one.
+    macro_rules! lookup_own_database {
+        ($name:ident) => {
+            impl Lookup for $name {
+                fn block_hits(
+                    &self,
+                    _: &Connection,
+                    queries: &[&[f32]],
+                    k: usize,
+                    exclude: Option<&str>,
+                ) -> Result<Vec<BlockHit>, String> {
+                    self.0.vectors.block_hits(&self.0.db.conn, queries, k, exclude)
+                }
+                fn note_hits(
+                    &self,
+                    _: &Connection,
+                    queries: &[&[f32]],
+                    k: usize,
+                    exclude: Option<&str>,
+                ) -> Result<Vec<NoteHit>, String> {
+                    self.0.vectors.note_hits(&self.0.db.conn, queries, k, exclude)
+                }
+                fn chunks_for_note(
+                    &self,
+                    _: &Connection,
+                    note_id: &str,
+                ) -> Result<Vec<(String, Vec<f32>)>, String> {
+                    self.0.vectors.chunks_for_note(&self.0.db.conn, note_id)
+                }
+                fn vector_for(
+                    &self,
+                    _: &Connection,
+                    note_id: &str,
+                ) -> Result<Option<Vec<f32>>, String> {
+                    self.0.vectors.vector_for(&self.0.db.conn, note_id)
+                }
+            }
+        };
+    }
+    lookup_own_database!(BlockIndex);
+    lookup_own_database!(EmbeddingIndex);
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -3835,6 +3765,67 @@ mod tests {
     }
 
     #[test]
+    fn unknown_size_keeps_a_note_and_a_small_known_size_drops_it() {
+        let db = crate::db::Database::open(":memory:").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let vault = crate::knowledge::vault(&db.conn, dir.path()).unwrap();
+        for (path, size) in [("/v/unknown.md", None), ("/v/small.md", Some(3i64)), ("/v/big.md", Some(900))] {
+            db.conn
+                .execute(
+                    "INSERT INTO knowledge_notes(id,vault_id,path,title,hash,size_bytes)
+                     VALUES (?1,?2,?1,?1,'h',?3)",
+                    params![path, vault, size],
+                )
+                .unwrap();
+        }
+        assert!(!is_empty_note(&db.conn, "/v/unknown.md"));
+        assert!(is_empty_note(&db.conn, "/v/small.md"));
+        assert!(!is_empty_note(&db.conn, "/v/big.md"));
+        assert!(!is_empty_note(&db.conn, "/v/not-indexed.md"));
+    }
+
+    #[test]
+    fn int8_block_text_and_representatives_come_from_the_note_file() {
+        let db = crate::db::Database::open(":memory:").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("note.md");
+        let content = "# Topic\n\nOsmosis moves water across a selectively permeable membrane.\n";
+        std::fs::write(&file, content).unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let scope = Scope { root: String::new(), model: None, dims: 4 };
+        let vectors = VectorIndex::in_memory(&db.conn, scope).unwrap();
+        let chunks = split_into_sections(content, "note");
+        let id = chunks[0].id.clone();
+        vectors::write_blocks(&db.conn, &path, &[(id.clone(), vec![1.0, 0.0, 0.0, 0.0])], "h", "m")
+            .unwrap();
+        let texts = block_texts(&db.conn, &[(path.clone(), id.clone())]).unwrap();
+        assert_eq!(texts[&(path.clone(), id.clone())], chunks[0].text);
+        // A block that moved keeps its input hash and is still found.
+        let moved = format!("{}-7", input_key(&id).unwrap());
+        let texts = block_texts(&db.conn, &[(path.clone(), moved.clone())]).unwrap();
+        assert_eq!(texts[&(path.clone(), moved)], chunks[0].text);
+        let chosen = representative_blocks(&db.conn, &vectors, &path, 4).unwrap();
+        assert_eq!(chosen.len(), 1);
+        assert_eq!(chosen[0].1, chunks[0].text);
+        assert_eq!(input_key("my-anchor"), None);
+    }
+
+    #[test]
+    fn rerank_helpers_use_indexes() {
+        let db = crate::db::Database::open(":memory:").unwrap();
+        for sql in [TARGET_NOTES_SQL, TAG_NEIGHBOURS_SQL] {
+            let mut stmt = db.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let nulls = vec![rusqlite::types::Null; stmt.parameter_count()];
+            let lines: Vec<String> = stmt
+                .query_map(rusqlite::params_from_iter(nulls), |r| r.get(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert!(lines.iter().all(|l| !l.starts_with("SCAN")), "{lines:?}");
+        }
+    }
+
+    #[test]
     fn title_tag_boost_is_bounded() {
         let query_tags = HashSet::from(["biology".to_string(), "physics".to_string()]);
         let candidate_tags = HashSet::from(["physics".to_string()]);
@@ -3910,6 +3901,45 @@ mod tests {
                 .unwrap(),
             1
         );
+    }
+
+    #[test]
+    fn a_model_change_purges_int8_rows_too() {
+        let db = crate::db::Database::open(":memory:").unwrap();
+        let conn = &db.conn;
+        vectors::ensure_columns(conn).unwrap();
+        for (path, model) in [("/v/stale.md", "old:v1"), ("/v/current.md", gemma::MODEL_SIGNATURE)] {
+            vectors::write_blocks(conn, path, &[("b".into(), vec![1.0, 0.0])], "h", model).unwrap();
+        }
+        assert_eq!(purge_stale_embeddings(conn, gemma::MODEL_SIGNATURE).unwrap(), 2);
+        let left: Vec<String> = conn
+            .prepare(
+                "SELECT note_id FROM block_vectors_i8
+                 UNION ALL SELECT path FROM knowledge_embedding_provenance",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(left, ["/v/current.md", "/v/current.md"]);
+    }
+
+    #[test]
+    fn purging_in_small_batches_removes_every_stale_row() {
+        let db = crate::db::Database::open(":memory:").unwrap();
+        let conn = &db.conn;
+        vectors::ensure_columns(conn).unwrap();
+        for i in 0..23 {
+            let model = if i % 3 == 0 { gemma::MODEL_SIGNATURE } else { "old:v1" };
+            let path = format!("/v/{i}.md");
+            vectors::write_blocks(conn, &path, &[("b".into(), vec![1.0, 0.0])], "h", model).unwrap();
+        }
+        assert_eq!(purge_stale_in_batches(conn, gemma::MODEL_SIGNATURE, 4).unwrap(), 30);
+        let left: i64 = conn
+            .query_row("SELECT count(*) FROM block_vectors_i8", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 8);
     }
 
     #[test]
@@ -4491,14 +4521,14 @@ mod tests {
 
         // BM25 lexical candidates over salient terms include the music trio.
         let bach_terms = extract_salient_terms("Johann Sebastian Bach", &bach_cleaned);
-        let bm25_hits = crate::db::fts_bm25_candidates(
+        let bm25_paths = crate::knowledge::search::keyword_candidates(
             &db.conn,
+            &vault_id,
             &bach_terms,
             &bach_path,
             20,
         )
         .unwrap();
-        let bm25_paths: Vec<&str> = bm25_hits.iter().map(|hit| hit.note_path.as_str()).collect();
         assert!(
             bm25_paths.iter().any(|path| path.contains("Georg Christian Lehms")),
             "BM25 should retrieve Lehms: {bm25_paths:?}"
