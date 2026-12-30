@@ -16,6 +16,14 @@ pub fn lock() -> Result<MutexGuard<'static, ()>, String> {
         .lock()
         .map_err(|_| "RECOVERY_REQUIRED: mutation coordinator unavailable".into())
 }
+/// `None` while a mutation holds the lock.
+pub fn try_lock() -> Result<Option<MutexGuard<'static, ()>>, String> {
+    match MUTATIONS.try_lock() {
+        Ok(guard) => Ok(Some(guard)),
+        Err(std::sync::TryLockError::WouldBlock) => Ok(None),
+        Err(_) => Err("RECOVERY_REQUIRED: mutation coordinator unavailable".into()),
+    }
+}
 fn persistence(e: impl std::fmt::Display) -> String {
     format!("PERSISTENCE: {e}")
 }

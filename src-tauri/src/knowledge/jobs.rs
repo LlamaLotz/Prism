@@ -431,10 +431,25 @@ pub(crate) fn prune_finished_jobs(
     batch: usize,
     max_batches: usize,
 ) -> Result<usize, String> {
+    let mut batches = 0usize;
+    prune_finished_jobs_while(c, vault_id, batch, || {
+        batches += 1;
+        batches <= max_batches.max(1)
+    })
+}
+
+/// Deletes batch by batch until nothing is left or `keep_going` returns false.
+/// The cutoff is found once and the table is walked once, by rowid.
+pub(crate) fn prune_finished_jobs_while(
+    c: &Connection,
+    vault_id: &str,
+    batch: usize,
+    mut keep_going: impl FnMut() -> bool,
+) -> Result<usize, String> {
     if vault_id.is_empty() {
         return Ok(0);
     }
-    let batch = batch.max(1) as i64;
+    let error = |e: rusqlite::Error| e.to_string();
     let cutoff: Option<(i64, String)> = c
         .query_row(
             "SELECT created_at,id FROM knowledge_jobs
@@ -444,36 +459,46 @@ pub(crate) fn prune_finished_jobs(
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
-        .map_err(|e| e.to_string())?;
-    let (cutoff_created, cutoff_id) = match &cutoff {
-        Some((created, id)) => (Some(*created), Some(id.as_str())),
-        None => (None, None),
+        .map_err(error)?;
+    let Some((cutoff_created, cutoff_id)) = cutoff else {
+        return Ok(0);
     };
-    let mut removed_total = 0usize;
-    for _ in 0..max_batches.max(1) {
-        let tx = c.unchecked_transaction().map_err(|e| e.to_string())?;
-        let removed = tx
-            .prepare_cached(
-                "DELETE FROM knowledge_jobs WHERE id IN (
-                   SELECT id FROM knowledge_jobs
-                   WHERE vault_id=?1
-                     AND state IN ('succeeded','failed','cancelled')
-                     AND ?3 IS NOT NULL
-                     AND (created_at < ?3 OR (created_at = ?3 AND id < ?4))
-                   ORDER BY created_at, id
-                   LIMIT ?2
-                 )",
-            )
-            .map_err(|e| e.to_string())?
-            .execute(params![vault_id, batch, cutoff_created, cutoff_id])
-            .map_err(|e| e.to_string())?;
-        tx.commit().map_err(|e| e.to_string())?;
-        removed_total += removed;
-        if removed == 0 {
+    let (mut removed, mut after) = (0usize, 0i64);
+    while keep_going() {
+        let rowids: Vec<i64> = {
+            let mut stmt = c
+                .prepare_cached(
+                    "SELECT rowid FROM knowledge_jobs
+                     WHERE rowid>?5 AND +vault_id=?1
+                       AND +state IN ('succeeded','failed','cancelled')
+                       AND (created_at < ?3 OR (created_at = ?3 AND id < ?4))
+                     ORDER BY rowid LIMIT ?2",
+                )
+                .map_err(error)?;
+            let rows = stmt
+                .query_map(
+                    params![vault_id, batch.max(1) as i64, cutoff_created, cutoff_id, after],
+                    |r| r.get(0),
+                )
+                .map_err(error)?;
+            rows.collect::<Result<_, _>>().map_err(error)?
+        };
+        let Some(last) = rowids.last() else {
             break;
-        }
+        };
+        after = *last;
+        let json = serde_json::to_string(&rowids).map_err(|e| e.to_string())?;
+        let tx = crate::db::begin_immediate(c)?;
+        removed += tx
+            .prepare_cached(
+                "DELETE FROM knowledge_jobs WHERE rowid IN (SELECT value FROM json_each(?1))",
+            )
+            .map_err(error)?
+            .execute([json])
+            .map_err(error)?;
+        tx.commit().map_err(error)?;
     }
-    Ok(removed_total)
+    Ok(removed)
 }
 
 fn slot_for(kind: &str, priority: i64) -> &'static str {

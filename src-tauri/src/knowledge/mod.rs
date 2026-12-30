@@ -83,11 +83,6 @@ pub fn activate(app: &tauri::AppHandle, root: &Path) -> Result<Scope, String> {
     *active = Some(scope.clone());
     drop(active);
     crate::relocation::recover_pending(app, &conn, &scope)?;
-    // Bounded startup pruning for the small indexed tables; deleted blocks are
-    // pruned on the background maintenance worker so a large blocks table is
-    // never scanned while opening a vault.
-    let _ = crate::knowledge::jobs::prune_finished_jobs(&conn, &scope.vault_id, 500, 1);
-    let _ = crate::db::prune_old_events(&conn, &scope.vault_id, 500, 1);
     jobs::vault_generation_changed(&scope);
     *state.embeddings.lock().unwrap() = None;
     state.approvals.lock().unwrap().clear();
@@ -139,7 +134,7 @@ pub fn reconcile_tags(conn: &Connection, vault_id: &str) -> Result<usize, String
             }
         }
         if !batch.is_empty() {
-            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+            let tx = crate::db::begin_immediate(conn)?;
             for (path, content) in &batch {
                 let title = Path::new(path)
                     .file_stem()
@@ -710,8 +705,7 @@ pub fn sync(
     path: &str,
     content: &str,
 ) -> Result<(String, bool), String> {
-    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
-        .map_err(|e| e.to_string())?;
+    let tx = crate::db::begin_immediate(conn)?;
     let result = sync_in_tx(&tx, vault_id, path, content)?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(result)
@@ -1096,11 +1090,44 @@ pub fn publish_path_change(
     }
     Ok(())
 }
+const DELETE_NOTE_EDGE_TARGETS_SQL: &str = "DELETE FROM knowledge_edge_targets
+     WHERE source_block IN (SELECT id FROM knowledge_blocks WHERE note_id=?1)";
+const DELETE_NOTE_BLOCK_EDGES_SQL: &str = "DELETE FROM knowledge_edges
+     WHERE source_block IN (SELECT id FROM knowledge_blocks WHERE note_id=?1)";
+const DELETE_NOTE_SOURCE_EDGES_SQL: &str = "DELETE FROM knowledge_edges WHERE source IN (?1,?2)";
+const DELETE_PATH_EDGE_TARGETS_SQL: &str = "DELETE FROM knowledge_edge_targets
+     WHERE (source_block,target_ref) IN (SELECT source_block,target_ref FROM knowledge_edges
+       WHERE target_ref=?1 COLLATE NOCASE AND target_ref=?1)";
+const DELETE_PATH_EDGES_SQL: &str =
+    "DELETE FROM knowledge_edges WHERE target_ref=?1 COLLATE NOCASE AND target_ref=?1";
+
+/// Removes a note's own edges and their derived rows. Call before its blocks go.
+fn delete_note_edges(conn: &Connection, note_id: &str, path: &str) -> Result<(), String> {
+    for sql in [DELETE_NOTE_EDGE_TARGETS_SQL, DELETE_NOTE_BLOCK_EDGES_SQL] {
+        conn.prepare_cached(sql)
+            .and_then(|mut stmt| stmt.execute([note_id]))
+            .map_err(|e| e.to_string())?;
+    }
+    conn.prepare_cached(DELETE_NOTE_SOURCE_EDGES_SQL)
+        .and_then(|mut stmt| stmt.execute(params![note_id, path]))
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Removes edges that point at a stale path spelling.
+fn delete_edges_targeting(conn: &Connection, path: &str) -> Result<(), String> {
+    for sql in [DELETE_PATH_EDGE_TARGETS_SQL, DELETE_PATH_EDGES_SQL] {
+        conn.prepare_cached(sql)
+            .and_then(|mut stmt| stmt.execute([path]))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 pub fn move_path(conn: &Connection, old: &str, new: &str) -> Result<(), String> {
     let old = crate::path_util::path_id(Path::new(old));
     let new = crate::path_util::path_id(Path::new(new));
-    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
-        .map_err(|e| e.to_string())?;
+    let tx = crate::db::begin_immediate(conn)?;
     record_path_change(&tx, &old, "note_moved")?;
     tx.execute(
         "UPDATE knowledge_notes SET path=?1,revision=revision+1,updated_at=unixepoch() WHERE path=?2",
@@ -1135,8 +1162,7 @@ pub fn move_path(conn: &Connection, old: &str, new: &str) -> Result<(), String> 
     Ok(())
 }
 pub fn remove(conn: &Connection, path: &str) -> Result<(), String> {
-    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
-        .map_err(|e| e.to_string())?;
+    let tx = crate::db::begin_immediate(conn)?;
     remove_in_tx(&tx, path)?;
     tx.commit().map_err(|e| e.to_string())?;
     crate::db::note_graph_changed();
@@ -1157,18 +1183,7 @@ pub(crate) fn remove_in_tx(conn: &Connection, path: &str) -> Result<(), String> 
         .map_err(|e| e.to_string())?;
     if let Some((id, vault_id)) = note.as_ref() {
         delete_note_fts_rows(conn, id)?;
-        conn.prepare_cached(
-            "DELETE FROM knowledge_edges WHERE source=?1 OR source=?2 OR source_block IN (SELECT id FROM knowledge_blocks WHERE note_id=?1)",
-        )
-        .map_err(|e| e.to_string())?
-        .execute(params![id, path])
-        .map_err(|e| e.to_string())?;
-        conn.prepare_cached(
-            "DELETE FROM knowledge_edge_targets WHERE source=?1 OR source=?2 OR source_block IN (SELECT id FROM knowledge_blocks WHERE note_id=?1)",
-        )
-        .map_err(|e| e.to_string())?
-        .execute(params![id, path])
-        .map_err(|e| e.to_string())?;
+        delete_note_edges(conn, id, path)?;
         conn.prepare_cached("DELETE FROM block_vectors_i8 WHERE note_id=?1 OR note_id=?2")
             .map_err(|e| e.to_string())?
             .execute(params![id, path])
@@ -1217,8 +1232,7 @@ pub fn reconcile_paths(conn: &Connection, vault_id: &str) -> Result<usize, Strin
         return Ok(0);
     }
 
-    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
-        .map_err(|e| e.to_string())?;
+    let tx = crate::db::begin_immediate(conn)?;
     tx.execute_batch("PRAGMA defer_foreign_keys=ON")
         .map_err(|e| e.to_string())?;
 
@@ -1230,16 +1244,8 @@ pub fn reconcile_paths(conn: &Connection, vault_id: &str) -> Result<usize, Strin
         )
         .map_err(|e| e.to_string())?;
         delete_note_fts_rows(&tx, id)?;
-        tx.execute(
-            "DELETE FROM knowledge_edges WHERE source=?1 OR target_ref=?2",
-            params![id, path],
-        )
-        .map_err(|e| e.to_string())?;
-        tx.execute(
-            "DELETE FROM knowledge_edge_targets WHERE source=?1 OR source_block IN (SELECT id FROM knowledge_blocks WHERE note_id=?1)",
-            params![id],
-        )
-        .map_err(|e| e.to_string())?;
+        delete_note_edges(&tx, id, path)?;
+        delete_edges_targeting(&tx, path)?;
         tx.execute(
             "DELETE FROM block_vectors_i8 WHERE note_id=?1 OR note_id=?2",
             params![id, path],
@@ -1400,10 +1406,9 @@ fn merge_duplicate_note(
     }
     tx.execute("DELETE FROM notes WHERE id=?1 OR path=?1", [old])
         .map_err(|e| e.to_string())?;
+    delete_note_edges(tx, old_id, old)?;
     for sql in [
         "DELETE FROM knowledge_chunk_blocks WHERE note_id=?1",
-        "DELETE FROM knowledge_edges WHERE source=?1",
-        "DELETE FROM knowledge_edge_targets WHERE source=?1 OR source_block IN (SELECT id FROM knowledge_blocks WHERE note_id=?1)",
         "DELETE FROM block_vectors_i8 WHERE note_id=?1 OR note_id=?2",
         "DELETE FROM knowledge_blocks WHERE note_id=?1",
     ] {
@@ -1464,8 +1469,7 @@ pub fn reconcile_vault_aliases(
     if rewrites.is_empty() && unresolved.is_empty() {
         return Ok(0);
     }
-    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
-        .map_err(|e| e.to_string())?;
+    let tx = crate::db::begin_immediate(conn)?;
     tx.execute_batch("PRAGMA defer_foreign_keys=ON")
         .map_err(|e| e.to_string())?;
     let mut rewritten_paths = Vec::new();
@@ -1502,10 +1506,10 @@ pub fn reconcile_vault_aliases(
     // duplicate graph ghosts beside the canonical rows the reindex creates.
     for (id, path) in unresolved {
         delete_note_fts_rows(&tx, &id)?;
+        delete_note_edges(&tx, &id, &path)?;
+        delete_edges_targeting(&tx, &path)?;
         for sql in [
             "DELETE FROM knowledge_chunk_blocks WHERE note_id=?1 OR note_id=?2",
-            "DELETE FROM knowledge_edges WHERE source=?1 OR target_ref=?2",
-            "DELETE FROM knowledge_edge_targets WHERE source=?1 OR source_block IN (SELECT id FROM knowledge_blocks WHERE note_id=?1)",
             "DELETE FROM block_vectors_i8 WHERE note_id=?1 OR note_id=?2",
             "DELETE FROM graph_node_degree WHERE vault_id=?1 AND (note_id=?2 OR note_id=?3)",
             "DELETE FROM knowledge_blocks WHERE note_id=?1",
@@ -1898,6 +1902,30 @@ mod tests {
             .map(Result::unwrap)
             .collect();
         assert_eq!(keys, vec!["three".to_string(), "two".to_string()]);
+    }
+
+    #[test]
+    fn note_edge_cleanup_seeks_instead_of_scanning() {
+        let db = crate::db::Database::open(":memory:").unwrap();
+        let note_and_path: [&dyn rusqlite::ToSql; 2] = [&"id", &"/vault/a.md"];
+        let note: [&dyn rusqlite::ToSql; 1] = [&"id"];
+        let path: [&dyn rusqlite::ToSql; 1] = [&"/vault/a.md"];
+        for (sql, values) in [
+            (DELETE_NOTE_EDGE_TARGETS_SQL, &note[..]),
+            (DELETE_NOTE_BLOCK_EDGES_SQL, &note[..]),
+            (DELETE_NOTE_SOURCE_EDGES_SQL, &note_and_path[..]),
+            (DELETE_PATH_EDGE_TARGETS_SQL, &path[..]),
+            (DELETE_PATH_EDGES_SQL, &path[..]),
+        ] {
+            let mut stmt = db.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let plan: Vec<String> = stmt
+                .query_map(values, |r| r.get(3))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            let plan = plan.join("\n");
+            assert!(!plan.contains("SCAN knowledge_"), "{sql}: {plan}");
+        }
     }
 }
 

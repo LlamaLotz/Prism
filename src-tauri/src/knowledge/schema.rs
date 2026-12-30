@@ -151,6 +151,12 @@ pub(crate) fn disk_space_for(db_path: &Path) -> DiskSpace {
     DiskSpace { available, db_bytes }
 }
 
+/// The indexes are a small part of the database: ask for a quarter of its size,
+/// and never less than 512 MB.
+fn has_room_for_indexes(available: u64, db_bytes: u64) -> bool {
+    available >= (db_bytes / 4).max(512 * 1024 * 1024)
+}
+
 fn existing_deferred_indexes(conn: &Connection) -> Result<HashSet<String>, String> {
     let mut stmt = conn
         .prepare(
@@ -211,9 +217,9 @@ pub(crate) fn run_deferred_index_build(
     let total = DEFERRED_INDEXES.len() as u64;
     let mut done = existing.len() as u64;
     if let (Some(available), Some(db_bytes)) = (disk.available, disk.db_bytes) {
-        if available < db_bytes {
+        if !has_room_for_indexes(available, db_bytes) {
             let message = format!(
-                "Skipped deferred index build: {} bytes free is less than the database size ({} bytes).",
+                "Skipped deferred index build: {} bytes free; need 512 MB and a quarter of the database size ({} bytes).",
                 available, db_bytes
             );
             let _ = write_deferred_state(conn, vault_id, "skipped", missing.first().copied());
@@ -260,8 +266,7 @@ pub(crate) fn run_deferred_index_build(
             .find_map(|(candidate, sql)| (*candidate == *name).then_some(*sql))
             .ok_or_else(|| format!("Unknown deferred index {name}"))?;
         write_deferred_state(conn, vault_id, "running", Some(name))?;
-        if let Err(error) = conn.execute_batch(sql) {
-            let message = error.to_string();
+        if let Err(message) = build_index(conn, sql) {
             let _ = write_deferred_state(conn, vault_id, "failed", Some(name));
             emit(IndexMaintenanceProgress {
                 stage: DEFERRED_INDEX_TASK.into(),
@@ -470,6 +475,41 @@ pub(crate) fn run_edge_targets(
     }
 }
 
+/// Pause between indexes so writers waiting on the build get the lock.
+const INDEX_PAUSE: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Creates one index. It starts only when no save or index batch holds the
+/// operations lock and no initial index run is active; the lock is released as
+/// soon as SQLite's write lock is taken.
+fn build_index(conn: &Connection, sql: &str) -> Result<(), String> {
+    let error = |e: rusqlite::Error| e.to_string();
+    loop {
+        let indexing: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM knowledge_jobs
+                     WHERE kind='INDEX' AND state IN ('queued','running'))",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(error)?;
+        if !indexing {
+            if let Some(guard) = super::operations::try_lock()? {
+                conn.busy_timeout(std::time::Duration::from_secs(120))
+                    .map_err(error)?;
+                let building = crate::db::IndexBuildGuard::new();
+                let tx = crate::db::begin_immediate(conn)?;
+                drop(guard);
+                tx.execute_batch(sql).map_err(error)?;
+                tx.commit().map_err(error)?;
+                drop(building);
+                std::thread::sleep(INDEX_PAUSE);
+                return Ok(());
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
 /// Accepts either an owned `AppHandle` or a reference so background starters
 /// can be called from sync and command paths alike.
 pub(crate) trait IntoAppHandle {
@@ -523,34 +563,54 @@ pub(crate) fn start_index_maintenance<A: IntoAppHandle>(app: A) {
         .name("prism-index-maintenance".into())
         .spawn(move || {
             let _release = Release { key };
-            let result = (|| -> Result<(), String> {
-                let conn = crate::db::init_db(&app)?;
+            // A start for another vault is refused while this thread runs, so
+            // follow the active vault until it stops changing.
+            loop {
                 let vault_id = crate::knowledge::current(&app)
                     .map(|scope| scope.vault_id)
                     .unwrap_or_default();
-                let disk = if path.as_os_str().is_empty() || path == Path::new(":memory:") {
-                    DiskSpace::default()
-                } else {
-                    disk_space_for(&path)
-                };
-                let emitter = app.clone();
-                run_deferred_index_build(&conn, &vault_id, disk, |progress| {
-                    use tauri::Emitter;
-                    let _ = emitter.emit(
-                        crate::scale_events::INDEX_MAINTENANCE_PROGRESS_CHANNEL,
-                        progress,
-                    );
-                })?;
-                let _ = crate::knowledge::jobs::prune_finished_jobs(&conn, &vault_id, 500, 20);
-                let _ = crate::db::prune_old_events(&conn, &vault_id, 500, 20);
-                let _ = crate::db::prune_deleted_blocks(&conn, &vault_id, 500, 20);
-                crate::db::resume_topic_renames_best_effort(app.clone());
-                Ok(())
-            })();
-            if let Err(error) = result {
-                log::warn!("index maintenance: {error}");
+                if let Err(error) = run_maintenance(&app, &path, &vault_id) {
+                    log::warn!("index maintenance: {error}");
+                }
+                let changed = crate::knowledge::current(&app)
+                    .is_ok_and(|scope| scope.vault_id != vault_id);
+                if !changed {
+                    break;
+                }
             }
         });
+}
+
+/// One maintenance pass. Vault-scoped steps stop when the active vault changes.
+fn run_maintenance(app: &tauri::AppHandle, path: &Path, vault_id: &str) -> Result<(), String> {
+    use tauri::Emitter;
+    let conn = crate::db::init_db(app)?;
+    let emit = |progress: IndexMaintenanceProgress| {
+        let _ = app.emit(
+            crate::scale_events::INDEX_MAINTENANCE_PROGRESS_CHANNEL,
+            progress,
+        );
+    };
+    let disk = if path.as_os_str().is_empty() || path == Path::new(":memory:") {
+        DiskSpace::default()
+    } else {
+        disk_space_for(path)
+    };
+    if let Err(error) = run_deferred_index_build(&conn, vault_id, disk, emit) {
+        log::warn!("deferred index build: {error}");
+    }
+    let active = || crate::db::vault_is_active(app, vault_id);
+    run_edge_targets(&conn, vault_id, EDGE_TARGETS_BATCH, active, emit)?;
+    // Short pauses keep pruning from crowding out saves.
+    let paced = || {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        crate::db::vault_is_active(app, vault_id)
+    };
+    crate::knowledge::jobs::prune_finished_jobs_while(&conn, vault_id, 500, paced)?;
+    while paced() && crate::db::prune_old_events(&conn, vault_id, 500, 1)? > 0 {}
+    crate::db::prune_deleted_blocks_while(&conn, vault_id, 500, paced)?;
+    crate::db::resume_topic_renames_best_effort(app.clone());
+    Ok(())
 }
 
 /// Additive scale tables/columns/indexes (idempotent).
@@ -971,7 +1031,7 @@ mod tests {
             &c,
             "v",
             DiskSpace {
-                available: Some(1_000_000),
+                available: Some(1 << 30),
                 db_bytes: Some(1_000),
             },
             |progress| events.push(progress),
@@ -997,7 +1057,7 @@ mod tests {
             &c,
             "v",
             DiskSpace {
-                available: Some(1_000_000),
+                available: Some(1 << 30),
                 db_bytes: Some(1_000),
             },
             |progress| events.push(progress),
@@ -1014,6 +1074,36 @@ mod tests {
             )
             .unwrap();
         assert_eq!(state, "done");
+    }
+
+    #[test]
+    fn index_build_needs_half_a_gigabyte_or_a_quarter_of_the_database() {
+        const MB: u64 = 1024 * 1024;
+        assert!(has_room_for_indexes(512 * MB, 1024 * MB));
+        assert!(has_room_for_indexes(1024 * MB, 4096 * MB));
+        assert!(!has_room_for_indexes(511 * MB, 100 * MB));
+        assert!(!has_room_for_indexes(600 * MB, 4096 * MB));
+    }
+
+    #[test]
+    fn index_build_does_not_start_while_the_operations_lock_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("locked.db");
+        let db = crate::db::Database::open(&path).unwrap();
+        db.conn.execute_batch("DROP INDEX idx_links_target").unwrap();
+        let held = crate::knowledge::operations::lock().unwrap();
+        let builder = std::thread::spawn({
+            let path = path.clone();
+            move || {
+                let c = Connection::open(path).unwrap();
+                run_deferred_index_build(&c, "v", DiskSpace::default(), |_| {}).unwrap();
+            }
+        });
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(!existing_deferred_indexes(&db.conn).unwrap().contains("idx_links_target"));
+        drop(held);
+        builder.join().unwrap();
+        assert!(existing_deferred_indexes(&db.conn).unwrap().contains("idx_links_target"));
     }
 
     #[test]

@@ -1,7 +1,9 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
 
 pub mod chat;
@@ -165,8 +167,12 @@ fn db_cache_key(path: &Path) -> PathBuf {
 /// Lightweight per-connection settings. Safe to run on every open and does not
 /// touch the schema or take a schema write lock.
 fn configure_connection(conn: &Connection) -> Result<(), String> {
-    conn.busy_timeout(std::time::Duration::from_secs(5))
-        .map_err(|e| e.to_string())?;
+    let busy_timeout = if INDEX_BUILDS.load(Ordering::SeqCst) > 0 {
+        INDEX_BUILD_WAIT
+    } else {
+        Duration::from_secs(5)
+    };
+    conn.busy_timeout(busy_timeout).map_err(|e| e.to_string())?;
     // Modest per-connection cache: app commands open many short-lived
     // connections and must not reserve a large cache each. mmap is shared by
     // the OS and capped at 128 MiB (contract limit is 256 MiB).
@@ -174,17 +180,58 @@ fn configure_connection(conn: &Connection) -> Result<(), String> {
         "PRAGMA synchronous=NORMAL;
          PRAGMA foreign_keys=ON;
          PRAGMA cache_size=-4096;
-         PRAGMA temp_store=MEMORY;
          PRAGMA mmap_size=134217728;
          PRAGMA journal_size_limit=67108864;",
     )
     .map_err(|e| e.to_string())
 }
 
-/// Starts a write transaction.
+static INDEX_BUILDS: AtomicUsize = AtomicUsize::new(0);
+/// Moves whenever a build starts or ends, so a writer that timed out while one
+/// finished still retries.
+static INDEX_BUILD_EPOCH: AtomicUsize = AtomicUsize::new(0);
+const INDEX_BUILD_WAIT: Duration = Duration::from_secs(120);
+
+/// Held while this process builds an index, which keeps the write lock until it
+/// finishes: writers wait up to `INDEX_BUILD_WAIT` instead of failing.
+pub(crate) struct IndexBuildGuard(());
+
+impl IndexBuildGuard {
+    pub(crate) fn new() -> Self {
+        INDEX_BUILDS.fetch_add(1, Ordering::SeqCst);
+        INDEX_BUILD_EPOCH.fetch_add(1, Ordering::SeqCst);
+        Self(())
+    }
+}
+
+impl Drop for IndexBuildGuard {
+    fn drop(&mut self) {
+        INDEX_BUILDS.fetch_sub(1, Ordering::SeqCst);
+        INDEX_BUILD_EPOCH.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Starts a write transaction. Retries `SQLITE_BUSY` around an index build, for
+/// connections opened with the normal timeout just before it began.
 pub(crate) fn begin_immediate(conn: &Connection) -> Result<rusqlite::Transaction<'_>, String> {
-    rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
-        .map_err(|e| e.to_string())
+    let started = Instant::now();
+    loop {
+        let epoch = INDEX_BUILD_EPOCH.load(Ordering::SeqCst);
+        let error = match rusqlite::Transaction::new_unchecked(
+            conn,
+            rusqlite::TransactionBehavior::Immediate,
+        ) {
+            Ok(tx) => return Ok(tx),
+            Err(error) => error,
+        };
+        let building = INDEX_BUILDS.load(Ordering::SeqCst) > 0
+            || INDEX_BUILD_EPOCH.load(Ordering::SeqCst) != epoch;
+        let busy = error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy);
+        if !(busy && building && started.elapsed() < INDEX_BUILD_WAIT) {
+            return Err(error.to_string());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Advances the tag generation inside the caller's transaction, so readers see
@@ -425,7 +472,6 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         PRAGMA foreign_keys = ON;
         PRAGMA journal_mode = WAL;
         PRAGMA synchronous = NORMAL;
-        PRAGMA busy_timeout = 5000;
 
         CREATE TABLE IF NOT EXISTS schema_meta (
             key TEXT PRIMARY KEY,
@@ -1034,7 +1080,7 @@ fn is_reserved_inline_at_keyword(tag: &str) -> bool {
 /// content are never treated as tags. Reserved CSS/JS/JSDoc at-keywords are
 /// filtered out.
 pub fn sync_note_tags(conn: &Connection, note_id: &str, content: &str) -> Result<(), String> {
-    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let tx = begin_immediate(conn)?;
     sync_note_tags_in_tx(&tx, note_id, content)?;
     tx.commit().map_err(|e| e.to_string())
 }
@@ -1211,7 +1257,7 @@ pub fn upsert_note(
     path: &str,
     aliases: &[String],
 ) -> Result<(), String> {
-    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let tx = begin_immediate(conn)?;
     upsert_note_in_tx(&tx, id, title, path, aliases)?;
     tx.commit().map_err(|e| e.to_string())
 }
@@ -1239,7 +1285,7 @@ pub fn upsert_note_with_stat(
     size_bytes: Option<i64>,
     parent_rel: Option<&str>,
 ) -> Result<(), String> {
-    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let tx = begin_immediate(conn)?;
     upsert_note_with_stat_in_tx(
         &tx, id, title, path, aliases, mtime_ns, size_bytes, parent_rel,
     )?;
@@ -1369,7 +1415,7 @@ pub fn rename_folder_paths(
         }
     );
     let old_upper = crate::vault_tree::prefix_upper_bound(&old_prefix);
-    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let tx = begin_immediate(conn)?;
     tx.execute_batch("PRAGMA defer_foreign_keys = ON")
         .map_err(|e| e.to_string())?;
 
@@ -1515,7 +1561,7 @@ pub fn purge_stale_notes(conn: &Connection, existing: &HashSet<String>) -> Resul
             .filter(|id| !existing.contains(id))
             .collect();
         if !stale.is_empty() {
-            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+            let tx = begin_immediate(conn)?;
             let stale_json = serde_json::to_string(&stale).map_err(|e| e.to_string())?;
             tx.prepare_cached("DELETE FROM notes WHERE id IN (SELECT value FROM json_each(?1))")
                 .map_err(|e| e.to_string())?
@@ -1558,7 +1604,7 @@ pub fn purge_stale_notes(conn: &Connection, existing: &HashSet<String>) -> Resul
                 .filter(|path| !existing.contains(path))
                 .collect();
             if !stale.is_empty() {
-                let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+                let tx = begin_immediate(conn)?;
                 let stale_json = serde_json::to_string(&stale).map_err(|e| e.to_string())?;
                 tx.prepare_cached(
                     "DELETE FROM backlinks
@@ -1607,7 +1653,7 @@ pub fn purge_stale_notes(conn: &Connection, existing: &HashSet<String>) -> Resul
                 .filter(|source| !existing.contains(source))
                 .collect();
             if !stale.is_empty() {
-                let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+                let tx = begin_immediate(conn)?;
                 let stale_json = serde_json::to_string(&stale).map_err(|e| e.to_string())?;
                 tx.prepare_cached("DELETE FROM links WHERE source IN (SELECT value FROM json_each(?1))")
                     .map_err(|e| e.to_string())?
@@ -1649,7 +1695,7 @@ pub fn purge_stale_notes(conn: &Connection, existing: &HashSet<String>) -> Resul
                 .filter(|path| !existing.contains(path))
                 .collect();
             if !stale.is_empty() {
-                let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+                let tx = begin_immediate(conn)?;
                 let stale_json = serde_json::to_string(&stale).map_err(|e| e.to_string())?;
                 tx.prepare_cached(
                     "DELETE FROM denied_links WHERE note_path IN (SELECT value FROM json_each(?1))",
@@ -1845,7 +1891,7 @@ pub fn update_backlinks(
     mentions: &[LinkMention],
     content: &str,
 ) -> Result<(), String> {
-    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let tx = begin_immediate(conn)?;
     update_backlinks_in_tx(&tx, source_path, mentions, content)?;
     tx.commit().map_err(|e| e.to_string())
 }
@@ -2027,7 +2073,7 @@ pub fn update_links_flat(
     source: &str,
     targets: &[String],
 ) -> Result<(), String> {
-    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let tx = begin_immediate(conn)?;
     update_links_flat_in_tx(&tx, source, targets)?;
     tx.commit().map_err(|e| e.to_string())
 }
@@ -3480,7 +3526,7 @@ fn rename_topic_chunk(
     }
     let mut updated = Vec::new();
     if !prepared.is_empty() {
-        let mut tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let mut tx = begin_immediate(conn)?;
         for note in &prepared {
             let mut savepoint = tx.savepoint().map_err(|e| e.to_string())?;
             let result = (|| -> Result<(), String> {
@@ -3529,7 +3575,7 @@ fn rename_topic_chunk(
             .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
     } else {
-        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let tx = begin_immediate(conn)?;
         tx.prepare_cached("UPDATE topic_rename_journal SET cursor=?2 WHERE id=?1")
             .map_err(|e| e.to_string())?
             .execute(params![journal_id, &chunk_last])
@@ -3815,7 +3861,7 @@ pub(crate) fn prune_old_events(
     let cutoff = "unixepoch() - 7*86400";
     let mut removed_total = 0usize;
     for _ in 0..max_batches.max(1) {
-        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let tx = begin_immediate(conn)?;
         let removed = tx
             .execute(
                 &format!(
@@ -3847,64 +3893,101 @@ pub(crate) fn prune_old_events(
     Ok(removed_total)
 }
 
-/// Deletes old deleted blocks in bounded batches. Keeps deletions that carry
-/// an explicit block anchor (`^anchor`) for anchor recovery and deletions still
-/// referenced by a document import source mapping.
+const PRUNE_NOTES_PAGE_SQL: &str = "SELECT rowid,id,path FROM knowledge_notes
+     WHERE rowid>?2 AND +vault_id=?1 ORDER BY rowid LIMIT ?3";
+
+/// Deletes old deleted blocks, one transaction per page of notes. Keeps
+/// deletions that carry an explicit block anchor (`^anchor`) for anchor
+/// recovery and deletions still referenced by a document import source mapping.
 pub(crate) fn prune_deleted_blocks(
     conn: &Connection,
     vault_id: &str,
     batch: usize,
     max_batches: usize,
 ) -> Result<usize, String> {
-    if vault_id.is_empty() {
-        return Ok(0);
-    }
-    let batch = batch.max(1) as i64;
-    let mut removed_total = 0usize;
-    for _ in 0..max_batches.max(1) {
-        let ids: Vec<String> = {
+    let mut pages = 0usize;
+    prune_deleted_blocks_while(conn, vault_id, batch, || {
+        pages += 1;
+        pages <= max_batches.max(1)
+    })
+    .map(|(removed, _)| removed)
+}
+
+/// Walks the vault's notes once, `notes_per_page` at a time, until the end or
+/// until `keep_going` returns false. Returns `(blocks removed, notes visited)`.
+pub(crate) fn prune_deleted_blocks_while(
+    conn: &Connection,
+    vault_id: &str,
+    notes_per_page: usize,
+    mut keep_going: impl FnMut() -> bool,
+) -> Result<(usize, usize), String> {
+    let error = |e: rusqlite::Error| e.to_string();
+    let (mut removed, mut visited, mut after) = (0usize, 0usize, 0i64);
+    while !vault_id.is_empty() && keep_going() {
+        let notes: Vec<(i64, String, String)> = {
+            let mut stmt = conn.prepare_cached(PRUNE_NOTES_PAGE_SQL).map_err(error)?;
+            let rows = stmt
+                .query_map(
+                    params![vault_id, after, notes_per_page.max(1) as i64],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .map_err(error)?;
+            rows.collect::<Result<_, _>>().map_err(error)?
+        };
+        let Some(last) = notes.last() else {
+            break;
+        };
+        after = last.0;
+        visited += notes.len();
+        let mut found: Vec<(&str, &str, String)> = Vec::new();
+        for (_, note_id, path) in &notes {
             let mut stmt = conn
                 .prepare_cached(
-                    "SELECT b.id FROM knowledge_blocks b
-                     JOIN knowledge_notes n ON n.id = b.note_id
-                     WHERE n.vault_id = ?1 AND b.deleted = 1
-                       AND (b.anchor IS NULL OR trim(b.anchor) = '')
-                       AND NOT EXISTS (
-                         SELECT 1 FROM document_block_sources p WHERE p.block_id = b.id
-                       )
-                     LIMIT ?2",
+                    "SELECT id FROM knowledge_blocks b
+                     WHERE note_id=?1 AND deleted=1 AND (anchor IS NULL OR trim(anchor)='')
+                       AND NOT EXISTS (SELECT 1 FROM document_block_sources p WHERE p.block_id=b.id)",
                 )
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map(params![vault_id, batch], |r| r.get::<_, String>(0))
-                .map_err(|e| e.to_string())?;
-            rows.collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())?
-        };
-        if ids.is_empty() {
-            break;
+                .map_err(error)?;
+            let ids: Vec<String> = stmt
+                .query_map([note_id], |r| r.get(0))
+                .map_err(error)?
+                .collect::<Result<_, _>>()
+                .map_err(error)?;
+            if !ids.is_empty() {
+                removed += ids.len();
+                let json = serde_json::to_string(&ids).map_err(|e| e.to_string())?;
+                found.push((note_id, path, json));
+            }
         }
-        let ids_json = serde_json::to_string(&ids).map_err(|e| e.to_string())?;
-        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-        for sql in [
-            "DELETE FROM knowledge_chunk_blocks WHERE block_id IN (SELECT value FROM json_each(?1))",
-            "DELETE FROM block_vectors_i8 WHERE block_id IN (SELECT value FROM json_each(?1))",
-            "DELETE FROM knowledge_edges WHERE source_block IN (SELECT value FROM json_each(?1))",
-            "DELETE FROM knowledge_edge_targets WHERE source_block IN (SELECT value FROM json_each(?1))",
-            "DELETE FROM knowledge_blocks WHERE id IN (SELECT value FROM json_each(?1))",
-        ] {
+        if found.is_empty() {
+            continue;
+        }
+        let tx = begin_immediate(conn)?;
+        let run = |sql: &str, values: &[&dyn rusqlite::ToSql]| {
             tx.prepare_cached(sql)
-                .map_err(|e| e.to_string())?
-                .execute([&ids_json])
-                .map_err(|e| e.to_string())?;
+                .and_then(|mut stmt| stmt.execute(values))
+                .map_err(error)
+        };
+        for (note_id, path, ids) in &found {
+            run(
+                "DELETE FROM knowledge_chunk_blocks WHERE note_id=?1 AND block_id IN (SELECT value FROM json_each(?2))",
+                params![note_id, ids],
+            )?;
+            run(
+                "DELETE FROM block_vectors_i8 WHERE note_id IN (?1,?2) AND block_id IN (SELECT value FROM json_each(?3))",
+                params![note_id, path, ids],
+            )?;
+            for sql in [
+                "DELETE FROM knowledge_edges WHERE source_block IN (SELECT value FROM json_each(?1))",
+                "DELETE FROM knowledge_edge_targets WHERE source_block IN (SELECT value FROM json_each(?1))",
+                "DELETE FROM knowledge_blocks WHERE id IN (SELECT value FROM json_each(?1))",
+            ] {
+                run(sql, params![ids])?;
+            }
         }
-        tx.commit().map_err(|e| e.to_string())?;
-        removed_total += ids.len();
-        if ids.len() < batch as usize {
-            break;
-        }
+        tx.commit().map_err(error)?;
     }
-    Ok(removed_total)
+    Ok((removed, visited))
 }
 
 #[cfg(test)]
@@ -4708,7 +4791,8 @@ email@physics.com, foo/@bar, :@colon, =@equals, [x](@paren)
         assert!(cache < 0 && cache >= -16_384, "cache_size={cache}");
         let mmap = pragma("mmap_size");
         assert!(mmap > 0 && mmap <= 256 * 1024 * 1024, "mmap_size={mmap}");
-        assert_eq!(pragma("temp_store"), 2);
+        // File-backed temp store: large sorts and index builds must not sit in RAM.
+        assert_eq!(pragma("temp_store"), 0);
         assert!(pragma("journal_size_limit") > 0);
     }
 
@@ -5308,5 +5392,79 @@ email@physics.com, foo/@bar, :@colon, =@equals, [x](@paren)
         let (updated, _) = run_topic_journal(c, &v, &root, &journal, false, &|| true).unwrap();
         assert_eq!(updated.len(), 1);
         assert!(load_running_topic_journals(c, &v).unwrap().is_empty());
+    }
+
+    #[test]
+    fn prune_deleted_blocks_visits_every_note_once() {
+        let db = Database::open(":memory:").unwrap();
+        let c = &db.conn;
+        let v = crate::knowledge::vault(c, Path::new("/vault")).unwrap();
+        for index in 0..7 {
+            let path = format!("/vault/{index}.md");
+            crate::knowledge::sync(c, &v, &path, "one\n\ntwo").unwrap();
+            crate::knowledge::sync(c, &v, &path, "three").unwrap();
+        }
+        let (removed, visited) = prune_deleted_blocks_while(c, &v, 1, || true).unwrap();
+        assert_eq!(visited, 7);
+        assert_eq!(removed, 14);
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM knowledge_blocks WHERE deleted=1", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn job_pruning_runs_until_nothing_is_left_or_it_is_told_to_stop() {
+        let db = Database::open(":memory:").unwrap();
+        let c = &db.conn;
+        for index in 0..1030 {
+            c.execute(
+                "INSERT INTO knowledge_jobs(id,vault_id,kind,dedup,priority,state,payload,created_at)
+                 VALUES(?1,'v','INDEX',?1,0,'succeeded','{}',?2)",
+                params![format!("job{index:05}"), index],
+            )
+            .unwrap();
+        }
+        let mut calls = 0;
+        let removed = crate::knowledge::jobs::prune_finished_jobs_while(c, "v", 10, || {
+            calls += 1;
+            calls <= 1
+        })
+        .unwrap();
+        assert_eq!(removed, 10);
+        let removed =
+            crate::knowledge::jobs::prune_finished_jobs_while(c, "v", 10, || true).unwrap();
+        assert_eq!(removed, 20);
+    }
+
+    #[test]
+    fn writers_wait_out_an_index_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("busy.db");
+        let db = Database::open(&path).unwrap();
+        let v = crate::knowledge::vault(&db.conn, Path::new("/vault")).unwrap();
+        // A connection opened before the build keeps its short timeout.
+        db.conn.busy_timeout(std::time::Duration::from_millis(20)).unwrap();
+        let _building = IndexBuildGuard::new();
+        let opened_during = Database::open(&path).unwrap();
+        let timeout: i64 = opened_during
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(timeout, 120_000);
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let blocker_path = path.clone();
+        let blocker = std::thread::spawn(move || {
+            let c = Connection::open(blocker_path).unwrap();
+            c.execute_batch("BEGIN IMMEDIATE").unwrap();
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            c.execute_batch("COMMIT").unwrap();
+        });
+        locked_rx.recv().unwrap();
+        crate::knowledge::sync(&db.conn, &v, "/vault/a.md", "saved").unwrap();
+        blocker.join().unwrap();
     }
 }
