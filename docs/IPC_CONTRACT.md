@@ -2031,6 +2031,7 @@ interface VaultRelocationProgress {
 - Response: `{ "vaultPath": "C:/Vault" }`, the canonical vault root. Persist it when it differs.
 - Makes the vault active without reading its notes or listing them. Call it before `get_vault_tree_snapshot`, `start_watching_vault` and the graph commands. The legacy tag pass of old vaults runs in the background.
 - `sequence`: a number that increases with every call of the app. A request older than one already received is refused.
+- Stored roots of other vaults are resolved off-thread within 2 seconds in total; one that does not answer counts as a different vault.
 - Errors: `SUPERSEDED: …` (a newer request replaced this one; ignore it), otherwise a readable message (folder missing, drive unavailable, storage error) that the app shows with a retry.
 - Indexing never activates a vault. Background and watcher indexing of a vault that is no longer active stops.
 - Background failures arrive as `vault-index-progress` with `phase: "error"` and `error: string` (`null` for every other phase).
@@ -2046,8 +2047,8 @@ interface OpenedVault {
 ### get_vault_tree_snapshot
 
 - Status: draft
-- Rust: `fn get_vault_tree_snapshot(app: AppHandle, vault_path: String, parent_relative_path: Option<String>, offset: Option<usize>, limit: Option<usize>, cursor: Option<String>) -> Result<VaultTreeSnapshot, String>`
-- Request (`invoke('get_vault_tree_snapshot', { vaultPath, parentRelativePath, offset, limit, cursor })`):
+- Rust: `fn get_vault_tree_snapshot(app: AppHandle, vault_path: String, parent_relative_path: Option<String>, offset: Option<usize>, limit: Option<usize>, cursor: Option<String>, rescan: Option<bool>) -> Result<VaultTreeSnapshot, String>` (async)
+- Request (`invoke('get_vault_tree_snapshot', { vaultPath, parentRelativePath, offset, limit, cursor, rescan })`):
 
 ```json
 {
@@ -2064,6 +2065,8 @@ interface OpenedVault {
 - `offset`: optional `number | null`, default `0`.
 - `limit`: optional `number | null`, default `500`, server-clamped `1..=5000`.
 - `cursor`: optional opaque `string | null` from a previous page's `nextCursor`; when present, `offset` is ignored. Pages never skip or repeat notes when the vault changes between pages.
+- `rescan`: optional `boolean | null`, default `false`. Pass `true` only for the user's Refresh action.
+- A root read (`parentRelativePath` empty, `offset` 0, no `cursor`) starts a file-stat pass when the vault has at most 10,000 notes. Above that it starts one only when: the first index is unfinished; `rescan` is `true`; no pass has completed since the vault was opened; the watcher is not running on the vault; changes may have been missed since the last pass (watcher stopped, errored or overflowed, on Windows a burst of 100 or more events, a failed relocation, or an app write that left the tree behind); or the last pass is older than `max(10 minutes, 20 x its duration)`.
 - Response (`VaultTreeSnapshot`, `camelCase`):
 
 ```json
@@ -2097,7 +2100,7 @@ interface OpenedVault {
 ```
 
 - `totalNotes` / `totalFolders`: total notes and folders in the vault index.
-- `indexedFromCache`: `false` while the first index of a vault runs: `totalNotes`, `folders` and `notes` then cover only what is written so far. When that index ends the backend emits `vault-tree-resync`.
+- `indexedFromCache`: `false` until the first index of a vault has completed, also after the app was closed or the index failed midway: `totalNotes`, `folders` and `notes` then cover only what is written so far. Reading the vault resumes the index, and when it ends the backend emits `vault-tree-resync`. Vaults indexed by older builds count as complete.
 - `reconciling`: `true` while background stat-first `(mtime_ns, size_bytes)` reconciliation is scheduled or running for the vault.
 - A failed background index emits `vault-index-progress` with `phase: "error"` (see `open_vault`). A first index of up to 500 notes runs inside this command and returns its error instead.
 - `graphVersion`: monotonic graph structural version (`u64`), matching `get_graph_version`.
@@ -2107,7 +2110,7 @@ interface OpenedVault {
 - `notes[]`: paged direct notes of the requested folder (or vault root): `{ path, relativePath, title, updatedAt }`; `path` is normalized absolute, `relativePath` uses `/` separators, and `updatedAt` is the last-modified Unix timestamp in seconds.
 - `nextOffset`: next `offset` for `notes`, or `null` when this page is the last.
 - `nextCursor`: opaque cursor for the next page, or `null` when this page is the last.
-- On root open, spawns non-blocking stat-first `(mtime_ns, size_bytes)` background reconciliation when needed, reading only changed files (never full vault contents) and emitting `vault-tree-delta` with `kind: "reconciled"` if changes are discovered.
+- A root read that is due for a pass (see `rescan`) spawns non-blocking stat-first `(mtime_ns, size_bytes)` background reconciliation, reading only changed files (never full vault contents) and emitting `vault-tree-delta` with `kind: "reconciled"` if changes are discovered.
 - Errors: `INVALID_INPUT: …` (missing/invalid `vaultPath` or `parentRelativePath` escaping the vault), `VAULT_CHANGED: …` (vault no longer matches the active vault scope), `STORAGE_ERROR: …` (SQLite index read failed).
 - TypeScript:
 
