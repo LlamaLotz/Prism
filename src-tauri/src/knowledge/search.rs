@@ -47,6 +47,73 @@ pub struct SearchPage {
     pub next_offset: Option<usize>,
 }
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+struct SearchGroupEntry {
+    token: u64,
+    cancelled: Arc<AtomicBool>,
+    interrupt: rusqlite::InterruptHandle,
+}
+
+fn search_groups() -> &'static Mutex<HashMap<String, SearchGroupEntry>> {
+    static GROUPS: OnceLock<Mutex<HashMap<String, SearchGroupEntry>>> = OnceLock::new();
+    GROUPS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+static SEARCH_GROUP_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+struct SearchGroupRun {
+    group: String,
+    token: u64,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for SearchGroupRun {
+    fn drop(&mut self) {
+        if let Ok(mut groups) = search_groups().lock() {
+            if groups
+                .get(&self.group)
+                .is_some_and(|entry| entry.token == self.token)
+            {
+                groups.remove(&self.group);
+            }
+        }
+    }
+}
+
+fn begin_search_group(conn: &Connection, query: &SearchQuery) -> Option<SearchGroupRun> {
+    let group = query
+        .request_group
+        .as_deref()
+        .map(str::trim)
+        .filter(|group| !group.is_empty())?
+        .to_string();
+    let token = SEARCH_GROUP_TOKEN.fetch_add(1, Ordering::SeqCst);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let entry = SearchGroupEntry {
+        token,
+        cancelled: cancelled.clone(),
+        interrupt: conn.get_interrupt_handle(),
+    };
+    if let Ok(mut groups) = search_groups().lock() {
+        if let Some(old) = groups.insert(group.clone(), entry) {
+            old.cancelled.store(true, Ordering::SeqCst);
+            old.interrupt.interrupt();
+        }
+    }
+    Some(SearchGroupRun {
+        group,
+        token,
+        cancelled,
+    })
+}
+
+fn is_group_cancelled(run: &Option<SearchGroupRun>) -> bool {
+    run.as_ref()
+        .is_some_and(|run| run.cancelled.load(Ordering::SeqCst))
+}
+
 const MAX_QUERY_TOKENS: usize = 24;
 const WEIGHT_TITLE: f64 = 4.0;
 const WEIGHT_ALIAS: f64 = 3.5;
@@ -245,7 +312,184 @@ fn make_hit(
     }
 }
 
+fn index_exists(c: &Connection, name: &str) -> bool {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1)",
+        [name],
+        |r| r.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
+fn ascii_lower(text: &str) -> String {
+    text.to_ascii_lowercase()
+}
+
+fn tag_prefix_variants(token: &str) -> [String; 3] {
+    let lower = ascii_lower(token);
+    [lower.clone(), format!("@{lower}"), format!("#{lower}")]
+}
+
+const NAME_QUERY_LIMIT: usize = 200;
+const FTS_BLOCK_LIMIT: usize = 1000;
+const FTS_META_LIMIT: usize = 200;
+
+const TITLE_PREFIX_SQL: &str = "SELECT n.id,n.path,n.title
+     FROM knowledge_notes n INDEXED BY idx_knowledge_notes_vault_title_nocase
+     WHERE n.vault_id=?1 AND n.deleted=0
+       AND n.title COLLATE NOCASE >= ?2 AND n.title COLLATE NOCASE < ?3
+       AND (?4 IS NULL OR instr(n.path,rtrim(?4,'/')||'/')=1)
+       {tag_clause}
+     ORDER BY n.title COLLATE NOCASE, n.id
+     LIMIT ?{limit_index}";
+
+const TITLE_PREFIX_FALLBACK_SQL: &str = "SELECT n.id,n.path,n.title
+     FROM knowledge_notes n
+     WHERE n.vault_id=?1 AND n.deleted=0
+       AND n.title COLLATE NOCASE >= ?2 AND n.title COLLATE NOCASE < ?3
+       AND (?4 IS NULL OR instr(n.path,rtrim(?4,'/')||'/')=1)
+       {tag_clause}
+     ORDER BY n.title COLLATE NOCASE, n.id
+     LIMIT ?{limit_index}";
+
+const ALIAS_PREFIX_SQL: &str = "SELECT n.id,n.path,n.title,a.alias
+     FROM aliases a INDEXED BY idx_aliases_alias_nocase
+     JOIN knowledge_notes n ON n.path=a.note_id
+     WHERE a.alias COLLATE NOCASE >= ?1 AND a.alias COLLATE NOCASE < ?2
+       AND n.vault_id=?3 AND n.deleted=0
+       AND (?4 IS NULL OR instr(n.path,rtrim(?4,'/')||'/')=1)
+       {tag_clause}
+     ORDER BY a.alias COLLATE NOCASE, n.path
+     LIMIT ?{limit_index}";
+
+const TAG_PREFIX_SQL: &str = "SELECT n.id,n.path,n.title,t.tag_name
+     FROM tags t INDEXED BY idx_tags_name_nocase
+     JOIN knowledge_notes n ON n.path=t.note_id
+     WHERE t.tag_name COLLATE NOCASE >= ?1 AND t.tag_name COLLATE NOCASE < ?2
+       AND n.vault_id=?3 AND n.deleted=0
+       AND (?4 IS NULL OR instr(n.path,rtrim(?4,'/')||'/')=1)
+       {tag_clause}
+     ORDER BY t.tag_name COLLATE NOCASE, n.path
+     LIMIT ?{limit_index}";
+
+const FTS_BLOCK_SQL: &str = "SELECT f.note_id,f.block_id,n.path,n.title,
+            bm25(knowledge_fts,0,0,3,1),b.kind,b.heading_path,COALESCE(b.anchor,''),b.text
+     FROM knowledge_fts f
+     JOIN knowledge_notes n ON n.id=f.note_id
+     JOIN knowledge_blocks b ON b.id=f.block_id AND b.deleted=0
+     WHERE knowledge_fts MATCH ?1 AND n.vault_id=?2 AND n.deleted=0
+       AND (?3 IS NULL OR instr(n.path,rtrim(?3,'/')||'/')=1)
+       {tag_clause}
+     LIMIT ?{limit_index}";
+
+const FTS_META_SQL: &str = "SELECT m.note_id,n.path,n.title
+     FROM knowledge_fts f
+     JOIN knowledge_note_meta m ON m.fts_rowid=f.rowid
+     JOIN knowledge_notes n ON n.id=m.note_id
+     WHERE knowledge_fts MATCH ?1 AND n.vault_id=?2 AND n.deleted=0
+       AND (?3 IS NULL OR instr(n.path,rtrim(?3,'/')||'/')=1)
+       {tag_clause}
+     LIMIT ?{limit_index}";
+
+fn build_dynamic_sql(
+    template: &str,
+    tag_slot: Option<usize>,
+    limit_slot: usize,
+) -> String {
+    let tag_clause = match tag_slot {
+        Some(placeholder) => tag_clause("n", placeholder),
+        None => String::new(),
+    };
+    template
+        .replace("{tag_clause}", &tag_clause)
+        .replace("{limit_index}", &limit_slot.to_string())
+}
+
+fn process_alias_matches(
+    candidates: &mut HashMap<String, RankedHit>,
+    tokens: &[String],
+    rows: Vec<(String, String, String, String)>,
+) {
+    for (note_id, path, title, alias) in rows {
+        if candidates
+            .get(&note_id)
+            .is_some_and(|existing| existing.weight >= WEIGHT_ALIAS)
+        {
+            continue;
+        }
+        if matches_all_tokens(&alias, tokens) {
+            merge_hit(
+                candidates,
+                make_hit(
+                    note_id,
+                    path,
+                    title,
+                    None,
+                    None,
+                    alias,
+                    "alias",
+                    WEIGHT_ALIAS,
+                    Some(WEIGHT_ALIAS),
+                ),
+            );
+        }
+    }
+}
+
+fn process_tag_matches(
+    candidates: &mut HashMap<String, RankedHit>,
+    tokens: &[String],
+    rows: Vec<(String, String, String, String)>,
+) {
+    for (note_id, path, title, raw_tag) in rows {
+        if candidates
+            .get(&note_id)
+            .is_some_and(|existing| existing.weight >= WEIGHT_TAG)
+        {
+            continue;
+        }
+        let Some(clean) = crate::db::normalize_tag(&raw_tag) else {
+            continue;
+        };
+        if matches_all_tokens(&clean, tokens) {
+            merge_hit(
+                candidates,
+                make_hit(
+                    note_id,
+                    path,
+                    title,
+                    None,
+                    None,
+                    format!("@{clean}"),
+                    "tag",
+                    WEIGHT_TAG,
+                    Some(WEIGHT_TAG),
+                ),
+            );
+        }
+    }
+}
+
 pub fn lexical(c: &Connection, vault: &str, q: &SearchQuery) -> Result<Vec<SearchHit>, String> {
+    lexical_with_cancel(c, vault, q, None)
+}
+
+pub(crate) fn lexical_with_cancel(
+    c: &Connection,
+    vault: &str,
+    q: &SearchQuery,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Vec<SearchHit>, String> {
+    let is_cancelled =
+        || cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst));
+    let cancelled_error = || "CANCELLED: superseded".to_string();
+    let map_err = |error: rusqlite::Error| -> String {
+        if is_cancelled() {
+            cancelled_error()
+        } else {
+            error.to_string()
+        }
+    };
     let tag_normalized = q
         .tag
         .as_deref()
@@ -268,13 +512,32 @@ pub fn lexical(c: &Connection, vault: &str, q: &SearchQuery) -> Result<Vec<Searc
                                  (SELECT b.text FROM knowledge_blocks b
                                   WHERE b.note_id=n.id AND b.deleted=0
                                   ORDER BY b.ordinal LIMIT 1),'') AS excerpt
-                 FROM tags t JOIN knowledge_notes n ON n.path=t.note_id
+                 FROM tags t INDEXED BY idx_tags_name_nocase
+                 JOIN knowledge_notes n ON n.path=t.note_id
                  WHERE n.vault_id=?1 AND n.deleted=0
                    AND lower(trim(ltrim(t.tag_name,'@# ')))=?2
                    AND (?3 IS NULL OR instr(n.path,rtrim(?3,'/')||'/')=1)
                  GROUP BY n.id ORDER BY n.title COLLATE NOCASE,n.id LIMIT 1000",
-            )
-            .map_err(|e| e.to_string())?;
+            );
+        let mut stmt = match stmt {
+            Ok(stmt) => stmt,
+            Err(_) => c
+                .prepare(
+                    "SELECT n.id,n.path,n.title,
+                            COALESCE((SELECT b.text FROM knowledge_blocks b
+                                      WHERE b.note_id=n.id AND b.deleted=0 AND b.kind!='heading'
+                                      ORDER BY b.ordinal LIMIT 1),
+                                     (SELECT b.text FROM knowledge_blocks b
+                                      WHERE b.note_id=n.id AND b.deleted=0
+                                      ORDER BY b.ordinal LIMIT 1),'') AS excerpt
+                     FROM tags t JOIN knowledge_notes n ON n.path=t.note_id
+                     WHERE n.vault_id=?1 AND n.deleted=0
+                       AND lower(trim(ltrim(t.tag_name,'@# ')))=?2
+                       AND (?3 IS NULL OR instr(n.path,rtrim(?3,'/')||'/')=1)
+                     GROUP BY n.id ORDER BY n.title COLLATE NOCASE,n.id LIMIT 1000",
+                )
+                .map_err(|e| e.to_string())?,
+        };
         let rows = stmt
             .query_map(params![vault, tag, q.folder], |r| {
                 let excerpt: String = r.get(3)?;
@@ -291,9 +554,9 @@ pub fn lexical(c: &Connection, vault: &str, q: &SearchQuery) -> Result<Vec<Searc
                     heading: None,
                 })
             })
-            .map_err(|e| e.to_string())?
+            .map_err(map_err)?
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
+            .map_err(map_err)?;
         return Ok(rows);
     }
     let tokens = sanitize_tokens(&q.text);
@@ -303,6 +566,9 @@ pub fn lexical(c: &Connection, vault: &str, q: &SearchQuery) -> Result<Vec<Searc
     if tag_normalized.is_some() && !super::table_exists(c, "tags") {
         return Ok(vec![]);
     }
+    if is_cancelled() {
+        return Err(cancelled_error());
+    }
     let fts = fts_query(&q.text);
     let root: Option<String> = c
         .query_row(
@@ -311,44 +577,432 @@ pub fn lexical(c: &Connection, vault: &str, q: &SearchQuery) -> Result<Vec<Searc
             |r| r.get(0),
         )
         .optional()
-        .map_err(|e| e.to_string())?;
+        .map_err(map_err)?;
     let mut candidates: HashMap<String, RankedHit> = HashMap::new();
 
-    // 1. Prefix FTS5 hits over title, breadcrumb-prefixed block text and the
-    // synthetic metadata row.
-    {
-        let clause = if tag_normalized.is_some() {
-            tag_clause("n", 4)
-        } else {
-            String::new()
-        };
-        let sql = format!(
-            "WITH matches AS MATERIALIZED (
-               SELECT f.note_id AS note_id, f.block_id AS block_id, n.path AS path, n.title AS title,
-                      bm25(knowledge_fts,0,0,3,1) AS relevance,
-                      COALESCE(b.kind,'meta') AS kind,
-                      COALESCE(b.heading_path,'[]') AS heading_path,
-                      COALESCE(b.anchor,'') AS anchor,
-                      COALESCE(b.text,'') AS body
-               FROM knowledge_fts f
-               JOIN knowledge_notes n ON n.id=f.note_id
-               LEFT JOIN knowledge_blocks b ON b.id=f.block_id AND b.deleted=0
-               WHERE knowledge_fts MATCH ?1 AND n.vault_id=?2 AND n.deleted=0
-                 AND (?3 IS NULL OR instr(n.path,rtrim(?3,'/')||'/')=1){clause}
-             ), ranked AS (
-               SELECT *, row_number() OVER (PARTITION BY note_id ORDER BY relevance, COALESCE(block_id,'')) AS block_rank
-               FROM matches
-             )
-             SELECT note_id,block_id,path,title,relevance,kind,heading_path,anchor,body
-             FROM ranked WHERE block_rank=1 ORDER BY relevance, note_id LIMIT 1000"
-        );
-        let mut stmt = c.prepare(&sql).map_err(|e| e.to_string())?;
-        let mut params_vec: Vec<&dyn rusqlite::ToSql> = vec![&fts, &vault, &q.folder];
-        if let Some(tag) = &tag_normalized {
-            params_vec.push(tag);
+    // 1. Names first, through the title / alias / tag indexes. Every query is
+    // bounded, so one-letter and very common prefixes never rank every match.
+    if !tokens.is_empty() {
+        let title_indexed = index_exists(c, "idx_knowledge_notes_vault_title_nocase");
+        for token in &tokens {
+            if is_cancelled() {
+                return Err(cancelled_error());
+            }
+            let lower = ascii_lower(token);
+            let upper = crate::vault_tree::prefix_upper_bound(&lower);
+            let has_tag = tag_normalized.is_some();
+            let tag_slot = has_tag.then_some(5usize);
+            let limit_slot = if has_tag { 6 } else { 5 };
+            let template = if title_indexed {
+                TITLE_PREFIX_SQL
+            } else {
+                TITLE_PREFIX_FALLBACK_SQL
+            };
+            let sql = build_dynamic_sql(template, tag_slot, limit_slot);
+            let mut stmt = c.prepare(&sql).map_err(map_err)?;
+            let mut binds: Vec<&dyn rusqlite::ToSql> =
+                vec![&vault, &lower, &upper, &q.folder];
+            if let Some(tag) = &tag_normalized {
+                binds.push(tag);
+            }
+            let limit = NAME_QUERY_LIMIT as i64;
+            binds.push(&limit);
+            let rows = stmt
+                .query_map(binds.as_slice(), |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(map_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_err)?;
+            for (note_id, path, title) in rows {
+                if candidates
+                    .get(&note_id)
+                    .is_some_and(|existing| existing.weight >= WEIGHT_TITLE)
+                {
+                    continue;
+                }
+                if matches_all_tokens(&title, &tokens) {
+                    let mut hit = make_hit(
+                        note_id,
+                        path,
+                        title.clone(),
+                        None,
+                        None,
+                        title,
+                        "title",
+                        WEIGHT_TITLE,
+                        Some(WEIGHT_TITLE),
+                    );
+                    hit.bm25 = None;
+                    merge_hit(&mut candidates, hit);
+                }
+            }
         }
+    }
+
+    // 2. Alias names (indexed prefix query plus a bounded FTS metadata pass
+    // for words inside multi-word aliases).
+    if super::table_exists(c, "aliases") {
+        if is_cancelled() {
+            return Err(cancelled_error());
+        }
+        let alias_indexed = index_exists(c, "idx_aliases_alias_nocase");
+        if alias_indexed {
+            for token in &tokens {
+                let lower = ascii_lower(token);
+                let upper = crate::vault_tree::prefix_upper_bound(&lower);
+                let has_tag = tag_normalized.is_some();
+                let tag_slot = has_tag.then_some(5usize);
+                let limit_slot = if has_tag { 6 } else { 5 };
+                let sql = build_dynamic_sql(ALIAS_PREFIX_SQL, tag_slot, limit_slot);
+                let mut stmt = c.prepare(&sql).map_err(map_err)?;
+                let mut binds: Vec<&dyn rusqlite::ToSql> =
+                    vec![&lower, &upper, &vault, &q.folder];
+                if let Some(tag) = &tag_normalized {
+                    binds.push(tag);
+                }
+                let limit = NAME_QUERY_LIMIT as i64;
+                binds.push(&limit);
+                let rows = stmt
+                    .query_map(binds.as_slice(), |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    })
+                    .map_err(map_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(map_err)?;
+                process_alias_matches(&mut candidates, &tokens, rows);
+            }
+        } else {
+            // Legacy/minimal databases without the NOCASE alias index: keep
+            // correctness with the old bounded substring prefilter.
+            let mut alias_filters = String::new();
+            let mut alias_params: Vec<String> = Vec::new();
+            for token in &tokens {
+                if token.is_ascii() {
+                    alias_filters.push_str(&format!(
+                        " AND instr(lower(a.alias), ?{}) > 0",
+                        3 + alias_params.len()
+                    ));
+                    alias_params.push(token.to_ascii_lowercase());
+                }
+            }
+            let tag_placeholder = 3 + alias_params.len();
+            let clause = if tag_normalized.is_some() {
+                tag_clause("n", tag_placeholder)
+            } else {
+                String::new()
+            };
+            let sql = format!(
+                "SELECT n.id,n.path,n.title,a.alias
+                 FROM aliases a CROSS JOIN knowledge_notes n ON n.path=a.note_id
+                 WHERE n.vault_id=?1 AND n.deleted=0
+                   AND (?2 IS NULL OR instr(n.path,rtrim(?2,'/')||'/')=1){alias_filters}{clause}
+                 ORDER BY n.id, a.alias COLLATE NOCASE LIMIT 1000"
+            );
+            let mut stmt = c.prepare(&sql).map_err(map_err)?;
+            let mut params_vec: Vec<&dyn rusqlite::ToSql> = vec![&vault, &q.folder];
+            for token in &alias_params {
+                params_vec.push(token);
+            }
+            if let Some(tag) = &tag_normalized {
+                params_vec.push(tag);
+            }
+            let rows = stmt
+                .query_map(params_vec.as_slice(), |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(map_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_err)?;
+            process_alias_matches(&mut candidates, &tokens, rows);
+        }
+    }
+
+    // 3. Tag lookup through the tag index (with legacy fallback).
+    if super::table_exists(c, "tags") {
+        if is_cancelled() {
+            return Err(cancelled_error());
+        }
+        if index_exists(c, "idx_tags_name_nocase") {
+            let mut seen_tag_rows: HashSet<(String, String)> = HashSet::new();
+            for token in &tokens {
+                for prefix in tag_prefix_variants(token) {
+                    let upper = crate::vault_tree::prefix_upper_bound(&prefix);
+                    let has_tag = tag_normalized.is_some();
+                    let tag_slot = has_tag.then_some(5usize);
+                    let limit_slot = if has_tag { 6 } else { 5 };
+                    let sql = build_dynamic_sql(TAG_PREFIX_SQL, tag_slot, limit_slot);
+                    let mut stmt = c.prepare(&sql).map_err(map_err)?;
+                    let mut binds: Vec<&dyn rusqlite::ToSql> =
+                        vec![&prefix, &upper, &vault, &q.folder];
+                    if let Some(tag) = &tag_normalized {
+                        binds.push(tag);
+                    }
+                    let limit = NAME_QUERY_LIMIT as i64;
+                    binds.push(&limit);
+                    let rows = stmt
+                        .query_map(binds.as_slice(), |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, String>(3)?,
+                            ))
+                        })
+                        .map_err(map_err)?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(map_err)?;
+                    let rows: Vec<_> = rows
+                        .into_iter()
+                        .filter(|row| seen_tag_rows.insert((row.0.clone(), row.3.to_lowercase())))
+                        .collect();
+                    process_tag_matches(&mut candidates, &tokens, rows);
+                }
+            }
+        } else {
+            let mut tag_filters = String::new();
+            let mut tag_params: Vec<String> = Vec::new();
+            for token in &tokens {
+                if token.is_ascii() {
+                    tag_filters.push_str(&format!(
+                        " AND instr(lower(t.tag_name), ?{}) > 0",
+                        3 + tag_params.len()
+                    ));
+                    tag_params.push(token.to_ascii_lowercase());
+                }
+            }
+            let tag_placeholder = 3 + tag_params.len();
+            let clause = if tag_normalized.is_some() {
+                tag_clause("n", tag_placeholder)
+            } else {
+                String::new()
+            };
+            let sql = format!(
+                "SELECT n.id,n.path,n.title,t.tag_name
+                 FROM tags t CROSS JOIN knowledge_notes n ON n.path=t.note_id
+                 WHERE n.vault_id=?1 AND n.deleted=0
+                   AND (?2 IS NULL OR instr(n.path,rtrim(?2,'/')||'/')=1){tag_filters}{clause}
+                 ORDER BY n.id, t.tag_name COLLATE NOCASE LIMIT 1000"
+            );
+            let mut stmt = c.prepare(&sql).map_err(map_err)?;
+            let mut params_vec: Vec<&dyn rusqlite::ToSql> = vec![&vault, &q.folder];
+            for token in &tag_params {
+                params_vec.push(token);
+            }
+            if let Some(tag) = &tag_normalized {
+                params_vec.push(tag);
+            }
+            let rows = stmt
+                .query_map(params_vec.as_slice(), |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(map_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_err)?;
+            process_tag_matches(&mut candidates, &tokens, rows);
+        }
+    }
+
+    // 4. Bounded FTS metadata pass: words inside multi-word titles/aliases,
+    // tags stored with punctuation, and synthetic metadata (aliases/tags).
+    if super::table_exists(c, "knowledge_fts") && super::table_exists(c, "knowledge_note_meta") {
+        if is_cancelled() {
+            return Err(cancelled_error());
+        }
+        let has_tag = tag_normalized.is_some();
+        let tag_slot = has_tag.then_some(4usize);
+        let limit_slot = if has_tag { 5 } else { 4 };
+        let sql = build_dynamic_sql(FTS_META_SQL, tag_slot, limit_slot);
+        let mut stmt = c.prepare(&sql).map_err(map_err)?;
+        let mut binds: Vec<&dyn rusqlite::ToSql> = vec![&fts, &vault, &q.folder];
+        if let Some(tag) = &tag_normalized {
+            binds.push(tag);
+        }
+        let limit = FTS_META_LIMIT as i64;
+        binds.push(&limit);
         let rows = stmt
-            .query_map(params_vec.as_slice(), |r| {
+            .query_map(binds.as_slice(), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(map_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_err)?;
+        for (note_id, path, title) in rows {
+            if candidates
+                .get(&note_id)
+                .is_some_and(|existing| existing.weight >= WEIGHT_TAG)
+            {
+                continue;
+            }
+            if matches_all_tokens(&title, &tokens) {
+                merge_hit(
+                    &mut candidates,
+                    make_hit(
+                        note_id.clone(),
+                        path.clone(),
+                        title.clone(),
+                        None,
+                        None,
+                        title.clone(),
+                        "title",
+                        WEIGHT_TITLE,
+                        Some(WEIGHT_TITLE),
+                    ),
+                );
+            }
+            if super::table_exists(c, "aliases") {
+                if let Ok(mut alias_stmt) = c.prepare(
+                    "SELECT alias FROM aliases WHERE note_id=?1 ORDER BY alias COLLATE NOCASE",
+                ) {
+                    let aliases: Vec<String> = alias_stmt
+                        .query_map([&path], |r| r.get::<_, String>(0))
+                        .map(|rows| rows.filter_map(Result::ok).collect())
+                        .unwrap_or_default();
+                    for alias in aliases {
+                        if candidates
+                            .get(&note_id)
+                            .is_some_and(|existing| existing.weight >= WEIGHT_ALIAS)
+                        {
+                            break;
+                        }
+                        if matches_all_tokens(&alias, &tokens) {
+                            merge_hit(
+                                &mut candidates,
+                                make_hit(
+                                    note_id.clone(),
+                                    path.clone(),
+                                    title.clone(),
+                                    None,
+                                    None,
+                                    alias,
+                                    "alias",
+                                    WEIGHT_ALIAS,
+                                    Some(WEIGHT_ALIAS),
+                                ),
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+            if super::table_exists(c, "tags") {
+                if let Ok(mut tag_stmt) = c.prepare(
+                    "SELECT tag_name FROM tags WHERE note_id=?1 ORDER BY tag_name COLLATE NOCASE",
+                ) {
+                    let tags: Vec<String> = tag_stmt
+                        .query_map([&path], |r| r.get::<_, String>(0))
+                        .map(|rows| rows.filter_map(Result::ok).collect())
+                        .unwrap_or_default();
+                    for raw_tag in tags {
+                        if candidates
+                            .get(&note_id)
+                            .is_some_and(|existing| existing.weight >= WEIGHT_TAG)
+                        {
+                            break;
+                        }
+                        let Some(clean) = crate::db::normalize_tag(&raw_tag) else {
+                            continue;
+                        };
+                        if matches_all_tokens(&clean, &tokens) {
+                            merge_hit(
+                                &mut candidates,
+                                make_hit(
+                                    note_id.clone(),
+                                    path.clone(),
+                                    title.clone(),
+                                    None,
+                                    None,
+                                    format!("@{clean}"),
+                                    "tag",
+                                    WEIGHT_TAG,
+                                    Some(WEIGHT_TAG),
+                                ),
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+            if !candidates
+                .get(&note_id)
+                .is_some_and(|existing| existing.weight >= WEIGHT_CONTENT)
+            {
+                let folder = root
+                    .as_deref()
+                    .map(|root| super::folder_segments(root, &path).join(" > "))
+                    .unwrap_or_default();
+                if !folder.is_empty() && matches_all_tokens(&folder, &tokens) {
+                    merge_hit(
+                        &mut candidates,
+                        make_hit(
+                            note_id,
+                            path,
+                            title,
+                            None,
+                            None,
+                            folder,
+                            "content",
+                            WEIGHT_CONTENT,
+                            Some(WEIGHT_CONTENT),
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    // 5. Bounded block FTS matches. Query without ORDER BY so SQLite stops at
+    // the cap instead of ranking every matching block in a large vault.
+    if super::table_exists(c, "knowledge_fts") {
+        if is_cancelled() {
+            return Err(cancelled_error());
+        }
+        let has_tag = tag_normalized.is_some();
+        let tag_slot = has_tag.then_some(4usize);
+        let limit_slot = if has_tag { 5 } else { 4 };
+        let sql = build_dynamic_sql(FTS_BLOCK_SQL, tag_slot, limit_slot);
+        let mut stmt = c.prepare(&sql).map_err(map_err)?;
+        let mut binds: Vec<&dyn rusqlite::ToSql> = vec![&fts, &vault, &q.folder];
+        if let Some(tag) = &tag_normalized {
+            binds.push(tag);
+        }
+        let limit = FTS_BLOCK_LIMIT as i64;
+        binds.push(&limit);
+        struct BestBlock {
+            relevance: f64,
+            block_id: String,
+            path: String,
+            title: String,
+            kind: String,
+            heading_path: String,
+            body: String,
+        }
+        let mut best_by_note: HashMap<String, BestBlock> = HashMap::new();
+        let rows = stmt
+            .query_map(binds.as_slice(), |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, Option<String>>(1)?,
@@ -360,226 +1014,82 @@ pub fn lexical(c: &Connection, vault: &str, q: &SearchQuery) -> Result<Vec<Searc
                     r.get::<_, String>(8)?,
                 ))
             })
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
-        for (note_id, block_id, path, title, relevance, kind, heading_path, body) in rows {
-            let breadcrumb = super::heading_breadcrumb(&heading_path);
-            let mut base = if matches_all_tokens(&title, &tokens) {
+            .map_err(map_err)?;
+        for row in rows {
+            let (note_id, block_id, path, title, relevance, kind, heading_path, body) =
+                row.map_err(map_err)?;
+            let block_id = block_id.unwrap_or_default();
+            let replace = match best_by_note.get(&note_id) {
+                None => true,
+                Some(existing) => {
+                    relevance
+                        .total_cmp(&existing.relevance)
+                        .then_with(|| block_id.cmp(&existing.block_id))
+                        == std::cmp::Ordering::Less
+                }
+            };
+            if replace {
+                best_by_note.insert(
+                    note_id,
+                    BestBlock {
+                        relevance,
+                        block_id,
+                        path,
+                        title,
+                        kind,
+                        heading_path,
+                        body,
+                    },
+                );
+            }
+        }
+        for (note_id, block) in best_by_note {
+            let breadcrumb = super::heading_breadcrumb(&block.heading_path);
+            let mut base = if matches_all_tokens(&block.title, &tokens) {
                 make_hit(
                     note_id,
-                    path,
-                    title.clone(),
+                    block.path,
+                    block.title.clone(),
                     None,
                     None,
-                    title,
+                    block.title,
                     "title",
                     WEIGHT_TITLE,
-                    Some(relevance),
+                    Some(block.relevance),
                 )
-            } else if kind == "meta" {
-                let folder = root
-                    .as_deref()
-                    .map(|root| super::folder_segments(root, &path).join(" > "))
-                    .unwrap_or_default();
-                let snippet = if folder.is_empty() {
-                    title.clone()
-                } else {
-                    folder
-                };
-                make_hit(
-                    note_id,
-                    path,
-                    title,
-                    None,
-                    None,
-                    snippet,
-                    "content",
-                    WEIGHT_CONTENT,
-                    Some(relevance),
-                )
-            } else if kind == "heading" {
+            } else if block.kind == "heading" {
                 let label = if breadcrumb.is_empty() {
-                    strip_heading_marks(&body).to_string()
+                    strip_heading_marks(&block.body).to_string()
                 } else {
                     breadcrumb
                 };
                 make_hit(
                     note_id,
-                    path,
-                    title,
-                    block_id,
+                    block.path,
+                    block.title,
+                    Some(block.block_id),
                     (!label.is_empty()).then_some(label.clone()),
                     label,
                     "heading",
                     WEIGHT_HEADING,
-                    Some(relevance),
+                    Some(block.relevance),
                 )
             } else {
                 let heading = (!breadcrumb.is_empty()).then_some(breadcrumb);
                 make_hit(
                     note_id,
-                    path,
-                    title,
-                    block_id,
+                    block.path,
+                    block.title,
+                    Some(block.block_id),
                     heading,
-                    excerpt_tokens(&body, 36),
+                    excerpt_tokens(&block.body, 36),
                     "content",
                     WEIGHT_CONTENT,
-                    Some(relevance),
+                    Some(block.relevance),
                 )
             };
-            base.bm25 = Some(relevance);
+            base.bm25 = Some(block.relevance);
             merge_hit(&mut candidates, base);
-        }
-    }
-
-    // 2. Fast exact/prefix alias lookup.
-    if super::table_exists(c, "aliases") {
-        // Necessary substring prefilter in SQL so the Rust matcher only sees
-        // candidate aliases; non-ASCII tokens keep the in-memory Unicode fold.
-        let mut alias_filters = String::new();
-        let mut alias_params: Vec<String> = Vec::new();
-        for token in &tokens {
-            if token.is_ascii() {
-                alias_filters.push_str(&format!(
-                    " AND instr(lower(a.alias), ?{}) > 0",
-                    3 + alias_params.len()
-                ));
-                alias_params.push(token.to_ascii_lowercase());
-            }
-        }
-        let tag_placeholder = 3 + alias_params.len();
-        let clause = if tag_normalized.is_some() {
-            tag_clause("n", tag_placeholder)
-        } else {
-            String::new()
-        };
-        let sql = format!(
-            "SELECT n.id,n.path,n.title,a.alias
-             FROM aliases a CROSS JOIN knowledge_notes n ON n.path=a.note_id
-             WHERE n.vault_id=?1 AND n.deleted=0
-               AND (?2 IS NULL OR instr(n.path,rtrim(?2,'/')||'/')=1){alias_filters}{clause}
-             ORDER BY n.id, a.alias COLLATE NOCASE"
-        );
-        let mut stmt = c.prepare(&sql).map_err(|e| e.to_string())?;
-        let mut params_vec: Vec<&dyn rusqlite::ToSql> = vec![&vault, &q.folder];
-        for token in &alias_params {
-            params_vec.push(token);
-        }
-        if let Some(tag) = &tag_normalized {
-            params_vec.push(tag);
-        }
-        let rows = stmt
-            .query_map(params_vec.as_slice(), |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            })
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
-        for (note_id, path, title, alias) in rows {
-            if candidates
-                .get(&note_id)
-                .is_some_and(|existing| existing.weight >= WEIGHT_ALIAS)
-            {
-                continue;
-            }
-            if matches_all_tokens(&alias, &tokens) {
-                merge_hit(
-                    &mut candidates,
-                    make_hit(
-                        note_id,
-                        path,
-                        title,
-                        None,
-                        None,
-                        alias,
-                        "alias",
-                        WEIGHT_ALIAS,
-                        Some(WEIGHT_ALIAS),
-                    ),
-                );
-            }
-        }
-    }
-
-    // 3. Fast tag lookup (without requiring an `@` prefix in the query).
-    if super::table_exists(c, "tags") {
-        let mut tag_filters = String::new();
-        let mut tag_params: Vec<String> = Vec::new();
-        for token in &tokens {
-            if token.is_ascii() {
-                tag_filters.push_str(&format!(
-                    " AND instr(lower(t.tag_name), ?{}) > 0",
-                    3 + tag_params.len()
-                ));
-                tag_params.push(token.to_ascii_lowercase());
-            }
-        }
-        let tag_placeholder = 3 + tag_params.len();
-        let clause = if tag_normalized.is_some() {
-            tag_clause("n", tag_placeholder)
-        } else {
-            String::new()
-        };
-        let sql = format!(
-            "SELECT n.id,n.path,n.title,t.tag_name
-             FROM tags t CROSS JOIN knowledge_notes n ON n.path=t.note_id
-             WHERE n.vault_id=?1 AND n.deleted=0
-               AND (?2 IS NULL OR instr(n.path,rtrim(?2,'/')||'/')=1){tag_filters}{clause}
-             ORDER BY n.id, t.tag_name COLLATE NOCASE"
-        );
-        let mut stmt = c.prepare(&sql).map_err(|e| e.to_string())?;
-        let mut params_vec: Vec<&dyn rusqlite::ToSql> = vec![&vault, &q.folder];
-        for token in &tag_params {
-            params_vec.push(token);
-        }
-        if let Some(tag) = &tag_normalized {
-            params_vec.push(tag);
-        }
-        let rows = stmt
-            .query_map(params_vec.as_slice(), |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            })
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
-        for (note_id, path, title, raw_tag) in rows {
-            if candidates
-                .get(&note_id)
-                .is_some_and(|existing| existing.weight >= WEIGHT_TAG)
-            {
-                continue;
-            }
-            let Some(clean) = crate::db::normalize_tag(&raw_tag) else {
-                continue;
-            };
-            if matches_all_tokens(&clean, &tokens) {
-                merge_hit(
-                    &mut candidates,
-                    make_hit(
-                        note_id,
-                        path,
-                        title,
-                        None,
-                        None,
-                        format!("@{clean}"),
-                        "tag",
-                        WEIGHT_TAG,
-                        Some(WEIGHT_TAG),
-                    ),
-                );
-            }
         }
     }
 
@@ -860,7 +1370,17 @@ pub async fn search_knowledge(
         if !["", "lexical", "semantic", "hybrid"].contains(&query.mode.as_str()) {
             return Err("Unsupported search mode".into());
         }
-        let lex = lexical(&c, &scope.vault_id, &query)?;
+        let run = begin_search_group(&c, &query);
+        let lex_result = lexical_with_cancel(
+            &c,
+            &scope.vault_id,
+            &query,
+            run.as_ref().map(|run| run.cancelled.as_ref()),
+        );
+        if is_group_cancelled(&run) {
+            return Err("CANCELLED: superseded".into());
+        }
+        let lex = lex_result?;
         let mut sem = vec![];
         let mut degraded = None;
         if !query.text.trim().is_empty()
@@ -906,6 +1426,9 @@ pub async fn search_knowledge(
             } else {
                 degraded = Some("Local embeddings are not loaded; showing lexical results".into());
             }
+        }
+        if is_group_cancelled(&run) {
+            return Err("CANCELLED: superseded".into());
         }
         let items = if query.mode == "semantic"
             && degraded.is_none()
@@ -1352,10 +1875,78 @@ pub fn backlinks(
     vault: &str,
     path: &str,
 ) -> Result<Vec<crate::db::BacklinkInfo>, String> {
-    // 1. Explicit incoming links from the per-block knowledge edges.
-    let mut out: Vec<crate::db::BacklinkInfo> = {
+    // 1. Explicit incoming links: look up `knowledge_edge_targets.target_key`
+    // first (indexed), then verify each candidate with the resolver so
+    // duplicate titles, folder refs and aliases resolve canonically.
+    let mut out: Vec<crate::db::BacklinkInfo> = Vec::new();
+    let root_text: Option<String> = c
+        .query_row(
+            "SELECT root FROM knowledge_vaults WHERE id=?1",
+            [vault],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let target_row: Option<(String, String, String)> = c
+        .query_row(
+            "SELECT id, path, title FROM knowledge_notes
+             WHERE vault_id=?1 AND deleted=0 AND (path=?2 OR id=?2) LIMIT 1",
+            params![vault, path],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let mut resolved_via_targets = false;
+    if let (Some(root_text), Some((target_id, target_path, target_title))) =
+        (root_text.as_deref(), target_row.as_ref())
+    {
+        let root = std::path::Path::new(root_text);
+        let mut aliases: Vec<String> = Vec::new();
+        if super::table_exists(c, "aliases") {
+            if let Ok(mut stmt) = c.prepare(
+                "SELECT alias FROM aliases
+                 WHERE (note_id=?1 OR note_id=?2) AND alias IS NOT NULL AND trim(alias)!=''",
+            ) {
+                if let Ok(rows) =
+                    stmt.query_map(params![target_path, target_id], |r| r.get::<_, String>(0))
+                {
+                    for alias in rows.flatten() {
+                        aliases.push(alias);
+                    }
+                }
+            }
+        }
+        let rows = crate::resolver::incoming_explicit_edges(
+            c,
+            vault,
+            root,
+            target_id,
+            target_path,
+            target_title,
+            &aliases,
+            None,
+        )?;
+        resolved_via_targets = true;
+        for (source_path, source_title, start_line) in rows {
+            if out
+                .iter()
+                .any(|existing| existing.source_path == source_path)
+            {
+                continue;
+            }
+            out.push(crate::db::BacklinkInfo {
+                source_path,
+                source_title,
+                start_line,
+                end_line: start_line,
+                matched_text: None,
+            });
+        }
+        out.sort_by(|a, b| a.source_path.cmp(&b.source_path));
+    }
+    if !resolved_via_targets {
         let mut stmt=c.prepare("SELECT DISTINCT n.path,n.title,e.start_line FROM knowledge_edges e JOIN knowledge_notes n ON n.id=e.source JOIN knowledge_notes t ON t.vault_id=n.vault_id AND t.path=?2 WHERE n.vault_id=?1 AND n.deleted=0 AND t.deleted=0 AND (e.target_ref=t.path OR e.target_ref=t.title COLLATE NOCASE OR EXISTS(SELECT 1 FROM aliases a WHERE a.note_id=t.path AND a.alias=e.target_ref COLLATE NOCASE)) ORDER BY n.path,e.start_line").map_err(|e|e.to_string())?;
-        let rows = stmt
+        out = stmt
             .query_map(params![vault, path], |r| {
                 Ok(crate::db::BacklinkInfo {
                     source_path: r.get(0)?,
@@ -1365,10 +1956,10 @@ pub fn backlinks(
                     matched_text: None,
                 })
             })
-            .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?
-    };
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+    }
     let mut seen_sources: HashSet<String> = out.iter().map(|b| b.source_path.clone()).collect();
 
     // 2. Legacy block-aware backlink rows (with matched text + line range).

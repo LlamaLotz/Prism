@@ -11,7 +11,7 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::db::{GraphLinkMeta, GraphNodeMeta, GraphPayload};
 use crate::relocation::PathRouter;
@@ -163,6 +163,9 @@ pub struct NoteRefResolver {
     pub by_rel_with_ext_lower: HashMap<String, usize>,
     pub by_title_lower: HashMap<String, Vec<usize>>,
     pub by_alias_lower: HashMap<String, Vec<usize>>,
+    /// Lowercase last path segment (with and without `.md`) -> candidate indices.
+    /// Suffix resolution consults only these buckets instead of every note.
+    pub by_last_segment_lower: HashMap<String, Vec<usize>>,
     by_id: HashMap<String, usize>,
     by_abs_key: HashMap<String, usize>,
 }
@@ -197,7 +200,21 @@ impl NoteRefResolver {
                 .map(|s| s.to_string_lossy().to_lowercase())
                 .unwrap_or_default();
             if !stem_lower.is_empty() {
-                let list = resolver.by_title_lower.entry(stem_lower).or_default();
+                let list = resolver.by_title_lower.entry(stem_lower.clone()).or_default();
+                if list.last().copied() != Some(idx) {
+                    list.push(idx);
+                }
+            }
+            let last_segment = rel_lower.rsplit('/').next().unwrap_or(&rel_lower);
+            for key in [
+                last_segment.to_string(),
+                strip_md_ext(last_segment),
+                stem_lower,
+            ] {
+                if key.is_empty() {
+                    continue;
+                }
+                let list = resolver.by_last_segment_lower.entry(key).or_default();
                 if list.last().copied() != Some(idx) {
                     list.push(idx);
                 }
@@ -295,24 +312,32 @@ impl NoteRefResolver {
                 return Some(idx);
             }
         }
-        // 3. suffix path match when target contains '/'.
+        // 3. suffix path match when target contains '/'. Narrow via the
+        // last-segment map so this is O(matching files), not O(all notes).
         if cleaned.contains('/') {
             let lower = cleaned.trim_matches('/').to_lowercase();
             let lower_no_ext = strip_md_ext(&lower);
-            let candidates: Vec<usize> = self
-                .entries
-                .iter()
-                .enumerate()
-                .filter(|(_, entry)| {
-                    let rel = entry.rel_path.to_lowercase();
-                    let rel_no_ext = strip_md_ext(&rel);
-                    rel.ends_with(&format!("/{lower}"))
-                        || rel_no_ext.ends_with(&format!("/{lower_no_ext}"))
-                        || rel == lower
-                        || rel_no_ext == lower_no_ext
-                })
-                .map(|(idx, _)| idx)
-                .collect();
+            let last_segment = lower.rsplit('/').next().unwrap_or(&lower);
+            let last_no_ext = strip_md_ext(last_segment);
+            let mut candidates: Vec<usize> = Vec::new();
+            for key in [last_segment, last_no_ext.as_str()] {
+                if let Some(indexes) = self.by_last_segment_lower.get(key) {
+                    for &idx in indexes {
+                        if candidates.contains(&idx) {
+                            continue;
+                        }
+                        let rel = self.entries[idx].rel_path.to_lowercase();
+                        let rel_no_ext = strip_md_ext(&rel);
+                        let suffix_matches = rel.ends_with(&format!("/{lower}"))
+                            || rel_no_ext.ends_with(&format!("/{lower_no_ext}"))
+                            || rel == lower
+                            || rel_no_ext == lower_no_ext;
+                        if suffix_matches {
+                            candidates.push(idx);
+                        }
+                    }
+                }
+            }
             if !candidates.is_empty() {
                 return pick_candidate(&self.entries, from_dir, &candidates);
             }
@@ -544,6 +569,16 @@ pub fn build_graph(
     vault_root: Option<&Path>,
     router: Option<&PathRouter>,
 ) -> Result<GraphPayload, String> {
+    if let (Some(vault_id), Some(root)) = (vault_id, vault_root) {
+        let router_idle = router
+            .map(|router| router.active_relocations().is_empty())
+            .unwrap_or(true);
+        if router_idle && resolved_edges_ready(conn, vault_id) {
+            if let Some(graph) = build_graph_from_resolved_edges(conn, vault_id, root)? {
+                return Ok(graph);
+            }
+        }
+    }
     let resolver = NoteRefResolver::from_conn(conn, vault_id, vault_root, router)?;
 
     // Raw outgoing link targets: legacy `links` (source path) plus
@@ -741,6 +776,134 @@ pub fn build_graph(
         nodes,
         links,
     })
+}
+
+/// Fast graph projection from the resolved edge cache. Returns `None` on
+/// minimal legacy databases without `knowledge_notes` rows.
+fn build_graph_from_resolved_edges(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+) -> Result<Option<GraphPayload>, String> {
+    if !crate::knowledge::table_exists(conn, "knowledge_notes") {
+        return Ok(None);
+    }
+    let root_key = vault_root_key(root);
+    let mut existing: Vec<(String, String)> = Vec::new(); // (rel_path, title)
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT path, title FROM knowledge_notes
+                 WHERE vault_id=?1 AND deleted=0",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([vault_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (path, title) = row.map_err(|e| e.to_string())?;
+            let Some(rel) = relative_slashes(root, Path::new(&path))
+                .or_else(|| relative_slashes_from_key(&root_key, &path))
+            else {
+                continue;
+            };
+            existing.push((rel, title));
+        }
+    }
+    if existing.is_empty() {
+        return Ok(None);
+    }
+    existing.sort_by(|a, b| a.0.cmp(&b.0));
+    let existing_lower: HashMap<String, String> = existing
+        .iter()
+        .map(|(rel, _)| (rel.to_lowercase(), rel.clone()))
+        .collect();
+    let mut edges: Vec<(String, String)> = Vec::new();
+    let mut seen_edges: HashSet<(String, String)> = HashSet::new();
+    let mut seen_ghosts: HashMap<String, String> = HashMap::new();
+    for (source_abs, target_raw) in resolved_edges_for_vault(conn, root)? {
+        let Some(source_rel) = relative_slashes(root, Path::new(&source_abs))
+            .or_else(|| relative_slashes_from_key(&root_key, &source_abs))
+        else {
+            continue;
+        };
+        let Some(source_id) = existing_lower.get(&source_rel.to_lowercase()).cloned() else {
+            continue;
+        };
+        let target_id = if let Some(target_rel) = relative_slashes(root, Path::new(&target_raw))
+            .or_else(|| relative_slashes_from_key(&root_key, &target_raw))
+        {
+            match existing_lower.get(&target_rel.to_lowercase()) {
+                Some(rel) => rel.clone(),
+                None => match seen_ghosts.get(&target_rel.to_lowercase()) {
+                    Some(ghost) => ghost.clone(),
+                    None => {
+                        seen_ghosts.insert(target_rel.to_lowercase(), target_rel.clone());
+                        target_rel
+                    }
+                },
+            }
+        } else {
+            match seen_ghosts.get(&target_raw.to_lowercase()) {
+                Some(ghost) => ghost.clone(),
+                None => {
+                    seen_ghosts.insert(target_raw.to_lowercase(), target_raw.clone());
+                    target_raw
+                }
+            }
+        };
+        if source_id == target_id {
+            continue;
+        }
+        let key = if source_id <= target_id {
+            (source_id.clone(), target_id.clone())
+        } else {
+            (target_id.clone(), source_id.clone())
+        };
+        if seen_edges.insert(key) {
+            edges.push((source_id, target_id));
+        }
+    }
+    let mut degree: HashMap<String, usize> = HashMap::new();
+    for (a, b) in &edges {
+        *degree.entry(a.clone()).or_insert(0) += 1;
+        *degree.entry(b.clone()).or_insert(0) += 1;
+    }
+    let mut nodes: Vec<GraphNodeMeta> = existing
+        .iter()
+        .map(|(rel, title)| GraphNodeMeta {
+            id: rel.clone(),
+            title: title.clone(),
+            exists: true,
+            links_count: Some(degree.get(rel).copied().unwrap_or(0)),
+        })
+        .collect();
+    let mut ghost_ids: Vec<String> = seen_ghosts.into_values().collect();
+    ghost_ids.sort();
+    for id in ghost_ids {
+        nodes.push(GraphNodeMeta {
+            title: id.clone(),
+            links_count: Some(degree.get(&id).copied().unwrap_or(0)),
+            id,
+            exists: false,
+        });
+    }
+    let mut links: Vec<GraphLinkMeta> = edges
+        .into_iter()
+        .map(|(source, target)| GraphLinkMeta { source, target })
+        .collect();
+    links.sort_by(|a, b| {
+        a.source
+            .cmp(&b.source)
+            .then_with(|| a.target.cmp(&b.target))
+    });
+    Ok(Some(GraphPayload {
+        version: crate::db::current_graph_version(Some(conn)),
+        nodes,
+        links,
+    }))
 }
 
 fn row_to_candidate(
@@ -1272,6 +1435,1244 @@ pub fn resolve_note_refs_with_conn(
         }
     }
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Explicit edge targets, resolved graph edge cache, degrees and maintenance
+// ---------------------------------------------------------------------------
+
+pub const RESOLVED_EDGES_TASK: &str = "resolved_graph_edges";
+
+/// Normalized lookup key stored on `knowledge_edge_targets.target_key`.
+pub fn edge_target_key(raw: &str) -> String {
+    clean_ref_target(raw).trim().to_lowercase()
+}
+
+fn root_for_vault(conn: &Connection, vault_id: &str) -> Result<PathBuf, String> {
+    let root: Option<String> = conn
+        .query_row(
+            "SELECT root FROM knowledge_vaults WHERE id=?1",
+            [vault_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    match root {
+        Some(root) if !root.trim().is_empty() => Ok(PathBuf::from(root)),
+        _ => Err("Vault not found".into()),
+    }
+}
+
+fn table_has_rows(conn: &Connection, table: &str) -> bool {
+    if !crate::knowledge::table_exists(conn, table) {
+        return false;
+    }
+    conn.query_row(&format!("SELECT EXISTS(SELECT 1 FROM {table})"), [], |r| {
+        r.get::<_, bool>(0)
+    })
+    .unwrap_or(false)
+}
+
+/// Keys under which a target reference may be stored. Every key is lowercase
+/// and stripped the same way as `edge_target_key`.
+pub fn target_lookup_keys(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+    note_path: &str,
+    note_id: Option<&str>,
+    title: &str,
+    aliases: &[String],
+) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    let mut push = |value: &str| {
+        let cleaned = clean_ref_target(value).trim().to_lowercase();
+        if !cleaned.is_empty() && !keys.contains(&cleaned) {
+            keys.push(cleaned);
+        }
+        let raw_lower = value.trim().to_lowercase();
+        if !raw_lower.is_empty() && !keys.contains(&raw_lower) {
+            keys.push(raw_lower);
+        }
+    };
+    let title = title.trim();
+    if !title.is_empty() {
+        push(title);
+        push(&format!("{title}.md"));
+        let stem = strip_md_ext(title);
+        if stem != title {
+            push(&stem);
+        }
+    }
+    let rel = relative_slashes(root, Path::new(note_path))
+        .or_else(|| relative_slashes_from_key(&vault_root_key(root), note_path));
+    if let Some(rel) = rel.as_deref() {
+        push(rel);
+        let no_ext = strip_md_ext(rel);
+        push(&no_ext);
+        let basename = rel.rsplit('/').next().unwrap_or(rel);
+        push(basename);
+        let stem = strip_md_ext(basename);
+        push(&stem);
+        if !rel.to_lowercase().ends_with(".md") {
+            push(&format!("{rel}.md"));
+        }
+    }
+    push(note_path);
+    let no_ext_abs = strip_md_ext(note_path);
+    if no_ext_abs != note_path {
+        push(&no_ext_abs);
+    }
+    for alias in aliases {
+        push(alias);
+    }
+    if let Some(id) = note_id {
+        let _ = id;
+    }
+    let _ = conn;
+    let _ = vault_id;
+    keys
+}
+
+fn aliases_for_note(conn: &Connection, note_path: &str, note_id: Option<&str>) -> Vec<String> {
+    if !crate::knowledge::table_exists(conn, "aliases") {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut stmt = match conn.prepare(
+        "SELECT alias FROM aliases
+         WHERE alias IS NOT NULL AND trim(alias)!='' AND (note_id=?1 OR note_id=?2)
+         ORDER BY alias COLLATE NOCASE",
+    ) {
+        Ok(stmt) => stmt,
+        Err(_) => return out,
+    };
+    let second = note_id.unwrap_or(note_path);
+    if let Ok(rows) = stmt.query_map(params![note_path, second], |r| r.get::<_, String>(0)) {
+        for alias in rows.flatten() {
+            if !out.contains(&alias) {
+                out.push(alias);
+            }
+        }
+    }
+    out
+}
+
+/// Replaces `knowledge_edge_targets` rows for one source note from its
+/// `knowledge_edges` and legacy `links` rows.
+pub fn sync_edge_targets_for_source(
+    conn: &Connection,
+    vault_id: &str,
+    source_id: &str,
+) -> Result<(), String> {
+    if !crate::knowledge::table_exists(conn, "knowledge_edge_targets") {
+        return Ok(());
+    }
+    let source_path: Option<String> = conn
+        .query_row(
+            "SELECT path FROM knowledge_notes WHERE vault_id=?1 AND id=?2 LIMIT 1",
+            params![vault_id, source_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .or_else(|| {
+            conn.query_row(
+                "SELECT path FROM knowledge_notes WHERE vault_id=?1 AND path=?2 LIMIT 1",
+                params![vault_id, source_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        });
+    let canonical_source = conn
+        .query_row(
+            "SELECT id FROM knowledge_notes WHERE vault_id=?1 AND (id=?2 OR path=?2) LIMIT 1",
+            params![vault_id, source_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .unwrap_or_else(|| source_id.to_string());
+    conn.execute(
+        "DELETE FROM knowledge_edge_targets WHERE source=?1 OR source=?2",
+        params![canonical_source, source_id],
+    )
+    .map_err(|e| e.to_string())?;
+    let mut insert = conn
+        .prepare(
+            "INSERT OR REPLACE INTO knowledge_edge_targets(source_block,target_ref,source,target_key)
+             VALUES(?1,?2,?3,?4)",
+        )
+        .map_err(|e| e.to_string())?;
+    if crate::knowledge::table_exists(conn, "knowledge_edges") {
+        let mut stmt = conn
+            .prepare("SELECT source_block, target_ref FROM knowledge_edges WHERE source=?1")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![source_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        let rows: Vec<(String, String)> = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        for (source_block, target_ref) in rows {
+            let key = edge_target_key(&target_ref);
+            if key.is_empty() {
+                continue;
+            }
+            insert
+                .execute(params![source_block, target_ref, canonical_source, key])
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    if crate::knowledge::table_exists(conn, "links") {
+        let link_source = source_path.clone().unwrap_or_else(|| source_id.to_string());
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT target FROM links WHERE source=?1")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![link_source], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let targets: Vec<String> = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        let legacy_block = format!("legacy:{canonical_source}");
+        for target in targets {
+            let key = edge_target_key(&target);
+            if key.is_empty() {
+                continue;
+            }
+            insert
+                .execute(params![legacy_block, target, canonical_source, key])
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn raw_targets_for_source(
+    conn: &Connection,
+    source_id: &str,
+    source_path: &str,
+) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    if crate::knowledge::table_exists(conn, "knowledge_edges") {
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT target_ref FROM knowledge_edges WHERE source=?1")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([source_id], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let target = row.map_err(|e| e.to_string())?;
+            let key = clean_ref_target(&target).to_lowercase();
+            if key.is_empty() || !seen.insert(key) {
+                continue;
+            }
+            out.push(target);
+        }
+    }
+    if crate::knowledge::table_exists(conn, "links") {
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT target FROM links WHERE source=?1")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([source_path], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let target = row.map_err(|e| e.to_string())?;
+            let key = clean_ref_target(&target).to_lowercase();
+            if key.is_empty() || !seen.insert(key) {
+                continue;
+            }
+            out.push(target);
+        }
+    }
+    Ok(out)
+}
+
+fn update_graph_node_degree(conn: &Connection, vault_id: &str, node_id: &str) -> Result<(), String> {
+    if !crate::knowledge::table_exists(conn, "graph_node_degree") {
+        return Ok(());
+    }
+    let degree: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM (
+                SELECT DISTINCT CASE WHEN source=?1 THEN target ELSE source END AS other
+                FROM resolved_graph_edges
+                WHERE source=?1 OR target=?1
+             )",
+            [node_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    conn.execute(
+        "INSERT INTO graph_node_degree(vault_id,note_id,degree) VALUES(?1,?2,?3)
+         ON CONFLICT(vault_id,note_id) DO UPDATE SET degree=excluded.degree",
+        params![vault_id, node_id, degree],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn delete_graph_node_degree(conn: &Connection, vault_id: &str, node_id: &str) -> Result<(), String> {
+    if !crate::knowledge::table_exists(conn, "graph_node_degree") {
+        return Ok(());
+    }
+    conn.execute(
+        "DELETE FROM graph_node_degree WHERE vault_id=?1 AND note_id=?2",
+        params![vault_id, node_id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn resolved_edge_targets_for_source(
+    conn: &Connection,
+    source_path: &str,
+) -> Result<Vec<String>, String> {
+    let mut stmt = conn
+        .prepare("SELECT target FROM resolved_graph_edges WHERE source=?1 ORDER BY target")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([source_path], |r| r.get::<_, String>(0))
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
+}
+
+/// Recomputes `resolved_graph_edges` and `graph_node_degree` rows for one
+/// source note. `source_id` is the knowledge note id when known.
+pub fn refresh_resolved_edges_for_source(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+    router: Option<&PathRouter>,
+    source_path: &str,
+    source_id: Option<&str>,
+) -> Result<(), String> {
+    if !crate::knowledge::table_exists(conn, "resolved_graph_edges") {
+        return Ok(());
+    }
+    let source_abs = crate::path_util::path_id(Path::new(source_path));
+    let old_targets = resolved_edge_targets_for_source(conn, &source_abs)?;
+    let notes_id: Option<String> = if let Some(id) = source_id {
+        Some(id.to_string())
+    } else {
+        conn.query_row(
+            "SELECT id FROM knowledge_notes WHERE vault_id=?1 AND path=?2 AND deleted=0 LIMIT 1",
+            params![vault_id, source_path],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+    };
+    let mut new_targets: Vec<String> = Vec::new();
+    if let Some(source_id) = notes_id.as_deref() {
+        let raw_targets = raw_targets_for_source(conn, source_id, &source_abs)?;
+        if !raw_targets.is_empty() {
+            let resolved = resolve_note_refs_with_conn(
+                conn,
+                vault_id,
+                root,
+                Some(&source_abs),
+                &raw_targets,
+                router,
+            )?;
+            for (raw, item) in raw_targets.iter().zip(resolved.into_iter()) {
+                if item.exists {
+                    let target_abs = crate::path_util::path_id(Path::new(&item.path));
+                    if crate::path_util::compare_key(&target_abs)
+                        == crate::path_util::compare_key(&source_abs)
+                    {
+                        continue;
+                    }
+                    if !new_targets.iter().any(|existing| {
+                        crate::path_util::compare_key(existing)
+                            == crate::path_util::compare_key(&target_abs)
+                    }) {
+                        new_targets.push(target_abs);
+                    }
+                } else {
+                    if citation_target(raw) {
+                        continue;
+                    }
+                    let ghost = clean_ref_target(raw);
+                    let ghost = if let Some(router) = router {
+                        if !ghost.is_empty() && ghost.contains('/') {
+                            router.remap_logical_rel(&ghost)
+                        } else {
+                            ghost
+                        }
+                    } else {
+                        ghost
+                    };
+                    if ghost.is_empty() {
+                        continue;
+                    }
+                    if !new_targets.iter().any(|existing| existing == &ghost) {
+                        new_targets.push(ghost);
+                    }
+                }
+            }
+        }
+    }
+    conn.execute(
+        "DELETE FROM resolved_graph_edges WHERE source=?1",
+        [&source_abs],
+    )
+    .map_err(|e| e.to_string())?;
+    {
+        let mut insert = conn
+            .prepare("INSERT OR IGNORE INTO resolved_graph_edges(source,target) VALUES(?1,?2)")
+            .map_err(|e| e.to_string())?;
+        for target in &new_targets {
+            insert
+                .execute(params![&source_abs, target])
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    let mut touched: HashSet<String> = HashSet::new();
+    touched.insert(source_abs.clone());
+    for target in old_targets.into_iter().chain(new_targets.into_iter()) {
+        touched.insert(target);
+    }
+    for node in touched {
+        update_graph_node_degree(conn, vault_id, &node)?;
+    }
+    Ok(())
+}
+
+/// Removes resolved edges for a deleted/moved source and refreshes degrees.
+pub fn clear_resolved_edges_for_source(
+    conn: &Connection,
+    vault_id: &str,
+    source_path: &str,
+) -> Result<(), String> {
+    if !crate::knowledge::table_exists(conn, "resolved_graph_edges") {
+        return Ok(());
+    }
+    let source_abs = crate::path_util::path_id(Path::new(source_path));
+    let old_targets = resolved_edge_targets_for_source(conn, &source_abs)?;
+    conn.execute(
+        "DELETE FROM resolved_graph_edges WHERE source=?1",
+        [&source_abs],
+    )
+    .map_err(|e| e.to_string())?;
+    for target in old_targets {
+        update_graph_node_degree(conn, vault_id, &target)?;
+    }
+    delete_graph_node_degree(conn, vault_id, &source_abs)?;
+    Ok(())
+}
+
+fn note_meta_for_keys(
+    conn: &Connection,
+    vault_id: &str,
+    note_path: &str,
+) -> Result<Option<(String, String, Vec<String>)>, String> {
+    let row: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT id, path, title FROM knowledge_notes
+             WHERE vault_id=?1 AND deleted=0 AND (path=?2 OR id=?2) LIMIT 1",
+            params![vault_id, note_path],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some((id, path, title)) = row else {
+        return Ok(None);
+    };
+    let aliases = aliases_for_note(conn, &path, Some(&id));
+    Ok(Some((id, title, aliases)))
+}
+
+fn placeholder_list(count: usize, start: usize) -> String {
+    (0..count)
+        .map(|i| format!("?{}", start + i))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Collects source note paths whose links may resolve differently after
+/// `changed_path` was created, renamed, edited or removed.
+fn affected_sources_for_change(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+    changed_path: &str,
+    keys: &[String],
+) -> Result<HashSet<String>, String> {
+    let changed_abs = crate::path_util::path_id(Path::new(changed_path));
+    let mut sources: HashSet<String> = HashSet::new();
+    sources.insert(changed_abs.clone());
+
+    // Sources whose currently resolved edge points at this note.
+    if crate::knowledge::table_exists(conn, "resolved_graph_edges") {
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT source FROM resolved_graph_edges WHERE target=?1")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([&changed_abs], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            if let Ok(source) = row {
+                sources.insert(source);
+            }
+        }
+    }
+
+    if keys.is_empty() {
+        return Ok(sources);
+    }
+    let placeholders = placeholder_list(keys.len(), 2);
+    let mut add_source_id = |conn: &Connection, source: &str| -> Result<(), String> {
+        let path: Option<String> = conn
+            .query_row(
+                "SELECT path FROM knowledge_notes WHERE vault_id=?1 AND deleted=0 AND (id=?2 OR path=?2) LIMIT 1",
+                params![vault_id, source],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some(path) = path {
+            sources.insert(crate::path_util::path_id(Path::new(&path)));
+        } else if crate::path_util::relative_to(root, Path::new(source)).is_some() {
+            sources.insert(crate::path_util::path_id(Path::new(source)));
+        }
+        Ok(())
+    };
+
+    if crate::knowledge::table_exists(conn, "knowledge_edge_targets") {
+        let sql = format!(
+            "SELECT DISTINCT source FROM knowledge_edge_targets WHERE target_key IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let mut binds: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(keys.len());
+        for key in keys {
+            binds.push(key);
+        }
+        let rows = stmt
+            .query_map(binds.as_slice(), |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let candidates: Vec<String> = rows.filter_map(Result::ok).collect();
+        for source in candidates {
+            add_source_id(conn, &source)?;
+        }
+    }
+    // Direct edge fallback keeps correctness even when knowledge_edge_targets
+    // was not populated yet (for example an old database opened read-only).
+    if crate::knowledge::table_exists(conn, "knowledge_edges") {
+        let sql = format!(
+            "SELECT DISTINCT n.path
+             FROM knowledge_edges e JOIN knowledge_notes n ON n.id=e.source
+             WHERE n.vault_id=?1 AND n.deleted=0 AND e.target_ref COLLATE NOCASE IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let mut binds: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(keys.len() + 1);
+        binds.push(&vault_id);
+        for key in keys {
+            binds.push(key);
+        }
+        let rows = stmt
+            .query_map(binds.as_slice(), |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            if let Ok(path) = row {
+                sources.insert(crate::path_util::path_id(Path::new(&path)));
+            }
+        }
+    }
+    if crate::knowledge::table_exists(conn, "links") {
+        let sql = format!(
+            "SELECT DISTINCT l.source
+             FROM links l JOIN knowledge_notes n ON n.path=l.source AND n.vault_id=?1 AND n.deleted=0
+             WHERE l.target COLLATE NOCASE IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let mut binds: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(keys.len() + 1);
+        binds.push(&vault_id);
+        for key in keys {
+            binds.push(key);
+        }
+        let rows = stmt
+            .query_map(binds.as_slice(), |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            if let Ok(path) = row {
+                sources.insert(crate::path_util::path_id(Path::new(&path)));
+            }
+        }
+    }
+    Ok(sources)
+}
+
+/// Incrementally refreshes resolved edges after a note in the vault changed
+/// (created, edited, renamed or deleted). Incoming links that resolve to this
+/// note are re-resolved too, so duplicate-title/folder tie-breakers stay exact.
+pub fn update_resolved_edges_for_note(
+    conn: &Connection,
+    vault_id: &str,
+    vault_root: &Path,
+    note_path: &str,
+    router: Option<&PathRouter>,
+) -> Result<(), String> {
+    let root = if vault_root.as_os_str().is_empty() {
+        root_for_vault(conn, vault_id)?
+    } else {
+        vault_root.to_path_buf()
+    };
+    let changed_abs = crate::path_util::path_id(Path::new(note_path));
+    let meta = note_meta_for_keys(conn, vault_id, &changed_abs)?;
+    let keys = if let Some((id, title, aliases)) = meta.as_ref() {
+        target_lookup_keys(
+            conn,
+            vault_id,
+            &root,
+            &changed_abs,
+            Some(id.as_str()),
+            title,
+            aliases,
+        )
+    } else {
+        let stem = Path::new(&changed_abs)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let aliases = aliases_for_note(conn, &changed_abs, None);
+        target_lookup_keys(conn, vault_id, &root, &changed_abs, None, &stem, &aliases)
+    };
+    let mut sources = affected_sources_for_change(conn, vault_id, &root, &changed_abs, &keys)?;
+    // Also refresh sources that currently resolve to this note by path/id.
+    if let Some(source) = conn
+        .query_row(
+            "SELECT path FROM knowledge_notes WHERE vault_id=?1 AND deleted=0 AND id=?2 LIMIT 1",
+            params![vault_id, changed_abs],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+    {
+        sources.insert(crate::path_util::path_id(Path::new(&source)));
+    }
+    // Refresh changed note last so its own outgoing set reflects DB state.
+    let mut ordered: Vec<String> = sources.into_iter().collect();
+    ordered.sort();
+    for source in ordered {
+        let is_deleted = conn
+            .query_row(
+                "SELECT deleted FROM knowledge_notes WHERE vault_id=?1 AND path=?2",
+                params![vault_id, &source],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .map_or(false, |deleted| deleted != 0);
+        if is_deleted {
+            clear_resolved_edges_for_source(conn, vault_id, &source)?;
+        } else {
+            refresh_resolved_edges_for_source(conn, vault_id, &root, router, &source, None)?;
+        }
+    }
+    Ok(())
+}
+
+/// Handles a note path move (and possibly title change): re-points resolved
+/// rows and re-resolves both the moved note and incoming references.
+pub fn update_resolved_edges_after_note_move(
+    conn: &Connection,
+    vault_id: &str,
+    vault_root: &Path,
+    old_path: &str,
+    new_path: &str,
+    router: Option<&PathRouter>,
+) -> Result<(), String> {
+    let root = if vault_root.as_os_str().is_empty() {
+        root_for_vault(conn, vault_id)?
+    } else {
+        vault_root.to_path_buf()
+    };
+    let old_abs = crate::path_util::path_id(Path::new(old_path));
+    let new_abs = crate::path_util::path_id(Path::new(new_path));
+    if crate::knowledge::table_exists(conn, "resolved_graph_edges") {
+        conn.execute(
+            "UPDATE OR IGNORE resolved_graph_edges SET source=?1 WHERE source=?2",
+            params![&new_abs, &old_abs],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM resolved_graph_edges WHERE source=?1",
+            [&old_abs],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE OR IGNORE resolved_graph_edges SET target=?1 WHERE target=?2",
+            params![&new_abs, &old_abs],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM resolved_graph_edges WHERE target=?1",
+            [&old_abs],
+        )
+        .map_err(|e| e.to_string())?;
+        // Any source previously pointing at the old location must re-resolve.
+        for source in [new_abs.clone()] {
+            let _ = resolved_edge_targets_for_source(conn, &source)?;
+        }
+    }
+    let old_stem = Path::new(&old_abs)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let meta = note_meta_for_keys(conn, vault_id, &new_abs)?;
+    let mut keys = Vec::new();
+    if let Some((id, title, aliases)) = meta.as_ref() {
+        keys.extend(target_lookup_keys(
+            conn,
+            vault_id,
+            &root,
+            &new_abs,
+            Some(id.as_str()),
+            title,
+            aliases,
+        ));
+    } else {
+        let aliases = aliases_for_note(conn, &new_abs, None);
+        keys.extend(target_lookup_keys(
+            conn, vault_id, &root, &new_abs, None, &old_stem, &aliases,
+        ));
+    }
+    keys.extend(target_lookup_keys(
+        conn, vault_id, &root, &old_abs, None, &old_stem, &[],
+    ));
+    keys.sort();
+    keys.dedup();
+    let mut sources = affected_sources_for_change(conn, vault_id, &root, &new_abs, &keys)?;
+    let mut old_sources = affected_sources_for_change(conn, vault_id, &root, &old_abs, &keys)?;
+    sources.extend(old_sources.drain());
+    sources.insert(new_abs.clone());
+    let mut ordered: Vec<String> = sources.into_iter().collect();
+    ordered.sort();
+    for source in ordered {
+        let exists = conn
+            .query_row(
+                "SELECT deleted FROM knowledge_notes WHERE vault_id=?1 AND path=?2",
+                params![vault_id, &source],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        match exists {
+            Some(0) => {
+                refresh_resolved_edges_for_source(conn, vault_id, &root, router, &source, None)?
+            }
+            _ => clear_resolved_edges_for_source(conn, vault_id, &source)?,
+        }
+    }
+    Ok(())
+}
+
+/// True once a full `rebuild_resolved_edges` pass has completed for the vault.
+pub fn resolved_edges_ready(conn: &Connection, vault_id: &str) -> bool {
+    if !crate::knowledge::table_exists(conn, "maintenance_state") {
+        return false;
+    }
+    conn.query_row(
+        "SELECT state FROM maintenance_state WHERE vault_id=?1 AND task=?2",
+        params![vault_id, RESOLVED_EDGES_TASK],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some_and(|state| state == "done")
+}
+
+fn set_maintenance_state(
+    conn: &Connection,
+    vault_id: &str,
+    state: &str,
+    cursor: Option<&str>,
+) -> Result<(), String> {
+    if !crate::knowledge::table_exists(conn, "maintenance_state") {
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT INTO maintenance_state(vault_id,task,state,cursor,updated_at)
+         VALUES(?1,?2,?3,?4,unixepoch())
+         ON CONFLICT(vault_id,task) DO UPDATE SET
+            state=excluded.state, cursor=excluded.cursor, updated_at=excluded.updated_at",
+        params![vault_id, RESOLVED_EDGES_TASK, state, cursor],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Processes one resumable batch of `rebuild_resolved_edges`. Returns
+/// `(sources_processed, done)`. Cursor and state live in `maintenance_state`.
+pub fn rebuild_resolved_edges_step(
+    conn: &Connection,
+    vault_id: &str,
+    vault_root: &Path,
+    router: Option<&PathRouter>,
+    batch_size: usize,
+) -> Result<(usize, bool), String> {
+    let root = if vault_root.as_os_str().is_empty() {
+        root_for_vault(conn, vault_id)?
+    } else {
+        vault_root.to_path_buf()
+    };
+    let batch_size = batch_size.max(1);
+    let state_row: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT state, cursor FROM maintenance_state WHERE vault_id=?1 AND task=?2",
+            params![vault_id, RESOLVED_EDGES_TASK],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let mut cursor = match state_row {
+        Some((state, cursor)) if state == "running" => cursor.unwrap_or_default(),
+        _ => {
+            // Start a fresh rebuild.
+            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+            if crate::knowledge::table_exists(&tx, "resolved_graph_edges") {
+                let root_key = vault_root_key(&root);
+                let prefix = crate::vault_tree::vault_path_prefix(&root_key);
+                let upper = crate::vault_tree::prefix_upper_bound(&prefix);
+                tx.execute(
+                    "DELETE FROM resolved_graph_edges WHERE source >= ?1 AND source < ?2",
+                    params![&prefix, &upper],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            if crate::knowledge::table_exists(&tx, "graph_node_degree") {
+                tx.execute(
+                    "DELETE FROM graph_node_degree WHERE vault_id=?1",
+                    [vault_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            if crate::knowledge::table_exists(&tx, "knowledge_edge_targets") {
+                tx.execute(
+                    "DELETE FROM knowledge_edge_targets WHERE source IN (SELECT id FROM knowledge_notes WHERE vault_id=?1)",
+                    [vault_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            tx.execute(
+                "INSERT INTO maintenance_state(vault_id,task,state,cursor,updated_at)
+                 VALUES(?1,?2,'running','',unixepoch())
+                 ON CONFLICT(vault_id,task) DO UPDATE SET state='running',cursor='',updated_at=excluded.updated_at",
+                params![vault_id, RESOLVED_EDGES_TASK],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+            String::new()
+        }
+    };
+    let batch: Vec<(String, String, String)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, path, title FROM knowledge_notes
+                 WHERE vault_id=?1 AND deleted=0 AND path > ?2
+                 ORDER BY path LIMIT ?3",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![vault_id, &cursor, batch_size as i64], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    if batch.is_empty() {
+        set_maintenance_state(conn, vault_id, "done", None)?;
+        return Ok((0, true));
+    }
+    let processed = batch.len();
+    for (id, path, _title) in &batch {
+        sync_edge_targets_for_source(conn, vault_id, id)?;
+        refresh_resolved_edges_for_source(conn, vault_id, &root, router, path, Some(id))?;
+    }
+    cursor = batch.last().map(|(_, path, _)| path.clone()).unwrap_or(cursor);
+    // Check whether another batch remains.
+    let next_exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM knowledge_notes
+             WHERE vault_id=?1 AND deleted=0 AND path > ?2)",
+            params![vault_id, &cursor],
+            |r| r.get::<_, bool>(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if next_exists {
+        set_maintenance_state(conn, vault_id, "running", Some(&cursor))?;
+        Ok((processed, false))
+    } else {
+        set_maintenance_state(conn, vault_id, "done", None)?;
+        Ok((processed, true))
+    }
+}
+
+/// Rebuilds `knowledge_edge_targets`, `resolved_graph_edges` and
+/// `graph_node_degree` for a vault in resumable batches. Safe to call again
+/// after interruption; progress is tracked in `maintenance_state`.
+pub fn rebuild_resolved_edges(
+    conn: &Connection,
+    vault_id: &str,
+    vault_root: &Path,
+    router: Option<&PathRouter>,
+    batch_size: usize,
+) -> Result<usize, String> {
+    let mut total = 0usize;
+    loop {
+        let (processed, done) =
+            rebuild_resolved_edges_step(conn, vault_id, vault_root, router, batch_size)?;
+        total += processed;
+        if done {
+            break;
+        }
+    }
+    Ok(total)
+}
+
+/// Returns all `(source, target)` rows for the active vault using the vault
+/// path prefix range on `resolved_graph_edges`.
+pub fn resolved_edges_for_vault(
+    conn: &Connection,
+    root: &Path,
+) -> Result<Vec<(String, String)>, String> {
+    if !crate::knowledge::table_exists(conn, "resolved_graph_edges") {
+        return Ok(Vec::new());
+    }
+    let root_key = vault_root_key(root);
+    let prefix = crate::vault_tree::vault_path_prefix(&root_key);
+    let upper = crate::vault_tree::prefix_upper_bound(&prefix);
+    let mut stmt = conn
+        .prepare(
+            "SELECT source, target FROM resolved_graph_edges
+             WHERE source >= ?1 AND source < ?2
+             ORDER BY source, target",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![&prefix, &upper], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
+}
+
+/// Resolves explicit outgoing links of a source note to canonical target note
+/// paths, using the resolved edge cache when the rebuild is complete.
+pub fn explicit_target_paths_for_source(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+    source_id: &str,
+    source_path: &str,
+    router: Option<&PathRouter>,
+) -> Result<Vec<String>, String> {
+    let source_abs = crate::path_util::path_id(Path::new(source_path));
+    if resolved_edges_ready(conn, vault_id) {
+        let rows = resolved_edge_targets_for_source(conn, &source_abs)?;
+        let mut out = Vec::new();
+        for target in rows {
+            if !crate::vault_tree::vault_path_prefix(&vault_root_key(root))
+                .is_empty()
+                && crate::path_util::relative_to(root, Path::new(&target)).is_some()
+            {
+                out.push(target);
+            }
+        }
+        return Ok(out);
+    }
+    let raw = raw_targets_for_source(conn, source_id, &source_abs)?;
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let resolved = resolve_note_refs_with_conn(
+        conn,
+        vault_id,
+        root,
+        Some(&source_abs),
+        &raw,
+        router,
+    )?;
+    let mut out: Vec<String> = Vec::new();
+    for item in resolved {
+        if !item.exists {
+            continue;
+        }
+        let target_abs = crate::path_util::path_id(Path::new(&item.path));
+        if crate::path_util::compare_key(&target_abs) == crate::path_util::compare_key(&source_abs) {
+            continue;
+        }
+        if !out.iter().any(|existing| {
+            crate::path_util::compare_key(existing)
+                == crate::path_util::compare_key(&target_abs)
+        }) {
+            out.push(target_abs);
+        }
+    }
+    Ok(out)
+}
+
+/// Resolved explicit incoming backlinks for a target note: source path, source
+/// title and 1-based start line. Looks up `knowledge_edge_targets.target_key`
+/// first and verifies each candidate with the canonical resolver.
+pub fn incoming_explicit_edges(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+    target_id: &str,
+    target_path: &str,
+    target_title: &str,
+    aliases: &[String],
+    router: Option<&PathRouter>,
+) -> Result<Vec<(String, String, i64)>, String> {
+    let target_abs = crate::path_util::path_id(Path::new(target_path));
+    let target_rel = relative_slashes(root, Path::new(&target_abs))
+        .or_else(|| relative_slashes_from_key(&vault_root_key(root), &target_abs));
+    let keys = target_lookup_keys(
+        conn,
+        vault_id,
+        root,
+        &target_abs,
+        Some(target_id),
+        target_title,
+        aliases,
+    );
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = placeholder_list(keys.len(), 2);
+    struct Candidate {
+        source_id: String,
+        target_ref: String,
+        start_line: i64,
+    }
+    let mut candidates: Vec<Candidate> = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+
+    let push_candidate = |candidates: &mut Vec<Candidate>,
+                          seen: &mut HashSet<(String, String)>,
+                          source_id: String,
+                          target_ref: String,
+                          start_line: i64| {
+        if seen.insert((source_id.clone(), target_ref.clone())) {
+            candidates.push(Candidate {
+                source_id,
+                target_ref,
+                start_line,
+            });
+        }
+    };
+
+    let mut use_direct = true;
+    if crate::knowledge::table_exists(conn, "knowledge_edge_targets") {
+        let sql = format!(
+            "SELECT DISTINCT kt.source, kt.target_ref, kt.source_block
+             FROM knowledge_edge_targets kt
+             JOIN knowledge_notes n ON n.id=kt.source AND n.vault_id=?1 AND n.deleted=0
+             WHERE kt.target_key IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let mut binds: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(keys.len() + 1);
+        binds.push(&vault_id);
+        for key in &keys {
+            binds.push(key);
+        }
+        let rows = stmt
+            .query_map(binds.as_slice(), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        let rows: Vec<(String, String, String)> = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        if !rows.is_empty() {
+            use_direct = false;
+        }
+        for (source_id, target_ref, source_block) in rows {
+            let start_line: i64 = if source_block.starts_with("legacy:") {
+                1
+            } else {
+                conn.query_row(
+                    "SELECT COALESCE(MIN(start_line),1) FROM knowledge_edges
+                     WHERE source_block=?1 AND target_ref=?2",
+                    params![source_block, target_ref],
+                    |r| r.get(0),
+                )
+                .unwrap_or(1)
+            };
+            push_candidate(
+                &mut candidates,
+                &mut seen,
+                source_id,
+                target_ref,
+                start_line,
+            );
+        }
+    }
+    if use_direct {
+        if crate::knowledge::table_exists(conn, "knowledge_edges") {
+            let sql = format!(
+                "SELECT DISTINCT e.source, e.target_ref, e.start_line
+                 FROM knowledge_edges e JOIN knowledge_notes n ON n.id=e.source
+                 WHERE n.vault_id=?1 AND n.deleted=0 AND e.target_ref COLLATE NOCASE IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+            let mut binds: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(keys.len() + 1);
+            binds.push(&vault_id);
+            for key in &keys {
+                binds.push(key);
+            }
+            let rows = stmt
+                .query_map(binds.as_slice(), |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let (source_id, target_ref, start_line) = row.map_err(|e| e.to_string())?;
+                push_candidate(
+                    &mut candidates,
+                    &mut seen,
+                    source_id,
+                    target_ref,
+                    start_line,
+                );
+            }
+        }
+        if crate::knowledge::table_exists(conn, "links") {
+            let sql = format!(
+                "SELECT DISTINCT n.id, l.target, 1
+                 FROM links l JOIN knowledge_notes n ON n.path=l.source
+                 WHERE n.vault_id=?1 AND n.deleted=0 AND l.target COLLATE NOCASE IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+            let mut binds: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(keys.len() + 1);
+            binds.push(&vault_id);
+            for key in &keys {
+                binds.push(key);
+            }
+            let rows = stmt
+                .query_map(binds.as_slice(), |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let (source_id, target_ref, start_line) = row.map_err(|e| e.to_string())?;
+                push_candidate(
+                    &mut candidates,
+                    &mut seen,
+                    source_id,
+                    target_ref,
+                    start_line,
+                );
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Group by source note so verification uses one resolver batch per source.
+    let mut by_source: HashMap<String, Vec<(String, i64)>> = HashMap::new();
+    for candidate in candidates {
+        by_source
+            .entry(candidate.source_id)
+            .or_default()
+            .push((candidate.target_ref, candidate.start_line));
+    }
+    let mut out: Vec<(String, String, i64)> = Vec::new();
+    for (source_id, refs) in by_source {
+        let source_row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT path, title FROM knowledge_notes
+                 WHERE vault_id=?1 AND deleted=0 AND id=?2 LIMIT 1",
+                params![vault_id, &source_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some((source_path, source_title)) = source_row else {
+            continue;
+        };
+        let source_abs = crate::path_util::path_id(Path::new(&source_path));
+        if crate::path_util::compare_key(&source_abs) == crate::path_util::compare_key(&target_abs) {
+            continue;
+        }
+        let raw: Vec<String> = refs.iter().map(|(target_ref, _)| target_ref.clone()).collect();
+        let resolved = resolve_note_refs_with_conn(
+            conn,
+            vault_id,
+            root,
+            Some(&source_abs),
+            &raw,
+            router,
+        )?;
+        for ((_, start_line), item) in refs.iter().zip(resolved.into_iter()) {
+            if !item.exists {
+                continue;
+            }
+            let matches = target_rel
+                .as_deref()
+                .is_some_and(|rel| item.relative_path.eq_ignore_ascii_case(rel))
+                || crate::path_util::compare_key(&crate::path_util::path_id(Path::new(&item.path)))
+                    == crate::path_util::compare_key(&target_abs);
+            if matches {
+                out.push((source_abs.clone(), source_title.clone(), *start_line));
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
+/// Convenience wrapper used by mention scanning and backlink checks.
+pub fn explicit_sources_for_target(
+    conn: &Connection,
+    vault_id: &str,
+    target_id: &str,
+    target_path: &str,
+    target_title: &str,
+    aliases: &[String],
+) -> Result<HashSet<String>, String> {
+    let root = root_for_vault(conn, vault_id)?;
+    let rows = incoming_explicit_edges(
+        conn,
+        vault_id,
+        &root,
+        target_id,
+        target_path,
+        target_title,
+        aliases,
+        None,
+    )?;
+    Ok(rows.into_iter().map(|(source_path, _, _)| source_path).collect())
 }
 
 #[cfg(test)]

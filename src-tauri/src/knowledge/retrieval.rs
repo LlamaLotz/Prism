@@ -200,6 +200,7 @@ fn resolve_active(
     Ok(row)
 }
 
+#[allow(dead_code)]
 fn explicit_targets(
     conn: &Connection,
     vault_id: &str,
@@ -232,22 +233,83 @@ fn explicit_targets(
     Ok(out)
 }
 
+fn explicit_targets_resolved(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+    source_id: &str,
+    source_path: &str,
+) -> Result<HashSet<String>, String> {
+    let paths = crate::resolver::explicit_target_paths_for_source(
+        conn,
+        vault_id,
+        root,
+        source_id,
+        source_path,
+        None,
+    )?;
+    let mut out = HashSet::new();
+    let mut stmt = conn
+        .prepare("SELECT id FROM knowledge_notes WHERE vault_id=?1 AND deleted=0 AND path=?2 LIMIT 1")
+        .map_err(|e| e.to_string())?;
+    for path in paths {
+        if let Some(id) = stmt
+            .query_row(params![vault_id, path], |r| r.get::<_, String>(0))
+            .optional()
+            .map_err(|e| e.to_string())?
+        {
+            out.insert(id);
+        }
+    }
+    Ok(out)
+}
+
 fn backlink_sources(
     conn: &Connection,
     vault_id: &str,
+    root: &Path,
+    active_id: &str,
     active_path: &str,
+    active_title: &str,
 ) -> Result<HashSet<String>, String> {
-    // Notes that link to active (incoming edges via knowledge_edges)
-    // Reuse search::backlinks semantics but directly on knowledge_edges for vault isolation
+    let mut aliases: Vec<String> = Vec::new();
+    if crate::knowledge::table_exists(conn, "aliases") {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT alias FROM aliases
+             WHERE (note_id=?1 OR note_id=?2) AND alias IS NOT NULL AND trim(alias)!=''",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![active_path, active_id], |r| r.get::<_, String>(0))
+            {
+                for alias in rows.flatten() {
+                    aliases.push(alias);
+                }
+            }
+        }
+    }
+    let rows = crate::resolver::incoming_explicit_edges(
+        conn,
+        vault_id,
+        root,
+        active_id,
+        active_path,
+        active_title,
+        &aliases,
+        None,
+    )?;
+    let mut out = HashSet::new();
     let mut stmt = conn
-        .prepare("SELECT DISTINCT n.id FROM knowledge_edges e JOIN knowledge_notes n ON n.id=e.source JOIN knowledge_notes t ON t.vault_id=n.vault_id AND t.path=?2 WHERE n.vault_id=?1 AND n.deleted=0 AND t.deleted=0 AND t.vault_id=?1 AND (e.target_ref=t.path OR e.target_ref=t.title COLLATE NOCASE OR EXISTS(SELECT 1 FROM aliases a WHERE a.note_id=t.path AND a.alias=e.target_ref COLLATE NOCASE))")
+        .prepare("SELECT id FROM knowledge_notes WHERE vault_id=?1 AND deleted=0 AND path=?2 LIMIT 1")
         .map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map(params![vault_id, active_path], |r| r.get(0))
-        .map_err(|e| e.to_string())?
-        .collect::<Result<Vec<String>, _>>()
-        .map_err(|e| e.to_string())?;
-    Ok(rows.into_iter().collect())
+    for (source_path, _title, _line) in rows {
+        if let Some(id) = stmt
+            .query_row(params![vault_id, source_path], |r| r.get::<_, String>(0))
+            .optional()
+            .map_err(|e| e.to_string())?
+        {
+            out.insert(id);
+        }
+    }
+    Ok(out)
 }
 
 fn tags_for_path(conn: &Connection, path: &str) -> Result<HashSet<String>, String> {
@@ -541,13 +603,16 @@ fn build_plan_blocking(
     }
 
     // 3. Graph signals from active note
-    let explicit_set: HashSet<String> = if let Some(ref aid) = active_id {
-        explicit_targets(&conn, &scope.vault_id, aid).unwrap_or_default()
+    let explicit_set: HashSet<String> = if let (Some(ref aid), Some(ref ap)) = (&active_id, &active_path) {
+        explicit_targets_resolved(&conn, &scope.vault_id, &scope.root, aid, ap)
+            .unwrap_or_default()
     } else {
         HashSet::new()
     };
-    let backlink_set: HashSet<String> = if let Some(ref ap) = active_path {
-        backlink_sources(&conn, &scope.vault_id, ap).unwrap_or_default()
+    let backlink_set: HashSet<String> = if let (Some(ref aid), Some(ref ap), Some(ref at)) =
+        (&active_id, &active_path, &active_title)
+    {
+        backlink_sources(&conn, &scope.vault_id, &scope.root, aid, ap, at).unwrap_or_default()
     } else {
         HashSet::new()
     };

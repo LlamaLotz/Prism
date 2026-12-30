@@ -94,6 +94,15 @@ pub(crate) fn source_ids(c:&Connection,id:&str)->Result<Vec<String>,String>{
     Ok(raw.iter().map(|key|normalize_key(key)).collect())
 }
 pub(crate) fn resolve(c:&Connection,s:&Scope,id:&str)->Result<Source,String>{
+    resolve_with_router(c,s,id,None)
+}
+
+pub(crate) fn resolve_with_router(
+    c:&Connection,
+    s:&Scope,
+    id:&str,
+    router:Option<&crate::relocation::PathRouter>,
+)->Result<Source,String>{
     let normalized=normalize_key(id);
     let (kind,key)=key_parts(&normalized);
     if kind=="web"{
@@ -106,13 +115,23 @@ pub(crate) fn resolve(c:&Connection,s:&Scope,id:&str)->Result<Source,String>{
         return Ok(Source{id:normalized,title:"Unavailable document".into(),path:String::new(),hash:String::new(),text:String::new(),missing:true,kind:"doc".into(),url:None,retrieved_at:None});
     }
     let row:Option<(String,String,i64)>=c.query_row("SELECT title,path,deleted FROM knowledge_notes WHERE vault_id=?1 AND id=?2",params![s.vault_id,key],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(error)?;
-    let Some((title,path,deleted))=row else{return Ok(Source{id:normalized,title:"Unavailable note".into(),path:String::new(),hash:String::new(),text:String::new(),missing:true,kind:"note".into(),url:None,retrieved_at:None})};
-    let relative=crate::path_util::relative_to(&s.root,Path::new(&path)).ok_or("Source is outside vault")?.to_string_lossy().to_string();
+    let Some((title,stored_path,deleted))=row else{return Ok(Source{id:normalized,title:"Unavailable note".into(),path:String::new(),hash:String::new(),text:String::new(),missing:true,kind:"note".into(),url:None,retrieved_at:None})};
+    // Resolve logical and physical paths through the relocation overlay so a
+    // source stays readable while its folder move is still draining.
+    let logical_path = match router {
+        Some(router) => crate::path_util::path_id(&router.resolve_logical_path(&s.root, Path::new(&stored_path))),
+        None => stored_path.clone(),
+    };
+    let physical_path = match router {
+        Some(router) => router.resolve_physical_for_read(&s.root, Path::new(&logical_path)),
+        None => Path::new(&logical_path).to_path_buf(),
+    };
+    let relative=crate::path_util::relative_to(&s.root,Path::new(&logical_path)).ok_or("Source is outside vault")?.to_string_lossy().to_string();
     let mut source=Source{id:normalized,title,path:relative,hash:String::new(),text:String::new(),missing:deleted!=0,kind:"note".into(),url:None,retrieved_at:None};
-    if deleted!=0 || !Path::new(&path).is_file(){source.missing=true;return Ok(source)}
-    operations::validate(&s.root,Path::new(&path))?;
-    if std::fs::metadata(&path).map_err(error)?.len()>32*1024*1024{return Err(format!("{} is larger than the 32 MB study source limit",source.title));}
-    source.text=std::fs::read_to_string(path).map_err(error)?;
+    if deleted!=0 || !physical_path.is_file(){source.missing=true;return Ok(source)}
+    operations::validate(&s.root,&physical_path)?;
+    if std::fs::metadata(&physical_path).map_err(error)?.len()>32*1024*1024{return Err(format!("{} is larger than the 32 MB study source limit",source.title));}
+    source.text=std::fs::read_to_string(&physical_path).map_err(error)?;
     source.hash=knowledge::blocks::hash(&source.text); Ok(source)
 }
 /// Appends source keys and bumps the collection revision exactly once.
@@ -154,7 +173,8 @@ fn snapshot(app:&tauri::AppHandle,s:&Scope,collection_id:&str,query:&str)->Resul
     let c=db(s)?;let index=crate::db::init_db(app)?;let ids=source_ids(&c,collection_id)?;
     if ids.is_empty(){return Err("Select at least one source note first".into());}
     if ids.len()>500{return Err("Select at most 500 notes per collection".into());}
-    let sources=ids.iter().map(|id|resolve(&index,s,id)).collect::<Result<Vec<_>,_>>()?;
+    let router = crate::relocation::router_from_app(app);
+    let sources=ids.iter().map(|id|resolve_with_router(&index,s,id,Some(&router))).collect::<Result<Vec<_>,_>>()?;
     if let Some(missing)=sources.iter().find(|s|s.missing){return Err(format!("Source unavailable: {}. Remove or relink it before continuing.",missing.title));}
     if sources.iter().map(|s|s.text.len()).sum::<usize>()>64*1024*1024{return Err("Selected source material exceeds 64 MB; use a smaller collection".into());}
     let (context,excerpts)=context(&sources,query,24000);
@@ -221,10 +241,20 @@ fn sources_page(
     s: &Scope,
     payload: &Value,
 ) -> Result<Value, String> {
+    sources_page_with_router(c, index, s, payload, None)
+}
+
+fn sources_page_with_router(
+    c: &Connection,
+    index: &Connection,
+    s: &Scope,
+    payload: &Value,
+    router: Option<&crate::relocation::PathRouter>,
+) -> Result<Value, String> {
     let ids = source_ids(c, string(payload, "collectionId")?)?;
     let mut rows = Vec::new();
     for id in ids {
-        let mut source = resolve(index, s, &id)?;
+        let mut source = resolve_with_router(index, s, &id, router)?;
         source.text.clear();
         rows.push(source);
     }
@@ -239,10 +269,53 @@ fn note_index_item(id: &str, title: &str, stored_path: &str, root: &Path) -> Val
     })
 }
 
+fn notes_page(index: &Connection, s: &Scope, payload: &Value) -> Result<Value, String> {
+    notes_page_with_router(index, s, payload, None)
+}
+
+fn encode_note_cursor(title: &str, id: &str) -> String {
+    let raw = serde_json::json!([title, id]).to_string();
+    raw.as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn decode_note_cursor(cursor: &str) -> Result<(String, String), String> {
+    if cursor.len() % 2 != 0 || cursor.len() > 8192 {
+        return Err("Invalid cursor".into());
+    }
+    let mut bytes = Vec::with_capacity(cursor.len() / 2);
+    let chars: Vec<char> = cursor.chars().collect();
+    for pair in chars.chunks(2) {
+        let high = pair[0].to_digit(16).ok_or("Invalid cursor")?;
+        let low = pair[1].to_digit(16).ok_or("Invalid cursor")?;
+        bytes.push(((high << 4) | low) as u8);
+    }
+    let value: Value = serde_json::from_slice(&bytes).map_err(|_| "Invalid cursor")?;
+    let title = value
+        .get(0)
+        .and_then(Value::as_str)
+        .ok_or("Invalid cursor")?
+        .to_string();
+    let id = value
+        .get(1)
+        .and_then(Value::as_str)
+        .ok_or("Invalid cursor")?
+        .to_string();
+    Ok((title, id))
+}
+
 /// Exact vault-relative path lookup (plus paginated search over indexed notes).
 /// Path lookup returns at most one item and does not scan the 100-row page, so
-/// any note in a large vault resolves in `< 1 ms`.
-fn notes_page(index: &Connection, s: &Scope, payload: &Value) -> Result<Value, String> {
+/// any note in a large vault resolves in `< 1 ms`. The note list page uses a
+/// keyset cursor so pages never skip or repeat notes when the vault changes.
+fn notes_page_with_router(
+    index: &Connection,
+    s: &Scope,
+    payload: &Value,
+    router: Option<&crate::relocation::PathRouter>,
+) -> Result<Value, String> {
     if let Some(requested) = payload["path"]
         .as_str()
         .map(str::trim)
@@ -265,7 +338,7 @@ fn notes_page(index: &Connection, s: &Scope, payload: &Value) -> Result<Value, S
             let exact: Option<(String, String, String)> = index
                 .query_row(
                     "SELECT id,title,path FROM knowledge_notes WHERE vault_id=?1 AND deleted=0 AND path=?2 LIMIT 1",
-                    params![s.vault_id, absolute],
+                    params![s.vault_id, &absolute],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()
@@ -276,52 +349,439 @@ fn notes_page(index: &Connection, s: &Scope, payload: &Value) -> Result<Value, S
                 // Windows paths are case-insensitive; retry with a folded match
                 // only when the exact spelling misses.
                 #[cfg(windows)]
-                {
-                    index
-                        .query_row(
-                            "SELECT id,title,path FROM knowledge_notes WHERE vault_id=?1 AND deleted=0 AND lower(path)=lower(?2) LIMIT 1",
-                            params![s.vault_id, absolute],
-                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                        )
-                        .optional()
-                        .map_err(error)?
-                }
+                let folded = index
+                    .query_row(
+                        "SELECT id,title,path FROM knowledge_notes WHERE vault_id=?1 AND deleted=0 AND path=?2 COLLATE NOCASE LIMIT 1",
+                        params![s.vault_id, &absolute],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()
+                    .map_err(error)?;
                 #[cfg(not(windows))]
-                {
-                    None
+                let folded: Option<(String, String, String)> = None;
+                if folded.is_some() {
+                    folded
+                } else {
+                    // During an in-flight relocation the logical destination is
+                    // resolvable before SQLite paths catch up.
+                    let active = router
+                        .map(|router| !router.active_relocations().is_empty())
+                        .unwrap_or(false);
+                    if active {
+                        if let Ok(resolved) = crate::resolver::resolve_note_refs_with_conn(
+                            index,
+                            &s.vault_id,
+                            &s.root,
+                            None,
+                            &[relative.to_string()],
+                            router,
+                        ) {
+                            if let Some(item) = resolved.into_iter().find(|item| item.exists) {
+                                index
+                                    .query_row(
+                                        "SELECT id,title,path FROM knowledge_notes
+                                         WHERE vault_id=?1 AND deleted=0 AND title=?2 COLLATE NOCASE
+                                         ORDER BY path LIMIT 1",
+                                        params![s.vault_id, item.title],
+                                        |r| {
+                                            Ok((
+                                                r.get::<_, String>(0)?,
+                                                r.get::<_, String>(1)?,
+                                                r.get::<_, String>(2)?,
+                                            ))
+                                        },
+                                    )
+                                    .optional()
+                                    .map_err(error)?
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
                 }
             }
         };
         let items: Vec<Value> = found
             .iter()
-            .map(|(id, title, path)| note_index_item(id, title, path, &s.root))
+            .map(|(id, title, path)| {
+                if let Some(router) = router {
+                    let logical = router.resolve_logical_path(&s.root, Path::new(path));
+                    json!({
+                        "id": normalize_key(id),
+                        "title": title,
+                        "path": vault_relative_display(&s.root, &logical.to_string_lossy()),
+                    })
+                } else {
+                    note_index_item(id, title, path, &s.root)
+                }
+            })
             .collect();
-        return Ok(json!({"items": items, "nextOffset": Value::Null}));
+        return Ok(json!({"items": items, "nextOffset": Value::Null, "nextCursor": Value::Null}));
     }
 
     let query = payload["query"].as_str().unwrap_or("").to_lowercase();
     let offset = payload["offset"].as_i64().unwrap_or(0).max(0);
-    let mut q = index
-        .prepare("SELECT id,title,path FROM knowledge_notes WHERE vault_id=?1 AND deleted=0 AND (instr(lower(title),?2)>0 OR instr(lower(path),?2)>0) ORDER BY lower(title),id LIMIT 101 OFFSET ?3")
-        .map_err(error)?;
-    let mut rows = q
-        .query_map(params![s.vault_id, query, offset], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })
-        .map_err(error)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(error)?;
+    let cursor_raw = payload["cursor"]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let cursor = cursor_raw.map(decode_note_cursor).transpose()?;
+    let filter_placeholder = if query.is_empty() { "" } else { query.as_str() };
+    let mut rows: Vec<(String, String, String)> = if let Some((cursor_title, cursor_id)) = &cursor {
+        if query.is_empty() {
+            let mut stmt = index
+                .prepare(
+                    "SELECT id,title,path FROM knowledge_notes
+                     WHERE vault_id=?1 AND deleted=0
+                       AND (title COLLATE NOCASE > ?2 COLLATE NOCASE
+                            OR (title COLLATE NOCASE = ?2 COLLATE NOCASE AND id > ?3))
+                     ORDER BY title COLLATE NOCASE, id
+                     LIMIT 101",
+                )
+                .map_err(error)?;
+            let mapped = stmt
+                .query_map(params![s.vault_id, cursor_title, cursor_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(error)?;
+            mapped
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(error)?
+        } else {
+            let mut stmt = index
+                .prepare(
+                    "SELECT id,title,path FROM knowledge_notes
+                     WHERE vault_id=?1 AND deleted=0
+                       AND (instr(lower(title),?2)>0 OR instr(lower(path),?2)>0)
+                       AND (title COLLATE NOCASE > ?3 COLLATE NOCASE
+                            OR (title COLLATE NOCASE = ?3 COLLATE NOCASE AND id > ?4))
+                     ORDER BY title COLLATE NOCASE, id
+                     LIMIT 101",
+                )
+                .map_err(error)?;
+            let mapped = stmt
+                .query_map(
+                    params![s.vault_id, filter_placeholder, cursor_title, cursor_id],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    },
+                )
+                .map_err(error)?;
+            mapped
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(error)?
+        }
+    } else if query.is_empty() {
+        let mut stmt = index
+            .prepare(
+                "SELECT id,title,path FROM knowledge_notes
+                 WHERE vault_id=?1 AND deleted=0
+                 ORDER BY title COLLATE NOCASE, id
+                 LIMIT 101 OFFSET ?2",
+            )
+            .map_err(error)?;
+        let mapped = stmt
+            .query_map(params![s.vault_id, offset], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(error)?;
+        mapped
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(error)?
+    } else {
+        let mut stmt = index
+            .prepare(
+                "SELECT id,title,path FROM knowledge_notes
+                 WHERE vault_id=?1 AND deleted=0
+                   AND (instr(lower(title),?2)>0 OR instr(lower(path),?2)>0)
+                 ORDER BY title COLLATE NOCASE, id
+                 LIMIT 101 OFFSET ?3",
+            )
+            .map_err(error)?;
+        let mapped = stmt
+            .query_map(params![s.vault_id, filter_placeholder, offset], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(error)?;
+        mapped
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(error)?
+    };
     let more = rows.len() > 100;
     rows.truncate(100);
+    let next_cursor = if more {
+        rows.last()
+            .map(|(id, title, _)| encode_note_cursor(title, id))
+    } else {
+        None
+    };
     let items: Vec<Value> = rows
         .iter()
         .map(|(id, title, path)| note_index_item(id, title, path, &s.root))
         .collect();
-    Ok(json!({"items": items, "nextOffset": if more { Some(offset + 100) } else { None }}))
+    Ok(json!({
+        "items": items,
+        "nextOffset": if more && cursor.is_none() { Some(offset + 100) } else { None },
+        "nextCursor": next_cursor,
+    }))
+}
+
+/// Recursive folder membership using a range seek over vault-scoped note
+/// paths. Never loads titles/bodies; bounded by `limit`.
+fn folder_source_ids(
+    index: &Connection,
+    s: &Scope,
+    payload: &Value,
+    router: Option<&crate::relocation::PathRouter>,
+) -> Result<Value, String> {
+    let raw_folder = payload["folder"].as_str().ok_or("Missing folder")?;
+    let mut folder = raw_folder.trim().replace('\\', "/");
+    while let Some(rest) = folder.strip_prefix("./") {
+        folder = rest.to_string();
+    }
+    let folder = folder.trim_matches('/');
+    if folder.split('/').any(|part| part == ".." || part == ".") || folder.contains('\0') {
+        return Err("Invalid folder path".into());
+    }
+    let limit = payload["limit"].as_u64().unwrap_or(500).clamp(1, 500) as i64;
+    let root_key = crate::vault_tree::vault_root_key(&s.root);
+    let sep = if root_key.contains('\\') { '\\' } else { '/' };
+    let root_prefix = crate::vault_tree::vault_path_prefix(&root_key);
+    let prefix = if folder.is_empty() {
+        root_prefix.clone()
+    } else {
+        let folder_native = if sep == '\\' {
+            folder.replace('/', "\\")
+        } else {
+            folder.to_string()
+        };
+        format!("{}{}{}", root_prefix, folder_native.trim_matches(['/', '\\']), sep)
+    };
+    let upper = crate::vault_tree::prefix_upper_bound(&prefix);
+    // During an active folder relocation, SQLite may still store the old
+    // prefix while the UI works with the logical destination.
+    if let Some(router) = router {
+        if !router.active_relocations().is_empty() && !folder.is_empty() {
+            let mut stored_prefix = prefix.clone();
+            for rule in router.active_relocations() {
+                if let Some(rest) = folder.strip_prefix(&format!("{}/", rule.new_rel.trim_matches('/'))) {
+                    let old_rel = if rest.is_empty() {
+                        rule.old_rel.clone()
+                    } else {
+                        format!("{}/{}", rule.old_rel.trim_matches('/'), rest)
+                    };
+                    let old_native = if sep == '\\' {
+                        old_rel.replace('/', "\\")
+                    } else {
+                        old_rel
+                    };
+                    stored_prefix = format!("{}{}{}", root_prefix, old_native, sep);
+                    break;
+                }
+            }
+            let stored_upper = crate::vault_tree::prefix_upper_bound(&stored_prefix);
+            let total: i64 = index
+                .query_row(
+                    "SELECT count(*) FROM knowledge_notes
+                     WHERE vault_id=?1 AND deleted=0 AND path >= ?2 AND path < ?3",
+                    params![s.vault_id, &stored_prefix, &stored_upper],
+                    |r| r.get(0),
+                )
+                .map_err(error)?;
+            let mut stmt = index
+                .prepare(
+                    "SELECT id,path FROM knowledge_notes
+                     WHERE vault_id=?1 AND deleted=0 AND path >= ?2 AND path < ?3
+                     ORDER BY path LIMIT ?4",
+                )
+                .map_err(error)?;
+            let rows = stmt
+                .query_map(params![s.vault_id, &stored_prefix, &stored_upper, limit], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(error)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(error)?;
+            let returned = rows.len() as i64;
+            let source_ids: Vec<String> = rows.iter().map(|(id, _)| normalize_key(id)).collect();
+            let paths: Vec<String> = rows
+                .iter()
+                .map(|(_, path)| {
+                    let logical = router.resolve_logical_path(&s.root, Path::new(path));
+                    vault_relative_display(&s.root, &logical.to_string_lossy())
+                })
+                .collect();
+            return Ok(json!({
+                "sourceIds": source_ids,
+                "paths": paths,
+                "totalInFolder": total.max(0),
+                "truncated": total > returned,
+            }));
+        }
+    }
+    let total: i64 = index
+        .query_row(
+            "SELECT count(*) FROM knowledge_notes
+             WHERE vault_id=?1 AND deleted=0 AND path >= ?2 AND path < ?3",
+            params![s.vault_id, &prefix, &upper],
+            |r| r.get(0),
+        )
+        .map_err(error)?;
+    let mut stmt = index
+        .prepare(
+            "SELECT id,path FROM knowledge_notes
+             WHERE vault_id=?1 AND deleted=0 AND path >= ?2 AND path < ?3
+             ORDER BY path LIMIT ?4",
+        )
+        .map_err(error)?;
+    let rows = stmt
+        .query_map(params![s.vault_id, &prefix, &upper, limit], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(error)?;
+    let returned = rows.len() as i64;
+    let source_ids: Vec<String> = rows.iter().map(|(id, _)| normalize_key(id)).collect();
+    let paths: Vec<String> = rows
+        .iter()
+        .map(|(_, path)| vault_relative_display(&s.root, path))
+        .collect();
+    Ok(json!({
+        "sourceIds": source_ids,
+        "paths": paths,
+        "totalInFolder": total.max(0),
+        "truncated": total > returned,
+    }))
+}
+
+fn source_ids_for_paths(
+    index: &Connection,
+    s: &Scope,
+    payload: &Value,
+    router: Option<&crate::relocation::PathRouter>,
+) -> Result<Value, String> {
+    let paths: Vec<String> = serde_json::from_value(payload["paths"].clone())
+        .map_err(|_| "Invalid paths list".to_string())?;
+    if paths.len() > 1000 {
+        return Err("LIMIT: sourceIdsForPaths accepts at most 1000 paths".into());
+    }
+    let root_key = crate::vault_tree::vault_root_key(&s.root);
+    let mut items: Vec<Value> = Vec::new();
+    let mut stmt = index
+        .prepare(
+            "SELECT id,path FROM knowledge_notes
+             WHERE vault_id=?1 AND deleted=0 AND path=?2 LIMIT 1",
+        )
+        .map_err(error)?;
+    let mut nocase = index
+        .prepare(
+            "SELECT id,path FROM knowledge_notes
+             WHERE vault_id=?1 AND deleted=0 AND path=?2 COLLATE NOCASE LIMIT 1",
+        )
+        .map_err(error)?;
+    for raw in paths {
+        let raw = raw.trim();
+        if raw.is_empty() || raw.contains('\0') {
+            continue;
+        }
+        let normalized = raw.replace('\\', "/");
+        if normalized.split('/').any(|part| part == "..") {
+            continue;
+        }
+        let logical = if std::path::Path::new(raw).is_absolute()
+            || crate::path_util::is_windows_absolute(raw)
+        {
+            let stripped = crate::path_util::strip_verbatim_str(raw);
+            if crate::path_util::relative_to(&s.root, Path::new(&stripped)).is_none() {
+                continue;
+            }
+            crate::path_util::path_id(Path::new(&stripped))
+        } else {
+            let relative = normalized.trim_start_matches('/');
+            crate::path_util::path_id(
+                &s.root.join(relative.replace('/', std::path::MAIN_SEPARATOR_STR)),
+            )
+        };
+        let found: Option<(String, String)> = stmt
+            .query_row(params![s.vault_id, &logical], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()
+            .map_err(error)?
+            .or_else(|| {
+                nocase
+                    .query_row(params![s.vault_id, &logical], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })
+                    .optional()
+                    .ok()
+                    .flatten()
+            })
+            .or_else(|| {
+                if router.map(|r| !r.active_relocations().is_empty()).unwrap_or(false) {
+                    let relative = crate::vault_tree::relative_slashes(&s.root, Path::new(&logical))?;
+                    let resolved = crate::resolver::resolve_note_refs_with_conn(
+                        index,
+                        &s.vault_id,
+                        &s.root,
+                        None,
+                        &[relative],
+                        router,
+                    )
+                    .ok()?;
+                    let item = resolved.into_iter().find(|item| item.exists)?;
+                    index
+                        .query_row(
+                            "SELECT id,path FROM knowledge_notes
+                             WHERE vault_id=?1 AND deleted=0 AND title=?2 COLLATE NOCASE
+                             ORDER BY path LIMIT 1",
+                            params![s.vault_id, item.title],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                }
+            });
+        let Some((id, stored_path)) = found else {
+            continue;
+        };
+        let display_path = if let Some(router) = router {
+            let logical = router.resolve_logical_path(&s.root, Path::new(&stored_path));
+            vault_relative_display(&s.root, &logical.to_string_lossy())
+        } else {
+            vault_relative_display(&s.root, &stored_path)
+        };
+        let _ = root_key;
+        items.push(json!({
+            "path": display_path,
+            "sourceId": normalize_key(&id),
+        }));
+    }
+    Ok(json!({"items": items}))
 }
 
 fn save_collection(
@@ -397,18 +857,21 @@ pub async fn study_request(app:tauri::AppHandle,vault_path:String,action:String,
         with_study_action_lock(&action, || {
             check(&app,&s)?;
             let c=db(&s)?;let index=crate::db::init_db(&app)?;
+            let router = crate::relocation::router_from_app(&app);
             match action.as_str(){
                 "collections"=>collections_page(&c),
                 "setCollectionCover"=>library::cover(&c,&payload),
                 "deleteCollection"=>library::delete(&c,&payload),
                 "saveCollection"=>save_collection(&c,&index,&s,&payload),
-                "notes"=>notes_page(&index,&s,&payload),
+                "notes"=>notes_page_with_router(&index,&s,&payload,Some(&router)),
+                "folderSourceIds"=>folder_source_ids(&index,&s,&payload,Some(&router)),
+                "sourceIdsForPaths"=>source_ids_for_paths(&index,&s,&payload,Some(&router)),
                 "importedPaths"=>{let paths:Vec<String>=serde_json::from_value(payload["paths"].clone()).map_err(error)?;if paths.len()>100{return Err("An import can publish at most 100 notes at once".into());}let mut out=Vec::new();for relative in paths{let path=s.root.join(&relative);operations::validate(&s.root,&path)?;let absolute=std::fs::canonicalize(&path).map_err(error)?;if crate::path_util::relative_to(&s.root,&absolute).is_none(){return Err("Imported path is outside the vault".into());}let identity=crate::path_util::path_id(&absolute);let found:Option<(String,String,String)>=index.query_row("SELECT id,title,path FROM knowledge_notes WHERE vault_id=?1 AND path=?2 AND deleted=0",params![s.vault_id,identity],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(error)?;if let Some((id,title,absolute))=found{let relative=crate::path_util::relative_to(&s.root,Path::new(&absolute)).ok_or("Source is outside vault")?.to_string_lossy().to_string();out.push(json!({"id":id,"title":title,"path":relative,"hash":"","text":"","missing":false}));}}Ok(json!(out))},
-                "sources"=>sources_page(&c,&index,&s,&payload),
-                "previewSource"=>{let source=resolve(&index,&s,string(&payload,"id")?)?;Ok(json!(source))},
+                "sources"=>sources_page_with_router(&c,&index,&s,&payload,Some(&router)),
+                "previewSource"=>{let source=resolve_with_router(&index,&s,string(&payload,"id")?,Some(&router))?;Ok(json!(source))},
                 "snapshot"=>Ok(json!(snapshot(&app,&s,string(&payload,"collectionId")?,payload["query"].as_str().unwrap_or(""))?)),
                 "artifacts"=>artifacts::list(&c,payload["collectionId"].as_str()),
-                "artifact"=>{let artifact=artifacts::get(&c,string(&payload,"id")?)?;let snap=load_snapshot(&c,&artifact.snapshot_id)?;let changed=snap.sources.iter().any(|old|resolve(&index,&s,&old.id).map_or(true,|new|new.missing||old.hash!=new.hash));Ok(json!({"artifact":artifact,"snapshot":snap,"sourcesChanged":changed,"reviews":artifacts::reviews(&c,string(&payload,"id")?)?,"attempts":artifacts::attempts(&c,string(&payload,"id")?)?}))},
+                "artifact"=>{let artifact=artifacts::get(&c,string(&payload,"id")?)?;let snap=load_snapshot(&c,&artifact.snapshot_id)?;let changed=snap.sources.iter().any(|old|resolve_with_router(&index,&s,&old.id,Some(&router)).map_or(true,|new|new.missing||old.hash!=new.hash));Ok(json!({"artifact":artifact,"snapshot":snap,"sourcesChanged":changed,"reviews":artifacts::reviews(&c,string(&payload,"id")?)?,"attempts":artifacts::attempts(&c,string(&payload,"id")?)?}))},
                 "saveArtifact"=>{let old=artifacts::get(&c,string(&payload,"id")?)?;if old.kind=="flashcards" && old.body["cards"]!=payload["body"]["cards"]{for card in payload["body"]["cards"].as_array_mut().ok_or("Invalid cards")?{let current=old.body["cards"].as_array().unwrap().iter().find(|prior|prior["id"]==card["id"]);if current.is_none_or(|prior|prior["front"]!=card["front"]||prior["back"]!=card["back"]){card["id"]=json!(uuid::Uuid::new_v4().to_string());}}}let mut next=old.clone();next.body=payload["body"].clone();next.title=string(&payload,"title")?.into();artifacts::validate(&next.kind,&next.body)?;artifacts::validate_sources(&next.body,&load_snapshot(&c,&old.snapshot_id)?)?;if payload["version"].as_i64()!=Some(old.version){return Err("Artifact changed; refresh before editing".into());}next.version+=1;artifacts::update(&c,&old,&next)?;Ok(json!(next))},
                 "review"=>artifacts::review(&c,string(&payload,"id")?,string(&payload,"cardId")?,string(&payload,"rating")?,now()),
                 "quizAttempt"=>artifacts::attempt(&c,string(&payload,"id")?,payload["answers"].clone()),
