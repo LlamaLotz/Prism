@@ -70,6 +70,60 @@ if (query.has('stress-titles')) {
   collections = [{ ...collections[0], title: `${longArabic} · ${longAscii}` }, ...collections.slice(1)];
 }
 if (query.has('empty')) { vaultFiles = []; vaultFolders = []; }
+let extraResolvableNotes: Array<{ path: string; relativePath: string; name: string; title: string; updatedAt: number }> = [];
+if (query.has('duptopics')) {
+  const dupNotes = [
+    { path: '/vault/A/Shared.md', relativePath: 'A/Shared.md', name: 'Shared.md', title: 'Shared', updatedAt: 1 },
+    { path: '/vault/B/Shared.md', relativePath: 'B/Shared.md', name: 'Shared.md', title: 'Shared', updatedAt: 1 },
+  ];
+  vaultFiles = [...vaultFiles, ...dupNotes];
+  vaultFolders = [...vaultFolders, 'A', 'B'];
+  topicGroupsFixture = [
+    ...topicGroupsFixture,
+    ['dups', [[dupNotes[0].path, 'Shared'], [dupNotes[1].path, 'Shared']]],
+  ];
+}
+if (query.has('unloaded') || query.has('unloadedrelated')) {
+  extraResolvableNotes.push(
+    { path: '/vault/Archive/Hidden Note.md', relativePath: 'Archive/Hidden Note.md', name: 'Hidden Note.md', title: 'Hidden Note', updatedAt: 1 },
+  );
+}
+if (query.has('titlematches')) {
+  const count = Math.max(3, Math.min(200, Number(query.get('titlematches')) || 3));
+  for (let index = 2; index < count; index += 1) {
+    const label = `Field notes ${index + 1}`;
+    extraResolvableNotes.push({
+      path: `/vault/Archive/${label}.md`,
+      relativePath: `Archive/${label}.md`,
+      name: `${label}.md`,
+      title: 'Field notes',
+      updatedAt: 1,
+    });
+  }
+}
+if (query.has('rootdup')) {
+  vaultFiles = [
+    ...vaultFiles,
+    { path: '/vault/Shared.md', relativePath: 'Shared.md', name: 'Shared.md', title: 'Shared', updatedAt: 1 },
+    { path: '/vault/Folder/Shared.md', relativePath: 'Folder/Shared.md', name: 'Shared.md', title: 'Shared', updatedAt: 1 },
+  ];
+  vaultFolders = [...vaultFolders, 'Folder'];
+}
+if (query.has('manytopics')) {
+  const many: [string, [string, string][]][] = [];
+  for (let index = 0; index < 240; index += 1) {
+    const tag = `topic-${String(index).padStart(3, '0')}`;
+    many.push([tag, [[`/vault/Many/Note ${index}.md`, `Note ${index}`]]]);
+  }
+  many.push([
+    'big',
+    Array.from({ length: 260 }, (_, index) => {
+      const label = `Entry ${String(index).padStart(3, '0')}`;
+      return [`/vault/Big/${label}.md`, label] as [string, string];
+    }),
+  ]);
+  topicGroupsFixture = many;
+}
 if (query.has('source-chooser')) {
   sources.push(
     { id: 's3', title: 'Thiruvalluvar', path: 'Literature/Thiruvalluvar.md', text: 'Thiruvalluvar source.', hash: 'h3', missing: false },
@@ -200,6 +254,7 @@ const settings = {
     brainDisplay: query.get('braindisplay') || 'living',
   },
   linking: { backfillOnVaultOpen: query.has('slow-backfill') },
+  ...(query.has('slowsave') ? { editor: { autosaveDebounceMs: 60_000 } } : {}),
   system: { watchVault: false, syncH1OnStartup: query.has('h1-sync'), versionRetentionDays: 0 },
   omniRoute: { provider: 'fixture', apiKey: 'fixture-key', baseUrl: 'https://fixture.example/v1', model: 'default-model', temperature: 0.7, injectUserProfile: false, userProfile: '' },
   models: {
@@ -745,13 +800,23 @@ const fixtureSourceForPath = (path: string) => {
 const fixtureResolveNoteRefs = (args: any) => {
   const requestedVault = String(args.vaultPath ?? '').replace(/\\/g, '/').replace(/\/+$/, '');
   const isVaultTwo = requestedVault === '/vault2';
-  const files = isVaultTwo ? vaultTwoFiles : vaultFiles;
+  const files = isVaultTwo ? vaultTwoFiles : [...vaultFiles, ...extraResolvableNotes];
   const rootRel = isVaultTwo ? 'vault2' : 'vault';
   const fromPath = normalizeFixtureRel(String(args.fromPath ?? '').replace(/^\/+/, ''));
   const fromRel = fromPath.startsWith(`${rootRel}/`) ? fromPath.slice(rootRel.length + 1) : fromPath;
   const fromFolder = fixtureParentFolder(fromRel);
   const targets = Array.isArray(args.targets) ? args.targets as string[] : [];
+  if (targets.length > 1000) {
+    throw new Error(`LIMIT: resolve_note_refs accepts at most 1000 targets (got ${targets.length})`);
+  }
   return targets.map((queryText) => {
+    // Lets a spec stand in for a resolver tie-break the simple fixture lacks.
+    const override = (window as any).fixtureResolveOverride?.[String(queryText).toLowerCase()];
+    if (override) return { query: String(queryText), exists: true, ...override };
+    if (query.has('bulklinks') && /^bulk \d+$/i.test(String(queryText).trim())) {
+      const label = String(queryText).trim();
+      return { query: label, exists: true, path: `/vault/Bulk/${label}.md`, relativePath: `Bulk/${label}.md`, title: label };
+    }
     const raw = normalizeFixtureRel(String(queryText ?? '').replace(/^\/+/, ''));
     const absolute = raw.toLowerCase();
     const relInput = absolute.startsWith(`${rootRel}/`) ? raw.slice(rootRel.length + 1) : raw;
@@ -802,6 +867,11 @@ const fixtureResolveNoteRefs = (args: any) => {
 };
 Object.assign(window, {
   fixtureEmit: emitEvent,
+  fixtureAddResolvable: (note: typeof extraResolvableNotes[number]) => {
+    extraResolvableNotes.push(structuredClone(note));
+  },
+  fixtureSetTopicGroups: (next: typeof topicGroupsFixture) => { topicGroupsFixture = structuredClone(next); },
+  fixtureTopicGroups: () => structuredClone(topicGroupsFixture),
   fixtureEventCount: (event: string) => eventHandlers[event]?.size ?? 0,
   fixtureVaultFiles: () => structuredClone(vaultFiles),
   fixtureSetVaultFiles: (next: typeof vaultFiles) => { vaultFiles = structuredClone(next); },
@@ -936,10 +1006,148 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
           ? [['/vault/Research/Field notes.md', 'Field notes'], ['/vault/Loose.md', 'Loose']]
           : [];
         case 'get_denied_links':
-        case 'get_backlinks_for_note':
         case 'get_incoming_backlinks':
-        case 'find_semantic_related_notes':
         case 'find_block_related_notes': return [];
+        case 'find_semantic_related_notes': {
+          if (query.has('unloadedrelated')) {
+            return [
+              { note_id: '/vault/Archive/Hidden Note.md', score: 0.91, matched_text: 'Hidden passage', matched_block_id: null },
+              { note_id: '/vault/Deleted.md', score: 0.87, matched_text: null, matched_block_id: null },
+            ];
+          }
+          return [];
+        }
+        case 'find_notes_by_title': {
+          if (query.has('notitlelookup')) throw new Error('NOT_IMPLEMENTED: find_notes_by_title');
+          const title = String(args.title ?? '').trim().toLowerCase();
+          const rawLimit = Number(args.limit ?? 50);
+          const limit = Math.max(
+            1,
+            Math.min(200, Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : 50),
+          );
+          const seen = new Set<string>();
+          const matches: Array<{ path: string; relativePath: string; title: string }> = [];
+          for (const note of [...vaultFiles, ...extraResolvableNotes]) {
+            const noteTitle = String(note.title ?? '');
+            const aliases = Array.isArray((note as any).aliases) ? ((note as any).aliases as unknown[]) : [];
+            const hit =
+              noteTitle.trim().toLowerCase() === title ||
+              aliases.some((alias) => String(alias).trim().toLowerCase() === title);
+            if (!hit) continue;
+            const key = String(note.path ?? '').toLowerCase();
+            if (seen.has(key)) continue;
+            seen.add(key);
+            matches.push({ path: note.path, relativePath: note.relativePath, title: noteTitle });
+            if (matches.length >= limit) break;
+          }
+          return matches;
+        }
+        case 'get_backlinks_for_note': {
+          if (query.has('unloaded')) {
+            return [
+              { source_path: '/vault/Archive/Hidden Note.md', source_title: 'Hidden Note', start_line: 2, end_line: 2, matched_text: null },
+              { source_path: '/vault/Deleted.md', source_title: 'Deleted', start_line: 1, end_line: 1, matched_text: null },
+            ];
+          }
+          return [];
+        }
+        case 'get_incoming_mentions': {
+          if (topicFailActive) throw new Error('Topic index unavailable');
+          if (query.has('incoming')) {
+            return {
+              items: [
+                { sourcePath: '/vault/Research/Field notes.md', sourceTitle: 'Field notes', startLine: 3, endLine: 3, matchedText: 'Loose' },
+              ],
+              truncated: true,
+            };
+          }
+          if (query.has('unloaded')) {
+            return {
+              items: [
+                { sourcePath: '/vault/Archive/Hidden Note.md', sourceTitle: 'Hidden Note', startLine: 4, endLine: 4, matchedText: 'Loose' },
+              ],
+              truncated: false,
+            };
+          }
+          return { items: [], truncated: false };
+        }
+        case 'scan_note_mentions': {
+          const delay = Number((window as any).fixtureMentionDelayMs || 0);
+          if (delay > 0) {
+            (window as any).fixtureMentionDelayMs = 0;
+            await new Promise<void>((resolve) => setTimeout(resolve, delay));
+          }
+          if ((window as any).fixtureHoldMentionCalls) {
+            await new Promise<void>((resolve) => {
+              const waiters = ((window as any).fixtureMentionWaiters ??= []) as Array<() => void>;
+              waiters.push(resolve);
+              (window as any).fixtureReleaseMentions = () => {
+                (window as any).fixtureHoldMentionCalls = false;
+                const pending = ((window as any).fixtureMentionWaiters ?? []) as Array<() => void>;
+                delete (window as any).fixtureMentionWaiters;
+                delete (window as any).fixtureReleaseMentions;
+                for (const release of pending) release();
+              };
+            });
+          }
+          if (!query.has('mentions') && !query.has('unloaded')) return [];
+          const content = String(args.content ?? '');
+          const notePath = String(args.notePath ?? '');
+          const candidates = [...vaultFiles, ...extraResolvableNotes];
+          const byTitle = new Map<string, { title: string; paths: string[] }>();
+          for (const note of candidates) {
+            const title = String(note.title ?? '').trim();
+            const key = title.toLowerCase();
+            if (!key) continue;
+            const entry = byTitle.get(key) ?? { title, paths: [] };
+            if (!entry.paths.includes(String(note.path))) entry.paths.push(String(note.path));
+            byTitle.set(key, entry);
+          }
+          const limit = Math.max(1, Math.min(5000, Number(args.limit ?? 500)));
+          const linkSpans: Array<[number, number]> = [];
+          for (const match of content.matchAll(/\[\[[^\]]*\]\]/g)) {
+            linkSpans.push([match.index ?? 0, (match.index ?? 0) + match[0].length]);
+          }
+          const haystack = content.toLowerCase();
+          const results: Array<{
+            targetNoteId: string;
+            targetTitle: string;
+            matchedText: string;
+            start: number;
+            end: number;
+            ambiguous: boolean;
+          }> = [];
+          for (const { title, paths } of byTitle.values()) {
+            const needle = title.toLowerCase();
+            if (!needle) continue;
+            const otherPaths = paths.filter((path) => path.toLowerCase() !== notePath.toLowerCase());
+            if (otherPaths.length === 0) continue;
+            const targetPath = otherPaths[0];
+            let from = 0;
+            while (from <= haystack.length - needle.length) {
+              const at = haystack.indexOf(needle, from);
+              if (at < 0) break;
+              from = at + needle.length;
+              const end = at + title.length;
+              if (linkSpans.some(([start, stop]) => at >= start && at < stop)) continue;
+              const before = at > 0 ? content[at - 1] : '';
+              const after = end < content.length ? content[end] : '';
+              if (/[A-Za-z0-9_@]/.test(before) || /[A-Za-z0-9_]/.test(after)) continue;
+              results.push({
+                targetNoteId: targetPath,
+                targetTitle: title,
+                matchedText: content.slice(at, at + title.length),
+                start: at,
+                end,
+                ambiguous: new Set(otherPaths).size > 1,
+              });
+              if (results.length >= limit) break;
+            }
+            if (results.length >= limit) break;
+          }
+          results.sort((a, b) => a.start - b.start || b.end - a.end);
+          return results.slice(0, limit);
+        }
         case 'scan_unlinked_mentions': {
           if (!query.has('mentions')) return [];
           const content = String(args.content ?? '');
@@ -1320,6 +1528,80 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
         case 'get_topic_groups': {
           if (topicFailActive) throw new Error('Topic index unavailable');
           return structuredClone(topicGroupsFixture);
+        }
+        case 'get_topic_summaries': {
+          const topicDelay = Number((window as any).fixtureTopicDelayMs || 0);
+          if (topicDelay > 0) await new Promise<void>((resolve) => setTimeout(resolve, topicDelay));
+          if (topicFailActive) throw new Error('Topic index unavailable');
+          const filterRaw = String(args.filter ?? '').trim().replace(/^[@#]+/, '').toLowerCase();
+          const sortMode = String(args.sort ?? 'alpha');
+          if (sortMode !== 'alpha' && sortMode !== 'notes') {
+            throw new Error(`INVALID_INPUT: unsupported sort "${sortMode}"`);
+          }
+          const offset = Math.max(0, Number(args.offset ?? 0));
+          const limit = Math.max(1, Math.min(1000, Number(args.limit ?? 200)));
+          const summaries = topicGroupsFixture
+            .map(([tag, entries]) => ({
+              tag,
+              noteCount: new Set((entries ?? []).map(([path]) => path)).size,
+            }))
+            .filter((item) => !filterRaw || item.tag.toLowerCase().includes(filterRaw));
+          const sorted = [...summaries].sort((a, b) =>
+            sortMode === 'notes'
+              ? b.noteCount - a.noteCount || a.tag.localeCompare(b.tag)
+              : a.tag.localeCompare(b.tag),
+          );
+          const page = sorted.slice(offset, offset + limit);
+          return {
+            totalTopics: summaries.length,
+            totalTaggedNotes: summaries.reduce((sum, item) => sum + item.noteCount, 0),
+            items: page,
+            nextOffset: offset + page.length < sorted.length ? offset + page.length : null,
+          };
+        }
+        case 'get_topic_notes': {
+          const topicDelay = Number((window as any).fixtureTopicDelayMs || 0);
+          if (topicDelay > 0) await new Promise<void>((resolve) => setTimeout(resolve, topicDelay));
+          if (topicFailActive) throw new Error('Topic index unavailable');
+          const rawTag = String(args.tag ?? '').replace(/^[@#]+/, '').trim();
+          const wantedTag = rawTag.toLowerCase();
+          const found = topicGroupsFixture.find(
+            ([tag]) => tag.replace(/^[@#]+/, '').trim().toLowerCase() === wantedTag,
+          );
+          const seen = new Set<string>();
+          const notes = (found ? found[1] : [])
+            .map(([path, title]) => {
+              const normalizedPath = String(path ?? '').replace(/\\/g, '/');
+              const relativePath = normalizedPath.startsWith('/vault/')
+                ? normalizedPath.slice('/vault/'.length)
+                : normalizedPath.replace(/^\/+/, '');
+              return { path: normalizedPath, relativePath, title: String(title ?? '') };
+            })
+            .filter((item) => {
+              const key = `${item.path}\u0000${item.title}`.toLowerCase();
+              if (seen.has(key)) return false;
+              seen.add(key);
+              return true;
+            })
+            .sort((a, b) => a.title.toLowerCase().localeCompare(b.title.toLowerCase()) || a.path.localeCompare(b.path));
+          const limit = Math.max(1, Math.min(1000, Number(args.limit ?? 200)));
+          let offset = 0;
+          if (typeof args.cursor === 'string' && args.cursor) {
+            try {
+              const parsed = JSON.parse(atob(args.cursor));
+              if (parsed && typeof parsed.offset === 'number') offset = Math.max(0, parsed.offset);
+            } catch {
+              if (/^\d+$/.test(args.cursor)) offset = Number(args.cursor);
+            }
+          }
+          const page = notes.slice(offset, offset + limit);
+          const nextOffset = offset + page.length;
+          return {
+            tag: wantedTag,
+            totalNotes: notes.length,
+            items: page,
+            nextCursor: nextOffset < notes.length ? btoa(JSON.stringify({ offset: nextOffset })) : null,
+          };
         }
         case 'list_chat_sessions':
           return query.has('chats')
