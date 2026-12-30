@@ -536,7 +536,7 @@ const SAMPLE_SQL: &str = "SELECT f.title,f.text FROM knowledge_fts f
 const BROAD_SCAN_ROWS: i64 = 100_000;
 /// Rows read for names in the metadata rows: of a stretch of the index, and of
 /// the matches of the rarer words.
-const BROAD_META_ROWS: usize = 60_000;
+const BROAD_META_ROWS: usize = 40_000;
 const RARE_META_ROWS: usize = 4_000;
 /// A filtered search for common words reads the rows of the filtered notes
 /// themselves when there are no more notes than this.
@@ -666,35 +666,56 @@ fn plan_scan(c: &Connection, tokens: &[String]) -> rusqlite::Result<Option<Broad
             })
         })
         .collect();
-    let mut found = vec![0usize; words.len()];
-    let mut read = 0usize;
+    // Which words each sampled row has, one bit a word.
+    let mut sampled: Vec<u32> = Vec::new();
     let mut sample = c.prepare(SAMPLE_SQL)?;
     for stretch in 0..SAMPLE_STRETCHES {
         let start = first + span / SAMPLE_STRETCHES * stretch;
         let mut rows = sample.query([start, SAMPLE_ROWS])?;
         while let Some(row) = rows.next()? {
-            read += 1;
             count_row();
             let title = row.get_ref(0)?.as_str()?;
             let text = row.get_ref(1)?.as_str()?;
-            for (word, count) in words.iter().zip(&mut found) {
+            let mut has = 0u32;
+            for (bit, word) in words.iter().enumerate() {
                 if let Some(word) = word {
-                    *count += usize::from(has_word(title, word) || has_word(text, word));
+                    has |= u32::from(has_word(title, word) || has_word(text, word)) << bit;
                 }
             }
+            sampled.push(has);
+        }
+    }
+    let share = |mask: u32| {
+        sampled.iter().filter(|has| **has & mask == mask).count() as f64
+            / sampled.len().max(1) as f64
+    };
+    let mut common: Vec<(usize, f64)> = words
+        .iter()
+        .enumerate()
+        .filter(|(_, word)| word.is_some())
+        .map(|(bit, _)| (bit, share(1 << bit)))
+        .filter(|(_, share)| *share >= BROAD_WORD_SHARE && share * span as f64 > broad_rows)
+        .collect();
+    // Common words that seldom meet would not fill the result from a stretch of
+    // rows: the index then finds the rows of the least common one.
+    let mut others = words.len() - common.len();
+    if others == 0 && common.len() > 1 {
+        let together = common.iter().fold(0u32, |mask, (bit, _)| mask | 1 << bit);
+        if share(together) * (limits().scan_rows as f64) < FTS_BLOCK_ENOUGH as f64 {
+            common.sort_by(|a, b| b.1.total_cmp(&a.1));
+            common.pop();
+            others = 1;
         }
     }
     let mut broad = Vec::new();
     let mut rare = Vec::new();
-    for ((token, word), count) in tokens.iter().zip(words).zip(found) {
-        let share = count as f64 / read.max(1) as f64;
+    for (bit, (token, word)) in tokens.iter().zip(words).enumerate() {
         match word {
-            Some(word) if share >= BROAD_WORD_SHARE && share * span as f64 > broad_rows => {
-                broad.push(word)
-            }
+            Some(word) if common.iter().any(|(common, _)| *common == bit) => broad.push(word),
             _ => rare.push(fts_query(token)),
         }
     }
+    debug_assert_eq!(rare.len(), others);
     Ok((!broad.is_empty()).then(|| BroadScan {
         broad,
         rare: (!rare.is_empty()).then(|| rare.join(" AND ")),
@@ -968,15 +989,22 @@ pub(crate) fn lexical_with_cancel(
         .map_err(map_err)?;
     let mut candidates: HashMap<String, RankedHit> = HashMap::new();
 
+    let wanted_title = q.text.trim().to_lowercase();
     // 1. Names first, through the title / alias / tag indexes. Every query is
     // bounded, so one-letter and very common prefixes never rank every match.
     if !tokens.is_empty() {
         let title_indexed = index_exists(c, "idx_knowledge_notes_vault_title_nocase");
-        for token in &tokens {
+        // The whole query too: a title equal to it, or starting with it, may
+        // come after many titles starting with one of its words.
+        let whole = ascii_lower(q.text.trim());
+        let mut prefixes: Vec<String> = tokens.iter().map(|token| ascii_lower(token)).collect();
+        if !prefixes.contains(&whole) {
+            prefixes.push(whole);
+        }
+        for lower in prefixes {
             if is_cancelled() {
                 return Err(cancelled_error());
             }
-            let lower = ascii_lower(token);
             let upper = crate::vault_tree::prefix_upper_bound(&lower);
             let has_tag = tag_normalized.is_some();
             let tag_slot = has_tag.then_some(5usize);
@@ -1792,9 +1820,20 @@ pub(crate) fn lexical_with_cancel(
         .drain(..)
         .map(|ranked| (ranked.hit.title.to_lowercase(), ranked))
         .collect();
+    // Among title matches: the query itself, then titles starting with it.
+    let title_rank = |title: &str, hit: &RankedHit| {
+        if hit.weight < WEIGHT_TITLE || title == wanted_title {
+            0
+        } else if title.starts_with(&wanted_title) {
+            1
+        } else {
+            2
+        }
+    };
     ranked.sort_by(|(x_title, a), (y_title, b)| {
         b.weight
             .total_cmp(&a.weight)
+            .then_with(|| title_rank(x_title, a).cmp(&title_rank(y_title, b)))
             .then_with(|| match (a.bm25, b.bm25) {
                 (Some(x), Some(y)) => x.total_cmp(&y),
                 (Some(_), None) => std::cmp::Ordering::Greater,
@@ -3692,6 +3731,31 @@ pub(crate) mod scale_timing {
         }
     }
 
+    /// Two common words that seldom share a row must still find every row
+    /// that has both.
+    #[test]
+    fn common_words_that_seldom_meet_are_still_found() {
+        let c = crate::db::Database::open(":memory:").unwrap().conn;
+        let vault = synthetic_vault(&c, "/big", 8_000, 2);
+        // Half the notes say "common", half "plain"; a few say both.
+        c.execute(
+            "UPDATE knowledge_fts SET text=text||' plain'
+             WHERE block_id IN (SELECT id FROM knowledge_blocks WHERE text LIKE 'common %4')",
+            [],
+        )
+        .unwrap();
+        let query = text_query("common plain");
+        let index = lexical(&c, &vault, &query).unwrap();
+        assert!(!index.is_empty());
+        let (rows, _) = read_with(Some(SMALL_LIMITS), || lexical(&c, &vault, &query).unwrap());
+        let ids = |hits: &[SearchHit]| {
+            let mut ids: Vec<String> = hits.iter().map(|hit| hit.note_id.clone()).collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(ids(&rows), ids(&index));
+    }
+
     /// Reading rows for a common word must name what matching it through the
     /// index does.
     #[test]
@@ -3730,6 +3794,27 @@ pub(crate) mod scale_timing {
                 assert!(read > 0, "{text}");
                 assert_eq!(outline(&rows), outline(&index), "{text} {tag:?}");
             }
+        }
+    }
+
+    #[test]
+    fn exact_and_prefix_titles_come_first_for_common_words() {
+        let c = crate::db::Database::open(":memory:").unwrap().conn;
+        let vault = synthetic_vault(&c, "/big", 1_500, 1);
+        for (note, title) in [(700, "common filler"), (900, "common filler zz"), (3, "aaa common filler")] {
+            let id = format!("{vault}-{note}");
+            c.execute("UPDATE knowledge_notes SET title=?2 WHERE id=?1", params![id, title])
+                .unwrap();
+            c.execute("UPDATE knowledge_fts SET title=?2 WHERE note_id=?1", params![id, title])
+                .unwrap();
+        }
+        for limits in [None, Some(SMALL_LIMITS)] {
+            let (hits, _) = read_with(limits, || {
+                lexical(&c, &vault, &text_query("Common Filler")).unwrap()
+            });
+            let first: Vec<&str> = hits.iter().take(2).map(|hit| hit.title.as_str()).collect();
+            assert_eq!(first, ["common filler", "common filler zz"]);
+            assert!(hits.iter().any(|hit| hit.title == "aaa common filler"));
         }
     }
 
