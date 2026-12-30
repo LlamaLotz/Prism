@@ -1,0 +1,710 @@
+//! Binary vector signatures: the candidate stage of semantic search.
+//!
+//! A signature is the sign pattern of a vector after a fixed pseudo-random
+//! rotation; the Hamming distance between two signatures tracks the angle
+//! between the vectors. Signatures live in a memory-mapped file per vault plus
+//! a small in-memory delta, so a million notes cost mapped pages instead of
+//! heap. They only nominate candidates: callers re-rank with exact vectors, so
+//! a stale or reused key can lose recall but never produce a wrong score.
+//!
+//! File layout (little endian): a 256-byte header, then `count` records of
+//! `key: u64` followed by `bits / 64` signature words. A new generation is
+//! written beside the old one and a pointer file is swapped atomically, because
+//! Windows cannot replace a mapped file.
+
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use memmap2::Mmap;
+
+/// Signature width of a note vector.
+pub const NOTE_BITS: usize = 768;
+/// Signature width of a block vector.
+pub const BLOCK_BITS: usize = 256;
+
+const MAGIC: &[u8; 8] = b"PRSMSIG1";
+const VERSION: u32 = 1;
+const HEADER: usize = 256;
+const MODEL_AT: usize = 96;
+/// Change watermarks kept in the header, one per source table.
+pub const MARKS: usize = 3;
+/// The delta is folded into a new generation beyond this many entries (or a
+/// twentieth of the file, whichever is larger).
+const MERGE_MIN: usize = 4_096;
+const SCAN_THREADS: usize = 4;
+/// Records below this count are scanned on the calling thread.
+const PARALLEL_MIN: usize = 20_000;
+
+/// How far a source table has been folded into the signatures.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Mark {
+    /// Rows with `updated_at >= since` have not been seen.
+    pub since: i64,
+    /// Rows with a larger rowid have not been seen.
+    pub rowid: i64,
+}
+
+fn splitmix(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// Signature of `vector`: random sign flips and a Walsh-Hadamard transform (a
+/// cheap random rotation), then one bit per output component.
+pub fn signature(vector: &[f32], bits: usize) -> Vec<u64> {
+    let size = vector.len().next_power_of_two().max(2);
+    let mut out = vec![0u64; bits / 64];
+    let mut buffer = vec![0.0f32; size];
+    let mut bit = 0usize;
+    let mut round = 0u64;
+    while bit < bits {
+        for (i, slot) in buffer.iter_mut().enumerate() {
+            let value = vector.get(i).copied().unwrap_or(0.0);
+            let flip = splitmix((round << 32) | i as u64) & 1 == 1;
+            *slot = if flip { -value } else { value };
+        }
+        let mut half = 1;
+        while half < size {
+            for pair in buffer.chunks_mut(half * 2) {
+                let (low, high) = pair.split_at_mut(half);
+                for (a, b) in low.iter_mut().zip(high) {
+                    (*a, *b) = (*a + *b, *a - *b);
+                }
+            }
+            half *= 2;
+        }
+        for value in buffer.iter().take(bits - bit) {
+            if *value > 0.0 {
+                out[bit / 64] |= 1 << (bit % 64);
+            }
+            bit += 1;
+        }
+        round += 1;
+    }
+    out
+}
+
+fn mix(hash: u64, words: &[u64]) -> u64 {
+    words.iter().fold(hash, |hash, word| {
+        (hash ^ word).wrapping_mul(0x100_0000_01b3).rotate_left(23)
+    })
+}
+
+const CHECKSUM_SEED: u64 = 0xcbf2_9ce4_8422_2325;
+
+struct Base {
+    map: Mmap,
+    count: usize,
+}
+
+impl Base {
+    fn words(&self) -> &[u64] {
+        // The mapping is page aligned and the header is a multiple of 8 bytes,
+        // so the prefix is always empty.
+        let (prefix, words, _) = unsafe { self.map[HEADER..].align_to::<u64>() };
+        debug_assert!(prefix.is_empty());
+        words
+    }
+}
+
+/// What a file must have been written for to be usable.
+#[derive(Clone, Debug)]
+pub struct Format {
+    /// File stem: `notes` or `blocks`.
+    pub name: &'static str,
+    pub bits: usize,
+    pub dims: usize,
+    pub model: String,
+}
+
+impl Format {
+    fn words(&self) -> usize {
+        self.bits / 64
+    }
+
+    fn header(&self, count: u64, checksum: u64, marks: &[Mark; MARKS]) -> [u8; HEADER] {
+        let mut header = [0u8; HEADER];
+        header[..8].copy_from_slice(MAGIC);
+        header[8..12].copy_from_slice(&VERSION.to_le_bytes());
+        header[12..16].copy_from_slice(&(self.bits as u32).to_le_bytes());
+        header[16..20].copy_from_slice(&(self.dims as u32).to_le_bytes());
+        header[24..32].copy_from_slice(&count.to_le_bytes());
+        header[32..40].copy_from_slice(&checksum.to_le_bytes());
+        for (i, mark) in marks.iter().enumerate() {
+            let at = 40 + i * 16;
+            header[at..at + 8].copy_from_slice(&mark.since.to_le_bytes());
+            header[at + 8..at + 16].copy_from_slice(&mark.rowid.to_le_bytes());
+        }
+        let model = self.model.as_bytes();
+        let len = model.len().min(HEADER - MODEL_AT - 4);
+        header[MODEL_AT..MODEL_AT + 4].copy_from_slice(&(len as u32).to_le_bytes());
+        header[MODEL_AT + 4..MODEL_AT + 4 + len].copy_from_slice(&model[..len]);
+        header
+    }
+
+    fn open(&self, path: &Path) -> Result<(Base, [Mark; MARKS]), String> {
+        let file = File::open(path).map_err(|e| e.to_string())?;
+        // Generations are never modified after the pointer names them.
+        let map = unsafe { Mmap::map(&file) }.map_err(|e| e.to_string())?;
+        if map.len() < HEADER {
+            return Err("truncated header".into());
+        }
+        let u64_at = |at: usize| u64::from_le_bytes(map[at..at + 8].try_into().unwrap());
+        let checksum = u64_at(32);
+        let count = u64_at(24) as usize;
+        let mut marks = [Mark::default(); MARKS];
+        for (i, mark) in marks.iter_mut().enumerate() {
+            *mark = Mark {
+                since: u64_at(40 + i * 16) as i64,
+                rowid: u64_at(48 + i * 16) as i64,
+            };
+        }
+        let expected = self.header(count as u64, checksum, &marks);
+        if expected[..] != map[..HEADER] {
+            return Err("written by another version or model".into());
+        }
+        let record = (1 + self.words()) * 8;
+        if count.checked_mul(record) != Some(map.len() - HEADER) {
+            return Err("length does not match the record count".into());
+        }
+        let base = Base { map, count };
+        if mix(CHECKSUM_SEED, base.words()) != checksum {
+            return Err("checksum mismatch".into());
+        }
+        Ok((base, marks))
+    }
+}
+
+/// Streams records into a new generation; nothing is visible until `publish`.
+pub struct Writer {
+    format: Format,
+    dir: PathBuf,
+    temp: PathBuf,
+    file: BufWriter<File>,
+    count: u64,
+    checksum: u64,
+}
+
+impl Writer {
+    pub fn create(dir: &Path, format: &Format) -> Result<Self, String> {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let temp = dir.join(format!("{}.{}.tmp", format.name, uuid::Uuid::new_v4()));
+        let mut file = BufWriter::new(File::create(&temp).map_err(|e| e.to_string())?);
+        file.write_all(&[0u8; HEADER]).map_err(|e| e.to_string())?;
+        Ok(Writer {
+            format: format.clone(),
+            dir: dir.to_path_buf(),
+            temp,
+            file,
+            count: 0,
+            checksum: CHECKSUM_SEED,
+        })
+    }
+
+    pub fn push(&mut self, key: u64, signature: &[u64]) -> Result<(), String> {
+        self.checksum = mix(mix(self.checksum, &[key]), signature);
+        for word in std::iter::once(&key).chain(signature) {
+            self.file
+                .write_all(&word.to_le_bytes())
+                .map_err(|e| e.to_string())?;
+        }
+        self.count += 1;
+        Ok(())
+    }
+
+    /// Writes the header and syncs; returns the finished generation file, which
+    /// no reader uses until the pointer names it.
+    fn seal(mut self, marks: &[Mark; MARKS]) -> Result<PathBuf, String> {
+        let header = self.format.header(self.count, self.checksum, marks);
+        self.file
+            .seek(SeekFrom::Start(0))
+            .and_then(|_| self.file.write_all(&header))
+            .map_err(|e| e.to_string())?;
+        let file = self.file.into_inner().map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        drop(file);
+        let generation = generations(&self.dir, self.format.name)
+            .into_iter()
+            .map(|(generation, _)| generation)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let path = self
+            .dir
+            .join(format!("{}.{generation}.sig", self.format.name));
+        std::fs::rename(&self.temp, &path).map_err(|e| e.to_string())?;
+        Ok(path)
+    }
+}
+
+fn pointer_path(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{name}.ptr"))
+}
+
+fn swap_pointer(dir: &Path, name: &str, target: &Path) -> Result<(), String> {
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("invalid generation name")?;
+    let temp = dir.join(format!("{name}.{}.tmp", uuid::Uuid::new_v4()));
+    std::fs::write(&temp, file_name).map_err(|e| e.to_string())?;
+    std::fs::rename(&temp, pointer_path(dir, name)).map_err(|e| e.to_string())
+}
+
+fn generations(dir: &Path, name: &str) -> Vec<(u64, PathBuf)> {
+    let prefix = format!("{name}.");
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let file = entry.file_name();
+            let generation = file
+                .to_str()?
+                .strip_prefix(&prefix)?
+                .strip_suffix(".sig")?
+                .parse()
+                .ok()?;
+            Some((generation, entry.path()))
+        })
+        .collect()
+}
+
+/// Signatures of one vault and kind: the mapped generation plus the delta of
+/// keys changed since it was written (`None` marks a deleted key).
+pub struct Store {
+    format: Format,
+    dir: Option<PathBuf>,
+    base: Option<Base>,
+    delta: HashMap<u64, Option<Box<[u64]>>>,
+    pub marks: [Mark; MARKS],
+}
+
+impl Store {
+    /// A store without files, for in-memory databases.
+    pub fn memory(format: Format) -> Self {
+        Store {
+            format,
+            dir: None,
+            base: None,
+            delta: HashMap::new(),
+            marks: [Mark::default(); MARKS],
+        }
+    }
+
+    /// Opens the current generation in `dir`. The second value says why there
+    /// is none and the store must be rebuilt.
+    pub fn open(dir: &Path, format: Format) -> (Self, Option<String>) {
+        let mut store = Store::memory(format);
+        store.dir = Some(dir.to_path_buf());
+        let loaded = std::fs::read_to_string(pointer_path(dir, store.format.name))
+            .map_err(|_| "no signature file yet".to_string())
+            .and_then(|name| store.format.open(&dir.join(name.trim())));
+        match loaded {
+            Ok((base, marks)) => {
+                store.base = Some(base);
+                store.marks = marks;
+                (store, None)
+            }
+            Err(reason) => (store, Some(reason)),
+        }
+    }
+
+    pub fn format(&self) -> &Format {
+        &self.format
+    }
+
+    pub fn dir(&self) -> Option<&Path> {
+        self.dir.as_deref()
+    }
+
+    /// Records in the file plus delta entries (an upper bound of live keys).
+    pub fn len(&self) -> usize {
+        self.base.as_ref().map_or(0, |b| b.count) + self.delta.len()
+    }
+
+    pub fn set(&mut self, key: u64, signature: Vec<u64>) {
+        self.delta.insert(key, Some(signature.into_boxed_slice()));
+    }
+
+    pub fn remove(&mut self, key: u64) {
+        if self.base.is_some() {
+            self.delta.insert(key, None);
+        } else {
+            self.delta.remove(&key);
+        }
+    }
+
+    /// Replaces the contents with a freshly built generation. Changes recorded
+    /// while it was being built stay in the delta.
+    pub fn publish(&mut self, writer: Writer, marks: [Mark; MARKS]) -> Result<(), String> {
+        let name = self.format.name;
+        let dir = writer.dir.clone();
+        let path = writer.seal(&marks)?;
+        swap_pointer(&dir, name, &path)?;
+        let (base, marks) = self.format.open(&path)?;
+        self.base = Some(base);
+        self.marks = marks;
+        // Unmapped now (or never mapped); a file still in use elsewhere is
+        // retried at the next publish.
+        for (_, old) in generations(&dir, name) {
+            if old != path {
+                let _ = std::fs::remove_file(old);
+            }
+        }
+        Ok(())
+    }
+
+    /// Folds a large delta into a new generation.
+    pub fn merge_if_large(&mut self) -> Result<(), String> {
+        let count = self.base.as_ref().map_or(0, |b| b.count);
+        if self.delta.len() <= MERGE_MIN.max(count / 20) {
+            return Ok(());
+        }
+        self.merge()
+    }
+
+    pub fn merge(&mut self) -> Result<(), String> {
+        let Some(dir) = self.dir.clone() else {
+            return Ok(());
+        };
+        let mut writer = Writer::create(&dir, &self.format)?;
+        if let Some(base) = &self.base {
+            for record in base.words().chunks_exact(1 + self.format.words()) {
+                if !self.delta.contains_key(&record[0]) {
+                    writer.push(record[0], &record[1..])?;
+                }
+            }
+        }
+        for (key, signature) in &self.delta {
+            if let Some(signature) = signature {
+                writer.push(*key, signature)?;
+            }
+        }
+        let marks = self.marks;
+        self.publish(writer, marks)?;
+        self.delta.clear();
+        Ok(())
+    }
+
+    /// The `pool` nearest keys to each query by Hamming distance, skipping
+    /// `skip`. One pass over the file, split across up to four threads.
+    pub fn scan(&self, queries: &[Vec<u64>], pool: usize, skip: &HashSet<u64>) -> Vec<Vec<u64>> {
+        if queries.is_empty() || pool == 0 {
+            return vec![Vec::new(); queries.len()];
+        }
+        let words = self.format.words();
+        let record = 1 + words;
+        let records = self.base.as_ref().map_or(&[][..], Base::words);
+        let count = records.len() / record;
+        let threads = if count < PARALLEL_MIN {
+            1
+        } else {
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .min(SCAN_THREADS)
+        };
+        let hidden = |key: u64| skip.contains(&key) || self.delta.contains_key(&key);
+        let chunk = count.div_ceil(threads).max(1) * record;
+        let mut tops: Vec<Top> = queries.iter().map(|_| Top::new(pool)).collect();
+        if threads == 1 {
+            scan_records(records, words, queries, &hidden, &mut tops);
+        } else {
+            let hidden = &hidden;
+            std::thread::scope(|scope| {
+                let workers: Vec<_> = records
+                    .chunks(chunk)
+                    .map(|part| {
+                        scope.spawn(move || {
+                            let mut tops: Vec<Top> =
+                                queries.iter().map(|_| Top::new(pool)).collect();
+                            scan_records(part, words, queries, hidden, &mut tops);
+                            tops
+                        })
+                    })
+                    .collect();
+                for worker in workers {
+                    let part = worker.join().expect("signature scan thread");
+                    for (top, other) in tops.iter_mut().zip(part) {
+                        for (distance, key) in other.items {
+                            top.offer(distance, key);
+                        }
+                    }
+                }
+            });
+        }
+        for (key, signature) in &self.delta {
+            let Some(signature) = signature else { continue };
+            if skip.contains(key) {
+                continue;
+            }
+            for (query, top) in queries.iter().zip(tops.iter_mut()) {
+                let distance = query
+                    .iter()
+                    .zip(signature.iter())
+                    .map(|(a, b)| (a ^ b).count_ones())
+                    .sum();
+                top.offer(distance, *key);
+            }
+        }
+        tops.into_iter().map(Top::into_keys).collect()
+    }
+}
+
+/// Bounded "smallest by (distance, key)" collector.
+struct Top {
+    pool: usize,
+    limit: u32,
+    items: Vec<(u32, u64)>,
+}
+
+impl Top {
+    fn new(pool: usize) -> Self {
+        Top {
+            pool,
+            limit: u32::MAX,
+            items: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn offer(&mut self, distance: u32, key: u64) {
+        if distance <= self.limit {
+            self.items.push((distance, key));
+            if self.items.len() >= self.pool.saturating_mul(2) {
+                self.shrink();
+            }
+        }
+    }
+
+    fn shrink(&mut self) {
+        if self.items.len() > self.pool {
+            self.items.select_nth_unstable(self.pool - 1);
+            self.items.truncate(self.pool);
+            self.limit = self.items[self.pool - 1].0;
+        }
+    }
+
+    fn into_keys(mut self) -> Vec<u64> {
+        self.shrink();
+        self.items.sort_unstable();
+        self.items.into_iter().map(|(_, key)| key).collect()
+    }
+}
+
+#[inline(always)]
+fn scan_width<const WORDS: usize>(
+    records: &[u64],
+    queries: &[Vec<u64>],
+    hidden: &impl Fn(u64) -> bool,
+    tops: &mut [Top],
+) {
+    let queries: Vec<[u64; WORDS]> = queries
+        .iter()
+        .map(|q| q[..].try_into().expect("signature width"))
+        .collect();
+    for record in records.chunks_exact(1 + WORDS) {
+        let signature: &[u64; WORDS] = record[1..].try_into().expect("record width");
+        for (query, top) in queries.iter().zip(tops.iter_mut()) {
+            let mut distance = 0;
+            for i in 0..WORDS {
+                distance += (query[i] ^ signature[i]).count_ones();
+            }
+            if distance <= top.limit && !hidden(record[0]) {
+                top.offer(distance, record[0]);
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn scan_any(
+    records: &[u64],
+    words: usize,
+    queries: &[Vec<u64>],
+    hidden: &impl Fn(u64) -> bool,
+    tops: &mut [Top],
+) {
+    match words {
+        4 => scan_width::<4>(records, queries, hidden, tops),
+        12 => scan_width::<12>(records, queries, hidden, tops),
+        _ => unreachable!("unsupported signature width"),
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "popcnt")]
+unsafe fn scan_popcnt(
+    records: &[u64],
+    words: usize,
+    queries: &[Vec<u64>],
+    hidden: &impl Fn(u64) -> bool,
+    tops: &mut [Top],
+) {
+    scan_any(records, words, queries, hidden, tops)
+}
+
+fn scan_records(
+    records: &[u64],
+    words: usize,
+    queries: &[Vec<u64>],
+    hidden: &impl Fn(u64) -> bool,
+    tops: &mut [Top],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("popcnt") {
+        // SAFETY: the CPU feature was just detected.
+        return unsafe { scan_popcnt(records, words, queries, hidden, tops) };
+    }
+    scan_any(records, words, queries, hidden, tops)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn format(model: &str) -> Format {
+        Format {
+            name: "notes",
+            bits: BLOCK_BITS,
+            dims: 8,
+            model: model.into(),
+        }
+    }
+
+    fn sig(seed: u64) -> Vec<u64> {
+        (0..4).map(|i| splitmix(seed * 4 + i)).collect()
+    }
+
+    fn built(dir: &Path, keys: std::ops::Range<u64>) -> Store {
+        let (mut store, _) = Store::open(dir, format("m1"));
+        let mut writer = Writer::create(dir, store.format()).unwrap();
+        for key in keys {
+            writer.push(key, &sig(key)).unwrap();
+        }
+        let marks = [Mark { since: 7, rowid: 9 }; MARKS];
+        store.publish(writer, marks).unwrap();
+        store
+    }
+
+    fn nearest(store: &Store, key: u64) -> u64 {
+        store.scan(&[sig(key)], 1, &HashSet::new())[0][0]
+    }
+
+    fn current_file(dir: &Path) -> PathBuf {
+        dir.join(std::fs::read_to_string(dir.join("notes.ptr")).unwrap())
+    }
+
+    #[test]
+    fn round_trip_keeps_records_and_marks() {
+        let dir = tempfile::tempdir().unwrap();
+        built(dir.path(), 0..100);
+        let (store, reason) = Store::open(dir.path(), format("m1"));
+        assert_eq!(reason, None);
+        assert_eq!(store.len(), 100);
+        assert_eq!(store.marks[2], Mark { since: 7, rowid: 9 });
+        assert_eq!(nearest(&store, 42), 42);
+    }
+
+    #[test]
+    fn damaged_truncated_or_wrong_model_files_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        built(dir.path(), 0..10);
+        assert!(Store::open(dir.path(), format("m2")).1.is_some());
+        let file = current_file(dir.path());
+        let good = std::fs::read(&file).unwrap();
+        let mut bad = good.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        std::fs::write(&file, &bad).unwrap();
+        let (store, reason) = Store::open(dir.path(), format("m1"));
+        assert_eq!(reason.as_deref(), Some("checksum mismatch"));
+        assert_eq!(store.len(), 0);
+        std::fs::write(&file, &good[..good.len() - 8]).unwrap();
+        assert!(Store::open(dir.path(), format("m1")).1.is_some());
+        std::fs::write(&file, b"x").unwrap();
+        assert!(Store::open(dir.path(), format("m1")).1.is_some());
+    }
+
+    #[test]
+    fn crash_before_the_pointer_swap_keeps_the_old_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        built(dir.path(), 0..10);
+        let mut writer = Writer::create(dir.path(), &format("m1")).unwrap();
+        writer.push(99, &sig(99)).unwrap();
+        // Sealed but never named by the pointer, as after a crash.
+        writer.seal(&[Mark::default(); MARKS]).unwrap();
+        let mut partial = Writer::create(dir.path(), &format("m1")).unwrap();
+        partial.push(5, &sig(5)).unwrap();
+        drop(partial);
+        let (store, reason) = Store::open(dir.path(), format("m1"));
+        assert_eq!(reason, None);
+        assert_eq!(store.len(), 10);
+        // The next publish still picks an unused generation and cleans up.
+        let store = built(dir.path(), 0..3);
+        assert_eq!(store.len(), 3);
+        assert_eq!(generations(dir.path(), "notes").len(), 1);
+    }
+
+    #[test]
+    fn delta_overrides_the_file_and_merges_into_a_new_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = built(dir.path(), 0..50);
+        store.remove(7);
+        store.set(8, sig(1_000));
+        store.set(60, sig(60));
+        assert_ne!(nearest(&store, 7), 7);
+        assert_eq!(nearest(&store, 1_000), 8);
+        assert_eq!(nearest(&store, 60), 60);
+        store.merge().unwrap();
+        let (reopened, _) = Store::open(dir.path(), format("m1"));
+        assert_eq!(reopened.len(), 50);
+        assert_eq!(nearest(&reopened, 1_000), 8);
+        // Delete then re-add.
+        store.remove(60);
+        store.set(60, sig(61));
+        assert_eq!(nearest(&store, 61), 60);
+    }
+
+    #[test]
+    fn parallel_scan_matches_a_sorted_brute_force() {
+        let dir = tempfile::tempdir().unwrap();
+        let count = PARALLEL_MIN as u64 + 5_000;
+        let store = built(dir.path(), 0..count);
+        let query = sig(3);
+        let skip = HashSet::from([3u64]);
+        let mut all: Vec<(u32, u64)> = (0..count)
+            .filter(|key| !skip.contains(key))
+            .map(|key| {
+                let distance = sig(key)
+                    .iter()
+                    .zip(&query)
+                    .map(|(a, b)| (a ^ b).count_ones())
+                    .sum();
+                (distance, key)
+            })
+            .collect();
+        all.sort_unstable();
+        let expected: Vec<u64> = all.iter().take(64).map(|(_, key)| *key).collect();
+        assert_eq!(store.scan(&[query], 64, &skip)[0], expected);
+    }
+
+    #[test]
+    fn signature_tracks_angle() {
+        let a: Vec<f32> = (0..768).map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0).collect();
+        let near: Vec<f32> = a.iter().enumerate().map(|(i, v)| v + (i % 7) as f32 * 0.02).collect();
+        let far: Vec<f32> = a.iter().rev().copied().collect();
+        let distance = |x: &[f32], y: &[f32]| -> u32 {
+            signature(x, NOTE_BITS)
+                .iter()
+                .zip(signature(y, NOTE_BITS))
+                .map(|(a, b)| (a ^ b).count_ones())
+                .sum()
+        };
+        assert_eq!(distance(&a, &a), 0);
+        assert!(distance(&a, &near) < distance(&a, &far));
+    }
+}
