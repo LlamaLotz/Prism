@@ -282,6 +282,19 @@ export interface TopicNotesPage {
   nextCursor: string | null;
 }
 
+export interface NoteTitleMatch {
+  path: string;
+  relativePath: string;
+  title: string;
+}
+
+export type FindNotesByTitleResult = NoteTitleMatch;
+
+export interface FindNotesByTitleRequest {
+  title: string;
+  limit?: number | null;
+}
+
 export interface DuplicateNoteRequest {
   vaultPath: string;
   sourcePath: string;
@@ -1269,6 +1282,12 @@ export const tauriAPI = {
     return await invoke<TopicNotesPage>('get_topic_notes', {
       tag: request.tag,
       cursor: request.cursor ?? null,
+      limit: request.limit ?? null,
+    });
+  },
+  findNotesByTitle: async (request: FindNotesByTitleRequest): Promise<NoteTitleMatch[]> => {
+    return await invoke<NoteTitleMatch[]>('find_notes_by_title', {
+      title: request.title,
       limit: request.limit ?? null,
     });
   },

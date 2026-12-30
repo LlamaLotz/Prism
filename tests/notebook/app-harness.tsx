@@ -83,10 +83,31 @@ if (query.has('duptopics')) {
     ['dups', [[dupNotes[0].path, 'Shared'], [dupNotes[1].path, 'Shared']]],
   ];
 }
-if (query.has('unloaded')) {
-  extraResolvableNotes = [
+if (query.has('unloaded') || query.has('unloadedrelated')) {
+  extraResolvableNotes.push(
     { path: '/vault/Archive/Hidden Note.md', relativePath: 'Archive/Hidden Note.md', name: 'Hidden Note.md', title: 'Hidden Note', updatedAt: 1 },
+  );
+}
+if (query.has('titlematches')) {
+  const count = Math.max(3, Math.min(200, Number(query.get('titlematches')) || 3));
+  for (let index = 2; index < count; index += 1) {
+    const label = `Field notes ${index + 1}`;
+    extraResolvableNotes.push({
+      path: `/vault/Archive/${label}.md`,
+      relativePath: `Archive/${label}.md`,
+      name: `${label}.md`,
+      title: 'Field notes',
+      updatedAt: 1,
+    });
+  }
+}
+if (query.has('rootdup')) {
+  vaultFiles = [
+    ...vaultFiles,
+    { path: '/vault/Shared.md', relativePath: 'Shared.md', name: 'Shared.md', title: 'Shared', updatedAt: 1 },
+    { path: '/vault/Folder/Shared.md', relativePath: 'Folder/Shared.md', name: 'Shared.md', title: 'Shared', updatedAt: 1 },
   ];
+  vaultFolders = [...vaultFolders, 'Folder'];
 }
 if (query.has('manytopics')) {
   const many: [string, [string, string][]][] = [];
@@ -734,8 +755,41 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
           : [];
         case 'get_denied_links':
         case 'get_incoming_backlinks':
-        case 'find_semantic_related_notes':
         case 'find_block_related_notes': return [];
+        case 'find_semantic_related_notes': {
+          if (query.has('unloadedrelated')) {
+            return [
+              { note_id: '/vault/Archive/Hidden Note.md', score: 0.91, matched_text: 'Hidden passage', matched_block_id: null },
+              { note_id: '/vault/Deleted.md', score: 0.87, matched_text: null, matched_block_id: null },
+            ];
+          }
+          return [];
+        }
+        case 'find_notes_by_title': {
+          if (query.has('notitlelookup')) throw new Error('NOT_IMPLEMENTED: find_notes_by_title');
+          const title = String(args.title ?? '').trim().toLowerCase();
+          const rawLimit = Number(args.limit ?? 50);
+          const limit = Math.max(
+            1,
+            Math.min(200, Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : 50),
+          );
+          const seen = new Set<string>();
+          const matches: Array<{ path: string; relativePath: string; title: string }> = [];
+          for (const note of [...vaultFiles, ...extraResolvableNotes]) {
+            const noteTitle = String(note.title ?? '');
+            const aliases = Array.isArray((note as any).aliases) ? ((note as any).aliases as unknown[]) : [];
+            const hit =
+              noteTitle.trim().toLowerCase() === title ||
+              aliases.some((alias) => String(alias).trim().toLowerCase() === title);
+            if (!hit) continue;
+            const key = String(note.path ?? '').toLowerCase();
+            if (seen.has(key)) continue;
+            seen.add(key);
+            matches.push({ path: note.path, relativePath: note.relativePath, title: noteTitle });
+            if (matches.length >= limit) break;
+          }
+          return matches;
+        }
         case 'get_backlinks_for_note': {
           if (query.has('unloaded')) {
             return [
@@ -1305,6 +1359,8 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
           return structuredClone(topicGroupsFixture);
         }
         case 'get_topic_summaries': {
+          const topicDelay = Number((window as any).fixtureTopicDelayMs || 0);
+          if (topicDelay > 0) await new Promise<void>((resolve) => setTimeout(resolve, topicDelay));
           if (topicFailActive) throw new Error('Topic index unavailable');
           const filterRaw = String(args.filter ?? '').trim().replace(/^[@#]+/, '').toLowerCase();
           const sortMode = String(args.sort ?? 'alpha');
@@ -1333,6 +1389,8 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
           };
         }
         case 'get_topic_notes': {
+          const topicDelay = Number((window as any).fixtureTopicDelayMs || 0);
+          if (topicDelay > 0) await new Promise<void>((resolve) => setTimeout(resolve, topicDelay));
           if (topicFailActive) throw new Error('Topic index unavailable');
           const rawTag = String(args.tag ?? '').replace(/^[@#]+/, '').trim();
           const wantedTag = rawTag.toLowerCase();
