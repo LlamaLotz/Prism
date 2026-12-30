@@ -107,6 +107,9 @@ export function buildVaultFolderTree(
 ): { rootNotes: NoteFile[]; folders: VaultFolderNode[] } {
   const folderMap = new Map<string, VaultFolderNode>();
   const entryMap = new Map<string, VaultTreeFolderEntry>();
+  // Track children by parent path in a Set so building a folder with tens of
+  // thousands of direct subfolders stays O(n) instead of quadratic.
+  const childSets = new Map<string, Set<string>>();
   const rootNotes: NoteFile[] = [];
 
   const ensureFolder = (rawPath: string): VaultFolderNode | null => {
@@ -119,8 +122,19 @@ export function buildVaultFolderTree(
     const node: VaultFolderNode = { name, relativePath: path, children: [], notes: [] };
     folderMap.set(path, node);
     if (slashIdx >= 0) {
-      const parent = ensureFolder(path.slice(0, slashIdx));
-      if (parent && !parent.children.includes(node)) parent.children.push(node);
+      const parentPath = path.slice(0, slashIdx);
+      const parent = ensureFolder(parentPath);
+      if (parent) {
+        let children = childSets.get(parentPath);
+        if (!children) {
+          children = new Set<string>();
+          childSets.set(parentPath, children);
+        }
+        if (!children.has(path)) {
+          children.add(path);
+          parent.children.push(node);
+        }
+      }
     }
     return node;
   };

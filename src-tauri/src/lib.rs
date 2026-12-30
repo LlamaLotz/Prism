@@ -6,6 +6,7 @@ mod document_model;
 mod native_ingest;
 use rusqlite::params;
 use std::fs;
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -175,8 +176,318 @@ async fn duplicate_note(
     source_path: String,
     content: Option<String>,
 ) -> Result<vault_tree::VaultTreeNoteEntry, String> {
-    let _ = (app, vault_path, source_path, content);
-    Err("NOT_IMPLEMENTED: duplicate_note".into())
+    tauri::async_runtime::spawn_blocking(move || {
+        duplicate_note_impl(&app, &vault_path, &source_path, content)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn temp_sibling_path(target: &Path) -> PathBuf {
+    target.with_file_name(format!(
+        ".{}.{}.prism-tmp",
+        target
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "note".into()),
+        uuid::Uuid::new_v4().simple()
+    ))
+}
+
+fn resolve_write_target(path: &Path) -> PathBuf {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return path.to_path_buf();
+    };
+    if !meta.file_type().is_symlink() {
+        return path.to_path_buf();
+    }
+    let Ok(link) = fs::read_link(path) else {
+        return path.to_path_buf();
+    };
+    let resolved = if link.is_absolute() {
+        link
+    } else {
+        path.parent().unwrap_or_else(|| Path::new(".")).join(link)
+    };
+    crate::path_util::canonical_path(&resolved).unwrap_or(resolved)
+}
+
+#[cfg(windows)]
+fn set_windows_file_attributes(path: &Path, attrs: u32) {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetFileAttributesW(file_name: *const u16, file_attributes: u32) -> i32;
+    }
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        SetFileAttributesW(wide.as_ptr(), attrs);
+    }
+}
+
+/// Shared atomic note writer: writes a temp file in the same folder, flushes
+/// and syncs it, preserves permissions, resolves symlinks to their target, and
+/// replaces the target. On Windows rename can fail while another program has
+/// the file open; retries for ~250 ms then falls back to an in-place write.
+pub(crate) fn atomic_write_note_file(path: &Path, content: &str) -> Result<(), String> {
+    let target = resolve_write_target(path);
+    let target_meta = fs::metadata(&target).ok();
+    #[cfg(windows)]
+    let target_attributes = target_meta.as_ref().map(|meta| {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes()
+    });
+    if let Some(meta) = &target_meta {
+        if meta.permissions().readonly() {
+            return Err(format!(
+                "Failed to write '{}': Permission denied (file is read-only)",
+                path.display()
+            ));
+        }
+    }
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    let tmp = temp_sibling_path(&target);
+    let write_result = (|| -> Result<(), String> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| e.to_string())?;
+        file.write_all(content.as_bytes()).map_err(|e| e.to_string())?;
+        file.flush().map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        if let Some(meta) = &target_meta {
+            let _ = fs::set_permissions(&tmp, meta.permissions());
+        }
+        let mut last_error: Option<std::io::Error> = None;
+        for attempt in 0..=5 {
+            match fs::rename(&tmp, &target) {
+                Ok(()) => {
+                    #[cfg(windows)]
+                    if let Some(attrs) = target_attributes {
+                        set_windows_file_attributes(&target, attrs);
+                    }
+                    return Ok(());
+                }
+                Err(error) => {
+                    last_error = Some(error);
+                    if attempt < 5 {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                }
+            }
+        }
+        // Fall back to the old in-place write (needed when Windows denies a
+        // rename because another program holds the file open without delete
+        // sharing).
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&target)
+            .map_err(|error| {
+                format!(
+                    "{}: {error}",
+                    last_error
+                        .as_ref()
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "rename failed".into())
+                )
+            })?;
+        file.write_all(content.as_bytes()).map_err(|e| e.to_string())?;
+        file.flush().map_err(|e| e.to_string())?;
+        let _ = file.sync_all();
+        let _ = fs::remove_file(&tmp);
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_result
+}
+
+fn duplicate_note_impl(
+    app: &tauri::AppHandle,
+    vault_path: &str,
+    source_path: &str,
+    content: Option<String>,
+) -> Result<vault_tree::VaultTreeNoteEntry, String> {
+    let vault_path = vault_path.trim();
+    if vault_path.is_empty() {
+        return Err("INVALID_INPUT: vaultPath is required".into());
+    }
+    let source_path = source_path.trim();
+    if source_path.is_empty() {
+        return Err("INVALID_INPUT: sourcePath is required".into());
+    }
+    let scope = knowledge::current(app)
+        .map_err(|_| "VAULT_CHANGED: Open a vault before duplicating a note.".to_string())?;
+    if path_util::compare_key(&path_util::path_id(Path::new(vault_path)))
+        != path_util::compare_key(&path_util::path_id(&scope.root))
+    {
+        return Err(
+            "VAULT_CHANGED: The requested vaultPath does not match the active vault.".into(),
+        );
+    }
+    let router = relocation::router_from_app(app);
+    let logical = if Path::new(source_path).is_absolute() || path_util::is_windows_absolute(source_path)
+    {
+        relocation::logical_path_for_input(&router, &scope.root, Path::new(source_path))
+    } else {
+        let rel = vault_tree::normalize_relative_path(source_path)
+            .ok_or_else(|| "INVALID_INPUT: sourcePath is invalid".to_string())?;
+        relocation::logical_path_for_input(&router, &scope.root, Path::new(&rel))
+    };
+    if path_util::relative_to(&scope.root, &logical).is_none() {
+        return Err("INVALID_INPUT: sourcePath is outside the vault".into());
+    }
+    if !path_util::is_markdown_path(&logical) {
+        return Err("INVALID_INPUT: sourcePath must be a Markdown note".into());
+    }
+    let physical = router.resolve_physical_for_read(&scope.root, &logical);
+    if !physical.is_file() {
+        return Err(format!(
+            "NOT_FOUND: Source note does not exist: {}",
+            path_util::path_id(&logical)
+        ));
+    }
+    let bytes = match content {
+        Some(text) => text.into_bytes(),
+        None => fs::read(&physical).map_err(|e| format!("STORAGE_ERROR: {e}"))?,
+    };
+    let title = logical
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Note".to_string());
+    let parent_dir = logical
+        .parent()
+        .ok_or_else(|| "INVALID_INPUT: sourcePath is invalid".to_string())?
+        .to_path_buf();
+
+    let mut attempt = 1usize;
+    let (target_logical, target_physical) = loop {
+        if attempt > 10_000 {
+            return Err("CONFLICT: could not exclusively create a copy".into());
+        }
+        let name = if attempt == 1 {
+            format!("{title} copy.md")
+        } else {
+            format!("{title} copy {attempt}.md")
+        };
+        let candidate_logical = parent_dir.join(&name);
+        let candidate_physical =
+            router.resolve_physical_for_write(&scope.root, &candidate_logical);
+        if let Some(parent) = candidate_physical.parent() {
+            if !parent.exists() {
+                fs::create_dir_all(parent).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
+            }
+        }
+        suppress_self_write(&candidate_physical, SELF_WRITE_MASK_MS);
+        suppress_self_write(&candidate_logical, SELF_WRITE_MASK_MS);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate_physical)
+        {
+            Ok(mut file) => {
+                let result = (|| -> Result<(), String> {
+                    file.write_all(&bytes).map_err(|e| e.to_string())?;
+                    file.flush().map_err(|e| e.to_string())?;
+                    file.sync_all().map_err(|e| e.to_string())?;
+                    Ok(())
+                })();
+                drop(file);
+                if let Err(error) = result {
+                    let _ = fs::remove_file(&candidate_physical);
+                    return Err(format!("CONFLICT: could not write copy: {error}"));
+                }
+                break (candidate_logical, candidate_physical);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                attempt += 1;
+            }
+            Err(error) => {
+                return Err(format!("CONFLICT: could not exclusively create a copy: {error}"));
+            }
+        }
+    };
+
+    let file_id = path_util::path_id(&target_logical);
+    let relative_path =
+        vault_tree::relative_slashes(&scope.root, &target_logical).unwrap_or_default();
+    let index_content = String::from_utf8_lossy(&bytes).into_owned();
+    let new_title = Path::new(&file_id)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let (mtime_ns, size_bytes) = vault_tree::stat_for_path(&target_physical);
+    let updated_at = mtime_ns.unwrap_or(0) / 1_000_000_000;
+    let index_result: Result<Vec<String>, String> = (|| {
+        let _mutation = knowledge::operations::lock()?;
+        let conn = db::init_db(app).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
+        let root_key = vault_tree::vault_root_key(&scope.root);
+        let parent_rel = vault_tree::note_parent_rel(&scope.root, &file_id);
+        let aliases = watcher::extract_aliases(&index_content);
+        knowledge::sync(&conn, &scope.vault_id, &file_id, &index_content)
+            .map_err(|e| format!("STORAGE_ERROR: {e}"))?;
+        db::upsert_note_with_stat(
+            &conn,
+            &file_id,
+            &new_title,
+            &file_id,
+            &aliases,
+            mtime_ns,
+            size_bytes,
+            Some(&parent_rel),
+        )
+        .map_err(|e| format!("STORAGE_ERROR: {e}"))?;
+        db::sync_note_tags(&conn, &file_id, &index_content)
+            .map_err(|e| format!("STORAGE_ERROR: {e}"))?;
+        db::update_links_flat(
+            &conn,
+            &file_id,
+            &db::extract_applied_links(&index_content),
+        )
+        .map_err(|e| format!("STORAGE_ERROR: {e}"))?;
+        let added = vault_tree::adjust_folder_note_count(&conn, &root_key, &parent_rel, 1)
+            .map_err(|e| format!("STORAGE_ERROR: {e}"))?;
+        bump_dictionary_revision(app);
+        let mut draft = vault_tree::VaultTreeDeltaDraft::new("created");
+        draft.added_notes.push(vault_tree::VaultTreeDeltaNote {
+            path: file_id.clone(),
+            relative_path: relative_path.clone(),
+            title: new_title.clone(),
+            updated_at,
+        });
+        draft.added_folders = added;
+        vault_tree::emit_delta_best_effort(
+            app,
+            Some(&conn),
+            &scope.root,
+            &root_key,
+            draft,
+        );
+        Ok(Vec::new())
+    })();
+    if let Err(error) = index_result {
+        let _ = fs::remove_file(&target_physical);
+        return Err(error);
+    }
+    Ok(vault_tree::VaultTreeNoteEntry {
+        path: file_id,
+        relative_path,
+        title: new_title,
+        updated_at,
+    })
 }
 
 #[tauri::command]
@@ -490,6 +801,21 @@ pub fn autosave_linker(
     conn: &rusqlite::Connection,
     vault_id: &str,
 ) -> Option<Arc<NoteLinker>> {
+    // Above 25k notes, never run the giant Aho-Corasick mention scan on
+    // autosave — not even from a warm cache. The bounded OFFSET probe checks
+    // only the 25,001st index entry instead of counting a million rows.
+    let too_large: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM knowledge_notes
+                           WHERE vault_id=?1 AND deleted=0
+                           LIMIT 1 OFFSET ?2)",
+            rusqlite::params![vault_id, engine::indexer::MENTION_INDEX_LIMIT as i64],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if too_large {
+        return None;
+    }
     let state = app.state::<AppState>();
     let revision = state
         .dictionary_revision
@@ -501,21 +827,6 @@ pub fn autosave_linker(
                 return Some(cached.linker.clone());
             }
         }
-    }
-    let note_count: i64 = conn
-        .query_row(
-            "SELECT count(*) FROM knowledge_notes WHERE vault_id=?1 AND deleted=0",
-            [vault_id],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    if note_count > engine::indexer::MENTION_INDEX_LIMIT as i64 {
-        return state
-            .linker_cache
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|cached| cached.linker.clone());
     }
     let dictionary = knowledge::dictionary(conn, vault_id).ok()?;
     let existing_linker = {
@@ -542,6 +853,26 @@ pub fn autosave_linker(
             .load(std::sync::atomic::Ordering::Acquire),
     });
     Some(linker)
+}
+
+/// Single auto-link-on-save call point shared by direct saves and watcher
+/// updates. Above 25k notes `autosave_linker` returns None, so the bounded
+/// dictionary scan is never built for huge vaults.
+pub(crate) fn update_save_mentions(
+    app: &tauri::AppHandle,
+    conn: &rusqlite::Connection,
+    vault_id: &str,
+    note_id: &str,
+    content: &str,
+) -> Result<(), String> {
+    if content.len() > engine::embeddings::MAX_EMBED_CHARS {
+        return Ok(());
+    }
+    if let Some(linker) = autosave_linker(app, conn, vault_id) {
+        let mentions = linker.find_mentions(content, Some(note_id));
+        db::update_backlinks_in_tx(conn, note_id, &mentions, content)?;
+    }
+    Ok(())
 }
 
 /// Bumps the dictionary revision after a structural change (create/delete/
@@ -1187,7 +1518,7 @@ async fn write_file(
         }
         suppress_self_write(&physical, SELF_WRITE_MASK_MS);
         suppress_self_write(&logical, SELF_WRITE_MASK_MS);
-        fs::write(&physical, &content).map_err(|e| e.to_string())?;
+        atomic_write_note_file(&physical, &content)?;
 
         knowledge::sync_file(&app_handle, Path::new(&file_id), &content)?;
 
@@ -1222,16 +1553,13 @@ async fn write_file(
             let targets = db::extract_applied_links(&content);
             let _ = db::update_links_flat(&conn, &file_id, &targets);
 
-            // Oversized notes skip the per-save mention/backlink rescan.
-            // The linker reuses the warm cached automaton whenever the
-            // dictionary revision is unchanged — no 1M-row dictionary query per
-            // autosave, and no giant automaton build blocking huge vault saves.
-            if content.len() <= engine::embeddings::MAX_EMBED_CHARS {
-                if let Some(linker) = autosave_linker(&app_handle, &conn, &scope.vault_id) {
-                    let mentions = linker.find_mentions(&content, Some(&file_id));
-                    let _ = db::update_backlinks(&conn, &file_id, &mentions, &content);
-                }
-            }
+            let _ = update_save_mentions(
+                &app_handle,
+                &conn,
+                &scope.vault_id,
+                &file_id,
+                &content,
+            );
 
             let mut new_aliases: Vec<String> = aliases
                 .iter()
@@ -1376,7 +1704,41 @@ fn create_file(
     let file_content = content.unwrap_or_default();
     suppress_self_write(&physical, SELF_WRITE_MASK_MS);
     suppress_self_write(&logical, SELF_WRITE_MASK_MS);
-    fs::write(&physical, &file_content).map_err(|e| e.to_string())?;
+    if let Ok(meta) = fs::symlink_metadata(&physical) {
+        if meta.permissions().readonly() {
+            return Err(format!(
+                "Failed to create '{}': Permission denied (file is read-only)",
+                path_util::path_id(&logical)
+            ));
+        }
+        return Err(format!(
+            "A note already exists at {}",
+            path_util::path_id(&logical)
+        ));
+    }
+    {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&physical)
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    format!("A note already exists at {}", path_util::path_id(&logical))
+                } else {
+                    e.to_string()
+                }
+            })?;
+        if let Err(error) = (|| -> std::io::Result<()> {
+            file.write_all(file_content.as_bytes())?;
+            file.flush()?;
+            file.sync_all()?;
+            Ok(())
+        })() {
+            drop(file);
+            let _ = fs::remove_file(&physical);
+            return Err(error.to_string());
+        }
+    }
     let file_id = path_util::path_id(&logical);
     if let Ok(conn) = db::init_db(&app_handle) {
         let vault_id = active
@@ -1591,25 +1953,21 @@ fn delete_folder(
         let root_key = vault_tree::vault_root_key(&tree_root);
         let removed_folders =
             vault_tree::remove_folder_rows(&conn, &root_key, &folder_rel).unwrap_or_default();
-        let prefix = format!("{}/", path_util::path_id(&logical).trim_end_matches(['/', '\\']));
-        let note_prefix = if path_util::path_id(&logical).contains('\\') {
-            format!("{}\\", path_util::path_id(&logical).trim_end_matches('\\'))
-        } else {
-            prefix
-        };
+        let logical_id = path_util::path_id(&logical);
+        let base = logical_id.trim_end_matches(['/', '\\']);
+        let sep = if base.contains('\\') { '\\' } else { '/' };
+        let note_prefix = format!("{base}{sep}");
+        let note_prefix_upper = vault_tree::prefix_upper_bound(&note_prefix);
         let removed_notes: Vec<String> = {
             let mut stmt = match conn.prepare(
-                "SELECT id FROM notes WHERE id=?1 OR substr(id,1,?2)=?3",
+                "SELECT id FROM notes
+                 WHERE id=?1 OR (id >= ?2 AND id < ?3)",
             ) {
                 Ok(stmt) => stmt,
                 Err(_) => return Ok(()),
             };
             let rows = match stmt.query_map(
-                params![
-                    path_util::path_id(&logical),
-                    note_prefix.chars().count() as i64,
-                    note_prefix
-                ],
+                params![base, note_prefix, note_prefix_upper],
                 |r| r.get::<_, String>(0),
             ) {
                 Ok(rows) => rows.filter_map(Result::ok).collect(),
@@ -1711,8 +2069,13 @@ fn rename_folder(
     {
         return Err("Cannot rename the app-managed 'note metadata' folder".to_string());
     }
-    // The new path must not collide with an existing entry.
-    if new_dir.exists() {
+    let old_dir_key = path_util::path_id(&old_dir);
+    let new_dir_key = path_util::path_id(&new_dir);
+    let same_identity = old_dir_key != new_dir_key
+        && path_util::compare_key(&old_dir_key) == path_util::compare_key(&new_dir_key);
+    // The new path must not collide with an existing entry (case-only rename
+    // names the same directory on Windows and is allowed).
+    if new_dir.exists() && !same_identity {
         return Err(format!(
             "A folder named '{}' already exists",
             new_relative_path
@@ -1728,7 +2091,16 @@ fn rename_folder(
     suppress_self_write(&new_dir, SELF_WRITE_MASK_MS);
     engine::indexer::suppress_prefix_self_write(&old_dir, 10_000);
     engine::indexer::suppress_prefix_self_write(&new_dir, 10_000);
-    fs::rename(&old_dir, &new_dir).map_err(|e| e.to_string())?;
+    if same_identity {
+        let tmp = temp_sibling_path(&new_dir);
+        fs::rename(&old_dir, &tmp).map_err(|e| e.to_string())?;
+        if let Err(error) = fs::rename(&tmp, &new_dir) {
+            let _ = fs::rename(&tmp, &old_dir);
+            return Err(error.to_string());
+        }
+    } else {
+        fs::rename(&old_dir, &new_dir).map_err(|e| e.to_string())?;
+    }
 
     // Re-point every DB row under the old path to the new path so
     // embeddings, history and graph edges survive the move.
@@ -1821,6 +2193,47 @@ fn delete_file(app_handle: tauri::AppHandle, file_path: String) -> Result<(), St
     Ok(())
 }
 
+fn table_has_note_id_column(conn: &rusqlite::Connection, table: &str) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name='note_id')",
+        [table],
+        |r| r.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
+/// Moves semantic rows keyed by note path so a rename/re-key never loses
+/// embeddings through the legacy `notes` row cascade.
+pub(crate) fn move_note_embedding_rows(
+    conn: &rusqlite::Connection,
+    old_id: &str,
+    new_id: &str,
+) -> Result<(), String> {
+    for table in [
+        "embeddings",
+        "block_embeddings",
+        "note_embeddings",
+        "block_vectors_i8",
+    ] {
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                [table],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if !exists || !table_has_note_id_column(conn, table) {
+            continue;
+        }
+        conn.execute(
+            &format!("UPDATE OR REPLACE {table} SET note_id=?1 WHERE note_id=?2"),
+            params![new_id, old_id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn rename_file(
     app_handle: tauri::AppHandle,
@@ -1839,7 +2252,13 @@ fn rename_file(
     knowledge::validate_path(&app_handle, &old_logical)?;
     knowledge::validate_path(&app_handle, &new_logical)?;
 
-    if new.exists() {
+    let old_id = path_util::path_id(&old_logical);
+    let new_id = path_util::path_id(&new_logical);
+    let same_identity = path_util::compare_key(&old_id) == path_util::compare_key(&new_id);
+    if old_id == new_id {
+        return Ok(());
+    }
+    if new.exists() && !same_identity {
         return Err("A note already exists at the destination".into());
     }
     if !old.exists() {
@@ -1853,9 +2272,18 @@ fn rename_file(
     }
     suppress_self_write(&old, SELF_WRITE_MASK_MS);
     suppress_self_write(&new, SELF_WRITE_MASK_MS);
-    fs::rename(&old, &new).map_err(|e| e.to_string())?;
-    let old_id = path_util::path_id(&old_logical);
-    let new_id = path_util::path_id(&new_logical);
+    if same_identity {
+        // Windows can reject or no-op a direct case-only rename; move through
+        // a temporary sibling while keeping the same file identity.
+        let tmp = temp_sibling_path(&new);
+        fs::rename(&old, &tmp).map_err(|e| e.to_string())?;
+        if let Err(error) = fs::rename(&tmp, &new) {
+            let _ = fs::rename(&tmp, &old);
+            return Err(error.to_string());
+        }
+    } else {
+        fs::rename(&old, &new).map_err(|e| e.to_string())?;
+    }
     let conn = db::init_db(&app_handle)?;
     let old_parent: String = conn
         .query_row(
@@ -1897,6 +2325,9 @@ fn rename_file(
         &new_id,
         &db::extract_applied_links(&content),
     );
+    // Move embeddings BEFORE deleting the old notes row, whose FK cascade
+    // would otherwise drop them.
+    move_note_embedding_rows(&conn, &old_id, &new_id)?;
     // Legacy rows keyed by the old path identity follow the rename.
     let _ = conn.execute("DELETE FROM notes WHERE id=?1", params![old_id]);
     let _ = conn.execute(
@@ -3993,6 +4424,119 @@ pub use settings_smoke::run as run_settings_smoke;
 
 fn app_context() -> tauri::Context<tauri::Wry> {
     tauri::generate_context!()
+}
+
+#[cfg(test)]
+mod scale_files_tests {
+    use super::*;
+
+    #[test]
+    fn atomic_write_keeps_exact_content_and_rejects_readonly_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Note.md");
+        fs::write(&path, "a\r\nb\r\n").unwrap();
+        atomic_write_note_file(&path, "x\ny\n").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "x\ny\n");
+
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&path, perms).unwrap();
+        let error = atomic_write_note_file(&path, "changed").unwrap_err();
+        assert!(error.contains("read-only"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "x\ny\n");
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        fs::set_permissions(&path, perms).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn atomic_write_retries_then_falls_back_when_file_is_open_without_delete_sharing() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Open.md");
+        fs::write(&path, "old").unwrap();
+        let holder = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0x1 | 0x2)
+            .open(&path)
+            .unwrap();
+        let start = std::time::Instant::now();
+        atomic_write_note_file(&path, "new").unwrap();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= std::time::Duration::from_millis(150),
+            "should retry rename before falling back ({elapsed:?})"
+        );
+        drop(holder);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_preserves_symlinks_and_permissions() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("Target.md");
+        let link = dir.path().join("Link.md");
+        fs::write(&target, "old").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&target, &link).unwrap();
+        atomic_write_note_file(&link, "new").unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+        let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "permissions must be preserved");
+    }
+
+    #[test]
+    fn moving_embedding_rows_survives_note_rekey() {
+        let database = db::Database::open(":memory:").unwrap();
+        let conn = &database.conn;
+        for id in ["/vault/Old.md", "/vault/New.md"] {
+            conn.execute(
+                "INSERT INTO notes(id,title,path,updated_at) VALUES (?1,'N',?1,1)",
+                params![id],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO embeddings(note_id,vector,updated_at) VALUES ('/vault/Old.md', x'00', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO block_embeddings(note_id,block_id,text,vector,updated_at)
+             VALUES ('/vault/Old.md','b1','text', x'00', 1)",
+            [],
+        )
+        .unwrap();
+        move_note_embedding_rows(conn, "/vault/Old.md", "/vault/New.md").unwrap();
+        let note_rows: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM embeddings WHERE note_id='/vault/New.md'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let block_rows: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM block_embeddings WHERE note_id='/vault/New.md'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let old_rows: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM embeddings WHERE note_id='/vault/Old.md'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!((note_rows, block_rows, old_rows), (1, 1, 0));
+    }
 }
 
 #[cfg(test)]
