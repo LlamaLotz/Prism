@@ -3912,6 +3912,58 @@ pub(crate) fn prune_deleted_blocks(
     .map(|(removed, _)| removed)
 }
 
+/// `maintenance_state` task that records the last finished block pruning.
+pub(crate) const PRUNE_BLOCKS_TASK: &str = "prune_blocks";
+/// Block pruning walks every note, so it runs at most once per this interval.
+pub(crate) const PRUNE_BLOCKS_INTERVAL_SECS: i64 = 24 * 60 * 60;
+
+/// Runs `prune_deleted_blocks_while` for `vault_id` unless it already finished
+/// within the last 24 h. Returns `None` when skipped, otherwise
+/// `(blocks removed, notes visited)`.
+///
+/// Only a walk that reaches the end of the vault is recorded as finished: an
+/// interrupted run (`keep_going` returned false) leaves the record untouched so
+/// the next launch runs it again. A stored time in the future (the clock moved
+/// backwards) never counts as recent, so pruning is not disabled by it.
+pub(crate) fn prune_deleted_blocks_due(
+    conn: &Connection,
+    vault_id: &str,
+    now: i64,
+    notes_per_page: usize,
+    mut keep_going: impl FnMut() -> bool,
+) -> Result<Option<(usize, usize)>, String> {
+    let last_finished: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT state, updated_at FROM maintenance_state WHERE vault_id=?1 AND task=?2",
+            params![vault_id, PRUNE_BLOCKS_TASK],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if let Some((state, at)) = last_finished {
+        if state == "done" && now >= at && now - at < PRUNE_BLOCKS_INTERVAL_SECS {
+            return Ok(None);
+        }
+    }
+    let mut interrupted = false;
+    let result = prune_deleted_blocks_while(conn, vault_id, notes_per_page, || {
+        let go = keep_going();
+        interrupted |= !go;
+        go
+    })?;
+    if !interrupted {
+        conn.execute(
+            "INSERT INTO maintenance_state(vault_id,task,state,cursor,updated_at)
+             VALUES(?1,?2,'done',NULL,?3)
+             ON CONFLICT(vault_id,task) DO UPDATE
+             SET state='done', cursor=NULL, updated_at=excluded.updated_at",
+            params![vault_id, PRUNE_BLOCKS_TASK, now],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(Some(result))
+}
+
 /// Deletes old deleted blocks, one transaction per page of notes. Keeps
 /// deletions that carry an explicit block anchor (`^anchor`) for anchor
 /// recovery and deletions still referenced by a document import source mapping.
@@ -5416,6 +5468,78 @@ email@physics.com, foo/@bar, :@colon, =@equals, [x](@paren)
                 .unwrap(),
             0
         );
+    }
+
+    fn deleted_block_fixture(notes: usize) -> (Database, String) {
+        let db = Database::open(":memory:").unwrap();
+        let v = crate::knowledge::vault(&db.conn, Path::new("/vault")).unwrap();
+        for index in 0..notes {
+            let path = format!("/vault/{index}.md");
+            crate::knowledge::sync(&db.conn, &v, &path, "one\n\ntwo").unwrap();
+            crate::knowledge::sync(&db.conn, &v, &path, "three").unwrap();
+        }
+        (db, v)
+    }
+
+    fn prune_row(c: &Connection, vault: &str) -> Option<(String, i64)> {
+        c.query_row(
+            "SELECT state, updated_at FROM maintenance_state WHERE vault_id=?1 AND task='prune_blocks'",
+            params![vault],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .unwrap()
+    }
+
+    #[test]
+    fn prune_blocks_runs_at_most_once_per_day_per_vault() {
+        let (db, v) = deleted_block_fixture(3);
+        let c = &db.conn;
+        let day = 24 * 60 * 60;
+        let first = prune_deleted_blocks_due(c, &v, 1_000_000, 1, || true).unwrap();
+        assert_eq!(first, Some((6, 3)));
+        // Same day: skipped, even though new deleted blocks exist.
+        crate::knowledge::sync(c, &v, "/vault/0.md", "four\n\nfive").unwrap();
+        crate::knowledge::sync(c, &v, "/vault/0.md", "six").unwrap();
+        assert_eq!(prune_deleted_blocks_due(c, &v, 1_000_000 + 3600, 1, || true).unwrap(), None);
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM knowledge_blocks WHERE deleted=1", [], |r| r.get::<_, i64>(0)).unwrap(),
+            3
+        );
+        // A day later: runs again and removes the three new deleted blocks.
+        let later = prune_deleted_blocks_due(c, &v, 1_000_000 + day, 1, || true).unwrap();
+        assert_eq!(later, Some((3, 3)));
+    }
+
+    #[test]
+    fn interrupted_prune_run_does_not_count_as_finished() {
+        let (db, v) = deleted_block_fixture(4);
+        let c = &db.conn;
+        // Stop after the first page: the walk is incomplete.
+        let pages = std::cell::Cell::new(0);
+        let stop_after_one = || {
+            pages.set(pages.get() + 1);
+            pages.get() == 1
+        };
+        let partial = prune_deleted_blocks_due(c, &v, 1_000_000, 1, stop_after_one).unwrap();
+        assert!(matches!(partial, Some((_, 1))));
+        assert_eq!(prune_row(c, &v), None, "an interrupted run must not be recorded as done");
+        // The next launch is not skipped and finishes the walk.
+        let rest = prune_deleted_blocks_due(c, &v, 1_000_060, 1, || true).unwrap();
+        assert_eq!(rest, Some((6, 4)));
+        assert_eq!(prune_row(c, &v).map(|(state, _)| state), Some("done".to_string()));
+    }
+
+    #[test]
+    fn prune_blocks_clock_moved_backwards_does_not_disable_it() {
+        let (db, v) = deleted_block_fixture(2);
+        let c = &db.conn;
+        assert!(prune_deleted_blocks_due(c, &v, 1_000_000, 1, || true).unwrap().is_some());
+        // The clock jumps back: a stored time in the future must not block pruning.
+        assert!(prune_deleted_blocks_due(c, &v, 500_000, 1, || true).unwrap().is_some());
+        assert_eq!(prune_row(c, &v).map(|(_, at)| at), Some(500_000));
+        // Once the clock is consistent again the normal 24 h rule applies.
+        assert_eq!(prune_deleted_blocks_due(c, &v, 500_100, 1, || true).unwrap(), None);
     }
 
     #[test]

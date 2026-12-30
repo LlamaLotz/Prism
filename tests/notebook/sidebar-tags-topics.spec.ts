@@ -147,3 +147,25 @@ test('TopicsView filters, sorts, renames/merges tags and jumps to Graph focus', 
   await expect(page.getByLabel('Filter topics')).toHaveValue('loose-renamed');
   expect(errors).toEqual([]);
 });
+
+test('TopicsView reloads on a bulk resync of its own vault only', async ({ page }) => {
+  test.setTimeout(120000);
+  const errors: string[] = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  await page.goto('/tests/notebook/app-harness.html?view=topics');
+  await expect(page.locator('[data-region="topics"]')).toBeVisible({ timeout: 45000 });
+  await waitForAppRevealed(page);
+  const summaryCalls = () =>
+    page.evaluate(() => (window as any).fixtureCalls.filter((call: any) => call.command === 'get_topic_summaries').length);
+  const before = await summaryCalls();
+  await page.evaluate(() =>
+    (window as any).fixtureEmit('vault-tree-resync', { vaultPath: '/other-vault', revision: 2, graphVersion: 2, reason: 'bulk' }),
+  );
+  await page.waitForTimeout(1200);
+  expect(await summaryCalls()).toBe(before);
+  await page.evaluate(() =>
+    (window as any).fixtureEmit('vault-tree-resync', { vaultPath: '/vault', revision: 3, graphVersion: 3, reason: 'bulk' }),
+  );
+  await expect.poll(summaryCalls, { timeout: 10000 }).toBeGreaterThan(before);
+  expect(errors).toEqual([]);
+});

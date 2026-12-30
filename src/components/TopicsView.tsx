@@ -19,6 +19,8 @@ interface TopicsViewProps {
   onOpenNoteInSplit?: (title: string) => void;
   /** Called after a tag rename/merge mutates notes. */
   onVaultChanged?: () => void;
+  /** Vault this view shows; bulk resyncs of other vaults are ignored. */
+  vaultPath?: string | null;
   /** External focus request (e.g. from Graph topic quick jump). */
   focusTag?: { tag: string; ts: number } | null;
   /** Split layout controls when Topics shares the workspace with another pane. */
@@ -70,7 +72,7 @@ const indexAtOffset = (prefix: number[], offset: number, count: number): number 
  *  preceding word char) joins that topic. Summaries and notes are paged from
  *  the backend; long lists are virtualized, filtering runs server-side after a
  *  debounce, and notes open by path so duplicate titles never collide. */
-export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewInGraph, onSearchTag, onOpenNoteInSplit, onVaultChanged, focusTag = null, splitControls }) => {
+export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewInGraph, onSearchTag, onOpenNoteInSplit, onVaultChanged, vaultPath = null, focusTag = null, splitControls }) => {
   const [topics, setTopics] = useState<TopicSummary[]>([]);
   const [totalTopics, setTotalTopics] = useState(0);
   const [totalTaggedNotes, setTotalTaggedNotes] = useState(0);
@@ -324,8 +326,8 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
   // resyncs), debounced so rapid ingest/index events don't flood the backend.
   useEffect(() => {
     const refresh = () => setRefreshNonce((value) => value + 1);
-    // App does not pass the vault path here; a reload is harmless either way.
-    const stopResync = listenVaultResync(null, refresh);
+    // Only a bulk resync of this vault reloads the list; other vaults are ignored.
+    const stopResync = listenVaultResync(vaultPath, refresh);
     let disposed = false;
     let unlisten: (() => void) | undefined;
     let timer: number | null = null;
@@ -347,7 +349,7 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
       if (timer !== null) window.clearTimeout(timer);
       unlisten?.();
     };
-  }, []);
+  }, [vaultPath]);
 
   useEffect(() => {
     if (!focusTag?.ts) return;

@@ -608,7 +608,12 @@ fn run_maintenance(app: &tauri::AppHandle, path: &Path, vault_id: &str) -> Resul
     };
     crate::knowledge::jobs::prune_finished_jobs_while(&conn, vault_id, 500, paced)?;
     while paced() && crate::db::prune_old_events(&conn, vault_id, 500, 1)? > 0 {}
-    crate::db::prune_deleted_blocks_while(&conn, vault_id, 500, paced)?;
+    // Once a day per vault: the walk visits every note.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    crate::db::prune_deleted_blocks_due(&conn, vault_id, now, 500, paced)?;
     crate::db::resume_topic_renames_best_effort(app.clone());
     Ok(())
 }
