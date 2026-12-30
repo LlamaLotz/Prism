@@ -8,10 +8,11 @@
 //! 5. YAML alias match (same tie-breaker)
 //! 6. uncreated ghost target
 
+use crate::knowledge::{derived_data_stale, edge_targets_ready, link_target_key};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use crate::db::{GraphLinkMeta, GraphNodeMeta, GraphPayload};
 use crate::relocation::PathRouter;
@@ -163,6 +164,9 @@ pub struct NoteRefResolver {
     pub by_rel_with_ext_lower: HashMap<String, usize>,
     pub by_title_lower: HashMap<String, Vec<usize>>,
     pub by_alias_lower: HashMap<String, Vec<usize>>,
+    /// Lowercase last path segment (with and without `.md`) -> candidate indices.
+    /// Suffix resolution consults only these buckets instead of every note.
+    pub by_last_segment_lower: HashMap<String, Vec<usize>>,
     by_id: HashMap<String, usize>,
     by_abs_key: HashMap<String, usize>,
 }
@@ -197,7 +201,21 @@ impl NoteRefResolver {
                 .map(|s| s.to_string_lossy().to_lowercase())
                 .unwrap_or_default();
             if !stem_lower.is_empty() {
-                let list = resolver.by_title_lower.entry(stem_lower).or_default();
+                let list = resolver.by_title_lower.entry(stem_lower.clone()).or_default();
+                if list.last().copied() != Some(idx) {
+                    list.push(idx);
+                }
+            }
+            let last_segment = rel_lower.rsplit('/').next().unwrap_or(&rel_lower);
+            for key in [
+                last_segment.to_string(),
+                strip_md_ext(last_segment),
+                stem_lower,
+            ] {
+                if key.is_empty() {
+                    continue;
+                }
+                let list = resolver.by_last_segment_lower.entry(key).or_default();
                 if list.last().copied() != Some(idx) {
                     list.push(idx);
                 }
@@ -295,24 +313,32 @@ impl NoteRefResolver {
                 return Some(idx);
             }
         }
-        // 3. suffix path match when target contains '/'.
+        // 3. suffix path match when target contains '/'. Narrow via the
+        // last-segment map so this is O(matching files), not O(all notes).
         if cleaned.contains('/') {
             let lower = cleaned.trim_matches('/').to_lowercase();
             let lower_no_ext = strip_md_ext(&lower);
-            let candidates: Vec<usize> = self
-                .entries
-                .iter()
-                .enumerate()
-                .filter(|(_, entry)| {
-                    let rel = entry.rel_path.to_lowercase();
-                    let rel_no_ext = strip_md_ext(&rel);
-                    rel.ends_with(&format!("/{lower}"))
-                        || rel_no_ext.ends_with(&format!("/{lower_no_ext}"))
-                        || rel == lower
-                        || rel_no_ext == lower_no_ext
-                })
-                .map(|(idx, _)| idx)
-                .collect();
+            let last_segment = lower.rsplit('/').next().unwrap_or(&lower);
+            let last_no_ext = strip_md_ext(last_segment);
+            let mut candidates: Vec<usize> = Vec::new();
+            for key in [last_segment, last_no_ext.as_str()] {
+                if let Some(indexes) = self.by_last_segment_lower.get(key) {
+                    for &idx in indexes {
+                        if candidates.contains(&idx) {
+                            continue;
+                        }
+                        let rel = self.entries[idx].rel_path.to_lowercase();
+                        let rel_no_ext = strip_md_ext(&rel);
+                        let suffix_matches = rel.ends_with(&format!("/{lower}"))
+                            || rel_no_ext.ends_with(&format!("/{lower_no_ext}"))
+                            || rel == lower
+                            || rel_no_ext == lower_no_ext;
+                        if suffix_matches {
+                            candidates.push(idx);
+                        }
+                    }
+                }
+            }
             if !candidates.is_empty() {
                 return pick_candidate(&self.entries, from_dir, &candidates);
             }
@@ -544,6 +570,16 @@ pub fn build_graph(
     vault_root: Option<&Path>,
     router: Option<&PathRouter>,
 ) -> Result<GraphPayload, String> {
+    if let (Some(vault_id), Some(root)) = (vault_id, vault_root) {
+        let router_idle = router
+            .map(|router| router.active_relocations().is_empty())
+            .unwrap_or(true);
+        if router_idle && resolved_edges_current(conn, vault_id) {
+            if let Some(graph) = build_graph_from_resolved_edges(conn, vault_id, root)? {
+                return Ok(graph);
+            }
+        }
+    }
     let resolver = NoteRefResolver::from_conn(conn, vault_id, vault_root, router)?;
 
     // Raw outgoing link targets: legacy `links` (source path) plus
@@ -743,6 +779,134 @@ pub fn build_graph(
     })
 }
 
+/// Fast graph projection from the resolved edge cache. Returns `None` on
+/// minimal legacy databases without `knowledge_notes` rows.
+fn build_graph_from_resolved_edges(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+) -> Result<Option<GraphPayload>, String> {
+    if !crate::knowledge::table_exists(conn, "knowledge_notes") {
+        return Ok(None);
+    }
+    let root_key = vault_root_key(root);
+    let mut existing: Vec<(String, String)> = Vec::new(); // (rel_path, title)
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT path, title FROM knowledge_notes
+                 WHERE vault_id=?1 AND deleted=0",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([vault_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (path, title) = row.map_err(|e| e.to_string())?;
+            let Some(rel) = relative_slashes(root, Path::new(&path))
+                .or_else(|| relative_slashes_from_key(&root_key, &path))
+            else {
+                continue;
+            };
+            existing.push((rel, title));
+        }
+    }
+    if existing.is_empty() {
+        return Ok(None);
+    }
+    existing.sort_by(|a, b| a.0.cmp(&b.0));
+    let existing_lower: HashMap<String, String> = existing
+        .iter()
+        .map(|(rel, _)| (rel.to_lowercase(), rel.clone()))
+        .collect();
+    let mut edges: Vec<(String, String)> = Vec::new();
+    let mut seen_edges: HashSet<(String, String)> = HashSet::new();
+    let mut seen_ghosts: HashMap<String, String> = HashMap::new();
+    for (source_abs, target_raw) in resolved_edges_for_vault(conn, root)? {
+        let Some(source_rel) = relative_slashes(root, Path::new(&source_abs))
+            .or_else(|| relative_slashes_from_key(&root_key, &source_abs))
+        else {
+            continue;
+        };
+        let Some(source_id) = existing_lower.get(&source_rel.to_lowercase()).cloned() else {
+            continue;
+        };
+        let target_id = if let Some(target_rel) = relative_slashes(root, Path::new(&target_raw))
+            .or_else(|| relative_slashes_from_key(&root_key, &target_raw))
+        {
+            match existing_lower.get(&target_rel.to_lowercase()) {
+                Some(rel) => rel.clone(),
+                None => match seen_ghosts.get(&target_rel.to_lowercase()) {
+                    Some(ghost) => ghost.clone(),
+                    None => {
+                        seen_ghosts.insert(target_rel.to_lowercase(), target_rel.clone());
+                        target_rel
+                    }
+                },
+            }
+        } else {
+            match seen_ghosts.get(&target_raw.to_lowercase()) {
+                Some(ghost) => ghost.clone(),
+                None => {
+                    seen_ghosts.insert(target_raw.to_lowercase(), target_raw.clone());
+                    target_raw
+                }
+            }
+        };
+        if source_id == target_id {
+            continue;
+        }
+        let key = if source_id <= target_id {
+            (source_id.clone(), target_id.clone())
+        } else {
+            (target_id.clone(), source_id.clone())
+        };
+        if seen_edges.insert(key) {
+            edges.push((source_id, target_id));
+        }
+    }
+    let mut degree: HashMap<String, usize> = HashMap::new();
+    for (a, b) in &edges {
+        *degree.entry(a.clone()).or_insert(0) += 1;
+        *degree.entry(b.clone()).or_insert(0) += 1;
+    }
+    let mut nodes: Vec<GraphNodeMeta> = existing
+        .iter()
+        .map(|(rel, title)| GraphNodeMeta {
+            id: rel.clone(),
+            title: title.clone(),
+            exists: true,
+            links_count: Some(degree.get(rel).copied().unwrap_or(0)),
+        })
+        .collect();
+    let mut ghost_ids: Vec<String> = seen_ghosts.into_values().collect();
+    ghost_ids.sort();
+    for id in ghost_ids {
+        nodes.push(GraphNodeMeta {
+            title: id.clone(),
+            links_count: Some(degree.get(&id).copied().unwrap_or(0)),
+            id,
+            exists: false,
+        });
+    }
+    let mut links: Vec<GraphLinkMeta> = edges
+        .into_iter()
+        .map(|(source, target)| GraphLinkMeta { source, target })
+        .collect();
+    links.sort_by(|a, b| {
+        a.source
+            .cmp(&b.source)
+            .then_with(|| a.target.cmp(&b.target))
+    });
+    Ok(Some(GraphPayload {
+        version: crate::db::current_graph_version(Some(conn)),
+        nodes,
+        links,
+    }))
+}
+
 fn row_to_candidate(
     root: &Path,
     root_key: &str,
@@ -834,6 +998,9 @@ fn lookup_exact(
                 }
             }
         }
+        if !crate::knowledge::table_exists(conn, "notes") {
+            continue;
+        }
         let exact: Option<(String, String)> = conn
             .query_row(NOTES_EXACT_SQL, params![&abs], |r| {
                 Ok((r.get(0)?, r.get(1)?))
@@ -869,17 +1036,21 @@ fn lookup_title(
 ) -> Result<Vec<NoteEntry>, String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    let mut stmt = conn
-        .prepare(NOTES_TITLE_SQL)
-        .map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map(params![title], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-        .map_err(|e| e.to_string())?;
-    for row in rows {
-        let (path, title) = row.map_err(|e| e.to_string())?;
-        if let Some(entry) = row_to_candidate(root, root_key, router, &path, title) {
-            if seen.insert(entry.rel_path.to_lowercase()) {
-                out.push(entry);
+    if crate::knowledge::table_exists(conn, "notes") {
+        let mut stmt = conn
+            .prepare_cached(NOTES_TITLE_SQL)
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![title], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (path, title) = row.map_err(|e| e.to_string())?;
+            if let Some(entry) = row_to_candidate(root, root_key, router, &path, title) {
+                if seen.insert(entry.rel_path.to_lowercase()) {
+                    out.push(entry);
+                }
             }
         }
     }
@@ -923,8 +1094,13 @@ fn lookup_alias(
     }
     let mut out = Vec::new();
     let mut seen = HashSet::new();
+    let sql = if crate::knowledge::table_exists(conn, "notes") {
+        ALIAS_LOOKUP_SQL
+    } else {
+        "SELECT note_id, '', note_id FROM aliases WHERE alias = ?1 COLLATE NOCASE"
+    };
     let mut stmt = conn
-        .prepare(ALIAS_LOOKUP_SQL)
+        .prepare(sql)
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map(params![alias], |r| {
@@ -1035,6 +1211,9 @@ fn lookup_suffix(
                     }
                 }
             }
+        }
+        if !crate::knowledge::table_exists(conn, "notes") {
+            continue;
         }
         let mut stmt = conn
             .prepare(
@@ -1272,6 +1451,1022 @@ pub fn resolve_note_refs_with_conn(
         }
     }
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Resolved graph edge cache, degrees and maintenance
+//
+// The cache is filled by a resumable rebuild and then kept current by
+// replaying notes whose `updated_at` moved past a watermark. Every writer
+// (indexer, watcher, relocation, older builds) goes through `knowledge_notes`,
+// so no write path needs a hook.
+// ---------------------------------------------------------------------------
+
+pub const RESOLVED_EDGES_TASK: &str = "resolved_graph_edges";
+
+/// Changed notes a reader replays inline before falling back.
+const INLINE_CHANGES: usize = 200;
+/// Referrers a reader re-resolves inline before falling back.
+const INLINE_SOURCES: usize = 2000;
+
+const CHANGED_NOTES_SQL: &str = "SELECT id, path, title, deleted, updated_at FROM knowledge_notes
+     WHERE vault_id=?1 AND updated_at>=?2 AND (updated_at>?2 OR id>?3)
+     ORDER BY updated_at, id LIMIT ?4";
+const REFERRERS_BY_KEY_SQL: &str = "SELECT n.path FROM knowledge_edge_targets t
+     CROSS JOIN knowledge_notes n ON n.id=t.source AND n.vault_id=?1 AND n.deleted=0
+     WHERE t.target_key=?2";
+const SOURCES_OF_TARGET_SQL: &str = "SELECT source FROM resolved_graph_edges
+     WHERE target=?1 AND source>=?2 AND source<?3";
+const TARGETS_OF_SOURCE_SQL: &str =
+    "SELECT target FROM resolved_graph_edges WHERE source=?1 ORDER BY target";
+
+fn root_for_vault(conn: &Connection, vault_id: &str) -> Result<PathBuf, String> {
+    let root: Option<String> = conn
+        .query_row(
+            "SELECT root FROM knowledge_vaults WHERE id=?1",
+            [vault_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    match root {
+        Some(root) if !root.trim().is_empty() => Ok(PathBuf::from(root)),
+        _ => Err("Vault not found".into()),
+    }
+}
+
+/// `[lower, upper)` bounds of every note path inside the vault.
+pub(crate) fn vault_path_range(root: &Path) -> (String, String) {
+    let prefix = crate::vault_tree::vault_path_prefix(&vault_root_key(root));
+    let upper = crate::vault_tree::prefix_upper_bound(&prefix);
+    (prefix, upper)
+}
+
+fn vault_revision(conn: &Connection, vault_id: &str) -> i64 {
+    conn.query_row(
+        "SELECT revision FROM knowledge_vaults WHERE id=?1",
+        [vault_id],
+        |r| r.get(0),
+    )
+    .unwrap_or(0)
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Runs `f` in its own write transaction unless the caller already holds one.
+fn in_write_tx<T>(
+    conn: &Connection,
+    f: impl FnOnce(&Connection) -> Result<T, String>,
+) -> Result<T, String> {
+    if !conn.is_autocommit() {
+        return f(conn);
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let out = f(&tx)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+/// Puts the connection's busy timeout back when dropped.
+struct NoWait<'a> {
+    conn: &'a Connection,
+    previous_ms: u64,
+}
+
+impl<'a> NoWait<'a> {
+    fn new(conn: &'a Connection) -> Result<Self, String> {
+        let previous_ms = conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get::<_, i64>(0))
+            .map_err(|e| e.to_string())?
+            .max(0) as u64;
+        conn.busy_timeout(std::time::Duration::ZERO)
+            .map_err(|e| e.to_string())?;
+        Ok(Self { conn, previous_ms })
+    }
+}
+
+impl Drop for NoWait<'_> {
+    fn drop(&mut self) {
+        let _ = self
+            .conn
+            .busy_timeout(std::time::Duration::from_millis(self.previous_ms));
+    }
+}
+
+/// The write used by readers: fails at once when another writer holds the lock,
+/// and undoes all of `f` on error, also inside the caller's transaction.
+fn try_write_tx<T>(
+    conn: &Connection,
+    f: impl FnOnce(&Connection) -> Result<T, String>,
+) -> Result<T, String> {
+    if conn.is_autocommit() {
+        let tx = {
+            let _no_wait = NoWait::new(conn)?;
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| e.to_string())?
+        };
+        let out = f(&tx)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        return Ok(out);
+    }
+    let _no_wait = NoWait::new(conn)?;
+    conn.execute_batch("SAVEPOINT resolved_edges_read")
+        .map_err(|e| e.to_string())?;
+    let out = f(conn);
+    let end = if out.is_ok() {
+        "RELEASE resolved_edges_read"
+    } else {
+        "ROLLBACK TO resolved_edges_read; RELEASE resolved_edges_read"
+    };
+    conn.execute_batch(end).map_err(|e| e.to_string())?;
+    out
+}
+
+fn query_strings(
+    conn: &Connection,
+    sql: &str,
+    params: &[&dyn rusqlite::ToSql],
+) -> Result<Vec<String>, String> {
+    let mut stmt = conn.prepare_cached(sql).map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params, |r| r.get::<_, String>(0))
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
+}
+
+fn maintenance_row(conn: &Connection, vault_id: &str) -> Option<(String, String)> {
+    conn.query_row(
+        "SELECT state, COALESCE(cursor,'') FROM maintenance_state WHERE vault_id=?1 AND task=?2",
+        params![vault_id, RESOLVED_EDGES_TASK],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .ok()
+}
+
+fn set_maintenance_state(
+    conn: &Connection,
+    vault_id: &str,
+    state: &str,
+    cursor: &str,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO maintenance_state(vault_id,task,state,cursor,updated_at)
+         VALUES(?1,?2,?3,?4,unixepoch())
+         ON CONFLICT(vault_id,task) DO UPDATE SET
+            state=excluded.state, cursor=excluded.cursor, updated_at=excluded.updated_at",
+        params![vault_id, RESOLVED_EDGES_TASK, state, cursor],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn ensure_edge_schema(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS resolved_edge_notes(
+            note_id TEXT PRIMARY KEY, vault_id TEXT NOT NULL, path TEXT NOT NULL,
+            sig TEXT NOT NULL, targets TEXT NOT NULL DEFAULT '[]');
+         CREATE INDEX IF NOT EXISTS idx_knowledge_notes_vault_updated
+            ON knowledge_notes(vault_id, updated_at, id);",
+    )
+    .map_err(|e| e.to_string())
+}
+
+pub(crate) fn aliases_for_note(conn: &Connection, note_path: &str, note_id: &str) -> Vec<String> {
+    query_strings(
+        conn,
+        "SELECT alias FROM aliases
+         WHERE note_id IN (?1,?2) AND alias IS NOT NULL AND trim(alias)!=''
+         ORDER BY alias COLLATE NOCASE",
+        &[&note_path, &note_id],
+    )
+    .unwrap_or_default()
+}
+
+/// Every `target_key` under which a link to this note may be stored.
+fn note_link_keys(path: &str, title: &str, aliases: &[String]) -> Vec<String> {
+    let mut keys: Vec<String> = [title, path]
+        .into_iter()
+        .chain(aliases.iter().map(String::as_str))
+        .map(link_target_key)
+        .filter(|key| !key.is_empty())
+        .collect();
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+fn raw_targets_for_source(
+    conn: &Connection,
+    source_id: &str,
+    source_path: &str,
+) -> Result<Vec<String>, String> {
+    let mut raw = query_strings(
+        conn,
+        "SELECT DISTINCT target_ref FROM knowledge_edges WHERE source=?1",
+        &[&source_id],
+    )?;
+    if crate::knowledge::table_exists(conn, "links") {
+        raw.extend(query_strings(
+            conn,
+            "SELECT DISTINCT target FROM links WHERE source=?1",
+            &[&source_path],
+        )?);
+    }
+    let mut seen = HashSet::new();
+    raw.retain(|target| {
+        let key = clean_ref_target(target).to_lowercase();
+        !key.is_empty() && seen.insert(key)
+    });
+    Ok(raw)
+}
+
+/// Canonical targets of one note's explicit links: note paths, plus the cleaned
+/// target text of links that resolve to nothing.
+fn resolve_outgoing(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+    router: Option<&PathRouter>,
+    source_id: &str,
+    source_path: &str,
+) -> Result<Vec<String>, String> {
+    let raw = raw_targets_for_source(conn, source_id, source_path)?;
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let resolved =
+        resolve_note_refs_with_conn(conn, vault_id, root, Some(source_path), &raw, router)?;
+    let source_key = crate::path_util::compare_key(source_path);
+    let mut out: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    for (raw, item) in raw.iter().zip(resolved) {
+        let target = if item.exists {
+            let abs = crate::path_util::path_id(Path::new(&item.path));
+            if crate::path_util::compare_key(&abs) == source_key {
+                continue;
+            }
+            abs
+        } else {
+            if citation_target(raw) {
+                continue;
+            }
+            let ghost = clean_ref_target(raw);
+            match router {
+                Some(router) if ghost.contains('/') => router.remap_logical_rel(&ghost),
+                _ => ghost,
+            }
+        };
+        if !target.is_empty() && seen.insert(target.to_lowercase()) {
+            out.push(target);
+        }
+    }
+    Ok(out)
+}
+
+/// Recounts the undirected degree of one node inside one vault.
+fn update_graph_node_degree(
+    conn: &Connection,
+    vault_id: &str,
+    range: &(String, String),
+    node: &str,
+) -> Result<(), String> {
+    let degree: i64 = conn
+        .prepare_cached(
+            "SELECT count(*) FROM (
+                SELECT target FROM resolved_graph_edges WHERE source=?1 AND ?1>=?2 AND ?1<?3
+                UNION
+                SELECT source FROM resolved_graph_edges WHERE target=?1 AND source>=?2 AND source<?3)",
+        )
+        .map_err(|e| e.to_string())?
+        .query_row(params![node, range.0, range.1], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if degree == 0 {
+        conn.execute(
+            "DELETE FROM graph_node_degree WHERE vault_id=?1 AND note_id=?2",
+            params![vault_id, node],
+        )
+    } else {
+        conn.execute(
+            "INSERT INTO graph_node_degree(vault_id,note_id,degree) VALUES(?1,?2,?3)
+             ON CONFLICT(vault_id,note_id) DO UPDATE SET degree=excluded.degree",
+            params![vault_id, node, degree],
+        )
+    }
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Replaces the resolved outgoing edges of one source and recounts every node
+/// that gained or lost a neighbour.
+fn refresh_source(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+    router: Option<&PathRouter>,
+    note_id: &str,
+    source_path: &str,
+    deleted: bool,
+) -> Result<(), String> {
+    let range = vault_path_range(root);
+    let mut touched: HashSet<String> =
+        query_strings(conn, TARGETS_OF_SOURCE_SQL, &[&source_path])?
+            .into_iter()
+            .collect();
+    // The indexer drops a note's rows before this replay runs, so the previous
+    // targets are remembered here to recount their degrees.
+    let remembered: Option<String> = conn
+        .query_row(
+            "SELECT targets FROM resolved_edge_notes WHERE note_id=?1",
+            [note_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if let Some(remembered) = remembered {
+        touched.extend(serde_json::from_str::<Vec<String>>(&remembered).unwrap_or_default());
+    }
+    let targets = if deleted {
+        Vec::new()
+    } else {
+        resolve_outgoing(conn, vault_id, root, router, note_id, source_path)?
+    };
+    conn.execute(
+        "DELETE FROM resolved_graph_edges WHERE source=?1",
+        [source_path],
+    )
+    .map_err(|e| e.to_string())?;
+    {
+        let mut insert = conn
+            .prepare_cached("INSERT OR IGNORE INTO resolved_graph_edges(source,target) VALUES(?1,?2)")
+            .map_err(|e| e.to_string())?;
+        for target in &targets {
+            insert
+                .execute(params![source_path, target])
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    let json = serde_json::to_string(&targets).map_err(|e| e.to_string())?;
+    conn.execute(
+        "UPDATE resolved_edge_notes SET targets=?2 WHERE note_id=?1",
+        params![note_id, json],
+    )
+    .map_err(|e| e.to_string())?;
+    touched.extend(targets);
+    touched.insert(source_path.to_string());
+    for node in touched {
+        update_graph_node_degree(conn, vault_id, &range, &node)?;
+    }
+    Ok(())
+}
+
+/// Records how a note can be linked to. Returns `None` when nothing changed,
+/// otherwise the paths of other notes whose links may now resolve differently.
+fn record_note_identity(
+    conn: &Connection,
+    vault_id: &str,
+    range: &(String, String),
+    note_id: &str,
+    path: &str,
+    title: &str,
+    deleted: bool,
+) -> Result<Option<Vec<String>>, String> {
+    let keys = note_link_keys(path, title, &aliases_for_note(conn, path, note_id));
+    let sig = serde_json::json!([path, deleted, keys]).to_string();
+    let old: Option<(String, String)> = conn
+        .query_row(
+            "SELECT path, sig FROM resolved_edge_notes WHERE note_id=?1",
+            [note_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if old.as_ref().is_some_and(|(_, old)| *old == sig) {
+        return Ok(None);
+    }
+    conn.execute(
+        "INSERT INTO resolved_edge_notes(note_id,vault_id,path,sig) VALUES(?1,?2,?3,?4)
+         ON CONFLICT(note_id) DO UPDATE SET path=excluded.path, sig=excluded.sig",
+        params![note_id, vault_id, path, sig],
+    )
+    .map_err(|e| e.to_string())?;
+    let mut all_keys: HashSet<String> = keys.into_iter().collect();
+    let mut paths = vec![path.to_string()];
+    if let Some((old_path, old_sig)) = old {
+        let value: serde_json::Value = serde_json::from_str(&old_sig).unwrap_or_default();
+        all_keys.extend(
+            serde_json::from_value::<Vec<String>>(value[2].clone()).unwrap_or_default(),
+        );
+        if old_path != path {
+            conn.execute(
+                "DELETE FROM resolved_graph_edges WHERE source=?1",
+                [&old_path],
+            )
+            .map_err(|e| e.to_string())?;
+            update_graph_node_degree(conn, vault_id, range, &old_path)?;
+            paths.push(old_path);
+        }
+    }
+    let mut sources = Vec::new();
+    for target in &paths {
+        sources.extend(query_strings(
+            conn,
+            SOURCES_OF_TARGET_SQL,
+            &[target, &range.0, &range.1],
+        )?);
+    }
+    for key in &all_keys {
+        sources.extend(query_strings(conn, REFERRERS_BY_KEY_SQL, &[&vault_id, key])?);
+    }
+    Ok(Some(sources))
+}
+
+/// Replays one batch of notes changed since the watermark. `inline` readers
+/// give up (writing nothing) instead of doing a large amount of work.
+fn catch_up_step(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+    router: Option<&PathRouter>,
+    cursor: &str,
+    batch: usize,
+    inline: Option<usize>,
+) -> Result<(usize, bool), String> {
+    let mut parts = cursor.splitn(3, '|');
+    let seen_revision: i64 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(-1);
+    let since: i64 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let after = parts.next().unwrap_or("").to_string();
+    let revision = vault_revision(conn, vault_id);
+    if revision == seen_revision && after.is_empty() {
+        return Ok((0, true));
+    }
+    let apply = |conn: &Connection| {
+        let mut rows: Vec<(String, String, String, bool, i64)> = {
+            let mut stmt = conn
+                .prepare_cached(CHANGED_NOTES_SQL)
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![vault_id, since, after, batch as i64 + 1], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get::<_, i64>(3)? != 0,
+                        r.get(4)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
+        };
+        let more = rows.len() > batch;
+        if more && inline.is_some() {
+            return Ok((0, false));
+        }
+        rows.truncate(batch);
+        let range = vault_path_range(root);
+        let mut referrers: HashSet<String> = HashSet::new();
+        for (id, path, title, deleted, _) in &rows {
+            if let Some(sources) =
+                record_note_identity(conn, vault_id, &range, id, path, title, *deleted)?
+            {
+                referrers.extend(sources);
+            }
+        }
+        if inline.is_some_and(|max| referrers.len() > max) {
+            // Undo the identity rows so the background pass sees the change.
+            return Err("too many referrers for an inline refresh".into());
+        }
+        for (id, path, _, deleted, _) in &rows {
+            referrers.remove(path);
+            refresh_source(conn, vault_id, root, router, id, path, *deleted)?;
+        }
+        for path in referrers {
+            let row: Option<(String, i64)> = conn
+                .prepare_cached("SELECT id, deleted FROM knowledge_notes WHERE vault_id=?1 AND path=?2")
+                .map_err(|e| e.to_string())?
+                .query_row(params![vault_id, path], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if let Some((id, deleted)) = row {
+                refresh_source(conn, vault_id, root, router, &id, &path, deleted != 0)?;
+            }
+        }
+        let next = match rows.last() {
+            Some((id, _, _, _, ts)) if more => format!("{seen_revision}|{ts}|{id}"),
+            // Timestamps have one-second steps, so the last second is replayed
+            // again after the next change.
+            Some((_, _, _, _, ts)) => format!("{revision}|{}|", (*ts).min(unix_now() - 1)),
+            None => format!("{revision}|{since}|"),
+        };
+        set_maintenance_state(conn, vault_id, "done", &next)?;
+        Ok((rows.len(), !more))
+    };
+    if inline.is_some() {
+        try_write_tx(conn, apply)
+    } else {
+        in_write_tx(conn, apply)
+    }
+}
+
+/// True when the watermark is ahead of the clock: notes changed since it was
+/// set back would carry earlier timestamps and never be replayed.
+fn watermark_from_the_future(cursor: &str) -> bool {
+    cursor
+        .split('|')
+        .nth(1)
+        .and_then(|v| v.parse::<i64>().ok())
+        .is_some_and(|since| since > unix_now() + 2)
+}
+
+/// True when `resolved_graph_edges` and `graph_node_degree` describe the vault
+/// as it is now. Replays a small backlog first; otherwise readers must use
+/// their own fallback until `rebuild_resolved_edges` has caught up.
+pub(crate) fn resolved_edges_current(conn: &Connection, vault_id: &str) -> bool {
+    let Some((state, cursor)) = maintenance_row(conn, vault_id) else {
+        return false;
+    };
+    if state != "done" || !edge_targets_ready(conn, vault_id) {
+        return false;
+    }
+    if derived_data_stale(conn, vault_id) || watermark_from_the_future(&cursor) {
+        let _ = try_write_tx(conn, |conn| {
+            set_maintenance_state(conn, vault_id, "stale", "")
+        });
+        return false;
+    }
+    let Ok(root) = root_for_vault(conn, vault_id) else {
+        return false;
+    };
+    matches!(
+        catch_up_step(conn, vault_id, &root, None, &cursor, INLINE_CHANGES, Some(INLINE_SOURCES)),
+        Ok((_, true))
+    )
+}
+
+/// One resumable batch of maintenance: the initial (or post-stale) rebuild, or
+/// the replay of later changes. Returns `(notes_processed, done)`.
+pub(crate) fn rebuild_resolved_edges_step(
+    conn: &Connection,
+    vault_id: &str,
+    vault_root: &Path,
+    router: Option<&PathRouter>,
+    batch_size: usize,
+) -> Result<(usize, bool), String> {
+    if derived_data_stale(conn, vault_id) {
+        if maintenance_row(conn, vault_id).is_some() {
+            set_maintenance_state(conn, vault_id, "stale", "")?;
+        }
+        return Ok((0, true));
+    }
+    if !edge_targets_ready(conn, vault_id) {
+        return Ok((0, true));
+    }
+    let root = if vault_root.as_os_str().is_empty() {
+        root_for_vault(conn, vault_id)?
+    } else {
+        vault_root.to_path_buf()
+    };
+    let batch_size = batch_size.max(1);
+    let cursor = match maintenance_row(conn, vault_id) {
+        Some((state, cursor)) if state == "done" && !watermark_from_the_future(&cursor) => {
+            return catch_up_step(conn, vault_id, &root, router, &cursor, batch_size, None);
+        }
+        Some((state, cursor)) if state == "running" => cursor,
+        _ => {
+            ensure_edge_schema(conn)?;
+            let start = format!("{}|{}|", vault_revision(conn, vault_id), unix_now() - 1);
+            in_write_tx(conn, |conn| {
+                let range = vault_path_range(&root);
+                conn.execute(
+                    "DELETE FROM resolved_graph_edges WHERE source>=?1 AND source<?2",
+                    params![range.0, range.1],
+                )
+                .map_err(|e| e.to_string())?;
+                for table in ["graph_node_degree", "resolved_edge_notes"] {
+                    conn.execute(&format!("DELETE FROM {table} WHERE vault_id=?1"), [vault_id])
+                        .map_err(|e| e.to_string())?;
+                }
+                set_maintenance_state(conn, vault_id, "running", &start)
+            })?;
+            start
+        }
+    };
+    let mut parts = cursor.splitn(3, '|');
+    let revision = parts.next().unwrap_or("0").to_string();
+    let since = parts.next().unwrap_or("0").to_string();
+    let after = parts.next().unwrap_or("").to_string();
+    in_write_tx(conn, |conn| {
+        let batch: Vec<(String, String, String)> = {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT id, path, title FROM knowledge_notes
+                     WHERE vault_id=?1 AND deleted=0 AND path>?2
+                     ORDER BY path LIMIT ?3",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![vault_id, after, batch_size as i64], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
+        };
+        for (id, path, title) in &batch {
+            let keys = note_link_keys(path, title, &aliases_for_note(conn, path, id));
+            conn.prepare_cached(
+                "INSERT OR REPLACE INTO resolved_edge_notes(note_id,vault_id,path,sig)
+                 VALUES(?1,?2,?3,?4)",
+            )
+            .map_err(|e| e.to_string())?
+            .execute(params![
+                id,
+                vault_id,
+                path,
+                serde_json::json!([path, false, keys]).to_string()
+            ])
+            .map_err(|e| e.to_string())?;
+            refresh_source(conn, vault_id, &root, router, id, path, false)?;
+        }
+        match batch.last() {
+            Some((_, last, _)) if batch.len() == batch_size => {
+                set_maintenance_state(
+                    conn,
+                    vault_id,
+                    "running",
+                    &format!("{revision}|{since}|{last}"),
+                )?;
+                Ok((batch.len(), false))
+            }
+            _ => {
+                set_maintenance_state(conn, vault_id, "done", &format!("{revision}|{since}|"))?;
+                Ok((batch.len(), true))
+            }
+        }
+    })
+}
+
+/// Runs `rebuild_resolved_edges_step` until the cache is current.
+#[cfg(test)]
+pub(crate) fn rebuild_resolved_edges(
+    conn: &Connection,
+    vault_id: &str,
+    vault_root: &Path,
+    router: Option<&PathRouter>,
+    batch_size: usize,
+) -> Result<usize, String> {
+    let mut total = 0usize;
+    loop {
+        let (processed, done) =
+            rebuild_resolved_edges_step(conn, vault_id, vault_root, router, batch_size)?;
+        total += processed;
+        if done {
+            return Ok(total);
+        }
+    }
+}
+
+/// Starts background maintenance of the active vault's edge cache. Cheap to
+/// call from any reader: one worker at a time, at most one start per 2 s.
+pub(crate) fn start_edge_maintenance(app: &tauri::AppHandle) {
+    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    static LAST: AtomicI64 = AtomicI64::new(0);
+    if unix_now() - LAST.load(Ordering::SeqCst) < 2 || RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    let spawned = std::thread::Builder::new()
+        .name("prism-edge-maintenance".into())
+        .spawn(move || {
+            let result = (|| -> Result<(), String> {
+                let scope = crate::knowledge::current(&app)?;
+                let conn = crate::db::init_db(&app)?;
+                let router = crate::relocation::router_from_app(&app);
+                while router.active_relocations().is_empty() {
+                    let (_, done) = rebuild_resolved_edges_step(
+                        &conn,
+                        &scope.vault_id,
+                        &scope.root,
+                        None,
+                        500,
+                    )?;
+                    if done || crate::knowledge::current(&app)?.vault_id != scope.vault_id {
+                        break;
+                    }
+                    // Let saves and the indexer take the write lock.
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Ok(())
+            })();
+            if let Err(error) = result {
+                log::warn!("edge maintenance: {error}");
+            }
+            LAST.store(unix_now(), Ordering::SeqCst);
+            RUNNING.store(false, Ordering::SeqCst);
+        });
+    if spawned.is_err() {
+        RUNNING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// All `(source, target)` rows of one vault.
+pub(crate) fn resolved_edges_for_vault(
+    conn: &Connection,
+    root: &Path,
+) -> Result<Vec<(String, String)>, String> {
+    let range = vault_path_range(root);
+    let mut stmt = conn
+        .prepare(
+            "SELECT source, target FROM resolved_graph_edges
+             WHERE source>=?1 AND source<?2 ORDER BY source, target",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![range.0, range.1], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
+}
+
+/// Explicit outgoing links of a note as existing note paths.
+pub(crate) fn explicit_target_paths_for_source(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+    source_id: &str,
+    source_path: &str,
+    router: Option<&PathRouter>,
+) -> Result<Vec<String>, String> {
+    let range = vault_path_range(root);
+    let targets = if resolved_edges_current(conn, vault_id) {
+        query_strings(conn, TARGETS_OF_SOURCE_SQL, &[&source_path])?
+    } else {
+        resolve_outgoing(conn, vault_id, root, router, source_id, source_path)?
+    };
+    Ok(targets
+        .into_iter()
+        .filter(|target| *target >= range.0 && *target < range.1)
+        .collect())
+}
+
+/// Resolved explicit backlinks of a note: `(source path, source title, line)`,
+/// one per linking note, ordered by source path.
+pub(crate) fn incoming_explicit_edges(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+    target_path: &str,
+    target_title: &str,
+    aliases: &[String],
+    router: Option<&PathRouter>,
+) -> Result<Vec<(String, String, i64)>, String> {
+    let keys: HashSet<String> = note_link_keys(target_path, target_title, aliases)
+        .into_iter()
+        .collect();
+    let mut out: BTreeMap<String, (String, i64)> = BTreeMap::new();
+    if resolved_edges_current(conn, vault_id) {
+        let range = vault_path_range(root);
+        let sources = query_strings(
+            conn,
+            SOURCES_OF_TARGET_SQL,
+            &[&target_path, &range.0, &range.1],
+        )?;
+        let mut note = conn
+            .prepare_cached(
+                "SELECT id, title FROM knowledge_notes WHERE vault_id=?1 AND path=?2 AND deleted=0",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut lines = conn
+            .prepare_cached(
+                "SELECT target_ref, start_line FROM knowledge_edges WHERE source=?1 ORDER BY start_line",
+            )
+            .map_err(|e| e.to_string())?;
+        for source in sources {
+            if source == target_path {
+                continue;
+            }
+            let Some((id, title)) = note
+                .query_row(params![vault_id, source], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .optional()
+                .map_err(|e| e.to_string())?
+            else {
+                continue;
+            };
+            let mut rows = lines.query([&id]).map_err(|e| e.to_string())?;
+            let mut line = 1;
+            while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+                let target: String = row.get(0).map_err(|e| e.to_string())?;
+                if keys.contains(&link_target_key(&clean_ref_target(&target))) {
+                    line = row.get(1).map_err(|e| e.to_string())?;
+                    break;
+                }
+            }
+            out.insert(source, (title, line));
+        }
+    } else {
+        // Candidates grouped by source note: (path, title) -> [(ref, line)].
+        let mut candidates: BTreeMap<(String, String), Vec<(String, i64)>> = BTreeMap::new();
+        let mut add = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Result<(), String> {
+            let mut stmt = conn.prepare_cached(sql).map_err(|e| e.to_string())?;
+            let mut rows = stmt.query(params).map_err(|e| e.to_string())?;
+            while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+                let target: String = row.get(0).map_err(|e| e.to_string())?;
+                if !keys.contains(&link_target_key(&clean_ref_target(&target))) {
+                    continue;
+                }
+                let path: String = row.get(1).map_err(|e| e.to_string())?;
+                let title: String = row.get(2).map_err(|e| e.to_string())?;
+                let line: i64 = row.get(3).map_err(|e| e.to_string())?;
+                candidates
+                    .entry((path, title))
+                    .or_default()
+                    .push((target, line));
+            }
+            Ok(())
+        };
+        if edge_targets_ready(conn, vault_id) {
+            for key in &keys {
+                add(
+                    "SELECT t.target_ref, n.path, n.title,
+                            COALESCE((SELECT min(e.start_line) FROM knowledge_edges e
+                                      WHERE e.source_block=t.source_block AND e.target_ref=t.target_ref),1)
+                     FROM knowledge_edge_targets t
+                     CROSS JOIN knowledge_notes n ON n.id=t.source AND n.vault_id=?1 AND n.deleted=0
+                     WHERE t.target_key=?2",
+                    &[&vault_id, key],
+                )?;
+            }
+        } else {
+            // Target keys are still being built: read this vault's links.
+            add(
+                "SELECT e.target_ref, n.path, n.title, e.start_line
+                 FROM knowledge_notes n CROSS JOIN knowledge_edges e ON e.source=n.id
+                 WHERE n.vault_id=?1 AND n.deleted=0",
+                &[&vault_id],
+            )?;
+        }
+        if crate::knowledge::table_exists(conn, "links")
+            && !edge_targets_ready(conn, vault_id)
+        {
+            let range = vault_path_range(root);
+            add(
+                "SELECT l.target, n.path, n.title, 1
+                 FROM links l JOIN knowledge_notes n ON n.path=l.source AND n.vault_id=?1 AND n.deleted=0
+                 WHERE l.source>=?2 AND l.source<?3",
+                &[&vault_id, &range.0, &range.1],
+            )?;
+        }
+        let target_key = crate::path_util::compare_key(target_path);
+        for ((source, title), mut refs) in candidates {
+            if crate::path_util::compare_key(&source) == target_key {
+                continue;
+            }
+            refs.sort_by_key(|(_, line)| *line);
+            let raw: Vec<String> = refs.iter().map(|(target, _)| target.clone()).collect();
+            let resolved =
+                resolve_note_refs_with_conn(conn, vault_id, root, Some(&source), &raw, router)?;
+            let hit = refs.iter().zip(resolved).find(|(_, item)| {
+                item.exists && crate::path_util::compare_key(&item.path) == target_key
+            });
+            if let Some(((_, line), _)) = hit {
+                out.insert(source, (title, *line));
+            }
+        }
+    }
+    Ok(out
+        .into_iter()
+        .map(|(source, (title, line))| (source, title, line))
+        .collect())
+}
+
+/// `find_notes_by_title`: every note whose title or alias equals `title`,
+/// ignoring ASCII case, ordered by vault-relative path.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteTitleMatch {
+    pub path: String,
+    pub relative_path: String,
+    pub title: String,
+}
+
+const NOTES_BY_TITLE_SQL: &str = "SELECT path, title FROM (
+        SELECT n.path AS path, n.title AS title FROM knowledge_notes n
+         WHERE n.vault_id=?1 AND n.deleted=0 AND n.title=?2 COLLATE NOCASE
+        UNION
+        SELECT n.path, n.title FROM aliases a
+         CROSS JOIN knowledge_notes n ON n.path=a.note_id
+         WHERE a.alias=?2 COLLATE NOCASE AND n.vault_id=?1 AND n.deleted=0)
+     ORDER BY path LIMIT ?3";
+
+pub(crate) fn notes_by_title(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+    title: &str,
+    limit: usize,
+) -> Result<Vec<NoteTitleMatch>, String> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Ok(Vec::new());
+    }
+    let root_key = vault_root_key(root);
+    let mut stmt = conn
+        .prepare_cached(NOTES_BY_TITLE_SQL)
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![vault_id, title, limit.clamp(1, 200) as i64], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (path, title) = row.map_err(|e| e.to_string())?;
+        let Some(relative_path) = relative_slashes(root, Path::new(&path))
+            .or_else(|| relative_slashes_from_key(&root_key, &path))
+        else {
+            continue;
+        };
+        out.push(NoteTitleMatch {
+            path,
+            relative_path,
+            title,
+        });
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+pub async fn find_notes_by_title(
+    app: tauri::AppHandle,
+    title: String,
+    limit: Option<usize>,
+) -> Result<Vec<NoteTitleMatch>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let scope = crate::knowledge::current(&app)
+            .map_err(|_| "VAULT_CHANGED: Open a vault before looking up notes".to_string())?;
+        let conn = crate::db::init_db(&app).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
+        notes_by_title(
+            &conn,
+            &scope.vault_id,
+            &scope.root,
+            &title,
+            limit.unwrap_or(50),
+        )
+        .map_err(|e| format!("STORAGE_ERROR: {e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+pub(crate) fn mark_edge_targets_ready(conn: &Connection, vault_id: &str) {
+    crate::knowledge::schema::run_edge_targets(conn, vault_id, 1000, || true, |_| {}).unwrap();
+}
+
+/// What background maintenance does: link keys first, then resolved edges.
+#[cfg(test)]
+pub(crate) fn finish_maintenance(conn: &Connection, vault_id: &str, root: &Path) {
+    mark_edge_targets_ready(conn, vault_id);
+    rebuild_resolved_edges(conn, vault_id, root, None, 100).unwrap();
+}
+
+/// Runs maintenance and checks that the incrementally kept edges and degrees
+/// equal a rebuild from scratch. Returns `(edges, degrees)`.
+#[cfg(test)]
+pub(crate) fn checked_edge_cache(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+) -> (Vec<(String, String)>, Vec<(String, i64)>) {
+    let snapshot = || {
+        assert!(resolved_edges_current(conn, vault_id));
+        let edges = resolved_edges_for_vault(conn, root).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT note_id,degree FROM graph_node_degree WHERE vault_id=?1 ORDER BY 1")
+            .unwrap();
+        let degrees: Vec<(String, i64)> = stmt
+            .query_map([vault_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        (edges, degrees)
+    };
+    finish_maintenance(conn, vault_id, root);
+    let kept = snapshot();
+    set_maintenance_state(conn, vault_id, "stale", "").unwrap();
+    finish_maintenance(conn, vault_id, root);
+    assert_eq!(kept, snapshot(), "incremental maintenance differs from a rebuild");
+    kept
 }
 
 #[cfg(test)]
@@ -1740,5 +2935,412 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resolved_b[0].relative_path, "FolderB/Intro.md");
+    }
+}
+
+#[cfg(test)]
+mod edge_cache_tests {
+    use super::*;
+    use crate::db;
+
+    struct Vault {
+        _dir: tempfile::TempDir,
+        conn: Connection,
+        id: String,
+        root: PathBuf,
+    }
+
+    impl Vault {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = std::fs::canonicalize(dir.path()).unwrap();
+            let conn = db::Database::open(":memory:").unwrap().conn;
+            let id = crate::knowledge::vault(&conn, &root).unwrap();
+            Self {
+                _dir: dir,
+                conn,
+                id,
+                root,
+            }
+        }
+
+        fn path(&self, rel: &str) -> String {
+            crate::path_util::path_id(
+                &self
+                    .root
+                    .join(rel.replace('/', std::path::MAIN_SEPARATOR_STR)),
+            )
+        }
+
+        fn write(&self, rel: &str, content: &str) -> String {
+            let path = self.path(rel);
+            std::fs::create_dir_all(Path::new(&path).parent().unwrap()).unwrap();
+            std::fs::write(&path, content).unwrap();
+            let title = Path::new(&path)
+                .file_stem()
+                .unwrap()
+                .to_string_lossy()
+                .to_string();
+            db::upsert_note_with_stat(&self.conn, &path, &title, &path, &[], None, None, Some(""))
+                .unwrap();
+            crate::knowledge::sync(&self.conn, &self.id, &path, content).unwrap();
+            path
+        }
+
+        fn build(&self) {
+            mark_edge_targets_ready(&self.conn, &self.id);
+            rebuild_resolved_edges(&self.conn, &self.id, &self.root, None, 2).unwrap();
+        }
+
+        fn targets(&self, rel: &str) -> Vec<String> {
+            assert!(resolved_edges_current(&self.conn, &self.id));
+            query_strings(&self.conn, TARGETS_OF_SOURCE_SQL, &[&self.path(rel)]).unwrap()
+        }
+
+        fn degree(&self, node: &str) -> i64 {
+            self.conn
+                .query_row(
+                    "SELECT degree FROM graph_node_degree WHERE vault_id=?1 AND note_id=?2",
+                    params![self.id, node],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0)
+        }
+
+        fn backlinks(&self, rel: &str) -> Vec<(String, i64)> {
+            let path = self.path(rel);
+            let title = Path::new(&path)
+                .file_stem()
+                .unwrap()
+                .to_string_lossy()
+                .to_string();
+            incoming_explicit_edges(
+                &self.conn, &self.id, &self.root, &path, &title, &[], None,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|(source, _, line)| (source, line))
+            .collect()
+        }
+    }
+
+    #[test]
+    fn link_target_key_is_the_lowercase_stem_of_the_last_segment() {
+        for raw in ["Note", "a/b/Note.md", "a\\b\\ NOTE.MD ", "x/note"] {
+            assert_eq!(link_target_key(raw), "note", "{raw}");
+        }
+        assert_eq!(link_target_key("v1.2"), "v1.2");
+        assert_eq!(link_target_key("Éa"), "Éa".to_ascii_lowercase());
+    }
+
+    #[test]
+    fn edges_follow_notes_that_are_created_renamed_and_deleted() {
+        let v = Vault::new();
+        v.write("Source.md", "[[Later]] and [[a_%/Deep.md|label]]\n\n[[Later#Head]]");
+        v.write("a_%/Deep.md", "body");
+        assert!(!resolved_edges_current(&v.conn, &v.id));
+        v.build();
+        let deep = v.path("a_%/Deep.md");
+        assert_eq!(v.targets("Source.md"), {
+            let mut expected = vec![deep.clone(), "Later".to_string()];
+            expected.sort();
+            expected
+        });
+        assert_eq!(v.degree(&deep), 1);
+        assert_eq!(v.degree("Later"), 1);
+
+        // Creating the missing note re-points the link to it.
+        let later = v.write("b/Later.md", "new");
+        assert!(v.targets("Source.md").contains(&later));
+        assert_eq!(v.degree("Later"), 0);
+        assert_eq!(v.degree(&later), 1);
+        assert_eq!(v.backlinks("b/Later.md"), vec![(v.path("Source.md"), 1)]);
+
+        // Renaming it turns the link back into a missing target.
+        let renamed = v.path("b/Renamed.md");
+        v.conn
+            .execute("DELETE FROM notes WHERE path=?1", [&later])
+            .unwrap();
+        std::fs::rename(&later, &renamed).unwrap();
+        crate::knowledge::move_path(&v.conn, &later, &renamed).unwrap();
+        v.conn
+            .execute(
+                "UPDATE knowledge_notes SET title='Renamed' WHERE path=?1",
+                [&renamed],
+            )
+            .unwrap();
+        assert!(v.targets("Source.md").contains(&"Later".to_string()));
+        assert_eq!(v.degree(&renamed), 0);
+
+        // Deleting a target, including the indexer's own row cleanup.
+        v.conn
+            .execute("DELETE FROM notes WHERE path=?1", [&deep])
+            .unwrap();
+        v.conn
+            .execute(
+                "DELETE FROM resolved_graph_edges WHERE source=?1 OR target=?1",
+                [&deep],
+            )
+            .unwrap();
+        crate::knowledge::remove(&v.conn, &deep).unwrap();
+        assert!(v.targets("Source.md").contains(&"a_%/Deep.md".to_string()));
+        assert_eq!(v.degree(&deep), 0);
+    }
+
+    #[test]
+    fn a_dropped_link_lowers_the_degree_even_after_the_indexer_cleared_rows() {
+        let v = Vault::new();
+        let source = v.write("Source.md", "[[Other]]");
+        let other = v.write("Other.md", "x");
+        v.build();
+        assert_eq!(v.degree(&other), 1);
+        v.conn
+            .execute("DELETE FROM resolved_graph_edges WHERE source=?1", [&source])
+            .unwrap();
+        v.write("Source.md", "nothing");
+        assert!(v.targets("Source.md").is_empty());
+        assert_eq!(v.degree(&other), 0);
+    }
+
+    #[test]
+    fn equal_titles_stay_inside_their_vault_and_folder() {
+        let v = Vault::new();
+        v.write("a/Same.md", "x");
+        v.write("b/Same.md", "x2");
+        v.write("a/From.md", "[[Same]] [[Ghost]]");
+        let other_dir = tempfile::tempdir().unwrap();
+        let other_root = std::fs::canonicalize(other_dir.path()).unwrap();
+        let other = Vault {
+            id: crate::knowledge::vault(&v.conn, &other_root).unwrap(),
+            conn: Connection::open_in_memory().unwrap(),
+            root: other_root,
+            _dir: other_dir,
+        };
+        for (rel, body) in [("Same.md", "y"), ("From.md", "[[Same]] [[Ghost]]")] {
+            let path = other.path(rel);
+            std::fs::write(&path, body).unwrap();
+            let title = rel.trim_end_matches(".md");
+            db::upsert_note_with_stat(&v.conn, &path, title, &path, &[], None, None, Some(""))
+                .unwrap();
+            crate::knowledge::sync(&v.conn, &other.id, &path, body).unwrap();
+        }
+        mark_edge_targets_ready(&v.conn, &other.id);
+        v.build();
+        rebuild_resolved_edges(&v.conn, &other.id, &other.root, None, 10).unwrap();
+        assert_eq!(v.backlinks("a/Same.md"), vec![(v.path("a/From.md"), 1)]);
+        assert!(v.backlinks("b/Same.md").is_empty());
+        // The same missing target is counted once per vault.
+        assert_eq!(v.degree("Ghost"), 1);
+    }
+
+    #[test]
+    fn fallback_backlinks_match_before_and_after_the_cache_is_built() {
+        let v = Vault::new();
+        v.write("sub/Target.md", "x");
+        v.write("One.md", "intro\n\n[[sub/Target]]");
+        v.write("Two.md", "[[Target.md|t]]");
+        v.write("Three.md", "[[Other/Target]]");
+        // A wrong folder still resolves by file name, as opening the link does.
+        let expected = vec![
+            (v.path("One.md"), 3),
+            (v.path("Three.md"), 1),
+            (v.path("Two.md"), 1),
+        ];
+        // Keys not built yet.
+        assert_eq!(v.backlinks("sub/Target.md"), expected);
+        mark_edge_targets_ready(&v.conn, &v.id);
+        assert_eq!(v.backlinks("sub/Target.md"), expected);
+        v.build();
+        assert!(resolved_edges_current(&v.conn, &v.id));
+        assert_eq!(v.backlinks("sub/Target.md"), expected);
+    }
+
+    #[test]
+    fn stale_derived_data_is_rebuilt_in_batches() {
+        let v = Vault::new();
+        v.write("A.md", "[[B]]");
+        v.write("B.md", "x");
+        v.write("C.md", "x3");
+        v.build();
+        // An older build advances the revision without stamping it.
+        v.conn
+            .execute("UPDATE knowledge_vaults SET revision=revision+1", [])
+            .unwrap();
+        assert!(!resolved_edges_current(&v.conn, &v.id));
+        assert_eq!(
+            rebuild_resolved_edges_step(&v.conn, &v.id, &v.root, None, 2).unwrap(),
+            (0, true)
+        );
+        v.conn
+            .execute("DELETE FROM resolved_graph_edges", [])
+            .unwrap();
+        mark_edge_targets_ready(&v.conn, &v.id);
+        assert!(!resolved_edges_current(&v.conn, &v.id));
+        let step = rebuild_resolved_edges_step(&v.conn, &v.id, &v.root, None, 2).unwrap();
+        assert_eq!(step, (2, false));
+        assert!(!resolved_edges_current(&v.conn, &v.id));
+        rebuild_resolved_edges(&v.conn, &v.id, &v.root, None, 2).unwrap();
+        assert_eq!(v.targets("A.md"), vec![v.path("B.md")]);
+    }
+
+    #[test]
+    fn find_notes_by_title_lists_titles_and_aliases_ordered_by_path() {
+        let v = Vault::new();
+        v.write("z/Osmosis.md", "a");
+        v.write("a/osmosis.md", "b");
+        let other = v.write("m/Water.md", "c");
+        v.conn
+            .execute(
+                "INSERT INTO aliases(alias,note_id) VALUES('OSMOSIS',?1)",
+                [&other],
+            )
+            .unwrap();
+        let found = notes_by_title(&v.conn, &v.id, &v.root, "Osmosis", 50).unwrap();
+        let paths: Vec<&str> = found.iter().map(|m| m.relative_path.as_str()).collect();
+        assert_eq!(paths, ["a/osmosis.md", "m/Water.md", "z/Osmosis.md"]);
+        assert_eq!(notes_by_title(&v.conn, &v.id, &v.root, "Osmosis", 1).unwrap().len(), 1);
+        assert!(notes_by_title(&v.conn, "elsewhere", &v.root, "Osmosis", 9)
+            .unwrap()
+            .is_empty());
+        assert!(notes_by_title(&v.conn, &v.id, &v.root, "  ", 9).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_reader_never_waits_for_the_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let db_file = root.join("index.db").to_string_lossy().to_string();
+        let conn = db::Database::open(&db_file).unwrap().conn;
+        let id = crate::knowledge::vault(&conn, &root).unwrap();
+        let v = Vault {
+            _dir: dir,
+            conn,
+            id,
+            root,
+        };
+        v.write("Source.md", "[[Target]]");
+        v.write("Target.md", "x");
+        v.build();
+        v.write("Second.md", "[[Target]]");
+        let expected = vec![(v.path("Second.md"), 1), (v.path("Source.md"), 1)];
+        let writer = db::Database::open(&db_file).unwrap().conn;
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        for stale in [false, true] {
+            if stale {
+                writer
+                    .execute("UPDATE knowledge_vaults SET revision=revision+1", [])
+                    .unwrap();
+                writer.execute_batch("COMMIT; BEGIN IMMEDIATE").unwrap();
+            }
+            let started = std::time::Instant::now();
+            assert!(!resolved_edges_current(&v.conn, &v.id));
+            assert_eq!(v.backlinks("Target.md"), expected);
+            assert!(started.elapsed().as_millis() < 200, "{:?}", started.elapsed());
+        }
+        let timeout: i64 = v
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(timeout, 5000);
+    }
+
+    #[test]
+    fn an_abandoned_inline_refresh_leaves_nothing_behind_in_an_outer_transaction() {
+        let v = Vault::new();
+        v.write("One.md", "[[Later]]");
+        v.write("Two.md", "[[Later]]");
+        // Older than the watermark, so only the new note leads back to them.
+        v.conn
+            .execute("UPDATE knowledge_notes SET updated_at=updated_at-100", [])
+            .unwrap();
+        v.build();
+        let later = v.write("Later.md", "new");
+        let (_, cursor) = maintenance_row(&v.conn, &v.id).unwrap();
+        v.conn.execute_batch("BEGIN").unwrap();
+        assert!(catch_up_step(&v.conn, &v.id, &v.root, None, &cursor, 100, Some(1)).is_err());
+        v.conn.execute_batch("COMMIT").unwrap();
+        rebuild_resolved_edges(&v.conn, &v.id, &v.root, None, 100).unwrap();
+        assert_eq!(v.targets("One.md"), vec![later.clone()]);
+        assert_eq!(v.targets("Two.md"), vec![later]);
+    }
+
+    #[test]
+    fn links_written_by_an_older_build_are_picked_up() {
+        let v = Vault::new();
+        let a = v.write("A.md", "no links yet");
+        let b = v.write("B.md", "x");
+        // Older than the watermark: only the reset can bring them back.
+        v.conn
+            .execute("UPDATE knowledge_notes SET updated_at=updated_at-100", [])
+            .unwrap();
+        finish_maintenance(&v.conn, &v.id, &v.root);
+        v.conn
+            .execute(
+                "INSERT INTO knowledge_edges(source,source_block,target_ref,target_anchor,start_line)
+                 SELECT id,'old-block','B',NULL,1 FROM knowledge_notes WHERE path=?1",
+                [&a],
+            )
+            .unwrap();
+        v.conn
+            .execute("UPDATE knowledge_vaults SET revision=revision+1", [])
+            .unwrap();
+        let (edges, degrees) = {
+            finish_maintenance(&v.conn, &v.id, &v.root);
+            checked_edge_cache(&v.conn, &v.id, &v.root)
+        };
+        assert_eq!(edges, vec![(a.clone(), b.clone())]);
+        assert_eq!(degrees.len(), 2);
+        assert_eq!(v.backlinks("B.md"), vec![(a, 1)]);
+    }
+
+    #[test]
+    fn a_watermark_ahead_of_the_clock_rebuilds_once() {
+        let v = Vault::new();
+        v.write("Source.md", "[[Target]]");
+        v.write("Target.md", "x");
+        v.build();
+        let future = unix_now() + 10_000;
+        set_maintenance_state(&v.conn, &v.id, "done", &format!("1|{future}|")).unwrap();
+        assert!(!resolved_edges_current(&v.conn, &v.id));
+        assert_eq!(maintenance_row(&v.conn, &v.id).unwrap().0, "stale");
+        rebuild_resolved_edges(&v.conn, &v.id, &v.root, None, 10).unwrap();
+        assert!(resolved_edges_current(&v.conn, &v.id));
+        v.write("Source.md", "no link");
+        assert!(v.targets("Source.md").is_empty());
+        // The background pass notices it too.
+        set_maintenance_state(&v.conn, &v.id, "done", &format!("1|{future}|")).unwrap();
+        rebuild_resolved_edges(&v.conn, &v.id, &v.root, None, 10).unwrap();
+        let (_, cursor) = maintenance_row(&v.conn, &v.id).unwrap();
+        assert!(!cursor.contains(&future.to_string()), "{cursor}");
+    }
+
+    #[test]
+    fn edge_cache_queries_never_scan_large_tables() {
+        let v = Vault::new();
+        v.write("A.md", "x");
+        v.build();
+        for sql in [
+            CHANGED_NOTES_SQL,
+            REFERRERS_BY_KEY_SQL,
+            SOURCES_OF_TARGET_SQL,
+            TARGETS_OF_SOURCE_SQL,
+            NOTES_BY_TITLE_SQL,
+        ] {
+            let mut stmt = v.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let count = stmt.parameter_count();
+            let params: Vec<String> = (0..count).map(|_| "1".to_string()).collect();
+            let plan: Vec<String> = stmt
+                .query_map(rusqlite::params_from_iter(params), |r| r.get(3))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            let plan = plan.join("\n");
+            for table in ["knowledge_notes", "n", "t", "a", "resolved_graph_edges", "aliases"] {
+                assert!(
+                    !plan.lines().any(|line| line == format!("SCAN {table}")),
+                    "{sql}: {plan}"
+                );
+            }
+        }
     }
 }

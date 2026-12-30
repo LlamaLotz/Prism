@@ -2898,6 +2898,30 @@ interface GraphNodeMatchesPage {
 }
 ```
 
+### find_notes_by_title
+
+- Status: draft
+- Rust: `async fn find_notes_by_title(app: AppHandle, title: String, limit: Option<usize>) -> Result<Vec<NoteTitleMatch>, String>`
+- Request (flat Tauri arguments: `invoke('find_notes_by_title', { title, limit })`):
+
+```json
+{ "title": "Osmosis", "limit": 50 }
+```
+
+- `title`: title or YAML alias to look up; matched exactly, ignoring ASCII case. Blank returns `[]`.
+- `limit`: optional; default `50`, server-clamped `1..=200`.
+- Response (`NoteTitleMatch[]`, `camelCase`), active vault only, one entry per note, ordered by `relativePath`. It lists every candidate for an ambiguous mention.
+
+```ts
+interface NoteTitleMatch {
+  path: string;
+  relativePath: string;
+  title: string;
+}
+```
+
+- Errors: `VAULT_CHANGED: …`, `STORAGE_ERROR: …`
+
 ### get_embedding_progress
 
 - Status: draft

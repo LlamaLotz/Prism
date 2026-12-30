@@ -94,6 +94,15 @@ pub(crate) fn source_ids(c:&Connection,id:&str)->Result<Vec<String>,String>{
     Ok(raw.iter().map(|key|normalize_key(key)).collect())
 }
 pub(crate) fn resolve(c:&Connection,s:&Scope,id:&str)->Result<Source,String>{
+    resolve_with_router(c,s,id,None)
+}
+
+pub(crate) fn resolve_with_router(
+    c:&Connection,
+    s:&Scope,
+    id:&str,
+    router:Option<&crate::relocation::PathRouter>,
+)->Result<Source,String>{
     let normalized=normalize_key(id);
     let (kind,key)=key_parts(&normalized);
     if kind=="web"{
@@ -106,13 +115,23 @@ pub(crate) fn resolve(c:&Connection,s:&Scope,id:&str)->Result<Source,String>{
         return Ok(Source{id:normalized,title:"Unavailable document".into(),path:String::new(),hash:String::new(),text:String::new(),missing:true,kind:"doc".into(),url:None,retrieved_at:None});
     }
     let row:Option<(String,String,i64)>=c.query_row("SELECT title,path,deleted FROM knowledge_notes WHERE vault_id=?1 AND id=?2",params![s.vault_id,key],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(error)?;
-    let Some((title,path,deleted))=row else{return Ok(Source{id:normalized,title:"Unavailable note".into(),path:String::new(),hash:String::new(),text:String::new(),missing:true,kind:"note".into(),url:None,retrieved_at:None})};
-    let relative=crate::path_util::relative_to(&s.root,Path::new(&path)).ok_or("Source is outside vault")?.to_string_lossy().to_string();
+    let Some((title,stored_path,deleted))=row else{return Ok(Source{id:normalized,title:"Unavailable note".into(),path:String::new(),hash:String::new(),text:String::new(),missing:true,kind:"note".into(),url:None,retrieved_at:None})};
+    // Resolve logical and physical paths through the relocation overlay so a
+    // source stays readable while its folder move is still draining.
+    let logical_path = match router {
+        Some(router) => crate::path_util::path_id(&router.resolve_logical_path(&s.root, Path::new(&stored_path))),
+        None => stored_path.clone(),
+    };
+    let physical_path = match router {
+        Some(router) => router.resolve_physical_for_read(&s.root, Path::new(&logical_path)),
+        None => Path::new(&logical_path).to_path_buf(),
+    };
+    let relative=crate::path_util::relative_to(&s.root,Path::new(&logical_path)).ok_or("Source is outside vault")?.to_string_lossy().to_string();
     let mut source=Source{id:normalized,title,path:relative,hash:String::new(),text:String::new(),missing:deleted!=0,kind:"note".into(),url:None,retrieved_at:None};
-    if deleted!=0 || !Path::new(&path).is_file(){source.missing=true;return Ok(source)}
-    operations::validate(&s.root,Path::new(&path))?;
-    if std::fs::metadata(&path).map_err(error)?.len()>32*1024*1024{return Err(format!("{} is larger than the 32 MB study source limit",source.title));}
-    source.text=std::fs::read_to_string(path).map_err(error)?;
+    if deleted!=0 || !physical_path.is_file(){source.missing=true;return Ok(source)}
+    operations::validate(&s.root,&physical_path)?;
+    if std::fs::metadata(&physical_path).map_err(error)?.len()>32*1024*1024{return Err(format!("{} is larger than the 32 MB study source limit",source.title));}
+    source.text=std::fs::read_to_string(&physical_path).map_err(error)?;
     source.hash=knowledge::blocks::hash(&source.text); Ok(source)
 }
 /// Appends source keys and bumps the collection revision exactly once.
@@ -154,7 +173,8 @@ fn snapshot(app:&tauri::AppHandle,s:&Scope,collection_id:&str,query:&str)->Resul
     let c=db(s)?;let index=crate::db::init_db(app)?;let ids=source_ids(&c,collection_id)?;
     if ids.is_empty(){return Err("Select at least one source note first".into());}
     if ids.len()>500{return Err("Select at most 500 notes per collection".into());}
-    let sources=ids.iter().map(|id|resolve(&index,s,id)).collect::<Result<Vec<_>,_>>()?;
+    let router = crate::relocation::router_from_app(app);
+    let sources=ids.iter().map(|id|resolve_with_router(&index,s,id,Some(&router))).collect::<Result<Vec<_>,_>>()?;
     if let Some(missing)=sources.iter().find(|s|s.missing){return Err(format!("Source unavailable: {}. Remove or relink it before continuing.",missing.title));}
     if sources.iter().map(|s|s.text.len()).sum::<usize>()>64*1024*1024{return Err("Selected source material exceeds 64 MB; use a smaller collection".into());}
     let (context,excerpts)=context(&sources,query,24000);
@@ -221,10 +241,20 @@ fn sources_page(
     s: &Scope,
     payload: &Value,
 ) -> Result<Value, String> {
+    sources_page_with_router(c, index, s, payload, None)
+}
+
+fn sources_page_with_router(
+    c: &Connection,
+    index: &Connection,
+    s: &Scope,
+    payload: &Value,
+    router: Option<&crate::relocation::PathRouter>,
+) -> Result<Value, String> {
     let ids = source_ids(c, string(payload, "collectionId")?)?;
     let mut rows = Vec::new();
     for id in ids {
-        let mut source = resolve(index, s, &id)?;
+        let mut source = resolve_with_router(index, s, &id, router)?;
         source.text.clear();
         rows.push(source);
     }
@@ -239,10 +269,243 @@ fn note_index_item(id: &str, title: &str, stored_path: &str, root: &Path) -> Val
     })
 }
 
+const NOTE_AT_SQL: &str =
+    "SELECT id,title,path FROM knowledge_notes WHERE vault_id=?1 AND deleted=0 AND path=?2 LIMIT 1";
+const NOTE_AT_ANY_CASE_SQL: &str = "SELECT id,title,path FROM knowledge_notes
+     WHERE vault_id=?1 AND deleted=0 AND path=?2 COLLATE NOCASE LIMIT 1";
+
+/// The indexed note at a logical absolute path. While a folder move is still
+/// draining, SQLite may hold the old path, so the move rules are undone too.
+fn indexed_note_at(
+    index: &Connection,
+    s: &Scope,
+    router: Option<&crate::relocation::PathRouter>,
+    logical: &str,
+) -> Result<Option<(String, String, String)>, String> {
+    let mut candidates = vec![logical.to_string()];
+    if let (Some(router), Some(relative)) = (
+        router,
+        crate::vault_tree::relative_slashes(&s.root, Path::new(logical)),
+    ) {
+        let mut rules = router.active_relocations();
+        rules.sort_by_key(|rule| std::cmp::Reverse(rule.seq));
+        let mut relative = relative;
+        for rule in rules {
+            let prefix = rule.new_rel.as_str();
+            let under = relative.get(..prefix.len()).is_some_and(|head| {
+                head.eq_ignore_ascii_case(prefix)
+                    && matches!(relative.as_bytes().get(prefix.len()), None | Some(b'/'))
+            });
+            if under {
+                relative = format!("{}{}", rule.old_rel, &relative[prefix.len()..]);
+                candidates.push(crate::path_util::path_id(
+                    &s.root
+                        .join(relative.replace('/', std::path::MAIN_SEPARATOR_STR)),
+                ));
+            }
+        }
+    }
+    let mut sql = vec![NOTE_AT_SQL];
+    // Windows paths are case-insensitive; retry folded when the spelling misses.
+    if cfg!(windows) {
+        sql.push(NOTE_AT_ANY_CASE_SQL);
+    }
+    for sql in sql {
+        let mut stmt = index.prepare_cached(sql).map_err(error)?;
+        for candidate in &candidates {
+            let found = stmt
+                .query_row(params![s.vault_id, candidate], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .optional()
+                .map_err(error)?;
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn notes_page(index: &Connection, s: &Scope, payload: &Value) -> Result<Value, String> {
+    notes_page_with_router(index, s, payload, None)
+}
+
+fn encode_note_cursor(title: &str, id: &str) -> String {
+    let raw = serde_json::json!([title, id]).to_string();
+    raw.as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn decode_note_cursor(cursor: &str) -> Result<(String, String), String> {
+    if cursor.len() % 2 != 0 || cursor.len() > 8192 {
+        return Err("Invalid cursor".into());
+    }
+    let mut bytes = Vec::with_capacity(cursor.len() / 2);
+    let chars: Vec<char> = cursor.chars().collect();
+    for pair in chars.chunks(2) {
+        let high = pair[0].to_digit(16).ok_or("Invalid cursor")?;
+        let low = pair[1].to_digit(16).ok_or("Invalid cursor")?;
+        bytes.push(((high << 4) | low) as u8);
+    }
+    let value: Value = serde_json::from_slice(&bytes).map_err(|_| "Invalid cursor")?;
+    let title = value
+        .get(0)
+        .and_then(Value::as_str)
+        .ok_or("Invalid cursor")?
+        .to_string();
+    let id = value
+        .get(1)
+        .and_then(Value::as_str)
+        .ok_or("Invalid cursor")?
+        .to_string();
+    Ok((title, id))
+}
+
+/// Up to this many notes, the picker finds text anywhere inside a title or path.
+const SUBSTRING_SCAN_MAX_NOTES: i64 = if cfg!(test) { 200 } else { 20_000 };
+/// Word matches considered per keystroke in a larger vault.
+const WORD_MATCH_LIMIT: i64 = 2000;
+
+const TITLE_PREFIX_PAGE_SQL: &str = "SELECT id,title,path FROM knowledge_notes
+     WHERE vault_id=?1 AND deleted=0
+       AND title COLLATE NOCASE >= ?2 AND title COLLATE NOCASE < ?3
+       AND (title COLLATE NOCASE > ?4 OR (title COLLATE NOCASE = ?4 AND id > ?5) OR ?4 IS NULL)
+     ORDER BY title COLLATE NOCASE, id LIMIT ?6";
+const PATH_PREFIX_SQL: &str = "SELECT id,title,path FROM knowledge_notes
+     WHERE vault_id=?1 AND deleted=0
+       AND path COLLATE NOCASE >= ?2 AND path COLLATE NOCASE < ?3
+     ORDER BY path COLLATE NOCASE LIMIT ?4";
+const WORD_MATCH_SQL: &str = "SELECT n.id,n.title,n.path
+     FROM (SELECT rowid AS id, note_id FROM knowledge_fts
+           WHERE knowledge_fts MATCH ?1 LIMIT 20000) x
+     CROSS JOIN knowledge_note_meta m ON m.note_id=x.note_id AND m.fts_rowid=x.id
+     CROSS JOIN knowledge_notes n ON n.id=m.note_id
+     WHERE n.vault_id=?2 AND n.deleted=0
+     LIMIT ?3";
+
+fn has_more_notes(index: &Connection, s: &Scope, limit: i64) -> Result<bool, String> {
+    index
+        .query_row(
+            "SELECT count(*) FROM (SELECT 1 FROM knowledge_notes
+             WHERE vault_id=?1 AND deleted=0 LIMIT ?2)",
+            params![s.vault_id, limit + 1],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|count| count > limit)
+        .map_err(error)
+}
+
+type NoteRow = (String, String, String);
+
+fn note_rows(
+    index: &Connection,
+    sql: &str,
+    params: &[&dyn rusqlite::ToSql],
+) -> Result<Vec<NoteRow>, String> {
+    let mut stmt = index.prepare_cached(sql).map_err(error)?;
+    let rows = stmt
+        .query_map(params, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .map_err(error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(error)?;
+    Ok(rows)
+}
+
+/// Up to 101 notes of one page, ordered by title, scanning every note.
+fn scanned_note_page(
+    index: &Connection,
+    s: &Scope,
+    query: &str,
+    cursor: Option<&(String, String)>,
+    offset: i64,
+) -> Result<Vec<NoteRow>, String> {
+    let mut sql = String::from(
+        "SELECT id,title,path FROM knowledge_notes WHERE vault_id=?1 AND deleted=0",
+    );
+    let mut binds: Vec<&dyn rusqlite::ToSql> = vec![&s.vault_id];
+    if !query.is_empty() {
+        sql.push_str(" AND (instr(lower(title),?2)>0 OR instr(lower(path),?2)>0)");
+        binds.push(&query);
+    }
+    if let Some((title, id)) = cursor {
+        let title_slot = binds.len() + 1;
+        let id_slot = binds.len() + 2;
+        sql.push_str(&format!(
+            " AND title COLLATE NOCASE >= ?{title_slot}
+              AND (title COLLATE NOCASE > ?{title_slot} OR id > ?{id_slot})"
+        ));
+        binds.push(title);
+        binds.push(id);
+    }
+    sql.push_str(" ORDER BY title COLLATE NOCASE, id LIMIT 101");
+    if cursor.is_none() {
+        sql.push_str(&format!(" OFFSET ?{}", binds.len() + 1));
+        binds.push(&offset);
+    }
+    note_rows(index, &sql, &binds)
+}
+
+/// The same page from indexes only: title prefixes, path prefixes (a typed
+/// folder) and words inside titles. Text in the middle of a word is not found.
+fn indexed_note_matches(
+    index: &Connection,
+    s: &Scope,
+    query: &str,
+    cursor: Option<&(String, String)>,
+    offset: i64,
+) -> Result<Vec<NoteRow>, String> {
+    let offset = if cursor.is_some() { 0 } else { offset };
+    let wanted = offset.saturating_add(101);
+    let key = |title: &str, id: &str| (title.to_ascii_lowercase(), id.to_string());
+    let after = cursor.map(|(title, id)| key(title, id));
+    let (after_title, after_id) = (cursor.map(|c| &c.0), cursor.map(|c| &c.1));
+    let upper = crate::vault_tree::prefix_upper_bound(query);
+    let mut rows = note_rows(
+        index,
+        TITLE_PREFIX_PAGE_SQL,
+        &[&s.vault_id, &query, &upper, &after_title, &after_id, &wanted],
+    )?;
+    let root_key = crate::vault_tree::vault_root_key(&s.root);
+    let folder = query
+        .replace('\\', "/")
+        .trim_start_matches('/')
+        .replace('/', std::path::MAIN_SEPARATOR_STR);
+    let prefix = format!("{}{folder}", crate::vault_tree::vault_path_prefix(&root_key));
+    let prefix_upper = crate::vault_tree::prefix_upper_bound(&prefix);
+    rows.extend(note_rows(
+        index,
+        PATH_PREFIX_SQL,
+        &[&s.vault_id, &prefix, &prefix_upper, &WORD_MATCH_LIMIT],
+    )?);
+    let words = knowledge::search::fts_query(query);
+    if !words.is_empty() {
+        rows.extend(note_rows(
+            index,
+            WORD_MATCH_SQL,
+            &[&format!("title : ({words})"), &s.vault_id, &WORD_MATCH_LIMIT],
+        )?);
+    }
+    if let Some(after) = after {
+        rows.retain(|(id, title, _)| key(title, id) > after);
+    }
+    rows.sort_by_cached_key(|(id, title, _)| key(title, id));
+    rows.dedup_by(|a, b| a.0 == b.0);
+    Ok(rows.into_iter().skip(offset as usize).take(101).collect())
+}
+
 /// Exact vault-relative path lookup (plus paginated search over indexed notes).
 /// Path lookup returns at most one item and does not scan the 100-row page, so
-/// any note in a large vault resolves in `< 1 ms`.
-fn notes_page(index: &Connection, s: &Scope, payload: &Value) -> Result<Value, String> {
+/// any note in a large vault resolves in `< 1 ms`. The note list page uses a
+/// keyset cursor so pages never skip or repeat notes when the vault changes.
+fn notes_page_with_router(
+    index: &Connection,
+    s: &Scope,
+    payload: &Value,
+    router: Option<&crate::relocation::PathRouter>,
+) -> Result<Value, String> {
     if let Some(requested) = payload["path"]
         .as_str()
         .map(str::trim)
@@ -262,66 +525,219 @@ fn notes_page(index: &Connection, s: &Scope, payload: &Value) -> Result<Value, S
             None
         } else {
             let absolute = crate::path_util::path_id(&s.root.join(relative));
-            let exact: Option<(String, String, String)> = index
-                .query_row(
-                    "SELECT id,title,path FROM knowledge_notes WHERE vault_id=?1 AND deleted=0 AND path=?2 LIMIT 1",
-                    params![s.vault_id, absolute],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()
-                .map_err(error)?;
-            if exact.is_some() {
-                exact
-            } else {
-                // Windows paths are case-insensitive; retry with a folded match
-                // only when the exact spelling misses.
-                #[cfg(windows)]
-                {
-                    index
-                        .query_row(
-                            "SELECT id,title,path FROM knowledge_notes WHERE vault_id=?1 AND deleted=0 AND lower(path)=lower(?2) LIMIT 1",
-                            params![s.vault_id, absolute],
-                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                        )
-                        .optional()
-                        .map_err(error)?
-                }
-                #[cfg(not(windows))]
-                {
-                    None
-                }
-            }
+            indexed_note_at(index, s, router, &absolute)?
         };
         let items: Vec<Value> = found
             .iter()
-            .map(|(id, title, path)| note_index_item(id, title, path, &s.root))
+            .map(|(id, title, path)| {
+                if let Some(router) = router {
+                    let logical = router.resolve_logical_path(&s.root, Path::new(path));
+                    json!({
+                        "id": normalize_key(id),
+                        "title": title,
+                        "path": vault_relative_display(&s.root, &logical.to_string_lossy()),
+                    })
+                } else {
+                    note_index_item(id, title, path, &s.root)
+                }
+            })
             .collect();
-        return Ok(json!({"items": items, "nextOffset": Value::Null}));
+        return Ok(json!({"items": items, "nextOffset": Value::Null, "nextCursor": Value::Null}));
     }
 
     let query = payload["query"].as_str().unwrap_or("").to_lowercase();
     let offset = payload["offset"].as_i64().unwrap_or(0).max(0);
-    let mut q = index
-        .prepare("SELECT id,title,path FROM knowledge_notes WHERE vault_id=?1 AND deleted=0 AND (instr(lower(title),?2)>0 OR instr(lower(path),?2)>0) ORDER BY lower(title),id LIMIT 101 OFFSET ?3")
-        .map_err(error)?;
-    let mut rows = q
-        .query_map(params![s.vault_id, query, offset], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })
-        .map_err(error)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(error)?;
+    let cursor_raw = payload["cursor"]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let cursor = cursor_raw.map(decode_note_cursor).transpose()?;
+    let mut rows = if !query.is_empty() && has_more_notes(index, s, SUBSTRING_SCAN_MAX_NOTES)? {
+        indexed_note_matches(index, s, &query, cursor.as_ref(), offset)?
+    } else {
+        scanned_note_page(index, s, &query, cursor.as_ref(), offset)?
+    };
     let more = rows.len() > 100;
     rows.truncate(100);
+    let next_cursor = if more {
+        rows.last()
+            .map(|(id, title, _)| encode_note_cursor(title, id))
+    } else {
+        None
+    };
     let items: Vec<Value> = rows
         .iter()
         .map(|(id, title, path)| note_index_item(id, title, path, &s.root))
         .collect();
-    Ok(json!({"items": items, "nextOffset": if more { Some(offset + 100) } else { None }}))
+    Ok(json!({
+        "items": items,
+        "nextOffset": if more && cursor.is_none() { Some(offset + 100) } else { None },
+        "nextCursor": next_cursor,
+    }))
+}
+
+/// Recursive folder membership using a range seek over vault-scoped note
+/// paths. Never loads titles/bodies; bounded by `limit`.
+fn folder_source_ids(
+    index: &Connection,
+    s: &Scope,
+    payload: &Value,
+    router: Option<&crate::relocation::PathRouter>,
+) -> Result<Value, String> {
+    let raw_folder = payload["folder"].as_str().ok_or("Missing folder")?;
+    let mut folder = raw_folder.trim().replace('\\', "/");
+    while let Some(rest) = folder.strip_prefix("./") {
+        folder = rest.to_string();
+    }
+    let folder = folder.trim_matches('/');
+    if folder.split('/').any(|part| part == ".." || part == ".") || folder.contains('\0') {
+        return Err("Invalid folder path".into());
+    }
+    let limit = payload["limit"].as_u64().unwrap_or(500).clamp(1, 500) as i64;
+    let root_key = crate::vault_tree::vault_root_key(&s.root);
+    let sep = if root_key.contains('\\') { '\\' } else { '/' };
+    let root_prefix = crate::vault_tree::vault_path_prefix(&root_key);
+    let range_of = |folder: &str| {
+        let prefix = if folder.is_empty() {
+            root_prefix.clone()
+        } else {
+            let native = folder.replace('/', &sep.to_string());
+            format!("{root_prefix}{}{sep}", native.trim_matches(['/', '\\']))
+        };
+        let upper = crate::vault_tree::prefix_upper_bound(&prefix);
+        (prefix, upper)
+    };
+    // While a folder move drains, notes are stored under the old or the new
+    // prefix, so both are read.
+    let mut folders = vec![folder.to_string()];
+    if let Some(router) = router {
+        let mut rules = router.active_relocations();
+        rules.sort_by_key(|rule| std::cmp::Reverse(rule.seq));
+        for rule in rules {
+            let (old, new) = (rule.old_rel.trim_matches('/'), rule.new_rel.trim_matches('/'));
+            let mut stored = Vec::new();
+            for current in &folders {
+                if let Some(rest) = folder_rest(current, new) {
+                    stored.push(format!("{old}{rest}"));
+                } else if folder_rest(new, current).is_some() {
+                    stored.push(old.to_string());
+                }
+            }
+            folders.extend(stored);
+        }
+    }
+    let mut ranges: Vec<(String, String)> = folders.iter().map(|f| range_of(f)).collect();
+    // Drop ranges inside another one, so no note is counted twice.
+    ranges.sort();
+    ranges.dedup_by(|next, kept| next.0 >= kept.0 && next.0 < kept.1);
+    let mut total = 0i64;
+    let mut rows: Vec<(String, String)> = Vec::new();
+    for (lower, upper) in &ranges {
+        total += index
+            .query_row(FOLDER_COUNT_SQL, params![s.vault_id, lower, upper], |r| {
+                r.get::<_, i64>(0)
+            })
+            .map_err(error)?;
+        let mut stmt = index.prepare_cached(FOLDER_PAGE_SQL).map_err(error)?;
+        let found = stmt
+            .query_map(
+                params![s.vault_id, lower, upper, limit - rows.len() as i64],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .map_err(error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(error)?;
+        rows.extend(found);
+    }
+    let returned = rows.len() as i64;
+    let source_ids: Vec<String> = rows.iter().map(|(id, _)| normalize_key(id)).collect();
+    let paths: Vec<String> = rows
+        .iter()
+        .map(|(_, path)| match router {
+            Some(router) => {
+                let logical = router.resolve_logical_path(&s.root, Path::new(path));
+                vault_relative_display(&s.root, &logical.to_string_lossy())
+            }
+            None => vault_relative_display(&s.root, path),
+        })
+        .collect();
+    Ok(json!({
+        "sourceIds": source_ids,
+        "paths": paths,
+        "totalInFolder": total.max(0),
+        "truncated": total > returned,
+    }))
+}
+
+const FOLDER_COUNT_SQL: &str = "SELECT count(*) FROM knowledge_notes
+     WHERE vault_id=?1 AND deleted=0 AND path >= ?2 AND path < ?3";
+const FOLDER_PAGE_SQL: &str = "SELECT id,path FROM knowledge_notes
+     WHERE vault_id=?1 AND deleted=0 AND path >= ?2 AND path < ?3
+     ORDER BY path LIMIT ?4";
+
+/// What follows `ancestor` in `folder` (empty, or starting with `/`), when
+/// `folder` is `ancestor` or lies inside it. ASCII case is ignored; the vault
+/// root (empty) contains everything.
+fn folder_rest<'a>(folder: &'a str, ancestor: &str) -> Option<&'a str> {
+    if ancestor.is_empty() {
+        return Some(folder);
+    }
+    let head = folder.get(..ancestor.len())?;
+    let rest = &folder[ancestor.len()..];
+    (head.eq_ignore_ascii_case(ancestor) && (rest.is_empty() || rest.starts_with('/')))
+        .then_some(rest)
+}
+
+fn source_ids_for_paths(
+    index: &Connection,
+    s: &Scope,
+    payload: &Value,
+    router: Option<&crate::relocation::PathRouter>,
+) -> Result<Value, String> {
+    let paths: Vec<String> = serde_json::from_value(payload["paths"].clone())
+        .map_err(|_| "Invalid paths list".to_string())?;
+    if paths.len() > 1000 {
+        return Err("LIMIT: sourceIdsForPaths accepts at most 1000 paths".into());
+    }
+    let mut items: Vec<Value> = Vec::new();
+    for raw in paths {
+        let raw = raw.trim();
+        if raw.is_empty() || raw.contains('\0') {
+            continue;
+        }
+        let normalized = raw.replace('\\', "/");
+        if normalized.split('/').any(|part| part == "..") {
+            continue;
+        }
+        let logical = if std::path::Path::new(raw).is_absolute()
+            || crate::path_util::is_windows_absolute(raw)
+        {
+            let stripped = crate::path_util::strip_verbatim_str(raw);
+            if crate::path_util::relative_to(&s.root, Path::new(&stripped)).is_none() {
+                continue;
+            }
+            crate::path_util::path_id(Path::new(&stripped))
+        } else {
+            let relative = normalized.trim_start_matches('/');
+            crate::path_util::path_id(
+                &s.root.join(relative.replace('/', std::path::MAIN_SEPARATOR_STR)),
+            )
+        };
+        let Some((id, _, stored_path)) = indexed_note_at(index, s, router, &logical)? else {
+            continue;
+        };
+        let display_path = if let Some(router) = router {
+            let logical = router.resolve_logical_path(&s.root, Path::new(&stored_path));
+            vault_relative_display(&s.root, &logical.to_string_lossy())
+        } else {
+            vault_relative_display(&s.root, &stored_path)
+        };
+        items.push(json!({
+            "path": display_path,
+            "sourceId": normalize_key(&id),
+        }));
+    }
+    Ok(json!({"items": items}))
 }
 
 fn save_collection(
@@ -397,18 +813,21 @@ pub async fn study_request(app:tauri::AppHandle,vault_path:String,action:String,
         with_study_action_lock(&action, || {
             check(&app,&s)?;
             let c=db(&s)?;let index=crate::db::init_db(&app)?;
+            let router = crate::relocation::router_from_app(&app);
             match action.as_str(){
                 "collections"=>collections_page(&c),
                 "setCollectionCover"=>library::cover(&c,&payload),
                 "deleteCollection"=>library::delete(&c,&payload),
                 "saveCollection"=>save_collection(&c,&index,&s,&payload),
-                "notes"=>notes_page(&index,&s,&payload),
+                "notes"=>notes_page_with_router(&index,&s,&payload,Some(&router)),
+                "folderSourceIds"=>folder_source_ids(&index,&s,&payload,Some(&router)),
+                "sourceIdsForPaths"=>source_ids_for_paths(&index,&s,&payload,Some(&router)),
                 "importedPaths"=>{let paths:Vec<String>=serde_json::from_value(payload["paths"].clone()).map_err(error)?;if paths.len()>100{return Err("An import can publish at most 100 notes at once".into());}let mut out=Vec::new();for relative in paths{let path=s.root.join(&relative);operations::validate(&s.root,&path)?;let absolute=std::fs::canonicalize(&path).map_err(error)?;if crate::path_util::relative_to(&s.root,&absolute).is_none(){return Err("Imported path is outside the vault".into());}let identity=crate::path_util::path_id(&absolute);let found:Option<(String,String,String)>=index.query_row("SELECT id,title,path FROM knowledge_notes WHERE vault_id=?1 AND path=?2 AND deleted=0",params![s.vault_id,identity],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(error)?;if let Some((id,title,absolute))=found{let relative=crate::path_util::relative_to(&s.root,Path::new(&absolute)).ok_or("Source is outside vault")?.to_string_lossy().to_string();out.push(json!({"id":id,"title":title,"path":relative,"hash":"","text":"","missing":false}));}}Ok(json!(out))},
-                "sources"=>sources_page(&c,&index,&s,&payload),
-                "previewSource"=>{let source=resolve(&index,&s,string(&payload,"id")?)?;Ok(json!(source))},
+                "sources"=>sources_page_with_router(&c,&index,&s,&payload,Some(&router)),
+                "previewSource"=>{let source=resolve_with_router(&index,&s,string(&payload,"id")?,Some(&router))?;Ok(json!(source))},
                 "snapshot"=>Ok(json!(snapshot(&app,&s,string(&payload,"collectionId")?,payload["query"].as_str().unwrap_or(""))?)),
                 "artifacts"=>artifacts::list(&c,payload["collectionId"].as_str()),
-                "artifact"=>{let artifact=artifacts::get(&c,string(&payload,"id")?)?;let snap=load_snapshot(&c,&artifact.snapshot_id)?;let changed=snap.sources.iter().any(|old|resolve(&index,&s,&old.id).map_or(true,|new|new.missing||old.hash!=new.hash));Ok(json!({"artifact":artifact,"snapshot":snap,"sourcesChanged":changed,"reviews":artifacts::reviews(&c,string(&payload,"id")?)?,"attempts":artifacts::attempts(&c,string(&payload,"id")?)?}))},
+                "artifact"=>{let artifact=artifacts::get(&c,string(&payload,"id")?)?;let snap=load_snapshot(&c,&artifact.snapshot_id)?;let changed=snap.sources.iter().any(|old|resolve_with_router(&index,&s,&old.id,Some(&router)).map_or(true,|new|new.missing||old.hash!=new.hash));Ok(json!({"artifact":artifact,"snapshot":snap,"sourcesChanged":changed,"reviews":artifacts::reviews(&c,string(&payload,"id")?)?,"attempts":artifacts::attempts(&c,string(&payload,"id")?)?}))},
                 "saveArtifact"=>{let old=artifacts::get(&c,string(&payload,"id")?)?;if old.kind=="flashcards" && old.body["cards"]!=payload["body"]["cards"]{for card in payload["body"]["cards"].as_array_mut().ok_or("Invalid cards")?{let current=old.body["cards"].as_array().unwrap().iter().find(|prior|prior["id"]==card["id"]);if current.is_none_or(|prior|prior["front"]!=card["front"]||prior["back"]!=card["back"]){card["id"]=json!(uuid::Uuid::new_v4().to_string());}}}let mut next=old.clone();next.body=payload["body"].clone();next.title=string(&payload,"title")?.into();artifacts::validate(&next.kind,&next.body)?;artifacts::validate_sources(&next.body,&load_snapshot(&c,&old.snapshot_id)?)?;if payload["version"].as_i64()!=Some(old.version){return Err("Artifact changed; refresh before editing".into());}next.version+=1;artifacts::update(&c,&old,&next)?;Ok(json!(next))},
                 "review"=>artifacts::review(&c,string(&payload,"id")?,string(&payload,"cardId")?,string(&payload,"rating")?,now()),
                 "quizAttempt"=>artifacts::attempt(&c,string(&payload,"id")?,payload["answers"].clone()),
@@ -980,4 +1399,192 @@ pub fn managed(s:&Scope,id:&str)->Result<bool,String>{db(s)?.query_row("SELECT E
   assert_eq!(again["sourceIds"],json!(["note:n1","note:n2"]));
   assert_eq!(again["revision"],2);
  }
+}
+
+#[cfg(test)]
+mod scale_tests {
+    use super::*;
+
+    fn fixture() -> (tempfile::TempDir, Scope, Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let conn = crate::db::Database::open(":memory:").unwrap().conn;
+        let vault_id = knowledge::vault(&conn, &root).unwrap();
+        let scope = Scope {
+            root,
+            vault_id,
+            generation: "g".into(),
+        };
+        (dir, scope, conn)
+    }
+
+    fn add(c: &Connection, s: &Scope, rel: &str) -> String {
+        let path = crate::path_util::path_id(
+            &s.root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR)),
+        );
+        // Notes must exist on disk, or identical bodies read as renames.
+        std::fs::create_dir_all(Path::new(&path).parent().unwrap()).unwrap();
+        std::fs::write(&path, "body").unwrap();
+        knowledge::sync(c, &s.vault_id, &path, "body").unwrap().0
+    }
+
+    #[test]
+    fn folder_ids_are_recursive_literal_and_report_truncation() {
+        let (_dir, s, c) = fixture();
+        add(&c, &s, "a_%/one.md");
+        add(&c, &s, "a_%/deep/two.md");
+        add(&c, &s, "abc/three.md");
+        let all = folder_source_ids(&c, &s, &json!({"folder": "a_%"}), None).unwrap();
+        assert_eq!(all["totalInFolder"], 2);
+        assert_eq!(all["truncated"], false);
+        assert_eq!(all["sourceIds"].as_array().unwrap().len(), 2);
+        let cut = folder_source_ids(&c, &s, &json!({"folder": "a_%", "limit": 1}), None).unwrap();
+        assert_eq!(cut["truncated"], true);
+        assert!(folder_source_ids(&c, &s, &json!({"folder": "../x"}), None).is_err());
+    }
+
+    #[test]
+    fn note_pages_follow_a_keyset_cursor_without_repeats() {
+        let (_dir, s, c) = fixture();
+        for i in 0..150 {
+            add(&c, &s, &format!("d{}/Same.md", i));
+        }
+        add(&c, &s, "Alpha.md");
+        let first = notes_page(&c, &s, &json!({})).unwrap();
+        assert_eq!(first["items"].as_array().unwrap().len(), 100);
+        assert_eq!(first["items"][0]["title"], "Alpha");
+        // A note sorting before the cursor must not shift the next page.
+        add(&c, &s, "Aaa.md");
+        let next = notes_page(&c, &s, &json!({"cursor": first["nextCursor"]})).unwrap();
+        assert_eq!(next["items"].as_array().unwrap().len(), 51);
+        assert!(next["nextCursor"].is_null());
+        let ids: HashSet<String> = first["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain(next["items"].as_array().unwrap())
+            .map(|item| item["id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(ids.len(), 151);
+    }
+
+    #[test]
+    fn paths_resolve_to_their_own_note_during_a_folder_move() {
+        let (_dir, s, c) = fixture();
+        add(&c, &s, "Elsewhere/Same.md");
+        let moving = add(&c, &s, "Old/Same.md");
+        let router = crate::relocation::PathRouter::default();
+        router.add_rule(crate::relocation::ActiveRelocation {
+            id: "r".into(),
+            vault_root: crate::vault_tree::vault_root_key(&s.root),
+            kind: "folder".into(),
+            old_rel: "Old".into(),
+            new_rel: "New".into(),
+            seq: 0,
+        });
+        let found = source_ids_for_paths(
+            &c,
+            &s,
+            &json!({"paths": ["New/Same.md", "Missing.md"]}),
+            Some(&router),
+        )
+        .unwrap();
+        assert_eq!(found["items"].as_array().unwrap().len(), 1);
+        assert_eq!(found["items"][0]["sourceId"], normalize_key(&moving));
+        assert_eq!(found["items"][0]["path"], "New/Same.md");
+        let exact = notes_page_with_router(&c, &s, &json!({"path": "New/Same.md"}), Some(&router))
+            .unwrap();
+        assert_eq!(exact["items"][0]["id"], normalize_key(&moving));
+    }
+
+    fn moving_router(s: &Scope, old: &str, new: &str) -> crate::relocation::PathRouter {
+        let router = crate::relocation::PathRouter::default();
+        router.add_rule(crate::relocation::ActiveRelocation {
+            id: "r".into(),
+            vault_root: crate::vault_tree::vault_root_key(&s.root),
+            kind: "folder".into(),
+            old_rel: old.into(),
+            new_rel: new.into(),
+            seq: 0,
+        });
+        router
+    }
+
+    #[test]
+    fn folder_ids_include_the_folder_being_moved() {
+        let (_dir, s, c) = fixture();
+        add(&c, &s, "A/Old/one.md");
+        add(&c, &s, "A/Old/deep/two.md");
+        add(&c, &s, "B/New/three.md");
+        add(&c, &s, "Other/four.md");
+        let router = moving_router(&s, "A/Old", "B/New");
+        let ids = |folder: &str| {
+            let found = folder_source_ids(&c, &s, &json!({"folder": folder}), Some(&router)).unwrap();
+            assert_eq!(
+                found["totalInFolder"].as_u64().unwrap() as usize,
+                found["sourceIds"].as_array().unwrap().len(),
+                "{folder}"
+            );
+            found["sourceIds"].as_array().unwrap().len()
+        };
+        assert_eq!(ids("B/New"), 3);
+        assert_eq!(ids("b/new/deep"), 1);
+        assert_eq!(ids("B"), 3);
+        assert_eq!(ids(""), 4);
+    }
+
+    #[test]
+    fn a_large_vault_finds_notes_through_indexes() {
+        let (_dir, s, c) = fixture();
+        for i in 0..230 {
+            add(&c, &s, &format!("Bulk/Filler {i:03}.md"));
+        }
+        add(&c, &s, "Zed/Cell biology.md");
+        add(&c, &s, "Celery.md");
+        add(&c, &s, "Excel.md");
+        let titles = |query: &str| {
+            let page = notes_page(&c, &s, &json!({"query": query})).unwrap();
+            page["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["title"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(titles("cel"), ["Celery", "Cell biology"]);
+        assert_eq!(titles("biol"), ["Cell biology"]);
+        assert_eq!(titles("zed/"), ["Cell biology"]);
+        // The middle of a word is only found in small vaults.
+        assert!(titles("xcel").is_empty());
+        let first = notes_page(&c, &s, &json!({"query": "filler"})).unwrap();
+        let second = notes_page(&c, &s, &json!({"query": "filler", "cursor": first["nextCursor"]})).unwrap();
+        let third = notes_page(&c, &s, &json!({"query": "filler", "cursor": second["nextCursor"]})).unwrap();
+        assert_eq!(second["items"][0]["title"], "Filler 100");
+        assert_eq!(third["items"].as_array().unwrap().len(), 30);
+        assert!(third["nextCursor"].is_null());
+    }
+
+    #[test]
+    fn study_lookups_use_indexes() {
+        let (_dir, _s, c) = fixture();
+        for (sql, index) in [
+            (NOTE_AT_SQL, "INDEX"),
+            (NOTE_AT_ANY_CASE_SQL, "idx_knowledge_notes_path_nocase"),
+            (TITLE_PREFIX_PAGE_SQL, "idx_knowledge_notes_vault_title_nocase"),
+            (PATH_PREFIX_SQL, "idx_knowledge_notes_path_nocase"),
+            (FOLDER_COUNT_SQL, "INDEX"),
+            (FOLDER_PAGE_SQL, "INDEX"),
+        ] {
+            let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let params: Vec<String> = (0..stmt.parameter_count()).map(|_| "1".into()).collect();
+            let plan: Vec<String> = stmt
+                .query_map(rusqlite::params_from_iter(params), |r| r.get(3))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            let plan = plan.join("\n");
+            assert!(plan.contains(index), "{sql}: {plan}");
+            assert!(!plan.contains("SCAN knowledge_notes"), "{sql}: {plan}");
+        }
+    }
 }

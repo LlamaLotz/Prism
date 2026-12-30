@@ -1,8 +1,10 @@
 import { test, expect, type Page } from '@playwright/test';
+import { waitForAppRevealed } from './helpers/appRevealed';
 
 const bootEditor = async (page: Page, suffix: string, content: string) => {
   await page.goto(`/tests/notebook/app-harness.html?view=editor&research${suffix}`);
   await expect(page.locator('.sidebar')).toBeVisible({ timeout: 45000 });
+  await waitForAppRevealed(page);
   await page.evaluate((text) => {
     (window as any).fixtureNoteContents['/vault/Loose.md'] = text;
   }, content);
@@ -28,6 +30,7 @@ test('LinkHub keyword Deny is non-destructive and sequential Approve never corru
   // Two mentions after an emoji (non-BMP UTF-16 code unit shift).
   await page.goto('/tests/notebook/app-harness.html?view=editor&research&mentions');
   await expect(page.locator('.sidebar')).toBeVisible({ timeout: 45000 });
+  await waitForAppRevealed(page);
   await page.evaluate(() => {
     (window as any).fixtureNoteContents['/vault/Loose.md'] = '# Loose\n\n🧪 Field notes explain transport. Later Field notes matter.\n';
   });
