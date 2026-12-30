@@ -181,6 +181,12 @@ fn configure_connection(conn: &Connection) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
+/// Starts a write transaction.
+pub(crate) fn begin_immediate(conn: &Connection) -> Result<rusqlite::Transaction<'_>, String> {
+    rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())
+}
+
 /// Runs the full first-open setup (WAL mode + schema migrations). Only called
 /// once per database path per process (and for in-memory databases).
 fn initialize_connection(conn: &Connection) -> Result<(), String> {

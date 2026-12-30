@@ -596,6 +596,114 @@ pub(crate) fn indexed_block_text(heading_path: &str, text: &str) -> String {
     }
 }
 
+/// The key `knowledge_edge_targets.target_key` is looked up by: the reference's
+/// last path segment without a trailing `.md`, ASCII-lowercased to match
+/// SQLite `NOCASE`.
+pub(crate) fn link_target_key(reference: &str) -> String {
+    let last = reference
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .trim();
+    let stem = last
+        .len()
+        .checked_sub(3)
+        .filter(|at| last.is_char_boundary(*at) && last[*at..].eq_ignore_ascii_case(".md"))
+        .map_or(last, |at| &last[..at]);
+    stem.trim().to_ascii_lowercase()
+}
+
+/// Records that this build can no longer vouch for the derived tables when the
+/// vault revision differs from the last one it wrote (an older Prism shares the
+/// database), and restarts the `edge_targets` task. `unwritten_is_stale` also
+/// treats an empty, never-stamped vault as stale.
+pub(crate) fn note_foreign_writes(
+    conn: &Connection,
+    vault_id: &str,
+    unwritten_is_stale: bool,
+) -> Result<bool, String> {
+    let foreign: bool = conn
+        .prepare_cached(
+            "SELECT NOT EXISTS(SELECT 1 FROM maintenance_state m
+                 WHERE m.vault_id=v.id AND m.task='derived_revision'
+                   AND m.cursor=CAST(v.revision AS TEXT))
+               AND (?2 OR v.revision>0 OR EXISTS(SELECT 1 FROM maintenance_state m
+                 WHERE m.vault_id=v.id AND m.task='derived_revision'))
+             FROM knowledge_vaults v WHERE v.id=?1",
+        )
+        .map_err(|e| e.to_string())?
+        .query_row(params![vault_id, unwritten_is_stale], |r| r.get(0))
+        .optional()
+        .map_err(|e| e.to_string())?
+        .unwrap_or(false);
+    if foreign {
+        conn.prepare_cached(
+            "INSERT INTO maintenance_state(vault_id,task,state,cursor,updated_at)
+             SELECT id,'derived_revision','stale',CAST(revision AS TEXT),unixepoch()
+               FROM knowledge_vaults WHERE id=?1
+             ON CONFLICT(vault_id,task) DO UPDATE SET
+               state=excluded.state,cursor=excluded.cursor,updated_at=excluded.updated_at",
+        )
+        .map_err(|e| e.to_string())?
+        .execute([vault_id])
+        .map_err(|e| e.to_string())?;
+        conn.prepare_cached(
+            "UPDATE maintenance_state SET state='pending',cursor=NULL,updated_at=unixepoch()
+             WHERE vault_id=?1 AND task='edge_targets'",
+        )
+        .map_err(|e| e.to_string())?
+        .execute([vault_id])
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(foreign)
+}
+
+/// The only way this build advances a vault revision: the new value is stamped
+/// into `maintenance_state` in the caller's transaction.
+pub(crate) fn bump_vault_revision(conn: &Connection, vault_id: &str) -> Result<(), String> {
+    note_foreign_writes(conn, vault_id, false)?;
+    conn.prepare_cached("UPDATE knowledge_vaults SET revision=revision+1 WHERE id=?1")
+        .map_err(|e| e.to_string())?
+        .execute([vault_id])
+        .map_err(|e| e.to_string())?;
+    conn.prepare_cached(
+        "INSERT INTO maintenance_state(vault_id,task,state,cursor,updated_at)
+         SELECT id,'derived_revision','done',CAST(revision AS TEXT),unixepoch()
+           FROM knowledge_vaults WHERE id=?1
+         ON CONFLICT(vault_id,task) DO UPDATE SET
+           cursor=excluded.cursor,updated_at=excluded.updated_at",
+    )
+    .map_err(|e| e.to_string())?
+    .execute([vault_id])
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// True while derived rows may lag `knowledge_edges`. A vault never written by
+/// this build counts as stale.
+pub(crate) fn derived_data_stale(conn: &Connection, vault_id: &str) -> bool {
+    conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM maintenance_state m JOIN knowledge_vaults v ON v.id=m.vault_id
+             WHERE m.vault_id=?1 AND m.task='derived_revision' AND m.state='done'
+               AND m.cursor=CAST(v.revision AS TEXT))",
+    )
+    .and_then(|mut stmt| stmt.query_row([vault_id], |r| r.get::<_, bool>(0)))
+    .map_or(true, |current| !current)
+}
+
+/// Whether `knowledge_edge_targets` can be relied on for this vault; readers
+/// fall back to `knowledge_edges` until it is.
+pub(crate) fn edge_targets_ready(conn: &Connection, vault_id: &str) -> bool {
+    !derived_data_stale(conn, vault_id)
+        && conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM maintenance_state
+                 WHERE vault_id=?1 AND task='edge_targets' AND state='done')",
+            )
+            .and_then(|mut stmt| stmt.query_row([vault_id], |r| r.get::<_, bool>(0)))
+            .unwrap_or(false)
+}
+
 pub fn sync(
     conn: &Connection,
     vault_id: &str,
@@ -890,7 +998,7 @@ pub(crate) fn sync_in_tx(
                     .map_err(|e| e.to_string())?
                     .execute(params![&id, &bid, target, &link.anchor, b.start_line as i64])
                     .map_err(|e| e.to_string())?;
-                let target_key = target.trim().to_lowercase();
+                let target_key = link_target_key(target);
                 tx.prepare_cached("INSERT OR IGNORE INTO knowledge_edge_targets(source_block,target_ref,source,target_key) VALUES (?1,?2,?3,?4)")
                     .map_err(|e| e.to_string())?
                     .execute(params![&bid, target, &id, target_key])
@@ -944,10 +1052,7 @@ pub(crate) fn sync_in_tx(
         }
     }
     refresh_meta_fts(&tx, path)?;
-    tx.prepare_cached("UPDATE knowledge_vaults SET revision=revision+1 WHERE id=?1")
-        .map_err(|e| e.to_string())?
-        .execute([vault_id])
-        .map_err(|e| e.to_string())?;
+    bump_vault_revision(tx, vault_id)?;
     crate::db::note_graph_changed();
     Ok((id, true))
 }
@@ -955,7 +1060,18 @@ pub(crate) fn sync_in_tx(
 // cannot observe the new path with an old revision/event sequence.
 pub(crate) fn record_path_change(c: &Connection, path: &str, kind: &str) -> Result<(), String> {
     let path = crate::path_util::path_id(Path::new(path));
-    c.execute("UPDATE knowledge_vaults SET revision=revision+1 WHERE id IN (SELECT vault_id FROM knowledge_notes WHERE path=?1 AND deleted=0)", [&path]).map_err(|e| e.to_string())?;
+    let vaults: Vec<String> = {
+        let mut stmt = c
+            .prepare_cached("SELECT vault_id FROM knowledge_notes WHERE path=?1 AND deleted=0")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([&path], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
+    };
+    for vault_id in &vaults {
+        bump_vault_revision(c, vault_id)?;
+    }
     c.execute("INSERT INTO knowledge_events(vault_id,kind,entity_id) SELECT vault_id,?2,id FROM knowledge_notes WHERE path=?1 AND deleted=0", params![path,kind]).map_err(|e|e.to_string())?;
     Ok(())
 }
@@ -1426,11 +1542,7 @@ pub fn reconcile_vault_aliases(
             .map_err(|e| e.to_string())?;
         count += 1;
     }
-    tx.execute(
-        "UPDATE knowledge_vaults SET revision=revision+1 WHERE id=?1",
-        [vault_id],
-    )
-    .map_err(|e| e.to_string())?;
+    bump_vault_revision(&tx, vault_id)?;
     tx.commit().map_err(|e| e.to_string())?;
     for path in rewritten_paths {
         let _ = refresh_meta_fts(conn, &path);
@@ -1682,6 +1794,101 @@ mod tests {
             .unwrap(),
             1
         );
+    }
+
+    #[test]
+    fn link_target_key_is_the_last_segment_without_md_in_ascii_lowercase() {
+        for reference in ["Note", "note", "[x]/Note", "folder/Note", "a\\b\\Note.md", " Note.MD "] {
+            assert_eq!(link_target_key(reference), "note", "{reference}");
+        }
+        // NOCASE folds ASCII only, so non-ASCII letters keep their case.
+        assert_eq!(link_target_key("dir/Été.md"), "Été");
+        assert_eq!(link_target_key("md"), "md");
+    }
+
+    #[test]
+    fn sync_stores_the_link_key_of_the_last_segment() {
+        let c = setup();
+        let v = vault(&c, Path::new("/vault")).unwrap();
+        sync(&c, &v, "/vault/a.md", "[[folder/Note]] and [[Other.md]]").unwrap();
+        let mut stmt = c
+            .prepare("SELECT target_key FROM knowledge_edge_targets ORDER BY target_key")
+            .unwrap();
+        let keys: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(keys, vec!["note".to_string(), "other".to_string()]);
+    }
+
+    fn count(c: &Connection, sql: &str) -> i64 {
+        c.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    /// What an older Prism does: writes edges and the revision only.
+    fn older_prism_write(c: &Connection, vault_id: &str) {
+        c.execute_batch(
+            "DELETE FROM knowledge_edges WHERE target_ref='One';
+             INSERT INTO knowledge_edges(source,source_block,target_ref,start_line)
+               SELECT note_id,id,'folder/Three.md',1 FROM knowledge_blocks LIMIT 1;",
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE knowledge_vaults SET revision=revision+1 WHERE id=?1",
+            [vault_id],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn edge_targets_backfill_covers_existing_vaults_and_resumes() {
+        let c = setup();
+        let v = vault(&c, Path::new("/vault")).unwrap();
+        sync(&c, &v, "/vault/a.md", "[[One]] [[Two]]").unwrap();
+        // An existing database: edges without derived rows or stamps.
+        c.execute_batch("DELETE FROM knowledge_edge_targets; DELETE FROM maintenance_state;")
+            .unwrap();
+        assert!(derived_data_stale(&c, &v));
+        assert!(!edge_targets_ready(&c, &v));
+        let mut batches = 0;
+        schema::run_edge_targets(&c, &v, 1, || { batches += 1; batches <= 1 }, |_| {}).unwrap();
+        assert!(!edge_targets_ready(&c, &v), "interrupted run is not ready");
+        assert_eq!(count(&c, "SELECT count(*) FROM knowledge_edge_targets"), 1);
+        let mut events = Vec::new();
+        schema::run_edge_targets(&c, &v, 1, || true, |p| events.push(p)).unwrap();
+        assert!(edge_targets_ready(&c, &v));
+        assert!(!derived_data_stale(&c, &v));
+        assert_eq!(count(&c, "SELECT count(*) FROM knowledge_edge_targets"), 2);
+        assert_eq!(events.last().unwrap().state, "done");
+        assert_eq!(events.last().unwrap().stage, "edge_targets");
+    }
+
+    #[test]
+    fn writes_by_an_older_prism_are_detected_and_repaired_even_after_our_own_save() {
+        let c = setup();
+        let v = vault(&c, Path::new("/vault")).unwrap();
+        assert!(derived_data_stale(&c, &v), "never written by this build");
+        sync(&c, &v, "/vault/a.md", "[[One]] [[Two]]").unwrap();
+        assert!(!derived_data_stale(&c, &v));
+        schema::run_edge_targets(&c, &v, 10, || true, |_| {}).unwrap();
+        older_prism_write(&c, &v);
+        assert!(derived_data_stale(&c, &v));
+        assert!(!edge_targets_ready(&c, &v));
+        // Our own save afterwards must not hide the foreign write.
+        sync(&c, &v, "/vault/b.md", "unrelated").unwrap();
+        assert!(derived_data_stale(&c, &v));
+        schema::run_edge_targets(&c, &v, 10, || true, |_| {}).unwrap();
+        assert!(edge_targets_ready(&c, &v));
+        let mut stmt = c
+            .prepare("SELECT target_key FROM knowledge_edge_targets ORDER BY target_key")
+            .unwrap();
+        let keys: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(keys, vec!["three".to_string(), "two".to_string()]);
     }
 }
 

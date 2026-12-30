@@ -299,6 +299,177 @@ pub(crate) fn run_deferred_index_build(
     Ok(())
 }
 
+const EDGE_TARGETS_TASK: &str = "edge_targets";
+pub(crate) const EDGE_TARGETS_BATCH: i64 = 2000;
+
+fn write_task_state(
+    conn: &Connection,
+    vault_id: &str,
+    task: &str,
+    state: &str,
+    cursor: Option<&str>,
+) -> Result<(), String> {
+    conn.prepare_cached(
+        "INSERT INTO maintenance_state(vault_id,task,state,cursor,updated_at)
+         VALUES (?1,?2,?3,?4,unixepoch())
+         ON CONFLICT(vault_id,task) DO UPDATE SET
+           state=excluded.state, cursor=excluded.cursor, updated_at=excluded.updated_at",
+    )
+    .map_err(|e| e.to_string())?
+    .execute(params![vault_id, task, state, cursor])
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+const EDGE_FILL_SQL: &str = "SELECT rowid,source,source_block,target_ref FROM knowledge_edges
+     WHERE rowid>?1 ORDER BY rowid LIMIT ?2";
+const EDGE_CLEAN_SQL: &str = "SELECT rowid, NOT EXISTS(SELECT 1 FROM knowledge_edges e
+       WHERE e.source_block=t.source_block AND e.target_ref=t.target_ref)
+     FROM knowledge_edge_targets t WHERE t.rowid>?1 ORDER BY t.rowid LIMIT ?2";
+
+/// One batch of the `edge_targets` task. Returns the next `(phase, rowid)`, or
+/// `None` once both phases are exhausted.
+fn edge_targets_batch(
+    conn: &Connection,
+    phase: &str,
+    after: i64,
+    batch: i64,
+) -> Result<Option<(&'static str, i64)>, String> {
+    let error = |e: rusqlite::Error| e.to_string();
+    if phase == "fill" {
+        let rows: Vec<(i64, String, String, String)> = {
+            let mut stmt = conn.prepare_cached(EDGE_FILL_SQL).map_err(error)?;
+            let rows = stmt
+                .query_map(params![after, batch], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
+                .map_err(error)?;
+            rows.collect::<Result<_, _>>().map_err(error)?
+        };
+        let Some(last) = rows.last().map(|row| row.0) else {
+            return Ok(Some(("clean", 0)));
+        };
+        let mut insert = conn
+            .prepare_cached(
+                "INSERT INTO knowledge_edge_targets(source_block,target_ref,source,target_key)
+                 VALUES (?1,?2,?3,?4)
+                 ON CONFLICT(source_block,target_ref) DO UPDATE SET
+                   source=excluded.source,target_key=excluded.target_key
+                 WHERE source!=excluded.source OR target_key!=excluded.target_key",
+            )
+            .map_err(error)?;
+        for (_, source, block, target) in &rows {
+            insert
+                .execute(params![block, target, source, super::link_target_key(target)])
+                .map_err(error)?;
+        }
+        return Ok(Some(("fill", last)));
+    }
+    let rows: Vec<(i64, bool)> = {
+        let mut stmt = conn.prepare_cached(EDGE_CLEAN_SQL).map_err(error)?;
+        let rows = stmt
+            .query_map(params![after, batch], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(error)?;
+        rows.collect::<Result<_, _>>().map_err(error)?
+    };
+    let Some(last) = rows.last().map(|row| row.0) else {
+        return Ok(None);
+    };
+    let mut delete = conn
+        .prepare_cached("DELETE FROM knowledge_edge_targets WHERE rowid=?1")
+        .map_err(error)?;
+    for (rowid, orphan) in rows {
+        if orphan {
+            delete.execute([rowid]).map_err(error)?;
+        }
+    }
+    Ok(Some(("clean", last)))
+}
+
+/// Fills `knowledge_edge_targets` from `knowledge_edges` and drops rows whose
+/// edge is gone, one short transaction per batch. Resumes from
+/// `maintenance_state`; restarts when an older Prism wrote to the vault.
+/// Stops, leaving the cursor, as soon as `keep_going` returns false.
+pub(crate) fn run_edge_targets(
+    conn: &Connection,
+    vault_id: &str,
+    batch: i64,
+    mut keep_going: impl FnMut() -> bool,
+    mut emit: impl FnMut(IndexMaintenanceProgress),
+) -> Result<(), String> {
+    if vault_id.is_empty() {
+        return Ok(());
+    }
+    super::note_foreign_writes(conn, vault_id, true)?;
+    if super::edge_targets_ready(conn, vault_id) {
+        return Ok(());
+    }
+    let total: i64 = conn
+        .query_row("SELECT COALESCE(MAX(rowid),0) FROM knowledge_edges", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    let mut progress = |done: i64, state: &str| {
+        emit(IndexMaintenanceProgress {
+            stage: EDGE_TARGETS_TASK.into(),
+            done: done.clamp(0, total) as u64,
+            total: total as u64,
+            state: state.into(),
+            message: None,
+        })
+    };
+    progress(0, "running");
+    let mut batches = 0usize;
+    loop {
+        if !keep_going() {
+            return Ok(());
+        }
+        let tx = crate::db::begin_immediate(conn)?;
+        // Read inside the transaction: a foreign write may have reset the task.
+        let cursor: Option<String> = tx
+            .query_row(
+                "SELECT cursor FROM maintenance_state WHERE vault_id=?1 AND task=?2",
+                params![vault_id, EDGE_TARGETS_TASK],
+                |r| r.get(0),
+            )
+            .unwrap_or(None);
+        let (phase, after) = cursor
+            .as_deref()
+            .and_then(|c| c.split_once(':'))
+            .and_then(|(phase, rowid)| Some((phase.to_string(), rowid.parse::<i64>().ok()?)))
+            .unwrap_or_else(|| ("fill".into(), 0));
+        let next = edge_targets_batch(&tx, &phase, after, batch)?;
+        if let Some((phase, rowid)) = next {
+            write_task_state(
+                &tx,
+                vault_id,
+                EDGE_TARGETS_TASK,
+                "running",
+                Some(&format!("{phase}:{rowid}")),
+            )?;
+            tx.commit().map_err(|e| e.to_string())?;
+            batches += 1;
+            if phase == "fill" && batches % 25 == 0 {
+                progress(rowid, "running");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            continue;
+        }
+        if super::note_foreign_writes(&tx, vault_id, false)? {
+            tx.commit().map_err(|e| e.to_string())?;
+            continue;
+        }
+        write_task_state(&tx, vault_id, EDGE_TARGETS_TASK, "done", None)?;
+        tx.execute(
+            "UPDATE maintenance_state SET state='done',updated_at=unixepoch()
+             WHERE vault_id=?1 AND task='derived_revision'",
+            [vault_id],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        progress(total, "done");
+        return Ok(());
+    }
+}
+
 /// Accepts either an owned `AppHandle` or a reference so background starters
 /// can be called from sync and command paths alike.
 pub(crate) trait IntoAppHandle {
