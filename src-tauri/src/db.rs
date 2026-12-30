@@ -3075,6 +3075,8 @@ fn restore_note_if_unchanged(path: &Path, written: &str, original: &str) -> Resu
 }
 
 const TOPIC_RENAME_CHUNK: usize = 200;
+/// Each note of a chunk is rewritten on disk while the mutation lock is held.
+const TOPIC_RENAME_LOCKED_CHUNK: usize = 10;
 
 /// Every spelling under which a tag with `key` may be stored. `NOCASE` folds
 /// ASCII only, so non-ASCII case variants are collected from the stored names:
@@ -3437,7 +3439,7 @@ fn run_topic_journal(
     let mut failures = Vec::new();
     loop {
         let _lock = if lock_per_chunk {
-            Some(crate::knowledge::operations::lock()?)
+            Some(crate::knowledge::operations::lock_batch()?)
         } else {
             None
         };
@@ -3454,7 +3456,11 @@ fn run_topic_journal(
             &variants,
             &new_tag,
             cursor.as_deref(),
-            TOPIC_RENAME_CHUNK,
+            if lock_per_chunk {
+                TOPIC_RENAME_LOCKED_CHUNK
+            } else {
+                TOPIC_RENAME_CHUNK
+            },
         )?;
         updated.extend(chunk.updated);
         failures.extend(chunk.failures);

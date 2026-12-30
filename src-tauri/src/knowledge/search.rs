@@ -1784,7 +1784,17 @@ pub struct Relation {
     pub origin: String,
 }
 #[tauri::command]
-pub fn get_relations(app: tauri::AppHandle, query: RelationQuery) -> Result<Vec<Relation>, String> {
+pub async fn get_relations(
+    app: tauri::AppHandle,
+    query: RelationQuery,
+) -> Result<Vec<Relation>, String> {
+    crate::offload::read(move || get_relations_blocking(app, query)).await
+}
+
+fn get_relations_blocking(
+    app: tauri::AppHandle,
+    query: RelationQuery,
+) -> Result<Vec<Relation>, String> {
     crate::resolver::start_edge_maintenance(&app);
     let scope = super::current(&app)?;
     let c = crate::db::init_db(&app)?;

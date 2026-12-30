@@ -3294,7 +3294,13 @@ pub struct EmbeddingModelStatus {
 /// Reports shared EmbeddingGemma status + stored index counts without loading
 /// or downloading the model.
 #[tauri::command]
-pub fn get_embedding_model_status(
+pub async fn get_embedding_model_status(
+    app: tauri::AppHandle,
+) -> Result<EmbeddingModelStatus, String> {
+    crate::offload::read(move || get_embedding_model_status_blocking(app)).await
+}
+
+fn get_embedding_model_status_blocking(
     app: tauri::AppHandle,
 ) -> Result<EmbeddingModelStatus, String> {
     let availability =

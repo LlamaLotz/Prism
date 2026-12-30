@@ -448,11 +448,7 @@ pub fn config_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 /// run) or the file is corrupt — the caller falls back to legacy localStorage
 /// settings and re-saves, so a corrupt file never bricks the app.
 pub fn load_runtime_config(app: &tauri::AppHandle) -> Option<RuntimeConfig> {
-    let path = config_path(app).ok()?;
-    let raw = std::fs::read_to_string(&path).ok()?;
-    let mut config: RuntimeConfig = serde_json::from_str(&raw).ok()?;
-    config.normalize();
-    Some(config)
+    load_config_at(&config_path(app).ok()?)
 }
 
 /// Persists the config to disk (pretty-printed JSON for debuggability).
@@ -468,6 +464,44 @@ pub fn save_runtime_config(
     config: &RuntimeConfig,
 ) -> Result<RuntimeConfig, String> {
     save_config_at(&config_path(app)?, config, migrate_key)
+}
+
+/// Held from reading the settings to writing them back, so an older copy never
+/// replaces a change made meanwhile. Not reentrant.
+static SETTINGS_FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// For a caller that reads, changes and saves the settings itself.
+pub fn lock_settings() -> std::sync::MutexGuard<'static, ()> {
+    SETTINGS_FILE.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Applies `change` to the stored settings (the defaults when there are none)
+/// and saves them if it returns true.
+pub fn update_runtime_config(
+    app: &tauri::AppHandle,
+    change: impl FnOnce(&mut RuntimeConfig) -> bool,
+) -> Result<(), String> {
+    update_config_at(&config_path(app)?, change, migrate_key)
+}
+
+fn update_config_at(
+    path: &std::path::Path,
+    change: impl FnOnce(&mut RuntimeConfig) -> bool,
+    store_key: impl FnMut(&mut OmniRouteConfig) -> Result<(), String>,
+) -> Result<(), String> {
+    let _settings = lock_settings();
+    let mut config = load_config_at(path).unwrap_or_default();
+    if change(&mut config) {
+        save_config_at(path, &config, store_key)?;
+    }
+    Ok(())
+}
+
+fn load_config_at(path: &std::path::Path) -> Option<RuntimeConfig> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let mut config: RuntimeConfig = serde_json::from_str(&raw).ok()?;
+    config.normalize();
+    Some(config)
 }
 
 fn save_config_at(
@@ -527,6 +561,42 @@ fn save_config_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlapping_changes_to_the_settings_are_both_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        save_config_at(&path, &RuntimeConfig::default(), |_| Ok(())).unwrap();
+        let (reading, first_has_read) = std::sync::mpsc::channel();
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                update_config_at(
+                    &path,
+                    |config| {
+                        reading.send(()).unwrap();
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                        config.web_search_mcp_enabled = true;
+                        true
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap();
+            });
+            first_has_read.recv().unwrap();
+            update_config_at(
+                &path,
+                |config| {
+                    config.ingestion_engine = IngestionEngine::Rust;
+                    true
+                },
+                |_| Ok(()),
+            )
+            .unwrap();
+        });
+        let kept = load_config_at(&path).unwrap();
+        assert!(kept.web_search_mcp_enabled);
+        assert!(matches!(kept.ingestion_engine, IngestionEngine::Rust));
+    }
 
     #[test]
     fn settings_save_round_trip_returns_the_canonical_config() {

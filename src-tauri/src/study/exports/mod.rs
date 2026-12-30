@@ -279,6 +279,7 @@ pub async fn study_save_as_note(
     id: String,
     folder: Option<String>,
 ) -> Result<Value, String> {
+    let _writing = crate::offload::writing();
     let s = scope(&app, &vault_path)?;
     tauri::async_runtime::spawn_blocking(move || {
         let _lock = operations::lock()?;

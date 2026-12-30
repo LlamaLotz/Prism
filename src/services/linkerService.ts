@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { serialQueue } from './serialQueue';
 import type { ChangeSet } from '@codemirror/state';
 import { listen } from '@tauri-apps/api/event';
 import { vaultPathsEqual, type NoteFile, type VaultTreeResync } from '../types';
@@ -330,17 +331,20 @@ const normalizeTopicNoteItem = (raw: any): TopicNoteItem => ({
   title: String(raw?.title ?? ''),
 });
 
+// Starting and stopping apply in the order they were asked for.
+const switchWatcher = serialQueue();
+
 export const linkerService = {
   async initLinker(patterns: string[]): Promise<void> {
     await invoke('init_linker', { patterns });
   },
 
   async startWatchingVault(vaultPath: string): Promise<void> {
-    await invoke('start_watching_vault', { vaultPath });
+    await switchWatcher(() => invoke('start_watching_vault', { vaultPath }));
   },
 
   async stopWatchingVault(): Promise<void> {
-    await invoke('stop_watching_vault');
+    await switchWatcher(() => invoke('stop_watching_vault'));
   },
 
   async getVaultDictionary(): Promise<[string, string][]> {

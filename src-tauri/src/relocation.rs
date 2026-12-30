@@ -19,6 +19,9 @@ use crate::db;
 use crate::vault_tree;
 use crate::vault_tree::{parent_rel_of, rel_under};
 
+/// Notes re-keyed per hold of the mutation lock.
+const RELOCATION_SLICE: usize = 25;
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RelocateVaultEntryRequest {
@@ -1479,18 +1482,19 @@ pub fn run_relocation_job(
                     new_title,
                 });
             }
-            let _mutation = crate::knowledge::operations::lock()?;
-            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-            tx.execute_batch("PRAGMA defer_foreign_keys=ON")
-                .map_err(|e| e.to_string())?;
-            apply_relocation_updates_in_tx(&tx, &updates)?;
-            moved_count = moved_count
-                .saturating_add(updates.len() as i64)
-                .min(row.total_items.max(1));
-            row.moved_items = moved_count;
-            save_relocation(&tx, &row)?;
-            tx.commit().map_err(|e| e.to_string())?;
-            drop(_mutation);
+            for slice in updates.chunks(RELOCATION_SLICE) {
+                let _mutation = crate::knowledge::operations::lock_batch()?;
+                let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+                tx.execute_batch("PRAGMA defer_foreign_keys=ON")
+                    .map_err(|e| e.to_string())?;
+                apply_relocation_updates_in_tx(&tx, slice)?;
+                moved_count = moved_count
+                    .saturating_add(slice.len() as i64)
+                    .min(row.total_items.max(1));
+                row.moved_items = moved_count;
+                save_relocation(&tx, &row)?;
+                tx.commit().map_err(|e| e.to_string())?;
+            }
             emit_fn(&row);
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -1519,7 +1523,6 @@ pub fn run_relocation_job(
                 if rows.is_empty() {
                     break;
                 }
-                let _mutation = crate::knowledge::operations::lock()?;
                 let updates: Vec<RelocationUpdate> = rows
                     .into_iter()
                     .map(|old_path| {
@@ -1538,12 +1541,14 @@ pub fn run_relocation_job(
                         }
                     })
                     .collect();
-                let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-                tx.execute_batch("PRAGMA defer_foreign_keys=ON")
-                    .map_err(|e| e.to_string())?;
-                apply_relocation_updates_in_tx(&tx, &updates)?;
-                tx.commit().map_err(|e| e.to_string())?;
-                drop(_mutation);
+                for slice in updates.chunks(RELOCATION_SLICE) {
+                    let _mutation = crate::knowledge::operations::lock_batch()?;
+                    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+                    tx.execute_batch("PRAGMA defer_foreign_keys=ON")
+                        .map_err(|e| e.to_string())?;
+                    apply_relocation_updates_in_tx(&tx, slice)?;
+                    tx.commit().map_err(|e| e.to_string())?;
+                }
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
@@ -1827,6 +1832,7 @@ pub async fn relocate_vault_entry(
     app: AppHandle,
     request: RelocateVaultEntryRequest,
 ) -> Result<RelocateVaultEntryResponse, String> {
+    let _writing = crate::offload::writing();
     tauri::async_runtime::spawn_blocking(move || relocate_vault_entry_sync(&app, request))
         .await
         .map_err(|e| e.to_string())?

@@ -2985,15 +2985,16 @@ fn prepare_document_batch_inner(
         return Err(format!("Batch extraction failed: {detail}"));
     }
 
-    let _guard = operations::lock()?;
-    if super::current(app)?.generation != s.generation {
-        return Err(conflict("Vault changed during extraction"));
-    }
     let mut imports = Vec::new();
     for source in &mut prepared {
         let Some(document) = source.document.take() else {
             continue;
         };
+        // One hold per source: a batch must not block saves until its end.
+        let _guard = operations::lock_batch()?;
+        if super::current(app)?.generation != s.generation {
+            return Err(conflict("Vault changed during extraction"));
+        }
         let warnings = document.warnings.clone();
         let plan = match create_batch_plan(
             &c,
@@ -3030,6 +3031,7 @@ fn prepare_document_batch_inner(
             .unwrap_or_else(|| "No import plans could be created".into());
         return Err(format!("Batch import failed: {detail}"));
     }
+    let _guard = operations::lock()?;
     evict(&c, &s)?;
     let _ = app.emit(
         "ingestion-progress",

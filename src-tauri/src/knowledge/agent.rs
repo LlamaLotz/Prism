@@ -2998,7 +2998,9 @@ pub async fn agent_call_tool(
             let app2 = app.clone();
             let pending_result =
                 tauri::async_runtime::spawn_blocking(move || -> Result<PendingEdit, String> {
-                    let _guard = super::operations::lock()?;
+                    // No mutation lock: a preview writes nothing and reading a folder
+                    // can take long. `apply` compares every file with the snapshot
+                    // taken here before it changes anything.
                     let runtime_app = app2.clone();
                     let mut pending = match tool_clone.as_str() {
                         "edit_note" => preview_edit_note(app2, input),
@@ -3122,7 +3124,15 @@ pub async fn agent_call_tool(
 }
 
 #[tauri::command]
-pub fn agent_list_pending(app: tauri::AppHandle) -> Result<Vec<PendingView>, String> {
+pub async fn agent_list_pending(
+    app: tauri::AppHandle,
+) -> Result<Vec<PendingView>, String> {
+    crate::offload::read(move || agent_list_pending_blocking(app)).await
+}
+
+fn agent_list_pending_blocking(
+    app: tauri::AppHandle,
+) -> Result<Vec<PendingView>, String> {
     let scope = super::current(&app)?;
     prune_expired(&scope.generation);
     let map = pending_map().lock().unwrap();
@@ -3141,6 +3151,7 @@ pub async fn agent_resolve_pending(
     id: String,
     approved: bool,
 ) -> Result<serde_json::Value, String> {
+    let _writing = crate::offload::writing();
     let scope = super::current(&app)?;
     let pending = {
         let mut map = pending_map().lock().unwrap();
@@ -3175,16 +3186,22 @@ pub async fn agent_resolve_pending(
 }
 
 #[tauri::command]
-pub fn agent_undo_last(
+pub async fn agent_undo_last(
     app: tauri::AppHandle,
     note_path: String,
 ) -> Result<serde_json::Value, String> {
+    crate::offload::write(move || agent_undo_last_blocking(app, note_path)).await
+}
+
+fn agent_undo_last_blocking(
+    app: tauri::AppHandle,
+    note_path: String,
+) -> Result<serde_json::Value, String> {
+    // One guard: no other mutation may come between choosing and undoing.
+    let _guard = super::operations::lock()?;
     let scope = super::current(&app)?;
-    let id = {
-        let _guard = super::operations::lock()?;
-        let conn = crate::db::init_db(&app)?;
-        super::operations::newest_for_path(&conn, &scope, &note_path)?
-    };
+    let conn = crate::db::init_db(&app)?;
+    let id = super::operations::newest_for_path(&conn, &scope, &note_path)?;
     let id = if let Some(child) = id.strip_prefix("import:") {
         child
             .rsplit_once(':')
@@ -3193,10 +3210,16 @@ pub fn agent_undo_last(
     } else {
         id
     };
-    agent_undo_operation(app, id)
+    undo_locked(&app, &scope, &conn, id)
 }
 #[tauri::command]
-pub fn agent_list_operations(
+pub async fn agent_list_operations(
+    app: tauri::AppHandle,
+) -> Result<Vec<super::operations::OperationView>, String> {
+    crate::offload::read(move || agent_list_operations_blocking(app)).await
+}
+
+fn agent_list_operations_blocking(
     app: tauri::AppHandle,
 ) -> Result<Vec<super::operations::OperationView>, String> {
     let _guard = super::operations::lock()?;
@@ -3210,18 +3233,35 @@ pub fn agent_list_operations(
     Ok(views)
 }
 #[tauri::command]
-pub fn agent_undo_operation(
+pub async fn agent_undo_operation(
+    app: tauri::AppHandle,
+    operation_id: String,
+) -> Result<serde_json::Value, String> {
+    crate::offload::write(move || agent_undo_operation_blocking(app, operation_id)).await
+}
+
+fn agent_undo_operation_blocking(
     app: tauri::AppHandle,
     operation_id: String,
 ) -> Result<serde_json::Value, String> {
     let _guard = super::operations::lock()?;
     let scope = super::current(&app)?;
     let conn = crate::db::init_db(&app)?;
+    undo_locked(&app, &scope, &conn, operation_id)
+}
+
+/// The caller holds [`super::operations::lock`].
+fn undo_locked(
+    app: &tauri::AppHandle,
+    scope: &super::Scope,
+    conn: &rusqlite::Connection,
+    operation_id: String,
+) -> Result<serde_json::Value, String> {
     if operation_id.starts_with("document:") {
-        let result = super::documents::undo_import(&conn, &scope, &operation_id)?;
+        let result = super::documents::undo_import(conn, scope, &operation_id)?;
         super::emit(
-            &app,
-            &conn,
+            app,
+            conn,
             &scope.vault_id,
             "document_undone",
             &operation_id,
@@ -3231,19 +3271,29 @@ pub fn agent_undo_operation(
     if operation_id.starts_with("import:") {
         return Err("CONFLICT: Undo the complete document import instead".into());
     }
-    let mutation = super::operations::undo(&conn, &scope, &operation_id)?;
-    super::emit(&app, &conn, &scope.vault_id, "agent_undone", &operation_id).map_err(|e| {
+    let mutation = super::operations::undo(conn, scope, &operation_id)?;
+    super::emit(app, conn, &scope.vault_id, "agent_undone", &operation_id).map_err(|e| {
         format!(
             "PERSISTENCE: Operation {operation_id} undone but its event could not be saved: {e}"
         )
     })?;
     Ok(
-        serde_json::json!({"operationId":operation_id,"notePath":mutation.source,"relativePath":vault_relative(&scope,&mutation.source),"restoredVersion":null,"preview":"Restored the recorded state before this agent operation"}),
+        serde_json::json!({"operationId":operation_id,"notePath":mutation.source,"relativePath":vault_relative(scope,&mutation.source),"restoredVersion":null,"preview":"Restored the recorded state before this agent operation"}),
     )
 }
 
 #[tauri::command]
-pub fn agent_recheck_operation(app: tauri::AppHandle, operation_id: String) -> Result<(), String> {
+pub async fn agent_recheck_operation(
+    app: tauri::AppHandle,
+    operation_id: String,
+) -> Result<(), String> {
+    crate::offload::write(move || agent_recheck_operation_blocking(app, operation_id)).await
+}
+
+fn agent_recheck_operation_blocking(
+    app: tauri::AppHandle,
+    operation_id: String,
+) -> Result<(), String> {
     let _guard = super::operations::lock()?;
     let scope = super::current(&app)?;
     let conn = crate::db::init_db(&app)?;

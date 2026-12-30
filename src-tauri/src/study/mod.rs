@@ -808,6 +808,7 @@ fn save_collection(
 
 #[tauri::command]
 pub async fn study_request(app:tauri::AppHandle,vault_path:String,action:String,mut payload:Value)->Result<Value,String>{
+    let _writing = crate::offload::writing();
     let s=scope(&app,&vault_path)?;
     tauri::async_runtime::spawn_blocking(move||{
         with_study_action_lock(&action, || {

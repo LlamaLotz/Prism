@@ -551,7 +551,15 @@ fn delete_from_dir(dir: &Path, id: &str) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub fn list_custom_fonts(app: tauri::AppHandle) -> Result<CustomFontListResponse, String> {
+pub async fn list_custom_fonts(
+    app: tauri::AppHandle,
+) -> Result<CustomFontListResponse, String> {
+    crate::offload::read(move || list_custom_fonts_blocking(app)).await
+}
+
+fn list_custom_fonts_blocking(
+    app: tauri::AppHandle,
+) -> Result<CustomFontListResponse, String> {
     let dir = fonts_dir(&app)?;
     Ok(CustomFontListResponse {
         fonts: list_from_dir(&dir)?,
@@ -587,7 +595,14 @@ pub async fn import_custom_font(
 }
 
 #[tauri::command]
-pub fn read_custom_font_data(
+pub async fn read_custom_font_data(
+    app: tauri::AppHandle,
+    request: ReadCustomFontDataRequest,
+) -> Result<CustomFontData, String> {
+    crate::offload::read(move || read_custom_font_data_blocking(app, request)).await
+}
+
+fn read_custom_font_data_blocking(
     app: tauri::AppHandle,
     request: ReadCustomFontDataRequest,
 ) -> Result<CustomFontData, String> {
@@ -596,7 +611,14 @@ pub fn read_custom_font_data(
 }
 
 #[tauri::command]
-pub fn delete_custom_font(
+pub async fn delete_custom_font(
+    app: tauri::AppHandle,
+    request: DeleteCustomFontRequest,
+) -> Result<CustomFontDeleteResponse, String> {
+    crate::offload::write(move || delete_custom_font_blocking(app, request)).await
+}
+
+fn delete_custom_font_blocking(
     app: tauri::AppHandle,
     request: DeleteCustomFontRequest,
 ) -> Result<CustomFontDeleteResponse, String> {

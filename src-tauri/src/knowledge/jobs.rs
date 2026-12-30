@@ -410,6 +410,7 @@ pub fn cancel_knowledge_job_sync(app: &tauri::AppHandle, id: &str) -> Result<boo
 }
 #[tauri::command]
 pub async fn cancel_knowledge_job(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    let _writing = crate::offload::writing();
     tauri::async_runtime::spawn_blocking(move || {
         cancel_knowledge_job_sync(&app, &id).map(|_| ())
     })

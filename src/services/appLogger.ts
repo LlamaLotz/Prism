@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { serialQueue } from './serialQueue';
 
 // Fire-and-forget app logging. Entries are batched and flushed every
 // FLUSH_INTERVAL_MS so high-frequency actions (autosaves, jumps) don't
@@ -10,6 +11,8 @@ type LogLevel = 'INFO' | 'WARN' | 'ERROR';
 const FLUSH_INTERVAL_MS = 500;
 const MAX_QUEUE = 200;
 
+// Lines reach the file in the order they were logged.
+const append = serialQueue();
 let queue: { level: LogLevel; message: string }[] = [];
 let timer: ReturnType<typeof setTimeout> | null = null;
 
@@ -21,7 +24,7 @@ function flush() {
   const batch = queue;
   queue = [];
   for (const entry of batch) {
-    invoke('append_app_log', { level: entry.level, message: entry.message }).catch(
+    append(() => invoke('append_app_log', { level: entry.level, message: entry.message })).catch(
       () => {
         // Logging must never break app flow; swallow silently.
       },
