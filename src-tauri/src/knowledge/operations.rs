@@ -1001,6 +1001,17 @@ mod tests {
         }
     }
     #[test]
+    fn a_new_note_in_a_folder_asks_for_the_next_rescan() {
+        let (_dir, db, s) = fixture();
+        std::fs::create_dir_all(s.root.join("Area")).unwrap();
+        let path = crate::path_util::path_id(&s.root.join("Area").join("new.md"));
+        let mutation = capture(&db.conn, &s, "create_note", &path, None, "", "body").unwrap();
+        let before = crate::vault_tree::missed_changes_epoch();
+        apply(&db.conn, &s, &mutation).unwrap();
+        assert!(crate::vault_tree::missed_changes_epoch() > before);
+    }
+
+    #[test]
     fn recovery_does_not_bless_a_replaced_postimage() {
         let (_dir, db, s) = fixture();
         let p = note(&db.conn, &s, "a.md", "before");

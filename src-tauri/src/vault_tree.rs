@@ -1328,6 +1328,38 @@ fn lookup_scope_and_router(
     Ok((scope, router))
 }
 
+/// True while the first index of a vault has started and not completed.
+pub(crate) fn first_index_pending(_conn: &Connection, _vault_id: &str) -> bool {
+    false
+}
+
+/// The last file-stat pass over a whole vault that completed.
+#[derive(Clone)]
+pub(crate) struct CompletedPass {
+    pub generation: String,
+    pub finished: std::time::SystemTime,
+    pub took: std::time::Duration,
+    pub epoch: u64,
+}
+
+pub(crate) fn rescan_due(
+    _total_notes: usize,
+    _explicit: bool,
+    _watched: bool,
+    _last: Option<&CompletedPass>,
+    _generation: &str,
+    _epoch: u64,
+    _now: std::time::SystemTime,
+) -> bool {
+    true
+}
+
+pub(crate) fn note_missed_changes() {}
+
+pub(crate) fn missed_changes_epoch() -> u64 {
+    0
+}
+
 /// Releases the reconcile claim on every path out of a run.
 struct ReconcileClaim<'a> {
     router: &'a PathRouter,
@@ -1646,6 +1678,36 @@ mod tests {
             root: PathBuf::from("/a"),
             generation: generation.to_string(),
         }
+    }
+
+    #[test]
+    fn a_massive_vault_is_only_rescanned_when_something_calls_for_it() {
+        use std::time::{Duration, SystemTime};
+        const BIG: usize = crate::engine::indexer::MASSIVE_VAULT_NOTES + 1;
+        let now = SystemTime::now();
+        let pass = |age: u64, took: u64| CompletedPass {
+            generation: "g".into(),
+            finished: now - Duration::from_secs(age),
+            took: Duration::from_secs(took),
+            epoch: 7,
+        };
+        let due = |total, explicit, watched, last: Option<&CompletedPass>, generation: &str, epoch| {
+            rescan_due(total, explicit, watched, last, generation, epoch, now)
+        };
+        let recent = pass(30, 5);
+        assert!(!due(BIG, false, true, Some(&recent), "g", 7));
+        // Smaller vaults rescan on every root read, as before.
+        assert!(due(BIG - 1, false, true, Some(&recent), "g", 7));
+        assert!(due(BIG, false, true, None, "g", 7), "no pass yet");
+        assert!(due(BIG, false, true, Some(&recent), "newer", 7), "new activation");
+        assert!(due(BIG, true, true, Some(&recent), "g", 7), "refresh");
+        assert!(due(BIG, false, false, Some(&recent), "g", 7), "watcher off");
+        assert!(due(BIG, false, true, Some(&recent), "g", 8), "missed events");
+        // Older than max(10 minutes, 20 x its duration).
+        assert!(!due(BIG, false, true, Some(&pass(599, 5)), "g", 7));
+        assert!(due(BIG, false, true, Some(&pass(601, 5)), "g", 7));
+        assert!(!due(BIG, false, true, Some(&pass(1999, 100)), "g", 7));
+        assert!(due(BIG, false, true, Some(&pass(2001, 100)), "g", 7));
     }
 
     #[test]

@@ -366,6 +366,30 @@ pub fn vault(conn: &Connection, root: &Path) -> Result<String, String> {
     Ok(id)
 }
 
+/// The stored vault whose root is another spelling of `root`.
+pub(crate) fn find_vault_alias(
+    conn: &Connection,
+    root: &Path,
+    resolve: impl Fn(&Path) -> Option<PathBuf> + Clone + Send + 'static,
+    _limit: std::time::Duration,
+) -> Result<Option<String>, String> {
+    let mut stmt = conn
+        .prepare("SELECT id,root FROM knowledge_vaults")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    Ok(rows
+        .into_iter()
+        .find(|(_, stored)| {
+            resolve(Path::new(stored))
+                .is_some_and(|resolved| crate::path_util::same_root(&resolved, root))
+        })
+        .map(|(id, _)| id))
+}
+
 /// Whether an optional legacy table exists on this connection. Search and
 /// metadata indexing tolerate databases that only carry the knowledge schema.
 pub(crate) fn table_exists(conn: &Connection, name: &str) -> bool {
@@ -2408,6 +2432,33 @@ mod vault_alias_tests {
 #[cfg(test)]
 mod tag_reconcile_tests {
     use super::*;
+
+    #[test]
+    fn an_unreachable_stored_root_cannot_stall_opening_another_vault() {
+        use std::time::{Duration, Instant};
+        let database = crate::db::Database::open(":memory:").unwrap();
+        let c = &database.conn;
+        for (id, root) in [("dead", "/mnt/dead"), ("alias", "/mnt/alias")] {
+            c.execute("INSERT INTO knowledge_vaults(id,root) VALUES (?1,?2)", params![id, root])
+                .unwrap();
+        }
+        let resolve = |stored: &Path| {
+            if stored.ends_with("dead") {
+                std::thread::sleep(Duration::from_secs(20));
+            }
+            stored.ends_with("alias").then(|| PathBuf::from("/data/notes"))
+        };
+        let started = Instant::now();
+        // The reachable alias still matches; the dead drive is waited for briefly.
+        let found = find_vault_alias(c, Path::new("/data/notes"), resolve, Duration::from_millis(300));
+        assert_eq!(found.unwrap().as_deref(), Some("alias"));
+        let missing = find_vault_alias(c, Path::new("/data/other"), resolve, Duration::from_millis(300));
+        assert_eq!(missing.unwrap(), None);
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+        // A plain string match never touches a drive.
+        let direct = find_vault_alias(c, Path::new("/mnt/dead"), |_| panic!("resolved"), Duration::ZERO);
+        assert_eq!(direct.unwrap(), None);
+    }
 
     #[test]
     fn preparing_activation_reads_no_note_and_the_tag_pass_runs_separately() {

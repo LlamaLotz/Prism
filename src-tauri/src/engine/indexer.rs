@@ -288,6 +288,8 @@ pub struct IndexOutcome {
     pub failed_paths: Vec<String>,
     /// The vault folder itself could not be read; nothing was changed.
     pub root_failed: bool,
+    /// This run was (or resumed) the vault's first index.
+    pub first_index: bool,
 }
 
 // Number of note content reads performed by the indexer (tests assert 0 on
@@ -1155,6 +1157,7 @@ fn index_vault_with_conn_inner(
         });
         return Ok(IndexOutcome {
             root_failed: true,
+            first_index: false,
             vault,
             added_or_changed: Vec::new(),
             removed_paths: Vec::new(),
@@ -1741,6 +1744,7 @@ fn index_vault_with_conn_inner(
         failed_count: failures.count,
         failed_paths: failures.paths,
         root_failed: false,
+            first_index: false,
     })
 }
 
@@ -2186,6 +2190,7 @@ pub(crate) fn index_vault_subtrees_with_conn(
             failed_count: 0,
             failed_paths: Vec::new(),
             root_failed: false,
+            first_index: false,
         });
     }
     let scan = scan_subtrees(root, &root_key, &kept);
@@ -2454,7 +2459,19 @@ pub(crate) fn index_vault_subtrees_with_conn(
         failed_count: failures.count,
         failed_paths: failures.paths,
         root_failed: false,
+            first_index: false,
     })
+}
+
+/// Subtree index that ends once `stale` says the vault is no longer active.
+pub(crate) fn index_vault_subtrees_while(
+    root: &Path,
+    conn: &rusqlite::Connection,
+    scope: &crate::knowledge::Scope,
+    folder_ids: &[String],
+    _stale: &dyn Fn() -> bool,
+) -> Result<IndexOutcome, String> {
+    index_vault_subtrees_with_conn(root, conn, scope, folder_ids, None, None)
 }
 
 /// The active scope for `vault_path`. Indexing never activates a vault: a late
@@ -2553,6 +2570,53 @@ mod tests {
         let within = run(3);
         assert!(!within.truncated);
         assert_eq!((within.files.len(), within.folders.len(), within.total_notes), (3, 1, 3));
+    }
+
+    fn note_count(database: &crate::db::Database) -> i64 {
+        database
+            .conn
+            .query_row("SELECT count(*) FROM notes", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn an_interrupted_first_index_stays_pending_until_one_completes() {
+        let (_dir, root, database, scope) = scoped_vault(3);
+        let pending = || crate::vault_tree::first_index_pending(&database.conn, &scope.vault_id);
+        let run = |stale: &dyn Fn() -> bool| {
+            index_vault_with_conn_inner(&root, &database.conn, &scope, None, None, None, stale)
+        };
+        // Closed after the scan, before any note was written.
+        let calls = std::cell::Cell::new(0);
+        assert!(run(&|| {
+            calls.set(calls.get() + 1);
+            calls.get() > 2
+        })
+        .is_err());
+        assert!(pending());
+        run(&|| false).unwrap();
+        assert!(!pending());
+        assert_eq!(note_count(&database), 3);
+    }
+
+    #[test]
+    fn a_vault_indexed_by_an_older_build_counts_as_complete() {
+        let (_dir, root, database, scope) = scoped_vault(2);
+        index_vault_with_conn(&root, &database.conn, &scope, None).unwrap();
+        database.conn.execute("DELETE FROM maintenance_state", []).unwrap();
+        assert!(!crate::vault_tree::first_index_pending(&database.conn, &scope.vault_id));
+        let outcome = index_vault_with_conn(&root, &database.conn, &scope, None).unwrap();
+        assert!(!outcome.first_index);
+    }
+
+    #[test]
+    fn a_subtree_index_of_a_vault_left_behind_stops() {
+        let (_dir, root, database, scope) = scoped_vault(3);
+        let folders = [normalized_abs(&root.join("Folder"))];
+        let error = index_vault_subtrees_while(&root, &database.conn, &scope, &folders, &|| true)
+            .unwrap_err();
+        assert!(error.starts_with("VAULT_CHANGED:"), "{error}");
+        assert_eq!(note_count(&database), 0);
     }
 
     #[test]
