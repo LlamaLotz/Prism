@@ -21,8 +21,9 @@ use memmap2::Mmap;
 
 /// Signature width of a note vector.
 pub const NOTE_BITS: usize = 768;
-/// Signature width of a block vector.
-pub const BLOCK_BITS: usize = 256;
+/// Signature width of a block vector. 256 bits lose too many neighbours among
+/// millions of blocks, however large the candidate pool.
+pub const BLOCK_BITS: usize = 768;
 
 const MAGIC: &[u8; 8] = b"PRSMSIG1";
 const VERSION: u32 = 1;
@@ -55,15 +56,14 @@ fn splitmix(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// Signature of `vector`: random sign flips and a Walsh-Hadamard transform (a
-/// cheap random rotation), then one bit per output component.
-pub fn signature(vector: &[f32], bits: usize) -> Vec<u64> {
+/// `bits` components of `vector` after random sign flips and a Walsh-Hadamard
+/// transform (a cheap random rotation).
+fn rotate(vector: &[f32], bits: usize) -> Vec<f32> {
     let size = vector.len().next_power_of_two().max(2);
-    let mut out = vec![0u64; bits / 64];
+    let mut out = Vec::with_capacity(bits);
     let mut buffer = vec![0.0f32; size];
-    let mut bit = 0usize;
     let mut round = 0u64;
-    while bit < bits {
+    while out.len() < bits {
         for (i, slot) in buffer.iter_mut().enumerate() {
             let value = vector.get(i).copied().unwrap_or(0.0);
             let flip = splitmix((round << 32) | i as u64) & 1 == 1;
@@ -79,15 +79,63 @@ pub fn signature(vector: &[f32], bits: usize) -> Vec<u64> {
             }
             half *= 2;
         }
-        for value in buffer.iter().take(bits - bit) {
-            if *value > 0.0 {
-                out[bit / 64] |= 1 << (bit % 64);
-            }
-            bit += 1;
-        }
+        out.extend(buffer.iter().take(bits - out.len()));
         round += 1;
     }
     out
+}
+
+fn signs(rotated: &[f32]) -> Vec<u64> {
+    let mut out = vec![0u64; rotated.len() / 64];
+    for (bit, value) in rotated.iter().enumerate() {
+        if *value > 0.0 {
+            out[bit / 64] |= 1 << (bit % 64);
+        }
+    }
+    out
+}
+
+/// Signature of `vector`: one bit per rotated component.
+pub fn signature(vector: &[f32], bits: usize) -> Vec<u64> {
+    signs(&rotate(vector, bits))
+}
+
+/// A query prepared for both stages: its own signature for the Hamming scan,
+/// and its rotated components to re-score the survivors. The second score keeps
+/// the query unquantized: the sum of its components signed by the document's
+/// bits, read from a table of every byte value.
+pub struct Probe {
+    signature: Vec<u64>,
+    table: Vec<f32>,
+}
+
+impl Probe {
+    pub fn new(vector: &[f32], bits: usize) -> Self {
+        let rotated = rotate(vector, bits);
+        let mut table = vec![0.0f32; bits / 8 * 256];
+        for (entries, parts) in table.chunks_exact_mut(256).zip(rotated.chunks_exact(8)) {
+            // Set bits add their component; the rest of the signed sum is the
+            // same for every document.
+            for byte in 1..256usize {
+                let bit = byte.trailing_zeros() as usize;
+                entries[byte] = entries[byte & (byte - 1)] + parts[bit];
+            }
+        }
+        Probe {
+            signature: signs(&rotated),
+            table,
+        }
+    }
+
+    fn score(&self, document: &[u64]) -> f32 {
+        let mut score = 0.0;
+        for (word, tables) in document.iter().zip(self.table.chunks_exact(8 * 256)) {
+            for (byte, entries) in word.to_le_bytes().iter().zip(tables.chunks_exact(256)) {
+                score += entries[usize::from(*byte)];
+            }
+        }
+        score
+    }
 }
 
 fn mix(hash: u64, words: &[u64]) -> u64 {
@@ -429,37 +477,130 @@ impl Store {
     }
 
     /// The `pool` nearest keys to each query by Hamming distance, skipping
-    /// `skip`. One pass over the file, split across up to four threads.
+    /// `skip`.
     pub fn scan(&self, queries: &[Vec<u64>], pool: usize, skip: &HashSet<u64>) -> Vec<Vec<u64>> {
+        let changed = self.changed(skip);
+        self.hamming(queries, pool, skip, &changed)
+            .into_iter()
+            .map(|found| found.into_iter().map(|at| self.record(at, &changed).0).collect())
+            .collect()
+    }
+
+    /// The `pool` best keys to each probe: the `coarse` nearest by Hamming
+    /// distance, re-scored from their signatures.
+    pub fn search(
+        &self,
+        probes: &[Probe],
+        coarse: usize,
+        pool: usize,
+        skip: &HashSet<u64>,
+    ) -> Vec<Vec<u64>> {
+        let changed = self.changed(skip);
+        let signatures: Vec<Vec<u64>> = probes.iter().map(|p| p.signature.clone()).collect();
+        let found = self.hamming(&signatures, coarse.max(pool), skip, &changed);
+        let rescore = |probe: &Probe, found: &[u32]| -> Vec<u64> {
+            let mut scored: Vec<(f32, u64)> = found
+                .iter()
+                .map(|&at| {
+                    let (key, signature) = self.record(at, &changed);
+                    (probe.score(signature), key)
+                })
+                .collect();
+            let best = |a: &(f32, u64), b: &(f32, u64)| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1));
+            if scored.len() > pool && pool > 0 {
+                scored.select_nth_unstable_by(pool - 1, best);
+                scored.truncate(pool);
+            }
+            scored.sort_unstable_by(best);
+            scored.into_iter().map(|(_, key)| key).collect()
+        };
+        let share = probes.len().div_ceil(threads()).max(1);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = probes
+                .chunks(share)
+                .zip(found.chunks(share))
+                .map(|(probes, found)| {
+                    let rescore = &rescore;
+                    scope.spawn(move || {
+                        probes
+                            .iter()
+                            .zip(found)
+                            .map(|(probe, found)| rescore(probe, found))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .flat_map(|w| w.join().expect("signature rescore thread"))
+                .collect()
+        })
+    }
+
+    /// The live delta entries, which stand in for their records in the file.
+    fn changed(&self, skip: &HashSet<u64>) -> Vec<(u64, &[u64])> {
+        let mut changed: Vec<(u64, &[u64])> = self
+            .delta
+            .iter()
+            .filter(|(key, _)| !skip.contains(key))
+            .filter_map(|(key, signature)| Some((*key, &**signature.as_ref()?)))
+            .collect();
+        changed.sort_unstable_by_key(|entry| entry.0);
+        changed
+    }
+
+    fn base_words(&self) -> &[u64] {
+        self.base.as_ref().map_or(&[][..], Base::words)
+    }
+
+    /// Record `at`: positions in the file first, then in `changed`.
+    fn record<'a>(&'a self, at: u32, changed: &[(u64, &'a [u64])]) -> (u64, &'a [u64]) {
+        let record = 1 + self.format.words();
+        let records = self.base_words();
+        let count = records.len() / record;
+        let at = at as usize;
+        if at < count {
+            let start = at * record;
+            (records[start], &records[start + 1..start + record])
+        } else {
+            changed[at - count]
+        }
+    }
+
+    /// Positions of the `pool` nearest records to each query. One pass over the
+    /// file, split across up to four threads.
+    fn hamming(
+        &self,
+        queries: &[Vec<u64>],
+        pool: usize,
+        skip: &HashSet<u64>,
+        changed: &[(u64, &[u64])],
+    ) -> Vec<Vec<u32>> {
         if queries.is_empty() || pool == 0 {
             return vec![Vec::new(); queries.len()];
         }
         let words = self.format.words();
         let record = 1 + words;
-        let records = self.base.as_ref().map_or(&[][..], Base::words);
+        let records = self.base_words();
         let count = records.len() / record;
-        let threads = if count < PARALLEL_MIN {
-            1
-        } else {
-            std::thread::available_parallelism()
-                .map_or(1, |n| n.get())
-                .min(SCAN_THREADS)
-        };
+        let threads = if count < PARALLEL_MIN { 1 } else { threads() };
         let hidden = |key: u64| skip.contains(&key) || self.delta.contains_key(&key);
-        let chunk = count.div_ceil(threads).max(1) * record;
+        let chunk = count.div_ceil(threads).max(1);
         let mut tops: Vec<Top> = queries.iter().map(|_| Top::new(pool)).collect();
         if threads == 1 {
-            scan_records(records, words, queries, &hidden, &mut tops);
+            scan_records(records, 0, words, queries, &hidden, &mut tops);
         } else {
             let hidden = &hidden;
             std::thread::scope(|scope| {
                 let workers: Vec<_> = records
-                    .chunks(chunk)
-                    .map(|part| {
+                    .chunks(chunk * record)
+                    .enumerate()
+                    .map(|(part_number, part)| {
                         scope.spawn(move || {
                             let mut tops: Vec<Top> =
                                 queries.iter().map(|_| Top::new(pool)).collect();
-                            scan_records(part, words, queries, hidden, &mut tops);
+                            let first = (part_number * chunk) as u32;
+                            scan_records(part, first, words, queries, hidden, &mut tops);
                             tops
                         })
                     })
@@ -467,36 +608,38 @@ impl Store {
                 for worker in workers {
                     let part = worker.join().expect("signature scan thread");
                     for (top, other) in tops.iter_mut().zip(part) {
-                        for (distance, key) in other.items {
-                            top.offer(distance, key);
+                        for (distance, at) in other.items {
+                            top.offer(distance, at);
                         }
                     }
                 }
             });
         }
-        for (key, signature) in &self.delta {
-            let Some(signature) = signature else { continue };
-            if skip.contains(key) {
-                continue;
-            }
+        for (i, (_, signature)) in changed.iter().enumerate() {
             for (query, top) in queries.iter().zip(tops.iter_mut()) {
                 let distance = query
                     .iter()
                     .zip(signature.iter())
                     .map(|(a, b)| (a ^ b).count_ones())
                     .sum();
-                top.offer(distance, *key);
+                top.offer(distance, (count + i) as u32);
             }
         }
-        tops.into_iter().map(Top::into_keys).collect()
+        tops.into_iter().map(Top::into_positions).collect()
     }
 }
 
-/// Bounded "smallest by (distance, key)" collector.
+fn threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(SCAN_THREADS)
+}
+
+/// Bounded "smallest by (distance, position)" collector.
 struct Top {
     pool: usize,
     limit: u32,
-    items: Vec<(u32, u64)>,
+    items: Vec<(u32, u32)>,
 }
 
 impl Top {
@@ -509,9 +652,9 @@ impl Top {
     }
 
     #[inline(always)]
-    fn offer(&mut self, distance: u32, key: u64) {
+    fn offer(&mut self, distance: u32, at: u32) {
         if distance <= self.limit {
-            self.items.push((distance, key));
+            self.items.push((distance, at));
             if self.items.len() >= self.pool.saturating_mul(2) {
                 self.shrink();
             }
@@ -526,16 +669,17 @@ impl Top {
         }
     }
 
-    fn into_keys(mut self) -> Vec<u64> {
+    fn into_positions(mut self) -> Vec<u32> {
         self.shrink();
         self.items.sort_unstable();
-        self.items.into_iter().map(|(_, key)| key).collect()
+        self.items.into_iter().map(|(_, at)| at).collect()
     }
 }
 
 #[inline(always)]
 fn scan_width<const WORDS: usize>(
     records: &[u64],
+    first: u32,
     queries: &[Vec<u64>],
     hidden: &impl Fn(u64) -> bool,
     tops: &mut [Top],
@@ -544,7 +688,7 @@ fn scan_width<const WORDS: usize>(
         .iter()
         .map(|q| q[..].try_into().expect("signature width"))
         .collect();
-    for record in records.chunks_exact(1 + WORDS) {
+    for (record, at) in records.chunks_exact(1 + WORDS).zip(first..) {
         let signature: &[u64; WORDS] = record[1..].try_into().expect("record width");
         for (query, top) in queries.iter().zip(tops.iter_mut()) {
             let mut distance = 0;
@@ -552,7 +696,7 @@ fn scan_width<const WORDS: usize>(
                 distance += (query[i] ^ signature[i]).count_ones();
             }
             if distance <= top.limit && !hidden(record[0]) {
-                top.offer(distance, record[0]);
+                top.offer(distance, at);
             }
         }
     }
@@ -561,14 +705,15 @@ fn scan_width<const WORDS: usize>(
 #[inline(always)]
 fn scan_any(
     records: &[u64],
+    first: u32,
     words: usize,
     queries: &[Vec<u64>],
     hidden: &impl Fn(u64) -> bool,
     tops: &mut [Top],
 ) {
     match words {
-        4 => scan_width::<4>(records, queries, hidden, tops),
-        12 => scan_width::<12>(records, queries, hidden, tops),
+        4 => scan_width::<4>(records, first, queries, hidden, tops),
+        12 => scan_width::<12>(records, first, queries, hidden, tops),
         _ => unreachable!("unsupported signature width"),
     }
 }
@@ -577,16 +722,18 @@ fn scan_any(
 #[target_feature(enable = "popcnt")]
 unsafe fn scan_popcnt(
     records: &[u64],
+    first: u32,
     words: usize,
     queries: &[Vec<u64>],
     hidden: &impl Fn(u64) -> bool,
     tops: &mut [Top],
 ) {
-    scan_any(records, words, queries, hidden, tops)
+    scan_any(records, first, words, queries, hidden, tops)
 }
 
 fn scan_records(
     records: &[u64],
+    first: u32,
     words: usize,
     queries: &[Vec<u64>],
     hidden: &impl Fn(u64) -> bool,
@@ -595,9 +742,9 @@ fn scan_records(
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("popcnt") {
         // SAFETY: the CPU feature was just detected.
-        return unsafe { scan_popcnt(records, words, queries, hidden, tops) };
+        return unsafe { scan_popcnt(records, first, words, queries, hidden, tops) };
     }
-    scan_any(records, words, queries, hidden, tops)
+    scan_any(records, first, words, queries, hidden, tops)
 }
 
 #[cfg(test)]
@@ -614,7 +761,7 @@ mod tests {
     }
 
     fn sig(seed: u64) -> Vec<u64> {
-        (0..4).map(|i| splitmix(seed * 4 + i)).collect()
+        (0..12).map(|i| splitmix(seed * 12 + i)).collect()
     }
 
     fn built(dir: &Path, keys: std::ops::Range<u64>) -> Store {
@@ -776,6 +923,38 @@ mod tests {
         all.sort_unstable();
         let expected: Vec<u64> = all.iter().take(64).map(|(_, key)| *key).collect();
         assert_eq!(store.scan(&[query], 64, &skip)[0], expected);
+    }
+
+    #[test]
+    fn search_rescores_the_coarse_pool_from_file_and_delta() {
+        let dir = tempfile::tempdir().unwrap();
+        let vector = |seed: u64| -> Vec<f32> {
+            (0..768)
+                .map(|i| (splitmix(seed << 20 | i) % 2001) as f32 / 1000.0 - 1.0)
+                .collect()
+        };
+        let format = Format {
+            dims: 768,
+            ..format("m1")
+        };
+        let (mut store, _) = Store::open(dir.path(), format.clone());
+        let mut writer = Writer::create(dir.path(), &format).unwrap();
+        for key in 0..300 {
+            writer
+                .push(key, &signature(&vector(key), BLOCK_BITS))
+                .unwrap();
+        }
+        store.publish(writer, [Mark::default(); MARKS]).unwrap();
+        store.set(1_000, signature(&vector(42), BLOCK_BITS));
+        store.remove(42);
+        // Halfway between two documents: both must survive the second score.
+        let query: Vec<f32> = vector(42).iter().zip(vector(7)).map(|(a, b)| a + b).collect();
+        let probes = [Probe::new(&query, BLOCK_BITS)];
+        let mut best = store.search(&probes, 100, 2, &HashSet::new()).remove(0);
+        best.sort_unstable();
+        assert_eq!(best, [7, 1_000]);
+        let skip = HashSet::from([1_000]);
+        assert_eq!(store.search(&probes, 100, 1, &skip)[0], [7]);
     }
 
     #[test]

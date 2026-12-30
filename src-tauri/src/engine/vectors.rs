@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use rusqlite::{params, Connection, OptionalExtension};
 
-use super::signatures::{signature, Format, Mark, Store, Writer, BLOCK_BITS, NOTE_BITS};
+use super::signatures::{signature, Format, Mark, Probe, Store, Writer, BLOCK_BITS, NOTE_BITS};
 
 const NOTES: usize = 0;
 const BLOCKS_F32: usize = 1;
@@ -32,10 +32,13 @@ const I8_KEY: u64 = 1 << 63;
 const INLINE_LIMIT: i64 = 20_000;
 const BUILD_PAGE: i64 = 2_000;
 const FETCH_CHUNK: usize = 500;
-/// Exact comparisons per search, shared between its query vectors.
 /// Wait before building the index again, doubled after each failure.
 const RETRY_FIRST: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 5_000 });
 const RETRY_MAX: Duration = Duration::from_secs(300);
+/// Hamming candidates re-scored per search, shared between its query vectors.
+const COARSE_BUDGET: usize = 100_000;
+const MIN_COARSE: usize = 8_000;
+/// Exact comparisons per search, shared between its query vectors.
 const POOL_BUDGET: usize = 2_000;
 const MIN_POOL: usize = 200;
 
@@ -730,6 +733,11 @@ impl VectorIndex {
         Ok(())
     }
 
+    /// Records each query takes from the Hamming scan into the second score.
+    fn coarse(queries: usize) -> usize {
+        (COARSE_BUDGET / queries.max(1)).max(MIN_COARSE)
+    }
+
     fn pool(k: usize, queries: usize) -> usize {
         k.saturating_mul(8)
             .max(POOL_BUDGET / queries.max(1))
@@ -775,11 +783,12 @@ impl VectorIndex {
         if self.ready() {
             let skip = Self::skip_keys(conn, sources, skip_note)?;
             let store = lock(store);
-            let signatures: Vec<Vec<u64>> = queries
+            let probes: Vec<Probe> = queries
                 .iter()
-                .map(|q| signature(q, store.format().bits))
+                .map(|q| Probe::new(q, store.format().bits))
                 .collect();
-            for found in store.scan(&signatures, Self::pool(k, queries.len()), &skip) {
+            let pool = Self::pool(k, queries.len());
+            for found in store.search(&probes, Self::coarse(queries.len()), pool, &skip) {
                 keys.extend(found);
             }
         }
