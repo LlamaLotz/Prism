@@ -202,14 +202,15 @@ fn hide_batch(conn: &Connection, vault_id: &str, paths: &str) -> Result<(), Stri
 
 /// Takes the notes under a requested `folder` whose files are gone out of view,
 /// and with `folder_rows` (the vault's key and the folder's relative path) the
-/// folder itself.
+/// folder itself, if that is gone too.
 pub(crate) fn hide(
     conn: &Connection,
     vault_id: &str,
     folder: &str,
-    mut folder_rows: Option<(&str, &str)>,
+    folder_rows: Option<(&str, &str)>,
     is_gone: &dyn Fn(&str) -> bool,
 ) -> Result<Hidden, String> {
+    let mut folder_rows = folder_rows.filter(|_| is_gone(folder));
     let paths = notes_below(conn, folder)?;
     let _no_cascade = NoCascade::new(conn)?;
     let mut hidden = Hidden::default();
@@ -353,10 +354,7 @@ pub(crate) fn finish(
     };
     let root_key = vault_tree::vault_root_key(root);
     for folder in folders {
-        // The folder's own row stays if a folder is there again.
-        let rel = (!physical(&folder).is_dir())
-            .then(|| vault_tree::relative_slashes(root, Path::new(&folder)))
-            .flatten();
+        let rel = vault_tree::relative_slashes(root, Path::new(&folder));
         hide(
             conn,
             vault_id,

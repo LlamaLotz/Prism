@@ -220,7 +220,7 @@ fn a_note_made_again_at_the_same_path_keeps_its_rows() {
 
     let path = v.path("F/n0.md");
     std::fs::create_dir_all(v.root.join("F")).unwrap();
-    let text = "# n0\n\nquokka [[L]] #fresh";
+    let text = "# n0\n\nquokka [[L]] @fresh";
     std::fs::write(&path, text).unwrap();
     crate::knowledge::sync(conn, &v.scope.vault_id, &path, text).unwrap();
     db::upsert_note_with_stat(conn, &path, "n0", &path, &["again".into()], None, None, Some("F"))
