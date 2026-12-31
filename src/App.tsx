@@ -48,7 +48,7 @@ import type {
   IndexedVault,
   VaultTreeFolderEntry,
   VaultTreeNoteEntry,
-  VaultTreeDelta,
+  VaultRelocationProgress, VaultTreeDelta,
   VaultTreeResync,
   EmbeddingProgress,
   IndexMaintenanceProgress,
@@ -80,6 +80,9 @@ import {
 } from './utils/vaultOrder';
 import { absoluteNotePath, nativeNotePath, noteKey } from './utils/notePaths';
 import { currentEditorDraft, discardEditorDraft } from './services/editorDraft';
+import { getCurrentWindow } from '@tauri-apps/api/window';
+import { holdSaves, pendingPaths, readDisk, redirectSaves, settleAlso, settleSaves, unsavedText } from './services/noteIO';
+import { BUSY_RETRY_MS, BUSY_WARN_MS, type BusySave, copyConflictingText, isBusyError, isOutsideChange, newestText, SavedAsConflictCopy } from './services/saveFailures';
 import { clampBrainNodeSize } from './defaultSettings';
 import type { LinkContext } from './components/editor/NoteLink';
 import { localLlmStatus } from './services/localLlm';
@@ -110,6 +113,7 @@ import { UpdateBanner } from './components/UpdateBanner';
 import { PanelLeftOpen } from './components/icons';
 import { ToastCenter } from './components/ui/ToastCenter';
 import { toast } from './services/toast';
+import { relocationOutcome } from './services/relocationOutcome';
 
 const LOCAL_STORAGE_KEY = 'prism_app_settings';
 
@@ -2755,9 +2759,10 @@ export default function App() {
         activeNoteRef.current = nextActive;
         setActiveNote(nextActive);
       } else if (activeLower.startsWith(`${oldAbs}/`) || activeRel.startsWith(`${oldRel.toLowerCase()}/`)) {
+        // Sliced from the real spelling: lower case would name the note anew.
         const suffix = activeRel.startsWith(`${oldRel.toLowerCase()}/`)
-          ? activeRel.slice(oldRel.length + 1)
-          : activeLower.slice(oldAbs.length + 1);
+          ? normalizeVaultRelativePath(active.relativePath).slice(oldRel.length + 1)
+          : active.path.replace(/\\/g, '/').slice(oldAbs.length + 1);
         const nextRelative = suffix ? `${newRel}/${suffix}` : newRel;
         const nextActive: NoteFile = {
           ...active,
@@ -3336,9 +3341,10 @@ export default function App() {
                 const activeLower = pathToNoteKey(active.path);
                 const activeRelLower = normalizeVaultRelativePath(active.relativePath || '').toLowerCase();
                 if (activeLower.startsWith(`${oldAbsLower}/`) || activeRelLower.startsWith(`${oldRelLower}/`)) {
+                  // Sliced from the real spelling: lower case would name the note anew.
                   const suffix = activeRelLower.startsWith(`${oldRelLower}/`)
-                    ? activeRelLower.slice(oldRel.length + 1)
-                    : activeLower.slice(oldAbsLower.length + 1);
+                    ? normalizeVaultRelativePath(active.relativePath).slice(oldRel.length + 1)
+                    : active.path.replace(/\\/g, '/').slice(oldAbsLower.length + 1);
                   const nextRel = suffix ? `${newRel}/${suffix}` : newRel;
                   const nextActive: NoteFile = {
                     ...active,
@@ -3385,6 +3391,53 @@ export default function App() {
     }
 
     if (foldersChanged) batch.foldersChanged = true;
+  };
+
+  /** Everything still to be saved under `from` goes to `to`. */
+  const redirectPending = (from: string, to: string) => {
+    redirectSaves(from, to);
+    const prefix = pathToNoteKey(from);
+    for (const [key, entry] of [...retriesRef.current]) {
+      if (key !== prefix && !key.startsWith(`${prefix}/`)) continue;
+      window.clearTimeout(entry.timer);
+      window.clearTimeout(entry.warning);
+      retriesRef.current.delete(key);
+      scheduleRetry(to + entry.path.slice(from.length), 0, entry.error);
+    }
+  };
+
+  // A move failed and nothing said where each file is (a folder that ended up
+  // in both places): look on disk, and follow the open note and unsaved text.
+  const followUnmoved = async (failed: VaultRelocationProgress | undefined) => {
+    if (!failed?.oldRelativePath || !failed.newRelativePath) return;
+    if (!vaultPathsEqual(failed.vaultPath, vaultPathRef.current)) return;
+    const from = absoluteVaultPath(failed.oldRelativePath);
+    const to = absoluteVaultPath(failed.newRelativePath);
+    const open = activeNoteRef.current;
+    const paths = new Set(pendingPaths(to));
+    const target = pathToNoteKey(to);
+    if (open && (pathToNoteKey(open.path) === target || pathToNoteKey(open.path).startsWith(`${target}/`))) {
+      paths.add(open.path);
+    }
+    for (const path of paths) {
+      const back = from + path.slice(to.length);
+      const release = holdSaves(path);
+      try {
+        await readDisk(back);
+      } catch {
+        release(path);
+        continue;
+      }
+      redirectPending(path, back);
+      release(back);
+      if (activeNoteRef.current?.path !== path) continue;
+      applyVaultDelta({
+        vaultPath: vaultPathRef.current,
+        kind: 'moved',
+        movedEntries: [{ kind: 'note', oldRelativePath: toVaultRelative(path), newRelativePath: toVaultRelative(back) }],
+      } as VaultTreeDelta);
+      flushPendingVaultDeltas();
+    }
   };
 
   // The open note was renamed or moved outside the app while it had unsaved
@@ -3876,6 +3929,8 @@ export default function App() {
       for (const key of removedKeys) notesByPathRef.current.delete(key);
       patchNotesFromMap(undefined, undefined, removedKeys);
       if (activeNoteRef.current && removedKeys.has(pathToNoteKey(activeNoteRef.current.path))) {
+        // Deleted: what still waits for its autosave must not write it back.
+        discardEditorDraft(activeNoteRef.current.path);
         activeNoteRef.current = null;
         setActiveNote(null);
       }
@@ -4029,9 +4084,7 @@ export default function App() {
         }
       }
     }
-    if (activeNoteRef.current && pathToNoteKey(activeNoteRef.current.path) === key) {
-      setActiveNote((prev) => (prev ? { ...prev, content } : null));
-    }
+    setActiveNote((prev) => (prev && pathToNoteKey(prev.path) === key ? { ...prev, content } : prev));
   }, []);
 
   // 2. Streaming index progress/batches so a large vault shows notes and a
@@ -4195,6 +4248,17 @@ export default function App() {
       }
       const isNewVault = lastLoadedVaultRef.current !== path;
       if (isNewVault) {
+        const previous = lastLoadedVaultRef.current;
+        const open = activeNoteRef.current;
+        const deleted = deletedActiveNoteRef.current;
+        // Close the old vault's note now: its text can only be written while the
+        // backend still has that vault open.
+        if (previous && !vaultPathsEqual(previous, path) && open && pathToNoteKey(deleted?.path ?? '') !== pathToNoteKey(open.path)) {
+          window.dispatchEvent(new Event('prism-editor-flush'));
+          activeNoteRef.current = null;
+          setActiveNote(null);
+          setScrollRequest(null);
+        }
         lastLoadedVaultRef.current = path;
         notesByPathRef.current.clear();
         noteArrayKeysRef.current.clear();
@@ -4232,6 +4296,9 @@ export default function App() {
       };
       // Activate the vault; this reads no notes. `null` means a backend without
       // the command (browser mocks). Any other failure is shown as it is.
+      // Saves of the vault that is open now go first: the backend refuses them after.
+      await settleSaves();
+      if (isStale()) return;
       openSequenceRef.current = Math.max(Date.now(), openSequenceRef.current + 1);
       let opened: OpenedVault | null = null;
       try {
@@ -4555,7 +4622,15 @@ export default function App() {
     listen<VaultTreeDelta>('vault-tree-delta', (event) => {
       const payload = event.payload as VaultTreeDelta;
       if (!payload) return;
+      const moves = vaultPathsEqual(payload.vaultPath, vaultPathRef.current) ? payload.movedEntries ?? [] : [];
+      // Saves follow a move at once: one that ran meanwhile would recreate the old name.
+      for (const move of moves) {
+        if (move?.oldRelativePath && move?.newRelativePath) {
+          redirectPending(absoluteVaultPath(move.oldRelativePath), absoluteVaultPath(move.newRelativePath));
+        }
+      }
       applyVaultDelta(payload);
+      if (moves.length) flushPendingVaultDeltas();
     })
       .then((fn) => {
         if (disposed) fn();
@@ -4572,10 +4647,14 @@ export default function App() {
         else stopTreeResync = fn;
       })
       .catch(() => {});
-    const onRelocationFailed = () => {
-      void refreshVaultFromSnapshot().then((applied) => {
-        if (!applied && !massiveVaultRef.current) void fetchNotes();
-      });
+    const onRelocationFailed = (event: Event) => {
+      flushPendingVaultDeltas();
+      void followUnmoved((event as CustomEvent<VaultRelocationProgress>).detail)
+        .catch((e) => appLogger.error('Could not follow a move that failed', e))
+        .then(() => refreshVaultFromSnapshot())
+        .then((applied) => {
+          if (!applied && !massiveVaultRef.current) void fetchNotes();
+        });
     };
     window.addEventListener('prism-vault-relocation-failed', onRelocationFailed);
     return () => {
@@ -4943,8 +5022,227 @@ export default function App() {
     }
   };
 
+  // Saves that found the database busy and are tried again, by note.
+  const retriesRef = useRef(new Map<string, BusySave>());
+  // Text on its way to a conflict copy, by note: nothing may save it over the disk.
+  const conflictsRef = useRef(new Map<string, { latest: string; done: Promise<void> }>());
+  const closingRef = useRef(false);
+  // Takes down the notices of failed saves when a close starts.
+  const saveNoticesRef = useRef(new AbortController());
+
+  // Closing the window waits until typed text is on disk. If it cannot get
+  // there, one dialog offers to close anyway; a later save closes the window by
+  // itself. Any repeated attempt closes after at most two seconds, so the window
+  // is never trapped.
+  useEffect(() => {
+    let underWay = false;
+    let disposed = false;
+    let stop: (() => void) | undefined;
+    const wait = (ms: number) => new Promise<void>((resolve) => window.setTimeout(resolve, ms));
+    const flush = () => {
+      window.dispatchEvent(new Event('prism-editor-flush'));
+      retryNowRef.current();
+    };
+    const onDisk = async (signal?: AbortSignal) => {
+      while (!signal?.aborted && !(await settleSaves())) await wait(250);
+    };
+    getCurrentWindow()
+      .onCloseRequested(async (event) => {
+        // A fault here must not keep the window open: without preventDefault it closes.
+        try {
+          // Also a double click: the save that just started gets its time.
+          if (underWay) {
+            flush();
+            await Promise.race([onDisk(), wait(2000)]);
+            return;
+          }
+          underWay = true;
+          closingRef.current = true;
+          saveNoticesRef.current.abort();
+          saveNoticesRef.current = new AbortController();
+          const saving = window.setTimeout(() => toast.info('Saving...', { key: 'closing', durationMs: 0 }), 1000);
+          const over = new AbortController();
+          try {
+            flush();
+            if (await Promise.race([settleSaves(), wait(10000).then(() => false)])) return;
+            window.clearTimeout(saving);
+            toast.dismissKey('closing');
+            const landed = onDisk(over.signal).then(() => 'close');
+            const chosen = confirm(
+              'Some text is not saved yet. Prism keeps trying and closes as soon as it is saved.',
+              { title: 'Not saved', confirmLabel: 'Close anyway', cancelLabel: 'Keep Prism open', danger: true, urgent: true, signal: over.signal },
+            ).then((anyway) => (anyway ? 'close' : 'keep'));
+            if ((await Promise.race([landed, chosen])) === 'keep') event.preventDefault();
+          } finally {
+            window.clearTimeout(saving);
+            toast.dismissKey('closing');
+            over.abort();
+            underWay = closingRef.current = false;
+          }
+        } catch (error) {
+          appLogger.error('Closing the window: saving failed', error);
+        }
+      })
+      .then((unlisten) => {
+        if (disposed) unlisten();
+        else stop = unlisten;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      stop?.();
+    };
+  }, [confirm]);
+
   // 6. Save Note content (autosave blurs or keys)
+  /** Brings the app up to date with text that is now on disk. */
+  const noteWritten = (filePath: string, content: string) => {
+    // O(1) update in the path index + targeted active-note content state so
+    // autosave never clones a giant notes array (1M-vault typing stays smooth).
+    const key = pathToNoteKey(filePath);
+    const cached = notesByPathRef.current.get(key);
+    if (cached) {
+      const updated = { ...cached, content };
+      notesByPathRef.current.set(key, updated);
+      if (notesRef.current.length <= 500) {
+        const idx = notesRef.current.findIndex((n) => pathToNoteKey(n.path) === key);
+        if (idx >= 0) {
+          const next = notesRef.current.slice();
+          next[idx] = updated;
+          notesRef.current = next;
+          setNotes(next);
+        }
+      }
+    }
+    // The open note may have changed while the save ran.
+    setActiveNote((prev) => (prev && pathToNoteKey(prev.path) === key ? { ...prev, content } : prev));
+
+    // Keep the semantic index warm on save (debounced + coalesced so
+    // rapid autosaves collapse into a single embedding job per note)
+    scheduleEmbedding(filePath, content);
+    appLogger.info(`Note saved: ${filePath}`);
+  };
+
+  const scheduleRetry = (path: string, attempt: number, error: string): BusySave => {
+    const key = pathToNoteKey(path);
+    const previous = retriesRef.current.get(key);
+    window.clearTimeout(previous?.timer);
+    const delay = BUSY_RETRY_MS[Math.max(0, Math.min(attempt, BUSY_RETRY_MS.length - 1))];
+    const entry: BusySave = {
+      path,
+      attempt,
+      error,
+      timer: window.setTimeout(() => void retrySaveRef.current(key), delay),
+      warning: previous?.warning ?? window.setTimeout(() => warnBusyRef.current(key), BUSY_WARN_MS),
+      warned: previous?.warned ?? false,
+    };
+    retriesRef.current.set(key, entry);
+    return entry;
+  };
+
+  const forgetRetry = (key: string) => {
+    const entry = retriesRef.current.get(key);
+    window.clearTimeout(entry?.timer);
+    window.clearTimeout(entry?.warning);
+    retriesRef.current.delete(key);
+    if (retriesRef.current.size === 0) toast.dismissKey('busy-save');
+  };
+
+  // Half a minute without success is no longer "a moment".
+  const warnBusyRef = useRef((_key: string) => {});
+  warnBusyRef.current = (key) => {
+    const entry = retriesRef.current.get(key);
+    if (!entry || unsavedText(entry.path) === undefined) return;
+    entry.warned = true;
+    toast.dismissKey('busy-save');
+    if (closingRef.current) return;
+    void alert(`${entry.error}\n\nYour text is kept, and Prism keeps trying to save it.`, {
+      title: 'Save failed',
+      signal: saveNoticesRef.current.signal,
+    });
+  };
+
+  // Writes the newest unsaved text again, without a dialog, open note or not.
+  const retrySave = async (key: string) => {
+    const entry = retriesRef.current.get(key);
+    if (!entry) return;
+    const { path, attempt } = entry;
+    const text = unsavedText(path);
+    const deleted = deletedActiveNoteRef.current;
+    if (text === undefined || (deleted && pathToNoteKey(deleted.path) === key)) return forgetRetry(key);
+    // Another vault is open: the backend would refuse the path until this one is back.
+    if (!key.startsWith(`${pathToNoteKey(vaultPathRef.current)}/`)) return void scheduleRetry(path, attempt + 1, entry.error);
+    const result = await tauriAPI.writeFile({ filePath: path, content: text });
+    // A newer save of the note has taken over.
+    if (retriesRef.current.get(key) !== entry) return;
+    if (result.success) {
+      forgetRetry(key);
+      noteWritten(path, text);
+      window.dispatchEvent(new CustomEvent('prism-note-saved', { detail: { path, content: text } }));
+    } else if (isBusyError(result.error ?? '')) {
+      scheduleRetry(path, attempt + 1, result.error ?? '');
+    } else {
+      forgetRetry(key);
+      if (isOutsideChange(result.error ?? '')) await keepAsConflictCopy(path, text).catch(() => {});
+    }
+  };
+  const retrySaveRef = useRef(retrySave);
+  retrySaveRef.current = retrySave;
+  const retryNowRef = useRef(() => {});
+  retryNowRef.current = () => {
+    for (const [key, entry] of retriesRef.current) {
+      window.clearTimeout(entry.timer);
+      // The pauses start over after this.
+      entry.attempt = -1;
+      void retrySaveRef.current(key);
+    }
+  };
+  useEffect(() => () => {
+    for (const entry of retriesRef.current.values()) {
+      window.clearTimeout(entry.timer);
+      window.clearTimeout(entry.warning);
+    }
+  }, []);
+
+  // The note changed outside the app: the typed text goes to a new note beside
+  // it, the note shows the disk's version, and neither is lost.
+  const keepAsConflictCopy = (filePath: string, content: string): Promise<void> => {
+    const key = pathToNoteKey(filePath);
+    const entry = { latest: unsavedText(filePath) ?? content, done: Promise.resolve() };
+    entry.done = (async () => {
+      const copy = await copyConflictingText(
+        { path: filePath, relativePath: toVaultRelative(filePath), vaultPath: vaultPathRef.current },
+        () => newestText(filePath, entry.latest),
+      );
+      // No await from here on, so no keystroke falls between the copy and the swap.
+      window.dispatchEvent(new CustomEvent('prism-editor-replace', { detail: { path: filePath, content: copy.disk } }));
+      noteWritten(filePath, copy.disk);
+      const name = baseNameOf(copy.relativePath);
+      addLocalNoteEntry({
+        path: copy.path,
+        relativePath: copy.relativePath,
+        name,
+        title: name.replace(/\.(md|markdown)$/i, ''),
+        updatedAt: Math.floor(Date.now() / 1000),
+      });
+      void alert(
+        `This note was changed outside Prism, so your text was not written over it.\n\nYour text is in "${copy.relativePath}". The note now shows the version from disk.`,
+        { title: 'Saved as a conflict copy' },
+      );
+    })().finally(() => conflictsRef.current.delete(key));
+    conflictsRef.current.set(key, entry);
+    settleAlso(entry.done);
+    return entry.done;
+  };
+
   const handleSaveContent = async (filePath: string, content: string) => {
+    const key = pathToNoteKey(filePath);
+    const conflict = conflictsRef.current.get(key);
+    if (conflict) {
+      conflict.latest = content;
+      await conflict.done;
+      throw new SavedAsConflictCopy();
+    }
     // Never resurrect a note deleted on disk while Restore / Discard is
     // pending; the editor keeps its draft and stays dirty until the user picks.
     const deletedPending = deletedActiveNoteRef.current;
@@ -4952,39 +5250,41 @@ export default function App() {
       captureDeletedDraft(filePath, content);
       throw new Error('Note was deleted on disk. Restore or discard it before saving.');
     }
+    window.clearTimeout(retriesRef.current.get(key)?.timer);
     const result = await tauriAPI.writeFile({ filePath, content });
     if (result.success) {
-      // O(1) update in the path index + targeted active-note content state so
-      // autosave never clones a giant notes array (1M-vault typing stays smooth).
-      const key = pathToNoteKey(filePath);
-      const cached = notesByPathRef.current.get(key);
-      if (cached) {
-        const updated = { ...cached, content };
-        notesByPathRef.current.set(key, updated);
-        if (notesRef.current.length <= 500) {
-          const idx = notesRef.current.findIndex((n) => pathToNoteKey(n.path) === key);
-          if (idx >= 0) {
-            const next = notesRef.current.slice();
-            next[idx] = updated;
-            notesRef.current = next;
-            setNotes(next);
-          }
-        }
-      }
-      if (activeNoteRef.current && pathToNoteKey(activeNoteRef.current.path) === key) {
-        setActiveNote((prev) => (prev ? { ...prev, content } : null));
-      }
-
-      // Keep the semantic index warm on save (debounced + coalesced so
-      // rapid autosaves collapse into a single embedding job per note)
-      scheduleEmbedding(filePath, content);
-      appLogger.info(`Note saved: ${filePath}`);
-    } else {
-      console.error('Failed to write file:', result.error);
-      appLogger.error(`Failed to write note: ${filePath}`, new Error(result.error));
-      await alert(result.error || 'The note could not be saved. Your edits are still in the editor.', { title: 'Save failed' });
-      throw new Error(result.error || 'Save failed');
+      forgetRetry(key);
+      noteWritten(filePath, content);
+      return;
     }
+    console.error('Failed to write file:', result.error);
+    appLogger.error(`Failed to write note: ${filePath}`, new Error(result.error));
+    const error = result.error ?? '';
+    if (isOutsideChange(error)) {
+      try {
+        await keepAsConflictCopy(filePath, content);
+      } catch (copyError) {
+        // The copy could not be written: the note stays unsaved, as for any failure.
+        appLogger.error(`Failed to write a conflict copy of: ${filePath}`, copyError);
+      }
+      if (unsavedText(filePath) === undefined) throw new SavedAsConflictCopy();
+    }
+    if (isBusyError(error)) {
+      const retrying = retriesRef.current.get(key);
+      const entry = scheduleRetry(filePath, retrying ? retrying.attempt + 1 : 0, error);
+      // No dialog: it would take the keyboard from someone who is typing.
+      if (!closingRef.current && !entry.warned) {
+        toast.info('Prism is busy. Your text is kept and will be saved in a moment.', { key: 'busy-save', durationMs: 0 });
+      }
+    } else if (!closingRef.current) {
+      // While a close is under way its own dialog is the only one.
+      const gone = 'This note no longer exists at that place: it was deleted or moved outside Prism. Your text is kept in the editor.';
+      await alert(/outside the active vault/i.test(error) ? gone : error || 'The note could not be saved. Your edits are still in the editor.', {
+        title: 'Save failed',
+        signal: saveNoticesRef.current.signal,
+      });
+    }
+    throw new Error(result.error || 'Save failed');
   };
 
   // 7. Create New Note
@@ -5236,6 +5536,7 @@ export default function App() {
     if (result.success) {
       const removed = removeLocalNoteEntry(note.path);
       if (activeNoteRef.current && pathToNoteKey(activeNoteRef.current.path) === pathToNoteKey(note.path)) {
+        discardEditorDraft(activeNoteRef.current.path);
         setScrollRequest(null);
         activeNoteRef.current = null;
         setActiveNote(null);
@@ -5245,6 +5546,22 @@ export default function App() {
       await alert(errorDialogMessage(createRawErrorDetails(result.error ?? 'unknown error', 'Could not delete the note.')), { title: 'Could not delete note' });
       appLogger.error(`Failed to delete note: ${note.title}`, new Error(result.error));
     }
+  };
+
+  /** Puts the new title into the heading. A note that cannot be read is left alone. */
+  const syncHeading = async (path: string, title: string) => {
+    // The open editor changes its own text, typing included, and saves it.
+    const open = { path, change: (text: string) => syncNoteTitle(text, title), handled: false };
+    window.dispatchEvent(new CustomEvent('prism-editor-heading', { detail: open }));
+    if (open.handled) return;
+    const text = await tauriAPI.readFile(path);
+    // Renamed again or deleted while it was read.
+    if (!notesByPathRef.current.has(pathToNoteKey(path))) return;
+    const formatted = syncNoteTitle(text, title);
+    if (formatted === text) return;
+    const result = await tauriAPI.writeFile({ filePath: path, content: formatted });
+    if (!result.success) throw new Error(result.error);
+    noteWritten(path, formatted);
   };
 
   // 9. Rename note file
@@ -5274,6 +5591,8 @@ export default function App() {
 
     let applied = false;
     let failure: string | null = null;
+    // Set while the backend is still moving the file.
+    let relocationId = '';
     try {
       const response = await tauriAPI.relocateVaultEntry({
         vaultPath: settings.vaultPath,
@@ -5286,6 +5605,7 @@ export default function App() {
           failure = response.error ?? 'Could not rename the note.';
         } else {
           applied = true;
+          relocationId = response.relocationId;
         }
       }
     } catch (error) {
@@ -5305,20 +5625,13 @@ export default function App() {
       // Retarget the mounted editor's delayed saves to the new path now
       // (alreadyMoved = backend overlay accepts writes at newPath).
       await relocateNote(note.path, newPath, async () => {}, true).catch(() => {});
-      // Keep the H1 title in sync with the new filename (lazy read if needed).
-      let currentContent = notesByPathRef.current.get(pathToNoteKey(newPath))?.content ?? note.content;
-      if (!currentContent) {
-        currentContent = await tauriAPI.readFile(newPath).catch(() => '');
-      }
-      const formatted = syncNoteTitle(currentContent, formattedNewTitle);
-      if (formatted !== currentContent) {
-        try {
-          await tauriAPI.writeFile({ filePath: newPath, content: formatted });
-        } catch (e) {
-          console.error('Failed to sync H1 after rename:', e);
-          appLogger.error(`Failed to sync H1 after rename: ${note.title}`, e);
-        }
-      }
+      // Keep the H1 title in sync with the new filename, but only once the file
+      // is there: a write during a move that fails would leave a second file.
+      void (relocationId ? relocationOutcome(relocationId) : Promise.resolve('done'))
+        .then(async (outcome) => {
+          if (outcome === 'done') await syncHeading(newPath, formattedNewTitle);
+        })
+        .catch((e) => appLogger.error(`Failed to sync H1 after rename: ${note.title}`, e));
       // Keep the note's position in the persisted custom order (the path
       // changed, so swap the old path for the new one).
       const orderKey = `prism_order_${settings.vaultPath}`;

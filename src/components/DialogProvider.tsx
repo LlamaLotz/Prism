@@ -4,9 +4,11 @@ import React, {
   useContext,
   useEffect,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
 } from 'react';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { X, AlertCircle, AlertTriangle, Type } from './icons';
 
 // Prism's own dialog system — replaces the native window.alert / confirm /
@@ -18,6 +20,8 @@ import { X, AlertCircle, AlertTriangle, Type } from './icons';
 
 interface AlertOptions {
   title?: string;
+  /** Aborting takes the dialog down (or out of the queue). */
+  signal?: AbortSignal;
 }
 interface ConfirmOptions {
   title?: string;
@@ -25,6 +29,9 @@ interface ConfirmOptions {
   cancelLabel?: string;
   /** Red danger styling for destructive actions (delete, restore). */
   danger?: boolean;
+  signal?: AbortSignal;
+  /** Shown at once, in front of the dialogs already waiting. */
+  urgent?: boolean;
 }
 interface PromptOptions {
   title?: string;
@@ -105,13 +112,20 @@ export const DialogProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     pending.resolve(pending.value);
   }, [queue]);
 
+  const withdrawOnAbort = (id: number, signal: AbortSignal | undefined, resolve: () => void) => {
+    signal?.addEventListener('abort', () => {
+      setQueue((q) => q.filter((request) => request.id !== id));
+      resolve();
+    }, { once: true });
+  };
+
   const alert = useCallback(
     (message: string, opts?: AlertOptions): Promise<void> =>
       new Promise((resolve) => {
-        setQueue((q) => [
-          ...q,
-          { id: nextId++, kind: 'alert', message, title: opts?.title, resolve },
-        ]);
+        const id = nextId++;
+        if (opts?.signal?.aborted) return resolve();
+        setQueue((q) => [...q, { id, kind: 'alert', message, title: opts?.title, resolve }]);
+        withdrawOnAbort(id, opts?.signal, resolve);
       }),
     []
   );
@@ -119,19 +133,19 @@ export const DialogProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const confirm = useCallback(
     (message: string, opts?: ConfirmOptions): Promise<boolean> =>
       new Promise((resolve) => {
-        setQueue((q) => [
-          ...q,
-          {
-            id: nextId++,
-            kind: 'confirm',
-            message,
-            title: opts?.title,
-            confirmLabel: opts?.confirmLabel,
-            cancelLabel: opts?.cancelLabel,
-            danger: opts?.danger,
-            resolve,
-          },
-        ]);
+        if (opts?.signal?.aborted) return resolve(false);
+        const request: DialogRequest = {
+          id: nextId++,
+          kind: 'confirm',
+          message,
+          title: opts?.title,
+          confirmLabel: opts?.confirmLabel,
+          cancelLabel: opts?.cancelLabel,
+          danger: opts?.danger,
+          resolve,
+        };
+        setQueue((q) => (opts?.urgent ? [request, ...q] : [...q, request]));
+        withdrawOnAbort(request.id, opts?.signal, () => resolve(false));
       }),
     []
   );
@@ -179,6 +193,17 @@ const DialogModal: React.FC<{
   const closeTimerRef = useRef<number | null>(null);
   const closingRef = useRef(false);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  // A modal dialog makes the title bar inert, so the dialog carries a button of
+  // its own over the window's close button.
+  const [closeButton, setCloseButton] = useState<DOMRect | null>(null);
+  useLayoutEffect(() => {
+    const measure = () => setCloseButton(
+      document.querySelector('.titlebar-close-control, .mac-window-close')?.getBoundingClientRect() ?? null,
+    );
+    measure();
+    window.addEventListener('resize', measure);
+    return () => window.removeEventListener('resize', measure);
+  }, []);
   const titleId = useId();
   const descriptionId = useId();
 
@@ -269,6 +294,17 @@ const DialogModal: React.FC<{
         if (event.button === 0 && event.target === event.currentTarget) handleCancel();
       }}
     >
+      {closeButton && (
+        <button
+          type="button"
+          tabIndex={-1}
+          aria-label="Close window"
+          title="Close"
+          onClick={() => void getCurrentWindow().close()}
+          className="fixed bg-transparent border-none hover:bg-[#E81123]/70"
+          style={{ left: closeButton.left, top: closeButton.top, width: closeButton.width, height: closeButton.height }}
+        />
+      )}
       <div className="dialog-panel w-full max-w-md bg-neutral-900 border border-neutral-800 rounded-xl shadow-2xl overflow-hidden">
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-3.5 border-b border-neutral-800">
