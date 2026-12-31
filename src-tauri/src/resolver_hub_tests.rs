@@ -235,6 +235,234 @@ fn moving_a_note_with_a_title_of_its_own_resolves_only_links_written_with_folder
     hub.equals_a_full_build("move");
 }
 
+/// Makes `count` linkers link to `a/Other.md` instead of the hub.
+fn relink(hub: &Hub, count: usize) {
+    hub.conn.execute_batch("BEGIN").unwrap();
+    for i in 1..=count {
+        let id = format!("k{i}");
+        for sql in [
+            "UPDATE knowledge_edges SET target_ref='Other' WHERE source=?1",
+            "UPDATE knowledge_edge_targets SET target_ref='Other', target_key='other' WHERE source=?1",
+            "UPDATE knowledge_notes SET revision=revision+1, updated_at=unixepoch() WHERE id=?1",
+        ] {
+            hub.conn.execute(sql, [&id]).unwrap();
+        }
+    }
+    knowledge::bump_vault_revision(&hub.conn, &hub.vault).unwrap();
+    hub.conn.execute_batch("COMMIT").unwrap();
+}
+
+#[test]
+fn a_job_transaction_does_not_read_all_of_a_hubs_links() {
+    let cost = |linkers: usize| {
+        let hub = Hub::new(linkers);
+        relink(&hub, 3);
+        let mut build = None;
+        assert!(!hub.step(&mut build), "the replay");
+        // The step that resolves the three notes and writes what changed.
+        crate::relocation::cost_tests::steps(&hub.conn, || {
+            assert!(!jobs_step(&hub.conn, &hub.vault, &hub.root, None)
+                .map(|_| false)
+                .unwrap());
+        })
+    };
+    let (small, large) = (cost(2_000), cost(20_000));
+    println!("VM steps: {small} with 2,000 links, {large} with 20,000");
+    assert!(large < small * 2, "{small} -> {large}");
+}
+
+#[test]
+fn a_reader_resolves_no_links_under_the_write_lock() {
+    let hub = Hub::new(300);
+    let other = hub.path("a/Other.md");
+    let targets = |hub: &Hub| -> Vec<String> {
+        query_strings(&hub.conn, TARGETS_OF_SOURCE_SQL, &[&other]).unwrap()
+    };
+    let save = |content: &str| {
+        std::fs::create_dir_all(Path::new(&other).parent().unwrap()).unwrap();
+        knowledge::sync(&hub.conn, &hub.vault, &other, content).unwrap();
+    };
+    LOCKED_LOOKUPS.with(|count| count.set(0));
+    save("[[nowhere]]");
+    assert!(resolved_edges_current(&hub.conn, &hub.vault));
+    assert_eq!(targets(&hub), ["nowhere"]);
+    assert_eq!(LOCKED_LOOKUPS.with(|count| count.get()), 0);
+
+    // With more work waiting than the reader does, its saved note still shows.
+    hub.rename("a/Hub.md", "a/Centre.md");
+    let mut build = None;
+    assert!(!hub.step(&mut build));
+    assert!(jobs_pending(&hub.conn, &hub.vault));
+    save("[[elsewhere]]");
+    assert!(resolved_edges_current(&hub.conn, &hub.vault));
+    assert_eq!(targets(&hub), ["elsewhere"]);
+    assert_eq!(LOCKED_LOOKUPS.with(|count| count.get()), 0);
+    hub.settle();
+    hub.equals_a_full_build("reader");
+}
+
+fn degree_of(hub: &Hub, node: &str) -> i64 {
+    hub.conn
+        .query_row(
+            "SELECT degree FROM graph_node_degree WHERE vault_id=?1 AND note_id=?2",
+            params![hub.vault, node],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap()
+        .unwrap_or(0)
+}
+
+#[test]
+fn degrees_counted_by_a_job_stay_exact() {
+    // Past the number of links that is counted on the spot.
+    let hub = Hub::new(150);
+    let links: String = (0..80).map(|i| format!("[[{i:05}]] ")).collect();
+    let changes: [(&str, &dyn Fn()); 6] = [
+        ("links in both directions", &|| {
+            std::fs::create_dir_all(hub.root.join("a")).unwrap();
+            knowledge::sync(&hub.conn, &hub.vault, &hub.path("a/Hub.md"), &links).unwrap();
+        }),
+        ("linked twice", &|| hub.create("c/Twice.md", "[[Hub]] and [[a/Hub]]")),
+        ("deleted", &|| hub.delete("c/Twice.md")),
+        ("made again", &|| hub.create("c/Twice.md", "[[Hub]]")),
+        ("missing degree row", &|| {
+            hub.conn
+                .execute("DELETE FROM graph_node_degree WHERE note_id=?1", [hub.path("a/Hub.md")])
+                .unwrap();
+            hub.create("c/Third.md", "[[Hub]]");
+        }),
+        ("hub renamed", &|| hub.rename("a/Hub.md", "a/Centre.md")),
+    ];
+    for (what, change) in changes {
+        change();
+        hub.settle();
+        assert!(!jobs_pending(&hub.conn, &hub.vault), "{what}");
+        hub.equals_a_full_build(what);
+    }
+}
+
+#[test]
+fn a_degree_counted_before_its_links_went_is_not_written() {
+    let hub = Hub::new(100);
+    let node = hub.path("a/Hub.md");
+    let range = vault_path_range(&hub.root);
+    refresh_degree(&hub.conn, &hub.vault, &range, &node).unwrap();
+    let work = resolve_jobs(&hub.conn, &hub.vault, &hub.root, None, JOB_SOURCES).unwrap();
+    assert_eq!(work.degrees.len(), 1);
+    // Most of its links go while the count waits for the write lock.
+    hub.conn
+        .execute(
+            "DELETE FROM resolved_graph_edges WHERE target=?1 AND source IN
+             (SELECT source FROM resolved_graph_edges WHERE target=?1 LIMIT 60)",
+            [&node],
+        )
+        .unwrap();
+    refresh_degree(&hub.conn, &hub.vault, &range, &node).unwrap();
+    let exact = node_degree(&hub.conn, &range, &node).unwrap();
+    apply_jobs(&hub.conn, &hub.vault, &hub.root, &work, Duration::MAX).unwrap();
+    assert_eq!(degree_of(&hub, &node), exact);
+}
+
+#[test]
+fn a_step_out_of_time_still_writes_a_note_and_goes_on_behind_it() {
+    let hub = Hub::new(120);
+    hub.rename("a/Hub.md", "a/Centre.md");
+    let mut build = None;
+    assert!(!hub.step(&mut build), "the replay");
+    let linking = || -> i64 {
+        hub.conn
+            .query_row(
+                "SELECT count(*) FROM resolved_graph_edges WHERE target=?1",
+                [hub.path("a/Hub.md")],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let mut left = linking();
+    let mut steps = 0;
+    while link_jobs_pending(&hub.conn, &hub.vault) {
+        let work = resolve_jobs(&hub.conn, &hub.vault, &hub.root, None, JOB_SOURCES).unwrap();
+        apply_jobs(&hub.conn, &hub.vault, &hub.root, &work, Duration::ZERO).unwrap();
+        let now = linking();
+        assert!(left - now <= 1, "more than one note in a step");
+        left = now;
+        steps += 1;
+        assert!(steps < 500, "no progress, {left} left");
+    }
+    assert_eq!(left, 0);
+    hub.settle();
+    hub.equals_a_full_build("one note a step");
+}
+
+/// Run alone: `cargo test --lib hub_tests::longest -- --ignored --nocapture`.
+#[test]
+#[ignore = "timing"]
+fn longest_transaction_with_a_much_linked_note_and_many_changed_notes() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let hub = Hub::new(20_000);
+    hub.conn.execute_batch("BEGIN").unwrap();
+    for i in 1..=2_000 {
+        let (id, block) = (format!("k{i}"), format!("b{i}"));
+        for (sql, values) in [
+            (
+                "INSERT INTO knowledge_edges(source,source_block,target_ref,start_line) VALUES(?1,?2,'Other',1)",
+                vec![&id, &block],
+            ),
+            (
+                "INSERT INTO knowledge_edge_targets(source_block,target_ref,source,target_key)
+                 VALUES(?2,'Other',?1,'other')",
+                vec![&id, &block],
+            ),
+            (
+                "UPDATE knowledge_notes SET revision=revision+1, updated_at=unixepoch() WHERE id=?1",
+                vec![&id],
+            ),
+        ] {
+            hub.conn.execute(sql, rusqlite::params_from_iter(values)).unwrap();
+        }
+    }
+    knowledge::bump_vault_revision(&hub.conn, &hub.vault).unwrap();
+    hub.conn.execute_batch("COMMIT").unwrap();
+
+    let path = hub._dir.path().join("prism.db");
+    let done = AtomicBool::new(false);
+    // How long a write waits: one as a save takes the lock, one without it.
+    let writer = |with_lock: bool| {
+        let conn = db::Database::open(path.clone()).unwrap().conn;
+        let mut longest = Duration::ZERO;
+        while !done.load(Ordering::SeqCst) {
+            let started = Instant::now();
+            {
+                let _lock = with_lock.then(|| knowledge::operations::lock().unwrap());
+                conn.execute_batch("BEGIN IMMEDIATE; COMMIT").unwrap();
+            }
+            longest = longest.max(started.elapsed());
+            std::thread::sleep(Duration::from_millis(37));
+        }
+        longest
+    };
+    std::thread::scope(|scope| {
+        let save = scope.spawn(|| writer(true));
+        let other = scope.spawn(|| writer(false));
+        LONGEST_HOLD.with(|hold| hold.set(Duration::ZERO));
+        let started = Instant::now();
+        maintain_resolved_edges(&hub.conn, &hub.vault, &hub.root, None, 500, STEP_PAUSE, || Ok(true))
+            .unwrap();
+        done.store(true, Ordering::SeqCst);
+        println!(
+            "2,000 changed notes, 20,000 links: {:?} in all, longest transaction {:?}, \
+             longest wait of a save {:?}, of a write outside the lock {:?}",
+            started.elapsed(),
+            LONGEST_HOLD.with(|hold| hold.get()),
+            save.join().unwrap(),
+            other.join().unwrap(),
+        );
+    });
+    assert!(!jobs_pending(&hub.conn, &hub.vault));
+    hub.equals_a_full_build("timing");
+}
+
 #[test]
 fn work_left_half_done_is_taken_up_by_the_next_run() {
     let hub = Hub::new(2_000);
