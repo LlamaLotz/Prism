@@ -649,20 +649,21 @@ fn meta_matches(
 
 /// Items read one after another to see whether the database comes from disk,
 /// the time each may take when it does not, and the connections reading the
-/// rest ahead when it does.
+/// rest ahead when it does. Reading ahead needlessly costs a few
+/// milliseconds, missing it up to a second.
 const PROBE_ITEMS: usize = 32;
-const CACHED_ITEM: std::time::Duration = std::time::Duration::from_micros(200);
+const CACHED_ITEM: std::time::Duration = std::time::Duration::from_micros(80);
 const READERS: usize = 8;
 
 /// Has the pages of `items` in the file cache before the query that needs them
-/// reads them one at a time. The first few are read here and timed: a database
-/// already in memory is left at that. Otherwise several connections read the
+/// reads them one at a time. A few, spread over the list, are read here and
+/// timed: a database already in memory is left at that. Otherwise several connections read the
 /// rest at once, which a disk serves far faster than one request after another.
 ///
 /// Only the file cache is filled. `c` still reads everything it uses itself, so
 /// what a search returns does not depend on this, and a reader that cannot open
 /// or read the database is merely no help.
-fn read_ahead<T: Sync>(
+fn read_ahead<T: Copy + Sync>(
     c: &Connection,
     items: &[T],
     read: impl Fn(&Connection, &[T]) -> rusqlite::Result<()> + Sync,
@@ -673,16 +674,18 @@ fn read_ahead<T: Sync>(
     let Some(path) = c.path().filter(|path| !path.is_empty()).map(str::to_string) else {
         return;
     };
+    // The first ones alone are often cached when the rest are not.
+    let step = items.len() / PROBE_ITEMS;
+    let sample: Vec<T> = (0..PROBE_ITEMS).map(|i| items[i * step]).collect();
     let started = std::time::Instant::now();
-    if read(c, &items[..PROBE_ITEMS]).is_err()
+    if read(c, &sample).is_err()
         || (started.elapsed() < CACHED_ITEM * PROBE_ITEMS as u32 && !always_read_ahead())
     {
         return;
     }
-    let rest = &items[PROBE_ITEMS..];
-    count_read_ahead(rest.len());
+    count_read_ahead(items.len());
     std::thread::scope(|scope| {
-        for chunk in rest.chunks(rest.len().div_ceil(READERS)) {
+        for chunk in items.chunks(items.len().div_ceil(READERS)) {
             let (path, read) = (&path, &read);
             scope.spawn(move || {
                 let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -3133,6 +3136,7 @@ pub fn backlinks(
     // 1. Explicit incoming links: look up `knowledge_edge_targets.target_key`
     // first (indexed), then verify each candidate with the resolver so
     // duplicate titles, folder refs and aliases resolve canonically.
+    let mut lap = crate::engine::laps::Lap::start();
     let mut out: Vec<crate::db::BacklinkInfo> = Vec::new();
     let root_text: Option<String> = c
         .query_row(
@@ -3180,6 +3184,7 @@ pub fn backlinks(
             &aliases,
             None,
         )?;
+        lap.mark("explicit edges");
         resolved_via_targets = true;
         for (source_path, source_title, start_line) in rows {
             if out
@@ -3261,6 +3266,7 @@ pub fn backlinks(
         }
     }
 
+    lap.mark("legacy rows");
     // 3. On-demand unlinked-mention discovery via `knowledge_fts` BM25/phrase
     // search for the active note's title and aliases. Only ever runs for the
     // one active note, never across the whole vault during indexing.
@@ -3311,6 +3317,7 @@ pub fn backlinks(
             )
             .ok();
         let hits = mention_candidates(c, vault, &terms, path, 25)?;
+        lap.mark("mentions");
         for note_path in hits {
             if !seen_sources.insert(note_path.clone()) {
                 continue;
@@ -4856,6 +4863,44 @@ pub(crate) mod scale_timing {
         let c = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
         c.execute_batch("PRAGMA cache_size=-4096; PRAGMA mmap_size=134217728;").unwrap();
         c
+    }
+
+    /// One backlinks, graph or topics call of a fresh process, then again:
+    /// `PRISM_APP_DB` the database, `PRISM_APP_STEP` which call,
+    /// `PRISM_APP_PATH` the note it is for.
+    #[test]
+    #[ignore = "needs a benchmark database; set PRISM_APP_DB"]
+    fn app_cold_probe() {
+        let env = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("set {name}"));
+        let c = read_only(&env("PRISM_APP_DB"));
+        let (step, path) = (env("PRISM_APP_STEP"), env("PRISM_APP_PATH"));
+        let (vault, root): (String, String) = c
+            .query_row("SELECT id,root FROM knowledge_vaults LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        let root = std::path::PathBuf::from(root);
+        let call = || {
+            crate::engine::laps::take();
+            let (count, ms) = timed(|| match step.as_str() {
+                "backlinks" => backlinks(&c, &vault, &path).unwrap().len(),
+                "topics" => crate::db::get_topic_groups(&c).unwrap().len(),
+                _ => crate::graph_api::get_graph_neighborhood_impl(
+                    &c, &vault, &root, None, Some(path.clone()), None, Some(300), Some(false),
+                )
+                .unwrap()
+                .nodes
+                .len(),
+            });
+            let stages: Vec<String> = crate::engine::laps::take()
+                .iter()
+                .map(|(name, ms)| format!("{name}={ms:.0}"))
+                .collect();
+            (count, ms, stages.join(" "))
+        };
+        let (count, first, stages) = call();
+        println!("COLD [{step}] count={count} first={first:.0} | {stages}");
+        let mut again = [call(), call(), call()];
+        again.sort_by(|a, b| a.1.total_cmp(&b.1));
+        println!("WARM [{step}] median={:.0} | {}", again[1].1, again[1].2);
     }
 
     /// One query of a fresh process, for timing with the database out of the

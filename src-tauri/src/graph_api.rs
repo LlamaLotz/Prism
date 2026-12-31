@@ -1391,26 +1391,172 @@ struct VaultTotals {
 }
 
 /// Whole-vault counts for the neighbourhood header. Counting reads every note,
-/// edge and tag row, so the values are reused for up to a minute while the
-/// vault keeps changing, and as long as it does not.
+/// edge and tag row, seconds in a million-note vault, so the values are kept in
+/// the database and reused for up to a minute while the vault keeps changing,
+/// and as long as it does not. Older ones are still returned at once and
+/// counted again beside the caller.
 fn vault_totals(conn: &Connection, vault_id: &str, root: &Path) -> Result<VaultTotals, String> {
-    type Entry = (i64, Instant, VaultTotals);
-    static CACHE: OnceLock<Mutex<HashMap<String, Entry>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
     let error = |e: rusqlite::Error| e.to_string();
-    let revision: i64 = conn
-        .query_row(
-            "SELECT revision FROM knowledge_vaults WHERE id=?1",
-            [vault_id],
-            |r| r.get(0),
-        )
-        .map_err(error)?;
-    let key = format!("{}|{vault_id}", conn.path().unwrap_or_default());
-    if let Some((seen, at, totals)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-        if *seen == revision || at.elapsed().as_secs() < 60 {
+    let revision = vault_revision(conn, vault_id).map_err(error)?;
+    let path = conn.path().unwrap_or_default().to_string();
+    let key = format!("{path}|{vault_id}");
+    let remember = |seen: i64, totals: VaultTotals| {
+        totals_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone(), (seen, Instant::now(), totals));
+    };
+    if let Some((seen, at, totals)) = totals_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+    {
+        if *seen == revision || at.elapsed().as_secs() < TOTALS_REUSE_SECS {
             return Ok(*totals);
         }
     }
+    match stored_totals(conn, vault_id).map_err(error)? {
+        Some((seen, age, totals)) if seen == revision || age < TOTALS_REUSE_SECS as i64 => {
+            remember(seen, totals);
+            Ok(totals)
+        }
+        // A database without a file cannot be opened a second time.
+        Some((_, _, totals)) if !path.is_empty() => {
+            remember(revision, totals);
+            count_beside(path, vault_id.to_string(), root.to_path_buf());
+            Ok(totals)
+        }
+        _ => {
+            let totals = count_totals(conn, vault_id, root)?;
+            store_totals(conn, vault_id, revision, totals);
+            remember(revision, totals);
+            Ok(totals)
+        }
+    }
+}
+
+/// Counts the totals of a vault that has none stored, so that the first view of
+/// its graph does not have to.
+pub(crate) fn keep_vault_totals(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+) -> Result<(), String> {
+    if stored_totals(conn, vault_id)
+        .map_err(|e| e.to_string())?
+        .is_none()
+    {
+        let revision = vault_revision(conn, vault_id).map_err(|e| e.to_string())?;
+        let totals = count_totals(conn, vault_id, root)?;
+        store_totals(conn, vault_id, revision, totals);
+    }
+    Ok(())
+}
+
+const TOTALS_REUSE_SECS: u64 = 60;
+const TOTALS_TASK: &str = "graph_totals";
+
+type TotalsCache = Mutex<HashMap<String, (i64, Instant, VaultTotals)>>;
+
+fn totals_cache() -> &'static TotalsCache {
+    static CACHE: OnceLock<TotalsCache> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn vault_revision(conn: &Connection, vault_id: &str) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT revision FROM knowledge_vaults WHERE id=?1",
+        [vault_id],
+        |r| r.get(0),
+    )
+}
+
+/// The stored totals with the revision they were counted at and their age.
+fn stored_totals(
+    conn: &Connection,
+    vault_id: &str,
+) -> rusqlite::Result<Option<(i64, i64, VaultTotals)>> {
+    let row: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT cursor, unixepoch()-updated_at FROM maintenance_state
+             WHERE vault_id=?1 AND task=?2",
+            params![vault_id, TOTALS_TASK],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(row.and_then(|(text, age)| {
+        let mut parts = text.split('|').map(str::parse::<i64>);
+        let mut next = || parts.next()?.ok();
+        let revision = next()?;
+        let totals = VaultTotals {
+            notes: next()? as usize,
+            ghosts: next()? as usize,
+            links: next()? as usize,
+            topics: next()? as usize,
+        };
+        Some((revision, age, totals))
+    }))
+}
+
+/// Keeps counted totals. Another writer holding the database only means they
+/// are counted again later.
+fn store_totals(conn: &Connection, vault_id: &str, revision: i64, totals: VaultTotals) {
+    let VaultTotals {
+        notes,
+        ghosts,
+        links,
+        topics,
+    } = totals;
+    let text = format!("{revision}|{notes}|{ghosts}|{links}|{topics}");
+    if let Err(error) = conn.execute(
+        "INSERT INTO maintenance_state(vault_id,task,state,cursor,updated_at)
+         VALUES(?1,?2,'done',?3,unixepoch())
+         ON CONFLICT(vault_id,task) DO UPDATE SET
+            cursor=excluded.cursor, updated_at=excluded.updated_at",
+        params![vault_id, TOTALS_TASK, text],
+    ) {
+        log::debug!("graph totals not stored: {error}");
+    }
+}
+
+/// Counts the totals again on a connection of its own, one count per vault at
+/// a time.
+fn count_beside(path: String, vault_id: String, root: std::path::PathBuf) {
+    static COUNTING: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let counting = COUNTING.get_or_init(Default::default);
+    let key = format!("{path}|{vault_id}");
+    if !counting
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key.clone())
+    {
+        return;
+    }
+    std::thread::spawn(move || {
+        let counted = (|| -> Result<(), String> {
+            let conn = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+                .map_err(|e| e.to_string())?;
+            let revision = vault_revision(&conn, &vault_id).map_err(|e| e.to_string())?;
+            let totals = count_totals(&conn, &vault_id, &root)?;
+            store_totals(&conn, &vault_id, revision, totals);
+            totals_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key.clone(), (revision, Instant::now(), totals));
+            Ok(())
+        })();
+        if let Err(error) = counted {
+            log::warn!("graph totals: {error}");
+        }
+        counting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+    });
+}
+
+fn count_totals(conn: &Connection, vault_id: &str, root: &Path) -> Result<VaultTotals, String> {
+    let error = |e: rusqlite::Error| e.to_string();
     let range = crate::resolver::vault_path_range(root);
     let count = |sql: &str, params: &[&dyn rusqlite::ToSql]| {
         conn.query_row(sql, params, |r| r.get::<_, i64>(0))
@@ -1454,10 +1600,6 @@ fn vault_totals(conn: &Connection, vault_id: &str, root: &Path) -> Result<VaultT
         links: links as usize,
         topics: topics as usize,
     };
-    cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key, (revision, Instant::now(), totals));
     Ok(totals)
 }
 
@@ -1484,12 +1626,14 @@ fn neighborhood_from_edges(
     let version = crate::db::current_graph_version(Some(conn));
     let root_key = crate::vault_tree::vault_root_key(root);
 
+    let mut lap = crate::engine::laps::Lap::start();
     let VaultTotals {
         notes,
         ghosts,
         links: total_links,
         topics,
     } = vault_totals(conn, vault_id, root)?;
+    lap.mark("totals");
 
     let mut degree_of = conn
         .prepare("SELECT degree FROM graph_node_degree WHERE vault_id=?1 AND note_id=?2")
@@ -1633,6 +1777,7 @@ fn neighborhood_from_edges(
         }
     }
 
+    lap.mark("nodes");
     // Links among the selected notes, each pair once.
     let index: HashMap<String, usize> = picked
         .iter()
@@ -2477,6 +2622,38 @@ mod tests {
         conn.execute("DELETE FROM resolved_graph_edges", []).unwrap();
         let second = call();
         assert_eq!((second.total_nodes, second.total_links), (9, 2));
+    }
+
+    #[test]
+    fn a_new_process_reads_the_stored_totals_instead_of_counting() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let file = dir.path().join("totals.sqlite");
+        let conn = crate::db::Database::open(&file).unwrap().conn;
+        let vault_id = knowledge::vault(&conn, &root).unwrap();
+        let rels: Vec<String> = (0..8).map(|i| format!("n{i}.md")).collect();
+        synthetic(&conn, &vault_id, &root, &rels, &[(0, "Ghost".into()), (1, "Ghost".into())]);
+        keep_vault_totals(&conn, &vault_id, &root).unwrap();
+        // As after a restart: nothing remembered, and nothing left to count.
+        let forget = || totals_cache().lock().unwrap().clear();
+        forget();
+        conn.execute("DELETE FROM resolved_graph_edges", []).unwrap();
+        let totals = vault_totals(&conn, &vault_id, &root).unwrap();
+        assert_eq!((totals.notes, totals.links), (8, 2));
+        // Old ones are returned at once and counted again beside the caller.
+        conn.execute_batch(
+            "UPDATE knowledge_vaults SET revision=revision+1;
+             UPDATE maintenance_state SET updated_at=updated_at-3600 WHERE task='graph_totals';",
+        )
+        .unwrap();
+        forget();
+        let stale = vault_totals(&conn, &vault_id, &root).unwrap();
+        assert_eq!(stale.links, 2);
+        let started = Instant::now();
+        while stored_totals(&conn, &vault_id).unwrap().unwrap().2.links != 0 {
+            assert!(started.elapsed().as_secs() < 30, "never counted again");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     #[test]

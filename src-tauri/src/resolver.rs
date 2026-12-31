@@ -2501,6 +2501,12 @@ pub(crate) fn maintain_resolved_edges(
         )?;
         total += processed;
         if done {
+            // Ready before the graph is first opened.
+            if resolved_edges_current(conn, vault_id) {
+                if let Err(error) = crate::graph_api::keep_vault_totals(conn, vault_id, vault_root) {
+                    log::warn!("graph totals: {error}");
+                }
+            }
             break;
         }
         // No read snapshot is open here, so the log can start over.
