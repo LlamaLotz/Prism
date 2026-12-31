@@ -2630,6 +2630,12 @@ pub(crate) fn maintain_resolved_edges(
         )?;
         total += processed;
         if done {
+            // Ready before the graph is first opened.
+            if resolved_edges_current(conn, vault_id) {
+                if let Err(error) = crate::graph_api::keep_vault_totals(conn, vault_id, vault_root) {
+                    log::warn!("graph totals: {error}");
+                }
+            }
             break;
         }
         // No read snapshot is open here, so the log can start over.
@@ -2752,45 +2758,35 @@ pub(crate) fn incoming_explicit_edges(
     let mut out: BTreeMap<String, (String, i64)> = BTreeMap::new();
     if resolved_edges_current(conn, vault_id) {
         let range = vault_path_range(root);
-        let sources = query_strings(
+        // The index on targets does not hold the sources: each is a row of the
+        // table, spread over the file.
+        let rowids: Vec<i64> = conn
+            .prepare_cached("SELECT rowid FROM resolved_graph_edges WHERE target=?1")
+            .and_then(|mut stmt| stmt.query_map([target_path], |r| r.get(0))?.collect())
+            .map_err(|e| e.to_string())?;
+        let mut lap = crate::engine::laps::Lap::start();
+        crate::knowledge::search::read_ahead(conn, &rowids, |c, rowids| {
+            let mut row = c.prepare("SELECT source FROM resolved_graph_edges WHERE rowid=?1")?;
+            for rowid in rowids {
+                row.query_row([rowid], |_| Ok(())).optional()?;
+            }
+            Ok(())
+        });
+        let mut sources = query_strings(
             conn,
             SOURCES_OF_TARGET_SQL,
             &[&target_path, &range.0, &range.1],
         )?;
-        let mut note = conn
-            .prepare_cached(
-                "SELECT id, title FROM knowledge_notes WHERE vault_id=?1 AND path=?2 AND deleted=0",
-            )
-            .map_err(|e| e.to_string())?;
-        let mut lines = conn
-            .prepare_cached(
-                "SELECT target_ref, start_line FROM knowledge_edges WHERE source=?1 ORDER BY start_line",
-            )
-            .map_err(|e| e.to_string())?;
-        for source in sources {
-            if source == target_path {
-                continue;
-            }
-            let Some((id, title)) = note
-                .query_row(params![vault_id, source], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })
-                .optional()
-                .map_err(|e| e.to_string())?
-            else {
-                continue;
-            };
-            let mut rows = lines.query([&id]).map_err(|e| e.to_string())?;
-            let mut line = 1;
-            while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-                let target: String = row.get(0).map_err(|e| e.to_string())?;
-                if keys.contains(&link_target_key(&clean_ref_target(&target))) {
-                    line = row.get(1).map_err(|e| e.to_string())?;
-                    break;
-                }
-            }
+        sources.retain(|source| source != target_path);
+        lap.mark("link sources");
+        let lines = match lines_of_many_sources(conn, vault_id, &keys, &sources, false) {
+            Some(lines) => lines,
+            None => lines_of_sources(conn, vault_id, &keys, &sources),
+        }?;
+        for (source, title, line) in lines {
             out.insert(source, (title, line));
         }
+        lap.mark("link lines");
     } else {
         // Candidates grouped by source note: (path, title) -> [(ref, line)].
         let mut candidates: BTreeMap<(String, String), Vec<(String, i64)>> = BTreeMap::new();
@@ -2865,6 +2861,112 @@ pub(crate) fn incoming_explicit_edges(
         .into_iter()
         .map(|(source, (title, line))| (source, title, line))
         .collect())
+}
+
+/// The title of each of `sources` that is still a note of the vault, with the
+/// line of its first link matching one of `keys`.
+fn lines_of_sources(
+    conn: &Connection,
+    vault_id: &str,
+    keys: &HashSet<String>,
+    sources: &[String],
+) -> Result<Vec<(String, String, i64)>, String> {
+    let mut note = conn
+        .prepare_cached(
+            "SELECT id, title FROM knowledge_notes WHERE vault_id=?1 AND path=?2 AND deleted=0",
+        )
+        .map_err(|e| e.to_string())?;
+    let mut lines = conn
+        .prepare_cached(
+            "SELECT target_ref, start_line FROM knowledge_edges WHERE source=?1 ORDER BY start_line",
+        )
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::with_capacity(sources.len());
+    for source in sources {
+        let Some((id, title)) = note
+            .query_row(params![vault_id, source], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .optional()
+            .map_err(|e| e.to_string())?
+        else {
+            continue;
+        };
+        let mut rows = lines.query([&id]).map_err(|e| e.to_string())?;
+        let mut line = 1;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let target: String = row.get(0).map_err(|e| e.to_string())?;
+            if keys.contains(&link_target_key(&clean_ref_target(&target))) {
+                line = row.get(1).map_err(|e| e.to_string())?;
+                break;
+            }
+        }
+        out.push((source.clone(), title, line));
+    }
+    Ok(out)
+}
+
+/// From this many sources on, their lookups are shared among connections, when
+/// a sample shows that they come from disk. From memory one connection is as
+/// fast as several.
+const MANY_SOURCES: usize = 512;
+const SAMPLE_SOURCES: usize = 32;
+const CACHED_SOURCE: Duration = Duration::from_micros(150);
+const SOURCE_READERS: usize = 8;
+
+/// `lines_of_sources` for a note that very many link to, on several
+/// connections at once. `None` when that is not worth it or not possible: few
+/// sources, a database without a file, changes of this connection that others
+/// cannot see yet, sources already in memory, or a connection that does not
+/// open. `always` shares them however fast the sample is.
+fn lines_of_many_sources(
+    conn: &Connection,
+    vault_id: &str,
+    keys: &HashSet<String>,
+    sources: &[String],
+    always: bool,
+) -> Option<Result<Vec<(String, String, i64)>, String>> {
+    if sources.len() < MANY_SOURCES || !conn.is_autocommit() {
+        return None;
+    }
+    let path = conn.path().filter(|path| !path.is_empty())?.to_string();
+    let step = sources.len() / SAMPLE_SOURCES;
+    let sample: Vec<String> = (0..SAMPLE_SOURCES)
+        .map(|i| sources[i * step].clone())
+        .collect();
+    let started = Instant::now();
+    if let Err(error) = lines_of_sources(conn, vault_id, keys, &sample) {
+        return Some(Err(error));
+    }
+    if !always && started.elapsed() < CACHED_SOURCE * SAMPLE_SOURCES as u32 {
+        return None;
+    }
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let readers: Vec<Connection> = (0..SOURCE_READERS)
+        .map(|_| {
+            let reader = Connection::open_with_flags(&path, flags)?;
+            reader.busy_timeout(Duration::from_secs(5))?;
+            reader.execute_batch("PRAGMA cache_size=-1024; PRAGMA mmap_size=134217728;")?;
+            Ok(reader)
+        })
+        .collect::<rusqlite::Result<_>>()
+        .ok()?;
+    let chunks = sources.chunks(sources.len().div_ceil(SOURCE_READERS));
+    Some(std::thread::scope(|scope| {
+        let running: Vec<_> = readers
+            .into_iter()
+            .zip(chunks)
+            .map(|(reader, chunk)| {
+                scope.spawn(move || lines_of_sources(&reader, vault_id, keys, chunk))
+            })
+            .collect();
+        let mut out = Vec::with_capacity(sources.len());
+        for thread in running {
+            out.extend(thread.join().map_err(|_| "backlink reader failed".to_string())??);
+        }
+        Ok(out)
+    }))
 }
 
 /// `find_notes_by_title`: every note whose title or alias equals `title`,
@@ -3034,6 +3136,43 @@ mod tests {
         let database = db::Database::open(":memory:").unwrap();
         let vault_id = crate::knowledge::vault(&database.conn, &root).unwrap();
         (dir, database.conn, vault_id, root)
+    }
+
+    #[test]
+    fn a_much_linked_note_reads_the_same_sources_on_several_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::Database::open(dir.path().join("hub.sqlite")).unwrap().conn;
+        let vault_id = crate::knowledge::vault(&conn, Path::new("/v")).unwrap();
+        conn.execute_batch("BEGIN").unwrap();
+        let sources: Vec<String> = (0..700).map(|i| format!("/v/s{i:04}.md")).collect();
+        for (i, path) in sources.iter().enumerate() {
+            let id = format!("n{i}");
+            conn.execute(
+                "INSERT INTO knowledge_notes(id,vault_id,path,title,hash) VALUES(?1,?2,?3,?1,'h')",
+                params![id, vault_id, path],
+            )
+            .unwrap();
+            for (target, line) in [("Other", 1), ("Hub", i as i64 + 2)] {
+                conn.execute(
+                    "INSERT INTO knowledge_edges(source,source_block,target_ref,start_line) VALUES(?1,'b',?2,?3)",
+                    params![id, target, line],
+                )
+                .unwrap();
+            }
+        }
+        conn.execute_batch("COMMIT").unwrap();
+        let keys: HashSet<String> = [link_target_key("Hub")].into();
+        // Not while this connection has changes the others cannot see.
+        conn.execute_batch("BEGIN").unwrap();
+        assert!(lines_of_many_sources(&conn, &vault_id, &keys, &sources, true).is_none());
+        conn.execute_batch("COMMIT").unwrap();
+        assert!(lines_of_many_sources(&conn, &vault_id, &keys, &sources[..10], true).is_none());
+        let shared = lines_of_many_sources(&conn, &vault_id, &keys, &sources, true)
+            .expect("a file database and many sources")
+            .unwrap();
+        assert_eq!(shared, lines_of_sources(&conn, &vault_id, &keys, &sources).unwrap());
+        assert_eq!(shared.len(), 700);
+        assert_eq!(shared[699], ("/v/s0699.md".into(), "n699".into(), 701));
     }
 
     #[test]
@@ -3962,6 +4101,37 @@ mod edge_cache_tests {
         rebuild_resolved_edges(&v.conn, &v.id, &v.root, None, 10).unwrap();
         let (_, cursor) = maintenance_row(&v.conn, &v.id).unwrap();
         assert!(!cursor.contains(&future.to_string()), "{cursor}");
+    }
+
+    /// A bulk copy gives many notes one time stamp; a later page must not step
+    /// over the pages before it.
+    #[test]
+    fn a_late_page_of_changed_notes_skips_the_earlier_ones() {
+        let v = Vault::new();
+        v.write("A.md", "x");
+        v.build();
+        let vault: String = v
+            .conn
+            .query_row("SELECT vault_id FROM knowledge_notes LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        v.conn
+            .execute_batch(&format!(
+                "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<3000)
+                 INSERT INTO knowledge_notes(id,vault_id,path,title,updated_at,hash)
+                 SELECT printf('n%05d',i),'{vault}',printf('p%05d',i),'t',9000000000000007,'' FROM c;
+                 INSERT INTO knowledge_notes(id,vault_id,path,title,updated_at,hash)
+                 VALUES('a','{vault}','later','t',9000000000000008,'');"
+            ))
+            .unwrap();
+        let mut stmt = v.conn.prepare(CHANGED_NOTES_SQL).unwrap();
+        let ids: Vec<String> = stmt
+            .query_map(params![vault, 9_000_000_000_000_007_i64, "n02998", 10], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(ids, ["n02999", "n03000", "a"]);
+        let steps = stmt.get_status(rusqlite::StatementStatus::VmStep);
+        assert!(steps < 500, "{steps} steps for three notes");
     }
 
     #[test]
