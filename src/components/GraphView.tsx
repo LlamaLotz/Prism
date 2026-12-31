@@ -4,6 +4,7 @@ import { NoteFile, GraphNode, GraphLink } from '../types';
 import { limitInteractiveGraph, MAX_INTERACTIVE_FORCE_NODES, type GraphHighScaleInfo } from '../utils/graphScale';
 import { runInSlices } from '../utils/runInSlices';
 import { localDrag } from './graph/localDrag';
+import { savedLayoutFits, usablePosition } from '../utils/savedLayout';
 import { GraphStatus } from './graph/GraphStatus';
 import './graph-view.css';
 
@@ -363,14 +364,17 @@ export const GraphView: React.FC<GraphViewProps> = ({
     const { width, height } = paneSize();
     svg.attr('width', '100%').attr('height', '100%');
 
-    const savedPositions = loadPositions();
+    const stored = loadPositions();
+    const saved = d3Nodes.map((node: any) => stored[node.id || node.title || node.path]);
+    // All or none: a layout that is spread too far is not used at all, and the
+    // next save replaces it.
+    const seeds = savedLayoutFits(saved, d3Nodes.length) ? saved : [];
 
     // 1. Position Seeding: Use saved positions as starting hints ONLY (No hard fx/fy pins)
     const seedCount = d3Nodes.length || 1;
     d3Nodes.forEach((node: any, i: number) => {
-      const key = node.id || node.title || node.path;
-      const p = key ? savedPositions[key] : undefined;
-      if (p && Number.isFinite(p.x) && Number.isFinite(p.y) && p.x !== 0 && p.y !== 0) {
+      const p = seeds[i];
+      if (usablePosition(p)) {
         node.x = p.x;
         node.y = p.y;
       } else {
