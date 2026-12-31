@@ -157,6 +157,7 @@ fn hide_batch(conn: &Connection, vault_id: &str, paths: &str) -> Result<(), Stri
     for vault in &vaults {
         knowledge::bump_vault_revision(conn, vault)?;
     }
+    crate::topics::mark_selected(conn, "SELECT value FROM json_each(?1)", [paths]);
     let run = |sql: String| -> Result<(), String> {
         conn.prepare_cached(&sql)
             .and_then(|mut stmt| stmt.execute([paths]))
@@ -268,6 +269,12 @@ fn drain_batch(conn: &Connection, vault_id: &str, paths: &str) -> Result<(), Str
         rows.collect::<Result<_, _>>().map_err(error)?
     };
     let dead = serde_json::to_string(&dead).map_err(|e| e.to_string())?;
+    // `hide` removed these notes' tags; any written since are counted out here.
+    crate::topics::mark_selected(
+        conn,
+        "SELECT note_id FROM tags WHERE note_id IN (SELECT value FROM json_each(?1))",
+        [&dead],
+    );
     for table in [
         "block_embeddings",
         "embeddings",

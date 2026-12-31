@@ -424,6 +424,83 @@ fn nothing_is_moved_into_a_folder_being_deleted() {
     assert!(!v.root.join("M").join("x.md").exists());
 }
 
+/// Topics and how many notes carry each, as the topics page gets them.
+fn topic_counts(conn: &Connection, v: &Vault) -> Vec<(String, usize)> {
+    crate::topics::get_topic_summaries_for(
+        conn, &v.scope.vault_id, &v.root, None, None, None, None,
+    )
+    .unwrap()
+    .items
+    .into_iter()
+    .map(|item| (item.tag, item.note_count))
+    .collect()
+}
+
+/// The same from a copy of the database whose stored counts are thrown away.
+fn counted_from_nothing(v: &Vault) -> Vec<(String, usize)> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("copy.db");
+    v.db.conn.execute("VACUUM INTO ?1", [path.to_string_lossy()]).unwrap();
+    let copy = db::Database::open(&path).unwrap();
+    for table in ["topic_state", "topic_vaults", "topic_ids", "topic_counts",
+                  "topic_members", "topic_dirty"] {
+        copy.conn.execute_batch(&format!("DROP TABLE IF EXISTS {table}")).unwrap();
+    }
+    topic_counts(&copy.conn, v)
+}
+
+/// Drops the fixture's filler tag, which is written without marking anything.
+fn without_filler(v: &Vault) {
+    v.db.conn.execute("DELETE FROM tags WHERE tag_name='filler'", []).unwrap();
+}
+
+fn tag(v: &Vault, rel: &str, tags: &str) -> String {
+    let path = v.path(rel);
+    db::sync_note_tags(&v.db.conn, &path, &format!("---\ntags: [{tags}]\n---\n")).unwrap();
+    path
+}
+
+#[test]
+fn topic_counts_are_right_after_a_folder_delete() {
+    let v = Vault::new(0);
+    without_filler(&v);
+    tag(&v, "F/n0.md", "kept, gone");
+    tag(&v, "F/n1.md", "gone");
+    tag(&v, "D.md", "kept");
+    assert_eq!(topic_counts(&v.db.conn, &v), [("gone".into(), 2), ("kept".into(), 2)]);
+    delete_files(&v, "F");
+    hide_folder(&v, &v.db.conn, "F");
+    assert_eq!(topic_counts(&v.db.conn, &v), [("kept".to_string(), 1)]);
+    drain(&v.db.conn, &v.scope.vault_id).unwrap();
+    assert_eq!(topic_counts(&v.db.conn, &v), counted_from_nothing(&v));
+}
+
+#[test]
+fn topic_counts_are_right_after_a_note_is_renamed_or_removed() {
+    let v = Vault::new(0);
+    let conn = &v.db.conn;
+    without_filler(&v);
+    let old = tag(&v, "D.md", "moved");
+    let gone = tag(&v, "T.md", "gone");
+    topic_counts(conn, &v);
+    let new = v.path("Renamed.md");
+    std::fs::rename(&old, &new).unwrap();
+    let text = "---\ntags: [moved]\n---\n";
+    std::fs::write(&new, text).unwrap();
+    knowledge::move_path(conn, &old, &new).unwrap();
+    db::upsert_note_with_stat(conn, &new, "Renamed", &new, &[], None, None, Some("")).unwrap();
+    db::sync_note_tags(conn, &new, text).unwrap();
+    // A reader counts here, while the old row is still there.
+    topic_counts(conn, &v);
+    crate::drop_moved_note_row(conn, &old, &new);
+    assert_eq!(topic_counts(conn, &v), counted_from_nothing(&v));
+
+    std::fs::remove_file(&gone).unwrap();
+    crate::purge_deleted_note_rows(conn, &gone);
+    assert_eq!(topic_counts(conn, &v), [("moved".to_string(), 1)]);
+    assert_eq!(topic_counts(conn, &v), counted_from_nothing(&v));
+}
+
 #[test]
 #[ignore = "timing: a folder of 10,000 notes"]
 fn removing_ten_thousand_notes() {

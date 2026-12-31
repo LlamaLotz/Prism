@@ -1449,6 +1449,14 @@ fn resolve_note_refs_blocking(
 }
 
 /// Removes a note's legacy/graph rows after deletion.
+/// Removes the row a renamed note had under its old path, and its tags.
+fn drop_moved_note_row(conn: &rusqlite::Connection, old_id: &str, new_id: &str) {
+    let _ = conn.execute("DELETE FROM notes WHERE id=?1", params![old_id]);
+    // Marked after the change, so the counts cannot be taken in between.
+    topics::mark(conn, old_id);
+    topics::mark(conn, new_id);
+}
+
 fn purge_deleted_note_rows(conn: &rusqlite::Connection, file_id: &str) {
     let _ = knowledge::remove(conn, file_id);
     let _ = conn.execute("DELETE FROM notes WHERE id = ?1", params![file_id]);
@@ -1470,6 +1478,8 @@ fn purge_deleted_note_rows(conn: &rusqlite::Connection, file_id: &str) {
     );
     let _ = crate::db::clear_block_embeddings(conn, file_id);
     let _ = conn.execute("DELETE FROM embeddings WHERE note_id = ?1", params![file_id]);
+    // The note's tags went with its row.
+    topics::mark(conn, file_id);
 }
 
 #[tauri::command]
@@ -2393,7 +2403,7 @@ fn rename_file_blocking(
     // would otherwise drop them.
     move_note_embedding_rows(&conn, &old_id, &new_id)?;
     // Legacy rows keyed by the old path identity follow the rename.
-    let _ = conn.execute("DELETE FROM notes WHERE id=?1", params![old_id]);
+    drop_moved_note_row(&conn, &old_id, &new_id);
     let _ = conn.execute(
         "UPDATE backlinks SET source_path=?1 WHERE source_path=?2",
         params![new_id, old_id],
