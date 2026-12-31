@@ -598,6 +598,138 @@ const FTS_META_SQL: &str = "SELECT m.note_id,n.path,n.title
        {tag_clause}
      LIMIT ?{limit_index}";
 
+/// `FTS_META_SQL` with the metadata rows told apart by the index on their
+/// rowids: the matches are then read from the full-text index alone, not one
+/// stored row for each of them.
+const FTS_META_ROWID_SQL: &str = "SELECT m.note_id,n.path,n.title
+     FROM (SELECT f.rowid AS id FROM knowledge_fts f
+           WHERE knowledge_fts MATCH ?1 LIMIT 20000) x
+     CROSS JOIN knowledge_note_meta m INDEXED BY idx_knowledge_note_meta_row
+       ON m.fts_rowid=x.id
+     CROSS JOIN knowledge_notes n ON n.id=m.note_id
+     WHERE n.vault_id=?2 AND n.deleted=0
+       AND (?3 IS NULL OR instr(n.path,?3)=1)
+       {tag_clause}
+     LIMIT ?{limit_index}";
+
+/// The notes whose metadata row is among the first matches of `fts`, with their
+/// paths and titles.
+fn meta_matches(
+    c: &Connection,
+    vault: &str,
+    fts: &str,
+    folder: Option<&str>,
+    tag: Option<&str>,
+) -> rusqlite::Result<Vec<(String, String, String)>> {
+    let template = if index_exists(c, "idx_knowledge_note_meta_row") {
+        FTS_META_ROWID_SQL
+    } else {
+        FTS_META_SQL
+    };
+    let tag_slot = tag.is_some().then_some(4usize);
+    let limit_slot = if tag.is_some() { 5 } else { 4 };
+    let sql = build_dynamic_sql(template, tag_slot, limit_slot);
+    let sql = if fill_scoped_fts(c, vault)? {
+        point_at_scoped(&sql)
+    } else {
+        sql
+    };
+    let mut stmt = c.prepare(&sql)?;
+    let mut binds: Vec<&dyn rusqlite::ToSql> = vec![&fts, &vault, &folder];
+    if let Some(tag) = &tag {
+        binds.push(tag);
+    }
+    let limit = FTS_META_LIMIT as i64;
+    binds.push(&limit);
+    let rows = stmt
+        .query_map(binds.as_slice(), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect();
+    rows
+}
+
+/// Items read one after another to see whether the database comes from disk,
+/// the time each may take when it does not, and the connections reading the
+/// rest ahead when it does. Reading ahead needlessly costs a few
+/// milliseconds, missing it up to a second.
+const PROBE_ITEMS: usize = 32;
+const CACHED_ITEM: std::time::Duration = std::time::Duration::from_micros(80);
+const READERS: usize = 8;
+
+/// Has the pages of `items` in the file cache before the query that needs them
+/// reads them one at a time. A few, spread over the list, are read here and
+/// timed: a database already in memory is left at that. Otherwise several connections read the
+/// rest at once, which a disk serves far faster than one request after another.
+///
+/// Only the file cache is filled. `c` still reads everything it uses itself, so
+/// what a search returns does not depend on this, and a reader that cannot open
+/// or read the database is merely no help.
+pub(crate) fn read_ahead<T: Copy + Sync>(
+    c: &Connection,
+    items: &[T],
+    read: impl Fn(&Connection, &[T]) -> rusqlite::Result<()> + Sync,
+) {
+    if items.len() <= 4 * PROBE_ITEMS {
+        return;
+    }
+    let Some(path) = c.path().filter(|path| !path.is_empty()).map(str::to_string) else {
+        return;
+    };
+    // The first ones alone are often cached when the rest are not.
+    let step = items.len() / PROBE_ITEMS;
+    let sample: Vec<T> = (0..PROBE_ITEMS).map(|i| items[i * step]).collect();
+    let started = std::time::Instant::now();
+    if read(c, &sample).is_err()
+        || (started.elapsed() < CACHED_ITEM * PROBE_ITEMS as u32 && !always_read_ahead())
+    {
+        return;
+    }
+    count_read_ahead(items.len());
+    std::thread::scope(|scope| {
+        for chunk in items.chunks(items.len().div_ceil(READERS)) {
+            let (path, read) = (&path, &read);
+            scope.spawn(move || {
+                let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+                let result = Connection::open_with_flags(path, flags).and_then(|reader| {
+                    reader.execute_batch("PRAGMA cache_size=-1024; PRAGMA mmap_size=134217728;")?;
+                    read(&reader, chunk)
+                });
+                if let Err(error) = result {
+                    log::debug!("search read-ahead: {error}");
+                }
+            });
+        }
+    });
+}
+
+/// The first matching rows of a query, about as many as are looked at.
+const AHEAD_ROWS_SQL: &str = "SELECT f.rowid FROM knowledge_fts f
+     WHERE knowledge_fts MATCH ?1 LIMIT 2500";
+
+/// Reads the rows `rowids` of the index and the notes they belong to.
+fn read_rows(c: &Connection, rowids: &[i64]) -> rusqlite::Result<()> {
+    let mut row = c.prepare("SELECT f.note_id FROM knowledge_fts f WHERE f.rowid=?1")?;
+    let mut note = c.prepare("SELECT path,title FROM knowledge_notes WHERE id=?1")?;
+    let mut seen = HashSet::new();
+    for rowid in rowids {
+        let note_id: Option<String> = row.query_row([rowid], |r| r.get(0)).optional()?;
+        if let Some(note_id) = note_id.filter(|id| !seen.contains(id)) {
+            note.query_row([&note_id], |_| Ok(())).optional()?;
+            seen.insert(note_id);
+        }
+    }
+    Ok(())
+}
+
+/// Reads every block of the notes `ids`.
+fn read_blocks(c: &Connection, ids: &[&str]) -> rusqlite::Result<()> {
+    let ids = serde_json::to_string(ids).unwrap_or_default();
+    let mut stmt = c.prepare(NOTE_BLOCKS_SQL)?;
+    let mut rows = stmt.query(params![ids, "[]"])?;
+    while rows.next()?.is_some() {}
+    Ok(())
+}
+
 /// A word estimated to be in more index rows than this is "broad". Matching it
 /// through the index costs as much as it has matches (`"word"*` merges all of
 /// them before the first row, and `bm25` reads them all to weigh the word), so
@@ -646,6 +778,10 @@ thread_local! {
     /// Index rows stepped through by the searches of this thread.
     static ROWS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static FALLBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Set to read ahead however fast the first items are.
+    static READ_AHEAD_ALWAYS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Items the searches of this thread gave to other connections.
+    static READ_AHEAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn limits() -> Limits {
@@ -660,6 +796,18 @@ fn limits() -> Limits {
 fn count_fallback() {
     #[cfg(test)]
     FALLBACKS.with(|count| count.set(count.get() + 1));
+}
+
+fn always_read_ahead() -> bool {
+    #[cfg(test)]
+    return READ_AHEAD_ALWAYS.with(|always| always.get());
+    #[cfg(not(test))]
+    false
+}
+
+fn count_read_ahead(_items: usize) {
+    #[cfg(test)]
+    READ_AHEAD.with(|count| count.set(count.get() + _items));
 }
 
 fn count_row() {
@@ -1663,28 +1811,7 @@ pub(crate) fn lexical_with_cancel(
             return Err(cancelled_error());
         }
         if broad.is_none() {
-            let has_tag = tag_normalized.is_some();
-            let tag_slot = has_tag.then_some(4usize);
-            let limit_slot = if has_tag { 5 } else { 4 };
-            let sql = build_dynamic_sql(FTS_META_SQL, tag_slot, limit_slot);
-            let sql = fts_sql(c, vault, &sql)?;
-            let mut stmt = c.prepare(&sql).map_err(map_err)?;
-            let mut binds: Vec<&dyn rusqlite::ToSql> = vec![&fts, &vault, &folder];
-            if let Some(tag) = &tag_normalized {
-                binds.push(tag);
-            }
-            let limit = FTS_META_LIMIT as i64;
-            binds.push(&limit);
-            named = stmt
-                .query_map(binds.as_slice(), |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                })
-                .map_err(map_err)?
-                .collect::<Result<Vec<_>, _>>()
+            named = meta_matches(c, vault, &fts, folder.as_deref(), tag_normalized.as_deref())
                 .map_err(map_err)?;
         }
         for (note_id, path, title) in named {
@@ -1850,6 +1977,15 @@ pub(crate) fn lexical_with_cancel(
             } else {
                 FTS_BLOCK_ENOUGH
             };
+            // A vault searched through its own copy of its rows is small.
+            if point_for(c, vault, AHEAD_ROWS_SQL)? == AHEAD_ROWS_SQL {
+                let rowids: Vec<i64> = c
+                    .prepare(AHEAD_ROWS_SQL)
+                    .and_then(|mut stmt| stmt.query_map([&fts], |r| r.get(0))?.collect())
+                    .map_err(map_err)?;
+                read_ahead(c, &rowids, read_rows);
+                lap.mark("read ahead rows");
+            }
             let mut stmt = c.prepare(&sql).map_err(map_err)?;
             let mut binds: Vec<&dyn rusqlite::ToSql> = vec![&fts];
             if wanted_only {
@@ -1930,6 +2066,8 @@ pub(crate) fn lexical_with_cancel(
         if is_cancelled() {
             return Err(cancelled_error());
         }
+        read_ahead(c, &wanted, read_blocks);
+        lap.mark("read ahead blocks");
         let ids_json = serde_json::to_string(&wanted).map_err(|e| e.to_string())?;
         let matched: Vec<&str> = pending
             .values()
@@ -2998,6 +3136,7 @@ pub fn backlinks(
     // 1. Explicit incoming links: look up `knowledge_edge_targets.target_key`
     // first (indexed), then verify each candidate with the resolver so
     // duplicate titles, folder refs and aliases resolve canonically.
+    let mut lap = crate::engine::laps::Lap::start();
     let mut out: Vec<crate::db::BacklinkInfo> = Vec::new();
     let root_text: Option<String> = c
         .query_row(
@@ -3045,14 +3184,10 @@ pub fn backlinks(
             &aliases,
             None,
         )?;
+        lap.mark("explicit edges");
         resolved_via_targets = true;
+        // One row for each source.
         for (source_path, source_title, start_line) in rows {
-            if out
-                .iter()
-                .any(|existing| existing.source_path == source_path)
-            {
-                continue;
-            }
             out.push(crate::db::BacklinkInfo {
                 source_path,
                 source_title,
@@ -3126,6 +3261,7 @@ pub fn backlinks(
         }
     }
 
+    lap.mark("legacy rows");
     // 3. On-demand unlinked-mention discovery via `knowledge_fts` BM25/phrase
     // search for the active note's title and aliases. Only ever runs for the
     // one active note, never across the whole vault during indexing.
@@ -3176,6 +3312,7 @@ pub fn backlinks(
             )
             .ok();
         let hits = mention_candidates(c, vault, &terms, path, 25)?;
+        lap.mark("mentions");
         for note_path in hits {
             if !seen_sources.insert(note_path.clone()) {
                 continue;
@@ -4344,6 +4481,117 @@ pub(crate) mod scale_timing {
         assert_eq!(probes, 0, "the second thread asked SQLite about U+0416");
     }
 
+    /// Database pages read from the file while `f` runs, with a cold page cache.
+    fn pages_read(path: &std::path::Path, f: impl Fn(&Connection)) -> i32 {
+        let c = Connection::open(path).unwrap();
+        c.execute_batch("PRAGMA cache_size=-512; PRAGMA mmap_size=0;").unwrap();
+        // The schema and the lookups a search does once are not counted.
+        f(&c);
+        let misses = |reset: i32| {
+            let (mut now, mut high) = (0, 0);
+            // SAFETY: the handle is this connection's own, on this thread.
+            unsafe {
+                rusqlite::ffi::sqlite3_db_status(
+                    c.handle(),
+                    rusqlite::ffi::SQLITE_DBSTATUS_CACHE_MISS,
+                    &mut now,
+                    &mut high,
+                    reset,
+                );
+            }
+            now
+        };
+        c.execute_batch("PRAGMA shrink_memory").unwrap();
+        misses(1);
+        f(&c);
+        misses(0)
+    }
+
+    #[test]
+    fn reading_ahead_changes_no_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ahead.sqlite");
+        let c = crate::db::Database::open(&path).unwrap().conn;
+        // Enough notes that both the matching rows and their notes are many.
+        let vault = synthetic_vault(&c, "/v", 600, 2);
+        let query = SearchQuery { text: "common".into(), ..Default::default() };
+        let ids = || -> Vec<(String, Option<String>)> {
+            lexical(&c, &vault, &query)
+                .unwrap()
+                .into_iter()
+                .map(|hit| (hit.note_id, hit.block_id))
+                .collect()
+        };
+        READ_AHEAD.with(|count| count.set(0));
+        let plain = ids();
+        assert_eq!(plain.len(), 300);
+        READ_AHEAD_ALWAYS.with(|always| always.set(true));
+        let ahead = ids();
+        READ_AHEAD_ALWAYS.with(|always| always.set(false));
+        assert!(READ_AHEAD.with(|count| count.get()) > 0);
+        assert_eq!(ahead, plain);
+        // The readers go through every item they are given without an error.
+        let rowids: Vec<i64> = (1..=1200).collect();
+        read_rows(&c, &rowids).unwrap();
+        let notes: Vec<String> = (0..600).map(|i| format!("{vault}-{i}")).collect();
+        let notes: Vec<&str> = notes.iter().map(String::as_str).collect();
+        read_blocks(&c, &notes).unwrap();
+    }
+
+    #[test]
+    fn metadata_matches_are_told_apart_without_reading_block_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("meta.sqlite");
+        let c = crate::db::Database::open(&path).unwrap().conn;
+        let vault = super::super::vault(&c, std::path::Path::new("/v")).unwrap();
+        c.execute_batch("BEGIN").unwrap();
+        for i in 0..400 {
+            let id = format!("n{i}");
+            let note = crate::path_util::path_id(&std::path::Path::new("/v").join(format!("{id}.md")));
+            c.execute(
+                "INSERT INTO knowledge_notes(id,vault_id,path,title,hash) VALUES(?1,?2,?3,?1,'h')",
+                params![id, vault, note],
+            )
+            .unwrap();
+            // A block of a page or more, so reading it shows.
+            c.execute(
+                "INSERT INTO knowledge_fts(block_id,note_id,title,text) VALUES(?1||'-b',?1,?1,?2)",
+                params![id, format!("shared {}", "filler ".repeat(900))],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO knowledge_fts(block_id,note_id,title,text) VALUES('__meta__',?1,?1,?2)",
+                params![id, if i % 100 == 0 { "shared" } else { "other" }],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO knowledge_note_meta(note_id,fts_rowid) VALUES(?1,?2)",
+                params![id, c.last_insert_rowid()],
+            )
+            .unwrap();
+        }
+        c.execute_batch("COMMIT").unwrap();
+        c.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_knowledge_note_meta_row ON knowledge_note_meta(fts_rowid)",
+        )
+        .unwrap();
+        drop(c);
+        let run = |c: &Connection| {
+            let notes = meta_matches(c, &vault, "\"shared\"*", None, None).unwrap();
+            let mut ids: Vec<String> = notes.into_iter().map(|(id, _, _)| id).collect();
+            ids.sort();
+            assert_eq!(ids, ["n0", "n100", "n200", "n300"]);
+        };
+        let pages = pages_read(&path, run);
+        assert!(pages < 100, "read {pages} pages for 404 matches of which 4 are metadata");
+        // Without the index, as before it has been built: the same notes.
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("DROP INDEX idx_knowledge_note_meta_row")
+            .unwrap();
+        run(&Connection::open(&path).unwrap());
+    }
+
     #[test]
     fn exact_and_prefix_titles_come_first_for_common_words() {
         let c = crate::db::Database::open(":memory:").unwrap().conn;
@@ -4605,6 +4853,83 @@ pub(crate) mod scale_timing {
         ("multi", "/c", "amber", None, None),
         ("multi", "/c", "am ba", None, None),
     ];
+
+    /// A finished database opened for reading only, set up like the app's.
+    fn read_only(path: &str) -> Connection {
+        let c = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        c.execute_batch("PRAGMA cache_size=-4096; PRAGMA mmap_size=134217728;").unwrap();
+        c
+    }
+
+    /// One backlinks, graph or topics call of a fresh process, then again:
+    /// `PRISM_APP_DB` the database, `PRISM_APP_STEP` which call,
+    /// `PRISM_APP_PATH` the note it is for.
+    #[test]
+    #[ignore = "needs a benchmark database; set PRISM_APP_DB"]
+    fn app_cold_probe() {
+        let env = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("set {name}"));
+        let c = read_only(&env("PRISM_APP_DB"));
+        let (step, path) = (env("PRISM_APP_STEP"), env("PRISM_APP_PATH"));
+        let (vault, root): (String, String) = c
+            .query_row("SELECT id,root FROM knowledge_vaults LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        let root = std::path::PathBuf::from(root);
+        let call = || {
+            crate::engine::laps::take();
+            let (count, ms) = timed(|| match step.as_str() {
+                "backlinks" => backlinks(&c, &vault, &path).unwrap().len(),
+                "topics" => crate::db::get_topic_groups(&c).unwrap().len(),
+                _ => crate::graph_api::get_graph_neighborhood_impl(
+                    &c, &vault, &root, None, Some(path.clone()), None, Some(300), Some(false),
+                )
+                .unwrap()
+                .nodes
+                .len(),
+            });
+            let stages: Vec<String> = crate::engine::laps::take()
+                .iter()
+                .map(|(name, ms)| format!("{name}={ms:.0}"))
+                .collect();
+            (count, ms, stages.join(" "))
+        };
+        let (count, first, stages) = call();
+        println!("COLD [{step}] count={count} first={first:.0} | {stages}");
+        let mut again = [call(), call(), call()];
+        again.sort_by(|a, b| a.1.total_cmp(&b.1));
+        println!("WARM [{step}] median={:.0} | {}", again[1].1, again[1].2);
+    }
+
+    /// One query of a fresh process, for timing with the database out of the
+    /// file cache: `PRISM_SEARCH_COLD` is the database, `PRISM_SEARCH_QUERY`
+    /// the text, `PRISM_SEARCH_RUNS` how often it is asked again.
+    #[test]
+    #[ignore = "needs a benchmark database; set PRISM_SEARCH_COLD"]
+    fn search_cold_probe() {
+        let c = read_only(&std::env::var("PRISM_SEARCH_COLD").expect("set PRISM_SEARCH_COLD"));
+        let text = std::env::var("PRISM_SEARCH_QUERY").expect("set PRISM_SEARCH_QUERY");
+        let runs = std::env::var("PRISM_SEARCH_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+        let (vault, opened) = timed(|| {
+            c.query_row("SELECT id FROM knowledge_vaults LIMIT 1", [], |r| r.get::<_, String>(0))
+                .unwrap()
+        });
+        let query = SearchQuery { text: text.clone(), limit: 50, ..Default::default() };
+        let ask = || {
+            crate::engine::laps::take();
+            let (hits, ms) = timed(|| lexical(&c, &vault, &query).unwrap());
+            let stages: Vec<String> = crate::engine::laps::take()
+                .iter()
+                .map(|(name, ms)| format!("{name}={ms:.0}"))
+                .collect();
+            (hits.len(), ms, stages.join(" "))
+        };
+        let (hits, first, stages) = ask();
+        println!("COLD [{text}] hits={hits} open={opened:.0} first={first:.0} | {stages}");
+        let mut again: Vec<(usize, f64, String)> = (0..runs).map(|_| ask()).collect();
+        again.sort_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((_, ms, stages)) = again.get(again.len() / 2) {
+            println!("WARM [{text}] median={ms:.0} | {stages}");
+        }
+    }
 
     /// Times every query and writes its first 20 results, one line per query.
     /// `PRISM_SEARCH_DB` is the finished benchmark database,
