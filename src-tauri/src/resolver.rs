@@ -907,8 +907,6 @@ pub fn build_graph(
     })
 }
 
-/// Fast graph projection from the resolved edge cache. Returns `None` on
-/// minimal legacy databases without `knowledge_notes` rows.
 /// An edge target that is the stored path of a note which is not there any more.
 /// Unresolved links are kept as they were written, so only a cache that is
 /// behind holds such a path: the note was deleted or has moved.
@@ -919,6 +917,8 @@ pub(crate) fn gone_note(target: &str, vault_prefix: &str) -> bool {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
 }
 
+/// Fast graph projection from the resolved edge cache. Returns `None` on
+/// minimal legacy databases without `knowledge_notes` rows.
 fn build_graph_from_resolved_edges(
     conn: &Connection,
     vault_id: &str,
