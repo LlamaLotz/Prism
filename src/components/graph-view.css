@@ -1,0 +1,26 @@
+/* Large 2D graphs, zoomed out too far to read: labels, pills and the tiled
+   backdrop are not rendered. Hovered, focused and open notes keep theirs. */
+.graph-zoomed-out g.nodes > g:not(.keep-label):not(.is-focus-hub):not(.is-hovered) > text,
+.graph-zoomed-out g.nodes > g:not(.keep-label):not(.is-focus-hub):not(.is-hovered) > rect.node-label-bg,
+.graph-zoomed-out .graph-bg-rect {
+  display: none;
+}
+
+/* Zoomed out until nodes would nearly vanish: a wider rim and wider lines keep
+   the network visible. Plain widths that scale with the zoom; strokes that do
+   not scale were measurably slower to zoom. */
+.graph-tiny circle.node-circle {
+  stroke-width: 6px;
+}
+
+.graph-tiny g[data-node-kind='folder'] circle.node-circle {
+  stroke: #a78bfa;
+}
+
+.graph-tiny g[data-node-kind='topic'] circle.node-circle {
+  stroke: #2dd4bf;
+}
+
+.graph-tiny g.links line {
+  stroke-width: 4px;
+}

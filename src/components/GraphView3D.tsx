@@ -8,6 +8,7 @@ import { useContextMenu, type ContextMenuEntry } from '../services/contextMenuBu
 import { Network, Home, Orbit, X } from './icons';
 import { mixHex, hexToRgba } from '../utils/accentColor';
 import { usePrefersReducedMotion } from '../utils/usePrefersReducedMotion';
+import { useClearOfStatusBadge } from '../utils/useClearOfStatusBadge';
 import type { TraceGlow } from '../services/traceGlow';
 import { computeBrainExposure } from './graph/brainGeometry';
 import {
@@ -15,6 +16,12 @@ import {
   MAX_INTERACTIVE_FORCE_NODES,
   type GraphHighScaleInfo,
 } from '../utils/graphScale';
+import {
+  chooseLabels,
+  LabelPool,
+  rankLabelNodes,
+  textureBytes,
+} from './graph/labelPool';
 
 interface GraphView3DProps {
   graphData: { nodes: GraphNode[]; links: GraphLink[] };
@@ -205,8 +212,22 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   const glowTextureRef = useRef<THREE.CanvasTexture | null>(null);
   const bloomPassRef = useRef<UnrealBloomPass | null>(null);
   const bloomComposerRef = useRef<any>(null);
-  const labelCacheRef = useRef<Map<string, THREE.Sprite>>(new Map());
-  const nodeGroupsRef = useRef<Set<THREE.Group>>(new Set());
+  const labelPoolRef = useRef<LabelPool<THREE.Sprite> | null>(null);
+  labelPoolRef.current ??= new LabelPool<THREE.Sprite>((sprite) => {
+    sprite.userData.texture?.dispose?.();
+    sprite.material?.dispose?.();
+  });
+  const labelSizesRef = useRef<Map<string, { label: string; w: number }>>(new Map());
+  const measureCtxRef = useRef<CanvasRenderingContext2D | null>(null);
+  // Every label at one scale (`base`), and a few at full quality (`sharp`).
+  const baseLabelsRef = useRef<{ suffix: string; titles: string[] }>({ suffix: '', titles: [] });
+  const sharpLabelsRef = useRef<{ suffix: string; titles: Set<string> }>({ suffix: '', titles: new Set() });
+  const labelSpecsRef = useRef<Map<string, { title: string; scale: number }>>(new Map());
+  const pinnedLabelsRef = useRef<{ hubId: string; ids: Set<string> } | null>(null);
+  const labelsDirtyRef = useRef(true);
+  const sharpDirtyRef = useRef(true);
+  const labelRafRef = useRef<number | null>(null);
+  const nodeGroupsRef = useRef<Map<string, { group: THREE.Group; title: string; radius: number }>>(new Map());
   const focusRafRef = useRef<number | null>(null);
   const traceGlowRef = useRef<TraceGlow | null>(traceGlow ?? null);
   traceGlowRef.current = traceGlow ?? null;
@@ -721,18 +742,19 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     return node.kind==='folder' ? '#a78bfa' : node.exists ? configuredExistsColor : COLOR_MISSING;
   };
 
-  // ── Canvas-texture label sprite ──────────────────────────────────────
-  const makeLabelSprite = (text: string): THREE.Sprite => {
-    const cacheKey = `${text}::${themeModeRef.current}`;
-    const cached = labelCacheRef.current.get(cacheKey);
-    if (cached) return cached;
-    const dpr = Math.min(window.devicePixelRatio || 1, labelQuality === 'high' ? 3 : 1);
-    const fontPx = 116;
-    const padX = 52; const maxTextW = 1176; const pillH = 264; const radius = 60;
-    const measure = document.createElement('canvas');
-    measure.width = maxTextW + padX * 2; measure.height = pillH;
-    const mctx = measure.getContext('2d')!;
-    mctx.font = `600 ${fontPx}px Inter, 'Segoe UI', system-ui, -apple-system, sans-serif`;
+  // ── Canvas-texture label sprites ─────────────────────────────────────
+  // Every label is a texture of its own (up to megabytes each), so only the
+  // ones that fit the budget exist, made a few per frame.
+  const fontPx = 116;
+  const padX = 52; const maxTextW = 1176; const pillH = 264; const radius = 60;
+  const labelFont = `600 ${fontPx}px Inter, 'Segoe UI', system-ui, -apple-system, sans-serif`;
+
+  /** The text as drawn (cut to fit) and the label's width. */
+  const measureLabel = (text: string) => {
+    let measured = labelSizesRef.current.get(text);
+    if (measured) return measured;
+    const mctx = (measureCtxRef.current ??= document.createElement('canvas').getContext('2d')!);
+    mctx.font = labelFont;
     mctx.textBaseline = 'middle';
     let label = text;
     if (mctx.measureText(label).width > maxTextW) {
@@ -740,13 +762,21 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (mctx.measureText(label.slice(0, mid) + '\u2026').width <= maxTextW) lo = mid; else hi = mid - 1; }
       label = label.slice(0, lo).trimEnd() + '\u2026';
     }
-    const textW = Math.min(mctx.measureText(label).width, maxTextW);
-    const w = textW + padX * 2;
+    measured = { label, w: Math.min(mctx.measureText(label).width, maxTextW) + padX * 2 };
+    labelSizesRef.current.set(text, measured);
+    return measured;
+  };
+
+  const labelBytes = (text: string, scale: number) =>
+    textureBytes(Math.max(1, Math.ceil(measureLabel(text).w * scale)), Math.ceil(pillH * scale));
+
+  const makeLabelSprite = (text: string, scale: number): THREE.Sprite => {
+    const { label, w } = measureLabel(text);
     const canvas = document.createElement('canvas');
-    canvas.width = Math.max(1, Math.ceil(w * dpr)); canvas.height = Math.ceil(pillH * dpr);
+    canvas.width = Math.max(1, Math.ceil(w * scale)); canvas.height = Math.ceil(pillH * scale);
     const ctx = canvas.getContext('2d')!;
-    ctx.scale(dpr, dpr);
-    ctx.font = `600 ${fontPx}px Inter, 'Segoe UI', system-ui, -apple-system, sans-serif`;
+    ctx.scale(scale, scale);
+    ctx.font = labelFont;
     ctx.textBaseline = 'middle';
     const isLight = themeModeRef.current === 'light';
     const grad = ctx.createLinearGradient(0, 0, 0, pillH);
@@ -779,8 +809,118 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: texture, transparent: true, depthWrite: false }));
     sprite.scale.set((LABEL_HEIGHT * w) / pillH, LABEL_HEIGHT, 1);
     sprite.userData.texture = texture;
-    labelCacheRef.current.set(cacheKey, sprite);
     return sprite;
+  };
+
+  const labelTitle = (node: any) => String(node.title ?? node.id);
+
+  const detachLabel = (id: string) => {
+    const label = nodeSpritesRef.current.get(id);
+    if (!label) return;
+    label.removeFromParent();
+    label.material.dispose();
+    nodeSpritesRef.current.delete(id);
+  };
+
+  /** Gives every node whose label exists a sprite and takes the others away. */
+  const syncLabels = () => {
+    let added = false;
+    for (const [id, entry] of nodeGroupsRef.current) {
+      const sharp = sharpLabelsRef.current;
+      let key = entry.title + sharp.suffix;
+      if (!sharp.titles.has(entry.title) || !labelPoolRef.current!.get(key)) key = entry.title + baseLabelsRef.current.suffix;
+      const template = labelPoolRef.current!.get(key);
+      const current = nodeSpritesRef.current.get(id);
+      if (current && (current.userData.key !== key || !template)) detachLabel(id);
+      if (!template || nodeSpritesRef.current.has(id)) continue;
+      // A clone of the material (sharing the texture) so each node can fade
+      // independently and no sprite is re-parented between groups.
+      const label = new THREE.Sprite(template.material.clone());
+      label.scale.copy(template.scale);
+      label.position.set(0, entry.radius + LABEL_HEIGHT / 2 + 1.5, 0);
+      label.userData.key = key;
+      nodeSpritesRef.current.set(id, label);
+      entry.group.add(label);
+      added = true;
+    }
+    if (added) applyNodeVisualsRef.current();
+  };
+
+  const planLabels = () => {
+    const nodes = graphDataRef.current.nodes;
+    const quality = Math.min(window.devicePixelRatio || 1, labelQuality === 'high' ? 3 : 1);
+    // Theme and scale are part of what a texture shows.
+    const suffix = (scale: number) => `::${themeModeRef.current}::${scale}`;
+    if (labelsDirtyRef.current) {
+      labelsDirtyRef.current = false;
+      const ranked = rankLabelNodes(nodes, pinnedLabelsRef.current);
+      const chosen = chooseLabels(ranked.map(labelTitle), labelBytes, quality);
+      baseLabelsRef.current = { suffix: suffix(chosen.scale), titles: chosen.titles };
+    }
+    // The open note, the hovered node and the focused hub stay sharp.
+    const sharp = new Set<string>();
+    const activeTitle = activeTitleRef.current;
+    for (const node of nodes) {
+      if (
+        node.id === hoveredIdRef.current ||
+        node.id === focusRef.current?.hubId ||
+        (!!activeTitle && labelTitle(node).toLowerCase() === activeTitle)
+      ) sharp.add(labelTitle(node));
+    }
+    sharpLabelsRef.current = { suffix: suffix(quality), titles: sharp };
+    labelSpecsRef.current.clear();
+    const request = (scale: number, end: string) => (title: string) => {
+      const key = title + end;
+      labelSpecsRef.current.set(key, { title, scale });
+      return { key, bytes: labelBytes(title, scale) };
+    };
+    const base = baseLabelsRef.current;
+    labelPoolRef.current!.plan([
+      ...[...sharp].map(request(quality, sharpLabelsRef.current.suffix)),
+      ...base.titles.map(request(Number(base.suffix.split('::')[2]), base.suffix)),
+    ]);
+  };
+
+  const pumpLabelsRef = useRef<() => void>(() => {});
+  pumpLabelsRef.current = () => {
+    labelRafRef.current = null;
+    if (labelsDirtyRef.current || sharpDirtyRef.current) {
+      sharpDirtyRef.current = false;
+      planLabels();
+    }
+    const started = performance.now();
+    labelPoolRef.current!.fill(
+      (key) => {
+        const spec = labelSpecsRef.current.get(key)!;
+        return makeLabelSprite(spec.title, spec.scale);
+      },
+      () => performance.now() - started < 8,
+    );
+    syncLabels();
+    if (labelPoolRef.current!.pending) labelRafRef.current = requestAnimationFrame(() => pumpLabelsRef.current());
+  };
+
+  const scheduleLabels = useCallback(() => {
+    if (labelRafRef.current === null) labelRafRef.current = requestAnimationFrame(() => pumpLabelsRef.current());
+  }, []);
+  /** Only which labels are sharp changed (hover, focus). */
+  const refreshSharpLabels = useCallback(() => {
+    sharpDirtyRef.current = true;
+    scheduleLabels();
+  }, [scheduleLabels]);
+
+  /** What should carry a label changed: plan again on the next frame. */
+  const refreshLabels = useCallback(() => {
+    labelsDirtyRef.current = true;
+    scheduleLabels();
+  }, [scheduleLabels]);
+
+  // The sphere and sprite geometries are shared, so only materials go.
+  const disposeNodeMaterials = (group: THREE.Group) => {
+    group.traverse((child) => {
+      const material = (child as THREE.Mesh).material;
+      if (material && !Array.isArray(material)) material.dispose();
+    });
   };
 
   const disposeNodeGroup = (group: THREE.Group) => {
@@ -862,15 +1002,13 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     mesh.userData.title = node.title ?? node.id;
     mesh.userData.traceId = node.id;
     mesh.userData.exists = !!node.exists;mesh.userData.kind=node.kind;
+    // A node built again (theme, open note) replaces what it had before.
+    const replaced = nodeGroupsRef.current.get(node.id);
+    if (replaced) {
+      detachLabel(node.id);
+      disposeNodeMaterials(replaced.group);
+    }
     nodeMeshesRef.current.set(node.id, mesh);
-
-    const cachedLabel = makeLabelSprite(node.title ?? node.id);
-    // Clone the sprite material (sharing the cached texture) so each node can
-    // fade independently and no sprite is re-parented between groups.
-    const label = new THREE.Sprite(cachedLabel.material.clone());
-    label.scale.copy(cachedLabel.scale);
-    label.position.set(0, r + LABEL_HEIGHT / 2 + 1.5, 0);
-    nodeSpritesRef.current.set(node.id, label);
 
     const group = new THREE.Group();
     // Soft glow halo on every note, folder and topic node. It stays mounted so
@@ -911,8 +1049,9 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       nodeRingsRef.current.set(node.id, ring);
       group.add(ring);
     }
-    group.add(mesh); group.add(label);
-    nodeGroupsRef.current.add(group);
+    group.add(mesh);
+    nodeGroupsRef.current.set(node.id, { group, title: labelTitle(node), radius: r });
+    refreshLabels();
 
     // Nodes created while a spotlight is active must match it immediately,
     // before the focus effect gets a chance to run.
@@ -922,8 +1061,6 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       const material = mesh.material as THREE.Material;
       material.transparent = opacity < 1;
       material.opacity = opacity;
-      label.material.transparent = true;
-      label.material.opacity = opacity;
       halo.material.opacity = bioluminescenceActive ? haloBaseOpacity * opacity : 0;
       halo.visible = halo.material.opacity > 0.01;
       if (ring) {
@@ -989,6 +1126,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     }
     lastHoveredIdRef.current = nextId;
     hoveredIdRef.current = nextId;
+    refreshSharpLabels();
     if (nextId !== null && !hoverWeightsRef.current.has(nextId)) {
       hoverWeightsRef.current.set(nextId, 0);
     }
@@ -1011,6 +1149,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     setTooltip(null);
     lastHoveredIdRef.current = null;
     hoveredIdRef.current = null;
+    refreshSharpLabels();
     suppressedHubRef.current = null;
     hoverFocusRef.current?.(null);
     kickVisualLoop();
@@ -1339,18 +1478,29 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     detachBloomPass,
   ]);
 
+  // Labels follow the data, the theme and the quality; the sharp ones also the
+  // open note and the focus. A pinned hub's members rank first.
   useEffect(() => {
-    const titles = new Set<string>();
-    for (const n of graphData.nodes) { const t = n.title ?? n.id; if (t) titles.add(String(t)); }
+    refreshLabels();
+  }, [graphData, themeMode, labelQuality, refreshLabels]);
+  useEffect(() => {
+    const pinned = pinnedLabelsRef.current;
+    if (!pinnedFocusId) pinnedLabelsRef.current = null;
+    else if (focus?.hubId === pinnedFocusId) pinnedLabelsRef.current = focus;
+    if (pinnedLabelsRef.current?.hubId !== pinned?.hubId) refreshLabels();
+    else refreshSharpLabels();
+  }, [activeTitle, focus, pinnedFocusId, refreshLabels, refreshSharpLabels]);
+
+  useEffect(() => {
     const nodeIds = new Set(graphData.nodes.map((n) => n.id));
     for (const id of nodeMeshesRef.current.keys()) { if (!nodeIds.has(id)) nodeMeshesRef.current.delete(id); }
     for (const id of nodeSpritesRef.current.keys()) { if (!nodeIds.has(id)) nodeSpritesRef.current.delete(id); }
     for (const id of nodeRingsRef.current.keys()) { if (!nodeIds.has(id)) nodeRingsRef.current.delete(id); }
     for (const id of nodeHalosRef.current.keys()) { if (!nodeIds.has(id)) nodeHalosRef.current.delete(id); }
-    for (const [title, sprite] of labelCacheRef.current) {
-      if (titles.has(title)) continue;
-      sprite.userData.texture?.dispose?.(); sprite.material?.dispose?.();
-      labelCacheRef.current.delete(title);
+    for (const [id, entry] of nodeGroupsRef.current) {
+      if (nodeIds.has(id)) continue;
+      disposeNodeMaterials(entry.group);
+      nodeGroupsRef.current.delete(id);
     }
   }, [graphData]);
 
@@ -1368,18 +1518,19 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       tracePulseBoostRef.current = 0;
       hoverWeightsRef.current.clear();
       focusOpacityRef.current.clear();
-      for (const group of nodeGroupsRef.current) disposeNodeGroup(group);
+      if (labelRafRef.current !== null) cancelAnimationFrame(labelRafRef.current);
+      labelRafRef.current = null;
+      for (const { group } of nodeGroupsRef.current.values()) disposeNodeGroup(group);
       nodeGroupsRef.current.clear();
       sphereGeoRef.current?.dispose();
       for (const m of matCacheRef.current.values()) m.dispose();
-      for (const sprite of labelCacheRef.current.values()) { sprite.userData.texture?.dispose?.(); sprite.material?.dispose?.(); }
+      labelPoolRef.current?.clear();
       ringTextureRef.current?.dispose();
       glowTextureRef.current?.dispose();
       nodeMeshesRef.current.clear();
       nodeSpritesRef.current.clear();
       nodeRingsRef.current.clear();
       nodeHalosRef.current.clear();
-      labelCacheRef.current.clear();
     };
   }, [detachBloomPass]);
 
@@ -1533,6 +1684,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   const bannerTotalNotes = highScaleInfo?.totalNotes ?? totalNoteCount;
   const bannerHiddenNotes = highScaleInfo ? Math.max(0, bannerTotalNotes - renderedNoteCount) : 0;
   const bannerHiddenTopics = highScaleInfo?.hiddenTopics ?? 0;
+  const bannerRef = useClearOfStatusBadge();
 
   return (
     <div data-region="graph" className="flex-1 bg-neutral-950/20 border-r border-slate-900/60 flex flex-col h-full relative select-none overflow-hidden">
@@ -1585,7 +1737,8 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
         {focusOverlay}
         {bannerVisible && (
           <div
-            className="graph-high-scale-banner absolute bottom-4 right-4 z-20 flex items-center gap-3 rounded-xl border border-slate-700/70 bg-slate-900/90 px-3.5 py-2 text-[11px] text-slate-300 shadow-lg backdrop-blur-md"
+            ref={bannerRef}
+            className="graph-high-scale-banner max-w-[calc(100%-2rem)] absolute bottom-4 right-4 z-20 flex items-center gap-3 rounded-xl border border-slate-700/70 bg-slate-900/90 px-3.5 py-2 text-[11px] text-slate-300 shadow-lg backdrop-blur-md"
             role="status"
             data-graph-high-scale-banner
             data-graph-total-notes={bannerTotalNotes}

@@ -1081,6 +1081,9 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
         case 'index_vault': return { files: structuredClone(vaultFiles), folders: [...vaultFolders] };
         case 'create_file': return `/vault/${args.relativePath}`;
         case 'read_note_chunk': {
+          // Text that takes a while to arrive from disk.
+          const readDelay = Number((window as any).fixtureReadDelayMs || 0);
+          if (readDelay > 0) await new Promise<void>((resolve) => setTimeout(resolve, readDelay));
           if (readFailuresLeft > 0) {
             readFailuresLeft -= 1;
             throw new Error('READ_FAILED: fixture note read failed transiently');
@@ -1093,9 +1096,25 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
           ? [['/vault/Research/Field notes.md', 'Field notes'], ['/vault/Loose.md', 'Loose']]
           : [];
         case 'get_denied_links':
-        case 'get_incoming_backlinks':
-        case 'find_block_related_notes': return [];
+        case 'get_incoming_backlinks': return [];
+        case 'generate_and_store_embedding':
+          if (query.has('noembedding')) ((window as any).fixtureEmbedded ??= {})[args.noteId] = true;
+          return null;
+        case 'find_block_related_notes':
+          if (query.has('noembedding') && !(window as any).fixtureEmbedded?.[args.noteId]) {
+            throw new Error('No embedding stored for note');
+          }
+          return [];
         case 'find_semantic_related_notes': {
+          // ?noembedding: notes have none until it is generated.
+          const answerDelay = Number((window as any).fixtureSemanticDelayMs?.[args.noteId] || 0);
+          const missing = query.has('noembedding') && !(window as any).fixtureEmbedded?.[args.noteId];
+          if (answerDelay > 0) await new Promise<void>((resolve) => setTimeout(resolve, answerDelay));
+          if (missing) throw new Error('No embedding stored for note');
+          const related = (window as any).fixtureRelated?.[args.noteId];
+          if (related) {
+            return [{ note_id: `/vault/${related}.md`, score: 0.9, matched_text: `${related} passage`, matched_block_id: null }];
+          }
           if (query.has('unloadedrelated')) {
             return [
               { note_id: '/vault/Archive/Hidden Note.md', score: 0.91, matched_text: 'Hidden passage', matched_block_id: null },

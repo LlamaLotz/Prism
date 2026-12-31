@@ -14,6 +14,8 @@ import type { BrainNotePlacement, BrainScaffold, BrainSpatialGrid, BrainSynaptic
 
 export interface BinaryBrainSource {
   vaultPath: string;
+  /** Notes in the vault, to say what is loading. */
+  noteCount: number;
   /** Latest structural version the app has seen; a change triggers a reload. */
   graphVersion: number;
   includeFolders: boolean;
