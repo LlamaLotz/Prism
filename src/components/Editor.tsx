@@ -590,9 +590,10 @@ export const Editor: React.FC<EditorProps> = ({
   // The newest save of each note that has not settled yet. Leaving the editor
   // while it runs (or while its failure is being shown) does not repeat it.
   const sendingRef = useRef(new Map<string, { doc: string; done: Promise<void> }>());
-  const save = useCallback((path: string, doc: string): Promise<void> => {
+  // `again` repeats a save that has failed although its notice is still up.
+  const save = useCallback((path: string, doc: string, again = false): Promise<void> => {
     const sending = sendingRef.current.get(path);
-    if (sending?.doc === doc) return sending.done;
+    if (sending?.doc === doc && !(again && !pendingSave(path))) return sending.done;
     const count = (saveCountRef.current.get(path) ?? 0) + 1;
     saveCountRef.current.set(path, count);
     const sent = sentTextsRef.current.get(path) ?? [];
@@ -611,7 +612,8 @@ export const Editor: React.FC<EditorProps> = ({
       (error) => {
         if (saveCountRef.current.get(path) === count) {
           sendingRef.current.delete(path);
-          publishStudySaveFailed(path);
+          // Text that went to a conflict copy is not waiting to be saved.
+          if (!error?.conflictCopied) publishStudySaveFailed(path);
         }
         throw error;
       },
@@ -967,7 +969,7 @@ export const Editor: React.FC<EditorProps> = ({
     if (pending?.path === path) { contentRef.current = pending.view.state.doc.toString(); pendingLargeDoc.current = null; setContent(contentRef.current); }
     return contentRef.current;
   };
-  const forceSave = useCallback(async (): Promise<void> => {
+  const forceSave = useCallback(async (again = false): Promise<void> => {
     if (!dirtyRef.current) return;
     if (timerRef.current) clearTimeout(timerRef.current);
     timerRef.current = null;
@@ -977,7 +979,7 @@ export const Editor: React.FC<EditorProps> = ({
       // rewritten content.
       materializeLarge(path);
       autoApplyMentionsRef.current();
-      await save(path, contentRef.current).catch(() => {});
+      await save(path, contentRef.current, again).catch(() => {});
     }
   }, [save]);
 
@@ -1638,6 +1640,8 @@ export const Editor: React.FC<EditorProps> = ({
       return contentRef.current;
     }
     updateContent(disk);
+    // Nothing is in flight here, so no echo of an earlier save is still to come.
+    sentTextsRef.current.delete(path);
     return disk;
   };
 
@@ -3193,10 +3197,13 @@ export const Editor: React.FC<EditorProps> = ({
     setRestoringVersion(true);
     try {
       const path = note.path;
+      // The version goes into the editor before it is saved, so that text typed
+      // during a slow save goes on top of it. No autosave of the old text follows.
+      if (timerRef.current) clearTimeout(timerRef.current);
+      timerRef.current = null;
+      updateContent(version.content);
       await save(path, version.content);
       await tauriAPI.recordNoteVersion(path, version.content);
-      updateContent(version.content);
-      publishStudySaved(path, version.content);
       setShowHistory(false);
       flashJumpStatus('Version restored');
     } catch (e) {
@@ -3290,6 +3297,33 @@ export const Editor: React.FC<EditorProps> = ({
     return () => window.removeEventListener('prism-editor-discard', onDiscard);
   }, [publishStudyDirty]);
 
+  // Saves that end outside the editor: a retry that landed, and a conflict copy,
+  // after which the editor shows the version on disk.
+  useEffect(() => {
+    const onSaved = (event: Event) => {
+      const { path, content } = (event as CustomEvent<{ path: string; content: string }>).detail;
+      publishStudySaved(path, content);
+    };
+    const onReplace = (event: Event) => {
+      const { path, content } = (event as CustomEvent<{ path: string; content: string }>).detail;
+      publishStudyDirty(path, false);
+      if (noteRef.current?.path !== path) return;
+      if (timerRef.current) clearTimeout(timerRef.current);
+      timerRef.current = null;
+      pendingLargeDoc.current = null;
+      sentTextsRef.current.delete(path);
+      updateContent(content);
+      dirtyRef.current = false;
+      setIsSaved(true);
+    };
+    window.addEventListener('prism-note-saved', onSaved);
+    window.addEventListener('prism-editor-replace', onReplace);
+    return () => {
+      window.removeEventListener('prism-note-saved', onSaved);
+      window.removeEventListener('prism-editor-replace', onReplace);
+    };
+  }, [publishStudyDirty, publishStudySaved, updateContent]);
+
   useEffect(() => {
     if (note) {
       const pathChanged = lastNotePathRef.current !== note.path;
@@ -3353,7 +3387,10 @@ export const Editor: React.FC<EditorProps> = ({
       // mention suggestions in that case and only clear on real content swaps.
       if (pathChanged || contentDiffers) setPendingMentions([]);
     } else {
-      // No note is open: nothing is left to save, and the next one is a new one.
+      // The note was closed. Save what still waits for its autosave delay (a
+      // delete discards the draft first), and the next note is a new one.
+      const prevPath = lastNotePathRef.current;
+      if (prevPath && dirtyRef.current) flushAndSnapshot(prevPath, contentRef.current);
       lastNotePathRef.current = null;
       loadedPathRef.current = null;
       dirtyRef.current = false;
@@ -3382,7 +3419,7 @@ export const Editor: React.FC<EditorProps> = ({
 
   // The window is closing: save what still waits for its autosave delay.
   useEffect(() => {
-    const flush = () => void forceSaveRef.current();
+    const flush = () => void forceSaveRef.current(true);
     window.addEventListener('prism-editor-flush', flush);
     return () => window.removeEventListener('prism-editor-flush', flush);
   }, []);

@@ -17,6 +17,10 @@ export async function readNote(path: string): Promise<string> {
   // The disk is older than what was last submitted until that text is written.
   const pending = unsaved.get(unsavedKey(path));
   if (pending !== undefined) return pending;
+  return readDisk(path);
+}
+/** What the disk holds, even while newer text of this note is unsaved. */
+export async function readDisk(path: string): Promise<string> {
   const chunks: string[] = [];
   let offset = 0;
   let revision: string | null = null;
@@ -108,9 +112,21 @@ export function forgetUnsaved(path: string): void {
   }
 }
 
+/** Work that ends in a save of its own, which `settleSaves` waits for too. */
+const followUps = new Set<Promise<unknown>>();
+export function settleAlso(work: Promise<unknown>): void {
+  const tracked: Promise<unknown> = work.catch(() => {}).finally(() => followUps.delete(tracked));
+  followUps.add(tracked);
+}
+
+/** Makes the next streamed save of `path` report a conflict until it is read again. */
+export function forgetRevision(path: string): void {
+  revisions.delete(path);
+}
+
 /** Waits for every queued save; false when some text is still not on disk. */
 export async function settleSaves(): Promise<boolean> {
-  while (saves.size > 0) await Promise.allSettled([...saves.values()]);
+  while (saves.size > 0 || followUps.size > 0) await Promise.allSettled([...saves.values(), ...followUps]);
   return unsaved.size === 0;
 }
 

@@ -250,7 +250,11 @@ test('renaming the note while its save runs loses nothing', async ({ page }) => 
 const destroyed = (page: Page) => page.evaluate(() => (window as any).fixtureCalls
   .filter((call: any) => call.command === 'plugin:window|destroy').length as number);
 const closeWindow = (page: Page) => emit(page, 'tauri://close-requested', null);
-const holdOff = (page: Page) => page.evaluate(() => { (window as any).fixtureHoldWrites = false; });
+/** Lets every write through from now on, the waiting ones too. */
+const holdOff = (page: Page) => page.evaluate(() => {
+  (window as any).fixtureHoldWrites = false;
+  for (const write of (window as any).fixtureHeldWrites.splice(0)) write.release();
+});
 /** Fails the running save for a reason that no retry would cure. */
 const failForGood = (page: Page) => page.evaluate(() => (window as any).fixtureHeldWrites.shift().fail('disk full'));
 const ok = (page: Page) => page.getByRole('alertdialog').getByRole('button', { name: 'OK', exact: true });
@@ -540,9 +544,9 @@ test.describe('a save that found the database busy', () => {
     await ok(page).click();
     await source(page).click();
     await page.keyboard.press('Control+End');
-    await typeIntoSave(page, ' two');
-    await release(page);
-    await expect(status(page)).toHaveText('Saved');
+    await page.keyboard.insertText(' two');
+    await releaseUntilSaved(page);
+    expect(await disk(page)).toContain(' one two');
     const writes = await writeCount(page);
     await page.waitForTimeout(3000);
     expect(await writeCount(page)).toBe(writes);

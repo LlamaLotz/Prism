@@ -81,7 +81,8 @@ import {
 import { absoluteNotePath, nativeNotePath, noteKey } from './utils/notePaths';
 import { currentEditorDraft, discardEditorDraft } from './services/editorDraft';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { settleSaves } from './services/noteIO';
+import { settleAlso, settleSaves, unsavedText } from './services/noteIO';
+import { BUSY_RETRY_MS, copyConflictingText, isBusyError, isOutsideChange, newestText, SavedAsConflictCopy } from './services/saveFailures';
 import { clampBrainNodeSize } from './defaultSettings';
 import type { LinkContext } from './components/editor/NoteLink';
 import { localLlmStatus } from './services/localLlm';
@@ -3878,6 +3879,8 @@ export default function App() {
       for (const key of removedKeys) notesByPathRef.current.delete(key);
       patchNotesFromMap(undefined, undefined, removedKeys);
       if (activeNoteRef.current && removedKeys.has(pathToNoteKey(activeNoteRef.current.path))) {
+        // Deleted: what still waits for its autosave must not write it back.
+        discardEditorDraft(activeNoteRef.current.path);
         activeNoteRef.current = null;
         setActiveNote(null);
       }
@@ -4195,6 +4198,17 @@ export default function App() {
       }
       const isNewVault = lastLoadedVaultRef.current !== path;
       if (isNewVault) {
+        const previous = lastLoadedVaultRef.current;
+        const open = activeNoteRef.current;
+        const deleted = deletedActiveNoteRef.current;
+        // Close the old vault's note now: its text can only be written while the
+        // backend still has that vault open.
+        if (previous && !vaultPathsEqual(previous, path) && open && pathToNoteKey(deleted?.path ?? '') !== pathToNoteKey(open.path)) {
+          window.dispatchEvent(new Event('prism-editor-flush'));
+          activeNoteRef.current = null;
+          setActiveNote(null);
+          setScrollRequest(null);
+        }
         lastLoadedVaultRef.current = path;
         notesByPathRef.current.clear();
         noteArrayKeysRef.current.clear();
@@ -4232,6 +4246,9 @@ export default function App() {
       };
       // Activate the vault; this reads no notes. `null` means a backend without
       // the command (browser mocks). Any other failure is shown as it is.
+      // Saves of the vault that is open now go first: the backend refuses them after.
+      await settleSaves();
+      if (isStale()) return;
       openSequenceRef.current = Math.max(Date.now(), openSequenceRef.current + 1);
       let opened: OpenedVault | null = null;
       try {
@@ -4943,22 +4960,67 @@ export default function App() {
     }
   };
 
-  // Closing the window waits until typed text is on disk. A second attempt
-  // closes anyway, so a save that cannot finish does not trap the window.
+  // Saves that found the database busy and are tried again, by note.
+  const retriesRef = useRef(new Map<string, { path: string; attempt: number; timer: number }>());
+  // Text on its way to a conflict copy, by note: nothing may save it over the disk.
+  const conflictsRef = useRef(new Map<string, { latest: string; done: Promise<void> }>());
+  const closingRef = useRef(false);
+  // Takes down the notices of failed saves when a close starts.
+  const saveNoticesRef = useRef(new AbortController());
+
+  // Closing the window waits until typed text is on disk. If it cannot get
+  // there, one dialog offers to close anyway; a later save closes the window by
+  // itself. A second attempt always closes, so the window is never trapped.
   useEffect(() => {
-    let attempted = false;
+    let underWay = false;
+    let offered = false;
     let disposed = false;
     let stop: (() => void) | undefined;
+    const wait = (ms: number) => new Promise<void>((resolve) => window.setTimeout(resolve, ms));
+    const flush = () => {
+      window.dispatchEvent(new Event('prism-editor-flush'));
+      retryNowRef.current();
+    };
     getCurrentWindow()
       .onCloseRequested(async (event) => {
-        if (attempted) return;
-        attempted = true;
-        window.dispatchEvent(new Event('prism-editor-flush'));
-        if (!(await settleSaves())) {
-          event.preventDefault();
-          void alert('Some text could not be saved. Close the window again to discard it.', { title: 'Not saved' });
-        } else {
-          attempted = false;
+        // A fault here must not keep the window open: without preventDefault it closes.
+        try {
+          if (underWay) {
+            if (offered) {
+              flush();
+              await Promise.race([settleSaves(), wait(2000)]);
+            }
+            return;
+          }
+          underWay = true;
+          closingRef.current = true;
+          saveNoticesRef.current.abort();
+          saveNoticesRef.current = new AbortController();
+          const saving = window.setTimeout(() => toast.info('Saving...', { key: 'closing', durationMs: 0 }), 1000);
+          const over = new AbortController();
+          try {
+            flush();
+            if (await Promise.race([settleSaves(), wait(10000).then(() => false)])) return;
+            offered = true;
+            window.clearTimeout(saving);
+            toast.dismissKey('closing');
+            const landed = (async () => {
+              while (!over.signal.aborted && !(await settleSaves())) await wait(250);
+              return 'close';
+            })();
+            const chosen = confirm(
+              'Some text is not saved yet. Prism keeps trying and closes as soon as it is saved.',
+              { title: 'Not saved', confirmLabel: 'Close anyway', cancelLabel: 'Keep Prism open', danger: true, urgent: true, signal: over.signal },
+            ).then((anyway) => (anyway ? 'close' : 'keep'));
+            if ((await Promise.race([landed, chosen])) === 'keep') event.preventDefault();
+          } finally {
+            window.clearTimeout(saving);
+            toast.dismissKey('closing');
+            over.abort();
+            underWay = offered = closingRef.current = false;
+          }
+        } catch (error) {
+          appLogger.error('Closing the window: saving failed', error);
         }
       })
       .then((unlisten) => {
@@ -4970,10 +5032,126 @@ export default function App() {
       disposed = true;
       stop?.();
     };
-  }, [alert]);
+  }, [confirm]);
 
   // 6. Save Note content (autosave blurs or keys)
+  /** Brings the app up to date with text that is now on disk. */
+  const noteWritten = (filePath: string, content: string) => {
+    // O(1) update in the path index + targeted active-note content state so
+    // autosave never clones a giant notes array (1M-vault typing stays smooth).
+    const key = pathToNoteKey(filePath);
+    const cached = notesByPathRef.current.get(key);
+    if (cached) {
+      const updated = { ...cached, content };
+      notesByPathRef.current.set(key, updated);
+      if (notesRef.current.length <= 500) {
+        const idx = notesRef.current.findIndex((n) => pathToNoteKey(n.path) === key);
+        if (idx >= 0) {
+          const next = notesRef.current.slice();
+          next[idx] = updated;
+          notesRef.current = next;
+          setNotes(next);
+        }
+      }
+    }
+    // The open note may have changed while the save ran.
+    setActiveNote((prev) => (prev && pathToNoteKey(prev.path) === key ? { ...prev, content } : prev));
+
+    // Keep the semantic index warm on save (debounced + coalesced so
+    // rapid autosaves collapse into a single embedding job per note)
+    scheduleEmbedding(filePath, content);
+    appLogger.info(`Note saved: ${filePath}`);
+  };
+
+  const scheduleRetry = (path: string, attempt: number) => {
+    const key = pathToNoteKey(path);
+    window.clearTimeout(retriesRef.current.get(key)?.timer);
+    const delay = BUSY_RETRY_MS[Math.max(0, Math.min(attempt, BUSY_RETRY_MS.length - 1))];
+    const timer = window.setTimeout(() => void retrySaveRef.current(key), delay);
+    retriesRef.current.set(key, { path, attempt, timer });
+  };
+
+  // Writes the newest unsaved text again, without a dialog, open note or not.
+  const retrySave = async (key: string) => {
+    const entry = retriesRef.current.get(key);
+    if (!entry) return;
+    const { path, attempt } = entry;
+    const text = unsavedText(path);
+    const deleted = deletedActiveNoteRef.current;
+    if (text === undefined || (deleted && pathToNoteKey(deleted.path) === key)) {
+      retriesRef.current.delete(key);
+      return;
+    }
+    // Another vault is open: the backend would refuse the path until this one is back.
+    if (!key.startsWith(`${pathToNoteKey(vaultPathRef.current)}/`)) return scheduleRetry(path, attempt + 1);
+    const result = await tauriAPI.writeFile({ filePath: path, content: text });
+    // A newer save of the note has taken over.
+    if (retriesRef.current.get(key) !== entry) return;
+    if (result.success) {
+      retriesRef.current.delete(key);
+      noteWritten(path, text);
+      window.dispatchEvent(new CustomEvent('prism-note-saved', { detail: { path, content: text } }));
+    } else if (isBusyError(result.error ?? '')) {
+      scheduleRetry(path, attempt + 1);
+    } else {
+      retriesRef.current.delete(key);
+      if (isOutsideChange(result.error ?? '')) await keepAsConflictCopy(path, text).catch(() => {});
+    }
+  };
+  const retrySaveRef = useRef(retrySave);
+  retrySaveRef.current = retrySave;
+  const retryNowRef = useRef(() => {});
+  retryNowRef.current = () => {
+    for (const [key, entry] of retriesRef.current) {
+      window.clearTimeout(entry.timer);
+      // The pauses start over after this.
+      entry.attempt = -1;
+      void retrySaveRef.current(key);
+    }
+  };
+  useEffect(() => () => {
+    for (const entry of retriesRef.current.values()) window.clearTimeout(entry.timer);
+  }, []);
+
+  // The note changed outside the app: the typed text goes to a new note beside
+  // it, the note shows the disk's version, and neither is lost.
+  const keepAsConflictCopy = (filePath: string, content: string): Promise<void> => {
+    const key = pathToNoteKey(filePath);
+    const entry = { latest: unsavedText(filePath) ?? content, done: Promise.resolve() };
+    entry.done = (async () => {
+      const copy = await copyConflictingText(
+        { path: filePath, relativePath: toVaultRelative(filePath), vaultPath: vaultPathRef.current },
+        () => newestText(filePath, entry.latest),
+      );
+      // No await from here on, so no keystroke falls between the copy and the swap.
+      window.dispatchEvent(new CustomEvent('prism-editor-replace', { detail: { path: filePath, content: copy.disk } }));
+      noteWritten(filePath, copy.disk);
+      const name = baseNameOf(copy.relativePath);
+      addLocalNoteEntry({
+        path: copy.path,
+        relativePath: copy.relativePath,
+        name,
+        title: name.replace(/\.(md|markdown)$/i, ''),
+        updatedAt: Math.floor(Date.now() / 1000),
+      });
+      void alert(
+        `This note was changed outside Prism, so your text was not written over it.\n\nYour text is in "${copy.relativePath}". The note now shows the version from disk.`,
+        { title: 'Saved as a conflict copy' },
+      );
+    })().finally(() => conflictsRef.current.delete(key));
+    conflictsRef.current.set(key, entry);
+    settleAlso(entry.done);
+    return entry.done;
+  };
+
   const handleSaveContent = async (filePath: string, content: string) => {
+    const key = pathToNoteKey(filePath);
+    const conflict = conflictsRef.current.get(key);
+    if (conflict) {
+      conflict.latest = content;
+      await conflict.done;
+      throw new SavedAsConflictCopy();
+    }
     // Never resurrect a note deleted on disk while Restore / Discard is
     // pending; the editor keeps its draft and stays dirty until the user picks.
     const deletedPending = deletedActiveNoteRef.current;
@@ -4981,38 +5159,36 @@ export default function App() {
       captureDeletedDraft(filePath, content);
       throw new Error('Note was deleted on disk. Restore or discard it before saving.');
     }
+    window.clearTimeout(retriesRef.current.get(key)?.timer);
     const result = await tauriAPI.writeFile({ filePath, content });
     if (result.success) {
-      // O(1) update in the path index + targeted active-note content state so
-      // autosave never clones a giant notes array (1M-vault typing stays smooth).
-      const key = pathToNoteKey(filePath);
-      const cached = notesByPathRef.current.get(key);
-      if (cached) {
-        const updated = { ...cached, content };
-        notesByPathRef.current.set(key, updated);
-        if (notesRef.current.length <= 500) {
-          const idx = notesRef.current.findIndex((n) => pathToNoteKey(n.path) === key);
-          if (idx >= 0) {
-            const next = notesRef.current.slice();
-            next[idx] = updated;
-            notesRef.current = next;
-            setNotes(next);
-          }
-        }
-      }
-      // The open note may have changed while the save ran.
-      setActiveNote((prev) => (prev && pathToNoteKey(prev.path) === key ? { ...prev, content } : prev));
-
-      // Keep the semantic index warm on save (debounced + coalesced so
-      // rapid autosaves collapse into a single embedding job per note)
-      scheduleEmbedding(filePath, content);
-      appLogger.info(`Note saved: ${filePath}`);
-    } else {
-      console.error('Failed to write file:', result.error);
-      appLogger.error(`Failed to write note: ${filePath}`, new Error(result.error));
-      await alert(result.error || 'The note could not be saved. Your edits are still in the editor.', { title: 'Save failed' });
-      throw new Error(result.error || 'Save failed');
+      retriesRef.current.delete(key);
+      noteWritten(filePath, content);
+      return;
     }
+    console.error('Failed to write file:', result.error);
+    appLogger.error(`Failed to write note: ${filePath}`, new Error(result.error));
+    const error = result.error ?? '';
+    if (isOutsideChange(error)) {
+      try {
+        await keepAsConflictCopy(filePath, content);
+      } catch (copyError) {
+        // The copy could not be written: the note stays unsaved, as for any failure.
+        appLogger.error(`Failed to write a conflict copy of: ${filePath}`, copyError);
+      }
+      if (unsavedText(filePath) === undefined) throw new SavedAsConflictCopy();
+    }
+    const busy = isBusyError(error);
+    const retrying = retriesRef.current.get(key);
+    if (busy) scheduleRetry(filePath, retrying ? retrying.attempt + 1 : 0);
+    // While a close is under way its own dialog is the only one.
+    if (!closingRef.current) {
+      await alert(result.error || 'The note could not be saved. Your edits are still in the editor.', {
+        title: 'Save failed',
+        signal: saveNoticesRef.current.signal,
+      });
+    }
+    throw new Error(result.error || 'Save failed');
   };
 
   // 7. Create New Note
@@ -5264,6 +5440,7 @@ export default function App() {
     if (result.success) {
       const removed = removeLocalNoteEntry(note.path);
       if (activeNoteRef.current && pathToNoteKey(activeNoteRef.current.path) === pathToNoteKey(note.path)) {
+        discardEditorDraft(activeNoteRef.current.path);
         setScrollRequest(null);
         activeNoteRef.current = null;
         setActiveNote(null);
