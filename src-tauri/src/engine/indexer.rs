@@ -372,6 +372,8 @@ pub struct IndexOutcome {
     pub moved_paths: Vec<(String, String)>,
     pub added_folders: Vec<String>,
     pub removed_folders: Vec<String>,
+    /// Folders had counts that no list above accounts for.
+    pub recounted: bool,
     pub total_notes: usize,
     pub total_folders: usize,
     pub changed_count: usize,
@@ -992,6 +994,7 @@ fn write_folder_tree(
     folders: &[String],
     note_counts: &HashMap<String, i64>,
     preserved: &[String],
+    since: usize,
 ) -> Result<(), String> {
     conn.execute(
         "INSERT OR REPLACE INTO maintenance_state(vault_id,task,state,cursor,updated_at)
@@ -1005,6 +1008,7 @@ fn write_folder_tree(
         folders,
         note_counts,
         preserved,
+        Some(since),
     )?;
     conn.execute(
         "DELETE FROM maintenance_state WHERE vault_id=?1 AND task='folder_tree'",
@@ -1934,7 +1938,11 @@ fn index_vault_with_conn_inner(
     if let Some(app) = app {
         emit_index_progress(app, &vault_path_text, "scanning", 0, 0, None);
     }
+    // Whoever takes the mutation lock from here on may change what is listed.
+    let calls = crate::knowledge::operations::lock_calls();
     let mut scan = scan_tree(&root, stale);
+    #[cfg(test)]
+    after_scan();
     stop_if_stale(stale)?;
     if scan.root_failed {
         let prefix = crate::vault_tree::vault_path_prefix(&root_key);
@@ -1963,6 +1971,7 @@ fn index_vault_with_conn_inner(
             moved_paths: Vec::new(),
             added_folders: Vec::new(),
             removed_folders: Vec::new(),
+            recounted: false,
             total_notes: existing_total as usize,
             total_folders: old_folders.len(),
             changed_count: 0,
@@ -2001,6 +2010,7 @@ fn index_vault_with_conn_inner(
                 &scan.folders,
                 &parent_counts,
                 &failed_rel,
+                calls,
             )?;
             early_folders_written = true;
         }
@@ -2366,8 +2376,10 @@ fn index_vault_with_conn_inner(
             &scan.folders,
             &parent_counts,
             &failed_rel,
+            calls,
         )?;
     }
+    let recounted = crate::vault_tree::recount_folders(conn, &root_key)?;
     let mut added_folders: Vec<String> = effective_folder_set
         .iter()
         .filter(|folder| !old_folders.contains(*folder))
@@ -2380,6 +2392,7 @@ fn index_vault_with_conn_inner(
         .cloned()
         .collect();
     removed_folders.sort();
+    drop_overtaken(&root_key, &mut changed_files, &mut added_folders, &mut removed_folders);
 
     if let Some(job) = job {
         job.check()?;
@@ -2442,6 +2455,7 @@ fn index_vault_with_conn_inner(
         moved_paths,
         added_folders,
         removed_folders,
+        recounted,
         total_notes: scan.files.len(),
         total_folders: scan.folders.len(),
         changed_count,
@@ -2644,6 +2658,34 @@ fn purge_missing_subtree_notes(
     Ok(moved)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// What a test does while a pass holds a file list that is getting old.
+    static AFTER_SCAN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
+}
+
+#[cfg(test)]
+fn after_scan() {
+    if let Some(change) = AFTER_SCAN.with(|slot| slot.borrow_mut().take()) {
+        change();
+    }
+}
+
+/// Takes out of what a pass reports the things that changed since it saw them;
+/// their own change has told the app. A long list is not sent one by one.
+fn drop_overtaken(
+    root_key: &str,
+    changed_files: &mut Vec<IndexedFile>,
+    added_folders: &mut Vec<String>,
+    removed_folders: &mut Vec<String>,
+) {
+    if changed_files.len() <= crate::vault_tree::BULK_RESYNC_THRESHOLD {
+        changed_files.retain(|file| Path::new(&file.path).is_file());
+    }
+    added_folders.retain(|rel| crate::vault_tree::folder_is_there(root_key, rel));
+    removed_folders.retain(|rel| !crate::vault_tree::folder_is_there(root_key, rel));
+}
+
 fn update_subtree_folders(
     conn: &rusqlite::Connection,
     root_key: &str,
@@ -2712,6 +2754,14 @@ fn update_subtree_folders(
             })
             .cloned()
             .collect();
+        // The list is older than the lock: folders may have come and gone.
+        new_set.retain(|key| crate::vault_tree::folder_is_there(root_key, key));
+        new_set.extend(
+            old_under
+                .iter()
+                .filter(|key| crate::vault_tree::folder_is_there(root_key, key))
+                .cloned(),
+        );
         for key in &preserved {
             new_set.insert(key.clone());
         }
@@ -2808,6 +2858,9 @@ fn update_subtree_folders(
                 .map_err(|e| e.to_string())?;
             }
         }
+        for folder in new_set.iter().chain(Some(&parent)) {
+            crate::vault_tree::recount_folder(conn, root_key, folder)?;
+        }
         for folder in &new_set {
             if !old_under.contains(folder) {
                 added_folders.push(folder.clone());
@@ -2897,6 +2950,7 @@ fn index_vault_subtrees_while(
             moved_paths: Vec::new(),
             added_folders: Vec::new(),
             removed_folders: Vec::new(),
+            recounted: false,
             total_notes: 0,
             total_folders: 0,
             changed_count: 0,
@@ -2925,6 +2979,8 @@ fn index_vault_subtrees_while(
     kept.sort();
     kept.dedup();
     let mut scan = scan_subtrees(root, &root_key, &scanned);
+    #[cfg(test)]
+    after_scan();
     leave_unsettled(conn, scope, &root_key, &mut scan);
     stop_if_stale(stale)?;
     // An unplugged drive makes every folder look deleted; never purge then.
@@ -3110,7 +3166,7 @@ fn index_vault_subtrees_while(
         &scan.failed_subtrees,
         &ranges,
     )?);
-    let (added_folders, removed_folders) = {
+    let (mut added_folders, mut removed_folders) = {
         let _mutation = crate::knowledge::operations::lock()?;
         update_subtree_folders(
             conn,
@@ -3121,6 +3177,7 @@ fn index_vault_subtrees_while(
             &scan.failed_subtrees,
         )?
     };
+    drop_overtaken(&root_key, &mut changed_files, &mut added_folders, &mut removed_folders);
     changed_files.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(IndexOutcome {
         vault: None,
@@ -3129,6 +3186,7 @@ fn index_vault_subtrees_while(
         moved_paths,
         added_folders,
         removed_folders,
+        recounted: false,
         total_notes: scan.files.len(),
         total_folders: scan.folders.len(),
         changed_count,
@@ -4627,5 +4685,159 @@ mod tests {
         assert_eq!(content_read_count(), 1);
         assert_eq!(outcome.removed_paths.len(), 1);
         assert_eq!(outcome.changed_count, 1);
+    }
+
+    /// Folder rows as (folder, folders in it, notes in it), and what they
+    /// have to be by the rows that are live.
+    fn counts(conn: &rusqlite::Connection) -> (Vec<(String, i64, i64)>, Vec<(String, i64, i64)>) {
+        let read = |sql: &str| {
+            conn.prepare(sql)
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        (
+            read(
+                "SELECT rel_path, direct_folder_count, direct_note_count
+                 FROM vault_folders ORDER BY rel_path",
+            ),
+            read(
+                "SELECT f.rel_path,
+                   (SELECT count(*) FROM vault_folders c WHERE c.parent_rel=f.rel_path),
+                   (SELECT count(*) FROM notes n WHERE n.parent_rel=f.rel_path)
+                 FROM vault_folders f ORDER BY f.rel_path",
+            ),
+        )
+    }
+
+    /// The app's own changes, made while a pass holds an older list.
+    fn change_vault(root: &Path, database: &Path, scope: &crate::knowledge::Scope) {
+        let database = crate::db::Database::open(database).unwrap();
+        let conn = &database.conn;
+        let _mutation = crate::knowledge::operations::lock().unwrap();
+        let key = crate::vault_tree::vault_root_key(&scope.root);
+        let at = |rel: &str| crate::path_util::path_id(&root.join(rel));
+        let create = |rel: &str| {
+            std::fs::write(root.join(rel), "new").unwrap();
+            crate::knowledge::sync(conn, &scope.vault_id, &at(rel), "new").unwrap();
+            let title = Path::new(rel).file_stem().unwrap().to_string_lossy().into_owned();
+            crate::vault_tree::place_note(conn, root, &scope.vault_id, &at(rel), &title, &[]).unwrap();
+        };
+        let delete = |rel: &str| {
+            std::fs::remove_file(root.join(rel)).unwrap();
+            crate::knowledge::remove(conn, &at(rel)).unwrap();
+            crate::vault_tree::drop_note(conn, root, &at(rel)).unwrap();
+        };
+        create("Kept/created.md");
+        delete("Kept/two.md");
+        std::fs::create_dir(root.join("Born")).unwrap();
+        crate::vault_tree::ensure_folder_chain(conn, &key, "Born").unwrap();
+        create("Born/first.md");
+        delete("Doomed/gone.md");
+        std::fs::remove_dir(root.join("Doomed")).unwrap();
+        crate::vault_tree::remove_folder_rows(conn, &key, "Doomed").unwrap();
+        std::fs::rename(root.join("Kept/Inner"), root.join("Moved")).unwrap();
+        crate::vault_tree::move_folder_tree_rows(
+            conn,
+            &key,
+            &at("Kept/Inner"),
+            &at("Moved"),
+            "Kept/Inner",
+            "Moved",
+        )
+        .unwrap();
+    }
+
+    fn overlapped_pass(subtrees: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        for folder in ["Kept/Inner", "Doomed"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        for note in ["Kept/one.md", "Kept/two.md", "Kept/Inner/in.md", "Doomed/gone.md"] {
+            std::fs::write(root.join(note), "old").unwrap();
+        }
+        let file = root.join(".test.sqlite");
+        let database = crate::db::Database::open(&file).unwrap();
+        let conn = &database.conn;
+        let scope = crate::knowledge::Scope {
+            vault_id: crate::knowledge::vault(conn, &root).unwrap(),
+            root: root.clone(),
+            generation: "g".into(),
+        };
+        index_vault_with_conn(&root, conn, &scope, None).unwrap();
+        // Something for the pass to find, so that it writes the folder rows.
+        std::fs::write(root.join("Kept/offline.md"), "added while closed").unwrap();
+
+        let (inner_root, inner_scope) = (root.clone(), scope.clone());
+        AFTER_SCAN.with(|slot| {
+            *slot.borrow_mut() =
+                Some(Box::new(move || change_vault(&inner_root, &file, &inner_scope)))
+        });
+        let outcome = if subtrees {
+            let folders = ["Kept", "Doomed"]
+                .map(|rel| crate::path_util::path_id(&root.join(rel)));
+            index_vault_subtrees_with_conn(&root, conn, &scope, &folders, None, None).unwrap()
+        } else {
+            index_vault_with_conn(&root, conn, &scope, None).unwrap()
+        };
+
+        let (stored, live) = counts(conn);
+        assert_eq!(stored, live, "subtrees: {subtrees}");
+        let row = |rel: &str, folders, notes| (rel.to_string(), folders, notes);
+        assert_eq!(
+            stored,
+            vec![row("Born", 0, 1), row("Kept", 0, 3), row("Moved", 0, 1)],
+            "subtrees: {subtrees}"
+        );
+        for (note, rows) in [
+            ("Kept/created.md", 1),
+            ("Born/first.md", 1),
+            ("Moved/in.md", 1),
+            ("Kept/two.md", 0),
+            ("Doomed/gone.md", 0),
+            ("Kept/Inner/in.md", 0),
+        ] {
+            let id = crate::path_util::path_id(&root.join(note));
+            for sql in [
+                "SELECT count(*) FROM notes WHERE id=?1",
+                "SELECT count(*) FROM knowledge_notes WHERE path=?1 AND deleted=0",
+            ] {
+                let found: i64 = conn.query_row(sql, [&id], |r| r.get(0)).unwrap();
+                assert_eq!(found, rows, "{note} {sql} subtrees: {subtrees}");
+            }
+        }
+        // The sidebar is not told of what is gone.
+        let born_again = outcome
+            .added_folders
+            .iter()
+            .filter(|rel| !root.join(rel).is_dir())
+            .collect::<Vec<_>>();
+        assert!(born_again.is_empty(), "{born_again:?}");
+        assert!(outcome.added_or_changed.iter().all(|f| Path::new(&f.path).is_file()));
+    }
+
+    #[test]
+    fn a_full_pass_overlapped_by_changes_keeps_the_folders_right() {
+        overlapped_pass(false);
+    }
+
+    #[test]
+    fn a_folder_pass_overlapped_by_changes_keeps_the_folders_right() {
+        overlapped_pass(true);
+    }
+
+    #[test]
+    fn a_pass_repairs_a_wrong_folder_count() {
+        let (_dir, root, database, scope) = scoped_vault(2);
+        let conn = &database.conn;
+        index_vault_with_conn(&root, conn, &scope, None).unwrap();
+        conn.execute("UPDATE vault_folders SET direct_note_count=1", []).unwrap();
+        index_vault_with_conn(&root, conn, &scope, None).unwrap();
+        let (stored, live) = counts(conn);
+        assert_eq!(stored, live);
+        assert_eq!(stored, vec![("Folder".to_string(), 0, 2)]);
     }
 }
