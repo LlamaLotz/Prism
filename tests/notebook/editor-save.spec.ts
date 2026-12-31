@@ -135,7 +135,7 @@ test('switching away and back during a slow save shows the typed text', async ({
 test('a failed save keeps the text, and the next change saves all of it', async ({ page }) => {
   await openLoose(page);
   await typeIntoSave(page, ' one');
-  await fail(page);
+  await failForGood(page);
   await page.getByRole('alertdialog').getByRole('button', { name: 'OK', exact: true }).click();
   await expect(status(page)).toHaveText('Unsaved changes');
   // The dialog taking the focus did not start another save, nor another dialog.
@@ -148,7 +148,7 @@ test('a failed save keeps the text, and the next change saves all of it', async 
   // Away and back: the disk still has the older text.
   await row(page, OTHER).click();
   await expect.poll(() => held(page)).toHaveLength(1);
-  await fail(page);
+  await failForGood(page);
   await page.getByRole('alertdialog').getByRole('button', { name: 'OK', exact: true }).click();
   await row(page, LOOSE).click();
   await expect(source(page)).toContainText('fixture note');
@@ -276,6 +276,7 @@ async function releaseUntilSaved(page: Page) {
   }, { timeout: 20000 }).toBe(true);
 }
 const dialogs = (page: Page) => page.getByRole('alertdialog').or(page.getByRole('dialog'));
+const busy = (page: Page) => page.getByText('Prism is busy. Your text is kept');
 const keepOpen = (page: Page) => page.getByRole('button', { name: 'Keep Prism open' });
 const closeAnyway = (page: Page) => page.getByRole('button', { name: 'Close anyway' });
 /** A close attempt whose save fails for good; the user keeps the window open. */
@@ -319,7 +320,7 @@ test.describe('closing the window', () => {
   test('a notice of a failed save that is already up gives way to one dialog', async ({ page }) => {
     await openLoose(page);
     await typeIntoSave(page, ' one');
-    await fail(page);
+    await failForGood(page);
     await expect(ok(page)).toBeVisible();
     await closeWindow(page);
     await expect.poll(() => held(page), { timeout: 8000 }).toHaveLength(1);
@@ -365,14 +366,26 @@ test.describe('closing the window', () => {
       .filter((call: any) => call.command === 'plugin:window|close').length)).toBe(1);
   });
 
-  test('a second attempt while the first still waits closes at once', async ({ page }) => {
+  test('a double press while the save takes a moment keeps the text', async ({ page }) => {
     await openLoose(page, undefined, '&slowsave');
     await page.keyboard.insertText(' one');
     await closeWindow(page);
-    await page.waitForTimeout(300);
-    expect(await destroyed(page)).toBe(0);
     await closeWindow(page);
-    await expect.poll(() => destroyed(page)).toBe(1);
+    await page.waitForTimeout(500);
+    expect(await destroyed(page)).toBe(0);
+    await release(page);
+    await expect.poll(() => destroyed(page)).toBeGreaterThan(0);
+    expect(await disk(page)).toContain(' one');
+  });
+
+  test('a double press while the save never ends closes after about 2 s', async ({ page }) => {
+    await openLoose(page, undefined, '&slowsave');
+    await page.keyboard.insertText(' one');
+    await closeWindow(page);
+    await closeWindow(page);
+    await page.waitForTimeout(1200);
+    expect(await destroyed(page)).toBe(0);
+    await expect.poll(() => destroyed(page), { timeout: 4000 }).toBe(1);
   });
 
   test('a slow attempt says that it is saving', async ({ page }) => {
@@ -513,7 +526,7 @@ test.describe('a save that found the database busy', () => {
     await openLoose(page);
     await typeIntoSave(page, ' one');
     await fail(page);
-    await ok(page).click();
+    await expect(busy(page)).toBeVisible();
     await expect.poll(() => held(page), { timeout: 5000 }).toHaveLength(1);
     await fail(page);
     await expect.poll(() => held(page), { timeout: 9000 }).toHaveLength(1);
@@ -521,7 +534,32 @@ test.describe('a save that found the database busy', () => {
     await expect(status(page)).toHaveText('Unsaved changes');
     await release(page);
     await expect(status(page)).toHaveText('Saved');
+    await expect(busy(page)).toHaveCount(0);
     expect(await disk(page)).toContain(' one');
+  });
+
+  test('leaves the keyboard with the writer', async ({ page }) => {
+    await openLoose(page);
+    await typeIntoSave(page, ' one');
+    await fail(page);
+    await expect(busy(page)).toBeVisible();
+    await page.keyboard.insertText(' two');
+    expect(await text(page)).toContain(' one two');
+    await expect(page.getByRole('alertdialog')).toHaveCount(0);
+    await releaseUntilSaved(page);
+    await expect(busy(page)).toHaveCount(0);
+    expect(await disk(page)).toContain(' one two');
+  });
+
+  test('is reported in a dialog when it lasts half a minute', async ({ page }) => {
+    await page.clock.install();
+    await openLoose(page);
+    await typeIntoSave(page, ' one');
+    await fail(page);
+    await expect(busy(page)).toBeVisible();
+    await page.clock.fastForward(31_000);
+    await expect(page.getByRole('alertdialog')).toContainText('database is locked');
+    await expect(busy(page)).toHaveCount(0);
   });
 
   test('is tried again for a note that is no longer open', async ({ page }) => {
@@ -530,7 +568,6 @@ test.describe('a save that found the database busy', () => {
     await row(page, OTHER).click();
     await expect(source(page)).toContainText('# Field notes');
     await fail(page);
-    await ok(page).click();
     await expect.poll(() => held(page), { timeout: 5000 }).toHaveLength(1);
     await release(page);
     await expect.poll(() => disk(page)).toContain(' one');
@@ -541,7 +578,7 @@ test.describe('a save that found the database busy', () => {
     await openLoose(page);
     await typeIntoSave(page, ' one');
     await fail(page);
-    await ok(page).click();
+    await expect(busy(page)).toBeVisible();
     await source(page).click();
     await page.keyboard.press('Control+End');
     await page.keyboard.insertText(' two');
@@ -606,4 +643,197 @@ test('text typed while an auto-linked save runs stays', async ({ page }) => {
     expect(written).toContain('[[Hidden Note]] explains flow.');
     expect(written).toContain('one two');
   }
+});
+
+const IN_USE = 'The process cannot access the file because it is being used by another process. (os error 32)';
+const notMoved = (page: Page) => page.getByText(/was not renamed or moved because another program is using it\. Nothing was lost/);
+const progress = (page: Page, state: 'done' | 'failed', kind: 'note' | 'folder', from: string, to: string) => page.evaluate(
+  (payload) => (window as any).fixtureEmit('vault-relocation-progress', payload),
+  { relocationId: 'r1', vaultPath: '/vault', kind, oldRelativePath: from, newRelativePath: to, state, movedItems: 0, totalItems: 1, error: state === 'failed' ? IN_USE : null });
+/**
+ * What the backend does when a move fails: the files are back at the old place,
+ * then it says so. `delta` is false when all it can ask for is a re-read.
+ */
+async function putBack(page: Page, kind: 'note' | 'folder', from: string, to: string, delta = true) {
+  await page.evaluate(({ kind, from, to, delta }) => {
+    const fixture = window as any;
+    const inside = (rel: string) => (kind === 'note' ? rel === to : rel.startsWith(`${to}/`));
+    fixture.fixtureSetVaultFiles(fixture.fixtureVaultFiles().map((file: any) => {
+      if (!inside(file.relativePath)) return file;
+      const relativePath = from + file.relativePath.slice(to.length);
+      const path = `/vault/${relativePath}`;
+      const contents = fixture.fixtureNoteContents;
+      if (contents[file.path] !== undefined) { contents[path] = contents[file.path]; delete contents[file.path]; }
+      if (!delta) fixture.fixtureMissing = [...(fixture.fixtureMissing ?? []), file.path];
+      const name = relativePath.split('/').pop();
+      return { ...file, path, relativePath, name, title: name.replace(/\.md$/, '') };
+    }));
+    if (delta) {
+      fixture.fixtureEmit('vault-tree-delta', {
+        vaultPath: '/vault', revision: 50, kind: 'moved',
+        movedEntries: [{ kind, oldRelativePath: to, newRelativePath: from }],
+      });
+    } else {
+      fixture.fixtureEmit('vault-tree-resync', { vaultPath: '/vault', revision: 50, reason: 'bulk' });
+    }
+  }, { kind, from, to, delta });
+  await progress(page, 'failed', kind, from, to);
+}
+const writtenUnder = (page: Page, prefix: string) => page.evaluate((prefix) => (window as any).fixtureCalls
+  .filter((call: any) => call.command === 'write_file' && call.args.filePath.startsWith(prefix))
+  .map((call: any) => call.args.filePath), prefix);
+const existing = (page: Page, prefix: string) => page.evaluate((prefix) => Object.keys((window as any).fixtureNoteContents)
+  .filter((path) => path.startsWith(prefix)), prefix);
+const renameDialog = async (page: Page, name: string) => {
+  await page.getByRole('dialog').getByRole('textbox').fill(name);
+  await page.getByRole('dialog').getByRole('button', { name: 'OK', exact: true }).click();
+};
+async function renameNote(page: Page, path: string, name: string) {
+  await row(page, path).hover();
+  await row(page, path).getByTitle('Rename Note').click();
+  await renameDialog(page, name);
+  await expect(row(page, `/vault/${name}.md`)).toHaveCount(1);
+}
+/** One save runs, one waits behind it and one still waits for its delay. */
+async function typeDuringMove(page: Page) {
+  await source(page).click();
+  await page.keyboard.press('Control+End');
+  await typeIntoSave(page, ' one');
+  await page.keyboard.insertText(' two');
+  await pause(page);
+  await page.keyboard.insertText(' three');
+}
+const failInUse = (page: Page) => page.evaluate((error) => (window as any).fixtureHeldWrites.shift().fail(error), IN_USE);
+
+test('a rename that fails is followed back, with everything typed meanwhile', async ({ page }) => {
+  const errors = await openLoose(page, undefined, '&overlay-rename');
+  await holdOff(page);
+  await renameNote(page, LOOSE, 'Looser');
+  await hold(page);
+  await typeDuringMove(page);
+  await putBack(page, 'note', 'Loose.md', 'Looser.md');
+  await failInUse(page);
+  await releaseUntilSaved(page);
+  await expect(row(page, LOOSE)).toHaveCount(1);
+  await expect.poll(() => disk(page)).toContain(' one two three');
+  expect(await text(page)).toContain(' one two three');
+  expect(await existing(page, '/vault/Looser')).toEqual([]);
+  await expect(notMoved(page)).toHaveCount(1);
+  await expect(page.getByRole('alertdialog')).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+for (const [name, delta] of [['is followed back', true], ['only asks for a re-read', false]] as const) {
+  test(`a folder rename that fails and ${name} keeps the open note's text`, async ({ page }) => {
+    const errors = await openLoose(page, undefined, '&overlay-rename');
+    await row(page, OTHER).click();
+    await expect(source(page)).toContainText('# Field notes');
+    await holdOff(page);
+    await page.locator('[data-folder-path="Research"]').first().click({ button: 'right' });
+    await page.getByRole('menuitem', { name: /Rename/ }).click();
+    await renameDialog(page, 'Later');
+    const moved = '/vault/Later/Field notes.md';
+    await expect(row(page, moved)).toHaveCount(1);
+    await hold(page);
+    await typeDuringMove(page);
+    await putBack(page, 'folder', 'Research', 'Later', delta);
+    await failInUse(page);
+    await releaseUntilSaved(page);
+    await expect.poll(() => disk(page, OTHER)).toContain(' one two three');
+    expect(await text(page)).toContain(' one two three');
+    expect(await existing(page, '/vault/Later')).toEqual([]);
+    await expect(notMoved(page)).toHaveCount(1);
+    expect(errors).toEqual([]);
+  });
+}
+
+test('an outside rename during a save does not bring the old name back', async ({ page }) => {
+  await openLoose(page);
+  await typeIntoSave(page, ' one');
+  await page.keyboard.insertText(' two');
+  await pause(page);
+  await page.evaluate(() => {
+    const fixture = window as any;
+    fixture.fixtureEmit('vault-tree-delta', {
+      vaultPath: '/vault', revision: 50, kind: 'moved',
+      movedEntries: [{ kind: 'note', oldRelativePath: 'Loose.md', newRelativePath: 'Elsewhere.md' }],
+    });
+    fixture.fixtureHeldWrites.shift().fail('The system cannot find the file specified. (os error 2)');
+  });
+  await releaseUntilSaved(page);
+  await expect.poll(() => disk(page, '/vault/Elsewhere.md')).toContain(' one two');
+  expect(await disk(page)).not.toContain(' one');
+});
+
+test.describe('the heading after a rename', () => {
+  /** Another note is open, so the renamed one has to be read from disk. */
+  async function openOther(page: Page, content: string) {
+    await page.goto(`${URL}?view=editor&overlay-rename`);
+    await expect(page.locator('.app-shell-reveal[data-revealed="settled"]')).toBeVisible({ timeout: 45000 });
+    await page.evaluate(({ path, content }) => { (window as any).fixtureNoteContents[path] = content; }, { path: LOOSE, content });
+    await row(page, OTHER).click();
+    await expect(source(page)).toContainText('# Field notes');
+  }
+  const RENAMED = '/vault/Looser.md';
+
+  test('is not written when the note cannot be read', async ({ page }) => {
+    await openOther(page, '# Loose\n\nbody\n');
+    await page.evaluate((path) => { (window as any).fixtureMissing = [path]; }, RENAMED);
+    await renameNote(page, LOOSE, 'Looser');
+    await progress(page, 'done', 'note', 'Loose.md', 'Looser.md');
+    await page.waitForTimeout(700);
+    expect(await writtenUnder(page, RENAMED)).toEqual([]);
+    expect(await disk(page, RENAMED)).toBe('# Loose\n\nbody\n');
+  });
+
+  test('is written once the move has finished', async ({ page }) => {
+    await openOther(page, '# Loose\n\nbody\n');
+    await renameNote(page, LOOSE, 'Looser');
+    await page.waitForTimeout(700);
+    expect(await writtenUnder(page, RENAMED)).toEqual([]);
+    await progress(page, 'done', 'note', 'Loose.md', 'Looser.md');
+    await expect.poll(() => disk(page, RENAMED)).toBe('# Looser\n\nbody\n');
+  });
+
+  test('goes into a note that is really empty', async ({ page }) => {
+    await openOther(page, '');
+    await renameNote(page, LOOSE, 'Looser');
+    await progress(page, 'done', 'note', 'Loose.md', 'Looser.md');
+    await expect.poll(() => disk(page, RENAMED)).toContain('# Looser');
+  });
+
+  test('is never written when the move fails late', async ({ page }) => {
+    await openLoose(page, '# Loose\n\nbody\n', '&overlay-rename');
+    await holdOff(page);
+    await renameNote(page, LOOSE, 'Looser');
+    await page.waitForTimeout(1000);
+    await putBack(page, 'note', 'Loose.md', 'Looser.md');
+    await expect(row(page, LOOSE)).toHaveCount(1);
+    await expect(row(page, RENAMED)).toHaveCount(0);
+    await page.waitForTimeout(700);
+    expect(await writtenUnder(page, RENAMED)).toEqual([]);
+    expect(await disk(page)).toBe('# Loose\n\nbody\n');
+    expect(await text(page)).toBe('# Loose\n\nbody\n');
+    await typeAtEnd(page, 'more');
+    await expect.poll(() => disk(page)).toContain('more');
+    expect(await writtenUnder(page, RENAMED)).toEqual([]);
+  });
+
+  test('keeps what is typed while the note is being renamed', async ({ page }) => {
+    await openLoose(page, '# Loose\n\nbody\n', '&overlay-rename');
+    await holdOff(page);
+    await renameNote(page, LOOSE, 'Looser');
+    await typeAtEnd(page, 'typed');
+    await progress(page, 'done', 'note', 'Loose.md', 'Looser.md');
+    await expect.poll(() => disk(page, RENAMED)).toBe('# Looser\n\nbody\ntyped');
+    expect(await text(page)).toBe('# Looser\n\nbody\ntyped');
+  });
+});
+
+test('a save of a note that is gone says so in plain words', async ({ page }) => {
+  await openLoose(page);
+  await typeIntoSave(page, ' one');
+  await page.evaluate(() => (window as any).fixtureHeldWrites.shift().fail('Path is outside the active vault'));
+  await expect(page.getByRole('alertdialog')).toContainText('no longer exists at that place');
+  await expect(page.getByRole('alertdialog')).toContainText('Your text is kept');
 });

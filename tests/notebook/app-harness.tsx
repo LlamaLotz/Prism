@@ -1136,6 +1136,7 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
         }
         case 'get_all_reconstructed_versions': return structuredClone((window as any).fixtureVersions ?? []);
         case 'read_note_chunk': {
+          if ((window as any).fixtureMissing?.includes(args.path)) throw new Error('The system cannot find the file specified. (os error 2)');
           // Text that takes a while to arrive from disk.
           const readDelay = Number((window as any).fixtureReadDelayMs || 0);
           if (readDelay > 0) await new Promise<void>((resolve) => setTimeout(resolve, readDelay));
@@ -1683,6 +1684,22 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
           return structuredClone(collection);
         }
         case 'relocate_vault_entry': {
+          // `overlay-rename`: accepted at once, as by the real backend, which
+          // later reports "done" or puts the entry back.
+          if (query.has('overlay-rename')) {
+            const { kind, oldRelativePath, newRelativePath } = args.request;
+            const moved = (rel: string) => (kind === 'note' ? rel === oldRelativePath : rel.startsWith(`${oldRelativePath}/`));
+            vaultFiles = vaultFiles.map((file) => {
+              if (!moved(file.relativePath)) return file;
+              const relativePath = `${newRelativePath}${file.relativePath.slice(oldRelativePath.length)}`;
+              const path = `/vault/${relativePath}`;
+              if (noteContents[file.path] !== undefined) { noteContents[path] = noteContents[file.path]; delete noteContents[file.path]; }
+              const name = relativePath.split('/').pop()!;
+              return { ...file, path, relativePath, name, title: name.replace(/\.md$/, '') };
+            });
+            if (kind === 'folder') vaultFolders = vaultFolders.map((folder) => (folder === oldRelativePath ? newRelativePath : folder));
+            return { success: true, relocationId: 'r1', oldRelativePath, newRelativePath, oldPath: `/vault/${oldRelativePath}`, newPath: `/vault/${newRelativePath}` };
+          }
           if (!query.has('windows')) return null;
           const { kind, oldRelativePath, newRelativePath } = args.request;
           const inside = (rel: string) => rel === oldRelativePath || rel.startsWith(`${oldRelativePath}/`);
