@@ -2650,7 +2650,7 @@ pub(crate) fn incoming_explicit_edges(
         )?;
         sources.retain(|source| source != target_path);
         lap.mark("link sources");
-        let lines = match lines_of_many_sources(conn, vault_id, &keys, &sources) {
+        let lines = match lines_of_many_sources(conn, vault_id, &keys, &sources, false) {
             Some(lines) => lines,
             None => lines_of_sources(conn, vault_id, &keys, &sources),
         }?;
@@ -2777,24 +2777,41 @@ fn lines_of_sources(
     Ok(out)
 }
 
-/// From this many sources on, their lookups are shared among connections.
+/// From this many sources on, their lookups are shared among connections, when
+/// a sample shows that they come from disk. From memory one connection is as
+/// fast as several.
 const MANY_SOURCES: usize = 512;
+const SAMPLE_SOURCES: usize = 32;
+const CACHED_SOURCE: Duration = Duration::from_micros(150);
 const SOURCE_READERS: usize = 8;
 
 /// `lines_of_sources` for a note that very many link to, on several
 /// connections at once. `None` when that is not worth it or not possible: few
 /// sources, a database without a file, changes of this connection that others
-/// cannot see yet, or a connection that does not open.
+/// cannot see yet, sources already in memory, or a connection that does not
+/// open. `always` shares them however fast the sample is.
 fn lines_of_many_sources(
     conn: &Connection,
     vault_id: &str,
     keys: &HashSet<String>,
     sources: &[String],
+    always: bool,
 ) -> Option<Result<Vec<(String, String, i64)>, String>> {
     if sources.len() < MANY_SOURCES || !conn.is_autocommit() {
         return None;
     }
     let path = conn.path().filter(|path| !path.is_empty())?.to_string();
+    let step = sources.len() / SAMPLE_SOURCES;
+    let sample: Vec<String> = (0..SAMPLE_SOURCES)
+        .map(|i| sources[i * step].clone())
+        .collect();
+    let started = Instant::now();
+    if let Err(error) = lines_of_sources(conn, vault_id, keys, &sample) {
+        return Some(Err(error));
+    }
+    if !always && started.elapsed() < CACHED_SOURCE * SAMPLE_SOURCES as u32 {
+        return None;
+    }
     let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
         | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let readers: Vec<Connection> = (0..SOURCE_READERS)
@@ -3018,10 +3035,10 @@ mod tests {
         let keys: HashSet<String> = [link_target_key("Hub")].into();
         // Not while this connection has changes the others cannot see.
         conn.execute_batch("BEGIN").unwrap();
-        assert!(lines_of_many_sources(&conn, &vault_id, &keys, &sources).is_none());
+        assert!(lines_of_many_sources(&conn, &vault_id, &keys, &sources, true).is_none());
         conn.execute_batch("COMMIT").unwrap();
-        assert!(lines_of_many_sources(&conn, &vault_id, &keys, &sources[..10]).is_none());
-        let shared = lines_of_many_sources(&conn, &vault_id, &keys, &sources)
+        assert!(lines_of_many_sources(&conn, &vault_id, &keys, &sources[..10], true).is_none());
+        let shared = lines_of_many_sources(&conn, &vault_id, &keys, &sources, true)
             .expect("a file database and many sources")
             .unwrap();
         assert_eq!(shared, lines_of_sources(&conn, &vault_id, &keys, &sources).unwrap());

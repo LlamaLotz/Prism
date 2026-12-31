@@ -1395,6 +1395,34 @@ fn read_ahead_sources(conn: &Connection, vault_id: &str, node: &str) -> Result<(
     Ok(())
 }
 
+/// Reads ahead what taking `nodes` into a neighbourhood looks up: their titles,
+/// their degrees and the first of their links either way. The same bounded work
+/// for every node, so a sample of them tells whether it comes from disk.
+fn read_ahead_nodes(conn: &Connection, vault_id: &str, nodes: &[String]) {
+    let nodes: Vec<&str> = nodes.iter().map(String::as_str).collect();
+    crate::knowledge::search::read_ahead(conn, &nodes, |c, nodes| {
+        let mut title = c.prepare(NOTE_TITLE_SQL)?;
+        let mut degree =
+            c.prepare("SELECT degree FROM graph_node_degree WHERE vault_id=?1 AND note_id=?2")?;
+        let mut links = c.prepare(
+            "SELECT * FROM (SELECT target FROM resolved_graph_edges WHERE source=?1 LIMIT 32)
+             UNION ALL
+             SELECT * FROM (SELECT source FROM resolved_graph_edges WHERE target=?1 LIMIT 32)",
+        )?;
+        for node in nodes {
+            title
+                .query_row(params![vault_id, node], |_| Ok(()))
+                .optional()?;
+            degree
+                .query_row(params![vault_id, node], |_| Ok(()))
+                .optional()?;
+            let mut rows = links.query([node])?;
+            while rows.next()?.is_some() {}
+        }
+        Ok(())
+    });
+}
+
 /// Whether the vault has more than `limit` notes, reading at most that many.
 fn has_more_notes_than(conn: &Connection, vault_id: &str, limit: usize) -> Result<bool, String> {
     conn.query_row(
@@ -1748,6 +1776,7 @@ fn neighborhood_from_edges(
     let mut frontier: Vec<String> = picked.iter().map(|node| node.key.clone()).collect();
     for _depth in 0..2 {
         let mut next = Vec::new();
+        read_ahead_nodes(conn, vault_id, &frontier);
         for node in frontier {
             if picked.len() >= note_cap {
                 break;
@@ -1761,6 +1790,7 @@ fn neighborhood_from_edges(
                 .map_err(error)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(error)?;
+            read_ahead_nodes(conn, vault_id, &found);
             for key in found {
                 if add(key.clone(), &mut picked, &mut seen)? {
                     next.push(key);
