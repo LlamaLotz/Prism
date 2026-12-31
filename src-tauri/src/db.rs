@@ -3155,6 +3155,7 @@ pub fn rewrite_note_tags(content: &str, old_tag: &str, new_tag: &str) -> Option<
 }
 
 fn write_atomic_note(path: &Path, content: &str) -> Result<(), String> {
+    crate::purge::check_not_deleting(path)?;
     use std::io::Write;
     let parent = path
         .parent()

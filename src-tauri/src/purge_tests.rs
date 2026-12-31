@@ -42,7 +42,7 @@ fn hide_folder(v: &Vault, conn: &Connection, folder: &str) -> Hidden {
     let id = v.path(folder);
     request(conn, &v.scope.vault_id, &id).unwrap();
     let key = vault_tree::vault_root_key(&v.root);
-    hide(conn, &v.scope.vault_id, &id, Some((&key, folder)), &|path| {
+    hide(conn, &v.scope.vault_id, &v.root, &id, Some((&key, folder)), &|path| {
         !Path::new(path).exists()
     })
     .unwrap()
@@ -256,10 +256,11 @@ fn a_save_gets_in_while_a_large_folder_is_being_removed() {
     let vault_id = v.scope.vault_id.clone();
     let folder = v.path("zz");
     let db_path = v.db_path.clone();
+    let root = v.root.clone();
     let worker = std::thread::spawn(move || {
         let conn = db::Database::open(&db_path).unwrap().conn;
         request(&conn, &vault_id, &folder).unwrap();
-        hide(&conn, &vault_id, &folder, None, &|path| !Path::new(path).exists()).unwrap();
+        hide(&conn, &vault_id, &root, &folder, None, &|path| !Path::new(path).exists()).unwrap();
         drain(&conn, &vault_id).unwrap();
     });
     let conn = &v.db.conn;
@@ -356,6 +357,71 @@ fn nothing_is_written_into_a_folder_being_deleted() {
     assert!(check_not_deleting(Path::new("/vault/one/Area 2/a.md")).is_ok());
     drop(deleting);
     assert!(check_not_deleting(&folder.join("a.md")).is_ok());
+}
+
+/// The rows a deleted folder would lose, and the request for it.
+fn kept(v: &Vault) -> (i64, i64) {
+    let conn = &v.db.conn;
+    (
+        count(conn, "SELECT count(*) FROM notes", &[]),
+        count(conn, "SELECT count(*) FROM purge_queue WHERE folder=1", &[]),
+    )
+}
+
+#[test]
+fn nothing_is_removed_while_the_vault_is_not_there() {
+    let v = Vault::new(20);
+    request(&v.db.conn, &v.scope.vault_id, &v.path("zz")).unwrap();
+    let before = kept(&v);
+    let away = v.root.with_extension("away");
+    std::fs::rename(&v.root, &away).unwrap();
+    finish_vault(&v);
+    assert_eq!(kept(&v), before);
+
+    // Gone while the files are being looked for.
+    std::fs::rename(&away, &v.root).unwrap();
+    let done = finish(&v.db.conn, &v.scope.vault_id, &v.root, &|path| {
+        let _ = std::fs::rename(&v.root, &away);
+        PathBuf::from(path)
+    });
+    assert!(done.is_err());
+    assert_eq!(kept(&v), before);
+}
+
+#[test]
+fn a_finished_delete_says_what_it_took_out_of_view() {
+    let v = Vault::new(0);
+    request(&v.db.conn, &v.scope.vault_id, &v.path("F")).unwrap();
+    delete_files(&v, "F");
+    let hidden = finish(&v.db.conn, &v.scope.vault_id, &v.root, &|path| PathBuf::from(path))
+        .unwrap();
+    assert_eq!(hidden.notes.len(), 5);
+    assert_eq!(hidden.folders, ["F"]);
+}
+
+#[test]
+fn nothing_is_moved_into_a_folder_being_deleted() {
+    let v = Vault::new(0);
+    let _deleting = Deleting::new(&v.root.join("M"));
+    let router = crate::relocation::PathRouter::default();
+    for (kind, old, new) in [
+        ("note", "D.md", "M/D.md"),
+        ("folder", "F", "M/F"),
+        ("note", "M/m.md", "m.md"),
+    ] {
+        let done = crate::relocation::register_relocation(
+            &v.db.conn, &v.scope, &router, kind, old, new,
+        );
+        assert!(done.is_err(), "{old} -> {new}");
+    }
+    assert!(
+        crate::knowledge::operations::validate(&v.root, &v.root.join("M").join("x.md")).is_err()
+    );
+    assert!(
+        crate::knowledge::operations::atomic_write(&v.root.join("M").join("x.md"), b"x", true)
+            .is_err()
+    );
+    assert!(!v.root.join("M").join("x.md").exists());
 }
 
 #[test]

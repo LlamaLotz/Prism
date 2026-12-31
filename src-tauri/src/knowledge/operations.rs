@@ -125,6 +125,7 @@ pub struct OperationView {
 }
 
 pub fn validate(root: &Path, path: &Path) -> Result<(), String> {
+    crate::purge::check_not_deleting(path)?;
     // Resolve against the canonical root, accepting legacy alias spellings
     // (mapped drive, symlinked root) while keeping the lexical tail components
     // so symlinks *inside* the vault are still rejected.
@@ -385,6 +386,7 @@ pub(crate) fn verify(
     Ok(())
 }
 pub fn atomic_write(path: &Path, bytes: &[u8], create: bool) -> Result<(), String> {
+    crate::purge::check_not_deleting(path)?;
     let mut temp =
         tempfile::NamedTempFile::new_in(path.parent().ok_or("PERSISTENCE: missing parent")?)
             .map_err(persistence)?;

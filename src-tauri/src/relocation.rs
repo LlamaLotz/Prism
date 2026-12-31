@@ -1672,7 +1672,7 @@ fn validate_relocate_paths(
 }
 
 /// What registering a relocation left for the caller to report.
-struct Registered {
+pub(crate) struct Registered {
     row: RelocationRow,
     added_folders: Vec<String>,
     removed_folders: Vec<String>,
@@ -1683,7 +1683,7 @@ struct Registered {
 ///
 /// All of it or none of it: a request that fails must leave no pending row for
 /// the next start to carry out, and no routing rule.
-fn register_relocation(
+pub(crate) fn register_relocation(
     conn: &Connection,
     scope: &crate::knowledge::Scope,
     router: &PathRouter,
@@ -1696,6 +1696,8 @@ fn register_relocation(
     let new_rel = new_rel.to_string();
     let old_abs = join_root(&scope.root, &old_rel);
     let new_abs = join_root(&scope.root, &new_rel);
+    crate::purge::check_not_deleting(&old_abs)?;
+    crate::purge::check_not_deleting(&new_abs)?;
     let old_key = crate::path_util::path_id(&old_abs);
     let root_key = vault_tree::vault_root_key(&scope.root);
     let sep = if old_key.contains('\\') { '\\' } else { '/' };

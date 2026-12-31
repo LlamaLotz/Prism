@@ -200,12 +200,22 @@ fn hide_batch(conn: &Connection, vault_id: &str, paths: &str) -> Result<(), Stri
     Ok(())
 }
 
+/// Fails while the vault's own folder is not there (a drive unplugged, a share
+/// down): every file would then seem deleted.
+fn check_vault_there(root: &Path) -> Result<(), String> {
+    if !root.is_dir() {
+        return Err("The vault folder is not available".into());
+    }
+    Ok(())
+}
+
 /// Takes the notes under a requested `folder` whose files are gone out of view,
 /// and with `folder_rows` (the vault's key and the folder's relative path) the
 /// folder itself, if that is gone too.
 pub(crate) fn hide(
     conn: &Connection,
     vault_id: &str,
+    root: &Path,
     folder: &str,
     folder_rows: Option<(&str, &str)>,
     is_gone: &dyn Fn(&str) -> bool,
@@ -226,6 +236,9 @@ pub(crate) fn hide(
             .iter()
             .filter(|path| is_gone(path))
             .collect();
+        // Asked after the files were looked for, which would all be missing
+        // had the vault gone.
+        check_vault_there(root)?;
         let tx = db::begin_immediate(conn)?;
         if let Some((root_key, folder_rel)) = folder_rows.take() {
             hidden.folders = vault_tree::remove_folder_rows(&tx, root_key, folder_rel)?;
@@ -339,12 +352,18 @@ pub(crate) fn drain(conn: &Connection, vault_id: &str) -> Result<(), String> {
 }
 
 /// Finishes what was requested for a vault: folders first, then heavy rows.
+/// Returns what left view. Nothing is done, and the requests are kept, while
+/// the vault is not there.
 pub(crate) fn finish(
     conn: &Connection,
     vault_id: &str,
     root: &Path,
     physical: &dyn Fn(&str) -> PathBuf,
-) -> Result<(), String> {
+) -> Result<Hidden, String> {
+    let mut done = Hidden::default();
+    if !root.is_dir() {
+        return Ok(done);
+    }
     let folders: Vec<String> = {
         let mut stmt = conn
             .prepare("SELECT path FROM purge_queue WHERE vault_id=?1 AND folder=1")
@@ -355,15 +374,26 @@ pub(crate) fn finish(
     let root_key = vault_tree::vault_root_key(root);
     for folder in folders {
         let rel = vault_tree::relative_slashes(root, Path::new(&folder));
-        hide(
+        let hidden = hide(
             conn,
             vault_id,
+            root,
             &folder,
             rel.as_deref().map(|rel| (root_key.as_str(), rel)),
             &|path| !physical(path).exists(),
         )?;
+        done.notes.extend(hidden.notes);
+        done.folders.extend(hidden.folders);
+        // Also when the command took the folder's rows but failed later, and
+        // so never said that it is gone.
+        if let Some(rel) = rel {
+            if !physical(&folder).exists() && !done.folders.contains(&rel) {
+                done.folders.push(rel);
+            }
+        }
     }
-    drain(conn, vault_id)
+    drain(conn, vault_id)?;
+    Ok(done)
 }
 
 /// Whether anything is queued for the vault.
@@ -391,9 +421,23 @@ pub(crate) fn finish_behind(
     std::thread::spawn(move || {
         let router = crate::relocation::router_from_app(&app);
         let done = db::init_db(&app).and_then(|conn| {
-            finish(&conn, &scope.vault_id, &scope.root, &|path| {
+            let hidden = finish(&conn, &scope.vault_id, &scope.root, &|path| {
                 router.resolve_physical_for_read(&scope.root, Path::new(path))
-            })
+            })?;
+            // The command that asked may have failed before it could say.
+            if !hidden.notes.is_empty() || !hidden.folders.is_empty() {
+                let mut draft = vault_tree::VaultTreeDeltaDraft::new("deleted");
+                draft.removed_paths = hidden.notes;
+                draft.removed_folders = hidden.folders;
+                vault_tree::emit_delta_best_effort(
+                    &app,
+                    Some(&conn),
+                    &scope.root,
+                    &vault_tree::vault_root_key(&scope.root),
+                    draft,
+                );
+            }
+            Ok(())
         });
         if let Err(e) = done {
             log::warn!("a deleted folder is still to be cleared: {e}");

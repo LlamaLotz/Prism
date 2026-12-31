@@ -233,6 +233,7 @@ fn set_windows_file_attributes(path: &Path, attrs: u32) {
 /// replaces the target. On Windows rename can fail while another program has
 /// the file open; retries for ~250 ms then falls back to an in-place write.
 pub(crate) fn atomic_write_note_file(path: &Path, content: &str) -> Result<(), String> {
+    purge::check_not_deleting(path)?;
     let target = resolve_write_target(path);
     let target_meta = fs::metadata(&target).ok();
     #[cfg(windows)]
@@ -1996,6 +1997,7 @@ fn delete_folder_blocking(
         let hidden = purge::hide(
             &conn,
             &vault_id,
+            &tree_root,
             &folder_id,
             Some((&root_key, &folder_rel)),
             &|path| !router.resolve_physical_for_read(&tree_root, Path::new(path)).exists(),
@@ -2081,6 +2083,9 @@ fn rename_folder_blocking(
     } else {
         new_logical.clone()
     };
+
+    purge::check_not_deleting(&old_logical)?;
+    purge::check_not_deleting(&new_logical)?;
 
     // Reject path traversal, the vault root itself, and the app-managed
     // sidecar folder (same guards as delete_folder).
