@@ -1835,7 +1835,12 @@ fn maintenance_tx<T>(
     f: impl FnOnce(&Connection) -> Result<T, String>,
 ) -> Result<T, String> {
     let _mutation = crate::knowledge::operations::lock_batch()?;
-    in_write_tx(conn, f)
+    #[cfg(test)]
+    let started = Instant::now();
+    let out = in_write_tx(conn, f);
+    #[cfg(test)]
+    LONGEST_HOLD.with(|hold| hold.set(hold.get().max(started.elapsed())));
+    out
 }
 
 /// Puts the connection's busy timeout back when dropped.
@@ -2104,6 +2109,12 @@ fn refresh_degree(
             return add_job(conn, vault_id, JOB_DEGREE, node);
         }
     }
+    // Exact now: a count still waiting to be written must not replace it.
+    conn.prepare_cached(
+        "DELETE FROM resolved_edge_jobs WHERE vault_id=?1 AND kind=?2 AND value=?3",
+    )
+    .and_then(|mut stmt| stmt.execute(params![vault_id, JOB_DEGREE, node]))
+    .map_err(error)?;
     update_graph_node_degree(conn, vault_id, range, node)
 }
 
@@ -2130,6 +2141,14 @@ const DEGREE_AT_ONCE: i64 = 64;
 const DEGREE_JOBS: usize = 20;
 /// The longest a step goes on writing what it resolved.
 const APPLY_BUDGET: Duration = Duration::from_millis(40);
+/// Between maintenance steps. Longer than the 25 ms SQLite's busy handler
+/// sleeps at first, so a writer outside the mutation lock gets a turn too.
+const STEP_PAUSE: Duration = Duration::from_millis(30);
+#[cfg(test)]
+thread_local! {
+    /// The longest this thread has held a maintenance write transaction.
+    static LONGEST_HOLD: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+}
 
 /// Notes resolved in one step, whatever they link to.
 const JOB_SOURCES: usize = 100;
@@ -2142,8 +2161,10 @@ const REPLAY_NOTES: usize = 200;
 
 /// Asks for a job, from its start if it is already under way.
 fn add_job(conn: &Connection, vault_id: &str, kind: i64, value: &str) -> Result<(), String> {
+    // A new job gets a random generation, so that it is not taken for a
+    // finished one that was read before.
     conn.prepare_cached(
-        "INSERT INTO resolved_edge_jobs(vault_id,kind,value) VALUES(?1,?2,?3)
+        "INSERT INTO resolved_edge_jobs(vault_id,kind,value,gen) VALUES(?1,?2,?3,random()>>2)
          ON CONFLICT(vault_id,kind,value) DO UPDATE SET after='', gen=gen+1",
     )
     .and_then(|mut stmt| stmt.execute(params![vault_id, kind, value]))
@@ -3363,7 +3384,7 @@ pub(crate) fn start_edge_maintenance(app: &tauri::AppHandle) {
                         &scope.root,
                         None,
                         500,
-                        Duration::from_millis(10),
+                        STEP_PAUSE,
                         &mut keep_going,
                     )?;
                     if graph_cache_caught_up(&conn, &scope.vault_id, &scope.root) {
