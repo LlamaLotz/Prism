@@ -762,7 +762,7 @@ test('an outside rename during a save does not bring the old name back', async (
   });
   await releaseUntilSaved(page);
   await expect.poll(() => disk(page, '/vault/Elsewhere.md')).toContain(' one two');
-  expect(await disk(page)).not.toContain(' one');
+  expect(await existing(page, LOOSE)).toEqual([]);
 });
 
 test.describe('the heading after a rename', () => {

@@ -2759,9 +2759,10 @@ export default function App() {
         activeNoteRef.current = nextActive;
         setActiveNote(nextActive);
       } else if (activeLower.startsWith(`${oldAbs}/`) || activeRel.startsWith(`${oldRel.toLowerCase()}/`)) {
+        // Sliced from the real spelling: lower case would name the note anew.
         const suffix = activeRel.startsWith(`${oldRel.toLowerCase()}/`)
-          ? activeRel.slice(oldRel.length + 1)
-          : activeLower.slice(oldAbs.length + 1);
+          ? normalizeVaultRelativePath(active.relativePath).slice(oldRel.length + 1)
+          : active.path.replace(/\\/g, '/').slice(oldAbs.length + 1);
         const nextRelative = suffix ? `${newRel}/${suffix}` : newRel;
         const nextActive: NoteFile = {
           ...active,
@@ -3340,9 +3341,10 @@ export default function App() {
                 const activeLower = pathToNoteKey(active.path);
                 const activeRelLower = normalizeVaultRelativePath(active.relativePath || '').toLowerCase();
                 if (activeLower.startsWith(`${oldAbsLower}/`) || activeRelLower.startsWith(`${oldRelLower}/`)) {
+                  // Sliced from the real spelling: lower case would name the note anew.
                   const suffix = activeRelLower.startsWith(`${oldRelLower}/`)
-                    ? activeRelLower.slice(oldRel.length + 1)
-                    : activeLower.slice(oldAbsLower.length + 1);
+                    ? normalizeVaultRelativePath(active.relativePath).slice(oldRel.length + 1)
+                    : active.path.replace(/\\/g, '/').slice(oldAbsLower.length + 1);
                   const nextRel = suffix ? `${newRel}/${suffix}` : newRel;
                   const nextActive: NoteFile = {
                     ...active,
