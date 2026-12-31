@@ -2024,11 +2024,14 @@ mod tests {
         other.execute_batch("BEGIN IMMEDIATE").unwrap();
         let holder = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(400));
-            // Saves get the mutation lock while the batch waits.
-            let free = (0..200).any(|_| {
+            // Saves get the mutation lock while the batch waits. Other tests
+            // take the same lock, so the poll has to outlast them.
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            let mut free = false;
+            while !free && std::time::Instant::now() < until {
                 std::thread::sleep(std::time::Duration::from_millis(1));
-                crate::knowledge::operations::try_lock().unwrap().is_some()
-            });
+                free = crate::knowledge::operations::try_lock().unwrap().is_some();
+            }
             other.execute_batch("COMMIT").unwrap();
             free
         });
