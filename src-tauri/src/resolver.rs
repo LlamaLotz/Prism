@@ -1593,7 +1593,10 @@ const INLINE_CHANGES: usize = 200;
 const INLINE_SOURCES: usize = 2000;
 
 const CHANGED_NOTES_SQL: &str = "SELECT id, path, title, deleted, updated_at FROM knowledge_notes
-     WHERE vault_id=?1 AND updated_at>=?2 AND (updated_at>?2 OR id>?3)
+     WHERE vault_id=?1 AND updated_at=?2 AND id>?3
+     UNION ALL
+     SELECT id, path, title, deleted, updated_at FROM knowledge_notes
+     WHERE vault_id=?1 AND updated_at>?2
      ORDER BY updated_at, id LIMIT ?4";
 const REFERRERS_BY_KEY_SQL: &str = "SELECT n.path FROM knowledge_edge_targets t
      CROSS JOIN knowledge_notes n ON n.id=t.source AND n.vault_id=?1 AND n.deleted=0
@@ -3972,6 +3975,37 @@ mod edge_cache_tests {
         rebuild_resolved_edges(&v.conn, &v.id, &v.root, None, 10).unwrap();
         let (_, cursor) = maintenance_row(&v.conn, &v.id).unwrap();
         assert!(!cursor.contains(&future.to_string()), "{cursor}");
+    }
+
+    /// A bulk copy gives many notes one time stamp; a later page must not step
+    /// over the pages before it.
+    #[test]
+    fn a_late_page_of_changed_notes_skips_the_earlier_ones() {
+        let v = Vault::new();
+        v.write("A.md", "x");
+        v.build();
+        let vault: String = v
+            .conn
+            .query_row("SELECT vault_id FROM knowledge_notes LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        v.conn
+            .execute_batch(&format!(
+                "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<3000)
+                 INSERT INTO knowledge_notes(id,vault_id,path,title,updated_at,hash)
+                 SELECT printf('n%05d',i),'{vault}',printf('p%05d',i),'t',9000000000000007,'' FROM c;
+                 INSERT INTO knowledge_notes(id,vault_id,path,title,updated_at,hash)
+                 VALUES('a','{vault}','later','t',9000000000000008,'');"
+            ))
+            .unwrap();
+        let mut stmt = v.conn.prepare(CHANGED_NOTES_SQL).unwrap();
+        let ids: Vec<String> = stmt
+            .query_map(params![vault, 9_000_000_000_000_007_i64, "n02998", 10], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(ids, ["n02999", "n03000", "a"]);
+        let steps = stmt.get_status(rusqlite::StatementStatus::VmStep);
+        assert!(steps < 500, "{steps} steps for three notes");
     }
 
     #[test]
