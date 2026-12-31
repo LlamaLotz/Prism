@@ -759,6 +759,12 @@ fn apply_relocation_updates_in_tx(
                 .map_err(|e| e.to_string())?;
         }
     }
+    // Before any search rows are written, so that nothing is flushed for it.
+    crate::topics::mark_selected(
+        conn,
+        "SELECT old FROM _reloc_map UNION SELECT new FROM _reloc_map",
+        [],
+    );
     clear_stale_relocation_destinations(conn)?;
     // A move is a change readers of derived data must see: stamp the moved
     // notes and advance the revision of their vaults.
@@ -1673,7 +1679,7 @@ fn validate_relocate_paths(
 
 /// What registering a relocation left for the caller to report.
 pub(crate) struct Registered {
-    row: RelocationRow,
+    pub(crate) row: RelocationRow,
     added_folders: Vec<String>,
     removed_folders: Vec<String>,
 }
