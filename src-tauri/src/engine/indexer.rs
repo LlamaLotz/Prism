@@ -1118,6 +1118,279 @@ impl Drop for CheckpointsOutsideLock<'_> {
     }
 }
 
+/// How many threads read note files. On Windows the first open of a new file
+/// takes milliseconds, most likely while a virus scanner looks at it, and that
+/// wait is not processor work. Few cores get few threads, which also do the
+/// parsing.
+fn reader_count(cores: usize, files: usize) -> usize {
+    (cores * 2 / 3).clamp(2, 8).min(files)
+}
+
+/// Bytes of notes that were read, or are being read, and that the writer has
+/// not taken yet. A single note larger than the limit goes through alone.
+struct ReadBudget {
+    /// Bytes held, and whether the writer has stopped.
+    state: Mutex<(u64, bool)>,
+    freed: std::sync::Condvar,
+    limit: u64,
+}
+
+impl ReadBudget {
+    fn new(limit: u64) -> Self {
+        Self {
+            state: Mutex::new((0, false)),
+            freed: std::sync::Condvar::new(),
+            limit,
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, (u64, bool)> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Waits for room. False once [`Self::close`] was called.
+    fn acquire(&self, bytes: u64) -> bool {
+        let mut state = self
+            .freed
+            .wait_while(self.state(), |(held, closed)| {
+                !*closed && *held > 0 && held.saturating_add(bytes) > self.limit
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        if state.1 {
+            return false;
+        }
+        state.0 = state.0.saturating_add(bytes);
+        true
+    }
+
+    fn release(&self, bytes: u64) {
+        let mut state = self.state();
+        state.0 = state.0.saturating_sub(bytes);
+        drop(state);
+        self.freed.notify_all();
+    }
+
+    fn close(&self) {
+        self.state().1 = true;
+        self.freed.notify_all();
+    }
+}
+
+/// Releases the readers that wait for room, however the writer ends.
+struct CloseOnDrop<'a>(&'a ReadBudget);
+
+impl Drop for CloseOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+/// Reads and parses the notes at `read_indices` of `files` on several threads
+/// and writes them in batches on this one, in the order they arrive.
+///
+/// At most a batch of text is with the writer, and as much again (or one larger
+/// note) is read ahead of it, so that reading goes on while a batch is written.
+#[allow(clippy::too_many_arguments)]
+fn read_and_write_notes(
+    conn: &rusqlite::Connection,
+    scope: &crate::knowledge::Scope,
+    root_key: &str,
+    files: &[TreeFile],
+    read_indices: &[usize],
+    unreadable_stats: &HashMap<String, (i64, i64)>,
+    read_counter: &Arc<AtomicUsize>,
+    stale: &dyn Fn() -> bool,
+    failures: &mut FailureSummary,
+    changed_files: &mut Vec<IndexedFile>,
+    changed_count: &mut usize,
+    pending_files: &mut Vec<IndexedFile>,
+    processed_notes: &mut usize,
+    base_processed: usize,
+    total: usize,
+    suppress_batches: bool,
+    is_first_index: bool,
+    bulk_resync_emitted: &mut bool,
+    retry_paths: &mut Vec<String>,
+    app: Option<&tauri::AppHandle>,
+    vault_events: &str,
+    job: Option<&crate::knowledge::jobs::JobContext>,
+    last_progress: &mut Instant,
+    last_batch_emit: &mut Instant,
+    last_bulk_resync: &mut Instant,
+    checkpoints: &mut CheckpointsOutsideLock,
+) -> Result<(), String> {
+    if read_indices.is_empty() {
+        return Ok(());
+    }
+    let budget = ReadBudget::new(BATCH_MAX_BYTES as u64);
+    let (tx, rx) = std_mpsc::sync_channel::<(u64, NoteWork)>(BATCH_MAX_NOTES);
+    let next = AtomicUsize::new(0);
+    let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
+    let workers = reader_count(cores, read_indices.len());
+    std::thread::scope(|threads| -> Result<(), String> {
+        for _ in 0..workers {
+            let tx = tx.clone();
+            let next = &next;
+            let budget = &budget;
+            let job_read = job.cloned();
+            let read_counter = Arc::clone(read_counter);
+            threads.spawn(move || {
+                loop {
+                    if job_read.as_ref().is_some_and(|j| j.check().is_err()) {
+                        break;
+                    }
+                    let pos = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&file_idx) = read_indices.get(pos) else {
+                        break;
+                    };
+                    let file = &files[file_idx];
+                    let held = file.size_bytes.max(0) as u64;
+                    if !budget.acquire(held) {
+                        break;
+                    }
+                    read_counter.fetch_add(1, Ordering::SeqCst);
+                    let path = file.path_buf();
+                    let work = match std::fs::read(&path) {
+                        Ok(bytes) => match String::from_utf8(bytes) {
+                            Ok(content) => {
+                                let aliases = crate::watcher::extract_aliases(&content);
+                                let targets = db::extract_applied_links(&content);
+                                NoteWork::Note(PreparedNote {
+                                    path_str: file.path.clone(),
+                                    title: file.title(),
+                                    aliases,
+                                    content,
+                                    mtime_ns: file.mtime_ns,
+                                    size_bytes: file.size_bytes,
+                                    parent_rel: file.parent_rel(root_key),
+                                    targets,
+                                    was_unreadable: unreadable_stats.contains_key(&file.path),
+                                })
+                            }
+                            Err(error) => NoteWork::Failed {
+                                path: file.path.clone(),
+                                error: format!("not valid UTF-8: {error}"),
+                                unreadable_stat: Some((file.mtime_ns, file.size_bytes)),
+                            },
+                        },
+                        Err(error) => NoteWork::Failed {
+                            path: file.path.clone(),
+                            error: format!("read failed: {error}"),
+                            unreadable_stat: None,
+                        },
+                    };
+                    if tx.send((held, work)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
+        // Both end the waits of the readers, also on an error or a panic.
+        let _close = CloseOnDrop(&budget);
+        let rx = rx;
+        let mut batch: Vec<PreparedNote> = Vec::new();
+        let mut batch_bytes = 0usize;
+        let mut batch_started = Instant::now();
+        loop {
+            stop_if_stale(stale)?;
+            if !batch.is_empty()
+                && (batch.len() >= batch_max_notes()
+                    || batch_bytes >= BATCH_MAX_BYTES
+                    || batch_started.elapsed() >= Duration::from_millis(BATCH_MAX_MS))
+            {
+                batch_bytes = 0;
+                batch_started = Instant::now();
+                flush_note_batch(
+                    conn,
+                    scope,
+                    root_key,
+                    std::mem::take(&mut batch),
+                    failures,
+                    changed_files,
+                    changed_count,
+                    pending_files,
+                    processed_notes,
+                    base_processed,
+                    total,
+                    suppress_batches,
+                    is_first_index,
+                    bulk_resync_emitted,
+                    retry_paths,
+                    app,
+                    vault_events,
+                    job,
+                    last_progress,
+                    last_batch_emit,
+                    last_bulk_resync,
+                    checkpoints,
+                )?;
+            }
+            let received = if batch.is_empty() {
+                rx.recv().map_err(|_| ())
+            } else {
+                let remaining = Duration::from_millis(BATCH_MAX_MS)
+                    .saturating_sub(batch_started.elapsed());
+                rx.recv_timeout(remaining).map_err(|_| ())
+            };
+            if let Ok((held, _)) = &received {
+                budget.release(*held);
+            }
+            match received.map(|(_, work)| work) {
+                Ok(NoteWork::Note(note)) => {
+                    if batch.is_empty() {
+                        batch_started = Instant::now();
+                    }
+                    batch_bytes += note.content.len();
+                    batch.push(note);
+                }
+                Ok(NoteWork::Failed {
+                    path,
+                    error,
+                    unreadable_stat,
+                }) => {
+                    failures.record(path.clone(), error);
+                    if let Some((mtime_ns, size_bytes)) = unreadable_stat {
+                        record_unreadable_stat(conn, &scope.vault_id, &path, mtime_ns, size_bytes);
+                    }
+                }
+                Err(()) => {
+                    if batch.is_empty() {
+                        break;
+                    }
+                    batch_bytes = 0;
+                    batch_started = Instant::now();
+                    flush_note_batch(
+                    conn,
+                    scope,
+                    root_key,
+                    std::mem::take(&mut batch),
+                    failures,
+                    changed_files,
+                    changed_count,
+                    pending_files,
+                    processed_notes,
+                    base_processed,
+                    total,
+                    suppress_batches,
+                    is_first_index,
+                    bulk_resync_emitted,
+                    retry_paths,
+                    app,
+                    vault_events,
+                    job,
+                    last_progress,
+                    last_batch_emit,
+                    last_bulk_resync,
+                    checkpoints,
+                )?;
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn flush_note_batch(
     conn: &rusqlite::Connection,
@@ -1626,180 +1899,34 @@ fn index_vault_with_conn_inner(
 
     let _cache = db::BulkCache::new(conn)?;
     let mut checkpoints = CheckpointsOutsideLock::new(conn)?;
-    if !read_indices.is_empty() {
-        let (tx, rx) = std_mpsc::sync_channel::<NoteWork>(4);
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let workers = MAX_INDEX_WORKERS.min(2).min(read_indices.len());
-        std::thread::scope(|threads| -> Result<(), String> {
-            for _ in 0..workers {
-                let tx = tx.clone();
-                let next = &next;
-                let files = &scan.files;
-                let read_indices = &read_indices;
-                let root_key = &root_key;
-                let unreadable = &unreadable_stats;
-                let job_read = job.cloned();
-                let read_counter = Arc::clone(&read_counter);
-                threads.spawn(move || {
-                    loop {
-                        if job_read.as_ref().is_some_and(|j| j.check().is_err()) {
-                            break;
-                        }
-                        let pos = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&file_idx) = read_indices.get(pos) else {
-                            break;
-                        };
-                        let file = &files[file_idx];
-                        read_counter.fetch_add(1, Ordering::SeqCst);
-                        let path = file.path_buf();
-                        let work = match std::fs::read(&path) {
-                            Ok(bytes) => match String::from_utf8(bytes) {
-                                Ok(content) => {
-                                    let aliases = crate::watcher::extract_aliases(&content);
-                                    let targets = db::extract_applied_links(&content);
-                                    NoteWork::Note(PreparedNote {
-                                        path_str: file.path.clone(),
-                                        title: file.title(),
-                                        aliases,
-                                        content,
-                                        mtime_ns: file.mtime_ns,
-                                        size_bytes: file.size_bytes,
-                                        parent_rel: file.parent_rel(root_key),
-                                        targets,
-                                        was_unreadable: unreadable.contains_key(&file.path),
-                                    })
-                                }
-                                Err(error) => NoteWork::Failed {
-                                    path: file.path.clone(),
-                                    error: format!("not valid UTF-8: {error}"),
-                                    unreadable_stat: Some((file.mtime_ns, file.size_bytes)),
-                                },
-                            },
-                            Err(error) => NoteWork::Failed {
-                                path: file.path.clone(),
-                                error: format!("read failed: {error}"),
-                                unreadable_stat: None,
-                            },
-                        };
-                        if tx.send(work).is_err() {
-                            break;
-                        }
-                    }
-                });
-            }
-            drop(tx);
-            let run = (|| -> Result<(), String> {
-                let mut batch: Vec<PreparedNote> = Vec::new();
-                let mut batch_bytes = 0usize;
-                let mut batch_started = Instant::now();
-                loop {
-                    stop_if_stale(stale)?;
-                    if !batch.is_empty()
-                        && (batch.len() >= batch_max_notes()
-                            || batch_bytes >= BATCH_MAX_BYTES
-                            || batch_started.elapsed() >= Duration::from_millis(BATCH_MAX_MS))
-                    {
-                        let taken = std::mem::take(&mut batch);
-                        batch_bytes = 0;
-                        batch_started = Instant::now();
-                        flush_note_batch(
-                            conn,
-                            scope,
-                            &root_key,
-                            taken,
-                            &mut failures,
-                            &mut changed_files,
-                            &mut changed_count,
-                            &mut pending_files,
-                            &mut processed_notes,
-                            base_processed,
-                            total,
-                            suppress_batches,
-                            is_first_index,
-                            &mut bulk_resync_emitted,
-                            &mut retry_paths,
-                            app,
-                            &vault_path_text,
-                            job,
-                            &mut last_progress,
-                            &mut last_batch_emit,
-                            &mut last_bulk_resync,
-                            &mut checkpoints,
-                        )?;
-                    }
-                    let received = if batch.is_empty() {
-                        rx.recv().map_err(|_| ())
-                    } else {
-                        let remaining = Duration::from_millis(BATCH_MAX_MS)
-                            .saturating_sub(batch_started.elapsed());
-                        rx.recv_timeout(remaining).map_err(|_| ())
-                    };
-                    match received {
-                        Ok(NoteWork::Note(note)) => {
-                            if batch.is_empty() {
-                                batch_started = Instant::now();
-                            }
-                            batch_bytes += note.content.len();
-                            batch.push(note);
-                        }
-                        Ok(NoteWork::Failed {
-                            path,
-                            error,
-                            unreadable_stat,
-                        }) => {
-                            failures.record(path.clone(), error);
-                            if let Some((mtime_ns, size_bytes)) = unreadable_stat {
-                                record_unreadable_stat(
-                                    conn,
-                                    &scope.vault_id,
-                                    &path,
-                                    mtime_ns,
-                                    size_bytes,
-                                );
-                            }
-                        }
-                        Err(()) => {
-                            if batch.is_empty() {
-                                break;
-                            }
-                            let taken = std::mem::take(&mut batch);
-                            batch_bytes = 0;
-                            batch_started = Instant::now();
-                            flush_note_batch(
-                                conn,
-                                scope,
-                                &root_key,
-                                taken,
-                                &mut failures,
-                                &mut changed_files,
-                                &mut changed_count,
-                                &mut pending_files,
-                                &mut processed_notes,
-                                base_processed,
-                                total,
-                                suppress_batches,
-                                is_first_index,
-                                &mut bulk_resync_emitted,
-                                &mut retry_paths,
-                                app,
-                                &vault_path_text,
-                                job,
-                                &mut last_progress,
-                                &mut last_batch_emit,
-                                &mut last_bulk_resync,
-                                &mut checkpoints,
-                            )?;
-                        }
-                    }
-                }
-                Ok(())
-            })();
-            // Always drop the receiver before leaving the scope so reader
-            // threads blocked in `send` unblock on error/cancel paths too.
-            drop(rx);
-            run
-        })?;
-    }
+    read_and_write_notes(
+        conn,
+        scope,
+        &root_key,
+        &scan.files,
+        &read_indices,
+        &unreadable_stats,
+        &read_counter,
+        stale,
+        &mut failures,
+        &mut changed_files,
+        &mut changed_count,
+        &mut pending_files,
+        &mut processed_notes,
+        base_processed,
+        total,
+        suppress_batches,
+        is_first_index,
+        &mut bulk_resync_emitted,
+        &mut retry_paths,
+        app,
+        &vault_path_text,
+        job,
+        &mut last_progress,
+        &mut last_batch_emit,
+        &mut last_bulk_resync,
+        &mut checkpoints,
+    )?;
 
     // Notes whose file stat changed before their batch committed were skipped;
     // re-read them now (bounded) and apply the newer content.
@@ -2624,112 +2751,37 @@ fn index_vault_subtrees_while(
     let total = scan.files.len();
     let vault_path_text = root.to_string_lossy().into_owned();
     let base_processed = total.saturating_sub(read_indices.len());
-    let mut batch: Vec<PreparedNote> = Vec::new();
-    let mut batch_bytes = 0usize;
-    let mut batch_started = Instant::now();
     let _cache = db::BulkCache::new(conn)?;
     let mut checkpoints = CheckpointsOutsideLock::new(conn)?;
-    for file_idx in read_indices {
-        stop_if_stale(stale)?;
-        if job.is_some_and(|j| j.check().is_err()) {
-            break;
-        }
-        let file = &scan.files[file_idx];
-        read_counter.fetch_add(1, Ordering::SeqCst);
-        let path = file.path_buf();
-        match std::fs::read(&path) {
-            Ok(bytes) => match String::from_utf8(bytes) {
-                Ok(content) => {
-                    let aliases = crate::watcher::extract_aliases(&content);
-                    let targets = db::extract_applied_links(&content);
-                    batch_bytes += content.len();
-                    batch.push(PreparedNote {
-                        path_str: file.path.clone(),
-                        title: file.title(),
-                        aliases,
-                        content,
-                        mtime_ns: file.mtime_ns,
-                        size_bytes: file.size_bytes,
-                        parent_rel: file.parent_rel(&root_key),
-                        targets,
-                        was_unreadable: unreadable_stats.contains_key(&file.path),
-                    });
-                }
-                Err(error) => {
-                    failures.record(file.path.clone(), format!("not valid UTF-8: {error}"));
-                    record_unreadable_stat(
-                        conn,
-                        &scope.vault_id,
-                        &file.path,
-                        file.mtime_ns,
-                        file.size_bytes,
-                    );
-                }
-            },
-            Err(error) => {
-                failures.record(file.path.clone(), format!("read failed: {error}"));
-            }
-        }
-        if batch.len() >= BATCH_MAX_NOTES
-            || batch_bytes >= BATCH_MAX_BYTES
-            || batch_started.elapsed() >= Duration::from_millis(BATCH_MAX_MS)
-        {
-            let taken = std::mem::take(&mut batch);
-            batch_bytes = 0;
-            batch_started = Instant::now();
-            flush_note_batch(
-                conn,
-                scope,
-                &root_key,
-                taken,
-                &mut failures,
-                &mut changed_files,
-                &mut changed_count,
-                &mut pending_files,
-                &mut processed_notes,
-                base_processed,
-                total,
-                suppress_batches,
-                false,
-                &mut bulk_resync_emitted,
-                &mut retry_paths,
-                app,
-                &vault_path_text,
-                job,
-                &mut last_progress,
-                &mut last_batch_emit,
-                &mut last_bulk_resync,
-                &mut checkpoints,
-            )?;
-        }
-    }
+    read_and_write_notes(
+        conn,
+        scope,
+        &root_key,
+        &scan.files,
+        &read_indices,
+        &unreadable_stats,
+        &read_counter,
+        stale,
+        &mut failures,
+        &mut changed_files,
+        &mut changed_count,
+        &mut pending_files,
+        &mut processed_notes,
+        base_processed,
+        total,
+        suppress_batches,
+        false,
+        &mut bulk_resync_emitted,
+        &mut retry_paths,
+        app,
+        &vault_path_text,
+        job,
+        &mut last_progress,
+        &mut last_batch_emit,
+        &mut last_bulk_resync,
+        &mut checkpoints,
+    )?;
     stop_if_stale(stale)?;
-    if !batch.is_empty() {
-        flush_note_batch(
-            conn,
-            scope,
-            &root_key,
-            batch,
-            &mut failures,
-            &mut changed_files,
-            &mut changed_count,
-            &mut pending_files,
-            &mut processed_notes,
-            base_processed,
-            total,
-            suppress_batches,
-            false,
-            &mut bulk_resync_emitted,
-            &mut retry_paths,
-            app,
-            &vault_path_text,
-            job,
-            &mut last_progress,
-            &mut last_batch_emit,
-            &mut last_bulk_resync,
-            &mut checkpoints,
-        )?;
-    }
     // Bounded retry for files that changed before commit.
     for _ in 0..8 {
         if retry_paths.is_empty() {
@@ -3393,6 +3445,88 @@ mod tests {
         let before = writes();
         run();
         assert_eq!(writes(), before, "an unchanged pass wrote to the database");
+    }
+
+    #[test]
+    fn a_first_read_of_many_files_gets_more_readers_than_two() {
+        // (cores, files to read, threads)
+        for (cores, files, threads) in [
+            (1, 1_000, 2),
+            (4, 1_000, 2),
+            (8, 1_000, 5),
+            (12, 1_000, 8),
+            (64, 1_000, 8),
+            (12, 3, 3),
+            (12, 1, 1),
+            (12, 0, 0),
+        ] {
+            assert_eq!(reader_count(cores, files), threads, "{cores} cores, {files} files");
+        }
+    }
+
+    #[test]
+    fn readers_wait_while_the_notes_read_ahead_reach_the_budget() {
+        let budget = ReadBudget::new(100);
+        // A note above the limit goes through when nothing else is held.
+        assert!(budget.acquire(500));
+        std::thread::scope(|threads| {
+            let waiting = threads.spawn(|| budget.acquire(1));
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!waiting.is_finished());
+            budget.release(500);
+            assert!(waiting.join().unwrap());
+            let stopped = threads.spawn(|| budget.acquire(100));
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!stopped.is_finished());
+            drop(CloseOnDrop(&budget));
+            assert!(!stopped.join().unwrap());
+        });
+    }
+
+    #[test]
+    fn every_note_is_read_once_by_many_readers_and_failures_are_recorded() {
+        const NOTES: usize = 600;
+        const BROKEN: usize = 7;
+        let (_dir, root, database, scope) = scoped_vault(1);
+        let folder = root.join("Many");
+        std::fs::create_dir(&folder).unwrap();
+        for i in 0..NOTES {
+            std::fs::write(folder.join(format!("m{i}.md")), format!("# Note {i}\n")).unwrap();
+        }
+        for i in 0..BROKEN {
+            std::fs::write(folder.join(format!("bad{i}.md")), [0xff, 0xfe, 0x00]).unwrap();
+        }
+        let conn = &database.conn;
+        reset_content_read_count();
+        let outcome = index_vault_with_conn(&root, conn, &scope, None).unwrap();
+        assert_eq!(content_read_count(), NOTES + BROKEN + 1);
+        assert_eq!(outcome.changed_count, NOTES + 1);
+        assert_eq!(outcome.failed_count, BROKEN);
+        let count = |sql: &str| -> usize { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(count("SELECT count(*) FROM notes"), NOTES + 1);
+        assert_eq!(count("SELECT count(*) FROM index_unreadable_files"), BROKEN);
+
+        // The same for a folder that appears in a vault already indexed.
+        let copied = root.join("Copied");
+        std::fs::create_dir(&copied).unwrap();
+        for i in 0..NOTES {
+            std::fs::write(copied.join(format!("c{i}.md")), format!("# Copy {i}\n")).unwrap();
+        }
+        std::fs::write(copied.join("bad.md"), [0xff, 0xfe, 0x00]).unwrap();
+        reset_content_read_count();
+        let outcome = index_vault_subtrees_with_conn(
+            &root,
+            conn,
+            &scope,
+            &[crate::path_util::path_id(&copied)],
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(content_read_count(), NOTES + 1);
+        assert_eq!(outcome.changed_count, NOTES);
+        assert_eq!(outcome.failed_count, 1);
+        assert_eq!(count("SELECT count(*) FROM notes"), 2 * NOTES + 1);
     }
 
     #[test]
