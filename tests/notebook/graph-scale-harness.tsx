@@ -12,6 +12,7 @@
 // ?neighborhood=N  up to N neighbourhood notes, each in a folder of its own
 // ?graph=N      the loaded graph of a small vault has N notes
 // ?view=3d      regular 3D graph
+// ?star=N       in the graph of ?graph, note 0 is linked to N notes, each later note to one of those
 // ?active=N     note N of the large neighbourhood is open
 // ?status       the background-jobs status panel is shown
 import { useEffect, useState } from 'react';
@@ -49,6 +50,11 @@ if (loaded) {
   const id = (i: number) => `Note ${String(i).padStart(5, '0')}.md`;
   smallGraph.nodes = Array.from({ length: loaded }, (_, i) => ({ id: id(i), title: query.get('titles') === 'short' ? `Idea ${i}` : `Note ${String(i).padStart(5, '0')}`, exists: true, linksCount: i < 20 ? loaded / 20 : 2 }));
   (smallGraph as { links: unknown[] }).links = Array.from({ length: loaded - 20 }, (_, i) => ({ source: id(i + 20), target: id((i + 20) % 20) }));
+}
+if (loaded && query.has('star')) {
+  const id = (i: number) => `Note ${String(i).padStart(5, '0')}.md`;
+  const star = Number(query.get('star'));
+  (smallGraph as { links: unknown[] }).links = Array.from({ length: loaded - 1 }, (_, i) => ({ source: id(i + 1), target: id(i < star ? 0 : i + 1 - star) }));
 }
 
 // The backend's answer for a large neighbourhood: best notes first, one folder

@@ -100,23 +100,129 @@ test('labels are left out when too small to read and come back on zooming in', a
   await expect.poll(() => shownTexts(page)).toBe(1);
 });
 
-test('dragging a node of a large graph moves only that node and its links', async ({ page }) => {
-  test.setTimeout(180000);
-  await open(page);
+// Ordinary vaults stay live up to 800 nodes.
+const ordinary = (nodes: number, search = '') => `${url}?nodes=${nodes}&graph=${nodes}${search}`;
+
+// Records whether the status text ever showed, and counts node moves.
+const watch = (page: Page) => page.addInitScript(() => {
+  const seen = { preparing: false, moves: 0 };
+  Object.assign(window, { seen });
+  new MutationObserver((records) => {
+    if (document.querySelector('[data-graph-preparing]')) seen.preparing = true;
+    seen.moves += records.filter((r) => r.type === 'attributes' && (r.target as Element).matches('g[data-node-id]')).length;
+  }).observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ['transform'] });
+});
+const seen = (page: Page) => page.evaluate(() => ({ ...(window as any).seen }) as { preparing: boolean; moves: number });
+
+const firstPicture = async (page: Page, address: string) => {
+  await page.goto(address);
+  await expect(page.locator('circle.node-circle').first()).toBeVisible({ timeout: 90000 });
   await expect(preparing(page)).toHaveCount(0);
-  const positions = () => page.locator('g[data-node-id]').evaluateAll(
-    (all) => all.map((g) => g.getAttribute('transform')),
-  );
-  const before = await positions();
-  const target = page.locator('g[data-node-id] circle.node-circle').last();
-  const box = (await target.boundingBox())!;
+};
+
+test('an ordinary vault of 800 nodes settles live, also after a reset', async ({ page }) => {
+  test.setTimeout(240000);
+  await watch(page);
+  await firstPicture(page, ordinary(800));
+  await expect.poll(async () => (await seen(page)).moves, { timeout: 60000 }).toBeGreaterThan(800 * 5);
+  const before = (await seen(page)).moves;
+  await page.getByTitle('Re-animate physics simulation').click();
+  await expect.poll(async () => (await seen(page)).moves, { timeout: 60000 }).toBeGreaterThan(before + 800 * 5);
+  expect((await seen(page)).preparing).toBe(false);
+});
+
+test('an ordinary vault of 801 nodes is shown still, also after a reset', async ({ page }) => {
+  test.setTimeout(240000);
+  await watch(page);
+  await firstPicture(page, ordinary(801));
+  expect((await seen(page)).preparing).toBe(true);
+  const shown = (await seen(page)).moves;
+  await page.waitForTimeout(3000);
+  expect((await seen(page)).moves).toBe(shown);
+  await page.getByTitle('Re-animate physics simulation').click();
+  await expect(preparing(page)).toHaveCount(1);
+  await expect(preparing(page)).toHaveCount(0, { timeout: 90000 });
+  // One redraw.
+  expect((await seen(page)).moves - shown).toBeLessThanOrEqual(801);
+});
+
+const places = (page: Page) => page.locator('g[data-node-id]').evaluateAll((all) => Object.fromEntries(all.map((g) => {
+  const [, x, y] = /translate\(([^,]+), ?([^)]+)\)/.exec(g.getAttribute('transform')!)!;
+  return [Number(/Note (\d+)/.exec(g.getAttribute('data-node-id')!)![1]), [Number(x), Number(y)] as [number, number]];
+})) as Record<number, [number, number]>);
+
+// Zooms in on the first of `candidates` near the middle of the pane, then drags
+// it. Returns the positions before and after, in graph units.
+const drag = async (page: Page, candidates: number[]) => {
+  const pane = (await page.locator('[data-region="graph"] .graph-canvas').boundingBox())!;
+  const circle = (i: number) => page.locator(`g[data-node-id="Note ${String(i).padStart(5, '0')}.md"] circle.node-circle`);
+  let picked = -1;
+  let box = { x: 0, y: 0, width: 0, height: 0 };
+  for (const i of candidates) {
+    box = (await circle(i).boundingBox())!;
+    if (Math.abs(box.x - pane.x - pane.width / 2) < pane.width / 4 && Math.abs(box.y - pane.y - pane.height / 2) < pane.height / 4) {
+      picked = i;
+      break;
+    }
+  }
+  expect(picked).toBeGreaterThanOrEqual(0);
+  const scale = () => page.locator('g.graph-container').evaluate((g) => Number(/scale\(([\d.e-]+)\)/.exec(g.getAttribute('transform') ?? '')?.[1] ?? 1));
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  for (let i = 0; i < 40 && (await scale()) < 0.8; i += 1) await page.mouse.wheel(0, -100);
+  box = (await circle(picked).boundingBox())!;
+  const k = await scale();
+  const before = await places(page);
   await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
   await page.mouse.down();
-  await page.mouse.move(box.x + 60, box.y + 40, { steps: 5 });
+  for (let step = 1; step <= 20; step += 1) {
+    await page.mouse.move(box.x + box.width / 2 + step * 10, box.y + box.height / 2 + step * 5);
+    await page.waitForTimeout(50);
+  }
   await page.mouse.up();
-  await page.waitForTimeout(1000);
-  const after = await positions();
-  expect(after.filter((value, i) => value !== before[i])).toHaveLength(1);
+  // The local run ends on its own.
+  await expect.poll(async () => {
+    const moves = (await seen(page)).moves;
+    await page.waitForTimeout(500);
+    return (await seen(page)).moves - moves;
+  }, { timeout: 60000 }).toBe(0);
+  const after = await places(page);
+  const shift = (i: number) => Math.hypot(after[i][0] - before[i][0], after[i][1] - before[i][1]);
+  const moved = Object.keys(after).map(Number).filter((i) => shift(i) > 0);
+  // The node ends where it was dropped.
+  expect(Math.abs(after[picked][0] - before[picked][0] - 200 / k)).toBeLessThan(2);
+  expect(Math.abs(after[picked][1] - before[picked][1] - 100 / k)).toBeLessThan(2);
+  return { picked, moved, shift, distance: Math.hypot(200, 100) / k };
+};
+
+// Lines whose ends are not on their nodes.
+const loose = (page: Page) => page.evaluate(() => {
+  const at = new Set([...document.querySelectorAll('g[data-node-id]')].map((g) => g.getAttribute('transform')!.replace(/[^\d.,-]/g, '')));
+  return [...document.querySelectorAll('line[data-trace-link]')].filter((line) =>
+    [1, 2].some((end) => !at.has(`${line.getAttribute(`x${end}`)},${line.getAttribute(`y${end}`)}`))).length;
+});
+
+test('dragging a node of a still graph takes its neighbour along', async ({ page }) => {
+  test.setTimeout(240000);
+  await watch(page);
+  await firstPicture(page, ordinary(900, '&star=500'));
+  // Each note above 500 is linked to one note only: itself minus 500.
+  const { picked, moved, shift, distance } = await drag(page, Array.from({ length: 399 }, (_, i) => 501 + i));
+  expect(moved.sort((a, b) => a - b)).toEqual([picked - 500, picked]);
+  expect(shift(picked - 500)).toBeGreaterThan(distance / 4);
+  expect(await loose(page)).toBe(0);
+});
+
+test('dragging a hub with 500 neighbours moves at most 60 of them', async ({ page }) => {
+  test.setTimeout(240000);
+  await watch(page);
+  await firstPicture(page, ordinary(900, '&star=500'));
+  const { moved, shift, distance } = await drag(page, [0]);
+  const others = moved.filter((i) => i !== 0);
+  expect(others.length).toBeGreaterThan(30);
+  expect(others.length).toBeLessThanOrEqual(60);
+  expect(others.every((i) => i <= 500)).toBe(true);
+  expect(Math.max(...others.map(shift))).toBeGreaterThan(distance / 4);
+  expect(await loose(page)).toBe(0);
 });
 
 for (const width of [1800, 1000, 620]) {
