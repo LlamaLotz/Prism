@@ -10,6 +10,7 @@ import type { Collection } from '../services/study';
 import { GraphView, setGraphPalette as setPalette2D } from './GraphView';
 import { GraphView3D, setGraphPalette as setPalette3D } from './GraphView3D';
 import { GraphBrain3D, type BrainDisplay } from './graph/GraphBrain3D';
+import { GraphStatus } from './graph/GraphStatus';
 import { RetrievalTraceOverlay } from './trace/RetrievalTraceOverlay';
 import { buildTraceGlow, type TraceGlow } from '../services/traceGlow';
 import { useTrace } from './trace/TraceProvider';
@@ -17,7 +18,7 @@ import { GraphNode, GraphLink, NoteFile, GraphNeighborhoodPayload, tauriAPI } fr
 import { clampBrainNodeSize } from '../defaultSettings';
 import { graphFromNeighborhood, isTauriRuntime } from '../services/graphNeighborhood';
 import { createCoalescedRunner, type CoalescedRunner } from '../services/graphCoalesce';
-import { MAX_INTERACTIVE_FORCE_NODES, BRAIN_BINARY_NOTE_THRESHOLD } from '../utils/graphScale';
+import { MAX_INTERACTIVE_FORCE_NODES, BRAIN_BINARY_NOTE_THRESHOLD, budgetHighScaleGraph } from '../utils/graphScale';
 
 const GRAPH_MODE_KEY = 'prism_graph_mode';
 const GRAPH_FOLDERS_KEY = 'prism_graph_folders';
@@ -329,11 +330,14 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
   const [neighborhood, setNeighborhood] = useState<{
     vaultPath: string;
     includeTopics: boolean;
+    activeNote: NoteFile | null;
+    focusId: string | null;
     payload: GraphNeighborhoodPayload;
   } | null>(null);
   const [neighborhoodError, setNeighborhoodError] = useState<string | null>(null);
   const neighborhoodParams = {
     vaultPath,
+    activeNote,
     activeNotePath: activeNote?.path ?? activeNote?.relativePath ?? null,
     focusId: pinnedFocusId,
     includeTopics: showTopics,
@@ -358,7 +362,7 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
         // Throws on a malformed payload before it reaches a renderer.
         graphFromNeighborhood(payload);
         setNeighborhoodError(null);
-        setNeighborhood({ vaultPath: params.vaultPath, includeTopics: params.includeTopics, payload });
+        setNeighborhood({ ...params, payload });
       } catch (error) {
         if (disposed) return;
         console.warn('[graph] Neighbourhood load failed.', error);
@@ -391,6 +395,32 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
         : null,
     [loadedNeighborhood],
   );
+  // What the force views draw of it, and what the banner says is missing. A
+  // neighbourhood only gets the folders of its own notes: a huge vault has
+  // thousands more, whether or not the neighbourhood was cut off.
+  const highScaleGraph = useMemo(() => {
+    if (!loadedNeighborhood || !backendConversion) return null;
+    const { graph, info } = backendConversion;
+    const drawn = budgetHighScaleGraph(graph, {
+      activeNote: loadedNeighborhood.activeNote,
+      pinnedId: loadedNeighborhood.focusId,
+      folders: showFolders,
+    });
+    const count = (nodes: GraphNode[], topic: boolean) =>
+      nodes.filter((node) => (topic ? node.kind === 'topic' : node.kind !== 'topic' && node.kind !== 'folder')).length;
+    const shownNotes = count(drawn.nodes, false);
+    const droppedTopics = count(graph.nodes, true) - count(drawn.nodes, true);
+    return {
+      graph: drawn,
+      info: {
+        ...info,
+        shownNotes,
+        hiddenNotes: Math.max(0, info.totalNotes - shownNotes),
+        hiddenTopics: info.hiddenTopics + droppedTopics,
+        truncated: info.truncated || shownNotes < info.shownNotes,
+      },
+    };
+  }, [loadedNeighborhood, backendConversion, showFolders]);
 
   // Topic groups are only fetched for the legacy/browser path while the layer
   // is visible. The backend neighborhood supplies topic nodes when requested.
@@ -440,12 +470,7 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
   );
 
   const data = useMemo(() => {
-    if (highScale) {
-      if (!backendConversion) return EMPTY_GRAPH_DATA;
-      // A neighbourhood only gets the folders of its own notes: a huge vault
-      // has thousands more, whether or not the neighbourhood was cut off.
-      return showFolders ? withFolders(backendConversion.graph, []) : backendConversion.graph;
-    }
+    if (highScale) return highScaleGraph?.graph ?? EMPTY_GRAPH_DATA;
     // Past what a force layout draws, empty folders would only crowd out notes
     // (the Brain draws points and shows them all).
     const emptyFolders =
@@ -453,7 +478,7 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
       graphData.nodes.length + folders.length <= MAX_INTERACTIVE_FORCE_NODES;
     const base = showFolders ? withFolders(graphData, emptyFolders ? folders : []) : graphData;
     return showTopics ? withTopics(base, topicGroups) : base;
-  }, [highScale, backendConversion, EMPTY_GRAPH_DATA, graphData, folders, showFolders, showTopics, topicGroups, graphMode, graph3dStyle]);
+  }, [highScale, highScaleGraph, EMPTY_GRAPH_DATA, graphData, folders, showFolders, showTopics, topicGroups, graphMode, graph3dStyle]);
 
   // Map trace paths onto the real graph titles so the nodes and links
   // themselves glow; the overlay is reserved for things the graph cannot own.
@@ -788,10 +813,13 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
     </div>
   );
 
-  const highScaleInfo = backendConversion?.info ?? null;
+  const highScaleInfo = highScaleGraph?.info ?? null;
   const overlay = (
     <>
       {focusChip}
+      {neighborhoodActive && !loadedNeighborhood && !neighborhoodError && (
+        <GraphStatus data-graph-loading>Loading graph of {vaultNoteCount.toLocaleString()} notes…</GraphStatus>
+      )}
       {neighborhoodActive && neighborhoodError && (
         <div
           role="alert"
@@ -879,6 +907,7 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
           bioluminescence={graphBioluminescence}
           binary={binaryBrainActive ? {
             vaultPath,
+            noteCount: vaultNoteCount,
             graphVersion,
             includeFolders: showFolders,
             includeTopics: showTopics,

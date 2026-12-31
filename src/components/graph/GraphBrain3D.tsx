@@ -35,6 +35,7 @@ import {
   type BrainSynapticTracts,
 } from './brainGeometry';
 import { useBinaryBrain, type BinaryBrainSource } from './useBinaryBrain';
+import { GraphStatus } from './GraphStatus';
 import { BRAIN_BUFFER_SLICE_NODES, runSlicedUpload, type SlicedUpload } from './slicedUpload';
 import { BRAIN_BINARY_NOTE_THRESHOLD, BRAIN_WORKER_THRESHOLD } from '../../utils/graphScale';
 import { clampBrainNodeSize } from '../../defaultSettings';
@@ -2661,6 +2662,9 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       >
         <div ref={hostRef} className="absolute inset-0 overflow-hidden" />
         {focusOverlay}
+        {binary && !binaryBrain.loadId && !layoutError && (
+          <GraphStatus data-brain-loading>Loading {binary.noteCount.toLocaleString()} notes…</GraphStatus>
+        )}
         {layoutError && (
           <div
             role="alert"

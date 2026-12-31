@@ -1,8 +1,16 @@
 import type { GraphLink, GraphNode, NoteFile } from '../types';
 import type { GraphFocus } from '../services/graphFocus';
+import { withFolders } from '../services/folderGraph';
 
 /** Force layouts (2D SVG / regular 3D) stay interactive only up to this count. */
 export const MAX_INTERACTIVE_FORCE_NODES = 2500;
+
+/**
+ * Above the high-scale threshold the force views draw about this many notes,
+ * and never more than this many nodes with folder and topic hubs included.
+ */
+export const HIGH_SCALE_NOTE_BUDGET = 500;
+export const HIGH_SCALE_NODE_BUDGET = 1000;
 
 /** Worker layouts start above this many nodes (current small/medium path). */
 export const BRAIN_WORKER_THRESHOLD = 5000;
@@ -158,4 +166,62 @@ export function limitInteractiveGraph(
     renderedNodes: nodes.length,
     truncated: true,
   };
+}
+
+const isHubKind = (node: GraphNode) => node.kind === 'folder' || node.kind === 'topic';
+
+/**
+ * Cuts a large neighbourhood down to the node budget. Kept in this order: the
+ * active note, the pinned cluster, their neighbourhood, the best connected.
+ * Over the total, folders holding a single drawn note go before notes do.
+ */
+export function budgetHighScaleGraph(
+  graph: { nodes: GraphNode[]; links: GraphLink[] },
+  options: { activeNote?: NoteFile | null; pinnedId?: string | null; folders?: boolean } = {},
+) {
+  const pinnedId = options.pinnedId ?? null;
+  const pinnedFolder = pinnedId?.startsWith('folder:') ? pinnedId.slice('folder:'.length) : null;
+  const focus = pinnedId
+    ? {
+        hubId: pinnedId,
+        kind: 'folder' as const,
+        label: '',
+        ids: new Set(
+          pinnedFolder === null
+            ? []
+            : graph.nodes.filter((node) => node.id.startsWith(`${pinnedFolder}/`)).map((node) => node.id),
+        ),
+      }
+    : null;
+  // In priority order, so the end of the list is what goes first.
+  let kept = limitInteractiveGraph(graph, {
+    activeNote: options.activeNote,
+    focus,
+    maxNodes: HIGH_SCALE_NOTE_BUDGET,
+  }).nodes;
+  const linksAmong = (nodes: GraphNode[]) => {
+    const ids = new Set(nodes.map((node) => node.id));
+    const endpoint = (value: unknown) => String(value && typeof value === 'object' ? (value as GraphNode).id : value);
+    return graph.links.filter((link) => ids.has(endpoint(link.source)) && ids.has(endpoint(link.target)));
+  };
+  if (!options.folders) return { nodes: kept, links: linksAmong(kept) };
+  for (;;) {
+    // Drawn notes below each folder.
+    const held = new Map<string, number>();
+    for (const node of kept) {
+      if (!node.exists || isHubKind(node)) continue;
+      const parts = node.id.split('/').slice(0, -1);
+      for (; parts.length; parts.pop()) {
+        const path = parts.join('/');
+        held.set(path, (held.get(path) ?? 0) + 1);
+      }
+    }
+    const crowded = kept.length + held.size > HIGH_SCALE_NODE_BUDGET;
+    const keep = (path: string) => !crowded || path === pinnedFolder || (held.get(path) ?? 0) > 1;
+    let hubs = 0;
+    for (const path of held.keys()) if (keep(path)) hubs += 1;
+    const excess = kept.length + hubs - HIGH_SCALE_NODE_BUDGET;
+    if (excess <= 0) return withFolders({ nodes: kept, links: linksAmong(kept) }, [], keep);
+    kept = kept.slice(0, Math.max(1, kept.length - excess));
+  }
 }
