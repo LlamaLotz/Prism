@@ -9,6 +9,11 @@
 // ?hubs         every looked-up node is a folder hub
 // ?folders=N    the vault has N folders
 // ?whole        the neighbourhood is complete (not truncated), notes in folders
+// ?neighborhood=N  up to N neighbourhood notes, each in a folder of its own
+// ?graph=N      the loaded graph of a small vault has N notes
+// ?view=3d      regular 3D graph
+// ?active=N     note N of the large neighbourhood is open
+// ?status       the background-jobs status panel is shown
 import { useEffect, useState } from 'react';
 import { ContextMenu } from '../../src/components/ContextMenu';
 import {
@@ -19,6 +24,8 @@ import {
 } from '../../src/services/contextMenuBus';
 import { createRoot } from 'react-dom/client';
 import { GraphViewContainer } from '../../src/components/GraphViewContainer';
+import { IngestionLogPanel } from '../../src/components/IngestionLogPanel';
+import { IngestionProvider, useIngestion } from '../../src/services/ingestionStore';
 import '../../src/index.css';
 
 const query = new URLSearchParams(location.search);
@@ -37,6 +44,35 @@ const smallGraph = count > 10_000 ? { nodes: [], links: [] } : {
   })),
   links: [],
 };
+const loaded = Number(query.get('graph')) || 0;
+if (loaded) {
+  const id = (i: number) => `Note ${String(i).padStart(5, '0')}.md`;
+  smallGraph.nodes = Array.from({ length: loaded }, (_, i) => ({ id: id(i), title: `Note ${String(i).padStart(5, '0')}`, exists: true, linksCount: i < 20 ? loaded / 20 : 2 }));
+  (smallGraph as { links: unknown[] }).links = Array.from({ length: loaded - 20 }, (_, i) => ({ source: id(i + 20), target: id((i + 20) % 20) }));
+}
+
+// The backend's answer for a large neighbourhood: best notes first, one folder
+// per note (the worst case for folder hubs), at most `maxNodes` of them.
+const neighborhoodNote = (i: number) => `Area ${i % 40}/Folder ${String(i).padStart(5, '0')}/Note ${i}.md`;
+function largeNeighborhood(maxNodes: number) {
+  const length = Math.min(Number(query.get('neighborhood')), maxNodes);
+  return {
+    version,
+    totalNodes: count,
+    totalLinks: count,
+    truncated: true,
+    hiddenTopics: 0,
+    nodes: Array.from({ length }, (_, i) => ({ id: neighborhoodNote(i), title: `Note ${i}`, exists: true, linksCount: i < 20 ? 200 : 2 })),
+    links: Array.from({ length: Math.max(0, length - 20) }, (_, i) => ({ source: neighborhoodNote(i + 20), target: neighborhoodNote((i + 20) % 20) })),
+  };
+}
+const openNote = query.has('active') ? Number(query.get('active')) : null;
+const activeNote = openNote === null ? null : {
+  path: `/vault/${neighborhoodNote(openNote)}`,
+  relativePath: neighborhoodNote(openNote),
+  title: `Note ${openNote}`,
+} as any;
+
 // As if indexing moved the graph on: a new backend version reaches the app.
 let showVersion = (_version: number) => {};
 Object.assign(window, { fixtureBumpVersion: () => showVersion((version += 1)) });
@@ -73,6 +109,7 @@ async function invoke(command: string, args: any = {}) {
   calls.push({ command, args });
   switch (command) {
     case 'get_graph_neighborhood':
+      if (query.has('neighborhood')) return largeNeighborhood(args.maxNodes);
       if (query.has('whole')) {
         return {
           version,
@@ -172,11 +209,11 @@ function Fixture() {
         vaultPath="/vault"
         vaultNoteCount={count}
         graphVersion={graphVersion}
-        activeNote={null}
+        activeNote={activeNote}
         onSelectNoteByTitle={(id) => selected.push(id)}
         backgroundPattern="solid"
-        defaultGraphMode={query.get('view') === 'brain' ? '3d' : '2d'}
-        graph3dStyle="brain"
+        defaultGraphMode={query.get('view') ? '3d' : '2d'}
+        graph3dStyle={query.get('view') === '3d' ? 'regular' : 'brain'}
         persistNodePositions={false}
         autoRotateOnLoad={false}
         autoRotateSpeed={0.67}
@@ -189,4 +226,19 @@ function Fixture() {
   );
 }
 
-createRoot(document.getElementById('root')!).render(<Fixture />);
+function Status() {
+  const { setHidden } = useIngestion();
+  useEffect(() => setHidden(false), []);
+  return <IngestionLogPanel />;
+}
+
+const root = createRoot(document.getElementById('root')!);
+Object.assign(window, { fixtureUnmount: () => root.unmount() });
+root.render(
+  query.has('status') ? (
+    <IngestionProvider>
+      <Fixture />
+      <Status />
+    </IngestionProvider>
+  ) : <Fixture />,
+);
