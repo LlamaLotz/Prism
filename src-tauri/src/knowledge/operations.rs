@@ -599,6 +599,8 @@ fn reconcile_rows(c: &Connection, scope: &Scope, m: &Mutation, undo: bool) -> Re
             let tx = c.unchecked_transaction().map_err(persistence)?;
             tx.execute_batch("PRAGMA defer_foreign_keys=ON")
                 .map_err(persistence)?;
+            crate::topics::mark(&tx, old);
+            crate::topics::mark(&tx, new);
             for (table, col) in [
                 ("knowledge_notes", "path"),
                 ("knowledge_embedding_provenance", "path"),

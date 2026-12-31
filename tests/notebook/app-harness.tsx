@@ -1644,6 +1644,9 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
             totalTaggedNotes: summaries.reduce((sum, item) => sum + item.noteCount, 0),
             items: page,
             nextOffset: offset + page.length < sorted.length ? offset + page.length : null,
+            // Answers still to be given while the backend counts.
+            counting: Number((window as any).fixtureTopicCounting || 0) > 0
+              && (window as any).fixtureTopicCounting-- > 0,
           };
         }
         case 'get_topic_notes': {

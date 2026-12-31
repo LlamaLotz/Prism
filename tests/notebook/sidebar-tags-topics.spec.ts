@@ -169,3 +169,28 @@ test('TopicsView reloads on a bulk resync of its own vault only', async ({ page 
   await expect.poll(summaryCalls, { timeout: 10000 }).toBeGreaterThan(before);
   expect(errors).toEqual([]);
 });
+
+test('TopicsView says topics are still being counted and asks again until they are', async ({ page }) => {
+  test.setTimeout(120000);
+  const errors: string[] = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  await page.addInitScript(() => { (window as any).fixtureTopicCounting = 3; });
+  await page.goto('/tests/notebook/app-harness.html?view=topics');
+  await expect(page.locator('[data-region="topics"]')).toBeVisible({ timeout: 45000 });
+  await waitForAppRevealed(page);
+  const counting = page.getByText('Still counting topics');
+  await expect(counting).toBeVisible();
+  const summaryCalls = () =>
+    page.evaluate(() => (window as any).fixtureCalls.filter((call: any) => call.command === 'get_topic_summaries').length);
+  await expect(counting).toHaveCount(0, { timeout: 20000 });
+  const done = await summaryCalls();
+  expect(done).toBeGreaterThanOrEqual(4);
+  await page.waitForTimeout(4500);
+  expect(await summaryCalls()).toBe(done);
+  // An index under way changes the topics while the page is open.
+  await page.evaluate(() =>
+    (window as any).fixtureEmit('vault-index-progress', { vaultPath: '/vault', phase: 'indexing', processed: 10, total: 100 }),
+  );
+  await expect.poll(summaryCalls, { timeout: 10000 }).toBeGreaterThan(done);
+  expect(errors).toEqual([]);
+});

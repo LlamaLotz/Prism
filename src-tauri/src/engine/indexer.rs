@@ -1531,6 +1531,7 @@ fn purge_missing_path(
     }
     crate::knowledge::remove(conn, id)?;
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    crate::topics::mark(&tx, id);
     tx.execute("DELETE FROM notes WHERE id=?1 OR path=?1", rusqlite::params![id])
         .map_err(|e| e.to_string())?;
     tx.execute(
@@ -1779,6 +1780,8 @@ fn index_vault_with_conn_inner(
     // On a first index, write the folder tree (with scan-derived counts) right
     // away so the sidebar can render while note indexing continues.
     let mut early_folders_written = false;
+    // Held to the end of the index, also when it fails.
+    let topics_paused = is_first_index.then(|| crate::topics::pause_counting(conn));
     if is_first_index {
         let mut parent_counts: HashMap<String, i64> = HashMap::new();
         for file in &scan.files {
@@ -2171,6 +2174,8 @@ fn index_vault_with_conn_inner(
     }
     if is_first_index {
         crate::vault_tree::set_first_index_state(conn, &scope.vault_id, "done")?;
+        drop(topics_paused);
+        crate::topics::resume_counting(conn, &scope.vault_id, &scope.root);
     }
     if let Some(app) = app {
         emit_index_progress(app, &vault_path_text, "linking", total, total, None);
