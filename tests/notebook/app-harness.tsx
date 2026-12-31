@@ -732,6 +732,21 @@ Object.defineProperty(window, '__TAURI_EVENT_PLUGIN_INTERNALS__', { value: { unr
 const eventCallbacks: Record<number, (event: any) => void> = {};
 const eventHandlers: Record<string, Set<number>> = {};
 let callbackId = 0;
+// While `fixtureHoldWrites` is set, a save reaches the disk only when the spec
+// releases it, and fails when the spec says so.
+const heldWrites: Array<{ path: string; content: string; release: () => void; fail: () => void }> = [];
+const streamedSaves = new Map<string, { path: string; text: string }>();
+let streamedSaveCount = 0;
+const writeFixtureNote = (path: string, content: string) => {
+  if (!(window as any).fixtureHoldWrites) { noteContents[path] = content; return null; }
+  return new Promise<null>((resolve, reject) => heldWrites.push({
+    path,
+    content,
+    release: () => { noteContents[path] = content; resolve(null); },
+    fail: () => reject(new Error('database is locked')),
+  }));
+};
+Object.assign(window, { fixtureHeldWrites: heldWrites });
 const emitEvent = (event: string, payload: unknown) => {
   for (const id of eventHandlers[event] ?? []) eventCallbacks[id]?.({ event, id, payload });
 };
@@ -1015,7 +1030,18 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
           localStorage.setItem('fixture-annotations', JSON.stringify(annotationFile));
           return structuredClone(annotationFile);
         }
-        case 'write_file': noteContents[args.filePath] = args.content; return null;
+        case 'write_file': return await writeFixtureNote(args.filePath, args.content);
+        case 'begin_note_save': {
+          const id = `save-${++streamedSaveCount}`;
+          streamedSaves.set(id, { path: args.path, text: '' });
+          return id;
+        }
+        case 'append_note_save': streamedSaves.get(args.id)!.text += args.text; return null;
+        case 'finish_note_save': {
+          const saving = streamedSaves.get(args.id)!;
+          await writeFixtureNote(saving.path, saving.text);
+          return 'fixture-1';
+        }
         case 'get_vault_tree_snapshot': {
           if (!args.parentRelativePath) return await fixtureSnapshot(args);
           folderPageLoad.peak = Math.max(folderPageLoad.peak, ++folderPageLoad.running);
