@@ -93,6 +93,11 @@ pub(crate) const DEFERRED_INDEXES: &[(&str, &str)] = &[
         "idx_links_target",
         "CREATE INDEX IF NOT EXISTS idx_links_target ON links(target)",
     ),
+    // Renames look up the links to a name in any letter case.
+    (
+        "idx_links_target_nocase",
+        "CREATE INDEX IF NOT EXISTS idx_links_target_nocase ON links(target COLLATE NOCASE)",
+    ),
     (
         "idx_tags_name_nocase",
         "CREATE INDEX IF NOT EXISTS idx_tags_name_nocase ON tags(tag_name COLLATE NOCASE, note_id)",
@@ -160,6 +165,20 @@ fn create_auxiliary_indexes(conn: &Connection) -> Result<(), String> {
         conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_notes_path ON notes(path)")
             .map_err(|e| e.to_string())?;
     }
+    // A move looks up what an import wrote at its destinations.
+    let has_outputs: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='document_outputs')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if has_outputs {
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_document_outputs_path ON document_outputs(path)",
+        )
+        .map_err(|e| e.to_string())?;
+    }
     if search_row_index_missing(conn)? {
         conn.execute_batch(SEARCH_ROW_INDEX)
             .map_err(|e| e.to_string())?;
@@ -200,6 +219,7 @@ fn existing_deferred_indexes(conn: &Connection) -> Result<HashSet<String>, Strin
                'idx_knowledge_edges_target',
                'idx_knowledge_chunk_blocks_block',
                'idx_links_target',
+               'idx_links_target_nocase',
                'idx_tags_name_nocase'
              )",
         )
