@@ -20,6 +20,8 @@ const PLAIN_NODE_THRESHOLD = 300;
 const LIVE_NODE_LIMIT = 800;
 /** Below this zoom a large graph's 10px labels cannot be read. */
 const LABEL_MIN_SCALE = 0.6;
+/** Below this zoom a still graph's smallest circles are under 4px across. */
+const TINY_NODE_SCALE = 0.25;
 import { focusColor, type GraphFocus } from '../services/graphFocus';
 import { useContextMenu, type ContextMenuEntry } from '../services/contextMenuBus';
 import { Network, Home, RotateCw, X } from './icons';
@@ -73,6 +75,14 @@ const TOPIC_LINK_COLOR = 'rgba(45, 212, 191, 0.4)';
 
 const nodeBaseRadius = (node: any): number =>
   Math.max(7, Math.min(20, (node.linksCount || 1) * 1.8 + 6));
+
+/**
+ * Room a node keeps around itself. It follows what is drawn (the circle stops
+ * growing at 20px, and there is a label), not the link count, which in a huge
+ * vault runs to thousands. Unchanged up to 20 links.
+ */
+const collisionRadius = (node: any): number =>
+  Math.min(46, Math.max(22, (node.linksCount || 1) * 1.5 + 16));
 
 /** Re-derives the node palette from a user-picked base color. */
 export function setGraphPalette(nodeColor: string): void {
@@ -468,6 +478,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
       const scale = d3.zoomTransform(svgNode).k;
       const zoomedOut = scale < LABEL_MIN_SCALE;
       gContainer.classed('graph-zoomed-out', zoomedOut);
+      gContainer.classed('graph-tiny', scale < TINY_NODE_SCALE);
       svgNode.querySelectorAll('[data-unscaled]').forEach((element) => {
         element.removeAttribute('transform');
         element.removeAttribute('data-unscaled');
@@ -499,8 +510,10 @@ export const GraphView: React.FC<GraphViewProps> = ({
     // 3. Force Physics Simulation: Strong repulsion + Collision to prevent clumping
     const linkForce = d3.forceLink<any, any>(d3Links)
       .id((d: any) => normalizeKey(d.id || d.title || d.path))
-      .distance(120)
-      .strength(LINK_STRENGTH);
+      .distance(120);
+    // Soft springs suit a live graph. A still one gets only a few ticks, so it
+    // keeps d3's own strength, which holds linked nodes together.
+    if (!large) linkForce.strength(LINK_STRENGTH);
     const centerForce = d3.forceCenter(width / 2, height / 2).strength(CENTER_STRENGTH);
     const simulation = d3.forceSimulation<any>(d3Nodes)
       .velocityDecay(0.72) // Heavy ground friction: stops nodes from sliding/skating
@@ -508,14 +521,20 @@ export const GraphView: React.FC<GraphViewProps> = ({
       .force('link', linkForce)
       .force('charge', d3.forceManyBody().strength(-180)) // Gentle repulsion
       .force('center', centerForce)
-      .force('collision', d3.forceCollide().radius((d: any) => Math.max(22, (d.linksCount || 1) * 1.5 + 16)))
+      .force('collision', d3.forceCollide().radius(collisionRadius))
       .force('x', d3.forceX(width / 2).strength(0.02))
       .force('y', d3.forceY(height / 2).strength(0.02));
 
     // Nothing is shown until a large graph is at rest, so it gets there in half
-    // the ticks and judges far-away repulsion more coarsely.
+    // the ticks and judges far-away repulsion more coarsely. Repulsion also ends
+    // at a distance and the pull to the middle is stronger, so that parts with
+    // no link between them do not drift apart.
     if (large) {
-      simulation.alphaDecay(0.1).force('charge', d3.forceManyBody().strength(-180).theta(1.2));
+      simulation
+        .alphaDecay(0.1)
+        .force('charge', d3.forceManyBody().strength(-180).theta(1.2).distanceMax(600))
+        .force('x', d3.forceX(width / 2).strength(0.04))
+        .force('y', d3.forceY(height / 2).strength(0.04));
     }
 
     simulationRef.current = simulation;

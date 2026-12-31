@@ -5,3 +5,23 @@
 .graph-zoomed-out .graph-bg-rect {
   display: none;
 }
+
+/* Zoomed out until nodes would nearly vanish: a rim and lines that do not shrink
+   with the zoom keep the network visible. */
+.graph-tiny circle.node-circle {
+  vector-effect: non-scaling-stroke;
+  stroke-width: 3px;
+}
+
+.graph-tiny g[data-node-kind='folder'] circle.node-circle {
+  stroke: #a78bfa;
+}
+
+.graph-tiny g[data-node-kind='topic'] circle.node-circle {
+  stroke: #2dd4bf;
+}
+
+.graph-tiny g.links line {
+  vector-effect: non-scaling-stroke;
+  stroke-width: 1px;
+}
