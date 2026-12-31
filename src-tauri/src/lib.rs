@@ -1990,9 +1990,8 @@ fn delete_folder_blocking(
     suppress_self_write(&dir, SELF_WRITE_MASK_MS);
     // Removing many files takes longer than a short mask: their events would
     // reach the watcher and be handled one by one.
-    engine::indexer::mark_prefix(&dir);
+    let _mask = engine::indexer::hold_mask(std::slice::from_ref(&dir));
     if let Err(e) = fs::remove_dir_all(&dir) {
-        engine::indexer::suppress_prefix_self_write(&dir, 5_000);
         // Some files may be gone without the watcher having seen it.
         vault_tree::note_missed_changes(&tree_root);
         if let Some(conn) = &conn {
@@ -2000,7 +1999,6 @@ fn delete_folder_blocking(
         }
         return Err(format!("Failed to delete folder: {e}"));
     }
-    engine::indexer::suppress_prefix_self_write(&dir, 5_000);
     if let Some(conn) = conn {
         let root_key = vault_tree::vault_root_key(&tree_root);
         // Out of view now; the rest of the rows go behind the command.
@@ -2147,8 +2145,7 @@ fn rename_folder_blocking(
 
     suppress_self_write(&old_dir, SELF_WRITE_MASK_MS);
     suppress_self_write(&new_dir, SELF_WRITE_MASK_MS);
-    engine::indexer::suppress_prefix_self_write(&old_dir, 10_000);
-    engine::indexer::suppress_prefix_self_write(&new_dir, 10_000);
+    let _mask = engine::indexer::hold_mask(&[old_dir.clone(), new_dir.clone()]);
     if same_identity {
         let tmp = temp_sibling_path(&new_dir);
         fs::rename(&old_dir, &tmp).map_err(|e| e.to_string())?;
