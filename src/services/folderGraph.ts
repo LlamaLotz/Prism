@@ -63,17 +63,20 @@ export function noteGraph(payload:GraphPayload,root=''):{nodes:GraphNode[];links
  return {nodes,links};
 }
 export const folderId=(path:string)=>`folder:${path}`;
-export function withFolders(graph:{nodes:GraphNode[];links:GraphLink[]},folders:string[]) {
+/** `keep` leaves folders out; what they held hangs from the nearest kept one. */
+export function withFolders(graph:{nodes:GraphNode[];links:GraphLink[]},folders:string[],keep?:(path:string)=>boolean) {
  // Real folders only: the vault root is the canvas, not a folder node, so
  // top-level folders and root-level notes simply have no containing edge.
  const paths=new Set<string>();const add=(path:string)=>{const parts=path.split('/').filter(Boolean);while(parts.length){paths.add(parts.join('/'));parts.pop();}};
  folders.forEach(add);graph.nodes.filter(n=>n.exists).forEach(n=>add(n.id.split('/').slice(0,-1).join('/')));
  const nodes:GraphNode[]=graph.nodes.map(n=>({...n}));const links:GraphLink[]=graph.links.map(e=>({...e,source:typeof e.source==='object'?(e.source as GraphNode).id:e.source,target:typeof e.target==='object'?(e.target as GraphNode).id:e.target}));
  const normalizeParent=(path:string)=>path.split('/').slice(0,-1).join('/');
+ if(keep)for(const path of [...paths])if(!keep(path))paths.delete(path);
+ const keptParent=(path:string)=>{let parent=normalizeParent(path);while(parent&&!paths.has(parent))parent=normalizeParent(parent);return parent;};
  const existingFolderIds=new Set(nodes.filter(n=>n.kind==='folder').map(n=>n.id));
  const seenLinks=new Set<string>(links.map(e=>`${String(e.source)}\0${String(e.target)}\0${e.kind??''}`));
  const addLink=(source:string,target:string,kind?:GraphLink['kind'])=>{const key=`${source}\0${target}\0${kind??''}`;if(seenLinks.has(key))return;seenLinks.add(key);links.push(kind?{source,target,kind}:{source,target});};
- for(const path of paths){const parent=normalizeParent(path);const id=folderId(path);if(!existingFolderIds.has(id)){nodes.push({id,title:`📁 ${path}`,exists:true,linksCount:0,kind:'folder',folderPath:path});existingFolderIds.add(id);}if(parent)addLink(folderId(parent),id,'contains');}
- for(const node of graph.nodes){const parent=normalizeParent(node.id);if(node.exists&&parent)addLink(folderId(parent),node.id,'contains');}
+ for(const path of paths){const parent=keptParent(path);const id=folderId(path);if(!existingFolderIds.has(id)){nodes.push({id,title:`📁 ${path}`,exists:true,linksCount:0,kind:'folder',folderPath:path});existingFolderIds.add(id);}if(parent)addLink(folderId(parent),id,'contains');}
+ for(const node of graph.nodes){const parent=keptParent(node.id);if(node.exists&&parent)addLink(folderId(parent),node.id,'contains');}
  return {nodes,links};
 }
