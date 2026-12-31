@@ -3199,6 +3199,9 @@ export const Editor: React.FC<EditorProps> = ({
     if(idleHistoryTimerRef.current)clearTimeout(idleHistoryTimerRef.current);
     timerRef.current=null;idleHistoryTimerRef.current=null;
     const doc=contentRef.current;
+    // The new path is the same note, not a note switch: a switch would save the
+    // text under the old name again.
+    if(alreadyMoved) lastNotePathRef.current=newPath;
     // After a virtual relocation overlay is accepted, old paths may no longer
     // be writable; flush directly to the destination path instead.
     await saveRef.current(alreadyMoved ? newPath : oldPath,doc);

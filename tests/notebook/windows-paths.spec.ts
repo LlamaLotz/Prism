@@ -141,3 +141,33 @@ test('a folder renamed in the app, then the open note with unsaved text deleted 
   await expect.poll(() => rows(page)).toEqual(['Drafts\\Field notes.md', 'Loose.md']);
   expect(errors).toEqual([]);
 });
+
+test('the open note with unsaved text renamed in the app keeps it, and the old name is not written', async ({ page }) => {
+  const errors = await boot(page, '&slowsave');
+  await row(page, 'Loose.md').click();
+  await page.locator('.cm-content').click();
+  await page.keyboard.insertText(' draft-must-survive');
+  await renameInApp(page, 'Loose.md', 'Mine');
+  await expect(row(page, 'Mine.md')).toBeVisible();
+  await renamed(page, 'Loose.md', 'Mine.md');
+  await expect(page.locator('.cm-content')).toContainText('draft-must-survive');
+  // And renamed once more, outside.
+  await page.locator('.cm-content').click();
+  await page.keyboard.insertText(' and-more');
+  await renamed(page, 'Mine.md', 'Theirs.md');
+  await expect(row(page, 'Theirs.md')).toBeVisible();
+  await expect(page.locator('.cm-content')).toContainText('and-more');
+  await page.keyboard.press('Control+s');
+  await expect.poll(async () => (await writes(page)).filter((w) => w.content.includes('and-more')).at(-1)?.path)
+    .toBe(win('Theirs.md'));
+  // Saving before the rename is fine; afterwards it would bring the file back.
+  const late = await page.evaluate((old) => {
+    const calls = (window as any).fixtureCalls;
+    const moved = calls.findIndex((call: any) => call.command === 'relocate_vault_entry');
+    return calls.slice(moved).filter((call: any) => call.command === 'write_file' && call.args.filePath === old).length;
+  }, win('Loose.md'));
+  expect(late).toBe(0);
+  await expect(page.locator('[data-note-deleted-banner]')).toHaveCount(0);
+  await expect.poll(() => rows(page)).toEqual(['Drafts\\Field notes.md', 'Research\\Field notes.md', 'Theirs.md']);
+  expect(errors).toEqual([]);
+});
