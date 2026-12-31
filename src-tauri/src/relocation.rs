@@ -1307,7 +1307,7 @@ fn rewrite_phase(
             crate::engine::indexer::suppress_self_write(&logical, crate::engine::indexer::SELF_WRITE_MASK_MS);
             crate::atomic_write_note_file(&physical, &updated)?;
             // Refresh derived link state for the rewritten source note.
-            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+            let tx = db::begin_immediate(conn)?;
             let path_id = crate::path_util::path_id(&logical);
             let title = Path::new(&path_id)
                 .file_stem()
@@ -1370,12 +1370,9 @@ pub fn run_relocation_job(
                 )
                 .unwrap_or(false);
             if old_exists && !new_exists {
-                let _ = vault_tree::move_folder_rows(
-                    conn,
-                    &row.vault_root,
-                    &row.old_rel,
-                    &row.new_rel,
-                )?;
+                let tx = db::begin_immediate(conn)?;
+                vault_tree::move_folder_rows(&tx, &row.vault_root, &row.old_rel, &row.new_rel)?;
+                tx.commit().map_err(|e| e.to_string())?;
             }
         }
 
@@ -1539,7 +1536,9 @@ pub fn run_relocation_job(
             }
             for slice in updates.chunks(RELOCATION_SLICE) {
                 let _mutation = crate::knowledge::operations::lock_batch()?;
-                let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+                // Takes the write lock at once: a transaction that reads first
+                // fails instead of waiting when someone else writes meanwhile.
+                let tx = db::begin_immediate(conn)?;
                 tx.execute_batch("PRAGMA defer_foreign_keys=ON")
                     .map_err(|e| e.to_string())?;
                 apply_relocation_updates_in_tx(&tx, slice)?;
@@ -1592,7 +1591,7 @@ pub fn run_relocation_job(
                     .collect();
                 for slice in updates.chunks(RELOCATION_SLICE) {
                     let _mutation = crate::knowledge::operations::lock_batch()?;
-                    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+                    let tx = db::begin_immediate(conn)?;
                     tx.execute_batch("PRAGMA defer_foreign_keys=ON")
                         .map_err(|e| e.to_string())?;
                     apply_relocation_updates_in_tx(&tx, slice)?;
