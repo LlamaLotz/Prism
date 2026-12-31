@@ -379,7 +379,7 @@ export const linkerService = {
               ? null
               : Number(raw.next_offset)
             : null,
-      counting: raw?.counting === true,
+      ...(raw?.counting === true ? { counting: true } : {}),
     };
   },
 
