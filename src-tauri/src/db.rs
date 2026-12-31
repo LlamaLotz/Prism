@@ -3272,6 +3272,8 @@ fn restore_note_if_unchanged(path: &Path, written: &str, original: &str) -> Resu
     Ok(true)
 }
 
+use crate::knowledge::operations::UNINDEXED;
+
 const TOPIC_RENAME_CHUNK: usize = 200;
 /// Each note of a chunk is rewritten on disk while the mutation lock is held.
 const TOPIC_RENAME_LOCKED_CHUNK: usize = 10;
@@ -3457,6 +3459,8 @@ struct TopicRenameChunkOutcome {
     done: bool,
     updated: Vec<String>,
     failures: Vec<(String, String)>,
+    /// The files were written and the database was too busy for their rows.
+    unindexed: bool,
 }
 
 struct TopicRenamePlan {
@@ -3508,6 +3512,7 @@ fn rename_topic_chunk(
             done: true,
             updated: Vec::new(),
             failures: Vec::new(),
+            unindexed: false,
         });
     }
     let chunk_last = paths.last().cloned().unwrap_or_default();
@@ -3554,10 +3559,51 @@ fn rename_topic_chunk(
             }
         }
     }
+    if !prepared.is_empty() {
+        // The files are written: do not keep saves waiting for the database.
+        conn.busy_timeout(crate::knowledge::late_index::WRITTEN_WAIT)
+            .map_err(|e| e.to_string())?;
+    }
     let mut updated = Vec::new();
+    let mut unindexed = false;
+    match index_topic_chunk(
+        conn,
+        vault_id,
+        journal_id,
+        &chunk_last,
+        &prepared,
+        &mut updated,
+        &mut failures,
+    ) {
+        Err(error) if is_busy(&error) && !prepared.is_empty() => {
+            log::warn!("topic rename: the notes are written and will be indexed later: {error}");
+            updated = prepared.into_iter().map(|note| note.path).collect();
+            unindexed = true;
+        }
+        done => done?,
+    }
+    Ok(TopicRenameChunkOutcome {
+        next_cursor: Some(chunk_last),
+        done: false,
+        updated,
+        failures,
+        unindexed,
+    })
+}
+
+/// Indexes the rewritten notes of one chunk and moves the journal past them.
+fn index_topic_chunk(
+    conn: &Connection,
+    vault_id: &str,
+    journal_id: &str,
+    chunk_last: &str,
+    prepared: &[TopicRenamePlan],
+    updated: &mut Vec<String>,
+    failures: &mut Vec<(String, String)>,
+) -> Result<(), String> {
     if !prepared.is_empty() {
         let mut tx = begin_immediate(conn)?;
-        for note in &prepared {
+        for note in prepared {
             let mut savepoint = tx.savepoint().map_err(|e| e.to_string())?;
             let result = (|| -> Result<(), String> {
                 crate::knowledge::sync_in_tx(&savepoint, vault_id, &note.path, &note.content)
@@ -3601,23 +3647,18 @@ fn rename_topic_chunk(
         }
         tx.prepare_cached("UPDATE topic_rename_journal SET cursor=?2 WHERE id=?1")
             .map_err(|e| e.to_string())?
-            .execute(params![journal_id, &chunk_last])
+            .execute(params![journal_id, chunk_last])
             .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
     } else {
         let tx = begin_immediate(conn)?;
         tx.prepare_cached("UPDATE topic_rename_journal SET cursor=?2 WHERE id=?1")
             .map_err(|e| e.to_string())?
-            .execute(params![journal_id, &chunk_last])
+            .execute(params![journal_id, chunk_last])
             .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
     }
-    Ok(TopicRenameChunkOutcome {
-        next_cursor: Some(chunk_last),
-        done: false,
-        updated,
-        failures,
-    })
+    Ok(())
 }
 
 fn run_topic_journal(
@@ -3628,6 +3669,33 @@ fn run_topic_journal(
     lock_per_chunk: bool,
     keep_going: &dyn Fn() -> bool,
 ) -> Result<(Vec<String>, Vec<(String, String)>), String> {
+    let (mut updated, mut failures) = (Vec::new(), Vec::new());
+    run_topic_journal_into(
+        conn,
+        vault_id,
+        root,
+        journal,
+        lock_per_chunk,
+        keep_going,
+        &mut updated,
+        &mut failures,
+    )?;
+    Ok((updated, failures))
+}
+
+/// `run_topic_journal`, keeping what was done when it stops with an error. The
+/// error starts with `UNINDEXED` when files are written whose rows are not.
+#[allow(clippy::too_many_arguments)]
+fn run_topic_journal_into(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+    journal: &TopicRenameJournal,
+    lock_per_chunk: bool,
+    keep_going: &dyn Fn() -> bool,
+    updated: &mut Vec<String>,
+    failures: &mut Vec<(String, String)>,
+) -> Result<(), String> {
     let old_key = tag_key(&journal.old_key).unwrap_or_else(|| journal.old_key.clone());
     let new_tag = normalize_tag(&journal.new_tag).unwrap_or_else(|| journal.new_tag.clone());
     if old_key.is_empty() || new_tag.is_empty() {
@@ -3639,8 +3707,6 @@ fn run_topic_journal(
     }
     let variants = tag_variants(conn, &old_key)?;
     let mut cursor = journal.cursor.clone();
-    let mut updated = Vec::new();
-    let mut failures = Vec::new();
     loop {
         let _lock = if lock_per_chunk {
             Some(crate::knowledge::operations::lock_batch()?)
@@ -3651,7 +3717,7 @@ fn run_topic_journal(
         if !keep_going() {
             break;
         }
-        let chunk = rename_topic_chunk(
+        let chunk = match rename_topic_chunk(
             conn,
             vault_id,
             root,
@@ -3665,9 +3731,18 @@ fn run_topic_journal(
             } else {
                 TOPIC_RENAME_CHUNK
             },
-        )?;
+        ) {
+            // Only the journal is behind; the later run brings it up.
+            Err(error) if is_busy(&error) && !updated.is_empty() => {
+                return Err(format!("{UNINDEXED}: {error}"));
+            }
+            chunk => chunk?,
+        };
         updated.extend(chunk.updated);
         failures.extend(chunk.failures);
+        if chunk.unindexed {
+            return Err(format!("{UNINDEXED}: database is locked"));
+        }
         if chunk.done {
             break;
         }
@@ -3676,9 +3751,12 @@ fn run_topic_journal(
             break;
         }
     }
-    Ok((updated, failures))
+    Ok(())
 }
 
+/// Renames the tag, after any rename left unfinished. `later` is called when
+/// files are written whose rows the database had no time for.
+#[allow(clippy::too_many_arguments)]
 fn rename_topic_tag_core(
     conn: &Connection,
     vault_id: &str,
@@ -3687,38 +3765,64 @@ fn rename_topic_tag_core(
     new_tag: &str,
     lock_per_chunk: bool,
     keep_going: &dyn Fn() -> bool,
-) -> Result<(Vec<String>, Vec<(String, String)>), String> {
+    updated: &mut Vec<String>,
+    failures: &mut Vec<(String, String)>,
+    later: &dyn Fn(),
+) -> Result<(), String> {
     let old_key =
         tag_key(old_tag).ok_or_else(|| "INVALID_INPUT: oldTag must not be empty".to_string())?;
     let new_clean = normalize_tag(new_tag)
         .ok_or_else(|| "INVALID_INPUT: newTag must not be empty".to_string())?;
     let requested_new_key = new_clean.to_lowercase();
-    let mut updated = Vec::new();
-    let mut failures = Vec::new();
     let mut matched_requested = false;
     for journal in load_running_topic_journals(conn, vault_id)? {
         let journal_old_key = tag_key(&journal.old_key).unwrap_or_else(|| journal.old_key.clone());
         let journal_new_key = tag_key(&journal.new_tag)
             .unwrap_or_else(|| journal.new_tag.to_lowercase());
-        if journal_old_key == old_key && journal_new_key == requested_new_key {
-            matched_requested = true;
+        let requested = journal_old_key == old_key && journal_new_key == requested_new_key;
+        matched_requested |= requested;
+        match run_topic_journal_into(
+            conn,
+            vault_id,
+            root,
+            &journal,
+            lock_per_chunk,
+            keep_going,
+            updated,
+            failures,
+        ) {
+            Err(error) if error.starts_with(UNINDEXED) => {
+                later();
+                // An older rename stands in the way of this one.
+                return if requested {
+                    Ok(())
+                } else {
+                    Err("database is locked".into())
+                };
+            }
+            done => done?,
         }
-        let (journal_updated, journal_failures) =
-            run_topic_journal(conn, vault_id, root, &journal, lock_per_chunk, keep_going)?;
-        updated.extend(journal_updated);
-        failures.extend(journal_failures);
     }
     if !matched_requested
         && keep_going()
         && !topic_tag_paths(conn, root, &tag_variants(conn, &old_key)?, "", 1)?.is_empty()
     {
         let journal = start_topic_journal(conn, vault_id, &old_key, &new_clean)?;
-        let (journal_updated, journal_failures) =
-            run_topic_journal(conn, vault_id, root, &journal, lock_per_chunk, keep_going)?;
-        updated.extend(journal_updated);
-        failures.extend(journal_failures);
+        match run_topic_journal_into(
+            conn,
+            vault_id,
+            root,
+            &journal,
+            lock_per_chunk,
+            keep_going,
+            updated,
+            failures,
+        ) {
+            Err(error) if error.starts_with(UNINDEXED) => later(),
+            done => done?,
+        }
     }
-    Ok((updated, failures))
+    Ok(())
 }
 
 fn topic_rename_error(failures: &[(String, String)]) -> Option<String> {
@@ -3750,8 +3854,10 @@ pub fn rename_topic_tag_in_vault(
     old_tag: &str,
     new_tag: &str,
 ) -> Result<Vec<String>, String> {
-    let (updated, failures) =
-        rename_topic_tag_core(conn, vault_id, root, old_tag, new_tag, false, &|| true)?;
+    let (mut updated, mut failures) = (Vec::new(), Vec::new());
+    rename_topic_tag_core(
+        conn, vault_id, root, old_tag, new_tag, false, &|| true, &mut updated, &mut failures, &|| {},
+    )?;
     if let Some(error) = topic_rename_error(&failures) {
         return Err(error);
     }
@@ -3798,7 +3904,9 @@ pub(crate) fn rename_topic_tag_in_vault_with_app<A: crate::knowledge::schema::In
 ) -> Result<Vec<String>, String> {
     let app = app.into_app_handle();
     let still_active = || vault_is_active(&app, vault_id);
-    let (updated, failures) = rename_topic_tag_core(
+    let (mut updated, mut failures) = (Vec::new(), Vec::new());
+    let later = || resume_topic_renames_best_effort(app.clone());
+    let result = rename_topic_tag_core(
         conn,
         vault_id,
         root,
@@ -3806,14 +3914,53 @@ pub(crate) fn rename_topic_tag_in_vault_with_app<A: crate::knowledge::schema::In
         new_tag,
         true,
         &still_active,
-    )?;
+        &mut updated,
+        &mut failures,
+        &later,
+    );
     if !updated.is_empty() {
         emit_topic_rename_resync(&app, conn, vault_id, root);
     }
+    result?;
     if let Some(error) = topic_rename_error(&failures) {
         return Err(error);
     }
     Ok(updated)
+}
+
+/// Runs the unfinished topic renames of a vault, waiting out a busy database
+/// without the mutation lock. Returns whether any note changed, also on error.
+pub(crate) fn finish_topic_renames(
+    open: &dyn Fn() -> Result<Connection, String>,
+    vault_id: &str,
+    root: &Path,
+    wanted: &dyn Fn() -> bool,
+) -> (bool, Result<(), String>) {
+    let mut updated = Vec::new();
+    // The journal says where a rename is, so another try goes on from there.
+    let result = retry_busy(wanted, || {
+        let conn = open()?;
+        conn.busy_timeout(crate::knowledge::late_index::WRITTEN_WAIT)
+            .map_err(|e| e.to_string())?;
+        for journal in load_running_topic_journals(&conn, vault_id)? {
+            let mut failures = Vec::new();
+            run_topic_journal_into(
+                &conn,
+                vault_id,
+                root,
+                &journal,
+                true,
+                wanted,
+                &mut updated,
+                &mut failures,
+            )?;
+            if let Some(error) = topic_rename_error(&failures) {
+                log::warn!("topic rename resume: {error}");
+            }
+        }
+        Ok(())
+    });
+    (!updated.is_empty(), result)
 }
 
 /// Resumes unfinished topic-rename journals for the active vault on a
@@ -3826,55 +3973,44 @@ pub(crate) fn resume_topic_renames_best_effort<A: crate::knowledge::schema::Into
     let Ok(scope) = crate::knowledge::current(&app) else {
         return;
     };
-    static RESUME_RUNNING: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    let running = RESUME_RUNNING.get_or_init(|| Mutex::new(HashSet::new()));
+    // One run per vault; a call during a run makes it look again.
+    static RESUMES: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+    let resumes = RESUMES.get_or_init(Default::default);
     {
-        let mut guard = running
+        let mut guard = resumes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !guard.insert(scope.vault_id.clone()) {
+        if let Some(again) = guard.get_mut(&scope.vault_id) {
+            *again = true;
             return;
         }
+        guard.insert(scope.vault_id.clone(), false);
     }
     std::thread::spawn(move || {
         let wanted = || vault_is_active(&app, &scope.vault_id);
-        // The journal says where a rename is, so another try goes on from there.
-        let result = retry_busy(&wanted, || -> Result<bool, String> {
-            let conn = crate::db::init_db(&app)?;
-            let journals = load_running_topic_journals(&conn, &scope.vault_id)?;
-            if journals.is_empty() {
-                return Ok(false);
-            }
-            let mut any_updated = false;
-            for journal in journals {
-                let still_active = || vault_is_active(&app, &scope.vault_id);
-                let (updated, failures) = run_topic_journal(
-                    &conn,
-                    &scope.vault_id,
-                    &scope.root,
-                    &journal,
-                    true,
-                    &still_active,
-                )?;
-                if !updated.is_empty() {
-                    any_updated = true;
-                }
-                if let Some(error) = topic_rename_error(&failures) {
-                    log::warn!("topic rename resume: {error}");
+        let open = || crate::db::init_db(&app);
+        loop {
+            let (changed, result) =
+                finish_topic_renames(&open, &scope.vault_id, &scope.root, &wanted);
+            if changed {
+                if let Ok(conn) = open() {
+                    emit_topic_rename_resync(&app, &conn, &scope.vault_id, &scope.root);
                 }
             }
-            if any_updated {
-                emit_topic_rename_resync(&app, &conn, &scope.vault_id, &scope.root);
+            if let Err(error) = result {
+                log::warn!("topic rename resume: {error}");
             }
-            Ok(any_updated)
-        });
-        if let Err(error) = result {
-            log::warn!("topic rename resume: {error}");
+            let mut guard = resumes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match guard.get_mut(&scope.vault_id) {
+                Some(again) if *again => *again = false,
+                _ => {
+                    guard.remove(&scope.vault_id);
+                    break;
+                }
+            }
         }
-        running
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&scope.vault_id);
     });
 }
 

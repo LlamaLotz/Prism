@@ -183,3 +183,128 @@ fn a_streamed_save_on_a_busy_database_is_finished_later() {
         ["streamed"]
     );
 }
+
+/// Takes the write lock on a second connection when `conn` starts its first
+/// statement beginning with `prefix`.
+struct LockAt {
+    other: Connection,
+    prefix: &'static str,
+}
+
+unsafe extern "C" fn lock_at(
+    _: std::os::raw::c_uint,
+    context: *mut std::os::raw::c_void,
+    _: *mut std::os::raw::c_void,
+    sql: *mut std::os::raw::c_void,
+) -> std::os::raw::c_int {
+    let sql = unsafe { std::ffi::CStr::from_ptr(sql.cast()) };
+    let lock = unsafe { &*context.cast::<LockAt>() };
+    if sql.to_bytes().starts_with(lock.prefix.as_bytes()) && lock.other.is_autocommit() {
+        lock.other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    }
+    0
+}
+
+fn lock_when(host: &TestHost, conn: &Connection, prefix: &'static str) -> Box<LockAt> {
+    let lock = Box::new(LockAt {
+        other: host.open().unwrap(),
+        prefix,
+    });
+    unsafe {
+        rusqlite::ffi::sqlite3_trace_v2(
+            conn.handle(),
+            rusqlite::ffi::SQLITE_TRACE_STMT as _,
+            Some(lock_at),
+            std::ptr::addr_of!(*lock).cast_mut().cast(),
+        );
+    }
+    lock
+}
+
+fn tagged_note(host: &TestHost, conn: &Connection, name: &str) -> String {
+    let id = crate::path_util::path_id(&host.scope.root.join(name));
+    let text = "---\ntags: [physics]\n---\nBody @physics\n";
+    std::fs::write(&id, text).unwrap();
+    super::super::sync(conn, &host.scope.vault_id, &id, text).unwrap();
+    crate::db::upsert_note(conn, &id, name.trim_end_matches(".md"), &id, &[]).unwrap();
+    crate::db::sync_note_tags(conn, &id, text).unwrap();
+    id
+}
+
+#[test]
+fn a_topic_rename_on_a_busy_database_is_indexed_later() {
+    let (_dir, host) = fixture();
+    let scope = &host.scope;
+    let conn = host.open().unwrap();
+    let ids = [tagged_note(&host, &conn, "a.md"), tagged_note(&host, &conn, "b.md")];
+    let lock = lock_when(&host, &conn, "BEGIN IMMEDIATE");
+
+    crate::db::rename_topic_tag_in_vault(&conn, &scope.vault_id, &scope.root, "physics", "optics")
+        .unwrap();
+    for id in &ids {
+        assert!(std::fs::read_to_string(id).unwrap().contains("optics"));
+    }
+    drop(conn);
+    lock.other.execute_batch("COMMIT").unwrap();
+
+    crate::db::finish_topic_renames(&|| host.open(), &scope.vault_id, &scope.root, &|| true)
+        .1
+        .unwrap();
+    let conn = host.open().unwrap();
+    for id in &ids {
+        assert_eq!(
+            strings(&conn, "SELECT tag_name FROM tags WHERE note_id=?1", id),
+            ["optics"]
+        );
+    }
+    assert_eq!(
+        strings(
+            &conn,
+            "SELECT state FROM topic_rename_journal WHERE vault_id=?1",
+            &scope.vault_id
+        ),
+        ["done"]
+    );
+}
+
+#[test]
+fn a_topic_rename_busy_before_any_file_changed_is_an_error() {
+    let (_dir, host) = fixture();
+    let scope = &host.scope;
+    let conn = host.open().unwrap();
+    let id = tagged_note(&host, &conn, "a.md");
+    let before = std::fs::read_to_string(&id).unwrap();
+    let other = host.open().unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    let error = crate::db::rename_topic_tag_in_vault(
+        &conn,
+        &scope.vault_id,
+        &scope.root,
+        "physics",
+        "optics",
+    )
+    .unwrap_err();
+    assert!(crate::db::is_busy(&error), "{error}");
+    assert_eq!(std::fs::read_to_string(&id).unwrap(), before);
+}
+
+#[test]
+fn a_save_during_an_index_build_does_not_wait_for_the_build() {
+    let (_dir, host) = fixture();
+    let id = crate::path_util::path_id(&host.scope.root.join("n.md"));
+    let other = host.open().unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let build = crate::db::IndexBuildGuard::new();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(3));
+        other.execute_batch("COMMIT").unwrap();
+    });
+    let started = Instant::now();
+    save(&host, &id, "text").unwrap();
+    let waited = started.elapsed();
+    drop(build);
+    release.join().unwrap();
+    assert!(waited < Duration::from_secs(2), "{waited:?}");
+    wait_for("the later index work", || !host.told.lock().unwrap().is_empty());
+}
