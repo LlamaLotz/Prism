@@ -663,7 +663,7 @@ const READERS: usize = 8;
 /// Only the file cache is filled. `c` still reads everything it uses itself, so
 /// what a search returns does not depend on this, and a reader that cannot open
 /// or read the database is merely no help.
-fn read_ahead<T: Copy + Sync>(
+pub(crate) fn read_ahead<T: Copy + Sync>(
     c: &Connection,
     items: &[T],
     read: impl Fn(&Connection, &[T]) -> rusqlite::Result<()> + Sync,
@@ -3186,13 +3186,8 @@ pub fn backlinks(
         )?;
         lap.mark("explicit edges");
         resolved_via_targets = true;
+        // One row for each source.
         for (source_path, source_title, start_line) in rows {
-            if out
-                .iter()
-                .any(|existing| existing.source_path == source_path)
-            {
-                continue;
-            }
             out.push(crate::db::BacklinkInfo {
                 source_path,
                 source_title,

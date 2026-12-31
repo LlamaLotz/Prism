@@ -1370,6 +1370,31 @@ const EXACT_LINK_TOTAL: i64 = 200_000;
 const FIND_NOTE_SQL: &str = "SELECT path FROM knowledge_notes
      WHERE vault_id=?1 AND deleted=0 AND path=?2 COLLATE NOCASE";
 
+/// Reads ahead the links to `node` and the degrees of the notes they come
+/// from: for a much linked note, thousands of rows spread over the file, which
+/// ordering its neighbours would read one at a time.
+fn read_ahead_sources(conn: &Connection, vault_id: &str, node: &str) -> Result<(), String> {
+    let rowids: Vec<i64> = conn
+        .prepare_cached("SELECT rowid FROM resolved_graph_edges WHERE target=?1")
+        .and_then(|mut stmt| stmt.query_map([node], |r| r.get(0))?.collect())
+        .map_err(|e| e.to_string())?;
+    crate::knowledge::search::read_ahead(conn, &rowids, |c, rowids| {
+        let mut edge = c.prepare("SELECT source FROM resolved_graph_edges WHERE rowid=?1")?;
+        let mut degree =
+            c.prepare("SELECT degree FROM graph_node_degree WHERE vault_id=?1 AND note_id=?2")?;
+        for rowid in rowids {
+            let source: Option<String> = edge.query_row([rowid], |r| r.get(0)).optional()?;
+            if let Some(source) = source {
+                degree
+                    .query_row(params![vault_id, source], |_| Ok(()))
+                    .optional()?;
+            }
+        }
+        Ok(())
+    });
+    Ok(())
+}
+
 /// Whether the vault has more than `limit` notes, reading at most that many.
 fn has_more_notes_than(conn: &Connection, vault_id: &str, limit: usize) -> Result<bool, String> {
     conn.query_row(
@@ -1723,10 +1748,21 @@ fn neighborhood_from_edges(
     let mut frontier: Vec<String> = picked.iter().map(|node| node.key.clone()).collect();
     for _depth in 0..2 {
         let mut next = Vec::new();
+        let nodes: Vec<&str> = frontier.iter().map(String::as_str).collect();
+        crate::knowledge::search::read_ahead(conn, &nodes, |c, nodes| {
+            let mut stmt = c.prepare(NEIGHBORS_SQL)?;
+            for node in nodes {
+                let mut rows =
+                    stmt.query(params![node, range.0, range.1, vault_id, max_nodes as i64])?;
+                while rows.next()?.is_some() {}
+            }
+            Ok(())
+        });
         for node in frontier {
             if picked.len() >= note_cap {
                 break;
             }
+            read_ahead_sources(conn, vault_id, &node)?;
             let found = neighbors
                 .query_map(
                     params![node, range.0, range.1, vault_id, max_nodes as i64],
