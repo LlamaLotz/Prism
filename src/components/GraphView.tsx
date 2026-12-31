@@ -6,7 +6,7 @@ import { runInSlices } from '../utils/runInSlices';
 
 /** Main-thread time one piece of layout work may take. */
 const SLICE_MS = 30;
-/** Labels measured between two pauses. */
+/** Label pills written between two pauses. */
 const LABEL_CHUNK = 100;
 /** Above this many nodes a large vault's graph is drawn without shadows. */
 const PLAIN_NODE_THRESHOLD = 300;
@@ -604,8 +604,8 @@ export const GraphView: React.FC<GraphViewProps> = ({
     // had a layout pass yet — getBBox() would return zero dimensions and the
     // pill background would collapse to nothing.
     // Every width is read before anything is written: a read that follows a
-    // write lays the whole graph out again, once per node. Large graphs do
-    // this a chunk at a time.
+    // write lays the whole graph out again, once per node. Large graphs write
+    // the pills a chunk at a time.
     const textWidths = new Map<Element, number>();
     const measureLabel = function (this: SVGGElement) {
       const textEl = this.querySelector('text') as SVGTextElement;
@@ -834,8 +834,9 @@ export const GraphView: React.FC<GraphViewProps> = ({
         simulation.tick();
         yield;
       }
+      nodeElements.each(measureLabel);
+      yield;
       for (const chunk of labelChunks()) {
-        chunk.each(measureLabel);
         chunk.each(addPill);
         yield;
       }
