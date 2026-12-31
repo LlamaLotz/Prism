@@ -1171,12 +1171,29 @@ impl ReadBudget {
     }
 }
 
+/// A note that starts with this makes its reader panic.
+#[cfg(test)]
+const PANIC_IN_READER: &str = "panic in the reader of this note";
+
 /// Releases the readers that wait for room, however the writer ends.
 struct CloseOnDrop<'a>(&'a ReadBudget);
 
 impl Drop for CloseOnDrop<'_> {
     fn drop(&mut self) {
         self.0.close();
+    }
+}
+
+/// A reader that panics never hands on the bytes it holds, so the others would
+/// wait for that room forever and the writer for them. Ends the waits instead;
+/// the scope then passes the panic on.
+struct CloseOnPanic<'a>(&'a ReadBudget);
+
+impl Drop for CloseOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.close();
+        }
     }
 }
 
@@ -1230,6 +1247,7 @@ fn read_and_write_notes(
             let job_read = job.cloned();
             let read_counter = Arc::clone(read_counter);
             threads.spawn(move || {
+                let _close = CloseOnPanic(budget);
                 loop {
                     if job_read.as_ref().is_some_and(|j| j.check().is_err()) {
                         break;
@@ -1248,6 +1266,8 @@ fn read_and_write_notes(
                     let work = match std::fs::read(&path) {
                         Ok(bytes) => match String::from_utf8(bytes) {
                             Ok(content) => {
+                                #[cfg(test)]
+                                assert!(!content.starts_with(PANIC_IN_READER), "reader panic");
                                 let aliases = crate::watcher::extract_aliases(&content);
                                 let targets = db::extract_applied_links(&content);
                                 NoteWork::Note(PreparedNote {
@@ -1356,29 +1376,29 @@ fn read_and_write_notes(
                     batch_bytes = 0;
                     batch_started = Instant::now();
                     flush_note_batch(
-                    conn,
-                    scope,
-                    root_key,
-                    std::mem::take(&mut batch),
-                    failures,
-                    changed_files,
-                    changed_count,
-                    pending_files,
-                    processed_notes,
-                    base_processed,
-                    total,
-                    suppress_batches,
-                    is_first_index,
-                    bulk_resync_emitted,
-                    retry_paths,
-                    app,
-                    vault_events,
-                    job,
-                    last_progress,
-                    last_batch_emit,
-                    last_bulk_resync,
-                    checkpoints,
-                )?;
+                        conn,
+                        scope,
+                        root_key,
+                        std::mem::take(&mut batch),
+                        failures,
+                        changed_files,
+                        changed_count,
+                        pending_files,
+                        processed_notes,
+                        base_processed,
+                        total,
+                        suppress_batches,
+                        is_first_index,
+                        bulk_resync_emitted,
+                        retry_paths,
+                        app,
+                        vault_events,
+                        job,
+                        last_progress,
+                        last_batch_emit,
+                        last_bulk_resync,
+                        checkpoints,
+                    )?;
                 }
             }
         }
@@ -3476,6 +3496,27 @@ mod tests {
             drop(CloseOnDrop(&budget));
             assert!(!stopped.join().unwrap());
         });
+    }
+
+    #[test]
+    fn a_panicking_reader_ends_the_pass_instead_of_hanging_it() {
+        let (_dir, root, database, scope) = scoped_vault(1);
+        // Two of these do not fit the budget together, so the bytes a reader
+        // never gives back keep the others waiting.
+        let filler = "x\n".repeat(BATCH_MAX_BYTES * 5 / 16);
+        std::fs::write(root.join("a.md"), format!("{PANIC_IN_READER}\n{filler}")).unwrap();
+        for i in 0..3 {
+            std::fs::write(root.join(format!("b{i}.md")), &filler).unwrap();
+        }
+        let pass = std::thread::spawn(move || {
+            index_vault_with_conn(&root, &database.conn, &scope, None).map(|_| ())
+        });
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !pass.is_finished() {
+            assert!(Instant::now() < deadline, "the pass is still waiting");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(pass.join().is_err(), "the panic did not reach the caller");
     }
 
     #[test]
