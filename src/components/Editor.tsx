@@ -682,6 +682,8 @@ export const Editor: React.FC<EditorProps> = ({
   const scanDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastScannedPathRef = useRef<string | null>(null);
   const lastSemanticScanRef = useRef(0);
+  const firstScanRef = useRef<string | null>(null);
+  const scannedTextRef = useRef<string | null>(null);
   // Mirrors `previewScrollTop` without re-renders: used to restore the preview
   // viewport when switching back from edit mode (the preview div unmounts).
   const previewScrollTopRef = useRef(0);
@@ -1367,9 +1369,16 @@ export const Editor: React.FC<EditorProps> = ({
   // manual refresh); otherwise semantic queries run at most once per
   // SEMANTIC_SCAN_THROTTLE_MS so per-keystroke scans stay cheap.
   const runScan = async (overrideContent?: string, forceSemantic = false) => {
-    if (!note) return;
+    // A note whose text has not arrived is scanned once it has.
+    if (!note || contentLoading || loadError) return;
     const scanPath = note.path;
+    // Answers take seconds in a big vault: none may reach another note.
+    const stillOpen = () => noteRef.current?.path === scanPath;
     const targetContent = overrideContent ?? content;
+    scannedTextRef.current = targetContent.replace(/\r\n/g, '\n');
+    // Both semantic searches need the note's embedding; it is made once.
+    let embedding: Promise<void> | null = null;
+    const embed = () => (embedding ??= generateAndStoreEmbedding(scanPath, targetContent));
     setIsScanning(true);
     setSemanticLoading(true);
     setLinkError(null);
@@ -1433,6 +1442,9 @@ export const Editor: React.FC<EditorProps> = ({
         appLogger.error(`Backlink fetch failed for ${scanPath}`, backlinksRes.reason);
       }
 
+      // The note was closed while the answers were on their way.
+      if (!stillOpen()) return;
+
       if (semanticDue && relatedRes.status === 'fulfilled' && relatedRes.value) {
         setIndexBuilding(false);
         setRelatedMatches(relatedRes.value);
@@ -1440,16 +1452,18 @@ export const Editor: React.FC<EditorProps> = ({
         const reason =
           typeof relatedRes.reason === 'string' ? relatedRes.reason : String(relatedRes.reason);
         if (reason.includes(INDEX_BUILDING)) {
-          if (noteRef.current?.path === scanPath) setIndexBuilding(true);
+          setIndexBuilding(true);
         } else if (reason.includes('No embedding stored')) {
           // Note was never embedded: embed it on the spot, then retry once.
           try {
-            await generateAndStoreEmbedding(note.path, targetContent);
-            setRelatedMatches(await findSemanticRelatedNotes(note.path, 8));
+            await embed();
+            if (!stillOpen()) return;
+            const matches = await findSemanticRelatedNotes(scanPath, 8);
+            if (stillOpen()) setRelatedMatches(matches);
           } catch (e2) {
             console.error('Semantic search failed after embedding:', e2);
-            appLogger.error(`Semantic search failed after embedding for ${note.path}`, e2);
-            setLinkError(createRawErrorDetails(e2, 'Semantic index unavailable.'));
+            appLogger.error(`Semantic search failed after embedding for ${scanPath}`, e2);
+            if (stillOpen()) setLinkError(createRawErrorDetails(e2, 'Semantic index unavailable.'));
           }
         } else {
           console.error('Semantic search failed:', relatedRes.reason);
@@ -1459,6 +1473,8 @@ export const Editor: React.FC<EditorProps> = ({
         }
       }
 
+      if (!stillOpen()) return;
+
       if (semanticDue && blocksRes.status === 'fulfilled' && blocksRes.value) {
         setBlockMatches(blocksRes.value);
       } else if (semanticDue && blocksRes.status === 'rejected') {
@@ -1467,11 +1483,13 @@ export const Editor: React.FC<EditorProps> = ({
         if (reason.includes('No embedding stored')) {
           // Note has no whole-note embedding yet: embed + generate blocks, retry once.
           try {
-            await generateAndStoreEmbedding(note.path, targetContent);
-            setBlockMatches(await findSemanticBlockMatches(note.path, 8));
+            await embed();
+            if (!stillOpen()) return;
+            const matches = await findSemanticBlockMatches(scanPath, 8);
+            if (stillOpen()) setBlockMatches(matches);
           } catch (e2) {
             console.error('Block search failed after embedding:', e2);
-            appLogger.error(`Block search failed after embedding for ${note.path}`, e2);
+            appLogger.error(`Block search failed after embedding for ${scanPath}`, e2);
           }
         } else {
           console.error('Block search failed:', blocksRes.reason);
@@ -1515,6 +1533,7 @@ export const Editor: React.FC<EditorProps> = ({
 
   // Immediate scan when the active note changes
   useEffect(() => {
+    firstScanRef.current = null;
     if (!note) return;
     lastScannedPathRef.current = note.path;
     mentionScanSeqRef.current += 1;
@@ -1526,16 +1545,25 @@ export const Editor: React.FC<EditorProps> = ({
     setRelatedMatches([]);
     setBlockMatches([]);
     setLinkError(null);
+    setIsScanning(false);
+    setSemanticLoading(false);
     setSplitSnapshot(null);
     formatRequestSeq.current++;
     splitLoadSeq.current++;
     splitPlanSeq.current++;
     setFormatDialog(null);
     setSplitDialog(null);
-    runScan(note.content ?? '', true);
     refreshIncomingMentions(note.path);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [note?.path]);
+
+  // The first scan of a note, once its text is there.
+  useEffect(() => {
+    if (!note || contentLoading || loadError || firstScanRef.current === note.path) return;
+    firstScanRef.current = note.path;
+    runScan(note.content ?? '', true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [note?.path, contentLoading, loadError]);
 
   // Debounced re-scan while editing (skip the content jump from note switching).
   // Oversized notes are skipped: a per-keystroke scan would ship multi-MB
@@ -1548,6 +1576,8 @@ export const Editor: React.FC<EditorProps> = ({
       return;
     }
     if (scanDebounceRef.current) clearTimeout(scanDebounceRef.current);
+    // The text just loaded has had its scan.
+    if (contentLoading || content.replace(/\r\n/g, '\n') === scannedTextRef.current) return;
     scanDebounceRef.current = setTimeout(() => {
       scanDebounceRef.current = null;
       runScan();
