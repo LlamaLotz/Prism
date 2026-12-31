@@ -1418,8 +1418,8 @@ struct VaultTotals {
 /// Whole-vault counts for the neighbourhood header. Counting reads every note,
 /// edge and tag row, seconds in a million-note vault, so the values are kept in
 /// the database and reused for up to a minute while the vault keeps changing,
-/// and as long as it does not. Older ones are still returned at once and
-/// counted again beside the caller.
+/// and for up to a day while it does not. Older ones are still returned at
+/// once and counted again beside the caller.
 fn vault_totals(conn: &Connection, vault_id: &str, root: &Path) -> Result<VaultTotals, String> {
     let error = |e: rusqlite::Error| e.to_string();
     let revision = vault_revision(conn, vault_id).map_err(error)?;
@@ -1441,13 +1441,18 @@ fn vault_totals(conn: &Connection, vault_id: &str, root: &Path) -> Result<VaultT
         }
     }
     match stored_totals(conn, vault_id).map_err(error)? {
-        Some((seen, age, totals)) if seen == revision || age < TOTALS_REUSE_SECS as i64 => {
+        Some((seen, age, totals))
+            if age < TOTALS_REUSE_SECS as i64
+                || (seen == revision && age < TOTALS_STORED_SECS) =>
+        {
             remember(seen, totals);
             Ok(totals)
         }
         // A database without a file cannot be opened a second time.
-        Some((_, _, totals)) if !path.is_empty() => {
-            remember(revision, totals);
+        Some((seen, _, totals)) if !path.is_empty() => {
+            // Never as the current revision, or a count that fails would leave
+            // these in use for as long as the app runs.
+            remember(if seen == revision { NO_REVISION } else { seen }, totals);
             count_beside(path, vault_id.to_string(), root.to_path_buf());
             Ok(totals)
         }
@@ -1479,6 +1484,11 @@ pub(crate) fn keep_vault_totals(
 }
 
 const TOTALS_REUSE_SECS: u64 = 60;
+/// Stored totals older than this are counted again even at their own revision,
+/// so that a wrong count does not last.
+const TOTALS_STORED_SECS: i64 = 24 * 60 * 60;
+/// Matches no revision of a vault.
+const NO_REVISION: i64 = -1;
 const TOTALS_TASK: &str = "graph_totals";
 
 type TotalsCache = Mutex<HashMap<String, (i64, Instant, VaultTotals)>>;
@@ -1544,11 +1554,16 @@ fn store_totals(conn: &Connection, vault_id: &str, revision: i64, totals: VaultT
     }
 }
 
+/// Vaults whose totals are being counted beside their readers.
+fn counting() -> &'static Mutex<HashSet<String>> {
+    static COUNTING: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    COUNTING.get_or_init(Default::default)
+}
+
 /// Counts the totals again on a connection of its own, one count per vault at
 /// a time.
 fn count_beside(path: String, vault_id: String, root: std::path::PathBuf) {
-    static COUNTING: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    let counting = COUNTING.get_or_init(Default::default);
+    let counting = counting();
     let key = format!("{path}|{vault_id}");
     if !counting
         .lock()
@@ -2680,6 +2695,81 @@ mod tests {
             assert!(started.elapsed().as_secs() < 30, "never counted again");
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+
+    /// A vault of eight notes and two links in a file, with stored totals.
+    fn stored_vault() -> (tempfile::TempDir, Connection, String, std::path::PathBuf, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let file = dir.path().join("totals.sqlite");
+        let conn = crate::db::Database::open(&file).unwrap().conn;
+        let vault_id = knowledge::vault(&conn, &root).unwrap();
+        let rels: Vec<String> = (0..8).map(|i| format!("n{i}.md")).collect();
+        synthetic(&conn, &vault_id, &root, &rels, &[(0, "Ghost".into()), (1, "Ghost".into())]);
+        keep_vault_totals(&conn, &vault_id, &root).unwrap();
+        let key = format!("{}|{vault_id}", conn.path().unwrap());
+        (dir, conn, vault_id, root, key)
+    }
+
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let started = Instant::now();
+        while !done() {
+            assert!(started.elapsed().as_secs() < 30, "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// Makes what is remembered old enough to be looked at again.
+    fn age_remembered_totals(key: &str) {
+        let past = std::time::Duration::from_secs(TOTALS_REUSE_SECS + 1);
+        if let Some(entry) = totals_cache().lock().unwrap().get_mut(key) {
+            entry.1 = Instant::now().checked_sub(past).unwrap();
+        }
+    }
+
+    #[test]
+    fn old_totals_are_counted_again_after_a_count_that_failed() {
+        let (_dir, conn, vault_id, root, key) = stored_vault();
+        conn.execute_batch(
+            "UPDATE knowledge_vaults SET revision=revision+1;
+             UPDATE maintenance_state SET updated_at=updated_at-3600 WHERE task='graph_totals';
+             ALTER TABLE resolved_graph_edges RENAME TO edges_away;",
+        )
+        .unwrap();
+        assert_eq!(vault_totals(&conn, &vault_id, &root).unwrap().links, 2);
+        wait_until("the count never ended", || !counting().lock().unwrap().contains(&key));
+        conn.execute_batch(
+            "ALTER TABLE edges_away RENAME TO resolved_graph_edges;
+             DELETE FROM resolved_graph_edges;",
+        )
+        .unwrap();
+        age_remembered_totals(&key);
+        vault_totals(&conn, &vault_id, &root).unwrap();
+        wait_until("never counted again", || {
+            stored_totals(&conn, &vault_id).unwrap().unwrap().2.links == 0
+        });
+    }
+
+    #[test]
+    fn totals_a_day_old_are_counted_again_at_an_unchanged_revision() {
+        let (_dir, conn, vault_id, root, key) = stored_vault();
+        conn.execute_batch(
+            "DELETE FROM resolved_graph_edges;
+             UPDATE maintenance_state SET updated_at=updated_at-90000 WHERE task='graph_totals';",
+        )
+        .unwrap();
+        totals_cache().lock().unwrap().remove(&key);
+        // Returned at once, and not taken as current from then on.
+        assert_eq!(vault_totals(&conn, &vault_id, &root).unwrap().links, 2);
+        let revision = vault_revision(&conn, &vault_id).unwrap();
+        // Copied out, so that a failure does not leave the cache locked.
+        let remembered = totals_cache().lock().unwrap().get(&key).copied();
+        if let Some((seen, _, totals)) = remembered {
+            assert!(seen != revision || totals.links == 0);
+        }
+        wait_until("never counted again", || {
+            stored_totals(&conn, &vault_id).unwrap().unwrap().2.links == 0
+        });
     }
 
     #[test]
