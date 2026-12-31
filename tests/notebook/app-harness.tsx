@@ -229,6 +229,14 @@ if (query.has('many-folders')) {
     return { path: `/vault/${folder}/${title}.md`, relativePath: `${folder}/${title}.md`, name: `${title}.md`, title, updatedAt: 1 };
   });
 }
+// `scroll-tree`: 5,400 notes in six folders, each folder one page.
+if (query.has('scroll-tree')) {
+  vaultFolders = Array.from({ length: 6 }, (_, index) => `Shelf ${index + 1}`);
+  vaultFiles = vaultFolders.flatMap((folder, shelf) => Array.from({ length: 900 }, (_, index) => {
+    const title = `Page ${shelf + 1}-${String(index + 1).padStart(4, '0')}`;
+    return { path: `/vault/${folder}/${title}.md`, relativePath: `${folder}/${title}.md`, name: `${title}.md`, title, updatedAt: 1 };
+  }));
+}
 // Folder page requests (not the root's) that are running at the same time.
 const folderPageLoad = { running: 0, peak: 0 };
 Object.assign(window, { fixtureFolderPageLoad: folderPageLoad });
