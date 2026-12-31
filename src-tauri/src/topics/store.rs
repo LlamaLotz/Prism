@@ -6,7 +6,9 @@
 //! one, the path is there. The counts are brought up to date from those paths
 //! before they are read, or beside the reader when there are many, who is then
 //! shown the counts as they last were. `topic_members` holds what each note
-//! contributes, so a change is taken off and put on exactly.
+//! contributes, so a change is taken off and put on exactly. A path is long,
+//! so `topic_ids` gives each tagged note a number to stand for it, and each
+//! topic of `topic_counts` has one too.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -19,6 +21,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 const INLINE_NOTES: i64 = 2_000;
 /// Notes per transaction, so that saves are not kept waiting.
 const BATCH_NOTES: i64 = 500;
+/// Tags marked per transaction on the first count.
+const MARK_PAGE: i64 = if cfg!(test) { 100 } else { 2_000 };
 const TRIGGERS: i64 = 9;
 
 /// The counts of one vault, ready to be read.
@@ -44,29 +48,26 @@ fn schema_sql() -> String {
     // Triggers name no table of the app but their own: SQLite checks every
     // trigger when a table is renamed, so one that named `tags` would stop any
     // rebuild of it.
-    let tagged = |path: &str| {
-        format!(
-            "EXISTS(SELECT 1 FROM topic_members WHERE note_id={path})
-             OR EXISTS(SELECT 1 FROM topic_hidden WHERE note_id={path})"
-        )
-    };
+    let tagged = |path: &str| format!("EXISTS(SELECT 1 FROM topic_ids WHERE path={path})");
     let mut sql = String::from(
         "CREATE TABLE IF NOT EXISTS topic_dirty(note_id TEXT PRIMARY KEY) WITHOUT ROWID;
-         CREATE TABLE IF NOT EXISTS topic_hidden(note_id TEXT PRIMARY KEY) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS topic_ids(note INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE);
          CREATE TABLE IF NOT EXISTS topic_vaults(
              vault INTEGER PRIMARY KEY, vault_id TEXT NOT NULL UNIQUE,
              tagged INTEGER NOT NULL DEFAULT 0, version INTEGER NOT NULL DEFAULT 0,
              marked INTEGER NOT NULL DEFAULT 0, ready INTEGER NOT NULL DEFAULT 0);
-         CREATE TABLE IF NOT EXISTS topic_members(
-             vault INTEGER NOT NULL, key TEXT NOT NULL, note_id TEXT NOT NULL,
-             tag TEXT NOT NULL, title TEXT NOT NULL COLLATE NOCASE,
-             PRIMARY KEY(vault,key,note_id)) WITHOUT ROWID;
-         CREATE INDEX IF NOT EXISTS idx_topic_members_note ON topic_members(note_id,vault);
-         CREATE INDEX IF NOT EXISTS idx_topic_members_page
-             ON topic_members(vault,key,title,note_id);
          CREATE TABLE IF NOT EXISTS topic_counts(
-             vault INTEGER NOT NULL, key TEXT NOT NULL, tag TEXT NOT NULL,
-             notes INTEGER NOT NULL, PRIMARY KEY(vault,key)) WITHOUT ROWID;",
+             topic INTEGER PRIMARY KEY, vault INTEGER NOT NULL, key TEXT NOT NULL,
+             tag TEXT NOT NULL, notes INTEGER NOT NULL,
+             -- The path whose spelling is shown, '' when it has to be looked
+             -- for, and whether there is more than one spelling to look among.
+             first TEXT NOT NULL, mixed INTEGER NOT NULL,
+             UNIQUE(vault,key));
+         CREATE TABLE IF NOT EXISTS topic_members(
+             topic INTEGER NOT NULL, title TEXT NOT NULL COLLATE NOCASE,
+             note INTEGER NOT NULL,
+             PRIMARY KEY(topic,title,note)) WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS idx_topic_members_note ON topic_members(note);",
     );
     let mut trigger = |name: &str, event: &str, body: String| {
         sql.push_str(&format!(
@@ -150,43 +151,79 @@ fn transaction<T>(
     done.map_err(|e| e.to_string())
 }
 
+/// Marks the paths `source` holds in `range`, a page per transaction, so that
+/// saves are not kept waiting. A restart begins again, which marks nothing
+/// twice; changes made meanwhile are marked by the triggers.
+fn mark_pages(
+    conn: &Connection,
+    source: (&str, &str),
+    range: &(String, String),
+) -> Result<(), String> {
+    let (table, path) = source;
+    let mut after = range.0.clone();
+    loop {
+        let end: Option<String> = conn
+            .query_row(
+                &format!(
+                    "SELECT {path} FROM {table} WHERE {path}>?1 AND {path}<?2
+                     ORDER BY {path} LIMIT 1 OFFSET ?3"
+                ),
+                params![after, range.1, MARK_PAGE - 1],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        transaction(conn, || {
+            conn.execute(
+                &format!(
+                    "INSERT OR IGNORE INTO topic_dirty(note_id)
+                     SELECT {path} FROM {table}
+                     WHERE {path}>?1 AND {path}<?2 AND (?3 IS NULL OR {path}<=?3)"
+                ),
+                params![after, range.1, end],
+            )
+            .map(|_| ())
+        })?;
+        match end {
+            Some(end) => after = end,
+            None => return Ok(()),
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[cfg(test)]
+pub(super) fn mark_all(conn: &Connection, vault_id: &str, root: &Path) -> Result<(), String> {
+    ensure_schema(conn)?;
+    register(conn, vault_id, &super::vault_path_range(root)).map(|_| ())
+}
+
 /// The number of the vault, with all its tagged notes marked once.
 fn register(conn: &Connection, vault_id: &str, range: &(String, String)) -> Result<i64, String> {
-    let known: Option<(i64, bool)> = conn
-        .query_row(
+    let row = || {
+        conn.query_row(
             "SELECT vault,marked FROM topic_vaults WHERE vault_id=?1",
             [vault_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)),
         )
         .optional()
-        .map_err(|e| e.to_string())?;
-    if let Some((vault, true)) = known {
+        .map_err(|e| e.to_string())
+    };
+    if let Some((vault, true)) = row()? {
         return Ok(vault);
     }
-    transaction(conn, || {
-        conn.execute(
-            "INSERT OR IGNORE INTO topic_vaults(vault_id) VALUES(?1)",
-            [vault_id],
-        )?;
-        let vault: i64 = conn.query_row(
-            "SELECT vault FROM topic_vaults WHERE vault_id=?1",
-            [vault_id],
-            |r| r.get(0),
-        )?;
-        conn.execute(
-            "INSERT OR IGNORE INTO topic_dirty(note_id)
-             SELECT note_id FROM tags WHERE note_id>=?1 AND note_id<?2",
-            params![range.0, range.1],
-        )?;
-        conn.execute(
-            "INSERT OR IGNORE INTO topic_dirty(note_id)
-             SELECT note_id FROM topic_members
-             WHERE note_id>=?1 AND note_id<?2 AND vault=?3",
-            params![range.0, range.1, vault],
-        )?;
-        conn.execute("UPDATE topic_vaults SET marked=1 WHERE vault=?1", [vault])?;
-        Ok(vault)
-    })
+    conn.execute(
+        "INSERT OR IGNORE INTO topic_vaults(vault_id) VALUES(?1)",
+        [vault_id],
+    )
+    .map_err(|e| e.to_string())?;
+    let vault = row()?.ok_or("topic vault row missing")?.0;
+    mark_pages(conn, ("tags", "note_id"), range)?;
+    // Notes whose tags may have gone while nothing was watching.
+    mark_pages(conn, ("topic_ids", "path"), range)?;
+    conn.execute("UPDATE topic_vaults SET marked=1 WHERE vault=?1", [vault])
+        .map_err(|e| e.to_string())?;
+    Ok(vault)
 }
 
 /// Changed notes of the vault not yet counted, counted no further than `limit`.
@@ -197,13 +234,6 @@ fn pending(conn: &Connection, range: &(String, String), limit: i64) -> Result<i6
     )
     .and_then(|mut stmt| stmt.query_row(params![range.0, range.1, limit], |r| r.get(0)))
     .map_err(|e| e.to_string())
-}
-
-/// What a note contributes to one topic.
-#[derive(PartialEq)]
-struct Member {
-    tag: String,
-    title: String,
 }
 
 /// Brings the counts of one note up to date in one vault, and says whether
@@ -220,76 +250,188 @@ fn count_note(conn: &Connection, vault: i64, vault_id: &str, note: &str) -> rusq
         )?
         .query_row(params![note, vault_id], |r| r.get(0))
         .optional()?;
-    let mut new: BTreeMap<String, Member> = BTreeMap::new();
-    if let Some(title) = title {
-        let mut stmt =
-            conn.prepare_cached("SELECT tag_name FROM tags WHERE note_id=?1 ORDER BY tag_name")?;
-        let mut rows = stmt.query([note])?;
-        while let Some(row) = rows.next()? {
-            let raw: String = row.get(0)?;
-            if let Some(key) = crate::db::tag_key(&raw) {
-                new.entry(key).or_insert_with(|| Member {
-                    tag: crate::db::normalize_tag(&raw).unwrap_or(raw),
-                    title: title.clone(),
-                });
-            }
-        }
+    // Each topic of the note and how the note spells it.
+    let mut new: BTreeMap<String, String> = BTreeMap::new();
+    if title.is_some() {
+        new = spellings(conn, note)?;
     }
-    let old: BTreeMap<String, Member> = conn
-        .prepare_cached("SELECT key,tag,title FROM topic_members INDEXED BY idx_topic_members_note
-         WHERE note_id=?1 AND vault=?2")?
-        .query_map(params![note, vault], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                Member {
-                    tag: r.get(1)?,
-                    title: r.get(2)?,
-                },
-            ))
+    let title = title.unwrap_or_default();
+    let number: Option<i64> = conn
+        .prepare_cached("SELECT note FROM topic_ids WHERE path=?1")?
+        .query_row([note], |r| r.get(0))
+        .optional()?;
+    let number = match number {
+        Some(number) => number,
+        // No number, so no member: one is given to a note with tags, shown or
+        // not, for the note triggers to know it by.
+        None => {
+            let added = conn
+                .prepare_cached(
+                    "INSERT INTO topic_ids(path) SELECT ?1
+                     WHERE EXISTS(SELECT 1 FROM tags WHERE note_id=?1)",
+                )?
+                .execute([note])?;
+            if added == 0 {
+                return Ok(false);
+            }
+            conn.last_insert_rowid()
+        }
+    };
+    let old: BTreeMap<String, (i64, String)> = conn
+        .prepare_cached(
+            "SELECT c.key,c.topic,m.title
+             FROM topic_members m INDEXED BY idx_topic_members_note
+             CROSS JOIN topic_counts c ON c.topic=m.topic
+             WHERE m.note=?1 AND c.vault=?2",
+        )?
+        .query_map(params![number, vault], |r| {
+            Ok((r.get(0)?, (r.get(1)?, r.get(2)?)))
         })?
         .collect::<rusqlite::Result<_>>()?;
-    if old == new {
-        return Ok(false);
-    }
-    conn.prepare_cached("DELETE FROM topic_members INDEXED BY idx_topic_members_note
-         WHERE note_id=?1 AND vault=?2")?
-        .execute(params![note, vault])?;
-    for (key, member) in &new {
-        conn.prepare_cached(
-            "INSERT INTO topic_members(vault,key,note_id,tag,title) VALUES(?1,?2,?3,?4,?5)",
-        )?
-        .execute(params![vault, key, note, member.tag, member.title])?;
+    let mut moved = false;
+    for (key, (topic, was)) in &old {
+        if new.contains_key(key) && *was == title {
+            continue;
+        }
+        conn.prepare_cached("DELETE FROM topic_members WHERE topic=?1 AND title=?2 AND note=?3")?
+            .execute(params![topic, was, number])?;
+        moved = true;
     }
     let touched: BTreeSet<&String> = old.keys().chain(new.keys()).collect();
     for key in touched {
-        let delta = i64::from(new.contains_key(key)) - i64::from(old.contains_key(key));
-        // The spelling shown is that of the first note of the topic.
-        let first: Option<String> = conn
-            .prepare_cached(
-                "SELECT tag FROM topic_members WHERE vault=?1 AND key=?2
-                 ORDER BY note_id LIMIT 1",
-            )?
-            .query_row(params![vault, key], |r| r.get(0))
-            .optional()?;
-        match first {
-            Some(tag) => {
-                conn.prepare_cached(
-                    "INSERT INTO topic_counts(vault,key,tag,notes) VALUES(?1,?2,?3,?4)
-                     ON CONFLICT(vault,key) DO UPDATE SET
-                        tag=excluded.tag, notes=notes+excluded.notes",
-                )?
-                .execute(params![vault, key, tag, delta])?;
-            }
-            None => {
-                conn.prepare_cached("DELETE FROM topic_counts WHERE vault=?1 AND key=?2")?
-                    .execute(params![vault, key])?;
-            }
+        let had = old.get(key);
+        let spelled = new.get(key);
+        let (topic, changed) = count_topic(
+            conn,
+            vault,
+            key,
+            note,
+            had.is_some(),
+            spelled.map(String::as_str),
+        )?;
+        moved |= changed;
+        if spelled.is_some() && had.map_or(true, |(_, was)| *was != title) {
+            conn.prepare_cached("INSERT INTO topic_members(topic,title,note) VALUES(?1,?2,?3)")?
+                .execute(params![topic, title, number])?;
+            moved = true;
+        }
+        if spelled.is_none() {
+            settle_spelling(conn, topic)?;
         }
     }
     let delta = i64::from(!new.is_empty()) - i64::from(!old.is_empty());
-    conn.prepare_cached("UPDATE topic_vaults SET tagged=tagged+?2 WHERE vault=?1")?
-        .execute(params![vault, delta])?;
-    Ok(true)
+    if delta != 0 {
+        conn.prepare_cached("UPDATE topic_vaults SET tagged=tagged+?2 WHERE vault=?1")?
+            .execute(params![vault, delta])?;
+    }
+    conn.prepare_cached(
+        "DELETE FROM topic_ids WHERE note=?1
+         AND NOT EXISTS(SELECT 1 FROM tags WHERE note_id=?2)
+         AND NOT EXISTS(SELECT 1 FROM topic_members INDEXED BY idx_topic_members_note
+                        WHERE note=?1)",
+    )?
+    .execute(params![number, note])?;
+    Ok(moved)
+}
+
+/// The topics the tags of a note name, each as the note first spells it.
+fn spellings(conn: &Connection, path: &str) -> rusqlite::Result<BTreeMap<String, String>> {
+    let mut stmt =
+        conn.prepare_cached("SELECT tag_name FROM tags WHERE note_id=?1 ORDER BY tag_name")?;
+    let mut rows = stmt.query([path])?;
+    let mut spellings = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let raw: String = row.get(0)?;
+        if let Some(key) = crate::db::tag_key(&raw) {
+            spellings
+                .entry(key)
+                .or_insert_with(|| crate::db::normalize_tag(&raw).unwrap_or(raw));
+        }
+    }
+    Ok(spellings)
+}
+
+/// Takes what the note at `path` gave to the count of a topic off it and puts
+/// on what it gives now. Returns the number of the topic and whether what is
+/// shown of it changed. The spelling shown is that of the first path of the
+/// topic, as a reading of the tags finds it.
+fn count_topic(
+    conn: &Connection,
+    vault: i64,
+    key: &str,
+    path: &str,
+    had: bool,
+    spelled: Option<&str>,
+) -> rusqlite::Result<(i64, bool)> {
+    let known: Option<(i64, String, i64, String, bool)> = conn
+        .prepare_cached(
+            "SELECT topic,tag,notes,first,mixed FROM topic_counts WHERE vault=?1 AND key=?2",
+        )?
+        .query_row(params![vault, key], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .optional()?;
+    let Some((topic, mut tag, mut notes, mut first, mut mixed)) = known else {
+        // A topic nobody had: the note is all of it.
+        let Some(spelled) = spelled else {
+            return Ok((0, false));
+        };
+        conn.prepare_cached(
+            "INSERT INTO topic_counts(vault,key,tag,notes,first,mixed) VALUES(?1,?2,?3,1,?4,0)",
+        )?
+        .execute(params![vault, key, spelled, path])?;
+        return Ok((conn.last_insert_rowid(), true));
+    };
+    let shown = tag.clone();
+    let delta = i64::from(spelled.is_some()) - i64::from(had);
+    notes += delta;
+    if notes <= 0 {
+        conn.prepare_cached("DELETE FROM topic_counts WHERE topic=?1")?
+            .execute([topic])?;
+        return Ok((topic, true));
+    }
+    match spelled {
+        Some(spelled) => {
+            mixed |= spelled != tag;
+            if !first.is_empty() && path <= first.as_str() {
+                first = path.to_string();
+                tag = spelled.to_string();
+            }
+        }
+        None if path == first => first.clear(),
+        None => {}
+    }
+    conn.prepare_cached("UPDATE topic_counts SET tag=?2,notes=?3,first=?4,mixed=?5 WHERE topic=?1")?
+        .execute(params![topic, tag, notes, first, mixed])?;
+    Ok((topic, delta != 0 || tag != shown))
+}
+
+/// Only a topic with several spellings has to be read through for the one to
+/// show, and only when its first note has left.
+fn settle_spelling(conn: &Connection, topic: i64) -> rusqlite::Result<()> {
+    let lost: Option<String> = conn
+        .prepare_cached("SELECT key FROM topic_counts WHERE topic=?1 AND mixed AND first=''")?
+        .query_row([topic], |r| r.get(0))
+        .optional()?;
+    let Some(key) = lost else {
+        return Ok(());
+    };
+    let first: Option<String> = conn
+        .prepare_cached(
+            "SELECT i.path FROM topic_members m CROSS JOIN topic_ids i ON i.note=m.note
+             WHERE m.topic=?1 ORDER BY i.path LIMIT 1",
+        )?
+        .query_row([topic], |r| r.get(0))
+        .optional()?;
+    let Some(first) = first else {
+        return Ok(());
+    };
+    // A first note that no longer names the topic is waiting to be counted.
+    if let Some(tag) = spellings(conn, &first)?.remove(&key) {
+        conn.prepare_cached("UPDATE topic_counts SET tag=?2,first=?3 WHERE topic=?1")?
+            .execute(params![topic, tag, first])?;
+    }
+    Ok(())
 }
 
 /// Counts one batch of the changed notes in `range`, in every vault that holds
@@ -322,16 +464,6 @@ fn count_batch(conn: &Connection, range: &(String, String)) -> Result<usize, Str
                     moved.insert(*vault);
                 }
             }
-            // A counted note with tags is a member, or is kept here, so that
-            // the note triggers know it: hidden, or not yet written.
-            conn.prepare_cached("DELETE FROM topic_hidden WHERE note_id=?1")?
-                .execute([note])?;
-            conn.prepare_cached(
-                "INSERT INTO topic_hidden(note_id) SELECT ?1
-                 WHERE EXISTS(SELECT 1 FROM tags WHERE note_id=?1)
-                   AND NOT EXISTS(SELECT 1 FROM topic_members WHERE note_id=?1)",
-            )?
-            .execute([note])?;
             conn.prepare_cached("DELETE FROM topic_dirty WHERE note_id=?1")?
                 .execute([note])?;
         }
@@ -370,14 +502,22 @@ fn counting() -> &'static Mutex<HashSet<String>> {
     COUNTING.get_or_init(Default::default)
 }
 
-/// Whether a count of this vault runs beside its readers.
-#[cfg(test)]
-pub(super) fn counting_beside(conn: &Connection, vault_id: &str) -> bool {
-    let key = format!("{}|{vault_id}", conn.path().unwrap_or_default());
+fn counting_key(path: &Path, vault_id: &str) -> String {
+    format!("{}|{vault_id}", path.display())
+}
+
+fn is_counting(key: &str) -> bool {
     counting()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .contains(&key)
+        .contains(key)
+}
+
+/// Whether a count of this vault runs beside its readers.
+#[cfg(test)]
+pub(super) fn counting_beside(conn: &Connection, vault_id: &str) -> bool {
+    let path = PathBuf::from(conn.path().unwrap_or_default());
+    is_counting(&counting_key(&path, vault_id))
 }
 
 /// Whether counting the vault would keep its reader waiting.
@@ -410,7 +550,7 @@ fn much_to_count(
 /// Counts on a connection of its own, one count per vault at a time.
 fn count_beside(path: PathBuf, vault_id: &str, range: (String, String)) {
     let vault_id = vault_id.to_string();
-    let key = format!("{}|{vault_id}", path.display());
+    let key = counting_key(&path, &vault_id);
     if !counting()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -474,10 +614,15 @@ pub(super) fn counts(
         conn.busy_timeout(Duration::from_millis(200))
             .map_err(|e| e.to_string())?;
     }
+    let mut beside = false;
     let brought_up_to_date = (|| -> Result<(), String> {
         ensure_schema(conn)?;
         match &file {
-            Some(path) if much_to_count(conn, vault_id, &range)? => {
+            Some(path)
+                if is_counting(&counting_key(path, vault_id))
+                    || much_to_count(conn, vault_id, &range)? =>
+            {
+                beside = true;
                 count_beside(path.clone(), vault_id, range.clone());
                 Ok(())
             }
@@ -503,12 +648,15 @@ pub(super) fn counts(
         )
         .optional()
         .map_err(|e| e.to_string())?;
-    let Some((vault, version, marked, true)) = row else {
-        return Ok(None);
+    // While a count runs beside, what it has so far is shown, however little.
+    let (vault, version, marked, ready) = match row {
+        Some(row) if row.3 || beside => row,
+        None if beside => (-1, 0, false, false),
+        _ => return Ok(None),
     };
     Ok(Some(Counts {
         vault,
         version,
-        current: marked && pending(conn, &range, 1)? == 0,
+        current: ready && marked && pending(conn, &range, 1)? == 0,
     }))
 }

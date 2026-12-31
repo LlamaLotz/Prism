@@ -32,6 +32,9 @@ pub struct TopicSummariesPage {
     pub total_tagged_notes: usize,
     pub items: Vec<TopicSummary>,
     pub next_offset: Option<usize>,
+    /// Changes are still being counted: ask again.
+    #[serde(default)]
+    pub counting: bool,
 }
 
 #[allow(dead_code)]
@@ -238,7 +241,7 @@ fn read_counts(
     scope: String,
     counts: store::Counts,
 ) -> Result<Arc<CachedTopicSet>, String> {
-    let cache_key = format!("{scope}|counts|{}", counts.version);
+    let cache_key = format!("{scope}|counts|{}|{}", counts.vault, counts.version);
     if let Some(entry) = topic_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -268,7 +271,9 @@ fn read_counts(
             [counts.vault],
             |r| r.get(0),
         )
-        .map_err(error)?;
+        .optional()
+        .map_err(error)?
+        .unwrap_or(0);
     Ok(remember(
         scope,
         CachedTopicSet {
@@ -285,10 +290,10 @@ fn load_topic_cache(
     conn: &Connection,
     vault_id: &str,
     root: &Path,
-) -> Result<Arc<CachedTopicSet>, String> {
+) -> Result<(Arc<CachedTopicSet>, bool), String> {
     let (scope, cache_key) = cache_identity(conn, vault_id)?;
     if let Some(counts) = store::counts(conn, vault_id, root)? {
-        return read_counts(conn, scope, counts);
+        return Ok((read_counts(conn, scope, counts)?, !counts.current));
     }
     // Nothing is counted yet: the tags are read, once, while that is done.
     {
@@ -297,7 +302,7 @@ fn load_topic_cache(
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(entry) = cache.get(&scope) {
             if entry.cache_key == cache_key {
-                return Ok(entry.clone());
+                return Ok((entry.clone(), false));
             }
         }
     }
@@ -313,7 +318,7 @@ fn load_topic_cache(
         })
         .collect();
     entries.sort_by(|a, b| a.key.cmp(&b.key));
-    Ok(remember(
+    let set = remember(
         scope,
         CachedTopicSet {
             cache_key,
@@ -322,7 +327,8 @@ fn load_topic_cache(
             filtered_total: HashMap::new(),
             vault: None,
         },
-    ))
+    );
+    Ok((set, false))
 }
 
 fn filtered_tagged_total(
@@ -390,8 +396,9 @@ fn stored_filtered_total(
             let keys: Vec<&str> = some.iter().map(|entry| entry.key.as_str()).collect();
             let keys = serde_json::to_string(&keys).map_err(|e| e.to_string())?;
             conn.query_row(
-                "SELECT count(DISTINCT note_id) FROM topic_members
-                 WHERE vault=?1 AND key IN (SELECT value FROM json_each(?2))",
+                "SELECT count(DISTINCT note) FROM topic_members
+                 WHERE topic IN (SELECT topic FROM topic_counts
+                                 WHERE vault=?1 AND key IN (SELECT value FROM json_each(?2)))",
                 params![vault, keys],
                 |r| r.get::<_, i64>(0),
             )
@@ -426,7 +433,7 @@ pub(crate) fn get_topic_summaries_for(
         .as_deref()
         .and_then(crate::db::normalize_tag)
         .map(|text| text.to_lowercase());
-    let cache = load_topic_cache(conn, vault_id, root)?;
+    let (cache, counting) = load_topic_cache(conn, vault_id, root)?;
     let total_tagged_notes = match &filter_key {
         Some(filter_key) => filtered_tagged_total(conn, vault_id, root, filter_key, &cache)?,
         None => cache.total_tagged,
@@ -469,6 +476,7 @@ pub(crate) fn get_topic_summaries_for(
         total_tagged_notes,
         items: page,
         next_offset,
+        counting,
     })
 }
 
@@ -703,16 +711,19 @@ pub(crate) fn get_topic_notes_for(
     notes_page(root, response_tag, total_notes, rows, limit)
 }
 
-const MEMBER_PAGE_SQL: &str = "SELECT note_id,note_id,title FROM topic_members INDEXED BY idx_topic_members_page
-     WHERE vault=?1 AND key=?2
-     ORDER BY title, note_id LIMIT ?3";
+const MEMBER_PAGE_SQL: &str = "SELECT i.path,i.path,m.title
+     FROM topic_members m CROSS JOIN topic_ids i ON i.note=m.note
+     WHERE m.topic=?1
+     ORDER BY m.title, i.path LIMIT ?2";
 /// The rest of a title, then the titles after it: two seeks.
-const MEMBER_PAGE_AFTER_SQL: &str = "SELECT note_id,note_id,title FROM topic_members INDEXED BY idx_topic_members_page
-     WHERE vault=?1 AND key=?2 AND title=?4 AND note_id>?5
+const MEMBER_PAGE_AFTER_SQL: &str = "SELECT i.path,i.path,m.title
+     FROM topic_members m CROSS JOIN topic_ids i ON i.note=m.note
+     WHERE m.topic=?1 AND m.title=?3 AND i.path>?4
      UNION ALL
-     SELECT note_id,note_id,title FROM topic_members INDEXED BY idx_topic_members_page
-     WHERE vault=?1 AND key=?2 AND title>?4
-     ORDER BY 3, 1 LIMIT ?3";
+     SELECT i.path,i.path,m.title
+     FROM topic_members m CROSS JOIN topic_ids i ON i.note=m.note
+     WHERE m.topic=?1 AND m.title>?3
+     ORDER BY 3, 1 LIMIT ?2";
 
 fn stored_topic_notes(
     conn: &Connection,
@@ -724,15 +735,15 @@ fn stored_topic_notes(
     limit: usize,
 ) -> Result<TopicNotesPage, String> {
     let error = |e: rusqlite::Error| e.to_string();
-    let topic: Option<(String, i64)> = conn
+    let topic: Option<(i64, String, i64)> = conn
         .query_row(
-            "SELECT tag,notes FROM topic_counts WHERE vault=?1 AND key=?2",
+            "SELECT topic,tag,notes FROM topic_counts WHERE vault=?1 AND key=?2",
             params![vault, key],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()
         .map_err(error)?;
-    let Some((tag, total)) = topic else {
+    let Some((topic, tag, total)) = topic else {
         return Ok(TopicNotesPage {
             tag: asked,
             total_notes: 0,
@@ -746,14 +757,14 @@ fn stored_topic_notes(
         None => conn
             .prepare_cached(MEMBER_PAGE_SQL)
             .map_err(error)?
-            .query_map(params![vault, key, more], read)
+            .query_map(params![topic, more], read)
             .map_err(error)?
             .collect::<Result<_, _>>()
             .map_err(error)?,
         Some(after) => conn
             .prepare_cached(MEMBER_PAGE_AFTER_SQL)
             .map_err(error)?
-            .query_map(params![vault, key, more, after.title, after.path], read)
+            .query_map(params![topic, more, after.title, after.path], read)
             .map_err(error)?
             .collect::<Result<_, _>>()
             .map_err(error)?,
@@ -1259,7 +1270,7 @@ mod tests {
         conn.execute_batch(
             "DROP TABLE IF EXISTS topic_vaults; DROP TABLE IF EXISTS topic_members;
              DROP TABLE IF EXISTS topic_counts; DROP TABLE IF EXISTS topic_dirty;
-             DROP TABLE IF EXISTS topic_hidden;",
+             DROP TABLE IF EXISTS topic_ids; DROP TABLE IF EXISTS topic_hidden;",
         )
         .unwrap();
         let triggers: Vec<String> = conn
@@ -1272,12 +1283,49 @@ mod tests {
         for trigger in triggers {
             conn.execute_batch(&format!("DROP TRIGGER {trigger}")).unwrap();
         }
-        time("summaries, counted from the tags", &|| summaries(None));
+        let used = || -> i64 {
+            conn.query_row(
+                "SELECT (p.page_count-f.freelist_count)*s.page_size
+                 FROM pragma_page_count p, pragma_freelist_count f, pragma_page_size s",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let before = used();
+        // The longest a writer finds the database taken, while all is counted.
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let (done, path) = (done.clone(), path.clone());
+            std::thread::spawn(move || {
+                let conn = Connection::open(path).unwrap();
+                conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+                let (mut longest, mut since) = (std::time::Duration::ZERO, None);
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    if conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK").is_ok() {
+                        since = None;
+                    } else {
+                        let from = *since.get_or_insert_with(std::time::Instant::now);
+                        longest = longest.max(from.elapsed());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                longest
+            })
+        };
+        let counting = std::time::Instant::now();
         time("first view with nothing stored", &|| summaries(None));
-        time("counting beside", &|| {
-            wait_until_long(|| !store::counting_beside(&conn, &vault));
-            String::new()
-        });
+        wait_until_long(|| !store::counting_beside(&conn, &vault));
+        println!("whole first count: {:?}", counting.elapsed());
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        println!("longest writer wait: {:?}", writer.join().unwrap());
+        let tagged: i64 = conn
+            .query_row("SELECT tagged FROM topic_vaults", [], |r| r.get(0))
+            .unwrap();
+        println!(
+            "{} bytes a tagged note ({tagged} tagged)",
+            (used() - before) / tagged.max(1)
+        );
         time("summaries, stored", &|| summaries(None));
         time("filter, stored", &|| summaries(Some("topic1")));
         let top = get_topic_summaries_for(
@@ -1296,25 +1344,39 @@ mod tests {
             }
             format!("(largest {})", top.items[0].note_count)
         });
-        let tags: i64 = conn
-            .query_row("SELECT count(*) FROM tags", [], |r| r.get(0))
-            .unwrap();
-        // The cost of the triggers to a bulk write of tags, given up again.
-        let rewrite = |what: &str| {
-            time(what, &|| {
-                conn.execute_batch(
-                    "BEGIN;
-                     UPDATE tags SET tag_name=tag_name
-                        WHERE rowid IN (SELECT rowid FROM tags LIMIT 100000);
-                     ROLLBACK;",
+    }
+
+    /// What the triggers add to the first index of 10,000 new notes.
+    #[test]
+    #[ignore]
+    fn topic_triggers_on_a_first_index() {
+        for stored in [false, true, false, true] {
+            let v = Stored::new();
+            for i in 0..10_000 {
+                std::fs::write(
+                    v.root.join(format!("note {i}.md")),
+                    format!("---\ntags: [a{}, b{}, c{}]\n---\nBody {i}\n", i % 7, i % 50, i % 3),
                 )
                 .unwrap();
-                format!("(of {tags} tags)")
-            })
-        };
-        rewrite("100000 tags rewritten, with triggers");
-        conn.execute_batch("DROP TRIGGER topic_tag_changed").unwrap();
-        rewrite("100000 tags rewritten, without");
+            }
+            if stored {
+                v.summaries(None);
+            }
+            let scope = crate::knowledge::Scope {
+                vault_id: v.vault.clone(),
+                root: v.root.clone(),
+                generation: "1".into(),
+            };
+            let started = std::time::Instant::now();
+            crate::engine::indexer::index_vault_with_conn(&v.root, &v.conn, &scope, None).unwrap();
+            println!("first index, triggers {stored}: {:?}", started.elapsed());
+            if stored {
+                let started = std::time::Instant::now();
+                v.summaries(None);
+                wait_until_long(|| !store::counting_beside(&v.conn, &v.vault));
+                println!("  counted afterwards in {:?}", started.elapsed());
+            }
+        }
     }
 
     fn wait_until_long(done: impl Fn() -> bool) {
@@ -1365,6 +1427,104 @@ mod tests {
         };
         let (small, large) = (steps(100), steps(4_000));
         assert!(large <= small + 100, "{small} steps, then {large}");
+    }
+
+    fn fill(v: &Stored, notes: usize, tags: &[&str]) -> String {
+        let prefix = vault_path_range(&v.root).0;
+        v.conn
+            .execute_batch(&format!(
+                "BEGIN;
+                 WITH RECURSIVE c(i) AS
+                    (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<{notes})
+                 INSERT INTO notes(id,title,path,updated_at,parent_rel)
+                 SELECT '{prefix}projects and areas/reading/a note with a title '||(10000+i)||'.md',
+                        'a note with a title '||(10000+i), 'p'||i, 0, '' FROM c;
+                 COMMIT;"
+            ))
+            .unwrap();
+        for tag in tags {
+            v.conn
+                .execute("INSERT INTO tags(note_id,tag_name) SELECT id,?1 FROM notes", [tag])
+                .unwrap();
+        }
+        prefix
+    }
+
+    #[test]
+    fn the_first_count_marks_a_large_vault_in_pages() {
+        let v = Stored::new();
+        fill(&v, 1_000, &["@one"]);
+        let mut commits = 0u64;
+        unsafe {
+            rusqlite::ffi::sqlite3_commit_hook(
+                v.conn.handle(),
+                Some(count_step),
+                (&mut commits as *mut u64).cast(),
+            );
+        }
+        store::mark_all(&v.conn, &v.vault, &v.root).unwrap();
+        unsafe {
+            rusqlite::ffi::sqlite3_commit_hook(v.conn.handle(), None, std::ptr::null_mut());
+        }
+        assert!(commits >= 10, "{commits} commits");
+        let marked: i64 = v
+            .conn
+            .query_row("SELECT count(*) FROM topic_dirty", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(marked, 1_000);
+    }
+
+    #[test]
+    fn a_large_first_count_is_said_to_be_running_and_not_read_from_the_tags() {
+        let v = Stored::new();
+        fill(&v, 5_000, &["@one"]);
+        let first = v.summaries(None);
+        assert!(first.counting);
+        wait_until("never counted", || !v.summaries(None).counting);
+        assert_eq!(v.summaries(None).total_tagged_notes, 5_000);
+    }
+
+    #[test]
+    fn stored_counts_take_few_bytes_a_note() {
+        let v = Stored::new();
+        let notes = 4_000;
+        fill(&v, notes, &["@physics", "@reading-list", "@year-2026"]);
+        let used = || -> i64 {
+            v.conn
+                .query_row(
+                    "SELECT (p.page_count-f.freelist_count)*s.page_size
+                     FROM pragma_page_count p, pragma_freelist_count f, pragma_page_size s",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        let before = used();
+        wait_until("never counted", || {
+            let page = v.summaries(None);
+            !page.counting && page.total_tagged_notes == notes
+                && !store::counting_beside(&v.conn, &v.vault)
+        });
+        let each = (used() - before) / notes as i64;
+        println!("{each} bytes a note with three tags");
+        assert!(each <= 550, "{each} bytes a note");
+    }
+
+    #[test]
+    fn the_spelling_of_a_topic_is_that_of_its_first_note() {
+        let v = Stored::new();
+        v.save("c.md", "PHYSICS");
+        v.check("one");
+        v.save("a.md", "Physics");
+        v.check("an earlier note");
+        v.save("b.md", "physics");
+        v.check("a note between");
+        v.save("a.md", "other");
+        v.check("the first left");
+        v.save("b.md", "other");
+        v.check("and the next");
+        v.save("a.md", "physics");
+        v.check("back first");
     }
 
     #[test]
