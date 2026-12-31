@@ -5,6 +5,18 @@ import { tauriAPI } from '../types';
 /** Pauses between retries of a save that found the database busy; the last one repeats. */
 export const BUSY_RETRY_MS = [2000, 5000, 15000, 30000];
 
+/** After this long a busy database is reported in a dialog after all. */
+export const BUSY_WARN_MS = 30000;
+
+export interface BusySave {
+  path: string;
+  attempt: number;
+  error: string;
+  timer: number;
+  warning: number;
+  warned: boolean;
+}
+
 export const isBusyError = (error: string) => /is locked|database is busy|queue busy/i.test(error);
 
 /** The note on disk is not the one this text was typed into. */
