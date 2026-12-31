@@ -255,6 +255,11 @@ impl PathRouter {
 
     /// Maps a not-yet-updated SQLite relative path through every active rule
     /// (including chained `A -> B -> C` relocations).
+    /// Whether a move is in flight, so that paths read may be remapped.
+    pub(crate) fn has_rules(&self) -> bool {
+        !self.rules.read().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
     pub fn remap_logical_rel(&self, rel_path: &str) -> String {
         let mut current = normalize_rel(rel_path);
         if current.is_empty() {

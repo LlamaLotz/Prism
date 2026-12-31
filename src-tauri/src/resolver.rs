@@ -13,6 +13,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::db::{GraphLinkMeta, GraphNodeMeta, GraphPayload};
@@ -156,6 +157,124 @@ fn pick_candidates(candidates: Vec<NoteEntry>, from_dir: &str) -> Option<NoteEnt
             .then_with(|| a.rel_path.to_lowercase().cmp(&b.rel_path.to_lowercase()))
             .then_with(|| a.rel_path.cmp(&b.rel_path))
     })
+}
+
+/// A title that more notes than this share is read once per full build.
+const SHARED_TITLE: usize = 64;
+
+/// The notes of one shared title, by folder, so that the nearest to a note is
+/// found without comparing every one of them.
+struct SharedTitle {
+    entries: Vec<NoteEntry>,
+    /// Folder depth and lowercase path of each entry: the order among notes
+    /// equally far away.
+    order: Vec<(usize, String)>,
+    top: TitleFolder,
+}
+
+#[derive(Default)]
+struct TitleFolder {
+    /// The first entry in `order` in this folder or below it.
+    best: Option<usize>,
+    children: HashMap<String, TitleFolder>,
+}
+
+impl SharedTitle {
+    fn new(entries: Vec<NoteEntry>) -> Self {
+        let mut order = Vec::with_capacity(entries.len());
+        let mut top = TitleFolder::default();
+        let mut parts = Vec::with_capacity(entries.len());
+        for entry in &entries {
+            let folders = folder_parts(&entry.rel_path);
+            order.push((folders.len(), entry.rel_path.to_lowercase()));
+            parts.push(folders);
+        }
+        let before = |a: usize, b: usize| {
+            (&order[a], &entries[a].rel_path) < (&order[b], &entries[b].rel_path)
+        };
+        for (index, folders) in parts.into_iter().enumerate() {
+            let mut node = &mut top;
+            let mut rest = folders.into_iter();
+            loop {
+                if node.best.map_or(true, |best| before(index, best)) {
+                    node.best = Some(index);
+                }
+                match rest.next() {
+                    Some(folder) => node = node.children.entry(folder).or_default(),
+                    None => break,
+                }
+            }
+        }
+        Self { entries, order, top }
+    }
+
+    /// The same note `pick_candidates` chooses. A folder's best entry is
+    /// measured as if it shared no more than that folder with `from_dir`;
+    /// one that shares more is measured again further down, and nearer.
+    fn pick(&self, from_dir: &str) -> Option<NoteEntry> {
+        let from: Vec<String> = from_dir
+            .split('/')
+            .filter(|p| !p.is_empty())
+            .map(|p| p.to_lowercase())
+            .collect();
+        let mut node = Some(&self.top);
+        let mut shared = 0;
+        let mut found: Option<(usize, &str, &str, usize)> = None;
+        while let Some(folder) = node {
+            if let Some(index) = folder.best {
+                let (depth, lower) = &self.order[index];
+                let candidate = (
+                    from.len() + depth - 2 * shared,
+                    lower.as_str(),
+                    self.entries[index].rel_path.as_str(),
+                    index,
+                );
+                if found.map_or(true, |found| candidate < found) {
+                    found = Some(candidate);
+                }
+            }
+            node = from.get(shared).and_then(|part| folder.children.get(part));
+            shared += 1;
+        }
+        found.map(|(_, _, _, index)| self.entries[index].clone())
+    }
+}
+
+/// The note titled `title` that is nearest to `from_dir`.
+#[allow(clippy::too_many_arguments)]
+fn resolve_title(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+    root_key: &str,
+    title: &str,
+    router: Option<&PathRouter>,
+    lookups: Lookups,
+    from_dir: &str,
+) -> Result<Option<NoteEntry>, String> {
+    // Only a full build has `known`. While a folder is being moved, paths are
+    // remapped as they are read, so nothing is kept.
+    let known = lookups
+        .known
+        .filter(|_| router.map_or(true, |router| !router.has_rules()));
+    // Folded like `COLLATE NOCASE`.
+    let key = title.to_ascii_lowercase();
+    if let Some(known) = known {
+        let kept = known.shared.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
+        if let Some(shared) = kept {
+            return Ok(shared.pick(from_dir));
+        }
+    }
+    let hits = lookup_title(conn, vault_id, root, root_key, title, router, lookups)?;
+    match known {
+        Some(known) if hits.len() > SHARED_TITLE => {
+            let shared = Arc::new(SharedTitle::new(hits));
+            let picked = shared.pick(from_dir);
+            known.shared.lock().unwrap_or_else(|e| e.into_inner()).insert(key, shared);
+            Ok(picked)
+        }
+        _ => Ok(pick_candidates(hits, from_dir)),
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -963,6 +1082,9 @@ pub(crate) struct KnownKeys {
     ids: HashSet<u64>,
     titles: HashSet<u64>,
     aliases: HashSet<u64>,
+    /// Notes of the titles that many share, filled as links ask for them. A
+    /// note that changes later is replayed with the notes that link to it.
+    shared: Mutex<HashMap<String, Arc<SharedTitle>>>,
 }
 
 fn key_hash(key: &str) -> u64 {
@@ -1507,7 +1629,7 @@ fn resolve_refs(
                 // 4. title match with same-folder / nearest-folder tie breaking.
                 let mut title_entry = None;
                 for key in &keys {
-                    let title_hit = lookup_title(
+                    let title_hit = resolve_title(
                         conn,
                         vault_id,
                         root,
@@ -1515,8 +1637,9 @@ fn resolve_refs(
                         key,
                         router,
                         lookups,
+                        &from_dir,
                     )?;
-                    if let Some(entry) = pick_candidates(title_hit, &from_dir) {
+                    if let Some(entry) = title_hit {
                         title_entry = Some(entry);
                         break;
                     }
@@ -3977,6 +4100,47 @@ mod index_name_tests {
                 assert!(
                     page.contains(&format!("USING INDEX {}", LIVE.0)),
                     "{label}: {page}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod shared_title_tests {
+    use super::*;
+
+    #[test]
+    fn a_shared_title_picks_what_comparing_every_note_picks() {
+        let folders = ["", "A", "a", "B", "A/x", "A/y", "a/X/deep", "B/x", "B/x/A", "C/c/c/c"];
+        let mut seed = 7u64;
+        let mut next = move |n: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) as usize % n
+        };
+        for _ in 0..2000 {
+            let entries: Vec<NoteEntry> = (0..1 + next(6))
+                .map(|_| {
+                    let folder = folders[next(folders.len())];
+                    let name = ["Same.md", "same.md", "Same.markdown"][next(3)];
+                    let rel = format!("{folder}/{name}").trim_start_matches('/').to_string();
+                    NoteEntry {
+                        id: rel.clone(),
+                        stored_abs_path: rel.clone(),
+                        abs_path: rel.clone(),
+                        rel_path: rel,
+                        title: "Same".into(),
+                        aliases: Vec::new(),
+                    }
+                })
+                .collect();
+            let shared = SharedTitle::new(entries.clone());
+            for from in folders.iter().chain(["A/z", "D", "B/x/A/more"].iter()) {
+                assert_eq!(
+                    shared.pick(from).map(|e| e.rel_path),
+                    pick_candidates(entries.clone(), from).map(|e| e.rel_path),
+                    "from {from:?} among {:?}",
+                    entries.iter().map(|e| &e.rel_path).collect::<Vec<_>>()
                 );
             }
         }
