@@ -262,10 +262,25 @@ pub(crate) fn hide(
     folder_rows: Option<(&str, &str)>,
     is_gone: &dyn Fn(&str) -> bool,
 ) -> Result<Hidden, String> {
+    let mut hidden = Hidden::default();
+    hide_into(conn, vault_id, root, folder, folder_rows, is_gone, &mut hidden)?;
+    Ok(hidden)
+}
+
+/// [`hide`] that adds to `hidden` as each batch is committed, so that what a
+/// try took out of view is known also when it fails later.
+fn hide_into(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+    folder: &str,
+    folder_rows: Option<(&str, &str)>,
+    is_gone: &dyn Fn(&str) -> bool,
+    hidden: &mut Hidden,
+) -> Result<(), String> {
     let mut folder_rows = folder_rows.filter(|_| is_gone(folder));
     let paths = notes_below(conn, folder)?;
     let _no_cascade = NoCascade::new(conn)?;
-    let mut hidden = Hidden::default();
     let mut next = 0;
     let mut held = Duration::ZERO;
     let mut size = HIDE_STEP;
@@ -279,8 +294,9 @@ pub(crate) fn hide(
         // Also when there is no note to look at, before the folder's rows go.
         check_vault_there(root)?;
         let tx = db::begin_immediate(conn)?;
+        let mut folders = Vec::new();
         if let Some((root_key, folder_rel)) = folder_rows.take() {
-            hidden.folders = vault_tree::remove_folder_rows(&tx, root_key, folder_rel)?;
+            folders = vault_tree::remove_folder_rows(&tx, root_key, folder_rel)?;
         }
         let first = next;
         let mut taken: Vec<String> = Vec::new();
@@ -307,11 +323,12 @@ pub(crate) fn hide(
         }
         tx.commit().map_err(error)?;
         hidden.notes.extend(taken);
+        hidden.folders.extend(folders);
         held += started.elapsed();
     }
     cancel(conn, vault_id, folder)?;
     db::note_graph_changed();
-    Ok(hidden)
+    Ok(())
 }
 
 fn drain_batch(conn: &Connection, vault_id: &str, paths: &str) -> Result<(), String> {
@@ -437,8 +454,19 @@ pub(crate) fn finish(
     physical: &dyn Fn(&str) -> PathBuf,
 ) -> Result<Hidden, String> {
     let mut done = Hidden::default();
+    finish_into(conn, vault_id, root, physical, &mut done)?;
+    Ok(done)
+}
+
+fn finish_into(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+    physical: &dyn Fn(&str) -> PathBuf,
+    done: &mut Hidden,
+) -> Result<(), String> {
     if !root.is_dir() {
-        return Ok(done);
+        return Ok(());
     }
     let folders: Vec<String> = {
         let mut stmt = conn
@@ -450,16 +478,15 @@ pub(crate) fn finish(
     let root_key = vault_tree::vault_root_key(root);
     for folder in folders {
         let rel = vault_tree::relative_slashes(root, Path::new(&folder));
-        let hidden = hide(
+        hide_into(
             conn,
             vault_id,
             root,
             &folder,
             rel.as_deref().map(|rel| (root_key.as_str(), rel)),
             &|path| !physical(path).exists(),
+            done,
         )?;
-        done.notes.extend(hidden.notes);
-        done.folders.extend(hidden.folders);
         // Also when the command took the folder's rows but failed later, and
         // so never said that it is gone.
         if let Some(rel) = rel {
@@ -468,8 +495,23 @@ pub(crate) fn finish(
             }
         }
     }
-    drain(conn, vault_id)?;
-    Ok(done)
+    drain(conn, vault_id)
+}
+
+/// [`finish`] that waits out a busy database for as long as it is wanted.
+/// Returns what left view over all tries, also when it gave up.
+fn finish_retrying(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+    physical: &dyn Fn(&str) -> PathBuf,
+    keep_going: &dyn Fn() -> bool,
+) -> (Hidden, Result<(), String>) {
+    let mut done = Hidden::default();
+    let result = db::retry_busy(keep_going, || {
+        finish_into(conn, vault_id, root, physical, &mut done)
+    });
+    (done, result)
 }
 
 /// Whether anything is queued for the vault.
@@ -490,16 +532,21 @@ pub(crate) fn finish_behind(
     conn: &Connection,
     scope: &knowledge::Scope,
 ) -> Result<(), String> {
-    if !queued(conn, &scope.vault_id)? {
+    // Also when the database is too busy to say: the thread waits for it.
+    if matches!(queued(conn, &scope.vault_id), Ok(false)) {
         return Ok(());
     }
     let (app, scope) = (app.clone(), scope.clone());
     std::thread::spawn(move || {
         let router = crate::relocation::router_from_app(&app);
-        let done = db::init_db(&app).and_then(|conn| {
-            let hidden = finish(&conn, &scope.vault_id, &scope.root, &|path| {
+        // Another vault opened: this one is finished when it is opened again.
+        let wanted = || knowledge::current(&app).is_ok_and(|s| s.vault_id == scope.vault_id);
+        let done = db::retry_busy(&wanted, || db::init_db(&app)).and_then(|conn| {
+            let physical = |path: &str| {
                 router.resolve_physical_for_read(&scope.root, Path::new(path))
-            })?;
+            };
+            let (hidden, result) =
+                finish_retrying(&conn, &scope.vault_id, &scope.root, &physical, &wanted);
             // The command that asked may have failed before it could say.
             if !hidden.notes.is_empty() || !hidden.folders.is_empty() {
                 let mut draft = vault_tree::VaultTreeDeltaDraft::new("deleted");
@@ -515,7 +562,7 @@ pub(crate) fn finish_behind(
             }
             // Links to what went are to be resolved again.
             crate::resolver::resume_edge_maintenance(&app);
-            Ok(())
+            result
         });
         if let Err(e) = done {
             log::warn!("a deleted folder is still to be cleared: {e}");

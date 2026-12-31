@@ -2014,6 +2014,8 @@ fn delete_folder_blocking(
         )
         .unwrap_or_else(|e| {
             log::warn!("a deleted folder is still to be cleared: {e}");
+            // What earlier batches took out of view is not named below.
+            vault_tree::emit_tree_resync(&app_handle, Some(&conn), &tree_root, &root_key, "bulk");
             Default::default()
         });
         drop(deleting);
@@ -4378,7 +4380,7 @@ pub fn run() {
                     }
                 });
             }
-            if let Ok(conn) = db::init_db(app.handle()) { knowledge::jobs::recover(&conn).map_err(std::io::Error::other)?; }
+            knowledge::jobs::recover_at_start(app.handle());
             let lifecycle_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 loop {

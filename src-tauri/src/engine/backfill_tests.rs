@@ -9,6 +9,9 @@ struct Fake<'a> {
     /// Calls of `wait` left before `blocked` clears; negative never blocks.
     blocked_for: Cell<i32>,
     cancel_after: Cell<usize>,
+    /// Checks that find the database busy once two notes are embedded.
+    busy_checks: Cell<usize>,
+    attempts: RefCell<Vec<String>>,
     events: RefCell<Vec<EmbeddingProgress>>,
 }
 
@@ -19,6 +22,8 @@ impl<'a> Fake<'a> {
             embedded: RefCell::new(Vec::new()),
             blocked_for: Cell::new(-1),
             cancel_after: Cell::new(usize::MAX),
+            busy_checks: Cell::new(0),
+            attempts: RefCell::new(Vec::new()),
             events: RefCell::new(Vec::new()),
         }
     }
@@ -33,10 +38,16 @@ impl Host for Fake<'_> {
         if self.embedded.borrow().len() >= self.cancel_after.get() {
             return Err("Operation cancelled".into());
         }
+        if self.busy_checks.get() > 0 && self.embedded.borrow().len() >= 2 {
+            self.busy_checks.set(self.busy_checks.get() - 1);
+            return Err("STORAGE_ERROR: database is locked".into());
+        }
         Ok(())
     }
 
     fn embed(&self, path: &str, content: &str) -> Result<(), String> {
+        let stem = std::path::Path::new(path).file_stem().unwrap();
+        self.attempts.borrow_mut().push(stem.to_string_lossy().into_owned());
         if content == "bad" {
             return Err("model refused".into());
         }
@@ -244,6 +255,23 @@ fn a_run_stops_when_the_vault_folder_is_not_there() {
     let host = Fake::new(conn);
     assert!(run(conn, &setup.vault, &host).is_err());
     assert_eq!(failed_after(&host), 0);
+}
+
+#[test]
+fn a_database_busy_for_longer_delays_the_run_instead_of_ending_it() {
+    let setup = Setup::new();
+    let conn = &setup.db.conn;
+    setup.note("a", 40, Some("text"));
+    setup.note("refused", 30, Some("bad"));
+    setup.note("b", 20, Some("text"));
+    setup.note("c", 10, Some("text"));
+    let host = Fake::new(conn);
+    // The run's own check, and then the ones asking whether it is still wanted.
+    host.busy_checks.set(3);
+    assert_eq!(run_patiently(conn, &setup.vault, &host).unwrap(), 3);
+    assert_eq!(host.names(), ["a", "b", "c"]);
+    assert_eq!(*host.attempts.borrow(), ["a", "refused", "b", "c"]);
+    assert_eq!(failed_after(&host), 1);
 }
 
 #[test]

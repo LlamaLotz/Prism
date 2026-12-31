@@ -573,6 +573,49 @@ fn draining_pauses_between_its_transactions() {
 }
 
 #[test]
+fn a_busy_database_delays_a_delete_and_nothing_hidden_goes_unsaid() {
+    let v = Vault::new(20);
+    let conn = &v.db.conn;
+    conn.busy_timeout(std::time::Duration::from_millis(20)).unwrap();
+    let folders = [v.path("zz"), v.path("F")];
+    for (folder, name) in folders.iter().zip(["zz", "F"]) {
+        request(conn, &v.scope.vault_id, folder).unwrap();
+        delete_files(&v, name);
+    }
+    // Another writer takes the database as the second folder is started.
+    let first = std::cell::RefCell::new(None::<String>);
+    let blocked = std::cell::Cell::new(false);
+    let physical = |path: &str| {
+        if folders.iter().any(|folder| folder == path) && !blocked.get() {
+            let seen = first.borrow().clone();
+            match seen {
+                None => *first.borrow_mut() = Some(path.into()),
+                Some(seen) if seen != path => {
+                    blocked.set(true);
+                    let other = Connection::open(&v.db_path).unwrap();
+                    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                        drop(other);
+                    });
+                }
+                Some(_) => {}
+            }
+        }
+        PathBuf::from(path)
+    };
+    let (done, result) =
+        finish_retrying(conn, &v.scope.vault_id, &v.root, &physical, &|| true);
+    result.unwrap();
+    assert!(blocked.get());
+    assert_eq!(done.notes.len(), 25);
+    let mut gone = done.folders.clone();
+    gone.sort();
+    assert_eq!(gone, ["F", "zz"]);
+    assert_eq!(count(conn, "SELECT count(*) FROM purge_queue", &[]), 0);
+}
+
+#[test]
 #[ignore = "timing: a folder of 10,000 notes"]
 fn removing_ten_thousand_notes() {
     let v = Vault::new(10_000);

@@ -93,6 +93,10 @@ pub trait Host {
     /// Releases the job slot and waits a moment.
     fn wait(&self) -> Result<(), String>;
     fn emit(&self, progress: &EmbeddingProgress);
+    /// Before each try of a run.
+    fn resume(&self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 fn error(e: rusqlite::Error) -> String {
@@ -192,14 +196,23 @@ fn recount_behind(app: &tauri::AppHandle, vault_id: &str) {
     });
 }
 
+/// What a run keeps when it is started again after a busy database.
+#[derive(Default)]
+struct Session {
+    /// Notes embedded by all tries.
+    done: usize,
+    /// Notes already attempted out of order (the ones that were open).
+    attempted: HashSet<String>,
+    /// Notes that could not be embedded: counted once, not tried again.
+    failed: HashSet<String>,
+}
+
 struct Run<'a, H: Host> {
     conn: &'a Connection,
     vault_id: &'a str,
     host: &'a H,
     progress: EmbeddingProgress,
-    done: usize,
-    /// Notes already attempted out of order (the ones that were open).
-    attempted: HashSet<String>,
+    session: &'a mut Session,
     /// Notes to try again: the database was busy.
     busy: Vec<String>,
     last_emit: Option<Instant>,
@@ -245,13 +258,14 @@ impl<H: Host> Run<'_, H> {
         let outcome = std::fs::read_to_string(path)
             .map_err(|e| e.to_string())
             .and_then(|content| self.host.embed(path, &content));
+        if outcome.is_ok() {
+            self.progress.embedded_notes += 1;
+            self.session.done += 1;
+        }
         // A cancelled job fails inside the embed call; report that, not a bad note.
         self.host.check()?;
         match outcome {
-            Ok(()) => {
-                self.progress.embedded_notes += 1;
-                self.done += 1;
-            }
+            Ok(()) => {}
             Err(e) if crate::db::is_busy(&e) => self.busy.push(path.to_string()),
             Err(e) if !vault_there(self.conn, self.vault_id) => {
                 return Err(format!("The vault folder is not available: {e}"));
@@ -264,7 +278,8 @@ impl<H: Host> Run<'_, H> {
             }
             Err(e) => {
                 log::warn!("could not embed a note: {e}");
-                self.progress.failed_notes += 1;
+                self.session.failed.insert(path.to_string());
+                self.progress.failed_notes = self.session.failed.len() as u64;
             }
         }
         self.publish(false);
@@ -275,7 +290,7 @@ impl<H: Host> Run<'_, H> {
         let Some(path) = opened().lock().ok().and_then(|slot| slot.clone()) else {
             return Ok(());
         };
-        if self.attempted.contains(&path) {
+        if self.session.attempted.contains(&path) || self.session.failed.contains(&path) {
             return Ok(());
         }
         let pending: Option<bool> = self
@@ -286,7 +301,7 @@ impl<H: Host> Run<'_, H> {
             .optional()
             .map_err(error)?;
         if pending == Some(true) {
-            self.attempted.insert(path.clone());
+            self.session.attempted.insert(path.clone());
             self.embed(&path)?;
         }
         Ok(())
@@ -333,7 +348,7 @@ impl<H: Host> Run<'_, H> {
                 }
                 self.hold()?;
                 self.take_open_note(model)?;
-                if !self.attempted.contains(&path) {
+                if !self.session.attempted.contains(&path) && !self.session.failed.contains(&path) {
                     self.embed(&path)?;
                 }
             }
@@ -346,6 +361,15 @@ impl<H: Host> Run<'_, H> {
 
 /// Embeds every pending note of a vault and returns how many succeeded.
 pub fn run(conn: &Connection, vault_id: &str, host: &impl Host) -> Result<usize, String> {
+    run_session(conn, vault_id, host, &mut Session::default())
+}
+
+fn run_session(
+    conn: &Connection,
+    vault_id: &str,
+    host: &impl Host,
+    session: &mut Session,
+) -> Result<usize, String> {
     let model = gemma::MODEL_SIGNATURE;
     let (embedded, total) = counts(conn, vault_id, model)?;
     // Only the figures shown meanwhile: no reason to give up the run.
@@ -360,11 +384,10 @@ pub fn run(conn: &Connection, vault_id: &str, host: &impl Host) -> Result<usize,
             state: "running".into(),
             embedded_notes: embedded,
             total_notes: total,
-            failed_notes: 0,
+            failed_notes: session.failed.len() as u64,
             reason: None,
         },
-        done: 0,
-        attempted: HashSet::new(),
+        session,
         busy: Vec::new(),
         last_emit: None,
     };
@@ -389,7 +412,21 @@ pub fn run(conn: &Connection, vault_id: &str, host: &impl Host) -> Result<usize,
     if let Ok(mut map) = running().lock() {
         map.remove(vault_id);
     }
-    result.map(|()| run.done)
+    result.map(|()| run.session.done)
+}
+
+/// [`run`] that waits out a busy database.
+fn run_patiently(conn: &Connection, vault_id: &str, host: &impl Host) -> Result<usize, String> {
+    let mut session = Session::default();
+    crate::db::retry_busy(&|| still_wanted(host), || {
+        host.resume()?;
+        run_session(conn, vault_id, host, &mut session)
+    })
+}
+
+/// Whether the job goes on. A database too busy to say has not cancelled it.
+fn still_wanted(host: &impl Host) -> bool {
+    !matches!(host.check(), Err(e) if !crate::db::is_busy(&e))
 }
 
 /// Progress for the active vault: the running backfill's, else the stored state.
@@ -477,6 +514,11 @@ impl Host for AppHost<'_> {
         self.job.check()
     }
 
+    fn resume(&self) -> Result<(), String> {
+        // Takes the slot again if a busy database stopped it being taken.
+        self.job.yield_background()
+    }
+
     fn embed(&self, path: &str, content: &str) -> Result<(), String> {
         // Fetched per note so a long pause lets the idle model be unloaded.
         let state = self.app.state::<crate::AppState>();
@@ -535,10 +577,11 @@ pub fn run_job(
     app: &tauri::AppHandle,
     job: &crate::knowledge::jobs::JobContext,
 ) -> Result<usize, String> {
-    let conn = crate::db::init_db(app)?;
+    let host = AppHost { app, job };
+    let conn = crate::db::retry_busy(&|| still_wanted(&host), || crate::db::init_db(app))?;
     // A model that cannot load is one error, not one failure per note.
     crate::get_embedding_engine(&app.state::<crate::AppState>(), app)?;
-    run(&conn, &job.scope.vault_id, &AppHost { app, job })
+    run_patiently(&conn, &job.scope.vault_id, &host)
 }
 
 /// Power and keyboard state. Only Windows reports them; elsewhere the backfill
