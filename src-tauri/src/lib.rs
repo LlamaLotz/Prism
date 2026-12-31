@@ -33,6 +33,7 @@ mod search;
 pub mod linker;
 pub mod menu;
 mod path_util;
+mod purge;
 mod structure;
 mod topics;
 mod vault_tree;
@@ -1695,6 +1696,7 @@ fn create_file_blocking(
     } else {
         logical.clone()
     };
+    purge::check_not_deleting(&logical)?;
 
     if let Some(parent) = physical.parent() {
         if !parent.exists() {
@@ -1858,6 +1860,7 @@ fn create_folder_blocking(
     } else {
         logical.clone()
     };
+    purge::check_not_deleting(&logical)?;
     fs::create_dir_all(&physical).map_err(|e| e.to_string())?;
     let folder_rel = vault_tree::relative_slashes(&tree_root, &logical)
         .unwrap_or_else(|| validated_relative_path.to_string_lossy().replace('\\', "/"));
@@ -1894,7 +1897,7 @@ fn delete_folder_blocking(
     relative_path: String,
     only_if_empty: Option<bool>,
 ) -> Result<(), String> {
-    let _mutation = knowledge::operations::lock()?;
+    let mutation = knowledge::operations::lock()?;
     let root = path_util::resolve_vault_root(Path::new(&vault_path))?;
     let validated_relative_path = validate_vault_relative_path(&relative_path, false)?;
     let active = knowledge::current(&app_handle)
@@ -1962,44 +1965,48 @@ fn delete_folder_blocking(
         }
     }
 
-    suppress_self_write(&dir, SELF_WRITE_MASK_MS);
-    engine::indexer::suppress_prefix_self_write(&dir, 5_000);
-    fs::remove_dir_all(&dir).map_err(|e| format!("Failed to delete folder: {e}"))?;
+    purge::check_not_deleting(&logical)?;
     let folder_rel = vault_tree::relative_slashes(&tree_root, &logical)
         .unwrap_or_else(|| validated_relative_path.to_string_lossy().replace('\\', "/"));
-    if let Ok(conn) = db::init_db(&app_handle) {
-        let root_key = vault_tree::vault_root_key(&tree_root);
-        let removed_folders =
-            vault_tree::remove_folder_rows(&conn, &root_key, &folder_rel).unwrap_or_default();
-        let logical_id = path_util::path_id(&logical);
-        let base = logical_id.trim_end_matches(['/', '\\']);
-        let sep = if base.contains('\\') { '\\' } else { '/' };
-        let note_prefix = format!("{base}{sep}");
-        let note_prefix_upper = vault_tree::prefix_upper_bound(&note_prefix);
-        let removed_notes: Vec<String> = {
-            let mut stmt = match conn.prepare(
-                "SELECT id FROM notes
-                 WHERE id=?1 OR (id >= ?2 AND id < ?3)",
-            ) {
-                Ok(stmt) => stmt,
-                Err(_) => return Ok(()),
-            };
-            let rows = match stmt.query_map(
-                params![base, note_prefix, note_prefix_upper],
-                |r| r.get::<_, String>(0),
-            ) {
-                Ok(rows) => rows.filter_map(Result::ok).collect(),
-                Err(_) => Vec::new(),
-            };
-            rows
-        };
-        for note in &removed_notes {
-            purge_deleted_note_rows(&conn, note);
+    let folder_id = path_util::path_id(&logical);
+    let vault_id = active.as_ref().map(|s| s.vault_id.clone()).unwrap_or_default();
+    let conn = db::init_db(&app_handle).ok();
+    // Recorded first: a run cut short is finished when the vault is next opened.
+    if let Some(conn) = &conn {
+        purge::request(conn, &vault_id, &folder_id)?;
+    }
+    // The files can take long to remove; other notes are saved meanwhile, and
+    // nothing is written into this folder.
+    let deleting = purge::Deleting::new(&logical);
+    drop(mutation);
+    suppress_self_write(&dir, SELF_WRITE_MASK_MS);
+    engine::indexer::suppress_prefix_self_write(&dir, 5_000);
+    if let Err(e) = fs::remove_dir_all(&dir) {
+        if let Some(conn) = &conn {
+            let _ = purge::cancel(conn, &vault_id, &folder_id);
         }
+        return Err(format!("Failed to delete folder: {e}"));
+    }
+    engine::indexer::suppress_prefix_self_write(&dir, 5_000);
+    if let Some(conn) = conn {
+        let root_key = vault_tree::vault_root_key(&tree_root);
+        // Out of view now; the rest of the rows go behind the command.
+        let hidden = purge::hide(
+            &conn,
+            &vault_id,
+            &folder_id,
+            Some((&root_key, &folder_rel)),
+            &|path| !router.resolve_physical_for_read(&tree_root, Path::new(path)).exists(),
+        )
+        .unwrap_or_else(|e| {
+            log::warn!("a deleted folder is still to be cleared: {e}");
+            Default::default()
+        });
+        drop(deleting);
         bump_dictionary_revision(&app_handle);
         let mut draft = vault_tree::VaultTreeDeltaDraft::new("deleted");
-        draft.removed_paths = removed_notes;
-        draft.removed_folders = removed_folders;
+        draft.removed_paths = hidden.notes;
+        draft.removed_folders = hidden.folders;
         vault_tree::emit_delta_best_effort(
             &app_handle,
             Some(&conn),
@@ -2007,6 +2014,11 @@ fn delete_folder_blocking(
             &root_key,
             draft,
         );
+        match &active {
+            Some(scope) => purge::finish_behind(&app_handle, &conn, scope)?,
+            // No vault is open to finish it later.
+            None => purge::drain(&conn, &vault_id)?,
+        }
     }
     Ok(())
 }

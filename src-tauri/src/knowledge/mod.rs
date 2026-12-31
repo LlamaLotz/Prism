@@ -190,6 +190,7 @@ pub(crate) fn activate_if(
     *state.active.lock().map_err(|_| "Runtime unavailable")? = Some(scope.clone());
     crate::db::pool::shared().clear();
     crate::relocation::recover_pending(app, &conn, &scope)?;
+    crate::purge::finish_behind(app, &conn, &scope)?;
     jobs::vault_generation_changed(&scope);
     *state.embeddings.lock().unwrap() = None;
     state.approvals.lock().unwrap().clear();
@@ -2198,7 +2199,7 @@ pub fn validate_path(app: &tauri::AppHandle, path: &Path) -> Result<(), String> 
     if crate::path_util::relative_to(&scope.root, &resolved).is_none() {
         return Err("Path is outside the active vault".into());
     }
-    Ok(())
+    crate::purge::check_not_deleting(path)
 }
 
 #[derive(Serialize)]

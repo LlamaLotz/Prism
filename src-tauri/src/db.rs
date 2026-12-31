@@ -597,6 +597,14 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         CREATE INDEX IF NOT EXISTS idx_vault_relocations_vault
             ON vault_relocations(vault_root, state);
 
+        -- Deleted folders whose rows are still being removed (see purge.rs).
+        CREATE TABLE IF NOT EXISTS purge_queue (
+            vault_id TEXT NOT NULL,
+            folder INTEGER NOT NULL,
+            path TEXT NOT NULL,
+            PRIMARY KEY(vault_id, folder, path)
+        );
+
         CREATE TABLE IF NOT EXISTS resolved_graph_edges (
             source TEXT NOT NULL,
             target TEXT NOT NULL,

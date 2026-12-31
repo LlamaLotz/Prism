@@ -1,0 +1,409 @@
+//! Removes the index rows of a deleted folder, without holding up saving.
+//!
+//! In two passes of short transactions of a fixed number of notes. [`hide`]
+//! takes the notes out of everything the app shows: it marks them deleted and
+//! drops the light rows that readers reach by path. [`drain`] then removes the
+//! heavy rows (search index, links of the text, vectors). Both are recorded in
+//! `purge_queue`, so a run cut short is finished when the vault is next opened.
+//!
+//! A note is only hidden while its file is missing, and the heavy rows kept
+//! under its path are only removed while no new note has that path, so what is
+//! created at the same place meanwhile keeps its own rows.
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use rusqlite::{params, Connection, OptionalExtension};
+
+use crate::{db, knowledge, vault_tree};
+
+/// Notes taken out of view in one transaction.
+const HIDE_BATCH: usize = 100;
+/// Notes whose heavy rows go in one transaction.
+const PURGE_BATCH: usize = 25;
+
+/// Folders whose files are being removed right now.
+static DELETING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn deleting() -> std::sync::MutexGuard<'static, Vec<String>> {
+    DELETING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn folder_key(path: &Path) -> String {
+    let key = crate::path_util::compare_key(&crate::path_util::path_id(path));
+    key.trim_end_matches(['/', '\\']).to_string()
+}
+
+/// Held while a folder's files are removed, so nothing is written into it.
+pub(crate) struct Deleting(String);
+
+impl Deleting {
+    pub(crate) fn new(folder: &Path) -> Self {
+        let key = folder_key(folder);
+        deleting().push(key.clone());
+        Self(key)
+    }
+}
+
+impl Drop for Deleting {
+    fn drop(&mut self) {
+        let mut folders = deleting();
+        if let Some(at) = folders.iter().position(|folder| *folder == self.0) {
+            folders.swap_remove(at);
+        }
+    }
+}
+
+/// Refuses a path inside a folder that is being deleted.
+pub(crate) fn check_not_deleting(path: &Path) -> Result<(), String> {
+    let folders = deleting();
+    if folders.is_empty() {
+        return Ok(());
+    }
+    let key = folder_key(path);
+    let inside = folders.iter().any(|folder| {
+        key.strip_prefix(folder.as_str())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '\\']))
+    });
+    if inside {
+        return Err("CONFLICT: This folder is being deleted".into());
+    }
+    Ok(())
+}
+
+fn error(e: rusqlite::Error) -> String {
+    e.to_string()
+}
+
+/// Records that the notes under `folder` (a path id) are to be removed.
+pub(crate) fn request(conn: &Connection, vault_id: &str, folder: &str) -> Result<(), String> {
+    conn.execute(
+        "INSERT OR IGNORE INTO purge_queue(vault_id,folder,path) VALUES (?1,1,?2)",
+        params![vault_id, folder],
+    )
+    .map_err(error)?;
+    Ok(())
+}
+
+/// Withdraws a [`request`] that nothing came of.
+pub(crate) fn cancel(conn: &Connection, vault_id: &str, folder: &str) -> Result<(), String> {
+    conn.execute(
+        "DELETE FROM purge_queue WHERE vault_id=?1 AND folder=1 AND path=?2",
+        params![vault_id, folder],
+    )
+    .map_err(error)?;
+    Ok(())
+}
+
+/// What [`hide`] took out of view.
+#[derive(Default)]
+pub(crate) struct Hidden {
+    pub notes: Vec<String>,
+    pub folders: Vec<String>,
+}
+
+/// The paths of the notes below `folder`, with or without a `notes` row.
+fn notes_below(conn: &Connection, folder: &str) -> Result<Vec<String>, String> {
+    let base = folder.trim_end_matches(['/', '\\']);
+    let sep = if base.contains('\\') { '\\' } else { '/' };
+    let prefix = format!("{base}{sep}");
+    let upper = vault_tree::prefix_upper_bound(&prefix);
+    let mut stmt = conn
+        .prepare(
+            "SELECT id FROM notes WHERE id >= ?1 AND id < ?2
+             UNION
+             SELECT path FROM knowledge_notes WHERE deleted=0 AND path >= ?1 AND path < ?2",
+        )
+        .map_err(error)?;
+    let paths = stmt
+        .query_map(params![prefix, upper], |r| r.get(0))
+        .map_err(error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(error)?;
+    Ok(paths)
+}
+
+/// Turns cascades off for as long as it lives: [`hide`] drops the `notes` rows
+/// and leaves what hangs from them to [`drain`].
+struct NoCascade<'a>(&'a Connection);
+
+impl<'a> NoCascade<'a> {
+    fn new(conn: &'a Connection) -> Result<Self, String> {
+        conn.execute_batch("PRAGMA foreign_keys=OFF").map_err(error)?;
+        Ok(Self(conn))
+    }
+}
+
+impl Drop for NoCascade<'_> {
+    fn drop(&mut self) {
+        if let Err(e) = self.0.execute_batch("PRAGMA foreign_keys=ON") {
+            log::error!("could not restore foreign keys: {e}");
+        }
+    }
+}
+
+const LISTED: &str = "(SELECT value FROM json_each(?1))";
+
+fn hide_batch(conn: &Connection, vault_id: &str, paths: &str) -> Result<(), String> {
+    let vaults: Vec<String> = {
+        let mut stmt = conn
+            .prepare_cached(&format!(
+                "SELECT DISTINCT vault_id FROM knowledge_notes WHERE path IN {LISTED} AND deleted=0"
+            ))
+            .map_err(error)?;
+        let rows = stmt.query_map([paths], |r| r.get(0)).map_err(error)?;
+        rows.collect::<Result<_, _>>().map_err(error)?
+    };
+    for vault in &vaults {
+        knowledge::bump_vault_revision(conn, vault)?;
+    }
+    let run = |sql: String| -> Result<(), String> {
+        conn.prepare_cached(&sql)
+            .and_then(|mut stmt| stmt.execute([paths]))
+            .map(|_| ())
+            .map_err(error)
+    };
+    run(format!(
+        "INSERT INTO knowledge_events(vault_id,kind,entity_id)
+         SELECT vault_id,'note_deleted',id FROM knowledge_notes WHERE path IN {LISTED} AND deleted=0"
+    ))?;
+    run(format!(
+        "UPDATE knowledge_notes SET deleted=1,revision=revision+1,updated_at=unixepoch()
+         WHERE path IN {LISTED} AND deleted=0"
+    ))?;
+    for (table, column) in [
+        ("links", "source"),
+        ("links", "target"),
+        ("backlinks", "source_path"),
+        ("backlinks", "target_path"),
+        ("resolved_graph_edges", "source"),
+        ("resolved_graph_edges", "target"),
+        ("denied_links", "note_path"),
+        ("tags", "note_id"),
+        ("aliases", "note_id"),
+        ("notes", "id"),
+    ] {
+        run(format!("DELETE FROM {table} WHERE {column} IN {LISTED}"))?;
+    }
+    conn.prepare_cached(&format!(
+        "DELETE FROM graph_node_degree WHERE vault_id=?2 AND note_id IN {LISTED}"
+    ))
+    .and_then(|mut stmt| stmt.execute(params![paths, vault_id]))
+    .map_err(error)?;
+    conn.prepare_cached(
+        "INSERT OR IGNORE INTO purge_queue(vault_id,folder,path)
+         SELECT ?2,0,value FROM json_each(?1)",
+    )
+    .and_then(|mut stmt| stmt.execute(params![paths, vault_id]))
+    .map_err(error)?;
+    db::bump_tag_generation(conn)?;
+    Ok(())
+}
+
+/// Takes the notes under a requested `folder` whose files are gone out of view,
+/// and with `folder_rows` (the vault's key and the folder's relative path) the
+/// folder itself.
+pub(crate) fn hide(
+    conn: &Connection,
+    vault_id: &str,
+    folder: &str,
+    mut folder_rows: Option<(&str, &str)>,
+    is_gone: &dyn Fn(&str) -> bool,
+) -> Result<Hidden, String> {
+    let paths = notes_below(conn, folder)?;
+    let _no_cascade = NoCascade::new(conn)?;
+    let mut hidden = Hidden::default();
+    let mut batches = paths.chunks(HIDE_BATCH);
+    loop {
+        let batch = batches.next();
+        if batch.is_none() && folder_rows.is_none() {
+            break;
+        }
+        let _mutation = knowledge::operations::lock_batch()?;
+        let gone: Vec<&String> = batch
+            .unwrap_or_default()
+            .iter()
+            .filter(|path| is_gone(path))
+            .collect();
+        let tx = db::begin_immediate(conn)?;
+        if let Some((root_key, folder_rel)) = folder_rows.take() {
+            hidden.folders = vault_tree::remove_folder_rows(&tx, root_key, folder_rel)?;
+        }
+        if !gone.is_empty() {
+            let json = serde_json::to_string(&gone).map_err(|e| e.to_string())?;
+            hide_batch(&tx, vault_id, &json)?;
+        }
+        tx.commit().map_err(error)?;
+        hidden.notes.extend(gone.into_iter().cloned());
+    }
+    cancel(conn, vault_id, folder)?;
+    db::note_graph_changed();
+    Ok(hidden)
+}
+
+fn drain_batch(conn: &Connection, vault_id: &str, paths: &str) -> Result<(), String> {
+    // A new note at the same path owns what is stored under it now.
+    let dead: Vec<String> = {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT value FROM json_each(?1)
+                 WHERE NOT EXISTS(SELECT 1 FROM notes WHERE id=value)",
+            )
+            .map_err(error)?;
+        let rows = stmt.query_map([paths], |r| r.get(0)).map_err(error)?;
+        rows.collect::<Result<_, _>>().map_err(error)?
+    };
+    let dead = serde_json::to_string(&dead).map_err(|e| e.to_string())?;
+    for table in [
+        "block_embeddings",
+        "embeddings",
+        "note_embeddings",
+        "block_vectors_i8",
+        "tags",
+        "aliases",
+    ] {
+        if !knowledge::table_exists(conn, table) {
+            continue;
+        }
+        conn.prepare_cached(&format!("DELETE FROM {table} WHERE note_id IN {LISTED}"))
+            .and_then(|mut stmt| stmt.execute([&dead]))
+            .map_err(error)?;
+    }
+    // Only rows still marked deleted: a note saved there again is live.
+    let notes: Vec<(String, String)> = {
+        let mut stmt = conn
+            .prepare_cached(&format!(
+                "SELECT id,path FROM knowledge_notes WHERE path IN {LISTED} AND deleted<>0"
+            ))
+            .map_err(error)?;
+        let rows = stmt
+            .query_map([&dead], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(error)?;
+        rows.collect::<Result<_, _>>().map_err(error)?
+    };
+    for (id, path) in &notes {
+        knowledge::delete_note_fts_rows(conn, id)?;
+        knowledge::delete_note_edges(conn, id, path)?;
+        for sql in [
+            "DELETE FROM block_vectors_i8 WHERE note_id=?1",
+            "DELETE FROM knowledge_chunk_blocks WHERE note_id=?1",
+        ] {
+            conn.prepare_cached(sql)
+                .and_then(|mut stmt| stmt.execute([id]))
+                .map_err(error)?;
+        }
+        conn.prepare_cached("DELETE FROM graph_node_degree WHERE vault_id=?1 AND note_id=?2")
+            .and_then(|mut stmt| stmt.execute(params![vault_id, id]))
+            .map_err(error)?;
+    }
+    conn.prepare_cached(&format!(
+        "DELETE FROM purge_queue WHERE vault_id=?2 AND folder=0 AND path IN {LISTED}"
+    ))
+    .and_then(|mut stmt| stmt.execute(params![paths, vault_id]))
+    .map_err(error)?;
+    Ok(())
+}
+
+/// Removes the next batch of queued heavy rows. False when none is left.
+pub(crate) fn drain_step(conn: &Connection, vault_id: &str) -> Result<bool, String> {
+    let _mutation = knowledge::operations::lock_batch()?;
+    let tx = db::begin_immediate(conn)?;
+    let paths: Vec<String> = {
+        let mut stmt = tx
+            .prepare_cached(
+                "SELECT path FROM purge_queue WHERE vault_id=?1 AND folder=0
+                 ORDER BY path LIMIT ?2",
+            )
+            .map_err(error)?;
+        let rows = stmt
+            .query_map(params![vault_id, PURGE_BATCH as i64], |r| r.get(0))
+            .map_err(error)?;
+        rows.collect::<Result<_, _>>().map_err(error)?
+    };
+    if paths.is_empty() {
+        return Ok(false);
+    }
+    let json = serde_json::to_string(&paths).map_err(|e| e.to_string())?;
+    drain_batch(&tx, vault_id, &json)?;
+    tx.commit().map_err(error)?;
+    Ok(true)
+}
+
+pub(crate) fn drain(conn: &Connection, vault_id: &str) -> Result<(), String> {
+    static DRAINING: Mutex<()> = Mutex::new(());
+    let _one = DRAINING.lock().unwrap_or_else(|e| e.into_inner());
+    while drain_step(conn, vault_id)? {}
+    db::note_graph_changed();
+    Ok(())
+}
+
+/// Finishes what was requested for a vault: folders first, then heavy rows.
+pub(crate) fn finish(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+    physical: &dyn Fn(&str) -> PathBuf,
+) -> Result<(), String> {
+    let folders: Vec<String> = {
+        let mut stmt = conn
+            .prepare("SELECT path FROM purge_queue WHERE vault_id=?1 AND folder=1")
+            .map_err(error)?;
+        let rows = stmt.query_map([vault_id], |r| r.get(0)).map_err(error)?;
+        rows.collect::<Result<_, _>>().map_err(error)?
+    };
+    let root_key = vault_tree::vault_root_key(root);
+    for folder in folders {
+        // The folder's own row stays if a folder is there again.
+        let rel = (!physical(&folder).is_dir())
+            .then(|| vault_tree::relative_slashes(root, Path::new(&folder)))
+            .flatten();
+        hide(
+            conn,
+            vault_id,
+            &folder,
+            rel.as_deref().map(|rel| (root_key.as_str(), rel)),
+            &|path| !physical(path).exists(),
+        )?;
+    }
+    drain(conn, vault_id)
+}
+
+/// Whether anything is queued for the vault.
+fn queued(conn: &Connection, vault_id: &str) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT 1 FROM purge_queue WHERE vault_id=?1 LIMIT 1",
+        [vault_id],
+        |_| Ok(()),
+    )
+    .optional()
+    .map(|found| found.is_some())
+    .map_err(error)
+}
+
+/// Runs [`finish`] on a thread of its own, if there is anything to do.
+pub(crate) fn finish_behind(
+    app: &tauri::AppHandle,
+    conn: &Connection,
+    scope: &knowledge::Scope,
+) -> Result<(), String> {
+    if !queued(conn, &scope.vault_id)? {
+        return Ok(());
+    }
+    let (app, scope) = (app.clone(), scope.clone());
+    std::thread::spawn(move || {
+        let router = crate::relocation::router_from_app(&app);
+        let done = db::init_db(&app).and_then(|conn| {
+            finish(&conn, &scope.vault_id, &scope.root, &|path| {
+                router.resolve_physical_for_read(&scope.root, Path::new(path))
+            })
+        });
+        if let Err(e) = done {
+            log::warn!("a deleted folder is still to be cleared: {e}");
+        }
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "purge_tests.rs"]
+mod tests;
