@@ -19,6 +19,27 @@ use crate::db;
 use crate::vault_tree;
 use crate::vault_tree::{parent_rel_of, rel_under};
 
+/// A folder and everything in it: `?2` the folder, `?4` it with a separator,
+/// `?3` the end of that range.
+///
+/// The folder and its content are sought apart: `Area 2` and the like sort
+/// between them, and one range over both would walk those for every page.
+pub(crate) const RELOCATE_PATHS_PAGE_SQL: &str = "SELECT path FROM knowledge_notes
+     WHERE vault_id=?1 AND deleted=0 AND path = ?2 AND +path > ?5
+     UNION ALL
+     SELECT path FROM knowledge_notes
+     WHERE vault_id=?1 AND deleted=0
+       AND path >= max(?4, ?5) AND path < ?3 AND +path > ?5
+     ORDER BY path
+     LIMIT 1000";
+/// The same for legacy rows, which leave the range as they are moved.
+pub(crate) const RELOCATE_LEGACY_PAGE_SQL: &str = "SELECT id FROM notes
+     WHERE id = ?1
+     UNION ALL
+     SELECT id FROM notes WHERE id >= ?3 AND id < ?2
+     ORDER BY id
+     LIMIT 1000";
+
 /// Notes re-keyed per hold of the mutation lock.
 const RELOCATION_SLICE: usize = 25;
 
@@ -1395,15 +1416,7 @@ pub fn run_relocation_job(
             let chunk: Vec<String> = {
                 if folder_kind {
                     let mut stmt = conn
-                        .prepare(
-                            "SELECT path FROM knowledge_notes
-                             WHERE vault_id=?1 AND deleted=0
-                               AND path >= ?2 AND path < ?3
-                               AND (path = ?2 OR path >= ?4)
-                               AND path > ?5
-                             ORDER BY path
-                             LIMIT 1000",
-                        )
+                        .prepare(RELOCATE_PATHS_PAGE_SQL)
                         .map_err(|e| e.to_string())?;
                     let rows = stmt
                         .query_map(
@@ -1503,13 +1516,7 @@ pub fn run_relocation_job(
             loop {
                 let rows: Vec<String> = {
                     let mut stmt = conn
-                        .prepare(
-                            "SELECT id FROM notes
-                             WHERE id >= ?1 AND id < ?2
-                               AND (id = ?1 OR id >= ?3)
-                             ORDER BY id
-                             LIMIT 1000",
-                        )
+                        .prepare(RELOCATE_LEGACY_PAGE_SQL)
                         .map_err(|e| e.to_string())?;
                     let rows = stmt
                         .query_map(

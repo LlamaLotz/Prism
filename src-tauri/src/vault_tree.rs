@@ -164,12 +164,17 @@ const FOLDER_NOTES_ALL_SQL: &str =
      FROM notes
      WHERE parent_rel = ?1 AND id >= ?2 AND id < ?3
      ORDER BY title COLLATE NOCASE, id";
-const FOLDER_NOTES_CURSOR_SQL: &str =
+/// The rest of the cursor's title, then the later titles. One `>= title`
+/// range would walk every earlier note of an equal title for each page.
+pub(crate) const FOLDER_NOTES_CURSOR_SQL: &str =
     "SELECT id, title, COALESCE(parent_rel,''), mtime_ns, updated_at
      FROM notes
-     WHERE parent_rel = ?1 AND id >= ?2 AND id < ?3
-       AND title COLLATE NOCASE >= ?4
-       AND (title COLLATE NOCASE > ?4 OR id > ?5)
+     WHERE parent_rel = ?1 AND title COLLATE NOCASE = ?4
+       AND id >= max(?2, ?5) AND id < ?3 AND +id > ?5
+     UNION ALL
+     SELECT id, title, COALESCE(parent_rel,''), mtime_ns, updated_at
+     FROM notes
+     WHERE parent_rel = ?1 AND title COLLATE NOCASE > ?4 AND id >= ?2 AND id < ?3
      ORDER BY title COLLATE NOCASE, id
      LIMIT ?6";
 

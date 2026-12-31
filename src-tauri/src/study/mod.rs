@@ -369,9 +369,10 @@ const SUBSTRING_SCAN_MAX_NOTES: i64 = if cfg!(test) { 200 } else { 20_000 };
 /// Word matches considered per keystroke in a larger vault.
 const WORD_MATCH_LIMIT: i64 = 2000;
 
-const TITLE_PREFIX_PAGE_SQL: &str = "SELECT id,title,path FROM knowledge_notes
+pub(crate) const TITLE_PREFIX_PAGE_SQL: &str = "SELECT id,title,path FROM knowledge_notes
      WHERE vault_id=?1 AND deleted=0
-       AND title COLLATE NOCASE >= ?2 AND title COLLATE NOCASE < ?3
+       AND title COLLATE NOCASE >= max(?2 COLLATE NOCASE, ifnull(?4, ?2))
+       AND title COLLATE NOCASE < ?3
        AND (title COLLATE NOCASE > ?4 OR (title COLLATE NOCASE = ?4 AND id > ?5) OR ?4 IS NULL)
      ORDER BY title COLLATE NOCASE, id LIMIT ?6";
 const PATH_PREFIX_SQL: &str = "SELECT id,title,path FROM knowledge_notes

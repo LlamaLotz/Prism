@@ -1468,11 +1468,7 @@ pub fn rename_folder_paths(
     loop {
         let paths: Vec<String> = {
             let mut stmt = tx
-                .prepare_cached(
-                    "SELECT path FROM knowledge_notes
-                     WHERE path >= ?1 AND path < ?2 AND deleted=0 AND path > ?3
-                     ORDER BY path LIMIT 1000",
-                )
+                .prepare_cached(RENAME_PAGE_SQL)
                 .map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map(params![&old_prefix, &old_upper, &cursor], |r| r.get(0))
@@ -3178,11 +3174,17 @@ fn vault_path_range(root: &Path) -> (String, String) {
     (prefix, upper)
 }
 
-const TOPIC_TAG_PAGE_SQL: &str =
+/// The range start and the cursor are one seek bound: see
+/// `indexer::NOTE_IDS_PAGE_SQL`.
+pub(crate) const RENAME_PAGE_SQL: &str = "SELECT path FROM knowledge_notes
+     WHERE path >= max(?1, ?3) AND path < ?2 AND deleted=0 AND +path > ?3
+     ORDER BY path LIMIT 1000";
+
+pub(crate) const TOPIC_TAG_PAGE_SQL: &str =
     "SELECT DISTINCT t.note_id FROM tags t
      WHERE t.tag_name = ?1 COLLATE NOCASE
-       AND t.note_id >= ?2 AND t.note_id < ?3
-       AND t.note_id > ?4
+       AND t.note_id >= max(?2, ?4) AND t.note_id < ?3
+       AND +t.note_id > ?4
      ORDER BY t.note_id LIMIT ?5";
 
 fn topic_tag_paths(
@@ -4766,9 +4768,7 @@ email@physics.com, foo/@bar, :@colon, =@equals, [x](@paren)
         let id_plan = explain(NOTES_ID_SCOPE_SQL, &[&"id", &"/vault/", &"/vault0"]);
         assert!(id_plan.contains("SEARCH"), "id lookup must seek: {id_plan}");
         let rename_page_plan = explain(
-            "SELECT path FROM knowledge_notes
-             WHERE path >= ?1 AND path < ?2 AND deleted=0 AND path > ?3
-             ORDER BY path LIMIT 1000",
+            RENAME_PAGE_SQL,
             &[&"/vault/Area/", &"/vault/Area0", &""],
         );
         assert!(
@@ -5484,5 +5484,193 @@ email@physics.com, foo/@bar, :@colon, =@equals, [x](@paren)
         assert!(names.contains("SEARCH tags") && names.contains("idx_tags_name_nocase"), "{names}");
         let notes = plan(PRUNE_NOTES_PAGE_SQL, &[&"v", &0i64, &500i64]);
         assert!(notes.contains("SEARCH knowledge_notes"), "{notes}");
+    }
+}
+
+#[cfg(test)]
+mod paging_cost_tests {
+    use super::*;
+    use rusqlite::{params, ToSql};
+
+    /// Rows and SQLite VM steps of one run of a query. Steps count the rows
+    /// the query walked over, which the query plan does not show.
+    fn cost(c: &Connection, sql: &str, params: &[&dyn ToSql]) -> (usize, i32) {
+        let mut stmt = c.prepare(sql).unwrap();
+        let mut rows = stmt.query(params).unwrap();
+        let mut found = 0;
+        while rows.next().unwrap().is_some() {
+            found += 1;
+        }
+        drop(rows);
+        (found, stmt.get_status(rusqlite::StatementStatus::VmStep))
+    }
+
+    #[track_caller]
+    fn same_cost(what: &str, early: (usize, i32), late: (usize, i32)) {
+        assert_eq!(early.0, late.0, "{what}: the pages differ in size");
+        assert!(early.0 > 0, "{what}: empty page");
+        assert!(late.1 * 2 <= early.1 * 3, "{what}: {} steps early, {} late", early.1, late.1);
+    }
+
+    const N: usize = 6000;
+    const EARLY: usize = 100;
+    const LATE: usize = 4800;
+
+    fn note(c: &Connection, path: &str, title: &str, updated: i64) {
+        c.execute(
+            "INSERT INTO notes(id,title,path,parent_rel) VALUES (?1,?2,?1,'')",
+            params![path, title],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO knowledge_notes(id,vault_id,path,title,hash,updated_at) VALUES (?1,'v',?1,?2,'h',?3)",
+            params![path, title, updated],
+        )
+        .unwrap();
+        c.execute("INSERT INTO tags(note_id,tag_name) VALUES (?1,'topic')", [path])
+            .unwrap();
+    }
+
+    fn database() -> (tempfile::TempDir, Database) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path().join("paging.db")).unwrap();
+        (dir, db)
+    }
+
+    fn path(i: usize) -> String {
+        format!("/v/Area/n{i:05}.md")
+    }
+
+    #[test]
+    fn a_page_costs_the_same_wherever_it_starts() {
+        let (_dir, db) = database();
+        let c = &db.conn;
+        c.execute_batch("PRAGMA foreign_keys=OFF; BEGIN").unwrap();
+        for i in 0..N {
+            // Titles repeat in the second set below; here they are unique.
+            note(c, &path(i), &format!("t{i:05}"), 1000);
+        }
+        c.execute_batch("COMMIT").unwrap();
+        let (lower, upper) = ("/v/Area/", "/v/Area0");
+        let (early, late) = (path(EARLY), path(LATE));
+        let pair = |sql: &str, of: &dyn Fn(&str) -> (usize, i32)| same_cost(sql, of(&early), of(&late));
+
+        let sql = crate::engine::indexer::NOTE_IDS_PAGE_SQL;
+        pair(sql, &|after| cost(c, sql, params![lower, upper, after]));
+        let sql = crate::engine::indexer::NOTE_PATHS_PAGE_SQL;
+        pair(sql, &|after| cost(c, sql, params!["v", lower, upper, after]));
+        pair(RENAME_PAGE_SQL, &|after| cost(c, RENAME_PAGE_SQL, params![lower, upper, after]));
+        pair(TOPIC_TAG_PAGE_SQL, &|after| {
+            cost(c, TOPIC_TAG_PAGE_SQL, params!["Topic", lower, upper, after, 100])
+        });
+        let sql = crate::relocation::RELOCATE_PATHS_PAGE_SQL;
+        pair(sql, &|after| {
+            cost(c, sql, params!["v", "/v/Area", upper, lower, after])
+        });
+
+        // Every note has the same `updated_at`, as after a folder rename.
+        let id_at = |i: usize| -> String {
+            c.query_row(
+                "SELECT id FROM knowledge_notes WHERE vault_id='v' ORDER BY updated_at,id LIMIT 1 OFFSET ?1",
+                [i as i64],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let sql = crate::resolver::CHANGED_NOTES_SQL;
+        same_cost(
+            sql,
+            cost(c, sql, params!["v", 1000, id_at(EARLY), 201]),
+            cost(c, sql, params!["v", 1000, id_at(LATE), 201]),
+        );
+
+        let title = |i: usize| format!("t{i:05}");
+        let sql = crate::study::TITLE_PREFIX_PAGE_SQL;
+        same_cost(
+            sql,
+            cost(c, sql, params!["v", "t", "u", title(EARLY), path(EARLY), 101]),
+            cost(c, sql, params!["v", "t", "u", title(LATE), path(LATE), 101]),
+        );
+        let sql = crate::vault_tree::FOLDER_NOTES_CURSOR_SQL;
+        same_cost(
+            sql,
+            cost(c, sql, params!["", lower, upper, title(EARLY), path(EARLY), 101]),
+            cost(c, sql, params!["", lower, upper, title(LATE), path(LATE), 101]),
+        );
+    }
+
+    #[test]
+    fn a_folder_page_costs_the_same_among_equal_titles() {
+        let (_dir, db) = database();
+        let c = &db.conn;
+        c.execute_batch("PRAGMA foreign_keys=OFF; BEGIN").unwrap();
+        for i in 0..N {
+            note(c, &path(i), "Same", 1000);
+        }
+        c.execute_batch("COMMIT").unwrap();
+        let sql = crate::vault_tree::FOLDER_NOTES_CURSOR_SQL;
+        let at = |i: usize| cost(c, sql, params!["", "/v/Area/", "/v/Area0", "Same", path(i), 101]);
+        same_cost(sql, at(EARLY), at(LATE));
+    }
+
+    /// `Area 2`, `Area-old` and the like sort between a folder and its content.
+    #[test]
+    fn moving_a_folder_does_not_walk_its_neighbours_for_every_page() {
+        let pages = |siblings: usize| {
+            let (_dir, db) = database();
+            let c = &db.conn;
+            c.execute_batch("PRAGMA foreign_keys=OFF; BEGIN").unwrap();
+            for i in 0..siblings {
+                note(c, &format!("/v/Area {i:05}.md"), "s", 1000);
+            }
+            for i in 0..300 {
+                note(c, &path(i), "t", 1000);
+            }
+            c.execute_batch("COMMIT").unwrap();
+            let sql = crate::relocation::RELOCATE_PATHS_PAGE_SQL;
+            let knowledge = cost(c, sql, params!["v", "/v/Area", "/v/Area0", "/v/Area/", path(100)]);
+            let sql = crate::relocation::RELOCATE_LEGACY_PAGE_SQL;
+            let legacy = cost(c, sql, params!["/v/Area", "/v/Area0", "/v/Area/"]);
+            (knowledge, legacy)
+        };
+        let (alone, crowded) = (pages(0), pages(5000));
+        same_cost("knowledge rows", alone.0, crowded.0);
+        same_cost("legacy rows", alone.1, crowded.1);
+    }
+
+    #[test]
+    fn a_page_keeps_the_folder_itself_and_every_later_row() {
+        let (_dir, db) = database();
+        let c = &db.conn;
+        c.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        for p in ["/v/Area", "/v/Area 2.md", "/v/Area/", "/v/Area/a.md", "/v/Area/b.md", "/v/AreaB.md"] {
+            note(c, p, "t", 1000);
+        }
+        let list = |sql: &str, params: &[&dyn ToSql]| -> Vec<String> {
+            let mut stmt = c.prepare(sql).unwrap();
+            let rows = stmt.query_map(params, |r| r.get(0)).unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+        let (lower, upper) = ("/v/Area/", "/v/Area0");
+        let inside = ["/v/Area/", "/v/Area/a.md", "/v/Area/b.md"];
+        // The first page holds a row equal to the lower bound.
+        let sql = crate::engine::indexer::NOTE_IDS_PAGE_SQL;
+        assert_eq!(list(sql, params![lower, upper, ""]), inside);
+        assert_eq!(list(sql, params![lower, upper, "/v/Area/"]), inside[1..]);
+        // The cursor row is gone, as after a removal.
+        assert_eq!(list(sql, params![lower, upper, "/v/Area/a"]), inside[1..]);
+        let sql = crate::engine::indexer::NOTE_PATHS_PAGE_SQL;
+        assert_eq!(list(sql, params!["v", lower, upper, ""]), inside);
+        assert_eq!(list(sql, params!["v", lower, upper, "/v/Area/b.md"]), [""; 0]);
+        assert_eq!(list(RENAME_PAGE_SQL, params![lower, upper, ""]), inside);
+        assert_eq!(list(TOPIC_TAG_PAGE_SQL, params!["topic", lower, upper, "", 10]), inside);
+
+        let folder = ["/v/Area", "/v/Area/", "/v/Area/a.md", "/v/Area/b.md"];
+        let sql = crate::relocation::RELOCATE_PATHS_PAGE_SQL;
+        assert_eq!(list(sql, params!["v", "/v/Area", upper, lower, ""]), folder);
+        assert_eq!(list(sql, params!["v", "/v/Area", upper, lower, "/v/Area"]), folder[1..]);
+        assert_eq!(list(sql, params!["v", "/v/Area", upper, lower, "/v/Area/a.md"]), folder[3..]);
+        let sql = crate::relocation::RELOCATE_LEGACY_PAGE_SQL;
+        assert_eq!(list(sql, params!["/v/Area", upper, lower]), folder);
     }
 }

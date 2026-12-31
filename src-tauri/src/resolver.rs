@@ -1592,8 +1592,14 @@ const INLINE_CHANGES: usize = 200;
 /// Referrers a reader re-resolves inline before falling back.
 const INLINE_SOURCES: usize = 2000;
 
-const CHANGED_NOTES_SQL: &str = "SELECT id, path, title, deleted, updated_at FROM knowledge_notes
-     WHERE vault_id=?1 AND updated_at>=?2 AND (updated_at>?2 OR id>?3)
+/// The rest of the cursor's second, then the later ones: after a folder rename
+/// thousands of notes share an `updated_at`, and one `>=` range would walk the
+/// earlier of them for every page.
+pub(crate) const CHANGED_NOTES_SQL: &str = "SELECT id, path, title, deleted, updated_at FROM knowledge_notes
+     WHERE vault_id=?1 AND updated_at=?2 AND id>?3
+     UNION ALL
+     SELECT id, path, title, deleted, updated_at FROM knowledge_notes
+     WHERE vault_id=?1 AND updated_at>?2
      ORDER BY updated_at, id LIMIT ?4";
 const REFERRERS_BY_KEY_SQL: &str = "SELECT n.path FROM knowledge_edge_targets t
      CROSS JOIN knowledge_notes n ON n.id=t.source AND n.vault_id=?1 AND n.deleted=0
