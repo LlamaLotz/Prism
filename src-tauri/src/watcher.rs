@@ -2182,4 +2182,56 @@ mod tests {
             Some(Unmasked::Note(note.clone(), EventKind::Modify(ModifyKind::Any)))
         );
     }
+
+    /// The pairs and the single paths a From and a To event leave behind.
+    fn queued_rename(
+        root: &Path,
+        from: &Path,
+        to: &Path,
+    ) -> (Vec<(PathBuf, PathBuf)>, HashMap<PathBuf, EventKind>) {
+        let mut pending = HashMap::new();
+        let mut renames = Vec::new();
+        let mut rename_state = RenameState::default();
+        let mut reconcile = ReconcileState::default();
+        for (mode, path) in [(RenameMode::From, from), (RenameMode::To, to)] {
+            queue_event(
+                Event::new(EventKind::Modify(ModifyKind::Name(mode))).add_path(path.into()),
+                root,
+                &mut pending,
+                &mut renames,
+                &mut rename_state,
+                &mut reconcile,
+            );
+        }
+        rename_state.flush_all(&mut pending);
+        (renames, pending)
+    }
+
+    #[test]
+    fn a_rename_with_a_masked_side_stays_a_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let (one, two) = (root.join("Case one.md"), root.join("Case two.md"));
+        for masked in [&one, &two] {
+            let mask = crate::engine::indexer::hold_mask(std::slice::from_ref(masked));
+            let (renames, _) = queued_rename(&root, &one, &two);
+            assert_eq!(renames, vec![(one.clone(), two.clone())], "{masked:?}");
+            drop(mask);
+        }
+    }
+
+    #[test]
+    fn a_rename_out_of_sight_leaves_the_note_side_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let note = root.join("x.md");
+        for other in [root.join("x.txt"), root.join(".hidden").join("x.md")] {
+            let (renames, pending) = queued_rename(&root, &note, &other);
+            assert!(renames.is_empty(), "{other:?}");
+            assert!(matches!(pending.get(&note), Some(EventKind::Remove(_))), "{other:?}");
+            let (renames, pending) = queued_rename(&root, &other, &note);
+            assert!(renames.is_empty(), "{other:?}");
+            assert!(pending.contains_key(&note), "{other:?}");
+        }
+    }
 }
