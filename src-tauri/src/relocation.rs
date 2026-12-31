@@ -1352,7 +1352,9 @@ pub fn run_relocation_job(
     let emit_fn = |row: &RelocationRow| {
         emit(progress_from_row(row, &vault_path));
     };
-    let result = (|| -> Result<(), String> {
+    // Every step looks at what is already done, so a busy database only means
+    // another run of the closure.
+    let result = db::retry_busy(&|| true, || -> Result<(), String> {
         let old_abs = join_root(vault_root, &row.old_rel);
         let new_abs = join_root(vault_root, &row.new_rel);
         let old_key = crate::path_util::path_id(&old_abs);
@@ -1621,7 +1623,7 @@ pub fn run_relocation_job(
         router.remove_rule(&row.id);
         emit_fn(&row);
         Ok(())
-    })();
+    });
     if result.is_err() {
         // The disk may have changed without the index following.
         vault_tree::note_missed_changes(vault_root);
@@ -2071,6 +2073,53 @@ mod tests {
             new_rel: new_rel.into(),
             seq: 0,
         }
+    }
+
+    #[test]
+    fn a_locked_database_only_delays_a_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir_all(root.join("A")).unwrap();
+        fs::write(root.join("A").join("Note.md"), "# Note").unwrap();
+        let file = root.join(".test.sqlite");
+        let database = db::Database::open(&file).unwrap();
+        let conn = &database.conn;
+        let scope = crate::knowledge::Scope {
+            vault_id: crate::knowledge::vault(conn, &root).unwrap(),
+            root: root.clone(),
+            generation: "test".into(),
+        };
+        crate::engine::indexer::index_vault_with_conn(&root, conn, &scope, None).unwrap();
+        let row = RelocationRow {
+            id: "reloc_busy".into(),
+            vault_root: vault_tree::vault_root_key(&root),
+            kind: "folder".into(),
+            old_rel: "A".into(),
+            new_rel: "B".into(),
+            state: "pending".into(),
+            fs_done: false,
+            total_items: 2,
+            moved_items: 0,
+            error: None,
+        };
+        save_relocation(conn, &row).unwrap();
+        let other = Connection::open(&file).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        conn.busy_timeout(std::time::Duration::from_millis(20)).unwrap();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            other.execute_batch("COMMIT").unwrap();
+        });
+        run_relocation_job(conn, &scope.vault_id, &root, &PathRouter::default(), row, &|_| {})
+            .unwrap();
+        holder.join().unwrap();
+        let row = get_relocation_row(conn, "reloc_busy").unwrap().unwrap();
+        assert_eq!(row.state, "done");
+        let moved = crate::path_util::path_id(&root.join("B").join("Note.md"));
+        let found: i64 = conn
+            .query_row("SELECT count(*) FROM notes WHERE id=?1", [&moved], |r| r.get(0))
+            .unwrap();
+        assert_eq!(found, 1);
     }
 
     #[test]

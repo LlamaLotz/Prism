@@ -3412,7 +3412,8 @@ pub(crate) fn start_edge_maintenance(app: &tauri::AppHandle) {
             // A start for another vault is refused while this thread runs, so
             // it follows the active vault.
             loop {
-                let done = maintain_active_vault(&app);
+                let wanted = || crate::knowledge::current(&app).is_ok();
+                let done = crate::db::retry_busy(&wanted, || maintain_active_vault(&app));
                 if let Err(error) = &done {
                     log::warn!("edge maintenance: {error}");
                 }
