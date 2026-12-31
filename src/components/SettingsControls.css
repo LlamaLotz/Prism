@@ -86,7 +86,9 @@
   gap: 10px;
 }
 
-.settings-page-overlay .settings-field-row:has(.settings-segmented) > :last-child {
+/* The child is named by class: a bare `> :last-child` behind `:has()` makes
+   every DOM change anywhere restyle the whole document. */
+.settings-page-overlay .settings-field-row:has(.settings-segmented) > :where(.settings-field-control, .settings-segmented, .glisse-control-root):last-child {
   width: 100%;
   max-width: 100%;
 }
