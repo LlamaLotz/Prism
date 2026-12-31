@@ -2518,23 +2518,26 @@ fn resolve_jobs(
 /// Writes what [`resolve_jobs`] found, unless a note or job changed since, and
 /// recounts every node that gained or lost a neighbour. Stops after `budget`
 /// once a note's edges have changed; each job goes on behind the last of its
-/// notes written here.
+/// notes written here. True when it stopped for time: the same work can then be
+/// written again, which passes over what is already in place.
 fn apply_jobs(
     conn: &Connection,
     vault_id: &str,
     root: &Path,
     work: &Work,
     budget: Duration,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let error = |e: rusqlite::Error| e.to_string();
     let range = vault_path_range(root);
     let started = Instant::now();
     let mut changed = 0;
+    let mut out_of_time = false;
     // Resolved notes this transaction leaves for a later one.
     let mut left: HashSet<&str> = HashSet::new();
     for note in &work.resolved {
         if changed > 0 && started.elapsed() >= budget {
             left.insert(&note.id);
+            out_of_time = true;
             continue;
         }
         let same = exists(
@@ -2642,7 +2645,7 @@ fn apply_jobs(
             set_graph_node_degree(conn, vault_id, node, *degree)?;
         }
     }
-    Ok(())
+    Ok(out_of_time)
 }
 
 /// Removes a job that was not asked for again meanwhile.
@@ -2678,6 +2681,17 @@ fn jobs_step(
     root: &Path,
     router: Option<&PathRouter>,
 ) -> Result<usize, String> {
+    jobs_step_within(conn, vault_id, root, router, APPLY_BUDGET)
+}
+
+/// [`jobs_step`] with write transactions of about `budget` each.
+fn jobs_step_within(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+    router: Option<&PathRouter>,
+    budget: Duration,
+) -> Result<usize, String> {
     let work = {
         let _read = match conn.is_autocommit() {
             true => Some(conn.unchecked_transaction().map_err(|e| e.to_string())?),
@@ -2685,9 +2699,12 @@ fn jobs_step(
         };
         resolve_jobs(conn, vault_id, root, router, JOB_SOURCES)?
     };
-    maintenance_tx(conn, |conn| {
-        apply_jobs(conn, vault_id, root, &work, APPLY_BUDGET)
-    })?;
+    // Resolving costs far more than writing: all of it is written, in turns.
+    while maintenance_tx(conn, |conn| {
+        apply_jobs(conn, vault_id, root, &work, budget)
+    })? {
+        std::thread::sleep(STEP_PAUSE);
+    }
     Ok(work.resolved.len())
 }
 
@@ -2836,7 +2853,7 @@ fn resolve_for_reader(
 ) -> Result<(), String> {
     let write = |work: &Work| {
         try_write_tx(conn, |conn| {
-            apply_jobs(conn, vault_id, root, work, Duration::MAX)
+            apply_jobs(conn, vault_id, root, work, Duration::MAX).map(|_| ())
         })
     };
     if behind {

@@ -395,6 +395,22 @@ fn a_step_out_of_time_still_writes_a_note_and_goes_on_behind_it() {
     hub.equals_a_full_build("one note a step");
 }
 
+#[test]
+fn what_a_step_resolved_is_all_written_in_short_transactions() {
+    let hub = Hub::new(120);
+    relink(&hub, 5);
+    let mut build = None;
+    assert!(!hub.step(&mut build), "the replay");
+    let rows = rows_per_commit(&hub.conn, || {
+        jobs_step_within(&hub.conn, &hub.vault, &hub.root, None, Duration::ZERO).unwrap();
+    });
+    // Nothing is left to resolve a second time, and each note had its own.
+    assert!(!link_jobs_pending(&hub.conn, &hub.vault));
+    assert!(rows.len() >= 5, "{rows:?}");
+    hub.settle();
+    hub.equals_a_full_build("short transactions");
+}
+
 /// Run alone: `cargo test --lib hub_tests::longest -- --ignored --nocapture`.
 #[test]
 #[ignore = "timing"]
