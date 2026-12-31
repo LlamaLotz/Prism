@@ -45,4 +45,4 @@ export type {
 
 // The stylesheets above, and the one `glisse` adds itself, are in the document
 // by the time this module's body runs.
-narrowGlisseSelectors(document);
+if (typeof document !== 'undefined') narrowGlisseSelectors(document);
