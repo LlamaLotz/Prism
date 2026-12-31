@@ -68,6 +68,7 @@ import {
   vaultFolderDepth,
 } from './utils/vaultTree';
 import { createFolderPageQueue } from './services/folderPageQueue';
+import { vaultGate } from './services/vaultGate';
 import {
   applyStoredVaultOrder,
   folderKeyForNote,
@@ -520,6 +521,8 @@ export default function App() {
   foldersRef.current = folders;
   const vaultPathRef = useRef(settings.vaultPath);
   vaultPathRef.current = settings.vaultPath;
+  // Closes the gate before any child asks the backend about a newly chosen vault.
+  vaultGate.want(settings.vaultPath ?? '');
   const vaultGenerationRef = useRef(0);
   const visibleFoldersRef = useRef<Set<string>>(new Set());
   const vaultDeltaQueueRef = useRef<VaultTreeDelta[]>([]);
@@ -4224,6 +4227,7 @@ export default function App() {
         saveCanonicalVaultPath(opened.vaultPath);
         return;
       }
+      vaultGate.open(path);
       // The paged SQLite tree snapshot: folder summaries and one page of notes.
       let snapshot: VaultTreeSnapshot | null = null;
       try {
