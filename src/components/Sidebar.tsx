@@ -16,6 +16,7 @@ import { knowledge, type SearchHit, type SearchPage } from '../services/knowledg
 import type { Collection } from '../services/study';
 import { getAppIcon } from '../services/appIcon';
 import { VaultBranchedTree } from './VaultBranchedTree';
+import { RowsInWindow, useRowWindow, useRowWindowEffect, type RowRange } from './rowWindow';
 import { SourceChooserCheckbox } from './SourceChooserCheckbox';
 import { traceRuntime } from '../services/traceRuntime';
 import { normalizeNoteSourceId, normalizeSourceId, normalizeSourcePath } from '../utils/sourcePaths';
@@ -574,7 +575,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
   // Virtualized sidebar viewport (activates only above 250 visible rows so the
   // small-tree DOM structure/html stays byte-for-byte identical for tests).
   const treeScrollRef = useRef<HTMLDivElement | null>(null);
-  const [virtualScroll, setVirtualScroll] = useState({ top: 0, height: 640 });
   const flatRows = useMemo(
     () => flattenSidebarRows(rootNotes, folders, collapsed, folderNextOffsets ?? undefined),
     [rootNotes, folders, collapsed, folderNextOffsets],
@@ -582,44 +582,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const virtualWindowActive = !hasSearch && flatRows.length > SIDEBAR_VIRTUAL_THRESHOLD;
   const useVirtualTree = virtualWindowActive && themeStyle !== 'gloss';
   const rowHeight = themeStyle === 'gloss' ? SIDEBAR_GLOSS_ROW_HEIGHT : SIDEBAR_ROW_HEIGHT;
-  const virtualStart = virtualWindowActive
-    ? Math.max(0, Math.floor(virtualScroll.top / rowHeight) - SIDEBAR_OVERSCAN)
-    : 0;
-  const virtualEnd = virtualWindowActive
-    ? Math.min(
-        flatRows.length,
-        Math.ceil((virtualScroll.top + virtualScroll.height) / rowHeight) + SIDEBAR_OVERSCAN,
-      )
-    : 0;
+  // The range lives outside this component's state: a scroll renders the rows
+  // that came into view and nothing else of the sidebar.
+  const rowWindow = useRowWindow(() => treeScrollRef.current, virtualWindowActive, rowHeight, SIDEBAR_OVERSCAN);
   const loadingMoreRef = useRef<Map<string, { offset: number; at: number }>>(new Map());
-  useEffect(() => {
-    if (!virtualWindowActive) return;
-    const el = treeScrollRef.current;
-    if (!el) return;
-    const sync = () => setVirtualScroll({ top: el.scrollTop, height: el.clientHeight || 640 });
-    sync();
-    let frame = 0;
-    const onScroll = () => {
-      if (frame) return;
-      frame = requestAnimationFrame(() => {
-        frame = 0;
-        sync();
-      });
-    };
-    el.addEventListener('scroll', onScroll, { passive: true });
-    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(sync) : null;
-    observer?.observe(el);
-    return () => {
-      if (frame) cancelAnimationFrame(frame);
-      el.removeEventListener('scroll', onScroll);
-      observer?.disconnect();
-    };
-  }, [virtualWindowActive]);
-
   // Load the next page automatically as the viewport nears the bottom of an
   // expanded folder that still has more note pages.
-  useEffect(() => {
+  useRowWindowEffect(rowWindow, ({ end }) => {
     if (!useVirtualTree || !onLoadMoreNotes || !folderNextOffsets) return;
+    const virtualEnd = Math.min(flatRows.length, end);
     if (virtualEnd < flatRows.length - 8) return;
     const tailIndex = Math.min(flatRows.length - 1, Math.max(0, virtualEnd));
     let nextRow: SidebarFlatRow | undefined = flatRows[tailIndex];
@@ -644,7 +615,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     if (previous && previous.offset === nextOffset && now - previous.at < 600) return;
     loadingMoreRef.current.set(rel, { offset: nextOffset, at: now });
     onLoadMoreNotes(rel, nextOffset);
-  }, [useVirtualTree, virtualEnd, flatRows, folderNextOffsets, folderLoading, onLoadMoreNotes]);
+  }, [useVirtualTree, flatRows, folderNextOffsets, folderLoading, onLoadMoreNotes]);
   const allFolderPaths = useMemo(() => {
     const paths: string[] = [];
     const walk = (nodes: FolderNode[]) => {
@@ -779,17 +750,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   // Only rendered rows are resolved: sourceIdsForPaths gives the missing
   // checkmarks on paged vaults, and folderSourceIds gives recursive folder
-  // total/counts including notes whose page is not loaded in JS.
-  const visibleFlatRows = useMemo(
-    () => (hasSearch ? [] : virtualWindowActive ? flatRows.slice(virtualStart, virtualEnd) : flatRows),
-    [hasSearch, virtualWindowActive, flatRows, virtualStart, virtualEnd],
-  );
+  // total/counts including notes whose page is not loaded in JS. The effects
+  // below follow the rows on screen without rendering the sidebar.
+  const rowsInWindow = ({ start, end }: RowRange): SidebarFlatRow[] =>
+    hasSearch ? [] : virtualWindowActive ? flatRows.slice(start, end) : flatRows;
   // Lazily fetch direct notes for the expanded folders whose rows are on screen
   // (massive paged vaults; App no-ops for small vaults). Both themes ask here:
   // search results replace the tree, so there is nothing to ask for then.
   const onExpandFolderRef = useRef(onExpandFolder);
   onExpandFolderRef.current = onExpandFolder;
-  useEffect(() => {
+  useRowWindowEffect(rowWindow, (range) => {
+    const visibleFlatRows = rowsInWindow(range);
     // Bottom row first: App loads the newest request first.
     for (let index = visibleFlatRows.length - 1; index >= 0; index -= 1) {
       const row = visibleFlatRows[index];
@@ -797,9 +768,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
         onExpandFolderRef.current?.(row.folder.relativePath);
       }
     }
-  }, [visibleFlatRows, collapsed]);
+  }, [hasSearch, virtualWindowActive, flatRows, collapsed]);
 
-  const visibleSourcePathsKey = useMemo(() => {
+  const sourcePathsKeyIn = (range: RowRange) => {
     if (!sourceChooserMode) return '';
     const paths: string[] = [];
     const seen = new Set<string>();
@@ -809,14 +780,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
       seen.add(rel);
       paths.push(note.relativePath || note.path);
     };
-    for (const row of visibleFlatRows) {
+    for (const row of rowsInWindow(range)) {
       if (row.kind === 'note') add(row.note);
     }
     if (hasSearch) {
       for (const entry of searchResults) add(entry.note);
     }
     return paths.join('\n');
-  }, [sourceChooserMode, visibleFlatRows, sourceIdByPath, hasSearch, searchResults]);
+  };
   const [folderSourceMap, setFolderSourceMap] = useState<Map<string, StudyFolderSourceIdsResponse>>(() => new Map());
   const folderSourceMapRef = useRef(folderSourceMap);
   folderSourceMapRef.current = folderSourceMap;
@@ -827,11 +798,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const requestedSourcePathsRef = useRef<Set<string>>(new Set());
   const [sourceRetryTick, setSourceRetryTick] = useState(0);
   const sourceRetryTimerRef = useRef<number | null>(null);
-  const visibleFolderPaths = useMemo(() => {
-    if (!sourceChooserMode) return [] as string[];
+  const folderPathsIn = (range: RowRange) => {
     const folders: string[] = [];
     const seen = new Set<string>();
-    for (const row of visibleFlatRows) {
+    for (const row of rowsInWindow(range)) {
       if (row.kind !== 'folder') continue;
       const rel = row.folder.relativePath;
       if (!rel || seen.has(rel)) continue;
@@ -839,14 +809,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
       folders.push(rel);
     }
     return folders;
-  }, [sourceChooserMode, visibleFlatRows]);
+  };
 
   // Tell App which folders/notes are currently visible so trimming never drops
   // the folder being viewed.
-  useEffect(() => {
+  useRowWindowEffect(rowWindow, (range) => {
     if (!onVisibleFoldersChange) return;
     const folders = new Set<string>();
-    for (const row of visibleFlatRows) {
+    for (const row of rowsInWindow(range)) {
       // A "Load more" row keeps its folder wanted too.
       if (row.kind !== 'note') {
         const normalized = normalizeVaultRelativePath(row.folder.relativePath).toLowerCase();
@@ -863,7 +833,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       }
     }
     onVisibleFoldersChange(Array.from(folders));
-  }, [onVisibleFoldersChange, visibleFlatRows, hasSearch, searchResults]);
+  }, [onVisibleFoldersChange, hasSearch, virtualWindowActive, flatRows, searchResults]);
 
   useEffect(() => {
     sourceRequestEpochRef.current += 1;
@@ -955,8 +925,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
     }
   }, [sourceInvalidation]);
 
-  useEffect(() => {
-    if (!sourceChooserMode || !onRequestSourceIdsForPaths || !visibleSourcePathsKey) return;
+  // What was last asked for: the same paths are not asked for again until the
+  // retry tick moves.
+  const askedSourcePathsRef = useRef<{ key: string; tick: number; request: unknown } | null>(null);
+  useRowWindowEffect(rowWindow, (range) => {
+    const visibleSourcePathsKey = sourcePathsKeyIn(range);
+    if (!sourceChooserMode || !onRequestSourceIdsForPaths || !visibleSourcePathsKey) {
+      askedSourcePathsRef.current = null;
+      return;
+    }
+    const asked = askedSourcePathsRef.current;
+    if (asked && asked.key === visibleSourcePathsKey && asked.tick === sourceRetryTick && asked.request === onRequestSourceIdsForPaths) return;
+    askedSourcePathsRef.current = { key: visibleSourcePathsKey, tick: sourceRetryTick, request: onRequestSourceIdsForPaths };
     const pending: string[] = [];
     for (const rawPath of visibleSourcePathsKey.split('\n')) {
       if (!rawPath) continue;
@@ -982,9 +962,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
     } catch {
       retry();
     }
-  }, [sourceChooserMode, onRequestSourceIdsForPaths, visibleSourcePathsKey, sourceRetryTick]);
+  }, [sourceChooserMode, onRequestSourceIdsForPaths, hasSearch, virtualWindowActive, flatRows, sourceIdByPath, searchResults, sourceRetryTick]);
 
-  useEffect(() => {
+  useRowWindowEffect(rowWindow, (range) => {
+    const visibleFolderPaths = folderPathsIn(range);
     if (!sourceChooserMode || !resolveFolderSourceIds || visibleFolderPaths.length === 0) return;
     const epoch = sourceRequestEpochRef.current;
     for (const folder of visibleFolderPaths) {
@@ -1012,7 +993,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           }
         });
     }
-  }, [sourceChooserMode, resolveFolderSourceIds, visibleFolderPaths, folderSourceMap, sourceInvalidation]);
+  }, [sourceChooserMode, resolveFolderSourceIds, hasSearch, virtualWindowActive, flatRows, folderSourceMap, sourceInvalidation]);
 
   const isNoteSourceSelected = (note: NoteFile) => {
     if (!sourceChooserMode) return false;
@@ -1356,6 +1337,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
     );
   };
 
+  // A new function each time the sidebar renders, so every row then renders;
+  // a scroll keeps it, so rows already on screen do not.
   const renderVirtualRow = (row: SidebarFlatRow, index: number) => {
     let content: React.ReactNode;
     if (row.kind === 'note') {
@@ -1914,9 +1897,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               data-virtual-tree="true"
               style={{ position: 'relative', height: flatRows.length * SIDEBAR_ROW_HEIGHT }}
             >
-              {flatRows.slice(virtualStart, virtualEnd).map((row, offset) =>
-                renderVirtualRow(row, virtualStart + offset),
-              )}
+              <RowsInWindow rowWindow={rowWindow} rows={flatRows} render={renderVirtualRow} />
             </div>
           ) : (
             <>
