@@ -150,6 +150,8 @@ const EXPANDED_KEY = 'prism_expanded_folders';
 /** Virtualized sidebar window constants (applies only above 250 visible rows). */
 const SIDEBAR_VIRTUAL_THRESHOLD = 250;
 const SIDEBAR_ROW_HEIGHT = 36;
+/** Row height of VaultBranchedTree's virtual window (Liquid Gloss). */
+const SIDEBAR_GLOSS_ROW_HEIGHT = 34;
 const SIDEBAR_OVERSCAN = 20;
 
 type SidebarFlatRow =
@@ -579,13 +581,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
   );
   const virtualWindowActive = !hasSearch && flatRows.length > SIDEBAR_VIRTUAL_THRESHOLD;
   const useVirtualTree = virtualWindowActive && themeStyle !== 'gloss';
+  const rowHeight = themeStyle === 'gloss' ? SIDEBAR_GLOSS_ROW_HEIGHT : SIDEBAR_ROW_HEIGHT;
   const virtualStart = virtualWindowActive
-    ? Math.max(0, Math.floor(virtualScroll.top / SIDEBAR_ROW_HEIGHT) - SIDEBAR_OVERSCAN)
+    ? Math.max(0, Math.floor(virtualScroll.top / rowHeight) - SIDEBAR_OVERSCAN)
     : 0;
   const virtualEnd = virtualWindowActive
     ? Math.min(
         flatRows.length,
-        Math.ceil((virtualScroll.top + virtualScroll.height) / SIDEBAR_ROW_HEIGHT) + SIDEBAR_OVERSCAN,
+        Math.ceil((virtualScroll.top + virtualScroll.height) / rowHeight) + SIDEBAR_OVERSCAN,
       )
     : 0;
   const loadingMoreRef = useRef<Map<string, { offset: number; at: number }>>(new Map());
@@ -612,20 +615,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
       observer?.disconnect();
     };
   }, [virtualWindowActive]);
-
-  // Lazily fetch direct notes for expanded folders currently in the viewport
-  // (massive paged vaults; App no-ops for small vaults).
-  const onExpandFolderRef = useRef(onExpandFolder);
-  onExpandFolderRef.current = onExpandFolder;
-  useEffect(() => {
-    if (themeStyle === 'gloss' || !onExpandFolderRef.current) return;
-    const rows = useVirtualTree ? flatRows.slice(virtualStart, virtualEnd) : flatRows;
-    for (const row of rows) {
-      if (row.kind === 'folder' && !collapsed.has(row.folder.relativePath)) {
-        onExpandFolderRef.current(row.folder.relativePath);
-      }
-    }
-  }, [themeStyle, useVirtualTree, flatRows, virtualStart, virtualEnd, collapsed]);
 
   // Load the next page automatically as the viewport nears the bottom of an
   // expanded folder that still has more note pages.
@@ -795,6 +784,21 @@ export const Sidebar: React.FC<SidebarProps> = ({
     () => (hasSearch ? [] : virtualWindowActive ? flatRows.slice(virtualStart, virtualEnd) : flatRows),
     [hasSearch, virtualWindowActive, flatRows, virtualStart, virtualEnd],
   );
+  // Lazily fetch direct notes for the expanded folders whose rows are on screen
+  // (massive paged vaults; App no-ops for small vaults). Both themes ask here:
+  // search results replace the tree, so there is nothing to ask for then.
+  const onExpandFolderRef = useRef(onExpandFolder);
+  onExpandFolderRef.current = onExpandFolder;
+  useEffect(() => {
+    // Bottom row first: App loads the newest request first.
+    for (let index = visibleFlatRows.length - 1; index >= 0; index -= 1) {
+      const row = visibleFlatRows[index];
+      if (row.kind === 'folder' && !collapsed.has(row.folder.relativePath)) {
+        onExpandFolderRef.current?.(row.folder.relativePath);
+      }
+    }
+  }, [visibleFlatRows, collapsed]);
+
   const visibleSourcePathsKey = useMemo(() => {
     if (!sourceChooserMode) return '';
     const paths: string[] = [];
@@ -843,10 +847,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
     if (!onVisibleFoldersChange) return;
     const folders = new Set<string>();
     for (const row of visibleFlatRows) {
-      if (row.kind === 'folder') {
+      // A "Load more" row keeps its folder wanted too.
+      if (row.kind !== 'note') {
         const normalized = normalizeVaultRelativePath(row.folder.relativePath).toLowerCase();
         if (normalized) folders.add(normalized);
-      } else if (row.kind === 'note') {
+      } else {
         const parent = parentRelativePathOf(normalizeVaultRelativePath(row.note.relativePath || row.note.path)).toLowerCase();
         if (parent) folders.add(parent);
       }
@@ -1902,7 +1907,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
               highlightedSourcePaths={normalizedHighlighted}
               folderNextOffsets={folderNextOffsets}
               folderLoading={folderLoading}
-              onExpandFolder={onExpandFolder}
               onLoadMoreNotes={onLoadMoreNotes}
             />
           ) : useVirtualTree ? (

@@ -442,15 +442,18 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
   const data = useMemo(() => {
     if (highScale) {
       if (!backendConversion) return EMPTY_GRAPH_DATA;
-      // A truncated neighbourhood only gets the folders of its own notes, not
-      // every folder in the vault.
-      return showFolders
-        ? withFolders(backendConversion.graph, backendConversion.info.truncated ? [] : folders)
-        : backendConversion.graph;
+      // A neighbourhood only gets the folders of its own notes: a huge vault
+      // has thousands more, whether or not the neighbourhood was cut off.
+      return showFolders ? withFolders(backendConversion.graph, []) : backendConversion.graph;
     }
-    const base = showFolders ? withFolders(graphData, folders) : graphData;
+    // Past what a force layout draws, empty folders would only crowd out notes
+    // (the Brain draws points and shows them all).
+    const emptyFolders =
+      (graphMode === '3d' && graph3dStyle === 'brain') ||
+      graphData.nodes.length + folders.length <= MAX_INTERACTIVE_FORCE_NODES;
+    const base = showFolders ? withFolders(graphData, emptyFolders ? folders : []) : graphData;
     return showTopics ? withTopics(base, topicGroups) : base;
-  }, [highScale, backendConversion, EMPTY_GRAPH_DATA, graphData, folders, showFolders, showTopics, topicGroups]);
+  }, [highScale, backendConversion, EMPTY_GRAPH_DATA, graphData, folders, showFolders, showTopics, topicGroups, graphMode, graph3dStyle]);
 
   // Map trace paths onto the real graph titles so the nodes and links
   // themselves glow; the overlay is reserved for things the graph cannot own.

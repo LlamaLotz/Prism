@@ -583,14 +583,23 @@ export const GraphView: React.FC<GraphViewProps> = ({
     // getBBox() because SVG elements freshly inserted into the DOM haven't
     // had a layout pass yet — getBBox() would return zero dimensions and the
     // pill background would collapse to nothing.
+    // Every width is read before anything is written: a read that follows a
+    // write lays the whole graph out again, once per node.
+    const textWidths = new Map<Element, number>();
+    nodeElements.each(function () {
+      const textEl = this.querySelector('text') as SVGTextElement;
+      try {
+        textWidths.set(this, textEl.getComputedTextLength());
+      } catch {
+        // No text metrics (detached or unsupported): the label stays without a pill.
+      }
+    });
     nodeElements.each(function (d: any) {
       const textSelection = d3.select(this).select('text');
-      const textEl = textSelection.node() as SVGTextElement | null;
-      if (!textEl) return;
+      const textW = textWidths.get(this);
+      if (textW === undefined) return;
       try {
         const r = Math.max(7, Math.min(20, (d.linksCount || 1) * 1.8 + 6));
-        // Use synchronous text measurement (no layout pass needed).
-        const textW = textEl.getComputedTextLength();
         // Estimate glyph height from the font-size (10px) — cap-height is
         // roughly 70% for most fonts, and dominant-baseline: central centers
         // the glyph, so the visual height is about 7px with 3px of internal
@@ -1192,10 +1201,19 @@ export const GraphView: React.FC<GraphViewProps> = ({
       ),
     [graphData],
   );
+  // Folder and topic hubs are not notes.
+  const totalNoteCount = useMemo(
+    () =>
+      fullGraphData.nodes.reduce(
+        (count, node) => count + (node.kind === 'folder' || node.kind === 'topic' ? 0 : 1),
+        0,
+      ),
+    [fullGraphData],
+  );
   const bannerVisible = highScaleInfo
     ? highScaleInfo.truncated || highScaleInfo.hiddenTopics > 0
     : highScaleSubset.truncated;
-  const bannerTotalNotes = highScaleInfo?.totalNotes ?? highScaleSubset.totalNodes;
+  const bannerTotalNotes = highScaleInfo?.totalNotes ?? totalNoteCount;
   const bannerHiddenNotes = highScaleInfo ? Math.max(0, bannerTotalNotes - renderedNoteCount) : 0;
   const bannerHiddenTopics = highScaleInfo?.hiddenTopics ?? 0;
 
@@ -1264,8 +1282,8 @@ export const GraphView: React.FC<GraphViewProps> = ({
                 </>
               ) : (
                 <>
-                  Showing top {highScaleSubset.renderedNodes.toLocaleString()} connected hubs &amp; active
-                  neighborhood of {highScaleSubset.totalNodes.toLocaleString()} notes
+                  Showing top {renderedNoteCount.toLocaleString()} connected hubs &amp; active
+                  neighborhood of {totalNoteCount.toLocaleString()} notes
                 </>
               )}{' '}
               &middot; Switch to Brain 3D for full-vault view

@@ -12,6 +12,7 @@ import {
   type ChatLibrarySession,
   type ChatOrigin,
 } from './knowledge';
+import { vaultGate } from './vaultGate';
 
 /**
  * Unified chat library: Co-Pilot + Notebook conversation history in one
@@ -66,6 +67,8 @@ export const ChatLibraryProvider: React.FC<{ children: React.ReactNode }> = ({
   }, [search]);
 
   const refresh = useCallback(async () => {
+    // Loaded again as soon as the vault opens (below).
+    if (!vaultGate.isOpen()) return;
     setLoading(true);
     try {
       const rows = await knowledge.listChats(query || null, originFilter, 100);
@@ -79,6 +82,10 @@ export const ChatLibraryProvider: React.FC<{ children: React.ReactNode }> = ({
 
   useEffect(() => {
     void refresh();
+    return vaultGate.subscribe((open) => {
+      if (open) void refresh();
+      else setSessions([]);
+    });
   }, [refresh]);
 
   const create = useCallback(

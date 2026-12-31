@@ -67,6 +67,8 @@ import {
   snapshotNoteToNoteFile,
   vaultFolderDepth,
 } from './utils/vaultTree';
+import { createFolderPageQueue } from './services/folderPageQueue';
+import { vaultGate } from './services/vaultGate';
 import {
   applyStoredVaultOrder,
   folderKeyForNote,
@@ -473,6 +475,7 @@ export default function App() {
   const folderSeenRef = useRef<Map<string, number>>(new Map());
   const [folderLoading, setFolderLoading] = useState<Set<string>>(new Set());
   const folderLoadingRef = useRef<Set<string>>(new Set());
+  const [folderPageQueue] = useState(() => createFolderPageQueue());
   const folderLoadedRef = useRef<Set<string>>(new Set());
   const lastDeltaRevisionRef = useRef(0);
   const lastDeltaVaultRef = useRef('');
@@ -518,6 +521,8 @@ export default function App() {
   foldersRef.current = folders;
   const vaultPathRef = useRef(settings.vaultPath);
   vaultPathRef.current = settings.vaultPath;
+  // Closes the gate before any child asks the backend about a newly chosen vault.
+  vaultGate.want(settings.vaultPath ?? '');
   const vaultGenerationRef = useRef(0);
   const visibleFoldersRef = useRef<Set<string>>(new Set());
   const vaultDeltaQueueRef = useRef<VaultTreeDelta[]>([]);
@@ -690,7 +695,10 @@ export default function App() {
     return sourceChooserActions.current?.requestSourceIdsForPaths?.(paths);
   }, []);
   const handleVisibleFoldersChange = useCallback((folders: string[]) => {
-    visibleFoldersRef.current = new Set(folders);
+    const visible = new Set(folders);
+    visibleFoldersRef.current = visible;
+    // A folder scrolled away before its turn is not read.
+    folderPageQueue.keep((folder) => visible.has(folder.toLowerCase()));
   }, []);
   const resolveFolderSourceIds = useCallback((folder: string) => {
     return sourceChooserActions.current?.resolveFolderSourceIds?.(folder) ?? Promise.resolve(null);
@@ -978,6 +986,7 @@ export default function App() {
     vaultGenerationRef.current += 1;
     folderLoadingRef.current.clear();
     setFolderLoading(new Set());
+    folderPageQueue.clear();
     vaultDeltaQueueRef.current = [];
     cancelVaultDeltaFlush();
     if (vaultResyncTimerRef.current !== null) {
@@ -2905,9 +2914,14 @@ export default function App() {
     if (removedKeys.size) patchNotesFromMap(undefined, undefined, removedKeys);
   };
 
-  const loadFolderPage = async (rawRelativePath: string, offset = 0): Promise<void> => {
-    const vaultPath = vaultPathRef.current;
+  /** Queues one folder page; only a few are ever read at the same time. */
+  const loadFolderPage = (rawRelativePath: string, offset = 0) => {
     const rel = normalizeVaultRelativePath(rawRelativePath);
+    folderPageQueue.request(rel, () => fetchFolderPage(rel, offset));
+  };
+
+  const fetchFolderPage = async (rel: string, offset: number): Promise<void> => {
+    const vaultPath = vaultPathRef.current;
     const generation = vaultGenerationRef.current;
     const isStale = () =>
       generation !== vaultGenerationRef.current || !vaultPathsEqual(vaultPath, vaultPathRef.current);
@@ -2915,7 +2929,8 @@ export default function App() {
     // Right after a switch the sidebar still shows the previous vault's rows.
     // Folders are only asked for once this vault's root page is in.
     if (!folderLoadedRef.current.has('')) return;
-    if (offset === 0 && folderLoadedRef.current.has(rel)) return;
+    // A later page is only wanted while the earlier ones are still loaded.
+    if (folderLoadedRef.current.has(rel) !== offset > 0) return;
     folderSeenRef.current.set(rel.toLowerCase(), Date.now());
     folderLoadingRef.current.add(rel);
     setFolderLoading(new Set(folderLoadingRef.current));
@@ -2991,11 +3006,11 @@ export default function App() {
     if (!rel) return;
     folderSeenRef.current.set(rel.toLowerCase(), Date.now());
     if (folderLoadedRef.current.has(rel)) return;
-    void loadFolderPage(rel, 0);
+    loadFolderPage(rel, 0);
   };
 
   const handleLoadMoreFolderNotes = (relativePath: string, offset: number) => {
-    void loadFolderPage(relativePath, offset);
+    loadFolderPage(relativePath, offset);
   };
 
   interface SourceChangeSet {
@@ -4212,6 +4227,7 @@ export default function App() {
         saveCanonicalVaultPath(opened.vaultPath);
         return;
       }
+      vaultGate.open(path);
       // The paged SQLite tree snapshot: folder summaries and one page of notes.
       let snapshot: VaultTreeSnapshot | null = null;
       try {

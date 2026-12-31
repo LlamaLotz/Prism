@@ -1518,10 +1518,19 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       ),
     [graphData],
   );
+  // Folder and topic hubs are not notes.
+  const totalNoteCount = useMemo(
+    () =>
+      fullGraphData.nodes.reduce(
+        (count, node) => count + (node.kind === 'folder' || node.kind === 'topic' ? 0 : 1),
+        0,
+      ),
+    [fullGraphData],
+  );
   const bannerVisible = highScaleInfo
     ? highScaleInfo.truncated || highScaleInfo.hiddenTopics > 0
     : highScaleSubset.truncated;
-  const bannerTotalNotes = highScaleInfo?.totalNotes ?? highScaleSubset.totalNodes;
+  const bannerTotalNotes = highScaleInfo?.totalNotes ?? totalNoteCount;
   const bannerHiddenNotes = highScaleInfo ? Math.max(0, bannerTotalNotes - renderedNoteCount) : 0;
   const bannerHiddenTopics = highScaleInfo?.hiddenTopics ?? 0;
 
@@ -1592,8 +1601,8 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
                 </>
               ) : (
                 <>
-                  Showing top {highScaleSubset.renderedNodes.toLocaleString()} connected hubs &amp; active
-                  neighborhood of {highScaleSubset.totalNodes.toLocaleString()} notes
+                  Showing top {renderedNoteCount.toLocaleString()} connected hubs &amp; active
+                  neighborhood of {totalNoteCount.toLocaleString()} notes
                 </>
               )}{' '}
               &middot; Switch to Brain 3D for full-vault view

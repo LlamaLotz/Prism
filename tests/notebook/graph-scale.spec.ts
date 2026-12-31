@@ -147,3 +147,28 @@ test('a hub in the binary Brain can be previewed and pinned as focus', async ({ 
   await chip.getByRole('button', { name: 'Clear graph focus' }).press('Enter');
   await expect(chip).toHaveCount(0);
 });
+
+const drawnNodes = (page: Page) =>
+  page.locator('[data-region="graph"] g[data-node-id]').evaluateAll(
+    (groups) => groups.map((group) => group.getAttribute('data-node-id')),
+  );
+
+test('a complete neighbourhood gets the folders of its notes, not every folder in the vault', async ({ page }) => {
+  await page.goto(`${url}?whole&folders=10000`);
+  await expect(page.locator('g[data-node-id="Projects/Alpha.md"]')).toBeAttached({ timeout: 20000 });
+  expect(await drawnNodes(page)).toEqual(['Projects/Alpha.md', 'Projects/Bravo.md', 'folder:Projects']);
+});
+
+test('a small vault with thousands of folders draws the folders of its notes only', async ({ page }) => {
+  await page.goto(`${url}?nodes=100&folders=5000`);
+  await expect(page.locator('g[data-node-id="Projects/Alpha.md"]')).toBeAttached({ timeout: 20000 });
+  expect((await drawnNodes(page)).sort()).toEqual([
+    'Archive/Charlie.md', 'Projects/Alpha.md', 'Projects/Bravo.md', 'folder:Archive', 'folder:Projects',
+  ]);
+  await expect(page.locator('[data-graph-high-scale-banner]')).toHaveCount(0);
+});
+
+test('a small vault with a few folders still draws the empty ones', async ({ page }) => {
+  await page.goto(`${url}?nodes=100&folders=3`);
+  await expect(page.locator('g[data-node-id="folder:Folder 00002"]')).toBeAttached({ timeout: 20000 });
+});
