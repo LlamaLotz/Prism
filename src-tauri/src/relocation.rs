@@ -687,23 +687,44 @@ fn clear_stale_relocation_destinations(conn: &Connection) -> Result<(), String> 
         )
         .map_err(|e| e.to_string())?;
     }
-    // Remove deleted knowledge ghost rows at dead destination paths (their
-    // UNIQUE path would block moving the source row there).
-    for sql in [
-        "DELETE FROM knowledge_chunk_blocks WHERE note_id IN (SELECT id FROM knowledge_notes WHERE path IN (SELECT new FROM _reloc_dead) AND deleted<>0)",
-        "DELETE FROM knowledge_fts WHERE note_id IN (SELECT id FROM knowledge_notes WHERE path IN (SELECT new FROM _reloc_dead) AND deleted<>0)",
-        "DELETE FROM knowledge_note_meta WHERE note_id IN (SELECT id FROM knowledge_notes WHERE path IN (SELECT new FROM _reloc_dead) AND deleted<>0)",
-        "DELETE FROM knowledge_edges WHERE source IN (SELECT id FROM knowledge_notes WHERE path IN (SELECT new FROM _reloc_dead) AND deleted<>0) OR target_ref IN (SELECT new FROM _reloc_dead)",
-        "DELETE FROM knowledge_blocks WHERE note_id IN (SELECT id FROM knowledge_notes WHERE path IN (SELECT new FROM _reloc_dead) AND deleted<>0)",
-    ] {
-        conn.execute(sql, []).map_err(|e| e.to_string())?;
+    clear_stale_knowledge_destinations(conn)
+}
+
+/// The same for the knowledge rows, which go by note id and by rowid. Nearly
+/// always there is nothing to do, and nothing here may look at more than the
+/// rows of the destinations: the search index and the link table hold rows for
+/// every note of the vault.
+fn clear_stale_knowledge_destinations(conn: &Connection) -> Result<(), String> {
+    let dead = |sql: &str| -> Result<Vec<(String, String)>, String> {
+        let mut stmt = conn.prepare_cached(sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    };
+    // A link holds its text, not a path: this removes only the links that were
+    // written with the whole path of a destination.
+    for (path, _) in dead("SELECT new, new FROM _reloc_dead")? {
+        crate::knowledge::delete_edges_targeting(conn, &path)?;
     }
-    conn.execute(
-        "DELETE FROM knowledge_notes
-         WHERE path IN (SELECT new FROM _reloc_dead) AND deleted<>0",
-        [],
-    )
-    .map_err(|e| e.to_string())?;
+    // Rows of deleted notes; their UNIQUE path would block the move.
+    let ghosts = dead(
+        "SELECT k.id, k.path FROM _reloc_dead d
+         CROSS JOIN knowledge_notes k ON k.path = d.new AND k.deleted<>0",
+    )?;
+    for (id, path) in ghosts {
+        crate::knowledge::delete_note_fts_rows(conn, &id)?;
+        crate::knowledge::delete_note_edges(conn, &id, &path)?;
+        for sql in [
+            "DELETE FROM knowledge_chunk_blocks WHERE note_id=?1",
+            "DELETE FROM knowledge_blocks WHERE note_id=?1",
+            "DELETE FROM knowledge_notes WHERE id=?1",
+        ] {
+            conn.prepare_cached(sql)
+                .and_then(|mut stmt| stmt.execute([&id]))
+                .map_err(|e| e.to_string())?;
+        }
+    }
     Ok(())
 }
 
@@ -824,7 +845,25 @@ fn apply_relocation_updates_in_tx(
     Ok(())
 }
 
+#[cfg(test)]
 fn apply_note_relocation_immediate(
+    conn: &Connection,
+    vault_root_key: &str,
+    vault_root: &Path,
+    old_rel: &str,
+    new_rel: &str,
+    old_abs: &Path,
+    new_abs: &Path,
+) -> Result<(), String> {
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    tx.execute_batch("PRAGMA defer_foreign_keys=ON")
+        .map_err(|e| e.to_string())?;
+    apply_note_relocation(&tx, vault_root_key, vault_root, old_rel, new_rel, old_abs, new_abs)?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
+/// Moves one note's rows. The caller holds the transaction.
+fn apply_note_relocation(
     conn: &Connection,
     vault_root_key: &str,
     vault_root: &Path,
@@ -846,11 +885,8 @@ fn apply_note_relocation_immediate(
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default();
     let new_title = (old_stem != new_stem).then_some(new_stem);
-    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-    tx.execute_batch("PRAGMA defer_foreign_keys=ON")
-        .map_err(|e| e.to_string())?;
     apply_relocation_updates_in_tx(
-        &tx,
+        conn,
         &[RelocationUpdate {
             old_abs: old_key,
             new_abs: new_key,
@@ -858,7 +894,6 @@ fn apply_note_relocation_immediate(
             new_title,
         }],
     )?;
-    tx.commit().map_err(|e| e.to_string())?;
     if old_parent != new_parent {
         vault_tree::adjust_folder_note_count(conn, vault_root_key, &old_parent, -1)?;
         vault_tree::adjust_folder_note_count(conn, vault_root_key, &new_parent, 1)?;
@@ -1123,6 +1158,8 @@ fn collect_rewrite_sources(
     exact_targets.sort_by_key(|t| t.to_ascii_lowercase());
     exact_targets.dedup_by_key(|t| t.to_ascii_lowercase());
 
+    // `CROSS JOIN` below: the links to a name are few, the notes of a vault are
+    // not, and SQLite would otherwise start from the notes.
     let mut sources: Vec<String> = Vec::new();
     let mut seen = HashSet::new();
     let mut push = |path: String| {
@@ -1143,7 +1180,7 @@ fn collect_rewrite_sources(
                 .prepare(
                     "SELECT DISTINCT n.path
                      FROM knowledge_edges e
-                     JOIN knowledge_notes n ON n.id = e.source
+                     CROSS JOIN knowledge_notes n ON n.id = e.source
                      WHERE n.vault_id=?1 AND n.deleted=0
                        AND e.target_ref COLLATE NOCASE = ?2",
                 )
@@ -1160,7 +1197,7 @@ fn collect_rewrite_sources(
                 .prepare(
                     "SELECT DISTINCT n.path
                      FROM knowledge_edges e
-                     JOIN knowledge_notes n ON n.id = e.source
+                     CROSS JOIN knowledge_notes n ON n.id = e.source
                      WHERE n.vault_id=?1 AND n.deleted=0
                        AND e.target_ref COLLATE NOCASE >= ?2
                        AND e.target_ref COLLATE NOCASE < ?3",
@@ -1270,7 +1307,7 @@ fn rewrite_phase(
             crate::engine::indexer::suppress_self_write(&logical, crate::engine::indexer::SELF_WRITE_MASK_MS);
             crate::atomic_write_note_file(&physical, &updated)?;
             // Refresh derived link state for the rewritten source note.
-            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+            let tx = db::begin_immediate(conn)?;
             let path_id = crate::path_util::path_id(&logical);
             let title = Path::new(&path_id)
                 .file_stem()
@@ -1333,12 +1370,9 @@ pub fn run_relocation_job(
                 )
                 .unwrap_or(false);
             if old_exists && !new_exists {
-                let _ = vault_tree::move_folder_rows(
-                    conn,
-                    &row.vault_root,
-                    &row.old_rel,
-                    &row.new_rel,
-                )?;
+                let tx = db::begin_immediate(conn)?;
+                vault_tree::move_folder_rows(&tx, &row.vault_root, &row.old_rel, &row.new_rel)?;
+                tx.commit().map_err(|e| e.to_string())?;
             }
         }
 
@@ -1502,7 +1536,9 @@ pub fn run_relocation_job(
             }
             for slice in updates.chunks(RELOCATION_SLICE) {
                 let _mutation = crate::knowledge::operations::lock_batch()?;
-                let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+                // Takes the write lock at once: a transaction that reads first
+                // fails instead of waiting when someone else writes meanwhile.
+                let tx = db::begin_immediate(conn)?;
                 tx.execute_batch("PRAGMA defer_foreign_keys=ON")
                     .map_err(|e| e.to_string())?;
                 apply_relocation_updates_in_tx(&tx, slice)?;
@@ -1555,7 +1591,7 @@ pub fn run_relocation_job(
                     .collect();
                 for slice in updates.chunks(RELOCATION_SLICE) {
                     let _mutation = crate::knowledge::operations::lock_batch()?;
-                    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+                    let tx = db::begin_immediate(conn)?;
                     tx.execute_batch("PRAGMA defer_foreign_keys=ON")
                         .map_err(|e| e.to_string())?;
                     apply_relocation_updates_in_tx(&tx, slice)?;
@@ -1635,6 +1671,146 @@ fn validate_relocate_paths(
     Ok((old_rel, new_rel))
 }
 
+/// What registering a relocation left for the caller to report.
+struct Registered {
+    row: RelocationRow,
+    added_folders: Vec<String>,
+    removed_folders: Vec<String>,
+}
+
+/// Records a validated relocation, routes reads to it and moves the rows that
+/// the caller's view needs at once. The files are moved by the job.
+///
+/// All of it or none of it: a request that fails must leave no pending row for
+/// the next start to carry out, and no routing rule.
+fn register_relocation(
+    conn: &Connection,
+    scope: &crate::knowledge::Scope,
+    router: &PathRouter,
+    kind: &str,
+    old_rel: &str,
+    new_rel: &str,
+) -> Result<Registered, String> {
+    let kind = kind.to_string();
+    let old_rel = old_rel.to_string();
+    let new_rel = new_rel.to_string();
+    let old_abs = join_root(&scope.root, &old_rel);
+    let new_abs = join_root(&scope.root, &new_rel);
+    let old_key = crate::path_util::path_id(&old_abs);
+    let root_key = vault_tree::vault_root_key(&scope.root);
+    let sep = if old_key.contains('\\') { '\\' } else { '/' };
+    let old_prefix = format!("{old_key}{sep}");
+    let old_prefix_upper = vault_tree::prefix_upper_bound(&old_prefix);
+    let total_items: i64 = if kind == "note" {
+        1
+    } else {
+        let notes: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM knowledge_notes
+                 WHERE vault_id=?1 AND deleted=0
+                   AND path >= ?2 AND path < ?3
+                   AND (path = ?2 OR path >= ?4)",
+                params![scope.vault_id, old_key, old_prefix_upper, old_prefix],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let folder_prefix = format!("{old_rel}/");
+        let folder_upper = vault_tree::prefix_upper_bound(&folder_prefix);
+        let folders: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM vault_folders
+                 WHERE vault_root=?1
+                   AND (rel_path=?2 OR (rel_path >= ?3 AND rel_path < ?4))",
+                params![root_key, old_rel, folder_prefix, folder_upper],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        (notes + folders).max(1)
+    };
+
+    let relocation_id = format!(
+        "reloc_{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..12]
+    );
+    let row = RelocationRow {
+        id: relocation_id.clone(),
+        vault_root: root_key.clone(),
+        kind: kind.clone(),
+        old_rel: old_rel.clone(),
+        new_rel: new_rel.clone(),
+        state: "pending".into(),
+        fs_done: false,
+        total_items,
+        moved_items: 0,
+        error: None,
+    };
+    let tx = db::begin_immediate(conn).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
+    tx.execute_batch("PRAGMA defer_foreign_keys=ON")
+        .map_err(|e| format!("STORAGE_ERROR: {e}"))?;
+    save_relocation(&tx, &row).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
+
+    let mut added_folders: Vec<String> = Vec::new();
+    let mut removed_folders: Vec<String> = Vec::new();
+    if kind == "folder" {
+        let old_folders: Vec<String> = {
+            let folder_prefix = format!("{old_rel}/");
+            let folder_upper = vault_tree::prefix_upper_bound(&folder_prefix);
+            let mut stmt = tx
+                .prepare(
+                    "SELECT rel_path FROM vault_folders
+                     WHERE vault_root=?1
+                       AND (rel_path=?2 OR (rel_path >= ?3 AND rel_path < ?4))",
+                )
+                .map_err(|e| format!("STORAGE_ERROR: {e}"))?;
+            let rows = stmt
+                .query_map(
+                    params![root_key, old_rel, folder_prefix, folder_upper],
+                    |r| r.get::<_, String>(0),
+                )
+                .map_err(|e| format!("STORAGE_ERROR: {e}"))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("STORAGE_ERROR: {e}"))?
+        };
+        removed_folders = old_folders;
+        added_folders = vault_tree::move_folder_rows(&tx, &root_key, &old_rel, &new_rel)
+            .map_err(|e| format!("STORAGE_ERROR: {e}"))?;
+    } else {
+        apply_note_relocation(
+            &tx,
+            &root_key,
+            &scope.root,
+            &old_rel,
+            &new_rel,
+            &old_abs,
+            &new_abs,
+        )?;
+    }
+    // The rule is in place before the new paths can be read, and is taken back
+    // if they never can be.
+    let seq = router
+        .active_relocations()
+        .iter()
+        .map(|r| r.seq)
+        .max()
+        .unwrap_or(0)
+        + 1;
+    router.add_rule(ActiveRelocation {
+        id: relocation_id.clone(),
+        vault_root: root_key.clone(),
+        kind: kind.clone(),
+        old_rel: old_rel.clone(),
+        new_rel: new_rel.clone(),
+        seq,
+    });
+    if let Err(e) = tx.commit() {
+        router.remove_rule(&relocation_id);
+        return Err(format!("STORAGE_ERROR: {e}"));
+    }
+    mark_prefix_for(&old_abs, 60_000);
+    mark_prefix_for(&new_abs, 60_000);
+    Ok(Registered { row, added_folders, removed_folders })
+}
+
 /// Synchronous validation/registration core for `relocate_vault_entry`.
 pub fn relocate_vault_entry_sync(
     app: &AppHandle,
@@ -1689,107 +1865,10 @@ pub fn relocate_vault_entry_sync(
 
     let root_key = vault_tree::vault_root_key(&scope.root);
     let conn = db::init_db(app).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
-    let sep = if old_key.contains('\\') { '\\' } else { '/' };
-    let old_prefix = format!("{old_key}{sep}");
-    let old_prefix_upper = vault_tree::prefix_upper_bound(&old_prefix);
-    let total_items: i64 = if kind == "note" {
-        1
-    } else {
-        let notes: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM knowledge_notes
-                 WHERE vault_id=?1 AND deleted=0
-                   AND path >= ?2 AND path < ?3
-                   AND (path = ?2 OR path >= ?4)",
-                params![scope.vault_id, old_key, old_prefix_upper, old_prefix],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        let folder_prefix = format!("{old_rel}/");
-        let folder_upper = vault_tree::prefix_upper_bound(&folder_prefix);
-        let folders: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM vault_folders
-                 WHERE vault_root=?1
-                   AND (rel_path=?2 OR (rel_path >= ?3 AND rel_path < ?4))",
-                params![root_key, old_rel, folder_prefix, folder_upper],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        (notes + folders).max(1)
-    };
-
-    let relocation_id = format!(
-        "reloc_{}",
-        &uuid::Uuid::new_v4().simple().to_string()[..12]
-    );
-    let row = RelocationRow {
-        id: relocation_id.clone(),
-        vault_root: root_key.clone(),
-        kind: kind.clone(),
-        old_rel: old_rel.clone(),
-        new_rel: new_rel.clone(),
-        state: "pending".into(),
-        fs_done: false,
-        total_items,
-        moved_items: 0,
-        error: None,
-    };
-    save_relocation(&conn, &row).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
-    let seq = router
-        .active_relocations()
-        .iter()
-        .map(|r| r.seq)
-        .max()
-        .unwrap_or(0)
-        + 1;
-    router.add_rule(ActiveRelocation {
-        id: relocation_id.clone(),
-        vault_root: root_key.clone(),
-        kind: kind.clone(),
-        old_rel: old_rel.clone(),
-        new_rel: new_rel.clone(),
-        seq,
-    });
-    mark_prefix_for(&old_abs, 60_000);
-    mark_prefix_for(&new_abs, 60_000);
-
-    let mut added_folders: Vec<String> = Vec::new();
-    let mut removed_folders: Vec<String> = Vec::new();
-    if kind == "folder" {
-        let old_folders: Vec<String> = {
-            let folder_prefix = format!("{old_rel}/");
-            let folder_upper = vault_tree::prefix_upper_bound(&folder_prefix);
-            let mut stmt = conn
-                .prepare(
-                    "SELECT rel_path FROM vault_folders
-                     WHERE vault_root=?1
-                       AND (rel_path=?2 OR (rel_path >= ?3 AND rel_path < ?4))",
-                )
-                .map_err(|e| format!("STORAGE_ERROR: {e}"))?;
-            let rows = stmt
-                .query_map(
-                    params![root_key, old_rel, folder_prefix, folder_upper],
-                    |r| r.get::<_, String>(0),
-                )
-                .map_err(|e| format!("STORAGE_ERROR: {e}"))?;
-            rows.collect::<Result<Vec<_>, _>>()
-                .map_err(|e| format!("STORAGE_ERROR: {e}"))?
-        };
-        removed_folders = old_folders;
-        added_folders = vault_tree::move_folder_rows(&conn, &root_key, &old_rel, &new_rel)
-            .map_err(|e| format!("STORAGE_ERROR: {e}"))?;
-    } else {
-        apply_note_relocation_immediate(
-            &conn,
-            &root_key,
-            &scope.root,
-            &old_rel,
-            &new_rel,
-            &old_abs,
-            &new_abs,
-        )?;
-    }
+    let Registered { row, added_folders, removed_folders } =
+        register_relocation(&conn, &scope, &router, &kind, &old_rel, &new_rel)?;
+    let relocation_id = row.id.clone();
+    let total_items = row.total_items;
     db::note_graph_changed();
     let draft = vault_tree::VaultTreeDeltaDraft {
         kind: "moved".into(),
@@ -2493,5 +2572,312 @@ mod tests {
         let (edges, degrees) = crate::resolver::checked_edge_cache(conn, &vault_id, &root);
         assert!(edges.contains(&(path("C.md"), path("New/B.md"))), "{edges:?}");
         assert!(degrees.iter().all(|(node, _)| node != &path("Old/B.md")));
+    }
+}
+
+#[cfg(test)]
+mod cost_tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64 as Steps;
+
+    unsafe extern "C" fn tick(data: *mut std::ffi::c_void) -> std::ffi::c_int {
+        // SAFETY: `data` is the counter `steps` registers, which outlives it.
+        unsafe { (*data.cast::<Steps>()).fetch_add(1, Ordering::Relaxed) };
+        0
+    }
+
+    /// The SQLite VM steps of everything `work` runs on `conn`: every row a
+    /// statement walks over costs some, which the clock does not show reliably.
+    fn steps(conn: &Connection, work: impl FnOnce()) -> u64 {
+        let count = Steps::new(0);
+        // SAFETY: the handler is removed again before `count` goes.
+        unsafe {
+            let data = std::ptr::from_ref(&count).cast_mut().cast();
+            rusqlite::ffi::sqlite3_progress_handler(conn.handle(), 1, Some(tick), data);
+        }
+        work();
+        unsafe {
+            rusqlite::ffi::sqlite3_progress_handler(conn.handle(), 0, None, std::ptr::null_mut());
+        }
+        count.load(Ordering::Relaxed)
+    }
+
+    pub(super) struct Vault {
+        _dir: tempfile::TempDir,
+        pub db: db::Database,
+        pub db_path: PathBuf,
+        pub scope: crate::knowledge::Scope,
+        pub root: PathBuf,
+    }
+
+    impl Vault {
+        /// A few real notes, and `filler` rows of every table beside them.
+        pub fn new(filler: usize) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(dir.path()).unwrap().join("vault");
+            let mut files = vec![
+                ("T.md".to_string(), "# T\n\n[[L]] #topic".to_string()),
+                ("L.md".to_string(), "# L\n\n[[T]] [[F/n0]] [[Gone]]".to_string()),
+                ("D.md".to_string(), "# D\n\n[[L]]".to_string()),
+                ("Old.md".to_string(), "---\naliases: [older]\n---\n# Old\n\n[[L]]".to_string()),
+                ("M/m.md".to_string(), "# m\n\n[[L]]".to_string()),
+            ];
+            for i in 0..5 {
+                files.push((format!("F/n{i}.md"), format!("# n{i}\n\n[[T]]")));
+            }
+            for (rel, content) in &files {
+                let path = root.join(rel);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, content).unwrap();
+            }
+            let db_path = dir.path().join("prism.db");
+            let db = db::Database::open(&db_path).unwrap();
+            let vault_id = crate::knowledge::vault(&db.conn, &root).unwrap();
+            let scope = crate::knowledge::Scope {
+                vault_id,
+                root: root.clone(),
+                generation: "test".into(),
+            };
+            crate::engine::indexer::index_vault_with_conn(&root, &db.conn, &scope, None).unwrap();
+            let vault = Self { _dir: dir, db, db_path, scope, root };
+            vault.fill(filler);
+            vault
+        }
+
+        fn fill(&self, filler: usize) {
+            let base = crate::path_util::path_id(&self.root.join("zz"));
+            let sep = std::path::MAIN_SEPARATOR;
+            let vault = &self.scope.vault_id;
+            let each = |sql: &str| {
+                let sql = format!(
+                    "WITH RECURSIVE i(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM i WHERE i<{filler}),
+                     f(i,p,k,b) AS (SELECT i, '{base}{sep}' || printf('%06d',i) || '.md',
+                                    'k' || i, 'b' || i FROM i) {sql}"
+                );
+                self.db.conn.execute_batch(&sql).unwrap_or_else(|e| panic!("{e}: {sql}"));
+            };
+            self.db.conn.execute_batch("BEGIN").unwrap();
+            each("INSERT INTO notes(id,title,path,parent_rel) SELECT p,'z'||i,p,'zz' FROM f");
+            each(&format!("INSERT INTO knowledge_notes(id,vault_id,path,title,hash,parent_rel) SELECT k,'{vault}',p,'z'||i,'h','zz' FROM f"));
+            each("INSERT INTO knowledge_blocks(id,note_id,text,kind,heading_path,hash,ordinal,start_line,end_line,fts_rowid) SELECT b,k,'x','p','','h',0,1,1,1000000+i FROM f");
+            each("INSERT INTO knowledge_fts(rowid,block_id,note_id,title,text) SELECT 1000000+i,b,k,'z'||i,'body text' FROM f");
+            each("INSERT INTO knowledge_note_meta(note_id,fts_rowid) SELECT k,5000000+i FROM f");
+            each("INSERT INTO knowledge_fts(rowid,block_id,note_id,title,text) SELECT 5000000+i,'__meta__',k,'z'||i,'meta' FROM f");
+            each("INSERT INTO knowledge_edges(source,source_block,target_ref,start_line) SELECT k,b,'z'||(i+1),1 FROM f");
+            each("INSERT INTO knowledge_edge_targets(source_block,target_ref,source,target_key) SELECT b,'z'||(i+1),k,'z'||(i+1) FROM f");
+            each("INSERT INTO knowledge_chunk_blocks(note_id,chunk_id,block_id,input_hash,model) SELECT k,'c',b,'h','m' FROM f");
+            each("INSERT INTO knowledge_embedding_provenance(path,kind,hash,model) SELECT p,'note','h','m' FROM f");
+            each(&format!("INSERT INTO knowledge_events(vault_id,kind,entity_id) SELECT '{vault}','note_changed',k FROM f"));
+            each("INSERT INTO tags(note_id,tag_name) SELECT p,'filler' FROM f");
+            each("INSERT INTO aliases(note_id,alias) SELECT p,'alias'||i FROM f");
+            each("INSERT INTO links(source,target) SELECT p,'z'||(i+1) FROM f");
+            each("INSERT INTO backlinks(source_path,target_path) SELECT p,p FROM f");
+            each("INSERT INTO resolved_graph_edges(source,target) SELECT p,p FROM f");
+            each(&format!("INSERT INTO graph_node_degree(vault_id,note_id,degree) SELECT '{vault}',p,1 FROM f"));
+            each("INSERT INTO embeddings(note_id,vector) SELECT p,x'00' FROM f");
+            each("INSERT INTO block_embeddings(note_id,block_id,text,vector) SELECT p,b,'x',x'00' FROM f");
+            each("INSERT INTO block_vectors_i8(note_id,block_id,scale,vector) SELECT p,b,1.0,x'00' FROM f");
+            each("INSERT INTO denied_links(note_path,kind,target) SELECT p,'keyword','x' FROM f");
+            each("INSERT INTO note_history_base(note_path,original_content) SELECT p,'x' FROM f");
+            each("INSERT INTO note_history_deltas(note_path,delta_patch) SELECT p,'x' FROM f");
+            each(&format!("INSERT INTO document_outputs(vault_id,document_id,output_key,note_id,path,revision,fingerprint,physical_id) SELECT '{vault}','d'||i,'o',k,p,'r','f','x' FROM f"));
+            self.db.conn.execute_batch("COMMIT").unwrap();
+        }
+
+        pub fn path(&self, rel: &str) -> String {
+            crate::path_util::path_id(
+                &self.root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR)),
+            )
+        }
+
+        fn relocate(&self, router: &PathRouter, kind: &str, old: &str, new: &str) {
+            let done = register_relocation(&self.db.conn, &self.scope, router, kind, old, new)
+                .unwrap();
+            run_relocation_job(
+                &self.db.conn,
+                &self.scope.vault_id,
+                &self.scope.root,
+                router,
+                done.row,
+                &|_| {},
+            )
+            .unwrap();
+        }
+    }
+
+    /// What the `rename_file` command does to the database.
+    fn rename_file_rows(v: &Vault, old_rel: &str, new_rel: &str) {
+        let conn = &v.db.conn;
+        let (old, new) = (v.path(old_rel), v.path(new_rel));
+        fs::rename(v.root.join(old_rel), v.root.join(new_rel)).unwrap();
+        let content = fs::read_to_string(&new).unwrap();
+        crate::knowledge::move_path(conn, &old, &new).unwrap();
+        crate::knowledge::sync(conn, &v.scope.vault_id, &new, &content).unwrap();
+        let aliases = crate::watcher::extract_aliases(&content);
+        db::upsert_note_with_stat(conn, &new, "t", &new, &aliases, None, None, Some("")).unwrap();
+        db::sync_note_tags(conn, &new, &content).unwrap();
+        db::update_links_flat(conn, &new, &db::extract_applied_links(&content)).unwrap();
+        crate::move_note_embedding_rows(conn, &old, &new).unwrap();
+        conn.execute("DELETE FROM notes WHERE id=?1", [&old]).unwrap();
+        for sql in [
+            "UPDATE backlinks SET source_path=?1 WHERE source_path=?2",
+            "UPDATE backlinks SET target_path=?1 WHERE target_path=?2",
+            "UPDATE links SET source=?1 WHERE source=?2",
+        ] {
+            // The command ignores a failure here.
+            let _ = conn.execute(sql, [&new, &old]);
+        }
+    }
+
+    /// The steps of each way of moving, removing and adding notes.
+    fn costs(filler: usize) -> Vec<(&'static str, u64)> {
+        let v = Vault::new(filler);
+        let conn = &v.db.conn;
+        let router = PathRouter::default();
+        let root_key = vault_tree::vault_root_key(&v.root);
+        let mut costs = Vec::new();
+        costs.push(("relocate a note", steps(conn, || v.relocate(&router, "note", "T.md", "U.md"))));
+        costs.push(("relocate a folder", steps(conn, || v.relocate(&router, "folder", "F", "G"))));
+        costs.push(("delete a note", steps(conn, || crate::purge_deleted_note_rows(conn, &v.path("D.md")))));
+        costs.push(("rename_file", steps(conn, || rename_file_rows(&v, "Old.md", "New.md"))));
+        costs.push((
+            "rename_folder",
+            steps(conn, || {
+                fs::rename(v.root.join("M"), v.root.join("N")).unwrap();
+                vault_tree::move_folder_tree_rows(
+                    conn,
+                    &root_key,
+                    &v.path("M"),
+                    &v.path("N"),
+                    "M",
+                    "N",
+                )
+                .unwrap();
+            }),
+        ));
+        costs.push((
+            "create a note",
+            steps(conn, || {
+                let new = v.path("C.md");
+                crate::knowledge::sync(conn, &v.scope.vault_id, &new, "# C\n\n[[L]]").unwrap();
+                db::upsert_note_with_stat(conn, &new, "C", &new, &[], None, None, Some("")).unwrap();
+                db::sync_note_tags(conn, &new, "# C").unwrap();
+                db::update_links_flat(conn, &new, &["L".to_string()]).unwrap();
+            }),
+        ));
+        costs.push((
+            "the change event",
+            steps(conn, || {
+                let _: Option<i64> = conn
+                    .query_row(crate::knowledge::LATEST_PATH_EVENT_SQL, [v.path("U.md")], |r| r.get(0))
+                    .optional()
+                    .unwrap();
+            }),
+        ));
+        costs
+    }
+
+    #[test]
+    fn moving_and_deleting_does_not_cost_more_in_a_larger_vault() {
+        let (small, large) = (costs(2_000), costs(20_000));
+        let mut grown = Vec::new();
+        for ((what, small), (_, large)) in small.iter().zip(&large) {
+            println!("STEPS {what}: {small} at 2,000 notes, {large} at 20,000");
+            if *large > small * 3 / 2 + 2_000 {
+                grown.push(format!("{what}: {small} -> {large}"));
+            }
+        }
+        assert!(grown.is_empty(), "cost grows with the vault: {grown:#?}");
+    }
+
+    #[test]
+    fn a_move_clears_every_row_a_deleted_note_left_at_the_destination() {
+        let v = Vault::new(50);
+        let conn = &v.db.conn;
+        let router = PathRouter::default();
+        let ghost = v.path("U.md");
+        let vault = &v.scope.vault_id;
+        conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        conn.execute_batch(&format!(
+            "INSERT INTO knowledge_notes(id,vault_id,path,title,hash,deleted,empty_fts_rowid) VALUES('ghost','{vault}','{ghost}','U','h',1,9001);
+             INSERT INTO knowledge_blocks(id,note_id,text,kind,heading_path,hash,ordinal,start_line,end_line,fts_rowid) VALUES('gb','ghost','x','p','','h',0,1,1,9002);
+             INSERT INTO knowledge_fts(rowid,block_id,note_id,title,text) VALUES(9001,'','ghost','U','ghostword'),(9002,'gb','ghost','U','ghostword'),(9003,'__meta__','ghost','U','ghostword');
+             INSERT INTO knowledge_note_meta(note_id,fts_rowid) VALUES('ghost',9003);
+             INSERT INTO knowledge_edges(source,source_block,target_ref,start_line) VALUES('ghost','gb','L',1);
+             INSERT INTO knowledge_edge_targets(source_block,target_ref,source,target_key) VALUES('gb','L','ghost','l');
+             INSERT INTO knowledge_edges(source,source_block,target_ref,start_line) VALUES('k1','b1','{ghost}',1);
+             INSERT INTO knowledge_chunk_blocks(note_id,chunk_id,block_id,input_hash,model) VALUES('ghost','c','gb','h','m');
+             INSERT INTO block_vectors_i8(note_id,block_id,scale,vector) VALUES('{ghost}','gb',1.0,x'00');
+             INSERT INTO tags(note_id,tag_name) VALUES('{ghost}','ghosttag');
+             INSERT INTO resolved_graph_edges(source,target) VALUES('{ghost}','{ghost}');
+             INSERT INTO document_outputs(vault_id,document_id,output_key,note_id,path,revision,fingerprint,physical_id) VALUES('{vault}','g','o','ghost','{ghost}','r','f','x');"
+        ))
+        .unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+        v.relocate(&router, "note", "T.md", "U.md");
+        let left = |sql: &str| -> i64 {
+            conn.query_row(sql, [], |r| r.get(0)).unwrap()
+        };
+        for sql in [
+            "SELECT count(*) FROM knowledge_notes WHERE id='ghost'",
+            "SELECT count(*) FROM knowledge_blocks WHERE note_id='ghost'",
+            "SELECT count(*) FROM knowledge_fts WHERE knowledge_fts MATCH 'ghostword'",
+            "SELECT count(*) FROM knowledge_note_meta WHERE note_id='ghost'",
+            "SELECT count(*) FROM knowledge_edges WHERE source='ghost'",
+            "SELECT count(*) FROM knowledge_edge_targets WHERE source='ghost'",
+            "SELECT count(*) FROM knowledge_chunk_blocks WHERE note_id='ghost'",
+            "SELECT count(*) FROM block_vectors_i8 WHERE block_id='gb'",
+            "SELECT count(*) FROM tags WHERE tag_name='ghosttag'",
+            "SELECT count(*) FROM document_outputs WHERE document_id='g'",
+        ] {
+            assert_eq!(left(sql), 0, "{sql}");
+        }
+        assert_eq!(
+            left(&format!("SELECT count(*) FROM knowledge_edges WHERE target_ref='{ghost}'")),
+            0,
+            "edges written with the destination's full path"
+        );
+        let moved: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM knowledge_notes WHERE path=?1 AND deleted=0",
+                [&ghost],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(moved, 1);
+    }
+
+    #[test]
+    fn a_relocation_that_cannot_be_registered_leaves_nothing_behind() {
+        for (kind, old, new, table) in [
+            ("note", "T.md", "U.md", "knowledge_notes"),
+            ("folder", "F", "G", "vault_folders"),
+        ] {
+            let v = Vault::new(0);
+            let conn = &v.db.conn;
+            let router = PathRouter::default();
+            let event = if table == "vault_folders" { "INSERT" } else { "UPDATE" };
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER fail BEFORE {event} ON {table} BEGIN SELECT RAISE(FAIL,'injected'); END"
+            ))
+            .unwrap();
+            let snapshot = || -> Vec<String> {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id||'|'||title||'|'||parent_rel FROM notes
+                         UNION ALL SELECT path||'|'||revision FROM knowledge_notes
+                         UNION ALL SELECT rel_path||'|'||direct_folder_count||'|'||direct_note_count FROM vault_folders
+                         UNION ALL SELECT id FROM vault_relocations
+                         ORDER BY 1",
+                    )
+                    .unwrap();
+                let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+                rows.map(Result::unwrap).collect()
+            };
+            let before = snapshot();
+            assert!(register_relocation(conn, &v.scope, &router, kind, old, new).is_err(), "{kind}");
+            assert_eq!(snapshot(), before, "{kind}");
+            assert!(router.active_relocations().is_empty(), "{kind}");
+        }
     }
 }

@@ -924,6 +924,10 @@ impl EmbeddingEngine {
         note_id: &str,
         content: &str,
     ) -> Result<(), String> {
+        unless_renamed(conn, note_id, self.store_note(conn, note_id, content))
+    }
+
+    fn store_note(&self, conn: &Connection, note_id: &str, content: &str) -> Result<(), String> {
         let cleaned = clean_markdown_for_embedding(content);
         if !is_embeddable_content(&cleaned) {
             crate::db::clear_note_embedding(conn, note_id)?;
@@ -1154,6 +1158,10 @@ impl EmbeddingEngine {
         note_id: &str,
         content: &str,
     ) -> Result<(), String> {
+        unless_renamed(conn, note_id, self.store_blocks(conn, note_id, content))
+    }
+
+    fn store_blocks(&self, conn: &Connection, note_id: &str, content: &str) -> Result<(), String> {
         let title = note_title(conn, note_id);
         let chunks = split_into_sections(content, &title);
         let kind = block_kind(conn, note_id);
@@ -3160,6 +3168,25 @@ fn provenance(
     Ok(())
 }
 
+/// A note renamed or deleted while it was being embedded has lost the row its
+/// vectors belong to. That is not an error: it is embedded under its new name.
+fn unless_renamed(conn: &Connection, note_id: &str, stored: Result<(), String>) -> Result<(), String> {
+    match stored {
+        Err(e) if e.contains("FOREIGN KEY constraint failed") => {
+            let listed: rusqlite::Result<bool> = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM notes WHERE id=?1)",
+                [note_id],
+                |r| r.get(0),
+            );
+            if matches!(listed, Ok(false)) {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        }
+        other => other,
+    }
+}
 fn ensure_current(path: &str, content: &str) -> Result<(), String> {
     let actual = std::fs::read_to_string(path).map_err(|_| "Note was removed during inference")?;
     if actual != content {
@@ -4862,5 +4889,22 @@ mod tests {
         )
         .unwrap()
         .is_none());
+    }
+}
+
+#[cfg(test)]
+mod renamed_note_tests {
+    use super::unless_renamed;
+
+    #[test]
+    fn a_missing_note_row_is_not_an_error_but_other_failures_are() {
+        let conn = crate::db::Database::open(":memory:").unwrap().conn;
+        conn.execute_batch("INSERT INTO notes(id,path,title) VALUES('here','here','h')")
+            .unwrap();
+        let key = || Err("FOREIGN KEY constraint failed".to_string());
+        assert_eq!(unless_renamed(&conn, "gone", key()), Ok(()));
+        assert_eq!(unless_renamed(&conn, "here", key()), key());
+        let other = || Err("model refused".to_string());
+        assert_eq!(unless_renamed(&conn, "gone", other()), other());
     }
 }
