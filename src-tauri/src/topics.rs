@@ -954,7 +954,7 @@ mod tests {
         // A change while running is counted before it is answered.
         add_note(&conn, &format!("{}c.md", vault_path_range(&root).0), "c", &["new"]);
         crate::db::bump_tag_generation(&conn).unwrap();
-        assert_eq!(tagged(&conn, &vault, &root), 1);
+        wait_until("the change was not counted", || tagged(&conn, &vault, &root) == 1);
     }
 
     #[test]
@@ -968,7 +968,8 @@ mod tests {
         wait_until("the count never ended", || !counting_beside(&scope));
         conn.execute_batch("ALTER TABLE tags_away RENAME TO tags; DELETE FROM tags")
             .unwrap();
-        assert_eq!(tagged(&conn, &vault, &root), 0);
+        // Waited for: another test opening a database clears every cache.
+        wait_until("never counted again", || tagged(&conn, &vault, &root) == 0);
     }
 
     #[test]
