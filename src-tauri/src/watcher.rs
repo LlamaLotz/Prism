@@ -496,6 +496,58 @@ fn unmasked_change(
     }
 }
 
+/// `unmasked_change`, judged while no save is half done: a save holds the
+/// mutation lock from writing its file until the index has it, however long a
+/// busy database makes that. A file that holds what is indexed under another
+/// stat, as some saves leave it, is not a change either.
+fn settled_change(
+    conn: &rusqlite::Connection,
+    scope: &crate::knowledge::Scope,
+    place: &Path,
+) -> Option<Unmasked> {
+    let _saves = crate::knowledge::operations::lock_batch().ok()?;
+    match unmasked_change(conn, scope, place)? {
+        Unmasked::Note(path, EventKind::Modify(_)) if record_same_content(conn, scope, &path) => {
+            None
+        }
+        change => Some(change),
+    }
+}
+
+/// Whether `path` holds the text the index has for it; its stat is then noted.
+fn record_same_content(
+    conn: &rusqlite::Connection,
+    scope: &crate::knowledge::Scope,
+    path: &Path,
+) -> bool {
+    let id = crate::path_util::path_id(path);
+    let (mtime_ns, size_bytes) = crate::vault_tree::stat_for_path(path);
+    let Ok(content) = fs::read_to_string(path) else {
+        return false;
+    };
+    let indexed: Option<String> = conn
+        .query_row(
+            "SELECT hash FROM knowledge_notes WHERE path=?1 AND vault_id=?2 AND deleted=0",
+            params![id, scope.vault_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap_or(None);
+    if indexed.as_deref() != Some(crate::knowledge::blocks::hash(&content).as_str()) {
+        return false;
+    }
+    // Only spares the next comparison a read, so a busy database is no matter.
+    let _ = conn.execute(
+        "UPDATE notes SET mtime_ns=?2,size_bytes=?3 WHERE id=?1",
+        params![id, mtime_ns, size_bytes],
+    );
+    let _ = conn.execute(
+        "UPDATE knowledge_notes SET mtime_ns=?2,size_bytes=?3 WHERE path=?1",
+        params![id, mtime_ns, size_bytes],
+    );
+    true
+}
+
 /// Picks up what others changed where a mask has just ended, and reports it
 /// like any other change.
 fn check_unmasked(app: &AppHandle, root: &Path, places: Vec<PathBuf>) {
@@ -519,7 +571,7 @@ fn check_unmasked(app: &AppHandle, root: &Path, places: Vec<PathBuf>) {
     let mut renames = Vec::new();
     let mut full = false;
     for place in places {
-        match unmasked_change(&conn, &scope, &place) {
+        match settled_change(&conn, &scope, &place) {
             Some(Unmasked::Folder(folder)) => folders.push(folder),
             Some(Unmasked::Note(path, kind)) => notes.push((path, kind)),
             Some(Unmasked::Respelled(old, new)) => {
@@ -2087,5 +2139,47 @@ mod tests {
                 Some(Unmasked::Respelled(at("Case.md"), at("case.md")))
             );
         }
+    }
+
+    /// The mask of a save can end while the save still waits for the database.
+    #[test]
+    fn a_save_that_is_not_indexed_yet_is_not_an_outside_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        fs::write(root.join("Note.md"), "first").unwrap();
+        let file = root.join(".test.sqlite");
+        let database = db::Database::open(&file).unwrap();
+        let conn = &database.conn;
+        let scope = crate::knowledge::Scope {
+            vault_id: crate::knowledge::vault(conn, &root).unwrap(),
+            root: root.clone(),
+            generation: "test".into(),
+        };
+        crate::engine::indexer::index_vault_with_conn(&root, conn, &scope, None).unwrap();
+        let note = PathBuf::from(crate::path_util::path_id(&root.join("Note.md")));
+        let id = note.to_string_lossy().into_owned();
+
+        // A save writes its file and indexes it later, holding the lock.
+        let (written, wrote) = std::sync::mpsc::channel();
+        let (path, vault_id) = (note.clone(), scope.vault_id.clone());
+        let save = std::thread::spawn(move || {
+            let other = db::Database::open(&file).unwrap();
+            let _saving = crate::knowledge::operations::lock().unwrap();
+            fs::write(&path, "first, and more").unwrap();
+            written.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            // As a streamed save leaves it: the text, and not the stat.
+            crate::knowledge::sync(&other.conn, &vault_id, &id, "first, and more").unwrap();
+        });
+        wrote.recv().unwrap();
+        assert_eq!(settled_change(conn, &scope, &note), None);
+        save.join().unwrap();
+        assert_eq!(unmasked_change(conn, &scope, &note), None, "the stat was noted");
+
+        fs::write(&note, "somebody else's text").unwrap();
+        assert_eq!(
+            settled_change(conn, &scope, &note),
+            Some(Unmasked::Note(note.clone(), EventKind::Modify(ModifyKind::Any)))
+        );
     }
 }
