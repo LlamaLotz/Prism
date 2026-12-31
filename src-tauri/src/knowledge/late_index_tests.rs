@@ -546,3 +546,57 @@ fn saves_stay_quick_beside_a_watcher_event_and_a_job_on_a_busy_database() {
         host.told.lock().unwrap().len() >= 2
     });
 }
+
+#[test]
+fn a_topic_rename_stopped_between_chunks_by_a_busy_database_goes_on_later() {
+    let (_dir, host) = fixture();
+    let scope = &host.scope;
+    let conn = host.open().unwrap();
+    let ids: Vec<String> = (0..15)
+        .map(|n| tagged_note(&host, &conn, &format!("{n:02}.md")))
+        .collect();
+    // Held from the moment the second chunk asks for the mutation lock.
+    let calls = std::cell::Cell::new(0);
+    let lock = std::cell::RefCell::new(None);
+    let keep_going = || {
+        calls.set(calls.get() + 1);
+        if calls.get() == 2 {
+            *lock.borrow_mut() = Some(lock_when(
+                host.open().unwrap(),
+                &conn,
+                "PRAGMA busy_timeout",
+            ));
+        }
+        true
+    };
+    let later = std::cell::Cell::new(0);
+    let (mut updated, mut failures) = (Vec::new(), Vec::new());
+    let result = crate::db::rename_topic_tag_core(
+        &conn,
+        &scope.vault_id,
+        &scope.root,
+        "physics",
+        "optics",
+        true,
+        &keep_going,
+        &mut updated,
+        &mut failures,
+        &|| later.set(later.get() + 1),
+    );
+    assert_eq!((result, later.get(), updated.len()), (Ok(()), 1, 10));
+
+    unsafe { rusqlite::ffi::sqlite3_trace_v2(conn.handle(), 0, None, std::ptr::null_mut()) };
+    lock.take().unwrap().other.execute_batch("COMMIT").unwrap();
+    drop(conn);
+    crate::db::finish_topic_renames(&|| host.open(), &scope.vault_id, &scope.root, &|| true)
+        .1
+        .unwrap();
+    let conn = host.open().unwrap();
+    for id in &ids {
+        assert_eq!(
+            strings(&conn, "SELECT tag_name FROM tags WHERE note_id=?1", id),
+            ["optics"]
+        );
+    }
+}
+

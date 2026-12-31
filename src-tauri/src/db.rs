@@ -3718,7 +3718,13 @@ fn run_topic_journal_into(
     let mut cursor = journal.cursor.clone();
     loop {
         let _lock = if lock_per_chunk {
-            Some(crate::knowledge::operations::lock_writable(conn)?)
+            match crate::knowledge::operations::lock_writable(conn) {
+                // Files of earlier chunks are written: the rest needs the later run.
+                Err(error) if is_busy(&error) && !updated.is_empty() => {
+                    return Err(format!("{UNINDEXED}: {error}"));
+                }
+                lock => Some(lock?),
+            }
         } else {
             None
         };
@@ -3766,7 +3772,7 @@ fn run_topic_journal_into(
 /// Renames the tag, after any rename left unfinished. `later` is called when
 /// files are written whose rows the database had no time for.
 #[allow(clippy::too_many_arguments)]
-fn rename_topic_tag_core(
+pub(crate) fn rename_topic_tag_core(
     conn: &Connection,
     vault_id: &str,
     root: &Path,
