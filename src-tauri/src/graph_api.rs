@@ -1920,7 +1920,7 @@ pub async fn get_graph_neighborhood(
     tauri::async_runtime::spawn_blocking(move || {
         let scope = crate::knowledge::current(&app)
             .map_err(|_| "VAULT_CHANGED: Open a vault before reading the graph".to_string())?;
-        let conn = crate::db::init_db(&app).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
+        let conn = crate::db::read_db(&app).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
         let router = crate::relocation::router_from_app(&app);
         crate::resolver::start_edge_maintenance(&app);
         get_graph_neighborhood_impl(
@@ -1954,7 +1954,7 @@ pub async fn get_graph_binary(
     tauri::async_runtime::spawn_blocking(move || {
         let scope = crate::knowledge::current(&app)
             .map_err(|_| "VAULT_CHANGED: Open a vault before reading the graph".to_string())?;
-        let conn = crate::db::init_db(&app).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
+        let conn = crate::db::read_db(&app).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
         let router = crate::relocation::router_from_app(&app);
         crate::resolver::start_edge_maintenance(&app);
         let bytes = graph_binary_bytes(
@@ -1989,7 +1989,7 @@ pub async fn get_graph_nodes(
     tauri::async_runtime::spawn_blocking(move || {
         let scope = crate::knowledge::current(&app)
             .map_err(|_| "VAULT_CHANGED: Open a vault before reading the graph".to_string())?;
-        let conn = crate::db::init_db(&app).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
+        let conn = crate::db::read_db(&app).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
         graph_nodes_page(
             &scope.vault_id,
             &scope.root,
@@ -2022,7 +2022,7 @@ pub async fn find_graph_nodes(
     tauri::async_runtime::spawn_blocking(move || {
         let scope = crate::knowledge::current(&app)
             .map_err(|_| "VAULT_CHANGED: Open a vault before reading the graph".to_string())?;
-        let conn = crate::db::init_db(&app).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
+        let conn = crate::db::read_db(&app).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
         find_graph_nodes_page(
             &scope.vault_id,
             &scope.root,

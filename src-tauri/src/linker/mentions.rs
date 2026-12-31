@@ -577,7 +577,7 @@ pub async fn scan_note_mentions(
         let scope = crate::knowledge::current(&app)
             .map_err(|_| "VAULT_CHANGED: Open a vault before scanning mentions".to_string())?;
         let (abs_path, _relative) = normalize_note_path_in_vault(&scope, &note_path)?;
-        let conn = crate::db::init_db(&app).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
+        let conn = crate::db::read_db(&app).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
         scan_mentions(
             &conn,
             &scope.vault_id,
@@ -702,7 +702,7 @@ pub async fn get_incoming_mentions(
         let scope = crate::knowledge::current(&app)
             .map_err(|_| "VAULT_CHANGED: Open a vault before reading mentions".to_string())?;
         let (abs_path, _relative) = normalize_note_path_in_vault(&scope, &note_path)?;
-        let conn = crate::db::init_db(&app).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
+        let conn = crate::db::read_db(&app).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
         let limit = limit.unwrap_or(500).clamp(1, 5000);
         crate::resolver::start_edge_maintenance(&app);
         incoming_mentions(&conn, &scope, &abs_path, limit)

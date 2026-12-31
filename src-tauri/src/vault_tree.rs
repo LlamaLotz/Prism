@@ -1856,7 +1856,7 @@ fn read_tree_snapshot(
     };
     let offset = offset.unwrap_or(0);
     let limit = limit.unwrap_or(500).clamp(1, 5000);
-    let conn = db::init_db(&app).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
+    let conn = db::read_db(&app).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
     let root_key = vault_root_key(&scope.root);
     let cached = has_cached_rows(&conn, &root_key).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
 

@@ -188,6 +188,7 @@ pub(crate) fn activate_if(
     let conn = crate::db::init_db(app)?;
     let (scope, legacy_tags) = prepare_activation(&conn, root, alias)?;
     *state.active.lock().map_err(|_| "Runtime unavailable")? = Some(scope.clone());
+    crate::db::pool::shared().clear();
     crate::relocation::recover_pending(app, &conn, &scope)?;
     jobs::vault_generation_changed(&scope);
     *state.embeddings.lock().unwrap() = None;

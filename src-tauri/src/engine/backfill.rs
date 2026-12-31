@@ -459,6 +459,18 @@ pub fn progress(app: &tauri::AppHandle) -> Result<EmbeddingProgress, String> {
     Ok(idle)
 }
 
+/// Whether a more urgent job waits for the slot the backfill holds.
+const URGENT_JOB_SQL: &str = "SELECT EXISTS(SELECT 1 FROM knowledge_jobs
+     WHERE state IN ('queued','running','waiting_for_approval') AND state='queued'
+       AND priority>0 AND priority<50
+       AND kind NOT IN ('EXTRACT','DOCUMENT_IMPORT','STUDY_GENERATE'))";
+
+fn urgent_job_waits(conn: &Connection) -> Result<bool, String> {
+    conn.prepare_cached(URGENT_JOB_SQL)
+        .and_then(|mut stmt| stmt.query_row([], |r| r.get(0)))
+        .map_err(error)
+}
+
 struct AppHost<'a> {
     app: &'a tauri::AppHandle,
     job: &'a crate::knowledge::jobs::JobContext,
@@ -474,10 +486,27 @@ impl Host for AppHost<'_> {
         let state = self.app.state::<crate::AppState>();
         let engine = crate::get_embedding_engine(&state, self.app)?;
         let conn = crate::db::init_db(self.app)?;
-        // Blocks first: the note vector is their mean, with no second inference.
-        engine.generate_and_store_blocks(&conn, path, content)?;
-        self.job.check()?;
-        engine.generate_and_store(&conn, path, content)?;
+        // Between two model runs the job slot goes to a note just saved, so
+        // that it does not wait for the rest of this one.
+        let slot = crate::db::init_db(self.app)?;
+        let job = crate::knowledge::jobs::JobContext {
+            app: self.job.app.clone(),
+            id: self.job.id.clone(),
+            scope: self.job.scope.clone(),
+        };
+        let between = move || {
+            if urgent_job_waits(&slot)? {
+                job.yield_background()?;
+            }
+            job.check()
+        };
+        crate::engine::model_gate::in_background(between, || {
+            // Blocks first: the note vector is their mean, with no second
+            // inference.
+            engine.generate_and_store_blocks(&conn, path, content)?;
+            self.job.check()?;
+            engine.generate_and_store(&conn, path, content)
+        })?;
         self.job.yield_background()?;
         // Gentle pacing keeps background backfill from spiking CPU thermals.
         std::thread::sleep(Duration::from_millis(25));

@@ -225,16 +225,154 @@ fn load_topic_cache(
     root: &Path,
 ) -> Result<Arc<CachedTopicSet>, String> {
     let (scope, cache_key) = cache_identity(conn, vault_id)?;
-    {
-        let cache = topic_cache()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(entry) = cache.get(&scope) {
-            if entry.cache_key == cache_key {
-                return Ok(entry.clone());
+    let remembered = topic_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&scope)
+        .cloned();
+    let path = conn.path().unwrap_or("");
+    match remembered {
+        Some(entry) if entry.cache_key == cache_key || counting_beside(&scope) => {
+            return Ok(entry)
+        }
+        Some(_) => {}
+        // Nothing yet in this run: what an earlier one counted answers at once.
+        None if !path.is_empty() && path != ":memory:" => {
+            if let Some(set) = stored_topics(conn, vault_id, &scope, &cache_key)? {
+                if set.cache_key != cache_key {
+                    count_beside(path.to_string(), vault_id.to_string(), root.to_path_buf(), scope);
+                }
+                return Ok(set);
             }
         }
+        None => {}
     }
+    count_topics(conn, vault_id, root, scope, cache_key)
+}
+
+/// Stored counts older than this are counted again even when no tag has been
+/// seen to change, so that a wrong count does not last.
+const STORED_TOPICS_SECS: i64 = 24 * 60 * 60;
+const TOPICS_TASK: &str = "topic_summaries";
+/// The cache key of counts that are returned once and are not current.
+const OUTDATED: &str = "";
+
+/// The generation the tags were at, the notes tagged, and each topic.
+type StoredTopics = (i64, usize, Vec<(String, String, usize)>);
+
+fn tag_generation(cache_key: &str) -> i64 {
+    cache_key
+        .rsplit('|')
+        .nth(1)
+        .and_then(|part| part.parse().ok())
+        .unwrap_or(0)
+}
+
+/// The counts an earlier run stored, remembered as current only if the tags are
+/// as they were then.
+fn stored_topics(
+    conn: &Connection,
+    vault_id: &str,
+    scope: &str,
+    cache_key: &str,
+) -> Result<Option<Arc<CachedTopicSet>>, String> {
+    let row: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT cursor, unixepoch()-updated_at FROM maintenance_state
+             WHERE vault_id=?1 AND task=?2",
+            params![vault_id, TOPICS_TASK],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some((text, age)) = row else {
+        return Ok(None);
+    };
+    let Ok((generation, total_tagged, topics)) = serde_json::from_str::<StoredTopics>(&text)
+    else {
+        return Ok(None);
+    };
+    let current = generation == tag_generation(cache_key) && age < STORED_TOPICS_SECS;
+    let entries = topics
+        .into_iter()
+        .map(|(key, tag, note_count)| CachedTopicEntry {
+            key,
+            tag,
+            note_count,
+        })
+        .collect();
+    Ok(Some(remember(
+        scope.to_string(),
+        if current { cache_key } else { OUTDATED }.to_string(),
+        entries,
+        total_tagged,
+    )))
+}
+
+fn remember(
+    scope: String,
+    cache_key: String,
+    entries: Vec<CachedTopicEntry>,
+    total_tagged: usize,
+) -> Arc<CachedTopicSet> {
+    let set = Arc::new(CachedTopicSet {
+        cache_key,
+        entries: Arc::new(entries),
+        total_tagged,
+        filtered_total: HashMap::new(),
+    });
+    topic_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(scope, set.clone());
+    set
+}
+
+fn counting() -> &'static Mutex<HashSet<String>> {
+    static COUNTING: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    COUNTING.get_or_init(Default::default)
+}
+
+fn counting_beside(scope: &str) -> bool {
+    counting()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(scope)
+}
+
+/// Counts the topics on a connection of its own, one count per vault at a time.
+fn count_beside(path: String, vault_id: String, root: std::path::PathBuf, scope: String) {
+    if !counting()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(scope.clone())
+    {
+        return;
+    }
+    std::thread::spawn(move || {
+        let counted = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(|e| e.to_string())
+            .and_then(|conn| {
+                let (_, cache_key) = cache_identity(&conn, &vault_id)?;
+                count_topics(&conn, &vault_id, &root, scope.clone(), cache_key).map(|_| ())
+            });
+        if let Err(error) = counted {
+            log::warn!("topic counts: {error}");
+        }
+        counting()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&scope);
+    });
+}
+
+fn count_topics(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+    scope: String,
+    cache_key: String,
+) -> Result<Arc<CachedTopicSet>, String> {
     let (prefix, upper) = vault_path_range(root);
     let scan = scan_vault_tags(conn, vault_id, &prefix, &upper, None)?;
     let mut entries: Vec<CachedTopicEntry> = scan
@@ -247,17 +385,42 @@ fn load_topic_cache(
         })
         .collect();
     entries.sort_by(|a, b| a.key.cmp(&b.key));
-    let set = Arc::new(CachedTopicSet {
-        cache_key,
-        entries: Arc::new(entries),
-        total_tagged: scan.total_tagged,
-        filtered_total: HashMap::new(),
-    });
-    topic_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(scope, set.clone());
-    Ok(set)
+    store_topics(conn, vault_id, tag_generation(&cache_key), scan.total_tagged, &entries);
+    Ok(remember(scope, cache_key, entries, scan.total_tagged))
+}
+
+/// Keeps counted topics for the next run. Another writer holding the database
+/// only means they are counted again then.
+fn store_topics(
+    conn: &Connection,
+    vault_id: &str,
+    generation: i64,
+    total_tagged: usize,
+    entries: &[CachedTopicEntry],
+) {
+    if conn.path().is_none_or(|path| path.is_empty() || path == ":memory:") {
+        return;
+    }
+    let topics = entries
+        .iter()
+        .map(|e| (e.key.clone(), e.tag.clone(), e.note_count))
+        .collect();
+    let stored: StoredTopics = (generation, total_tagged, topics);
+    let written = serde_json::to_string(&stored)
+        .map_err(|e| e.to_string())
+        .and_then(|text| {
+            conn.execute(
+                "INSERT INTO maintenance_state(vault_id,task,state,cursor,updated_at)
+                 VALUES(?1,?2,'done',?3,unixepoch())
+                 ON CONFLICT(vault_id,task) DO UPDATE SET
+                    cursor=excluded.cursor, updated_at=excluded.updated_at",
+                params![vault_id, TOPICS_TASK, text],
+            )
+            .map_err(|e| e.to_string())
+        });
+    if let Err(error) = written {
+        log::debug!("topic counts not stored: {error}");
+    }
 }
 
 fn filtered_tagged_total(
@@ -732,6 +895,81 @@ mod tests {
             &["physics", "biology", "only-b"],
         );
         (db, va, vb)
+    }
+
+    /// Two notes with one tag in a database file, summarized once.
+    fn stored_vault() -> (tempfile::TempDir, Connection, String, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("vault");
+        std::fs::create_dir(&root).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let file = dir.path().join("topics.sqlite");
+        let conn = Database::open(&file).unwrap().conn;
+        let vault = crate::knowledge::vault(&conn, &root).unwrap();
+        let prefix = vault_path_range(&root).0;
+        for name in ["a.md", "b.md"] {
+            add_note(&conn, &format!("{prefix}{name}"), name, &["kept"]);
+        }
+        assert_eq!(tagged(&conn, &vault, &root), 2);
+        (dir, conn, vault, root)
+    }
+
+    fn tagged(conn: &Connection, vault: &str, root: &Path) -> usize {
+        get_topic_summaries_for(conn, vault, root, None, None, None, None)
+            .unwrap()
+            .total_tagged_notes
+    }
+
+    /// As after a restart: nothing of this database is remembered.
+    fn forget(conn: &Connection, vault: &str) {
+        let scope = cache_identity(conn, vault).unwrap().0;
+        topic_cache().lock().unwrap().remove(&scope);
+    }
+
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let started = std::time::Instant::now();
+        while !done() {
+            assert!(started.elapsed().as_secs() < 30, "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn the_first_summary_after_a_start_reads_the_stored_counts() {
+        let (_dir, conn, vault, root) = stored_vault();
+        // Nothing left to count, and nothing that says the tags changed.
+        conn.execute("DELETE FROM tags", []).unwrap();
+        forget(&conn, &vault);
+        assert_eq!(tagged(&conn, &vault, &root), 2);
+    }
+
+    #[test]
+    fn stored_counts_of_changed_tags_are_returned_and_counted_again() {
+        let (_dir, conn, vault, root) = stored_vault();
+        conn.execute("DELETE FROM tags", []).unwrap();
+        crate::db::bump_tag_generation(&conn).unwrap();
+        forget(&conn, &vault);
+        assert_eq!(tagged(&conn, &vault, &root), 2);
+        wait_until("never counted again", || tagged(&conn, &vault, &root) == 0);
+        // A change while running is counted before it is answered.
+        add_note(&conn, &format!("{}c.md", vault_path_range(&root).0), "c", &["new"]);
+        crate::db::bump_tag_generation(&conn).unwrap();
+        wait_until("the change was not counted", || tagged(&conn, &vault, &root) == 1);
+    }
+
+    #[test]
+    fn old_stored_counts_do_not_outlast_a_count_that_failed() {
+        let (_dir, conn, vault, root) = stored_vault();
+        crate::db::bump_tag_generation(&conn).unwrap();
+        conn.execute_batch("ALTER TABLE tags RENAME TO tags_away").unwrap();
+        forget(&conn, &vault);
+        assert_eq!(tagged(&conn, &vault, &root), 2);
+        let scope = cache_identity(&conn, &vault).unwrap().0;
+        wait_until("the count never ended", || !counting_beside(&scope));
+        conn.execute_batch("ALTER TABLE tags_away RENAME TO tags; DELETE FROM tags")
+            .unwrap();
+        // Waited for: another test opening a database clears every cache.
+        wait_until("never counted again", || tagged(&conn, &vault, &root) == 0);
     }
 
     #[test]
