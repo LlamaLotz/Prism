@@ -27,11 +27,6 @@ use walkdir::WalkDir;
 
 use crate::db;
 
-/// Maximum number of files indexed concurrently. Kept small: every worker owns
-/// its own SQLite connection and holds its current file in memory, so more
-/// than ~4 workers mostly saturates the disk and bloats memory on big vaults.
-pub const MAX_INDEX_WORKERS: usize = 4;
-
 /// How long an app-initiated write stays masked from the watcher.
 pub const SELF_WRITE_MASK_MS: u64 = 600;
 
