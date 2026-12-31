@@ -578,23 +578,26 @@ export const GraphView: React.FC<GraphViewProps> = ({
       });
     nodeSelectionRef.current = nodeElements;
 
-    // Node Text Labels — use one explicit center anchor for both the text and
+    // Node Text Labels, added with the rest of the slow work at the end of
+    // this effect (laying out text is most of a large graph's cost) — use one explicit center anchor for both the text and
     // its pill. This avoids baseline/ascent differences leaving the glyphs
     // cramped against one edge of the background.
-    nodeElements.append('text')
-      .text((d: any) => d.title || d.id || 'Untitled')
-      .attr('x', 0)
-      .attr('text-anchor', 'middle')
-      .attr('dominant-baseline', 'central')
-      .attr('alignment-baseline', 'central')
-      .attr('font-size', '10px')
-      .attr('font-weight', '600')
-      .attr('fill', (d: any) => {
-        const isCurrent = activeNote && d.title && activeNote.title.toLowerCase() === d.title.toLowerCase();
-        return isCurrent ? textActive : textColor;
-      })
-      .attr('pointer-events', 'none')
-      .style('text-shadow', () => (plain ? null : `0 1px 3px ${textShadowColor}`));
+    const addText = function (this: SVGGElement) {
+      d3.select<SVGGElement, any>(this).append('text')
+        .text((d: any) => d.title || d.id || 'Untitled')
+        .attr('x', 0)
+        .attr('text-anchor', 'middle')
+        .attr('dominant-baseline', 'central')
+        .attr('alignment-baseline', 'central')
+        .attr('font-size', '10px')
+        .attr('font-weight', '600')
+        .attr('fill', (d: any) => {
+          const isCurrent = activeNote && d.title && activeNote.title.toLowerCase() === d.title.toLowerCase();
+          return isCurrent ? textActive : textColor;
+        })
+        .attr('pointer-events', 'none')
+        .style('text-shadow', () => (plain ? null : `0 1px 3px ${textShadowColor}`));
+    };
 
     // Measure the glyph bounds, then place the text and pill around a shared
     // center. The pill starts nodeRadius + 4px below the circle and uses
@@ -828,6 +831,10 @@ export const GraphView: React.FC<GraphViewProps> = ({
 
     let fitTimer: ReturnType<typeof setTimeout> | undefined;
     function* settle() {
+      for (const chunk of labelChunks()) {
+        chunk.each(addText);
+        yield;
+      }
       // With reduced motion the layout runs to rest here and stays static.
       const prewarmTicks = reduceMotionAtMount ? 180 : 40;
       for (let i = 0; i < prewarmTicks; ++i) {
