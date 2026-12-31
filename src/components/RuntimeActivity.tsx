@@ -18,6 +18,7 @@ import { toast } from '../services/toast';
 import { listen } from '@tauri-apps/api/event';
 import type { VaultRelocationProgress } from '../types';
 import { baseNameOf } from '../utils/vaultTree';
+import { recordRelocation } from '../services/relocationOutcome';
 
 const ActivityContext = createContext({ count: 0, open: false, toggle: (_button: HTMLButtonElement) => {} });
 export function JobsButton() {
@@ -59,6 +60,7 @@ export function RuntimeActivity({ children }: { children?: ReactNode }) {
     listen<VaultRelocationProgress>('vault-relocation-progress', (event) => {
       const payload = event.payload;
       if (!payload?.relocationId) return;
+      recordRelocation(payload);
       if (payload.state === 'done' || payload.state === 'failed') {
         setRelocations((previous) => previous.filter((entry) => entry.relocationId !== payload.relocationId));
         if (payload.state === 'failed') {

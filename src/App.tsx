@@ -113,6 +113,7 @@ import { UpdateBanner } from './components/UpdateBanner';
 import { PanelLeftOpen } from './components/icons';
 import { ToastCenter } from './components/ui/ToastCenter';
 import { toast } from './services/toast';
+import { relocationOutcome } from './services/relocationOutcome';
 
 const LOCAL_STORAGE_KEY = 'prism_app_settings';
 
@@ -5275,7 +5276,8 @@ export default function App() {
       }
     } else if (!closingRef.current) {
       // While a close is under way its own dialog is the only one.
-      await alert(result.error || 'The note could not be saved. Your edits are still in the editor.', {
+      const gone = 'This note no longer exists at that place: it was deleted or moved outside Prism. Your text is kept in the editor.';
+      await alert(/outside the active vault/i.test(error) ? gone : error || 'The note could not be saved. Your edits are still in the editor.', {
         title: 'Save failed',
         signal: saveNoticesRef.current.signal,
       });
@@ -5544,6 +5546,22 @@ export default function App() {
     }
   };
 
+  /** Puts the new title into the heading. A note that cannot be read is left alone. */
+  const syncHeading = async (path: string, title: string) => {
+    // The open editor changes its own text, typing included, and saves it.
+    const open = { path, change: (text: string) => syncNoteTitle(text, title), handled: false };
+    window.dispatchEvent(new CustomEvent('prism-editor-heading', { detail: open }));
+    if (open.handled) return;
+    const text = await tauriAPI.readFile(path);
+    // Renamed again or deleted while it was read.
+    if (!notesByPathRef.current.has(pathToNoteKey(path))) return;
+    const formatted = syncNoteTitle(text, title);
+    if (formatted === text) return;
+    const result = await tauriAPI.writeFile({ filePath: path, content: formatted });
+    if (!result.success) throw new Error(result.error);
+    noteWritten(path, formatted);
+  };
+
   // 9. Rename note file
   const handleRenameNote = async (note: NoteFile) => {
     const newTitleInput = await prompt(`Rename "${note.title}" to:`, {
@@ -5571,6 +5589,8 @@ export default function App() {
 
     let applied = false;
     let failure: string | null = null;
+    // Set while the backend is still moving the file.
+    let relocationId = '';
     try {
       const response = await tauriAPI.relocateVaultEntry({
         vaultPath: settings.vaultPath,
@@ -5583,6 +5603,7 @@ export default function App() {
           failure = response.error ?? 'Could not rename the note.';
         } else {
           applied = true;
+          relocationId = response.relocationId;
         }
       }
     } catch (error) {
@@ -5602,20 +5623,13 @@ export default function App() {
       // Retarget the mounted editor's delayed saves to the new path now
       // (alreadyMoved = backend overlay accepts writes at newPath).
       await relocateNote(note.path, newPath, async () => {}, true).catch(() => {});
-      // Keep the H1 title in sync with the new filename (lazy read if needed).
-      let currentContent = notesByPathRef.current.get(pathToNoteKey(newPath))?.content ?? note.content;
-      if (!currentContent) {
-        currentContent = await tauriAPI.readFile(newPath).catch(() => '');
-      }
-      const formatted = syncNoteTitle(currentContent, formattedNewTitle);
-      if (formatted !== currentContent) {
-        try {
-          await tauriAPI.writeFile({ filePath: newPath, content: formatted });
-        } catch (e) {
-          console.error('Failed to sync H1 after rename:', e);
-          appLogger.error(`Failed to sync H1 after rename: ${note.title}`, e);
-        }
-      }
+      // Keep the H1 title in sync with the new filename, but only once the file
+      // is there: a write during a move that fails would leave a second file.
+      void (relocationId ? relocationOutcome(relocationId) : Promise.resolve('done'))
+        .then(async (outcome) => {
+          if (outcome === 'done') await syncHeading(newPath, formattedNewTitle);
+        })
+        .catch((e) => appLogger.error(`Failed to sync H1 after rename: ${note.title}`, e));
       // Keep the note's position in the persisted custom order (the path
       // changed, so swap the old path for the new one).
       const orderKey = `prism_order_${settings.vaultPath}`;

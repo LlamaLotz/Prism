@@ -3321,13 +3321,29 @@ export const Editor: React.FC<EditorProps> = ({
       dirtyRef.current = false;
       setIsSaved(true);
     };
+    // A rename asks for the new title in the heading of the note that is open.
+    const onHeading = (event: Event) => {
+      const detail = (event as CustomEvent<{ path: string; change: (text: string) => string; handled: boolean }>).detail;
+      const { path } = detail;
+      if (noteRef.current?.path !== path) return;
+      detail.handled = true;
+      // Not read yet, or the read failed: nothing may be written from this.
+      if (loadedPathRef.current !== path) return;
+      const text = materializeLarge(path);
+      const next = detail.change(text);
+      if (next === text) return;
+      updateContent(next);
+      saveNow(path, next);
+    };
+    window.addEventListener('prism-editor-heading', onHeading);
     window.addEventListener('prism-note-saved', onSaved);
     window.addEventListener('prism-editor-replace', onReplace);
     return () => {
+      window.removeEventListener('prism-editor-heading', onHeading);
       window.removeEventListener('prism-note-saved', onSaved);
       window.removeEventListener('prism-editor-replace', onReplace);
     };
-  }, [publishStudyDirty, publishStudySaved, updateContent]);
+  }, [publishStudyDirty, publishStudySaved, updateContent, saveNow]);
 
   useEffect(() => {
     if (note) {
