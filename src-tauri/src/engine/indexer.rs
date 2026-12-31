@@ -1676,6 +1676,57 @@ fn purge_missing_path(
     Ok(())
 }
 
+/// Takes the places of unfinished moves out of a scan: nothing there is read,
+/// added or removed until the move has ended.
+fn leave_unsettled(
+    conn: &rusqlite::Connection,
+    scope: &crate::knowledge::Scope,
+    root_key: &str,
+    scan: &mut TreeScan,
+) {
+    let places = crate::relocation::unsettled_places(conn, &scope.root);
+    if places.is_empty() {
+        return;
+    }
+    scan.files.retain(|file| !under_any_prefix(&file.path, &places));
+    let rels: Vec<String> = places
+        .iter()
+        .filter_map(|place| crate::vault_tree::relative_slashes_from_key(root_key, place))
+        .collect();
+    scan.folders
+        .retain(|folder| !rels.iter().any(|rel| crate::vault_tree::rel_under(folder, rel)));
+    scan.failed_subtrees.extend(places);
+}
+
+/// Writes the folder rows of `folders` from the disk, by stat alone.
+pub(crate) fn refresh_folder_rows(
+    conn: &rusqlite::Connection,
+    root: &Path,
+    folders: &[String],
+) -> Result<(), String> {
+    let root_key = crate::vault_tree::vault_root_key(root);
+    let mut scanned: Vec<String> = folders
+        .iter()
+        .map(|id| match spelled_on_disk(root, Path::new(id)) {
+            Some(spelled) => crate::path_util::path_id(&spelled),
+            None => id.clone(),
+        })
+        .collect();
+    scanned.sort();
+    scanned.dedup();
+    let scan = scan_subtrees(root, &root_key, &scanned);
+    let _mutation = crate::knowledge::operations::lock()?;
+    update_subtree_folders(
+        conn,
+        &root_key,
+        folders,
+        &scan.folders,
+        &scan.files,
+        &scan.failed_subtrees,
+    )?;
+    Ok(())
+}
+
 /// The spelling `path` has on disk, when it differs from the one given only in
 /// letter case: on a case-insensitive file system both name one file.
 pub(crate) fn spelled_on_disk(root: &Path, path: &Path) -> Option<PathBuf> {
@@ -1883,7 +1934,7 @@ fn index_vault_with_conn_inner(
     if let Some(app) = app {
         emit_index_progress(app, &vault_path_text, "scanning", 0, 0, None);
     }
-    let scan = scan_tree(&root, stale);
+    let mut scan = scan_tree(&root, stale);
     stop_if_stale(stale)?;
     if scan.root_failed {
         let prefix = crate::vault_tree::vault_path_prefix(&root_key);
@@ -1921,6 +1972,7 @@ fn index_vault_with_conn_inner(
         });
     }
 
+    leave_unsettled(conn, scope, &root_key, &mut scan);
     let total = scan.files.len();
     let failed_rel: Vec<String> = scan
         .failed_subtrees
@@ -2872,7 +2924,8 @@ fn index_vault_subtrees_while(
     scanned.dedup();
     kept.sort();
     kept.dedup();
-    let scan = scan_subtrees(root, &root_key, &scanned);
+    let mut scan = scan_subtrees(root, &root_key, &scanned);
+    leave_unsettled(conn, scope, &root_key, &mut scan);
     stop_if_stale(stale)?;
     // An unplugged drive makes every folder look deleted; never purge then.
     std::fs::read_dir(root).map_err(|e| format!("Vault folder is not readable: {e}"))?;
