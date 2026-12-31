@@ -1206,6 +1206,7 @@ pub(crate) fn sync_note_tags_in_tx(
     let unchanged = existing.len() == ordered.len()
         && ordered.iter().all(|tag| existing.contains(tag));
     if !unchanged {
+        crate::topics::mark(tx, note_id);
         tx.prepare_cached("DELETE FROM tags WHERE note_id = ?1")
             .map_err(|e| e.to_string())?
             .execute(params![note_id])
@@ -1382,6 +1383,7 @@ pub(crate) fn upsert_note_with_stat_in_tx(
         .map_err(|e| e.to_string())?;
     if known_title.as_deref() != Some(title) {
         bump_tag_generation(tx)?;
+        crate::topics::mark(tx, id);
     }
     tx.prepare_cached(
         "INSERT INTO notes (id, title, path, updated_at, mtime_ns, size_bytes, parent_rel)
@@ -1552,6 +1554,10 @@ pub fn rename_folder_paths(
     re_point(&tx, "denied_links", "note_path")?;
     re_point(&tx, "note_history_base", "note_path")?;
     re_point(&tx, "note_history_deltas", "note_path")?;
+    // After the rows have moved: the old paths by what was counted, the new by
+    // their tags.
+    crate::topics::mark_range(&tx, &old_prefix, &old_upper);
+    crate::topics::mark_range(&tx, &new_prefix, &crate::vault_tree::prefix_upper_bound(&new_prefix));
     if let Some(vault_id) = vault_id_for_path(&tx, &old_prefix) {
         tx.prepare_cached(
             "UPDATE graph_node_degree SET note_id = ?2 || substr(note_id, length(?1)+1)
@@ -1629,6 +1635,7 @@ pub fn purge_stale_notes(conn: &Connection, existing: &HashSet<String>) -> Resul
         if !stale.is_empty() {
             let tx = begin_immediate(conn)?;
             let stale_json = serde_json::to_string(&stale).map_err(|e| e.to_string())?;
+            crate::topics::mark_selected(&tx, "SELECT value FROM json_each(?1)", [&stale_json]);
             tx.prepare_cached("DELETE FROM notes WHERE id IN (SELECT value FROM json_each(?1))")
                 .map_err(|e| e.to_string())?
                 .execute([&stale_json])
@@ -1781,6 +1788,11 @@ pub fn purge_stale_notes(conn: &Connection, existing: &HashSet<String>) -> Resul
     // tag whose note is no longer indexed in bounded batches.
     let mut batches = 0usize;
     while batches < 1000 {
+        crate::topics::mark_selected(
+            conn,
+            "SELECT note_id FROM tags WHERE note_id NOT IN (SELECT id FROM notes) LIMIT 1000",
+            [],
+        );
         let removed = conn
             .execute(
                 "DELETE FROM tags WHERE rowid IN (

@@ -264,6 +264,8 @@ export interface TopicSummariesPage {
   totalTaggedNotes: number;
   items: TopicSummary[];
   nextOffset: number | null;
+  /** Changes are still being counted: ask again. */
+  counting?: boolean;
 }
 
 export interface GetTopicNotesRequest {

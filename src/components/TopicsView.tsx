@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Tags, Link2, ChevronDown, ChevronRight, RefreshCw, Network, Pencil, Search, Copy, Columns2, Rows2, FileText, X } from './icons';
 import { listen } from '@tauri-apps/api/event';
 import { linkerService, listenVaultResync } from '../services/linkerService';
-import { tauriAPI, type TopicNoteItem, type TopicNotesPage, type TopicSummariesPage, type TopicSummary } from '../types';
+import { tauriAPI, vaultPathsEqual, type TopicNoteItem, type TopicNotesPage, type TopicSummariesPage, type TopicSummary } from '../types';
 import { renameTopicTag } from '../services/topicService';
 import { toast } from '../services/toast';
 import { copyText } from '../utils/clipboard';
@@ -40,6 +40,10 @@ interface TopicNotesState {
 const SUMMARY_PAGE_SIZE = 200;
 const NOTES_PAGE_SIZE = 200;
 const FILTER_DEBOUNCE_MS = 250;
+// While the backend counts: how soon to ask again after an answer, and how
+// often at most an index under way asks.
+const COUNTING_POLL_MS = 2000;
+const INDEX_REFRESH_MS = 3000;
 // Small vaults keep the original responsive grid; long lists are virtualized.
 const VIRTUAL_TOPIC_THRESHOLD = 60;
 const VIRTUAL_NOTE_THRESHOLD = 80;
@@ -92,6 +96,16 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
   const [renaming, setRenaming] = useState(false);
   const [loadNonce, setLoadNonce] = useState(0);
   const [refreshNonce, setRefreshNonce] = useState(0);
+  // The last answer, when it said counting is still going on.
+  const [countingAnswer, setCountingAnswer] = useState<TopicSummariesPage | null>(null);
+  const counting = countingAnswer !== null;
+  const noteCounting = useCallback((page: TopicSummariesPage) => {
+    setCountingAnswer(page.counting ? page : null);
+  }, []);
+  const reloadingRef = useRef(false);
+  // A vault change asks for the open topics' notes again; a recount does so
+  // only once it is over.
+  const notesStaleRef = useRef(false);
   const topicCountRef = useRef(0);
   topicCountRef.current = topics.length;
   const expandedTagsRef = useRef(expandedTags);
@@ -210,6 +224,7 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
         setTotalTopics(page.totalTopics);
         setTotalTaggedNotes(page.totalTaggedNotes);
         setNextOffset(page.nextOffset);
+        noteCounting(page);
       })
       .catch((e) => {
         if (!mountedRef.current || requestId !== requestIdRef.current) return;
@@ -242,6 +257,7 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
       setTotalTopics(page.totalTopics);
       setTotalTaggedNotes(page.totalTaggedNotes);
       setNextOffset(page.nextOffset);
+      noteCounting(page);
     } catch (e) {
       if (!mountedRef.current || requestId !== requestIdRef.current) return;
       console.error('Failed to load more topics:', e);
@@ -264,13 +280,15 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
       const items: TopicSummary[] = [];
       let offset: number | null = 0;
       let totals = { topics: 0, notes: 0 };
+      let last: TopicSummariesPage | null = null;
       while (offset !== null && items.length < wanted && !stale()) {
         const page: TopicSummariesPage = await linkerService.getTopicSummaries({ filter: filterValue, sort, offset, limit: SUMMARY_PAGE_SIZE });
         items.push(...page.items);
         totals = { topics: page.totalTopics, notes: page.totalTaggedNotes };
         offset = page.nextOffset;
+        last = page;
       }
-      return { items, nextOffset: offset, totals };
+      return { items, nextOffset: offset, totals, last };
     };
     const reloadNotes = async (tag: string) => {
       const key = tag.toLowerCase();
@@ -289,9 +307,15 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
       return { key, seq, state: { items, nextCursor: cursor, totalNotes, loaded: true, loading: false, loadingMore: false, error: null } };
     };
     const expanded = [...expandedTagsRef.current].filter((tag) => notesByTagRef.current[tag.toLowerCase()]);
-    void Promise.all([reloadSummaries(), Promise.allSettled(expanded.map(reloadNotes))])
-      .then(([summaries, notes]) => {
+    reloadingRef.current = true;
+    void reloadSummaries()
+      .then(async (summaries) => {
+        const withNotes = notesStaleRef.current || !summaries.last?.counting;
+        const notes = withNotes && !stale() ? await Promise.allSettled(expanded.map(reloadNotes)) : [];
         if (stale()) return;
+        reloadingRef.current = false;
+        if (withNotes) notesStaleRef.current = false;
+        if (summaries.last) noteCounting(summaries.last);
         setTopics(summaries.items);
         setTotalTopics(summaries.totals.topics);
         setTotalTaggedNotes(summaries.totals.notes);
@@ -316,6 +340,7 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
       .catch((e) => {
         if (stale()) return;
         console.error('Failed to refresh topics:', e);
+        reloadingRef.current = false;
         setLoading(false);
       });
     // Filter and sort changes are handled by the load effect above.
@@ -325,7 +350,10 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
   // Re-fetch when the vault changes (external edits, renames, imports, bulk
   // resyncs), debounced so rapid ingest/index events don't flood the backend.
   useEffect(() => {
-    const refresh = () => setRefreshNonce((value) => value + 1);
+    const refresh = () => {
+      notesStaleRef.current = true;
+      setRefreshNonce((value) => value + 1);
+    };
     // Only a bulk resync of this vault reloads the list; other vaults are ignored.
     const stopResync = listenVaultResync(vaultPath, refresh);
     let disposed = false;
@@ -346,6 +374,43 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
     return () => {
       disposed = true;
       stopResync();
+      if (timer !== null) window.clearTimeout(timer);
+      unlisten?.();
+    };
+  }, [vaultPath]);
+
+  // Ask again while the backend is counting; each answer sets the next wait.
+  useEffect(() => {
+    if (!countingAnswer) return;
+    const timer = window.setTimeout(() => setRefreshNonce((value) => value + 1), COUNTING_POLL_MS);
+    return () => window.clearTimeout(timer);
+  }, [countingAnswer]);
+
+  // An index under way changes the topics without any vault change being
+  // announced. A reload still running is left to finish.
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    let timer: number | null = null;
+    const later = () => {
+      if (timer !== null) return;
+      timer = window.setTimeout(() => {
+        timer = null;
+        if (disposed) return;
+        if (reloadingRef.current) later();
+        else setRefreshNonce((value) => value + 1);
+      }, INDEX_REFRESH_MS);
+    };
+    listen<{ vaultPath?: string }>('vault-index-progress', ({ payload }) => {
+      if (!vaultPath || vaultPathsEqual(payload?.vaultPath, vaultPath)) later();
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch((e) => console.error('Failed to listen for index progress:', e));
+    return () => {
+      disposed = true;
       if (timer !== null) window.clearTimeout(timer);
       unlisten?.();
     };
@@ -720,6 +785,7 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
           </h3>
           <span className="text-xs text-[var(--color-text-secondary)]">
             {loading ? 'Loading…' : `${topics.length}${nextOffset !== null ? '+' : ''}/${totalTopics} topics · ${totalTaggedNotes} notes`}
+            {!loading && counting && topics.length > 0 ? ' · Still counting topics…' : ''}
           </span>
         </div>
         <div className="flex items-center gap-2 flex-wrap justify-end">
@@ -822,7 +888,9 @@ export const TopicsView: React.FC<TopicsViewProps> = ({ onWikiLinkClick, onViewI
         )}
         {loading && topics.length === 0 ? (
           <div className="text-xs text-[var(--color-text-secondary)] italic">Loading topics…</div>
-        ) : error && topics.length === 0 ? null : topics.length === 0 ? (
+        ) : error && topics.length === 0 ? null : topics.length === 0 && counting ? (
+          <div className="text-xs text-[var(--color-text-secondary)] italic">Still counting topics…</div>
+        ) : topics.length === 0 ? (
           <div className="text-xs text-[var(--color-text-secondary)] flex items-center gap-1.5 py-1">
             <Tags className="w-3.5 h-3.5 text-[var(--color-text-secondary)] shrink-0" />
             <span>
