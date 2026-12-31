@@ -2498,13 +2498,21 @@ fn apply_pending_in_scope(
         .mutation
         .clone()
         .ok_or("CONFLICT: Generate a fresh preview")?;
-    let id = super::operations::apply(conn, scope, &mutation)?;
+    let id = uuid::Uuid::new_v4().to_string();
     let target = mutation.destination.as_deref().unwrap_or(&mutation.source);
-    verify_indexed(conn, scope, &mutation, target)?;
+    let indexed = match super::operations::apply_named(conn, scope, &mutation, &id) {
+        // The edit is written; a busy database only delays its index work.
+        Err(e) if e.starts_with(super::operations::UNINDEXED) => false,
+        applied => {
+            applied?;
+            verify_indexed(conn, scope, &mutation, target)?;
+            true
+        }
+    };
     let result = serde_json::json!({
         "operationId": id,
         "undoAvailable": true,
-        "indexed": true,
+        "indexed": indexed,
         "notePath": target,
         "newPath": mutation.destination,
         "relativePath": vault_relative(scope, target),
@@ -2521,6 +2529,11 @@ fn apply_pending(
     let scope = super::current(app)?;
     let conn = crate::db::init_db(app)?;
     let (id, result) = apply_pending_in_scope(&conn, &scope, &pending)?;
+    if result["indexed"] == false {
+        let path = result["notePath"].as_str().unwrap_or_default();
+        super::late_index::operation_later(app, &scope.root, &id, path);
+        return Ok(result);
+    }
     super::emit(app, &conn, &scope.vault_id, "agent_applied", &id).map_err(|e| {
         format!("PERSISTENCE: Operation {id} applied but its event could not be saved: {e}")
     })?;

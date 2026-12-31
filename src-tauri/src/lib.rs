@@ -1088,7 +1088,19 @@ fn linker_apply_blocking(
     let _mutation = knowledge::operations::lock()?;
     let mut linker = state.linker.lock().unwrap();
     let engine = linker.as_mut().ok_or("Linker engine not initialized")?;
-    engine.apply_file(&file_path).map_err(|e| e.to_string())
+    let applied = engine.apply_file(&file_path).map_err(|e| e.to_string());
+    match applied {
+        // The only database write comes after the file's.
+        Err(error) => written_note_later(&app_handle, &file_path, error).map(|()| true),
+        done => done,
+    }
+}
+
+/// `late_index::or_later` for a command that wrote `file_path` itself.
+fn written_note_later(app: &tauri::AppHandle, file_path: &str, error: String) -> Result<(), String> {
+    let scope = knowledge::current(app)?;
+    let id = path_util::path_id(Path::new(file_path));
+    knowledge::late_index::or_later(app, &scope.root, &id, Err(error))
 }
 
 #[tauri::command]
@@ -1153,9 +1165,9 @@ fn apply_approved_links_blocking(
     linker::writer::atomic_write(path, &content, &targets).map_err(|e| e.to_string())?;
 
     // Update DB
-    engine
-        .update_db_links(&file_path, &targets)
-        .map_err(|e| e.to_string())?;
+    if let Err(e) = engine.update_db_links(&file_path, &targets) {
+        written_note_later(&app_handle, &file_path, e.to_string())?;
+    }
 
     Ok(())
 }
@@ -1521,86 +1533,7 @@ async fn write_file(
         suppress_self_write(&logical, SELF_WRITE_MASK_MS);
         atomic_write_note_file(&physical, &content)?;
 
-        knowledge::sync_file(&app_handle, Path::new(&file_id), &content)?;
-
-        if let Ok(conn) = db::init_db(&app_handle) {
-            let title = Path::new(&file_id)
-                .file_stem()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let existed: bool = conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM notes WHERE id=?1)",
-                    params![file_id],
-                    |r| r.get(0),
-                )
-                .unwrap_or(false);
-            let old_aliases = note_aliases(&conn, &file_id);
-            let aliases = watcher::extract_aliases(&content);
-            let (mtime_ns, size_bytes) = vault_tree::stat_for_path(&physical);
-            let parent_rel = vault_tree::note_parent_rel(&scope.root, &file_id);
-            let _ = db::upsert_note_with_stat(
-                &conn,
-                &file_id,
-                &title,
-                &file_id,
-                &aliases,
-                mtime_ns,
-                size_bytes,
-                Some(&parent_rel),
-            );
-            let _ = db::sync_note_tags(&conn, &file_id, &content);
-
-            let targets = db::extract_applied_links(&content);
-            let _ = db::update_links_flat(&conn, &file_id, &targets);
-
-            let _ = update_save_mentions(
-                &app_handle,
-                &conn,
-                &scope.vault_id,
-                &file_id,
-                &content,
-            );
-
-            let mut new_aliases: Vec<String> = aliases
-                .iter()
-                .map(|a| a.trim().to_string())
-                .filter(|a| !a.is_empty())
-                .collect();
-            new_aliases.sort();
-            if !existed || old_aliases != new_aliases {
-                bump_dictionary_revision(&app_handle);
-            }
-            if !existed {
-                let root_key = vault_tree::vault_root_key(&scope.root);
-                let added = vault_tree::adjust_folder_note_count(
-                    &conn,
-                    &root_key,
-                    &parent_rel,
-                    1,
-                )
-                .unwrap_or_default();
-                let relative_path = vault_tree::relative_slashes(&scope.root, Path::new(&file_id))
-                    .unwrap_or_default();
-                let updated_at = mtime_ns.map(|ns| ns / 1_000_000_000).unwrap_or(0);
-                let mut draft = vault_tree::VaultTreeDeltaDraft::new("created");
-                draft.added_notes.push(vault_tree::VaultTreeDeltaNote {
-                    path: file_id.clone(),
-                    relative_path,
-                    title: title.clone(),
-                    updated_at,
-                });
-                draft.added_folders = added;
-                vault_tree::emit_delta_best_effort(
-                    &app_handle,
-                    Some(&conn),
-                    &scope.root,
-                    &root_key,
-                    draft,
-                );
-            }
-        }
-        Ok(())
+        knowledge::late_index::saved(&app_handle, &scope, &file_id, &physical, &content)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1751,79 +1684,22 @@ fn create_file_blocking(
         }
     }
     let file_id = path_util::path_id(&logical);
-    if let Ok(conn) = db::init_db(&app_handle) {
-        let vault_id = active
-            .as_ref()
-            .map(|s| s.vault_id.clone())
-            .or_else(|| knowledge::vault(&conn, &tree_root).ok())
-            .unwrap_or_default();
-        if !vault_id.is_empty() {
-            let title = Path::new(&file_id)
-                .file_stem()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let existed: bool = conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM notes WHERE id=?1)",
-                    params![file_id],
-                    |r| r.get(0),
-                )
-                .unwrap_or(false);
-            let old_aliases = note_aliases(&conn, &file_id);
-            let aliases = watcher::extract_aliases(&file_content);
-            let _ = knowledge::sync(&conn, &vault_id, &file_id, &file_content);
-            let (mtime_ns, size_bytes) = vault_tree::stat_for_path(&physical);
-            let parent_rel = vault_tree::note_parent_rel(&tree_root, &file_id);
-            let _ = db::upsert_note_with_stat(
-                &conn,
-                &file_id,
-                &title,
-                &file_id,
-                &aliases,
-                mtime_ns,
-                size_bytes,
-                Some(&parent_rel),
-            );
-            let _ = db::sync_note_tags(&conn, &file_id, &file_content);
-            let _ = db::update_links_flat(
-                &conn,
-                &file_id,
-                &db::extract_applied_links(&file_content),
-            );
-            let root_key = vault_tree::vault_root_key(&tree_root);
-            let mut new_aliases: Vec<String> = aliases
-                .iter()
-                .map(|a| a.trim().to_string())
-                .filter(|a| !a.is_empty())
-                .collect();
-            new_aliases.sort();
-            if !existed || old_aliases != new_aliases {
-                bump_dictionary_revision(&app_handle);
-            }
-            if !existed {
-                let added =
-                    vault_tree::adjust_folder_note_count(&conn, &root_key, &parent_rel, 1)
-                        .unwrap_or_default();
-                let relative_path =
-                    vault_tree::relative_slashes(&tree_root, Path::new(&file_id))
-                        .unwrap_or_default();
-                let updated_at = mtime_ns.map(|ns| ns / 1_000_000_000).unwrap_or(0);
-                let mut draft = vault_tree::VaultTreeDeltaDraft::new("created");
-                draft.added_notes.push(vault_tree::VaultTreeDeltaNote {
-                    path: file_id.clone(),
-                    relative_path,
-                    title,
-                    updated_at,
-                });
-                draft.added_folders = added;
-                vault_tree::emit_delta_best_effort(
-                    &app_handle,
-                    Some(&conn),
-                    &tree_root,
-                    &root_key,
-                    draft,
-                );
-            }
+    let scope = active.or_else(|| {
+        let conn = db::init_db(&app_handle).ok()?;
+        let vault_id = knowledge::vault(&conn, &tree_root).ok()?;
+        Some(knowledge::Scope {
+            vault_id,
+            root: tree_root.clone(),
+            generation: String::new(),
+        })
+    });
+    if let Some(scope) = scope {
+        // The note exists; the command does not fail for its rows.
+        if let Err(error) =
+            knowledge::late_index::saved(&app_handle, &scope, &file_id, &physical, &file_content)
+        {
+            log::error!("New note not indexed: {error}");
+            vault_tree::note_missed_changes(&tree_root);
         }
     }
     Ok(file_id)
@@ -2371,9 +2247,14 @@ fn rename_file_blocking(
     } else {
         String::new()
     };
-    knowledge::move_path(&conn, &old_id, &new_id)?;
+    if let Err(error) = knowledge::move_path(&conn, &old_id, &new_id) {
+        // Nothing has moved in the index: the file goes back.
+        let _ = fs::rename(&new, &old);
+        return Err(error);
+    }
     if path_util::is_markdown_path(Path::new(&new_id)) {
-        knowledge::sync_file(&app_handle, Path::new(&new_id), &content)?;
+        let synced = knowledge::sync_file(&app_handle, Path::new(&new_id), &content);
+        knowledge::late_index::or_later(&app_handle, &scope.root, &new_id, synced)?;
     }
     let aliases = watcher::extract_aliases(&content);
     let title = Path::new(&new_id)
@@ -2400,7 +2281,8 @@ fn rename_file_blocking(
     );
     // Move embeddings BEFORE deleting the old notes row, whose FK cascade
     // would otherwise drop them.
-    move_note_embedding_rows(&conn, &old_id, &new_id)?;
+    let moved = move_note_embedding_rows(&conn, &old_id, &new_id);
+    knowledge::late_index::or_later(&app_handle, &scope.root, &new_id, moved)?;
     // Legacy rows keyed by the old path identity follow the rename.
     drop_moved_note_row(&conn, &old_id, &new_id);
     let _ = conn.execute(

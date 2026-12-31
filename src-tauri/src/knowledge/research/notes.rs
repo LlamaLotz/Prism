@@ -355,6 +355,13 @@ fn research_create_notes_blocking(
         }
         Ok(())
     });
+    let indexed = indexed.or_else(|error: String| {
+        for (path, _) in &prepared.writes {
+            let id = crate::path_util::path_id(path);
+            crate::knowledge::late_index::or_later(&app, &scope.root, &id, Err(error.clone()))?;
+        }
+        Ok::<(), String>(())
+    });
     if let Err(error) = indexed {
         // Files are on disk without rows: the next pass must look.
         crate::vault_tree::note_missed_changes(&scope.root);

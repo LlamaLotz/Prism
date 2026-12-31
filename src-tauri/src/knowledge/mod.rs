@@ -4,6 +4,7 @@ pub mod blocks;
 pub mod documents;
 pub mod gateway;
 pub mod jobs;
+pub(crate) mod late_index;
 pub mod models;
 pub mod note_io;
 pub mod operations;

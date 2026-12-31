@@ -805,6 +805,10 @@ fn verify_observed(m: &Mutation, observed: &PublishedState) -> Result<(), String
     }
     Ok(())
 }
+/// Starts the error of an operation whose files are written and whose index
+/// work met a busy database. `settle` or `recover` finishes it.
+pub(crate) const UNINDEXED: &str = "PUBLISHED_UNINDEXED";
+
 fn complete(
     c: &Connection,
     scope: &Scope,
@@ -812,6 +816,7 @@ fn complete(
     mut m: Mutation,
     undo: bool,
 ) -> Result<(), String> {
+    let mut published = false;
     let result = (|| {
         publish(scope, &m, undo)?;
         // Freeze the published filesystem state before indexing. Never absorb
@@ -819,6 +824,11 @@ fn complete(
         let observed = observe(&m)?;
         verify(scope, &m, !undo, false)?;
         verify_observed(&m, &observed)?;
+        published = true;
+        if !undo {
+            // The file is written: what is left can be done later.
+            let _ = c.busy_timeout(super::late_index::WRITTEN_WAIT);
+        }
         if !undo {
             m.after = if m.destination.is_some() {
                 observed.1.clone()
@@ -847,6 +857,9 @@ fn complete(
         set_state(c, id, if undo { "undone" } else { "applied" }, None)
     })();
     if let Err(error) = result {
+        if published && !undo && crate::db::is_busy(&error) {
+            return Err(format!("{UNINDEXED}: {error}"));
+        }
         set_state(
             c,
             id,
@@ -860,6 +873,33 @@ fn complete(
         return Err(format!("RECOVERY_REQUIRED: Operation {id}: {error}"));
     }
     Ok(())
+}
+/// Does the index work of operation `id`, published while the database was
+/// busy. A file saved again since was indexed by that save.
+pub(crate) fn settle(c: &Connection, scope: &Scope, id: &str) -> Result<(), String> {
+    let (state, json): (String, String) = c
+        .query_row(
+            "SELECT state,payload FROM knowledge_operations WHERE id=?1 AND vault_id=?2",
+            params![id, scope.vault_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(persistence)?;
+    if !matches!(state.as_str(), "prepared" | "published") {
+        return Ok(());
+    }
+    let mut m: Mutation = serde_json::from_str(&json).map_err(persistence)?;
+    if verify(scope, &m, true, false).is_ok() {
+        reconcile(c, scope, &m, false)?;
+        let observed = observe(&m)?;
+        m.after = if m.destination.is_some() {
+            observed.1
+        } else {
+            observed.0
+        };
+        m.post_identities = identities(c, scope, &m)?;
+        persist_payload(c, id, &m)?;
+    }
+    set_state(c, id, "applied", None)
 }
 pub(crate) fn check_undo(c: &Connection, scope: &Scope, id: &str) -> Result<Mutation, String> {
     let (state, json): (String, String) = c
