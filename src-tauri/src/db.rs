@@ -250,6 +250,31 @@ impl Drop for IndexBuildGuard {
     }
 }
 
+/// Replaces the alias rows of a note inside the caller's write transaction.
+pub(crate) fn replace_aliases_in_tx(
+    conn: &Connection,
+    id: &str,
+    aliases: &[String],
+) -> Result<(), String> {
+    conn.prepare_cached("DELETE FROM aliases WHERE note_id = ?1")
+        .map_err(|e| e.to_string())?
+        .execute(params![id])
+        .map_err(|e| e.to_string())?;
+    let mut insert = conn
+        .prepare_cached("INSERT INTO aliases (alias, note_id) VALUES (?1, ?2)")
+        .map_err(|e| e.to_string())?;
+    for alias in aliases {
+        let alias = alias.trim();
+        if alias.is_empty() {
+            continue;
+        }
+        insert
+            .execute(params![alias, id])
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// Starts a write transaction. Retries `SQLITE_BUSY` around an index build, for
 /// connections opened with the normal timeout just before it began.
 pub(crate) fn begin_immediate(conn: &Connection) -> Result<rusqlite::Transaction<'_>, String> {
@@ -1161,13 +1186,8 @@ pub fn sync_note_tags(conn: &Connection, note_id: &str, content: &str) -> Result
     tx.commit().map_err(|e| e.to_string())
 }
 
-/// `sync_note_tags` inside the caller's write transaction.
-pub(crate) fn sync_note_tags_in_tx(
-    conn: &Connection,
-    note_id: &str,
-    content: &str,
-) -> Result<(), String> {
-    let tx = conn;
+/// The topic tags of a note with this content, in the order they are stored.
+pub(crate) fn note_tags(content: &str) -> Vec<String> {
     let mut seen: HashMap<String, String> = HashMap::new();
     let mut ordered: Vec<String> = Vec::new();
     let mut add = |raw: &str| {
@@ -1201,8 +1221,17 @@ pub(crate) fn sync_note_tags_in_tx(
             add(tag.as_str());
         }
     }
+    ordered
+}
+
+/// Whether the stored tag rows of `note_id` are exactly `tags`.
+pub(crate) fn stored_tags_match(
+    conn: &Connection,
+    note_id: &str,
+    tags: &[String],
+) -> Result<bool, String> {
     let existing: std::collections::HashSet<String> = {
-        let mut stmt = tx
+        let mut stmt = conn
             .prepare_cached("SELECT tag_name FROM tags WHERE note_id = ?1")
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -1210,8 +1239,18 @@ pub(crate) fn sync_note_tags_in_tx(
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
     };
-    let unchanged = existing.len() == ordered.len()
-        && ordered.iter().all(|tag| existing.contains(tag));
+    Ok(existing.len() == tags.len() && tags.iter().all(|tag| existing.contains(tag)))
+}
+
+/// `sync_note_tags` inside the caller's write transaction.
+pub(crate) fn sync_note_tags_in_tx(
+    conn: &Connection,
+    note_id: &str,
+    content: &str,
+) -> Result<(), String> {
+    let tx = conn;
+    let ordered = note_tags(content);
+    let unchanged = stored_tags_match(tx, note_id, &ordered)?;
     if !unchanged {
         crate::topics::mark(tx, note_id);
         tx.prepare_cached("DELETE FROM tags WHERE note_id = ?1")
@@ -1407,25 +1446,7 @@ pub(crate) fn upsert_note_with_stat_in_tx(
     .execute(params![id, title, path, mtime_ns, size_bytes, parent_rel])
     .map_err(|e| e.to_string())?;
 
-    tx.prepare_cached("DELETE FROM aliases WHERE note_id = ?1")
-        .map_err(|e| e.to_string())?
-        .execute(params![id])
-        .map_err(|e| e.to_string())?;
-
-    {
-        let mut insert = tx
-            .prepare_cached("INSERT INTO aliases (alias, note_id) VALUES (?1, ?2)")
-            .map_err(|e| e.to_string())?;
-        for alias in aliases {
-            let alias = alias.trim();
-            if alias.is_empty() {
-                continue;
-            }
-            insert
-                .execute(params![alias, id])
-                .map_err(|e| e.to_string())?;
-        }
-    }
+    replace_aliases_in_tx(tx, id, aliases)?;
 
     crate::knowledge::refresh_meta_fts(&tx, path)?;
     note_graph_changed();
