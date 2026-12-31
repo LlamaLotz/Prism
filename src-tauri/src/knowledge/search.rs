@@ -647,6 +647,86 @@ fn meta_matches(
     rows
 }
 
+/// Items read one after another to see whether the database comes from disk,
+/// the time each may take when it does not, and the connections reading the
+/// rest ahead when it does.
+const PROBE_ITEMS: usize = 32;
+const CACHED_ITEM: std::time::Duration = std::time::Duration::from_micros(200);
+const READERS: usize = 8;
+
+/// Has the pages of `items` in the file cache before the query that needs them
+/// reads them one at a time. The first few are read here and timed: a database
+/// already in memory is left at that. Otherwise several connections read the
+/// rest at once, which a disk serves far faster than one request after another.
+///
+/// Only the file cache is filled. `c` still reads everything it uses itself, so
+/// what a search returns does not depend on this, and a reader that cannot open
+/// or read the database is merely no help.
+fn read_ahead<T: Sync>(
+    c: &Connection,
+    items: &[T],
+    read: impl Fn(&Connection, &[T]) -> rusqlite::Result<()> + Sync,
+) {
+    if items.len() <= 4 * PROBE_ITEMS {
+        return;
+    }
+    let Some(path) = c.path().filter(|path| !path.is_empty()).map(str::to_string) else {
+        return;
+    };
+    let started = std::time::Instant::now();
+    if read(c, &items[..PROBE_ITEMS]).is_err()
+        || (started.elapsed() < CACHED_ITEM * PROBE_ITEMS as u32 && !always_read_ahead())
+    {
+        return;
+    }
+    let rest = &items[PROBE_ITEMS..];
+    count_read_ahead(rest.len());
+    std::thread::scope(|scope| {
+        for chunk in rest.chunks(rest.len().div_ceil(READERS)) {
+            let (path, read) = (&path, &read);
+            scope.spawn(move || {
+                let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+                let result = Connection::open_with_flags(path, flags).and_then(|reader| {
+                    reader.execute_batch("PRAGMA cache_size=-1024; PRAGMA mmap_size=134217728;")?;
+                    read(&reader, chunk)
+                });
+                if let Err(error) = result {
+                    log::debug!("search read-ahead: {error}");
+                }
+            });
+        }
+    });
+}
+
+/// The first matching rows of a query, about as many as are looked at.
+const AHEAD_ROWS_SQL: &str = "SELECT f.rowid FROM knowledge_fts f
+     WHERE knowledge_fts MATCH ?1 LIMIT 2500";
+
+/// Reads the rows `rowids` of the index and the notes they belong to.
+fn read_rows(c: &Connection, rowids: &[i64]) -> rusqlite::Result<()> {
+    let mut row = c.prepare("SELECT f.note_id FROM knowledge_fts f WHERE f.rowid=?1")?;
+    let mut note = c.prepare("SELECT path,title FROM knowledge_notes WHERE id=?1")?;
+    let mut seen = HashSet::new();
+    for rowid in rowids {
+        let note_id: Option<String> = row.query_row([rowid], |r| r.get(0)).optional()?;
+        if let Some(note_id) = note_id.filter(|id| !seen.contains(id)) {
+            note.query_row([&note_id], |_| Ok(())).optional()?;
+            seen.insert(note_id);
+        }
+    }
+    Ok(())
+}
+
+/// Reads every block of the notes `ids`.
+fn read_blocks(c: &Connection, ids: &[&str]) -> rusqlite::Result<()> {
+    let ids = serde_json::to_string(ids).unwrap_or_default();
+    let mut stmt = c.prepare(NOTE_BLOCKS_SQL)?;
+    let mut rows = stmt.query(params![ids, "[]"])?;
+    while rows.next()?.is_some() {}
+    Ok(())
+}
+
 /// A word estimated to be in more index rows than this is "broad". Matching it
 /// through the index costs as much as it has matches (`"word"*` merges all of
 /// them before the first row, and `bm25` reads them all to weigh the word), so
@@ -695,6 +775,10 @@ thread_local! {
     /// Index rows stepped through by the searches of this thread.
     static ROWS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static FALLBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Set to read ahead however fast the first items are.
+    static READ_AHEAD_ALWAYS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Items the searches of this thread gave to other connections.
+    static READ_AHEAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn limits() -> Limits {
@@ -709,6 +793,18 @@ fn limits() -> Limits {
 fn count_fallback() {
     #[cfg(test)]
     FALLBACKS.with(|count| count.set(count.get() + 1));
+}
+
+fn always_read_ahead() -> bool {
+    #[cfg(test)]
+    return READ_AHEAD_ALWAYS.with(|always| always.get());
+    #[cfg(not(test))]
+    false
+}
+
+fn count_read_ahead(_items: usize) {
+    #[cfg(test)]
+    READ_AHEAD.with(|count| count.set(count.get() + _items));
 }
 
 fn count_row() {
@@ -1878,6 +1974,15 @@ pub(crate) fn lexical_with_cancel(
             } else {
                 FTS_BLOCK_ENOUGH
             };
+            // A vault searched through its own copy of its rows is small.
+            if point_for(c, vault, AHEAD_ROWS_SQL)? == AHEAD_ROWS_SQL {
+                let rowids: Vec<i64> = c
+                    .prepare(AHEAD_ROWS_SQL)
+                    .and_then(|mut stmt| stmt.query_map([&fts], |r| r.get(0))?.collect())
+                    .map_err(map_err)?;
+                read_ahead(c, &rowids, read_rows);
+                lap.mark("read ahead rows");
+            }
             let mut stmt = c.prepare(&sql).map_err(map_err)?;
             let mut binds: Vec<&dyn rusqlite::ToSql> = vec![&fts];
             if wanted_only {
@@ -1958,6 +2063,8 @@ pub(crate) fn lexical_with_cancel(
         if is_cancelled() {
             return Err(cancelled_error());
         }
+        read_ahead(c, &wanted, read_blocks);
+        lap.mark("read ahead blocks");
         let ids_json = serde_json::to_string(&wanted).map_err(|e| e.to_string())?;
         let matched: Vec<&str> = pending
             .values()
@@ -4396,6 +4503,37 @@ pub(crate) mod scale_timing {
         misses(1);
         f(&c);
         misses(0)
+    }
+
+    #[test]
+    fn reading_ahead_changes_no_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ahead.sqlite");
+        let c = crate::db::Database::open(&path).unwrap().conn;
+        // Enough notes that both the matching rows and their notes are many.
+        let vault = synthetic_vault(&c, "/v", 600, 2);
+        let query = SearchQuery { text: "common".into(), ..Default::default() };
+        let ids = || -> Vec<(String, Option<String>)> {
+            lexical(&c, &vault, &query)
+                .unwrap()
+                .into_iter()
+                .map(|hit| (hit.note_id, hit.block_id))
+                .collect()
+        };
+        READ_AHEAD.with(|count| count.set(0));
+        let plain = ids();
+        assert_eq!(plain.len(), 300);
+        READ_AHEAD_ALWAYS.with(|always| always.set(true));
+        let ahead = ids();
+        READ_AHEAD_ALWAYS.with(|always| always.set(false));
+        assert!(READ_AHEAD.with(|count| count.get()) > 0);
+        assert_eq!(ahead, plain);
+        // The readers go through every item they are given without an error.
+        let rowids: Vec<i64> = (1..=1200).collect();
+        read_rows(&c, &rowids).unwrap();
+        let notes: Vec<String> = (0..600).map(|i| format!("{vault}-{i}")).collect();
+        let notes: Vec<&str> = notes.iter().map(String::as_str).collect();
+        read_blocks(&c, &notes).unwrap();
     }
 
     #[test]
