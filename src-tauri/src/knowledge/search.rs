@@ -4571,9 +4571,10 @@ pub(crate) mod scale_timing {
             .unwrap();
         }
         c.execute_batch("COMMIT").unwrap();
-        for (_, sql) in crate::knowledge::schema::DEFERRED_INDEXES {
-            c.execute_batch(sql).unwrap();
-        }
+        c.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_knowledge_note_meta_row ON knowledge_note_meta(fts_rowid)",
+        )
+        .unwrap();
         drop(c);
         let run = |c: &Connection| {
             let notes = meta_matches(c, &vault, "\"shared\"*", None, None).unwrap();

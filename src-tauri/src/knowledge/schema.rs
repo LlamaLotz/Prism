@@ -97,12 +97,38 @@ pub(crate) const DEFERRED_INDEXES: &[(&str, &str)] = &[
         "idx_tags_name_nocase",
         "CREATE INDEX IF NOT EXISTS idx_tags_name_nocase ON tags(tag_name COLLATE NOCASE, note_id)",
     ),
-    // Which matches of a search are metadata rows, without reading each row.
-    (
-        "idx_knowledge_note_meta_row",
-        "CREATE INDEX IF NOT EXISTS idx_knowledge_note_meta_row ON knowledge_note_meta(fts_rowid)",
-    ),
 ];
+
+/// Tells a search which matches are metadata rows without reading each row. Not
+/// one of `DEFERRED_INDEXES`: its table is newer than the databases those are
+/// built on, so it is made only once the table is there.
+const SEARCH_ROW_INDEX: &str =
+    "CREATE INDEX IF NOT EXISTS idx_knowledge_note_meta_row ON knowledge_note_meta(fts_rowid)";
+
+fn search_row_index_missing(conn: &Connection) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_note_meta')
+            AND NOT EXISTS(SELECT 1 FROM sqlite_master
+                           WHERE type='index' AND name='idx_knowledge_note_meta_row')",
+        [],
+        |r| r.get(0),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// `SEARCH_ROW_INDEX` for a large vault, waiting its turn as the others do.
+/// Searches work without it, so a failure is only tried again next time.
+fn build_search_row_index(conn: &Connection) {
+    let built = search_row_index_missing(conn).and_then(|missing| {
+        if missing {
+            build_index(conn, SEARCH_ROW_INDEX)?;
+        }
+        Ok(())
+    });
+    if let Err(error) = built {
+        log::warn!("search row index: {error}");
+    }
+}
 
 /// Creates `DEFERRED_INDEXES` right away when `knowledge_notes` holds at most
 /// 20,000 rows. Larger databases defer index creation to a background builder.
@@ -132,6 +158,10 @@ fn create_auxiliary_indexes(conn: &Connection) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     if has_notes {
         conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_notes_path ON notes(path)")
+            .map_err(|e| e.to_string())?;
+    }
+    if search_row_index_missing(conn)? {
+        conn.execute_batch(SEARCH_ROW_INDEX)
             .map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -170,8 +200,7 @@ fn existing_deferred_indexes(conn: &Connection) -> Result<HashSet<String>, Strin
                'idx_knowledge_edges_target',
                'idx_knowledge_chunk_blocks_block',
                'idx_links_target',
-               'idx_tags_name_nocase',
-               'idx_knowledge_note_meta_row'
+               'idx_tags_name_nocase'
              )",
         )
         .map_err(|e| e.to_string())?;
@@ -216,6 +245,7 @@ pub(crate) fn run_deferred_index_build(
         .filter(|name| !existing.contains(*name))
         .collect();
     if missing.is_empty() {
+        build_search_row_index(conn);
         let _ = create_auxiliary_indexes(conn);
         let _ = write_deferred_state(conn, vault_id, "done", None);
         return Ok(());
@@ -297,6 +327,7 @@ pub(crate) fn run_deferred_index_build(
         }
     }
     if done >= total {
+        build_search_row_index(conn);
         let _ = create_auxiliary_indexes(conn);
         write_deferred_state(conn, vault_id, "done", None)?;
         emit(IndexMaintenanceProgress {
@@ -1137,6 +1168,17 @@ mod tests {
         drop(held);
         builder.join().unwrap();
         assert!(existing_deferred_indexes(&db.conn).unwrap().contains("idx_links_target"));
+    }
+
+    #[test]
+    fn the_search_row_index_is_added_to_a_database_that_already_has_the_others() {
+        let db = crate::db::Database::open(":memory:").unwrap();
+        let c = &db.conn;
+        assert!(!search_row_index_missing(c).unwrap(), "a new database has it");
+        c.execute_batch("DROP INDEX idx_knowledge_note_meta_row").unwrap();
+        assert!(search_row_index_missing(c).unwrap());
+        run_deferred_index_build(c, "v", DiskSpace::default(), |_| {}).unwrap();
+        assert!(!search_row_index_missing(c).unwrap());
     }
 
     #[test]
