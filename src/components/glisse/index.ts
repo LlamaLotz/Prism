@@ -1,5 +1,6 @@
 import 'glisse/styles.css';
 import './glisse.css';
+import { narrowGlisseSelectors } from './narrowSelectors';
 
 export { GlisseTheme, useGlisseTheme, type GlisseMode, type GlisseThemeState } from './GlisseTheme';
 export { SquircleFilter, SQUIRCLE_FILTER_ID } from './SquircleFilter';
@@ -41,3 +42,7 @@ export type {
   PrismSwitchProps,
   PrismToolbarProps,
 } from './PrismControls';
+
+// The stylesheets above, and the one `glisse` adds itself, are in the document
+// by the time this module's body runs.
+narrowGlisseSelectors(document);

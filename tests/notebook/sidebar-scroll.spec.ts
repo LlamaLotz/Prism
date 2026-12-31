@@ -83,3 +83,49 @@ for (const theme of ['industrial', 'gloss'] as const) {
     expect(await page.evaluate(() => (window as any).rowReport())).toEqual(Array(5).fill('kept'));
   });
 }
+
+/*
+ * One `:has()` rule whose subject names nothing (`> *`, `> :first-child`) makes
+ * every row that is added or removed restyle the whole document.
+ */
+for (const theme of ['industrial', 'gloss'] as const) {
+  test(`${theme}: a new row does not restyle the whole document`, async ({ page, browser }) => {
+    await openTree(page, theme);
+    const elements = await page.evaluate(() => document.getElementsByTagName('*').length);
+    await browser.startTracing(page, { categories: ['devtools.timeline', 'disabled-by-default-devtools.timeline'] });
+    await page.evaluate(() => {
+      const rows = document.querySelectorAll('.sidebar-tree [data-virtual-row]');
+      rows[5].before(rows[3].cloneNode(true));
+      void getComputedStyle(document.body).color;
+    });
+    const trace = JSON.parse((await browser.stopTracing()).toString());
+    const restyled = Math.max(0, ...(trace.traceEvents ?? trace)
+      .filter((event: any) => event.name === 'UpdateLayoutTree' && event.ph === 'X')
+      .map((event: any) => event.args.elementCount));
+    expect(restyled).toBeGreaterThan(0);
+    expect(restyled).toBeLessThan(elements / 3);
+  });
+}
+
+test('the narrowed rules still style what they styled', async ({ page }) => {
+  await openTree(page, 'gloss');
+  const styles = await page.evaluate(() => {
+    const host = document.createElement('div');
+    host.innerHTML = `
+      ${['lg-modal-body', 'lg-scroll-view', 'lg-sheet-body'].map((body) => `
+        <div class="lg-scroll" data-soften="backdrop"><div class="${body}"></div><div class="lg-scroll-edge" data-bar></div></div>`).join('')}
+      <div class="lg-dialog-actions">${'<button class="lg-glass lg-button">x</button>'.repeat(3)}</div>
+      <div class="settings-page-overlay">
+        <div class="settings-field-row" style="display:flex;width:400px"><div>label</div><div class="settings-field-control"><div class="settings-segmented"></div></div></div>
+        <div class="settings-field-row" style="display:flex;width:400px"><div>label</div><div class="settings-segmented"></div></div>
+        <div class="settings-field-row" style="display:flex;width:400px"><div>label</div><div class="glisse-control-root"><div class="settings-segmented"></div></div></div>
+      </div>`;
+    document.body.append(host);
+    return {
+      fade: [...host.querySelectorAll('.lg-scroll > :first-child')].map((element) => getComputedStyle(element).getPropertyValue('--lg-edge-fade').trim().startsWith('linear-gradient')),
+      actions: [...host.querySelectorAll('.lg-dialog-actions > *')].map((element) => getComputedStyle(element).flexGrow + getComputedStyle(element).flexShrink),
+      widths: [...host.querySelectorAll('.settings-field-row > :last-child')].map((element) => getComputedStyle(element).maxWidth),
+    };
+  });
+  expect(styles).toEqual({ fade: [true, true, true], actions: ['00', '00', '00'], widths: ['100%', '100%', '100%'] });
+});
