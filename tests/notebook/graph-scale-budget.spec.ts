@@ -34,7 +34,7 @@ const countLabelTextures = (page: Page) =>
     const live = new Map<WebGLTexture, number>();
     let bound: WebGLTexture | null = null;
     let pending = 0;
-    const stats = { live: 0, bytes: 0, peakBytes: 0, uploads: 0, freed: 0 };
+    const stats = { live: 0, bytes: 0, peakBytes: 0, uploads: 0, freed: 0, height: 0 };
     const update = () => {
       stats.live = live.size;
       stats.bytes = [...live.values()].reduce((sum, size) => sum + size, 0);
@@ -60,6 +60,7 @@ const countLabelTextures = (page: Page) =>
       if (source.width === source.height) return;
       live.set(bound, pending);
       stats.uploads += 1;
+      stats.height = source.height;
       update();
     });
     wrap('deleteTexture', ([texture]) => { if (live.delete(texture)) { stats.freed += 1; update(); } });
@@ -67,7 +68,24 @@ const countLabelTextures = (page: Page) =>
   });
 
 const labelStats = (page: Page) =>
-  page.evaluate(() => (window as any).labelTextures as { live: number; bytes: number; peakBytes: number; uploads: number; freed: number });
+  page.evaluate(() => (window as any).labelTextures as { live: number; bytes: number; peakBytes: number; uploads: number; freed: number; height: number });
+
+// Waits until `count` labels exist. Under software WebGL a frame can take a
+// second and labels are made a few milliseconds per frame, so this gives up only
+// when they stop coming, not after a fixed time.
+const everyLabel = async (page: Page, count: number) => {
+  let stats = await labelStats(page);
+  let progressed = Date.now();
+  while (stats.live < count && Date.now() - progressed < 60000) {
+    await page.waitForTimeout(1000);
+    const next = await labelStats(page);
+    if (next.uploads > stats.uploads) progressed = Date.now();
+    stats = next;
+  }
+  expect(stats.live, `${count - stats.live} of ${count} nodes lack a label; `
+    + `label canvas ${stats.height}px high, ${(stats.bytes / 1024 / 1024).toFixed(1)} MB in the pool`).toBe(count);
+  return stats;
+};
 
 // Waits until no further label is uploaded.
 const settledLabels = async (page: Page) => {
@@ -102,12 +120,12 @@ test.describe('on a 150% screen', () => {
 
   for (const [count, titles] of [[40, 'long'], [300, 'long'], [1000, 'long'], [1700, 'short']] as const) {
     test(`a vault of ${count} notes keeps a label on every node in 3D`, async ({ page }) => {
-      test.setTimeout(240000);
+      // The stall limit in `everyLabel` ends a real failure far sooner.
+      test.setTimeout(900000);
       await countLabelTextures(page);
       await page.goto(`${url}?nodes=${count}&graph=${count}&titles=${titles}&view=3d`);
-      const stats = await settledLabels(page);
+      const stats = await everyLabel(page, count);
       console.log(`3D labels, ${count} notes:`, JSON.stringify(stats));
-      expect(stats.live).toBe(count);
       expect(stats.peakBytes).toBeLessThanOrEqual(BUDGET);
     });
   }
@@ -133,42 +151,47 @@ test.describe('on a 150% screen', () => {
   });
 });
 
-// Longest main-thread task and frame rate while the 2D graph lays itself out.
+// The 2D layout of a huge vault is prepared in pieces. With a clock that jumps
+// at every reading each piece takes one step, so the pieces can be counted
+// however fast or busy the machine is.
 for (const motion of ['no-preference', 'reduce'] as const) {
-  test(`2D lays out a huge vault without blocking the page (motion: ${motion})`, async ({ page }) => {
+  test(`2D lays out a huge vault in small pieces (motion: ${motion})`, async ({ page }) => {
     test.setTimeout(180000);
     await page.emulateMedia({ reducedMotion: motion });
     await page.addInitScript(() => {
-      const blocks: Array<{ start: number; duration: number }> = [];
-      new PerformanceObserver((list) => {
-        for (const { startTime, duration } of list.getEntries()) blocks.push({ start: startTime, duration });
-      }).observe({ type: 'longtask' });
-      Object.assign(window, { longTasks: blocks });
+      const now = performance.now.bind(performance);
+      let skipped = 0;
+      performance.now = () => now() + (skipped += 40);
+      const work = { pauses: 0, mostTexts: 0, mostPills: 0, batches: 0 };
+      const later = window.setTimeout.bind(window);
+      window.setTimeout = ((handler: TimerHandler, delay?: number, ...rest: unknown[]) => {
+        if (!delay && document.querySelector('[data-graph-preparing]')) work.pauses += 1;
+        return later(handler, delay, ...rest);
+      }) as typeof window.setTimeout;
+      // One callback holds what one task added.
+      new MutationObserver((records) => {
+        const added = records.flatMap((r) => [...r.addedNodes]) as Element[];
+        const texts = added.filter((n) => n.nodeName === 'text' && (n.parentNode as Element).matches('g[data-node-id]')).length;
+        const pills = added.filter((n) => n.nodeName === 'rect' && (n as Element).classList.contains('node-label-bg')).length;
+        work.mostTexts = Math.max(work.mostTexts, texts);
+        work.mostPills = Math.max(work.mostPills, pills);
+        if (texts || pills) work.batches += 1;
+      }).observe(document, { subtree: true, childList: true });
+      Object.assign(window, { work });
     });
     await page.goto(large);
     await expect(banner(page)).toBeVisible({ timeout: 90000 });
-    const frames = await page.evaluate(() => new Promise<number>((resolve) => {
-      let count = 0;
-      const started = performance.now();
-      const frame = () => {
-        count += 1;
-        const elapsed = performance.now() - started;
-        if (elapsed < 3000) requestAnimationFrame(frame);
-        else resolve((count * 1000) / elapsed);
-      };
-      requestAnimationFrame(frame);
-    }));
-    // The layout is drawn: every node has left the origin.
-    await expect.poll(() => page.locator('g[data-node-id]').evaluateAll(
-      (groups) => groups.length > 0 && groups.every((group) => group.getAttribute('transform')),
-    ), { timeout: 60000 }).toBe(true);
-    await expect(page.locator('rect.node-label-bg')).toHaveCount(await page.locator('g[data-node-id]').count(), { timeout: 30000 });
-    // From the moment the neighbourhood arrives: loading the page does not count.
-    const longest = await page.evaluate(() => Math.max(0, ...(window as any).longTasks
-      .filter((task: any) => task.start >= (window as any).fixtureAnsweredAt)
-      .map((task: any) => task.duration)));
-    console.log(`2D ${motion}: longest task ${Math.round(longest)} ms, ${frames.toFixed(1)} fps while settling`);
-    expect(longest).toBeLessThan(100);
+    const nodes = page.locator('g[data-node-id]');
+    await expect(page.locator('rect.node-label-bg')).toHaveCount(await nodes.count(), { timeout: 90000 });
+    await expect(page.locator('[data-graph-preparing]')).toHaveCount(0, { timeout: 90000 });
+    // Every node has left the origin.
+    expect(await nodes.evaluateAll((all) => all.every((g) => g.getAttribute('transform')))).toBe(true);
+    const work = await page.evaluate(() => (window as any).work);
+    console.log(`2D ${motion}:`, JSON.stringify(work));
+    expect(work.mostTexts).toBeLessThanOrEqual(100);
+    expect(work.mostPills).toBeLessThanOrEqual(100);
+    // A pause after each tick of the layout as well as after each batch.
+    expect(work.pauses).toBeGreaterThan(work.batches + 40);
   });
 }
 
