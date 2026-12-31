@@ -2372,8 +2372,13 @@ pub async fn search_knowledge(
                 .and_then(|r| r.as_ref().ok())
                 .cloned();
             if let Some(engine) = engine {
-                let _lock = crate::embed_guard(&state);
-                match engine.search_text(&query.text, 1000) {
+                // The engine takes its own turn at the model, ahead of
+                // background work, and gives up with the search.
+                match engine.search_text_cancellable(
+                    &query.text,
+                    1000,
+                    run.as_ref().map(|run| run.cancelled.as_ref()),
+                ) {
                     Ok(matches) => {
                         for m in matches {
                             if let Some((id, title)) =
