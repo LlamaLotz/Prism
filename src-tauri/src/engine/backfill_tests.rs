@@ -120,6 +120,21 @@ impl Setup {
     }
 }
 
+#[test]
+fn a_busy_database_or_a_renamed_note_is_not_a_failed_note() {
+    let setup = Setup::new();
+    let conn = &setup.db.conn;
+    setup.note("once", 30, Some("busy1"));
+    setup.note("renamed", 20, Some("renamed"));
+    setup.note("stuck", 10, Some("busy99"));
+
+    let host = Fake::new(conn);
+    assert_eq!(run(conn, &setup.vault, &host).unwrap(), 1);
+    assert_eq!(host.names(), ["once"]);
+    let last = host.events.borrow().last().cloned().unwrap();
+    assert_eq!(last.failed_notes, 0);
+}
+
 /// The open-note slot is process wide, so these run as one test.
 #[test]
 fn backfill_orders_skips_pauses_and_resumes() {
@@ -258,19 +273,4 @@ fn counting_progress_over_a_million_notes() {
         let counted = counts(c, &vault, gemma::MODEL_SIGNATURE).unwrap();
         println!("progress counts {counted:?} in {:?}", started.elapsed());
     }
-}
-
-#[test]
-fn a_busy_database_or_a_renamed_note_is_not_a_failed_note() {
-    let setup = Setup::new();
-    let conn = &setup.db.conn;
-    setup.note("once", 30, Some("busy1"));
-    setup.note("renamed", 20, Some("renamed"));
-    setup.note("stuck", 10, Some("busy99"));
-
-    let host = Fake::new(conn);
-    assert_eq!(run(conn, &setup.vault, &host).unwrap(), 1);
-    assert_eq!(host.names(), ["once"]);
-    let last = host.events.borrow().last().cloned().unwrap();
-    assert_eq!(last.failed_notes, 0);
 }
