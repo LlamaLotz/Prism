@@ -242,3 +242,25 @@ fn counting_progress_over_a_million_notes() {
         println!("progress counts {counted:?} in {:?}", started.elapsed());
     }
 }
+
+#[test]
+fn only_a_more_urgent_job_of_the_same_slot_interrupts_a_note() {
+    let conn = Database::open(":memory:").unwrap().conn;
+    let waits = || urgent_job_waits(&conn).unwrap();
+    let job = |id: &str, kind: &str, priority: i64, state: &str| {
+        conn.execute(
+            "INSERT INTO knowledge_jobs(id,vault_id,kind,dedup,priority,state,payload)
+             VALUES(?1,'v',?2,?1,?3,?4,'{}')",
+            params![id, kind, priority, state],
+        )
+        .unwrap();
+    };
+    conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+    job("backfill", "EMBED_BACKFILL", 0, "running");
+    job("done", "EMBED", 10, "succeeded");
+    job("import", "DOCUMENT_IMPORT", 10, "queued");
+    job("asked", "RESEARCH", 60, "queued");
+    assert!(!waits());
+    job("saved", "EMBED", 10, "queued");
+    assert!(waits());
+}
