@@ -220,6 +220,18 @@ if (query.has('many-root-notes')) {
     };
   });
 }
+// `many-folders=N`: N folders with one note each, all expanded by default.
+if (query.has('many-folders')) {
+  const count = Math.max(1, Number(query.get('many-folders')) || 3000);
+  vaultFolders = Array.from({ length: count }, (_, index) => `Folder ${String(index + 1).padStart(5, '0')}`);
+  vaultFiles = vaultFolders.map((folder, index) => {
+    const title = `Deep ${String(index + 1).padStart(5, '0')}`;
+    return { path: `/vault/${folder}/${title}.md`, relativePath: `${folder}/${title}.md`, name: `${title}.md`, title, updatedAt: 1 };
+  });
+}
+// Folder page requests (not the root's) that are running at the same time.
+const folderPageLoad = { running: 0, peak: 0 };
+Object.assign(window, { fixtureFolderPageLoad: folderPageLoad });
 let readFailuresLeft = query.has('readfail') ? 2 : query.has('readfail-once') ? 1 : 0;
 let sourceIdsFailuresLeft = query.has('source-fail-first') ? 1 : 0;
 let topicFailActive = query.has('topicfail');
@@ -732,14 +744,18 @@ const fixtureFoldersWithDescendants = (files = vaultFiles, folders = vaultFolder
 const fixtureFolderEntries = (files = vaultFiles, folders = vaultFolders) => {
   const allFolders = fixtureFoldersWithDescendants(files, folders);
   const folderSet = new Set(allFolders);
+  const countByParent = (paths: string[]) => paths.reduce(
+    (counts, path) => counts.set(fixtureParentFolder(path), (counts.get(fixtureParentFolder(path)) ?? 0) + 1),
+    new Map<string, number>(),
+  );
+  const childFolders = countByParent(allFolders);
+  const childNotes = countByParent(files.map((file) => file.relativePath ?? file.path));
   return allFolders
     .map((relativePath) => {
       const parentRelativePath = fixtureParentFolder(relativePath);
       const name = relativePath.split('/').pop() ?? relativePath;
-      const directFolderCount = allFolders.filter((folder) => fixtureParentFolder(folder) === relativePath).length;
-      const directNoteCount = files.filter(
-        (file) => fixtureParentFolder(file.relativePath ?? file.path) === relativePath,
-      ).length;
+      const directFolderCount = childFolders.get(relativePath) ?? 0;
+      const directNoteCount = childNotes.get(relativePath) ?? 0;
       return {
         relativePath,
         parentRelativePath,
@@ -977,7 +993,12 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
           return structuredClone(annotationFile);
         }
         case 'write_file': noteContents[args.filePath] = args.content; return null;
-        case 'get_vault_tree_snapshot': return await fixtureSnapshot(args);
+        case 'get_vault_tree_snapshot': {
+          if (!args.parentRelativePath) return await fixtureSnapshot(args);
+          folderPageLoad.peak = Math.max(folderPageLoad.peak, ++folderPageLoad.running);
+          try { return await fixtureSnapshot(args); }
+          finally { folderPageLoad.running -= 1; }
+        }
         case 'resolve_note_refs': return fixtureResolveNoteRefs(args);
         case 'select_folder': return (window as any).fixtureNextFolder ?? (query.has('vault-switch') ? '/vault2' : null);
         case 'open_vault': return query.has('open-vault') ? await fixtureOpenVault(args) : null;
