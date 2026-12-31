@@ -10,6 +10,8 @@
 // ?folders=N    the vault has N folders
 // ?real         with ?neighborhood: 500 notes in 488 folders under 11 top folders (999
 //               nodes, 988 folder links) with the link counts of a real huge vault
+// ?old-layout   saved positions an earlier build spread over tens of thousands of
+//               pixels are in localStorage, and positions are saved again
 // ?whole        the neighbourhood is complete (not truncated), notes in folders
 // ?neighborhood=N  up to N neighbourhood notes, each in a folder of its own
 // ?graph=N      the loaded graph of a small vault has N notes
@@ -193,6 +195,18 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
   value: { invoke, transformCallback: () => ++callbackId, unregisterCallback: () => {} },
 });
 localStorage.clear();
+if (query.has('old-layout')) {
+  const ids = loaded
+    ? smallGraph.nodes.map((n) => n.id)
+    : Array.from({ length: 500 }, (_, i) => neighborhoodNote(i)).flatMap((id) => {
+      const parts = id.split('/');
+      return [id, `folder:${parts[0]}`, `folder:${parts[0]}/${parts[1]}`];
+    });
+  localStorage.setItem('prism_graph_positions', JSON.stringify(Object.fromEntries([...new Set(ids)].map((id, i) => {
+    const radius = 5_000 + (i % 37) * 500;
+    return [id, { x: 700 + radius * Math.cos(i * 2.4), y: 400 + radius * Math.sin(i * 2.4) }];
+  }))));
+}
 
 // The app shell's part of the context menu: ask the panel, then show the menu.
 function Menu() {
@@ -234,7 +248,7 @@ function Fixture() {
         backgroundPattern="solid"
         defaultGraphMode={query.get('view') ? '3d' : '2d'}
         graph3dStyle={query.get('view') === '3d' ? 'regular' : 'brain'}
-        persistNodePositions={false}
+        persistNodePositions={query.has('old-layout')}
         autoRotateOnLoad={false}
         autoRotateSpeed={0.67}
         labelQuality="high"

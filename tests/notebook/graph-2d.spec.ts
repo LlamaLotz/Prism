@@ -308,6 +308,26 @@ test.describe('with the link counts of a real huge vault', () => {
   });
 });
 
+// Positions saved by a build that spread the network over tens of thousands of
+// pixels must not be used again, and the next save replaces them.
+for (const [name, search, readable] of [
+  ['a huge vault', '?nodes=1000000&neighborhood=2500&real', 0.15],
+  ['a small live graph', '?nodes=30&graph=30', 0.4],
+] as const) {
+  test(`old spread-out saved positions are not used (${name})`, async ({ page }) => {
+    test.setTimeout(180000);
+    await page.goto(`${url}${search}&old-layout`);
+    await expect(page.locator('circle.node-circle').first()).toBeVisible({ timeout: 90000 });
+    await expect(preparing(page)).toHaveCount(0);
+    const scale = () => page.locator('g.graph-container').evaluate((g) => Number(/scale\(([\d.e-]+)\)/.exec(g.getAttribute('transform') ?? '')?.[1] ?? 0));
+    await expect.poll(scale, { timeout: 60000 }).toBeGreaterThan(readable);
+    const widest = () => page.evaluate(() => Math.max(...Object.values(
+      JSON.parse(localStorage.getItem('prism_graph_positions')!) as Record<string, { x: number; y: number }>,
+    ).map((p) => Math.hypot(p.x - 700, p.y - 400))));
+    await expect.poll(widest, { timeout: 60000 }).toBeLessThan(4000);
+  });
+}
+
 for (const width of [1800, 1000, 620]) {
   test(`the banner does not cover the legend (${width}px)`, async ({ page }) => {
     test.setTimeout(120000);
