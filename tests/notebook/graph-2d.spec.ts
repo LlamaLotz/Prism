@@ -97,6 +97,8 @@ test('labels are left out when too small to read and come back on zooming in', a
   await expect.poll(() => shownTexts(page)).toBeGreaterThan(900);
   expect((await openLabel.getAttribute('transform')) ?? '').toBe('');
   for (let i = 0; i < 30 && (await scale()) > 0.3; i += 1) await page.mouse.wheel(0, 200);
+  // The pointer may rest on a node, which keeps its label: move it off the graph.
+  await page.mouse.move(box.x + 4, box.y + 4);
   await expect.poll(() => shownTexts(page)).toBe(1);
 });
 
@@ -223,6 +225,91 @@ test('dragging a hub with 500 neighbours moves at most 60 of them', async ({ pag
   expect(others.every((i) => i <= 500)).toBe(true);
   expect(Math.max(...others.map(shift))).toBeGreaterThan(distance / 4);
   expect(await loose(page)).toBe(0);
+});
+
+// The link counts of a real huge vault: the fitted network has to be visible.
+test.describe('with the link counts of a real huge vault', () => {
+  test.use({ viewport: { width: 1400, height: 960 } });
+
+  test('the fitted network fills the pane and every node can be seen', async ({ page }) => {
+    test.setTimeout(180000);
+    await page.goto(`${url}?nodes=1000000&neighborhood=2500&real`);
+    await expect(banner(page)).toBeVisible({ timeout: 90000 });
+    await expect(page.locator('circle.node-circle').first()).toBeVisible({ timeout: 90000 });
+    await expect(preparing(page)).toHaveCount(0);
+    const picture = await page.evaluate(() => {
+      const pane = document.querySelector('[data-region="graph"] .graph-canvas')!.getBoundingClientRect();
+      const circles = [...document.querySelectorAll<SVGCircleElement>('circle.node-circle')];
+      const scale = Number(/scale\(([\d.e-]+)\)/.exec(document.querySelector('g.graph-container')!.getAttribute('transform')!)![1]);
+      // What is painted: the circle, plus a stroke that does not scale with it.
+      const across = circles.map((circle) => {
+        const style = getComputedStyle(circle);
+        const stroke = style.vectorEffect === 'non-scaling-stroke' ? parseFloat(style.strokeWidth) : 0;
+        return circle.getBoundingClientRect().width + stroke;
+      });
+      const boxes = circles.map((circle) => circle.getBoundingClientRect());
+      const span = (from: number[], to: number[]) => Math.max(...to) - Math.min(...from);
+      return {
+        nodes: circles.length,
+        links: document.querySelectorAll('line[data-trace-link]').length,
+        outside: boxes.filter((b) => b.left < pane.left || b.right > pane.right || b.top < pane.top || b.bottom > pane.bottom).length,
+        scale,
+        smallest: Math.min(...across),
+        wide: span(boxes.map((b) => b.left), boxes.map((b) => b.right)) / pane.width,
+        high: span(boxes.map((b) => b.top), boxes.map((b) => b.bottom)) / pane.height,
+      };
+    });
+    console.log('fitted:', JSON.stringify(picture));
+    await page.screenshot({ path: process.env.SHOT ?? test.info().outputPath('fitted.png') });
+    expect(picture.nodes).toBe(999);
+    expect(picture.links).toBe(988);
+    expect(picture.outside).toBe(0);
+    expect(picture.smallest).toBeGreaterThanOrEqual(3);
+    expect(picture.scale).toBeGreaterThan(0.15);
+    // Not a small clump with a few parts far away: the middle 90% of the nodes
+    // fill a good part of what the whole network spans.
+    const core = await page.locator('circle.node-circle').evaluateAll((all) => {
+      const size = (values: number[]) => {
+        const sorted = [...values].sort((a, b) => a - b);
+        return (sorted[Math.floor(sorted.length * 0.95)] - sorted[Math.floor(sorted.length * 0.05)]) / (sorted[sorted.length - 1] - sorted[0]);
+      };
+      const boxes = all.map((c) => c.getBoundingClientRect());
+      return Math.min(size(boxes.map((b) => b.x)), size(boxes.map((b) => b.y)));
+    });
+    console.log('core share:', core);
+    expect(core).toBeGreaterThan(0.5);
+    expect(Math.max(picture.wide, picture.high)).toBeGreaterThan(0.6);
+    // Linked nodes are near each other compared with the size of the whole.
+    const link = await page.evaluate(() => {
+      const lines = [...document.querySelectorAll('line[data-trace-link]')];
+      const lengths = lines.map((l) => Math.hypot(
+        Number(l.getAttribute('x2')) - Number(l.getAttribute('x1')),
+        Number(l.getAttribute('y2')) - Number(l.getAttribute('y1')),
+      )).sort((a, b) => a - b);
+      const xs = lines.flatMap((l) => [Number(l.getAttribute('x1')), Number(l.getAttribute('x2'))]);
+      return lengths[Math.floor(lengths.length / 2)] / (Math.max(...xs) - Math.min(...xs));
+    });
+    console.log('median link / width:', link);
+    expect(link).toBeLessThan(0.4);
+  });
+
+  test('nodes stay visible zoomed all the way out', async ({ page }) => {
+    test.setTimeout(180000);
+    await page.goto(`${url}?nodes=1000000&neighborhood=2500&real`);
+    await expect(banner(page)).toBeVisible({ timeout: 90000 });
+    await expect(page.locator('circle.node-circle').first()).toBeVisible({ timeout: 90000 });
+    await expect(preparing(page)).toHaveCount(0);
+    const pane = (await page.locator('[data-region="graph"] .graph-canvas').boundingBox())!;
+    await page.mouse.move(pane.x + pane.width / 2, pane.y + pane.height / 2);
+    for (let i = 0; i < 15; i += 1) await page.mouse.wheel(0, 300);
+    const painted = () => page.locator('circle.node-circle').evaluateAll((all) => Math.min(...all.map((circle) => {
+      const style = getComputedStyle(circle);
+      const stroke = style.vectorEffect === 'non-scaling-stroke' ? parseFloat(style.strokeWidth) : 0;
+      return circle.getBoundingClientRect().width + stroke;
+    })));
+    await expect.poll(painted).toBeGreaterThanOrEqual(3);
+    await expect(page.locator('line[data-trace-link]').first()).toHaveCSS('vector-effect', 'non-scaling-stroke');
+  });
 });
 
 for (const width of [1800, 1000, 620]) {

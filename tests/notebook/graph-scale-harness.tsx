@@ -8,6 +8,8 @@
 // ?slow-nodes   get_graph_nodes takes 800 ms
 // ?hubs         every looked-up node is a folder hub
 // ?folders=N    the vault has N folders
+// ?real         with ?neighborhood: 500 notes in 488 folders under 11 top folders (999
+//               nodes, 988 folder links) with the link counts of a real huge vault
 // ?whole        the neighbourhood is complete (not truncated), notes in folders
 // ?neighborhood=N  up to N neighbourhood notes, each in a folder of its own
 // ?graph=N      the loaded graph of a small vault has N notes
@@ -59,21 +61,24 @@ if (loaded && query.has('star')) {
 
 // The backend's answer for a large neighbourhood: best notes first, one folder
 // per note (the worst case for folder hubs), at most `maxNodes` of them.
+// Full-vault link counts: one huge hub, a few big ones, 50 above 100, else 11.
+const realLinks = (i: number) => (i === 0 ? 16_154 : i < 6 ? 5_000 : i < 50 ? 100 + i * 20 : 11);
 // (?dense: 500 notes, some folders holding two, so 999 nodes with the hubs.)
 const neighborhoodNote = (i: number) => {
+  if (query.has('real')) return `Area ${(i % 488) % 11}/Folder ${String(i % 488).padStart(5, '0')}/Note ${i}.md`;
   const folder = query.has('dense') ? i % 459 : i;
   return `Area ${folder % 40}/Folder ${String(folder).padStart(5, '0')}/Note ${i}.md`;
 };
 function largeNeighborhood(maxNodes: number) {
-  const length = Math.min(Number(query.get('neighborhood')), maxNodes, query.has('dense') ? 500 : Infinity);
+  const length = Math.min(Number(query.get('neighborhood')), maxNodes, query.has('dense') || query.has('real') ? 500 : Infinity);
   return {
     version,
     totalNodes: count,
     totalLinks: count,
     truncated: true,
     hiddenTopics: 0,
-    nodes: Array.from({ length }, (_, i) => ({ id: neighborhoodNote(i), title: `Note ${i}`, exists: true, linksCount: i < 20 ? 200 : 2 })),
-    links: Array.from({ length: Math.max(0, length - 20) }, (_, i) => ({ source: neighborhoodNote(i + 20), target: neighborhoodNote((i + 20) % 20) })),
+    nodes: Array.from({ length }, (_, i) => ({ id: neighborhoodNote(i), title: `Note ${i}`, exists: true, linksCount: query.has('real') ? realLinks(i) : i < 20 ? 200 : 2 })),
+    links: Array.from({ length: query.has('real') ? 0 : Math.max(0, length - 20) }, (_, i) => ({ source: neighborhoodNote(i + 20), target: neighborhoodNote((i + 20) % 20) })),
   };
 }
 const openNote = query.has('active') ? Number(query.get('active')) : null;
