@@ -2297,9 +2297,68 @@ pub fn prune_stale_denied_links(
     }
 }
 
-/// Whether an error says that someone else holds the database.
+/// Whether an error says that someone else holds the database. These are
+/// SQLite's own messages for `SQLITE_BUSY`, also `BUSY_SNAPSHOT`, and for
+/// `SQLITE_LOCKED`: errors are text by the time most callers see them.
 pub(crate) fn is_busy(error: &str) -> bool {
     error.contains("is locked") || error.contains("database is busy")
+}
+
+/// The first and the longest pause of background work that found the database
+/// busy.
+const BUSY_PAUSE_FIRST: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 500 });
+const BUSY_PAUSE_MAX: Duration = Duration::from_millis(if cfg!(test) { 40 } else { 30_000 });
+/// How often a pause asks whether the work is still wanted.
+const BUSY_CHECK_EVERY: Duration = Duration::from_millis(100);
+
+/// Pauses that grow from try to try.
+pub(crate) struct Backoff(Duration);
+
+impl Backoff {
+    pub(crate) fn new() -> Self {
+        Self(BUSY_PAUSE_FIRST)
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.0 = BUSY_PAUSE_FIRST;
+    }
+
+    /// Waits for the next try; `false` when the work is no longer wanted.
+    pub(crate) fn wait(&mut self, keep_going: &dyn Fn() -> bool) -> bool {
+        let until = Instant::now() + self.0;
+        self.0 = (self.0 * 2).min(BUSY_PAUSE_MAX);
+        loop {
+            if !keep_going() {
+                return false;
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return true;
+            }
+            std::thread::sleep(left.min(BUSY_CHECK_EVERY));
+        }
+    }
+}
+
+/// Runs background work again for as long as it fails on a busy database and
+/// `keep_going` says it is wanted. `work` must be safe to run again: it goes on
+/// from what it has committed. Not for commands the user waits for.
+pub(crate) fn retry_busy<T>(
+    keep_going: &dyn Fn() -> bool,
+    mut work: impl FnMut() -> Result<T, String>,
+) -> Result<T, String> {
+    let mut backoff = Backoff::new();
+    loop {
+        match work() {
+            Err(error) if is_busy(&error) => {
+                log::warn!("background work waits for the database: {error}");
+                if !backoff.wait(keep_going) {
+                    return Err(error);
+                }
+            }
+            done => return done,
+        }
+    }
 }
 
 /// Deletes the dismissals matching `filter`, without a write when there is none.
@@ -3769,7 +3828,9 @@ pub(crate) fn resume_topic_renames_best_effort<A: crate::knowledge::schema::Into
         }
     }
     std::thread::spawn(move || {
-        let result = (|| -> Result<bool, String> {
+        let wanted = || vault_is_active(&app, &scope.vault_id);
+        // The journal says where a rename is, so another try goes on from there.
+        let result = retry_busy(&wanted, || -> Result<bool, String> {
             let conn = crate::db::init_db(&app)?;
             let journals = load_running_topic_journals(&conn, &scope.vault_id)?;
             if journals.is_empty() {
@@ -3797,7 +3858,7 @@ pub(crate) fn resume_topic_renames_best_effort<A: crate::knowledge::schema::Into
                 emit_topic_rename_resync(&app, &conn, &scope.vault_id, &scope.root);
             }
             Ok(any_updated)
-        })();
+        });
         if let Err(error) = result {
             log::warn!("topic rename resume: {error}");
         }
@@ -5781,5 +5842,60 @@ mod busy_read_tests {
         writer.execute_batch("ROLLBACK").unwrap();
         prune_stale_denied_links(&reader, "/v/a.md", Some("nothing")).unwrap();
         assert!(get_denied_links(&reader, "/v/a.md").unwrap().is_empty());
+    }
+
+    /// `is_busy` reads the message, so pin the messages SQLite has.
+    #[test]
+    fn every_way_sqlite_says_busy_is_recognised() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("busy.sqlite");
+        let open = || {
+            let conn = Connection::open(&file).unwrap();
+            conn.busy_timeout(Duration::ZERO).unwrap();
+            conn
+        };
+        let (a, b) = (open(), open());
+        a.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(x)").unwrap();
+        let code = |error: rusqlite::Error| {
+            assert!(is_busy(&error.to_string()), "{error}");
+            error.sqlite_error().unwrap().extended_code
+        };
+        a.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let busy = code(b.execute_batch("BEGIN IMMEDIATE").unwrap_err());
+        assert_eq!(busy, rusqlite::ffi::SQLITE_BUSY);
+        a.execute_batch("COMMIT; BEGIN; SELECT count(*) FROM t").unwrap();
+        b.execute_batch("INSERT INTO t VALUES(1)").unwrap();
+        let snapshot = code(a.execute_batch("INSERT INTO t VALUES(2)").unwrap_err());
+        assert_eq!(snapshot, rusqlite::ffi::SQLITE_BUSY_SNAPSHOT);
+        a.execute_batch("ROLLBACK").unwrap();
+        let mut reading = a.prepare("SELECT x FROM t").unwrap();
+        let mut rows = reading.query([]).unwrap();
+        rows.next().unwrap();
+        let locked = code(a.execute_batch("DROP TABLE t").unwrap_err());
+        assert_eq!(locked, rusqlite::ffi::SQLITE_LOCKED);
+    }
+
+    #[test]
+    fn background_work_is_tried_again_only_while_busy_and_wanted() {
+        let mut runs = 0;
+        let done = retry_busy(&|| true, || {
+            runs += 1;
+            if runs < 8 {
+                return Err("database is locked".to_string());
+            }
+            Ok(runs)
+        });
+        assert_eq!(done, Ok(8));
+        let mut runs = 0;
+        let failed: Result<(), String> = retry_busy(&|| true, || {
+            runs += 1;
+            Err("no such table: t".into())
+        });
+        assert!(failed.is_err());
+        assert_eq!(runs, 1);
+        let started = Instant::now();
+        let left: Result<(), String> = retry_busy(&|| false, || Err("database is locked".into()));
+        assert!(left.is_err());
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

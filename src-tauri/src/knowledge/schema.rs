@@ -678,7 +678,16 @@ pub(crate) fn start_index_maintenance<A: IntoAppHandle>(app: A) {
                 let vault_id = crate::knowledge::current(&app)
                     .map(|scope| scope.vault_id)
                     .unwrap_or_default();
-                if let Err(error) = run_maintenance(&app, &path, &vault_id) {
+                // Each step records what it has done.
+                let wanted = || {
+                    crate::knowledge::current(&app)
+                        .map(|scope| scope.vault_id)
+                        .unwrap_or_default()
+                        == vault_id
+                };
+                if let Err(error) =
+                    crate::db::retry_busy(&wanted, || run_maintenance(&app, &path, &vault_id))
+                {
                     log::warn!("index maintenance: {error}");
                 }
                 let changed = crate::knowledge::current(&app)
@@ -707,6 +716,9 @@ fn run_maintenance(app: &tauri::AppHandle, path: &Path, vault_id: &str) -> Resul
         disk_space_for(path)
     };
     if let Err(error) = run_deferred_index_build(&conn, vault_id, disk, emit) {
+        if crate::db::is_busy(&error) {
+            return Err(error);
+        }
         log::warn!("deferred index build: {error}");
     }
     let active = || crate::db::vault_is_active(app, vault_id);

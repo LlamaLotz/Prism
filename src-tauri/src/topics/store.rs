@@ -361,7 +361,7 @@ pub(super) fn check_on_open(
 
 /// Marks every note of the vault whose tags or title are not what is counted.
 /// It only reads, a page at a time, and writes the paths that differ.
-fn compare(
+pub(super) fn compare(
     conn: &Connection,
     vault: i64,
     vault_id: &str,
@@ -392,7 +392,13 @@ fn compare(
             }
             if !wrong.is_empty() {
                 let wrong = serde_json::to_string(&wrong).map_err(|e| e.to_string())?;
-                mark_selected(conn, "SELECT value FROM json_each(?1)", [wrong]);
+                // Not `mark_selected`: outside a change of its own, a mark that
+                // fails would be lost, and the vault taken as compared.
+                conn.execute(
+                    "INSERT OR IGNORE INTO topic_dirty(note_id) SELECT value FROM json_each(?1)",
+                    [wrong],
+                )
+                .map_err(|e| e.to_string())?;
             }
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -794,18 +800,22 @@ fn count_beside(path: PathBuf, vault_id: &str, range: (String, String)) {
         return;
     }
     std::thread::spawn(move || {
-        let counted = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
-            .and_then(|conn| {
-                conn.busy_timeout(Duration::from_secs(120))?;
-                // Counting touches pages all over the database.
-                conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA cache_size=-65536")?;
-                Ok(conn)
-            })
-            .map_err(|e| e.to_string())
-            .and_then(|conn| {
-                let vault = register(&conn, &vault_id, &range)?;
-                drain(&conn, vault, &range)
-            });
+        // What is left to count is stored, so another try goes on from there.
+        let counted = crate::db::retry_busy(&|| true, || {
+            let conn =
+                Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+                    .and_then(|conn| {
+                        conn.busy_timeout(Duration::from_secs(120))?;
+                        // Counting touches pages all over the database.
+                        conn.execute_batch(
+                            "PRAGMA synchronous=NORMAL; PRAGMA cache_size=-65536",
+                        )?;
+                        Ok(conn)
+                    })
+                    .map_err(|e| e.to_string())?;
+            let vault = register(&conn, &vault_id, &range)?;
+            drain(&conn, vault, &range)
+        });
         if let Err(error) = counted {
             log::warn!("topic counts: {error}");
         }

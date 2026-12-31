@@ -457,11 +457,21 @@ fn known_affected_folders(
         .collect()
 }
 
+/// Whether the events of `root` still matter.
+fn watched(app: &AppHandle, root: &Path) -> bool {
+    crate::knowledge::current(app).is_ok_and(|scope| crate::path_util::same_root(&scope.root, root))
+}
+
 fn reconcile_vault(app: &AppHandle, root: &Path, reason: &str) {
-    match crate::engine::indexer::index_vault_incremental(root, app.clone(), None) {
+    let tries = std::cell::Cell::new(0);
+    let index = || crate::engine::indexer::index_vault_incremental(root, app.clone(), None);
+    match crate::vault_tree::index_in_background(&|| watched(app, root), &tries, index) {
         Ok(outcome) => {
             let root_key = crate::vault_tree::vault_root_key(root);
             let conn = db::init_db(app).ok();
+            if tries.get() > 1 {
+                crate::vault_tree::emit_tree_resync(app, conn.as_ref(), root, &root_key, reason);
+            }
             crate::vault_tree::emit_reconcile_diff_reason(
                 app,
                 conn.as_ref(),
@@ -479,10 +489,15 @@ fn reconcile_vault(app: &AppHandle, root: &Path, reason: &str) {
 }
 
 fn reconcile_folders(app: &AppHandle, root: &Path, folders: &[PathBuf], reason: &str) {
-    match crate::engine::indexer::index_vault_subtrees(root, app.clone(), None, folders) {
+    let tries = std::cell::Cell::new(0);
+    let index = || crate::engine::indexer::index_vault_subtrees(root, app.clone(), None, folders);
+    match crate::vault_tree::index_in_background(&|| watched(app, root), &tries, index) {
         Ok(outcome) => {
             let root_key = crate::vault_tree::vault_root_key(root);
             let conn = db::init_db(app).ok();
+            if tries.get() > 1 {
+                crate::vault_tree::emit_tree_resync(app, conn.as_ref(), root, &root_key, reason);
+            }
             crate::vault_tree::emit_reconcile_diff_reason(
                 app,
                 conn.as_ref(),
@@ -717,6 +732,26 @@ fn record_note_changed_event(
     Ok(())
 }
 
+/// Takes the mutation lock and starts the write transaction of a batch. While
+/// the database is busy it waits without the lock and tries again: the events
+/// of the batch are not seen a second time.
+fn begin_batch<'a>(
+    conn: &'a rusqlite::Connection,
+    wanted: &dyn Fn() -> bool,
+) -> Result<
+    (
+        std::sync::MutexGuard<'static, ()>,
+        rusqlite::Transaction<'a>,
+    ),
+    String,
+> {
+    crate::db::retry_busy(wanted, || {
+        let guard = crate::knowledge::operations::lock_batch()?;
+        let tx = crate::db::begin_immediate(conn)?;
+        Ok((guard, tx))
+    })
+}
+
 fn process_batch(
     app_handle: &AppHandle,
     root: &Path,
@@ -729,8 +764,14 @@ fn process_batch(
         Ok(scope) if crate::path_util::same_root(&scope.root, root) => scope,
         _ => return,
     };
-    let Ok(conn) = db::init_db(app_handle) else {
-        return;
+    let wanted = || watched(app_handle, root);
+    let conn = match crate::db::retry_busy(&wanted, || db::init_db(app_handle)) {
+        Ok(conn) => conn,
+        Err(error) => {
+            crate::vault_tree::note_missed_changes(root);
+            log::error!("Watcher batch skipped: {error}");
+            return;
+        }
     };
     let root_key = crate::vault_tree::vault_root_key(&scope.root);
     let router = crate::relocation::router_from_app(app_handle);
@@ -804,16 +845,8 @@ fn process_batch(
     }
 
     // ---- one transaction per batch, one savepoint per touched file ----
-    let _mutation = match crate::knowledge::operations::lock_batch() {
-        Ok(guard) => guard,
-        Err(error) => {
-            crate::vault_tree::note_missed_changes(root);
-            log::error!("Watcher batch skipped: {error}");
-            return;
-        }
-    };
-    let mut tx = match crate::db::begin_immediate(&conn) {
-        Ok(tx) => tx,
+    let (_mutation, mut tx) = match begin_batch(&conn, &wanted) {
+        Ok(begun) => begun,
         Err(error) => {
             crate::vault_tree::note_missed_changes(root);
             log::error!("Watcher batch transaction failed: {error}");
@@ -831,7 +864,11 @@ fn process_batch(
     let mut dictionary_dirty = false;
     let mut changed_count = 0usize;
 
-    for rename in &renames_planned {
+    for rename in &mut renames_planned {
+        // The wait for the database may have been long.
+        if let Ok(content) = fs::read_to_string(&rename.to) {
+            rename.content = content;
+        }
         // Read, resolve, rewrite and write each source under the operations
         // lock so a concurrent save cannot be overwritten by link rewriting.
         let mut sources: Vec<SourceRewrite> = Vec::new();
@@ -1049,6 +1086,9 @@ fn process_batch(
 
     if let Err(error) = tx.commit() {
         log::error!("Watcher batch commit failed: {error}");
+        drop(_mutation);
+        // None of the batch is in the index; the disk still has all of it.
+        reconcile_vault(app_handle, root, "bulk");
         return;
     }
     drop(_mutation);
@@ -1827,5 +1867,32 @@ mod tests {
         );
         assert!(degrees.iter().all(|(node, _)| node != &paths[1]));
         assert!(degrees.contains(&("B".to_string(), 2)));
+    }
+
+    #[test]
+    fn a_batch_waits_for_a_busy_database_without_the_mutation_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("watch.sqlite");
+        let database = crate::db::Database::open(&file).unwrap();
+        database
+            .conn
+            .busy_timeout(std::time::Duration::from_millis(20))
+            .unwrap();
+        let other = rusqlite::Connection::open(&file).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            // Saves get the mutation lock while the batch waits.
+            let free = (0..200).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                crate::knowledge::operations::try_lock().unwrap().is_some()
+            });
+            other.execute_batch("COMMIT").unwrap();
+            free
+        });
+        let (guard, tx) = begin_batch(&database.conn, &|| true).unwrap();
+        tx.commit().unwrap();
+        drop(guard);
+        assert!(holder.join().unwrap(), "the lock was held all along");
     }
 }
