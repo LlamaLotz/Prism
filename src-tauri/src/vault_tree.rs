@@ -555,7 +555,7 @@ pub fn rebuild_vault_folders_counts(
     folders: &[String],
     note_counts: &HashMap<String, i64>,
 ) -> Result<(), String> {
-    rebuild_vault_folders_preserving_subtrees(conn, vault_root, folders, note_counts, &[])
+    rebuild_vault_folders_preserving_subtrees(conn, vault_root, folders, note_counts, &[], None)
 }
 
 /// Rebuilds folder rows from a scan while keeping the previous rows under
@@ -566,6 +566,9 @@ pub fn rebuild_vault_folders_preserving_subtrees(
     folders: &[String],
     note_counts: &HashMap<String, i64>,
     preserved_prefixes: &[String],
+    // `operations::lock_calls()` from before the scan that `folders` came from,
+    // or `None` when it was just taken.
+    since: Option<usize>,
 ) -> Result<(), String> {
     let mut preserved: HashMap<String, (i64, i64)> = HashMap::new();
     if !preserved_prefixes.is_empty() {
@@ -642,27 +645,127 @@ pub fn rebuild_vault_folders_preserving_subtrees(
             (folder, (child_count, note_count))
         })
         .collect();
-    write_folder_rows(conn, vault_root, rows)?;
+    write_folder_rows(conn, vault_root, rows, since)?;
     db::note_graph_changed();
     Ok(())
+}
+
+/// Whether the folder `rel` is on disk, in this spelling.
+pub(crate) fn folder_is_there(vault_root: &str, rel: &str) -> bool {
+    let root = Path::new(vault_root);
+    let path = rel.split('/').fold(root.to_path_buf(), |path, part| path.join(part));
+    path.is_dir() && crate::engine::indexer::spelled_on_disk(root, &path).is_none()
+}
+
+/// Sets the counts of one folder row from the live rows. True when they were
+/// wrong.
+pub(crate) fn recount_folder(
+    conn: &Connection,
+    vault_root: &str,
+    rel: &str,
+) -> Result<bool, String> {
+    let prefix = vault_path_prefix(vault_root);
+    let upper = prefix_upper_bound(&prefix);
+    let changed = conn
+        .prepare_cached(
+            "UPDATE vault_folders SET direct_folder_count=live.folders, direct_note_count=live.notes
+             FROM (SELECT
+                     (SELECT count(*) FROM vault_folders
+                      WHERE vault_root=?1 AND parent_rel=?2) AS folders,
+                     (SELECT count(*) FROM notes
+                      WHERE parent_rel=?2 AND +id >= ?3 AND +id < ?4) AS notes) AS live
+             WHERE vault_root=?1 AND rel_path=?2
+               AND (direct_folder_count<>live.folders OR direct_note_count<>live.notes)",
+        )
+        .and_then(|mut stmt| stmt.execute(params![vault_root, rel, prefix, upper]))
+        .map_err(|e| e.to_string())?;
+    Ok(changed > 0)
+}
+
+/// Recounts the folders whose stored counts are not those of the live rows. A
+/// pass writes counts from a file list that saves, moves and deletions have
+/// overtaken, and a count once wrong stays wrong under their +1 and -1.
+///
+/// The folders are found without the mutation lock, by one walk of an index,
+/// and only those are then counted again under it, a slice at a time. The
+/// caller must not hold it. True when a count was wrong.
+pub(crate) fn recount_folders(conn: &Connection, vault_root: &str) -> Result<bool, String> {
+    use crate::knowledge::operations;
+    let sql = |e: rusqlite::Error| e.to_string();
+    let prefix = vault_path_prefix(vault_root);
+    let upper = prefix_upper_bound(&prefix);
+    // `+id` keeps the index on the folders, which the grouping walks.
+    let notes: HashMap<String, i64> = conn
+        .prepare(
+            "SELECT parent_rel, count(*) FROM notes
+             WHERE parent_rel IS NOT NULL AND +id >= ?1 AND +id < ?2 GROUP BY parent_rel",
+        )
+        .map_err(sql)?
+        .query_map(params![prefix, upper], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(sql)?
+        .collect::<Result<_, _>>()
+        .map_err(sql)?;
+    let rows: Vec<(String, String, i64, i64)> = conn
+        .prepare(
+            "SELECT rel_path, parent_rel, direct_folder_count, direct_note_count
+             FROM vault_folders WHERE vault_root=?1",
+        )
+        .map_err(sql)?
+        .query_map(params![vault_root], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .map_err(sql)?
+        .collect::<Result<_, _>>()
+        .map_err(sql)?;
+    let mut folders: HashMap<&str, i64> = HashMap::new();
+    for (_, parent, _, _) in &rows {
+        *folders.entry(parent.as_str()).or_insert(0) += 1;
+    }
+    let mut wrong = rows
+        .iter()
+        .filter(|(rel, _, in_folders, in_notes)| {
+            folders.get(rel.as_str()).copied().unwrap_or(0) != *in_folders
+                || notes.get(rel).copied().unwrap_or(0) != *in_notes
+        })
+        .map(|row| row.0.as_str())
+        .peekable();
+    let mut changed = false;
+    while wrong.peek().is_some() {
+        let _guard = operations::lock_batch()?;
+        let started = Instant::now();
+        let tx = db::begin_immediate(conn)?;
+        for rel in wrong.by_ref() {
+            changed |= recount_folder(&tx, vault_root, rel)?;
+            if started.elapsed() >= operations::BATCH_SLICE {
+                break;
+            }
+        }
+        tx.commit().map_err(sql)?;
+    }
+    if changed {
+        db::note_graph_changed();
+    }
+    Ok(changed)
 }
 
 /// Makes the folder rows of `vault_root` equal to `wanted`
 /// (`rel_path` to folder and note counts), writing only the rows that differ.
 ///
 /// Takes the mutation lock itself, a slice at a time, so the caller must not
-/// hold it. A save or folder change can come between two slices: a row is only
-/// changed while it still is what was read here, and once someone has taken the
-/// lock, no row is added for a directory that is gone or removed for one that
-/// is there.
+/// hold it. A save or folder change can come between two slices, or since the
+/// scan: a row is only changed while it still is what was read here, and once
+/// someone has taken the lock, no row is added for a directory that is gone or
+/// removed for one that is there. The counts written may be old ones;
+/// `recount_folders` puts them right.
 fn write_folder_rows(
     conn: &Connection,
     vault_root: &str,
     mut wanted: BTreeMap<String, (i64, i64)>,
+    since: Option<usize>,
 ) -> Result<(), String> {
     use crate::knowledge::operations;
     type Counts = Option<(i64, i64)>;
-    let calls = operations::lock_calls();
+    let calls = since.unwrap_or_else(operations::lock_calls);
     let mut stale: Vec<(String, Counts, Counts)> = Vec::new();
     let mut removed: Vec<(String, Counts, Counts)> = Vec::new();
     {
@@ -700,8 +803,8 @@ fn write_folder_rows(
         let _guard = operations::lock_batch()?;
         let started = Instant::now();
         let tx = db::begin_immediate(conn)?;
-        let someone_acted = operations::lock_calls() != calls;
-        let is_dir = |rel: &str| Path::new(vault_root).join(rel).is_dir();
+        let someone_acted = since.is_some() || operations::lock_calls() != calls;
+        let is_dir = |rel: &str| folder_is_there(vault_root, rel);
         for (rel, old, new) in changes.by_ref() {
             let sql = |e: rusqlite::Error| e.to_string();
             match (old, new) {
@@ -1719,6 +1822,26 @@ fn spawn_claimed_index(app: AppHandle, root: PathBuf, key: String) {
     });
 }
 
+/// The delta entries for notes renamed to another letter case. `None` when a
+/// folder was renamed so, which the app has to read the tree again for.
+fn moved_note_entries(
+    root_key: &str,
+    moved: &[(String, String)],
+) -> Option<Vec<VaultTreeDeltaMove>> {
+    moved
+        .iter()
+        .map(|(old, new)| {
+            let old = relative_slashes_from_key(root_key, old)?;
+            let new = relative_slashes_from_key(root_key, new)?;
+            (parent_rel_of(&old) == parent_rel_of(&new)).then(|| VaultTreeDeltaMove {
+                kind: "note".to_string(),
+                old_relative_path: old,
+                new_relative_path: new,
+            })
+        })
+        .collect()
+}
+
 pub(crate) fn emit_reconcile_diff(
     app: &AppHandle,
     conn: Option<&Connection>,
@@ -1737,12 +1860,18 @@ pub(crate) fn emit_reconcile_diff_reason(
     outcome: &crate::engine::indexer::IndexOutcome,
     reason: &str,
 ) {
-    // The app learns the final size of a first index from this re-read.
-    if outcome.first_index {
+    // The app learns the final size of a first index from this re-read, and
+    // of folders whose counts were wrong: no change is listed for those.
+    if outcome.first_index || outcome.recounted {
         emit_tree_resync(app, conn, root, key, reason);
         return;
     }
+    let Some(mut moved) = moved_note_entries(key, &outcome.moved_paths) else {
+        emit_tree_resync(app, conn, root, key, reason);
+        return;
+    };
     if outcome.added_or_changed.is_empty()
+        && moved.is_empty()
         && outcome.removed_paths.is_empty()
         && outcome.added_folders.is_empty()
         && outcome.removed_folders.is_empty()
@@ -1755,7 +1884,11 @@ pub(crate) fn emit_reconcile_diff_reason(
         .changed_count
         .max(outcome.added_or_changed.len());
     let removed_total = outcome.removed_count.max(outcome.removed_paths.len());
-    if changed_total.saturating_add(removed_total) > BULK_RESYNC_THRESHOLD {
+    if changed_total
+        .saturating_add(removed_total)
+        .saturating_add(moved.len())
+        > BULK_RESYNC_THRESHOLD
+    {
         emit_tree_resync(app, conn, root, key, reason);
         return;
     }
@@ -1779,7 +1912,7 @@ pub(crate) fn emit_reconcile_diff_reason(
             kind: "reconciled".to_string(),
             added_notes: Vec::new(),
             removed_paths: outcome.removed_paths.clone(),
-            moved_entries: Vec::new(),
+            moved_entries: moved,
             added_folders: outcome.added_folders.clone(),
             removed_folders: outcome.removed_folders.clone(),
         };
@@ -1796,7 +1929,12 @@ pub(crate) fn emit_reconcile_diff_reason(
             } else {
                 Vec::new()
             },
-            moved_entries: Vec::new(),
+            // After the notes they rename, which may be in any chunk.
+            moved_entries: if index + 1 == total_chunks {
+                std::mem::take(&mut moved)
+            } else {
+                Vec::new()
+            },
             added_folders: if index == 0 {
                 outcome.added_folders.clone()
             } else {
@@ -2105,8 +2243,8 @@ mod tests {
                     folders_,
                     counts_,
                     &[],
-                )
-                .unwrap();
+                    None,
+                ).unwrap();
                 done_.store(true, std::sync::atomic::Ordering::SeqCst);
             });
             while !done.load(std::sync::atomic::Ordering::SeqCst) {
@@ -2573,5 +2711,18 @@ mod tests {
             .unwrap();
         assert_eq!(notes, 5);
         assert!(!first_index_pending(conn, &scope.vault_id));
+    }
+
+    #[test]
+    fn a_case_rename_is_a_move_in_the_delta_unless_a_folder_changed() {
+        let key = if cfg!(windows) { r"C:\vault" } else { "/vault" };
+        let at = |rel: &str| {
+            format!("{key}{0}{1}", std::path::MAIN_SEPARATOR, rel.replace('/', std::path::MAIN_SEPARATOR_STR))
+        };
+        let moved = moved_note_entries(key, &[(at("A/Note.md"), at("A/note.md"))]).unwrap();
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].old_relative_path, "A/Note.md");
+        assert_eq!(moved[0].new_relative_path, "A/note.md");
+        assert!(moved_note_entries(key, &[(at("A/Note.md"), at("a/Note.md"))]).is_none());
     }
 }

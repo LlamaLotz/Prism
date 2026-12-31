@@ -1383,7 +1383,7 @@ pub(crate) fn apply_note_split_core(
         ));
     }
     // Mask the target folder subtree + parent note from the watcher.
-    crate::watcher::suppress_prefix_self_write(&section_dir_physical, 5_000);
+    let _mask = crate::engine::indexer::hold_mask(std::slice::from_ref(&section_dir_physical));
     crate::engine::indexer::suppress_self_write(&parent_logical, crate::engine::indexer::SELF_WRITE_MASK_MS);
     crate::engine::indexer::suppress_self_write(&parent_physical, crate::engine::indexer::SELF_WRITE_MASK_MS);
 
