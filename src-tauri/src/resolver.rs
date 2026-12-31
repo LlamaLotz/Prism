@@ -2635,6 +2635,7 @@ pub(crate) fn incoming_explicit_edges(
             .prepare_cached("SELECT rowid FROM resolved_graph_edges WHERE target=?1")
             .and_then(|mut stmt| stmt.query_map([target_path], |r| r.get(0))?.collect())
             .map_err(|e| e.to_string())?;
+        let mut lap = crate::engine::laps::Lap::start();
         crate::knowledge::search::read_ahead(conn, &rowids, |c, rowids| {
             let mut row = c.prepare("SELECT source FROM resolved_graph_edges WHERE rowid=?1")?;
             for rowid in rowids {
@@ -2648,6 +2649,7 @@ pub(crate) fn incoming_explicit_edges(
             &[&target_path, &range.0, &range.1],
         )?;
         sources.retain(|source| source != target_path);
+        lap.mark("link sources");
         let lines = match lines_of_many_sources(conn, vault_id, &keys, &sources) {
             Some(lines) => lines,
             None => lines_of_sources(conn, vault_id, &keys, &sources),
@@ -2655,6 +2657,7 @@ pub(crate) fn incoming_explicit_edges(
         for (source, title, line) in lines {
             out.insert(source, (title, line));
         }
+        lap.mark("link lines");
     } else {
         // Candidates grouped by source note: (path, title) -> [(ref, line)].
         let mut candidates: BTreeMap<(String, String), Vec<(String, i64)>> = BTreeMap::new();

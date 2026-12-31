@@ -1748,16 +1748,6 @@ fn neighborhood_from_edges(
     let mut frontier: Vec<String> = picked.iter().map(|node| node.key.clone()).collect();
     for _depth in 0..2 {
         let mut next = Vec::new();
-        let nodes: Vec<&str> = frontier.iter().map(String::as_str).collect();
-        crate::knowledge::search::read_ahead(conn, &nodes, |c, nodes| {
-            let mut stmt = c.prepare(NEIGHBORS_SQL)?;
-            for node in nodes {
-                let mut rows =
-                    stmt.query(params![node, range.0, range.1, vault_id, max_nodes as i64])?;
-                while rows.next()?.is_some() {}
-            }
-            Ok(())
-        });
         for node in frontier {
             if picked.len() >= note_cap {
                 break;
