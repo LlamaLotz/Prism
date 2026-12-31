@@ -109,16 +109,10 @@ for (const motion of ['no-preference', 'reduce'] as const) {
     test.setTimeout(180000);
     await page.emulateMedia({ reducedMotion: motion });
     await page.addInitScript(() => {
-      const blocks: number[] = [];
+      const blocks: Array<{ start: number; duration: number }> = [];
       new PerformanceObserver((list) => {
-        for (const entry of list.getEntries()) blocks.push(entry.duration);
-      }).observe({ type: 'longtask', buffered: false });
-      // Only what happens once the graph starts to draw counts, not the module load.
-      new MutationObserver((_, observer) => {
-        if (!document.querySelector('[data-region="graph"]')) return;
-        blocks.length = 0;
-        observer.disconnect();
-      }).observe(document, { childList: true, subtree: true });
+        for (const { startTime, duration } of list.getEntries()) blocks.push({ start: startTime, duration });
+      }).observe({ type: 'longtask' });
       Object.assign(window, { longTasks: blocks });
     });
     await page.goto(large);
@@ -139,7 +133,10 @@ for (const motion of ['no-preference', 'reduce'] as const) {
       (groups) => groups.length > 0 && groups.every((group) => group.getAttribute('transform')),
     ), { timeout: 60000 }).toBe(true);
     await expect(page.locator('rect.node-label-bg')).toHaveCount(await page.locator('g[data-node-id]').count(), { timeout: 30000 });
-    const longest = await page.evaluate(() => Math.max(0, ...(window as any).longTasks));
+    // From the moment the neighbourhood arrives: loading the page does not count.
+    const longest = await page.evaluate(() => Math.max(0, ...(window as any).longTasks
+      .filter((task: any) => task.start >= (window as any).fixtureAnsweredAt)
+      .map((task: any) => task.duration)));
     console.log(`2D ${motion}: longest task ${Math.round(longest)} ms, ${frames.toFixed(1)} fps while settling`);
     expect(longest).toBeLessThan(100);
   });

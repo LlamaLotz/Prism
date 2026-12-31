@@ -2,6 +2,14 @@ import React, { useCallback, useEffect, useMemo, useRef } from 'react';
 import * as d3 from 'd3';
 import { NoteFile, GraphNode, GraphLink } from '../types';
 import { limitInteractiveGraph, MAX_INTERACTIVE_FORCE_NODES, type GraphHighScaleInfo } from '../utils/graphScale';
+import { runInSlices } from '../utils/runInSlices';
+
+/** Main-thread time one piece of layout work may take. */
+const SLICE_MS = 30;
+/** Labels measured between two pauses. */
+const LABEL_CHUNK = 100;
+/** Above this many nodes a large vault's graph is drawn without shadows. */
+const PLAIN_NODE_THRESHOLD = 300;
 import { focusColor, type GraphFocus } from '../services/graphFocus';
 import { useContextMenu, type ContextMenuEntry } from '../services/contextMenuBus';
 import { Network, Home, RotateCw, X } from './icons';
@@ -160,6 +168,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
   // Latest fit-all-nodes function, exposed for the header reset button so it
   // can refit once its re-animation settles.
   const fitAllNodesRef = useRef<() => void>(() => {});
+  const cancelResetRef = useRef<() => void>(() => {});
   // The backdrop <rect> lives inside the zoomed group so the grid/mesh pattern
   // pans and zooms WITH the graph. Kept in a ref so the Appearance setting can
   // swap the pattern in place without re-running the whole force layout.
@@ -243,6 +252,20 @@ export const GraphView: React.FC<GraphViewProps> = ({
     };
   };
 
+  // The pane's size as the browser last laid it out. Asking the DOM in the
+  // middle of building a large graph lays the page out inside that task.
+  const paneSizeRef = useRef<{ width: number; height: number } | null>(null);
+  useEffect(() => {
+    if (!containerRef.current) return;
+    const observer = new ResizeObserver(([entry]) => {
+      const { width, height } = entry.contentRect;
+      paneSizeRef.current = width > 0 && height > 0 ? { width, height } : null;
+    });
+    observer.observe(containerRef.current);
+    return () => observer.disconnect();
+  }, []);
+  const paneSize = () => paneSizeRef.current ?? getDimensions();
+
   useEffect(() => {
     if (!svgRef.current) return;
 
@@ -304,7 +327,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
     const svg = d3.select(svgRef.current);
     svg.selectAll('*').remove(); // Clear previous rendering
 
-    const { width, height } = getDimensions();
+    const { width, height } = paneSize();
     svg.attr('width', '100%').attr('height', '100%');
 
     const savedPositions = loadPositions();
@@ -442,15 +465,11 @@ export const GraphView: React.FC<GraphViewProps> = ({
     simulationRef.current = simulation;
     const reduceMotionAtMount = reduceMotionRef.current;
 
-    // Stop the async timer while we pre-warm so the first paint never races the
-    // physics loop. With reduced motion, run the layout to rest synchronously
-    // and leave the graph static instead of animating nodes into place.
+    // Stop the async timer while we pre-warm (at the end of this effect) so the
+    // first paint never races the physics loop.
     simulation.stop();
-    const prewarmTicks = reduceMotionAtMount ? 180 : 40;
-    for (let i = 0; i < prewarmTicks; ++i) {
-      simulation.tick();
-    }
-    if (!reduceMotionAtMount) simulation.restart();
+
+    const plain = bounded && d3Nodes.length > PLAIN_NODE_THRESHOLD;
 
     // 4. Draw Link Edges with crisp slate-400 visibility
     const linkElements = gContainer.append('g')
@@ -540,7 +559,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
     // Node Circle
     nodeElements.append('circle')
       .attr('class', 'node-circle')
-      .attr('filter', 'url(#node-drop-shadow)') // Anchors node onto background plane
+      .attr('filter', plain ? null : 'url(#node-drop-shadow)') // Anchors node onto background plane
       .attr('r', (d: any) => Math.max(7, Math.min(20, (d.linksCount || 1) * 1.8 + 6)))
       .attr('fill', (d: any) => {
         if (d.kind === 'topic') return TOPIC_COLOR;
@@ -574,7 +593,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
         return isCurrent ? textActive : textColor;
       })
       .attr('pointer-events', 'none')
-      .style('text-shadow', `0 1px 3px ${textShadowColor}`);
+      .style('text-shadow', () => (plain ? null : `0 1px 3px ${textShadowColor}`));
 
     // Measure the glyph bounds, then place the text and pill around a shared
     // center. The pill starts nodeRadius + 4px below the circle and uses
@@ -584,17 +603,18 @@ export const GraphView: React.FC<GraphViewProps> = ({
     // had a layout pass yet — getBBox() would return zero dimensions and the
     // pill background would collapse to nothing.
     // Every width is read before anything is written: a read that follows a
-    // write lays the whole graph out again, once per node.
+    // write lays the whole graph out again, once per node. Large graphs do
+    // this a chunk at a time.
     const textWidths = new Map<Element, number>();
-    nodeElements.each(function () {
+    const measureLabel = function (this: SVGGElement) {
       const textEl = this.querySelector('text') as SVGTextElement;
       try {
         textWidths.set(this, textEl.getComputedTextLength());
       } catch {
         // No text metrics (detached or unsupported): the label stays without a pill.
       }
-    });
-    nodeElements.each(function (d: any) {
+    };
+    const addPill = function (this: SVGGElement, d: any) {
       const textSelection = d3.select(this).select('text');
       const textW = textWidths.get(this);
       if (textW === undefined) return;
@@ -628,7 +648,12 @@ export const GraphView: React.FC<GraphViewProps> = ({
           .attr('stroke', isLight ? 'rgba(148, 163, 184, 0.6)' : 'rgba(185, 182, 179, 0.25)')
           .attr('stroke-width', 1);
       } catch {}
-    });
+    };
+    const labelChunks = () => {
+      const groups = nodeElements.nodes() as SVGGElement[];
+      return Array.from({ length: Math.ceil(groups.length / LABEL_CHUNK) }, (_, i) =>
+        d3.selectAll<SVGGElement, any>(groups.slice(i * LABEL_CHUNK, (i + 1) * LABEL_CHUNK)));
+    };
 
     // Node Interactivity. Hubs (folders/topics) toggle focus; notes open.
     nodeElements.on('click', (event: any, d: any) => {
@@ -740,11 +765,6 @@ export const GraphView: React.FC<GraphViewProps> = ({
       nodeElements.attr('transform', (d: any) => `translate(${d.x || width / 2}, ${d.y || height / 2})`);
     };
     simulation.on('tick', renderPositions);
-    // Paint the pre-warmed layout once. With reduced motion the timer stays
-    // stopped, so no tick ever fires and the nodes would otherwise never be
-    // positioned (every group sat at the SVG origin, off-screen).
-    renderPositions();
-
     // Save positions when simulation ends
     simulation.on('end', () => {
       savePositions(d3Nodes);
@@ -805,18 +825,42 @@ export const GraphView: React.FC<GraphViewProps> = ({
     };
     fitAllNodesRef.current = fitAllNodes;
 
-    // Fit immediately once the layout is roughly in place, then again when the
-    // simulation settles so the final spread always fits the pane (nodes keep
-    // drifting while the physics animate past the first fit).
-    const fitTimer = setTimeout(fitAllNodes, reduceMotionAtMount ? 0 : 120);
-    simulation.on('end.fitInitial', () => {
-      simulation.on('end.fitInitial', null);
-      fitAllNodes();
-    });
+    let fitTimer: ReturnType<typeof setTimeout> | undefined;
+    function* settle() {
+      // With reduced motion the layout runs to rest here and stays static.
+      const prewarmTicks = reduceMotionAtMount ? 180 : 40;
+      for (let i = 0; i < prewarmTicks; ++i) {
+        simulation.tick();
+        yield;
+      }
+      for (const chunk of labelChunks()) {
+        chunk.each(measureLabel);
+        chunk.each(addPill);
+        yield;
+      }
+      gContainer.style('visibility', null);
+      // Paint the pre-warmed layout once. With reduced motion the timer stays
+      // stopped, so no tick ever fires and the nodes would otherwise never be
+      // positioned (every group sat at the SVG origin, off-screen).
+      renderPositions();
+      if (!reduceMotionRef.current) simulation.restart();
+      // Fit immediately once the layout is roughly in place, then again when the
+      // simulation settles so the final spread always fits the pane (nodes keep
+      // drifting while the physics animate past the first fit).
+      fitTimer = setTimeout(fitAllNodes, reduceMotionAtMount ? 0 : 120);
+      simulation.on('end.fitInitial', () => {
+        simulation.on('end.fitInitial', null);
+        fitAllNodes();
+      });
+    }
+    // Nothing half laid out shows while a large graph is still being prepared.
+    gContainer.style('visibility', 'hidden');
+    // A large graph's effect has done enough in this task already.
+    const cancelSettle = runInSlices(settle(), SLICE_MS, d3Nodes.length > PLAIN_NODE_THRESHOLD);
 
     // Preserve the camera's world-space center and zoom as its pane resizes.
     // The simulation and node positions stay intact during divider drags.
-    let previousSize = getDimensions();
+    let previousSize = { width, height };
     const resize = new ResizeObserver(([entry]) => {
       const { width, height } = entry.contentRect;
       if (!svgRef.current) return;
@@ -836,6 +880,8 @@ export const GraphView: React.FC<GraphViewProps> = ({
 
     return () => {
       resize.disconnect();
+      cancelSettle();
+      cancelResetRef.current();
       clearTimeout(fitTimer);
       simulation.stop();
       if (ringRafRef.current !== null) {
@@ -1004,8 +1050,16 @@ export const GraphView: React.FC<GraphViewProps> = ({
         simulation.stop();
         simulation.on('end.resetFit', null);
         simulation.alpha(1);
-        for (let i = 0; i < 180; ++i) simulation.tick();
-        fitAllNodesRef.current();
+        cancelResetRef.current();
+        cancelResetRef.current = runInSlices((function* () {
+          for (let i = 0; i < 180; ++i) {
+            simulation.tick();
+            yield;
+          }
+          // A stopped simulation fires no tick of its own.
+          simulation.on('tick')?.call(simulation);
+          fitAllNodesRef.current();
+        })());
       } else {
         simulation.alpha(1).restart();
         // Nodes drift while the re-animation runs — refit once it settles so

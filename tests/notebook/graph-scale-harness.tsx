@@ -109,7 +109,10 @@ async function invoke(command: string, args: any = {}) {
   calls.push({ command, args });
   switch (command) {
     case 'get_graph_neighborhood':
-      if (query.has('neighborhood')) return largeNeighborhood(args.maxNodes);
+      if (query.has('neighborhood')) {
+        Object.assign(window, { fixtureAnsweredAt: performance.now() });
+        return largeNeighborhood(args.maxNodes);
+      }
       if (query.has('whole')) {
         return {
           version,
