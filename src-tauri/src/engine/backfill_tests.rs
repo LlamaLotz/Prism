@@ -40,6 +40,23 @@ impl Host for Fake<'_> {
         if content == "bad" {
             return Err("model refused".into());
         }
+        if content.starts_with("busy") {
+            let left: u32 = content[4..].parse().unwrap();
+            if left > 0 {
+                std::fs::write(path, format!("busy{}", left - 1)).unwrap();
+                return Err("database is locked".into());
+            }
+        }
+        if content == "renamed" {
+            std::fs::remove_file(path).unwrap();
+            self.conn
+                .execute(
+                    "UPDATE knowledge_notes SET path=path||'.new' WHERE path=?1",
+                    params![path],
+                )
+                .unwrap();
+            return Err("FOREIGN KEY constraint failed".into());
+        }
         for kind in ["note", "block"] {
             self.conn
                 .execute(
@@ -101,6 +118,21 @@ impl Setup {
             .unwrap();
         path
     }
+}
+
+#[test]
+fn a_busy_database_or_a_renamed_note_is_not_a_failed_note() {
+    let setup = Setup::new();
+    let conn = &setup.db.conn;
+    setup.note("once", 30, Some("busy1"));
+    setup.note("renamed", 20, Some("renamed"));
+    setup.note("stuck", 10, Some("busy99"));
+
+    let host = Fake::new(conn);
+    assert_eq!(run(conn, &setup.vault, &host).unwrap(), 1);
+    assert_eq!(host.names(), ["once"]);
+    let last = host.events.borrow().last().cloned().unwrap();
+    assert_eq!(last.failed_notes, 0);
 }
 
 /// The open-note slot is process wide, so these run as one test.
@@ -241,4 +273,26 @@ fn counting_progress_over_a_million_notes() {
         let counted = counts(c, &vault, gemma::MODEL_SIGNATURE).unwrap();
         println!("progress counts {counted:?} in {:?}", started.elapsed());
     }
+}
+
+#[test]
+fn only_a_more_urgent_job_of_the_same_slot_interrupts_a_note() {
+    let conn = Database::open(":memory:").unwrap().conn;
+    let waits = || urgent_job_waits(&conn).unwrap();
+    let job = |id: &str, kind: &str, priority: i64, state: &str| {
+        conn.execute(
+            "INSERT INTO knowledge_jobs(id,vault_id,kind,dedup,priority,state,payload)
+             VALUES(?1,'v',?2,?1,?3,?4,'{}')",
+            params![id, kind, priority, state],
+        )
+        .unwrap();
+    };
+    conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+    job("backfill", "EMBED_BACKFILL", 0, "running");
+    job("done", "EMBED", 10, "succeeded");
+    job("import", "DOCUMENT_IMPORT", 10, "queued");
+    job("asked", "RESEARCH", 60, "queued");
+    assert!(!waits());
+    job("saved", "EMBED", 10, "queued");
+    assert!(waits());
 }

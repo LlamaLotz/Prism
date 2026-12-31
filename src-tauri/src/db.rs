@@ -8,6 +8,7 @@ use tauri::{AppHandle, Manager};
 
 pub mod chat;
 pub mod history;
+pub(crate) mod pool;
 
 use crate::linker::LinkMention;
 
@@ -167,12 +168,7 @@ fn db_cache_key(path: &Path) -> PathBuf {
 /// Lightweight per-connection settings. Safe to run on every open and does not
 /// touch the schema or take a schema write lock.
 fn configure_connection(conn: &Connection) -> Result<(), String> {
-    let busy_timeout = if INDEX_BUILDS.load(Ordering::SeqCst) > 0 {
-        INDEX_BUILD_WAIT
-    } else {
-        Duration::from_secs(5)
-    };
-    conn.busy_timeout(busy_timeout).map_err(|e| e.to_string())?;
+    set_busy_timeout(conn)?;
     // Modest per-connection cache: app commands open many short-lived
     // connections and must not reserve a large cache each. mmap is shared by
     // the OS and capped at 128 MiB (contract limit is 256 MiB).
@@ -291,6 +287,30 @@ pub(crate) fn bump_tag_generation(conn: &Connection) -> Result<(), String> {
     .execute([])
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// Brings a kept connection up to date with the settings that depend on what
+/// the process is doing now.
+fn refresh_connection(conn: &Connection) -> Result<(), String> {
+    set_busy_timeout(conn)?;
+    // Not `configure_connection`: setting the cache size again would drop what
+    // the connection has read.
+    let pages = if crate::engine::indexer::bulk_writes_running() {
+        16000
+    } else {
+        1000
+    };
+    conn.execute_batch(&format!("PRAGMA wal_autocheckpoint={pages}"))
+        .map_err(|e| e.to_string())
+}
+
+fn set_busy_timeout(conn: &Connection) -> Result<(), String> {
+    let busy_timeout = if INDEX_BUILDS.load(Ordering::SeqCst) > 0 {
+        INDEX_BUILD_WAIT
+    } else {
+        Duration::from_secs(5)
+    };
+    conn.busy_timeout(busy_timeout).map_err(|e| e.to_string())
 }
 
 /// Runs the full first-open setup (WAL mode + schema migrations). Only called
@@ -428,6 +448,12 @@ pub fn init_db(app_handle: &AppHandle) -> Result<Connection, String> {
         .app_data_dir()
         .map_err(|e| e.to_string())?;
     open_database(&data_dir.join(DB_FILENAME), true)
+}
+
+/// A connection for a read command the window calls again and again, kept
+/// from the last call. See `pool`.
+pub(crate) fn read_db(app_handle: &AppHandle) -> Result<pool::Pooled, String> {
+    pool::shared().get(&db_path(app_handle)?)
 }
 
 /// Migrates `backlinks` to the current block-aware layout:
@@ -2217,11 +2243,46 @@ pub fn get_denied_links(conn: &Connection, note_path: &str) -> Result<Vec<Denied
 /// means every dismissal for it is stale. Keyword entries are kept only while
 /// their matched text still occurs in the body; backlink/outbound/block
 /// entries are cross-checked against the live tables.
+///
+/// Opening the Denied tab reads through here, so nothing is written unless a
+/// dismissal is stale, and a database busy with other work is left for later.
 pub fn prune_stale_denied_links(
     conn: &Connection,
     note_path: &str,
     content: Option<&str>,
 ) -> Result<(), String> {
+    match prune_denied(conn, note_path, content) {
+        Err(e) if is_busy(&e) => Ok(()),
+        other => other,
+    }
+}
+
+/// Whether an error says that someone else holds the database.
+pub(crate) fn is_busy(error: &str) -> bool {
+    error.contains("is locked") || error.contains("database is busy")
+}
+
+/// Deletes the dismissals matching `filter`, without a write when there is none.
+fn delete_denied(
+    conn: &Connection,
+    filter: &str,
+    values: impl rusqlite::Params + Clone,
+) -> Result<(), String> {
+    let found: bool = conn
+        .prepare_cached(&format!(
+            "SELECT EXISTS(SELECT 1 FROM denied_links WHERE {filter})"
+        ))
+        .and_then(|mut stmt| stmt.query_row(values.clone(), |r| r.get(0)))
+        .map_err(|e| e.to_string())?;
+    if found {
+        conn.prepare_cached(&format!("DELETE FROM denied_links WHERE {filter}"))
+            .and_then(|mut stmt| stmt.execute(values))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn prune_denied(conn: &Connection, note_path: &str, content: Option<&str>) -> Result<(), String> {
     match content {
         Some(body) => {
             let mut stmt = conn
@@ -2245,71 +2306,60 @@ pub fn prune_stale_denied_links(
                 })
                 .collect();
             for (target, matched_text) in stale {
-                conn.execute(
-                    "DELETE FROM denied_links
-                     WHERE note_path = ?1 AND kind = 'keyword' AND target = ?2
+                delete_denied(
+                    conn,
+                    "note_path = ?1 AND kind = 'keyword' AND target = ?2
                        AND (?3 IS NULL OR matched_text = ?3)",
                     params![note_path, target, matched_text],
-                )
-                .map_err(|e| e.to_string())?;
+                )?;
             }
         }
         None => {
-            conn.execute(
-                "DELETE FROM denied_links WHERE note_path = ?1",
-                params![note_path],
-            )
-            .map_err(|e| e.to_string())?;
-            return Ok(());
+            return delete_denied(conn, "note_path = ?1", params![note_path]);
         }
     }
 
     // backlink: the source note must still mention this note
-    conn.execute(
-        "DELETE FROM denied_links
-         WHERE note_path = ?1 AND kind = 'backlink'
+    delete_denied(
+        conn,
+        "note_path = ?1 AND kind = 'backlink'
            AND NOT EXISTS (
              SELECT 1 FROM backlinks b
              WHERE b.source_path = denied_links.target AND b.target_path = ?1
            )",
         params![note_path],
-    )
-    .map_err(|e| e.to_string())?;
+    )?;
 
     // outbound: the applied link must still exist (target stored by title)
     if let Some((prefix, upper)) = vault_scope_for_path(conn, note_path) {
-        conn.prepare_cached(
-            "DELETE FROM denied_links
-             WHERE note_path = ?1 AND kind = 'outbound'
+        delete_denied(
+            conn,
+            "note_path = ?1 AND kind = 'outbound'
                AND NOT EXISTS (
                  SELECT 1 FROM links l JOIN notes n ON n.id = l.target
                  WHERE l.source = ?1
                    AND n.title = denied_links.target COLLATE NOCASE
                    AND n.id >= ?2 AND n.id < ?3
                )",
-        )
-        .map_err(|e| e.to_string())?
-        .execute(params![note_path, prefix, upper])
-        .map_err(|e| e.to_string())?;
+            params![note_path, prefix, upper],
+        )?;
     } else {
-        conn.prepare_cached(
-            "DELETE FROM denied_links
-             WHERE note_path = ?1 AND kind = 'outbound'
+        delete_denied(
+            conn,
+            "note_path = ?1 AND kind = 'outbound'
                AND NOT EXISTS (
                  SELECT 1 FROM links l JOIN notes n ON n.id = l.target
                  WHERE l.source = ?1
                    AND n.title = denied_links.target COLLATE NOCASE
                )",
-        )
-        .map_err(|e| e.to_string())?
-        .execute([note_path])
-        .map_err(|e| e.to_string())?;
+            params![note_path],
+        )?;
     }
 
     // block: the block must still exist in the target note
-    conn.execute(
-        "DELETE FROM denied_links
-         WHERE note_path = ?1 AND kind = 'block'
+    delete_denied(
+        conn,
+        "note_path = ?1 AND kind = 'block'
            AND NOT EXISTS (
              SELECT 1 FROM block_embeddings be
              WHERE be.note_id = denied_links.target
@@ -2322,9 +2372,6 @@ pub fn prune_stale_denied_links(
            )",
         params![note_path],
     )
-    .map_err(|e| e.to_string())?;
-
-    Ok(())
 }
 
 /// Un-hides a previously dismissed suggestion. When `kind` or `target` are
@@ -5666,5 +5713,33 @@ mod paging_cost_tests {
         assert_eq!(list(sql, params!["v", "/v/Area", upper, lower, "/v/Area/a.md"]), folder[3..]);
         let sql = crate::relocation::RELOCATE_LEGACY_PAGE_SQL;
         assert_eq!(list(sql, params!["/v/Area", upper, lower]), folder);
+    }
+}
+
+#[cfg(test)]
+mod busy_read_tests {
+    use super::*;
+
+    #[test]
+    fn dismissed_links_are_read_while_another_connection_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prism.db");
+        let db = Database::open(&path).unwrap();
+        add_denied_link(&db.conn, "/v/a.md", "keyword", "B", Some("bee")).unwrap();
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        let reader = open_database(&path, true).unwrap();
+        reader.busy_timeout(Duration::from_millis(20)).unwrap();
+        // Nothing stale: no write is attempted.
+        prune_stale_denied_links(&reader, "/v/a.md", Some("a bee")).unwrap();
+        assert_eq!(get_denied_links(&reader, "/v/a.md").unwrap().len(), 1);
+        // Stale: left for later rather than reported.
+        prune_stale_denied_links(&reader, "/v/a.md", Some("nothing")).unwrap();
+        assert_eq!(get_denied_links(&reader, "/v/a.md").unwrap().len(), 1);
+
+        writer.execute_batch("ROLLBACK").unwrap();
+        prune_stale_denied_links(&reader, "/v/a.md", Some("nothing")).unwrap();
+        assert!(get_denied_links(&reader, "/v/a.md").unwrap().is_empty());
     }
 }

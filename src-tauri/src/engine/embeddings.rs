@@ -10,7 +10,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+
+use crate::engine::model_gate::{self, ModelGate, Priority};
 
 use fastembed::{EmbeddingModel, InitOptions, TextEmbedding};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -41,9 +44,6 @@ const MIN_SEMANTIC_NOTE_CHARS: usize = 50;
 
 /// Maximum number of blocks kept per note.
 pub const MAX_BLOCKS_PER_NOTE: usize = 400;
-
-/// Texts fed to the model per inference pass for block embeddings.
-const BLOCK_EMBED_BATCH: usize = 32;
 
 /// Target clean chunk size (~300–500 tokens at ~4 chars/token).
 const TARGET_CHUNK_CHARS: usize = 1_800;
@@ -655,8 +655,6 @@ impl NoteAggregate {
 
 /// The semantic engine: shared EmbeddingGemma model + on-disk vector index.
 pub struct EmbeddingEngine {
-    inference: Mutex<()>,
-    foreground_waiters: std::sync::atomic::AtomicUsize,
     last_used: Mutex<std::time::Instant>,
     embedder: Arc<GemmaEmbedder>,
     model_signature: String,
@@ -698,8 +696,6 @@ impl EmbeddingEngine {
             None => VectorIndex::in_memory(conn, scope)?,
         };
         Ok(EmbeddingEngine {
-            inference: Mutex::new(()),
-            foreground_waiters: std::sync::atomic::AtomicUsize::new(0),
             last_used: Mutex::new(std::time::Instant::now()),
             embedder,
             model_signature,
@@ -714,19 +710,30 @@ impl EmbeddingEngine {
         self.last_used.lock().unwrap().elapsed()
     }
 
+    /// One model run per input, so that whoever is waiting for a person gets
+    /// the model after the run under way.
     fn embed_inputs_serial(&self, inputs: Vec<String>) -> Result<Vec<Vec<f32>>, String> {
-        let mut out = Vec::with_capacity(inputs.len());
-        for chunk in inputs.chunks(BLOCK_EMBED_BATCH) {
-            crate::knowledge::jobs::checkpoint()?;
-            self.yield_to_foreground()?;
-            let _lease = self
-                .inference
-                .lock()
-                .map_err(|_| "Embedding inference lock is unavailable".to_string())?;
-            *self.last_used.lock().unwrap() = std::time::Instant::now();
-            out.extend(self.embedder.embed_prefixed(chunk)?);
-        }
-        Ok(out)
+        let background = model_gate::background();
+        let priority = if background.is_some() {
+            Priority::Background
+        } else {
+            Priority::Note
+        };
+        ModelGate::shared().run_each(
+            priority,
+            &inputs,
+            || {
+                crate::knowledge::jobs::checkpoint()?;
+                background.as_ref().map_or(Ok(()), |between| between())
+            },
+            |input| {
+                *self.last_used.lock().unwrap() = std::time::Instant::now();
+                self.embedder
+                    .embed_prefixed(std::slice::from_ref(input))?
+                    .pop()
+                    .ok_or_else(|| "Embedding model returned no output.".to_string())
+            },
+        )
     }
 
     fn embed_single(&self, prefixed: String) -> Result<Vec<f32>, String> {
@@ -739,14 +746,28 @@ impl EmbeddingEngine {
         self.embed_single(gemma::document_input(title, &[], text))
     }
 
-    fn search_query_vector(&self, text: &str) -> Result<Vec<f32>, String> {
-        crate::knowledge::jobs::checkpoint()?;
-        self.yield_to_foreground()?;
-        let _lease = self
-            .inference
-            .lock()
-            .map_err(|_| "Embedding inference lock is unavailable".to_string())?;
+    /// The turn of a question somebody waits on. It ends the wait when the job
+    /// is cancelled or `given_up` says so.
+    fn query_turn(
+        &self,
+        given_up: Option<&AtomicBool>,
+    ) -> Result<model_gate::Turn<'static>, String> {
+        let turn = ModelGate::shared().turn(Priority::Query, || {
+            if given_up.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                return Err("CANCELLED: superseded".to_string());
+            }
+            crate::knowledge::jobs::checkpoint()
+        })?;
         *self.last_used.lock().unwrap() = std::time::Instant::now();
+        Ok(turn)
+    }
+
+    fn search_query_vector(
+        &self,
+        text: &str,
+        given_up: Option<&AtomicBool>,
+    ) -> Result<Vec<f32>, String> {
+        let _turn = self.query_turn(given_up)?;
         self.embedder
             .embed_search_queries(std::slice::from_ref(&text.to_string()))?
             .pop()
@@ -754,13 +775,7 @@ impl EmbeddingEngine {
     }
 
     fn similarity_query_vector(&self, text: &str) -> Result<Vec<f32>, String> {
-        crate::knowledge::jobs::checkpoint()?;
-        self.yield_to_foreground()?;
-        let _lease = self
-            .inference
-            .lock()
-            .map_err(|_| "Embedding inference lock is unavailable".to_string())?;
-        *self.last_used.lock().unwrap() = std::time::Instant::now();
+        let _turn = self.query_turn(None)?;
         self.embedder
             .embed_similarity_queries(std::slice::from_ref(&text.to_string()))?
             .pop()
@@ -768,10 +783,20 @@ impl EmbeddingEngine {
     }
 
     pub fn search_text(&self, text: &str, limit: usize) -> Result<Vec<SemanticMatch>, String> {
+        self.search_text_cancellable(text, limit, None)
+    }
+
+    /// As `search_text`, giving up the wait for the model once `given_up` is set.
+    pub(crate) fn search_text_cancellable(
+        &self,
+        text: &str,
+        limit: usize,
+        given_up: Option<&AtomicBool>,
+    ) -> Result<Vec<SemanticMatch>, String> {
         if text.trim().is_empty() || limit == 0 {
             return Ok(vec![]);
         }
-        let vector = self.search_query_vector(text)?;
+        let vector = self.search_query_vector(text, given_up)?;
         let conn = Connection::open(&self.database).map_err(|e| e.to_string())?;
         conn.busy_timeout(std::time::Duration::from_secs(5))
             .map_err(|e| e.to_string())?;
@@ -802,7 +827,7 @@ impl EmbeddingEngine {
         if text.trim().is_empty() || limit == 0 {
             return Ok(vec![]);
         }
-        let vector = self.search_query_vector(text)?;
+        let vector = self.search_query_vector(text, None)?;
         let limit = limit.min(1000);
         let mut hits = self.vectors.search_blocks(conn, &[&vector], limit, None)?;
         hits.truncate(limit);
@@ -823,15 +848,6 @@ impl EmbeddingEngine {
                 score,
             })
             .collect())
-    }
-
-    fn yield_to_foreground(&self) -> Result<(), String> {
-        use std::sync::atomic::Ordering;
-        while self.foreground_waiters.load(Ordering::SeqCst) > 0 {
-            crate::knowledge::jobs::checkpoint()?;
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        Ok(())
     }
 
     pub fn min_similarity(&self) -> f32 {
@@ -908,6 +924,10 @@ impl EmbeddingEngine {
         note_id: &str,
         content: &str,
     ) -> Result<(), String> {
+        unless_renamed(conn, note_id, self.store_note(conn, note_id, content))
+    }
+
+    fn store_note(&self, conn: &Connection, note_id: &str, content: &str) -> Result<(), String> {
         let cleaned = clean_markdown_for_embedding(content);
         if !is_embeddable_content(&cleaned) {
             crate::db::clear_note_embedding(conn, note_id)?;
@@ -1138,6 +1158,10 @@ impl EmbeddingEngine {
         note_id: &str,
         content: &str,
     ) -> Result<(), String> {
+        unless_renamed(conn, note_id, self.store_blocks(conn, note_id, content))
+    }
+
+    fn store_blocks(&self, conn: &Connection, note_id: &str, content: &str) -> Result<(), String> {
         let title = note_title(conn, note_id);
         let chunks = split_into_sections(content, &title);
         let kind = block_kind(conn, note_id);
@@ -3144,6 +3168,25 @@ fn provenance(
     Ok(())
 }
 
+/// A note renamed or deleted while it was being embedded has lost the row its
+/// vectors belong to. That is not an error: it is embedded under its new name.
+fn unless_renamed(conn: &Connection, note_id: &str, stored: Result<(), String>) -> Result<(), String> {
+    match stored {
+        Err(e) if e.contains("FOREIGN KEY constraint failed") => {
+            let listed: rusqlite::Result<bool> = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM notes WHERE id=?1)",
+                [note_id],
+                |r| r.get(0),
+            );
+            if matches!(listed, Ok(false)) {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        }
+        other => other,
+    }
+}
 fn ensure_current(path: &str, content: &str) -> Result<(), String> {
     let actual = std::fs::read_to_string(path).map_err(|_| "Note was removed during inference")?;
     if actual != content {
@@ -4846,5 +4889,22 @@ mod tests {
         )
         .unwrap()
         .is_none());
+    }
+}
+
+#[cfg(test)]
+mod renamed_note_tests {
+    use super::unless_renamed;
+
+    #[test]
+    fn a_missing_note_row_is_not_an_error_but_other_failures_are() {
+        let conn = crate::db::Database::open(":memory:").unwrap().conn;
+        conn.execute_batch("INSERT INTO notes(id,path,title) VALUES('here','here','h')")
+            .unwrap();
+        let key = || Err("FOREIGN KEY constraint failed".to_string());
+        assert_eq!(unless_renamed(&conn, "gone", key()), Ok(()));
+        assert_eq!(unless_renamed(&conn, "here", key()), key());
+        let other = || Err("model refused".to_string());
+        assert_eq!(unless_renamed(&conn, "gone", other()), other());
     }
 }

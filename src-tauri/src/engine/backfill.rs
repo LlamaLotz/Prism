@@ -27,6 +27,37 @@ const TOTALS_TASK: &str = "embedding_totals";
 const COUNT_NOW: i64 = 10_000;
 /// Stored totals older than this are counted again in the background.
 const TOTALS_MAX_AGE: i64 = 300;
+/// How often notes that met a busy database are tried again in one run. What
+/// is still pending after that is picked up by the next run.
+const BUSY_ROUNDS: usize = 3;
+
+/// Whether a note that could not be embedded has been renamed, moved or
+/// deleted, or its files are on the way to another folder.
+fn gone(conn: &Connection, vault_id: &str, path: &str) -> bool {
+    if std::path::Path::new(path).exists() {
+        return false;
+    }
+    let moving = || -> rusqlite::Result<bool> {
+        let root: String = conn.query_row(
+            "SELECT root FROM knowledge_vaults WHERE id=?1",
+            [vault_id],
+            |r| r.get(0),
+        )?;
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM vault_relocations
+                           WHERE vault_root=?1 AND state NOT IN ('done','failed'))",
+            [crate::vault_tree::vault_root_key(std::path::Path::new(&root))],
+            |r| r.get(0),
+        )
+    };
+    let listed: rusqlite::Result<bool> = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM knowledge_notes
+                       WHERE vault_id=?1 AND path=?2 AND deleted=0)",
+        params![vault_id, path],
+        |r| r.get(0),
+    );
+    matches!(listed, Ok(false)) || matches!(moving(), Ok(true))
+}
 
 /// Pending: no current-model provenance for the note or its blocks.
 const PENDING: &str = "(NOT EXISTS (SELECT 1 FROM knowledge_embedding_provenance p
@@ -186,6 +217,8 @@ struct Run<'a, H: Host> {
     done: usize,
     /// Notes already attempted out of order (the ones that were open).
     attempted: HashSet<String>,
+    /// Notes to try again: the database was busy.
+    busy: Vec<String>,
     last_emit: Option<Instant>,
 }
 
@@ -221,7 +254,8 @@ impl<H: Host> Run<'_, H> {
         }
     }
 
-    /// One unreadable or failing note is counted and skipped.
+    /// One unreadable or failing note is counted and skipped. A busy database
+    /// says nothing about the note, and a note that is gone is not a failure.
     fn embed(&mut self, path: &str) -> Result<(), String> {
         let outcome = std::fs::read_to_string(path)
             .map_err(|e| e.to_string())
@@ -232,6 +266,10 @@ impl<H: Host> Run<'_, H> {
             Ok(()) => {
                 self.progress.embedded_notes += 1;
                 self.done += 1;
+            }
+            Err(e) if crate::db::is_busy(&e) => self.busy.push(path.to_string()),
+            Err(e) if gone(self.conn, self.vault_id, path) => {
+                log::debug!("a note left before it was embedded: {e}");
             }
             Err(e) => {
                 log::warn!("could not embed a note: {e}");
@@ -259,6 +297,20 @@ impl<H: Host> Run<'_, H> {
         if pending == Some(true) {
             self.attempted.insert(path.clone());
             self.embed(&path)?;
+        }
+        Ok(())
+    }
+
+    fn retry_busy(&mut self) -> Result<(), String> {
+        for _ in 0..BUSY_ROUNDS {
+            if self.busy.is_empty() {
+                break;
+            }
+            self.host.wait()?;
+            for path in std::mem::take(&mut self.busy) {
+                self.hold()?;
+                self.embed(&path)?;
+            }
         }
         Ok(())
     }
@@ -300,7 +352,10 @@ impl<H: Host> Run<'_, H> {
 pub fn run(conn: &Connection, vault_id: &str, host: &impl Host) -> Result<usize, String> {
     let model = gemma::MODEL_SIGNATURE;
     let (embedded, total) = counts(conn, vault_id, model)?;
-    store_totals(conn, vault_id, (embedded, total))?;
+    // Only the figures shown meanwhile: no reason to give up the run.
+    if let Err(e) = store_totals(conn, vault_id, (embedded, total)) {
+        log::warn!("could not store embedding totals: {e}");
+    }
     let mut run = Run {
         conn,
         vault_id,
@@ -314,9 +369,10 @@ pub fn run(conn: &Connection, vault_id: &str, host: &impl Host) -> Result<usize,
         },
         done: 0,
         attempted: HashSet::new(),
+        busy: Vec::new(),
         last_emit: None,
     };
-    let result = run.all(model);
+    let result = run.all(model).and_then(|()| run.retry_busy());
     run.progress.state = "idle".into();
     run.progress.reason = None;
     if let Err(e) = store_totals(
@@ -403,6 +459,18 @@ pub fn progress(app: &tauri::AppHandle) -> Result<EmbeddingProgress, String> {
     Ok(idle)
 }
 
+/// Whether a more urgent job waits for the slot the backfill holds.
+const URGENT_JOB_SQL: &str = "SELECT EXISTS(SELECT 1 FROM knowledge_jobs
+     WHERE state IN ('queued','running','waiting_for_approval') AND state='queued'
+       AND priority>0 AND priority<50
+       AND kind NOT IN ('EXTRACT','DOCUMENT_IMPORT','STUDY_GENERATE'))";
+
+fn urgent_job_waits(conn: &Connection) -> Result<bool, String> {
+    conn.prepare_cached(URGENT_JOB_SQL)
+        .and_then(|mut stmt| stmt.query_row([], |r| r.get(0)))
+        .map_err(error)
+}
+
 struct AppHost<'a> {
     app: &'a tauri::AppHandle,
     job: &'a crate::knowledge::jobs::JobContext,
@@ -418,10 +486,27 @@ impl Host for AppHost<'_> {
         let state = self.app.state::<crate::AppState>();
         let engine = crate::get_embedding_engine(&state, self.app)?;
         let conn = crate::db::init_db(self.app)?;
-        // Blocks first: the note vector is their mean, with no second inference.
-        engine.generate_and_store_blocks(&conn, path, content)?;
-        self.job.check()?;
-        engine.generate_and_store(&conn, path, content)?;
+        // Between two model runs the job slot goes to a note just saved, so
+        // that it does not wait for the rest of this one.
+        let slot = crate::db::init_db(self.app)?;
+        let job = crate::knowledge::jobs::JobContext {
+            app: self.job.app.clone(),
+            id: self.job.id.clone(),
+            scope: self.job.scope.clone(),
+        };
+        let between = move || {
+            if urgent_job_waits(&slot)? {
+                job.yield_background()?;
+            }
+            job.check()
+        };
+        crate::engine::model_gate::in_background(between, || {
+            // Blocks first: the note vector is their mean, with no second
+            // inference.
+            engine.generate_and_store_blocks(&conn, path, content)?;
+            self.job.check()?;
+            engine.generate_and_store(&conn, path, content)
+        })?;
         self.job.yield_background()?;
         // Gentle pacing keeps background backfill from spiking CPU thermals.
         std::thread::sleep(Duration::from_millis(25));

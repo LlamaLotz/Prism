@@ -188,6 +188,7 @@ pub(crate) fn activate_if(
     let conn = crate::db::init_db(app)?;
     let (scope, legacy_tags) = prepare_activation(&conn, root, alias)?;
     *state.active.lock().map_err(|_| "Runtime unavailable")? = Some(scope.clone());
+    crate::db::pool::shared().clear();
     crate::relocation::recover_pending(app, &conn, &scope)?;
     jobs::vault_generation_changed(&scope);
     *state.embeddings.lock().unwrap() = None;
@@ -1287,13 +1288,21 @@ pub(crate) fn record_path_change(c: &Connection, path: &str, kind: &str) -> Resu
     c.execute("INSERT INTO knowledge_events(vault_id,kind,entity_id) SELECT vault_id,?2,id FROM knowledge_notes WHERE path=?1 AND deleted=0", params![path,kind]).map_err(|e|e.to_string())?;
     Ok(())
 }
+/// The newest event of the note at `?1`, among the last few: the caller has
+/// just written it. No index leads from a note to its events, and searching all
+/// of them took as long as the vault is large.
+pub(crate) const LATEST_PATH_EVENT_SQL: &str = "SELECT e.sequence,e.vault_id,e.kind,e.entity_id
+     FROM (SELECT sequence,vault_id,kind,entity_id FROM knowledge_events
+           ORDER BY sequence DESC LIMIT 200) e
+     CROSS JOIN knowledge_notes n ON n.id=e.entity_id
+     WHERE n.path=?1 ORDER BY e.sequence DESC LIMIT 1";
 pub fn publish_path_change(
     app: &tauri::AppHandle,
     c: &Connection,
     path: &str,
 ) -> Result<(), String> {
     let path = crate::path_util::path_id(Path::new(path));
-    let event = c.query_row("SELECT e.sequence,e.vault_id,e.kind,e.entity_id FROM knowledge_events e JOIN knowledge_notes n ON n.id=e.entity_id WHERE n.path=?1 ORDER BY e.sequence DESC LIMIT 1", [&path], |r| Ok(RuntimeEvent {sequence:r.get(0)?,vault_id:r.get(1)?,kind:r.get(2)?,entity_id:r.get(3)?})).optional().map_err(|e| e.to_string())?;
+    let event = c.query_row(LATEST_PATH_EVENT_SQL, [&path], |r| Ok(RuntimeEvent {sequence:r.get(0)?,vault_id:r.get(1)?,kind:r.get(2)?,entity_id:r.get(3)?})).optional().map_err(|e| e.to_string())?;
     if let Some(event) = event {
         app.emit("knowledge-event", event)
             .map_err(|e| e.to_string())?;
@@ -1312,7 +1321,7 @@ const DELETE_PATH_EDGES_SQL: &str =
     "DELETE FROM knowledge_edges WHERE target_ref=?1 COLLATE NOCASE AND target_ref=?1";
 
 /// Removes a note's own edges and their derived rows. Call before its blocks go.
-fn delete_note_edges(conn: &Connection, note_id: &str, path: &str) -> Result<(), String> {
+pub(crate) fn delete_note_edges(conn: &Connection, note_id: &str, path: &str) -> Result<(), String> {
     for sql in [DELETE_NOTE_EDGE_TARGETS_SQL, DELETE_NOTE_BLOCK_EDGES_SQL] {
         conn.prepare_cached(sql)
             .and_then(|mut stmt| stmt.execute([note_id]))
@@ -1325,7 +1334,7 @@ fn delete_note_edges(conn: &Connection, note_id: &str, path: &str) -> Result<(),
 }
 
 /// Removes edges that point at a stale path spelling.
-fn delete_edges_targeting(conn: &Connection, path: &str) -> Result<(), String> {
+pub(crate) fn delete_edges_targeting(conn: &Connection, path: &str) -> Result<(), String> {
     for sql in [DELETE_PATH_EDGE_TARGETS_SQL, DELETE_PATH_EDGES_SQL] {
         conn.prepare_cached(sql)
             .and_then(|mut stmt| stmt.execute([path]))
