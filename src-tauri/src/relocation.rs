@@ -1734,7 +1734,7 @@ pub(crate) fn unsettled_places(conn: &Connection, root: &Path) -> Vec<String> {
 }
 
 /// Whether something is at `path` under exactly this spelling.
-fn on_disk(root: &Path, path: &Path) -> bool {
+pub(crate) fn on_disk(root: &Path, path: &Path) -> bool {
     !matches!(
         fs::symlink_metadata(path),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound
