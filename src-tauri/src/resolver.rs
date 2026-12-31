@@ -240,6 +240,10 @@ impl SharedTitle {
     }
 }
 
+/// The notes of the titles one step of maintenance has asked for, so that many
+/// links to one title read its notes once.
+type TitleMemo = Mutex<HashMap<String, Arc<SharedTitle>>>;
+
 /// The note titled `title` that is nearest to `from_dir`.
 #[allow(clippy::too_many_arguments)]
 fn resolve_title(
@@ -254,23 +258,24 @@ fn resolve_title(
 ) -> Result<Option<NoteEntry>, String> {
     // Only a full build has `known`. While a folder is being moved, paths are
     // remapped as they are read, so nothing is kept.
-    let known = lookups
-        .known
-        .filter(|_| router.map_or(true, |router| !router.has_rules()));
+    let still = router.map_or(true, |router| !router.has_rules());
+    let known = lookups.known.filter(|_| still);
+    let step = lookups.memo.filter(|_| still);
     // Folded like `COLLATE NOCASE`.
     let key = title.to_ascii_lowercase();
-    if let Some(known) = known {
-        let kept = known.shared.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
+    let memo = step.or_else(|| known.map(|known| &known.shared));
+    if let Some(memo) = memo {
+        let kept = memo.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
         if let Some(shared) = kept {
             return Ok(shared.pick(from_dir));
         }
     }
     let hits = lookup_title(conn, vault_id, root, root_key, title, router, lookups)?;
-    match known {
-        Some(known) if hits.len() > SHARED_TITLE => {
+    match memo {
+        Some(memo) if step.is_some() || hits.len() > SHARED_TITLE => {
             let shared = Arc::new(SharedTitle::new(hits));
             let picked = shared.pick(from_dir);
-            known.shared.lock().unwrap_or_else(|e| e.into_inner()).insert(key, shared);
+            memo.lock().unwrap_or_else(|e| e.into_inner()).insert(key, shared);
             Ok(picked)
         }
         _ => Ok(pick_candidates(hits, from_dir)),
@@ -1189,6 +1194,7 @@ struct Lookups<'a> {
     knowledge: bool,
     notes: bool,
     known: Option<&'a KnownKeys>,
+    memo: Option<&'a TitleMemo>,
 }
 
 fn lookup_exact(
@@ -1486,7 +1492,7 @@ pub fn resolve_note_refs_with_conn(
     targets: &[String],
     router: Option<&PathRouter>,
 ) -> Result<Vec<ResolvedNoteRef>, String> {
-    resolve_refs(conn, vault_id, root, from_path, targets, router, None)
+    resolve_refs(conn, vault_id, root, from_path, targets, router, None, None)
 }
 
 fn resolve_refs(
@@ -1497,12 +1503,14 @@ fn resolve_refs(
     targets: &[String],
     router: Option<&PathRouter>,
     known: Option<&KnownKeys>,
+    memo: Option<&TitleMemo>,
 ) -> Result<Vec<ResolvedNoteRef>, String> {
     let root_key = vault_root_key(root);
     let lookups = Lookups {
         knowledge: crate::knowledge::table_exists(conn, "knowledge_notes"),
         notes: crate::knowledge::table_exists(conn, "notes"),
         known,
+        memo,
     };
 
     let from_rel = from_path.and_then(|path| {
@@ -1713,7 +1721,7 @@ pub const RESOLVED_EDGES_TASK: &str = "resolved_graph_edges";
 /// Changed notes a reader replays inline before falling back.
 const INLINE_CHANGES: usize = 200;
 /// Referrers a reader re-resolves inline before falling back.
-const INLINE_SOURCES: usize = 2000;
+const INLINE_SOURCES: usize = 200;
 
 /// The rest of the cursor's second, then the later ones: after a folder rename
 /// thousands of notes share an `updated_at`, and one `>=` range would walk the
@@ -1898,6 +1906,7 @@ fn ensure_edge_schema(conn: &Connection) -> Result<(), String> {
             ON knowledge_notes(vault_id, updated_at, id);
          DROP INDEX IF EXISTS idx_knowledge_notes_vault_updated;",
     )
+    .and_then(|()| conn.execute_batch(EDGE_JOBS_SCHEMA))
     .map_err(|e| e.to_string())
 }
 
@@ -1960,12 +1969,13 @@ fn resolve_outgoing(
     source_id: &str,
     source_path: &str,
     known: Option<&KnownKeys>,
+    memo: Option<&TitleMemo>,
 ) -> Result<Vec<String>, String> {
     let raw = raw_targets_for_source(conn, source_id, source_path)?;
     if raw.is_empty() {
         return Ok(Vec::new());
     }
-    let resolved = resolve_refs(conn, vault_id, root, Some(source_path), &raw, router, known)?;
+    let resolved = resolve_refs(conn, vault_id, root, Some(source_path), &raw, router, known, memo)?;
     let source_key = crate::path_util::compare_key(source_path);
     let mut out: Vec<String> = Vec::new();
     let mut seen = HashSet::new();
@@ -2024,71 +2034,79 @@ fn update_graph_node_degree(
     Ok(())
 }
 
-/// Replaces the resolved outgoing edges of one source and recounts every node
-/// that gained or lost a neighbour.
-fn refresh_source(
-    conn: &Connection,
-    vault_id: &str,
-    root: &Path,
-    router: Option<&PathRouter>,
-    note_id: &str,
-    source_path: &str,
-    deleted: bool,
-) -> Result<(), String> {
-    let range = vault_path_range(root);
-    let mut touched: HashSet<String> =
-        query_strings(conn, TARGETS_OF_SOURCE_SQL, &[&source_path])?
-            .into_iter()
-            .collect();
-    // The indexer drops a note's rows before this replay runs, so the previous
-    // targets are remembered here to recount their degrees.
-    let remembered: Option<String> = conn
-        .query_row(
-            "SELECT targets FROM resolved_edge_notes WHERE note_id=?1",
-            [note_id],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?;
-    if let Some(remembered) = remembered {
-        touched.extend(serde_json::from_str::<Vec<String>>(&remembered).unwrap_or_default());
-    }
-    let targets = if deleted {
-        Vec::new()
-    } else {
-        resolve_outgoing(conn, vault_id, root, router, note_id, source_path, None)?
-    };
-    conn.execute(
-        "DELETE FROM resolved_graph_edges WHERE source=?1",
-        [source_path],
+/// What maintenance still has to resolve again, one row for each reason.
+pub(crate) const EDGE_JOBS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS resolved_edge_jobs(
+    vault_id TEXT NOT NULL, kind INTEGER NOT NULL, value TEXT NOT NULL,
+    after TEXT NOT NULL DEFAULT '', gen INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(vault_id, kind, value))";
+/// One note, by id.
+const JOB_NOTE: i64 = 0;
+/// The notes with a link under a key.
+const JOB_KEY: i64 = 1;
+/// The notes with a resolved edge to a path.
+const JOB_TARGET: i64 = 2;
+/// The notes with a link under a key that is written with folders.
+const JOB_PATH_LINKS: i64 = 3;
+
+/// Notes resolved in one step, whatever they link to.
+const JOB_SOURCES: usize = 100;
+/// Jobs finished in one step.
+const JOB_COUNT: usize = 200;
+/// Links under a key looked through in one step for those written with folders.
+const JOB_SCAN: usize = 2000;
+/// Changed notes replayed in one transaction.
+const REPLAY_NOTES: usize = 200;
+
+/// Asks for a job, from its start if it is already under way.
+fn add_job(conn: &Connection, vault_id: &str, kind: i64, value: &str) -> Result<(), String> {
+    conn.prepare_cached(
+        "INSERT INTO resolved_edge_jobs(vault_id,kind,value) VALUES(?1,?2,?3)
+         ON CONFLICT(vault_id,kind,value) DO UPDATE SET after='', gen=gen+1",
     )
-    .map_err(|e| e.to_string())?;
-    {
-        let mut insert = conn
-            .prepare_cached("INSERT OR IGNORE INTO resolved_graph_edges(source,target) VALUES(?1,?2)")
-            .map_err(|e| e.to_string())?;
-        for target in &targets {
-            insert
-                .execute(params![source_path, target])
-                .map_err(|e| e.to_string())?;
-        }
-    }
-    let json = serde_json::to_string(&targets).map_err(|e| e.to_string())?;
-    conn.execute(
-        "UPDATE resolved_edge_notes SET targets=?2 WHERE note_id=?1",
-        params![note_id, json],
-    )
-    .map_err(|e| e.to_string())?;
-    touched.extend(targets);
-    touched.insert(source_path.to_string());
-    for node in touched {
-        update_graph_node_degree(conn, vault_id, &range, &node)?;
-    }
-    Ok(())
+    .and_then(|mut stmt| stmt.execute(params![vault_id, kind, value]))
+    .map(|_| ())
+    .map_err(|e| e.to_string())
 }
 
-/// Records how a note can be linked to. Returns `None` when nothing changed,
-/// otherwise the paths of other notes whose links may now resolve differently.
+fn exists(conn: &Connection, sql: &str, values: &[&dyn rusqlite::ToSql]) -> Result<bool, String> {
+    conn.prepare_cached(sql)
+        .and_then(|mut stmt| stmt.exists(values))
+        .map_err(|e| e.to_string())
+}
+
+fn jobs_pending(conn: &Connection, vault_id: &str) -> bool {
+    exists(
+        conn,
+        "SELECT 1 FROM resolved_edge_jobs WHERE vault_id=?1 LIMIT 1",
+        &[&vault_id],
+    )
+    .unwrap_or(false)
+}
+
+/// Whether links under `key` can name more than this note, so that where it is
+/// decides which one they mean.
+fn shared_key(
+    conn: &Connection,
+    vault_id: &str,
+    key: &str,
+    note_id: &str,
+    path: &str,
+) -> Result<bool, String> {
+    Ok(exists(
+        conn,
+        "SELECT 1 FROM knowledge_notes
+         WHERE vault_id=?1 AND deleted=0 AND title=?2 COLLATE NOCASE AND id<>?3 LIMIT 1",
+        &[&vault_id, &key, &note_id],
+    )? || (crate::knowledge::table_exists(conn, "aliases")
+        && exists(
+            conn,
+            "SELECT 1 FROM aliases WHERE alias=?1 COLLATE NOCASE AND note_id NOT IN (?2,?3) LIMIT 1",
+            &[&key, &path, &note_id],
+        )?))
+}
+
+/// Records how a note can be linked to and asks for the links that may now
+/// resolve differently.
 fn record_note_identity(
     conn: &Connection,
     vault_id: &str,
@@ -2097,59 +2115,389 @@ fn record_note_identity(
     path: &str,
     title: &str,
     deleted: bool,
-) -> Result<Option<Vec<String>>, String> {
+) -> Result<(), String> {
+    // The note's own links.
+    add_job(conn, vault_id, JOB_NOTE, note_id)?;
     let keys = note_link_keys(path, title, &aliases_for_note(conn, path, note_id));
     let sig = serde_json::json!([path, deleted, keys]).to_string();
     let old: Option<(String, String)> = conn
-        .query_row(
-            "SELECT path, sig FROM resolved_edge_notes WHERE note_id=?1",
-            [note_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
+        .prepare_cached("SELECT path, sig FROM resolved_edge_notes WHERE note_id=?1")
+        .and_then(|mut stmt| {
+            stmt.query_row([note_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()
+        })
         .map_err(|e| e.to_string())?;
     if old.as_ref().is_some_and(|(_, old)| *old == sig) {
-        return Ok(None);
+        return Ok(());
     }
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO resolved_edge_notes(note_id,vault_id,path,sig) VALUES(?1,?2,?3,?4)
          ON CONFLICT(note_id) DO UPDATE SET path=excluded.path, sig=excluded.sig",
-        params![note_id, vault_id, path, sig],
     )
+    .and_then(|mut stmt| stmt.execute(params![note_id, vault_id, path, sig]))
     .map_err(|e| e.to_string())?;
-    let mut all_keys: HashSet<String> = keys.into_iter().collect();
-    let mut paths = vec![path.to_string()];
-    if let Some((old_path, old_sig)) = old {
+    let mut all_keys: HashSet<String> = keys.iter().cloned().collect();
+    let mut old_path = None;
+    // Only the folder differs: most links mean what they meant.
+    let mut moved = false;
+    if let Some((previous, old_sig)) = old {
         let value: serde_json::Value = serde_json::from_str(&old_sig).unwrap_or_default();
-        all_keys.extend(
-            serde_json::from_value::<Vec<String>>(value[2].clone()).unwrap_or_default(),
-        );
-        if old_path != path {
-            conn.execute(
-                "DELETE FROM resolved_graph_edges WHERE source=?1",
-                [&old_path],
-            )
-            .map_err(|e| e.to_string())?;
-            update_graph_node_degree(conn, vault_id, range, &old_path)?;
-            paths.push(old_path);
+        let old_keys: Vec<String> =
+            serde_json::from_value(value[2].clone()).unwrap_or_default();
+        moved = !deleted && value[1] == serde_json::Value::Bool(false) && old_keys == keys;
+        all_keys.extend(old_keys);
+        if previous != path {
+            // A new note may already have the old path.
+            if !exists(
+                conn,
+                "SELECT 1 FROM knowledge_notes WHERE vault_id=?1 AND path=?2 AND deleted=0",
+                &[&vault_id, &previous],
+            )? {
+                conn.prepare_cached("DELETE FROM resolved_graph_edges WHERE source=?1")
+                    .and_then(|mut stmt| stmt.execute([&previous]))
+                    .map_err(|e| e.to_string())?;
+            }
+            update_graph_node_degree(conn, vault_id, range, &previous)?;
+            update_graph_node_degree(conn, vault_id, range, path)?;
+            old_path = Some(previous);
         }
     }
-    let mut sources = Vec::new();
-    for target in &paths {
-        sources.extend(query_strings(
+    for target in [Some(path), old_path.as_deref()].into_iter().flatten() {
+        // A move has usually re-pointed the edges to the old path already.
+        if moved && target == path {
+            continue;
+        }
+        if exists(
             conn,
-            SOURCES_OF_TARGET_SQL,
-            &[target, &range.0, &range.1],
-        )?);
+            "SELECT 1 FROM resolved_graph_edges WHERE target=?1 LIMIT 1",
+            &[&target],
+        )? {
+            add_job(conn, vault_id, JOB_TARGET, target)?;
+        }
     }
     for key in &all_keys {
-        sources.extend(query_strings(conn, REFERRERS_BY_KEY_SQL, &[&vault_id, key])?);
+        if !exists(
+            conn,
+            "SELECT 1 FROM knowledge_edge_targets WHERE target_key=?1 LIMIT 1",
+            &[key],
+        )? {
+            continue;
+        }
+        let narrow = moved
+            && crate::knowledge::link_target_key(title) == crate::knowledge::link_target_key(path)
+            && !shared_key(conn, vault_id, key, note_id, path)?;
+        add_job(
+            conn,
+            vault_id,
+            if narrow { JOB_PATH_LINKS } else { JOB_KEY },
+            key,
+        )?;
     }
-    Ok(Some(sources))
+    Ok(())
 }
 
-/// Replays one batch of notes changed since the watermark. `inline` readers
-/// give up (writing nothing) instead of doing a large amount of work.
+/// A part of one job: the notes to resolve, and where the job goes on.
+struct JobPart {
+    kind: i64,
+    value: String,
+    gen: i64,
+    /// `None` when this part ends the job.
+    after: Option<String>,
+}
+
+fn job_part(
+    conn: &Connection,
+    vault_id: &str,
+    kind: i64,
+    value: &str,
+    after: &str,
+    room: usize,
+    sources: &mut Vec<String>,
+) -> Result<Option<String>, String> {
+    let error = |e: rusqlite::Error| e.to_string();
+    match kind {
+        JOB_NOTE => {
+            sources.push(value.to_string());
+            Ok(None)
+        }
+        JOB_KEY => {
+            let found = query_strings(
+                conn,
+                "SELECT DISTINCT source FROM knowledge_edge_targets
+                 WHERE target_key=?1 AND source>?2 ORDER BY source LIMIT ?3",
+                &[&value, &after, &(room as i64)],
+            )?;
+            let next = (found.len() == room).then(|| found[room - 1].clone());
+            sources.extend(found);
+            Ok(next)
+        }
+        JOB_PATH_LINKS => {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT source, max(instr(target_ref,'/')+instr(target_ref,char(92)))
+                     FROM knowledge_edge_targets
+                     WHERE target_key=?1 AND source>?2 GROUP BY source ORDER BY source",
+                )
+                .map_err(error)?;
+            let mut rows = stmt.query(params![value, after]).map_err(error)?;
+            let (mut scanned, mut found) = (0, 0);
+            while let Some(row) = rows.next().map_err(error)? {
+                let source: String = row.get(0).map_err(error)?;
+                scanned += 1;
+                if row.get::<_, i64>(1).map_err(error)? > 0 {
+                    sources.push(source.clone());
+                    found += 1;
+                }
+                if found == room || scanned == JOB_SCAN {
+                    return Ok(Some(source));
+                }
+            }
+            Ok(None)
+        }
+        _ => {
+            let after: i64 = after.parse().unwrap_or(0);
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT rowid, source FROM resolved_graph_edges
+                     WHERE target=?1 AND rowid>?2 ORDER BY rowid LIMIT ?3",
+                )
+                .map_err(error)?;
+            let rows = stmt
+                .query_map(params![value, after, room as i64], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(error)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(error)?;
+            let next = (rows.len() == room).then(|| rows[room - 1].0.to_string());
+            let mut note = conn
+                .prepare_cached("SELECT id FROM knowledge_notes WHERE vault_id=?1 AND path=?2")
+                .map_err(error)?;
+            for (_, path) in rows {
+                if let Some(id) = note
+                    .query_row(params![vault_id, path], |r| r.get(0))
+                    .optional()
+                    .map_err(error)?
+                {
+                    sources.push(id);
+                }
+            }
+            Ok(next)
+        }
+    }
+}
+
+/// A note as it was read to be resolved, and what its links now lead to.
+struct Resolved {
+    id: String,
+    path: String,
+    revision: i64,
+    deleted: bool,
+    targets: Vec<String>,
+}
+
+/// Reads the next parts of the queued jobs and resolves their notes.
+fn resolve_jobs(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+    router: Option<&PathRouter>,
+    most: usize,
+) -> Result<(Vec<JobPart>, Vec<Resolved>), String> {
+    let error = |e: rusqlite::Error| e.to_string();
+    let jobs: Vec<(i64, String, String, i64)> = {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT kind, value, after, gen FROM resolved_edge_jobs
+                 WHERE vault_id=?1 ORDER BY kind, value LIMIT ?2",
+            )
+            .map_err(error)?;
+        let rows = stmt
+            .query_map(params![vault_id, JOB_COUNT as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .map_err(error)?;
+        rows.collect::<Result<_, _>>().map_err(error)?
+    };
+    let mut parts = Vec::new();
+    let mut ids = Vec::new();
+    for (kind, value, after, gen) in jobs {
+        let room = most.min(JOB_SOURCES).saturating_sub(ids.len());
+        if room == 0 {
+            break;
+        }
+        let after = job_part(conn, vault_id, kind, &value, &after, room, &mut ids)?;
+        let unfinished = after.is_some();
+        parts.push(JobPart { kind, value, gen, after });
+        if unfinished {
+            break;
+        }
+    }
+    let memo = TitleMemo::default();
+    let mut seen = HashSet::new();
+    let mut resolved = Vec::with_capacity(ids.len());
+    for id in ids {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let note: Option<(String, i64, bool)> = conn
+            .prepare_cached(
+                "SELECT path, revision, deleted<>0 FROM knowledge_notes WHERE id=?1 AND vault_id=?2",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_row(params![id, vault_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .optional()
+            })
+            .map_err(error)?;
+        let Some((path, revision, deleted)) = note else {
+            continue;
+        };
+        let targets = if deleted {
+            Vec::new()
+        } else {
+            resolve_outgoing(conn, vault_id, root, router, &id, &path, None, Some(&memo))?
+        };
+        resolved.push(Resolved { id, path, revision, deleted, targets });
+    }
+    Ok((parts, resolved))
+}
+
+/// Writes what [`resolve_jobs`] found, unless a note or job changed since, and
+/// recounts every node that gained or lost a neighbour, each once.
+fn apply_jobs(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+    parts: &[JobPart],
+    resolved: &[Resolved],
+) -> Result<(), String> {
+    let error = |e: rusqlite::Error| e.to_string();
+    let range = vault_path_range(root);
+    let mut touched: HashSet<String> = HashSet::new();
+    let mut changed_since = false;
+    for note in resolved {
+        let same = exists(
+            conn,
+            "SELECT 1 FROM knowledge_notes WHERE id=?1 AND path=?2 AND revision=?3",
+            &[&note.id, &note.path, &note.revision],
+        )?;
+        if !same {
+            changed_since = true;
+            continue;
+        }
+        // A new note may have the path of a deleted one: its edges stay.
+        if note.deleted
+            && exists(
+                conn,
+                "SELECT 1 FROM knowledge_notes WHERE vault_id=?1 AND path=?2 AND deleted=0",
+                &[&vault_id, &note.path],
+            )?
+        {
+            continue;
+        }
+        let current = query_strings(conn, TARGETS_OF_SOURCE_SQL, &[&note.path])?;
+        let remembered: Vec<String> = conn
+            .prepare_cached("SELECT targets FROM resolved_edge_notes WHERE note_id=?1")
+            .and_then(|mut stmt| {
+                stmt.query_row([&note.id], |r| r.get::<_, String>(0))
+                    .optional()
+            })
+            .map_err(error)?
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default();
+        let new: HashSet<&String> = note.targets.iter().collect();
+        let held: HashSet<&String> = current.iter().collect();
+        if held == new && remembered.iter().all(|target| new.contains(target)) {
+            if remembered.len() != new.len() {
+                remember(conn, note)?;
+            }
+            continue;
+        }
+        if held != new {
+            conn.prepare_cached("DELETE FROM resolved_graph_edges WHERE source=?1")
+                .and_then(|mut stmt| stmt.execute([&note.path]))
+                .map_err(error)?;
+            let mut insert = conn
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO resolved_graph_edges(source,target) VALUES(?1,?2)",
+                )
+                .map_err(error)?;
+            for target in &note.targets {
+                insert.execute(params![note.path, target]).map_err(error)?;
+            }
+        }
+        remember(conn, note)?;
+        touched.extend(current);
+        touched.extend(remembered);
+        touched.extend(note.targets.iter().cloned());
+        touched.insert(note.path.clone());
+    }
+    for node in touched {
+        update_graph_node_degree(conn, vault_id, &range, &node)?;
+    }
+    for part in parts {
+        let unchanged = params![vault_id, part.kind, part.value, part.gen];
+        match &part.after {
+            // A note that changed under us is resolved again next time.
+            _ if changed_since => {}
+            Some(after) => {
+                conn.prepare_cached(
+                    "UPDATE resolved_edge_jobs SET after=?5
+                     WHERE vault_id=?1 AND kind=?2 AND value=?3 AND gen=?4",
+                )
+                .and_then(|mut stmt| {
+                    stmt.execute(params![vault_id, part.kind, part.value, part.gen, after])
+                })
+                .map_err(error)?;
+            }
+            None => {
+                conn.prepare_cached(
+                    "DELETE FROM resolved_edge_jobs
+                     WHERE vault_id=?1 AND kind=?2 AND value=?3 AND gen=?4",
+                )
+                .and_then(|mut stmt| stmt.execute(unchanged))
+                .map_err(error)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The targets of a note's edges, kept to recount them when they go.
+fn remember(conn: &Connection, note: &Resolved) -> Result<(), String> {
+    let json = serde_json::to_string(&note.targets).map_err(|e| e.to_string())?;
+    conn.prepare_cached("UPDATE resolved_edge_notes SET targets=?2 WHERE note_id=?1")
+        .and_then(|mut stmt| stmt.execute(params![note.id, json]))
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// One step of the queued jobs: resolved without the write lock, written under
+/// it. Returns the notes resolved.
+fn jobs_step(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+    router: Option<&PathRouter>,
+) -> Result<usize, String> {
+    let (parts, resolved) = {
+        let _read = match conn.is_autocommit() {
+            true => Some(conn.unchecked_transaction().map_err(|e| e.to_string())?),
+            false => None,
+        };
+        resolve_jobs(conn, vault_id, root, router, JOB_SOURCES)?
+    };
+    maintenance_tx(conn, |conn| {
+        apply_jobs(conn, vault_id, root, &parts, &resolved)
+    })?;
+    Ok(resolved.len())
+}
+
+/// Replays one batch of notes changed since the watermark, then works through
+/// what that asked for. `inline` readers replay everything or nothing, and
+/// resolve at most so many notes themselves.
 fn catch_up_step(
     conn: &Connection,
     vault_id: &str,
@@ -2165,7 +2513,13 @@ fn catch_up_step(
     let after = parts.next().unwrap_or("").to_string();
     let revision = vault_revision(conn, vault_id);
     if revision == seen_revision && after.is_empty() {
-        return Ok((0, true));
+        // All changes are replayed: resolve what they asked for. A reader
+        // goes on with what is left to maintenance.
+        if inline.is_some() || !jobs_pending(conn, vault_id) {
+            return Ok((0, true));
+        }
+        let resolved = jobs_step(conn, vault_id, root, router)?;
+        return Ok((resolved, !jobs_pending(conn, vault_id)));
     }
     let apply = |conn: &Connection| {
         let mut rows: Vec<(String, String, String, bool, i64)> = {
@@ -2186,6 +2540,7 @@ fn catch_up_step(
             rows.collect::<Result<Vec<_>, _>>()
                 .map_err(|e| e.to_string())?
         };
+        let behind = jobs_pending(conn, vault_id);
         let more = rows.len() > batch;
         if more && inline.is_some() {
             return Ok((0, false));
@@ -2193,42 +2548,18 @@ fn catch_up_step(
         rows.truncate(batch);
         let mut more = more;
         let range = vault_path_range(root);
-        let mut referrers: HashSet<String> = HashSet::new();
         let started = Instant::now();
         let mut applied = 0;
         for (id, path, title, deleted, _) in &rows {
-            if let Some(sources) =
-                record_note_identity(conn, vault_id, &range, id, path, title, *deleted)?
-            {
-                referrers.extend(sources);
-            }
-            if inline.is_some_and(|max| referrers.len() > max) {
-                // Undo the identity rows so the background pass sees the change.
-                return Err("too many referrers for an inline refresh".into());
-            }
-            refresh_source(conn, vault_id, root, router, id, path, *deleted)?;
+            record_note_identity(conn, vault_id, &range, id, path, title, *deleted)?;
             applied += 1;
-            if inline.is_none() && step_over(started, applied) {
+            if inline.is_none() && (step_over(started, applied) || applied == REPLAY_NOTES) {
                 break;
             }
         }
         if applied < rows.len() {
             rows.truncate(applied);
             more = true;
-        }
-        for (_, path, ..) in &rows {
-            referrers.remove(path);
-        }
-        for path in referrers {
-            let row: Option<(String, i64)> = conn
-                .prepare_cached("SELECT id, deleted FROM knowledge_notes WHERE vault_id=?1 AND path=?2")
-                .map_err(|e| e.to_string())?
-                .query_row(params![vault_id, path], |r| Ok((r.get(0)?, r.get(1)?)))
-                .optional()
-                .map_err(|e| e.to_string())?;
-            if let Some((id, deleted)) = row {
-                refresh_source(conn, vault_id, root, router, &id, &path, deleted != 0)?;
-            }
         }
         let next = match rows.last() {
             Some((id, _, _, _, ts)) if more => format!("{seen_revision}|{ts}|{id}"),
@@ -2238,12 +2569,31 @@ fn catch_up_step(
             None => format!("{revision}|{since}|"),
         };
         set_maintenance_state(conn, vault_id, "done", &next)?;
+        // A few notes are resolved at once, so that the reader sees them.
+        if let Some(most) = inline {
+            let mut done = 0;
+            while jobs_pending(conn, vault_id) {
+                let (parts, resolved) = resolve_jobs(conn, vault_id, root, router, most + 1)?;
+                done += resolved.len();
+                if !behind && done > most {
+                    // Undo the identity rows so the background pass sees the change.
+                    return Err("too many referrers for an inline refresh".into());
+                }
+                apply_jobs(conn, vault_id, root, &parts, &resolved)?;
+                // With work already waiting, the newly saved notes come first
+                // (they sort first) and the rest is left to maintenance.
+                if behind {
+                    break;
+                }
+            }
+        }
         Ok((rows.len(), !more))
     };
     if inline.is_some() {
         try_write_tx(conn, apply)
     } else {
-        maintenance_tx(conn, apply)
+        let (replayed, complete) = maintenance_tx(conn, apply)?;
+        Ok((replayed, complete && !jobs_pending(conn, vault_id)))
     }
 }
 
@@ -2318,6 +2668,9 @@ pub(crate) fn rebuild_resolved_edges_step(
         }
         _ => {
             ensure_edge_schema(conn)?;
+            // A full build resolves every note.
+            conn.execute("DELETE FROM resolved_edge_jobs WHERE vault_id=?1", [vault_id])
+                .map_err(|e| e.to_string())?;
             if !clear_edge_cache_step(conn, vault_id, &root)? {
                 return Ok((0, false));
             }
@@ -2414,7 +2767,7 @@ fn resolve_batch(
     for (id, path, title) in notes {
         let keys = note_link_keys(path, title, &aliases_for_note(conn, path, id));
         let sig = serde_json::json!([path, false, keys]).to_string();
-        let targets = resolve_outgoing(conn, vault_id, root, router, id, path, Some(known))?;
+        let targets = resolve_outgoing(conn, vault_id, root, router, id, path, Some(known), None)?;
         built.push(BuiltNote { id: id.clone(), path: path.clone(), sig, targets });
     }
     Ok(built)
@@ -2730,15 +3083,45 @@ pub(crate) fn explicit_target_paths_for_source(
     router: Option<&PathRouter>,
 ) -> Result<Vec<String>, String> {
     let range = vault_path_range(root);
-    let targets = if resolved_edges_current(conn, vault_id) {
+    let targets = if resolved_edges_current(conn, vault_id) && !jobs_pending(conn, vault_id) {
         query_strings(conn, TARGETS_OF_SOURCE_SQL, &[&source_path])?
     } else {
-        resolve_outgoing(conn, vault_id, root, router, source_id, source_path, None)?
+        resolve_outgoing(conn, vault_id, root, router, source_id, source_path, None, None)?
     };
     Ok(targets
         .into_iter()
         .filter(|target| *target >= range.0 && *target < range.1)
         .collect())
+}
+
+/// Whether a queued job may still change which notes link to this one.
+fn jobs_touch(conn: &Connection, vault_id: &str, path: &str, keys: &HashSet<String>) -> bool {
+    if !jobs_pending(conn, vault_id) {
+        return false;
+    }
+    let touches = || -> Result<bool, String> {
+        for key in keys {
+            if exists(
+                conn,
+                "SELECT 1 FROM resolved_edge_jobs WHERE vault_id=?1 AND kind IN (1,3) AND value=?2",
+                &[&vault_id, key],
+            )? || exists(
+                conn,
+                "SELECT 1 FROM resolved_edge_jobs j CROSS JOIN knowledge_edge_targets t
+                   ON t.target_key=?2 AND t.source=j.value
+                 WHERE j.vault_id=?1 AND j.kind=0 LIMIT 1",
+                &[&vault_id, key],
+            )? {
+                return Ok(true);
+            }
+        }
+        exists(
+            conn,
+            "SELECT 1 FROM resolved_edge_jobs WHERE vault_id=?1 AND kind=2 AND value=?2",
+            &[&vault_id, &path],
+        )
+    };
+    touches().unwrap_or(true)
 }
 
 /// Resolved explicit backlinks of a note: `(source path, source title, line)`,
@@ -2756,7 +3139,8 @@ pub(crate) fn incoming_explicit_edges(
         .into_iter()
         .collect();
     let mut out: BTreeMap<String, (String, i64)> = BTreeMap::new();
-    if resolved_edges_current(conn, vault_id) {
+    if resolved_edges_current(conn, vault_id) && !jobs_touch(conn, vault_id, target_path, &keys)
+    {
         let range = vault_path_range(root);
         // The index on targets does not hold the sources: each is a row of the
         // table, spread over the file.
@@ -3840,6 +4224,68 @@ mod edge_cache_tests {
         assert_eq!(v.targets("A.md"), vec![v.path("B.md")]);
     }
 
+    /// One note's edges replaced whole, which the bulk build is compared with.
+    fn refresh_source(
+        conn: &Connection,
+        vault_id: &str,
+        root: &Path,
+        router: Option<&PathRouter>,
+        note_id: &str,
+        source_path: &str,
+        deleted: bool,
+    ) -> Result<(), String> {
+        let range = vault_path_range(root);
+        let mut touched: HashSet<String> =
+            query_strings(conn, TARGETS_OF_SOURCE_SQL, &[&source_path])?
+                .into_iter()
+                .collect();
+        // The indexer drops a note's rows before this replay runs, so the previous
+        // targets are remembered here to recount their degrees.
+        let remembered: Option<String> = conn
+            .query_row(
+                "SELECT targets FROM resolved_edge_notes WHERE note_id=?1",
+                [note_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some(remembered) = remembered {
+            touched.extend(serde_json::from_str::<Vec<String>>(&remembered).unwrap_or_default());
+        }
+        let targets = if deleted {
+            Vec::new()
+        } else {
+            resolve_outgoing(conn, vault_id, root, router, note_id, source_path, None, None)?
+        };
+        conn.execute(
+            "DELETE FROM resolved_graph_edges WHERE source=?1",
+            [source_path],
+        )
+        .map_err(|e| e.to_string())?;
+        {
+            let mut insert = conn
+                .prepare_cached("INSERT OR IGNORE INTO resolved_graph_edges(source,target) VALUES(?1,?2)")
+                .map_err(|e| e.to_string())?;
+            for target in &targets {
+                insert
+                    .execute(params![source_path, target])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        let json = serde_json::to_string(&targets).map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE resolved_edge_notes SET targets=?2 WHERE note_id=?1",
+            params![note_id, json],
+        )
+        .map_err(|e| e.to_string())?;
+        touched.extend(targets);
+        touched.insert(source_path.to_string());
+        for node in touched {
+            update_graph_node_degree(conn, vault_id, &range, &node)?;
+        }
+        Ok(())
+    }
+
     /// The full build as one refresh per note, the way the catch-up does it.
     fn build_note_by_note(v: &Vault) {
         v.conn
@@ -4316,3 +4762,7 @@ mod shared_title_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "resolver_hub_tests.rs"]
+mod hub_tests;
