@@ -1448,7 +1448,6 @@ fn resolve_note_refs_blocking(
     })
 }
 
-/// Removes a note's legacy/graph rows after deletion.
 /// Removes the row a renamed note had under its old path, and its tags.
 fn drop_moved_note_row(conn: &rusqlite::Connection, old_id: &str, new_id: &str) {
     let _ = conn.execute("DELETE FROM notes WHERE id=?1", params![old_id]);
@@ -1457,6 +1456,7 @@ fn drop_moved_note_row(conn: &rusqlite::Connection, old_id: &str, new_id: &str) 
     topics::mark(conn, new_id);
 }
 
+/// Removes a note's legacy/graph rows after deletion.
 fn purge_deleted_note_rows(conn: &rusqlite::Connection, file_id: &str) {
     let _ = knowledge::remove(conn, file_id);
     let _ = conn.execute("DELETE FROM notes WHERE id = ?1", params![file_id]);
