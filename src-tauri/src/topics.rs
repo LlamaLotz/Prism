@@ -1577,8 +1577,13 @@ mod tests {
                 )
                 .unwrap();
             });
+            // Body and tags both change, so every one of them is marked.
             for i in 0..notes / 2 {
-                write("R", i, "Changed body, longer than before");
+                std::fs::write(
+                    v.root.join(format!("R/note {i}.md")),
+                    format!("---\ntags: [a{}, c{}, new{}]\n---\nChanged body {i}, longer\n", i % 7, i % 3, i % 40),
+                )
+                .unwrap();
             }
             time("rescan of the changed half", &mut || index());
             std::fs::remove_dir_all(v.root.join("G")).unwrap();

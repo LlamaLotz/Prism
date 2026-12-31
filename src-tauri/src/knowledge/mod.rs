@@ -985,6 +985,8 @@ pub(crate) fn sync_in_tx(
                 .map_err(|e| e.to_string())?;
             drop(stmt);
             if candidates.len() == 1 && !Path::new(&candidates[0].1).exists() {
+                // The note leaves the path it was at.
+                crate::topics::mark(&tx, &candidates[0].1);
                 candidates[0].0.clone()
             } else {
                 new_id = true;
@@ -993,9 +995,10 @@ pub(crate) fn sync_in_tx(
             }
         }
     };
-    // The path the note is at, and the one it was at if it moved here.
-    crate::topics::mark(&tx, path);
-    crate::topics::mark_selected(&tx, "SELECT path FROM knowledge_notes WHERE id=?1", [&id]);
+    // A new body moves no count: its tags mark themselves.
+    if title_changed {
+        crate::topics::mark(&tx, path);
+    }
     tx.prepare_cached("INSERT INTO knowledge_notes(id,vault_id,path,title,hash) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(id) DO UPDATE SET path=excluded.path,title=excluded.title,hash=excluded.hash,deleted=0,revision=revision+1,updated_at=unixepoch()")
         .map_err(|e| e.to_string())?
         .execute(params![id, vault_id, path, title, digest])
