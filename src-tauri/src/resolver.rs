@@ -699,8 +699,11 @@ pub fn build_graph(
         let router_idle = router
             .map(|router| router.active_relocations().is_empty())
             .unwrap_or(true);
-        if router_idle && resolved_edges_current(conn, vault_id) {
-            if let Some(graph) = build_graph_from_resolved_edges(conn, vault_id, root)? {
+        if let Some(behind) = router_idle
+            .then(|| graph_edge_rows(conn, vault_id))
+            .flatten()
+        {
+            if let Some(graph) = build_graph_from_resolved_edges(conn, vault_id, root, behind)? {
                 return Ok(graph);
             }
         }
@@ -906,14 +909,28 @@ pub fn build_graph(
 
 /// Fast graph projection from the resolved edge cache. Returns `None` on
 /// minimal legacy databases without `knowledge_notes` rows.
+/// An edge target that is the stored path of a note which is not there any more.
+/// Unresolved links are kept as they were written, so only a cache that is
+/// behind holds such a path: the note was deleted or has moved.
+pub(crate) fn gone_note(target: &str, vault_prefix: &str) -> bool {
+    target.starts_with(vault_prefix)
+        && Path::new(target)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+}
+
 fn build_graph_from_resolved_edges(
     conn: &Connection,
     vault_id: &str,
     root: &Path,
+    behind: bool,
 ) -> Result<Option<GraphPayload>, String> {
     if !crate::knowledge::table_exists(conn, "knowledge_notes") {
         return Ok(None);
     }
+    // Read first: a catch-up finishing meanwhile must leave this one old.
+    let version = crate::db::current_graph_version(Some(conn));
+    let range = vault_path_range(root);
     let root_key = vault_root_key(root);
     let mut existing: Vec<(String, String)> = Vec::new(); // (rel_path, title)
     {
@@ -963,6 +980,7 @@ fn build_graph_from_resolved_edges(
         {
             match existing_lower.get(&target_rel.to_lowercase()) {
                 Some(rel) => rel.clone(),
+                None if behind && gone_note(&target_raw, &range.0) => continue,
                 None => match seen_ghosts.get(&target_rel.to_lowercase()) {
                     Some(ghost) => ghost.clone(),
                     None => {
@@ -1026,7 +1044,7 @@ fn build_graph_from_resolved_edges(
             .then_with(|| a.target.cmp(&b.target))
     });
     Ok(Some(GraphPayload {
-        version: crate::db::current_graph_version(Some(conn)),
+        version,
         nodes,
         links,
     }))
@@ -1719,7 +1737,7 @@ fn resolve_refs(
 pub const RESOLVED_EDGES_TASK: &str = "resolved_graph_edges";
 
 /// Changed notes a reader replays inline before falling back.
-const INLINE_CHANGES: usize = 200;
+pub(crate) const INLINE_CHANGES: usize = 200;
 /// Referrers a reader re-resolves inline before falling back.
 const INLINE_SOURCES: usize = 200;
 
@@ -2632,6 +2650,71 @@ pub(crate) fn resolved_edges_current(conn: &Connection, vault_id: &str) -> bool 
     )
 }
 
+/// Vaults whose graphs were read from a cache that was behind, so that what was
+/// shown is replaced once maintenance has caught up.
+static SERVED_BEHIND: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+fn served_behind() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<String>> {
+    SERVED_BEHIND.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn behind_key(conn: &Connection, vault_id: &str) -> String {
+    format!("{}|{vault_id}", conn.path().unwrap_or_default())
+}
+
+/// Whether the graphs may be read from the edge cache, and if so whether it is
+/// behind. A finished build that has changes still to replay is used as it is:
+/// resolving the whole vault instead takes minutes in a very large one. Readers
+/// of one note's links need [`resolved_edges_current`].
+pub(crate) fn graph_edge_rows(conn: &Connection, vault_id: &str) -> Option<bool> {
+    if resolved_edges_current(conn, vault_id) {
+        if !jobs_pending(conn, vault_id) {
+            return Some(false);
+        }
+    } else {
+        let (state, cursor) = maintenance_row(conn, vault_id)?;
+        if state != "done"
+            || !edge_targets_ready(conn, vault_id)
+            || derived_data_stale(conn, vault_id)
+            || watermark_from_the_future(&cursor)
+        {
+            return None;
+        }
+    }
+    served_behind().insert(behind_key(conn, vault_id));
+    wake_edge_maintenance();
+    Some(true)
+}
+
+/// True, once, when graphs were served from a cache that was behind and it has
+/// since caught up: the totals are counted again and the graph version moves,
+/// so the caller only has to tell the window.
+pub(crate) fn graph_cache_caught_up(conn: &Connection, vault_id: &str, root: &Path) -> bool {
+    let key = behind_key(conn, vault_id);
+    if !served_behind().contains(&key)
+        || !resolved_edges_current(conn, vault_id)
+        || jobs_pending(conn, vault_id)
+    {
+        return false;
+    }
+    served_behind().remove(&key);
+    if let Err(error) = crate::graph_api::recount_vault_totals(conn, vault_id, root) {
+        log::warn!("graph totals: {error}");
+    }
+    crate::db::note_graph_changed();
+    true
+}
+
+/// The app, for readers that are not handed one.
+static APP: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
+
+fn wake_edge_maintenance() {
+    if let Some(app) = APP.get() {
+        start_edge_maintenance(app);
+    }
+}
+
 /// One resumable batch of maintenance: the initial (or post-stale) rebuild, or
 /// the replay of later changes. Returns `(notes_processed, done)`.
 pub(crate) fn rebuild_resolved_edges_step(
@@ -3018,6 +3101,7 @@ pub(crate) fn start_edge_maintenance(app: &tauri::AppHandle) {
     use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
     static RUNNING: AtomicBool = AtomicBool::new(false);
     static LAST: AtomicI64 = AtomicI64::new(0);
+    APP.get_or_init(|| app.clone());
     if unix_now() - LAST.load(Ordering::SeqCst) < 2 || RUNNING.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -3029,18 +3113,39 @@ pub(crate) fn start_edge_maintenance(app: &tauri::AppHandle) {
                 let scope = crate::knowledge::current(&app)?;
                 let conn = crate::db::init_db(&app)?;
                 let router = crate::relocation::router_from_app(&app);
-                maintain_resolved_edges(
-                    &conn,
-                    &scope.vault_id,
-                    &scope.root,
-                    None,
-                    500,
-                    Duration::from_millis(10),
-                    || {
-                        Ok(router.active_relocations().is_empty()
-                            && crate::knowledge::current(&app)?.vault_id == scope.vault_id)
-                    },
-                )?;
+                let mut keep_going = || -> Result<bool, String> {
+                    Ok(router.active_relocations().is_empty()
+                        && crate::knowledge::current(&app)?.vault_id == scope.vault_id)
+                };
+                loop {
+                    maintain_resolved_edges(
+                        &conn,
+                        &scope.vault_id,
+                        &scope.root,
+                        None,
+                        500,
+                        Duration::from_millis(10),
+                        &mut keep_going,
+                    )?;
+                    if graph_cache_caught_up(&conn, &scope.vault_id, &scope.root) {
+                        // An empty delta with a new graph version reloads an
+                        // open graph.
+                        crate::vault_tree::emit_delta_best_effort(
+                            &app,
+                            Some(&conn),
+                            &scope.root,
+                            &crate::vault_tree::vault_root_key(&scope.root),
+                            crate::vault_tree::VaultTreeDeltaDraft::new("modified"),
+                        );
+                    }
+                    // A graph is still showing old links: see it through.
+                    if !served_behind().contains(&behind_key(&conn, &scope.vault_id))
+                        || !keep_going()?
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_secs(2));
+                }
                 Ok(())
             })();
             if let Err(error) = result {

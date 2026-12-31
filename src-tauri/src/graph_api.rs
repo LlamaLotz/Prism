@@ -456,7 +456,10 @@ fn build_note_graph_model(
     let router_idle = router
         .map(|router| router.active_relocations().is_empty())
         .unwrap_or(true);
-    if crate::resolver::resolved_edges_current(conn, vault_id) && router_idle {
+    if let Some(behind) = router_idle
+        .then(|| crate::resolver::graph_edge_rows(conn, vault_id))
+        .flatten()
+    {
         let root_key = crate::vault_tree::vault_root_key(root);
         let prefix = crate::resolver::vault_path_range(root).0;
         let mut notes: Vec<(String, String)> = Vec::new();
@@ -494,7 +497,7 @@ fn build_note_graph_model(
                 })
                 .collect();
             let mut index = lowercase_index(&nodes);
-            let edges = link_edges(conn, root, &root_key, &mut nodes, &mut index)?;
+            let edges = link_edges(conn, root, &root_key, &mut nodes, &mut index, behind)?;
             return Ok((nodes, edges, version, index));
         }
     }
@@ -574,6 +577,7 @@ fn link_edges(
     root_key: &str,
     nodes: &mut Vec<ModelNode>,
     index: &mut HashMap<String, u32>,
+    behind: bool,
 ) -> Result<Vec<ModelEdge>, String> {
     let note_count = nodes.len() as u32;
     let range = crate::resolver::vault_path_range(root);
@@ -608,11 +612,15 @@ fn link_edges(
             continue;
         };
         let raw: String = row.get(1).map_err(|e| e.to_string())?;
+        let gone = behind && crate::resolver::gone_note(&raw, &range.0);
         let target_rel = relative(&raw);
         let in_vault = target_rel.is_some();
         let id = target_rel.unwrap_or(raw);
         let key = id.to_lowercase();
         let note = in_vault.then(|| index.get(&key).copied()).flatten();
+        if gone && note.is_none() {
+            continue;
+        }
         let target = note.unwrap_or_else(|| {
             note_count
                 + *ghost_index.entry(key).or_insert_with(|| {
@@ -1026,7 +1034,7 @@ pub fn get_graph_neighborhood_impl(
     let include_topics = include_topics.unwrap_or(false);
     let max_nodes = max_nodes.unwrap_or(2500).clamp(1, 2500);
     let router_idle = router.is_none_or(|router| router.active_relocations().is_empty());
-    if router_idle && crate::resolver::resolved_edges_current(conn, vault_id) {
+    if router_idle && crate::resolver::graph_edge_rows(conn, vault_id).is_some() {
         if has_more_notes_than(conn, vault_id, max_nodes)? {
             return neighborhood_from_edges(
                 conn,
@@ -1480,6 +1488,23 @@ pub(crate) fn keep_vault_totals(
         let totals = count_totals(conn, vault_id, root)?;
         store_totals(conn, vault_id, revision, totals);
     }
+    Ok(())
+}
+
+/// Counts the totals now, whatever is stored or remembered.
+pub(crate) fn recount_vault_totals(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+) -> Result<(), String> {
+    let revision = vault_revision(conn, vault_id).map_err(|e| e.to_string())?;
+    let totals = count_totals(conn, vault_id, root)?;
+    store_totals(conn, vault_id, revision, totals);
+    let key = format!("{}|{vault_id}", conn.path().unwrap_or_default());
+    totals_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, (revision, Instant::now(), totals));
     Ok(())
 }
 
@@ -2354,6 +2379,128 @@ mod tests {
     fn ready_edges(conn: &Connection, vault_id: &str, root: &Path) {
         crate::resolver::mark_edge_targets_ready(conn, vault_id);
         crate::resolver::rebuild_resolved_edges(conn, vault_id, root, None, 3).unwrap();
+    }
+
+    /// A vault whose edge cache is finished but further behind than a reader
+    /// replays itself, with rows left over from a deleted and a moved note.
+    /// The link from A to B is in the cache only, so a graph that shows it
+    /// was read from there.
+    fn behind_fixture() -> (tempfile::TempDir, Connection, String, PathBuf) {
+        let (dir, conn, vault_id, root) = fixture();
+        add_note(&conn, &vault_id, &root, "Hub.md", "[[A]] [[Gone]] [[Old]] [[Ghost]]", &[]);
+        add_note(&conn, &vault_id, &root, "B.md", "x", &[]);
+        for name in ["A.md", "Gone.md", "Old.md"] {
+            add_note(&conn, &vault_id, &root, name, "[[A]]", &[]);
+        }
+        ready_edges(&conn, &vault_id, &root);
+        let at = |rel: &str| crate::path_util::path_id(&root.join(rel));
+        conn.execute(
+            "INSERT INTO resolved_graph_edges(source,target) VALUES(?1,?2)",
+            [at("A.md"), at("B.md")],
+        )
+        .unwrap();
+        for i in 0..=crate::resolver::INLINE_CHANGES {
+            add_note(&conn, &vault_id, &root, &format!("new/{i:04}.md"), "x", &[]);
+        }
+        for name in ["Gone.md", "Old.md"] {
+            std::fs::remove_file(root.join(name)).unwrap();
+            knowledge::remove(&conn, &at(name)).unwrap();
+            conn.execute("DELETE FROM notes WHERE id=?1", [at(name)]).unwrap();
+        }
+        add_note(&conn, &vault_id, &root, "moved/Old.md", "[[A]]", &[]);
+        (dir, conn, vault_id, root)
+    }
+
+    fn model_links(nodes: &[ModelNode], edges: &[ModelEdge]) -> Vec<(String, String)> {
+        let mut links: Vec<(String, String)> = edges
+            .iter()
+            .map(|edge| {
+                let mut pair = [
+                    nodes[edge.source as usize].id.clone(),
+                    nodes[edge.target as usize].id.clone(),
+                ];
+                pair.sort();
+                let [a, b] = pair;
+                (a, b)
+            })
+            .collect();
+        links.sort();
+        links
+    }
+
+    #[test]
+    fn once_caught_up_the_graphs_equal_a_full_build() {
+        let (_dir, conn, vault_id, root) = behind_fixture();
+        let caught_up = || crate::resolver::graph_cache_caught_up(&conn, &vault_id, &root);
+        let build = || {
+            let model = build_graph_model(&conn, &vault_id, &root, None, false, false).unwrap();
+            let mut ids: Vec<(String, bool)> =
+                model.nodes.iter().map(|n| (n.id.clone(), n.exists)).collect();
+            ids.sort();
+            (ids, model_links(&model.nodes, &model.edges), model.version)
+        };
+        let behind = build();
+        assert!(!caught_up(), "still behind");
+        conn.execute(
+            "DELETE FROM resolved_graph_edges WHERE source LIKE '%A.md' AND target LIKE '%B.md'",
+            [],
+        )
+        .unwrap();
+        ready_edges(&conn, &vault_id, &root);
+        assert!(caught_up());
+        assert!(!caught_up(), "told once");
+        assert!(crate::db::current_graph_version(Some(&conn)) > behind.2);
+        let settled = build();
+        // Without a finished build the whole vault is resolved in memory.
+        conn.execute(
+            "UPDATE maintenance_state SET state='stale' WHERE task='resolved_graph_edges'",
+            [],
+        )
+        .unwrap();
+        let full = build();
+        assert_eq!((settled.0, settled.1), (full.0, full.1));
+    }
+
+    #[test]
+    fn a_cache_that_is_behind_still_serves_the_graphs() {
+        let (_dir, conn, vault_id, root) = behind_fixture();
+        let marker = ("A.md".to_string(), "B.md".to_string());
+        let dead = |id: &str| id == "Gone.md" || id == "Old.md";
+
+        let model = build_graph_model(&conn, &vault_id, &root, None, false, false).unwrap();
+        assert!(model_links(&model.nodes, &model.edges).contains(&marker), "binary model");
+        assert!(!model.nodes.iter().any(|node| dead(&node.id)));
+
+        let hub = crate::path_util::path_id(&root.join("Hub.md"));
+        for max in [5, 2500] {
+            let payload = get_graph_neighborhood_impl(
+                &conn,
+                &vault_id,
+                &root,
+                None,
+                Some(hub.clone()),
+                Some("A.md".into()),
+                Some(max),
+                Some(false),
+            )
+            .unwrap();
+            assert!(
+                payload.links.iter().any(|link| {
+                    (link.source == marker.0 && link.target == marker.1)
+                        || (link.source == marker.1 && link.target == marker.0)
+                }),
+                "neighbourhood of {max}"
+            );
+            assert!(!payload.nodes.iter().any(|node| dead(&node.id)), "{max}");
+        }
+
+        let graph =
+            crate::resolver::build_graph(&conn, Some(&vault_id), Some(&root), None).unwrap();
+        assert!(graph
+            .links
+            .iter()
+            .any(|link| link.source == marker.0 && link.target == marker.1));
+        assert!(!graph.nodes.iter().any(|node| dead(&node.id)));
     }
 
     #[test]
