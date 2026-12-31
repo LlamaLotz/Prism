@@ -8,6 +8,7 @@ import { useContextMenu, type ContextMenuEntry } from '../services/contextMenuBu
 import { Network, Home, Orbit, X } from './icons';
 import { mixHex, hexToRgba } from '../utils/accentColor';
 import { usePrefersReducedMotion } from '../utils/usePrefersReducedMotion';
+import { useClearOfStatusBadge } from '../utils/useClearOfStatusBadge';
 import type { TraceGlow } from '../services/traceGlow';
 import { computeBrainExposure } from './graph/brainGeometry';
 import {
@@ -1653,6 +1654,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   const bannerTotalNotes = highScaleInfo?.totalNotes ?? totalNoteCount;
   const bannerHiddenNotes = highScaleInfo ? Math.max(0, bannerTotalNotes - renderedNoteCount) : 0;
   const bannerHiddenTopics = highScaleInfo?.hiddenTopics ?? 0;
+  const bannerRef = useClearOfStatusBadge();
 
   return (
     <div data-region="graph" className="flex-1 bg-neutral-950/20 border-r border-slate-900/60 flex flex-col h-full relative select-none overflow-hidden">
@@ -1705,6 +1707,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
         {focusOverlay}
         {bannerVisible && (
           <div
+            ref={bannerRef}
             className="graph-high-scale-banner absolute bottom-4 right-4 z-20 flex items-center gap-3 rounded-xl border border-slate-700/70 bg-slate-900/90 px-3.5 py-2 text-[11px] text-slate-300 shadow-lg backdrop-blur-md"
             role="status"
             data-graph-high-scale-banner
