@@ -2759,4 +2759,83 @@ mod tag_reconcile_tests {
             .collect();
         assert_eq!(tags, vec!["Physics".to_string(), "research".to_string()]);
     }
+
+    /// Every tag and alias shape the parsers know, and some they reject.
+    const TAG_CASES: &[(&str, &str)] = &[
+        ("inline.md", "Body @Physics, (@research) [@list] @a/b @x-y_z @Case @case @CASE mail@host.com\n"),
+        ("list.md", "---\ntags:\n  - Alpha\n  - '#Beta'\n  - '@Gamma'\n  - nested/child/leaf\n  - alpha\n  - 7\n---\n@Alpha @delta\n"),
+        ("inline-list.md", "---\ntags: [one, \"two words\", three]\naliases: [First, Second, First, ' ']\n---\n"),
+        ("scalar.md", "---\ntags: solo, duo\nalias: Single\n---\nbody\n"),
+        ("broken yaml.md", "---\ntags: [raw, fallback]\nbad: : :\n---\n@kept\n"),
+        ("unclosed.md", "---\ntags: [never]\n@inline\n"),
+        ("crlf.md", "---\r\ntags:\r\n  - windows\r\naliases:\r\n  - CR LF\r\n---\r\n@after\r\n"),
+        ("bom.md", "\u{feff}---\ntags: [marked]\naliases: [Bommed]\n---\nbody @tail\n"),
+        ("code.md", "`@inline_code`\n\n```\n@fenced\n```\n<style>\n@media x {}\n</style>\nhttps://x.example/@handle \"@quoted\" [a](@dest) @keyframes @real\n"),
+        ("unicode.md", "---\ntags: [ünïcode, தமிழ்]\naliases: [Ölly]\n---\n"),
+        ("same alias a.md", "---\naliases: [Shared]\n---\n"),
+        ("same alias b.md", "---\naliases: [Shared]\n---\n"),
+        ("twin 1.md", "twin @t"),
+        ("twin 2.md", "twin @t"),
+        ("empty.md", ""),
+        ("100%/a_b/deep_.md", "@deep"),
+        ("UPPER.MD", "@upper"),
+        ("long.markdown", "@markdown"),
+        (".hidden/skipped.md", "@hidden"),
+    ];
+
+    fn write_tag_cases(root: &Path) {
+        for (rel, text) in TAG_CASES {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        std::fs::write(root.join("binary.md"), [0xff, 0xfe, b'@', b'n', b'o']).unwrap();
+    }
+
+    fn index_new_vault(root: &Path) -> (crate::db::Database, Scope) {
+        let database = crate::db::Database::open(":memory:").unwrap();
+        let scope = Scope {
+            vault_id: vault(&database.conn, root).unwrap(),
+            root: root.to_path_buf(),
+            generation: "g".into(),
+        };
+        crate::engine::indexer::index_vault_with_conn(root, &database.conn, &scope, None).unwrap();
+        (database, scope)
+    }
+
+    fn tag_rows(c: &Connection) -> Vec<String> {
+        let mut out = Vec::new();
+        for sql in [
+            "SELECT 'tag '||quote(note_id)||quote(tag_name) FROM tags",
+            "SELECT 'alias '||quote(note_id)||quote(alias) FROM aliases",
+            "SELECT 'note '||quote(id)||quote(title)||quote(path) FROM notes",
+            "SELECT 'meta '||quote(k.path)||quote(f.text) FROM knowledge_note_meta m
+               JOIN knowledge_notes k ON k.id=m.note_id
+               JOIN knowledge_fts f ON f.rowid=m.fts_rowid",
+        ] {
+            let mut stmt = c.prepare(sql).unwrap();
+            let mut rows: Vec<String> = stmt
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            rows.sort();
+            out.extend(rows);
+        }
+        out
+    }
+
+    /// What lets a vault indexed from nothing skip the legacy tag pass.
+    #[test]
+    fn the_tag_pass_changes_no_row_of_an_indexed_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::path_util::resolve_vault_root(dir.path()).unwrap();
+        write_tag_cases(&root);
+        let (database, scope) = index_new_vault(&root);
+        let indexed = tag_rows(&database.conn);
+        assert!(indexed.iter().any(|row| row.contains("fallback")), "{indexed:?}");
+        assert!(indexed.iter().any(|row| row.contains("Shared")));
+        reconcile_tags(&database.conn, &scope.vault_id).unwrap();
+        assert_eq!(tag_rows(&database.conn), indexed);
+    }
 }
