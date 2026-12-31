@@ -15,9 +15,11 @@ import './runtime.css';
 import { useDocumentImports } from './DocumentImports';
 import { PrismButton } from './glisse';
 import { toast } from '../services/toast';
+import { appLogger } from '../services/appLogger';
 import { listen } from '@tauri-apps/api/event';
 import type { VaultRelocationProgress } from '../types';
 import { baseNameOf } from '../utils/vaultTree';
+import { recordRelocation } from '../services/relocationOutcome';
 
 const ActivityContext = createContext({ count: 0, open: false, toggle: (_button: HTMLButtonElement) => {} });
 export function JobsButton() {
@@ -59,11 +61,16 @@ export function RuntimeActivity({ children }: { children?: ReactNode }) {
     listen<VaultRelocationProgress>('vault-relocation-progress', (event) => {
       const payload = event.payload;
       if (!payload?.relocationId) return;
+      recordRelocation(payload);
       if (payload.state === 'done' || payload.state === 'failed') {
         setRelocations((previous) => previous.filter((entry) => entry.relocationId !== payload.relocationId));
         if (payload.state === 'failed') {
-          const message = payload.error || 'The move could not be completed.';
-          toast.error(`${message} The affected folder was refreshed; try again.`, {
+          const name = baseNameOf(payload.oldRelativePath).replace(/\.md$/i, '');
+          const inUse = /used by another process|os error (5|32|33)\b|access is denied|sharing violation/i.test(payload.error ?? '');
+          appLogger.error(`Failed to move: ${payload.oldRelativePath}`, new Error(payload.error ?? 'unknown error'));
+          toast.error(inUse
+            ? `"${name}" was not renamed or moved because another program is using it. Nothing was lost. Close it there and try again.`
+            : `"${name}" was not renamed or moved. Nothing was lost; try again.`, {
             key: `relocation-${payload.relocationId}`,
             title: 'Move failed',
           });
