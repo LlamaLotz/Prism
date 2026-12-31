@@ -14,7 +14,7 @@ import { MarkdownView } from './editor/MarkdownView';
 import { research, openPdf } from '../services/research';
 import './editor/editor.css';
 import { registerEditorRelocation } from '../services/editorRelocation';
-import { LARGE_NOTE_BYTES } from '../services/noteIO';
+import { forgetUnsaved, LARGE_NOTE_BYTES, pendingSave, unsavedText } from '../services/noteIO';
 import { buildSparseLineIndex, getLineRange, type SparseLineIndex } from '../utils/largeText';
 import { AIEnhancements } from './AIEnhancements';
 import { useDocumentImports } from './DocumentImports';
@@ -567,7 +567,8 @@ export const Editor: React.FC<EditorProps> = ({
     window.dispatchEvent(new CustomEvent('study-note-dirty', { detail: { path, dirty } }));
   }, []);
   const publishStudySaved = useCallback((path: string, savedContent: string) => {
-    if (noteRef.current?.path === path && contentRef.current !== savedContent) return;
+    // Text typed into a large note is only in the view until it is saved.
+    if (noteRef.current?.path === path && (contentRef.current !== savedContent || pendingLargeDoc.current?.path === path)) return;
     publishStudyDirty(path, false);
     if (noteRef.current?.path === path) {
       dirtyRef.current = false;
@@ -581,6 +582,47 @@ export const Editor: React.FC<EditorProps> = ({
       setIsSaved(false);
     }
   }, [publishStudyDirty]);
+  // Every save the editor makes goes through here. The note is unsaved until
+  // the newest save of it has succeeded and the editor still shows that text.
+  const saveCountRef = useRef(new Map<string, number>());
+  // The last few texts sent to be saved: each comes back through `note.content`.
+  const sentTextsRef = useRef(new Map<string, string[]>());
+  // The newest save of each note that has not settled yet. Leaving the editor
+  // while it runs (or while its failure is being shown) does not repeat it.
+  const sendingRef = useRef(new Map<string, { doc: string; done: Promise<void> }>());
+  const save = useCallback((path: string, doc: string): Promise<void> => {
+    const sending = sendingRef.current.get(path);
+    if (sending?.doc === doc) return sending.done;
+    const count = (saveCountRef.current.get(path) ?? 0) + 1;
+    saveCountRef.current.set(path, count);
+    const sent = sentTextsRef.current.get(path) ?? [];
+    if (sent[sent.length - 1] !== doc) sentTextsRef.current.set(path, [...sent, doc].slice(-4));
+    publishStudyDirty(path, true);
+    if (noteRef.current?.path === path) {
+      dirtyRef.current = true;
+      setIsSaved(false);
+    }
+    const done = saveRef.current(path, doc).then(
+      () => {
+        if (saveCountRef.current.get(path) !== count) return;
+        sendingRef.current.delete(path);
+        publishStudySaved(path, doc);
+      },
+      (error) => {
+        if (saveCountRef.current.get(path) === count) {
+          sendingRef.current.delete(path);
+          publishStudySaveFailed(path);
+        }
+        throw error;
+      },
+    );
+    sendingRef.current.set(path, { doc, done });
+    return done;
+  }, [publishStudyDirty, publishStudySaveFailed, publishStudySaved]);
+  // For callers with nothing to add to a failure: the note stays unsaved.
+  const saveNow = useCallback((path: string, doc: string) => {
+    save(path, doc).catch(() => {});
+  }, [save]);
   // Batch-resolved backend references for links missing from the locally
   // loaded notes (paged 1M-note mode).
   const [resolvedRefs, setResolvedRefs] = useState<Map<string, ResolvedNoteRef>>(new Map());
@@ -895,10 +937,12 @@ export const Editor: React.FC<EditorProps> = ({
     }
   }, []);
 
+  // Set while the editor itself changes the view, so it is not taken for typing.
+  const syncingRef = useRef(false);
   const updateContent = useCallback((next: string) => {
     const previous = contentRef.current;
     if (previous !== next) {
-      recordDocChange(ChangeSet.of([{ from: 0, to: previous.length, insert: next }], previous.length));
+      recordDocChange(ChangeSet.of([changedRange(previous, next)], previous.length));
     }
     contentRef.current = next;
     setContent(next);
@@ -906,7 +950,13 @@ export const Editor: React.FC<EditorProps> = ({
     if (view) {
       const current = view.state.doc.toString();
       if (current !== next) {
-        view.dispatch({ changes: { from: 0, to: current.length, insert: next }, annotations: Transaction.addToHistory.of(false) });
+        syncingRef.current = true;
+        try {
+          // Only what differs is replaced, so the cursor stays put around it.
+          view.dispatch({ changes: changedRange(current, next), annotations: Transaction.addToHistory.of(false) });
+        } finally {
+          syncingRef.current = false;
+        }
       }
     }
   }, [recordDocChange]);
@@ -927,15 +977,9 @@ export const Editor: React.FC<EditorProps> = ({
       // rewritten content.
       materializeLarge(path);
       autoApplyMentionsRef.current();
-      const content = contentRef.current;
-      try {
-        await saveRef.current(path, content);
-        publishStudySaved(path, content);
-      } catch {
-        publishStudySaveFailed(path);
-      }
+      await save(path, contentRef.current).catch(() => {});
     }
-  }, [publishStudySaveFailed, publishStudySaved]);
+  }, [save]);
 
   const forceSaveRef = useRef(forceSave);
   forceSaveRef.current = forceSave;
@@ -2034,7 +2078,7 @@ export const Editor: React.FC<EditorProps> = ({
     const nextContent = content.replace(l.raw, replacement);
     if (nextContent === content) return;
     updateContent(nextContent);
-    onSaveContent(note.path, nextContent);
+    saveNow(note.path, nextContent);
   };
 
   // Approve a keyword suggestion: turn the matched text into a [[wiki link]].
@@ -2103,7 +2147,7 @@ export const Editor: React.FC<EditorProps> = ({
     const nextContent =
       current.slice(0, mention.start) + replacement + current.slice(mention.end);
     updateContent(nextContent);
-    void onSaveContent(note.path, nextContent);
+    saveNow(note.path, nextContent);
     const key = mentionKey(mention);
     setPendingMentions((prev) =>
       prev
@@ -2124,7 +2168,7 @@ export const Editor: React.FC<EditorProps> = ({
     const title = titleByPath(match.note_id);
     const nextContent = content.trimEnd() + `\n[[${title}]]`;
     updateContent(nextContent);
-    onSaveContent(note.path, nextContent);
+    saveNow(note.path, nextContent);
     setRelatedMatches((prev) => prev.filter((m) => m.note_id !== match.note_id));
     restoreDenied({ kind: 'semantic', target: match.note_id, matched_text: null });
   };
@@ -2168,12 +2212,12 @@ export const Editor: React.FC<EditorProps> = ({
       }
       const anchored = ensureBlockAnchor(targetContent, match.block_id, match.text);
       if (anchored !== targetContent) {
-        onSaveContent(target.path, anchored);
+        saveNow(target.path, anchored);
       }
     }
     const nextContent = content.trimEnd() + `\n[[${title}#^${match.block_id}]]`;
     updateContent(nextContent);
-    onSaveContent(note.path, nextContent);
+    saveNow(note.path, nextContent);
     setBlockMatches((prev) =>
       prev.filter(
         (m) => !(m.note_id === match.note_id && m.block_id === match.block_id)
@@ -2207,7 +2251,7 @@ export const Editor: React.FC<EditorProps> = ({
     }
     const next = lines.join('\n');
     updateContent(next);
-    onSaveContent(note.path, next);
+    saveNow(note.path, next);
   };
 
   // Delete a hidden local keyword from the LinkHub: remove the `---kw---`
@@ -2227,7 +2271,7 @@ export const Editor: React.FC<EditorProps> = ({
       }
     }
     updateContent(next);
-    onSaveContent(note.path, next);
+    saveNow(note.path, next);
   };
 
   // Insert a generated block anchor (^id) on the current paragraph and copy a
@@ -2251,7 +2295,7 @@ export const Editor: React.FC<EditorProps> = ({
     lines[start] = `${stripped} ^${id}`;
     const nextContent = lines.join('\n');
     updateContent(nextContent);
-    onSaveContent(note.path, nextContent);
+    saveNow(note.path, nextContent);
     navigator.clipboard
       .writeText(`[[${note.title}#^${id}]]`)
       .catch(() => {
@@ -2491,7 +2535,7 @@ export const Editor: React.FC<EditorProps> = ({
     formatRequestSeq.current++;
     updateContent(formatted);
     setFormatDialog(null);
-    void onSaveContent(currentNote.path, formatted)
+    void save(currentNote.path, formatted)
       .then(() => {
         tauriAPI.recordNoteVersion(currentNote.path, formatted).catch(() => {});
       })
@@ -2974,7 +3018,7 @@ export const Editor: React.FC<EditorProps> = ({
       if (atomicApplied) {
         onContentSynced?.(currentNote.path, plan.parentContent);
       } else {
-        await onSaveContent(currentNote.path, plan.parentContent);
+        await save(currentNote.path, plan.parentContent);
       }
       publishStudySaved(currentNote.path, plan.parentContent);
       tauriAPI.recordNoteVersion(currentNote.path, plan.parentContent).catch(() => {});
@@ -3038,7 +3082,7 @@ export const Editor: React.FC<EditorProps> = ({
     const activeNote = noteRef.current ?? note;
     if (!activeNote || formatSnapshot === null) return;
     updateContent(formatSnapshot);
-    onSaveContent(activeNote.path, formatSnapshot);
+    saveNow(activeNote.path, formatSnapshot);
     tauriAPI.recordNoteVersion(activeNote.path, formatSnapshot).catch(() => {});
     setFormatSnapshot(null);
   };
@@ -3098,7 +3142,7 @@ export const Editor: React.FC<EditorProps> = ({
         }
       }
       updateContent(snap.parentContent);
-      await onSaveContent(currentNotePath, snap.parentContent);
+      await save(currentNotePath, snap.parentContent);
       publishStudySaved(currentNotePath, snap.parentContent);
       tauriAPI.recordNoteVersion(currentNotePath, snap.parentContent).catch(() => {});
       onVaultChanged?.();
@@ -3149,9 +3193,10 @@ export const Editor: React.FC<EditorProps> = ({
     setRestoringVersion(true);
     try {
       const path = note.path;
-      await onSaveContent(path, version.content);
+      await save(path, version.content);
       await tauriAPI.recordNoteVersion(path, version.content);
       updateContent(version.content);
+      publishStudySaved(path, version.content);
       setShowHistory(false);
       flashJumpStatus('Version restored');
     } catch (e) {
@@ -3173,20 +3218,20 @@ export const Editor: React.FC<EditorProps> = ({
         clearTimeout(timerRef.current);
         timerRef.current = null;
       }
-      dirtyRef.current = false;
-      saveRef.current(path, doc).then(() => {
-        publishStudySaved(path, doc);
+      save(path, doc).then(() => {
         if (new Blob([doc]).size <= LARGE_NOTE_BYTES) void tauriAPI.recordNoteVersion(path, doc).catch(() => {});
-      }).catch(() => publishStudySaveFailed(path));
+      }).catch(() => {});
     } else if (new Blob([doc]).size <= LARGE_NOTE_BYTES) {
       tauriAPI.recordNoteVersion(path, doc).catch(() => {});
     }
-  }, [publishStudySaveFailed, publishStudySaved]);
+  }, [save]);
 
   // Sync content state when note changes. Deps are scoped to path + content:
   // runs on note switch and on lazy content arrival, but not on unrelated
   // metadata updates (updatedAt, refresh recreations with same content).
   const lastNotePathRef = useRef<string | null>(null);
+  // The note whose text the editor holds: typing counts from then on.
+  const loadedPathRef = useRef<string | null>(null);
   useEffect(()=>registerEditorRelocation(async(oldPath,newPath,move,alreadyMoved)=>{
     if(noteRef.current?.path!==oldPath){
       // The relocating note is not the mounted active note; only keep the
@@ -3204,14 +3249,15 @@ export const Editor: React.FC<EditorProps> = ({
     if(alreadyMoved) lastNotePathRef.current=newPath;
     // After a virtual relocation overlay is accepted, old paths may no longer
     // be writable; flush directly to the destination path instead.
-    await saveRef.current(alreadyMoved ? newPath : oldPath,doc);
+    await save(alreadyMoved ? newPath : oldPath,doc);
     await move();
     lastNotePathRef.current=newPath;
     noteRef.current={...noteRef.current!,path:newPath,relativePath:newPath===oldPath?noteRef.current!.relativePath:noteRef.current!.relativePath,content:contentRef.current};
     publishStudyDirty(oldPath,false);
     if(oldPath!==newPath) publishStudyDirty(newPath,false);
+    publishStudySaved(newPath,doc);
     return contentRef.current;
-  }),[publishStudyDirty]);
+  }),[publishStudyDirty,publishStudySaved,save]);
 
   // Expose the live draft to App-level actions (duplicate note, restore a note
   // deleted on disk) without propagating every keystroke through React state.
@@ -3238,6 +3284,7 @@ export const Editor: React.FC<EditorProps> = ({
       dirtyRef.current = false;
       setIsSaved(true);
       publishStudyDirty(path, false);
+      forgetUnsaved(path);
     };
     window.addEventListener('prism-editor-discard', onDiscard);
     return () => window.removeEventListener('prism-editor-discard', onDiscard);
@@ -3263,34 +3310,53 @@ export const Editor: React.FC<EditorProps> = ({
         const el = previewRef.current;
         if (el) el.scrollTop = 0;
       }
+      // Text of this note that is not on disk yet is newer than what was read.
+      const unsaved = pathChanged ? unsavedText(note.path) : undefined;
+      const incoming = unsaved ?? note.content;
+      if (pathChanged) dirtyRef.current = false;
       // Content is still loading from disk (or failed to load): never
       // overwrite the editor with an empty string or mark it saved. The CM
       // view is recreated per path with whatever content is available; the
       // toolbar status shows "Loading note…" until the text arrives.
-      if (typeof note.content !== 'string') return;
-      const contentDiffers = contentRef.current !== note.content;
+      if (typeof incoming !== 'string') return;
+      // The open note's content also changes when one of our own saves lands,
+      // by then perhaps older than what has been typed since. Typed text stays.
+      if (!pathChanged && (dirtyRef.current || sentTextsRef.current.get(note.path)?.includes(incoming))) {
+        loadedPathRef.current = note.path;
+        return;
+      }
+      if (!pathChanged) sentTextsRef.current.delete(note.path);
+      loadedPathRef.current = note.path;
+      const contentDiffers = contentRef.current !== incoming;
       // For oversized notes, skip the CodeMirror dispatch entirely: the CM
       // effect below re-creates the editor (plain-text, deps isLargeNote) with
       // the loaded content as its initial doc, so a 4MB full-doc replace into
       // a markdown editor (Lezer re-parse) never happens.
-      if (new Blob([note.content]).size > LARGE_NOTE_BYTES) {
-        if (pathChanged) {
-          docVersionRef.current += 1;
-          docChangeLogRef.current = [];
-        }
-        contentRef.current = note.content;
-        setContent(note.content);
+      if (pathChanged && new Blob([incoming]).size > LARGE_NOTE_BYTES) {
+        docVersionRef.current += 1;
+        docChangeLogRef.current = [];
+        contentRef.current = incoming;
+        setContent(incoming);
       } else {
         if (pathChanged) suppressChangeLogRef.current = true;
-        updateContent(note.content);
+        updateContent(incoming);
         suppressChangeLogRef.current = false;
       }
-      setIsSaved(true);
-      if (note?.path) publishStudyDirty(note.path, false);
+      dirtyRef.current = unsaved !== undefined;
+      setIsSaved(unsaved === undefined);
+      publishStudyDirty(note.path, unsaved !== undefined);
+      if (unsaved !== undefined) {
+        const { path } = note;
+        pendingSave(path)?.then(() => publishStudySaved(path, unsaved), () => {});
+      }
       // Autosave echoes the same content back through props; keep in-flight
       // mention suggestions in that case and only clear on real content swaps.
       if (pathChanged || contentDiffers) setPendingMentions([]);
     } else {
+      // No note is open: nothing is left to save, and the next one is a new one.
+      lastNotePathRef.current = null;
+      loadedPathRef.current = null;
+      dirtyRef.current = false;
       updateContent('');
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -3307,15 +3373,19 @@ export const Editor: React.FC<EditorProps> = ({
       const path = noteRef.current?.path;
       if (path && dirtyRef.current) {
         const doc = contentRef.current;
-        if (timerRef.current) clearTimeout(timerRef.current);
-        dirtyRef.current = false;
-        saveRef.current(path, doc).then(() => {
-          publishStudySaved(path, doc);
+        save(path, doc).then(() => {
           tauriAPI.recordNoteVersion(path, doc).catch(() => {});
-        }).catch(() => publishStudySaveFailed(path));
+        }).catch(() => {});
       }
     };
-  }, [publishStudySaveFailed, publishStudySaved]);
+  }, [save]);
+
+  // The window is closing: save what still waits for its autosave delay.
+  useEffect(() => {
+    const flush = () => void forceSaveRef.current();
+    window.addEventListener('prism-editor-flush', flush);
+    return () => window.removeEventListener('prism-editor-flush', flush);
+  }, []);
 
   // Close the metadata modal when switching notes and support Esc to dismiss.
   useEffect(() => {
@@ -3384,9 +3454,10 @@ const sidecarPath = (notePath: string): string => {
   useEffect(() => {
     const container = cmContainerRef.current;
     if (!container || !note) return;
-    const initial = note.content ?? '';
+    // The effect above has already put this note's newest text in contentRef.
+    const initial = typeof note.content === 'string' || loadedPathRef.current === note.path ? contentRef.current : '';
     contentRef.current = initial;
-    dirtyRef.current=false;setIsSaved(true);setContent(initial);
+    setContent(initial);
     prevKeywordsRef.current = new Set(extractKeywords(initial).map((k) => k.toLowerCase()));
 
     const sharedExtensions = [
@@ -3410,10 +3481,10 @@ const sidecarPath = (notePath: string): string => {
       searchField,
       ...(isLargeNote ? [] : [EditorView.lineWrapping]),
       EditorView.updateListener.of((u: ViewUpdate) => {
-        if (!u.docChanged) return;
+        if (!u.docChanged || syncingRef.current) return;
         // Never auto-save edits made against an unloaded placeholder doc;
         // the real content will replace it as soon as the read completes.
-        if (noteRef.current && typeof noteRef.current.content !== 'string') return;
+        if (noteRef.current && typeof noteRef.current.content !== 'string' && loadedPathRef.current !== noteRef.current.path) return;
         // Undo/redo depth changed (typing, undo, redo, programmatic edits) —
         // refresh the toolbar buttons.
         setHistTick((t) => t + 1);
@@ -3431,9 +3502,7 @@ const sidecarPath = (notePath: string): string => {
           if (timerRef.current) clearTimeout(timerRef.current);
           timerRef.current = setTimeout(() => {
             timerRef.current = null;
-            const doc = materializeLarge(path);
-            dirtyRef.current = false;
-            void saveRef.current(path, doc).then(() => publishStudySaved(path, doc)).catch(() => publishStudySaveFailed(path));
+            saveNow(path, materializeLarge(path));
           }, Math.max(1000, settings.editor.autosaveDebounceMs));
           return;
         }
@@ -3448,12 +3517,10 @@ const sidecarPath = (notePath: string): string => {
         if (timerRef.current) clearTimeout(timerRef.current);
         timerRef.current = setTimeout(() => {
           timerRef.current = null;
-          dirtyRef.current = false;
           const path = noteRef.current?.path;
           if (path) {
             autoApplyMentionsRef.current();
-            const savedContent = contentRef.current;
-            void saveRef.current(path, savedContent).then(() => publishStudySaved(path, savedContent)).catch(() => publishStudySaveFailed(path));
+            saveNow(path, contentRef.current);
           }
         }, settings.editor.autosaveDebounceMs);
 
@@ -3541,6 +3608,10 @@ const sidecarPath = (notePath: string): string => {
     return () => {
       if (searchRefreshTimerRef.current) clearTimeout(searchRefreshTimerRef.current);
       searchRefreshTimerRef.current = null;
+      if (pendingLargeDoc.current?.view === view) {
+        contentRef.current = view.state.doc.toString();
+        pendingLargeDoc.current = null;
+      }
       view.destroy();
       viewRef.current = null;
       const path = note?.path;
@@ -4477,8 +4548,7 @@ const sidecarPath = (notePath: string): string => {
         selectionStart={aiSelectionStart}
         selectionEnd={aiSelectionEnd}
         onChanged={async () => {
-          const refreshed = await tauriAPI.readFile(note.path);
-          updateContent(refreshed);
+          const refreshed = await reloadFromDisk(note.path);
           onVaultChanged?.();
           await runScanRef.current(refreshed, true);
         }}
@@ -4854,4 +4924,14 @@ const sidecarPath = (notePath: string): string => {
 
     </div>
   );
+};
+
+/** The smallest single replacement that turns `from` into `to`. */
+const changedRange = (from: string, to: string) => {
+  const limit = Math.min(from.length, to.length);
+  let start = 0;
+  while (start < limit && from.charCodeAt(start) === to.charCodeAt(start)) start += 1;
+  let end = 0;
+  while (end < limit - start && from.charCodeAt(from.length - 1 - end) === to.charCodeAt(to.length - 1 - end)) end += 1;
+  return { from: start, to: from.length - end, insert: to.slice(start, to.length - end) };
 };

@@ -80,6 +80,8 @@ import {
 } from './utils/vaultOrder';
 import { absoluteNotePath, nativeNotePath, noteKey } from './utils/notePaths';
 import { currentEditorDraft, discardEditorDraft } from './services/editorDraft';
+import { getCurrentWindow } from '@tauri-apps/api/window';
+import { settleSaves } from './services/noteIO';
 import { clampBrainNodeSize } from './defaultSettings';
 import type { LinkContext } from './components/editor/NoteLink';
 import { localLlmStatus } from './services/localLlm';
@@ -4029,9 +4031,7 @@ export default function App() {
         }
       }
     }
-    if (activeNoteRef.current && pathToNoteKey(activeNoteRef.current.path) === key) {
-      setActiveNote((prev) => (prev ? { ...prev, content } : null));
-    }
+    setActiveNote((prev) => (prev && pathToNoteKey(prev.path) === key ? { ...prev, content } : prev));
   }, []);
 
   // 2. Streaming index progress/batches so a large vault shows notes and a
@@ -4943,6 +4943,35 @@ export default function App() {
     }
   };
 
+  // Closing the window waits until typed text is on disk. A second attempt
+  // closes anyway, so a save that cannot finish does not trap the window.
+  useEffect(() => {
+    let attempted = false;
+    let disposed = false;
+    let stop: (() => void) | undefined;
+    getCurrentWindow()
+      .onCloseRequested(async (event) => {
+        if (attempted) return;
+        attempted = true;
+        window.dispatchEvent(new Event('prism-editor-flush'));
+        if (!(await settleSaves())) {
+          event.preventDefault();
+          void alert('Some text could not be saved. Close the window again to discard it.', { title: 'Not saved' });
+        } else {
+          attempted = false;
+        }
+      })
+      .then((unlisten) => {
+        if (disposed) unlisten();
+        else stop = unlisten;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      stop?.();
+    };
+  }, [alert]);
+
   // 6. Save Note content (autosave blurs or keys)
   const handleSaveContent = async (filePath: string, content: string) => {
     // Never resurrect a note deleted on disk while Restore / Discard is
@@ -4971,9 +5000,8 @@ export default function App() {
           }
         }
       }
-      if (activeNoteRef.current && pathToNoteKey(activeNoteRef.current.path) === key) {
-        setActiveNote((prev) => (prev ? { ...prev, content } : null));
-      }
+      // The open note may have changed while the save ran.
+      setActiveNote((prev) => (prev && pathToNoteKey(prev.path) === key ? { ...prev, content } : prev));
 
       // Keep the semantic index warm on save (debounced + coalesced so
       // rapid autosaves collapse into a single embedding job per note)

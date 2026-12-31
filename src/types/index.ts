@@ -1,4 +1,4 @@
-import { afterSaves, readNote, writeNote } from '../services/noteIO';
+import { afterSaves, forgetUnsaved, readNote, writeNote } from '../services/noteIO';
 import { serialQueue } from '../services/serialQueue';
 import { invoke } from '@tauri-apps/api/core';
 
@@ -1457,6 +1457,7 @@ export const tauriAPI = {
   deleteFile: async (filePath: string): Promise<{ success: boolean; error?: string }> => {
     try {
       await afterSaves(filePath, () => invoke('delete_file', { filePath }));
+      forgetUnsaved(filePath);
       return { success: true };
     } catch (err: any) {
       return { success: false, error: err.toString() };
@@ -1482,6 +1483,7 @@ export const tauriAPI = {
           onlyIfEmpty: data.onlyIfEmpty ?? false,
         }),
       );
+      forgetUnsaved(`${data.vaultPath}/${data.relativePath}`);
       return { success: true };
     } catch (err: any) {
       return { success: false, error: err.toString() };
