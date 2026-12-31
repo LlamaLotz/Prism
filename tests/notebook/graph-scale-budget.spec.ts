@@ -96,14 +96,15 @@ const settledLabels = async (page: Page) => {
     const same = live === last;
     last = live;
     return same;
-  }, { timeout: 90000, intervals: [2000] }).toBe(true);
+    // Software WebGL on a busy machine needs minutes for a large graph's labels.
+  }, { timeout: 600000, intervals: [2000] }).toBe(true);
   return labelStats(page);
 };
 
 const BUDGET = 128 * 1024 * 1024;
 
 test('3D label textures stay within their memory budget and are freed on unmount', async ({ page }) => {
-  test.setTimeout(240000);
+  test.setTimeout(900000);
   await countLabelTextures(page);
   await page.goto(`${url}?nodes=2600&graph=${process.env.LABEL_NODES ?? 2600}&view=3d`);
   await page.evaluate(() => localStorage.setItem('prism_graph_folders', 'false'));
@@ -205,13 +206,15 @@ const clickable = (page: Page, selector: string) =>
 
 for (const [view, width] of [['2d', 1280], ['2d', 620], ['3d', 1280], ['3d', 620]] as const) {
   test(`the banner button and the status panel do not cover each other (${view}, ${width}px)`, async ({ page }) => {
-    test.setTimeout(120000);
+    test.setTimeout(180000);
+    // Each look waits for the page, which software WebGL keeps busy.
+    const slow = { timeout: 30000 };
     await page.setViewportSize({ width, height: 720 });
     await page.goto(`${url}?nodes=1000000&neighborhood=60&status${view === '3d' ? '&view=3d' : ''}`);
     await expect(banner(page)).toBeVisible({ timeout: 60000 });
     await expect(page.locator('.ingestion-log-badge')).toBeVisible();
-    await expect.poll(() => clickable(page, '[data-graph-high-scale-banner] button')).toBe(true);
-    await expect.poll(() => clickable(page, '.ingestion-log-badge')).toBe(true);
+    await expect.poll(() => clickable(page, '[data-graph-high-scale-banner] button'), slow).toBe(true);
+    await expect.poll(() => clickable(page, '.ingestion-log-badge'), slow).toBe(true);
     // Also after the panel was dragged over the banner's place.
     const badge = (await page.locator('.ingestion-log-badge').boundingBox())!;
     const target = (await banner(page).boundingBox())!;
@@ -219,7 +222,7 @@ for (const [view, width] of [['2d', 1280], ['2d', 620], ['3d', 1280], ['3d', 620
     await page.mouse.down();
     await page.mouse.move(target.x + target.width - badge.width + 20, target.y + target.height / 2, { steps: 4 });
     await page.mouse.up();
-    await expect.poll(() => clickable(page, '[data-graph-high-scale-banner] button')).toBe(true);
-    await expect.poll(() => clickable(page, '.ingestion-log-badge')).toBe(true);
+    await expect.poll(() => clickable(page, '[data-graph-high-scale-banner] button'), slow).toBe(true);
+    await expect.poll(() => clickable(page, '.ingestion-log-badge'), slow).toBe(true);
   });
 }
