@@ -97,6 +97,11 @@ pub(crate) const DEFERRED_INDEXES: &[(&str, &str)] = &[
         "idx_tags_name_nocase",
         "CREATE INDEX IF NOT EXISTS idx_tags_name_nocase ON tags(tag_name COLLATE NOCASE, note_id)",
     ),
+    // Which matches of a search are metadata rows, without reading each row.
+    (
+        "idx_knowledge_note_meta_row",
+        "CREATE INDEX IF NOT EXISTS idx_knowledge_note_meta_row ON knowledge_note_meta(fts_rowid)",
+    ),
 ];
 
 /// Creates `DEFERRED_INDEXES` right away when `knowledge_notes` holds at most
@@ -165,7 +170,8 @@ fn existing_deferred_indexes(conn: &Connection) -> Result<HashSet<String>, Strin
                'idx_knowledge_edges_target',
                'idx_knowledge_chunk_blocks_block',
                'idx_links_target',
-               'idx_tags_name_nocase'
+               'idx_tags_name_nocase',
+               'idx_knowledge_note_meta_row'
              )",
         )
         .map_err(|e| e.to_string())?;
