@@ -7,8 +7,8 @@ const sizes = new Map<string, number>();
 const moving=new Map<string,Promise<string>>();
 const saves = new Map<string, Promise<void>>();
 /** A save that has not started: a newer text for the same note replaces its text. */
-const waiting = new Map<string, { content: string; done: Promise<void> }>();
-const writing = new Map<string, { content: string; done: Promise<void> }>();
+const waiting = new Map<string, { path: string; content: string; done: Promise<void> }>();
+const writing = new Map<string, { path: string; content: string; done: Promise<void> }>();
 /** The newest text submitted for a note that is not on disk yet: queued, being written or failed. */
 const unsaved = new Map<string, string>();
 const unsavedKey = (path: string) => path.replace(/\\/g, '/');

@@ -48,7 +48,7 @@ import type {
   IndexedVault,
   VaultTreeFolderEntry,
   VaultTreeNoteEntry,
-  VaultTreeDelta,
+  VaultRelocationProgress, VaultTreeDelta,
   VaultTreeResync,
   EmbeddingProgress,
   IndexMaintenanceProgress,
@@ -4649,7 +4649,7 @@ export default function App() {
       flushPendingVaultDeltas();
       void followUnmoved((event as CustomEvent<VaultRelocationProgress>).detail)
         .catch((e) => appLogger.error('Could not follow a move that failed', e))
-        .then(refreshVaultFromSnapshot)
+        .then(() => refreshVaultFromSnapshot())
         .then((applied) => {
           if (!applied && !massiveVaultRef.current) void fetchNotes();
         });

@@ -15,6 +15,7 @@ import './runtime.css';
 import { useDocumentImports } from './DocumentImports';
 import { PrismButton } from './glisse';
 import { toast } from '../services/toast';
+import { appLogger } from '../services/appLogger';
 import { listen } from '@tauri-apps/api/event';
 import type { VaultRelocationProgress } from '../types';
 import { baseNameOf } from '../utils/vaultTree';
