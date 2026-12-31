@@ -411,6 +411,22 @@ fn what_a_step_resolved_is_all_written_in_short_transactions() {
     hub.equals_a_full_build("short transactions");
 }
 
+#[test]
+fn opening_a_vault_takes_up_its_edges_only_after_a_first_index() {
+    let hub = Hub::new(3);
+    let due = || due_after_open(&hub.conn, &hub.vault);
+    assert!(due(), "an indexed vault");
+    crate::vault_tree::set_first_index_state(&hub.conn, &hub.vault, "running").unwrap();
+    assert!(!due(), "a first index under way or cut short");
+    crate::vault_tree::set_first_index_state(&hub.conn, &hub.vault, "done").unwrap();
+    assert!(due());
+    // A vault just added has nothing yet: its first index is about to start.
+    hub.conn
+        .execute("UPDATE knowledge_notes SET deleted=1 WHERE vault_id=?1", [&hub.vault])
+        .unwrap();
+    assert!(!due(), "no notes");
+}
+
 /// Run alone: `cargo test --lib hub_tests::longest -- --ignored --nocapture`.
 #[test]
 #[ignore = "timing"]

@@ -3372,6 +3372,29 @@ pub(crate) fn rebuild_resolved_edges(
     })
 }
 
+/// Whether opening the vault takes up its edge maintenance. A vault still
+/// waiting for its first index is left alone.
+fn due_after_open(conn: &Connection, vault_id: &str) -> bool {
+    !crate::vault_tree::first_index_pending(conn, vault_id)
+        && exists(
+            conn,
+            "SELECT 1 FROM knowledge_notes WHERE vault_id=?1 AND deleted=0 LIMIT 1",
+            &[&vault_id],
+        )
+        .unwrap_or(false)
+}
+
+/// Takes up what the last run left queued, without waiting for a reader.
+pub(crate) fn resume_edge_maintenance(app: &tauri::AppHandle) {
+    let due = crate::knowledge::current(app)
+        .and_then(|scope| Ok(due_after_open(&crate::db::init_db(app)?, &scope.vault_id)));
+    match due {
+        Ok(true) => start_edge_maintenance(app),
+        Ok(false) => {}
+        Err(error) => log::debug!("edge maintenance not resumed: {error}"),
+    }
+}
+
 /// Starts background maintenance of the active vault's edge cache. Cheap to
 /// call from any reader: one worker at a time, at most one start per 2 s.
 pub(crate) fn start_edge_maintenance(app: &tauri::AppHandle) {
@@ -3386,47 +3409,21 @@ pub(crate) fn start_edge_maintenance(app: &tauri::AppHandle) {
     let spawned = std::thread::Builder::new()
         .name("prism-edge-maintenance".into())
         .spawn(move || {
-            let result = (|| -> Result<(), String> {
-                let scope = crate::knowledge::current(&app)?;
-                let conn = crate::db::init_db(&app)?;
-                let router = crate::relocation::router_from_app(&app);
-                let mut keep_going = || -> Result<bool, String> {
-                    Ok(router.active_relocations().is_empty()
-                        && crate::knowledge::current(&app)?.vault_id == scope.vault_id)
-                };
-                loop {
-                    maintain_resolved_edges(
-                        &conn,
-                        &scope.vault_id,
-                        &scope.root,
-                        None,
-                        500,
-                        STEP_PAUSE,
-                        &mut keep_going,
-                    )?;
-                    if graph_cache_caught_up(&conn, &scope.vault_id, &scope.root) {
-                        // An empty delta with a new graph version reloads an
-                        // open graph.
-                        crate::vault_tree::emit_delta_best_effort(
-                            &app,
-                            Some(&conn),
-                            &scope.root,
-                            &crate::vault_tree::vault_root_key(&scope.root),
-                            crate::vault_tree::VaultTreeDeltaDraft::new("modified"),
-                        );
-                    }
-                    // A graph is still showing old links: see it through.
-                    if !served_behind().contains(&behind_key(&conn, &scope.vault_id))
-                        || !keep_going()?
-                    {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_secs(2));
+            // A start for another vault is refused while this thread runs, so
+            // it follows the active vault.
+            loop {
+                let done = maintain_active_vault(&app);
+                if let Err(error) = &done {
+                    log::warn!("edge maintenance: {error}");
                 }
-                Ok(())
-            })();
-            if let Err(error) = result {
-                log::warn!("edge maintenance: {error}");
+                let next = crate::knowledge::current(&app).ok().filter(|scope| {
+                    done.as_ref().is_ok_and(|vault_id| *vault_id != scope.vault_id)
+                        && crate::db::init_db(&app)
+                            .is_ok_and(|conn| due_after_open(&conn, &scope.vault_id))
+                });
+                if next.is_none() {
+                    break;
+                }
             }
             LAST.store(unix_now(), Ordering::SeqCst);
             RUNNING.store(false, Ordering::SeqCst);
@@ -3434,6 +3431,45 @@ pub(crate) fn start_edge_maintenance(app: &tauri::AppHandle) {
     if spawned.is_err() {
         RUNNING.store(false, Ordering::SeqCst);
     }
+}
+
+/// Maintenance of the active vault's edges until nothing waits for it, or
+/// another vault is opened. Returns the vault it worked on.
+fn maintain_active_vault(app: &tauri::AppHandle) -> Result<String, String> {
+    let scope = crate::knowledge::current(app)?;
+    let conn = crate::db::init_db(app)?;
+    let router = crate::relocation::router_from_app(app);
+    let same_vault =
+        || -> Result<bool, String> { Ok(crate::knowledge::current(app)?.vault_id == scope.vault_id) };
+    loop {
+        maintain_resolved_edges(
+            &conn,
+            &scope.vault_id,
+            &scope.root,
+            None,
+            500,
+            STEP_PAUSE,
+            || Ok(router.active_relocations().is_empty() && same_vault()?),
+        )?;
+        if graph_cache_caught_up(&conn, &scope.vault_id, &scope.root) {
+            // An empty delta with a new graph version reloads an open graph.
+            crate::vault_tree::emit_delta_best_effort(
+                app,
+                Some(&conn),
+                &scope.root,
+                &crate::vault_tree::vault_root_key(&scope.root),
+                crate::vault_tree::VaultTreeDeltaDraft::new("modified"),
+            );
+        }
+        // Waits out a move, and sees it through while a graph shows old links.
+        let waiting = !router.active_relocations().is_empty()
+            || served_behind().contains(&behind_key(&conn, &scope.vault_id));
+        if !waiting || !same_vault()? {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    Ok(scope.vault_id)
 }
 
 /// All `(source, target)` rows of one vault.
