@@ -738,6 +738,9 @@ const BROAD_WORD_ROWS: f64 = 150_000.0;
 /// ...and in at least this share of the rows, so that reading rows finds enough
 /// of them quickly.
 const BROAD_WORD_SHARE: f64 = 0.015;
+/// A common word in no more than this many times the rows of the rarest word
+/// of the query is matched by the index with it.
+const INDEXED_BESIDE_RARE: f64 = 10.0;
 /// Stretches of the index, and rows in each, a word's frequency is judged from.
 const SAMPLE_STRETCHES: i64 = 16;
 const SAMPLE_ROWS: i64 = 100;
@@ -1078,6 +1081,24 @@ fn plan_scan(
         common.sort_by(|a, b| b.1.total_cmp(&a.1));
         common.pop();
         others = 1;
+    }
+    // Beside a rare word, the rows read are the ones it is in. A word not
+    // much more common than it costs the index less to intersect than it saves
+    // in rows read; the most common one is still looked for in the rows.
+    let rarest = words
+        .iter()
+        .enumerate()
+        .filter(|(bit, word)| word.is_some() && !common.iter().any(|(c, _)| c == bit))
+        .map(|(bit, _)| share(1 << bit).max(1.0 / rows))
+        .min_by(f64::total_cmp);
+    if let Some(rarest) = rarest.filter(|_| common.len() > 1) {
+        common.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let mut kept = 0;
+        common.retain(|(_, share)| {
+            kept += 1;
+            kept == 1 || *share > INDEXED_BESIDE_RARE * rarest
+        });
+        others = words.len() - common.len();
     }
     if common.is_empty() {
         return Ok(None);
@@ -4191,6 +4212,41 @@ pub(crate) mod scale_timing {
         }
     }
 
+    /// With a rare word among them, a word not much more common than it is
+    /// matched by the index too, instead of being looked for row by row.
+    #[test]
+    fn a_word_nearly_as_rare_as_the_rarest_is_left_to_the_index() {
+        let c = crate::db::Database::open(":memory:").unwrap().conn;
+        let vault = synthetic_vault(&c, "/big", 12_000, 1);
+        // In one row of 3, one of 16 and one of 40.
+        for (word, every) in [("wide", 3), ("middle", 16), ("seldom", 40)] {
+            c.execute(
+                &format!("UPDATE knowledge_fts SET text=text||' {word}' WHERE rowid%{every}=1"),
+                [],
+            )
+            .unwrap();
+        }
+        let both: usize = c
+            .query_row(
+                "SELECT count(*) FROM knowledge_fts WHERE knowledge_fts MATCH 'middle seldom'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let query = text_query("wide middle seldom");
+        let index = lexical(&c, &vault, &query).unwrap();
+        let (hits, rows) = read_with(Some(SMALL_LIMITS), || lexical(&c, &vault, &query).unwrap());
+        let paths = |hits: &[SearchHit]| {
+            let mut paths: Vec<String> = hits.iter().map(|hit| hit.path.clone()).collect();
+            paths.sort();
+            paths
+        };
+        assert!(!index.is_empty());
+        assert_eq!(paths(&hits), paths(&index));
+        let sample = (SAMPLE_STRETCHES * SAMPLE_ROWS) as usize;
+        assert!(rows <= sample + both, "{rows} rows read, {both} have both words");
+    }
+
     /// Two common words that seldom share a row must still find every row
     /// that has both.
     #[test]
@@ -4902,6 +4958,50 @@ pub(crate) mod scale_timing {
         let mut again = [call(), call(), call()];
         again.sort_by(|a, b| a.1.total_cmp(&b.1));
         println!("WARM [{step}] median={:.0} | {}", again[1].1, again[1].2);
+    }
+
+    /// Repeated searches as the app makes them: a new connection for every
+    /// call, then one connection kept: `PRISM_POOL_DB` the database.
+    #[test]
+    #[ignore = "needs a benchmark database; set PRISM_POOL_DB"]
+    fn connection_probe() {
+        let path = std::env::var("PRISM_POOL_DB").expect("set PRISM_POOL_DB");
+        let kept = crate::db::Database::open(&path).unwrap().conn;
+        let vault: String = kept
+            .query_row("SELECT id FROM knowledge_vaults LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        let median = |mut times: Vec<f64>| {
+            times.sort_by(f64::total_cmp);
+            times[times.len() / 2]
+        };
+        let opening = (0..9).map(|_| timed(|| crate::db::Database::open(&path).unwrap()).1).collect();
+        println!("open alone: {:.1} ms", median(opening));
+        for text in BENCH_QUERIES.iter().chain(&["history of circuits"]) {
+            let query = SearchQuery { text: (*text).into(), limit: 50, ..Default::default() };
+            lexical(&kept, &vault, &query).unwrap();
+            let mut stages = String::new();
+            let fresh = (0..7)
+                .map(|_| {
+                    crate::engine::laps::take();
+                    let (_, ms) = timed(|| {
+                        let c = crate::db::Database::open(&path).unwrap().conn;
+                        lexical(&c, &vault, &query).unwrap()
+                    });
+                    stages = crate::engine::laps::take()
+                        .iter()
+                        .map(|(name, ms)| format!("{name}={ms:.0}"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    ms
+                })
+                .collect();
+            let reused = (0..7).map(|_| timed(|| lexical(&kept, &vault, &query).unwrap()).1).collect();
+            println!(
+                "[{text}] new connection {:.0} ms, kept {:.0} ms | {stages}",
+                median(fresh),
+                median(reused)
+            );
+        }
     }
 
     /// One query of a fresh process, for timing with the database out of the
