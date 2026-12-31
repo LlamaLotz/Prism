@@ -38,6 +38,12 @@ const ORPHANS_PAGE: usize = 2000;
 /// How often the place reached is written down.
 const SAVE_EVERY: Duration = Duration::from_secs(2);
 const FIRST_INDEX_WAIT: Duration = Duration::from_millis(500);
+/// How long a statement of the pass waits for the database. Short: the pass
+/// waits between tries instead, where it can see that it is no longer wanted,
+/// and does not keep the mutation lock meanwhile.
+const BUSY_TIMEOUT: Duration = Duration::from_millis(500);
+/// Tries after an error that is not a busy database, before the pass gives up.
+const ERROR_TRIES: u32 = 3;
 
 /// Runs the pass on its own thread, once per vault at a time. It reads every
 /// note of the vault, so it must not delay opening it.
@@ -54,11 +60,13 @@ pub(crate) fn start(app: &tauri::AppHandle, scope: &Scope) {
     let app = app.clone();
     let scope = scope.clone();
     std::thread::spawn(move || {
-        let result = crate::db::init_db(&app).and_then(|conn| {
-            reconcile_legacy_tags(&conn, &scope.vault_id, || {
-                app.state::<KnowledgeRuntime>().scope_for(&scope.root).is_ok()
-            })
-        });
+        let wanted = || app.state::<KnowledgeRuntime>().scope_for(&scope.root).is_ok();
+        let result = crate::db::retry_busy(&wanted, || {
+            let conn = crate::db::init_db(&app)?;
+            conn.busy_timeout(BUSY_TIMEOUT).map_err(|e| e.to_string())?;
+            Ok(conn)
+        })
+        .and_then(|conn| reconcile_legacy_tags(&conn, &scope.vault_id, wanted));
         if let Err(error) = result {
             log::warn!("legacy tag reconcile: {error}");
         }
@@ -77,7 +85,7 @@ pub(crate) fn reconcile_legacy_tags(
     keep_going: impl Fn() -> bool,
 ) -> Result<(), String> {
     if let Outcome::Done(_) = run(conn, vault_id, &keep_going)? {
-        stamp(conn, vault_id)?;
+        crate::db::retry_busy(&keep_going, || stamp(conn, vault_id))?;
     }
     Ok(())
 }
@@ -235,6 +243,20 @@ fn save(
     Ok(changed > 0)
 }
 
+/// Where the pass is, kept in memory from try to try.
+struct Pass {
+    range: (String, String),
+    /// `None` until read from the row, or after an error.
+    place: Option<Place>,
+    /// The row of the place has been written.
+    saved: bool,
+    saved_at: Instant,
+    written: usize,
+}
+
+/// Runs the pass to its end. A busy database only delays it: it goes on from
+/// the place in memory. After another error it goes on from the place written
+/// down, a few times.
 fn run(
     conn: &Connection,
     vault_id: &str,
@@ -243,126 +265,186 @@ fn run(
     if !table_exists(conn, "tags") || !table_exists(conn, "notes") {
         return Ok(Outcome::Done(0));
     }
-    let Some(range) = note_range(conn, vault_id)? else {
+    let Some(range) = crate::db::retry_busy(keep_going, || note_range(conn, vault_id))? else {
         return Ok(Outcome::Done(0));
     };
-    // A first index writes tags and aliases itself, and must not be slowed.
-    let mut waited = false;
-    while crate::vault_tree::first_index_pending(conn, vault_id) {
-        if !keep_going() {
-            return Ok(Outcome::Stopped);
-        }
-        std::thread::sleep(FIRST_INDEX_WAIT);
-        waited = true;
-    }
-    // The index that was waited for wrote the whole vault itself.
-    if waited && stamped(conn, vault_id) {
-        return Ok(Outcome::Done(0));
-    }
-    let has_rows: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM knowledge_notes WHERE vault_id=?1)
-               OR EXISTS(SELECT 1 FROM tags WHERE note_id >= ?2 AND note_id < ?3)",
-            params![vault_id, range.0, range.1],
-            |r| r.get(0),
-        )
-        .map_err(|e| e.to_string())?;
-    if !has_rows {
-        return Ok(Outcome::Empty);
-    }
-    super::note_foreign_writes(conn, vault_id, false)?;
-    let stored = load(conn, vault_id)?;
-    let mut saved = stored.is_some();
-    let mut place = stored.unwrap_or_else(Place::start);
-    let mut saved_at = Instant::now();
-    let mut written = 0usize;
+    let mut pass = Pass {
+        range,
+        place: None,
+        saved: false,
+        saved_at: Instant::now(),
+        written: 0,
+    };
+    let mut backoff = crate::db::Backoff::new();
+    let mut errors = 0;
     loop {
-        if !keep_going() {
-            if place != Place::start() {
-                save(conn, vault_id, &place, saved)?;
+        match pass.advance(conn, vault_id, keep_going) {
+            Ok(Some(outcome)) => return Ok(outcome),
+            Ok(None) => {
+                backoff.reset();
+                errors = 0;
+                std::thread::sleep(PAUSE);
             }
-            return Ok(Outcome::Stopped);
+            Err(error) => {
+                if !crate::db::is_busy(&error) {
+                    errors += 1;
+                    if errors > ERROR_TRIES {
+                        return Err(error);
+                    }
+                    pass.place = None;
+                }
+                log::warn!("legacy tag reconcile waits: {error}");
+                if !backoff.wait(keep_going) {
+                    // Best effort: without it the next pass starts further back.
+                    pass.write_down(conn, vault_id).ok();
+                    return Ok(Outcome::Stopped);
+                }
+            }
         }
-        let finished = if place.phase == NOTES {
-            let chunk = read_chunk(conn, vault_id, &place.after)?;
-            match chunk.last {
-                Some(last) => {
-                    place.after = last;
-                    let mut stale = chunk.stale.as_slice();
-                    while !stale.is_empty() {
-                        let hold = write_chunk(conn, stale)?;
-                        written += hold.done;
-                        if let Some(before) = hold.changed_at {
-                            // Read again from the note that changed.
-                            place.after = before;
-                            break;
-                        }
-                        stale = &stale[hold.done..];
-                        if !stale.is_empty() {
-                            std::thread::sleep(PAUSE);
-                        }
-                    }
-                }
-                None => {
-                    place = Place {
-                        phase: ORPHANS,
-                        after: String::new(),
-                    }
-                }
-            }
-            false
-        } else {
-            match drop_orphans(conn, &range, &place.after)? {
-                Some((count, after)) => {
-                    written += count;
-                    place.after = after;
-                    false
-                }
-                None => true,
-            }
+    }
+}
+
+impl Pass {
+    fn write_down(&mut self, conn: &Connection, vault_id: &str) -> Result<(), String> {
+        let Some(place) = &self.place else {
+            return Ok(());
         };
-        if finished {
-            // Another build may have written behind the place reached.
-            let foreign = super::note_foreign_writes(conn, vault_id, false)?;
-            if foreign || (saved && load(conn, vault_id)?.is_none()) {
-                saved = false;
-                place = Place::start();
-                continue;
-            }
-            if saved {
-                conn.execute(
-                    "DELETE FROM maintenance_state WHERE vault_id=?1 AND task=?2",
-                    params![vault_id, TASK],
-                )
-                .map_err(|e| e.to_string())?;
-            }
-            return Ok(Outcome::Done(written));
+        if *place == Place::start() && !self.saved {
+            return Ok(());
         }
-        if saved_at.elapsed() >= SAVE_EVERY {
-            if save(conn, vault_id, &place, saved)? {
-                saved = true;
-            } else {
-                saved = false;
-                place = Place::start();
-            }
-            saved_at = Instant::now();
+        if save(conn, vault_id, place, self.saved)? {
+            self.saved = true;
+        } else {
+            self.saved = false;
+            self.place = Some(Place::start());
         }
-        std::thread::sleep(PAUSE);
+        self.saved_at = Instant::now();
+        Ok(())
+    }
+
+    /// One chunk. `None` while there is more to do. On an error the place stays
+    /// where it was, so that nothing is left out.
+    fn advance(
+        &mut self,
+        conn: &Connection,
+        vault_id: &str,
+        keep_going: &dyn Fn() -> bool,
+    ) -> Result<Option<Outcome>, String> {
+        if !keep_going() {
+            self.write_down(conn, vault_id)?;
+            return Ok(Some(Outcome::Stopped));
+        }
+        // A first index writes tags and aliases itself, and must not be slowed.
         let mut waited = false;
-        while crate::vault_tree::first_index_pending(conn, vault_id) && keep_going() {
+        while crate::vault_tree::first_index_pending(conn, vault_id) {
             std::thread::sleep(FIRST_INDEX_WAIT);
             waited = true;
+            if !keep_going() {
+                return Ok(Some(Outcome::Stopped));
+            }
         }
-        // A first index that began after the pass did has stamped the vault.
+        // The index that was waited for wrote the whole vault itself.
         if waited && stamped(conn, vault_id) {
-            conn.execute(
-                "DELETE FROM maintenance_state WHERE vault_id=?1 AND task=?2",
-                params![vault_id, TASK],
-            )
-            .map_err(|e| e.to_string())?;
-            return Ok(Outcome::Done(written));
+            if self.saved {
+                forget_place(conn, vault_id)?;
+            }
+            return Ok(Some(Outcome::Done(self.written)));
         }
+        let place = match self.place.clone() {
+            Some(place) => place,
+            None => {
+                let has_rows: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM knowledge_notes WHERE vault_id=?1)
+                           OR EXISTS(SELECT 1 FROM tags WHERE note_id >= ?2 AND note_id < ?3)",
+                        params![vault_id, self.range.0, self.range.1],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| e.to_string())?;
+                if !has_rows {
+                    return Ok(Some(Outcome::Empty));
+                }
+                super::note_foreign_writes(conn, vault_id, false)?;
+                let stored = load(conn, vault_id)?;
+                self.saved = stored.is_some();
+                let place = stored.unwrap_or_else(Place::start);
+                self.place = Some(place.clone());
+                place
+            }
+        };
+        let next = if place.phase == NOTES {
+            self.notes(conn, vault_id, &place.after)?
+        } else {
+            match drop_orphans(conn, &self.range, &place.after)? {
+                Some((count, after)) => {
+                    self.written += count;
+                    Place {
+                        phase: ORPHANS,
+                        after,
+                    }
+                }
+                None => return self.finish(conn, vault_id),
+            }
+        };
+        self.place = Some(next);
+        if self.saved_at.elapsed() >= SAVE_EVERY {
+            self.write_down(conn, vault_id)?;
+        }
+        Ok(None)
     }
+
+    /// Writes what differs among the notes after `after` and returns the place
+    /// reached.
+    fn notes(&mut self, conn: &Connection, vault_id: &str, after: &str) -> Result<Place, String> {
+        let chunk = read_chunk(conn, vault_id, after)?;
+        let Some(mut reached) = chunk.last else {
+            return Ok(Place {
+                phase: ORPHANS,
+                after: String::new(),
+            });
+        };
+        let mut stale = chunk.stale.as_slice();
+        while !stale.is_empty() {
+            let hold = write_chunk(conn, stale)?;
+            self.written += hold.done;
+            if let Some(before) = hold.changed_at {
+                // Read again from the note that changed.
+                reached = before;
+                break;
+            }
+            stale = &stale[hold.done..];
+            if !stale.is_empty() {
+                std::thread::sleep(PAUSE);
+            }
+        }
+        Ok(Place {
+            phase: NOTES,
+            after: reached,
+        })
+    }
+
+    fn finish(&mut self, conn: &Connection, vault_id: &str) -> Result<Option<Outcome>, String> {
+        // Another build may have written behind the place reached.
+        let foreign = super::note_foreign_writes(conn, vault_id, false)?;
+        if foreign || (self.saved && load(conn, vault_id)?.is_none()) {
+            self.saved = false;
+            self.place = Some(Place::start());
+            return Ok(None);
+        }
+        if self.saved {
+            forget_place(conn, vault_id)?;
+        }
+        Ok(Some(Outcome::Done(self.written)))
+    }
+}
+
+fn forget_place(conn: &Connection, vault_id: &str) -> Result<(), String> {
+    conn.execute(
+        "DELETE FROM maintenance_state WHERE vault_id=?1 AND task=?2",
+        params![vault_id, TASK],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// Length and modification time, to tell whether a file is still the one read.
@@ -664,12 +746,34 @@ mod tests {
     impl Vault {
         /// `notes` notes, each with a tag and an alias of its own, not indexed.
         fn new(notes: usize) -> Self {
+            Self::in_database(notes, None)
+        }
+
+        /// The database is a file in the vault folder, so that a second
+        /// connection can hold it.
+        fn on_disk(notes: usize) -> Self {
+            Self::in_database(notes, Some(".test.sqlite"))
+        }
+
+        fn lock_database(&self) -> Connection {
+            let other = Connection::open(self.root.join(".test.sqlite")).unwrap();
+            other.execute_batch("BEGIN IMMEDIATE").unwrap();
+            self.conn()
+                .busy_timeout(Duration::from_millis(20))
+                .unwrap();
+            other
+        }
+
+        fn in_database(notes: usize, file: Option<&str>) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let root = crate::path_util::resolve_vault_root(dir.path()).unwrap();
             for i in 0..notes {
                 std::fs::write(root.join(format!("n{i:04}.md")), text(i)).unwrap();
             }
-            let database = crate::db::Database::open(":memory:").unwrap();
+            let database = match file {
+                Some(file) => crate::db::Database::open(root.join(file)).unwrap(),
+                None => crate::db::Database::open(":memory:").unwrap(),
+            };
             let scope = Scope {
                 vault_id: super::super::vault(&database.conn, &root).unwrap(),
                 root: root.clone(),
@@ -1007,5 +1111,71 @@ mod tests {
              FROM tags t WHERE note_id > 'a' AND note_id < 'b' ORDER BY note_id LIMIT 2000",
         );
         assert!(tags.contains("note_id>?") && !tags.contains("TEMP B-TREE"), "{tags}");
+    }
+
+    #[test]
+    fn a_locked_database_only_delays_the_pass() {
+        let vault = Vault::on_disk(5);
+        vault.index();
+        vault.set_stamp(0);
+        vault.conn().execute_batch("DELETE FROM tags").unwrap();
+        let other = vault.lock_database();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            other.execute_batch("COMMIT").unwrap();
+        });
+        reconcile_legacy_tags(vault.conn(), &vault.scope.vault_id, || true).unwrap();
+        holder.join().unwrap();
+        assert_eq!(vault.number("SELECT count(*) FROM tags"), 5);
+        assert_eq!(vault.number("SELECT tags_reconciled_v1 FROM knowledge_vaults"), 1);
+    }
+
+    #[test]
+    fn a_locked_database_does_not_hold_back_the_end_of_the_pass() {
+        let vault = Vault::on_disk(5);
+        vault.index();
+        vault.set_stamp(0);
+        let other = vault.lock_database();
+        let wanted = Cell::new(20);
+        let id = vault.scope.vault_id.clone();
+        vault.conn().execute_batch("").unwrap();
+        // Nothing differs, so only the stamp has to wait; then the vault is left.
+        let started = Instant::now();
+        reconcile_legacy_tags(vault.conn(), &id, || {
+            wanted.set(wanted.get() - 1);
+            wanted.get() > 0
+        })
+        .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        other.execute_batch("COMMIT").unwrap();
+    }
+
+    #[test]
+    fn a_vault_left_during_a_lock_stops_the_pass_without_an_error() {
+        let vault = Vault::on_disk(5);
+        vault.index();
+        vault.set_stamp(0);
+        vault.conn().execute_batch("DELETE FROM tags").unwrap();
+        let other = vault.lock_database();
+        let left = Cell::new(6u32);
+        reconcile_legacy_tags(vault.conn(), &vault.scope.vault_id, || {
+            left.set(left.get().saturating_sub(1));
+            left.get() > 0
+        })
+        .unwrap();
+        other.execute_batch("COMMIT").unwrap();
+        assert_eq!(vault.number("SELECT count(*) FROM tags"), 0);
+        assert_eq!(vault.number("SELECT tags_reconciled_v1 FROM knowledge_vaults"), 0);
+    }
+
+    #[test]
+    fn another_error_ends_the_pass_after_a_few_tries() {
+        let vault = Vault::legacy(5);
+        vault.conn().execute_batch("DROP TABLE aliases").unwrap();
+        files_read();
+        let error = reconcile_legacy_tags(vault.conn(), &vault.scope.vault_id, || true).unwrap_err();
+        assert!(error.contains("aliases"), "{error}");
+        // The first note of the chunk each time, and no spinning.
+        assert_eq!(files_read(), 1 + ERROR_TRIES as usize);
     }
 }

@@ -862,12 +862,15 @@ pub(crate) fn prepare_beside(app: &tauri::AppHandle) {
         .name("prism-topic-counts".into())
         .spawn(move || {
             let counted = crate::knowledge::current(&app).and_then(|scope| {
-                let conn = crate::db::init_db(&app)?;
-                // A first index counts when it ends.
-                if crate::vault_tree::first_index_pending(&conn, &scope.vault_id) {
-                    return Ok(());
-                }
-                store::check_on_open(&conn, &scope.vault_id, &scope.root).map(|_| ())
+                let wanted = || crate::db::vault_is_active(&app, &scope.vault_id);
+                crate::db::retry_busy(&wanted, || {
+                    let conn = crate::db::init_db(&app)?;
+                    // A first index counts when it ends.
+                    if crate::vault_tree::first_index_pending(&conn, &scope.vault_id) {
+                        return Ok(());
+                    }
+                    store::check_on_open(&conn, &scope.vault_id, &scope.root).map(|_| ())
+                })
             });
             if let Err(error) = counted {
                 log::warn!("topic counts: {error}");
@@ -1197,6 +1200,26 @@ mod tests {
             assert!(open(), "{what}");
             v.check(what);
         }
+    }
+
+    #[test]
+    fn a_difference_that_cannot_be_marked_is_not_passed_over() {
+        let v = Stored::new();
+        let a = v.save("a.md", "physics");
+        v.check("first view");
+        v.conn
+            .execute("INSERT INTO tags(note_id,tag_name) VALUES(?1,'math')", [&a])
+            .unwrap();
+        let vault: i64 = v
+            .conn
+            .query_row("SELECT vault FROM topic_vaults WHERE vault_id=?1", [&v.vault], |r| r.get(0))
+            .unwrap();
+        let other = Connection::open(v._dir.path().join("topics.sqlite")).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        v.conn.busy_timeout(std::time::Duration::from_millis(20)).unwrap();
+        let error = store::compare(&v.conn, vault, &v.vault, &super::vault_path_range(&v.root))
+            .expect_err("the difference was dropped");
+        assert!(crate::db::is_busy(&error), "{error}");
     }
 
     #[test]

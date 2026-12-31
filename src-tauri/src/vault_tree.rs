@@ -1669,20 +1669,39 @@ fn index_active_vault(
     Ok(outcome)
 }
 
+/// An index pass nobody waits for: after a busy database it runs again, and
+/// goes on from the notes it has committed. `tries` counts the runs.
+pub(crate) fn index_in_background<T>(
+    wanted: &dyn Fn() -> bool,
+    tries: &std::cell::Cell<usize>,
+    mut index: impl FnMut() -> Result<T, String>,
+) -> Result<T, String> {
+    db::retry_busy(wanted, || {
+        tries.set(tries.get() + 1);
+        index()
+    })
+}
+
 /// Starts the background index for a claim the caller holds.
 fn spawn_claimed_index(app: AppHandle, root: PathBuf, key: String) {
     std::thread::spawn(move || {
         let runtime = app.state::<crate::knowledge::KnowledgeRuntime>();
         let router = runtime.path_router.clone();
+        let wanted = || runtime.scope_for(&root).is_ok();
+        let tries = std::cell::Cell::new(0);
         drive_reconcile(
             &router,
             &key,
             || runtime.scope_for(&root).ok(),
-            || index_active_vault(&app, &root),
+            || index_in_background(&wanted, &tries, || index_active_vault(&app, &root)),
             |result| {
                 let conn = db::init_db(&app).ok();
                 match result {
                     Ok(outcome) => {
+                        // What an earlier try committed is in no change list.
+                        if tries.get() > 1 {
+                            emit_tree_resync(&app, conn.as_ref(), &root, &key, "bulk");
+                        }
                         emit_reconcile_diff(&app, conn.as_ref(), &root, &key, &outcome);
                         crate::knowledge::jobs::resume_embeddings(app.clone());
                     }
@@ -2518,5 +2537,41 @@ mod tests {
         // Moving a folder into itself is rejected at the relocation layer; helper
         // remove cleans up remaining X row's child count.
         assert_eq!(counts("X").0, 0);
+    }
+
+    #[test]
+    fn a_first_index_survives_a_locked_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        for i in 0..5 {
+            std::fs::write(root.join(format!("n{i}.md")), "@tag").unwrap();
+        }
+        let file = root.join(".test.sqlite");
+        let database = crate::db::Database::open(&file).unwrap();
+        let conn = &database.conn;
+        let scope = crate::knowledge::Scope {
+            vault_id: crate::knowledge::vault(conn, &root).unwrap(),
+            root: root.clone(),
+            generation: "g".into(),
+        };
+        let other = rusqlite::Connection::open(&file).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        conn.busy_timeout(std::time::Duration::from_millis(20)).unwrap();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            other.execute_batch("COMMIT").unwrap();
+        });
+        let tries = std::cell::Cell::new(0);
+        index_in_background(&|| true, &tries, || {
+            crate::engine::indexer::index_vault_with_conn(&root, conn, &scope, None)
+        })
+        .unwrap();
+        holder.join().unwrap();
+        assert!(tries.get() > 1, "the database was not busy");
+        let notes: i64 = conn
+            .query_row("SELECT count(*) FROM tags", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(notes, 5);
+        assert!(!first_index_pending(conn, &scope.vault_id));
     }
 }
