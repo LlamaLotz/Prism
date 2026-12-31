@@ -25,7 +25,10 @@ const HIDE_BATCH: usize = 100;
 /// The most notes whose heavy rows go in one transaction.
 const PURGE_BATCH: usize = 25;
 /// Notes done between looks at the clock, and the least a transaction does.
+/// The first pass takes up to [`HIDE_STEP_MAX`] while they go quickly: each
+/// step runs its statements once, whatever its size.
 const HIDE_STEP: usize = 10;
+const HIDE_STEP_MAX: usize = 40;
 const PURGE_STEP: usize = 5;
 /// About the longest a transaction of either pass goes on.
 const HOLD_BUDGET: Duration = Duration::from_millis(100);
@@ -238,6 +241,7 @@ pub(crate) fn hide(
     let mut hidden = Hidden::default();
     let mut next = 0;
     let mut held = Duration::ZERO;
+    let mut size = HIDE_STEP;
     while next < paths.len() || folder_rows.is_some() {
         if held >= HIDE_HELD_BEFORE_PAUSE {
             std::thread::sleep(STEP_PAUSE);
@@ -254,8 +258,10 @@ pub(crate) fn hide(
         let first = next;
         let mut taken: Vec<String> = Vec::new();
         while next < paths.len() && next - first < HIDE_BATCH {
-            let step = &paths[next..paths.len().min(next + HIDE_STEP)];
+            let end = paths.len().min(next + size).min(first + HIDE_BATCH);
+            let step = &paths[next..end];
             next += step.len();
+            let step_started = Instant::now();
             let gone: Vec<&String> = step.iter().filter(|path| is_gone(path)).collect();
             // Asked after the files were looked for, which would all be
             // missing had the vault gone.
@@ -265,6 +271,9 @@ pub(crate) fn hide(
                 hide_batch(&tx, vault_id, &json)?;
                 taken.extend(gone.into_iter().cloned());
             }
+            // About a quarter of the budget a step, at this pace.
+            let pace = (HOLD_BUDGET / 4).as_micros() / step_started.elapsed().as_micros().max(1);
+            size = (size * pace.min(2) as usize).clamp(HIDE_STEP, HIDE_STEP_MAX);
             if started.elapsed() >= HOLD_BUDGET {
                 break;
             }
