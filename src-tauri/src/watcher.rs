@@ -22,17 +22,8 @@ const BURST_EVENTS: usize = 100;
 const EVENT_CHANNEL_CAPACITY: usize = 8192;
 const MAX_FOLDER_RECONCILES: usize = 50;
 const MAX_BATCH_FILES: usize = 50;
-
-/// Directory-prefix self-write mask with TTL (used by relocation moves to
-/// suppress the OS `notify` event storm for large folder moves).
-pub fn mark_prefix(path: &Path) {
-    crate::engine::indexer::mark_prefix(path);
-}
-
-/// Directory-prefix mask with a custom TTL in milliseconds.
-pub fn suppress_prefix_self_write(path: &Path, delay_ms: u64) {
-    crate::engine::indexer::suppress_prefix_self_write(path, delay_ms);
-}
+/// How often places whose mask has ended are looked at.
+const MASK_CHECK_MS: u64 = 500;
 
 #[derive(serde::Serialize, Clone)]
 pub struct VaultChangePayload {
@@ -60,7 +51,7 @@ struct RenameState {
 impl RenameState {
     fn break_adjacent(&mut self, pending: &mut HashMap<PathBuf, EventKind>) -> bool {
         if let Some(old) = self.adjacent_from.take() {
-            pending.insert(old, EventKind::Remove(RemoveKind::File));
+            removed_from(old, pending);
             true
         } else {
             false
@@ -70,9 +61,46 @@ impl RenameState {
     fn flush_all(&mut self, pending: &mut HashMap<PathBuf, EventKind>) {
         let _ = self.break_adjacent(pending);
         for (_, old) in self.tracked.drain() {
-            pending.insert(old, EventKind::Remove(RemoveKind::File));
+            removed_from(old, pending);
         }
     }
+}
+
+/// A rename's old name that no new name followed. A masked one is compared with
+/// the disk when its mask ends.
+fn removed_from(old: PathBuf, pending: &mut HashMap<PathBuf, EventKind>) {
+    if !is_self_write(&old) {
+        pending.insert(old, EventKind::Remove(RemoveKind::File));
+    }
+}
+
+/// Puts a rename among those still to be followed, kept by the new name.
+/// Renames of one file in a row are one rename.
+fn hold_rename(held: &mut HashMap<PathBuf, PathBuf>, from: PathBuf, to: PathBuf) {
+    let first = held.remove(&from).unwrap_or(from);
+    held.insert(to, first);
+}
+
+/// Takes the renames that have no masked side. The others wait: a masked side
+/// only says that the app is writing there, not what the other side holds.
+fn due_renames(held: &mut HashMap<PathBuf, PathBuf>) -> Vec<(PathBuf, PathBuf)> {
+    let due: Vec<PathBuf> = held
+        .iter()
+        .filter(|(to, from)| !is_self_write(to) && !is_self_write(from))
+        .map(|(to, _)| to.clone())
+        .collect();
+    due.into_iter()
+        .filter_map(|to| held.remove(&to).map(|from| (from, to)))
+        .collect()
+}
+
+fn rename_sides<'a>(
+    renames: impl IntoIterator<Item = (&'a PathBuf, &'a PathBuf)>,
+) -> HashSet<String> {
+    renames
+        .into_iter()
+        .flat_map(|(a, b)| [crate::path_util::path_id(a), crate::path_util::path_id(b)])
+        .collect()
 }
 
 #[derive(Default)]
@@ -120,20 +148,31 @@ fn queue_event(
         let from = ev.paths[0].clone();
         let to = ev.paths[ev.paths.len() - 1].clone();
         let broke = rename_state.break_adjacent(pending);
-        if is_self_write(&from)
-            || is_self_write(&to)
-            || is_hidden_under(root, &from)
-            || is_hidden_under(root, &to)
-        {
-            return broke;
-        }
+        let hidden = |path: &Path| is_hidden_under(root, path);
         if from.is_dir() || to.is_dir() {
-            push_reconcile_folder(reconcile, &from);
-            push_reconcile_folder(reconcile, &to);
-            return true;
+            let mut queued = broke;
+            for path in [&from, &to] {
+                if !hidden(path) && !is_self_write(path) {
+                    push_reconcile_folder(reconcile, path);
+                    queued = true;
+                }
+            }
+            return queued;
         }
-        if !is_markdown(&from) || !is_markdown(&to) {
-            return broke;
+        let shown = |path: &Path| !hidden(path) && is_markdown(path);
+        if !shown(&from) || !shown(&to) {
+            // To the vault this is a note leaving or arriving.
+            let mut queued = broke;
+            for (path, kind) in [
+                (from, EventKind::Remove(RemoveKind::File)),
+                (to, EventKind::Create(CreateKind::File)),
+            ] {
+                if shown(&path) && !is_self_write(&path) {
+                    pending.insert(path, kind);
+                    queued = true;
+                }
+            }
+            return queued;
         }
         // Linux reports From, To and Both for one rename; pair it once.
         if !renames.last().is_some_and(|last| last.0 == from && last.1 == to) {
@@ -148,10 +187,14 @@ fn queue_event(
         let Some(from) = ev.paths.first().cloned() else {
             return false;
         };
-        if is_self_write(&from) || is_hidden_under(root, &from) {
+        if is_hidden_under(root, &from) {
             return rename_state.break_adjacent(pending);
         }
         let broke = rename_state.break_adjacent(pending);
+        // A masked note is kept: its new name may be one the app is not writing.
+        if !is_markdown(&from) && is_self_write(&from) {
+            return broke;
+        }
         if !is_markdown(&from) {
             // Rename-from events carry no type on Windows and the path is gone,
             // so this may be a folder (whose name can contain a dot). Paths
@@ -161,7 +204,7 @@ fn queue_event(
         }
         if let Some(tracker) = ev.tracker() {
             if let Some(prev) = rename_state.tracked.insert(tracker, from) {
-                pending.insert(prev, EventKind::Remove(RemoveKind::File));
+                removed_from(prev, pending);
             }
         } else {
             rename_state.adjacent_from = Some(from);
@@ -175,11 +218,14 @@ fn queue_event(
         let Some(to) = ev.paths.first().cloned() else {
             return false;
         };
-        if is_self_write(&to) || is_hidden_under(root, &to) {
+        if is_hidden_under(root, &to) {
             return rename_state.break_adjacent(pending);
         }
         if to.is_dir() {
-            rename_state.break_adjacent(pending);
+            let broke = rename_state.break_adjacent(pending);
+            if is_self_write(&to) {
+                return broke;
+            }
             push_reconcile_folder(reconcile, &to);
             return true;
         }
@@ -190,14 +236,14 @@ fn queue_event(
             let _ = rename_state.break_adjacent(pending);
             if let Some(from) = rename_state.tracked.remove(&tracker) {
                 renames.push((from, to));
-            } else {
+            } else if !is_self_write(&to) {
                 pending.insert(to, ev.kind);
             }
             return true;
         }
         if let Some(from) = rename_state.adjacent_from.take() {
             renames.push((from, to));
-        } else {
+        } else if !is_self_write(&to) {
             pending.insert(to, ev.kind);
         }
         return true;
@@ -247,14 +293,24 @@ pub fn start_vault_watcher(
             crate::vault_tree::note_missed_changes(&root_cb);
             return;
         };
-        if let Some(path) = event.paths.first() {
-            // Drop app-initiated writes (link footers, H1 syncs, rename
-            // rewrites) and hidden vault-relative paths so they never trigger
-            // a re-indexing loop. The hidden test is relative to the vault,
-            // so a vault inside a dot-folder still receives events.
-            if is_self_write(path) || is_hidden_under(&root_cb, path) {
-                return;
-            }
+        // Drop app-initiated writes (link footers, H1 syncs, rename
+        // rewrites) and hidden vault-relative paths so they never trigger
+        // a re-indexing loop. The hidden test is relative to the vault,
+        // so a vault inside a dot-folder still receives events.
+        // A rename has two names, and either may be the one that matters:
+        // it is dropped only when both are hidden.
+        let rename = matches!(event.kind, EventKind::Modify(ModifyKind::Name(_)));
+        let dropped = if rename {
+            !event.paths.is_empty()
+                && event.paths.iter().all(|path| is_hidden_under(&root_cb, path))
+        } else {
+            event
+                .paths
+                .first()
+                .is_some_and(|path| is_self_write(path) || is_hidden_under(&root_cb, path))
+        };
+        if dropped {
+            return;
         }
         match tx.try_send(event) {
             Ok(()) => {}
@@ -277,11 +333,18 @@ pub fn start_vault_watcher(
         let _watcher = watcher;
         let mut pending: HashMap<PathBuf, EventKind> = HashMap::new();
         let mut renames: Vec<(PathBuf, PathBuf)> = Vec::new();
+        // Followed renames wait here while a side is masked: new name to old.
+        let mut held: HashMap<PathBuf, PathBuf> = HashMap::new();
         let mut rename_state = RenameState::default();
         let mut reconcile = ReconcileState::default();
         let mut first_event: Option<tokio::time::Instant> = None;
         let mut last_event: Option<tokio::time::Instant> = None;
         let mut burst = 0usize;
+        // What ended before this watcher ran is covered by the index pass
+        // that goes with opening a vault.
+        crate::engine::indexer::take_ended_masks(&root);
+        let mut mask_check = tokio::time::interval(Duration::from_millis(MASK_CHECK_MS));
+        mask_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
             let deadline = first_event.map(|first| {
@@ -296,6 +359,27 @@ pub fn start_vault_watcher(
                     // Nothing is seen from here until a watcher runs again.
                     crate::vault_tree::note_missed_changes(&root);
                     break;
+                }
+                _ = mask_check.tick() => {
+                    let mut ended = crate::engine::indexer::take_ended_masks(&root);
+                    let due = due_renames(&mut held);
+                    if !ended.is_empty() {
+                        // The two sides of a rename are compared together.
+                        let paired = rename_sides(
+                            held.iter()
+                                .chain(renames.iter().map(|(a, b)| (a, b)))
+                                .chain(due.iter().map(|(a, b)| (a, b))),
+                        );
+                        ended.retain(|path| !paired.contains(&crate::path_util::path_id(path)));
+                    }
+                    if !ended.is_empty() || !due.is_empty() {
+                        let app = app_handle.clone();
+                        let root_clone = root.clone();
+                        let _ = tauri::async_runtime::spawn_blocking(move || {
+                            check_unmasked(&app, &root_clone, ended, due);
+                        })
+                        .await;
+                    }
                 }
                 _ = async {
                     match deadline {
@@ -325,8 +409,15 @@ pub fn start_vault_watcher(
                         }
                     }
                     rename_state.flush_all(&mut pending);
-                    let batch = std::mem::take(&mut pending);
-                    let paired = std::mem::take(&mut renames);
+                    let mut batch = std::mem::take(&mut pending);
+                    for (from, to) in std::mem::take(&mut renames) {
+                        hold_rename(&mut held, from, to);
+                    }
+                    if !held.is_empty() {
+                        let paired = rename_sides(held.iter());
+                        batch.retain(|path, _| !paired.contains(&crate::path_util::path_id(path)));
+                    }
+                    let due = due_renames(&mut held);
                     let full_reconcile = std::mem::take(&mut reconcile.full);
                     let affected_folders: Vec<PathBuf> =
                         std::mem::take(&mut reconcile.folders).into_iter().collect();
@@ -339,7 +430,7 @@ pub fn start_vault_watcher(
                         crate::vault_tree::note_missed_changes(&root);
                     }
                     if batch.is_empty()
-                        && paired.is_empty()
+                        && due.is_empty()
                         && affected_folders.is_empty()
                         && !full_reconcile
                         && !overflowed
@@ -354,6 +445,11 @@ pub fn start_vault_watcher(
                         "bulk"
                     };
                     let _ = tauri::async_runtime::spawn_blocking(move || {
+                        // First, so a note keeps its id and history before a
+                        // reconcile can see its old name as gone.
+                        if !due.is_empty() {
+                            check_unmasked(&app, &root_clone, Vec::new(), due);
+                        }
                         if overflowed || full_reconcile {
                             reconcile_vault(&app, &root_clone, reason);
                             return;
@@ -377,17 +473,14 @@ pub fn start_vault_watcher(
                         }
                         // Bounded pieces, so a save never waits behind a
                         // transaction covering thousands of files.
-                        let mut paired = paired.into_iter();
                         let mut batch = batch.into_iter();
                         loop {
                             let piece: HashMap<PathBuf, EventKind> =
                                 batch.by_ref().take(MAX_BATCH_FILES).collect();
-                            let renames: Vec<_> =
-                                paired.by_ref().take(MAX_BATCH_FILES).collect();
-                            if piece.is_empty() && renames.is_empty() {
+                            if piece.is_empty() {
                                 break;
                             }
-                            process_batch(&app, &root_clone, piece, renames);
+                            process_batch(&app, &root_clone, piece, Vec::new());
                         }
                     })
                     .await;
@@ -420,6 +513,284 @@ pub fn start_vault_watcher(
     });
 
     Ok(())
+}
+
+/// What a place whose mask ended needs, to agree with the disk again.
+#[derive(Debug, PartialEq)]
+enum Unmasked {
+    Folder(PathBuf),
+    Note(PathBuf, EventKind),
+    /// The file has another name, or the same in another letter case.
+    Renamed(PathBuf, PathBuf),
+}
+
+/// Compares `place` with the index by stat alone; no file is read. `None` when
+/// they agree. A folder is left to the folder reconcile, which does the same
+/// for all that is in it.
+fn unmasked_change(
+    conn: &rusqlite::Connection,
+    scope: &crate::knowledge::Scope,
+    place: &Path,
+) -> Option<Unmasked> {
+    if is_hidden_under(&scope.root, place) {
+        return None;
+    }
+    if place.is_dir() {
+        return Some(Unmasked::Folder(place.to_path_buf()));
+    }
+    if !is_markdown(place) {
+        return (!place.exists()).then(|| Unmasked::Folder(place.to_path_buf()));
+    }
+    let id = crate::path_util::path_id(place);
+    let row: Option<(Option<i64>, Option<i64>)> = conn
+        .query_row(
+            "SELECT n.mtime_ns,n.size_bytes FROM notes n
+             JOIN knowledge_notes k ON k.path=n.id AND k.deleted=0 AND k.vault_id=?2
+             WHERE n.id=?1",
+            params![id, scope.vault_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .ok()?;
+    match fs::symlink_metadata(place) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(match row {
+            Some(_) => Unmasked::Note(place.to_path_buf(), EventKind::Remove(RemoveKind::File)),
+            // A folder can be named like a note.
+            None => Unmasked::Folder(place.to_path_buf()),
+        }),
+        Err(_) => None,
+        Ok(_) => {
+            if let Some(spelled) = crate::engine::indexer::spelled_on_disk(&scope.root, place) {
+                return match row {
+                    Some(_) => Some(Unmasked::Renamed(place.to_path_buf(), spelled)),
+                    None => unmasked_change(conn, scope, &spelled),
+                };
+            }
+            let on_disk = crate::vault_tree::stat_for_path(place);
+            match row {
+                None => Some(Unmasked::Note(
+                    place.to_path_buf(),
+                    EventKind::Create(CreateKind::File),
+                )),
+                Some(indexed) if indexed != on_disk => Some(Unmasked::Note(
+                    place.to_path_buf(),
+                    EventKind::Modify(ModifyKind::Any),
+                )),
+                Some(_) => None,
+            }
+        }
+    }
+}
+
+/// `unmasked_change`, judged while no save is half done: a save holds the
+/// mutation lock from writing its file until the index has it, however long a
+/// busy database makes that. A file that holds what is indexed under another
+/// stat, as some saves leave it, is not a change either.
+fn settled_change(
+    conn: &rusqlite::Connection,
+    scope: &crate::knowledge::Scope,
+    place: &Path,
+) -> Option<Unmasked> {
+    let _saves = crate::knowledge::operations::lock_batch().ok()?;
+    judged_change(conn, scope, place)
+}
+
+fn judged_change(
+    conn: &rusqlite::Connection,
+    scope: &crate::knowledge::Scope,
+    place: &Path,
+) -> Option<Unmasked> {
+    match unmasked_change(conn, scope, place)? {
+        Unmasked::Note(path, EventKind::Modify(_)) if record_same_content(conn, scope, &path) => {
+            None
+        }
+        change => Some(change),
+    }
+}
+
+/// What a rename from `from` to `to` asks of the index, going by what the disk
+/// holds now. The note moves, with its id and history, only when its old file
+/// is gone; otherwise each name is compared with the index by itself.
+fn renamed_change(
+    conn: &rusqlite::Connection,
+    scope: &crate::knowledge::Scope,
+    from: &Path,
+    to: &Path,
+) -> Vec<Unmasked> {
+    let Ok(_saves) = crate::knowledge::operations::lock_batch() else {
+        return Vec::new();
+    };
+    let shown = |path: &Path| !is_hidden_under(&scope.root, path) && is_markdown(path);
+    let there = |path: &Path| crate::relocation::on_disk(&scope.root, path);
+    if from != to
+        && shown(from)
+        && shown(to)
+        && !there(from)
+        && there(to)
+        && to.is_file()
+        && is_indexed(conn, from)
+        && !is_indexed(conn, to)
+    {
+        return vec![Unmasked::Renamed(from.to_path_buf(), to.to_path_buf())];
+    }
+    let mut changes: Vec<Unmasked> = judged_change(conn, scope, from).into_iter().collect();
+    if let Some(change) = judged_change(conn, scope, to) {
+        if !changes.contains(&change) {
+            changes.push(change);
+        }
+    }
+    changes
+}
+
+fn is_indexed(conn: &rusqlite::Connection, path: &Path) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM knowledge_notes WHERE path=?1 AND deleted=0)",
+        params![crate::path_util::path_id(path)],
+        |r| r.get(0),
+    )
+    .unwrap_or(false)
+}
+
+/// Gives the note's row its new path. What is left of a note once removed from
+/// that path makes way: a path has one row.
+fn move_knowledge_row(
+    conn: &rusqlite::Connection,
+    old: &str,
+    new: &str,
+    title: &str,
+) -> Result<(), String> {
+    crate::knowledge::record_path_change(conn, old, "note_moved")?;
+    let removed: Option<String> = conn
+        .query_row(
+            "SELECT id FROM knowledge_notes WHERE path=?1 AND deleted<>0",
+            params![new],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if let Some(id) = removed {
+        crate::knowledge::delete_note_fts_rows(conn, &id)?;
+        crate::knowledge::delete_note_edges(conn, &id, new)?;
+        for sql in [
+            "DELETE FROM knowledge_chunk_blocks WHERE note_id=?1",
+            "DELETE FROM knowledge_blocks WHERE note_id=?1",
+            "DELETE FROM knowledge_notes WHERE id=?1",
+        ] {
+            conn.execute(sql, params![id]).map_err(|e| e.to_string())?;
+        }
+    }
+    conn.execute(
+        "UPDATE knowledge_notes
+         SET path=?1, title=?2, revision=revision+1, updated_at=unixepoch()
+         WHERE path=?3",
+        params![new, title, old],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Whether `path` holds the text the index has for it; its stat is then noted.
+fn record_same_content(
+    conn: &rusqlite::Connection,
+    scope: &crate::knowledge::Scope,
+    path: &Path,
+) -> bool {
+    let id = crate::path_util::path_id(path);
+    let (mtime_ns, size_bytes) = crate::vault_tree::stat_for_path(path);
+    let Ok(content) = fs::read_to_string(path) else {
+        return false;
+    };
+    let indexed: Option<String> = conn
+        .query_row(
+            "SELECT hash FROM knowledge_notes WHERE path=?1 AND vault_id=?2 AND deleted=0",
+            params![id, scope.vault_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap_or(None);
+    if indexed.as_deref() != Some(crate::knowledge::blocks::hash(&content).as_str()) {
+        return false;
+    }
+    // Only spares the next comparison a read, so a busy database is no matter.
+    let _ = conn.execute(
+        "UPDATE notes SET mtime_ns=?2,size_bytes=?3 WHERE id=?1",
+        params![id, mtime_ns, size_bytes],
+    );
+    let _ = conn.execute(
+        "UPDATE knowledge_notes SET mtime_ns=?2,size_bytes=?3 WHERE path=?1",
+        params![id, mtime_ns, size_bytes],
+    );
+    true
+}
+
+/// Picks up what others changed where a mask has just ended, and what renames
+/// left behind, and reports it like any other change.
+fn check_unmasked(
+    app: &AppHandle,
+    root: &Path,
+    places: Vec<PathBuf>,
+    renamed: Vec<(PathBuf, PathBuf)>,
+) {
+    let Ok(scope) = crate::knowledge::current(app) else {
+        return;
+    };
+    if !crate::path_util::same_root(&scope.root, root) {
+        return;
+    }
+    let wanted = || watched(app, root);
+    let conn = match crate::db::retry_busy(&wanted, || db::init_db(app)) {
+        Ok(conn) => conn,
+        Err(error) => {
+            crate::vault_tree::note_missed_changes(root);
+            log::error!("Check after a mask skipped: {error}");
+            return;
+        }
+    };
+    let mut folders = Vec::new();
+    let mut notes = Vec::new();
+    let mut renames = Vec::new();
+    let mut full = false;
+    // Renames first: judged alone, an old name would be a removed note.
+    let changes = renamed
+        .iter()
+        .flat_map(|(from, to)| renamed_change(&conn, &scope, from, to))
+        .chain(places.iter().filter_map(|place| settled_change(&conn, &scope, place)));
+    for change in changes {
+        match change {
+            Unmasked::Folder(folder) => folders.push(folder),
+            Unmasked::Note(path, kind) => notes.push((path, kind)),
+            Unmasked::Renamed(old, new) => {
+                if !is_indexed(&conn, &new) {
+                    renames.push((old, new));
+                } else if let Some(parent) = new.parent().filter(|p| {
+                    !crate::path_util::same_root(p, &scope.root)
+                }) {
+                    // Both spellings have a row: the reconcile makes one.
+                    folders.push(parent.to_path_buf());
+                } else {
+                    full = true;
+                }
+            }
+        }
+    }
+    let folders = known_affected_folders(&conn, root, folders);
+    if full || folders.len() > MAX_FOLDER_RECONCILES {
+        reconcile_vault(app, root, "bulk");
+        return;
+    }
+    if !folders.is_empty() {
+        reconcile_folders(app, root, &folders, "bulk");
+    }
+    let mut notes = notes.into_iter();
+    let mut renames = renames.into_iter();
+    loop {
+        let piece: HashMap<PathBuf, EventKind> = notes.by_ref().take(MAX_BATCH_FILES).collect();
+        let renamed: Vec<_> = renames.by_ref().take(MAX_BATCH_FILES).collect();
+        if piece.is_empty() && renamed.is_empty() {
+            break;
+        }
+        process_batch(app, root, piece, renamed);
+    }
 }
 
 /// Drops paths that are neither a folder on disk nor known to the index, such
@@ -803,9 +1174,8 @@ fn process_batch(
     }
 
     for (from, to) in paired_renames {
-        if is_self_write(&from)
-            || is_self_write(&to)
-            || is_hidden_under(root, &from)
+        // Masks are no matter here: the caller saw the old file gone.
+        if is_hidden_under(root, &from)
             || is_hidden_under(root, &to)
             || !is_markdown(&from)
             || !is_markdown(&to)
@@ -1360,14 +1730,7 @@ fn apply_rename_in_tx(
         out
     };
     if old_id != new_id {
-        crate::knowledge::record_path_change(conn, old_id, "note_moved")?;
-        conn.execute(
-            "UPDATE knowledge_notes
-             SET path=?1, title=?2, revision=revision+1, updated_at=unixepoch()
-             WHERE path=?3",
-            params![new_id, rename.new_title, old_id],
-        )
-        .map_err(|e| e.to_string())?;
+        move_knowledge_row(conn, old_id, new_id, &rename.new_title)?;
     }
     for (table, column) in [
         ("knowledge_embedding_provenance", "path"),
@@ -1882,11 +2245,14 @@ mod tests {
         other.execute_batch("BEGIN IMMEDIATE").unwrap();
         let holder = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(400));
-            // Saves get the mutation lock while the batch waits.
-            let free = (0..200).any(|_| {
+            // Saves get the mutation lock while the batch waits. Other tests
+            // take the same lock, so the poll has to outlast them.
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            let mut free = false;
+            while !free && std::time::Instant::now() < until {
                 std::thread::sleep(std::time::Duration::from_millis(1));
-                crate::knowledge::operations::try_lock().unwrap().is_some()
-            });
+                free = crate::knowledge::operations::try_lock().unwrap().is_some();
+            }
             other.execute_batch("COMMIT").unwrap();
             free
         });
@@ -1894,5 +2260,270 @@ mod tests {
         tx.commit().unwrap();
         drop(guard);
         assert!(holder.join().unwrap(), "the lock was held all along");
+    }
+
+    #[test]
+    fn what_changed_under_a_mask_is_told_by_stat() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir_all(root.join("Area")).unwrap();
+        for name in ["Same.md", "Edited.md", "Deleted.md", "Case.md"] {
+            fs::write(root.join(name), "body").unwrap();
+        }
+        let database = db::Database::open(":memory:").unwrap();
+        let scope = crate::knowledge::Scope {
+            vault_id: crate::knowledge::vault(&database.conn, &root).unwrap(),
+            root: root.clone(),
+            generation: "test".into(),
+        };
+        crate::engine::indexer::index_vault_with_conn(&root, &database.conn, &scope, None).unwrap();
+        fs::write(root.join("Edited.md"), "a longer body").unwrap();
+        fs::write(root.join("New.md"), "new").unwrap();
+        fs::remove_file(root.join("Deleted.md")).unwrap();
+
+        // Places are spelled as the rows are, not as `join` spells them.
+        let at = |name: &str| PathBuf::from(crate::path_util::path_id(&root.join(name)));
+        let change = |name: &str| unmasked_change(&database.conn, &scope, &at(name));
+        let note = |name: &str, kind| Some(Unmasked::Note(at(name), kind));
+        assert_eq!(change("Same.md"), None);
+        assert_eq!(change("Never there.md"), Some(Unmasked::Folder(at("Never there.md"))));
+        assert_eq!(
+            change("Edited.md"),
+            note("Edited.md", EventKind::Modify(ModifyKind::Any))
+        );
+        assert_eq!(
+            change("New.md"),
+            note("New.md", EventKind::Create(CreateKind::File))
+        );
+        assert_eq!(
+            change("Deleted.md"),
+            note("Deleted.md", EventKind::Remove(RemoveKind::File))
+        );
+        assert_eq!(change("Area"), Some(Unmasked::Folder(at("Area"))));
+        assert_eq!(change("Gone"), Some(Unmasked::Folder(at("Gone"))));
+        if cfg!(windows) {
+            fs::rename(root.join("Case.md"), root.join("case.md")).unwrap();
+            assert_eq!(
+                change("Case.md"),
+                Some(Unmasked::Renamed(at("Case.md"), at("case.md")))
+            );
+        }
+    }
+
+    /// The mask of a save can end while the save still waits for the database.
+    #[test]
+    fn a_save_that_is_not_indexed_yet_is_not_an_outside_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        fs::write(root.join("Note.md"), "first").unwrap();
+        let file = root.join(".test.sqlite");
+        let database = db::Database::open(&file).unwrap();
+        let conn = &database.conn;
+        let scope = crate::knowledge::Scope {
+            vault_id: crate::knowledge::vault(conn, &root).unwrap(),
+            root: root.clone(),
+            generation: "test".into(),
+        };
+        crate::engine::indexer::index_vault_with_conn(&root, conn, &scope, None).unwrap();
+        let note = PathBuf::from(crate::path_util::path_id(&root.join("Note.md")));
+        let id = note.to_string_lossy().into_owned();
+
+        // A save writes its file and indexes it later, holding the lock.
+        let (written, wrote) = std::sync::mpsc::channel();
+        let (path, vault_id) = (note.clone(), scope.vault_id.clone());
+        let save = std::thread::spawn(move || {
+            let other = db::Database::open(&file).unwrap();
+            let _saving = crate::knowledge::operations::lock().unwrap();
+            fs::write(&path, "first, and more").unwrap();
+            written.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            // As a streamed save leaves it: the text, and not the stat.
+            crate::knowledge::sync(&other.conn, &vault_id, &id, "first, and more").unwrap();
+        });
+        wrote.recv().unwrap();
+        assert_eq!(settled_change(conn, &scope, &note), None);
+        save.join().unwrap();
+        assert_eq!(unmasked_change(conn, &scope, &note), None, "the stat was noted");
+
+        fs::write(&note, "somebody else's text").unwrap();
+        assert_eq!(
+            settled_change(conn, &scope, &note),
+            Some(Unmasked::Note(note.clone(), EventKind::Modify(ModifyKind::Any)))
+        );
+    }
+
+    /// The pairs and the single paths a From and a To event leave behind.
+    fn queued_rename(
+        root: &Path,
+        from: &Path,
+        to: &Path,
+    ) -> (Vec<(PathBuf, PathBuf)>, HashMap<PathBuf, EventKind>) {
+        let mut pending = HashMap::new();
+        let mut renames = Vec::new();
+        let mut rename_state = RenameState::default();
+        let mut reconcile = ReconcileState::default();
+        for (mode, path) in [(RenameMode::From, from), (RenameMode::To, to)] {
+            queue_event(
+                Event::new(EventKind::Modify(ModifyKind::Name(mode))).add_path(path.into()),
+                root,
+                &mut pending,
+                &mut renames,
+                &mut rename_state,
+                &mut reconcile,
+            );
+        }
+        rename_state.flush_all(&mut pending);
+        (renames, pending)
+    }
+
+    #[test]
+    fn a_rename_with_a_masked_side_stays_a_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let (one, two) = (root.join("Case one.md"), root.join("Case two.md"));
+        for masked in [&one, &two] {
+            let mask = crate::engine::indexer::hold_mask(std::slice::from_ref(masked));
+            let (renames, _) = queued_rename(&root, &one, &two);
+            assert_eq!(renames, vec![(one.clone(), two.clone())], "{masked:?}");
+            drop(mask);
+        }
+    }
+
+    #[test]
+    fn a_rename_out_of_sight_leaves_the_note_side_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let note = root.join("x.md");
+        for other in [root.join("x.txt"), root.join(".hidden").join("x.md")] {
+            let (renames, pending) = queued_rename(&root, &note, &other);
+            assert!(renames.is_empty(), "{other:?}");
+            assert!(matches!(pending.get(&note), Some(EventKind::Remove(_))), "{other:?}");
+            let (renames, pending) = queued_rename(&root, &other, &note);
+            assert!(renames.is_empty(), "{other:?}");
+            assert!(pending.contains_key(&note), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn a_rename_of_both_names_at_once_out_of_sight_keeps_the_note_side() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let note = root.join("x.md");
+        for other in [root.join("x.txt"), root.join(".hidden").join("x.md")] {
+            for (from, to) in [(&note, &other), (&other, &note)] {
+                let mut pending = HashMap::new();
+                let mut renames = Vec::new();
+                queue_event(
+                    Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+                        .add_path(from.clone())
+                        .add_path(to.clone()),
+                    &root,
+                    &mut pending,
+                    &mut renames,
+                    &mut RenameState::default(),
+                    &mut ReconcileState::default(),
+                );
+                assert!(renames.is_empty() && pending.len() == 1, "{from:?} {to:?}");
+                assert_eq!(
+                    matches!(pending.get(&note), Some(EventKind::Remove(_))),
+                    from == &note
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_rename_waits_for_its_masks_and_renames_in_a_row_are_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let [a, b, c] = ["a.md", "b.md", "c.md"].map(|name| root.join(name));
+        let mask = crate::engine::indexer::hold_mask(std::slice::from_ref(&a));
+        let mut held = HashMap::new();
+        hold_rename(&mut held, a.clone(), b.clone());
+        assert!(due_renames(&mut held).is_empty());
+        hold_rename(&mut held, b.clone(), c.clone());
+        drop(mask);
+        std::thread::sleep(std::time::Duration::from_millis(
+            crate::engine::indexer::MASK_LINGER_MS + 400,
+        ));
+        assert_eq!(due_renames(&mut held), vec![(a, c)]);
+        assert!(held.is_empty());
+    }
+
+    #[test]
+    fn a_rename_moves_the_note_only_when_its_old_file_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        for name in ["Case one", "Moved", "Text", "Hidden", "Cased"] {
+            fs::write(root.join(format!("{name}.md")), name).unwrap();
+        }
+        let database = db::Database::open(&root.join(".test.sqlite")).unwrap();
+        let conn = &database.conn;
+        let scope = crate::knowledge::Scope {
+            vault_id: crate::knowledge::vault(conn, &root).unwrap(),
+            root: root.clone(),
+            generation: "test".into(),
+        };
+        crate::engine::indexer::index_vault_with_conn(&root, conn, &scope, None).unwrap();
+        let at = |name: &str| PathBuf::from(crate::path_util::path_id(&root.join(name)));
+        let changes = |from: &str, to: &str| renamed_change(conn, &scope, &at(from), &at(to));
+        let rename = |from: &str, to: &str| fs::rename(root.join(from), root.join(to)).unwrap();
+        let created = |name: &str| Unmasked::Note(at(name), EventKind::Create(CreateKind::File));
+        let removed = |name: &str| Unmasked::Note(at(name), EventKind::Remove(RemoveKind::File));
+
+        // Renamed as the editor saved: the save made the old name again.
+        rename("Case one.md", "Case two.md");
+        fs::write(root.join("Case one.md"), "typed since").unwrap();
+        crate::knowledge::sync(conn, &scope.vault_id, &at("Case one.md").to_string_lossy(), "typed since")
+            .unwrap();
+        assert_eq!(changes("Case one.md", "Case two.md"), vec![created("Case two.md")]);
+
+        rename("Moved.md", "Elsewhere.md");
+        assert_eq!(
+            changes("Moved.md", "Elsewhere.md"),
+            vec![Unmasked::Renamed(at("Moved.md"), at("Elsewhere.md"))]
+        );
+
+        rename("Text.md", "Text.txt");
+        assert_eq!(changes("Text.md", "Text.txt"), vec![removed("Text.md")]);
+
+        fs::create_dir(root.join(".hidden")).unwrap();
+        rename("Hidden.md", ".hidden/Hidden.md");
+        assert_eq!(changes("Hidden.md", ".hidden/Hidden.md"), vec![removed("Hidden.md")]);
+        rename(".hidden/Hidden.md", "Back.md");
+        assert_eq!(changes(".hidden/Hidden.md", "Back.md"), vec![created("Back.md")]);
+
+        if cfg!(windows) {
+            rename("Cased.md", "cased.md");
+            assert_eq!(
+                changes("Cased.md", "cased.md"),
+                vec![Unmasked::Renamed(at("Cased.md"), at("cased.md"))]
+            );
+        }
+    }
+
+    #[test]
+    fn a_note_can_take_the_name_of_one_removed_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let database = db::Database::open(&root.join(".test.sqlite")).unwrap();
+        let conn = &database.conn;
+        let vault = crate::knowledge::vault(conn, &root).unwrap();
+        let [old, new] = ["Old.md", "New.md"]
+            .map(|name| crate::path_util::path_id(&root.join(name)));
+        crate::knowledge::sync(conn, &vault, &new, "gone").unwrap();
+        crate::knowledge::remove_in_tx(conn, &new).unwrap();
+        let (id, _) = crate::knowledge::sync(conn, &vault, &old, "kept").unwrap();
+
+        move_knowledge_row(conn, &old, &new, "New").unwrap();
+
+        let now: (String, String) = conn
+            .query_row(
+                "SELECT id,path FROM knowledge_notes WHERE deleted=0",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(now, (id, new));
     }
 }

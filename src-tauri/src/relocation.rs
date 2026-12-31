@@ -604,24 +604,24 @@ pub fn recover_pending(
             };
             let emit_app = app_clone.clone();
             let emit = move |progress: VaultRelocationProgress| emit_progress(&emit_app, progress);
-            let _ = run_relocation_job(
+            let failed = run_relocation_job(
                 &conn,
                 &scope_clone.vault_id,
                 &scope_clone.root,
                 &router_clone,
-                row_clone,
+                row_clone.clone(),
                 &emit,
-            );
+            )
+            .is_err();
+            if failed {
+                report_failed_relocation(&app_clone, &conn, &scope_clone.root, &row_clone);
+            }
         });
     }
     Ok(count)
 }
 
 static WORKER_LOCK: Mutex<()> = Mutex::new(());
-
-fn mark_prefix_for(path: &Path, _delay_ms: u64) {
-    crate::watcher::mark_prefix(path);
-}
 
 #[derive(Debug, Clone)]
 struct RelocationUpdate {
@@ -1027,15 +1027,70 @@ pub(crate) fn rewrite_wikilinks_matching(
     out
 }
 
+/// How long a move waits, from the first refusal, for another program to let a
+/// file go.
+const IN_USE_WAIT: Duration = Duration::from_secs(4);
+
+/// Windows' access denied, sharing violation and lock violation: what a file
+/// that another program has open gives.
+fn in_use(error: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 33))
+}
+
+/// The wait of one job, shared by all its files: many held files must not add
+/// up to many waits.
+#[derive(Default)]
+struct Patience(Option<std::time::Instant>);
+
+impl Patience {
+    fn retry<T>(&mut self, mut action: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+        loop {
+            match action() {
+                Err(error)
+                    if in_use(&error)
+                        && self
+                            .0
+                            .get_or_insert_with(std::time::Instant::now)
+                            .elapsed()
+                            < IN_USE_WAIT =>
+                {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                result => return result,
+            }
+        }
+    }
+}
+
+/// Renames to another letter case, which needs a step in between where both
+/// spellings name one file.
+fn case_rename(old: &Path, new: &Path) -> std::io::Result<()> {
+    let tmp = new.with_file_name(format!(
+        ".{}.{}.prism-rename",
+        new.file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "note".into()),
+        uuid::Uuid::new_v4().simple()
+    ));
+    fs::rename(old, &tmp)?;
+    fs::rename(&tmp, new).inspect_err(|_| {
+        let _ = fs::rename(&tmp, old);
+    })
+}
+
+/// Moves one file. On an error it is still whole where it was.
 fn move_file_fallback(
     old_file: &Path,
     new_file: &Path,
     router: &PathRouter,
-) -> Result<bool, String> {
+    patience: &mut Patience,
+) -> std::io::Result<bool> {
     let _guard = router.lock_path(new_file);
     if new_file.exists() {
-        if old_file.exists() {
-            let _ = fs::remove_file(old_file);
+        // A run that stopped between its copy and its delete. Anything else
+        // that is there is somebody's file, and both stay.
+        if old_file.exists() && fs::read(old_file)? == fs::read(new_file)? {
+            patience.retry(|| fs::remove_file(old_file))?;
         }
         return Ok(false);
     }
@@ -1043,9 +1098,9 @@ fn move_file_fallback(
         return Ok(false);
     }
     if let Some(parent) = new_file.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        fs::create_dir_all(parent)?;
     }
-    if fs::rename(old_file, new_file).is_ok() {
+    if patience.retry(|| fs::rename(old_file, new_file)).is_ok() {
         return Ok(true);
     }
     let tmp = new_file.with_file_name(format!(
@@ -1056,12 +1111,18 @@ fn move_file_fallback(
             .unwrap_or_else(|| "note".into()),
         uuid::Uuid::new_v4().simple()
     ));
-    fs::copy(old_file, &tmp).map_err(|e| e.to_string())?;
-    if let Err(error) = fs::rename(&tmp, new_file) {
+    let copied = patience
+        .retry(|| fs::copy(old_file, &tmp))
+        .and_then(|_| fs::rename(&tmp, new_file));
+    if let Err(error) = copied {
         let _ = fs::remove_file(&tmp);
-        return Err(error.to_string());
+        return Err(error);
     }
-    let _ = fs::remove_file(old_file);
+    if let Err(error) = patience.retry(|| fs::remove_file(old_file)) {
+        // Held by a program that lets it be read only: the copy goes again.
+        let _ = fs::remove_file(new_file);
+        return Err(error);
+    }
     Ok(true)
 }
 
@@ -1069,12 +1130,13 @@ fn move_tree_fallback(
     old_abs: &Path,
     new_abs: &Path,
     router: &PathRouter,
+    patience: &mut Patience,
     total: i64,
     moved_so_far: &mut i64,
     progress: &mut impl FnMut(i64),
 ) -> Result<(), String> {
     if old_abs.is_file() {
-        if move_file_fallback(old_abs, new_abs, router)? {
+        if move_file_fallback(old_abs, new_abs, router, patience).map_err(|e| e.to_string())? {
             *moved_so_far = (*moved_so_far + 1).min(total.max(1));
             progress(*moved_so_far);
         }
@@ -1107,7 +1169,9 @@ fn move_tree_fallback(
             continue;
         }
         if entry.file_type().is_file() {
-            if move_file_fallback(&path, &target, router)? {
+            if move_file_fallback(&path, &target, router, patience)
+                .map_err(|e| e.to_string())?
+            {
                 *moved_so_far = (*moved_so_far + 1).min(total.max(1));
                 moved += 1;
                 if moved % 250 == 0 {
@@ -1347,14 +1411,22 @@ pub fn run_relocation_job(
     mut row: RelocationRow,
     emit: &dyn Fn(VaultRelocationProgress),
 ) -> Result<(), String> {
+    // The watcher leaves both places alone until the job has ended, however it
+    // ends; what others did there meanwhile is compared with the index then.
+    let _mask = crate::engine::indexer::hold_mask(&[
+        join_root(vault_root, &row.old_rel),
+        join_root(vault_root, &row.new_rel),
+    ]);
     let _worker_guard = WORKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let vault_path = vault_tree::normalized_abs(vault_root);
     let emit_fn = |row: &RelocationRow| {
         emit(progress_from_row(row, &vault_path));
     };
+    // A move that failed earlier and whose rows were not all put right yet.
+    let unrepaired = row.state == REPAIRING;
     // Every step looks at what is already done, so a busy database only means
     // another run of the closure.
-    let result = db::retry_busy(&|| true, || -> Result<(), String> {
+    let job = || -> Result<(), String> {
         let old_abs = join_root(vault_root, &row.old_rel);
         let new_abs = join_root(vault_root, &row.new_rel);
         let old_key = crate::path_util::path_id(&old_abs);
@@ -1393,54 +1465,46 @@ pub fn run_relocation_job(
             if let Some(parent) = new_abs.parent() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
-            let mut atomic_done = false;
-            let same_identity = crate::path_util::compare_key(&old_key)
+            let case_only = crate::path_util::compare_key(&old_key)
                 == crate::path_util::compare_key(&new_key)
                 && old_key != new_key;
-            if old_abs.exists() && same_identity {
-                let tmp = new_abs.with_file_name(format!(
-                    ".{}.{}.prism-rename",
-                    new_abs
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_else(|| "note".into()),
-                    uuid::Uuid::new_v4().simple()
-                ));
-                if fs::rename(&old_abs, &tmp).is_ok() {
-                    if fs::rename(&tmp, &new_abs).is_ok() {
-                        atomic_done = true;
-                    } else {
-                        let _ = fs::rename(&tmp, &old_abs);
-                    }
-                }
+            let mut patience = Patience::default();
+            // Whether the files still have to be moved one by one.
+            let mut one_by_one = false;
+            if case_only && old_abs.exists() {
+                // Never one by one: every file is already "at" its new path.
+                patience
+                    .retry(|| case_rename(&old_abs, &new_abs))
+                    .map_err(|e| e.to_string())?;
             } else if old_abs.exists() && !new_abs.exists() {
-                if fs::rename(&old_abs, &new_abs).is_ok() {
-                    atomic_done = true;
+                match patience.retry(|| fs::rename(&old_abs, &new_abs)) {
+                    Ok(()) => {}
+                    // Moving the others would leave a folder in two places.
+                    Err(error) if in_use(&error) => return Err(error.to_string()),
+                    Err(_) => one_by_one = true,
                 }
+            } else if old_abs.exists() {
+                one_by_one = true;
+            } else if !new_abs.exists() {
+                return Err(format!("Source not found: {}", old_abs.display()));
             }
-            if !atomic_done {
-                if old_abs.exists() {
-                    let mut moved_so_far = row.moved_items.max(0);
-                    let total_items = row.total_items;
-                    let mut emit_progress = |moved: i64| {
-                        row.moved_items = moved;
-                        let _ = save_relocation(conn, &row);
-                        emit_fn(&row);
-                    };
-                    move_tree_fallback(
-                        &old_abs,
-                        &new_abs,
-                        router,
-                        total_items,
-                        &mut moved_so_far,
-                        &mut emit_progress,
-                    )?;
-                } else if !new_abs.exists() {
-                    return Err(format!(
-                        "Source not found: {}",
-                        old_abs.display()
-                    ));
-                }
+            if one_by_one {
+                let mut moved_so_far = row.moved_items.max(0);
+                let total_items = row.total_items;
+                let mut emit_progress = |moved: i64| {
+                    row.moved_items = moved;
+                    let _ = save_relocation(conn, &row);
+                    emit_fn(&row);
+                };
+                move_tree_fallback(
+                    &old_abs,
+                    &new_abs,
+                    router,
+                    &mut patience,
+                    total_items,
+                    &mut moved_so_far,
+                    &mut emit_progress,
+                )?;
             }
             row.fs_done = true;
             save_relocation(conn, &row)?;
@@ -1623,21 +1687,232 @@ pub fn run_relocation_job(
         router.remove_rule(&row.id);
         emit_fn(&row);
         Ok(())
-    });
+    };
+    let result = if unrepaired {
+        Err(row.error.clone().unwrap_or_else(|| "The move failed".into()))
+    } else {
+        db::retry_busy(&|| true, job)
+    };
     if result.is_err() {
         // The disk may have changed without the index following.
         vault_tree::note_missed_changes(vault_root);
     }
 
     if let Err(error) = result {
-        row.state = "failed".into();
+        // Written down first: should the app stop now, the next opening of the
+        // vault finds it, and until then no index pass touches either place.
+        row.state = REPAIRING.into();
         row.error = Some(error.clone());
-        let _ = save_relocation(conn, &row);
+        let _ = db::retry_busy(&|| true, || save_relocation(conn, &row));
+        // The rows follow the files while the mask is still on.
+        match db::retry_busy(&|| true, || repair_failed(conn, vault_id, vault_root, &row)) {
+            Ok(()) => {
+                row.state = "failed".into();
+                let _ = db::retry_busy(&|| true, || save_relocation(conn, &row));
+            }
+            Err(repair) => log::error!("Rows of a failed move were not put right: {repair}"),
+        }
         router.remove_rule(&row.id);
+        row.state = "failed".into();
         emit_fn(&row);
         return Err(error);
     }
     Ok(())
+}
+
+/// The stored state of a failed move until its rows agree with the disk.
+const REPAIRING: &str = "repairing";
+
+/// The places of moves that have not ended, as row ids. Their rows and files
+/// need not agree yet, so index passes leave both alone.
+pub(crate) fn unsettled_places(conn: &Connection, root: &Path) -> Vec<String> {
+    let rows = pending_relocations(conn, &vault_tree::vault_root_key(root)).unwrap_or_default();
+    rows.iter()
+        .flat_map(|row| [&row.old_rel, &row.new_rel])
+        .map(|rel| crate::path_util::path_id(&join_root(root, rel)))
+        .collect()
+}
+
+/// Whether something is at `path` under exactly this spelling.
+pub(crate) fn on_disk(root: &Path, path: &Path) -> bool {
+    !matches!(
+        fs::symlink_metadata(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    ) && crate::engine::indexer::spelled_on_disk(root, path).is_none()
+}
+
+const REPAIR_NOTES_PAGE_SQL: &str = "SELECT id FROM notes
+     WHERE id = ?1 AND +id > ?4
+     UNION ALL
+     SELECT id FROM notes WHERE id >= max(?3, ?4) AND id < ?2 AND +id > ?4
+     ORDER BY id
+     LIMIT 1000";
+
+/// Gives each row of a failed move the path its file is at. A row whose file is
+/// at both places, or at neither, stays as it is; nothing is deleted. No file
+/// is read.
+fn repair_failed(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+    row: &RelocationRow,
+) -> Result<(), String> {
+    let old_abs = join_root(root, &row.old_rel);
+    let new_abs = join_root(root, &row.new_rel);
+    let old_key = crate::path_util::path_id(&old_abs);
+    let new_key = crate::path_util::path_id(&new_abs);
+    // Back to the old place first, where the rows that never left are.
+    repair_rows(conn, vault_id, root, row, &new_key, &old_key)?;
+    repair_rows(conn, vault_id, root, row, &old_key, &new_key)?;
+    if row.kind == "folder" && (old_abs.exists() || new_abs.exists()) {
+        let case_only = old_key != new_key
+            && crate::path_util::compare_key(&old_key) == crate::path_util::compare_key(&new_key);
+        // Folders made for files that then did not move.
+        if !case_only && old_abs.exists() {
+            for entry in walkdir::WalkDir::new(&new_abs)
+                .contents_first(true)
+                .into_iter()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_type().is_dir())
+            {
+                // Fails, and should, for a folder with anything in it.
+                let _ = fs::remove_dir(entry.path());
+            }
+        }
+        crate::engine::indexer::refresh_folder_rows(conn, root, &[old_key, new_key])?;
+    }
+    db::note_graph_changed();
+    Ok(())
+}
+
+/// Moves the rows below `from` whose file is at its place below `to` instead.
+fn repair_rows(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+    row: &RelocationRow,
+    from: &str,
+    to: &str,
+) -> Result<(), String> {
+    let sep = if from.contains('\\') { '\\' } else { '/' };
+    let prefix = format!("{from}{sep}");
+    let upper = vault_tree::prefix_upper_bound(&prefix);
+    let root_key = vault_tree::vault_root_key(root);
+    let page = |sql: &str, values: &[&str]| -> Result<Vec<String>, String> {
+        let mut stmt = conn.prepare_cached(sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(values), |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
+    };
+    // Knowledge rows, then legacy rows that have none.
+    for knowledge in [true, false] {
+        let mut after = String::new();
+        loop {
+            let paths = if knowledge {
+                page(
+                    RELOCATE_PATHS_PAGE_SQL,
+                    &[vault_id, from, &upper, &prefix, &after],
+                )?
+            } else {
+                page(REPAIR_NOTES_PAGE_SQL, &[from, &upper, &prefix, &after])?
+            };
+            let Some(last) = paths.last() else {
+                break;
+            };
+            after = last.clone();
+            let updates: Vec<RelocationUpdate> = paths
+                .iter()
+                .filter_map(|path| {
+                    let target = format!("{to}{}", path.get(from.len()..)?);
+                    if on_disk(root, Path::new(path)) || !on_disk(root, Path::new(&target)) {
+                        return None;
+                    }
+                    let rel = vault_tree::relative_slashes(root, Path::new(&target))?;
+                    let stem = |p: &str| {
+                        Path::new(p)
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().to_string())
+                    };
+                    let new_title = stem(&target).filter(|title| Some(title) != stem(path).as_ref());
+                    Some(RelocationUpdate {
+                        old_abs: path.clone(),
+                        new_abs: target,
+                        new_parent: parent_rel_of(&rel),
+                        new_title,
+                    })
+                })
+                .collect();
+            for slice in updates.chunks(RELOCATION_SLICE) {
+                let _mutation = crate::knowledge::operations::lock_batch()?;
+                let tx = db::begin_immediate(conn)?;
+                tx.execute_batch("PRAGMA defer_foreign_keys=ON")
+                    .map_err(|e| e.to_string())?;
+                let mut free = Vec::with_capacity(slice.len());
+                for update in slice {
+                    let taken: bool = tx
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM knowledge_notes WHERE path=?1 AND deleted=0)",
+                            [&update.new_abs],
+                            |r| r.get(0),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    if !taken {
+                        free.push(update.clone());
+                    }
+                }
+                apply_relocation_updates_in_tx(&tx, &free)?;
+                // A note move counted the note in its new folder at once.
+                if row.kind == "note" {
+                    for update in &free {
+                        let parent = vault_tree::note_parent_rel(root, &update.old_abs);
+                        if parent != update.new_parent {
+                            vault_tree::adjust_folder_note_count(&tx, &root_key, &parent, -1)?;
+                            vault_tree::adjust_folder_note_count(
+                                &tx,
+                                &root_key,
+                                &update.new_parent,
+                                1,
+                            )?;
+                        }
+                    }
+                }
+                tx.commit().map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Tells the app what a failed move left: the move undone, or, when the files
+/// are in both places, that it has to read the tree again.
+fn report_failed_relocation(
+    app: &AppHandle,
+    conn: &Connection,
+    root: &Path,
+    row: &RelocationRow,
+) {
+    let root_key = vault_tree::vault_root_key(root);
+    let undone = !on_disk(root, &join_root(root, &row.new_rel))
+        && on_disk(root, &join_root(root, &row.old_rel));
+    if undone {
+        let draft = vault_tree::VaultTreeDeltaDraft {
+            kind: "moved".into(),
+            added_notes: Vec::new(),
+            removed_paths: Vec::new(),
+            moved_entries: vec![vault_tree::VaultTreeDeltaMove {
+                kind: row.kind.clone(),
+                old_relative_path: row.new_rel.clone(),
+                new_relative_path: row.old_rel.clone(),
+            }],
+            added_folders: Vec::new(),
+            removed_folders: Vec::new(),
+        };
+        vault_tree::emit_delta_best_effort(app, Some(conn), root, &root_key, draft);
+    } else {
+        vault_tree::emit_tree_resync(app, Some(conn), root, &root_key, "bulk");
+    }
+    crate::bump_dictionary_revision(app);
 }
 
 fn validate_relocate_paths(
@@ -1684,6 +1959,8 @@ pub(crate) struct Registered {
     pub(crate) row: RelocationRow,
     added_folders: Vec<String>,
     removed_folders: Vec<String>,
+    /// Keeps the watcher off both places.
+    mask: crate::engine::indexer::MaskGuard,
 }
 
 /// Records a validated relocation, routes reads to it and moves the rows that
@@ -1814,9 +2091,9 @@ pub(crate) fn register_relocation(
         router.remove_rule(&relocation_id);
         return Err(format!("STORAGE_ERROR: {e}"));
     }
-    mark_prefix_for(&old_abs, 60_000);
-    mark_prefix_for(&new_abs, 60_000);
-    Ok(Registered { row, added_folders, removed_folders })
+    // Held until the job takes over, which may first wait for another.
+    let mask = crate::engine::indexer::hold_mask(&[old_abs, new_abs]);
+    Ok(Registered { row, added_folders, removed_folders, mask })
 }
 
 /// Synchronous validation/registration core for `relocate_vault_entry`.
@@ -1873,7 +2150,7 @@ pub fn relocate_vault_entry_sync(
 
     let root_key = vault_tree::vault_root_key(&scope.root);
     let conn = db::init_db(app).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
-    let Registered { row, added_folders, removed_folders } =
+    let Registered { row, added_folders, removed_folders, mask } =
         register_relocation(&conn, &scope, &router, &kind, &old_rel, &new_rel)?;
     let relocation_id = row.id.clone();
     let total_items = row.total_items;
@@ -1898,19 +2175,24 @@ pub fn relocate_vault_entry_sync(
     let router_clone = router.clone();
     let row_clone = row.clone();
     std::thread::spawn(move || {
+        let _mask = mask;
         let Ok(conn) = db::init_db(&app_clone) else {
             return;
         };
         let emit_app = app_clone.clone();
         let emit = move |progress: VaultRelocationProgress| emit_progress(&emit_app, progress);
-        let _ = run_relocation_job(
+        let failed = run_relocation_job(
             &conn,
             &scope_clone.vault_id,
             &scope_clone.root,
             &router_clone,
-            row_clone,
+            row_clone.clone(),
             &emit,
-        );
+        )
+        .is_err();
+        if failed {
+            report_failed_relocation(&app_clone, &conn, &scope_clone.root, &row_clone);
+        }
     });
 
     Ok(RelocateVaultEntryResponse {
@@ -2627,6 +2909,291 @@ mod tests {
         let (edges, degrees) = crate::resolver::checked_edge_cache(conn, &vault_id, &root);
         assert!(edges.contains(&(path("C.md"), path("New/B.md"))), "{edges:?}");
         assert!(degrees.iter().all(|(node, _)| node != &path("Old/B.md")));
+    }
+
+    /// The id of the note at `rel`, after giving it history, a tag, a link and
+    /// an embedding.
+    fn furnish(conn: &Connection, root: &Path, rel: &str) -> String {
+        let path = crate::path_util::path_id(&join_root(root, rel));
+        for sql in [
+            "INSERT INTO note_history_base(note_path,original_content) VALUES(?1,'earlier')",
+            "INSERT OR IGNORE INTO tags(note_id,tag_name) VALUES(?1,'kept')",
+            "INSERT OR IGNORE INTO links(source,target) VALUES(?1,'Elsewhere')",
+            "INSERT INTO embeddings(note_id,vector,updated_at) VALUES(?1,x'00',1)",
+        ] {
+            conn.execute(sql, [&path]).unwrap();
+        }
+        conn.query_row("SELECT id FROM knowledge_notes WHERE path=?1", [&path], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// The note `id` is at `rel` with everything `furnish` gave it.
+    fn assert_furnished(conn: &Connection, root: &Path, rel: &str, id: &str, when: &str) {
+        let path = crate::path_util::path_id(&join_root(root, rel));
+        let at: Option<String> = conn
+            .query_row(
+                "SELECT path FROM knowledge_notes WHERE id=?1 AND deleted=0",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(at.as_deref(), Some(path.as_str()), "{when}");
+        let title = Path::new(rel).file_stem().unwrap().to_string_lossy().into_owned();
+        for sql in [
+            "SELECT count(*) FROM note_history_base WHERE note_path=?1",
+            "SELECT count(*) FROM tags WHERE note_id=?1 AND tag_name='kept'",
+            "SELECT count(*) FROM links WHERE source=?1 AND target='Elsewhere'",
+            "SELECT count(*) FROM embeddings WHERE note_id=?1",
+        ] {
+            let found: i64 = conn.query_row(sql, [&path], |r| r.get(0)).unwrap();
+            assert_eq!(found, 1, "{when}: {sql} for {rel}");
+        }
+        let stored: String = conn
+            .query_row("SELECT title FROM notes WHERE id=?1", [&path], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored, title, "{when}");
+    }
+
+    fn folders(conn: &Connection) -> Vec<(String, i64, i64)> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT rel_path,direct_folder_count,direct_note_count
+                 FROM vault_folders ORDER BY rel_path",
+            )
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// Opens a file as a program that shares it with nobody.
+    #[cfg(windows)]
+    fn hold(path: &Path) -> fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(path)
+            .unwrap()
+    }
+
+    #[cfg(windows)]
+    fn relocate(
+        database: &db::Database,
+        scope: &crate::knowledge::Scope,
+        root: &Path,
+        kind: &str,
+        old: &str,
+        new: &str,
+    ) -> (Result<(), String>, Vec<VaultRelocationProgress>) {
+        let router = PathRouter::default();
+        let done = register_relocation(&database.conn, scope, &router, kind, old, new).unwrap();
+        let events = std::cell::RefCell::new(Vec::new());
+        let result = run_relocation_job(
+            &database.conn,
+            &scope.vault_id,
+            root,
+            &router,
+            done.row.clone(),
+            &|event| events.borrow_mut().push(event),
+        );
+        assert!(router.active_relocations().is_empty());
+        (result, events.into_inner())
+    }
+
+    fn rescan(database: &db::Database, scope: &crate::knowledge::Scope, root: &Path) {
+        crate::engine::indexer::index_vault_with_conn(root, &database.conn, scope, None).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_note_another_program_holds_stays_as_it_was() {
+        let (_dir, database, scope, _key, root) =
+            setup_vault(&[("A/Held.md", "# Held"), ("B/Other.md", "# Other")]);
+        let conn = &database.conn;
+        let id = furnish(conn, &root, "A/Held.md");
+        let before = folders(conn);
+        let file = hold(&root.join("A").join("Held.md"));
+
+        let (result, events) =
+            relocate(&database, &scope, &root, "note", "A/Held.md", "B/Moved.md");
+
+        assert!(result.is_err());
+        let last = events.last().unwrap();
+        assert_eq!(last.state, "failed");
+        assert!(last.error.is_some());
+        assert_furnished(conn, &root, "A/Held.md", &id, "after the failure");
+        assert_eq!(folders(conn), before);
+        assert!(root.join("A").join("Held.md").exists());
+        assert!(!root.join("B").join("Moved.md").exists());
+        rescan(&database, &scope, &root);
+        assert_furnished(conn, &root, "A/Held.md", &id, "after a rescan");
+        drop(file);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_with_a_held_file_stays_as_it_was() {
+        let (_dir, database, scope, _key, root) = setup_vault(&[
+            ("A/Held.md", "# Held"),
+            ("A/Free.md", "# Free"),
+            ("A/Sub/Deep.md", "# Deep"),
+        ]);
+        let conn = &database.conn;
+        let held = furnish(conn, &root, "A/Held.md");
+        let free = furnish(conn, &root, "A/Free.md");
+        let before = folders(conn);
+        let file = hold(&root.join("A").join("Held.md"));
+
+        let (result, _) = relocate(&database, &scope, &root, "folder", "A", "B");
+
+        assert!(result.is_err());
+        for when in ["after the failure", "after a rescan"] {
+            assert_furnished(conn, &root, "A/Held.md", &held, when);
+            assert_furnished(conn, &root, "A/Free.md", &free, when);
+            assert_eq!(folders(conn), before, "{when}");
+            assert!(!root.join("B").exists(), "{when}");
+            rescan(&database, &scope, &root);
+        }
+        drop(file);
+    }
+
+    /// An earlier run moved one file and could not move the rest.
+    #[cfg(windows)]
+    #[test]
+    fn a_partly_moved_folder_has_its_rows_where_its_files_are() {
+        let (_dir, database, scope, _key, root) =
+            setup_vault(&[("A/Held.md", "# Held"), ("A/Gone.md", "# Gone")]);
+        let conn = &database.conn;
+        let held = furnish(conn, &root, "A/Held.md");
+        let gone = furnish(conn, &root, "A/Gone.md");
+        fs::create_dir_all(root.join("B")).unwrap();
+        fs::rename(root.join("A").join("Gone.md"), root.join("B").join("Gone.md")).unwrap();
+        let file = hold(&root.join("A").join("Held.md"));
+
+        let (result, _) = relocate(&database, &scope, &root, "folder", "A", "B");
+
+        assert!(result.is_err());
+        for when in ["after the failure", "after a rescan"] {
+            assert_furnished(conn, &root, "A/Held.md", &held, when);
+            assert_furnished(conn, &root, "B/Gone.md", &gone, when);
+            assert_eq!(
+                folders(conn),
+                vec![("A".to_string(), 0, 1), ("B".to_string(), 0, 1)],
+                "{when}"
+            );
+            rescan(&database, &scope, &root);
+        }
+        drop(file);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_move_waits_a_moment_for_a_held_file() {
+        for kind in ["note", "folder"] {
+            let (_dir, database, scope, _key, root) = setup_vault(&[("A/Held.md", "# Held")]);
+            let id = furnish(&database.conn, &root, "A/Held.md");
+            let file = hold(&root.join("A").join("Held.md"));
+            let release = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(700));
+                drop(file);
+            });
+            let (old, new, moved) = match kind {
+                "note" => ("A/Held.md", "A/Freed.md", "A/Freed.md"),
+                _ => ("A", "B", "B/Held.md"),
+            };
+            let (result, _) = relocate(&database, &scope, &root, kind, old, new);
+            release.join().unwrap();
+            assert_eq!(result, Ok(()), "{kind}");
+            assert_furnished(&database.conn, &root, moved, &id, kind);
+        }
+    }
+
+    /// Both spellings "exist" to the file system, which must not be taken for
+    /// a copy already made.
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_case_rename_keeps_every_file() {
+        let (_dir, database, scope, _key, root) =
+            setup_vault(&[("Area/Held.md", "# Held"), ("Area/Free.md", "# Free")]);
+        let conn = &database.conn;
+        let free = furnish(conn, &root, "Area/Free.md");
+        let file = hold(&root.join("Area").join("Held.md"));
+
+        let (result, _) = relocate(&database, &scope, &root, "folder", "Area", "AREA");
+
+        drop(file);
+        assert!(root.join("Area").join("Free.md").exists());
+        assert!(root.join("Area").join("Held.md").exists());
+        assert!(result.is_err());
+        assert_furnished(conn, &root, "Area/Free.md", &free, "after the failure");
+    }
+
+    /// The app stopped between a failed move and the repair of its rows.
+    #[test]
+    fn a_rescan_leaves_an_unrepaired_move_alone_and_the_next_open_repairs_it() {
+        let (_dir, database, scope, _key, root) = setup_vault(&[("A/Note.md", "# Note")]);
+        let conn = &database.conn;
+        let id = furnish(conn, &root, "A/Note.md");
+        let router = PathRouter::default();
+        let done = register_relocation(conn, &scope, &router, "note", "A/Note.md", "A/New.md")
+            .unwrap();
+        let mut row = done.row.clone();
+        row.state = "repairing".into();
+        row.error = Some("the file is in use".into());
+        save_relocation(conn, &row).unwrap();
+
+        rescan(&database, &scope, &root);
+        assert_furnished(conn, &root, "A/New.md", &id, "the rescan leaves it");
+
+        let waiting = pending_relocations(conn, &row.vault_root).unwrap();
+        assert_eq!(waiting.len(), 1);
+        let result = run_relocation_job(
+            conn,
+            &scope.vault_id,
+            &root,
+            &PathRouter::default(),
+            waiting[0].clone(),
+            &|_| {},
+        );
+        assert_eq!(result, Err("the file is in use".to_string()));
+        assert_furnished(conn, &root, "A/Note.md", &id, "after the repair");
+        assert!(pending_relocations(conn, &row.vault_root).unwrap().is_empty());
+        rescan(&database, &scope, &root);
+        assert_furnished(conn, &root, "A/Note.md", &id, "after a rescan");
+    }
+
+    /// Polls for up to `secs` seconds.
+    fn unmasked_within(path: &Path, secs: u64) -> bool {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+        while crate::engine::indexer::is_self_write(path) {
+            if std::time::Instant::now() > until {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        true
+    }
+
+    #[test]
+    fn a_move_stops_masking_when_its_job_is_done() {
+        let (_dir, database, scope, _root_key, root) =
+            setup_vault(&[("A/Note.md", "# Note"), ("Solo.md", "# Solo")]);
+        let router = PathRouter::default();
+        for (kind, old, new) in [("folder", "A", "B"), ("note", "Solo.md", "Single.md")] {
+            let done =
+                register_relocation(&database.conn, &scope, &router, kind, old, new).unwrap();
+            let row = done.row.clone();
+            run_relocation_job(&database.conn, &scope.vault_id, &root, &router, row, &|_| {})
+                .unwrap();
+            drop(done);
+            for rel in [old, new] {
+                let path = join_root(&root, rel);
+                assert!(unmasked_within(&path, 6), "{rel} is still masked");
+            }
+        }
     }
 }
 

@@ -387,7 +387,7 @@ impl Pass {
             }
         };
         self.place = Some(next);
-        if self.saved_at.elapsed() >= SAVE_EVERY {
+        if self.saved_at.elapsed() >= save_every() {
             self.write_down(conn, vault_id)?;
         }
         Ok(None)
@@ -477,6 +477,18 @@ struct Chunk {
 thread_local! {
     static HOLDS_LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static FILES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// For tests that count writes: a slow run must not add position saves.
+    static SAVE_INTERVAL: std::cell::Cell<Duration> = const { std::cell::Cell::new(SAVE_EVERY) };
+}
+
+#[cfg(not(test))]
+fn save_every() -> Duration {
+    SAVE_EVERY
+}
+
+#[cfg(test)]
+fn save_every() -> Duration {
+    SAVE_INTERVAL.with(std::cell::Cell::get)
 }
 
 /// The mutation lock as this pass holds it.
@@ -898,6 +910,7 @@ mod tests {
 
     #[test]
     fn an_unchanged_vault_is_not_written_to() {
+        SAVE_INTERVAL.with(|every| every.set(Duration::MAX));
         let vault = Vault::legacy(450);
         let changes = || vault.number("SELECT total_changes()");
         let before = changes();
