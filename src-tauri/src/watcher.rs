@@ -22,17 +22,8 @@ const BURST_EVENTS: usize = 100;
 const EVENT_CHANNEL_CAPACITY: usize = 8192;
 const MAX_FOLDER_RECONCILES: usize = 50;
 const MAX_BATCH_FILES: usize = 50;
-
-/// Directory-prefix self-write mask with TTL (used by relocation moves to
-/// suppress the OS `notify` event storm for large folder moves).
-pub fn mark_prefix(path: &Path) {
-    crate::engine::indexer::mark_prefix(path);
-}
-
-/// Directory-prefix mask with a custom TTL in milliseconds.
-pub fn suppress_prefix_self_write(path: &Path, delay_ms: u64) {
-    crate::engine::indexer::suppress_prefix_self_write(path, delay_ms);
-}
+/// How often places whose mask has ended are looked at.
+const MASK_CHECK_MS: u64 = 500;
 
 #[derive(serde::Serialize, Clone)]
 pub struct VaultChangePayload {
@@ -282,6 +273,11 @@ pub fn start_vault_watcher(
         let mut first_event: Option<tokio::time::Instant> = None;
         let mut last_event: Option<tokio::time::Instant> = None;
         let mut burst = 0usize;
+        // What ended before this watcher ran is covered by the index pass
+        // that goes with opening a vault.
+        crate::engine::indexer::take_ended_masks(&root);
+        let mut mask_check = tokio::time::interval(Duration::from_millis(MASK_CHECK_MS));
+        mask_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
             let deadline = first_event.map(|first| {
@@ -296,6 +292,17 @@ pub fn start_vault_watcher(
                     // Nothing is seen from here until a watcher runs again.
                     crate::vault_tree::note_missed_changes(&root);
                     break;
+                }
+                _ = mask_check.tick() => {
+                    let ended = crate::engine::indexer::take_ended_masks(&root);
+                    if !ended.is_empty() {
+                        let app = app_handle.clone();
+                        let root_clone = root.clone();
+                        let _ = tauri::async_runtime::spawn_blocking(move || {
+                            check_unmasked(&app, &root_clone, ended);
+                        })
+                        .await;
+                    }
                 }
                 _ = async {
                     match deadline {
@@ -420,6 +427,141 @@ pub fn start_vault_watcher(
     });
 
     Ok(())
+}
+
+/// What a place whose mask ended needs, to agree with the disk again.
+#[derive(Debug, PartialEq)]
+enum Unmasked {
+    Folder(PathBuf),
+    Note(PathBuf, EventKind),
+    /// The file was renamed to another letter case.
+    Respelled(PathBuf, PathBuf),
+}
+
+/// Compares `place` with the index by stat alone; no file is read. `None` when
+/// they agree. A folder is left to the folder reconcile, which does the same
+/// for all that is in it.
+fn unmasked_change(
+    conn: &rusqlite::Connection,
+    scope: &crate::knowledge::Scope,
+    place: &Path,
+) -> Option<Unmasked> {
+    if is_hidden_under(&scope.root, place) {
+        return None;
+    }
+    if place.is_dir() {
+        return Some(Unmasked::Folder(place.to_path_buf()));
+    }
+    if !is_markdown(place) {
+        return (!place.exists()).then(|| Unmasked::Folder(place.to_path_buf()));
+    }
+    let id = crate::path_util::path_id(place);
+    let row: Option<(Option<i64>, Option<i64>)> = conn
+        .query_row(
+            "SELECT n.mtime_ns,n.size_bytes FROM notes n
+             JOIN knowledge_notes k ON k.path=n.id AND k.deleted=0 AND k.vault_id=?2
+             WHERE n.id=?1",
+            params![id, scope.vault_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .ok()?;
+    match fs::symlink_metadata(place) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(match row {
+            Some(_) => Unmasked::Note(place.to_path_buf(), EventKind::Remove(RemoveKind::File)),
+            // A folder can be named like a note.
+            None => Unmasked::Folder(place.to_path_buf()),
+        }),
+        Err(_) => None,
+        Ok(_) => {
+            if let Some(spelled) = crate::engine::indexer::spelled_on_disk(&scope.root, place) {
+                return match row {
+                    Some(_) => Some(Unmasked::Respelled(place.to_path_buf(), spelled)),
+                    None => unmasked_change(conn, scope, &spelled),
+                };
+            }
+            let on_disk = crate::vault_tree::stat_for_path(place);
+            match row {
+                None => Some(Unmasked::Note(
+                    place.to_path_buf(),
+                    EventKind::Create(CreateKind::File),
+                )),
+                Some(indexed) if indexed != on_disk => Some(Unmasked::Note(
+                    place.to_path_buf(),
+                    EventKind::Modify(ModifyKind::Any),
+                )),
+                Some(_) => None,
+            }
+        }
+    }
+}
+
+/// Picks up what others changed where a mask has just ended, and reports it
+/// like any other change.
+fn check_unmasked(app: &AppHandle, root: &Path, places: Vec<PathBuf>) {
+    let Ok(scope) = crate::knowledge::current(app) else {
+        return;
+    };
+    if !crate::path_util::same_root(&scope.root, root) {
+        return;
+    }
+    let wanted = || watched(app, root);
+    let conn = match crate::db::retry_busy(&wanted, || db::init_db(app)) {
+        Ok(conn) => conn,
+        Err(error) => {
+            crate::vault_tree::note_missed_changes(root);
+            log::error!("Check after a mask skipped: {error}");
+            return;
+        }
+    };
+    let mut folders = Vec::new();
+    let mut notes = Vec::new();
+    let mut renames = Vec::new();
+    let mut full = false;
+    for place in places {
+        match unmasked_change(&conn, &scope, &place) {
+            Some(Unmasked::Folder(folder)) => folders.push(folder),
+            Some(Unmasked::Note(path, kind)) => notes.push((path, kind)),
+            Some(Unmasked::Respelled(old, new)) => {
+                let taken: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM knowledge_notes WHERE path=?1)",
+                        params![crate::path_util::path_id(&new)],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(true);
+                if !taken {
+                    renames.push((old, new));
+                } else if let Some(parent) = new.parent().filter(|p| {
+                    !crate::path_util::same_root(p, &scope.root)
+                }) {
+                    // Both spellings have a row: the reconcile makes one.
+                    folders.push(parent.to_path_buf());
+                } else {
+                    full = true;
+                }
+            }
+            None => {}
+        }
+    }
+    let folders = known_affected_folders(&conn, root, folders);
+    if full || folders.len() > MAX_FOLDER_RECONCILES {
+        reconcile_vault(app, root, "bulk");
+        return;
+    }
+    if !folders.is_empty() {
+        reconcile_folders(app, root, &folders, "bulk");
+    }
+    let mut notes = notes.into_iter();
+    let mut renames = renames.into_iter();
+    loop {
+        let piece: HashMap<PathBuf, EventKind> = notes.by_ref().take(MAX_BATCH_FILES).collect();
+        let renamed: Vec<_> = renames.by_ref().take(MAX_BATCH_FILES).collect();
+        if piece.is_empty() && renamed.is_empty() {
+            break;
+        }
+        process_batch(app, root, piece, renamed);
+    }
 }
 
 /// Drops paths that are neither a folder on disk nor known to the index, such
@@ -1894,5 +2036,53 @@ mod tests {
         tx.commit().unwrap();
         drop(guard);
         assert!(holder.join().unwrap(), "the lock was held all along");
+    }
+
+    #[test]
+    fn what_changed_under_a_mask_is_told_by_stat() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir_all(root.join("Area")).unwrap();
+        for name in ["Same.md", "Edited.md", "Deleted.md", "Case.md"] {
+            fs::write(root.join(name), "body").unwrap();
+        }
+        let database = db::Database::open(":memory:").unwrap();
+        let scope = crate::knowledge::Scope {
+            vault_id: crate::knowledge::vault(&database.conn, &root).unwrap(),
+            root: root.clone(),
+            generation: "test".into(),
+        };
+        crate::engine::indexer::index_vault_with_conn(&root, &database.conn, &scope, None).unwrap();
+        fs::write(root.join("Edited.md"), "a longer body").unwrap();
+        fs::write(root.join("New.md"), "new").unwrap();
+        fs::remove_file(root.join("Deleted.md")).unwrap();
+
+        // Places are spelled as the rows are, not as `join` spells them.
+        let at = |name: &str| PathBuf::from(crate::path_util::path_id(&root.join(name)));
+        let change = |name: &str| unmasked_change(&database.conn, &scope, &at(name));
+        let note = |name: &str, kind| Some(Unmasked::Note(at(name), kind));
+        assert_eq!(change("Same.md"), None);
+        assert_eq!(change("Never there.md"), Some(Unmasked::Folder(at("Never there.md"))));
+        assert_eq!(
+            change("Edited.md"),
+            note("Edited.md", EventKind::Modify(ModifyKind::Any))
+        );
+        assert_eq!(
+            change("New.md"),
+            note("New.md", EventKind::Create(CreateKind::File))
+        );
+        assert_eq!(
+            change("Deleted.md"),
+            note("Deleted.md", EventKind::Remove(RemoveKind::File))
+        );
+        assert_eq!(change("Area"), Some(Unmasked::Folder(at("Area"))));
+        assert_eq!(change("Gone"), Some(Unmasked::Folder(at("Gone"))));
+        if cfg!(windows) {
+            fs::rename(root.join("Case.md"), root.join("case.md")).unwrap();
+            assert_eq!(
+                change("Case.md"),
+                Some(Unmasked::Respelled(at("Case.md"), at("case.md")))
+            );
+        }
     }
 }

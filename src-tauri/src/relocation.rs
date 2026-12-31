@@ -619,10 +619,6 @@ pub fn recover_pending(
 
 static WORKER_LOCK: Mutex<()> = Mutex::new(());
 
-fn mark_prefix_for(path: &Path, _delay_ms: u64) {
-    crate::watcher::mark_prefix(path);
-}
-
 #[derive(Debug, Clone)]
 struct RelocationUpdate {
     old_abs: String,
@@ -1347,6 +1343,12 @@ pub fn run_relocation_job(
     mut row: RelocationRow,
     emit: &dyn Fn(VaultRelocationProgress),
 ) -> Result<(), String> {
+    // The watcher leaves both places alone until the job has ended, however it
+    // ends; what others did there meanwhile is compared with the index then.
+    let _mask = crate::engine::indexer::hold_mask(&[
+        join_root(vault_root, &row.old_rel),
+        join_root(vault_root, &row.new_rel),
+    ]);
     let _worker_guard = WORKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let vault_path = vault_tree::normalized_abs(vault_root);
     let emit_fn = |row: &RelocationRow| {
@@ -1684,6 +1686,8 @@ pub(crate) struct Registered {
     pub(crate) row: RelocationRow,
     added_folders: Vec<String>,
     removed_folders: Vec<String>,
+    /// Keeps the watcher off both places.
+    mask: crate::engine::indexer::MaskGuard,
 }
 
 /// Records a validated relocation, routes reads to it and moves the rows that
@@ -1814,9 +1818,9 @@ pub(crate) fn register_relocation(
         router.remove_rule(&relocation_id);
         return Err(format!("STORAGE_ERROR: {e}"));
     }
-    mark_prefix_for(&old_abs, 60_000);
-    mark_prefix_for(&new_abs, 60_000);
-    Ok(Registered { row, added_folders, removed_folders })
+    // Held until the job takes over, which may first wait for another.
+    let mask = crate::engine::indexer::hold_mask(&[old_abs, new_abs]);
+    Ok(Registered { row, added_folders, removed_folders, mask })
 }
 
 /// Synchronous validation/registration core for `relocate_vault_entry`.
@@ -1873,7 +1877,7 @@ pub fn relocate_vault_entry_sync(
 
     let root_key = vault_tree::vault_root_key(&scope.root);
     let conn = db::init_db(app).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
-    let Registered { row, added_folders, removed_folders } =
+    let Registered { row, added_folders, removed_folders, mask } =
         register_relocation(&conn, &scope, &router, &kind, &old_rel, &new_rel)?;
     let relocation_id = row.id.clone();
     let total_items = row.total_items;
@@ -1898,6 +1902,7 @@ pub fn relocate_vault_entry_sync(
     let router_clone = router.clone();
     let row_clone = row.clone();
     std::thread::spawn(move || {
+        let _mask = mask;
         let Ok(conn) = db::init_db(&app_clone) else {
             return;
         };
@@ -2627,6 +2632,37 @@ mod tests {
         let (edges, degrees) = crate::resolver::checked_edge_cache(conn, &vault_id, &root);
         assert!(edges.contains(&(path("C.md"), path("New/B.md"))), "{edges:?}");
         assert!(degrees.iter().all(|(node, _)| node != &path("Old/B.md")));
+    }
+
+    /// Polls for up to `secs` seconds.
+    fn unmasked_within(path: &Path, secs: u64) -> bool {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+        while crate::engine::indexer::is_self_write(path) {
+            if std::time::Instant::now() > until {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        true
+    }
+
+    #[test]
+    fn a_move_stops_masking_when_its_job_is_done() {
+        let (_dir, database, scope, _root_key, root) =
+            setup_vault(&[("A/Note.md", "# Note"), ("Solo.md", "# Solo")]);
+        let router = PathRouter::default();
+        for (kind, old, new) in [("folder", "A", "B"), ("note", "Solo.md", "Single.md")] {
+            let done =
+                register_relocation(&database.conn, &scope, &router, kind, old, new).unwrap();
+            let row = done.row.clone();
+            run_relocation_job(&database.conn, &scope.vault_id, &root, &router, row, &|_| {})
+                .unwrap();
+            drop(done);
+            for rel in [old, new] {
+                let path = join_root(&root, rel);
+                assert!(unmasked_within(&path, 6), "{rel} is still masked");
+            }
+        }
     }
 }
 

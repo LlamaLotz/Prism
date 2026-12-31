@@ -1719,6 +1719,26 @@ fn spawn_claimed_index(app: AppHandle, root: PathBuf, key: String) {
     });
 }
 
+/// The delta entries for notes renamed to another letter case. `None` when a
+/// folder was renamed so, which the app has to read the tree again for.
+fn moved_note_entries(
+    root_key: &str,
+    moved: &[(String, String)],
+) -> Option<Vec<VaultTreeDeltaMove>> {
+    moved
+        .iter()
+        .map(|(old, new)| {
+            let old = relative_slashes_from_key(root_key, old)?;
+            let new = relative_slashes_from_key(root_key, new)?;
+            (parent_rel_of(&old) == parent_rel_of(&new)).then(|| VaultTreeDeltaMove {
+                kind: "note".to_string(),
+                old_relative_path: old,
+                new_relative_path: new,
+            })
+        })
+        .collect()
+}
+
 pub(crate) fn emit_reconcile_diff(
     app: &AppHandle,
     conn: Option<&Connection>,
@@ -1742,7 +1762,12 @@ pub(crate) fn emit_reconcile_diff_reason(
         emit_tree_resync(app, conn, root, key, reason);
         return;
     }
+    let Some(mut moved) = moved_note_entries(key, &outcome.moved_paths) else {
+        emit_tree_resync(app, conn, root, key, reason);
+        return;
+    };
     if outcome.added_or_changed.is_empty()
+        && moved.is_empty()
         && outcome.removed_paths.is_empty()
         && outcome.added_folders.is_empty()
         && outcome.removed_folders.is_empty()
@@ -1755,7 +1780,11 @@ pub(crate) fn emit_reconcile_diff_reason(
         .changed_count
         .max(outcome.added_or_changed.len());
     let removed_total = outcome.removed_count.max(outcome.removed_paths.len());
-    if changed_total.saturating_add(removed_total) > BULK_RESYNC_THRESHOLD {
+    if changed_total
+        .saturating_add(removed_total)
+        .saturating_add(moved.len())
+        > BULK_RESYNC_THRESHOLD
+    {
         emit_tree_resync(app, conn, root, key, reason);
         return;
     }
@@ -1779,7 +1808,7 @@ pub(crate) fn emit_reconcile_diff_reason(
             kind: "reconciled".to_string(),
             added_notes: Vec::new(),
             removed_paths: outcome.removed_paths.clone(),
-            moved_entries: Vec::new(),
+            moved_entries: moved,
             added_folders: outcome.added_folders.clone(),
             removed_folders: outcome.removed_folders.clone(),
         };
@@ -1796,7 +1825,12 @@ pub(crate) fn emit_reconcile_diff_reason(
             } else {
                 Vec::new()
             },
-            moved_entries: Vec::new(),
+            // After the notes they rename, which may be in any chunk.
+            moved_entries: if index + 1 == total_chunks {
+                std::mem::take(&mut moved)
+            } else {
+                Vec::new()
+            },
             added_folders: if index == 0 {
                 outcome.added_folders.clone()
             } else {
@@ -2573,5 +2607,18 @@ mod tests {
             .unwrap();
         assert_eq!(notes, 5);
         assert!(!first_index_pending(conn, &scope.vault_id));
+    }
+
+    #[test]
+    fn a_case_rename_is_a_move_in_the_delta_unless_a_folder_changed() {
+        let key = if cfg!(windows) { r"C:\vault" } else { "/vault" };
+        let at = |rel: &str| {
+            format!("{key}{0}{1}", std::path::MAIN_SEPARATOR, rel.replace('/', std::path::MAIN_SEPARATOR_STR))
+        };
+        let moved = moved_note_entries(key, &[(at("A/Note.md"), at("A/note.md"))]).unwrap();
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].old_relative_path, "A/Note.md");
+        assert_eq!(moved[0].new_relative_path, "A/note.md");
+        assert!(moved_note_entries(key, &[(at("A/Note.md"), at("a/Note.md"))]).is_none());
     }
 }
