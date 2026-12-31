@@ -30,7 +30,6 @@ pub struct KnowledgeRuntime {
     pub embeddings: std::sync::Arc<
         Mutex<Option<Result<std::sync::Arc<crate::engine::embeddings::EmbeddingEngine>, String>>>,
     >,
-    pub embed_lock: std::sync::Arc<Mutex<()>>,
     pub http: std::sync::OnceLock<reqwest::Client>,
     pub approvals: Mutex<HashMap<String, models::Approval>>,
     /// In-memory logical path overlay for in-flight virtual relocations.

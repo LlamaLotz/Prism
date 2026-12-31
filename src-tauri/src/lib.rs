@@ -79,7 +79,6 @@ pub struct AppState {
     /// onnxruntime fans out across every core per session, so two concurrent
     /// sessions double the all-core spike; this lock guarantees exactly one
     /// inference job at a time.
-    pub embed_lock: Arc<Mutex<()>>,
     /// Cached Aho-Corasick automaton (NoteLinker) plus the dictionary revision
     /// it was built from. Rebuilt only when a note is created, deleted, renamed
     /// or changes aliases, never on every 800 ms body autosave.
@@ -833,11 +832,6 @@ fn note_aliases(conn: &rusqlite::Connection, id: &str) -> Vec<String> {
     aliases
 }
 
-/// Holds the global ONNX-inference lock for the duration of an embedding job.
-pub fn embed_guard(state: &AppState) -> std::sync::MutexGuard<'_, ()> {
-    state.embed_lock.lock().unwrap()
-}
-
 /// Generates and stores a semantic embedding for a note (fire-and-forget on save).
 #[tauri::command]
 async fn generate_and_store_embedding(
@@ -866,6 +860,9 @@ async fn schedule_embedding(
             serde_json::json!({"path": note_id, "blocks": blocks}),
             |job| {
                 job.check()?;
+                if !Path::new(&note_id).exists() {
+                    return job.progress(1.0); // renamed or deleted meanwhile
+                }
                 let path = path_util::canonical_path(Path::new(&note_id))?;
                 if path_util::relative_to(&job.scope.root, &path).is_none() {
                     return Err("Note is outside the active vault".into());
@@ -1359,7 +1356,7 @@ async fn get_backlinks_for_note(
     note_path: String,
 ) -> Result<Vec<db::BacklinkInfo>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let conn = db::init_db(&app_handle)?;
+        let conn = db::read_db(&app_handle)?;
         let scope = knowledge::current(&app_handle)?;
         knowledge::search::backlinks(&conn, &scope.vault_id, &note_path)
     })
@@ -1431,7 +1428,7 @@ fn resolve_note_refs_blocking(
             "VAULT_CHANGED: The requested vaultPath does not match the active vault.".into(),
         );
     }
-    let conn = db::init_db(&app_handle).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
+    let conn = db::read_db(&app_handle).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
     let router = relocation::router_from_app(&app_handle);
     resolver::resolve_note_refs_with_conn(
         &conn,
@@ -1980,8 +1977,13 @@ fn delete_folder_blocking(
     let deleting = purge::Deleting::new(&logical);
     drop(mutation);
     suppress_self_write(&dir, SELF_WRITE_MASK_MS);
-    engine::indexer::suppress_prefix_self_write(&dir, 5_000);
+    // Removing many files takes longer than a short mask: their events would
+    // reach the watcher and be handled one by one.
+    engine::indexer::mark_prefix(&dir);
     if let Err(e) = fs::remove_dir_all(&dir) {
+        engine::indexer::suppress_prefix_self_write(&dir, 5_000);
+        // Some files may be gone without the watcher having seen it.
+        vault_tree::note_missed_changes(&tree_root);
         if let Some(conn) = &conn {
             let _ = purge::cancel(conn, &vault_id, &folder_id);
         }
@@ -2396,7 +2398,7 @@ fn rename_file_blocking(
         params![new_id, old_id],
     );
     let _ = conn.execute(
-        "UPDATE links SET source=?1 WHERE source=?2",
+        "UPDATE OR REPLACE links SET source=?1 WHERE source=?2",
         params![new_id, old_id],
     );
     let root_key = vault_tree::vault_root_key(&scope.root);
@@ -4332,7 +4334,6 @@ pub fn run() {
                 watcher_stop: Mutex::new(None),
                 embeddings: app.state::<knowledge::KnowledgeRuntime>().embeddings.clone(),
                 embeddings_init: Arc::new(Mutex::new(())),
-                embed_lock: app.state::<knowledge::KnowledgeRuntime>().embed_lock.clone(),
                 linker_cache: Mutex::new(None),
                 dictionary_revision: AtomicU64::new(0),
             });
@@ -4711,7 +4712,6 @@ mod backend_concurrency_tests {
             watcher_stop: Mutex::new(None),
             embeddings: Arc::new(Mutex::new(None)),
             embeddings_init: Arc::new(Mutex::new(())),
-            embed_lock: Arc::new(Mutex::new(())),
             linker_cache: Mutex::new(None),
             dictionary_revision: AtomicU64::new(0),
         }

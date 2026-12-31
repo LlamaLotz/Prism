@@ -1012,7 +1012,6 @@ fn search_vault_blocks(
             "nextOffset": null
         }));
     };
-    let _lock = crate::embed_guard(&state);
     let hits = engine.search_blocks(conn, &q.text, 200)?;
     let folder = super::search::folder_prefix(conn, &scope.vault_id, q.folder.as_deref())
         .map_err(|e| e.to_string())?;
@@ -1181,7 +1180,6 @@ fn search_vault_blocking(
             .and_then(|r| r.as_ref().ok())
             .cloned();
         if let Some(engine) = engine {
-            let _lock = crate::embed_guard(&state);
             match engine.search_text(&q.text, 1000) {
                 Ok(matches) => {
                     for m in matches {
