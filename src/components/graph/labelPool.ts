@@ -1,51 +1,64 @@
-// Label textures of the 3D graph: a fixed amount of GPU memory, given to the
-// labels that matter most.
+// Label textures of the 3D graph: a fixed amount of GPU memory. Labels get
+// smaller before any of them is left out.
 
-export const LABEL_TEXTURE_BUDGET_BYTES = 64 * 1024 * 1024;
+export const LABEL_TEXTURE_BUDGET_BYTES = 128 * 1024 * 1024;
+
+/** Smallest canvas pixels per label unit: a label is still 77px tall. */
+export const LABEL_SCALE_FLOOR = 0.29;
+
+/** Room kept for the full-quality labels: open note, hovered node, focused hub. */
+const SHARP_LABELS = 3;
 
 /** GPU memory of an RGBA canvas texture with its mipmaps. */
 export const textureBytes = (width: number, height: number) => Math.ceil((width * height * 4 * 4) / 3);
 
+/** The scales tried in turn: quality, the renderer's 1.5 cap, then steps down. */
+export function labelScales(quality: number): number[] {
+  const scales = [quality];
+  for (let scale = Math.min(quality, 1.5); scale > LABEL_SCALE_FLOOR; scale *= 0.8) {
+    if (scale < quality) scales.push(scale);
+  }
+  if (quality > LABEL_SCALE_FLOOR) scales.push(LABEL_SCALE_FLOOR);
+  return scales;
+}
+
+/**
+ * The largest scale at which every title's texture fits the budget. Only when
+ * none does are titles left out, from the end of the list.
+ */
+export function chooseLabels(
+  ranked: string[],
+  bytesOf: (title: string, scale: number) => number,
+  quality: number,
+  budget = LABEL_TEXTURE_BUDGET_BYTES,
+): { scale: number; titles: string[] } {
+  const titles = [...new Set(ranked)];
+  const total = (scale: number) => titles.reduce((sum, title) => sum + bytesOf(title, scale), 0);
+  if (total(quality) <= budget) return { scale: quality, titles };
+  const room = budget - SHARP_LABELS * titles.reduce((max, title) => Math.max(max, bytesOf(title, quality)), 0);
+  const scales = labelScales(quality);
+  for (const scale of scales.slice(1)) {
+    if (total(scale) <= room) return { scale, titles };
+  }
+  const scale = scales[scales.length - 1];
+  let used = 0;
+  return { scale, titles: titles.filter((title) => (used += bytesOf(title, scale)) <= room) };
+}
+
 interface RankNode {
   id: string;
-  title?: string;
   linksCount?: number;
 }
 
-const endpoint = (value: unknown) =>
-  String(value && typeof value === 'object' ? (value as RankNode).id : value);
-
 /**
- * Nodes in the order they should get a label: the open note, the hovered node
- * and its neighbours, the focused hub and its members, then the best connected.
+ * Which labels matter when not all fit: the pinned hub and its members, then
+ * the best connected. Hovering changes nothing here (see the sharp labels).
  */
 export function rankLabelNodes<T extends RankNode>(
   nodes: T[],
-  links: Array<{ source: unknown; target: unknown }>,
-  options: {
-    activeTitle?: string;
-    hoveredId?: string | null;
-    focus?: { hubId: string; ids: Set<string> } | null;
-  } = {},
+  focus?: { hubId: string; ids: Set<string> } | null,
 ): T[] {
-  const { activeTitle, hoveredId, focus } = options;
-  const near = new Set<string>();
-  if (hoveredId) {
-    for (const link of links) {
-      const source = endpoint(link.source);
-      const target = endpoint(link.target);
-      if (source === hoveredId) near.add(target);
-      else if (target === hoveredId) near.add(source);
-    }
-  }
-  const tier = (node: T) => {
-    if (activeTitle && node.title?.toLowerCase() === activeTitle) return 0;
-    if (node.id === hoveredId) return 1;
-    if (near.has(node.id)) return 2;
-    if (focus?.hubId === node.id) return 3;
-    if (focus?.ids.has(node.id)) return 4;
-    return 5;
-  };
+  const tier = (node: T) => (focus?.hubId === node.id ? 0 : focus?.ids.has(node.id) ? 1 : 2);
   return nodes
     .map((node) => ({ node, tier: tier(node) }))
     .sort((a, b) => a.tier - b.tier || (b.node.linksCount ?? 0) - (a.node.linksCount ?? 0))

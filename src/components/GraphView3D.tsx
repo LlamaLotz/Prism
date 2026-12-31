@@ -17,8 +17,8 @@ import {
   type GraphHighScaleInfo,
 } from '../utils/graphScale';
 import {
+  chooseLabels,
   LabelPool,
-  LABEL_TEXTURE_BUDGET_BYTES,
   rankLabelNodes,
   textureBytes,
 } from './graph/labelPool';
@@ -219,8 +219,13 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   });
   const labelSizesRef = useRef<Map<string, { label: string; w: number }>>(new Map());
   const measureCtxRef = useRef<CanvasRenderingContext2D | null>(null);
-  const labelSuffixRef = useRef('');
+  // Every label at one scale (`base`), and a few at full quality (`sharp`).
+  const baseLabelsRef = useRef<{ suffix: string; titles: string[] }>({ suffix: '', titles: [] });
+  const sharpLabelsRef = useRef<{ suffix: string; titles: Set<string> }>({ suffix: '', titles: new Set() });
+  const labelSpecsRef = useRef<Map<string, { title: string; scale: number }>>(new Map());
+  const pinnedLabelsRef = useRef<{ hubId: string; ids: Set<string> } | null>(null);
   const labelsDirtyRef = useRef(true);
+  const sharpDirtyRef = useRef(true);
   const labelRafRef = useRef<number | null>(null);
   const nodeGroupsRef = useRef<Map<string, { group: THREE.Group; title: string; radius: number }>>(new Map());
   const focusRafRef = useRef<number | null>(null);
@@ -765,21 +770,6 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   const labelBytes = (text: string, scale: number) =>
     textureBytes(Math.max(1, Math.ceil(measureLabel(text).w * scale)), Math.ceil(pillH * scale));
 
-  /**
-   * Canvas pixels per label unit: the configured quality while every label
-   * fits the budget. Beyond that, the renderer's pixel ratio cap, then half of
-   * it, which shows more labels.
-   */
-  const labelScale = (titles: string[]) => {
-    const quality = Math.min(window.devicePixelRatio || 1, labelQuality === 'high' ? 3 : 1);
-    const capped = Math.min(quality, 1.5);
-    for (const scale of [quality, capped]) {
-      let total = 0;
-      if (titles.every((title) => (total += labelBytes(title, scale)) <= LABEL_TEXTURE_BUDGET_BYTES)) return scale;
-    }
-    return capped / 2;
-  };
-
   const makeLabelSprite = (text: string, scale: number): THREE.Sprite => {
     const { label, w } = measureLabel(text);
     const canvas = document.createElement('canvas');
@@ -836,7 +826,9 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   const syncLabels = () => {
     let added = false;
     for (const [id, entry] of nodeGroupsRef.current) {
-      const key = entry.title + labelSuffixRef.current;
+      const sharp = sharpLabelsRef.current;
+      let key = entry.title + sharp.suffix;
+      if (!sharp.titles.has(entry.title) || !labelPoolRef.current!.get(key)) key = entry.title + baseLabelsRef.current.suffix;
       const template = labelPoolRef.current!.get(key);
       const current = nodeSpritesRef.current.get(id);
       if (current && (current.userData.key !== key || !template)) detachLabel(id);
@@ -856,42 +848,72 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
 
   const planLabels = () => {
     const nodes = graphDataRef.current.nodes;
-    const scale = labelScale(nodes.map(labelTitle));
+    const quality = Math.min(window.devicePixelRatio || 1, labelQuality === 'high' ? 3 : 1);
     // Theme and scale are part of what a texture shows.
-    labelSuffixRef.current = `::${themeModeRef.current}::${scale}`;
-    const ranked = rankLabelNodes(nodes, graphDataRef.current.links, {
-      activeTitle: activeTitleRef.current,
-      hoveredId: hoveredIdRef.current,
-      focus: focusRef.current,
-    });
-    labelPoolRef.current!.plan(ranked.map((node) => {
-      const title = labelTitle(node);
-      return { key: title + labelSuffixRef.current, bytes: labelBytes(title, scale) };
-    }));
+    const suffix = (scale: number) => `::${themeModeRef.current}::${scale}`;
+    if (labelsDirtyRef.current) {
+      labelsDirtyRef.current = false;
+      const ranked = rankLabelNodes(nodes, pinnedLabelsRef.current);
+      const chosen = chooseLabels(ranked.map(labelTitle), labelBytes, quality);
+      baseLabelsRef.current = { suffix: suffix(chosen.scale), titles: chosen.titles };
+    }
+    // The open note, the hovered node and the focused hub stay sharp.
+    const sharp = new Set<string>();
+    const activeTitle = activeTitleRef.current;
+    for (const node of nodes) {
+      if (
+        node.id === hoveredIdRef.current ||
+        node.id === focusRef.current?.hubId ||
+        (!!activeTitle && labelTitle(node).toLowerCase() === activeTitle)
+      ) sharp.add(labelTitle(node));
+    }
+    sharpLabelsRef.current = { suffix: suffix(quality), titles: sharp };
+    labelSpecsRef.current.clear();
+    const request = (scale: number, end: string) => (title: string) => {
+      const key = title + end;
+      labelSpecsRef.current.set(key, { title, scale });
+      return { key, bytes: labelBytes(title, scale) };
+    };
+    const base = baseLabelsRef.current;
+    labelPoolRef.current!.plan([
+      ...[...sharp].map(request(quality, sharpLabelsRef.current.suffix)),
+      ...base.titles.map(request(Number(base.suffix.split('::')[2]), base.suffix)),
+    ]);
   };
 
   const pumpLabelsRef = useRef<() => void>(() => {});
   pumpLabelsRef.current = () => {
     labelRafRef.current = null;
-    if (labelsDirtyRef.current) {
-      labelsDirtyRef.current = false;
+    if (labelsDirtyRef.current || sharpDirtyRef.current) {
+      sharpDirtyRef.current = false;
       planLabels();
     }
-    const suffix = labelSuffixRef.current;
     const started = performance.now();
     labelPoolRef.current!.fill(
-      (key) => makeLabelSprite(key.slice(0, -suffix.length), Number(suffix.split('::')[2])),
+      (key) => {
+        const spec = labelSpecsRef.current.get(key)!;
+        return makeLabelSprite(spec.title, spec.scale);
+      },
       () => performance.now() - started < 8,
     );
     syncLabels();
     if (labelPoolRef.current!.pending) labelRafRef.current = requestAnimationFrame(() => pumpLabelsRef.current());
   };
 
+  const scheduleLabels = useCallback(() => {
+    if (labelRafRef.current === null) labelRafRef.current = requestAnimationFrame(() => pumpLabelsRef.current());
+  }, []);
+  /** Only which labels are sharp changed (hover, focus). */
+  const refreshSharpLabels = useCallback(() => {
+    sharpDirtyRef.current = true;
+    scheduleLabels();
+  }, [scheduleLabels]);
+
   /** What should carry a label changed: plan again on the next frame. */
   const refreshLabels = useCallback(() => {
     labelsDirtyRef.current = true;
-    if (labelRafRef.current === null) labelRafRef.current = requestAnimationFrame(() => pumpLabelsRef.current());
-  }, []);
+    scheduleLabels();
+  }, [scheduleLabels]);
 
   // The sphere and sprite geometries are shared, so only materials go.
   const disposeNodeMaterials = (group: THREE.Group) => {
@@ -1104,7 +1126,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     }
     lastHoveredIdRef.current = nextId;
     hoveredIdRef.current = nextId;
-    refreshLabels();
+    refreshSharpLabels();
     if (nextId !== null && !hoverWeightsRef.current.has(nextId)) {
       hoverWeightsRef.current.set(nextId, 0);
     }
@@ -1127,7 +1149,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     setTooltip(null);
     lastHoveredIdRef.current = null;
     hoveredIdRef.current = null;
-    refreshLabels();
+    refreshSharpLabels();
     suppressedHubRef.current = null;
     hoverFocusRef.current?.(null);
     kickVisualLoop();
@@ -1456,10 +1478,18 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     detachBloomPass,
   ]);
 
-  // Labels follow the data, the open note, the focus, the theme and quality.
+  // Labels follow the data, the theme and the quality; the sharp ones also the
+  // open note and the focus. A pinned hub's members rank first.
   useEffect(() => {
     refreshLabels();
-  }, [graphData, activeTitle, focus, themeMode, labelQuality, refreshLabels]);
+  }, [graphData, themeMode, labelQuality, refreshLabels]);
+  useEffect(() => {
+    const pinned = pinnedLabelsRef.current;
+    if (!pinnedFocusId) pinnedLabelsRef.current = null;
+    else if (focus?.hubId === pinnedFocusId) pinnedLabelsRef.current = focus;
+    if (pinnedLabelsRef.current?.hubId !== pinned?.hubId) refreshLabels();
+    else refreshSharpLabels();
+  }, [activeTitle, focus, pinnedFocusId, refreshLabels, refreshSharpLabels]);
 
   useEffect(() => {
     const nodeIds = new Set(graphData.nodes.map((n) => n.id));

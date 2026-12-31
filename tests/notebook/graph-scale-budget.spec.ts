@@ -34,7 +34,7 @@ const countLabelTextures = (page: Page) =>
     const live = new Map<WebGLTexture, number>();
     let bound: WebGLTexture | null = null;
     let pending = 0;
-    const stats = { live: 0, bytes: 0, peakBytes: 0 };
+    const stats = { live: 0, bytes: 0, peakBytes: 0, uploads: 0, freed: 0 };
     const update = () => {
       stats.live = live.size;
       stats.bytes = [...live.values()].reduce((sum, size) => sum + size, 0);
@@ -59,14 +59,15 @@ const countLabelTextures = (page: Page) =>
       if (!(source instanceof HTMLCanvasElement) || !bound) return;
       if (source.width === source.height) return;
       live.set(bound, pending);
+      stats.uploads += 1;
       update();
     });
-    wrap('deleteTexture', ([texture]) => { if (live.delete(texture)) update(); });
+    wrap('deleteTexture', ([texture]) => { if (live.delete(texture)) { stats.freed += 1; update(); } });
     Object.assign(window, { labelTextures: stats });
   });
 
 const labelStats = (page: Page) =>
-  page.evaluate(() => (window as any).labelTextures as { live: number; bytes: number; peakBytes: number });
+  page.evaluate(() => (window as any).labelTextures as { live: number; bytes: number; peakBytes: number; uploads: number; freed: number });
 
 // Waits until no further label is uploaded.
 const settledLabels = async (page: Page) => {
@@ -81,7 +82,7 @@ const settledLabels = async (page: Page) => {
   return labelStats(page);
 };
 
-const BUDGET = 64 * 1024 * 1024;
+const BUDGET = 128 * 1024 * 1024;
 
 test('3D label textures stay within their memory budget and are freed on unmount', async ({ page }) => {
   test.setTimeout(240000);
@@ -96,11 +97,40 @@ test('3D label textures stay within their memory budget and are freed on unmount
   await expect.poll(async () => (await labelStats(page)).live).toBe(0);
 });
 
-test('a small vault keeps a label on every node in 3D', async ({ page }) => {
-  test.setTimeout(120000);
-  await countLabelTextures(page);
-  await page.goto(`${url}?nodes=100&graph=40&view=3d`);
-  await expect.poll(async () => (await labelStats(page)).live, { timeout: 60000 }).toBe(40);
+test.describe('on a 150% screen', () => {
+  test.use({ deviceScaleFactor: 1.5 });
+
+  for (const [count, titles] of [[40, 'long'], [300, 'long'], [1000, 'long'], [1700, 'short']] as const) {
+    test(`a vault of ${count} notes keeps a label on every node in 3D`, async ({ page }) => {
+      test.setTimeout(240000);
+      await countLabelTextures(page);
+      await page.goto(`${url}?nodes=${count}&graph=${count}&titles=${titles}&view=3d`);
+      const stats = await settledLabels(page);
+      console.log(`3D labels, ${count} notes:`, JSON.stringify(stats));
+      expect(stats.live).toBe(count);
+      expect(stats.peakBytes).toBeLessThanOrEqual(BUDGET);
+    });
+  }
+
+  test('hovering a node adds a sharp label and rebuilds no other', async ({ page }) => {
+    test.setTimeout(240000);
+    await countLabelTextures(page);
+    await page.goto(`${url}?nodes=300&graph=300&view=3d`);
+    const before = await settledLabels(page);
+    const box = (await page.locator('[data-region="graph"] canvas').first().boundingBox())!;
+    let hovered = before;
+    for (let step = 0; step < 400 && hovered.uploads === before.uploads; step += 1) {
+      await page.mouse.move(
+        box.x + box.width * (0.3 + 0.02 * (step % 20)),
+        box.y + box.height * (0.3 + 0.02 * Math.floor(step / 20)),
+      );
+      await page.waitForTimeout(100);
+      hovered = await labelStats(page);
+    }
+    expect(hovered.uploads - before.uploads).toBe(1);
+    expect(hovered.freed).toBe(before.freed);
+    expect(hovered.bytes).toBeGreaterThan(before.bytes);
+  });
 });
 
 // Longest main-thread task and frame rate while the 2D graph lays itself out.

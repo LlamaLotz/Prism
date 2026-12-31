@@ -47,7 +47,7 @@ const smallGraph = count > 10_000 ? { nodes: [], links: [] } : {
 const loaded = Number(query.get('graph')) || 0;
 if (loaded) {
   const id = (i: number) => `Note ${String(i).padStart(5, '0')}.md`;
-  smallGraph.nodes = Array.from({ length: loaded }, (_, i) => ({ id: id(i), title: `Note ${String(i).padStart(5, '0')}`, exists: true, linksCount: i < 20 ? loaded / 20 : 2 }));
+  smallGraph.nodes = Array.from({ length: loaded }, (_, i) => ({ id: id(i), title: query.get('titles') === 'short' ? `Idea ${i}` : `Note ${String(i).padStart(5, '0')}`, exists: true, linksCount: i < 20 ? loaded / 20 : 2 }));
   (smallGraph as { links: unknown[] }).links = Array.from({ length: loaded - 20 }, (_, i) => ({ source: id(i + 20), target: id((i + 20) % 20) }));
 }
 

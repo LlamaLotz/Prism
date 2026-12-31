@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { LabelPool, rankLabelNodes, textureBytes } from '../labelPool';
+import {
+  chooseLabels,
+  LABEL_SCALE_FLOOR,
+  LABEL_TEXTURE_BUDGET_BYTES,
+  LabelPool,
+  rankLabelNodes,
+  textureBytes,
+} from '../labelPool';
 
 describe('label pool', () => {
   it('keeps the highest ranked labels that fit and destroys the rest first', () => {
@@ -25,14 +32,37 @@ describe('label pool', () => {
     expect([pool.get('a'), pool.get('b'), pool.pending]).toEqual(['a', undefined, true]);
   });
 
-  it('ranks the open note, the hovered neighbourhood, the focus, then degree', () => {
-    const nodes = ['hub', 'open', 'hover', 'near', 'member', 'other'].map((id, i) => ({ id, title: id, linksCount: i }));
-    const order = rankLabelNodes(nodes, [{ source: 'near', target: 'hover' }], {
-      activeTitle: 'open',
-      hoveredId: 'hover',
-      focus: { hubId: 'hub', ids: new Set(['hub', 'member']) },
-    });
-    expect(order.map((node) => node.id)).toEqual(['open', 'hover', 'near', 'hub', 'member', 'other']);
+  it('ranks the pinned hub and its members, then degree', () => {
+    const nodes = ['hub', 'a', 'member', 'b'].map((id, i) => ({ id, linksCount: i }));
+    const order = rankLabelNodes(nodes, { hubId: 'hub', ids: new Set(['hub', 'member']) });
+    expect(order.map((node) => node.id)).toEqual(['hub', 'member', 'b', 'a']);
+  });
+
+  // A typical title is about 600 label units wide, a label 264 tall.
+  const bytesOf = (title: string, scale: number) =>
+    textureBytes(Math.ceil((560 + (Number(title) % 5) * 20) * scale), Math.ceil(264 * scale));
+  const titles = (count: number) => Array.from({ length: count }, (_, i) => String(i));
+  const used = (chosen: { scale: number; titles: string[] }) =>
+    chosen.titles.reduce((sum, title) => sum + bytesOf(title, chosen.scale), 0)
+    + 3 * bytesOf('4', 1.5);
+
+  it.each([300, 1000, 1700])('keeps all %i labels of a vault by shrinking them', (count) => {
+    const chosen = chooseLabels(titles(count), bytesOf, 1.5);
+    expect(chosen.titles).toHaveLength(count);
+    expect(chosen.scale).toBeGreaterThanOrEqual(LABEL_SCALE_FLOOR);
+    expect(used(chosen)).toBeLessThanOrEqual(LABEL_TEXTURE_BUDGET_BYTES);
+  });
+
+  it('keeps full quality while everything fits', () => {
+    expect(chooseLabels(titles(40), bytesOf, 1.5).scale).toBe(1.5);
+  });
+
+  it('leaves the lowest ranked labels out only at the floor', () => {
+    const chosen = chooseLabels(titles(2600), bytesOf, 1.5);
+    expect(chosen.scale).toBe(LABEL_SCALE_FLOOR);
+    expect(chosen.titles.length).toBeLessThan(2600);
+    expect(chosen.titles[0]).toBe('0');
+    expect(used(chosen)).toBeLessThanOrEqual(LABEL_TEXTURE_BUDGET_BYTES);
   });
 
   it('counts mipmaps', () => {
