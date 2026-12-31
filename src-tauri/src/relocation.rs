@@ -2582,7 +2582,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod cost_tests {
+pub(crate) mod cost_tests {
     use super::*;
     use std::sync::atomic::AtomicU64 as Steps;
 
@@ -2594,7 +2594,7 @@ mod cost_tests {
 
     /// The SQLite VM steps of everything `work` runs on `conn`: every row a
     /// statement walks over costs some, which the clock does not show reliably.
-    fn steps(conn: &Connection, work: impl FnOnce()) -> u64 {
+    pub(crate) fn steps(conn: &Connection, work: impl FnOnce()) -> u64 {
         let count = Steps::new(0);
         // SAFETY: the handler is removed again before `count` goes.
         unsafe {

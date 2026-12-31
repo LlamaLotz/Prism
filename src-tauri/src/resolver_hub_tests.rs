@@ -235,6 +235,72 @@ fn moving_a_note_with_a_title_of_its_own_resolves_only_links_written_with_folder
     hub.equals_a_full_build("move");
 }
 
+/// Makes `count` linkers link to `a/Other.md` instead of the hub.
+fn relink(hub: &Hub, count: usize) {
+    hub.conn.execute_batch("BEGIN").unwrap();
+    for i in 1..=count {
+        let id = format!("k{i}");
+        for sql in [
+            "UPDATE knowledge_edges SET target_ref='Other' WHERE source=?1",
+            "UPDATE knowledge_edge_targets SET target_ref='Other', target_key='other' WHERE source=?1",
+            "UPDATE knowledge_notes SET revision=revision+1, updated_at=unixepoch() WHERE id=?1",
+        ] {
+            hub.conn.execute(sql, [&id]).unwrap();
+        }
+    }
+    knowledge::bump_vault_revision(&hub.conn, &hub.vault).unwrap();
+    hub.conn.execute_batch("COMMIT").unwrap();
+}
+
+#[test]
+fn a_job_transaction_does_not_read_all_of_a_hubs_links() {
+    let cost = |linkers: usize| {
+        let hub = Hub::new(linkers);
+        relink(&hub, 3);
+        let mut build = None;
+        assert!(!hub.step(&mut build), "the replay");
+        // The step that resolves the three notes and writes what changed.
+        crate::relocation::cost_tests::steps(&hub.conn, || {
+            assert!(!jobs_step(&hub.conn, &hub.vault, &hub.root, None)
+                .map(|_| false)
+                .unwrap());
+        })
+    };
+    let (small, large) = (cost(2_000), cost(20_000));
+    println!("VM steps: {small} with 2,000 links, {large} with 20,000");
+    assert!(large < small * 2, "{small} -> {large}");
+}
+
+#[test]
+fn a_reader_resolves_no_links_under_the_write_lock() {
+    let hub = Hub::new(300);
+    let other = hub.path("a/Other.md");
+    let targets = |hub: &Hub| -> Vec<String> {
+        query_strings(&hub.conn, TARGETS_OF_SOURCE_SQL, &[&other]).unwrap()
+    };
+    let save = |content: &str| {
+        std::fs::create_dir_all(Path::new(&other).parent().unwrap()).unwrap();
+        knowledge::sync(&hub.conn, &hub.vault, &other, content).unwrap();
+    };
+    LOCKED_LOOKUPS.with(|count| count.set(0));
+    save("[[nowhere]]");
+    assert!(resolved_edges_current(&hub.conn, &hub.vault));
+    assert_eq!(targets(&hub), ["nowhere"]);
+    assert_eq!(LOCKED_LOOKUPS.with(|count| count.get()), 0);
+
+    // With more work waiting than the reader does, its saved note still shows.
+    hub.rename("a/Hub.md", "a/Centre.md");
+    let mut build = None;
+    assert!(!hub.step(&mut build));
+    assert!(jobs_pending(&hub.conn, &hub.vault));
+    save("[[elsewhere]]");
+    assert!(resolved_edges_current(&hub.conn, &hub.vault));
+    assert_eq!(targets(&hub), ["elsewhere"]);
+    assert_eq!(LOCKED_LOOKUPS.with(|count| count.get()), 0);
+    hub.settle();
+    hub.equals_a_full_build("reader");
+}
+
 #[test]
 fn work_left_half_done_is_taken_up_by_the_next_run() {
     let hub = Hub::new(2_000);
