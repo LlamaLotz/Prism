@@ -31,32 +31,15 @@ const TOTALS_MAX_AGE: i64 = 300;
 /// is still pending after that is picked up by the next run.
 const BUSY_ROUNDS: usize = 3;
 
-/// Whether a note that could not be embedded has been renamed, moved or
-/// deleted, or its files are on the way to another folder.
-fn gone(conn: &Connection, vault_id: &str, path: &str) -> bool {
-    if std::path::Path::new(path).exists() {
-        return false;
-    }
-    let moving = || -> rusqlite::Result<bool> {
-        let root: String = conn.query_row(
-            "SELECT root FROM knowledge_vaults WHERE id=?1",
-            [vault_id],
-            |r| r.get(0),
-        )?;
-        conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM vault_relocations
-                           WHERE vault_root=?1 AND state NOT IN ('done','failed'))",
-            [crate::vault_tree::vault_root_key(std::path::Path::new(&root))],
-            |r| r.get(0),
-        )
-    };
-    let listed: rusqlite::Result<bool> = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM knowledge_notes
-                       WHERE vault_id=?1 AND path=?2 AND deleted=0)",
-        params![vault_id, path],
-        |r| r.get(0),
-    );
-    matches!(listed, Ok(false)) || matches!(moving(), Ok(true))
+/// Whether the vault's own folder is there. Without it (a drive unplugged, a
+/// share down) no file says anything about its note.
+fn vault_there(conn: &Connection, vault_id: &str) -> bool {
+    conn.query_row(
+        "SELECT root FROM knowledge_vaults WHERE id=?1",
+        [vault_id],
+        |r| r.get::<_, String>(0),
+    )
+    .map_or(true, |root| std::path::Path::new(&root).is_dir())
 }
 
 /// Pending: no current-model provenance for the note or its blocks.
@@ -255,7 +238,9 @@ impl<H: Host> Run<'_, H> {
     }
 
     /// One unreadable or failing note is counted and skipped. A busy database
-    /// says nothing about the note, and a note that is gone is not a failure.
+    /// says nothing about the note, and a note whose file is gone (renamed,
+    /// deleted, or about to be) is not a failure. Without the vault's folder
+    /// the run stops.
     fn embed(&mut self, path: &str) -> Result<(), String> {
         let outcome = std::fs::read_to_string(path)
             .map_err(|e| e.to_string())
@@ -268,7 +253,13 @@ impl<H: Host> Run<'_, H> {
                 self.done += 1;
             }
             Err(e) if crate::db::is_busy(&e) => self.busy.push(path.to_string()),
-            Err(e) if gone(self.conn, self.vault_id, path) => {
+            Err(e) if !vault_there(self.conn, self.vault_id) => {
+                return Err(format!("The vault folder is not available: {e}"));
+            }
+            Err(e)
+                if !std::path::Path::new(path).exists()
+                    || crate::purge::in_deleted_folders(self.conn, self.vault_id)?(path) =>
+            {
                 log::debug!("a note left before it was embedded: {e}");
             }
             Err(e) => {
@@ -334,7 +325,12 @@ impl<H: Host> Run<'_, H> {
                     }
                 }
             }
+            // Their files are going: not worth reading one by one.
+            let leaving = crate::purge::in_deleted_folders(self.conn, self.vault_id)?;
             for path in pending {
+                if leaving(&path) {
+                    continue;
+                }
                 self.hold()?;
                 self.take_open_note(model)?;
                 if !self.attempted.contains(&path) {

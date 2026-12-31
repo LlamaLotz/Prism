@@ -68,6 +68,37 @@ impl Drop for Deleting {
     }
 }
 
+/// Whether `key` is the folder or something below it, both from [`folder_key`].
+fn is_within(key: &str, folder: &str) -> bool {
+    key.strip_prefix(folder)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '\\']))
+}
+
+/// Tells the paths in a folder that is being deleted, or has been asked to be.
+pub(crate) fn in_deleted_folders(
+    conn: &Connection,
+    vault_id: &str,
+) -> Result<impl Fn(&str) -> bool, String> {
+    let mut stmt = conn
+        .prepare_cached("SELECT path FROM purge_queue WHERE vault_id=?1 AND folder=1")
+        .map_err(error)?;
+    let asked = stmt
+        .query_map([vault_id], |r| r.get::<_, String>(0))
+        .map_err(error)?
+        .map(|folder| folder.map(|folder| folder_key(Path::new(&folder))))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(error)?;
+    Ok(move |path: &str| {
+        let path = Path::new(path);
+        check_not_deleting(path).is_err() || {
+            !asked.is_empty() && {
+                let key = folder_key(path);
+                asked.iter().any(|folder| is_within(&key, folder))
+            }
+        }
+    })
+}
+
 /// Refuses a path inside a folder that is being deleted.
 pub(crate) fn check_not_deleting(path: &Path) -> Result<(), String> {
     let folders = deleting();
@@ -75,11 +106,7 @@ pub(crate) fn check_not_deleting(path: &Path) -> Result<(), String> {
         return Ok(());
     }
     let key = folder_key(path);
-    let inside = folders.iter().any(|folder| {
-        key.strip_prefix(folder.as_str())
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '\\']))
-    });
-    if inside {
+    if folders.iter().any(|folder| is_within(&key, folder)) {
         return Err("CONFLICT: This folder is being deleted".into());
     }
     Ok(())

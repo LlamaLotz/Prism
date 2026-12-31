@@ -152,9 +152,10 @@ fn backfill_orders_skips_pauses_and_resumes() {
     assert_eq!(host.names(), ["open", "recent", "old"]);
     let last = host.events.borrow().last().cloned().unwrap();
     assert_eq!(last.state, "idle");
+    // The note with no file is gone, not failed.
     assert_eq!(
         (last.embedded_notes, last.total_notes, last.failed_notes),
-        (3, 5, 2)
+        (3, 5, 1)
     );
 
     // A restart redoes only what failed.
@@ -195,6 +196,54 @@ fn backfill_orders_skips_pauses_and_resumes() {
     names.sort();
     names.dedup();
     assert_eq!(names.len(), 590, "nothing is embedded twice");
+}
+
+fn failed_after(host: &Fake) -> u64 {
+    host.events.borrow().last().unwrap().failed_notes
+}
+
+#[test]
+fn a_note_whose_file_is_missing_is_not_a_failed_note() {
+    let setup = Setup::new();
+    let conn = &setup.db.conn;
+    // Deleted outside Prism, or by a folder delete that has not hidden it yet.
+    setup.note("gone", 20, None);
+    setup.note("there", 10, Some("text"));
+    let host = Fake::new(conn);
+    assert_eq!(run(conn, &setup.vault, &host).unwrap(), 1);
+    assert_eq!(failed_after(&host), 0);
+}
+
+#[test]
+fn the_notes_of_a_folder_being_deleted_are_passed_over() {
+    let setup = Setup::new();
+    let conn = &setup.db.conn;
+    for folder in ["removing", "asked"] {
+        std::fs::create_dir(setup.dir.path().join(folder)).unwrap();
+    }
+    setup.note(&format!("removing{}a", std::path::MAIN_SEPARATOR), 30, Some("text"));
+    setup.note(&format!("asked{}b", std::path::MAIN_SEPARATOR), 20, Some("text"));
+    setup.note("kept", 10, Some("text"));
+    let _deleting = crate::purge::Deleting::new(&setup.dir.path().join("removing"));
+    let asked = setup.dir.path().join("asked").to_string_lossy().into_owned();
+    crate::purge::request(conn, &setup.vault, &asked).unwrap();
+    let host = Fake::new(conn);
+    assert_eq!(run(conn, &setup.vault, &host).unwrap(), 1);
+    assert_eq!(host.names(), ["kept"]);
+    assert_eq!(failed_after(&host), 0);
+}
+
+#[test]
+fn a_run_stops_when_the_vault_folder_is_not_there() {
+    let setup = Setup::new();
+    let conn = &setup.db.conn;
+    for i in 0..5 {
+        setup.note(&format!("n{i}"), i, Some("text"));
+    }
+    std::fs::remove_dir_all(setup.dir.path()).unwrap();
+    let host = Fake::new(conn);
+    assert!(run(conn, &setup.vault, &host).is_err());
+    assert_eq!(failed_after(&host), 0);
 }
 
 #[test]
