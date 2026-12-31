@@ -13,14 +13,18 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection, OptionalExtension};
 
 /// Changed notes brought up to date while the reader waits.
 const INLINE_NOTES: i64 = 2_000;
-/// Notes per transaction, so that saves are not kept waiting.
+/// The most one transaction counts, and the longest it goes on counting, so
+/// that saves are not kept waiting.
 const BATCH_NOTES: i64 = 500;
+const BATCH_TIME: Duration = Duration::from_millis(100);
+/// Left between two transactions for a waiting writer to get in.
+const BETWEEN: Duration = Duration::from_millis(20);
 /// Tags marked per transaction on the first count.
 const MARK_PAGE: i64 = if cfg!(test) { 100 } else { 2_000 };
 const TRIGGERS: i64 = 9;
@@ -188,7 +192,7 @@ fn mark_pages(
             Some(end) => after = end,
             None => return Ok(()),
         }
-        std::thread::sleep(Duration::from_millis(1));
+        std::thread::sleep(BETWEEN);
     }
 }
 
@@ -224,6 +228,26 @@ fn register(conn: &Connection, vault_id: &str, range: &(String, String)) -> Resu
     conn.execute("UPDATE topic_vaults SET marked=1 WHERE vault=?1", [vault])
         .map_err(|e| e.to_string())?;
     Ok(vault)
+}
+
+/// Takes the triggers away for a write so large that marking each row of it
+/// would cost more than marking everything afterwards, which the next count
+/// does when it finds them gone.
+pub(super) fn pause(conn: &Connection) -> Result<(), String> {
+    if !crate::knowledge::table_exists(conn, "topic_vaults") {
+        return Ok(());
+    }
+    transaction(conn, || {
+        let triggers: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name GLOB 'topic_*'")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for name in triggers {
+            conn.execute_batch(&format!("DROP TRIGGER {name}"))?;
+        }
+        conn.execute("UPDATE topic_vaults SET marked=0", [])?;
+        Ok(())
+    })
 }
 
 /// Changed notes of the vault not yet counted, counted no further than `limit`.
@@ -435,8 +459,8 @@ fn settle_spelling(conn: &Connection, topic: i64) -> rusqlite::Result<()> {
 }
 
 /// Counts one batch of the changed notes in `range`, in every vault that holds
-/// them, and returns how many there were.
-fn count_batch(conn: &Connection, range: &(String, String)) -> Result<usize, String> {
+/// them, and says whether there may be more.
+fn count_batch(conn: &Connection, range: &(String, String)) -> Result<bool, String> {
     transaction(conn, || {
         let vaults: Vec<(i64, String, (String, String))> = conn
             .prepare_cached(
@@ -455,6 +479,8 @@ fn count_batch(conn: &Connection, range: &(String, String)) -> Result<usize, Str
             .query_map(params![range.0, range.1, BATCH_NOTES], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         let mut moved = BTreeSet::new();
+        let started = Instant::now();
+        let mut counted = 0;
         for note in &notes {
             for (vault, vault_id, within) in &vaults {
                 if note >= &within.0
@@ -466,21 +492,24 @@ fn count_batch(conn: &Connection, range: &(String, String)) -> Result<usize, Str
             }
             conn.prepare_cached("DELETE FROM topic_dirty WHERE note_id=?1")?
                 .execute([note])?;
+            counted += 1;
+            if started.elapsed() >= BATCH_TIME {
+                break;
+            }
         }
         for vault in moved {
             conn.prepare_cached("UPDATE topic_vaults SET version=version+1 WHERE vault=?1")?
                 .execute([vault])?;
         }
-        Ok(notes.len())
+        Ok(counted < notes.len() || notes.len() as i64 == BATCH_NOTES)
     })
 }
 
 /// Counts every changed note of the vault. Its counts are complete from then on.
 fn drain(conn: &Connection, vault: i64, range: &(String, String)) -> Result<(), String> {
     if pending(conn, range, 1)? > 0 {
-        while count_batch(conn, range)? as i64 == BATCH_NOTES {
-            // Room for a save between two batches.
-            std::thread::sleep(Duration::from_millis(1));
+        while count_batch(conn, range)? {
+            std::thread::sleep(BETWEEN);
         }
     }
     let ready: bool = conn
@@ -562,7 +591,8 @@ fn count_beside(path: PathBuf, vault_id: &str, range: (String, String)) {
         let counted = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
             .and_then(|conn| {
                 conn.busy_timeout(Duration::from_secs(120))?;
-                conn.execute_batch("PRAGMA synchronous=NORMAL")?;
+                // Counting touches pages all over the database.
+                conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA cache_size=-65536")?;
                 Ok(conn)
             })
             .map_err(|e| e.to_string())

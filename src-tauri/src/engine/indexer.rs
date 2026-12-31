@@ -1780,6 +1780,7 @@ fn index_vault_with_conn_inner(
     // away so the sidebar can render while note indexing continues.
     let mut early_folders_written = false;
     if is_first_index {
+        crate::topics::pause_counting(conn);
         let mut parent_counts: HashMap<String, i64> = HashMap::new();
         for file in &scan.files {
             let parent = file.parent_rel(&root_key);
@@ -2171,6 +2172,7 @@ fn index_vault_with_conn_inner(
     }
     if is_first_index {
         crate::vault_tree::set_first_index_state(conn, &scope.vault_id, "done")?;
+        crate::topics::resume_counting(conn, &scope.vault_id, &scope.root);
     }
     if let Some(app) = app {
         emit_index_progress(app, &vault_path_text, "linking", total, total, None);

@@ -825,6 +825,20 @@ fn map_topic_error(error: String) -> String {
 
 /// Counts a vault just opened beside everything else, so that the topics are
 /// ready when they are first looked at.
+/// A first index writes every row of a vault: counting stops for it, and
+/// starts again when it ends.
+pub(crate) fn pause_counting(conn: &Connection) {
+    if let Err(error) = store::pause(conn) {
+        log::warn!("topic counts: {error}");
+    }
+}
+
+pub(crate) fn resume_counting(conn: &Connection, vault_id: &str, root: &Path) {
+    if let Err(error) = store::counts(conn, vault_id, root) {
+        log::warn!("topic counts: {error}");
+    }
+}
+
 pub(crate) fn prepare_beside(app: &tauri::AppHandle) {
     let app = app.clone();
     let spawned = std::thread::Builder::new()
@@ -832,6 +846,10 @@ pub(crate) fn prepare_beside(app: &tauri::AppHandle) {
         .spawn(move || {
             let counted = crate::knowledge::current(&app).and_then(|scope| {
                 let conn = crate::db::init_db(&app)?;
+                // A first index counts when it ends.
+                if crate::vault_tree::first_index_pending(&conn, &scope.vault_id) {
+                    return Ok(());
+                }
                 store::counts(&conn, &scope.vault_id, &scope.root).map(|_| ())
             });
             if let Err(error) = counted {
@@ -1350,9 +1368,14 @@ mod tests {
     #[test]
     #[ignore]
     fn topic_triggers_on_a_first_index() {
-        for stored in [false, true, false, true] {
+        for triggers in ["none", "all", "on tags", "on notes", "none", "all"] {
+            let stored = triggers != "none";
             let v = Stored::new();
-            for i in 0..10_000 {
+            let notes: usize = std::env::var("PRISM_TRIG_NOTES")
+                .ok()
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(10_000);
+            for i in 0..notes {
                 std::fs::write(
                     v.root.join(format!("note {i}.md")),
                     format!("---\ntags: [a{}, b{}, c{}]\n---\nBody {i}\n", i % 7, i % 50, i % 3),
@@ -1361,6 +1384,21 @@ mod tests {
             }
             if stored {
                 v.summaries(None);
+                let dropped: Vec<String> = v
+                    .conn
+                    .prepare(
+                        "SELECT name FROM sqlite_master WHERE type='trigger'
+                         AND name GLOB 'topic_*' AND ((?1='on tags' AND tbl_name<>'tags')
+                             OR (?1='on notes' AND tbl_name='tags'))",
+                    )
+                    .unwrap()
+                    .query_map([triggers], |r| r.get(0))
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect();
+                for name in dropped {
+                    v.conn.execute_batch(&format!("DROP TRIGGER {name}")).unwrap();
+                }
             }
             let scope = crate::knowledge::Scope {
                 vault_id: v.vault.clone(),
@@ -1369,8 +1407,8 @@ mod tests {
             };
             let started = std::time::Instant::now();
             crate::engine::indexer::index_vault_with_conn(&v.root, &v.conn, &scope, None).unwrap();
-            println!("first index, triggers {stored}: {:?}", started.elapsed());
-            if stored {
+            println!("first index, triggers {triggers}: {:?}", started.elapsed());
+            if triggers == "all" {
                 let started = std::time::Instant::now();
                 v.summaries(None);
                 wait_until_long(|| !store::counting_beside(&v.conn, &v.vault));
@@ -1448,6 +1486,46 @@ mod tests {
                 .unwrap();
         }
         prefix
+    }
+
+    #[test]
+    fn a_first_index_runs_without_the_triggers_and_is_counted_when_it_ends() {
+        let v = Stored::new();
+        assert_eq!(v.summaries(None).total_topics, 0);
+        for i in 0..30 {
+            std::fs::write(v.root.join(format!("n{i}.md")), "---\ntags: [first, o]\n---\nx\n")
+                .unwrap();
+        }
+        v.conn
+            .execute_batch(
+                "CREATE TEMP TABLE seen(triggers INTEGER);
+                 CREATE TEMP TRIGGER watch AFTER INSERT ON main.tags BEGIN
+                     INSERT INTO seen SELECT count(*) FROM main.sqlite_master
+                     WHERE type='trigger' AND name GLOB 'topic_*';
+                 END;",
+            )
+            .unwrap();
+        let scope = crate::knowledge::Scope {
+            vault_id: v.vault.clone(),
+            root: v.root.clone(),
+            generation: "1".into(),
+        };
+        crate::engine::indexer::index_vault_with_conn(&v.root, &v.conn, &scope, None).unwrap();
+        let during: (i64, i64) = v
+            .conn
+            .query_row("SELECT count(*),max(triggers) FROM seen", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(during, (60, 0));
+        let counted: i64 = v
+            .conn
+            .query_row("SELECT tagged FROM topic_vaults", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(counted, 30, "counted when the index ended");
+        v.check("first index");
+        v.save("later.md", "first");
+        v.check("a save after it");
     }
 
     #[test]
