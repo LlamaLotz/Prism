@@ -196,6 +196,7 @@ pub(crate) fn activate_if(
     crate::topics::invalidate_topic_cache();
     crate::db::start_index_maintenance(app);
     crate::db::resume_topic_renames_best_effort(app);
+    crate::topics::prepare_beside(app);
     if legacy_tags {
         start_legacy_tag_reconcile(app, &scope);
     }
