@@ -168,12 +168,7 @@ fn db_cache_key(path: &Path) -> PathBuf {
 /// Lightweight per-connection settings. Safe to run on every open and does not
 /// touch the schema or take a schema write lock.
 fn configure_connection(conn: &Connection) -> Result<(), String> {
-    let busy_timeout = if INDEX_BUILDS.load(Ordering::SeqCst) > 0 {
-        INDEX_BUILD_WAIT
-    } else {
-        Duration::from_secs(5)
-    };
-    conn.busy_timeout(busy_timeout).map_err(|e| e.to_string())?;
+    set_busy_timeout(conn)?;
     // Modest per-connection cache: app commands open many short-lived
     // connections and must not reserve a large cache each. mmap is shared by
     // the OS and capped at 128 MiB (contract limit is 256 MiB).
@@ -297,11 +292,25 @@ pub(crate) fn bump_tag_generation(conn: &Connection) -> Result<(), String> {
 /// Brings a kept connection up to date with the settings that depend on what
 /// the process is doing now.
 fn refresh_connection(conn: &Connection) -> Result<(), String> {
-    if !crate::engine::indexer::bulk_writes_running() {
-        conn.execute_batch("PRAGMA wal_autocheckpoint=1000")
-            .map_err(|e| e.to_string())?;
-    }
-    configure_connection(conn)
+    set_busy_timeout(conn)?;
+    // Not `configure_connection`: setting the cache size again would drop what
+    // the connection has read.
+    let pages = if crate::engine::indexer::bulk_writes_running() {
+        16000
+    } else {
+        1000
+    };
+    conn.execute_batch(&format!("PRAGMA wal_autocheckpoint={pages}"))
+        .map_err(|e| e.to_string())
+}
+
+fn set_busy_timeout(conn: &Connection) -> Result<(), String> {
+    let busy_timeout = if INDEX_BUILDS.load(Ordering::SeqCst) > 0 {
+        INDEX_BUILD_WAIT
+    } else {
+        Duration::from_secs(5)
+    };
+    conn.busy_timeout(busy_timeout).map_err(|e| e.to_string())
 }
 
 /// Runs the full first-open setup (WAL mode + schema migrations). Only called

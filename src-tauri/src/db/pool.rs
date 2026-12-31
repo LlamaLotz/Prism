@@ -13,8 +13,11 @@ use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 
-/// Connections kept at most, each with a page cache of a few megabytes.
-const MAX_IDLE: usize = 4;
+/// Connections kept at most.
+const MAX_IDLE: usize = 2;
+/// The page cache each may fill, in KiB. A search of a large vault reads more
+/// than the few megabytes of a short-lived connection hold.
+const CACHE_KIB: i64 = 64 * 1024;
 /// A connection unused for this long is closed.
 const IDLE_FOR: Duration = Duration::from_secs(60);
 
@@ -103,7 +106,12 @@ impl Pool {
                 super::refresh_connection(&conn)?;
                 conn
             }
-            None => super::open_database(path, true)?,
+            None => {
+                let conn = super::open_database(path, true)?;
+                conn.execute_batch(&format!("PRAGMA cache_size=-{CACHE_KIB}"))
+                    .map_err(|e| e.to_string())?;
+                conn
+            }
         };
         Ok(Pooled {
             conn: Some(conn),
@@ -191,12 +199,17 @@ mod tests {
         let first = pool.get(&path).unwrap();
         mark(&first);
         assert_eq!(count(&first), 0);
+        let cache = |conn: &Connection| -> i64 {
+            conn.query_row("PRAGMA cache_size", [], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(cache(&first), -CACHE_KIB);
         drop(first);
         let other = Connection::open(&path).unwrap();
         add_note(&other, "a");
         let again = pool.get(&path).unwrap();
         assert!(marked(&again), "a new connection was opened");
         assert_eq!(count(&again), 1);
+        assert_eq!(cache(&again), -CACHE_KIB);
     }
 
     #[test]

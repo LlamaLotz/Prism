@@ -4995,11 +4995,22 @@ pub(crate) mod scale_timing {
                     ms
                 })
                 .collect();
-            let reused = (0..7).map(|_| timed(|| lexical(&kept, &vault, &query).unwrap()).1).collect();
+            // And with a page cache of each size, in KiB.
+            let sized: Vec<String> = [4096, 16384, 65536]
+                .iter()
+                .map(|kib| {
+                    kept.execute_batch(&format!("PRAGMA cache_size=-{kib}")).unwrap();
+                    lexical(&kept, &vault, &query).unwrap();
+                    let times = (0..7)
+                        .map(|_| timed(|| lexical(&kept, &vault, &query).unwrap()).1)
+                        .collect();
+                    format!("{}MB {:.0}", kib / 1024, median(times))
+                })
+                .collect();
             println!(
-                "[{text}] new connection {:.0} ms, kept {:.0} ms | {stages}",
+                "[{text}] new connection {:.0} ms, kept: {} | {stages}",
                 median(fresh),
-                median(reused)
+                sized.join(", ")
             );
         }
     }
