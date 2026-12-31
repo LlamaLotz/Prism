@@ -1529,6 +1529,97 @@ fn merge_duplicate_note(
     Ok(())
 }
 
+/// Moves the rows of a note to the letter case its file now has, on a file
+/// system that takes both spellings for one file. The note keeps its id,
+/// history, embeddings, tags and links. A row already there, left by a rescan
+/// that took the new spelling for another file, takes over what the old one
+/// has, and the old one goes.
+pub(crate) fn respell_note(
+    conn: &Connection,
+    vault_id: &str,
+    old: &str,
+    new: &str,
+    new_parent: &str,
+) -> Result<(), String> {
+    let tx = crate::db::begin_immediate(conn)?;
+    tx.execute_batch("PRAGMA defer_foreign_keys=ON")
+        .map_err(|e| e.to_string())?;
+    let id_at = |path: &str| -> Result<Option<String>, String> {
+        tx.prepare_cached("SELECT id FROM knowledge_notes WHERE path=?1 AND vault_id=?2")
+            .map_err(|e| e.to_string())?
+            .query_row(params![path, vault_id], |r| r.get(0))
+            .optional()
+            .map_err(|e| e.to_string())
+    };
+    let old_id = id_at(old)?;
+    let new_id = id_at(new)?;
+    let edges = |sql: &str| -> Result<(), String> {
+        tx.execute(sql, params![old, new])
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    };
+    edges("UPDATE OR IGNORE resolved_graph_edges SET source=?2 WHERE source=?1")?;
+    edges("UPDATE OR IGNORE resolved_graph_edges SET target=?2 WHERE target=?1")?;
+    tx.execute(
+        "DELETE FROM resolved_graph_edges WHERE source=?1 OR target=?1",
+        [old],
+    )
+    .map_err(|e| e.to_string())?;
+    match (old_id, new_id) {
+        (Some(old_id), Some(_)) => {
+            record_path_change(&tx, old, "note_deleted")?;
+            tx.execute(
+                "DELETE FROM graph_node_degree WHERE vault_id=?1 AND (note_id=?2 OR note_id=?3)",
+                params![vault_id, old_id, old],
+            )
+            .map_err(|e| e.to_string())?;
+            merge_duplicate_note(&tx, &old_id, old, new)?;
+            delete_edges_targeting(&tx, old)?;
+            refresh_meta_fts(&tx, new)?;
+        }
+        (old_id, new_id) => {
+            let taken: bool = tx
+                .query_row("SELECT EXISTS(SELECT 1 FROM notes WHERE id=?1)", [new], |r| {
+                    r.get(0)
+                })
+                .map_err(|e| e.to_string())?;
+            if taken && (old_id.is_none() || new_id.is_some()) {
+                // Only the old spelling of a row that is already there.
+                crate::topics::mark(&tx, old);
+                tx.execute("DELETE FROM notes WHERE id=?1", [old])
+                    .map_err(|e| e.to_string())?;
+            } else {
+                // A row without a note to go with it is in the way.
+                tx.execute("DELETE FROM notes WHERE id=?1", [new])
+                    .map_err(|e| e.to_string())?;
+                record_path_change(&tx, old, "note_moved")?;
+                tx.execute(
+                    "UPDATE knowledge_notes SET path=?2,parent_rel=?3,revision=revision+1,updated_at=unixepoch() WHERE path=?1",
+                    params![old, new, new_parent],
+                )
+                .map_err(|e| e.to_string())?;
+                rekey_legacy_path(&tx, old, new)?;
+                tx.execute(
+                    "UPDATE notes SET parent_rel=?2 WHERE id=?1",
+                    params![new, new_parent],
+                )
+                .map_err(|e| e.to_string())?;
+                tx.execute(
+                    "UPDATE graph_node_degree SET note_id=?3 WHERE vault_id=?1 AND note_id=?2",
+                    params![vault_id, old, new],
+                )
+                .map_err(|e| e.to_string())?;
+                if old_id.is_some() {
+                    refresh_meta_fts(&tx, new)?;
+                }
+            }
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    crate::db::note_graph_changed();
+    Ok(())
+}
+
 /// Rewrites note rows persisted under a legacy alias spelling (mapped drive
 /// letter, symlinked vault root) to the active canonical root before a full
 /// reindex. Keeps note ids, history, tags, aliases and embeddings intact.
