@@ -64,7 +64,12 @@ impl ModelGate {
         let mut state = self.state();
         state.waiting[rank] += 1;
         let outcome = loop {
-            if let Err(error) = wanted() {
+            // Asked with the gate unlocked: the answer can take as long as the
+            // database does, and nobody else is to wait for that.
+            drop(state);
+            let asked = wanted();
+            state = self.state();
+            if let Err(error) = asked {
                 break Err(error);
             }
             if !state.busy && state.waiting[..rank].iter().all(|&n| n == 0) {
@@ -260,6 +265,40 @@ mod tests {
         assert_eq!(waiter.join().unwrap(), Err("CANCELLED".to_string()));
         assert_eq!(gate.waiting(Priority::Query), 0);
         drop(held);
+    }
+
+    #[test]
+    fn a_waiter_looking_whether_it_is_wanted_holds_nobody_up() {
+        let gate = Arc::new(ModelGate::default());
+        let (looking_tx, looking) = mpsc::channel();
+        let (answer, answered) = mpsc::channel::<()>();
+        let slow = {
+            let gate = gate.clone();
+            std::thread::spawn(move || {
+                gate.turn(Priority::Background, || {
+                    let _ = looking_tx.send(());
+                    // A job asking the database whether it was cancelled.
+                    let _ = answered.recv();
+                    Ok(())
+                })
+                .map(|_| ())
+            })
+        };
+        looking.recv().unwrap();
+        let (got_tx, got) = mpsc::channel();
+        let other = {
+            let gate = gate.clone();
+            std::thread::spawn(move || {
+                drop(gate.turn(Priority::Query, || Ok(())).unwrap());
+                got_tx.send(()).unwrap();
+            })
+        };
+        // The limit only keeps a failure from hanging.
+        let turned = got.recv_timeout(Duration::from_secs(20));
+        drop(answer);
+        slow.join().unwrap().unwrap();
+        other.join().unwrap();
+        assert!(turned.is_ok(), "held up by a waiter looking");
     }
 
     #[test]
