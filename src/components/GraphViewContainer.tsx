@@ -10,6 +10,7 @@ import type { Collection } from '../services/study';
 import { GraphView, setGraphPalette as setPalette2D } from './GraphView';
 import { GraphView3D, setGraphPalette as setPalette3D } from './GraphView3D';
 import { GraphBrain3D, type BrainDisplay } from './graph/GraphBrain3D';
+import { GraphStatus } from './graph/GraphStatus';
 import { RetrievalTraceOverlay } from './trace/RetrievalTraceOverlay';
 import { buildTraceGlow, type TraceGlow } from '../services/traceGlow';
 import { useTrace } from './trace/TraceProvider';
@@ -816,6 +817,9 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
   const overlay = (
     <>
       {focusChip}
+      {neighborhoodActive && !loadedNeighborhood && !neighborhoodError && (
+        <GraphStatus data-graph-loading>Loading graph of {vaultNoteCount.toLocaleString()} notes…</GraphStatus>
+      )}
       {neighborhoodActive && neighborhoodError && (
         <div
           role="alert"
@@ -903,6 +907,7 @@ export const GraphViewContainer: React.FC<GraphViewContainerProps> = ({
           bioluminescence={graphBioluminescence}
           binary={binaryBrainActive ? {
             vaultPath,
+            noteCount: vaultNoteCount,
             graphVersion,
             includeFolders: showFolders,
             includeTopics: showTopics,
