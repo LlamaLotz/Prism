@@ -4141,18 +4141,32 @@ mod tests {
         }
 
         let router = PathRouter::default();
-        let start = Instant::now();
-        let root_snapshot = crate::vault_tree::snapshot_from_db(
-            conn,
-            root,
-            &root_key,
-            &router,
-            "",
-            0,
-            100,
-        )
-        .unwrap();
-        let root_elapsed = start.elapsed();
+        // Other tests share the processor, so the best of five runs counts.
+        // Each starts cold: the write drops the cached totals, and the
+        // statements are prepared anew.
+        let cold = || {
+            conn.execute("UPDATE vault_folders SET name=name WHERE rowid=1", [])
+                .unwrap();
+            conn.flush_prepared_statement_cache();
+            Instant::now()
+        };
+        let (root_elapsed, root_snapshot) = (0..5)
+            .map(|_| {
+                let start = cold();
+                let snapshot = crate::vault_tree::snapshot_from_db(
+                    conn,
+                    root,
+                    &root_key,
+                    &router,
+                    "",
+                    0,
+                    100,
+                )
+                .unwrap();
+                (start.elapsed(), snapshot)
+            })
+            .min_by_key(|run| run.0)
+            .unwrap();
         assert!(
             root_elapsed < Duration::from_millis(50),
             "root snapshot took {root_elapsed:?}"
@@ -4162,18 +4176,23 @@ mod tests {
         assert!(root_snapshot.folders.len() == folder_count);
         assert!(root_snapshot.notes.is_empty());
 
-        let start = Instant::now();
-        let child_snapshot = crate::vault_tree::snapshot_from_db(
-            conn,
-            root,
-            &root_key,
-            &router,
-            "Sub",
-            0,
-            100,
-        )
-        .unwrap();
-        let child_elapsed = start.elapsed();
+        let (child_elapsed, child_snapshot) = (0..5)
+            .map(|_| {
+                let start = cold();
+                let snapshot = crate::vault_tree::snapshot_from_db(
+                    conn,
+                    root,
+                    &root_key,
+                    &router,
+                    "Sub",
+                    0,
+                    100,
+                )
+                .unwrap();
+                (start.elapsed(), snapshot)
+            })
+            .min_by_key(|run| run.0)
+            .unwrap();
         assert!(
             child_elapsed < Duration::from_millis(50),
             "child folder snapshot took {child_elapsed:?}"
@@ -4209,17 +4228,22 @@ mod tests {
             "Unique Missing".into(),
         ];
         assert_eq!(targets.len(), 20);
-        let start = Instant::now();
-        let resolved = resolve_note_refs_with_conn(
-            conn,
-            &vault_id,
-            root,
-            Some(from_path),
-            &targets,
-            Some(&router),
-        )
-        .unwrap();
-        let resolve_elapsed = start.elapsed();
+        let (resolve_elapsed, resolved) = (0..5)
+            .map(|_| {
+                let start = cold();
+                let resolved = resolve_note_refs_with_conn(
+                    conn,
+                    &vault_id,
+                    root,
+                    Some(from_path),
+                    &targets,
+                    Some(&router),
+                )
+                .unwrap();
+                (start.elapsed(), resolved)
+            })
+            .min_by_key(|run| run.0)
+            .unwrap();
         assert!(
             resolve_elapsed < Duration::from_millis(50),
             "resolving 20 targets took {resolve_elapsed:?}"

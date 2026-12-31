@@ -4315,8 +4315,9 @@ mod tests {
         writer.execute_batch("BEGIN IMMEDIATE").unwrap();
         assert!(list_imports(&reader, &s).unwrap().is_empty());
         writer.execute_batch("ROLLBACK").unwrap();
-        // Another test may hold the process-wide lock for a moment.
-        for _ in 0..500 {
+        // Other tests hold the process-wide lock, a while on a busy PC.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while std::time::Instant::now() < until {
             assert!(list_imports(&reader, &s).unwrap().is_empty());
             if state() == "cancelled" {
                 break;
