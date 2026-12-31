@@ -78,6 +78,7 @@ import {
   vaultRelativePathForOrder,
   writeStoredVaultOrder,
 } from './utils/vaultOrder';
+import { absoluteNotePath, nativeNotePath, noteKey } from './utils/notePaths';
 import { currentEditorDraft, discardEditorDraft } from './services/editorDraft';
 import { clampBrainNodeSize } from './defaultSettings';
 import type { LinkContext } from './components/editor/NoteLink';
@@ -318,7 +319,7 @@ function readStoredDeletedDraft(vaultPath: string): DeletedNoteDraft | null {
     if (!parsed || typeof parsed.path !== 'string' || !parsed.path) return null;
     return {
       vaultPath: typeof parsed.vaultPath === 'string' ? parsed.vaultPath : vaultPath,
-      path: parsed.path,
+      path: nativeNotePath(parsed.path, vaultPath),
       title: typeof parsed.title === 'string' ? parsed.title : baseNameOf(parsed.path).replace(/\.md$/i, ''),
       relativePath: typeof parsed.relativePath === 'string' ? parsed.relativePath : undefined,
       content: typeof parsed.content === 'string' ? parsed.content : undefined,
@@ -354,7 +355,7 @@ function readWaitingDeletedDrafts(vaultPath: string): DeletedNoteDraft[] {
     return parsed.filter(
       (draft): draft is DeletedNoteDraft =>
         !!draft && typeof draft.path === 'string' && typeof draft.title === 'string' && typeof draft.content === 'string',
-    );
+    ).map((draft) => ({ ...draft, path: nativeNotePath(draft.path, vaultPath) }));
   } catch {
     return [];
   }
@@ -1616,7 +1617,7 @@ export default function App() {
       const unique: VaultTreeNoteEntry[] = [];
       for (const entry of entries) {
         if (!entry?.path) continue;
-        const key = entry.path.toLowerCase();
+        const key = pathToNoteKey(entry.path);
         if (seen.has(key)) continue;
         seen.add(key);
         unique.push(entry);
@@ -2249,8 +2250,9 @@ export default function App() {
   const vaultRootPath = (path = vaultPathRef.current): string =>
     String(path ?? '').replace(/\\/g, '/').replace(/\/+$/, '');
 
+  // In the backend's own form, so it equals the `note.path` the backend sends.
   const absoluteVaultPath = (relativePath: string, path = vaultPathRef.current): string =>
-    `${vaultRootPath(path)}/${normalizeVaultRelativePath(relativePath)}`;
+    absoluteNotePath(String(path ?? ''), normalizeVaultRelativePath(relativePath));
 
   const toVaultRelative = (value: string, path = vaultPathRef.current): string => {
     const normalized = String(value ?? '').replace(/\\/g, '/');
@@ -2261,7 +2263,9 @@ export default function App() {
     return normalizeVaultRelativePath(normalized);
   };
 
-  const pathToNoteKey = (path: string) => String(path ?? '').toLowerCase();
+  // The key of a note path: the same for both slash forms in a Windows vault.
+  // Every comparison of two note paths goes through it.
+  const pathToNoteKey = (path: string) => noteKey(path, vaultPathRef.current ?? '');
 
   const isUnsavedPath = (path: string): boolean => {
     if (unsavedPathsRef.current.has(path)) return true;
@@ -2706,7 +2710,7 @@ export default function App() {
     const newRel = normalizeVaultRelativePath(newRelRaw);
     const map = notesByPathRef.current;
     if (!oldRel || !newRel || oldRel === newRel) return map;
-    const oldAbs = absoluteVaultPath(oldRel).toLowerCase();
+    const oldAbs = pathToNoteKey(absoluteVaultPath(oldRel));
     const newAbs = absoluteVaultPath(newRel);
     const oldPrefix = `${oldRel.toLowerCase()}/`;
     const newPrefix = `${newRel}/`;
@@ -3297,7 +3301,7 @@ export default function App() {
           }
           if (movedFolder) {
             // Remap loaded notes under the moved folder.
-            const oldAbsLower = absoluteVaultPath(oldRel, vaultPath).toLowerCase();
+            const oldAbsLower = pathToNoteKey(absoluteVaultPath(oldRel, vaultPath));
             const updates: Array<[string, NoteFile]> = [];
             for (const [key, note] of noteMap) {
               const rel = normalizeVaultRelativePath(note.relativePath || '');
@@ -3383,6 +3387,20 @@ export default function App() {
     if (foldersChanged) batch.foldersChanged = true;
   };
 
+  // The open note was renamed or moved outside the app while it had unsaved
+  // text: as after a rename in the app, the editor keeps the text and saves it
+  // under the new name. Once per batch, so only the final name is written.
+  const followRenamedDraft = (before: NoteFile | null) => {
+    const after = activeNoteRef.current;
+    if (!before || !after || after.path === before.path || !isUnsavedPath(before.path)) return;
+    const draft = currentEditorDraft();
+    if (draft && pathToNoteKey(draft.path) === pathToNoteKey(before.path)) {
+      activeNoteRef.current = { ...after, content: draft.content };
+      setActiveNote(activeNoteRef.current);
+    }
+    void relocateNote(before.path, after.path, async () => {}, true).catch(() => {});
+  };
+
   const flushVaultDeltas = () => {
     const queued = vaultDeltaQueueRef.current;
     vaultDeltaQueueRef.current = [];
@@ -3397,6 +3415,7 @@ export default function App() {
     };
     let maxRevision = lastDeltaRevisionRef.current;
     const processed: VaultTreeDelta[] = [];
+    const activeBefore = activeNoteRef.current;
     for (const item of queued) {
       if (!item || typeof item !== 'object') continue;
       if (!vaultPathsEqual(item.vaultPath, vaultPathRef.current)) continue;
@@ -3408,6 +3427,7 @@ export default function App() {
       processed.push(item);
     }
     lastDeltaRevisionRef.current = maxRevision;
+    followRenamedDraft(activeBefore);
     if (batch.foldersChanged) publishFolderEntries();
     if (batch.changedKeys.size || batch.addedKeys.size || batch.removedKeys.size) {
       patchNotesFromMap(batch.changedKeys, batch.addedKeys, batch.removedKeys);
@@ -5244,8 +5264,8 @@ export default function App() {
       parentRel ? `${parentRel}/${formattedNewTitle}.md` : `${formattedNewTitle}.md`,
     );
     const newPath = absoluteVaultPath(newRel);
-    if (newRel.toLowerCase() === oldRel.toLowerCase()) return;
-    if (notesByPathRef.current.has(pathToNoteKey(newPath))) {
+    if (newRel === oldRel) return;
+    if (newRel.toLowerCase() !== oldRel.toLowerCase() && notesByPathRef.current.has(pathToNoteKey(newPath))) {
       await alert(`A note named "${formattedNewTitle}" already exists in that folder.`, {
         title: 'Could not rename note',
       });
@@ -5306,7 +5326,7 @@ export default function App() {
       if (orderRaw) {
         try {
           const order: string[] = JSON.parse(orderRaw);
-          const idx = order.findIndex((p) => p === note.path);
+          const idx = order.findIndex((p) => pathToNoteKey(p) === pathToNoteKey(note.path));
           if (idx !== -1) {
             order[idx] = newPath;
             localStorage.setItem(orderKey, JSON.stringify(order));
@@ -5541,7 +5561,7 @@ export default function App() {
     if (orderRaw) {
       try {
         const order: string[] = JSON.parse(orderRaw);
-        const index = order.indexOf(note.path);
+        const index = order.findIndex((p) => pathToNoteKey(p) === pathToNoteKey(note.path));
         if (index !== -1) {
           order[index] = targetAbs;
           localStorage.setItem(orderKey, JSON.stringify(order));
@@ -5721,7 +5741,7 @@ export default function App() {
     if (direct) return direct;
     const loaded = notesRef.current;
     return (
-      loaded.find((note) => note.path.toLowerCase() === lower) ??
+      loaded.find((note) => pathToNoteKey(note.path) === pathToNoteKey(wanted)) ??
       loaded.find((note) => note.relativePath.toLowerCase() === lower) ??
       loaded.find((note) => note.relativePath.replace(/\\/g, '/').replace(/\.md$/i, '').toLowerCase() === normalized) ??
       loaded.find((note) => note.title.toLowerCase() === lower) ??
@@ -5834,10 +5854,11 @@ export default function App() {
           const paths = new Set<string>();
           for (const [path, label] of entries ?? []) {
             const pathLower = String(path ?? '').toLowerCase();
+            const samePath = pathToNoteKey(String(path ?? '')) === pathToNoteKey(wanted);
             const labelLower = String(label ?? '').toLowerCase();
             const basename = pathLower.replace(/\\/g, '/').split('/').pop()?.replace(/\.md$/i, '') ?? '';
             if (!pathLower) continue;
-            if (labelLower === wanted || pathLower === wanted || basename === wanted) paths.add(path);
+            if (labelLower === wanted || samePath || basename === wanted) paths.add(path);
           }
           for (const path of paths) {
             const found = findNoteByRef(path);
@@ -6024,7 +6045,7 @@ export default function App() {
       let note: NoteFile | undefined;
       for (const needle of wanted) {
         note = find((candidate) =>
-          candidate.path.toLowerCase() === needle ||
+          pathToNoteKey(candidate.path) === pathToNoteKey(needle) ||
           candidate.relativePath.toLowerCase() === needle ||
           candidate.title.toLowerCase() === needle ||
           candidate.title.toLowerCase() === needle.replace(/\.md$/i, '') ||

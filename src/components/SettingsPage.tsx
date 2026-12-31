@@ -153,7 +153,7 @@ const Field: React.FC<{ label: string; hint?: string; children: React.ReactNode 
         <div className="text-[13px] font-medium text-slate-300">{label}</div>
         {hint && <div className="text-xs text-slate-500 mt-0.5 leading-relaxed">{hint}</div>}
       </div>
-      <div className="shrink-0 min-w-0 max-w-full">{children}</div>
+      <div className="settings-field-control shrink-0 min-w-0 max-w-full">{children}</div>
     </div>
   </div>
 );
