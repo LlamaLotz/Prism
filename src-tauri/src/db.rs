@@ -8,6 +8,7 @@ use tauri::{AppHandle, Manager};
 
 pub mod chat;
 pub mod history;
+pub(crate) mod pool;
 
 use crate::linker::LinkMention;
 
@@ -293,6 +294,16 @@ pub(crate) fn bump_tag_generation(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+/// Brings a kept connection up to date with the settings that depend on what
+/// the process is doing now.
+fn refresh_connection(conn: &Connection) -> Result<(), String> {
+    if !crate::engine::indexer::bulk_writes_running() {
+        conn.execute_batch("PRAGMA wal_autocheckpoint=1000")
+            .map_err(|e| e.to_string())?;
+    }
+    configure_connection(conn)
+}
+
 /// Runs the full first-open setup (WAL mode + schema migrations). Only called
 /// once per database path per process (and for in-memory databases).
 fn initialize_connection(conn: &Connection) -> Result<(), String> {
@@ -428,6 +439,12 @@ pub fn init_db(app_handle: &AppHandle) -> Result<Connection, String> {
         .app_data_dir()
         .map_err(|e| e.to_string())?;
     open_database(&data_dir.join(DB_FILENAME), true)
+}
+
+/// A connection for a read command the window calls again and again, kept
+/// from the last call. See `pool`.
+pub(crate) fn read_db(app_handle: &AppHandle) -> Result<pool::Pooled, String> {
+    pool::shared().get(&db_path(app_handle)?)
 }
 
 /// Migrates `backlinks` to the current block-aware layout:

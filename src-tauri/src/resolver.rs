@@ -3034,7 +3034,7 @@ pub async fn find_notes_by_title(
     tauri::async_runtime::spawn_blocking(move || {
         let scope = crate::knowledge::current(&app)
             .map_err(|_| "VAULT_CHANGED: Open a vault before looking up notes".to_string())?;
-        let conn = crate::db::init_db(&app).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
+        let conn = crate::db::read_db(&app).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
         notes_by_title(
             &conn,
             &scope.vault_id,

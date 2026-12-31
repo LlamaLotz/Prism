@@ -2363,7 +2363,7 @@ pub async fn search_knowledge(
 ) -> Result<SearchPage, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let scope = super::current(&app)?;
-        let c = crate::db::init_db(&app)?;
+        let c = crate::db::read_db(&app)?;
         if !["", "lexical", "semantic", "hybrid"].contains(&query.mode.as_str()) {
             return Err("Unsupported search mode".into());
         }
@@ -2685,7 +2685,7 @@ fn get_relations_blocking(
 ) -> Result<Vec<Relation>, String> {
     crate::resolver::start_edge_maintenance(&app);
     let scope = super::current(&app)?;
-    let c = crate::db::init_db(&app)?;
+    let c = crate::db::read_db(&app)?;
     let include_semantic = query.kinds.iter().any(|kind| kind == "semantic");
     if !include_semantic {
         return relations(&c, &scope.vault_id, &query);
