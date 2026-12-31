@@ -10,6 +10,9 @@ pub mod operations;
 pub mod research;
 pub mod retrieval;
 pub mod schema;
+pub(crate) mod tag_pass;
+#[cfg(test)]
+use tag_pass::{reconcile_legacy_tags, reconcile_tags};
 pub mod search;
 pub mod trace;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -112,53 +115,6 @@ pub(crate) fn prepare_activation(
     Ok((scope, reconciled == 0))
 }
 
-/// Runs the legacy tag pass on its own thread, once per vault at a time. It
-/// reads every note of the vault, so it must not delay opening it.
-fn start_legacy_tag_reconcile(app: &tauri::AppHandle, scope: &Scope) {
-    static RUNNING: std::sync::OnceLock<Mutex<HashSet<String>>> = std::sync::OnceLock::new();
-    let running = RUNNING.get_or_init(Default::default);
-    if !running
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(scope.vault_id.clone())
-    {
-        return;
-    }
-    let app = app.clone();
-    let scope = scope.clone();
-    std::thread::spawn(move || {
-        let result = crate::db::init_db(&app).and_then(|conn| {
-            reconcile_legacy_tags(&conn, &scope.vault_id, || {
-                app.state::<KnowledgeRuntime>().scope_for(&scope.root).is_ok()
-            })
-        });
-        if let Err(error) = result {
-            log::warn!("legacy tag reconcile: {error}");
-        }
-        running
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&scope.vault_id);
-    });
-}
-
-/// Legacy vaults are tag-reconciled once; the per-vault stamp is only written
-/// after a complete pass, so an interrupted one runs again next time.
-pub(crate) fn reconcile_legacy_tags(
-    conn: &Connection,
-    vault_id: &str,
-    keep_going: impl Fn() -> bool,
-) -> Result<(), String> {
-    if reconcile_tags_while(conn, vault_id, keep_going)?.is_some() {
-        conn.execute(
-            "UPDATE knowledge_vaults SET tags_reconciled_v1=1 WHERE id=?1",
-            [vault_id],
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    Ok(())
-}
-
 /// Activates `root` unless `wanted` says a newer request has replaced this one.
 pub(crate) fn activate_if(
     app: &tauri::AppHandle,
@@ -198,132 +154,10 @@ pub(crate) fn activate_if(
     crate::db::resume_topic_renames_best_effort(app);
     crate::topics::prepare_beside(app);
     if legacy_tags {
-        start_legacy_tag_reconcile(app, &scope);
+        tag_pass::start(app, &scope);
     }
     Ok(scope)
 }
-/// Re-synchronizes topic tags for existing vault notes from disk.
-///
-/// The whole pass in one call; activation uses the stoppable form.
-#[cfg(test)]
-pub fn reconcile_tags(conn: &Connection, vault_id: &str) -> Result<usize, String> {
-    reconcile_tags_while(conn, vault_id, || true).map(Option::unwrap_or_default)
-}
-
-/// `None` when `keep_going` stopped the pass before it was complete. Each chunk
-/// holds the mutation lock, so a concurrent save is never overwritten by the
-/// older content read here.
-fn reconcile_tags_while(
-    conn: &Connection,
-    vault_id: &str,
-    keep_going: impl Fn() -> bool,
-) -> Result<Option<usize>, String> {
-    if !table_exists(conn, "tags") || !table_exists(conn, "notes") {
-        return Ok(Some(0));
-    }
-    // Read and written under one hold of the mutation lock, so kept small.
-    const CHUNK: usize = 20;
-    let mut cursor = String::new();
-    let mut synced = 0usize;
-    loop {
-        if !keep_going() {
-            return Ok(None);
-        }
-        let _mutation = operations::lock_batch()?;
-        let paths: Vec<String> = {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT path FROM knowledge_notes
-                     WHERE vault_id=?1 AND deleted=0 AND path > ?2
-                     ORDER BY path LIMIT ?3",
-                )
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map(params![vault_id, &cursor, CHUNK as i64], |row| {
-                    row.get::<_, String>(0)
-                })
-                .map_err(|e| e.to_string())?;
-            rows.collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())?
-        };
-        if paths.is_empty() {
-            break;
-        }
-        let page_len = paths.len();
-        if let Some(last) = paths.last() {
-            cursor = last.clone();
-        }
-        // Read files outside the write transaction, one bounded chunk at a time.
-        let mut batch: Vec<(String, String)> = Vec::with_capacity(page_len);
-        for path in &paths {
-            if let Ok(content) = std::fs::read_to_string(path) {
-                batch.push((path.clone(), content));
-            }
-        }
-        if !batch.is_empty() {
-            let tx = crate::db::begin_immediate(conn)?;
-            for (path, content) in &batch {
-                let title = Path::new(path)
-                    .file_stem()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string();
-                let aliases = crate::note_properties::list(content, "aliases");
-                let _ = crate::db::upsert_note_in_tx(&tx, path, &title, path, &aliases);
-                if crate::db::sync_note_tags_in_tx(&tx, path, content).is_ok() {
-                    synced += 1;
-                }
-            }
-            tx.commit().map_err(|e| e.to_string())?;
-        }
-        if page_len < CHUNK {
-            break;
-        }
-    }
-    let root: Option<String> = conn
-        .query_row(
-            "SELECT root FROM knowledge_vaults WHERE id=?1",
-            [vault_id],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?;
-    if let Some(root) = root {
-        let prefix = crate::vault_tree::vault_path_prefix(&root);
-        let upper = crate::vault_tree::prefix_upper_bound(&prefix);
-        let mut batches = 0usize;
-        while batches < 10_000 {
-            if !keep_going() {
-                return Ok(None);
-            }
-            let _mutation = operations::lock_batch()?;
-            crate::topics::mark_selected(
-                conn,
-                "SELECT note_id FROM tags WHERE note_id >= ?1 AND note_id < ?2
-                 AND note_id NOT IN (SELECT id FROM notes) LIMIT 100",
-                [&prefix, &upper],
-            );
-            let removed = conn
-                .execute(
-                    "DELETE FROM tags WHERE rowid IN (
-                       SELECT rowid FROM tags
-                       WHERE note_id >= ?1 AND note_id < ?2
-                         AND note_id NOT IN (SELECT id FROM notes)
-                       LIMIT 100
-                     )",
-                    params![&prefix, &upper],
-                )
-                .map_err(|e| e.to_string())?;
-            if removed == 0 {
-                break;
-            }
-            crate::db::bump_tag_generation(conn)?;
-            batches += 1;
-        }
-    }
-    Ok(Some(synced))
-}
-
 pub fn current(app: &tauri::AppHandle) -> Result<Scope, String> {
     app.state::<KnowledgeRuntime>()
         .active
@@ -842,6 +676,7 @@ pub(crate) fn note_foreign_writes(
         .map_err(|e| e.to_string())?
         .execute(params![vault_id, crate::resolver::RESOLVED_EDGES_TASK])
         .map_err(|e| e.to_string())?;
+        tag_pass::forget(conn, vault_id)?;
     }
     Ok(foreign)
 }

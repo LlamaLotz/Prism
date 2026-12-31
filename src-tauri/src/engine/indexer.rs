@@ -1726,6 +1726,7 @@ fn index_vault_with_conn_inner(
             .unwrap_or(false);
     if is_first_index {
         crate::vault_tree::set_first_index_state(conn, &scope.vault_id, "running")?;
+        crate::knowledge::tag_pass::first_index_started(conn, &scope.vault_id)?;
         crate::knowledge::schema::mark_new_vault_edge_targets(conn, &scope.vault_id)?;
     }
 
@@ -2173,6 +2174,7 @@ fn index_vault_with_conn_inner(
         job.progress(1.0)?;
     }
     if is_first_index {
+        crate::knowledge::tag_pass::first_index_finished(conn, &scope.vault_id)?;
         crate::vault_tree::set_first_index_state(conn, &scope.vault_id, "done")?;
         drop(topics_paused);
         crate::topics::resume_counting(conn, &scope.vault_id, &scope.root);
