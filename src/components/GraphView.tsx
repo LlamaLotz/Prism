@@ -3,6 +3,7 @@ import * as d3 from 'd3';
 import { NoteFile, GraphNode, GraphLink } from '../types';
 import { limitInteractiveGraph, MAX_INTERACTIVE_FORCE_NODES, type GraphHighScaleInfo } from '../utils/graphScale';
 import { runInSlices } from '../utils/runInSlices';
+import { localDrag } from './graph/localDrag';
 import { GraphStatus } from './graph/GraphStatus';
 import './graph-view.css';
 
@@ -11,10 +12,12 @@ const SLICE_MS = 30;
 /** Label pills written between two pauses. */
 const LABEL_CHUNK = 100;
 /**
- * Above this many nodes a graph is large: laid out out of sight and then left
- * still (and, in a large vault, drawn without shadows).
+ * Above this many nodes a large vault's graph is drawn without shadows, and is
+ * laid out out of sight and then left still.
  */
 const PLAIN_NODE_THRESHOLD = 300;
+/** An ordinary vault's graph stays live up to this many nodes. */
+const LIVE_NODE_LIMIT = 800;
 /** Below this zoom a large graph's 10px labels cannot be read. */
 const LABEL_MIN_SCALE = 0.6;
 import { focusColor, type GraphFocus } from '../services/graphFocus';
@@ -177,6 +180,9 @@ export const GraphView: React.FC<GraphViewProps> = ({
   // can refit once its re-animation settles.
   const fitAllNodesRef = useRef<() => void>(() => {});
   const cancelResetRef = useRef<() => void>(() => {});
+  // Whether the graph shown is a still one, and the drag running in it.
+  const stillRef = useRef(false);
+  const dragRef = useRef<ReturnType<typeof localDrag> | null>(null);
   // Large graphs: how many nodes are being laid out (0 once shown), and whether
   // the person has moved the view since it was fitted.
   const [preparing, setPreparing] = useState(0);
@@ -294,7 +300,8 @@ export const GraphView: React.FC<GraphViewProps> = ({
     const textShadowColor = isLight ? 'rgba(255,255,255,0.7)' : 'rgba(0,0,0,0.9)';
     const linkStroke = isLight ? 'rgba(71, 85, 105, 0.3)' : 'rgba(150, 147, 143, 0.35)';
 
-    const large = nodes.length > PLAIN_NODE_THRESHOLD;
+    const large = nodes.length > (bounded ? PLAIN_NODE_THRESHOLD : LIVE_NODE_LIMIT);
+    stillRef.current = large;
     userMovedRef.current = false;
 
     // Deep copy data for D3 mutation. Link endpoints are normalized to a
@@ -565,7 +572,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
             // follow the drag as it moves — the grabbed node alone sliding
             // over a frozen graph read as "connected nodes can't move".
             userMovedRef.current = true;
-            // A large graph is at rest and stays so: only this node moves.
+            // A still graph moves only around this node (see `dragLocally`).
             if (large) return;
             if (!event.active) {
               // Stiffen the springs: at the resting tension (0.08) the drag
@@ -580,7 +587,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
           })
           .on('drag', (event: any, d: any) => {
             if (large) {
-              moveNode(d, event.x, event.y);
+              dragLocally(d, event.x, event.y);
               return;
             }
             d.fx = event.x;
@@ -588,7 +595,10 @@ export const GraphView: React.FC<GraphViewProps> = ({
           })
           .on('end', (event: any, d: any) => {
             if (large) {
-              savePositions(d3Nodes);
+              // With reduced motion nothing moves on after the release.
+              if (reduceMotionRef.current) dragRef.current?.finish();
+              else dragRef.current?.release();
+              held = null;
               return;
             }
             if (!event.active) {
@@ -838,31 +848,48 @@ export const GraphView: React.FC<GraphViewProps> = ({
       nodeElements.attr('transform', (d: any) => `translate(${d.x || width / 2}, ${d.y || height / 2})`);
     };
     simulation.on('tick', renderPositions);
-    // Moves one node of a resting graph with the lines that end in it.
-    let linksByNode: Map<unknown, SVGLineElement[]> | null = null;
-    const moveNode = (node: any, x: number, y: number) => {
-      if (!linksByNode) {
-        const byNode = new Map<unknown, SVGLineElement[]>();
-        linkElements.each(function (this: SVGLineElement, link: any) {
-          for (const end of [link.source, link.target]) {
-            const lines = byNode.get(end);
-            if (lines) lines.push(this);
-            else byNode.set(end, [this]);
-          }
+    // Drags a node of a still graph, with its neighbours following.
+    let linksByNode: Map<any, any[]> | null = null;
+    let lines: Map<any, SVGLineElement> | null = null;
+    let groups: Map<any, SVGGElement> | null = null;
+    let held: any = null;
+    const dragLocally = (node: any, x: number, y: number) => {
+      if (held !== node) {
+        if (!linksByNode) {
+          const byNode = new Map<any, any[]>();
+          lines = new Map();
+          groups = new Map();
+          linkElements.each(function (this: SVGLineElement, link: any) {
+            lines!.set(link, this);
+            for (const end of [link.source, link.target]) {
+              const own = byNode.get(end);
+              if (own) own.push(link);
+              else byNode.set(end, [link]);
+            }
+          });
+          nodeElements.each(function (this: SVGGElement, d: any) { groups!.set(d, this); });
+          linksByNode = byNode;
+        }
+        dragRef.current?.finish();
+        held = node;
+        dragRef.current = localDrag<any, any>(node, (n) => linksByNode!.get(n) ?? [], {
+          strength: DRAG_LINK_STRENGTH,
+          restStrength: LINK_STRENGTH,
+          render: (moved, links) => {
+            for (const n of moved) groups!.get(n)?.setAttribute('transform', `translate(${n.x}, ${n.y})`);
+            const place = (line: any) => line
+              .attr('x1', (d: any) => getCoord(d.source, 'x'))
+              .attr('y1', (d: any) => getCoord(d.source, 'y'))
+              .attr('x2', (d: any) => getCoord(d.target, 'x'))
+              .attr('y2', (d: any) => getCoord(d.target, 'y'));
+            place(d3.selectAll([...links].map((link) => lines!.get(link)!)));
+            const flow = traceFlowSelectionRef.current;
+            if (flow) place(flow.filter((d: any) => moved.has(d.source) || moved.has(d.target)));
+          },
+          stopped: () => savePositions(d3Nodes),
         });
-        linksByNode = byNode;
       }
-      node.x = x;
-      node.y = y;
-      nodeElements.filter((d: any) => d === node).attr('transform', `translate(${x}, ${y})`);
-      const place = (line: any) => line
-        .attr('x1', (d: any) => getCoord(d.source, 'x'))
-        .attr('y1', (d: any) => getCoord(d.source, 'y'))
-        .attr('x2', (d: any) => getCoord(d.target, 'x'))
-        .attr('y2', (d: any) => getCoord(d.target, 'y'));
-      place(d3.selectAll(linksByNode.get(node) ?? []));
-      const flow = traceFlowSelectionRef.current;
-      if (flow) place(flow.filter((d: any) => d.source === node || d.target === node));
+      dragRef.current!.move(x, y);
     };
 
     // Save positions when simulation ends
@@ -1005,6 +1032,8 @@ export const GraphView: React.FC<GraphViewProps> = ({
       resize.disconnect();
       cancelSettle();
       cancelResetRef.current();
+      dragRef.current?.cancel();
+      dragRef.current = null;
       setPreparing(0);
       clearTimeout(fitTimer);
       simulation.stop();
@@ -1171,7 +1200,8 @@ export const GraphView: React.FC<GraphViewProps> = ({
 
     const simulation = simulationRef.current;
     if (simulation) {
-      const large = simulation.nodes().length > PLAIN_NODE_THRESHOLD;
+      const large = stillRef.current;
+      dragRef.current?.finish();
       userMovedRef.current = false;
       if (large || reduceMotionRef.current) {
         // Reduced motion and large graphs: settle out of sight, keep it still.
