@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { vaultGate } from './vaultGate';
 import type { RelatedNotesInput, RetrievalTraceEvent, SearchHit, SearchKnowledgeMode, SearchMatchKind } from '../types';
 export type { SearchHit, SearchMatchKind };
 export interface SearchPage { items: SearchHit[]; degraded: string | null; nextOffset: number | null }
@@ -139,7 +140,7 @@ export const knowledge = {
   agentUndo: (notePath: string) => invoke<{ notePath: string; relativePath: string; restoredVersion: number | null; preview: string }>('agent_undo_last', { notePath }),
   cancelModelRequest: (requestId: string) => invoke<void>('cancel_model_request', { requestId }),
   createChat: (title: string, origin: ChatOrigin) => invoke<ChatLibrarySession>('create_chat_session', { title, origin }),
-  listChats: (query?: string | null, origin?: ChatOrigin | null, limit?: number) => invoke<ChatLibrarySession[]>('list_chat_sessions', { query: query ?? null, origin: origin ?? null, limit: limit ?? 100 }),
+  listChats: (query?: string | null, origin?: ChatOrigin | null, limit?: number) => vaultGate.whenOpen().then(() => invoke<ChatLibrarySession[]>('list_chat_sessions', { query: query ?? null, origin: origin ?? null, limit: limit ?? 100 })),
   renameChat: (id: string, title: string) => invoke<ChatLibrarySession>('rename_chat_session', { id, title }),
   deleteChat: (id: string) => invoke<boolean>('delete_chat_session', { id }),
   chatMessages: (sessionId: string, limit = 200, offset = 0) => invoke<ChatLibraryMessage[]>('get_chat_messages', { sessionId, limit, offset }),

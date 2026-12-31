@@ -130,6 +130,51 @@ fn build_search_row_index(conn: &Connection) {
     }
 }
 
+/// Indexes a move needs, as (name, table, statement): the links to a name in
+/// any letter case, and what an import wrote at a path. Built with the deferred
+/// ones, but not counted among them.
+const MOVE_INDEXES: &[(&str, &str, &str)] = &[
+    (
+        "idx_links_target_nocase",
+        "links",
+        "CREATE INDEX IF NOT EXISTS idx_links_target_nocase ON links(target COLLATE NOCASE)",
+    ),
+    (
+        "idx_document_outputs_path",
+        "document_outputs",
+        "CREATE INDEX IF NOT EXISTS idx_document_outputs_path ON document_outputs(path)",
+    ),
+];
+
+/// The statements of the `MOVE_INDEXES` that have a table and no index yet.
+fn missing_move_indexes(conn: &Connection) -> Result<Vec<&'static str>, String> {
+    let has = |kind: &str, name: &str| -> Result<bool, String> {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type=?1 AND name=?2)",
+            params![kind, name],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())
+    };
+    let mut missing = Vec::new();
+    for (index, table, sql) in MOVE_INDEXES {
+        if has("table", table)? && !has("index", index)? {
+            missing.push(*sql);
+        }
+    }
+    Ok(missing)
+}
+
+/// `MOVE_INDEXES` for a large vault, waiting their turn as the others do.
+/// Moves are only slower without them, so a failure is tried again next time.
+fn build_move_indexes(conn: &Connection) {
+    let built = missing_move_indexes(conn)
+        .and_then(|missing| missing.iter().try_for_each(|sql| build_index(conn, sql)));
+    if let Err(error) = built {
+        log::warn!("indexes for moving notes: {error}");
+    }
+}
+
 /// Creates `DEFERRED_INDEXES` right away when `knowledge_notes` holds at most
 /// 20,000 rows. Larger databases defer index creation to a background builder.
 pub(crate) fn create_deferred_indexes_if_small(conn: &Connection) -> Result<(), String> {
@@ -159,6 +204,9 @@ fn create_auxiliary_indexes(conn: &Connection) -> Result<(), String> {
     if has_notes {
         conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_notes_path ON notes(path)")
             .map_err(|e| e.to_string())?;
+    }
+    for sql in missing_move_indexes(conn)? {
+        conn.execute_batch(sql).map_err(|e| e.to_string())?;
     }
     if search_row_index_missing(conn)? {
         conn.execute_batch(SEARCH_ROW_INDEX)
@@ -246,6 +294,7 @@ pub(crate) fn run_deferred_index_build(
         .collect();
     if missing.is_empty() {
         build_search_row_index(conn);
+        build_move_indexes(conn);
         let _ = create_auxiliary_indexes(conn);
         let _ = write_deferred_state(conn, vault_id, "done", None);
         return Ok(());
@@ -328,6 +377,7 @@ pub(crate) fn run_deferred_index_build(
     }
     if done >= total {
         build_search_row_index(conn);
+        build_move_indexes(conn);
         let _ = create_auxiliary_indexes(conn);
         write_deferred_state(conn, vault_id, "done", None)?;
         emit(IndexMaintenanceProgress {

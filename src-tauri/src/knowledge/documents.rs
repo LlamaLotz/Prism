@@ -3252,11 +3252,37 @@ pub async fn commit_document_batch(
 }
 
 fn list_document_imports_inner(app: tauri::AppHandle) -> Result<Vec<ImportSummary>, String> {
-    let _guard = operations::lock()?;
     let s = super::current(&app)?;
     let c = crate::db::init_db(&app)?;
-    recover_batches(&c, &s)?;
-    c.execute("UPDATE document_imports SET state='cancelled' WHERE vault_id=?1 AND state='review' AND job_id IN (SELECT id FROM knowledge_jobs WHERE state='cancelled')",[&s.vault_id]).map_err(err)?;
+    list_imports(&c, &s)
+}
+/// Whether an interrupted or cancelled import waits to be tidied up.
+fn upkeep_due(c: &Connection, s: &Scope) -> Result<bool, String> {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM knowledge_operations WHERE vault_id=?1 AND state NOT IN ('applied','undone','aborted','recovery_required','undo_recovery_required'))
+             OR EXISTS(SELECT 1 FROM document_import_batches WHERE vault_id=?1 AND state IN ('publishing','undoing','rolling_back'))
+             OR EXISTS(SELECT 1 FROM document_imports p CROSS JOIN knowledge_jobs j ON j.id=p.job_id WHERE p.vault_id=?1 AND p.state='review' AND j.state='cancelled')",
+        [&s.vault_id],
+        |r| r.get(0),
+    )
+    .map_err(err)
+}
+fn upkeep(c: &Connection, s: &Scope) -> Result<(), String> {
+    recover_batches(c, s)?;
+    c.execute("UPDATE document_imports SET state='cancelled' WHERE vault_id=?1 AND state='review' AND EXISTS(SELECT 1 FROM knowledge_jobs j WHERE j.id=document_imports.job_id AND j.state='cancelled')",[&s.vault_id]).map_err(err)?;
+    Ok(())
+}
+/// The window asks every few seconds, so this only reads unless there is work,
+/// and it never queues behind a long operation: a later call does the work.
+fn list_imports(c: &Connection, s: &Scope) -> Result<Vec<ImportSummary>, String> {
+    if upkeep_due(c, s)? {
+        if let Some(_guard) = operations::try_lock()? {
+            match upkeep(c, s) {
+                Err(e) if crate::db::is_busy(&e) => {}
+                other => other?,
+            }
+        }
+    }
     let mut stmt=c.prepare("SELECT p.id,p.state,json_extract(p.payload,'$.options.name'),json_extract(p.payload,'$.revision'),json_array_length(p.payload,'$.outputs'),json_extract(p.payload,'$.generation'),json_extract(p.payload,'$.batchId'),json_extract(p.payload,'$.batchLabel') FROM document_imports p JOIN knowledge_jobs j ON j.id=p.job_id WHERE p.vault_id=?1 AND p.state IN ('review','publishing','recovery_required') AND j.state!='cancelled' ORDER BY p.created_at DESC LIMIT 500").map_err(err)?;
     let rows = stmt
         .query_map([&s.vault_id], |r| {
@@ -4140,6 +4166,59 @@ mod tests {
         let (id, b) = begin_batch(c, s, p).unwrap();
         apply_batch(c, s, &id, &b, || Ok(()), |_, _, _| {}).unwrap();
         id
+    }
+    /// The list is polled, so it must not wait for a writer or for a long
+    /// operation when there is nothing to tidy up, nor when there is.
+    #[test]
+    fn imports_are_listed_while_others_hold_the_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical = std::fs::canonicalize(dir.path()).unwrap();
+        let root = std::path::PathBuf::from(crate::path_util::path_id(&canonical));
+        let path = dir.path().join("prism.db");
+        let db = crate::db::Database::open(&path).unwrap();
+        let vault_id = super::super::vault(&db.conn, &root).unwrap();
+        let s = Scope {
+            root,
+            vault_id,
+            generation: "session".into(),
+        };
+        let p = plan(&db.conn, &s, &document(&s, "# A\n\ntext"));
+        let writer = Connection::open(&path).unwrap();
+        let reader = crate::db::Database::open(&path).unwrap().conn;
+        reader
+            .busy_timeout(std::time::Duration::from_millis(20))
+            .unwrap();
+
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let held = operations::lock().unwrap();
+        assert_eq!(list_imports(&reader, &s).unwrap().len(), 1);
+        writer.execute_batch("ROLLBACK").unwrap();
+
+        // A cancelled import: left alone while the database or the
+        // operation lock is taken, tidied up afterwards.
+        db.conn
+            .execute("UPDATE knowledge_jobs SET state='cancelled'", [])
+            .unwrap();
+        let state = || -> String {
+            db.conn
+                .query_row("SELECT state FROM document_imports WHERE id=?1", [&p.id], |r| r.get(0))
+                .unwrap()
+        };
+        assert!(list_imports(&reader, &s).unwrap().is_empty());
+        assert_eq!(state(), "review");
+        drop(held);
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(list_imports(&reader, &s).unwrap().is_empty());
+        writer.execute_batch("ROLLBACK").unwrap();
+        // Another test may hold the process-wide lock for a moment.
+        for _ in 0..500 {
+            assert!(list_imports(&reader, &s).unwrap().is_empty());
+            if state() == "cancelled" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(state(), "cancelled");
     }
     #[test]
     fn batch_expansion_filters_and_mirrors_folders() {

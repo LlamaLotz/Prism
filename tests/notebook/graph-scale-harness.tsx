@@ -7,6 +7,8 @@
 // ?stale        the first get_graph_nodes answer is stale
 // ?slow-nodes   get_graph_nodes takes 800 ms
 // ?hubs         every looked-up node is a folder hub
+// ?folders=N    the vault has N folders
+// ?whole        the neighbourhood is complete (not truncated), notes in folders
 import { useEffect, useState } from 'react';
 import { ContextMenu } from '../../src/components/ContextMenu';
 import {
@@ -27,6 +29,14 @@ let version = 5;
 let binaryRequests = 0;
 let staleLeft = query.has('stale') ? 1 : 0;
 Object.assign(window, { fixtureCalls: calls, fixtureSelected: selected });
+const folders = Array.from({ length: Number(query.get('folders')) || 0 }, (_, i) => `Folder ${String(i).padStart(5, '0')}`);
+// Below 10,000 notes the app hands the whole graph to the container.
+const smallGraph = count > 10_000 ? { nodes: [], links: [] } : {
+  nodes: ['Projects/Alpha', 'Projects/Bravo', 'Archive/Charlie'].map((path) => ({
+    id: `${path}.md`, title: path.split('/')[1], exists: true, linksCount: 0,
+  })),
+  links: [],
+};
 // As if indexing moved the graph on: a new backend version reaches the app.
 let showVersion = (_version: number) => {};
 Object.assign(window, { fixtureBumpVersion: () => showVersion((version += 1)) });
@@ -63,6 +73,17 @@ async function invoke(command: string, args: any = {}) {
   calls.push({ command, args });
   switch (command) {
     case 'get_graph_neighborhood':
+      if (query.has('whole')) {
+        return {
+          version,
+          totalNodes: count,
+          totalLinks: 1,
+          truncated: false,
+          hiddenTopics: 0,
+          nodes: ['Projects/Alpha', 'Projects/Bravo'].map((path) => ({ id: `${path}.md`, title: path.split('/')[1], exists: true, linksCount: 1 })),
+          links: [{ source: 'Projects/Alpha.md', target: 'Projects/Bravo.md' }],
+        };
+      }
       return {
         version,
         totalNodes: count,
@@ -146,7 +167,8 @@ function Fixture() {
     <div style={{ height: '100%', display: 'flex' }}>
       <Menu />
       <GraphViewContainer
-        graphData={{ nodes: [], links: [] }}
+        graphData={smallGraph}
+        folders={folders}
         vaultPath="/vault"
         vaultNoteCount={count}
         graphVersion={graphVersion}

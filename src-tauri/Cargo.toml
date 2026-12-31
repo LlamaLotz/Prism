@@ -27,7 +27,7 @@ log = "0.4"
 # statically import TaskDialogIndirect from comctl32 v6 and fail to load
 # before tests run. The shipped app binary still gets a manifest via
 # tauri-build.
-tauri = { version = "2.11.3", default-features = false, features = ["wry", "compression", "dynamic-acl", "x11", "dbus", "macos-private-api"] }
+tauri = { version = "2.11.3", default-features = false, features = ["wry", "compression", "dynamic-acl", "x11", "dbus", "macos-private-api", "image-png"] }
 tauri-plugin-log = "2"
 # Rust-backed fetch for the AI Co-Pilot: the OpenAI SDK runs in the webview,
 # and WebView2's own network stack can fail (proxy/TLS quirks) where plain

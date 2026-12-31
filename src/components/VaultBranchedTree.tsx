@@ -74,7 +74,6 @@ interface TreeHandlers {
   /** Folders currently fetching a lazy note page. */
   folderLoading?: ReadonlySet<string> | null;
   /** Called when a folder expands; the app lazily fetches its direct notes. */
-  onExpandFolder?: (relativePath: string) => void;
   /** Called when the "Load more…" sentinel needs the next note page. */
   onLoadMoreNotes?: (relativePath: string, offset: number) => void;
 }
@@ -684,18 +683,6 @@ export const VaultBranchedTree: React.FC<VaultBranchedTreeProps> = ({
         Math.ceil((virtualScroll.top + virtualScroll.height) / VB_VIRTUAL_ROW_HEIGHT) + VB_VIRTUAL_OVERSCAN,
       )
     : 0;
-
-  const onExpandFolderRef = useRef(treeHandlers.onExpandFolder);
-  onExpandFolderRef.current = treeHandlers.onExpandFolder;
-  useEffect(() => {
-    if (!onExpandFolderRef.current) return;
-    const rows = useVirtual ? flatRows.slice(start, end) : flatRows;
-    for (const row of rows) {
-      if (row.kind === 'folder' && !treeHandlers.collapsed.has(row.folder.relativePath)) {
-        onExpandFolderRef.current(row.folder.relativePath);
-      }
-    }
-  }, [useVirtual, flatRows, start, end, treeHandlers.collapsed]);
 
   // Auto-load the next page when the virtual window nears the bottom of an
   // expanded folder that still has more direct notes.
