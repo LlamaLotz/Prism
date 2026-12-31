@@ -2143,7 +2143,7 @@ const DEGREE_JOBS: usize = 20;
 const APPLY_BUDGET: Duration = Duration::from_millis(40);
 /// Between maintenance steps. Longer than the 25 ms SQLite's busy handler
 /// sleeps at first, so a writer outside the mutation lock gets a turn too.
-const STEP_PAUSE: Duration = Duration::from_millis(30);
+pub(crate) const STEP_PAUSE: Duration = Duration::from_millis(30);
 #[cfg(test)]
 thread_local! {
     /// The longest this thread has held a maintenance write transaction.

@@ -1,6 +1,7 @@
 //! Removes the index rows of a deleted folder, without holding up saving.
 //!
-//! In two passes of short transactions of a fixed number of notes. [`hide`]
+//! In two passes of short transactions, each of a few notes or about
+//! [`HOLD_BUDGET`], with pauses so that other writers get in. [`hide`]
 //! takes the notes out of everything the app shows: it marks them deleted and
 //! drops the light rows that readers reach by path. [`drain`] then removes the
 //! heavy rows (search index, links of the text, vectors). Both are recorded in
@@ -12,15 +13,25 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection, OptionalExtension};
 
+use crate::resolver::STEP_PAUSE;
 use crate::{db, knowledge, vault_tree};
 
-/// Notes taken out of view in one transaction.
+/// The most notes taken out of view in one transaction.
 const HIDE_BATCH: usize = 100;
-/// Notes whose heavy rows go in one transaction.
+/// The most notes whose heavy rows go in one transaction.
 const PURGE_BATCH: usize = 25;
+/// Notes done between looks at the clock, and the least a transaction does.
+const HIDE_STEP: usize = 10;
+const PURGE_STEP: usize = 5;
+/// About the longest a transaction of either pass goes on.
+const HOLD_BUDGET: Duration = Duration::from_millis(100);
+/// The first pass pauses after holding the lock for this long, so that the
+/// pauses add little to the time the user waits.
+const HIDE_HELD_BEFORE_PAUSE: Duration = Duration::from_millis(300);
 
 /// Folders whose files are being removed right now.
 static DELETING: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -225,31 +236,42 @@ pub(crate) fn hide(
     let paths = notes_below(conn, folder)?;
     let _no_cascade = NoCascade::new(conn)?;
     let mut hidden = Hidden::default();
-    let mut batches = paths.chunks(HIDE_BATCH);
-    loop {
-        let batch = batches.next();
-        if batch.is_none() && folder_rows.is_none() {
-            break;
+    let mut next = 0;
+    let mut held = Duration::ZERO;
+    while next < paths.len() || folder_rows.is_some() {
+        if held >= HIDE_HELD_BEFORE_PAUSE {
+            std::thread::sleep(STEP_PAUSE);
+            held = Duration::ZERO;
         }
         let _mutation = knowledge::operations::lock_batch()?;
-        let gone: Vec<&String> = batch
-            .unwrap_or_default()
-            .iter()
-            .filter(|path| is_gone(path))
-            .collect();
-        // Asked after the files were looked for, which would all be missing
-        // had the vault gone.
+        let started = Instant::now();
+        // Also when there is no note to look at, before the folder's rows go.
         check_vault_there(root)?;
         let tx = db::begin_immediate(conn)?;
         if let Some((root_key, folder_rel)) = folder_rows.take() {
             hidden.folders = vault_tree::remove_folder_rows(&tx, root_key, folder_rel)?;
         }
-        if !gone.is_empty() {
-            let json = serde_json::to_string(&gone).map_err(|e| e.to_string())?;
-            hide_batch(&tx, vault_id, &json)?;
+        let first = next;
+        let mut taken: Vec<String> = Vec::new();
+        while next < paths.len() && next - first < HIDE_BATCH {
+            let step = &paths[next..paths.len().min(next + HIDE_STEP)];
+            next += step.len();
+            let gone: Vec<&String> = step.iter().filter(|path| is_gone(path)).collect();
+            // Asked after the files were looked for, which would all be
+            // missing had the vault gone.
+            check_vault_there(root)?;
+            if !gone.is_empty() {
+                let json = serde_json::to_string(&gone).map_err(|e| e.to_string())?;
+                hide_batch(&tx, vault_id, &json)?;
+                taken.extend(gone.into_iter().cloned());
+            }
+            if started.elapsed() >= HOLD_BUDGET {
+                break;
+            }
         }
         tx.commit().map_err(error)?;
-        hidden.notes.extend(gone.into_iter().cloned());
+        hidden.notes.extend(taken);
+        held += started.elapsed();
     }
     cancel(conn, vault_id, folder)?;
     db::note_graph_changed();
@@ -328,6 +350,7 @@ fn drain_batch(conn: &Connection, vault_id: &str, paths: &str) -> Result<(), Str
 /// Removes the next batch of queued heavy rows. False when none is left.
 pub(crate) fn drain_step(conn: &Connection, vault_id: &str) -> Result<bool, String> {
     let _mutation = knowledge::operations::lock_batch()?;
+    let started = Instant::now();
     let tx = db::begin_immediate(conn)?;
     let paths: Vec<String> = {
         let mut stmt = tx
@@ -344,8 +367,14 @@ pub(crate) fn drain_step(conn: &Connection, vault_id: &str) -> Result<bool, Stri
     if paths.is_empty() {
         return Ok(false);
     }
-    let json = serde_json::to_string(&paths).map_err(|e| e.to_string())?;
-    drain_batch(&tx, vault_id, &json)?;
+    // What is left out stays queued.
+    for step in paths.chunks(PURGE_STEP) {
+        let json = serde_json::to_string(step).map_err(|e| e.to_string())?;
+        drain_batch(&tx, vault_id, &json)?;
+        if started.elapsed() >= HOLD_BUDGET {
+            break;
+        }
+    }
     tx.commit().map_err(error)?;
     Ok(true)
 }
@@ -353,7 +382,11 @@ pub(crate) fn drain_step(conn: &Connection, vault_id: &str) -> Result<bool, Stri
 pub(crate) fn drain(conn: &Connection, vault_id: &str) -> Result<(), String> {
     static DRAINING: Mutex<()> = Mutex::new(());
     let _one = DRAINING.lock().unwrap_or_else(|e| e.into_inner());
-    while drain_step(conn, vault_id)? {}
+    while drain_step(conn, vault_id)? {
+        // The mutex has no order and SQLite's busy handler only looks now and
+        // then: without a gap neither gets in.
+        std::thread::sleep(STEP_PAUSE);
+    }
     db::note_graph_changed();
     Ok(())
 }
@@ -444,6 +477,8 @@ pub(crate) fn finish_behind(
                     draft,
                 );
             }
+            // Links to what went are to be resolved again.
+            crate::resolver::resume_edge_maintenance(&app);
             Ok(())
         });
         if let Err(e) = done {

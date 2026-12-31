@@ -502,6 +502,77 @@ fn topic_counts_are_right_after_a_note_is_renamed_or_removed() {
 }
 
 #[test]
+fn a_hide_batch_ends_when_its_time_is_up() {
+    let v = Vault::new(200);
+    let conn = &v.db.conn;
+    let id = v.path("zz");
+    request(conn, &v.scope.vault_id, &id).unwrap();
+    // A cold disk: looking for each file takes a while.
+    let slow = |_: &str| {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        true
+    };
+    let commits = rows_per_commit(conn, || {
+        hide(conn, &v.scope.vault_id, &v.root, &id, None, &slow).unwrap();
+    });
+    assert!(commits.len() >= 200 / HIDE_STEP, "{commits:?}");
+    assert_eq!(visible(&v, "zz"), []);
+}
+
+#[test]
+fn a_drain_batch_ends_when_its_time_is_up() {
+    let v = Vault::new(PURGE_BATCH);
+    let conn = &v.db.conn;
+    hide_folder(&v, conn, "zz");
+    let queued = || count(conn, "SELECT count(*) FROM purge_queue WHERE folder=0", &[]);
+    unsafe extern "C" fn slow(_: *mut std::ffi::c_void) -> std::ffi::c_int {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        0
+    }
+    // A slow database.
+    // SAFETY: the handler takes no data and is removed again below.
+    unsafe { rusqlite::ffi::sqlite3_progress_handler(conn.handle(), 50, Some(slow), std::ptr::null_mut()) };
+    assert!(drain_step(conn, &v.scope.vault_id).unwrap());
+    // SAFETY: as above.
+    unsafe { rusqlite::ffi::sqlite3_progress_handler(conn.handle(), 0, None, std::ptr::null_mut()) };
+    let left = queued();
+    assert!(left > 0 && left <= (PURGE_BATCH - PURGE_STEP) as i64, "{left} left");
+    drain(conn, &v.scope.vault_id).unwrap();
+    assert_eq!(queued(), 0);
+}
+
+/// Writers that do not wait on the mutation lock get in between batches.
+#[test]
+fn draining_pauses_between_its_transactions() {
+    let v = Vault::new(0);
+    let conn = &v.db.conn;
+    for i in 0..PURGE_BATCH * 6 {
+        conn.execute(
+            "INSERT INTO purge_queue(vault_id,folder,path) VALUES(?1,0,?2)",
+            params![v.scope.vault_id, v.path(&format!("gone/{i:04}.md"))],
+        )
+        .unwrap();
+    }
+    unsafe extern "C" fn committed(data: *mut std::ffi::c_void) -> std::ffi::c_int {
+        // SAFETY: `data` is the vector registered below, which outlives the hook.
+        unsafe { (*data.cast::<Vec<Instant>>()).push(Instant::now()) };
+        0
+    }
+    let mut commits: Vec<Instant> = Vec::new();
+    // SAFETY: the hook is removed again before `commits` is read.
+    unsafe {
+        let data = std::ptr::from_mut(&mut commits).cast();
+        rusqlite::ffi::sqlite3_commit_hook(conn.handle(), Some(committed), data);
+    }
+    drain(conn, &v.scope.vault_id).unwrap();
+    // SAFETY: as above.
+    unsafe { rusqlite::ffi::sqlite3_commit_hook(conn.handle(), None, std::ptr::null_mut()) };
+    assert!(commits.len() >= 6);
+    let shortest = commits.windows(2).map(|pair| pair[1] - pair[0]).min().unwrap();
+    assert!(shortest >= crate::resolver::STEP_PAUSE, "{shortest:?} between commits");
+}
+
+#[test]
 #[ignore = "timing: a folder of 10,000 notes"]
 fn removing_ten_thousand_notes() {
     let v = Vault::new(10_000);
