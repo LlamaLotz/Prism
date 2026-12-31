@@ -1550,7 +1550,7 @@ fn flush_note_batch(
             job.check()?;
         }
         let slice = {
-            let _mutation = crate::knowledge::operations::lock_batch()?;
+            let _mutation = crate::knowledge::operations::lock_writable(conn)?;
             write_index_batch(conn, scope, root_key, batch.by_ref(), failures)?
         };
         checkpoints.run();
@@ -1719,7 +1719,7 @@ pub(crate) fn refresh_folder_rows(
     scanned.sort();
     scanned.dedup();
     let scan = scan_subtrees(root, &root_key, &scanned);
-    let _mutation = crate::knowledge::operations::lock()?;
+    let _mutation = crate::knowledge::operations::lock_writable(conn)?;
     update_subtree_folders(
         conn,
         &root_key,
@@ -1777,7 +1777,7 @@ fn respell_rows(
         return Ok(Vec::new());
     }
     let twins = case_twins(files, unseen);
-    crate::knowledge::operations::in_slices(twins.iter(), |(old, new)| {
+    crate::knowledge::operations::in_slices(conn, twins.iter(), |(old, new)| {
         let parent = crate::vault_tree::note_parent_rel(&scope.root, new);
         crate::knowledge::respell_note(conn, &scope.vault_id, old, new, &parent)
     })?;
@@ -1844,7 +1844,7 @@ fn purge_missing_notes(
         if missing.is_empty() {
             continue;
         }
-        crate::knowledge::operations::in_slices(missing, |id| {
+        crate::knowledge::operations::in_slices(conn, missing, |id| {
             purge_missing_path(conn, &scope.vault_id, &id)
         })?;
     }
@@ -1879,7 +1879,7 @@ fn purge_missing_notes(
         if missing.is_empty() {
             continue;
         }
-        crate::knowledge::operations::in_slices(missing, |path| {
+        crate::knowledge::operations::in_slices(conn, missing, |path| {
             if !file_is_definitely_missing(&path) {
                 return Ok(());
             }
@@ -2106,7 +2106,7 @@ fn index_vault_with_conn_inner(
     // Correct wrong folders in place; the content is unchanged and stays unread.
     for chunk in misfiled.chunks(MISFILED_CHUNK) {
         stop_if_stale(stale)?;
-        let _mutation = crate::knowledge::operations::lock_batch()?;
+        let _mutation = crate::knowledge::operations::lock_writable(conn)?;
         let tx = db::begin_immediate(conn)?;
         for (id, parent) in chunk {
             tx.prepare_cached("UPDATE notes SET parent_rel=?2 WHERE id=?1")
@@ -2614,7 +2614,7 @@ fn purge_missing_subtree_notes(
             if missing.is_empty() {
                 continue;
             }
-            crate::knowledge::operations::in_slices(missing, |id| {
+            crate::knowledge::operations::in_slices(conn, missing, |id| {
                 purge_missing_path(conn, &scope.vault_id, &id)
             })?;
         }
@@ -2647,7 +2647,7 @@ fn purge_missing_subtree_notes(
             if missing.is_empty() {
                 continue;
             }
-            crate::knowledge::operations::in_slices(missing, |path| {
+            crate::knowledge::operations::in_slices(conn, missing, |path| {
                 if !file_is_definitely_missing(&path) {
                     return Ok(());
                 }
@@ -3167,7 +3167,7 @@ fn index_vault_subtrees_while(
         &ranges,
     )?);
     let (mut added_folders, mut removed_folders) = {
-        let _mutation = crate::knowledge::operations::lock()?;
+        let _mutation = crate::knowledge::operations::lock_writable(conn)?;
         update_subtree_folders(
             conn,
             &root_key,

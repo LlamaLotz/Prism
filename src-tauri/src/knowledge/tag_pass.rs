@@ -494,8 +494,8 @@ fn save_every() -> Duration {
 /// The mutation lock as this pass holds it.
 struct Locked(#[allow(dead_code)] MutexGuard<'static, ()>);
 
-fn lock() -> Result<Locked, String> {
-    let guard = operations::lock_batch()?;
+fn lock(conn: &Connection) -> Result<Locked, String> {
+    let guard = operations::lock_writable(conn)?;
     #[cfg(test)]
     HOLDS_LOCK.with(|held| held.set(true));
     Ok(Locked(guard))
@@ -652,7 +652,7 @@ struct Hold {
 /// Writes notes of a chunk under one hold of the mutation lock, at least one
 /// and no more than fit the time budget.
 fn write_chunk(conn: &Connection, stale: &[Stale]) -> Result<Hold, String> {
-    let _mutation = lock()?;
+    let _mutation = lock(conn)?;
     let started = Instant::now();
     let tx = crate::db::begin_immediate(conn)?;
     let mut hold = Hold {
@@ -715,7 +715,7 @@ fn drop_orphans(
     if orphans.is_empty() {
         return Ok(Some((0, last)));
     }
-    let _mutation = lock()?;
+    let _mutation = lock(conn)?;
     let started = Instant::now();
     let tx = crate::db::begin_immediate(conn)?;
     let mut removed = 0usize;

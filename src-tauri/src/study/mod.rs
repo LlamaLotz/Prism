@@ -1201,7 +1201,7 @@ pub async fn study_generate(app:tauri::AppHandle,vault_path:String,collection_id
                 if !resolved.is_empty() || !outside.is_empty() {
                     return Err(missing_sources_error(&resolved));
                 }
-                let _lock=operations::lock()?;check(&app,&s)?;let c=db(&s)?;collection(&c,&collection_id).map_err(|_|"Notebook was deleted; generation cancelled".to_string())?;let artifact=artifacts::insert(&c,&collection_id,&kind,body,&snap.id,parent_id.as_deref())?;job.progress(1.)?;Ok(json!(artifact))
+                let lock=operations::lock()?;check(&app,&s)?;let c=db(&s)?;collection(&c,&collection_id).map_err(|_|"Notebook was deleted; generation cancelled".to_string())?;let artifact=artifacts::insert(&c,&collection_id,&kind,body,&snap.id,parent_id.as_deref())?;drop(lock);job.progress(1.)?;Ok(json!(artifact))
             })();
             match &outcome {
                 Ok(_) => emit("done", 1.0, active_workers, effective_max, None),
@@ -1264,7 +1264,7 @@ pub async fn study_chat(app:tauri::AppHandle,vault_path:String,session_id:String
                 let _=app_stream.emit("study-chat-delta",json!({"vaultPath":stream_vault,"conversationId":sid,"delta":delta,"done":false,"sessionId":sid,"requestId":stream_request,"generation":generation,"text":text}));
             }))?;
             let _=app.emit("study-chat-delta",json!({"vaultPath":event_vault,"conversationId":session_id,"delta":"","done":true,"sessionId":session_id,"requestId":request_id,"generation":s.generation,"text":response}));
-            job.check()?;let _lock=operations::lock()?;check(&app,&s)?;
+            job.check()?;let _lock=operations::lock_writable(&index)?;check(&app,&s)?;
             phase("Saving response");let row=crate::db::chat::append_message(&index,&s.vault_id,&session_id,"assistant",&response,Some(&metadata))?;Ok(json!(row))
         })
     }).await.map_err(error)?

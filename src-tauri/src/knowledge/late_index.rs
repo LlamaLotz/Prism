@@ -25,6 +25,8 @@ pub(crate) trait Host: Clone + Send + 'static {
     fn file(&self, scope: &Scope, logical: &Path) -> PathBuf;
     /// Tells the window what `index_note` changed.
     fn announce(&self, conn: &Connection, scope: &Scope, done: &Indexed) -> Result<(), String>;
+    /// Sends the event a command would have sent had it not met a busy database.
+    fn event(&self, conn: &Connection, scope: &Scope, kind: &str, id: &str) -> Result<(), String>;
 }
 
 impl Host for tauri::AppHandle {
@@ -38,6 +40,10 @@ impl Host for tauri::AppHandle {
 
     fn file(&self, scope: &Scope, logical: &Path) -> PathBuf {
         crate::relocation::router_from_app(self).resolve_physical_for_read(&scope.root, logical)
+    }
+
+    fn event(&self, conn: &Connection, scope: &Scope, kind: &str, id: &str) -> Result<(), String> {
+        super::emit(self, conn, &scope.vault_id, kind, id)
     }
 
     fn announce(&self, conn: &Connection, scope: &Scope, done: &Indexed) -> Result<(), String> {
@@ -239,32 +245,43 @@ pub(crate) fn note_later<H: Host>(host: &H, root: &Path, id: &str) {
     });
 }
 
-/// Finishes the journaled operation `op`, published but not yet indexed.
-pub(crate) fn operation_later<H: Host>(host: &H, root: &Path, op: &str, path: &str) {
-    let (op, path) = (op.to_string(), path.to_string());
+/// Finishes the journaled operation `op`, published but not yet indexed, and
+/// then sends the event `kind` about `id`.
+pub(crate) fn operation_later<H: Host>(host: &H, root: &Path, op: &str, kind: &'static str, id: &str) {
+    let (op, id) = (op.to_string(), id.to_string());
     let view = host.clone();
     later(host, root, format!("operation:{op}"), move |conn, scope| {
         super::operations::settle(conn, scope, &op)?;
-        let _ = view.announce(
-            conn,
-            scope,
-            &Indexed {
-                id: path.clone(),
-                note_id: path.clone(),
-                title: String::new(),
-                updated_at: 0,
-                changed: true,
-                added_folders: None,
-                aliases_changed: true,
-            },
-        );
+        let _ = view.event(conn, scope, kind, &id);
         Ok(())
     });
 }
 
+/// Finishes the document import `batch`, whose notes are all written.
+pub(crate) fn batch_later<H: Host>(host: &H, root: &Path, batch: &str, job: &str) {
+    let (batch, job) = (batch.to_string(), job.to_string());
+    let view = host.clone();
+    later(host, root, format!("batch:{batch}"), move |conn, scope| {
+        super::documents::settle_batch(conn, scope, &batch)?;
+        let _ = view.event(conn, scope, "document_imported", &job);
+        Ok(())
+    });
+}
+
+/// A command that has already done its work does not fail for a busy database.
+pub(crate) fn unless_busy(outcome: Result<(), String>) -> Result<(), String> {
+    match outcome {
+        Err(error) if crate::db::is_busy(&error) => {
+            log::warn!("done, but the window was not told: {error}");
+            Ok(())
+        }
+        other => other,
+    }
+}
+
 /// Runs `work` on a thread until the database lets it through, holding the
 /// mutation lock only while it runs. One run per `key` is queued at a time.
-fn later<H: Host>(
+pub(crate) fn later<H: Host>(
     host: &H,
     root: &Path,
     key: String,
@@ -297,7 +314,7 @@ fn later<H: Host>(
             }
             let conn = host.open()?;
             conn.busy_timeout(LATE_WAIT).map_err(|e| e.to_string())?;
-            let _saves = super::operations::lock_batch()?;
+            let _saves = super::operations::lock_writable(&conn)?;
             work(&conn, &scope)?;
             // Under the lock: a save that follows queues a run of its own.
             done(&key);
@@ -314,4 +331,4 @@ fn later<H: Host>(
 
 #[cfg(test)]
 #[path = "late_index_tests.rs"]
-mod tests;
+pub(crate) mod tests;

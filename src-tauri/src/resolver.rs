@@ -1830,11 +1830,11 @@ fn in_write_tx<T>(
 
 /// A write of background maintenance. Saves wait for it on the mutation lock,
 /// which wakes them at once, not in SQLite's busy handler, which sleeps.
-fn maintenance_tx<T>(
+pub(crate) fn maintenance_tx<T>(
     conn: &Connection,
     f: impl FnOnce(&Connection) -> Result<T, String>,
 ) -> Result<T, String> {
-    let _mutation = crate::knowledge::operations::lock_batch()?;
+    let _mutation = crate::knowledge::operations::lock_writable(conn)?;
     #[cfg(test)]
     let started = Instant::now();
     let out = in_write_tx(conn, f);

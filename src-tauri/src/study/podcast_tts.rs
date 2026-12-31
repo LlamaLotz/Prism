@@ -1780,6 +1780,8 @@ pub async fn study_generate_podcast_audio(
                 check(&app, &scope).map_err(map_job_error)?;
                 operations::atomic_write(&audio_path, &mp3, false)
                     .map_err(|e| format!("GENERATION_FAILED: {e}"))?;
+                // The progress report writes to the database.
+                drop(_lock);
                 emit(1.0, "Podcast audio ready", total, total, job);
                 let duration_sec = audio.len() as f64 / SAMPLE_RATE as f64;
                 Ok(PodcastAudioResult {

@@ -1607,7 +1607,7 @@ pub fn run_relocation_job(
                 });
             }
             for slice in updates.chunks(RELOCATION_SLICE) {
-                let _mutation = crate::knowledge::operations::lock_batch()?;
+                let _mutation = crate::knowledge::operations::lock_writable(conn)?;
                 // Takes the write lock at once: a transaction that reads first
                 // fails instead of waiting when someone else writes meanwhile.
                 let tx = db::begin_immediate(conn)?;
@@ -1662,7 +1662,7 @@ pub fn run_relocation_job(
                     })
                     .collect();
                 for slice in updates.chunks(RELOCATION_SLICE) {
-                    let _mutation = crate::knowledge::operations::lock_batch()?;
+                    let _mutation = crate::knowledge::operations::lock_writable(conn)?;
                     let tx = db::begin_immediate(conn)?;
                     tx.execute_batch("PRAGMA defer_foreign_keys=ON")
                         .map_err(|e| e.to_string())?;
@@ -1844,7 +1844,7 @@ fn repair_rows(
                 })
                 .collect();
             for slice in updates.chunks(RELOCATION_SLICE) {
-                let _mutation = crate::knowledge::operations::lock_batch()?;
+                let _mutation = crate::knowledge::operations::lock_writable(conn)?;
                 let tx = db::begin_immediate(conn)?;
                 tx.execute_batch("PRAGMA defer_foreign_keys=ON")
                     .map_err(|e| e.to_string())?;

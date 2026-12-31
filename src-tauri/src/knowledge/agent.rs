@@ -2530,11 +2530,11 @@ fn apply_pending(
     let conn = crate::db::init_db(app)?;
     let (id, result) = apply_pending_in_scope(&conn, &scope, &pending)?;
     if result["indexed"] == false {
-        let path = result["notePath"].as_str().unwrap_or_default();
-        super::late_index::operation_later(app, &scope.root, &id, path);
+        super::late_index::operation_later(app, &scope.root, &id, "agent_applied", &id);
         return Ok(result);
     }
-    super::emit(app, &conn, &scope.vault_id, "agent_applied", &id).map_err(|e| {
+    let told = super::emit(app, &conn, &scope.vault_id, "agent_applied", &id);
+    super::late_index::unless_busy(told).map_err(|e| {
         format!("PERSISTENCE: Operation {id} applied but its event could not be saved: {e}")
     })?;
     Ok(result)

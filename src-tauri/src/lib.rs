@@ -821,18 +821,6 @@ pub fn bump_dictionary_revision(app: &tauri::AppHandle) {
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
-fn note_aliases(conn: &rusqlite::Connection, id: &str) -> Vec<String> {
-    let Ok(mut stmt) = conn.prepare("SELECT alias FROM aliases WHERE note_id=?1") else {
-        return Vec::new();
-    };
-    let Ok(rows) = stmt.query_map([id], |r| r.get::<_, String>(0)) else {
-        return Vec::new();
-    };
-    let mut aliases: Vec<String> = rows.filter_map(Result::ok).collect();
-    aliases.sort();
-    aliases
-}
-
 /// Generates and stores a semantic embedding for a note (fire-and-forget on save).
 #[tauri::command]
 async fn generate_and_store_embedding(
@@ -2041,41 +2029,21 @@ fn rename_folder_blocking(
         .unwrap_or_else(|| old_relative.to_string_lossy().replace('\\', "/"));
     let new_rel = vault_tree::relative_slashes(&tree_root, &new_logical)
         .unwrap_or_else(|| new_relative.to_string_lossy().replace('\\', "/"));
-    if let Ok(conn) = db::init_db(&app_handle) {
-        let root_key = vault_tree::vault_root_key(&tree_root);
-        let added_folders = vault_tree::move_folder_tree_rows(
-            &conn,
-            &root_key,
-            &old_prefix,
-            &new_prefix,
-            &old_rel,
-            &new_rel,
-        )
-        .unwrap_or_default();
-        let removed_folders: Vec<String> = added_folders
-            .iter()
-            .filter_map(|new_folder| {
-                new_folder
-                    .strip_prefix(&new_rel)
-                    .map(|suffix| format!("{old_rel}{suffix}"))
-            })
-            .collect();
-        bump_dictionary_revision(&app_handle);
-        let mut draft = vault_tree::VaultTreeDeltaDraft::new("moved");
-        draft.moved_entries.push(vault_tree::VaultTreeDeltaMove {
-            kind: "folder".into(),
-            old_relative_path: old_rel,
-            new_relative_path: new_rel,
-        });
-        draft.added_folders = added_folders;
-        draft.removed_folders = removed_folders;
-        vault_tree::emit_delta_best_effort(
-            &app_handle,
-            Some(&conn),
-            &tree_root,
-            &root_key,
-            draft,
-        );
+    let folder = knowledge::rename::FolderMove {
+        old_prefix,
+        new_prefix,
+        old_rel,
+        new_rel,
+    };
+    let moved = db::init_db(&app_handle).and_then(|conn| {
+        let added = knowledge::rename::move_folder_rows(&conn, &tree_root, &folder)?;
+        Ok((conn, added))
+    });
+    match knowledge::rename::or_put_back(moved, &old_dir, &new_dir)? {
+        Some((conn, added)) => {
+            knowledge::rename::announce_folder(&app_handle, &conn, &tree_root, &folder, added)
+        }
+        None => knowledge::rename::folder_later(&app_handle, &tree_root, folder),
     }
     Ok(())
 }
@@ -2233,97 +2201,21 @@ fn rename_file_blocking(
     } else {
         fs::rename(&old, &new).map_err(|e| e.to_string())?;
     }
-    let conn = db::init_db(&app_handle)?;
-    let old_parent: String = conn
-        .query_row(
-            "SELECT COALESCE(parent_rel,'') FROM notes WHERE id=?1",
-            params![old_id],
-            |r| r.get(0),
-        )
-        .unwrap_or_else(|_| vault_tree::note_parent_rel(&scope.root, &old_id));
-    let old_aliases = note_aliases(&conn, &old_id);
-    let content = if path_util::is_markdown_path(Path::new(&new_id)) {
-        fs::read_to_string(&new).map_err(|e| e.to_string())?
-    } else {
-        String::new()
-    };
-    if let Err(error) = knowledge::move_path(&conn, &old_id, &new_id) {
-        // Nothing has moved in the index: the file goes back.
-        let _ = fs::rename(&new, &old);
-        return Err(error);
-    }
-    if path_util::is_markdown_path(Path::new(&new_id)) {
-        let synced = knowledge::sync_file(&app_handle, Path::new(&new_id), &content);
-        knowledge::late_index::or_later(&app_handle, &scope.root, &new_id, synced)?;
-    }
-    let aliases = watcher::extract_aliases(&content);
-    let title = Path::new(&new_id)
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let (mtime_ns, size_bytes) = vault_tree::stat_for_path(&new);
-    let new_parent = vault_tree::note_parent_rel(&scope.root, &new_id);
-    let _ = db::upsert_note_with_stat(
-        &conn,
-        &new_id,
-        &title,
-        &new_id,
-        &aliases,
-        mtime_ns,
-        size_bytes,
-        Some(&new_parent),
-    );
-    let _ = db::sync_note_tags(&conn, &new_id, &content);
-    let _ = db::update_links_flat(
-        &conn,
-        &new_id,
-        &db::extract_applied_links(&content),
-    );
-    // Move embeddings BEFORE deleting the old notes row, whose FK cascade
-    // would otherwise drop them.
-    let moved = move_note_embedding_rows(&conn, &old_id, &new_id);
-    knowledge::late_index::or_later(&app_handle, &scope.root, &new_id, moved)?;
-    // Legacy rows keyed by the old path identity follow the rename.
-    drop_moved_note_row(&conn, &old_id, &new_id);
-    let _ = conn.execute(
-        "UPDATE backlinks SET source_path=?1 WHERE source_path=?2",
-        params![new_id, old_id],
-    );
-    let _ = conn.execute(
-        "UPDATE backlinks SET target_path=?1 WHERE target_path=?2",
-        params![new_id, old_id],
-    );
-    let _ = conn.execute(
-        "UPDATE OR REPLACE links SET source=?1 WHERE source=?2",
-        params![new_id, old_id],
-    );
-    let root_key = vault_tree::vault_root_key(&scope.root);
-    let _ = vault_tree::move_folder_note_count(&conn, &root_key, &old_parent, &new_parent);
-    let mut new_aliases: Vec<String> = aliases
-        .iter()
-        .map(|a| a.trim().to_string())
-        .filter(|a| !a.is_empty())
-        .collect();
-    new_aliases.sort();
-    if old_aliases != new_aliases || old_id != new_id {
-        bump_dictionary_revision(&app_handle);
-    }
-    let _ = knowledge::publish_path_change(&app_handle, &conn, &new_id);
-    let old_rel = vault_tree::relative_slashes(&scope.root, Path::new(&old_id)).unwrap_or_default();
-    let new_rel = vault_tree::relative_slashes(&scope.root, Path::new(&new_id)).unwrap_or_default();
-    let mut draft = vault_tree::VaultTreeDeltaDraft::new("moved");
-    draft.moved_entries.push(vault_tree::VaultTreeDeltaMove {
-        kind: "note".into(),
-        old_relative_path: old_rel,
-        new_relative_path: new_rel,
+    let moved = db::init_db(&app_handle).and_then(|conn| {
+        let moved = knowledge::rename::move_note_rows(&conn, &scope, &old_id, &new_id, &new)?;
+        Ok((conn, moved))
     });
-    vault_tree::emit_delta_best_effort(
-        &app_handle,
-        Some(&conn),
-        &scope.root,
-        &root_key,
-        draft,
-    );
+    match knowledge::rename::or_put_back(moved, &old, &new)? {
+        Some((conn, moved)) => knowledge::rename::announce_note(
+            &app_handle,
+            &conn,
+            &scope,
+            &old_id,
+            &new_id,
+            &moved,
+        ),
+        None => knowledge::rename::note_later(&app_handle, &scope.root, &old_id, &new_id),
+    }
     Ok(())
 }
 

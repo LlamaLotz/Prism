@@ -198,14 +198,16 @@ pub fn render_artifact_export(
 }
 
 /// Creates a new Markdown note from a saved artifact through the journaled
-/// library mutations. Callers must hold [`operations::lock`].
-pub(crate) fn save_artifact_note(
+/// library mutations. Callers must hold [`operations::lock`]. The last of the
+/// returned values is false when the note is written but the database was too
+/// busy to index it.
+fn publish_artifact_note(
     scope: &Scope,
     library: &rusqlite::Connection,
     index: &rusqlite::Connection,
     artifact_id: &str,
     folder: Option<&str>,
-) -> Result<(String, String), String> {
+) -> Result<(String, String, bool), String> {
     let artifact = artifacts::get(library, artifact_id)?;
     let collection_title: String = library
         .query_row(
@@ -232,8 +234,27 @@ pub(crate) fn save_artifact_note(
         "",
         &markdown,
     )?;
-    let operation_id = operations::apply(index, scope, &mutation)?;
-    Ok((relative, operation_id))
+    let operation_id = uuid::Uuid::new_v4().to_string();
+    let indexed = match operations::apply_named(index, scope, &mutation, &operation_id) {
+        Err(e) if e.starts_with(operations::UNINDEXED) => false,
+        applied => {
+            applied?;
+            true
+        }
+    };
+    Ok((relative, operation_id, indexed))
+}
+
+#[cfg(test)]
+pub(crate) fn save_artifact_note(
+    scope: &Scope,
+    library: &rusqlite::Connection,
+    index: &rusqlite::Connection,
+    artifact_id: &str,
+    folder: Option<&str>,
+) -> Result<(String, String), String> {
+    publish_artifact_note(scope, library, index, artifact_id, folder)
+        .map(|(relative, operation, _)| (relative, operation))
 }
 
 #[tauri::command]
@@ -286,9 +307,15 @@ pub async fn study_save_as_note(
         check(&app, &s)?;
         let library = db(&s)?;
         let index = crate::db::init_db(&app)?;
-        let (relative_path, operation_id) =
-            save_artifact_note(&s, &library, &index, &id, folder.as_deref())?;
-        knowledge::emit(&app, &index, &s.vault_id, "agent_applied", &operation_id)?;
+        let (relative_path, operation_id, indexed) =
+            publish_artifact_note(&s, &library, &index, &id, folder.as_deref())?;
+        if indexed {
+            let told = knowledge::emit(&app, &index, &s.vault_id, "agent_applied", &operation_id);
+            knowledge::late_index::unless_busy(told)?;
+        } else {
+            let op = &operation_id;
+            knowledge::late_index::operation_later(&app, &s.root, op, "agent_applied", op);
+        }
         Ok(json!({ "relativePath": relative_path }))
     })
     .await
@@ -846,6 +873,45 @@ mod tests {
         assert_eq!(sanitize_export_stem(""), "Study Material");
         assert_eq!(sanitize_export_stem("<>:\"/\\|?*"), "Study Material");
         assert_eq!(sanitize_export_stem(&"x".repeat(150)).chars().count(), 100);
+    }
+
+    #[test]
+    fn save_as_note_succeeds_when_the_database_turns_busy_after_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical = std::fs::canonicalize(dir.path()).unwrap();
+        let root = PathBuf::from(crate::path_util::path_id(&canonical));
+        let index = crate::db::Database::open(dir.path().join("index.db")).unwrap();
+        let vault_id = knowledge::vault(&index.conn, &root).unwrap();
+        let scope = Scope {
+            vault_id,
+            root,
+            generation: "test-gen".into(),
+        };
+        let library = db(&scope).unwrap();
+        library
+            .execute(
+                "INSERT INTO collections(id,title,sources) VALUES('col-1','Cells','[]')",
+                [],
+            )
+            .unwrap();
+        let body = json!({"title":"Cells","cards":[{"front":"a","back":"b","sourceIds":[]}]});
+        let artifact =
+            artifacts::insert(&library, "col-1", "flashcards", body, "snap-1", None).unwrap();
+        index
+            .conn
+            .busy_timeout(std::time::Duration::from_millis(50))
+            .unwrap();
+        let other = crate::db::Database::open(dir.path().join("index.db"))
+            .unwrap()
+            .conn;
+        let _lock = crate::knowledge::late_index::tests::lock_when(
+            other,
+            &index.conn,
+            "UPDATE knowledge_operations SET payload",
+        );
+        let (relative, _) =
+            save_artifact_note(&scope, &library, &index.conn, &artifact.id, None).unwrap();
+        assert!(scope.root.join(relative).is_file());
     }
 
     #[test]

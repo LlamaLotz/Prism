@@ -591,7 +591,7 @@ fn settled_change(
     scope: &crate::knowledge::Scope,
     place: &Path,
 ) -> Option<Unmasked> {
-    let _saves = crate::knowledge::operations::lock_batch().ok()?;
+    let _saves = crate::knowledge::operations::lock_writable(conn).ok()?;
     judged_change(conn, scope, place)
 }
 
@@ -617,7 +617,7 @@ fn renamed_change(
     from: &Path,
     to: &Path,
 ) -> Vec<Unmasked> {
-    let Ok(_saves) = crate::knowledge::operations::lock_batch() else {
+    let Ok(_saves) = crate::knowledge::operations::lock_writable(conn) else {
         return Vec::new();
     };
     let shown = |path: &Path| !is_hidden_under(&scope.root, path) && is_markdown(path);
@@ -690,7 +690,7 @@ fn move_knowledge_row(
 }
 
 /// Whether `path` holds the text the index has for it; its stat is then noted.
-fn record_same_content(
+pub(crate) fn record_same_content(
     conn: &rusqlite::Connection,
     scope: &crate::knowledge::Scope,
     path: &Path,
@@ -1106,7 +1106,7 @@ fn record_note_changed_event(
 /// Takes the mutation lock and starts the write transaction of a batch. While
 /// the database is busy it waits without the lock and tries again: the events
 /// of the batch are not seen a second time.
-fn begin_batch<'a>(
+pub(crate) fn begin_batch<'a>(
     conn: &'a rusqlite::Connection,
     wanted: &dyn Fn() -> bool,
 ) -> Result<
@@ -1117,7 +1117,7 @@ fn begin_batch<'a>(
     String,
 > {
     crate::db::retry_busy(wanted, || {
-        let guard = crate::knowledge::operations::lock_batch()?;
+        let guard = crate::knowledge::operations::lock_writable(conn)?;
         let tx = crate::db::begin_immediate(conn)?;
         Ok((guard, tx))
     })

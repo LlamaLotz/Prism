@@ -289,7 +289,7 @@ fn hide_into(
             std::thread::sleep(STEP_PAUSE);
             held = Duration::ZERO;
         }
-        let _mutation = knowledge::operations::lock_batch()?;
+        let _mutation = knowledge::operations::lock_writable(conn)?;
         let started = Instant::now();
         // Also when there is no note to look at, before the folder's rows go.
         check_vault_there(root)?;
@@ -402,7 +402,7 @@ fn drain_batch(conn: &Connection, vault_id: &str, paths: &str) -> Result<(), Str
 
 /// Removes the next batch of queued heavy rows. False when none is left.
 pub(crate) fn drain_step(conn: &Connection, vault_id: &str) -> Result<bool, String> {
-    let _mutation = knowledge::operations::lock_batch()?;
+    let _mutation = knowledge::operations::lock_writable(conn)?;
     let started = Instant::now();
     let tx = db::begin_immediate(conn)?;
     let paths: Vec<String> = {

@@ -229,7 +229,11 @@ static INDEX_BUILDS: AtomicUsize = AtomicUsize::new(0);
 /// Moves whenever a build starts or ends, so a writer that timed out while one
 /// finished still retries.
 static INDEX_BUILD_EPOCH: AtomicUsize = AtomicUsize::new(0);
-const INDEX_BUILD_WAIT: Duration = Duration::from_secs(120);
+pub(crate) const INDEX_BUILD_WAIT: Duration = Duration::from_secs(120);
+
+pub(crate) fn index_building() -> bool {
+    INDEX_BUILDS.load(Ordering::SeqCst) > 0
+}
 
 /// Held while this process builds an index, which keeps the write lock until it
 /// finishes: writers wait up to `INDEX_BUILD_WAIT` instead of failing.
@@ -1501,6 +1505,19 @@ pub fn rename_folder_paths(
     old_prefix: &str,
     new_prefix: &str,
 ) -> Result<(), String> {
+    let tx = begin_immediate(conn)?;
+    rename_folder_paths_in_tx(&tx, old_prefix, new_prefix)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    note_graph_changed();
+    Ok(())
+}
+
+/// `rename_folder_paths` inside the caller's write transaction.
+pub(crate) fn rename_folder_paths_in_tx(
+    tx: &Connection,
+    old_prefix: &str,
+    new_prefix: &str,
+) -> Result<(), String> {
     // Match the spelling used by every other writer. Appending the native
     // separator (not a hardcoded `/`) keeps Windows paths in `C:\...` form and
     // prevents prefix updates from missing mixed-separator rows.
@@ -1523,7 +1540,6 @@ pub fn rename_folder_paths(
         }
     );
     let old_upper = crate::vault_tree::prefix_upper_bound(&old_prefix);
-    let tx = begin_immediate(conn)?;
     tx.execute_batch("PRAGMA defer_foreign_keys = ON")
         .map_err(|e| e.to_string())?;
 
@@ -1548,7 +1564,7 @@ pub fn rename_folder_paths(
             cursor = last.clone();
         }
         for path in &paths {
-            crate::knowledge::record_path_change(&tx, path, "note_moved")?;
+            crate::knowledge::record_path_change(tx, path, "note_moved")?;
         }
         if page_len < 1000 {
             break;
@@ -1570,31 +1586,31 @@ pub fn rename_folder_paths(
             .map_err(|e| e.to_string())?;
         Ok(())
     };
-    re_point(&tx, "knowledge_notes", "path")?;
-    re_point(&tx, "knowledge_embedding_provenance", "path")?;
-    re_point(&tx, "notes", "id")?;
-    re_point(&tx, "notes", "path")?;
-    re_point(&tx, "aliases", "note_id")?;
-    re_point(&tx, "backlinks", "source_path")?;
-    re_point(&tx, "backlinks", "target_path")?;
+    re_point(tx, "knowledge_notes", "path")?;
+    re_point(tx, "knowledge_embedding_provenance", "path")?;
+    re_point(tx, "notes", "id")?;
+    re_point(tx, "notes", "path")?;
+    re_point(tx, "aliases", "note_id")?;
+    re_point(tx, "backlinks", "source_path")?;
+    re_point(tx, "backlinks", "target_path")?;
     // `links.source` is a path; `links.target` is a raw title (only re-point
     // it when it happens to carry a path, mirroring the watcher's rename).
-    re_point(&tx, "links", "source")?;
-    re_point(&tx, "links", "target")?;
-    re_point(&tx, "resolved_graph_edges", "source")?;
-    re_point(&tx, "resolved_graph_edges", "target")?;
-    re_point(&tx, "embeddings", "note_id")?;
-    re_point(&tx, "block_embeddings", "note_id")?;
-    re_point(&tx, "block_vectors_i8", "note_id")?;
-    re_point(&tx, "tags", "note_id")?;
-    re_point(&tx, "denied_links", "note_path")?;
-    re_point(&tx, "note_history_base", "note_path")?;
-    re_point(&tx, "note_history_deltas", "note_path")?;
+    re_point(tx, "links", "source")?;
+    re_point(tx, "links", "target")?;
+    re_point(tx, "resolved_graph_edges", "source")?;
+    re_point(tx, "resolved_graph_edges", "target")?;
+    re_point(tx, "embeddings", "note_id")?;
+    re_point(tx, "block_embeddings", "note_id")?;
+    re_point(tx, "block_vectors_i8", "note_id")?;
+    re_point(tx, "tags", "note_id")?;
+    re_point(tx, "denied_links", "note_path")?;
+    re_point(tx, "note_history_base", "note_path")?;
+    re_point(tx, "note_history_deltas", "note_path")?;
     // After the rows have moved: the old paths by what was counted, the new by
     // their tags.
-    crate::topics::mark_range(&tx, &old_prefix, &old_upper);
-    crate::topics::mark_range(&tx, &new_prefix, &crate::vault_tree::prefix_upper_bound(&new_prefix));
-    if let Some(vault_id) = vault_id_for_path(&tx, &old_prefix) {
+    crate::topics::mark_range(tx, &old_prefix, &old_upper);
+    crate::topics::mark_range(tx, &new_prefix, &crate::vault_tree::prefix_upper_bound(&new_prefix));
+    if let Some(vault_id) = vault_id_for_path(tx, &old_prefix) {
         tx.prepare_cached(
             "UPDATE graph_node_degree SET note_id = ?2 || substr(note_id, length(?1)+1)
              WHERE vault_id = ?4 AND note_id >= ?1 AND note_id < ?3",
@@ -1604,8 +1620,6 @@ pub fn rename_folder_paths(
         .map_err(|e| e.to_string())?;
     }
 
-    tx.commit().map_err(|e| e.to_string())?;
-    note_graph_changed();
     Ok(())
 }
 
@@ -3559,11 +3573,6 @@ fn rename_topic_chunk(
             }
         }
     }
-    if !prepared.is_empty() {
-        // The files are written: do not keep saves waiting for the database.
-        conn.busy_timeout(crate::knowledge::late_index::WRITTEN_WAIT)
-            .map_err(|e| e.to_string())?;
-    }
     let mut updated = Vec::new();
     let mut unindexed = false;
     match index_topic_chunk(
@@ -3709,7 +3718,7 @@ fn run_topic_journal_into(
     let mut cursor = journal.cursor.clone();
     loop {
         let _lock = if lock_per_chunk {
-            Some(crate::knowledge::operations::lock_batch()?)
+            Some(crate::knowledge::operations::lock_writable(conn)?)
         } else {
             None
         };
@@ -3905,6 +3914,9 @@ pub(crate) fn rename_topic_tag_in_vault_with_app<A: crate::knowledge::schema::In
     let app = app.into_app_handle();
     let still_active = || vault_is_active(&app, vault_id);
     let (mut updated, mut failures) = (Vec::new(), Vec::new());
+    // Once files are written, saves are not kept waiting for the database.
+    conn.busy_timeout(crate::knowledge::late_index::WRITTEN_WAIT)
+        .map_err(|e| e.to_string())?;
     let later = || resume_topic_renames_best_effort(app.clone());
     let result = rename_topic_tag_core(
         conn,
@@ -3940,7 +3952,7 @@ pub(crate) fn finish_topic_renames(
     // The journal says where a rename is, so another try goes on from there.
     let result = retry_busy(wanted, || {
         let conn = open()?;
-        conn.busy_timeout(crate::knowledge::late_index::WRITTEN_WAIT)
+        conn.busy_timeout(crate::knowledge::operations::BACKGROUND_WAIT)
             .map_err(|e| e.to_string())?;
         for journal in load_running_topic_journals(&conn, vault_id)? {
             let mut failures = Vec::new();

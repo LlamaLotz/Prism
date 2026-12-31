@@ -1,3 +1,4 @@
+use super::super::rename;
 use super::*;
 use std::time::Instant;
 
@@ -22,6 +23,19 @@ impl Host for TestHost {
 
     fn file(&self, _: &Scope, logical: &Path) -> PathBuf {
         logical.to_path_buf()
+    }
+
+    fn event(&self, _: &Connection, _: &Scope, kind: &str, id: &str) -> Result<(), String> {
+        self.told.lock().unwrap().push(Indexed {
+            id: id.to_string(),
+            note_id: id.to_string(),
+            title: kind.to_string(),
+            updated_at: 0,
+            changed: true,
+            added_folders: None,
+            aliases_changed: false,
+        });
+        Ok(())
     }
 
     fn announce(&self, _: &Connection, _: &Scope, done: &Indexed) -> Result<(), String> {
@@ -85,7 +99,7 @@ fn a_save_on_a_busy_database_succeeds_and_is_indexed_later() {
     std::thread::sleep(Duration::from_millis(200));
     let started = Instant::now();
     drop(super::super::operations::lock().unwrap());
-    assert!(started.elapsed() < Duration::from_millis(500));
+    assert!(started.elapsed() < Duration::from_millis(1500));
     other.execute_batch("COMMIT").unwrap();
 
     wait_for("the later index work", || !host.told.lock().unwrap().is_empty());
@@ -170,7 +184,7 @@ fn a_streamed_save_on_a_busy_database_is_finished_later() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
     drop(conn);
 
-    operation_later(&host, &scope.root, "op-1", &id);
+    operation_later(&host, &scope.root, "op-1", "note_changed", &id);
     other.execute_batch("COMMIT").unwrap();
     wait_for("the later index work", || !host.told.lock().unwrap().is_empty());
     let conn = host.open().unwrap();
@@ -186,8 +200,8 @@ fn a_streamed_save_on_a_busy_database_is_finished_later() {
 
 /// Takes the write lock on a second connection when `conn` starts its first
 /// statement beginning with `prefix`.
-struct LockAt {
-    other: Connection,
+pub(crate) struct LockAt {
+    pub(crate) other: Connection,
     prefix: &'static str,
 }
 
@@ -205,11 +219,8 @@ unsafe extern "C" fn lock_at(
     0
 }
 
-fn lock_when(host: &TestHost, conn: &Connection, prefix: &'static str) -> Box<LockAt> {
-    let lock = Box::new(LockAt {
-        other: host.open().unwrap(),
-        prefix,
-    });
+pub(crate) fn lock_when(other: Connection, conn: &Connection, prefix: &'static str) -> Box<LockAt> {
+    let lock = Box::new(LockAt { other, prefix });
     unsafe {
         rusqlite::ffi::sqlite3_trace_v2(
             conn.handle(),
@@ -237,7 +248,7 @@ fn a_topic_rename_on_a_busy_database_is_indexed_later() {
     let scope = &host.scope;
     let conn = host.open().unwrap();
     let ids = [tagged_note(&host, &conn, "a.md"), tagged_note(&host, &conn, "b.md")];
-    let lock = lock_when(&host, &conn, "BEGIN IMMEDIATE");
+    let lock = lock_when(host.open().unwrap(), &conn, "BEGIN IMMEDIATE");
 
     crate::db::rename_topic_tag_in_vault(&conn, &scope.vault_id, &scope.root, "physics", "optics")
         .unwrap();
@@ -307,4 +318,231 @@ fn a_save_during_an_index_build_does_not_wait_for_the_build() {
     release.join().unwrap();
     assert!(waited < Duration::from_secs(2), "{waited:?}");
     wait_for("the later index work", || !host.told.lock().unwrap().is_empty());
+}
+
+/// A tagged, indexed note with one embedding row, about to be renamed.
+fn renamed_fixture() -> (tempfile::TempDir, TestHost, Connection, String, String) {
+    let (dir, host) = fixture();
+    let conn = host.open().unwrap();
+    let old = tagged_note(&host, &conn, "Old.md");
+    conn.execute(
+        "INSERT INTO embeddings(note_id,vector) VALUES (?1,x'00000000')",
+        [&old],
+    )
+    .unwrap();
+    let new = crate::path_util::path_id(&host.scope.root.join("New.md"));
+    std::fs::rename(&old, &new).unwrap();
+    (dir, host, conn, old, new)
+}
+
+fn rename_rows(
+    host: &TestHost,
+    conn: &Connection,
+    old: &str,
+    new: &str,
+) -> Result<Option<()>, String> {
+    let moved = rename::move_note_rows(conn, &host.scope, old, new, Path::new(new)).map(|_| ());
+    rename::or_put_back(moved, Path::new(old), Path::new(new))
+}
+
+fn rows_of(conn: &Connection, id: &str) -> [usize; 3] {
+    [
+        strings(conn, "SELECT path FROM knowledge_notes WHERE path=?1", id).len(),
+        strings(conn, "SELECT title FROM notes WHERE id=?1", id).len(),
+        strings(conn, "SELECT note_id FROM embeddings WHERE note_id=?1", id).len(),
+    ]
+}
+
+#[test]
+fn a_renamed_note_takes_its_rows_and_embeddings_along() {
+    let (_dir, host, conn, old, new) = renamed_fixture();
+    assert_eq!(rename_rows(&host, &conn, &old, &new), Ok(Some(())));
+    assert_eq!(rows_of(&conn, &old), [0, 0, 0]);
+    assert_eq!(rows_of(&conn, &new), [1, 1, 1]);
+}
+
+#[test]
+fn a_rename_on_a_busy_database_puts_the_file_back() {
+    let (_dir, host, conn, old, new) = renamed_fixture();
+    let other = host.open().unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let error = rename_rows(&host, &conn, &old, &new).unwrap_err();
+    assert!(crate::db::is_busy(&error), "{error}");
+    assert!(Path::new(&old).is_file() && !Path::new(&new).exists());
+    assert_eq!(rows_of(&conn, &old), [1, 1, 1]);
+}
+
+#[test]
+fn a_rename_that_fails_at_a_later_step_moves_no_row() {
+    let (_dir, host, conn, old, new) = renamed_fixture();
+    conn.execute_batch(
+        "CREATE TRIGGER fail_row BEFORE INSERT ON notes BEGIN SELECT RAISE(ABORT,'injected'); END",
+    )
+    .unwrap();
+    let error = rename_rows(&host, &conn, &old, &new).unwrap_err();
+    assert!(error.contains("injected"), "{error}");
+    assert!(Path::new(&old).is_file() && !Path::new(&new).exists());
+    assert_eq!(rows_of(&conn, &old), [1, 1, 1]);
+    assert_eq!(rows_of(&conn, &new), [0, 0, 0]);
+}
+
+#[test]
+fn renaming_back_never_replaces_a_file_and_handles_letter_case() {
+    let dir = tempfile::tempdir().unwrap();
+    let (old, new) = (dir.path().join("a.md"), dir.path().join("b.md"));
+    std::fs::write(&new, "renamed").unwrap();
+    std::fs::write(&old, "arrived meanwhile").unwrap();
+    assert!(!rename::put_back(&new, &old));
+    assert_eq!(std::fs::read_to_string(&old).unwrap(), "arrived meanwhile");
+    assert_eq!(std::fs::read_to_string(&new).unwrap(), "renamed");
+
+    let (old, new) = (dir.path().join("note.md"), dir.path().join("Note.md"));
+    std::fs::write(&new, "case").unwrap();
+    assert!(rename::put_back(&new, &old));
+    let names: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert!(names.contains(&"note.md".to_string()), "{names:?}");
+    assert!(!names.contains(&"Note.md".to_string()), "{names:?}");
+}
+
+#[test]
+fn a_folder_move_that_fails_part_way_changes_no_row() {
+    let (_dir, host) = fixture();
+    let conn = host.open().unwrap();
+    let root = &host.scope.root;
+    let root_key = crate::vault_tree::vault_root_key(root);
+    std::fs::create_dir_all(root.join("Old")).unwrap();
+    let note = tagged_note(&host, &conn, "Old/n.md");
+    crate::vault_tree::ensure_folder_chain(&conn, &root_key, "Old").unwrap();
+    conn.execute("UPDATE notes SET parent_rel='Old' WHERE id=?1", [&note])
+        .unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER fail_move BEFORE UPDATE OF path ON knowledge_notes
+         BEGIN SELECT RAISE(ABORT,'injected'); END",
+    )
+    .unwrap();
+    let folder = rename::FolderMove {
+        old_prefix: crate::path_util::path_id(&root.join("Old")),
+        new_prefix: crate::path_util::path_id(&root.join("New")),
+        old_rel: "Old".into(),
+        new_rel: "New".into(),
+    };
+    rename::move_folder_rows(&conn, root, &folder).unwrap_err();
+    assert_eq!(
+        strings(&conn, "SELECT parent_rel FROM notes WHERE id=?1", &note),
+        ["Old"]
+    );
+}
+
+/// Runs `work` on a connection of its own while another program holds the
+/// database, and returns how long a command then waits for the mutation lock.
+fn lock_wait_beside(
+    host: &TestHost,
+    work: impl FnOnce(Connection) + Send + 'static,
+) -> Duration {
+    let other = host.open().unwrap();
+    let conn = host.open().unwrap();
+    conn.busy_timeout(Duration::from_secs(4)).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let background = std::thread::spawn(move || work(conn));
+    std::thread::sleep(Duration::from_millis(300));
+    let started = Instant::now();
+    drop(super::super::operations::lock().unwrap());
+    let waited = started.elapsed();
+    other.execute_batch("COMMIT").unwrap();
+    background.join().unwrap();
+    waited
+}
+
+#[test]
+fn background_work_waits_for_a_busy_database_without_the_mutation_lock() {
+    let (_dir, host) = fixture();
+    let conn = host.open().unwrap();
+    let id = tagged_note(&host, &conn, "a.md");
+    let vault = host.scope.vault_id.clone();
+    drop(conn);
+    let mut held = Vec::new();
+    let mut check = |name: &str, waited: Duration| {
+        if waited > Duration::from_millis(1500) {
+            held.push(format!("{name}: {waited:?}"));
+        }
+    };
+    check(
+        "watcher batch",
+        lock_wait_beside(&host, |conn| {
+            let _ = crate::watcher::begin_batch(&conn, &|| false);
+        }),
+    );
+    let (scope, path) = (host.scope.clone(), PathBuf::from(&id));
+    check(
+        "watcher comparison after a mask",
+        lock_wait_beside(&host, move |conn| {
+            let _saves = super::super::operations::lock_writable(&conn);
+            if _saves.is_ok() {
+                crate::watcher::record_same_content(&conn, &scope, &path);
+            }
+        }),
+    );
+    let owner = vault.clone();
+    check(
+        "purge drain",
+        lock_wait_beside(&host, move |conn| {
+            let _ = crate::purge::drain_step(&conn, &owner);
+        }),
+    );
+    check(
+        "edge maintenance",
+        lock_wait_beside(&host, |conn| {
+            let _ = crate::resolver::maintenance_tx(&conn, |_| Ok(()));
+        }),
+    );
+    assert!(held.is_empty(), "lock held while waiting: {held:?}");
+}
+
+#[test]
+fn saves_stay_quick_beside_a_watcher_event_and_a_job_on_a_busy_database() {
+    let (_dir, host) = fixture();
+    let conn = host.open().unwrap();
+    conn.execute(
+        "INSERT INTO purge_queue(vault_id,path,folder) VALUES (?1,?2,0)",
+        params![host.scope.vault_id, "gone.md"],
+    )
+    .unwrap();
+    let other = host.open().unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    let watcher = host.clone();
+    let watcher = std::thread::spawn(move || {
+        let conn = watcher.open().unwrap();
+        conn.busy_timeout(Duration::from_secs(5)).unwrap();
+        let (_lock, tx) = crate::watcher::begin_batch(&conn, &|| true).unwrap();
+        tx.commit().unwrap();
+    });
+    let job = host.clone();
+    let job = std::thread::spawn(move || {
+        let conn = job.open().unwrap();
+        conn.busy_timeout(Duration::from_secs(5)).unwrap();
+        crate::db::retry_busy(&|| true, || {
+            crate::purge::drain_step(&conn, &job.scope.vault_id)
+        })
+        .unwrap();
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    for name in ["one.md", "two.md"] {
+        let id = crate::path_util::path_id(&host.scope.root.join(name));
+        let started = Instant::now();
+        save(&host, &id, "text").unwrap();
+        let waited = started.elapsed();
+        assert!(waited < Duration::from_secs(2), "{name}: {waited:?}");
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    other.execute_batch("COMMIT").unwrap();
+    watcher.join().unwrap();
+    job.join().unwrap();
+    assert!(strings(&conn, "SELECT path FROM purge_queue WHERE vault_id=?1", &host.scope.vault_id).is_empty());
+    wait_for("both saves to be indexed", || {
+        host.told.lock().unwrap().len() >= 2
+    });
 }

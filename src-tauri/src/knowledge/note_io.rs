@@ -114,7 +114,7 @@ pub async fn finish_note_save(app:tauri::AppHandle,id:String)->Result<String,Str
         let operation=uuid::Uuid::new_v4().to_string();
         match operations::apply_named(&conn,&scope,&mutation,&operation) {
             // The file is written: the save succeeded, its index work comes later.
-            Err(e) if e.starts_with(operations::UNINDEXED) => {log::warn!("{e}");super::late_index::operation_later(&app,&scope.root,&operation,&logical_path);}
+            Err(e) if e.starts_with(operations::UNINDEXED) => {log::warn!("{e}");super::late_index::operation_later(&app,&scope.root,&operation,"note_changed",&logical_path);}
             applied => {applied?;super::emit(&app,&conn,&scope.vault_id,"note_changed",&logical_path).or_else(|e|if crate::db::is_busy(&e){Ok(())}else{Err(format!("PERSISTENCE: Save applied as {operation}, but event publication failed: {e}"))})?;}
         }
         if upload.staging.exists(){operations::validate(&scope.root,&upload.staging)?;std::fs::remove_file(&upload.staging).map_err(|e|format!("PERSISTENCE: Save applied, but upload cleanup failed: {e}"))?;}

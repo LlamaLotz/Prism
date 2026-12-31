@@ -603,10 +603,26 @@ fn build_index(conn: &Connection, sql: &str) -> Result<(), String> {
             .map_err(error)?;
         if !indexing {
             if let Some(guard) = super::operations::try_lock()? {
+                // With the lock, only a short wait for the database: it is
+                // tried again below.
+                conn.busy_timeout(super::operations::BACKGROUND_WAIT)
+                    .map_err(error)?;
+                let begun = rusqlite::Transaction::new_unchecked(
+                    conn,
+                    rusqlite::TransactionBehavior::Immediate,
+                );
+                let tx = match begun {
+                    Ok(tx) => tx,
+                    Err(busy) if crate::db::is_busy(&busy.to_string()) => {
+                        drop(guard);
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                        continue;
+                    }
+                    Err(other) => return Err(error(other)),
+                };
                 conn.busy_timeout(std::time::Duration::from_secs(120))
                     .map_err(error)?;
                 let building = crate::db::IndexBuildGuard::new();
-                let tx = crate::db::begin_immediate(conn)?;
                 drop(guard);
                 tx.execute_batch(sql).map_err(error)?;
                 tx.commit().map_err(error)?;
