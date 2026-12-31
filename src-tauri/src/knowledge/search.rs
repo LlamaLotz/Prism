@@ -5108,6 +5108,10 @@ pub(crate) mod scale_timing {
             for text in COMPARED {
                 run(&c, "generated", &vault, &query(text, None, None), env("PRISM_SEARCH_ALL").is_some());
             }
+            // More queries to compare, separated by semicolons.
+            for text in env("PRISM_SEARCH_EXTRA").iter().flat_map(|more| more.split(';')) {
+                run(&c, "extra", &vault, &query(text, None, None), true);
+            }
             for (text, tag) in [("amber", "topic42"), ("", "topic42"), ("details", "topic7"), ("a", "topic7")] {
                 run(&c, "tag", &vault, &query(text, Some(tag), None), false);
             }
