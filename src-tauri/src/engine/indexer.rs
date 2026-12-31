@@ -1583,6 +1583,20 @@ fn scan_contains(files: &[TreeFile], id: &str) -> bool {
         .is_ok()
 }
 
+/// Pages of the purge passes: the ids, then the knowledge paths, after a
+/// cursor inside one path range.
+///
+/// SQLite seeks on one lower bound only and steps over everything up to the
+/// other, so the range start and the cursor are one bound: the later of the
+/// two, with the cursor repeated as a filter (`+` keeps it from being chosen).
+pub(crate) const NOTE_IDS_PAGE_SQL: &str = "SELECT id FROM notes
+     WHERE id >= max(?1, ?3) AND id < ?2 AND +id > ?3
+     ORDER BY id LIMIT 1000";
+pub(crate) const NOTE_PATHS_PAGE_SQL: &str = "SELECT path FROM knowledge_notes
+     WHERE vault_id=?1 AND deleted=0
+       AND path >= max(?2, ?4) AND path < ?3 AND +path > ?4
+     ORDER BY path LIMIT 1000";
+
 /// Deletes index rows for notes missing from disk, scoped to the active
 /// vault and skipping anything below a failed/unreadable subtree.
 fn purge_missing_notes(
@@ -1598,11 +1612,7 @@ fn purge_missing_notes(
     loop {
         let ids: Vec<String> = {
             let mut stmt = conn
-                .prepare(
-                    "SELECT id FROM notes
-                     WHERE id >= ?1 AND id < ?2 AND id > ?3
-                     ORDER BY id LIMIT 1000",
-                )
+                .prepare(NOTE_IDS_PAGE_SQL)
                 .map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map(
@@ -1638,12 +1648,7 @@ fn purge_missing_notes(
     loop {
         let paths: Vec<String> = {
             let mut stmt = conn
-                .prepare(
-                    "SELECT path FROM knowledge_notes
-                     WHERE vault_id=?1 AND deleted=0
-                       AND path >= ?2 AND path < ?3 AND path > ?4
-                     ORDER BY path LIMIT 1000",
-                )
+                .prepare(NOTE_PATHS_PAGE_SQL)
                 .map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map(
@@ -2351,11 +2356,7 @@ fn purge_missing_subtree_notes(
         loop {
             let ids: Vec<String> = {
                 let mut stmt = conn
-                    .prepare(
-                        "SELECT id FROM notes
-                         WHERE id >= ?1 AND id < ?2 AND id > ?3
-                         ORDER BY id LIMIT 1000",
-                    )
+                    .prepare(NOTE_IDS_PAGE_SQL)
                     .map_err(|e| e.to_string())?;
                 let rows = stmt
                     .query_map(rusqlite::params![lower, upper, last], |r| {
@@ -2388,12 +2389,7 @@ fn purge_missing_subtree_notes(
         loop {
             let paths: Vec<String> = {
                 let mut stmt = conn
-                    .prepare(
-                        "SELECT path FROM knowledge_notes
-                         WHERE vault_id=?1 AND deleted=0
-                           AND path >= ?2 AND path < ?3 AND path > ?4
-                         ORDER BY path LIMIT 1000",
-                    )
+                    .prepare(NOTE_PATHS_PAGE_SQL)
                     .map_err(|e| e.to_string())?;
                 let rows = stmt
                     .query_map(
