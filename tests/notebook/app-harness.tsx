@@ -280,6 +280,8 @@ const settings = {
   },
 } as unknown as AppSettings;
 
+if (query.has('no-vault')) settings.vaultPath = '';
+
 // ?unconfigured models a fresh install: no provider, endpoint or model was ever
 // chosen, so the assistant must present "None" instead of a hidden default.
 if (query.has('unconfigured')) {
@@ -979,6 +981,10 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
         return;
       }
       if (command.startsWith('plugin:')) return command.endsWith('is_maximized') ? false : null;
+      // Like the real backend: nothing about chats or jobs before a vault is open.
+      if (query.has('open-vault') && openedVault === null && ['list_chat_sessions', 'list_knowledge_jobs', 'list_approvals'].includes(command)) {
+        throw new Error('Open a vault first');
+      }
       switch (command) {
         case 'research_asset': return { handle: 'fixture-image', name: 'research.png', mime: 'image/png', size: 68, documentId: null };
         case 'research_open_pdf': return { handle: 'fixture-pdf', name: 'research.pdf', mime: 'application/pdf', size: (await (await fetch('/tests/fixtures/research.pdf')).arrayBuffer()).byteLength, documentId };

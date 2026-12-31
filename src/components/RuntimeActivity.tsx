@@ -10,6 +10,7 @@ import {
   type KnowledgeJob,
 } from '../services/knowledge';
 import { appController } from '../services/appController';
+import { vaultGate } from '../services/vaultGate';
 import './runtime.css';
 import { useDocumentImports } from './DocumentImports';
 import { PrismButton } from './glisse';
@@ -89,6 +90,8 @@ export function RuntimeActivity({ children }: { children?: ReactNode }) {
   const aliveRef = useRef(true);
   useEffect(() => () => { aliveRef.current = false; }, []);
   const refreshActivity = useCallback(async () => {
+    // Nothing to ask before a vault is open; the subscription below follows up.
+    if (!vaultGate.isOpen()) return;
     try {
       const [a, j] = await Promise.all([knowledge.approvals(), knowledge.jobs()]);
       if (aliveRef.current) {
@@ -108,6 +111,10 @@ export function RuntimeActivity({ children }: { children?: ReactNode }) {
     active: active.length > 0 || approvals.length > 0,
     refresh: refreshActivity,
   });
+  useEffect(() => vaultGate.subscribe((open) => {
+    if (open) void refreshActivity();
+    else { setJobs([]); setApprovals([]); }
+  }), [refreshActivity]);
   const close = () => { setOpen(false); trigger.current?.focus(); };
   useEffect(() => {
     if (!open) return;
