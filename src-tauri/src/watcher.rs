@@ -590,9 +590,9 @@ fn settled_change(
     conn: &rusqlite::Connection,
     scope: &crate::knowledge::Scope,
     place: &Path,
-) -> Option<Unmasked> {
-    let _saves = crate::knowledge::operations::lock_writable(conn).ok()?;
-    judged_change(conn, scope, place)
+) -> Result<Option<Unmasked>, String> {
+    let _saves = crate::knowledge::operations::lock_writable(conn)?;
+    Ok(judged_change(conn, scope, place))
 }
 
 fn judged_change(
@@ -616,10 +616,8 @@ fn renamed_change(
     scope: &crate::knowledge::Scope,
     from: &Path,
     to: &Path,
-) -> Vec<Unmasked> {
-    let Ok(_saves) = crate::knowledge::operations::lock_writable(conn) else {
-        return Vec::new();
-    };
+) -> Result<Vec<Unmasked>, String> {
+    let _saves = crate::knowledge::operations::lock_writable(conn)?;
     let shown = |path: &Path| !is_hidden_under(&scope.root, path) && is_markdown(path);
     let there = |path: &Path| crate::relocation::on_disk(&scope.root, path);
     if from != to
@@ -631,7 +629,7 @@ fn renamed_change(
         && is_indexed(conn, from)
         && !is_indexed(conn, to)
     {
-        return vec![Unmasked::Renamed(from.to_path_buf(), to.to_path_buf())];
+        return Ok(vec![Unmasked::Renamed(from.to_path_buf(), to.to_path_buf())]);
     }
     let mut changes: Vec<Unmasked> = judged_change(conn, scope, from).into_iter().collect();
     if let Some(change) = judged_change(conn, scope, to) {
@@ -639,7 +637,7 @@ fn renamed_change(
             changes.push(change);
         }
     }
-    changes
+    Ok(changes)
 }
 
 fn is_indexed(conn: &rusqlite::Connection, path: &Path) -> bool {
@@ -723,6 +721,29 @@ pub(crate) fn record_same_content(
     true
 }
 
+/// What the ended masks of `places` and the renames ask of the index.
+fn judge_unmasked(
+    conn: &rusqlite::Connection,
+    scope: &crate::knowledge::Scope,
+    places: &[PathBuf],
+    renamed: &[(PathBuf, PathBuf)],
+    wanted: &dyn Fn() -> bool,
+) -> Result<Vec<Unmasked>, String> {
+    let mut changes = Vec::new();
+    // Renames first: judged alone, an old name would be a removed note.
+    for (from, to) in renamed {
+        changes.extend(crate::db::retry_busy(wanted, || {
+            renamed_change(conn, scope, from, to)
+        })?);
+    }
+    for place in places {
+        changes.extend(crate::db::retry_busy(wanted, || {
+            settled_change(conn, scope, place)
+        })?);
+    }
+    Ok(changes)
+}
+
 /// Picks up what others changed where a mask has just ended, and what renames
 /// left behind, and reports it like any other change.
 fn check_unmasked(
@@ -750,11 +771,14 @@ fn check_unmasked(
     let mut notes = Vec::new();
     let mut renames = Vec::new();
     let mut full = false;
-    // Renames first: judged alone, an old name would be a removed note.
-    let changes = renamed
-        .iter()
-        .flat_map(|(from, to)| renamed_change(&conn, &scope, from, to))
-        .chain(places.iter().filter_map(|place| settled_change(&conn, &scope, place)));
+    let changes = match judge_unmasked(&conn, &scope, &places, &renamed, &wanted) {
+        Ok(changes) => changes,
+        Err(error) => {
+            crate::vault_tree::note_missed_changes(root);
+            log::error!("Check after a mask skipped: {error}");
+            return;
+        }
+    };
     for change in changes {
         match change {
             Unmasked::Folder(folder) => folders.push(folder),
@@ -2341,15 +2365,69 @@ mod tests {
             crate::knowledge::sync(&other.conn, &vault_id, &id, "first, and more").unwrap();
         });
         wrote.recv().unwrap();
-        assert_eq!(settled_change(conn, &scope, &note), None);
+        assert_eq!(settled_change(conn, &scope, &note).unwrap(), None);
         save.join().unwrap();
         assert_eq!(unmasked_change(conn, &scope, &note), None, "the stat was noted");
 
         fs::write(&note, "somebody else's text").unwrap();
         assert_eq!(
-            settled_change(conn, &scope, &note),
+            settled_change(conn, &scope, &note).unwrap(),
             Some(Unmasked::Note(note.clone(), EventKind::Modify(ModifyKind::Any)))
         );
+    }
+
+    /// The events behind an ended mask are not seen a second time.
+    #[test]
+    fn a_change_behind_a_mask_outlasts_a_busy_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        fs::write(root.join("Note.md"), "first").unwrap();
+        fs::write(root.join("Old.md"), "moved").unwrap();
+        let file = root.join(".test.sqlite");
+        let database = db::Database::open(&file).unwrap();
+        let conn = &database.conn;
+        let scope = crate::knowledge::Scope {
+            vault_id: crate::knowledge::vault(conn, &root).unwrap(),
+            root: root.clone(),
+            generation: "test".into(),
+        };
+        crate::engine::indexer::index_vault_with_conn(&root, conn, &scope, None).unwrap();
+        conn.busy_timeout(std::time::Duration::from_millis(50)).unwrap();
+        let at = |name: &str| PathBuf::from(crate::path_util::path_id(&root.join(name)));
+        // Another connection writes for longer than this one waits.
+        let hold = || {
+            let other = rusqlite::Connection::open(&file).unwrap();
+            other.execute_batch("BEGIN IMMEDIATE").unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(600));
+                other.execute_batch("COMMIT").unwrap();
+            })
+        };
+
+        fs::write(root.join("Note.md"), "somebody else's text").unwrap();
+        let holder = hold();
+        let changes = judge_unmasked(conn, &scope, &[at("Note.md")], &[], &|| true);
+        holder.join().unwrap();
+        assert_eq!(
+            changes,
+            Ok(vec![Unmasked::Note(at("Note.md"), EventKind::Modify(ModifyKind::Any))])
+        );
+
+        fs::rename(root.join("Old.md"), root.join("New.md")).unwrap();
+        let pair = [(at("Old.md"), at("New.md"))];
+        let holder = hold();
+        let changes = judge_unmasked(conn, &scope, &[], &pair, &|| true);
+        holder.join().unwrap();
+        assert_eq!(
+            changes,
+            Ok(vec![Unmasked::Renamed(at("Old.md"), at("New.md"))])
+        );
+
+        // Given up, it is an error and never "nothing changed".
+        let holder = hold();
+        let given_up = judge_unmasked(conn, &scope, &[at("Note.md")], &[], &|| false);
+        holder.join().unwrap();
+        assert!(given_up.is_err(), "{given_up:?}");
     }
 
     /// The pairs and the single paths a From and a To event leave behind.
@@ -2466,7 +2544,8 @@ mod tests {
         };
         crate::engine::indexer::index_vault_with_conn(&root, conn, &scope, None).unwrap();
         let at = |name: &str| PathBuf::from(crate::path_util::path_id(&root.join(name)));
-        let changes = |from: &str, to: &str| renamed_change(conn, &scope, &at(from), &at(to));
+        let changes =
+            |from: &str, to: &str| renamed_change(conn, &scope, &at(from), &at(to)).unwrap();
         let rename = |from: &str, to: &str| fs::rename(root.join(from), root.join(to)).unwrap();
         let created = |name: &str| Unmasked::Note(at(name), EventKind::Create(CreateKind::File));
         let removed = |name: &str| Unmasked::Note(at(name), EventKind::Remove(RemoveKind::File));
