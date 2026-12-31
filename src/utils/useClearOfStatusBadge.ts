@@ -1,12 +1,13 @@
 import { useCallback, useState, useEffect } from 'react';
 
 const BADGE = '.ingestion-log-badge';
+const LEGEND = '[data-graph-legend]';
 const GAP = 8;
 
 /**
- * Keeps an element anchored to the bottom of a pane clear of the floating
- * background-jobs badge (which can be dragged anywhere): when the two would
- * overlap, the element moves up. Returns the ref for the element.
+ * Keeps an element anchored to the bottom of a pane clear of the graph legend
+ * and of the floating background-jobs badge (which can be dragged anywhere):
+ * when it would overlap one, it moves above it. Returns the ref for the element.
  */
 export function useClearOfStatusBadge(): (element: HTMLElement | null) => void {
   const [element, setElement] = useState<HTMLElement | null>(null);
@@ -17,12 +18,19 @@ export function useClearOfStatusBadge(): (element: HTMLElement | null) => void {
     const place = () => {
       element.style.bottom = '';
       const pane = element.offsetParent;
-      if (!badge?.isConnected || !pane) return;
-      const own = element.getBoundingClientRect();
-      const other = badge.getBoundingClientRect();
-      const overlaps = own.left < other.right && other.left < own.right
-        && own.top < other.bottom && other.top < own.bottom;
-      if (overlaps) element.style.bottom = `${pane.getBoundingClientRect().bottom - other.top + GAP}px`;
+      if (!pane) return;
+      const obstacles = [pane.querySelector(LEGEND), badge?.isConnected ? badge : null];
+      // Moving above one may land on the other: once more for that.
+      for (let pass = 0; pass < obstacles.length; pass += 1) {
+        for (const obstacle of obstacles) {
+          if (!obstacle) continue;
+          const own = element.getBoundingClientRect();
+          const other = obstacle.getBoundingClientRect();
+          const overlaps = own.left < other.right && other.left < own.right
+            && own.top < other.bottom && other.top < own.bottom;
+          if (overlaps) element.style.bottom = `${pane.getBoundingClientRect().bottom - other.top + GAP}px`;
+        }
+      }
     };
     const sizes = new ResizeObserver(place);
     const moves = new MutationObserver(place);
