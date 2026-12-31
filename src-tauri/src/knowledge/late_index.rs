@@ -122,7 +122,10 @@ pub(crate) fn index_note(
     let parent_rel = crate::vault_tree::note_parent_rel(&scope.root, id);
     let aliases = crate::watcher::extract_aliases(content);
 
-    let tx = crate::db::begin_immediate(conn)?;
+    // Not `begin_immediate`, which waits out an index build of any length: a
+    // save must not hold the mutation lock that long.
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
     let existed: bool = tx
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM notes WHERE id=?1)",
