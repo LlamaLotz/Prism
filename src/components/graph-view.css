@@ -1,0 +1,7 @@
+/* Large 2D graphs, zoomed out too far to read: labels, pills and the tiled
+   backdrop are not rendered. Hovered, focused and open notes keep theirs. */
+.graph-zoomed-out g.nodes > g:not(.keep-label):not(.is-focus-hub):not(.is-hovered) > text,
+.graph-zoomed-out g.nodes > g:not(.keep-label):not(.is-focus-hub):not(.is-hovered) > rect.node-label-bg,
+.graph-zoomed-out .graph-bg-rect {
+  display: none;
+}

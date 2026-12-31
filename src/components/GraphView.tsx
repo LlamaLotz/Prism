@@ -1,15 +1,22 @@
-import React, { useCallback, useEffect, useMemo, useRef } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as d3 from 'd3';
 import { NoteFile, GraphNode, GraphLink } from '../types';
 import { limitInteractiveGraph, MAX_INTERACTIVE_FORCE_NODES, type GraphHighScaleInfo } from '../utils/graphScale';
 import { runInSlices } from '../utils/runInSlices';
+import { GraphStatus } from './graph/GraphStatus';
+import './graph-view.css';
 
 /** Main-thread time one piece of layout work may take. */
 const SLICE_MS = 30;
 /** Label pills written between two pauses. */
 const LABEL_CHUNK = 100;
-/** Above this many nodes a large vault's graph is drawn without shadows. */
+/**
+ * Above this many nodes a graph is large: laid out out of sight and then left
+ * still (and, in a large vault, drawn without shadows).
+ */
 const PLAIN_NODE_THRESHOLD = 300;
+/** Below this zoom a large graph's 10px labels cannot be read. */
+const LABEL_MIN_SCALE = 0.6;
 import { focusColor, type GraphFocus } from '../services/graphFocus';
 import { useContextMenu, type ContextMenuEntry } from '../services/contextMenuBus';
 import { Network, Home, RotateCw, X } from './icons';
@@ -170,6 +177,11 @@ export const GraphView: React.FC<GraphViewProps> = ({
   // can refit once its re-animation settles.
   const fitAllNodesRef = useRef<() => void>(() => {});
   const cancelResetRef = useRef<() => void>(() => {});
+  // Large graphs: how many nodes are being laid out (0 once shown), and whether
+  // the person has moved the view since it was fitted.
+  const [preparing, setPreparing] = useState(0);
+  const userMovedRef = useRef(false);
+  const unscaleLabelsRef = useRef<() => void>(() => {});
   // The backdrop <rect> lives inside the zoomed group so the grid/mesh pattern
   // pans and zooms WITH the graph. Kept in a ref so the Appearance setting can
   // swap the pattern in place without re-running the whole force layout.
@@ -281,6 +293,9 @@ export const GraphView: React.FC<GraphViewProps> = ({
     const shadowOpacity = isLight ? '0.30' : '0.85';
     const textShadowColor = isLight ? 'rgba(255,255,255,0.7)' : 'rgba(0,0,0,0.9)';
     const linkStroke = isLight ? 'rgba(71, 85, 105, 0.3)' : 'rgba(150, 147, 143, 0.35)';
+
+    const large = nodes.length > PLAIN_NODE_THRESHOLD;
+    userMovedRef.current = false;
 
     // Deep copy data for D3 mutation. Link endpoints are normalized to a
     // canonical key (case-insensitive, POSIX path, no .md) so they always
@@ -433,7 +448,34 @@ export const GraphView: React.FC<GraphViewProps> = ({
       .scaleExtent([0.15, 3.5])
       .on('zoom', (event: d3.D3ZoomEvent<SVGSVGElement, unknown>) => {
         gContainer.attr('transform', event.transform.toString());
+        if (!large) return;
+        if (event.sourceEvent) userMovedRef.current = true;
+        unscaleKeptLabels();
       });
+
+    // A large graph zoomed out too far to read keeps only a few labels, drawn
+    // at their normal size on screen.
+    const unscaleKeptLabels = () => {
+      const svgNode = svgRef.current;
+      if (!large || !svgNode) return;
+      const scale = d3.zoomTransform(svgNode).k;
+      const zoomedOut = scale < LABEL_MIN_SCALE;
+      gContainer.classed('graph-zoomed-out', zoomedOut);
+      svgNode.querySelectorAll('[data-unscaled]').forEach((element) => {
+        element.removeAttribute('transform');
+        element.removeAttribute('data-unscaled');
+      });
+      if (!zoomedOut) return;
+      svgNode
+        .querySelectorAll(['keep-label', 'is-focus-hub', 'is-hovered']
+          .flatMap((name) => [`g.nodes > g.${name} > text`, `g.nodes > g.${name} > rect`])
+          .join(','))
+        .forEach((element) => {
+          element.setAttribute('transform', `scale(${1 / scale})`);
+          element.setAttribute('data-unscaled', '');
+        });
+    };
+    unscaleLabelsRef.current = unscaleKeptLabels;
 
     svg.call(zoom);
     zoomBehaviorRef.current = zoom;
@@ -462,6 +504,12 @@ export const GraphView: React.FC<GraphViewProps> = ({
       .force('collision', d3.forceCollide().radius((d: any) => Math.max(22, (d.linksCount || 1) * 1.5 + 16)))
       .force('x', d3.forceX(width / 2).strength(0.02))
       .force('y', d3.forceY(height / 2).strength(0.02));
+
+    // Nothing is shown until a large graph is at rest, so it gets there in half
+    // the ticks and judges far-away repulsion more coarsely.
+    if (large) {
+      simulation.alphaDecay(0.1).force('charge', d3.forceManyBody().strength(-180).theta(1.2));
+    }
 
     simulationRef.current = simulation;
     const reduceMotionAtMount = reduceMotionRef.current;
@@ -506,6 +554,8 @@ export const GraphView: React.FC<GraphViewProps> = ({
       .append('g')
       .attr('data-node-id', (d: any) => d.id)
       .attr('data-node-kind', (d: any) => d.kind ?? 'note')
+      .classed('keep-label', (d: any) =>
+        !!(activeNote && d.title && activeNote.title.toLowerCase() === d.title.toLowerCase()))
       .attr('cursor', 'pointer')
       .call(
         d3.drag<SVGGElement, any>()
@@ -514,6 +564,9 @@ export const GraphView: React.FC<GraphViewProps> = ({
             // climb from a cold stop), so nodes connected to the grabbed one
             // follow the drag as it moves — the grabbed node alone sliding
             // over a frozen graph read as "connected nodes can't move".
+            userMovedRef.current = true;
+            // A large graph is at rest and stays so: only this node moves.
+            if (large) return;
             if (!event.active) {
               // Stiffen the springs: at the resting tension (0.08) the drag
               // outruns the link force and the connected nodes are left
@@ -526,10 +579,18 @@ export const GraphView: React.FC<GraphViewProps> = ({
             d.fy = d.y;
           })
           .on('drag', (event: any, d: any) => {
+            if (large) {
+              moveNode(d, event.x, event.y);
+              return;
+            }
             d.fx = event.x;
             d.fy = event.y;
           })
           .on('end', (event: any, d: any) => {
+            if (large) {
+              savePositions(d3Nodes);
+              return;
+            }
             if (!event.active) {
               simulation.alphaTarget(0);
               // Springs return to their resting tension once the drag is over.
@@ -677,6 +738,10 @@ export const GraphView: React.FC<GraphViewProps> = ({
     });
 
     nodeElements.on('mouseover', function (this: SVGGElement, _event: any, d: any) {
+      if (large) {
+        this.classList.add('is-hovered');
+        unscaleKeptLabels();
+      }
       const isHub = d.kind === 'folder' || d.kind === 'topic';
       if (isHub) {
         if (suppressedHubRef.current !== d.id) hoverFocusRef.current?.(d.id);
@@ -704,6 +769,10 @@ export const GraphView: React.FC<GraphViewProps> = ({
         .attr('stroke', isLight ? 'rgba(148, 163, 184, 0.5)' : 'rgba(255, 255, 255, 0.25)');
     })
     .on('mouseout', function (this: SVGGElement, _event: any, d: any) {
+      if (large) {
+        this.classList.remove('is-hovered');
+        unscaleKeptLabels();
+      }
       const isHub = d.kind === 'folder' || d.kind === 'topic';
       if (isHub) {
         if (suppressedHubRef.current === d.id) suppressedHubRef.current = null;
@@ -769,6 +838,33 @@ export const GraphView: React.FC<GraphViewProps> = ({
       nodeElements.attr('transform', (d: any) => `translate(${d.x || width / 2}, ${d.y || height / 2})`);
     };
     simulation.on('tick', renderPositions);
+    // Moves one node of a resting graph with the lines that end in it.
+    let linksByNode: Map<unknown, SVGLineElement[]> | null = null;
+    const moveNode = (node: any, x: number, y: number) => {
+      if (!linksByNode) {
+        const byNode = new Map<unknown, SVGLineElement[]>();
+        linkElements.each(function (this: SVGLineElement, link: any) {
+          for (const end of [link.source, link.target]) {
+            const lines = byNode.get(end);
+            if (lines) lines.push(this);
+            else byNode.set(end, [this]);
+          }
+        });
+        linksByNode = byNode;
+      }
+      node.x = x;
+      node.y = y;
+      nodeElements.filter((d: any) => d === node).attr('transform', `translate(${x}, ${y})`);
+      const place = (line: any) => line
+        .attr('x1', (d: any) => getCoord(d.source, 'x'))
+        .attr('y1', (d: any) => getCoord(d.source, 'y'))
+        .attr('x2', (d: any) => getCoord(d.target, 'x'))
+        .attr('y2', (d: any) => getCoord(d.target, 'y'));
+      place(d3.selectAll(linksByNode.get(node) ?? []));
+      const flow = traceFlowSelectionRef.current;
+      if (flow) place(flow.filter((d: any) => d.source === node || d.target === node));
+    };
+
     // Save positions when simulation ends
     simulation.on('end', () => {
       savePositions(d3Nodes);
@@ -808,16 +904,17 @@ export const GraphView: React.FC<GraphViewProps> = ({
       const bh = Math.max(maxY - minY, 100);
       // Fit with padding and allow zooming IN (up to 2.5x) so a compact graph
       // fills the pane instead of floating small in empty space. The bounding
-      // box math still guarantees every node stays in view.
-      const scale = Math.max(
-        0.1,
-        Math.min(2.5, Math.min((width - 160) / bw, (height - 160) / bh))
-      );
+      // box math still guarantees every node stays in view. A large graph
+      // may need to be far smaller than the zoom limits of a small one.
+      const scale = large
+        ? Math.min(2.5, Math.max(40, width - 160) / bw, Math.max(40, height - 160) / bh)
+        : Math.max(0.1, Math.min(2.5, Math.min((width - 160) / bw, (height - 160) / bh)));
+      if (large) zoom.scaleExtent([Math.min(0.15, scale), 3.5]);
       const transform = d3.zoomIdentity
         .translate(width / 2 - (minX + bw / 2) * scale, height / 2 - (minY + bh / 2) * scale)
         .scale(scale);
 
-      const duration = motionDuration(600);
+      const duration = large ? 0 : motionDuration(600);
       if (duration === 0) {
         svg.call(zoom.transform, transform);
       } else {
@@ -830,14 +927,16 @@ export const GraphView: React.FC<GraphViewProps> = ({
     fitAllNodesRef.current = fitAllNodes;
 
     let fitTimer: ReturnType<typeof setTimeout> | undefined;
+    let shown = false;
     function* settle() {
       for (const chunk of labelChunks()) {
         chunk.each(addText);
         yield;
       }
-      // With reduced motion the layout runs to rest here and stays static.
-      const prewarmTicks = reduceMotionAtMount ? 180 : 40;
-      for (let i = 0; i < prewarmTicks; ++i) {
+      // With reduced motion, and for a large graph, the layout runs to rest
+      // here and stays static.
+      const prewarmTicks = large ? Infinity : reduceMotionAtMount ? 180 : 40;
+      for (let i = 0; i < prewarmTicks && !(large && simulation.alpha() < simulation.alphaMin()); ++i) {
         simulation.tick();
         yield;
       }
@@ -852,6 +951,14 @@ export const GraphView: React.FC<GraphViewProps> = ({
       // stopped, so no tick ever fires and the nodes would otherwise never be
       // positioned (every group sat at the SVG origin, off-screen).
       renderPositions();
+      if (large) {
+        // Shown once, fitted, and not redrawn after that.
+        shown = true;
+        fitAllNodes();
+        savePositions(d3Nodes);
+        setPreparing(0);
+        return;
+      }
       if (!reduceMotionRef.current) simulation.restart();
       // Fit immediately once the layout is roughly in place, then again when the
       // simulation settles so the final spread always fits the pane (nodes keep
@@ -864,6 +971,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
     }
     // Nothing half laid out shows while a large graph is still being prepared.
     gContainer.style('visibility', 'hidden');
+    setPreparing(large ? d3Nodes.length : 0);
     // A large graph's effect has done enough in this task already.
     const cancelSettle = runInSlices(settle(), SLICE_MS, d3Nodes.length > PLAIN_NODE_THRESHOLD);
 
@@ -879,6 +987,12 @@ export const GraphView: React.FC<GraphViewProps> = ({
         svg.interrupt();
         return;
       }
+      // A large graph stays fitted until the person moves the view.
+      if (large && shown && !userMovedRef.current) {
+        previousSize = { width, height };
+        fitAllNodes();
+        return;
+      }
       const transform = d3.zoomTransform(svgRef.current);
       svg.interrupt().call(zoom.transform, d3.zoomIdentity
         .translate(transform.x + (width - previousSize.width) / 2, transform.y + (height - previousSize.height) / 2)
@@ -891,6 +1005,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
       resize.disconnect();
       cancelSettle();
       cancelResetRef.current();
+      setPreparing(0);
       clearTimeout(fitTimer);
       simulation.stop();
       if (ringRafRef.current !== null) {
@@ -968,6 +1083,8 @@ export const GraphView: React.FC<GraphViewProps> = ({
 
     nodeSel.interrupt();
     linkSel.interrupt();
+    nodeSel.classed('is-focus-hub', (d: any) => !!focus && d.id === focus.hubId);
+    unscaleLabelsRef.current();
 
     // Keep the semantic color/glow on every hub ring so clearing or moving the
     // focus fades it out instead of snapping the stroke away.
@@ -1054,19 +1171,23 @@ export const GraphView: React.FC<GraphViewProps> = ({
 
     const simulation = simulationRef.current;
     if (simulation) {
-      if (reduceMotionRef.current) {
-        // Reduced motion: settle the layout synchronously and keep it still.
+      const large = simulation.nodes().length > PLAIN_NODE_THRESHOLD;
+      userMovedRef.current = false;
+      if (large || reduceMotionRef.current) {
+        // Reduced motion and large graphs: settle out of sight, keep it still.
         simulation.stop();
         simulation.on('end.resetFit', null);
         simulation.alpha(1);
         cancelResetRef.current();
+        if (large) setPreparing(simulation.nodes().length);
         cancelResetRef.current = runInSlices((function* () {
-          for (let i = 0; i < 180; ++i) {
+          for (let i = 0; large ? simulation.alpha() >= simulation.alphaMin() : i < 180; ++i) {
             simulation.tick();
             yield;
           }
           // A stopped simulation fires no tick of its own.
           simulation.on('tick')?.call(simulation);
+          setPreparing(0);
           fitAllNodesRef.current();
         })());
       } else {
@@ -1326,12 +1447,15 @@ export const GraphView: React.FC<GraphViewProps> = ({
       {/* SVG Container — fills remaining space beneath the header. */}
       <div ref={containerRef} className="graph-canvas flex-1 overflow-hidden relative w-full h-full" title="Drag to arrange • Scroll to zoom">
         <svg ref={svgRef} className="w-full h-full block" />
+        {preparing > 0 && (
+          <GraphStatus data-graph-preparing>Arranging {preparing.toLocaleString()} nodes…</GraphStatus>
+        )}
         {focusOverlay}
         {traceOverlay}
         {bannerVisible && (
           <div
             ref={bannerRef}
-            className="graph-high-scale-banner absolute bottom-4 right-4 z-20 flex items-center gap-3 rounded-xl border border-slate-700/70 bg-slate-900/90 px-3.5 py-2 text-[11px] text-slate-300 shadow-lg backdrop-blur-md"
+            className="graph-high-scale-banner max-w-[calc(100%-2rem)] absolute bottom-4 right-4 z-20 flex items-center gap-3 rounded-xl border border-slate-700/70 bg-slate-900/90 px-3.5 py-2 text-[11px] text-slate-300 shadow-lg backdrop-blur-md"
             role="status"
             data-graph-high-scale-banner
             data-graph-total-notes={bannerTotalNotes}
@@ -1364,7 +1488,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
         )}
 
         {/* Legend */}
-        <div className="absolute bottom-4 left-4 bg-slate-900/90 border border-slate-800/80 px-3.5 py-2.5 rounded-xl shadow-lg text-xs space-y-1.5 backdrop-blur-md z-10">
+        <div data-graph-legend className="absolute bottom-4 left-4 bg-slate-900/90 border border-slate-800/80 px-3.5 py-2.5 rounded-xl shadow-lg text-xs space-y-1.5 backdrop-blur-md z-10">
           <span className="font-semibold text-slate-400 block mb-1">GRAPH LEGEND</span>
           <div className="flex items-center gap-2">
             <div className="w-2.5 h-2.5 rounded-full bg-brand-500 border border-white" />

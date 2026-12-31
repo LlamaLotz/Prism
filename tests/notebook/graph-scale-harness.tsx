@@ -53,9 +53,13 @@ if (loaded) {
 
 // The backend's answer for a large neighbourhood: best notes first, one folder
 // per note (the worst case for folder hubs), at most `maxNodes` of them.
-const neighborhoodNote = (i: number) => `Area ${i % 40}/Folder ${String(i).padStart(5, '0')}/Note ${i}.md`;
+// (?dense: 500 notes, some folders holding two, so 999 nodes with the hubs.)
+const neighborhoodNote = (i: number) => {
+  const folder = query.has('dense') ? i % 459 : i;
+  return `Area ${folder % 40}/Folder ${String(folder).padStart(5, '0')}/Note ${i}.md`;
+};
 function largeNeighborhood(maxNodes: number) {
-  const length = Math.min(Number(query.get('neighborhood')), maxNodes);
+  const length = Math.min(Number(query.get('neighborhood')), maxNodes, query.has('dense') ? 500 : Infinity);
   return {
     version,
     totalNodes: count,
@@ -109,6 +113,7 @@ async function invoke(command: string, args: any = {}) {
   calls.push({ command, args });
   switch (command) {
     case 'get_graph_neighborhood':
+      if (query.has('slow-neighborhood')) await new Promise((resolve) => setTimeout(resolve, Number(query.get('slow-neighborhood'))));
       if (query.has('neighborhood')) {
         Object.assign(window, { fixtureAnsweredAt: performance.now() });
         return largeNeighborhood(args.maxNodes);
@@ -135,6 +140,7 @@ async function invoke(command: string, args: any = {}) {
       };
     case 'get_graph_binary':
       binaryRequests += 1;
+      if (query.has('slow-binary')) await new Promise((resolve) => setTimeout(resolve, Number(query.get('slow-binary'))));
       return query.has('bad-binary') && binaryRequests === 1 ? new ArrayBuffer(48) : binaryGraph();
     case 'get_graph_nodes': {
       if (query.has('slow-nodes')) await new Promise((resolve) => setTimeout(resolve, 800));
