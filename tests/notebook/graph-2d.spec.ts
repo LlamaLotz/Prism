@@ -241,12 +241,7 @@ test.describe('with the link counts of a real huge vault', () => {
       const pane = document.querySelector('[data-region="graph"] .graph-canvas')!.getBoundingClientRect();
       const circles = [...document.querySelectorAll<SVGCircleElement>('circle.node-circle')];
       const scale = Number(/scale\(([\d.e-]+)\)/.exec(document.querySelector('g.graph-container')!.getAttribute('transform')!)![1]);
-      // What is painted: the circle, plus a stroke that does not scale with it.
-      const across = circles.map((circle) => {
-        const style = getComputedStyle(circle);
-        const stroke = style.vectorEffect === 'non-scaling-stroke' ? parseFloat(style.strokeWidth) : 0;
-        return circle.getBoundingClientRect().width + stroke;
-      });
+      const across = circles.map((circle) => circle.getBoundingClientRect().width);
       const boxes = circles.map((circle) => circle.getBoundingClientRect());
       const span = (from: number[], to: number[]) => Math.max(...to) - Math.min(...from);
       return {
@@ -302,13 +297,14 @@ test.describe('with the link counts of a real huge vault', () => {
     const pane = (await page.locator('[data-region="graph"] .graph-canvas').boundingBox())!;
     await page.mouse.move(pane.x + pane.width / 2, pane.y + pane.height / 2);
     for (let i = 0; i < 15; i += 1) await page.mouse.wheel(0, 300);
-    const painted = () => page.locator('circle.node-circle').evaluateAll((all) => Math.min(...all.map((circle) => {
-      const style = getComputedStyle(circle);
-      const stroke = style.vectorEffect === 'non-scaling-stroke' ? parseFloat(style.strokeWidth) : 0;
-      return circle.getBoundingClientRect().width + stroke;
-    })));
+    // What is painted: the circle and its stroke, both at the zoom's scale.
+    const painted = () => page.locator('circle.node-circle').evaluateAll((all) => {
+      const scale = Number(/scale\(([\d.e-]+)\)/.exec(document.querySelector('g.graph-container')!.getAttribute('transform')!)![1]);
+      return Math.min(...all.map((circle) =>
+        circle.getBoundingClientRect().width + parseFloat(getComputedStyle(circle).strokeWidth) * scale));
+    });
     await expect.poll(painted).toBeGreaterThanOrEqual(3);
-    await expect(page.locator('line[data-trace-link]').first()).toHaveCSS('vector-effect', 'non-scaling-stroke');
+    await expect(page.locator('line[data-trace-link]').first()).toHaveCSS('stroke-width', '4px');
   });
 });
 

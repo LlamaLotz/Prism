@@ -6,11 +6,11 @@
   display: none;
 }
 
-/* Zoomed out until nodes would nearly vanish: a rim and lines that do not shrink
-   with the zoom keep the network visible. */
+/* Zoomed out until nodes would nearly vanish: a wider rim and wider lines keep
+   the network visible. Plain widths that scale with the zoom; strokes that do
+   not scale were measurably slower to zoom. */
 .graph-tiny circle.node-circle {
-  vector-effect: non-scaling-stroke;
-  stroke-width: 3px;
+  stroke-width: 6px;
 }
 
 .graph-tiny g[data-node-kind='folder'] circle.node-circle {
@@ -22,6 +22,5 @@
 }
 
 .graph-tiny g.links line {
-  vector-effect: non-scaling-stroke;
-  stroke-width: 1px;
+  stroke-width: 4px;
 }
