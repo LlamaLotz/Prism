@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 mod store;
 
+pub(crate) use store::{mark, mark_range, mark_selected};
+
 #[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -252,6 +254,19 @@ fn read_counts(
         }
     }
     let error = |e: rusqlite::Error| e.to_string();
+    // No vault number: nothing has been stored for it yet.
+    if counts.vault < 0 {
+        return Ok(remember(
+            scope,
+            CachedTopicSet {
+                cache_key,
+                entries: Arc::new(Vec::new()),
+                total_tagged: 0,
+                filtered_total: HashMap::new(),
+                vault: Some(counts.vault),
+            },
+        ));
+    }
     let entries: Vec<CachedTopicEntry> = conn
         .prepare_cached("SELECT key,tag,notes FROM topic_counts WHERE vault=?1 ORDER BY key")
         .map_err(error)?
@@ -827,10 +842,12 @@ fn map_topic_error(error: String) -> String {
 /// ready when they are first looked at.
 /// A first index writes every row of a vault: counting stops for it, and
 /// starts again when it ends.
-pub(crate) fn pause_counting(conn: &Connection) {
-    if let Err(error) = store::pause(conn) {
+pub(crate) fn pause_counting(conn: &Connection) -> store::Paused {
+    let (paused, unmarked) = store::pause(conn);
+    if let Err(error) = unmarked {
         log::warn!("topic counts: {error}");
     }
+    paused
 }
 
 pub(crate) fn resume_counting(conn: &Connection, vault_id: &str, root: &Path) {
@@ -850,7 +867,7 @@ pub(crate) fn prepare_beside(app: &tauri::AppHandle) {
                 if crate::vault_tree::first_index_pending(&conn, &scope.vault_id) {
                     return Ok(());
                 }
-                store::counts(&conn, &scope.vault_id, &scope.root).map(|_| ())
+                store::check_on_open(&conn, &scope.vault_id, &scope.root).map(|_| ())
             });
             if let Err(error) = counted {
                 log::warn!("topic counts: {error}");
@@ -914,6 +931,8 @@ mod tests {
     use crate::db::Database;
 
     fn add_note(conn: &Connection, path: &str, title: &str, tags: &[&str]) {
+        // As every writer of these tables in the app does.
+        mark(conn, path);
         conn.execute(
             "INSERT INTO notes(id,title,path,updated_at,parent_rel) VALUES(?1,?2,?1,0,'')",
             params![path, title],
@@ -1092,6 +1111,7 @@ mod tests {
         v.check("tags replaced");
         crate::knowledge::remove(&v.conn, &b).unwrap();
         v.check("a note removed");
+        mark(&v.conn, &a);
         v.conn.execute("DELETE FROM notes WHERE id=?1", [&a]).unwrap();
         v.check("a note row deleted");
         // A rename moves the rows to the new path.
@@ -1105,6 +1125,8 @@ mod tests {
             v.conn.execute(sql, [&old, &new]).unwrap();
         }
         v.conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+        mark(&v.conn, &old);
+        mark(&v.conn, &new);
         v.check("a rename");
         v.save("e.md", "math");
         crate::db::rename_topic_tag_in_vault(&v.conn, &v.vault, &v.root, "math", "Algebra")
@@ -1136,41 +1158,154 @@ mod tests {
     }
 
     #[test]
-    fn rows_changed_without_this_code_are_counted() {
+    fn rows_changed_without_this_code_are_counted_when_the_vault_is_opened() {
         let v = Stored::new();
         let a = v.save("a.md", "physics");
+        let b = v.save("b.md", "Physics");
         v.check("first view");
+        let open = || store::check_on_open(&v.conn, &v.vault, &v.root).unwrap();
         // As an older version of the app writes: nothing but the tables.
         let other = Connection::open(v._dir.path().join("topics.sqlite")).unwrap();
-        other
-            .execute("INSERT INTO tags(note_id,tag_name) VALUES(?1,'@math')", [&a])
-            .unwrap();
-        v.check("added behind its back");
-        other.execute("DELETE FROM tags WHERE tag_name='@math'", []).unwrap();
-        v.check("removed behind its back");
-        // Out of sight and counted so, then back.
-        for deleted in [1, 0] {
+        // It logs an event for each save, as every version does.
+        let write = |sql: &str, path: &str| {
+            other.execute(sql, [path]).unwrap();
             other
                 .execute(
-                    "UPDATE knowledge_notes SET deleted=?2 WHERE path=?1",
-                    rusqlite::params![a, deleted],
+                    "INSERT INTO knowledge_events(vault_id,kind,entity_id) VALUES(?1,'note_changed',?2)",
+                    [&v.vault, path],
                 )
                 .unwrap();
-            v.check("hidden and shown again");
-            assert_eq!(v.summaries(None).total_tagged_notes, 1 - deleted);
+        };
+        write("INSERT INTO tags(note_id,tag_name) VALUES(?1,'@math')", &a);
+        assert!(open(), "not compared");
+        v.check("a tag added");
+        assert!(!open(), "compared although nothing was written since");
+        write("DELETE FROM tags WHERE note_id=?1 AND tag_name<>'physics'", &a);
+        write("INSERT INTO tags(note_id,tag_name) VALUES(?1,'@late')", &b);
+        open();
+        v.check("a tag removed");
+        // What the fingerprint cannot see is found once a day.
+        for (sql, what) in [
+            ("UPDATE tags SET tag_name='PHYSICS' WHERE note_id=?1 AND tag_name='physics'", "spelled anew"),
+            ("UPDATE notes SET title='renamed' WHERE id=?1", "a title"),
+            ("UPDATE knowledge_notes SET deleted=1 WHERE path=?1", "hidden"),
+            ("UPDATE knowledge_notes SET deleted=0 WHERE path=?1", "shown again"),
+            ("DELETE FROM tags WHERE note_id=?1", "all tags gone"),
+        ] {
+            write(sql, &a);
+            v.conn.execute("UPDATE topic_vaults SET checked=0", []).unwrap();
+            assert!(open(), "{what}");
+            v.check(what);
         }
-        // The triggers go with a table that is made anew.
-        other
-            .execute_batch(
-                "CREATE TABLE tags_new AS SELECT * FROM tags;
-                 DROP TABLE tags;
-                 ALTER TABLE tags_new RENAME TO tags;",
+    }
+
+    #[test]
+    fn every_way_of_changing_notes_keeps_the_counts() {
+        let v = Stored::new();
+        let scope = crate::knowledge::Scope {
+            vault_id: v.vault.clone(),
+            root: v.root.clone(),
+            generation: "1".into(),
+        };
+        std::fs::create_dir(v.root.join("F")).unwrap();
+        std::fs::create_dir(v.root.join("M")).unwrap();
+        for (name, tags) in [
+            ("a.md", "alpha, common"),
+            ("b.md", "Beta, common"),
+            ("F/one.md", "folder, common"),
+            ("F/two.md", "folder"),
+            ("M/m.md", "moved, common"),
+        ] {
+            std::fs::write(v.root.join(name), format!("---\ntags: [{tags}]\n---\nbody {name}\n"))
+                .unwrap();
+        }
+        let index = || {
+            crate::engine::indexer::index_vault_with_conn(&v.root, &v.conn, &scope, None).unwrap()
+        };
+        index();
+        v.check("first index");
+        v.save("c.md", "gamma, common");
+        v.check("save");
+        v.save("c.md", "delta");
+        v.check("retag");
+
+        let router = crate::relocation::PathRouter::default();
+        let relocate = |kind: &str, old: &str, new: &str| {
+            let done =
+                crate::relocation::register_relocation(&v.conn, &scope, &router, kind, old, new)
+                    .unwrap();
+            crate::relocation::run_relocation_job(
+                &v.conn,
+                &scope.vault_id,
+                &scope.root,
+                &router,
+                done.row,
+                &|_| {},
             )
             .unwrap();
-        other
-            .execute("INSERT INTO tags(note_id,tag_name) VALUES(?1,'@late')", [&a])
+        };
+        relocate("note", "a.md", "z.md");
+        v.check("note renamed");
+        relocate("folder", "F", "G");
+        v.check("folder moved");
+        std::fs::rename(v.root.join("M"), v.root.join("N")).unwrap();
+        crate::vault_tree::move_folder_tree_rows(
+            &v.conn,
+            &crate::vault_tree::vault_root_key(&v.root),
+            &v.path("M"),
+            &v.path("N"),
+            "M",
+            "N",
+        )
+        .unwrap();
+        v.check("folder renamed");
+
+        std::fs::remove_file(v.root.join("b.md")).unwrap();
+        crate::purge_deleted_note_rows(&v.conn, &v.path("b.md"));
+        v.check("note deleted");
+        std::fs::remove_dir_all(v.root.join("G")).unwrap();
+        for name in ["one.md", "two.md"] {
+            crate::purge_deleted_note_rows(&v.conn, &v.path(&format!("G/{name}")));
+        }
+        v.check("folder deleted");
+
+        // Writes, moves and creations the app can take back.
+        use crate::knowledge::operations::{apply, capture, undo};
+        let file = v.root.join("z.md").to_string_lossy().to_string();
+        let old = std::fs::read_to_string(&file).unwrap();
+        for (tool, source, destination, before, after) in [
+            ("edit_note", file.clone(), None, old.clone(), "---\ntags: [edited]\n---\n".to_string()),
+            (
+                "create_note",
+                v.root.join("new.md").to_string_lossy().to_string(),
+                None,
+                String::new(),
+                "---\ntags: [published, common]\n---\n".to_string(),
+            ),
+            (
+                "rename_note",
+                file.clone(),
+                Some(v.root.join("y.md").to_string_lossy().to_string()),
+                old.clone(),
+                old.clone(),
+            ),
+        ] {
+            let m = capture(&v.conn, &scope, tool, &source, destination, &before, &after).unwrap();
+            let id = apply(&v.conn, &scope, &m).unwrap();
+            v.check(tool);
+            undo(&v.conn, &scope, &id).unwrap();
+            v.check(&format!("{tool} undone"));
+        }
+
+        crate::db::rename_topic_tag_in_vault(&v.conn, &v.vault, &v.root, "common", "shared")
             .unwrap();
-        v.check("the table was made anew");
+        v.check("topic renamed");
+
+        std::fs::write(v.root.join("N/m.md"), "---\ntags: [rescanned, longer]\n---\nchanged\n")
+            .unwrap();
+        std::fs::remove_file(v.root.join("z.md")).unwrap();
+        index();
+        v.check("rescan with a changed and a removed file");
     }
 
     #[test]
@@ -1187,6 +1322,7 @@ mod tests {
                  SELECT '{prefix}n'||i,'n'||i,'{prefix}n'||i,0,'' FROM c;
                  INSERT INTO tags(note_id,tag_name)
                  SELECT id,'@many' FROM notes WHERE title GLOB 'n*';
+                 INSERT INTO topic_dirty SELECT id FROM notes WHERE title GLOB 'n*';
                  COMMIT;"
             ))
             .unwrap();
@@ -1288,19 +1424,9 @@ mod tests {
         conn.execute_batch(
             "DROP TABLE IF EXISTS topic_vaults; DROP TABLE IF EXISTS topic_members;
              DROP TABLE IF EXISTS topic_counts; DROP TABLE IF EXISTS topic_dirty;
-             DROP TABLE IF EXISTS topic_ids; DROP TABLE IF EXISTS topic_hidden;",
+             DROP TABLE IF EXISTS topic_ids; DROP TABLE IF EXISTS topic_state;",
         )
         .unwrap();
-        let triggers: Vec<String> = conn
-            .prepare("SELECT name FROM sqlite_master WHERE name GLOB 'topic_*' AND type='trigger'")
-            .unwrap()
-            .query_map([], |r| r.get(0))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        for trigger in triggers {
-            conn.execute_batch(&format!("DROP TRIGGER {trigger}")).unwrap();
-        }
         let used = || -> i64 {
             conn.query_row(
                 "SELECT (p.page_count-f.freelist_count)*s.page_size
@@ -1311,32 +1437,13 @@ mod tests {
             .unwrap()
         };
         let before = used();
-        // The longest a writer finds the database taken, while all is counted.
-        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let writer = {
-            let (done, path) = (done.clone(), path.clone());
-            std::thread::spawn(move || {
-                let conn = Connection::open(path).unwrap();
-                conn.busy_timeout(std::time::Duration::ZERO).unwrap();
-                let (mut longest, mut since) = (std::time::Duration::ZERO, None);
-                while !done.load(std::sync::atomic::Ordering::SeqCst) {
-                    if conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK").is_ok() {
-                        since = None;
-                    } else {
-                        let from = *since.get_or_insert_with(std::time::Instant::now);
-                        longest = longest.max(from.elapsed());
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-                longest
-            })
-        };
-        let counting = std::time::Instant::now();
-        time("first view with nothing stored", &|| summaries(None));
-        wait_until_long(|| !store::counting_beside(&conn, &vault));
-        println!("whole first count: {:?}", counting.elapsed());
-        done.store(true, std::sync::atomic::Ordering::SeqCst);
-        println!("longest writer wait: {:?}", writer.join().unwrap());
+        time("first view with nothing stored, then all counted", &|| {
+            let ((), longest) = with_writer_waiting(&path, || {
+                summaries(None);
+                wait_until_long(|| !store::counting_beside(&conn, &vault));
+            });
+            format!("(longest writer wait {longest:?})")
+        });
         let tagged: i64 = conn
             .query_row("SELECT tagged FROM topic_vaults", [], |r| r.get(0))
             .unwrap();
@@ -1364,55 +1471,126 @@ mod tests {
         });
     }
 
-    /// What the triggers add to the first index of 10,000 new notes.
+    /// What `work` returns, and the longest a writer found the database taken
+    /// while it ran.
+    fn with_writer_waiting<T>(path: &str, work: impl FnOnce() -> T) -> (T, std::time::Duration) {
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let (done, path) = (done.clone(), path.to_string());
+            std::thread::spawn(move || {
+                let conn = Connection::open(path).unwrap();
+                conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+                let (mut longest, mut since) = (std::time::Duration::ZERO, None);
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    if conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK").is_ok() {
+                        since = None;
+                    } else {
+                        let from = *since.get_or_insert_with(std::time::Instant::now);
+                        longest = longest.max(from.elapsed());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                longest
+            })
+        };
+        let out = work();
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        (out, writer.join().unwrap())
+    }
+
+    /// What keeping the counts adds to large writes: each with nothing marked,
+    /// then with marking.
     #[test]
     #[ignore]
-    fn topic_triggers_on_a_first_index() {
-        for triggers in ["none", "all", "on tags", "on notes", "none", "all"] {
-            let stored = triggers != "none";
+    fn topic_marking_costs() {
+        let notes: usize = std::env::var("PRISM_COST_NOTES")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(10_000);
+        for marked in [false, true, false, true] {
             let v = Stored::new();
-            let notes: usize = std::env::var("PRISM_TRIG_NOTES")
-                .ok()
-                .and_then(|n| n.parse().ok())
-                .unwrap_or(10_000);
-            for i in 0..notes {
+            for folder in ["F", "R"] {
+                std::fs::create_dir(v.root.join(folder)).unwrap();
+            }
+            let write = |folder: &str, i: usize, body: &str| {
                 std::fs::write(
-                    v.root.join(format!("note {i}.md")),
-                    format!("---\ntags: [a{}, b{}, c{}]\n---\nBody {i}\n", i % 7, i % 50, i % 3),
+                    v.root.join(format!("{folder}/note {i}.md")),
+                    format!("---\ntags: [a{}, b{}, c{}]\n---\n{body} {i}\n", i % 7, i % 50, i % 3),
                 )
                 .unwrap();
+            };
+            for i in 0..notes {
+                write("F", i, "Body");
             }
-            if stored {
-                v.summaries(None);
-                let dropped: Vec<String> = v
-                    .conn
-                    .prepare(
-                        "SELECT name FROM sqlite_master WHERE type='trigger'
-                         AND name GLOB 'topic_*' AND ((?1='on tags' AND tbl_name<>'tags')
-                             OR (?1='on notes' AND tbl_name='tags'))",
-                    )
-                    .unwrap()
-                    .query_map([triggers], |r| r.get(0))
-                    .unwrap()
-                    .map(Result::unwrap)
-                    .collect();
-                for name in dropped {
-                    v.conn.execute_batch(&format!("DROP TRIGGER {name}")).unwrap();
-                }
+            for i in 0..notes / 2 {
+                write("R", i, "Body");
             }
             let scope = crate::knowledge::Scope {
                 vault_id: v.vault.clone(),
                 root: v.root.clone(),
                 generation: "1".into(),
             };
-            let started = std::time::Instant::now();
-            crate::engine::indexer::index_vault_with_conn(&v.root, &v.conn, &scope, None).unwrap();
-            println!("first index, triggers {triggers}: {:?}", started.elapsed());
-            if triggers == "all" {
+            let database = v._dir.path().join("topics.sqlite");
+            let time = |what: &str, work: &mut dyn FnMut()| {
                 let started = std::time::Instant::now();
+                let ((), longest) = with_writer_waiting(database.to_str().unwrap(), work);
+                println!(
+                    "marked={marked} {what}: {:?}, longest writer wait {longest:?}",
+                    started.elapsed()
+                );
+            };
+            let index = || {
+                crate::engine::indexer::index_vault_with_conn(&v.root, &v.conn, &scope, None)
+                    .unwrap();
+            };
+            if marked {
                 v.summaries(None);
+            }
+            time("first index", &mut || index());
+            let counted = || {
+                wait_until_long(|| !v.summaries(None).counting);
                 wait_until_long(|| !store::counting_beside(&v.conn, &v.vault));
-                println!("  counted afterwards in {:?}", started.elapsed());
+            };
+            if marked {
+                counted();
+            }
+            // Nothing is marked while this is held.
+            let _off = (!marked).then(|| pause_counting(&v.conn));
+            time("200 saves", &mut || {
+                for i in 0..200 {
+                    v.save(&format!("saved {i}.md"), "a1, b2");
+                }
+            });
+            let router = crate::relocation::PathRouter::default();
+            time("folder move", &mut || {
+                let done = crate::relocation::register_relocation(
+                    &v.conn, &scope, &router, "folder", "F", "G",
+                )
+                .unwrap();
+                crate::relocation::run_relocation_job(
+                    &v.conn,
+                    &scope.vault_id,
+                    &scope.root,
+                    &router,
+                    done.row,
+                    &|_| {},
+                )
+                .unwrap();
+            });
+            for i in 0..notes / 2 {
+                write("R", i, "Changed body, longer than before");
+            }
+            time("rescan of the changed half", &mut || index());
+            std::fs::remove_dir_all(v.root.join("G")).unwrap();
+            time("folder delete", &mut || {
+                for i in 0..notes {
+                    crate::purge_deleted_note_rows(&v.conn, &v.path(&format!("G/note {i}.md")));
+                }
+            });
+            if marked {
+                drop(_off);
+                time("counted afterwards", &mut || counted());
+                v.check("at the end");
             }
         }
     }
@@ -1447,6 +1625,7 @@ mod tests {
                     [format!("{prefix}n1")],
                 )
                 .unwrap();
+            mark(&v.conn, &format!("{prefix}n1"));
             let mut count = 0u64;
             unsafe {
                 rusqlite::ffi::sqlite3_progress_handler(
@@ -1489,7 +1668,7 @@ mod tests {
     }
 
     #[test]
-    fn a_first_index_runs_without_the_triggers_and_is_counted_when_it_ends() {
+    fn a_first_index_marks_nothing_and_is_counted_when_it_ends() {
         let v = Stored::new();
         assert_eq!(v.summaries(None).total_topics, 0);
         for i in 0..30 {
@@ -1500,8 +1679,7 @@ mod tests {
             .execute_batch(
                 "CREATE TEMP TABLE seen(triggers INTEGER);
                  CREATE TEMP TRIGGER watch AFTER INSERT ON main.tags BEGIN
-                     INSERT INTO seen SELECT count(*) FROM main.sqlite_master
-                     WHERE type='trigger' AND name GLOB 'topic_*';
+                     INSERT INTO seen SELECT count(*) FROM main.topic_dirty;
                  END;",
             )
             .unwrap();
@@ -1526,6 +1704,25 @@ mod tests {
         v.check("first index");
         v.save("later.md", "first");
         v.check("a save after it");
+    }
+
+    #[test]
+    fn a_look_at_topics_during_a_first_index_marks_nothing() {
+        let v = Stored::new();
+        v.save("a.md", "physics");
+        v.check("first view");
+        let dirty = || -> i64 {
+            v.conn
+                .query_row("SELECT count(*) FROM topic_dirty", [], |r| r.get(0))
+                .unwrap()
+        };
+        let paused = pause_counting(&v.conn);
+        v.save("b.md", "physics");
+        let during = v.summaries(None);
+        assert_eq!((dirty(), during.counting), (0, true));
+        assert_eq!(during.total_tagged_notes, 1, "the counts as they were");
+        drop(paused);
+        v.check("after it");
     }
 
     #[test]

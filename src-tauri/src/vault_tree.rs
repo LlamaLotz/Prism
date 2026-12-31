@@ -520,6 +520,7 @@ pub(crate) fn drop_note(conn: &Connection, root: &Path, id: &str) -> Result<(), 
         .optional()
         .map_err(|e| e.to_string())?;
     if let Some(parent) = parent {
+        crate::topics::mark(&tx, id);
         tx.execute("DELETE FROM notes WHERE id=?1", [id])
             .map_err(|e| e.to_string())?;
         adjust_folder_note_count(&tx, &vault_root_key(root), &parent, -1)?;

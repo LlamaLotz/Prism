@@ -297,6 +297,12 @@ fn reconcile_tags_while(
                 return Ok(None);
             }
             let _mutation = operations::lock_batch()?;
+            crate::topics::mark_selected(
+                conn,
+                "SELECT note_id FROM tags WHERE note_id >= ?1 AND note_id < ?2
+                 AND note_id NOT IN (SELECT id FROM notes) LIMIT 100",
+                [&prefix, &upper],
+            );
             let removed = conn
                 .execute(
                     "DELETE FROM tags WHERE rowid IN (
@@ -987,6 +993,9 @@ pub(crate) fn sync_in_tx(
             }
         }
     };
+    // The path the note is at, and the one it was at if it moved here.
+    crate::topics::mark(&tx, path);
+    crate::topics::mark_selected(&tx, "SELECT path FROM knowledge_notes WHERE id=?1", [&id]);
     tx.prepare_cached("INSERT INTO knowledge_notes(id,vault_id,path,title,hash) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(id) DO UPDATE SET path=excluded.path,title=excluded.title,hash=excluded.hash,deleted=0,revision=revision+1,updated_at=unixepoch()")
         .map_err(|e| e.to_string())?
         .execute(params![id, vault_id, path, title, digest])
@@ -1349,6 +1358,8 @@ pub fn move_path(conn: &Connection, old: &str, new: &str) -> Result<(), String> 
     let new = crate::path_util::path_id(Path::new(new));
     let tx = crate::db::begin_immediate(conn)?;
     record_path_change(&tx, &old, "note_moved")?;
+    crate::topics::mark(&tx, &old);
+    crate::topics::mark(&tx, &new);
     tx.execute(
         "UPDATE knowledge_notes SET path=?1,revision=revision+1,updated_at=unixepoch() WHERE path=?2",
         params![new, old],
@@ -1395,6 +1406,7 @@ pub(crate) fn remove_in_tx(conn: &Connection, path: &str) -> Result<(), String> 
     let path = crate::path_util::path_id(Path::new(path));
     let path = path.as_str();
     record_path_change(conn, path, "note_deleted")?;
+    crate::topics::mark(conn, path);
     let note: Option<(String, String)> = conn
         .prepare_cached("SELECT id,vault_id FROM knowledge_notes WHERE path=?1 LIMIT 1")
         .map_err(|e| e.to_string())?
@@ -1482,6 +1494,7 @@ pub fn reconcile_paths(conn: &Connection, vault_id: &str) -> Result<usize, Strin
 
     let repaired = stale.len();
     let apply = |tx: &Connection, (id, path): &(String, String)| -> Result<(), String> {
+        crate::topics::mark(tx, path);
         // Knowledge tables keyed by the note UUID and/or path.
         tx.execute(
             "DELETE FROM knowledge_chunk_blocks WHERE note_id=?1 OR note_id=?2",
@@ -1547,6 +1560,8 @@ pub fn reconcile_paths(conn: &Connection, vault_id: &str) -> Result<usize, Strin
 }
 
 fn rekey_legacy_path(tx: &Connection, old: &str, new: &str) -> Result<(), String> {
+    crate::topics::mark(tx, old);
+    crate::topics::mark(tx, new);
     for (table, column) in [
         ("knowledge_embedding_provenance", "path"),
         ("notes", "id"),
@@ -1581,6 +1596,8 @@ fn merge_duplicate_note(
     old: &str,
     new: &str,
 ) -> Result<(), String> {
+    crate::topics::mark(tx, old);
+    crate::topics::mark(tx, new);
     // Keep the canonical legacy `notes` row (or promote the alias row if the
     // canonical knowledge row never had a legacy counterpart).
     tx.execute(
@@ -1752,6 +1769,7 @@ pub fn reconcile_vault_aliases(
             }
             return Ok(());
         }
+        crate::topics::mark(tx, path);
         // Rows still pointing at an unmounted drive or dead symlink belong to this
         // vault but can no longer be resolved; drop them so they don't linger as
         // duplicate graph ghosts beside the canonical rows the reindex creates.

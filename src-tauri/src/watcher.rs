@@ -1231,6 +1231,7 @@ fn apply_remove_in_tx(
     root_key: &str,
     path_id: &str,
 ) -> Result<RemoveOutcome, String> {
+    crate::topics::mark(conn, path_id);
     let parent_rel: Option<String> = conn
         .query_row(
             "SELECT COALESCE(parent_rel,'') FROM notes WHERE id=?1",
@@ -1294,6 +1295,8 @@ fn apply_rename_in_tx(
 ) -> Result<RenameOutcome, String> {
     let old_id = rename.old_id.as_str();
     let new_id = rename.new_id.as_str();
+    crate::topics::mark(conn, old_id);
+    crate::topics::mark(conn, new_id);
     let old_parent: String = conn
         .query_row(
             "SELECT COALESCE(parent_rel,'') FROM notes WHERE id=?1",

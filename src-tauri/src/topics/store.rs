@@ -1,21 +1,25 @@
 //! Topic counts kept in tables, so that a page of topics does not read every
 //! tag of the vault.
 //!
-//! Triggers note the path of every note whose tags, title or place change, in
-//! the transaction that changes it: whoever writes, this program or an older
-//! one, the path is there. The counts are brought up to date from those paths
-//! before they are read, or beside the reader when there are many, who is then
-//! shown the counts as they last were. `topic_members` holds what each note
-//! contributes, so a change is taken off and put on exactly. A path is long,
-//! so `topic_ids` gives each tagged note a number to stand for it, and each
-//! topic of `topic_counts` has one too.
+//! Whatever changes the tags, title, place or visibility of a note marks its
+//! path (`mark`) in the same transaction. The counts are brought up to date
+//! from those paths before they are read, or beside the reader when there are
+//! many, who is then shown the counts as they last were. `topic_members` holds
+//! what each note contributes, so a change is taken off and put on exactly. A
+//! path is long, so `topic_ids` gives each note a number to stand for it, and
+//! each topic of `topic_counts` has one too.
+//!
+//! There are no triggers: any trigger on a table makes a statement on it open
+//! a statement journal, at which the full-text index writes its pending terms
+//! out, several times the cost of the note itself. What is written without
+//! this code, by an older Prism, is found by `check_on_open`.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Params};
 
 /// Changed notes brought up to date while the reader waits.
 const INLINE_NOTES: i64 = 2_000;
@@ -27,7 +31,10 @@ const BATCH_TIME: Duration = Duration::from_millis(100);
 const BETWEEN: Duration = Duration::from_millis(20);
 /// Tags marked per transaction on the first count.
 const MARK_PAGE: i64 = if cfg!(test) { 100 } else { 2_000 };
-const TRIGGERS: i64 = 9;
+/// Notes compared before the next pause of a check.
+const CHECK_PAGE: i64 = if cfg!(test) { 3 } else { 500 };
+/// How long counts that look untouched are believed without being compared.
+const CHECK_AGE: i64 = 24 * 60 * 60;
 
 /// The counts of one vault, ready to be read.
 #[derive(Clone, Copy)]
@@ -39,108 +46,112 @@ pub(super) struct Counts {
     pub current: bool,
 }
 
-/// Marks a path a statement changes. `NOT EXISTS`, since a conflict clause of
-/// the writing statement would replace one written here.
-fn mark(path: &str, when: &str) -> String {
-    format!(
-        "INSERT INTO topic_dirty(note_id) SELECT {path} WHERE ({when})
-         AND NOT EXISTS(SELECT 1 FROM topic_dirty WHERE note_id={path});"
-    )
-}
-
-fn schema_sql() -> String {
-    // Triggers name no table of the app but their own: SQLite checks every
-    // trigger when a table is renamed, so one that named `tags` would stop any
-    // rebuild of it.
-    let tagged = |path: &str| format!("EXISTS(SELECT 1 FROM topic_ids WHERE path={path})");
-    let mut sql = String::from(
-        "CREATE TABLE IF NOT EXISTS topic_dirty(note_id TEXT PRIMARY KEY) WITHOUT ROWID;
-         CREATE TABLE IF NOT EXISTS topic_ids(note INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE);
-         CREATE TABLE IF NOT EXISTS topic_vaults(
-             vault INTEGER PRIMARY KEY, vault_id TEXT NOT NULL UNIQUE,
-             tagged INTEGER NOT NULL DEFAULT 0, version INTEGER NOT NULL DEFAULT 0,
-             marked INTEGER NOT NULL DEFAULT 0, ready INTEGER NOT NULL DEFAULT 0);
-         CREATE TABLE IF NOT EXISTS topic_counts(
-             topic INTEGER PRIMARY KEY, vault INTEGER NOT NULL, key TEXT NOT NULL,
-             tag TEXT NOT NULL, notes INTEGER NOT NULL,
-             -- The path whose spelling is shown, '' when it has to be looked
-             -- for, and whether there is more than one spelling to look among.
-             first TEXT NOT NULL, mixed INTEGER NOT NULL,
-             UNIQUE(vault,key));
-         CREATE TABLE IF NOT EXISTS topic_members(
-             topic INTEGER NOT NULL, title TEXT NOT NULL COLLATE NOCASE,
-             note INTEGER NOT NULL,
-             PRIMARY KEY(topic,title,note)) WITHOUT ROWID;
-         CREATE INDEX IF NOT EXISTS idx_topic_members_note ON topic_members(note);",
-    );
-    let mut trigger = |name: &str, event: &str, body: String| {
-        sql.push_str(&format!(
-            "CREATE TRIGGER IF NOT EXISTS topic_{name} AFTER {event} BEGIN {body} END;"
-        ));
-    };
-    trigger("tag_added", "INSERT ON tags", mark("NEW.note_id", "1"));
-    trigger("tag_removed", "DELETE ON tags", mark("OLD.note_id", "1"));
-    trigger(
-        "tag_changed",
-        "UPDATE ON tags",
-        mark("OLD.note_id", "1") + &mark("NEW.note_id", "1"),
-    );
-    for (table, key, columns, changed) in [
-        (
-            "knowledge_notes",
-            "path",
-            "path,title,deleted,vault_id",
-            "OLD.path IS NOT NEW.path OR OLD.title IS NOT NEW.title
-             OR OLD.deleted IS NOT NEW.deleted OR OLD.vault_id IS NOT NEW.vault_id",
-        ),
-        (
-            "notes",
-            "id",
-            "id,title",
-            "OLD.id IS NOT NEW.id OR OLD.title IS NOT NEW.title",
-        ),
-    ] {
-        let (old, new) = (format!("OLD.{key}"), format!("NEW.{key}"));
-        trigger(
-            &format!("{table}_added"),
-            &format!("INSERT ON {table}"),
-            mark(&new, &tagged(&new)),
-        );
-        trigger(
-            &format!("{table}_removed"),
-            &format!("DELETE ON {table}"),
-            mark(&old, &tagged(&old)),
-        );
-        trigger(
-            &format!("{table}_changed"),
-            &format!("UPDATE OF {columns} ON {table}"),
-            mark(&old, &format!("({changed}) AND ({})", tagged(&old)))
-                + &mark(&new, &format!("({changed}) AND ({})", tagged(&new))),
-        );
+/// Runs a marking insert. Where there are no topic tables yet nothing is to be
+/// marked: the first count reads everything.
+fn marking(conn: &Connection, sql: &str, bind: impl Params) {
+    if is_paused(conn) {
+        return;
     }
-    sql
+    let done = conn
+        .prepare_cached(sql)
+        .and_then(|mut stmt| stmt.execute(bind));
+    if let Err(error) = done {
+        if !error.to_string().contains("no such table: topic_dirty") {
+            log::warn!("topic counts: a change was not marked: {error}");
+        }
+    }
 }
 
-/// Makes the tables and triggers where they are missing. Triggers that were
-/// gone, with a table they were on, have missed changes: everything is marked
-/// again.
+/// The tags, title, place or visibility of the note at `path` change. `OR
+/// IGNORE` and no trigger on the table: the insert opens no statement journal.
+pub(crate) fn mark(conn: &Connection, path: &str) {
+    marking(
+        conn,
+        "INSERT OR IGNORE INTO topic_dirty(note_id) VALUES(?1)",
+        [path],
+    );
+}
+
+/// As `mark`, for each path the `SELECT` returns.
+pub(crate) fn mark_selected(conn: &Connection, select: &str, bind: impl Params) {
+    marking(
+        conn,
+        &format!("INSERT OR IGNORE INTO topic_dirty(note_id) {select}"),
+        bind,
+    );
+}
+
+/// As `mark`, for the notes under a folder that have tags or are counted.
+pub(crate) fn mark_range(conn: &Connection, lower: &str, upper: &str) {
+    mark_selected(
+        conn,
+        "SELECT note_id FROM tags WHERE note_id>=?1 AND note_id<?2",
+        [lower, upper],
+    );
+    mark_selected(
+        conn,
+        "SELECT path FROM topic_ids WHERE path>=?1 AND path<?2",
+        [lower, upper],
+    );
+}
+
+/// Makes the tables where they are missing. What an unreleased version of this
+/// made, triggers among it, goes.
 fn ensure_schema(conn: &Connection) -> Result<(), String> {
-    let triggers: i64 = conn
-        .query_row(
-            "SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name GLOB 'topic_*'",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(|e| e.to_string())?;
-    if triggers == TRIGGERS {
+    if crate::knowledge::table_exists(conn, "topic_state") {
         return Ok(());
     }
     transaction(conn, || {
-        conn.execute_batch(&schema_sql())?;
-        conn.execute("UPDATE topic_vaults SET marked=0", [])?;
-        Ok(())
+        let old: Vec<(String, String)> = conn
+            .prepare(
+                "SELECT type,name FROM sqlite_master
+                 WHERE type IN ('trigger','table') AND name GLOB 'topic_*'
+                   AND name<>'topic_rename_journal' AND name<>'topic_rename_backups'
+                 ORDER BY type DESC",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (kind, name) in old {
+            if [
+                "topic_dirty",
+                "topic_hidden",
+                "topic_ids",
+                "topic_vaults",
+                "topic_members",
+                "topic_counts",
+            ]
+            .contains(&name.as_str())
+                || kind == "trigger"
+            {
+                conn.execute_batch(&format!("DROP {kind} IF EXISTS {name}"))?;
+            }
+        }
+        conn.execute_batch(SCHEMA)
     })
 }
+
+const SCHEMA: &str = "CREATE TABLE topic_state(id INTEGER PRIMARY KEY);
+ CREATE TABLE topic_dirty(note_id TEXT PRIMARY KEY) WITHOUT ROWID;
+ CREATE TABLE topic_ids(note INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE);
+ CREATE TABLE topic_vaults(
+     vault INTEGER PRIMARY KEY, vault_id TEXT NOT NULL UNIQUE,
+     tagged INTEGER NOT NULL DEFAULT 0, version INTEGER NOT NULL DEFAULT 0,
+     marked INTEGER NOT NULL DEFAULT 0, ready INTEGER NOT NULL DEFAULT 0,
+     -- The fingerprint when the counts were last complete, and when the tags
+     -- were last compared with them.
+     seen TEXT NOT NULL DEFAULT '', checked INTEGER NOT NULL DEFAULT 0);
+ CREATE TABLE topic_counts(
+     topic INTEGER PRIMARY KEY, vault INTEGER NOT NULL, key TEXT NOT NULL,
+     tag TEXT NOT NULL, notes INTEGER NOT NULL,
+     -- The path whose spelling is shown, '' when it has to be looked for, and
+     -- whether there is more than one spelling to look among.
+     first TEXT NOT NULL, mixed INTEGER NOT NULL,
+     UNIQUE(vault,key));
+ CREATE TABLE topic_members(
+     topic INTEGER NOT NULL, title TEXT NOT NULL COLLATE NOCASE,
+     note INTEGER NOT NULL,
+     PRIMARY KEY(topic,title,note)) WITHOUT ROWID;
+ CREATE INDEX idx_topic_members_note ON topic_members(note);";
 
 fn transaction<T>(
     conn: &Connection,
@@ -157,7 +168,7 @@ fn transaction<T>(
 
 /// Marks the paths `source` holds in `range`, a page per transaction, so that
 /// saves are not kept waiting. A restart begins again, which marks nothing
-/// twice; changes made meanwhile are marked by the triggers.
+/// twice; changes made meanwhile mark themselves.
 fn mark_pages(
     conn: &Connection,
     source: (&str, &str),
@@ -177,17 +188,15 @@ fn mark_pages(
             )
             .optional()
             .map_err(|e| e.to_string())?;
-        transaction(conn, || {
-            conn.execute(
-                &format!(
-                    "INSERT OR IGNORE INTO topic_dirty(note_id)
-                     SELECT {path} FROM {table}
-                     WHERE {path}>?1 AND {path}<?2 AND (?3 IS NULL OR {path}<=?3)"
-                ),
-                params![after, range.1, end],
-            )
-            .map(|_| ())
-        })?;
+        conn.execute(
+            &format!(
+                "INSERT OR IGNORE INTO topic_dirty(note_id)
+                 SELECT {path} FROM {table}
+                 WHERE {path}>?1 AND {path}<?2 AND (?3 IS NULL OR {path}<=?3)"
+            ),
+            params![after, range.1, end],
+        )
+        .map_err(|e| e.to_string())?;
         match end {
             Some(end) => after = end,
             None => return Ok(()),
@@ -225,29 +234,206 @@ fn register(conn: &Connection, vault_id: &str, range: &(String, String)) -> Resu
     mark_pages(conn, ("tags", "note_id"), range)?;
     // Notes whose tags may have gone while nothing was watching.
     mark_pages(conn, ("topic_ids", "path"), range)?;
-    conn.execute("UPDATE topic_vaults SET marked=1 WHERE vault=?1", [vault])
-        .map_err(|e| e.to_string())?;
+    // Everything is about to be read, so nothing is left to compare.
+    conn.execute(
+        "UPDATE topic_vaults SET marked=1,checked=unixepoch() WHERE vault=?1",
+        [vault],
+    )
+    .map_err(|e| e.to_string())?;
     Ok(vault)
 }
 
-/// Takes the triggers away for a write so large that marking each row of it
-/// would cost more than marking everything afterwards, which the next count
-/// does when it finds them gone.
-pub(super) fn pause(conn: &Connection) -> Result<(), String> {
-    if !crate::knowledge::table_exists(conn, "topic_vaults") {
-        return Ok(());
+/// Databases whose first index is running in this process.
+fn paused() -> &'static Mutex<Vec<String>> {
+    static PAUSED: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+    PAUSED.get_or_init(Default::default)
+}
+
+fn database_of(conn: &Connection) -> String {
+    // A database in memory is its connection's own.
+    match conn.path() {
+        Some(path) if !path.is_empty() => path.to_string(),
+        _ => format!("{conn:p}"),
     }
-    transaction(conn, || {
-        let triggers: Vec<String> = conn
-            .prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name GLOB 'topic_*'")?
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        for name in triggers {
-            conn.execute_batch(&format!("DROP TRIGGER {name}"))?;
+}
+
+/// While this lives nothing is marked or counted.
+pub(crate) struct Paused(String);
+
+impl Drop for Paused {
+    fn drop(&mut self) {
+        let mut paused = paused().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = paused.iter().position(|database| *database == self.0) {
+            paused.swap_remove(at);
         }
-        conn.execute("UPDATE topic_vaults SET marked=0", [])?;
+    }
+}
+
+fn is_paused(conn: &Connection) -> bool {
+    let paused = paused().lock().unwrap_or_else(|e| e.into_inner());
+    // Nearly always empty, and `mark` asks for every note written.
+    !paused.is_empty() && paused.contains(&database_of(conn))
+}
+
+/// Stops marking and counting for a write of every row of a vault. Everything
+/// is marked again by the first count afterwards.
+pub(super) fn pause(conn: &Connection) -> (Paused, Result<(), String>) {
+    let database = database_of(conn);
+    paused()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(database.clone());
+    let unmarked = if crate::knowledge::table_exists(conn, "topic_state") {
+        conn.execute("UPDATE topic_vaults SET marked=0", [])
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    } else {
         Ok(())
-    })
+    };
+    (Paused(database), unmarked)
+}
+
+/// Something that moves with nearly every write of tags or notes, whoever
+/// makes it, and costs three seeks.
+fn fingerprint(conn: &Connection) -> String {
+    conn.query_row(
+        "SELECT coalesce((SELECT max(rowid) FROM tags),0)||':'||
+                coalesce((SELECT max(rowid) FROM notes),0)||':'||
+                coalesce((SELECT max(sequence) FROM knowledge_events),0)",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap_or_default()
+}
+
+/// Vaults whose counts this run has compared or found untouched. Only their
+/// fingerprint is kept: before that a change made elsewhere would be taken in.
+fn compared() -> &'static Mutex<HashSet<String>> {
+    static COMPARED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    COMPARED.get_or_init(Default::default)
+}
+
+fn compared_key(conn: &Connection, vault: i64) -> String {
+    format!("{}|{vault}", database_of(conn))
+}
+
+/// When a vault is opened: if the database may have been written without
+/// marking, or has not been compared for a day, compares the counts with the
+/// tags and marks what differs. Says whether it compared.
+pub(super) fn check_on_open(
+    conn: &Connection,
+    vault_id: &str,
+    root: &Path,
+) -> Result<bool, String> {
+    if is_paused(conn) || !crate::knowledge::table_exists(conn, "tags") {
+        return Ok(false);
+    }
+    ensure_schema(conn)?;
+    let known: Option<(i64, bool, String, bool)> = conn
+        .query_row(
+            "SELECT vault,marked,seen,unixepoch()-checked>=?2
+             FROM topic_vaults WHERE vault_id=?1",
+            params![vault_id, CHECK_AGE],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let mut read = false;
+    // A vault still to be marked is read in full by its count.
+    if let Some((vault, true, seen, old)) = known {
+        if old || seen != fingerprint(conn) {
+            compare(conn, vault, vault_id, &super::vault_path_range(root))?;
+            conn.execute(
+                "UPDATE topic_vaults SET checked=unixepoch() WHERE vault=?1",
+                [vault],
+            )
+            .map_err(|e| e.to_string())?;
+            read = true;
+        }
+        compared()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(compared_key(conn, vault));
+    }
+    counts(conn, vault_id, root)?;
+    Ok(read)
+}
+
+/// Marks every note of the vault whose tags or title are not what is counted.
+/// It only reads, a page at a time, and writes the paths that differ.
+fn compare(
+    conn: &Connection,
+    vault: i64,
+    vault_id: &str,
+    range: &(String, String),
+) -> Result<(), String> {
+    for (table, path) in [("tags", "note_id"), ("topic_ids", "path")] {
+        let mut after = range.0.clone();
+        loop {
+            let notes: Vec<String> = conn
+                .prepare_cached(&format!(
+                    "SELECT DISTINCT {path} FROM {table} WHERE {path}>?1 AND {path}<?2
+                     ORDER BY {path} LIMIT ?3"
+                ))
+                .and_then(|mut stmt| {
+                    stmt.query_map(params![after, range.1, CHECK_PAGE], |r| r.get(0))?
+                        .collect()
+                })
+                .map_err(|e| e.to_string())?;
+            let Some(last) = notes.last() else {
+                break;
+            };
+            after = last.clone();
+            let mut wrong = Vec::new();
+            for note in &notes {
+                if differs(conn, vault, vault_id, note).map_err(|e| e.to_string())? {
+                    wrong.push(note);
+                }
+            }
+            if !wrong.is_empty() {
+                let wrong = serde_json::to_string(&wrong).map_err(|e| e.to_string())?;
+                mark_selected(conn, "SELECT value FROM json_each(?1)", [wrong]);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    Ok(())
+}
+
+/// Whether counting `note` again would change anything.
+fn differs(conn: &Connection, vault: i64, vault_id: &str, note: &str) -> rusqlite::Result<bool> {
+    let (title, new) = held(conn, vault_id, note)?;
+    let number: Option<i64> = conn
+        .prepare_cached("SELECT note FROM topic_ids WHERE path=?1")?
+        .query_row([note], |r| r.get(0))
+        .optional()?;
+    let tagged = || -> rusqlite::Result<bool> {
+        conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM tags WHERE note_id=?1)")?
+            .query_row([note], |r| r.get(0))
+    };
+    let Some(number) = number else {
+        return tagged();
+    };
+    let mut stmt = conn.prepare_cached(
+        "SELECT c.key,c.tag,c.first,c.mixed,m.title
+         FROM topic_members m INDEXED BY idx_topic_members_note
+         CROSS JOIN topic_counts c ON c.topic=m.topic
+         WHERE m.note=?1 AND c.vault=?2",
+    )?;
+    let mut rows = stmt.query(params![number, vault])?;
+    let mut counted = 0;
+    while let Some(row) = rows.next()? {
+        let (key, tag, first): (String, String, String) = (row.get(0)?, row.get(1)?, row.get(2)?);
+        let (mixed, was): (bool, String) = (row.get(3)?, row.get(4)?);
+        let Some(spelled) = new.get(&key) else {
+            return Ok(true);
+        };
+        if was != title || (*spelled != tag && (first == note || !mixed)) {
+            return Ok(true);
+        }
+        counted += 1;
+    }
+    Ok(counted != new.len() || (counted == 0 && !tagged()?))
 }
 
 /// Changed notes of the vault not yet counted, counted no further than `limit`.
@@ -260,9 +446,13 @@ fn pending(conn: &Connection, range: &(String, String), limit: i64) -> Result<i6
     .map_err(|e| e.to_string())
 }
 
-/// Brings the counts of one note up to date in one vault, and says whether
-/// anything moved.
-fn count_note(conn: &Connection, vault: i64, vault_id: &str, note: &str) -> rusqlite::Result<bool> {
+/// The title of a note that is to be counted in the vault and the topics it
+/// names; no topics for one that is not.
+fn held(
+    conn: &Connection,
+    vault_id: &str,
+    note: &str,
+) -> rusqlite::Result<(String, BTreeMap<String, String>)> {
     // The condition of `TOPIC_SCAN_SQL`.
     let title: Option<String> = conn
         .prepare_cached(
@@ -274,12 +464,16 @@ fn count_note(conn: &Connection, vault: i64, vault_id: &str, note: &str) -> rusq
         )?
         .query_row(params![note, vault_id], |r| r.get(0))
         .optional()?;
-    // Each topic of the note and how the note spells it.
-    let mut new: BTreeMap<String, String> = BTreeMap::new();
-    if title.is_some() {
-        new = spellings(conn, note)?;
-    }
-    let title = title.unwrap_or_default();
+    Ok(match title {
+        Some(title) => (title, spellings(conn, note)?),
+        None => Default::default(),
+    })
+}
+
+/// Brings the counts of one note up to date in one vault, and says whether
+/// anything moved.
+fn count_note(conn: &Connection, vault: i64, vault_id: &str, note: &str) -> rusqlite::Result<bool> {
+    let (title, new) = held(conn, vault_id, note)?;
     let number: Option<i64> = conn
         .prepare_cached("SELECT note FROM topic_ids WHERE path=?1")?
         .query_row([note], |r| r.get(0))
@@ -287,7 +481,7 @@ fn count_note(conn: &Connection, vault: i64, vault_id: &str, note: &str) -> rusq
     let number = match number {
         Some(number) => number,
         // No number, so no member: one is given to a note with tags, shown or
-        // not, for the note triggers to know it by.
+        // not, so that a check knows it has been counted.
         None => {
             let added = conn
                 .prepare_cached(
@@ -512,6 +706,18 @@ fn drain(conn: &Connection, vault: i64, range: &(String, String)) -> Result<(), 
             std::thread::sleep(BETWEEN);
         }
     }
+    let kept = compared()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&compared_key(conn, vault));
+    if kept {
+        let now = fingerprint(conn);
+        conn.execute(
+            "UPDATE topic_vaults SET seen=?2 WHERE vault=?1 AND seen<>?2",
+            params![vault, now],
+        )
+        .map_err(|e| e.to_string())?;
+    }
     let ready: bool = conn
         .query_row(
             "SELECT ready FROM topic_vaults WHERE vault=?1",
@@ -616,7 +822,7 @@ pub(super) fn counts_if_built(
     vault_id: &str,
     root: &Path,
 ) -> Result<Option<Counts>, String> {
-    if !crate::knowledge::table_exists(conn, "topic_vaults") {
+    if !crate::knowledge::table_exists(conn, "topic_state") {
         return Ok(None);
     }
     counts(conn, vault_id, root)
@@ -644,8 +850,14 @@ pub(super) fn counts(
         conn.busy_timeout(Duration::from_millis(200))
             .map_err(|e| e.to_string())?;
     }
-    let mut beside = false;
+    // During a first index nothing is counted: the counts as they were are
+    // shown, as being counted.
+    let held_off = is_paused(conn);
+    let mut beside = held_off;
     let brought_up_to_date = (|| -> Result<(), String> {
+        if held_off {
+            return Ok(());
+        }
         ensure_schema(conn)?;
         match &file {
             Some(path)
@@ -667,8 +879,12 @@ pub(super) fn counts(
         log::debug!("topic counts not brought up to date: {error}");
     }
     // Where the tables could not even be made there is nothing to read.
-    if !crate::knowledge::table_exists(conn, "topic_vaults") {
-        return Ok(None);
+    if !crate::knowledge::table_exists(conn, "topic_state") {
+        return Ok(held_off.then_some(Counts {
+            vault: -1,
+            version: 0,
+            current: false,
+        }));
     }
     let row: Option<(i64, i64, bool, bool)> = conn
         .query_row(
@@ -687,6 +903,6 @@ pub(super) fn counts(
     Ok(Some(Counts {
         vault,
         version,
-        current: ready && marked && pending(conn, &range, 1)? == 0,
+        current: !held_off && ready && marked && pending(conn, &range, 1)? == 0,
     }))
 }
