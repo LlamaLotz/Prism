@@ -3255,12 +3255,17 @@ export const Editor: React.FC<EditorProps> = ({
     // text under the old name again.
     if(alreadyMoved) lastNotePathRef.current=newPath;
     // After a virtual relocation overlay is accepted, old paths may no longer
-    // be writable; flush directly to the destination path instead.
-    await save(alreadyMoved ? newPath : oldPath,doc);
+    // be writable; flush directly to the destination path instead. A note with
+    // nothing to save is not written: the move may still fail.
+    let written=true;
+    if(!alreadyMoved) await save(oldPath,doc);
+    else if(dirtyRef.current) written=await save(newPath,doc).then(()=>true,()=>false);
     await move();
     lastNotePathRef.current=newPath;
+    if(loadedPathRef.current===oldPath) loadedPathRef.current=newPath;
     noteRef.current={...noteRef.current!,path:newPath,relativePath:newPath===oldPath?noteRef.current!.relativePath:noteRef.current!.relativePath,content:contentRef.current};
     publishStudyDirty(oldPath,false);
+    if(!written) return contentRef.current;
     if(oldPath!==newPath) publishStudyDirty(newPath,false);
     publishStudySaved(newPath,doc);
     return contentRef.current;

@@ -81,7 +81,7 @@ import {
 import { absoluteNotePath, nativeNotePath, noteKey } from './utils/notePaths';
 import { currentEditorDraft, discardEditorDraft } from './services/editorDraft';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { settleAlso, settleSaves, unsavedText } from './services/noteIO';
+import { holdSaves, pendingPaths, readDisk, redirectSaves, settleAlso, settleSaves, unsavedText } from './services/noteIO';
 import { BUSY_RETRY_MS, BUSY_WARN_MS, type BusySave, copyConflictingText, isBusyError, isOutsideChange, newestText, SavedAsConflictCopy } from './services/saveFailures';
 import { clampBrainNodeSize } from './defaultSettings';
 import type { LinkContext } from './components/editor/NoteLink';
@@ -3390,6 +3390,53 @@ export default function App() {
     if (foldersChanged) batch.foldersChanged = true;
   };
 
+  /** Everything still to be saved under `from` goes to `to`. */
+  const redirectPending = (from: string, to: string) => {
+    redirectSaves(from, to);
+    const prefix = pathToNoteKey(from);
+    for (const [key, entry] of [...retriesRef.current]) {
+      if (key !== prefix && !key.startsWith(`${prefix}/`)) continue;
+      window.clearTimeout(entry.timer);
+      window.clearTimeout(entry.warning);
+      retriesRef.current.delete(key);
+      scheduleRetry(to + entry.path.slice(from.length), 0, entry.error);
+    }
+  };
+
+  // A move failed and nothing said where each file is (a folder that ended up
+  // in both places): look on disk, and follow the open note and unsaved text.
+  const followUnmoved = async (failed: VaultRelocationProgress | undefined) => {
+    if (!failed?.oldRelativePath || !failed.newRelativePath) return;
+    if (!vaultPathsEqual(failed.vaultPath, vaultPathRef.current)) return;
+    const from = absoluteVaultPath(failed.oldRelativePath);
+    const to = absoluteVaultPath(failed.newRelativePath);
+    const open = activeNoteRef.current;
+    const paths = new Set(pendingPaths(to));
+    const target = pathToNoteKey(to);
+    if (open && (pathToNoteKey(open.path) === target || pathToNoteKey(open.path).startsWith(`${target}/`))) {
+      paths.add(open.path);
+    }
+    for (const path of paths) {
+      const back = from + path.slice(to.length);
+      const release = holdSaves(path);
+      try {
+        await readDisk(back);
+      } catch {
+        release(path);
+        continue;
+      }
+      redirectPending(path, back);
+      release(back);
+      if (activeNoteRef.current?.path !== path) continue;
+      applyVaultDelta({
+        vaultPath: vaultPathRef.current,
+        kind: 'moved',
+        movedEntries: [{ kind: 'note', oldRelativePath: toVaultRelative(path), newRelativePath: toVaultRelative(back) }],
+      } as VaultTreeDelta);
+      flushPendingVaultDeltas();
+    }
+  };
+
   // The open note was renamed or moved outside the app while it had unsaved
   // text: as after a rename in the app, the editor keeps the text and saves it
   // under the new name. Once per batch, so only the final name is written.
@@ -4572,7 +4619,15 @@ export default function App() {
     listen<VaultTreeDelta>('vault-tree-delta', (event) => {
       const payload = event.payload as VaultTreeDelta;
       if (!payload) return;
+      const moves = vaultPathsEqual(payload.vaultPath, vaultPathRef.current) ? payload.movedEntries ?? [] : [];
+      // Saves follow a move at once: one that ran meanwhile would recreate the old name.
+      for (const move of moves) {
+        if (move?.oldRelativePath && move?.newRelativePath) {
+          redirectPending(absoluteVaultPath(move.oldRelativePath), absoluteVaultPath(move.newRelativePath));
+        }
+      }
       applyVaultDelta(payload);
+      if (moves.length) flushPendingVaultDeltas();
     })
       .then((fn) => {
         if (disposed) fn();
@@ -4589,10 +4644,14 @@ export default function App() {
         else stopTreeResync = fn;
       })
       .catch(() => {});
-    const onRelocationFailed = () => {
-      void refreshVaultFromSnapshot().then((applied) => {
-        if (!applied && !massiveVaultRef.current) void fetchNotes();
-      });
+    const onRelocationFailed = (event: Event) => {
+      flushPendingVaultDeltas();
+      void followUnmoved((event as CustomEvent<VaultRelocationProgress>).detail)
+        .catch((e) => appLogger.error('Could not follow a move that failed', e))
+        .then(refreshVaultFromSnapshot)
+        .then((applied) => {
+          if (!applied && !massiveVaultRef.current) void fetchNotes();
+        });
     };
     window.addEventListener('prism-vault-relocation-failed', onRelocationFailed);
     return () => {

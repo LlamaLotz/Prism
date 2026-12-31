@@ -12,6 +12,8 @@ const writing = new Map<string, { content: string; done: Promise<void> }>();
 /** The newest text submitted for a note that is not on disk yet: queued, being written or failed. */
 const unsaved = new Map<string, string>();
 const unsavedKey = (path: string) => path.replace(/\\/g, '/');
+/** Saves of a path that wait to learn where its file is. */
+const held = new Map<string, Promise<string>>();
 interface NoteChunk { text: string; revision: string; nextOffset: number | null; bytes: number }
 export async function readNote(path: string): Promise<string> {
   // The disk is older than what was last submitted until that text is written.
@@ -38,6 +40,7 @@ export async function readDisk(path: string): Promise<string> {
 }
 export async function writeNote(path: string, content: string): Promise<void> {
   const relocation=moving.get(path);if(relocation)path=await relocation;
+  const hold=held.get(path);if(hold)path=await hold;
   unsaved.set(unsavedKey(path), content);
   const queued = waiting.get(path);
   if (queued) {
@@ -46,25 +49,35 @@ export async function writeNote(path: string, content: string): Promise<void> {
   }
   const current = writing.get(path);
   if (current?.content === content) return current.done;
-  const job = { content, done: Promise.resolve() };
+  const job = { path, content, done: Promise.resolve() };
   // Serialize saves of one file so each submission uses the prior acknowledged revision.
   const previous = saves.get(path);
   // Behind another save the text can still be replaced; otherwise it is on its way.
   if (previous) waiting.set(path, job);
   else writing.set(path, job);
   const saving = (previous ?? Promise.resolve()).catch(() => {}).then(async () => {
-    if (waiting.get(path) === job) waiting.delete(path);
-    writing.set(path, job);
+    await held.get(job.path);
+    if (waiting.get(job.path) === job) waiting.delete(job.path);
+    writing.set(job.path, job);
     try {
-      await writeText(path, job.content);
-      if (unsaved.get(unsavedKey(path)) === job.content) unsaved.delete(unsavedKey(path));
+      // The file may move while it is written: the text then goes after it.
+      let target: string;
+      do {
+        target = job.path;
+        try {
+          await writeText(target, job.content);
+        } catch (error) {
+          if (job.path === target) throw error;
+        }
+      } while (job.path !== target);
+      if (unsaved.get(unsavedKey(target)) === job.content) unsaved.delete(unsavedKey(target));
     } finally {
-      if (writing.get(path) === job) writing.delete(path);
+      if (writing.get(job.path) === job) writing.delete(job.path);
     }
   });
   job.done = saving;
   saves.set(path, saving);
-  try { await saving; } finally { if (saves.get(path) === saving) saves.delete(path); }
+  try { await saving; } finally { if (saves.get(job.path) === saving) saves.delete(job.path); }
 }
 
 async function writeText(path: string, content: string): Promise<void> {
@@ -92,6 +105,57 @@ async function writeText(path: string, content: string): Promise<void> {
       }
       revisions.set(path, await invoke<string>('finish_note_save', { id })); sizes.set(path, size);
     } catch (error) { await invoke('cancel_note_save', { id }).catch(() => {}); throw error; }
+}
+
+const within = (path: string, root: string) => {
+  const key = unsavedKey(path).toLowerCase();
+  const prefix = unsavedKey(root).toLowerCase();
+  return key === prefix || key.startsWith(`${prefix}/`);
+};
+
+/**
+ * The note or folder at `from` is at `to` now: whatever is not written yet goes
+ * there, so no save brings the old name back.
+ */
+export function redirectSaves(from: string, to: string): void {
+  if (unsavedKey(from).toLowerCase() === unsavedKey(to).toLowerCase()) return;
+  const moved = (path: string) => to + path.slice(from.length);
+  const rekey = <T,>(map: Map<string, T>, apply?: (value: T, next: string) => void) => {
+    for (const [path, value] of [...map]) {
+      if (!within(path, from)) continue;
+      const next = moved(path);
+      map.delete(path);
+      map.set(next, value);
+      apply?.(value, next);
+    }
+  };
+  rekey(writing, (job, next) => { job.path = next; });
+  rekey(waiting, (job, next) => { job.path = next; });
+  rekey(saves);
+  for (const [key, text] of [...unsaved]) {
+    if (!within(key, from)) continue;
+    unsaved.delete(key);
+    unsaved.set(unsavedKey(moved(key)), text);
+  }
+  rekey(revisions);
+  rekey(sizes);
+}
+
+/** Every note at or under `root` with text that is not on disk yet. */
+export function pendingPaths(root: string): string[] {
+  return [...new Set([...saves.keys(), ...unsaved.keys()])].filter((path) => within(path, root));
+}
+
+/** Holds the saves of `path` until the returned function says where they go. */
+export function holdSaves(path: string): (destination: string) => void {
+  let release: (destination: string) => void = () => {};
+  const hold = new Promise<string>((resolve) => { release = resolve; });
+  held.set(path, hold);
+  settleAlso(hold);
+  return (destination) => {
+    if (held.get(path) === hold) held.delete(path);
+    release(destination);
+  };
 }
 
 /** The text of `path` that is not on disk yet, if any. */

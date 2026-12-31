@@ -17,7 +17,7 @@ export interface BusySave {
   warned: boolean;
 }
 
-export const isBusyError = (error: string) => /is locked|database is busy|queue busy/i.test(error);
+export const isBusyError = (error: string) => /is locked|database is busy|queue busy|used by another process|os error 3[23]\b/i.test(error);
 
 /** The note on disk is not the one this text was typed into. */
 export const isOutsideChange = (error: string) =>

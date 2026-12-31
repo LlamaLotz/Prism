@@ -62,8 +62,12 @@ export function RuntimeActivity({ children }: { children?: ReactNode }) {
       if (payload.state === 'done' || payload.state === 'failed') {
         setRelocations((previous) => previous.filter((entry) => entry.relocationId !== payload.relocationId));
         if (payload.state === 'failed') {
-          const message = payload.error || 'The move could not be completed.';
-          toast.error(`${message} The affected folder was refreshed; try again.`, {
+          const name = baseNameOf(payload.oldRelativePath).replace(/\.md$/i, '');
+          const inUse = /used by another process|os error (5|32|33)\b|access is denied|sharing violation/i.test(payload.error ?? '');
+          appLogger.error(`Failed to move: ${payload.oldRelativePath}`, new Error(payload.error ?? 'unknown error'));
+          toast.error(inUse
+            ? `"${name}" was not renamed or moved because another program is using it. Nothing was lost. Close it there and try again.`
+            : `"${name}" was not renamed or moved. Nothing was lost; try again.`, {
             key: `relocation-${payload.relocationId}`,
             title: 'Move failed',
           });
