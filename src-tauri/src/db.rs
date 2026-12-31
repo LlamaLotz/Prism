@@ -605,6 +605,13 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         CREATE INDEX IF NOT EXISTS idx_resolved_graph_edges_target
             ON resolved_graph_edges(target);
 
+        -- Link targets still to be resolved again (see resolver.rs).
+        CREATE TABLE IF NOT EXISTS resolved_edge_jobs (
+            vault_id TEXT NOT NULL, kind INTEGER NOT NULL, value TEXT NOT NULL,
+            after TEXT NOT NULL DEFAULT '', gen INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(vault_id, kind, value)
+        );
+
         CREATE TABLE IF NOT EXISTS backlinks (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             source_path TEXT NOT NULL,

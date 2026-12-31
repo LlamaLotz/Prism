@@ -687,6 +687,7 @@ pub(crate) fn start_index_maintenance<A: IntoAppHandle>(app: A) {
                     break;
                 }
             }
+            crate::resolver::resume_edge_maintenance(&app);
         });
 }
 
