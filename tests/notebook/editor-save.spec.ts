@@ -29,10 +29,10 @@ async function typeIntoSave(page: Page, typed: string) {
   await expect.poll(async () => (await held(page)).at(-1)?.includes(typed) ?? false, { timeout: 8000 }).toBe(true);
 }
 
-async function openLoose(page: Page, start?: string) {
+async function openLoose(page: Page, start?: string, query = '') {
   const errors: string[] = [];
   page.on('pageerror', (error) => errors.push(error.message));
-  await page.goto(`${URL}?view=editor`);
+  await page.goto(`${URL}?view=editor${query}`);
   await expect(page.locator('.app-shell-reveal[data-revealed="settled"]')).toBeVisible({ timeout: 45000 });
   if (start) await page.evaluate(({ path, start }) => { (window as any).fixtureNoteContents[path] = start; }, { path: LOOSE, start });
   await row(page, LOOSE).click();
@@ -245,4 +245,361 @@ test('renaming the note while its save runs loses nothing', async ({ page }) => 
   expect(await text(page)).toContain(' one two three');
   expect(await disk(page, renamed)).toContain(' one two three');
   expect(errors).toEqual([]);
+});
+
+const destroyed = (page: Page) => page.evaluate(() => (window as any).fixtureCalls
+  .filter((call: any) => call.command === 'plugin:window|destroy').length as number);
+const closeWindow = (page: Page) => emit(page, 'tauri://close-requested', null);
+const holdOff = (page: Page) => page.evaluate(() => { (window as any).fixtureHoldWrites = false; });
+/** Fails the running save for a reason that no retry would cure. */
+const failForGood = (page: Page) => page.evaluate(() => (window as any).fixtureHeldWrites.shift().fail('disk full'));
+const ok = (page: Page) => page.getByRole('alertdialog').getByRole('button', { name: 'OK', exact: true });
+const tool = (page: Page, name: string) => page.evaluate(async (name) => {
+  const { appController } = await import('/src/services/appController.ts');
+  await appController.executeTool(name, {});
+}, name);
+const typeAtEnd = async (page: Page, typed: string) => {
+  await source(page).click();
+  await page.keyboard.press('Control+End');
+  await page.keyboard.insertText(typed);
+};
+/** Releases every write still to come until the editor says "Saved". */
+async function releaseUntilSaved(page: Page) {
+  await expect.poll(async () => {
+    if ((await held(page)).length) await release(page);
+    await page.waitForTimeout(200);
+    return (await held(page)).length === 0 && (await status(page).textContent()) === 'Saved';
+  }, { timeout: 20000 }).toBe(true);
+}
+const dialogs = (page: Page) => page.getByRole('alertdialog').or(page.getByRole('dialog'));
+const keepOpen = (page: Page) => page.getByRole('button', { name: 'Keep Prism open' });
+const closeAnyway = (page: Page) => page.getByRole('button', { name: 'Close anyway' });
+/** A close attempt whose save fails for good; the user keeps the window open. */
+async function failOneClose(page: Page) {
+  await page.keyboard.insertText(' one');
+  await closeWindow(page);
+  await expect.poll(() => held(page)).toHaveLength(1);
+  await failForGood(page);
+  await keepOpen(page).click();
+  await expect(dialogs(page)).toHaveCount(0);
+  expect(await destroyed(page)).toBe(0);
+}
+
+test.describe('closing the window', () => {
+  test('every attempt saves what was typed, also after a failed one', async ({ page }) => {
+    await openLoose(page, undefined, '&slowsave');
+    await failOneClose(page);
+    await holdOff(page);
+    await typeAtEnd(page, ' two');
+    await closeWindow(page);
+    await expect.poll(() => destroyed(page)).toBe(1);
+    expect(await disk(page)).toContain(' one two');
+  });
+
+  test('a save that fails and lands on a retry closes the window by itself', async ({ page }) => {
+    await openLoose(page, undefined, '&slowsave');
+    await page.keyboard.insertText(' one');
+    await closeWindow(page);
+    await expect.poll(() => held(page)).toHaveLength(1);
+    await fail(page);
+    await expect(closeAnyway(page)).toBeVisible();
+    await expect(dialogs(page)).toHaveCount(1);
+    await expect.poll(() => held(page), { timeout: 8000 }).toHaveLength(1);
+    expect(await destroyed(page)).toBe(0);
+    await release(page);
+    await expect.poll(() => destroyed(page)).toBe(1);
+    await expect(dialogs(page)).toHaveCount(0);
+    expect(await disk(page)).toContain(' one');
+  });
+
+  test('a notice of a failed save that is already up gives way to one dialog', async ({ page }) => {
+    await openLoose(page);
+    await typeIntoSave(page, ' one');
+    await fail(page);
+    await expect(ok(page)).toBeVisible();
+    await closeWindow(page);
+    await expect.poll(() => held(page), { timeout: 8000 }).toHaveLength(1);
+    await fail(page);
+    await expect(closeAnyway(page)).toBeVisible();
+    await expect(dialogs(page)).toHaveCount(1);
+    await expect.poll(() => held(page), { timeout: 12000 }).toHaveLength(1);
+    await release(page);
+    await expect.poll(() => destroyed(page)).toBe(1);
+  });
+
+  test('"Close anyway" closes', async ({ page }) => {
+    await openLoose(page, undefined, '&slowsave');
+    await page.keyboard.insertText(' one');
+    await closeWindow(page);
+    await expect.poll(() => held(page)).toHaveLength(1);
+    await failForGood(page);
+    await closeAnyway(page).click();
+    await expect.poll(() => destroyed(page)).toBe(1);
+  });
+
+  test('a second press while the dialog is up waits briefly, then closes', async ({ page }) => {
+    await openLoose(page, undefined, '&slowsave');
+    await page.keyboard.insertText(' one');
+    await closeWindow(page);
+    await expect.poll(() => held(page)).toHaveLength(1);
+    await failForGood(page);
+    await expect(closeAnyway(page)).toBeVisible();
+    await closeWindow(page);
+    await page.waitForTimeout(500);
+    expect(await destroyed(page)).toBe(0);
+    await expect.poll(() => destroyed(page), { timeout: 6000 }).toBe(1);
+  });
+
+  test("the title bar's close button works while a dialog is up", async ({ page }) => {
+    await openLoose(page);
+    const box = (await page.getByRole('button', { name: 'Close window' }).boundingBox())!;
+    await typeIntoSave(page, ' one');
+    await failForGood(page);
+    await expect(ok(page)).toBeVisible();
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+    await expect.poll(() => page.evaluate(() => (window as any).fixtureCalls
+      .filter((call: any) => call.command === 'plugin:window|close').length)).toBe(1);
+  });
+
+  test('a second attempt while the first still waits closes at once', async ({ page }) => {
+    await openLoose(page, undefined, '&slowsave');
+    await page.keyboard.insertText(' one');
+    await closeWindow(page);
+    await page.waitForTimeout(300);
+    expect(await destroyed(page)).toBe(0);
+    await closeWindow(page);
+    await expect.poll(() => destroyed(page)).toBe(1);
+  });
+
+  test('a slow attempt says that it is saving', async ({ page }) => {
+    await openLoose(page, undefined, '&slowsave');
+    await page.keyboard.insertText(' one');
+    await closeWindow(page);
+    await expect(page.getByText('Saving...')).toBeVisible({ timeout: 4000 });
+    await release(page);
+    await expect.poll(() => destroyed(page)).toBe(1);
+    await expect(page.getByText('Saving...')).toHaveCount(0);
+  });
+
+  test('a fault while closing still closes', async ({ page }) => {
+    await openLoose(page, undefined, '&slowsave');
+    await page.evaluate(() => {
+      const dispatch = window.dispatchEvent.bind(window);
+      window.dispatchEvent = (event: Event) => {
+        if (event.type === 'prism-editor-flush') throw new Error('fixture fault');
+        return dispatch(event);
+      };
+    });
+    await closeWindow(page);
+    await expect.poll(() => destroyed(page)).toBe(1);
+  });
+});
+
+test('closing the note saves what still waits for its autosave', async ({ page }) => {
+  await openLoose(page, undefined, '&slowsave');
+  await page.keyboard.insertText(' one');
+  await tool(page, 'ui_close_note');
+  await expect.poll(async () => (await held(page)).at(-1) ?? '').toContain(' one');
+  await release(page);
+  await expect.poll(() => disk(page)).toContain(' one');
+});
+
+test('closing the note during a slow save writes the newer text too', async ({ page }) => {
+  await openLoose(page);
+  await typeIntoSave(page, ' one');
+  await page.keyboard.insertText(' two');
+  await tool(page, 'ui_close_note');
+  await release(page);
+  await expect.poll(() => held(page)).toHaveLength(1);
+  await release(page);
+  await expect.poll(() => disk(page)).toContain(' one two');
+});
+
+test('the vault is switched only after the typed text is written', async ({ page }) => {
+  await openLoose(page, undefined, '&slowsave&vault-switch');
+  const opened = () => page.evaluate(() => (window as any).fixtureCalls
+    .some((call: any) => call.command === 'open_vault' && call.args.vaultPath === '/vault2'));
+  await page.keyboard.insertText(' one');
+  await page.locator('.sidebar').getByRole('button', { name: 'Change vault folder' }).click();
+  await expect.poll(async () => (await held(page)).at(-1) ?? '').toContain(' one');
+  await page.waitForTimeout(700);
+  expect(await opened()).toBe(false);
+  await release(page);
+  await expect.poll(opened).toBe(true);
+  expect(await disk(page)).toContain(' one');
+});
+
+test('deleting the open note does not write it back', async ({ page }) => {
+  await openLoose(page, undefined, '&slowsave');
+  await holdOff(page);
+  await page.keyboard.insertText(' one');
+  await row(page, LOOSE).hover();
+  await row(page, LOOSE).getByTitle('Delete Note').click();
+  await page.getByRole('alertdialog').getByRole('button', { name: 'Delete', exact: true }).click();
+  await expect(row(page, LOOSE)).toHaveCount(0);
+  await page.waitForTimeout(500);
+  const commands = await page.evaluate(() => (window as any).fixtureCalls
+    .map((call: any) => call.command).filter((command: string) => command === 'write_file' || command === 'delete_file'));
+  expect(commands.at(-1)).toBe('delete_file');
+});
+
+test.describe('a large note that was changed outside the app', () => {
+  const big = `# Large\n\n${'A line of a long note.\n'.repeat(52_000)}`;
+  const theirs = `THEIRS\n${big}`;
+  const changeOutside = (page: Page) => page.evaluate(({ path, theirs }) => {
+    (window as any).fixtureNoteContents[path] = theirs;
+    (window as any).fixtureRevisions = { [path]: 'outside' };
+  }, { path: LOOSE, theirs });
+  const copies = (page: Page) => page.evaluate(() => Object.entries((window as any).fixtureNoteContents as Record<string, string>)
+    .filter(([path, content]) => path.includes('(conflict copy ') && content.length > 0)
+    .map(([path, content]) => ({ path, content })));
+
+  test('keeps both versions and says where the typed one is', async ({ page }) => {
+    await openLoose(page, big);
+    await holdOff(page);
+    await changeOutside(page);
+    await page.keyboard.insertText(' mine');
+    await expect(page.getByRole('alertdialog')).toContainText(/Loose \(conflict copy \d{4}-\d\d-\d\d \d{4}\)\.md/, { timeout: 10000 });
+    await ok(page).click();
+    await expect(page.getByRole('alertdialog')).toHaveCount(0);
+    const [copy] = await copies(page);
+    expect(copy.path).toMatch(/^\/vault\/Loose \(conflict copy [\d -]+\)\.md$/);
+    expect(copy.content.endsWith(' mine')).toBe(true);
+    expect(await disk(page)).toBe(theirs);
+    expect(await text(page)).toBe(theirs);
+    await expect(status(page)).toHaveText('Saved');
+    await expect(row(page, copy.path)).toHaveCount(1);
+    await typeAtEnd(page, ' later');
+    await expect.poll(async () => (await disk(page)).endsWith(' later'), { timeout: 8000 }).toBe(true);
+    expect(await disk(page)).toContain('THEIRS');
+  });
+
+  test('takes a free name for the copy', async ({ page }) => {
+    await openLoose(page, big);
+    await holdOff(page);
+    await changeOutside(page);
+    await page.evaluate(() => {
+      const two = (value: number) => String(value).padStart(2, '0');
+      for (const later of [0, 60_000]) {
+        const at = new Date(Date.now() + later);
+        const stamp = `${at.getFullYear()}-${two(at.getMonth() + 1)}-${two(at.getDate())} ${two(at.getHours())}${two(at.getMinutes())}`;
+        (window as any).fixtureNoteContents[`/vault/Loose (conflict copy ${stamp}).md`] = '';
+      }
+    });
+    await page.keyboard.insertText(' mine');
+    await expect(page.getByRole('alertdialog')).toContainText(/ \d{4} 2\)\.md/, { timeout: 10000 });
+  });
+
+  test('stays as it was when the copy cannot be written', async ({ page }) => {
+    await openLoose(page, big);
+    await holdOff(page);
+    await changeOutside(page);
+    await page.evaluate(() => { (window as any).fixtureCreateFails = true; });
+    await page.keyboard.insertText(' mine');
+    await expect(page.getByRole('alertdialog')).toContainText('CONFLICT', { timeout: 10000 });
+    await ok(page).click();
+    await expect(status(page)).toHaveText('Unsaved changes');
+    expect((await text(page)).endsWith(' mine')).toBe(true);
+    expect(await disk(page)).toBe(theirs);
+  });
+});
+
+test.describe('a save that found the database busy', () => {
+  test('is tried again until it lands, without another dialog', async ({ page }) => {
+    await openLoose(page);
+    await typeIntoSave(page, ' one');
+    await fail(page);
+    await ok(page).click();
+    await expect.poll(() => held(page), { timeout: 5000 }).toHaveLength(1);
+    await fail(page);
+    await expect.poll(() => held(page), { timeout: 9000 }).toHaveLength(1);
+    await expect(page.getByRole('alertdialog')).toHaveCount(0);
+    await expect(status(page)).toHaveText('Unsaved changes');
+    await release(page);
+    await expect(status(page)).toHaveText('Saved');
+    expect(await disk(page)).toContain(' one');
+  });
+
+  test('is tried again for a note that is no longer open', async ({ page }) => {
+    await openLoose(page);
+    await typeIntoSave(page, ' one');
+    await row(page, OTHER).click();
+    await expect(source(page)).toContainText('# Field notes');
+    await fail(page);
+    await ok(page).click();
+    await expect.poll(() => held(page), { timeout: 5000 }).toHaveLength(1);
+    await release(page);
+    await expect.poll(() => disk(page)).toContain(' one');
+    await expect(source(page)).toContainText('# Field notes');
+  });
+
+  test('is not tried again once newer text is written', async ({ page }) => {
+    await openLoose(page);
+    await typeIntoSave(page, ' one');
+    await fail(page);
+    await ok(page).click();
+    await source(page).click();
+    await page.keyboard.press('Control+End');
+    await typeIntoSave(page, ' two');
+    await release(page);
+    await expect(status(page)).toHaveText('Saved');
+    const writes = await writeCount(page);
+    await page.waitForTimeout(3000);
+    expect(await writeCount(page)).toBe(writes);
+  });
+});
+
+test('text typed while a restored version is being saved stays', async ({ page }) => {
+  await openLoose(page);
+  await page.evaluate((path) => {
+    (window as any).fixtureVersions = [{ note_path: path, version_id: 1, content: '# Loose\n\nOLD VERSION\n', created_at: '2026-01-01 10:00:00' }];
+  }, LOOSE);
+  await source(page).click({ button: 'right' });
+  await page.getByRole('menuitem', { name: 'Version History' }).click();
+  await page.getByRole('button', { name: 'Restore Version' }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Restore', exact: true }).click();
+  await expect.poll(async () => (await held(page)).at(-1) ?? '').toContain('OLD VERSION');
+  await page.waitForTimeout(200);
+  // The history panel lies over the editor until the restore has finished.
+  await page.evaluate(() => {
+    const view = (document.querySelector('.cm-content') as any).cmTile.root.view;
+    view.focus();
+    view.dispatch({ selection: { anchor: view.state.doc.length } });
+  });
+  await page.keyboard.insertText(' after');
+  await releaseUntilSaved(page);
+  expect(await text(page)).toContain('OLD VERSION');
+  expect(await text(page)).toContain(' after');
+  expect(await disk(page)).toContain('OLD VERSION');
+  expect(await disk(page)).toContain(' after');
+});
+
+test('text typed while an accepted link suggestion is being saved stays', async ({ page }) => {
+  await openLoose(page, '# Loose\n\nField notes explain flow.\n', '&research&mentions');
+  const hub = page.locator('.linkhub-panel');
+  const picker = hub.getByLabel('Choose note for Field notes');
+  if (await picker.count()) await picker.selectOption({ index: 1 });
+  const approve = hub.getByRole('button', { name: 'Approve suggestion' }).first();
+  await approve.scrollIntoViewIfNeeded();
+  await approve.click();
+  await expect.poll(async () => (await held(page)).at(-1) ?? '').toContain('[[');
+  await typeAtEnd(page, ' after');
+  await releaseUntilSaved(page);
+  for (const written of [await text(page), await disk(page)]) {
+    expect(written).toContain('[[');
+    expect(written).toContain(' after');
+  }
+});
+
+test('text typed while an auto-linked save runs stays', async ({ page }) => {
+  await openLoose(page, '# Loose\n\nHidden Note explains flow.\n', '&unloaded&mentions&autolink');
+  await expect(page.locator('.linkhub-panel').getByRole('button', { name: 'Approve suggestion' }).first()).toBeAttached();
+  await page.keyboard.insertText('one');
+  await expect.poll(async () => (await held(page)).at(-1) ?? '', { timeout: 8000 }).toContain('[[Hidden Note]]');
+  await page.keyboard.insertText(' two');
+  await releaseUntilSaved(page);
+  for (const written of [await text(page), await disk(page)]) {
+    expect(written).toContain('[[Hidden Note]] explains flow.');
+    expect(written).toContain('one two');
+  }
 });

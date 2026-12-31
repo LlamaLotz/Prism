@@ -273,7 +273,7 @@ const settings = {
     graph3dStyle: query.get('graph3d') || 'regular',
     brainDisplay: query.get('braindisplay') || 'living',
   },
-  linking: { backfillOnVaultOpen: query.has('slow-backfill') },
+  linking: { backfillOnVaultOpen: query.has('slow-backfill'), autoLinkOnSave: query.has('autolink') },
   ...(query.has('slowsave') ? { editor: { autosaveDebounceMs: 60_000 } } : {}),
   system: { watchVault: false, syncH1OnStartup: query.has('h1-sync'), versionRetentionDays: 0 },
   omniRoute: { provider: 'fixture', apiKey: 'fixture-key', baseUrl: 'https://fixture.example/v1', model: 'default-model', temperature: 0.7, injectUserProfile: false, userProfile: '' },
@@ -734,7 +734,7 @@ const eventHandlers: Record<string, Set<number>> = {};
 let callbackId = 0;
 // While `fixtureHoldWrites` is set, a save reaches the disk only when the spec
 // releases it, and fails when the spec says so.
-const heldWrites: Array<{ path: string; content: string; release: () => void; fail: () => void }> = [];
+const heldWrites: Array<{ path: string; content: string; release: () => void; fail: (message?: string) => void }> = [];
 const streamedSaves = new Map<string, { path: string; text: string }>();
 let streamedSaveCount = 0;
 const writeFixtureNote = (path: string, content: string) => {
@@ -743,10 +743,12 @@ const writeFixtureNote = (path: string, content: string) => {
     path,
     content,
     release: () => { noteContents[path] = content; resolve(null); },
-    fail: () => reject(new Error('database is locked')),
+    fail: (message = 'database is locked') => reject(new Error(message)),
   }));
 };
 Object.assign(window, { fixtureHeldWrites: heldWrites });
+// A spec changes a note's revision to make it "changed outside the app".
+const revisionOf = (path: string): string => (window as any).fixtureRevisions?.[path] ?? 'fixture-1';
 const emitEvent = (event: string, payload: unknown) => {
   for (const id of eventHandlers[event] ?? []) eventCallbacks[id]?.({ event, id, payload });
 };
@@ -1032,6 +1034,9 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
         }
         case 'write_file': return await writeFixtureNote(args.filePath, args.content);
         case 'begin_note_save': {
+          if (args.expectedRevision !== revisionOf(args.path)) {
+            throw new Error('CONFLICT: Note changed externally. Reload before saving.');
+          }
           const id = `save-${++streamedSaveCount}`;
           streamedSaves.set(id, { path: args.path, text: '' });
           return id;
@@ -1040,7 +1045,7 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
         case 'finish_note_save': {
           const saving = streamedSaves.get(args.id)!;
           await writeFixtureNote(saving.path, saving.text);
-          return 'fixture-1';
+          return revisionOf(saving.path);
         }
         case 'get_vault_tree_snapshot': {
           if (!args.parentRelativePath) return await fixtureSnapshot(args);
@@ -1122,7 +1127,14 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
           return { settings: structuredClone(args.config), runtimeWarning: query.has('runtime-warning') ? 'ONNX dependency unavailable (Windows error 126)' : null };
         case 'purge_expired_history': return null;
         case 'index_vault': return { files: structuredClone(vaultFiles), folders: [...vaultFolders] };
-        case 'create_file': return `/vault/${args.relativePath}`;
+        case 'create_file': {
+          if ((window as any).fixtureCreateFails) throw new Error('Failed to create note: disk full');
+          const created = `/vault/${args.relativePath}`;
+          if (noteContents[created] !== undefined) throw new Error(`A note already exists at ${created}`);
+          noteContents[created] = args.content ?? '';
+          return created;
+        }
+        case 'get_all_reconstructed_versions': return structuredClone((window as any).fixtureVersions ?? []);
         case 'read_note_chunk': {
           // Text that takes a while to arrive from disk.
           const readDelay = Number((window as any).fixtureReadDelayMs || 0);
@@ -1133,7 +1145,7 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
           }
           const note = vaultFiles.find(file => file.path === args.path);
           const text = noteContents[args.path] ?? `# ${note?.title ?? 'Note'}\n\nA fixture note for workspace layout and resizing.\n`;
-          return { text, revision: 'fixture-1', nextOffset: null, bytes: new TextEncoder().encode(text).length };
+          return { text, revision: revisionOf(args.path), nextOffset: null, bytes: new TextEncoder().encode(text).length };
         }
         case 'get_vault_dictionary': return query.has('mentions')
           ? [['/vault/Research/Field notes.md', 'Field notes'], ['/vault/Loose.md', 'Loose']]
