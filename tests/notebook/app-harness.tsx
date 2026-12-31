@@ -282,6 +282,15 @@ const settings = {
 
 if (query.has('no-vault')) settings.vaultPath = '';
 
+// ?windows: a Windows vault. Like the real backend, every absolute path it
+// hands out uses backslashes, and a file is found only under that form.
+const windowsRoot = 'C:\\Users\\me\\vault';
+const windowsPath = (relative: string) => `${windowsRoot}\\${relative.replace(/\//g, '\\')}`;
+if (query.has('windows')) {
+  settings.vaultPath = windowsRoot;
+  vaultFiles = vaultFiles.map((file) => ({ ...file, path: windowsPath(file.relativePath) }));
+}
+
 // ?unconfigured models a fresh install: no provider, endpoint or model was ever
 // chosen, so the assistant must present "None" instead of a hidden default.
 if (query.has('unconfigured')) {
@@ -1626,6 +1635,20 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
           if (!collection) throw new Error('Notebook not found');
           collection.sourceIds.push(args.url);
           return structuredClone(collection);
+        }
+        case 'relocate_vault_entry': {
+          if (!query.has('windows')) return null;
+          const { kind, oldRelativePath, newRelativePath } = args.request;
+          const inside = (rel: string) => rel === oldRelativePath || rel.startsWith(`${oldRelativePath}/`);
+          vaultFiles = vaultFiles.map((file) => {
+            if (kind === 'note' ? file.relativePath !== oldRelativePath : !inside(file.relativePath)) return file;
+            const relativePath = `${newRelativePath}${file.relativePath.slice(oldRelativePath.length)}`;
+            const path = windowsPath(relativePath);
+            if (noteContents[file.path] !== undefined) noteContents[path] = noteContents[file.path];
+            const name = relativePath.split('/').pop()!;
+            return { ...file, path, relativePath, name, title: name.replace(/\.md$/, '') };
+          });
+          return { success: true, newRelativePath, newPath: windowsPath(newRelativePath) };
         }
         case 'rename_file': return null;
         case 'get_graph': graphLoads.push({ command, backend: graphBackendVault }); return { version: graphVersion, nodes: [{ id: '/vault/A/Note.md', title: 'Note', exists: true }, { id: '/vault/Loose.md', title: 'Loose', exists: true }], links: [{ source: '/vault/A/Note.md', target: '/vault/Loose.md' }] };
