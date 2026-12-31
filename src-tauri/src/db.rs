@@ -5585,6 +5585,12 @@ mod paging_cost_tests {
         );
 
         let title = |i: usize| format!("t{i:05}");
+        let sql = crate::study::TITLE_PREFIX_PAGE_SQL;
+        same_cost(
+            sql,
+            cost(c, sql, params!["v", "t", "u", title(EARLY), path(EARLY), 101]),
+            cost(c, sql, params!["v", "t", "u", title(LATE), path(LATE), 101]),
+        );
         let sql = crate::vault_tree::FOLDER_NOTES_CURSOR_SQL;
         same_cost(
             sql,
