@@ -1908,7 +1908,7 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
                   providerId: null,
                   messages: [
                     { id: 'msg-user', sessionId: payload.id ?? 'chat-fixture', role: 'user', content: 'Explain osmosis', metadata: null, createdAt: 1 },
-                    { id: 'msg-assistant', sessionId: payload.id ?? 'chat-fixture', role: 'assistant', content: 'Osmosis is diffusion of water.', metadata: null, createdAt: 2 },
+                    { id: 'msg-assistant', sessionId: payload.id ?? 'chat-fixture', role: 'assistant', content: query.has('cited') ? 'Osmosis is diffusion of water [[Loose.md]].' : 'Osmosis is diffusion of water.', metadata: null, createdAt: 2 },
                   ],
                 }
               : { session: null, collectionId: payload.collectionId ?? null, managed: true, messages: [] };

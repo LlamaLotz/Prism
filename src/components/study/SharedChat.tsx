@@ -3,6 +3,8 @@ import { tauriAPI, type OmniRouteConfig, type ResearchDepth } from '../../types'
 import { useContextMenu, type ContextMenuEntry } from '../../services/contextMenuBus';
 import { copyText } from '../../utils/clipboard';
 import { AgentReview } from './AgentReview';
+import { ChatMarkdown } from './ChatMarkdown';
+import { exportCitations } from '../../services/citationLookup';
 import { useDialog } from '../DialogProvider';
 import { useEffect, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
@@ -136,7 +138,8 @@ export function SharedChat({vaultPath,collectionId=null,onOpenSettings,onConfigC
    ?sharedStudy.sendAgent(vaultPath,id,content,config,provider,false,{webEnabled,readOnly:false})
    :sharedStudy.send(vaultPath,id,content,provider,{webEnabled}));
  };
- const saveMessageAsNote=async(content:string)=>{
+ const saveMessageAsNote=async(answer:string)=>{
+  const content=await exportCitations(vaultPath,answer);
   const firstLine=content.split('\n').map(line=>line.trim()).find(Boolean)??'Saved message';
   const title=firstLine.replace(/^#+\s*/,'').replace(/[<>:"/\\|?*\u0000-\u001f]/g,'').replace(/[. ]+$/g,'').trim().slice(0,60)||'Saved message';
   const relativePath=`${title}.md`;
@@ -162,7 +165,7 @@ export function SharedChat({vaultPath,collectionId=null,onOpenSettings,onConfigC
    if(!message&&!isStreaming)return 'suppress';
    const role=message?.role==='user'?'user':'assistant';
    const items:ContextMenuEntry[]=[
-    {kind:'item',id:'copy-message',label:'Copy Message (Markdown)',icon:Copy,onSelect:()=>{void copyText(content);}},
+    {kind:'item',id:'copy-message',label:'Copy Message (Markdown)',icon:Copy,onSelect:()=>{void exportCitations(vaultPath,content).then(copyText);}},
     {kind:'item',id:'save-as-note',label:'Save as New Note',icon:FileText,disabled:!content.trim(),onSelect:()=>{void saveMessageAsNote(content);}},
    ];
    if(role==='assistant'){
@@ -236,7 +239,7 @@ export function SharedChat({vaultPath,collectionId=null,onOpenSettings,onConfigC
           <span className="message__author">Prism</span>
           <Bubble variant="ghost">
            <BubbleContent>
-            <ReactMarkdown>{m.content}</ReactMarkdown>
+            <ChatMarkdown vaultPath={vaultPath} content={m.content}/>
             {excerpt&&<small className="study-message-excerpt">{excerpt}</small>}
            </BubbleContent>
           </Bubble>
@@ -251,7 +254,7 @@ export function SharedChat({vaultPath,collectionId=null,onOpenSettings,onConfigC
          <span className="message__author">Prism</span>
          <Bubble variant="ghost">
           <BubbleContent>
-           {shared.drafts[id!]?<ReactMarkdown>{shared.drafts[id!]}</ReactMarkdown>:<p className="study-thinking" role="status">Thinking…</p>}
+           {shared.drafts[id!]?<ChatMarkdown vaultPath={vaultPath} content={shared.drafts[id!]} streaming/>:<p className="study-thinking" role="status">Thinking…</p>}
           </BubbleContent>
          </Bubble>
         </MessageContent>
