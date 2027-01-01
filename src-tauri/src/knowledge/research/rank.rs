@@ -100,9 +100,13 @@ impl Entry {
     }
 
     pub fn passages(&self, terms: &[String]) -> Vec<String> {
+        self.passages_up_to(terms, 3)
+    }
+
+    pub fn passages_up_to(&self, terms: &[String], count: usize) -> Vec<String> {
         match &self.full {
-            Some(text) => best_passages(std::slice::from_ref(text), terms, 3),
-            None => best_passages(&self.excerpts, terms, 3),
+            Some(text) => best_passages(std::slice::from_ref(text), terms, count),
+            None => best_passages(&self.excerpts, terms, count),
         }
     }
 }

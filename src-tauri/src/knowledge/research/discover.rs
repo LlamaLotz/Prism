@@ -780,7 +780,7 @@ impl<E: Env> Run<'_, E> {
                     title: entry.title.clone(),
                     site: entry.domain.clone(),
                     published: entry.published.clone(),
-                    passages: entry.passages(&self.terms),
+                    passages: entry.passages_up_to(&self.terms, if self.deep() { 4 } else { 3 }),
                 }
             })
             .collect()
@@ -801,7 +801,8 @@ impl<E: Env> Run<'_, E> {
         let valid: BTreeSet<u32> = sources.iter().map(|source| source.n).collect();
         self.session.answer_state = "writing".into();
         self.phase("writing", 0.85)?;
-        let mut budget = if self.deep() { 70_000 } else { 28_000 };
+        // Deep: 45 sources with four passages each fit without being cut.
+        let mut budget = if self.deep() { 100_000 } else { 28_000 };
         let mut shrunk = 0;
         let reply = loop {
             let earlier = self
