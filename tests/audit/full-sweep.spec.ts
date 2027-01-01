@@ -330,31 +330,50 @@ export const AUDIT_SCRIPT = ({
       (style as CSSStyleDeclaration & { webkitLineClamp?: string }).webkitLineClamp ?? 'none';
     const ellipsis = textOverflow === 'ellipsis' || (lineClamp && lineClamp !== 'none');
     const display = style.display;
+    // Glisse's idle rehearsal appends an inert, scaled understudy copy inside
+    // the control it pre-flights. That copy is invisible and out of reach
+    // (skipped above by isRendered), but its transient scale can inflate the
+    // real control's scroll size for a few frames; measure the element with
+    // those copies collapsed so only real content counts.
+    const understudies = Array.from(element.children).filter(
+      (child): child is HTMLElement =>
+        child instanceof HTMLElement &&
+        child.hasAttribute('inert') &&
+        child.getAttribute('aria-hidden') === 'true' &&
+        child.style.pointerEvents === 'none',
+    );
+    const understudyDisplay = understudies.map((copy) => copy.style.display);
+    for (const copy of understudies) copy.style.display = 'none';
     const clientWidth = element.clientWidth;
     const clientHeight = element.clientHeight;
+    const scrollWidth = element.scrollWidth;
+    const scrollHeight = element.scrollHeight;
+    understudies.forEach((copy, index) => {
+      copy.style.display = understudyDisplay[index];
+    });
     if (!ellipsis && display !== 'inline' && clientWidth > 0) {
       const overflowX = style.overflowX;
       const overflowY = style.overflowY;
       const scrollableX = overflowX === 'auto' || overflowX === 'scroll';
       const scrollableY = overflowY === 'auto' || overflowY === 'scroll';
-      if (!scrollableX && element.scrollWidth > clientWidth + 1) {
+      if (!scrollableX && scrollWidth > clientWidth + 1) {
         if (overflowX === 'hidden' || overflowX === 'clip') {
           push(
             'text-clipped',
-            `${signature(element)} scrollWidth ${element.scrollWidth} > clientWidth ${clientWidth} "${(directText || contentText).slice(0, 40)}"`,
+            `${signature(element)} scrollWidth ${scrollWidth} > clientWidth ${clientWidth} "${(directText || contentText).slice(0, 40)}"`,
           );
         } else if (overflowX === 'visible' && directText) {
           push(
             'text-overflow',
-            `${signature(element)} scrollWidth ${element.scrollWidth} > clientWidth ${clientWidth} "${directText.slice(0, 40)}"`,
+            `${signature(element)} scrollWidth ${scrollWidth} > clientWidth ${clientWidth} "${directText.slice(0, 40)}"`,
           );
         }
       }
-      if (!scrollableY && overflowY !== 'visible' && element.scrollHeight > clientHeight + 2) {
+      if (!scrollableY && overflowY !== 'visible' && scrollHeight > clientHeight + 2) {
         if (overflowY === 'hidden' || overflowY === 'clip') {
           push(
             'text-clipped-y',
-            `${signature(element)} scrollHeight ${element.scrollHeight} > clientHeight ${clientHeight} "${(directText || contentText).slice(0, 40)}"`,
+            `${signature(element)} scrollHeight ${scrollHeight} > clientHeight ${clientHeight} "${(directText || contentText).slice(0, 40)}"`,
           );
         }
       }

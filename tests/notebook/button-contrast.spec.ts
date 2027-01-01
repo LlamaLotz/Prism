@@ -121,6 +121,14 @@ for (const theme of ['industrial', 'gloss']) {
       const split = dialog.getByRole('button', { name: 'Split note', exact: true });
       await expect(split).toBeEnabled({ timeout: 15000 });
       await expect(split).toHaveClass(/structure-button--primary/);
+      // Wait for the disabled -> enabled color transition to settle before sampling.
+      await split.evaluate((el) =>
+        Promise.all(
+          el.getAnimations()
+            .filter((animation) => animation.effect?.getComputedTiming().iterations !== Infinity)
+            .map((animation) => animation.finished.catch(() => {})),
+        ),
+      );
       const sample = await measureContrast(page, split);
       expect(sample.ratio, JSON.stringify(sample)).toBeGreaterThanOrEqual(4.5);
       expect(errors).toEqual([]);
