@@ -107,9 +107,10 @@ html .research-panel .research-sources-menu > summary { display: inline-flex; al
 .research-history h4 { font-size: 13px; font-weight: 600; color: var(--nb-secondary); }
 .research-history ul,
 .research-follow ul { padding: 0; list-style: none; }
-.research-history li { display: flex; align-items: center; gap: 4px; border-bottom: 1px solid var(--nb-hairline); }
-html .research-panel button.research-history__open { display: grid; justify-content: stretch; justify-items: start; text-align: left; flex: 1; min-width: 0; padding: 9px 2px; }
-.research-history__open span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.research-history li { display: flex; align-items: center; gap: 12px; border-bottom: 1px solid var(--nb-hairline); }
+html .research-panel button.research-history__open { display: grid; grid-template-columns: minmax(0, 1fr); justify-content: stretch; justify-items: stretch; text-align: left; flex: 1; min-width: 0; padding: 9px 2px; }
+.research-history__open span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.research-history li > .study-menu { flex: none; }
 .research-history__open small { font-size: 12px; color: var(--nb-secondary); }
 html .research-panel .research-history__open:hover,
 html .research-panel .research-follow li button:hover { background: var(--nb-selection); }
@@ -170,7 +171,8 @@ html .research-panel .research-selection select { max-width: 200px; height: 32px
 
 /* Answer */
 .research-answer { font-size: 15px; line-height: 1.65; min-width: 0; overflow-wrap: break-word; }
-.research-answer > * + * { margin-top: 12px; }
+.research-panel .research-answer > * + *,
+.research-panel .research-answer li > * + * { margin-top: 12px; }
 .research-panel .research-answer :is(h1, h2, h3, h4) { margin-top: 18px; font-size: 16px; line-height: 1.4; font-weight: 650; }
 .research-panel .research-answer > h1:first-child,
 .research-panel .research-answer > h2:first-child { margin-top: 0; }

@@ -19,7 +19,7 @@ export function ResearchHistory({ rows, onOpen, onDelete }: {
           <span>{row.query}</span>
           <small>{[
             formatWhen(row.created),
-            plural(row.stats?.found ?? 0, 'source'),
+            `${plural(row.stats?.found ?? 0, 'page')} found`,
             isRunning(row.status) ? 'Running' : row.status === 'failed' ? 'Failed' : row.status === 'cancelled' ? 'Stopped' : '',
           ].filter(Boolean).join(' · ')}</small>
         </button>

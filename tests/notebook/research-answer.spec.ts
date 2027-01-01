@@ -128,10 +128,10 @@ test('a saved session reopens, can be copied, saved as a note and followed up', 
   await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
   const panel = await openPanel(page, [saved('old')]);
   const history = panel.getByRole('region', { name: 'Recent research' });
-  await expect(history.getByText('84 sources', { exact: false })).toBeVisible();
+  await expect(history.getByText('84 pages found', { exact: false })).toBeVisible();
   await history.getByRole('button', { name: /^How are coral reefs restored/ }).click();
   await expect(panel.getByRole('table')).toBeVisible();
-  await expect(panel.getByText('6 read', { exact: false })).toBeVisible();
+  await expect(panel.getByText('6 pages read in full', { exact: false })).toBeVisible();
 
   await panel.getByRole('button', { name: 'Copy' }).click();
   await expect(panel.getByText('Copied the answer with its sources.')).toBeVisible();
@@ -231,6 +231,43 @@ test('research settings keep the Exa key out of the field and save the SearXNG a
     .some((call: any) => JSON.stringify(call.args ?? {}).includes('"researchSearxngUrl":"https://search.example.org"')))).toBe(true);
 });
 
+test('blocks of an answer are spaced, and excerpts show without Markdown', async ({ page }) => {
+  const answer = 'Intro [1].\n\n- one\n- two\n\nAfter the list.\n\n## Heading\n\n- three\n\n| A | B |\n| - | - |\n| 1 | 2 |';
+  const raw = '## 2. Picks\n| Pick | Battery |\n| --- | --- |\n| [A1](https://example.org/a1) | 10 h |';
+  const panel = await openPanel(page, [saved('gaps', {
+    answer, candidates: [source(1, { passages: [raw] })], stats: { found: 1, sites: 1, read: 0, cited: 1, seconds: 2 },
+  })]);
+  await panel.getByRole('button', { name: /^How are coral reefs restored/ }).first().click();
+  await expect(panel.getByRole('table')).toBeVisible();
+  await expect(panel.getByText('read in full', { exact: false })).toHaveCount(0);
+
+  const gaps = await panel.locator('.research-answer').evaluate((root) => {
+    const rects = Array.from(root.children).map((child) => child.getBoundingClientRect());
+    return rects.slice(1).map((rect, i) => Math.round(rect.top - rects[i].bottom));
+  });
+  expect(gaps.length).toBe(5);
+  for (const gap of gaps) expect(gap, JSON.stringify(gaps)).toBeGreaterThanOrEqual(12);
+
+  const clean = '2. Picks Pick · Battery A1 · 10 h';
+  await panel.getByRole('button', { name: 'Source 1' }).focus();
+  await expect(page.getByRole('dialog', { name: 'Source 1' }).locator('blockquote')).toHaveText(clean);
+  await page.keyboard.press('Escape');
+  await panel.getByRole('button', { name: 'Show all 1 source' }).click();
+  await expect(panel.locator('.research-source__line')).toHaveText(clean);
+});
+
+for (const width of [320, 1100]) {
+  test(`a long recent question stays clear of its menu at ${width} px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 800 });
+    const panel = await openPanel(page, [saved('long', { query: 'Which restoration method gives the best survival per dollar '.repeat(4) })]);
+    const row = panel.getByRole('region', { name: 'Recent research' }).getByRole('listitem');
+    const text = (await row.locator('.research-history__open span').boundingBox())!;
+    const menu = (await row.getByLabel(/^Actions for/).boundingBox())!;
+    expect(menu.x - (text.x + text.width)).toBeGreaterThanOrEqual(8);
+    expect(await row.locator('.research-history__open span').evaluate((node) => node.scrollWidth > node.clientWidth)).toBe(true);
+  });
+}
+
 test('recent research is deleted only after confirming', async ({ page }) => {
   const panel = await openPanel(page, [saved('old')]);
   await panel.getByLabel('Actions for How are coral reefs restored?').click();
@@ -249,8 +286,9 @@ test('the consent request names the destination', async ({ page }) => {
 
 test('120 sources stay filterable and scroll inside their list', async ({ page }) => {
   const many = Array.from({ length: 120 }, (_, i) => source(i + 1, { cited: i < 2 }));
-  const panel = await openPanel(page, [saved('many', { candidates: many })]);
+  const panel = await openPanel(page, [saved('many', { candidates: many, stats: { found: 120, sites: 120, read: 1, cited: 2, seconds: 9 } })]);
   await panel.getByRole('button', { name: /^How are coral reefs restored/ }).first().click();
+  await expect(panel.getByText('1 page read in full', { exact: false })).toBeVisible();
   await panel.getByRole('button', { name: 'Show all 120 sources' }).click();
 
   const list = panel.getByRole('list', { name: 'Research candidates' });
@@ -279,7 +317,7 @@ for (const theme of ['industrial', 'gloss']) {
       });
       const panel = await openPanel(page, [long], `?theme=${theme}&mode=${mode}`);
       await panel.getByRole('button', { name: /^Which restoration/ }).first().click();
-      await panel.getByRole('button', { name: 'Show all 3 sources' }).click();
+      await panel.getByRole('button', { name: 'Show the 3 best sources' }).click();
       await panel.getByRole('checkbox', { name: 'Select Reef study 2' }).check();
       await panel.getByRole('button', { name: 'Details for Reef study 2' }).click();
       const overflow = await page.evaluate(() => {

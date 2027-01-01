@@ -563,7 +563,7 @@ export function ResearchPanel({
       : current.status === 'failed' ? 'Research failed' : current.status === 'cancelled' ? 'Stopped' : 'Done';
     const summary = [
       found ? `${plural(found, 'page')} found${sites ? ` from ${plural(sites, 'site')}` : ''}` : '',
-      finished && current.stats.read ? `${current.stats.read} read` : '',
+      finished && current.stats.read ? `${plural(current.stats.read, 'page')} read in full` : '',
       finished && current.stats.seconds ? `${Math.round(current.stats.seconds)} s` : '',
     ].filter(Boolean).join(' · ');
     const actions = chosen.length > 0 && <div className="research-selection" role="group" aria-label="Selected sources">
@@ -620,6 +620,7 @@ export function ResearchPanel({
       <ResearchSources
         key={current.sessionId}
         candidates={current.candidates}
+        found={found}
         loading={running}
         open={listOpen}
         onOpenChange={setListOpen}

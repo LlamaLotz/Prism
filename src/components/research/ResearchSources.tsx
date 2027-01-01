@@ -1,6 +1,7 @@
 import { memo, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { ResearchCandidate } from '../../types';
 import { PrismButton } from '../glisse';
+import { plainPassage } from './plainPassage';
 import { formatDate, isWebUrl, plural, siteOf } from './researchModel';
 
 /** The first letter of the site. Icons are never loaded from other servers. */
@@ -18,7 +19,7 @@ const Row = memo(function Row({ candidate, selected, onSelect, onPreview }: {
   const [open, setOpen] = useState(false);
   const details = useId();
   const duplicate = !!candidate.duplicateOf;
-  const passages = candidate.passages?.length ? candidate.passages : candidate.snippet ? [candidate.snippet] : [];
+  const passages = (candidate.passages?.length ? candidate.passages : [candidate.snippet ?? '']).map(plainPassage).filter(Boolean);
   const date = formatDate(candidate.publishedAt);
   return <li className="research-source" data-key={candidate.key} data-duplicate={duplicate || undefined} tabIndex={-1}>
     <input
@@ -52,8 +53,10 @@ const Row = memo(function Row({ candidate, selected, onSelect, onPreview }: {
   </li>;
 });
 
-export function ResearchSources({ candidates, loading, open, onOpenChange, focus, selected, onSelect, onPreview, actions }: {
+export function ResearchSources({ candidates, found, loading, open, onOpenChange, focus, selected, onSelect, onPreview, actions }: {
   candidates: ResearchCandidate[];
+  /** Pages the searches returned; the list holds the best of them. */
+  found: number;
   /** Sources are still being looked for. */
   loading: boolean;
   open: boolean;
@@ -107,7 +110,9 @@ export function ResearchSources({ candidates, loading, open, onOpenChange, focus
       </li>)}
     </ul>}
     <button type="button" className="research-link research-sources__toggle" aria-expanded={open} aria-controls={open ? listId : undefined} onClick={() => onOpenChange(!open)}>
-      {open ? 'Hide sources' : `Show all ${plural(candidates.length, 'source')}`}
+      {open ? 'Hide sources'
+        : found <= candidates.length ? `Show all ${plural(candidates.length, 'source')}`
+          : candidates.length === 1 ? 'Show the best source' : `Show the ${candidates.length} best sources`}
     </button>
     {open && <>
       <div className="research-sources__tools">

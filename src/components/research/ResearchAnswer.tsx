@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import ReactMarkdown, { defaultUrlTransform, type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import type { ResearchCandidate } from '../../types';
+import { plainPassage } from './plainPassage';
 import { answerBlocks, blockRanges, CITATION, formatDate, isWebUrl, siteOf, UNCHECKED_HINT } from './researchModel';
 
 const PREFIX = 'prism-src:';
@@ -99,6 +100,7 @@ export function ResearchAnswer({ answer, candidates, unchecked, writing = false,
   const timer = useRef(0);
   const pointer = useRef('mouse');
   const source = card ? byN.get(card.n) : undefined;
+  const passage = source ? plainPassage(source.passages?.[0] || source.snippet || '') : '';
 
   const citeOf = (target: EventTarget) => (target as Element).closest?.<HTMLElement>('[data-cite]') ?? null;
   const later = (run: () => void, ms: number) => { window.clearTimeout(timer.current); timer.current = window.setTimeout(run, ms); };
@@ -204,7 +206,7 @@ export function ResearchAnswer({ answer, candidates, unchecked, writing = false,
     >
       <strong>{source.title}</strong>
       <span className="research-card__meta">{[siteOf(source), formatDate(source.publishedAt)].filter(Boolean).join(' · ')}</span>
-      {(source.passages?.[0] || source.snippet) && <blockquote>{source.passages?.[0] || source.snippet}</blockquote>}
+      {passage && <blockquote>{passage}</blockquote>}
       <span className="research-card__actions">
         {isWebUrl(source.url) && <a href={source.url} target="_blank" rel="noreferrer">Open page</a>}
         {onShowSource && <button type="button" className="research-link" onClick={() => { setCard(null); onShowSource(source.key); }}>Show in list</button>}
