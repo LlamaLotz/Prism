@@ -1,0 +1,3 @@
+event: message
+data: {"result":{"content":[{"type":"text","text":"Title: Restoring coral reefs | Example agency\nURL: https://example.gov/restoring-coral-reefs\nPublished: 2026-10-26T00:00:00.000Z\nAuthor: Example agency\nHighlights:\n## How we restore coral reefs\n\nCoral gardening grows fragments in nurseries and plants them back onto reefs.\n\n...\n\nMore than 20 nurseries are active.\n\n---\n\nTitle: Performance results 2021-2026\nURL: https://example.gov/factsheet.pdf\nPublished: N/A\nAuthor: Example program\nHighlights:\nThe program aims to restore viable coral populations."}]},"jsonrpc":"2.0","id":1}
+

@@ -4077,9 +4077,8 @@ async fn relaunch_app(app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// Searches the web and returns the top results. DuckDuckGo is tried first;
-/// when it serves a bot challenge, public keyless APIs (Wikipedia, Stack
-/// Exchange, Hacker News) keep search usable. See `search::run`.
+/// Searches the web and returns the top results, with passages as snippets.
+/// See `search::run`.
 #[tauri::command]
 async fn web_search(app: tauri::AppHandle, query: String) -> Result<Vec<WebSearchResult>, String> {
     search::run(app, query).await
@@ -4320,6 +4319,11 @@ pub fn run() {
             knowledge::research::notes::research_create_notes,
             knowledge::research::research_add_url,
             knowledge::research::research_preview,
+            knowledge::research::research_list,
+            knowledge::research::research_delete,
+            knowledge::research::notes::research_save_report,
+            knowledge::research::research_set_search_key,
+            knowledge::research::research_search_status,
             auth::auth_capabilities,
             auth::auth_start_oauth,
             auth::auth_disconnect,

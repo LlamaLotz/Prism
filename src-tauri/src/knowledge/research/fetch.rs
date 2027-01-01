@@ -208,6 +208,15 @@ pub(crate) fn redirect_allowed(from: &Url, to: &Url) -> bool {
 }
 
 fn client() -> Result<reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = build_client()?;
+    Ok(CLIENT.get_or_init(|| client).clone())
+}
+
+fn build_client() -> Result<reqwest::Client, String> {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(
         ACCEPT,
@@ -322,13 +331,24 @@ pub(crate) fn extract(html: &str) -> Extracted {
     }
 }
 
+/// Downloads a public page: the address checks, then the read. The caller has
+/// asked for consent.
+pub(crate) async fn read_url(raw_url: &str) -> Result<FetchedPage, String> {
+    let url = Url::parse(raw_url).map_err(|_| "Invalid URL")?;
+    // Name resolution blocks.
+    let checked = url.clone();
+    tauri::async_runtime::spawn_blocking(move || validate_url(&checked))
+        .await
+        .map_err(|e| e.to_string())??;
+    fetch_validated(url).await
+}
+
 pub(crate) async fn fetch_page(
     app: &tauri::AppHandle,
     raw_url: &str,
     query: &str,
 ) -> Result<FetchedPage, String> {
     let url = Url::parse(raw_url).map_err(|_| "Invalid URL")?;
-    validate_url(&url)?;
     crate::knowledge::models::authorize_async(
         app,
         url.as_str(),
@@ -338,7 +358,7 @@ pub(crate) async fn fetch_page(
         false,
     )
     .await?;
-    fetch_validated(url).await
+    read_url(url.as_str()).await
 }
 
 /// Fetches a page whose caller has already obtained authorization (for
@@ -349,9 +369,17 @@ pub(crate) async fn fetch_page_preauthorized(
     raw_url: &str,
     _query: &str,
 ) -> Result<FetchedPage, String> {
-    let url = Url::parse(raw_url).map_err(|_| "Invalid URL")?;
-    validate_url(&url)?;
-    fetch_validated(url).await
+    read_url(raw_url).await
+}
+
+/// Parsing is processor work, and a parsed page is many times its size: off the
+/// async runtime, one at a time.
+pub(crate) async fn parse(body: Vec<u8>) -> Result<Extracted, String> {
+    static PARSING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let _turn = PARSING.acquire().await.map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || extract(&String::from_utf8_lossy(&body)))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 async fn fetch_validated(url: Url) -> Result<FetchedPage, String> {
@@ -400,8 +428,7 @@ async fn fetch_validated(url: Url) -> Result<FetchedPage, String> {
             break;
         }
     }
-    let html = String::from_utf8_lossy(&body);
-    let extracted = extract(&html);
+    let extracted = parse(body).await?;
     if extracted.text.is_empty() {
         return Err(format!(
             "SKIPPED: {url} did not contain readable article text."
@@ -494,6 +521,14 @@ mod tests {
                 is_global_ip(ip.parse().unwrap()),
                 "{ip} must be treated as public"
             );
+        }
+    }
+
+    #[test]
+    fn private_addresses_are_not_read() {
+        for address in ["http://127.0.0.1:8080/", "http://localhost/", "http://[::1]/", "http://192.168.1.1/admin", "file:///etc/passwd"] {
+            let refused = tauri::async_runtime::block_on(read_url(address));
+            assert!(refused.is_err(), "{address}");
         }
     }
 

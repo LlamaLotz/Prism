@@ -292,6 +292,9 @@ pub struct RuntimeConfig {
     /// Opt-in local `mrkrsl/web-search-mcp` client for web search.
     #[serde(default)]
     pub web_search_mcp_enabled: bool,
+    /// Address of the user's own SearXNG server; empty when there is none.
+    #[serde(default)]
+    pub research_searxng_url: String,
     pub omni_route: OmniRouteConfig,
     pub appearance: AppearanceConfig,
     pub editor: EditorConfig,
@@ -423,6 +426,7 @@ impl Default for RuntimeConfig {
             ingestion_script: String::new(),
             ingestion_engine: IngestionEngine::default(),
             web_search_mcp_enabled: false,
+            research_searxng_url: String::new(),
             omni_route: OmniRouteConfig::default(),
             appearance: AppearanceConfig::default(),
             editor: EditorConfig::default(),

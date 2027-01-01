@@ -692,6 +692,10 @@ fn slot_for(kind: &str, priority: i64) -> &'static str {
         // Voicing an episode takes many minutes; indexing, chat and model
         // requests must not wait for it.
         "audio"
+    } else if kind == "RESEARCH_DISCOVER" {
+        // The user waits for it, and it must not wait behind a backfill nor
+        // hold chat's model requests back.
+        "research"
     } else if priority >= 50 {
         "foreground"
     } else {
@@ -728,7 +732,7 @@ fn claim(c: &Connection, id: &str, priority: i64) -> Result<bool, String> {
         return Ok(n == 1);
     }
     let slot = slot_for(&kind, priority);
-    let slot_sql = "(CASE WHEN %s.kind IN ('EXTRACT','DOCUMENT_IMPORT') THEN 'ingest' WHEN %s.kind='STUDY_PODCAST_AUDIO' THEN 'audio' WHEN %s.priority>=50 THEN 'foreground' ELSE 'background' END)";
+    let slot_sql = "(CASE WHEN %s.kind IN ('EXTRACT','DOCUMENT_IMPORT') THEN 'ingest' WHEN %s.kind='STUDY_PODCAST_AUDIO' THEN 'audio' WHEN %s.kind='RESEARCH_DISCOVER' THEN 'research' WHEN %s.priority>=50 THEN 'foreground' ELSE 'background' END)";
     let running_sql = slot_sql.replace("%s", "running");
     let candidate_sql = slot_sql.replace("%s", "candidate");
     let sql = format!(
@@ -917,6 +921,19 @@ mod tests {
         assert_eq!(state(&c, "index").unwrap(), "running");
         assert_eq!(state(&c, "embed").unwrap(), "running");
     }
+    #[test]
+    fn research_does_not_wait_for_background_or_chat_work() {
+        let c = db();
+        add(&c, "backfill", 0, "[]");
+        add(&c, "chat", 80, "[]");
+        add(&c, "research", 15, "[]");
+        c.execute("UPDATE knowledge_jobs SET kind='RESEARCH_DISCOVER' WHERE id='research'", [])
+            .unwrap();
+        assert!(claim(&c, "chat", 80).unwrap());
+        assert!(claim(&c, "backfill", 0).unwrap());
+        assert!(claim(&c, "research", 15).unwrap());
+    }
+
     #[test]
     fn voicing_a_podcast_does_not_hold_up_other_work() {
         let c = db();

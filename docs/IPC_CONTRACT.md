@@ -1404,7 +1404,7 @@ Example response:
 ### research_start
 
 - Status: draft
-- Rust: `async fn research_start(app: AppHandle, vault_path: String, collection_id: Option<String>, query: String, depth: String, include_web: bool, use_sources: bool, request_id: Option<String>) -> Result<ResearchStart, String>`
+- Rust: `async fn research_start(app: AppHandle, vault_path: String, collection_id: Option<String>, query: String, depth: String, include_web: bool, use_sources: bool, request_id: Option<String>, follow_up_of: Option<String>) -> Result<ResearchStart, String>`
 - Request (flat Tauri arguments):
 
 ```json
@@ -1415,16 +1415,18 @@ Example response:
   "depth": "discover",
   "includeWeb": true,
   "useSources": true,
-  "requestId": "client-request-id-or-null"
+  "requestId": "client-request-id-or-null",
+  "followUpOf": "earlier-session-id-or-null"
 }
 ```
 
 - `vaultPath`: active vault path, normalized without Windows `\\?\` prefixes.
 - `collectionId`: optional notebook/collection ID; required to use selected sources.
 - `query`: non-empty research question.
-- `depth`: `"discover" | "deep"`. Both values are supported; `"deep"` MUST NOT return `NOT_AVAILABLE` or be rejected as unavailable. `"deep"` runs the extended multi-step read/rank pipeline; `"discover"` runs the bounded candidate-discovery pipeline.
+- `depth`: `"discover" | "deep"` (`"discover"` is shown as "Quick"). Both values are supported; `"deep"` MUST NOT return `NOT_AVAILABLE` or be rejected as unavailable. Quick: up to 60 sources, up to 6 pages with thin passages read, 2 model calls. Deep: up to 120 sources, up to 16 pages read (well-described ones too), one or two rounds of gap searches (the first always makes at least 3 new searches), a 700-1200 word answer, at most 5 model calls.
 - `includeWeb`: boolean. May be `false` when `useSources` is `true` (source-only research over the selected notebook); the backend MUST NOT require web access in that mode. At least one of `includeWeb` or `useSources` must be `true`.
-- `useSources`: boolean; when `true`, selected notebook sources seed query terms, dedupe, and ranking context.
+- `useSources`: boolean; when `true`, selected notebook sources seed dedupe and ranking context and take part as numbered sources. Their text, titles and paths never go into a search query or the search planner.
+- `followUpOf`: optional earlier session ID. Its question (and, without notebook sources, its answer) is context, and its cited sources are reused under their old numbers.
 - `requestId`: optional client request ID echoed on research progress events.
 - Response:
 
@@ -1435,8 +1437,30 @@ Example response:
 }
 ```
 
-- Returns immediately after persisting the session and starting a detached worker. Subscribe to `research-phase` (`{ jobId, sessionId, phase, progress }`) and `research-candidates` (`{ jobId, sessionId, candidates }`) for this job. `research_get` reads the authoritative session state.
+- Returns immediately after persisting the session and starting a detached worker. `research_get` reads the authoritative session state. Events, all with `jobId` and `sessionId`:
+  - `research-phase` `{ phase, progress, detail? }`: `queued`, `planning`, `searching`, `reading`, `ranking`, `checking` (deep; `searching` can follow it), `writing`, `done` | `failed` | `cancelled`. `detail` says what is awaited, such as a provider limit.
+  - `research-activity` `{ queries, stats, notices }`, whenever they change.
+  - `research-candidates` `{ candidates }`, several times during a run; merge by `key`. A list whose candidates carry numbers is the complete list.
+  - `research-answer` `{ text, done }`: the whole answer so far, at most 10 per second.
+- `ResearchSession` also holds `answer` (Markdown, citations `[1]` or `[2][5]`), `answerState` (`none`|`writing`|`done`|`failed`), `answerError`, `queries`, `stats` (`{ found, sites, read, cited, seconds, kept }`: `found` counts every page seen, `kept` the sources in `candidates` (at most 60 Quick, 120 Deep, set at the last ranking), `read` the pages downloaded in full), `followUps`, `notices`, `followUpOf`, `unchecked` (`[start, end)` UTF-16 offsets in `answer` of statements with a figure found in none of the sources they cite). A run cancelled while writing keeps the text with `answerState: "done"`.
+- `ResearchCandidate` also holds `n` (citation number, null until the last ranking), `publishedAt`, `passages` (up to 3 quotes as plain text without Markdown marks, 500 characters each), `cited`, `fullText`. The key of a web candidate is derived from its address.
+- Search services: Parallel and Exa (keyless, over MCP), the user's SearXNG server when set (`researchSearxngUrl` in the app config), OpenAlex and Wikipedia; DuckDuckGo and Brave Search only when these give nothing. Strict Local blocks all of them.
 - Errors: `"Enter a research question."`, `INVALID_INPUT: Enable web scanning or selected sources.`, `"Notebook not found"`, `"Invalid research depth"`, vault/storage errors. `NOT_AVAILABLE` is never returned for `depth: "deep"`.
+
+### research_list / research_delete / research_save_report
+
+- `research_list { vaultPath, limit? }` -> `[{ sessionId, query, depth, status, created, stats, followUpOf }]`, newest first (default 50).
+- `research_delete { vaultPath, sessionId }` -> `null`. Removes the session only; saved notes and sources stay. Refused while it runs.
+- `research_save_report { vaultPath, sessionId }` -> `{ path }`: one note under `Researched Sources/` with the question, answer and numbered sources.
+
+### research_set_search_key / research_search_status
+
+- `research_set_search_key { provider: "exa", key }` -> `null`; an empty key removes it. Stored in the system credential store and never returned.
+- `research_search_status {}` -> `{ exaKey: boolean, searxngUrl: string }`.
+
+### research_add_sources / research_create_notes / research_preview
+
+- A source known only by its passages is read in full when it is added or saved (one consent question for all). If that fails, the passages are saved and the note says so. `research_preview` shows the stored passages until then.
 
 ### get_embedding_model_status
 

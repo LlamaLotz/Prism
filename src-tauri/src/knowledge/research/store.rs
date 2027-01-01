@@ -1,11 +1,17 @@
 //! Content-addressed research cache and promoted web snapshots.
 use crate::knowledge::operations;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use super::dedupe::sha256_hex;
 
 pub(crate) const EXTRACTOR: &str = "prism-html-v1";
+/// A page found by research: its key is its address, not its text.
+pub(crate) const PAGE_EXTRACTOR: &str = "prism-page-v1";
+/// Only the passages a search returned; the page could not be read.
+pub(crate) const PASSAGES_EXTRACTOR: &str = "prism-passages-v1";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -62,6 +68,14 @@ fn write_bytes(root: &Path, path: &Path, bytes: &[u8]) -> Result<(), String> {
     operations::atomic_write(path, bytes, false)
 }
 
+fn matches_key(meta: &SourceMeta, text: &str) -> bool {
+    if matches!(meta.extractor.as_str(), PAGE_EXTRACTOR | PASSAGES_EXTRACTOR) {
+        super::rank::url_key(&meta.url) == web_key(&meta.hash)
+    } else {
+        sha256_hex(text) == meta.hash
+    }
+}
+
 fn read_pair(dir: &Path, sha: &str) -> Option<(SourceMeta, String)> {
     if !valid_sha(sha) {
         return None;
@@ -70,14 +84,14 @@ fn read_pair(dir: &Path, sha: &str) -> Option<(SourceMeta, String)> {
     let text = std::fs::read_to_string(text_path).ok()?;
     let raw = std::fs::read_to_string(meta_path).ok()?;
     let meta: SourceMeta = serde_json::from_str(&raw).ok()?;
-    if meta.hash != sha || sha256_hex(&text) != sha {
+    if meta.hash != sha || !matches_key(&meta, &text) {
         return None;
     }
     Some((meta, text))
 }
 
 fn write_pair(root: &Path, dir: &Path, meta: &SourceMeta, text: &str) -> Result<(), String> {
-    if !valid_sha(&meta.hash) || sha256_hex(text) != meta.hash {
+    if !valid_sha(&meta.hash) || !matches_key(meta, text) {
         return Err("Content hash does not match the extracted text".into());
     }
     if let Some((existing, body)) = read_pair(dir, &meta.hash) {
@@ -123,6 +137,44 @@ pub(crate) fn promote(root: &Path, sha: &str) -> Result<SourceMeta, String> {
     Ok(meta)
 }
 
+fn older(entry: &std::fs::DirEntry, age: Duration) -> bool {
+    entry
+        .metadata()
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|at| at.elapsed().ok())
+        .is_some_and(|elapsed| elapsed >= age)
+}
+
+pub(crate) fn has_old_cache(root: &Path, age: Duration) -> bool {
+    std::fs::read_dir(cache_dir(root))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| older(&entry, age))
+}
+
+/// Removes cache files older than `age` that no session names. Only files of
+/// the research cache folder are touched.
+pub(crate) fn prune_cache(root: &Path, used: &HashSet<String>, age: Duration) -> usize {
+    let dir = cache_dir(root);
+    if operations::validate(root, &dir).is_err() {
+        return 0;
+    }
+    let mut removed = 0;
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let ours = path.extension().is_some_and(|kind| kind == "md" || kind == "json")
+            && path.file_stem().and_then(|stem| stem.to_str()).is_some_and(|sha| {
+                valid_sha(sha) && !used.contains(sha)
+            });
+        if ours && older(&entry, age) && entry.file_type().is_ok_and(|kind| kind.is_file()) && std::fs::remove_file(path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 pub(crate) struct StoredPreview {
     pub title: String,
     pub text: String,
@@ -163,6 +215,33 @@ mod tests {
             extractor: EXTRACTOR.into(),
             hash: sha256_hex(text),
         }
+    }
+
+    #[test]
+    fn a_page_keyed_by_its_address_is_read_and_old_unused_cache_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let key = super::super::rank::url_key("https://example.com/article");
+        let sha = key_sha(&key).unwrap().to_string();
+        let mut page = meta("body");
+        page.extractor = PAGE_EXTRACTOR.into();
+        page.hash = sha.clone();
+        write_cache(root, &page, "body").unwrap();
+        promote(root, &sha).unwrap();
+        assert_eq!(snapshot_source(root, &sha).unwrap().1, "body");
+        // Another address under this key is refused.
+        page.url = "https://example.com/other".into();
+        assert!(write_cache(root, &page, "body").is_err());
+
+        let kept = meta("kept");
+        write_cache(root, &kept, "kept").unwrap();
+        std::fs::write(cache_dir(root).join("notes.txt"), "not ours").unwrap();
+        let used = HashSet::from([kept.hash.clone()]);
+        assert_eq!(prune_cache(root, &used, Duration::from_secs(3600)), 0);
+        assert_eq!(prune_cache(root, &used, Duration::ZERO), 2);
+        assert!(cache_exists(root, &kept.hash));
+        assert!(cache_dir(root).join("notes.txt").is_file());
+        assert!(snapshot_exists(root, &sha));
     }
 
     #[test]
