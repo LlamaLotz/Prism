@@ -121,7 +121,7 @@ pub(super) async fn evidence(
     .await;
     check()?;
     let query = match plan {
-        Ok(response) => match search_query(&response) {
+        Ok(response) => match search_query(&response.text) {
             Ok(Some(query)) => Some(query),
             Ok(None) => None,
             // Malformed planner output degrades to the user's direct query

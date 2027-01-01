@@ -250,6 +250,10 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
 - While waiting, `study-chat-phase` carries a `phase` such as `"Waiting for Google's limit, 40 s"` or `"Google is busy, retrying in 4 s"`, repeated as the time runs down, then `"Waiting for model"`. The frontend shows a run of these as one step.
 - `study_generate` reports the same text in the `stage` of `study-task-progress`, then returns to the previous stage.
 - Errors, all prefixed `RATE_LIMITED:` — `"… daily limit is used up (429). …"` and `"… credit or billing limit is used up (…). …"` fail at once; `"… request limit is still in force (429). … try again in N."` follows an unsuccessful wait. The free routers of OpenRouter and Kilo keep their own messages.
+- `execute_model` returns the answer as a string, or `{ "content": "…", "truncated": true }` when it stopped at the model's output limit (Gemini `MAX_TOKENS`, `finish_reason: "length"`, `stop_reason: "max_tokens"`); tool calls of such an answer are left out. `study_chat` keeps the text and sets `"cutOff": true` in the message `metadata`.
+- Study tools ask for up to 16384 output tokens (lowered once if the provider refuses that), ask once more for a shorter result when a reply is cut, then fail with `"The answer was cut off at the model's output limit. …"`.
+- A request that no waiting can fit (context length, 413, above the per-minute token allowance) is not waited for. Study tools and chat send fewer sources and older turns, at most twice (`excerpts: true`, or `shortfall` on study material), then fail with `"This request is too large for this model (its limit is N tokens). …"`.
+- `"Google blocked this answer (SAFETY|RECITATION|…). …"` replaces the no-text error when Google blocks a request or answer.
 - A `knowledge_jobs` row that gives its slot back during a wait reads `queued` until it takes the slot again.
 - A `podcast` script that fails keeps its finished steps in memory: `study_generate` with the same collection, instructions, sources and model goes on from them. Closing Prism forgets them.
 

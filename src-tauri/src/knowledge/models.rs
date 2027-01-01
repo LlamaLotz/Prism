@@ -108,6 +108,50 @@ pub struct ModelRequest {
     pub max_output_tokens: Option<u32>,
 }
 const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 4096;
+/// An answer, and whether it stopped at the output limit. Tool calls of a cut
+/// answer are left out: one may be half written.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Completion {
+    pub text: String,
+    pub cut: bool,
+}
+impl Completion {
+    /// For callers that parse the answer: a cut one is not an answer.
+    pub fn complete(self) -> Result<String, String> {
+        if self.cut {
+            Err(provider_limits::CUT_OFF.into())
+        } else {
+            Ok(self.text)
+        }
+    }
+}
+fn finished(text: &str, calls: &[ToolCall], cut: bool) -> Result<Completion, String> {
+    let text = if cut { text.to_string() } else { render_tool_calls(text, calls) };
+    if !text.trim().is_empty() {
+        Ok(Completion { text, cut })
+    } else if cut {
+        Err(provider_limits::CUT_OFF.into())
+    } else {
+        Err("Provider returned no text".into())
+    }
+}
+/// Whether a reply or stream event says the output limit ended the answer.
+fn stopped_at_limit(body: &serde_json::Value) -> bool {
+    body.pointer("/candidates/0/finishReason").and_then(|v| v.as_str()) == Some("MAX_TOKENS")
+        || body.pointer("/choices/0/finish_reason").and_then(|v| v.as_str()) == Some("length")
+        || body["stop_reason"] == "max_tokens"
+        || body.pointer("/delta/stop_reason").and_then(|v| v.as_str()) == Some("max_tokens")
+}
+/// Why Google gave no text, when it says that it blocked the request.
+fn google_block(body: &serde_json::Value) -> Option<String> {
+    let reason = body
+        .pointer("/promptFeedback/blockReason")
+        .or_else(|| body.pointer("/candidates/0/finishReason"))
+        .and_then(|v| v.as_str())?;
+    ["SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "OTHER", "IMAGE_SAFETY"]
+        .contains(&reason)
+        .then(|| format!("Google blocked this answer ({reason}). Rephrase the request or change the selected sources."))
+}
 #[derive(Serialize, Deserialize)]
 pub struct Message {
     pub role: String,
@@ -503,7 +547,16 @@ pub fn cancel_model_request_command(request_id: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn execute_model(app: tauri::AppHandle, request: ModelRequest) -> Result<String, String> {
+pub async fn execute_model(app: tauri::AppHandle, request: ModelRequest) -> Result<serde_json::Value, String> {
+    let answer = run_model_job(app, request).await?;
+    Ok(if answer.cut {
+        serde_json::json!({"content": answer.text, "truncated": true})
+    } else {
+        serde_json::Value::String(answer.text)
+    })
+}
+/// `execute_model` for callers in Rust.
+pub(crate) async fn run_model_job(app: tauri::AppHandle, request: ModelRequest) -> Result<Completion, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let key = super::blocks::hash(&format!(
             "{}:{}:{}:{}",
@@ -519,14 +572,14 @@ pub async fn execute_model(app: tauri::AppHandle, request: ModelRequest) -> Resu
             80,
             &key,
             serde_json::json!({"task":request.task}),
-            |_| tauri::async_runtime::block_on(execute(&app, request)),
+            |_| tauri::async_runtime::block_on(execute_inner(&app, request, None, None)),
         )
     })
     .await
     .map_err(|e| e.to_string())?
 }
 pub(crate) async fn execute(app: &tauri::AppHandle, request: ModelRequest) -> Result<String, String> {
-    execute_inner(app, request, None, None).await
+    execute_inner(app, request, None, None).await?.complete()
 }
 /// [`execute`] that says what it waits for, for callers with their own card.
 pub(crate) async fn execute_reporting(
@@ -534,9 +587,9 @@ pub(crate) async fn execute_reporting(
     request: ModelRequest,
     report: &Report<'_>,
 ) -> Result<String, String> {
-    execute_inner(app, request, None, Some(report)).await
+    execute_inner(app, request, None, Some(report)).await?.complete()
 }
-pub(crate) async fn execute_stream<F: Fn(&str) + Send + Sync>(app: &tauri::AppHandle, request: ModelRequest, callback: F) -> Result<String, String> {
+pub(crate) async fn execute_stream<F: Fn(&str) + Send + Sync>(app: &tauri::AppHandle, request: ModelRequest, callback: F) -> Result<Completion, String> {
     execute_inner(app, request, Some(&callback), None).await
 }
 fn emit_phase(
@@ -1281,7 +1334,9 @@ pub(crate) async fn google_text(
     let report = |message: Option<&str>| println!("{}", message.unwrap_or("continuing"));
     let gate = provider_limits::gate_key("google", key, model);
     let mut call = Call::new(Limiter::global(), gate, "Google", false, &clock, &report);
-    google_native_exchange(&reqwest::Client::new(), &endpoints, key, &payload, None, &mut call).await
+    google_native_exchange(&reqwest::Client::new(), &endpoints, key, &payload, None, &mut call)
+        .await?
+        .complete()
 }
 
 /// The key never appears in an error, whole or as it stands in a URL.
@@ -1328,10 +1383,12 @@ async fn read_google_stream(
     mut response: reqwest::Response,
     callback: Option<&(dyn Fn(&str) + Send + Sync)>,
     shown: &mut bool,
-) -> Result<String, String> {
+) -> Result<Completion, String> {
     let mut buffer = Vec::new();
     let mut text = String::new();
     let mut calls = Vec::new();
+    let mut cut = false;
+    let mut blocked = None;
     let mut saw_data = false;
     let mut complete = false;
     loop {
@@ -1369,6 +1426,8 @@ async fn read_google_stream(
                 return Err(format!("PROVIDER_ERROR: {detail}"));
             }
             saw_data = true;
+            cut |= stopped_at_limit(&item);
+            blocked = blocked.or_else(|| google_block(&item));
             let (chunk_text, chunk_calls) = parse_gemini_body(&item);
             if !chunk_text.is_empty() {
                 text.push_str(&chunk_text);
@@ -1387,19 +1446,19 @@ async fn read_google_stream(
             }
         }
     }
-    let rendered = render_tool_calls(&text, &calls);
+    if let Some(reason) = blocked.filter(|_| text.trim().is_empty() && calls.is_empty()) {
+        return Err(reason);
+    }
     if !saw_data || (!complete && calls.is_empty() && text.trim().is_empty()) {
         return Err("CONNECTION_LOST: Provider stream ended before a complete response; retry manually".into());
     }
-    if rendered.trim().is_empty() {
-        return Err("Provider returned no text".into());
-    }
-    if rendered != text {
+    let answer = finished(&text, &calls, cut)?;
+    if answer.text != text {
         if let Some(callback) = callback {
-            callback(&rendered);
+            callback(&answer.text);
         }
     }
-    Ok(rendered)
+    Ok(answer)
 }
 
 async fn google_native_exchange(
@@ -1409,7 +1468,8 @@ async fn google_native_exchange(
     payload: &serde_json::Value,
     callback: Option<&(dyn Fn(&str) + Send + Sync)>,
     call: &mut Call<'_>,
-) -> Result<String, String> {
+) -> Result<Completion, String> {
+    call.set_size((payload.to_string().len() / 4) as u32);
     google_exchange(client, endpoints, key, payload, callback, call)
         .await
         .map_err(|error| redact(error, key))
@@ -1422,7 +1482,9 @@ async fn google_exchange(
     payload: &serde_json::Value,
     callback: Option<&(dyn Fn(&str) + Send + Sync)>,
     call: &mut Call<'_>,
-) -> Result<String, String> {
+) -> Result<Completion, String> {
+    let mut payload = payload.clone();
+    let mut lowered = false;
     let memory = super::blocks::hash(&format!(
         "{}\0{key}",
         endpoints.first().map(|url| url_origin(url)).unwrap_or_default()
@@ -1445,11 +1507,17 @@ async fn google_exchange(
             } else {
                 request.bearer_auth(key)
             };
-            request.json(payload)
+            request.json(&payload)
         };
         let response = match call.send(build, |_| false).await {
             Ok(Reply::Ok(response)) => response,
             Ok(Reply::Failed { status, body, .. }) => {
+                let asked = payload["generationConfig"]["maxOutputTokens"].as_u64().unwrap_or(0) as u32;
+                if let Some(next) = provider_limits::lower_allowance(&body, asked).filter(|_| status == 400 && !lowered) {
+                    lowered = true;
+                    payload["generationConfig"]["maxOutputTokens"] = serde_json::json!(next);
+                    continue;
+                }
                 let error = status_error(status, &body);
                 if let Some(first) = first_error.take() {
                     // The first answer explains more, unless this address
@@ -1467,7 +1535,7 @@ async fn google_exchange(
             // A limit is this address saying that the key belongs to it.
             Err(error) => {
                 return Err(match first_error {
-                    Some(first) if !error.starts_with("RATE_LIMITED:") && !error.to_lowercase().contains("cancel") && error != "Vault changed" => first,
+                    Some(first) if !provider_limits::is_too_large(&error) && !error.starts_with("RATE_LIMITED:") && !error.to_lowercase().contains("cancel") && error != "Vault changed" => first,
                     _ => error,
                 })
             }
@@ -1482,14 +1550,14 @@ async fn google_exchange(
         } else {
             polled(response.json::<serde_json::Value>()).await.and_then(|body| {
                 let (text, calls) = parse_gemini_body(&body);
-                let rendered = render_tool_calls(&text, &calls);
-                if rendered.trim().is_empty() {
-                    return Err("Provider returned no text".into());
+                if let Some(reason) = google_block(&body).filter(|_| text.trim().is_empty() && calls.is_empty()) {
+                    return Err(reason);
                 }
+                let answer = finished(&text, &calls, stopped_at_limit(&body))?;
                 if let Some(callback) = callback {
-                    callback(&rendered);
+                    callback(&answer.text);
                 }
-                Ok(rendered)
+                Ok(answer)
             })
         };
         match read {
@@ -1718,9 +1786,10 @@ async fn read_chat_stream(
     phase: &impl Fn(&str),
     callback: &(dyn Fn(&str) + Send + Sync),
     shown: &mut bool,
-) -> Result<String, String> {
+) -> Result<Completion, String> {
     let mut buffer = Vec::new();
     let mut text = String::new();
+    let mut cut = false;
     let mut complete = false;
     let mut first_chunk = true;
     let mut tool_accums: Vec<StreamToolCall> = Vec::new();
@@ -1759,6 +1828,7 @@ async fn read_chat_stream(
                     .unwrap_or("Provider reported an error while streaming");
                 return Err(format!("PROVIDER_ERROR: {detail}"));
             }
+            cut |= stopped_at_limit(&item);
             let delta = if is_anthropic {
                 accumulate_anthropic_stream_tool_calls(&mut tool_accums, &item);
                 if item["type"] == "message_stop" {
@@ -1781,14 +1851,14 @@ async fn read_chat_stream(
         }
     }
     let calls = finalize_stream_tool_calls(&tool_accums);
-    if !complete || (text.trim().is_empty() && calls.is_empty()) {
+    if !complete || (!cut && text.trim().is_empty() && calls.is_empty()) {
         return Err("CONNECTION_LOST: Provider stream ended before a complete response; retry manually".into());
     }
-    let rendered = render_tool_calls(&text, &calls);
-    if rendered != text {
-        callback(&rendered);
+    let answer = finished(&text, &calls, cut)?;
+    if answer.text != text {
+        callback(&answer.text);
     }
-    Ok(rendered)
+    Ok(answer)
 }
 
 fn apply_model_auth(
@@ -1816,7 +1886,7 @@ fn apply_model_auth(
     }
 }
 
-async fn execute_inner(app: &tauri::AppHandle, request: ModelRequest, callback: Option<&(dyn Fn(&str) + Send + Sync)>, on_wait: Option<&Report<'_>>) -> Result<String, String> {
+async fn execute_inner(app: &tauri::AppHandle, request: ModelRequest, callback: Option<&(dyn Fn(&str) + Send + Sync)>, on_wait: Option<&Report<'_>>) -> Result<Completion, String> {
     if !["CHAT", "SUMMARIZE", "TAG", "FORMAT", "CLASSIFY", "LINK_SUGGEST", "AI_SCAN", "RESEARCH"].contains(&request.task.as_str()) {
         return Err("Model capability is not available for this task".into());
     }
@@ -1851,6 +1921,9 @@ async fn execute_inner(app: &tauri::AppHandle, request: ModelRequest, callback: 
         .map(normalize_tools)
         .unwrap_or_default();
     let max_output_tokens = request.max_output_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
+    // Lowered once if the provider refuses it as too high.
+    let allowance = std::cell::Cell::new(max_output_tokens);
+    let mut lowered_allowance = false;
     let mut messages = request.messages;
     if messages
         .iter()
@@ -1933,7 +2006,7 @@ async fn execute_inner(app: &tauri::AppHandle, request: ModelRequest, callback: 
                 .map(|m| m.content.as_str())
                 .collect::<Vec<_>>()
                 .join("\n\n");
-            serde_json::json!({"model":model_name,"system":system,"messages":messages.iter().filter(|m|m.role!="system").collect::<Vec<_>>(),"max_tokens":max_output_tokens,"temperature":model.temperature})
+            serde_json::json!({"model":model_name,"system":system,"messages":messages.iter().filter(|m|m.role!="system").collect::<Vec<_>>(),"max_tokens":allowance.get(),"temperature":model.temperature})
         } else {
             serde_json::json!({"model":model_name,"messages":&messages,"temperature":model.temperature})
         };
@@ -2074,6 +2147,7 @@ async fn execute_inner(app: &tauri::AppHandle, request: ModelRequest, callback: 
             let leave = |status: u16| {
                 (free_router && status == 429) || (is_openai_oauth && is_openai_plan_limit_status(status))
             };
+            provider_call.set_size((payload.to_string().len() / 4) as u32);
             let reply = provider_call.send(build, leave).await?;
             let (status, mut response, detail, retry_after) = match reply {
                 Reply::Ok(response) => (response.status(), Some(response), String::new(), None),
@@ -2099,6 +2173,13 @@ async fn execute_inner(app: &tauri::AppHandle, request: ModelRequest, callback: 
                 }
                 if is_openai_oauth && is_openai_plan_limit_status(status.as_u16()) {
                     return Err(openai_plan_limit_error(status.as_u16(), &detail));
+                }
+                if is_anthropic && status == reqwest::StatusCode::BAD_REQUEST && !lowered_allowance {
+                    if let Some(next) = provider_limits::lower_allowance(&detail, allowance.get()) {
+                        lowered_allowance = true;
+                        allowance.set(next);
+                        continue;
+                    }
                 }
                 if with_tools && tools_unsupported(status, &detail) {
                     // Provider/model does not accept native tools; fall back to
@@ -2173,18 +2254,15 @@ async fn execute_inner(app: &tauri::AppHandle, request: ModelRequest, callback: 
                 _ => {
                     phase("Reading response");
                     polled(response.json::<serde_json::Value>()).await.and_then(|body| {
-                        let calls = parse_native_tool_calls(&body);
-                        let rendered = render_tool_calls(
+                        let answer = finished(
                             &extract_response_text(&body).unwrap_or_default(),
-                            &calls,
-                        );
-                        if rendered.trim().is_empty() {
-                            return Err("Provider returned no text".into());
-                        }
+                            &parse_native_tool_calls(&body),
+                            stopped_at_limit(&body),
+                        )?;
                         if let Some(callback) = callback {
-                            callback(&rendered);
+                            callback(&answer.text);
                         }
-                        Ok(rendered)
+                        Ok(answer)
                     })
                 }
             };
@@ -2272,6 +2350,7 @@ mod tests {
         tauri::async_runtime::block_on(google_native_exchange(
             &reqwest::Client::new(), endpoints, key, &payload, None, &mut call,
         ))
+        .map(|answer| answer.text)
     }
 
     const GOOGLE_429: &str = r#"{"error":{"code":429,"message":"You exceeded your current quota. Please retry in 0.3s.","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaMetric":"generativelanguage.googleapis.com/generate_content_free_tier_requests","quotaId":"GenerateRequestsPerMinutePerProjectPerModel-FreeTier","quotaDimensions":{"model":"gemini-3.5-flash-lite","location":"global"},"quotaValue":"15"}]},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"0.3s"}]}}"#;
@@ -2332,6 +2411,65 @@ mod tests {
             let error = google_ask(&[endpoint(&studio)], key).unwrap_err();
             assert!(!error.contains("very-secret"), "{error}");
         }
+    }
+
+    #[test]
+    fn an_answer_cut_at_the_output_limit_is_known_for_every_provider() {
+        use crate::knowledge::fake_provider::{json, Answer, Fake};
+        for (body, cut) in [
+            (r#"{"candidates":[{"finishReason":"MAX_TOKENS"}]}"#, true),
+            (r#"{"choices":[{"finish_reason":"length"}]}"#, true),
+            (r#"{"stop_reason":"max_tokens"}"#, true),
+            (r#"{"type":"message_delta","delta":{"stop_reason":"max_tokens"}}"#, true),
+            (r#"{"choices":[{"finish_reason":"stop"}],"stop_reason":"end_turn"}"#, false),
+        ] {
+            assert_eq!(stopped_at_limit(&serde_json::from_str(body).unwrap()), cut, "{body}");
+        }
+        // A tool call of a cut answer is left out.
+        let call = ToolCall { tool: "create_note".into(), input: serde_json::json!({}) };
+        assert_eq!(finished("half", &[call.clone()], true).unwrap(), Completion { text: "half".into(), cut: true });
+        assert_eq!(finished("", &[call], true).unwrap_err(), provider_limits::CUT_OFF);
+        assert!(Completion { text: "{}".into(), cut: true }.complete().is_err());
+
+        // Streams.
+        let sse = |body: &str| Answer::Reply(200, vec![("content-type".into(), "text/event-stream".into())], body.into());
+        let google = Fake::new(vec![sse("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"half\"}]},\"finishReason\":\"MAX_TOKENS\"}]}\n\n")]);
+        let openai = Fake::new(vec![sse("data: {\"choices\":[{\"delta\":{\"content\":\"half\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n")]);
+        let anthropic = Fake::new(vec![sse("data: {\"delta\":{\"text\":\"half\"}}\n\ndata: {\"delta\":{\"stop_reason\":\"max_tokens\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n")]);
+        let half = Completion { text: "half".into(), cut: true };
+        tauri::async_runtime::block_on(async {
+            let client = reqwest::Client::new();
+            let open = |url: String| { let client = client.clone(); async move { client.get(url).send().await.unwrap() } };
+            let mut shown = false;
+            assert_eq!(read_google_stream(open(google.url.clone()).await, None, &mut shown).await.unwrap(), half);
+            for (fake, is_anthropic) in [(&openai, false), (&anthropic, true)] {
+                let response = open(fake.url.clone()).await;
+                assert_eq!(read_chat_stream(response, is_anthropic, &|_| {}, &|_| {}, &mut shown).await.unwrap(), half);
+            }
+        });
+
+        let blocked = Fake::new(vec![json(200, r#"{"promptFeedback":{"blockReason":"SAFETY"}}"#)]);
+        let error = google_ask(&[endpoint(&blocked)], "AQ.blocked").unwrap_err();
+        assert!(error.starts_with("Google blocked this answer (SAFETY)"), "{error}");
+    }
+
+    #[test]
+    fn a_refused_output_allowance_is_lowered_once() {
+        use crate::knowledge::fake_provider::{json, Fake};
+        let fake = Fake::new(vec![
+            json(400, r#"{"error":{"message":"maxOutputTokens value of 16384 but the supported range is from 1 (inclusive) to 8193 (exclusive)."}}"#),
+            json(200, GOOGLE_OK),
+        ]);
+        let payload = serde_json::json!({"contents":[],"generationConfig":{"maxOutputTokens":16384}});
+        let clock = WaitClock::default();
+        let report = |_: Option<&str>| {};
+        let limiter = Limiter::quick();
+        let mut call = Call::new(&limiter, "allowance".into(), "Google", true, &clock, &report);
+        let answer = tauri::async_runtime::block_on(google_native_exchange(
+            &reqwest::Client::new(), &[endpoint(&fake)], "AQ.allowance", &payload, None, &mut call,
+        ));
+        assert_eq!(answer.unwrap().text, "hello");
+        assert_eq!(fake.calls(), 2);
     }
 
     #[test]

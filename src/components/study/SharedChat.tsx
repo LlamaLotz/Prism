@@ -25,10 +25,16 @@ import '../research/search-control.css';
 /** Shared model-chooser configuration for a prompt bar. */
 export interface ChatModelPicker { disabled?:boolean; value: string; options: ModelPickerOption[]; onChange: (value: string) => void | Promise<unknown> }
 
-const excerptNotice = (metadata?: string | null) => {
+/** Notes about a message, kept beside its text so that copying and saving
+ * leave them out. */
+const messageNotice = (role: string, metadata?: string | null) => {
   if (!metadata) return '';
   try {
-    return JSON.parse(metadata).excerpts ? 'Uses excerpts, not full sources.' : '';
+    const { excerpts, cutOff } = JSON.parse(metadata);
+    return [
+      excerpts ? 'Uses excerpts, not full sources.' : '',
+      cutOff && role === 'assistant' ? 'Cut off at the model’s output limit. Ask to continue.' : '',
+    ].filter(Boolean).join(' ');
   } catch {
     return '';
   }
@@ -208,7 +214,7 @@ export function SharedChat({vaultPath,collectionId=null,onOpenSettings,onConfigC
      <MessageScrollerContent streaming={running}>
       {emptyConversation&&!showOnboarding&&<ChatEmpty title="Ask your sources" description="Answers grounded in your notes." />}
       {detail?.messages.map(m=>{
-       const excerpt=excerptNotice(m.metadata);
+       const excerpt=messageNotice(m.role,m.metadata);
        if(m.role==='user'){
         return <MessageScrollerItem key={m.id} messageId={m.id} data-chat-message-id={m.id} scrollAnchor animated data-role="user">
          <Message align="end">

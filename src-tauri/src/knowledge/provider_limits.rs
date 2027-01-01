@@ -210,6 +210,103 @@ fn per_minute(body: &str) -> Option<u32> {
         .filter(|limit| *limit > 0)
 }
 
+/// A reply that stopped at the output limit is not a complete one.
+pub(crate) const CUT_OFF: &str = "The answer was cut off at the model's output limit. Ask for less (a shorter answer or fewer items), or choose a model with a longer answer limit.";
+const TOO_LARGE: &str = "This request is too large for this model";
+
+/// Whether no amount of waiting lets this request through. The inner value is
+/// the allowance in tokens, when the provider states one. `size` is the rough
+/// size of the request in tokens.
+fn too_large(status: u16, body: &str, size: u32) -> Option<Option<u64>> {
+    if !matches!(status, 400 | 413 | 422 | 429) {
+        return None;
+    }
+    let lower = body.to_ascii_lowercase();
+    // The number that follows `marker`.
+    let after = |marker: &str| -> Option<u64> {
+        let rest = &lower[lower.find(marker)? + marker.len()..];
+        rest[..rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len())].parse().ok()
+    };
+    let says = |marker: &str| lower.contains(marker);
+    if says("request too large") {
+        return Some(after("limit "));
+    }
+    if status != 429
+        && (status == 413
+            || says("context_length_exceeded")
+            || says("maximum context length")
+            || says("prompt is too long")
+            || says("exceeds the available context size")
+            || (says("input token count") && says("exceeds")))
+    {
+        return Some(
+            after("maximum context length is ")
+                .or_else(|| after("tokens > "))
+                .or_else(|| after("tokens allowed (")),
+        );
+    }
+    // Google: more than a whole minute's allowance of input tokens.
+    let json: serde_json::Value = serde_json::from_str(body).ok()?;
+    json["error"]["details"]
+        .as_array()?
+        .iter()
+        .flat_map(|detail| detail["violations"].as_array().into_iter().flatten())
+        .filter(|violation| {
+            let id = violation["quotaId"].as_str().unwrap_or("");
+            id.contains("PerMinute") && id.contains("Token")
+        })
+        .filter_map(|violation| violation["quotaValue"].as_str()?.parse::<u64>().ok())
+        .find(|allowance| *allowance > 0 && *allowance < u64::from(size))
+        .map(Some)
+}
+
+fn too_large_error(limit: Option<u64>) -> String {
+    let limit = limit.map_or_else(String::new, |tokens| format!(" (its limit is {tokens} tokens)"));
+    format!("{TOO_LARGE}{limit}. Use fewer sources, or choose a model with more room.")
+}
+
+pub(crate) fn is_too_large(error: &str) -> bool {
+    error.starts_with(TOO_LARGE)
+}
+
+pub(crate) fn too_large_limit(error: &str) -> Option<u64> {
+    let rest = error.split_once("its limit is ")?.1;
+    rest.split_once(' ')?.0.parse().ok()
+}
+
+/// The next source budget in characters after a request did not fit: half, or
+/// less when the stated allowance asks for it (two characters a token leaves
+/// room for the rest of the request).
+pub(crate) fn smaller_budget(current: usize, limit_tokens: Option<u64>) -> usize {
+    let stated = limit_tokens.map_or(usize::MAX, |tokens| tokens.saturating_mul(2) as usize);
+    (current / 2).min(stated).max(1000)
+}
+
+/// The output allowance to ask for after a provider refused `asked` as too
+/// high: its stated maximum, else 4096.
+pub(crate) fn lower_allowance(error_body: &str, asked: u32) -> Option<u32> {
+    let lower = error_body.to_ascii_lowercase();
+    let about_output = ["max_tokens", "maxoutputtokens", "max_completion_tokens", "max output tokens"]
+        .iter()
+        .any(|name| lower.contains(name));
+    let refused = ["maximum", "at most", "supported range", "too large", "exceed"]
+        .iter()
+        .any(|word| lower.contains(word));
+    if !about_output || !refused {
+        return None;
+    }
+    let number = |marker: &str| -> Option<u32> {
+        let rest = &lower[lower.find(marker)? + marker.len()..];
+        rest[..rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len())].parse().ok()
+    };
+    // Anthropic: "16384 > 8192"; Google: "to 8193 (exclusive)".
+    let stated = number("at most ")
+        .or_else(|| (!lower.contains("context limit")).then(|| number("> ")).flatten())
+        .or_else(|| number("(inclusive) to ").map(|end| end.saturating_sub(1)));
+    let next = stated.filter(|max| *max > 0).unwrap_or(4096);
+    (next < asked).then_some(next)
+}
+
 /// Whether trying this model call again later in the same run is pointless:
 /// the waiting has been done, or the allowance is gone.
 pub(crate) fn is_final(error: &str) -> bool {
@@ -464,6 +561,7 @@ pub(crate) struct Call<'a> {
     waited: Duration,
     faults: u32,
     limits: u32,
+    size: u32,
     clock: &'a WaitClock,
     report: &'a Report<'a>,
 }
@@ -486,9 +584,15 @@ impl<'a> Call<'a> {
             waited: Duration::ZERO,
             faults: 0,
             limits: 0,
+            size: 0,
             clock,
             report,
         }
+    }
+
+    /// The rough size of the request in tokens.
+    pub fn set_size(&mut self, tokens: u32) {
+        self.size = tokens;
     }
 
     #[cfg(test)]
@@ -667,6 +771,9 @@ impl<'a> Call<'a> {
                 .unwrap_or_default();
             if leave(status.as_u16()) {
                 return Ok(Reply::Failed { status, body, retry_after });
+            }
+            if let Some(limit) = too_large(status.as_u16(), &body, self.size) {
+                return Err(too_large_error(limit));
             }
             match classify(status.as_u16(), &headers, &body, SystemTime::now()) {
                 Fault::Daily { resets } => return Err(daily_error(self.provider, resets)),
@@ -888,6 +995,50 @@ mod tests {
             assert_eq!(fake.calls(), 1);
             assert!(started.elapsed() < Duration::from_secs(2));
         }
+    }
+
+    #[test]
+    fn a_request_that_can_never_fit_is_not_waited_for() {
+        let quota = r#"{"error":{"status":"RESOURCE_EXHAUSTED","details":[{"violations":[{"quotaId":"GenerateContentInputTokensPerModelPerMinute-FreeTier","quotaValue":"100"}]},{"retryDelay":"30s"}]}}"#;
+        for (status, body, limit) in [
+            (400, r#"{"error":{"code":"context_length_exceeded","message":"This model's maximum context length is 8192 tokens."}}"#, Some("8192")),
+            (400, "prompt is too long: 250000 tokens > 200000 maximum", Some("200000")),
+            (400, "The input token count (40000) exceeds the maximum number of tokens allowed (32768).", Some("32768")),
+            (413, "payload too big", None),
+            (429, "Request too large for gpt on tokens per min (TPM): Limit 30000, Requested 42000.", Some("30000")),
+            (429, quota, Some("100")),
+        ] {
+            let fake = Fake::new(vec![json(status, body)]);
+            let limiter = quick();
+            let clock = WaitClock::default();
+            let report = |_: Option<&str>| panic!("waited for {body}");
+            let client = reqwest::Client::new();
+            let mut call = Call::new(&limiter, "gate".into(), "Google", true, &clock, &report)
+                .with_budget(Duration::from_secs(60));
+            call.set_size(4_000);
+            let result = tauri::async_runtime::block_on(call.send(|| client.post(&fake.url), |_| false));
+            let error = match result {
+                Err(error) => error,
+                Ok(_) => panic!("not refused: {body}"),
+            };
+            assert!(error.contains("too large for this model"), "{error}");
+            assert_eq!(too_large_limit(&error), limit.map(|l| l.parse().unwrap()), "{error}");
+            assert_eq!(fake.calls(), 1);
+        }
+    }
+
+    #[test]
+    fn a_refused_output_allowance_names_the_next_one() {
+        for (body, next) in [
+            ("max_tokens: 16384 > 8192, which is the maximum allowed number of output tokens", Some(8192)),
+            ("max_tokens is too large: 16384. This model supports at most 4096 completion tokens.", Some(4096)),
+            ("it has a maxOutputTokens value of 16384 but the supported range is from 1 (inclusive) to 8193 (exclusive).", Some(8192)),
+            ("input length and `max_tokens` exceed context limit: 188240 + 16384 > 200000", Some(4096)),
+            ("max_tokens must be a number", None),
+        ] {
+            assert_eq!(lower_allowance(body, 16_384), next, "{body}");
+        }
+        assert_eq!(lower_allowance("max_tokens: 4096 > 4096 maximum", 4096), None);
     }
 
     #[test]

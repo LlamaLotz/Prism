@@ -14,7 +14,22 @@ export type AgentCompletion =
       tool_calls?: unknown;
       toolCall?: unknown;
       tool_call?: unknown;
+      /** The answer stopped at the model's output limit. */
+      truncated?: boolean;
     };
+export const CUT_OFF_ERROR = "The answer was cut off at the model's output limit. Ask for less (a shorter answer or fewer items), or choose a model with a longer answer limit.";
+
+/** A smaller version of a request that does not fit the model: fewer earlier
+ * turns and less source text. The system rules, the current message and what
+ * followed it stay. */
+export function fitMessages(messages: AgentMessage[], history: AgentMessage[], context: string, keepTurns: number, contextChars: number): AgentMessage[] {
+  const dropped = new Set(history.slice(0, history.length - keepTurns));
+  return messages
+    .filter((message) => !dropped.has(message))
+    .map((message) => (message.role === 'system' && context.length > contextChars
+      ? { ...message, content: message.content.replace(context, () => context.slice(0, contextChars)) }
+      : message));
+}
 
 /** Hard ceiling on model/tool rounds for one agent turn. */
 export const MAX_AGENT_STEPS = 12;
@@ -580,7 +595,7 @@ export async function runAgentTurn({
 }: {
   messages: AgentMessage[];
   complete: (messages: AgentMessage[]) => Promise<AgentCompletion>;
-  post: (text: string, progress?: boolean) => void | Promise<void>;
+  post: (text: string, progress?: boolean, cutOff?: boolean) => void | Promise<void>;
   approval: (response: AgentToolResponse) => unknown | Promise<unknown>;
   check?: () => void;
   onTool?: (name: string) => void;
@@ -636,6 +651,13 @@ export async function runAgentTurn({
       check();
       const normalized = normalizeCompletion(raw);
       const text = normalized.text;
+      if (typeof raw === 'object' && raw?.truncated) {
+        // A call in a cut answer may be half written: none of them runs.
+        const kept = stripToolJsonBlocks(text).split('```json')[0].trim();
+        if (!kept) throw new Error(CUT_OFF_ERROR);
+        await post(kept, false, true);
+        return;
+      }
       const calls = normalized.calls ?? extractToolCalls(text);
       work.push({ role: 'assistant', content: text });
 
