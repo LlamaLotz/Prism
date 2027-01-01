@@ -14,6 +14,8 @@ const MAX_EXCERPT_CHARS: usize = 4_000;
 /// A stated wait longer than this is not sat out.
 const LONGEST_PAUSE: Duration = Duration::from_secs(6);
 const SHORT_PAUSE: Duration = Duration::from_millis(1_500);
+/// Once some results are in, how long the next ones are waited for.
+const STRAGGLER: Duration = Duration::from_secs(4);
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub(crate) struct Hit {
@@ -627,11 +629,24 @@ pub(crate) struct Batch {
 pub(crate) struct Round {
     receiver: mpsc::UnboundedReceiver<Batch>,
     handles: Vec<tauri::async_runtime::JoinHandle<()>>,
+    heard: Option<tokio::time::Instant>,
 }
 
 impl Round {
+    /// The next results. One slow service does not hold the others back: the
+    /// round ends when nothing has come for `STRAGGLER` after the last.
     pub async fn next(&mut self) -> Option<Batch> {
-        self.receiver.recv().await
+        let batch = match self.heard {
+            None => self.receiver.recv().await,
+            Some(at) => tokio::time::timeout_at(at + STRAGGLER, self.receiver.recv())
+                .await
+                .ok()
+                .flatten(),
+        };
+        if batch.as_ref().is_some_and(|batch| !batch.hits.is_empty()) {
+            self.heard = Some(tokio::time::Instant::now());
+        }
+        batch
     }
 }
 
@@ -688,7 +703,7 @@ impl Services {
                 })
             })
             .collect();
-        Round { receiver, handles }
+        Round { receiver, handles, heard: None }
     }
 
     /// Every query to the main services side by side; scholarly and reference
@@ -850,6 +865,21 @@ pub(crate) mod tests {
             assert_eq!(hits.len(), 3);
             assert!(busy.calls() <= 2, "a resting service is not asked again: {}", busy.calls());
             assert_eq!(services.notices(), vec!["Exa is busy; used Parallel only.".to_string()]);
+        });
+    }
+
+    #[test]
+    fn a_silent_service_does_not_hold_back_the_others() {
+        tauri::async_runtime::block_on(async {
+            let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let exa = format!("http://{}", silent.local_addr().unwrap());
+            let good = Fake::new(vec![reply(200, parallel_reply(&[("https://a.example/1", "One", "text")]))]);
+            let endpoints = Endpoints { parallel: good.url.clone(), exa, ..dead_endpoints() };
+            let services = Services::new(endpoints, None, 5);
+            let started = Instant::now();
+            let hits = drain(services.search(&[web("one")], "one")).await;
+            assert_eq!(hits.len(), 1);
+            assert!(started.elapsed() < Duration::from_secs(6), "{:?}", started.elapsed());
         });
     }
 

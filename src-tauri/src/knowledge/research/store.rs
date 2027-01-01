@@ -137,6 +137,23 @@ pub(crate) fn promote(root: &Path, sha: &str) -> Result<SourceMeta, String> {
     Ok(meta)
 }
 
+fn older(entry: &std::fs::DirEntry, age: Duration) -> bool {
+    entry
+        .metadata()
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|at| at.elapsed().ok())
+        .is_some_and(|elapsed| elapsed >= age)
+}
+
+pub(crate) fn has_old_cache(root: &Path, age: Duration) -> bool {
+    std::fs::read_dir(cache_dir(root))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| older(&entry, age))
+}
+
 /// Removes cache files older than `age` that no session names. Only files of
 /// the research cache folder are touched.
 pub(crate) fn prune_cache(root: &Path, used: &HashSet<String>, age: Duration) -> usize {
@@ -151,13 +168,7 @@ pub(crate) fn prune_cache(root: &Path, used: &HashSet<String>, age: Duration) ->
             && path.file_stem().and_then(|stem| stem.to_str()).is_some_and(|sha| {
                 valid_sha(sha) && !used.contains(sha)
             });
-        let old = entry
-            .metadata()
-            .and_then(|meta| meta.modified())
-            .ok()
-            .and_then(|at| at.elapsed().ok())
-            .is_some_and(|elapsed| elapsed >= age);
-        if ours && old && entry.file_type().is_ok_and(|kind| kind.is_file()) && std::fs::remove_file(path).is_ok() {
+        if ours && older(&entry, age) && entry.file_type().is_ok_and(|kind| kind.is_file()) && std::fs::remove_file(path).is_ok() {
             removed += 1;
         }
     }

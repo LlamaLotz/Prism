@@ -15,7 +15,7 @@ pub(crate) mod store;
 use crate::knowledge::{self, jobs, models, operations, Scope};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -210,55 +210,81 @@ fn settle(session: &mut ResearchSession) -> bool {
     true
 }
 
-/// Every readable session, newest first.
-fn all_sessions(root: &Path) -> Vec<ResearchSession> {
-    let Ok(dir) = sessions_dir(root) else {
-        return Vec::new();
-    };
-    let mut sessions: Vec<ResearchSession> = std::fs::read_dir(dir)
+/// Every readable session file, one at a time: together they can be large.
+fn session_files<T: serde::de::DeserializeOwned>(root: &Path) -> impl Iterator<Item = T> {
+    sessions_dir(root)
+        .ok()
+        .and_then(|dir| std::fs::read_dir(dir).ok())
         .into_iter()
         .flatten()
         .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            load_session(root, name.strip_suffix(".json")?).ok()
-        })
-        .collect();
-    sessions.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| a.session_id.cmp(&b.session_id)));
-    sessions
+        .filter(|entry| entry.path().extension().is_some_and(|kind| kind == "json"))
+        .filter_map(|entry| serde_json::from_slice(&std::fs::read(entry.path()).ok()?).ok())
 }
 
-/// The newest stored candidate with this key.
+/// The newest stored candidate of each wanted key.
+fn stored_candidates(root: &Path, keys: &HashSet<String>) -> Vec<Candidate> {
+    let mut found: HashMap<String, (i64, Candidate)> = HashMap::new();
+    for session in session_files::<ResearchSession>(root) {
+        for candidate in session.candidates {
+            if keys.contains(&candidate.key)
+                && found.get(&candidate.key).is_none_or(|(created, _)| *created < session.created)
+            {
+                found.insert(candidate.key.clone(), (session.created, candidate));
+            }
+        }
+    }
+    found.into_values().map(|(_, candidate)| candidate).collect()
+}
+
 fn stored_candidate(root: &Path, key: &str) -> Option<Candidate> {
-    all_sessions(root)
-        .into_iter()
-        .flat_map(|session| session.candidates)
-        .find(|candidate| candidate.key == key)
+    stored_candidates(root, &HashSet::from([key.to_string()])).pop()
+}
+
+/// The part of a session file the list needs.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionHead {
+    session_id: String,
+    query: String,
+    depth: String,
+    status: String,
+    created: i64,
+    #[serde(default)]
+    stats: Stats,
+    #[serde(default)]
+    follow_up_of: Option<String>,
 }
 
 fn list_sessions(root: &Path, limit: usize) -> Vec<ResearchListed> {
-    all_sessions(root)
+    let mut heads: Vec<SessionHead> = session_files(root).collect();
+    heads.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| a.session_id.cmp(&b.session_id)));
+    heads
         .into_iter()
         .take(limit)
-        .map(|mut session| {
-            settle(&mut session);
+        .map(|head| {
+            let cut_off = matches!(head.status.as_str(), "queued" | "running")
+                && !active().contains(&head.session_id);
             ResearchListed {
-                session_id: session.session_id,
-                query: session.query,
-                depth: session.depth,
-                status: session.status,
-                created: session.created,
-                stats: session.stats,
-                follow_up_of: session.follow_up_of,
+                status: if cut_off { "failed".into() } else { head.status },
+                session_id: head.session_id,
+                query: head.query,
+                depth: head.depth,
+                created: head.created,
+                stats: head.stats,
+                follow_up_of: head.follow_up_of,
             }
         })
         .collect()
 }
 
 fn prune_cache(root: &Path) {
-    let used = all_sessions(root)
-        .iter()
-        .flat_map(|session| &session.candidates)
+    // The sessions are only read when something is old enough to go.
+    if !store::has_old_cache(root, CACHE_KEPT) {
+        return;
+    }
+    let used = session_files::<ResearchSession>(root)
+        .flat_map(|session| session.candidates)
         .filter_map(|candidate| store::key_sha(&candidate.key).map(str::to_owned))
         .collect();
     store::prune_cache(root, &used, CACHE_KEPT);
@@ -856,18 +882,21 @@ pub(crate) async fn materialise(
     root: PathBuf,
     keys: &[String],
 ) -> Result<(), String> {
-    let wanted: Vec<String> = keys.iter().take(100).map(|key| crate::study::normalize_key(key)).collect();
+    let wanted: HashSet<String> = keys.iter().take(100).map(|key| crate::study::normalize_key(key)).collect();
     let search = root.clone();
     let missing: Vec<Candidate> = crate::offload::read(move || {
-        Ok(wanted
-            .iter()
+        let unread = wanted
+            .into_iter()
             .filter(|key| {
                 store::key_sha(key).is_some_and(|sha| {
-                    !store::snapshot_exists(&search, sha) && !store::cache_exists(&search, sha)
+                    // Passages saved while offline are tried again.
+                    !store::snapshot_exists(&search, sha)
+                        && store::cache_source(&search, sha)
+                            .is_none_or(|(meta, _)| meta.extractor == store::PASSAGES_EXTRACTOR)
                 })
             })
-            .filter_map(|key| stored_candidate(&search, key))
-            .collect())
+            .collect();
+        Ok(stored_candidates(&search, &unread))
     })
     .await?;
     if missing.is_empty() {

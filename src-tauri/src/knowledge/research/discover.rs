@@ -767,7 +767,8 @@ impl<E: Env> Run<'_, E> {
                 .map(|earlier| (earlier.question.as_str(), earlier.answer.as_str()));
             let messages = answer::messages(&self.session.query, &self.inputs.today, &sources, earlier, budget);
             match self.stream(messages, &valid).await? {
-                Err(error) if provider_limits::is_too_large(&error) && shrunk < 2 => {
+                // Deep has made up to three calls already and may make five.
+                Err(error) if provider_limits::is_too_large(&error) && shrunk < if self.deep() { 1 } else { 2 } => {
                     shrunk += 1;
                     budget = provider_limits::smaller_budget(budget, provider_limits::too_large_limit(&error));
                 }
