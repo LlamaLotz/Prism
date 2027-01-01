@@ -22,6 +22,9 @@ import {
   rankLabelNodes,
   textureBytes,
 } from './graph/labelPool';
+import { registerAmbient, type AmbientHandle } from '../lib/ambient';
+import type { BackdropLook } from './backdrop/scenes';
+import { backdropLight, GraphBackdrop3D } from './graph/graphBackdrop3d';
 
 interface GraphView3DProps {
   graphData: { nodes: GraphNode[]; links: GraphLink[] };
@@ -53,6 +56,10 @@ interface GraphView3DProps {
   focusOverlay?: React.ReactNode;
   /** Trace glow applied natively to the real graph nodes and links. */
   traceGlow?: TraceGlow | null;
+  /** An AI trace is still arriving: it keeps the picture moving until it ends. */
+  traceRunning?: boolean;
+  /** Scene behind the graph; null or absent draws nothing. */
+  backdrop?: BackdropLook | null;
   buildNodeContextMenu?: (node: GraphNode | null) => ContextMenuEntry[];
   buildEmptyContextMenu?: (options: { onReset: () => void; autoRotate?: boolean; onToggleAutoRotate?: () => void }) => ContextMenuEntry[];
   /** High-scale banner action: switch to full-vault Brain 3D. */
@@ -167,6 +174,8 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   onClearTrace,
   focusOverlay,
   traceGlow,
+  traceRunning = false,
+  backdrop = null,
   buildNodeContextMenu,
   buildEmptyContextMenu,
   onSwitchToBrain3D,
@@ -191,7 +200,21 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   );
   const graphRef = useRef<any>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const pausedRef = useRef(false);
+  // The library's own loop stays paused: every frame of it is drawn from the
+  // shared scheduler, so a settled graph draws nothing.
+  const ambientRef = useRef<AmbientHandle | null>(null);
+  const awakeUntilRef = useRef(0);
+  const engineRunningRef = useRef(false);
+  const pointerHeldRef = useRef(false);
+  /** Something changed: draw, and keep drawing for `ms` while it takes effect. */
+  const wake = useCallback((ms = 250) => {
+    awakeUntilRef.current = Math.max(awakeUntilRef.current, performance.now() + ms);
+    ambientRef.current?.invalidate();
+  }, []);
+  const backdropRef = useRef<GraphBackdrop3D | null>(null);
+  const backdropTimeRef = useRef(0);
+  const traceRunningRef = useRef(traceRunning);
+  traceRunningRef.current = traceRunning;
   const graphVisible = useCallback(() => {
     const el = containerRef.current;
     return !!el && !document.hidden && el.clientWidth > 0 && el.clientHeight > 0;
@@ -244,6 +267,8 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   // a single tick, so an active drag suspends that budget (see beginNodeDrag).
   const [dragging, setDragging] = useState(false);
   const [autoRotate, setAutoRotate] = useState(autoRotateOnLoad && !prefersReducedMotion);
+  const autoRotateRef = useRef(autoRotate);
+  autoRotateRef.current = autoRotate;
   // Keep the runtime control synchronized when the saved preference changes
   // while this graph instance is already mounted. Reduce Motion suppresses
   // the automatic orbit; a manual toggle remains available.
@@ -251,7 +276,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     setAutoRotate(autoRotateOnLoad && !prefersReducedMotion);
   }, [autoRotateOnLoad, prefersReducedMotion]);
   const [tooltip, setTooltip] = useState<TooltipState | null>(null);
-  const tooltipTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const hoveredNodeRef = useRef<any>(null);
   const activeTitle = activeNote?.title?.toLowerCase();
   const lastTooltipRef = useRef('');
   const activeTitleRef = useRef(activeTitle);
@@ -360,8 +385,18 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
           ? (isDarkMode ? '#060608' : '#E2E5EB')
           : (isDarkMode ? '#0D0E12' : '#EDEDF0');
   const configuredNodeColor = /^#[0-9a-f]{6}$/i.test(nodeColor) ? nodeColor : COLOR_ACTIVE;
-  const configuredExistsColor = mixHex(configuredNodeColor, '#ffffff', 0.22);
-  const configuredHoverColor = mixHex(configuredNodeColor, '#ffffff', 0.35);
+  // On a light canvas pale nodes vanish, so they take a darker tone there.
+  const lightInk = (hex: string, amount: number) => (isDarkMode ? hex : mixHex(hex, '#000000', amount));
+  const configuredActiveColor = lightInk(configuredNodeColor, 0.2);
+  const configuredExistsColor = isDarkMode
+    ? mixHex(configuredNodeColor, '#ffffff', 0.22)
+    : mixHex(configuredNodeColor, '#000000', 0.4);
+  const configuredHoverColor = isDarkMode
+    ? mixHex(configuredNodeColor, '#ffffff', 0.35)
+    : mixHex(configuredNodeColor, '#000000', 0.15);
+  const topicColor = lightInk(TOPIC_COLOR, 0.4);
+  const topicHoverColor = lightInk(TOPIC_HOVER_COLOR, 0.3);
+  const folderColor = lightInk('#a78bfa', 0.3);
   const themeCacheKey = `|${themeStyle}|${themeMode}`;
 
   // ── ~100 ms visual tween state (hover glow, focus dim, trace fade) ────────
@@ -374,16 +409,16 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   const visualLastRef = useRef(0);
   const tracePulseBoostRef = useRef(0);
   const hoveredIdRef = useRef<string | null>(null);
-  const configuredColorsRef = useRef({
-    active: configuredNodeColor,
+  const nodeColors = {
+    active: configuredActiveColor,
     exists: configuredExistsColor,
     hover: configuredHoverColor,
-  });
-  configuredColorsRef.current = {
-    active: configuredNodeColor,
-    exists: configuredExistsColor,
-    hover: configuredHoverColor,
+    topic: topicColor,
+    topicHover: topicHoverColor,
+    folder: folderColor,
   };
+  const configuredColorsRef = useRef(nodeColors);
+  configuredColorsRef.current = nodeColors;
   const isGlassRef = useRef(isGlassTheme);
   isGlassRef.current = isGlassTheme;
   const applyNodeVisualsRef = useRef<() => void>(() => {});
@@ -409,15 +444,15 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
 
       const normalHex =
         kind === 'topic'
-          ? TOPIC_COLOR
+          ? colors.topic
           : isActive
             ? colors.active
             : kind === 'folder'
-              ? '#a78bfa'
+              ? colors.folder
               : mesh.userData.exists
                 ? colors.exists
                 : COLOR_MISSING;
-      const hoverHex = kind === 'topic' ? TOPIC_HOVER_COLOR : colors.hover;
+      const hoverHex = kind === 'topic' ? colors.topicHover : colors.hover;
       _baseColorTmp.set(normalHex);
       _hoverColorTmp.set(hoverHex);
       _blendColorTmp.copy(_baseColorTmp).lerp(_hoverColorTmp, hover);
@@ -489,7 +524,8 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
           traceIntensity += pulseBoost;
         }
       }
-      const baseIntensity = baseEmissive * (1 + 0.45 * hover);
+      // Emissive light washes the darker tone out again on a light canvas.
+      const baseIntensity = baseEmissive * (1 + 0.45 * hover) * (themeModeRef.current === 'dark' ? 1 : 0.3);
       const emissiveIntensity = baseIntensity + (traceIntensity - baseIntensity) * traceFade;
 
       const material = mesh.material as any;
@@ -546,6 +582,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
         halo.visible = haloOpacity > 0.01;
       }
     }
+    wake();
   };
   applyNodeVisualsRef.current = applyNodeVisuals;
 
@@ -737,9 +774,9 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   };
 
   const colorForNode = (node: any) => {
-    if (node.kind === 'topic') return TOPIC_COLOR;
-    if (activeTitleRef.current && node.title?.toLowerCase() === activeTitleRef.current) return configuredNodeColor;
-    return node.kind==='folder' ? '#a78bfa' : node.exists ? configuredExistsColor : COLOR_MISSING;
+    if (node.kind === 'topic') return topicColor;
+    if (activeTitleRef.current && node.title?.toLowerCase() === activeTitleRef.current) return configuredActiveColor;
+    return node.kind==='folder' ? folderColor : node.exists ? configuredExistsColor : COLOR_MISSING;
   };
 
   // ── Canvas-texture label sprites ─────────────────────────────────────
@@ -897,6 +934,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       () => performance.now() - started < 8,
     );
     syncLabels();
+    wake();
     if (labelPoolRef.current!.pending) labelRafRef.current = requestAnimationFrame(() => pumpLabelsRef.current());
   };
 
@@ -1110,13 +1148,6 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       setTooltip(next);
     } catch {}
   };
-  const startTooltipPoll = (node: any) => {
-    if (tooltipTimerRef.current) clearInterval(tooltipTimerRef.current);
-    tooltipTimerRef.current = setInterval(() => updateTooltip(node), 120);
-  };
-  const stopTooltipPoll = () => {
-    if (tooltipTimerRef.current) { clearInterval(tooltipTimerRef.current); tooltipTimerRef.current = null; }
-  };
 
   const handleNodeHover = useCallback((node: any | null) => {
     const nextId = node?.id ?? null;
@@ -1139,13 +1170,13 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       hoverFocusRef.current?.(null);
     }
 
-    if (!node) { stopTooltipPoll(); setTooltip(null); return; }
+    hoveredNodeRef.current = node;
+    if (!node) { setTooltip(null); return; }
     updateTooltip(node);
-    startTooltipPoll(node);
   }, [activeTitle, configuredNodeColor, configuredExistsColor, configuredHoverColor, kickVisualLoop]);
 
   const handlePointerLeave = useCallback(() => {
-    stopTooltipPoll();
+    hoveredNodeRef.current = null;
     setTooltip(null);
     lastHoveredIdRef.current = null;
     hoveredIdRef.current = null;
@@ -1174,8 +1205,8 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       return link?.kind === 'topic'
         ? TOPIC_LINK_COLOR
         : isGlassTheme
-          ? (isDarkMode ? 'rgba(255, 255, 255, 0.25)' : 'rgba(0, 0, 0, 0.20)')
-          : (isDarkMode ? LINK_COLOR_DARK : 'rgba(30, 41, 59, 0.15)');
+          ? (isDarkMode ? 'rgba(255, 255, 255, 0.25)' : '#475569')
+          : (isDarkMode ? LINK_COLOR_DARK : '#475569');
     },
     [configuredNodeColor, isDarkMode, isGlassTheme, traceLink, traceGlow]
   );
@@ -1240,7 +1271,10 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     setDragging(false);
   }, []);
 
+  const handleEngineTick = useCallback(() => { engineRunningRef.current = true; }, []);
+
   const handleEngineStop = useCallback(() => {
+    engineRunningRef.current = false;
     if (!pendingFrameRef.current) return;
     pendingFrameRef.current = false;
     updateBackground();
@@ -1269,6 +1303,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     const dir = new THREE.Vector3(0.55, 0.8, 0.95).normalize();
     const pos = new THREE.Vector3(cx, cy, cz).addScaledVector(dir, dist);
     updateBackground();
+    wake(duration + 200);
     g.cameraPosition?.({ x: pos.x, y: pos.y, z: pos.z }, { x: cx, y: cy, z: cz }, duration);
   };
 
@@ -1369,7 +1404,6 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   useEffect(() => {
     const g = graphRef.current, controls = g?.controls?.();
     if (!controls) return;
-    controls.autoRotate = autoRotate;
     controls.autoRotateSpeed = autoRotate ? autoRotateSpeed : 0;
   }, [autoRotate, autoRotateSpeed]);
 
@@ -1404,6 +1438,34 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       if (bgObjectRef.current) { scene.remove(bgObjectRef.current); disposeBackground(bgObjectRef.current); bgObjectRef.current = null; }
     };
   }, [backgroundPattern, configuredNodeColor, isGlassTheme, isDarkMode, darkVariant, canvasBackgroundColor, bioluminescenceActive, graphData.nodes.length]);
+
+  // The backdrop lives in the same scene; the key light takes its direction
+  // and a little of its tint. Declared after the theme effect, which rebuilds
+  // the lights.
+  useEffect(() => {
+    const scene: THREE.Scene | undefined = graphRef.current?.scene?.();
+    if (!scene) return;
+    if (backdrop && !backdropRef.current) {
+      backdropRef.current = new GraphBackdrop3D(() => wake());
+      scene.add(backdropRef.current.group);
+    }
+    backdropRef.current?.setSize(size.width, size.height);
+    backdropRef.current?.setLook(backdrop);
+    const source = backdrop ? backdropLight(backdrop.scene) : null;
+    for (const child of scene.children) {
+      const light = child as THREE.DirectionalLight;
+      // The rim light from behind keeps its place.
+      if (!light.isDirectionalLight || light.position.y <= 0) continue;
+      const original: { position: THREE.Vector3; colour: THREE.Color } =
+        (light.userData.original ??= { position: light.position.clone(), colour: light.color.clone() });
+      light.position.copy(original.position);
+      light.color.copy(original.colour);
+      if (!source) continue;
+      light.position.set(...source.position);
+      light.color.lerp(new THREE.Color(source.colour), 0.6);
+    }
+    wake();
+  }, [backdrop, size, backgroundPattern, configuredNodeColor, isGlassTheme, isDarkMode, canvasBackgroundColor, wake]);
 
   // Attach / detach ONLY the UnrealBloomPass on ForceGraph3D's
   // postProcessingComposer. The composer always starts with a RenderPass; a
@@ -1507,7 +1569,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   useEffect(() => {
     return () => {
       detachBloomPass();
-      stopTooltipPoll();
+      hoveredNodeRef.current = null;
       if (graphRef.current) { const controls = graphRef.current.controls?.(); if (controls) controls.dispose?.(); }
       if (focusRafRef.current !== null) cancelAnimationFrame(focusRafRef.current);
       if (tracePulseRef.current !== null) cancelAnimationFrame(tracePulseRef.current);
@@ -1525,6 +1587,8 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       sphereGeoRef.current?.dispose();
       for (const m of matCacheRef.current.values()) m.dispose();
       labelPoolRef.current?.clear();
+      backdropRef.current?.dispose();
+      backdropRef.current = null;
       ringTextureRef.current?.dispose();
       glowTextureRef.current?.dispose();
       nodeMeshesRef.current.clear();
@@ -1537,6 +1601,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   const handleResetCamera = () => {
     const g = graphRef.current; if (!g) return;
     const duration = reduceMotionRef.current ? 0 : 600;
+    wake(duration + 200);
     try { g.zoomToFit?.(duration, 40); } catch { frameCamera(duration); }
   };
 
@@ -1611,27 +1676,79 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       } catch { /* renderer unavailable during teardown */ }
     };
 
+    let hidden = false;
     const applyVisibility = () => {
-      const g = graphRef.current;
-      if (!g) return;
-      const visible = graphVisible();
-      if (!visible) {
-        if (!pausedRef.current) {
-          pausedRef.current = true;
-          if (tooltipTimerRef.current) {
-            clearInterval(tooltipTimerRef.current);
-            tooltipTimerRef.current = null;
-          }
-          try { g.pauseAnimation?.(); } catch { /* already paused */ }
-        }
-      } else if (pausedRef.current) {
-        pausedRef.current = false;
-        try { g.resumeAnimation?.(); } catch { /* retry on next frame */ }
+      if (!graphRef.current) return;
+      if (!graphVisible()) {
+        hidden = true;
+      } else if (hidden) {
+        hidden = false;
         applyNodeVisualsRef.current();
         kickVisualLoop();
         if (traceGlowRef.current) startTracePulse();
       }
+      wake();
     };
+
+    let lastStep = 0;
+    let lastTooltipAt = 0;
+    let controls: any = null;
+    const onCameraChange = () => wake();
+    /** Draws one frame of the force graph; true while it is still moving. */
+    const drawFrame = (now: number, dt: number, energy: number) => {
+      const g = graphRef.current;
+      if (!g) return false;
+      const focused = document.hasFocus();
+      if (!controls) {
+        controls = g.controls?.();
+        controls?.addEventListener?.('change', onCameraChange);
+      }
+      const orbit = autoRotateRef.current && focused;
+      // The first frame after a pause would turn by the whole pause at once.
+      if (controls) controls.autoRotate = orbit && now - lastStep < 100;
+      lastStep = now;
+      const sky = backdropRef.current;
+      if (sky?.active) {
+        if (!reduceMotionRef.current) backdropTimeRef.current += dt * energy;
+        sky.update(backdropTimeRef.current, g.camera());
+      }
+      // Resuming runs one tick of the library at once; pausing drops the next.
+      g.resumeAnimation?.();
+      g.pauseAnimation?.();
+      // The tooltip follows its node a few times a second; each move of it is a
+      // React render.
+      const tooltipDue = !!hoveredNodeRef.current && now - lastTooltipAt >= 120;
+      if (tooltipDue) {
+        lastTooltipAt = now;
+        updateTooltip(hoveredNodeRef.current);
+      }
+      return (
+        orbit ||
+        engineRunningRef.current ||
+        !!dragTuningRef.current ||
+        pointerHeldRef.current ||
+        now < awakeUntilRef.current ||
+        (traceRunningRef.current && focused && !reduceMotionRef.current) ||
+        [visualRafRef, focusRafRef, tracePulseRef, labelRafRef].some((ref) => ref.current !== null)
+      );
+    };
+
+    const onPointerDown = () => { pointerHeldRef.current = true; wake(); };
+    const onPointerUp = () => {
+      if (!pointerHeldRef.current) return;
+      pointerHeldRef.current = false;
+      wake();
+    };
+    const onActivity = () => wake();
+    el.addEventListener('pointerdown', onPointerDown, true);
+    el.addEventListener('pointermove', onActivity, true);
+    el.addEventListener('pointerleave', onActivity);
+    el.addEventListener('wheel', onActivity, { capture: true, passive: true });
+    el.addEventListener('webglcontextrestored', onActivity, true);
+    window.addEventListener('pointerup', onPointerUp, true);
+    window.addEventListener('pointercancel', onPointerUp, true);
+    // Auto-rotate stops with the window's focus and starts again with it.
+    window.addEventListener('focus', onActivity);
 
     capPixelRatio();
     const observer = new ResizeObserver((entries) => {
@@ -1644,22 +1761,44 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     observer.observe(el);
     document.addEventListener('visibilitychange', applyVisibility);
     // Wait one frame so the ForceGraph3D animation loop is initialized before
-    // pausing/resuming it and before capping the renderer pixel ratio.
+    // stopping it and before capping the renderer pixel ratio.
     raf = requestAnimationFrame(() => {
       raf = 0;
       if (disposed) return;
       capPixelRatio();
-      applyVisibility();
+      graphRef.current?.pauseAnimation?.();
+      ambientRef.current = registerAmbient({
+        frame: drawFrame,
+        isVisible: graphVisible,
+        // Trace particles and the backdrop are what moves by itself.
+        drifts: () => !reduceMotionRef.current && (!!traceGlowRef.current?.links.size || !!backdropRef.current?.active),
+      });
+      wake(1000);
     });
 
     return () => {
       disposed = true;
       if (raf) cancelAnimationFrame(raf);
+      ambientRef.current?.dispose();
+      ambientRef.current = null;
+      controls?.removeEventListener?.('change', onCameraChange);
+      el.removeEventListener('pointerdown', onPointerDown, true);
+      el.removeEventListener('pointermove', onActivity, true);
+      el.removeEventListener('pointerleave', onActivity);
+      el.removeEventListener('wheel', onActivity, true);
+      el.removeEventListener('webglcontextrestored', onActivity, true);
+      window.removeEventListener('pointerup', onPointerUp, true);
+      window.removeEventListener('pointercancel', onPointerUp, true);
+      window.removeEventListener('focus', onActivity);
       observer.disconnect();
       document.removeEventListener('visibilitychange', applyVisibility);
-      pausedRef.current = false;
     };
-  }, [graphVisible, kickVisualLoop]);
+  }, [graphVisible, kickVisualLoop, wake]);
+
+  // Data, theme, colours, focus, trace, labels and size all arrive as a commit.
+  useEffect(() => {
+    wake();
+  });
 
   const renderedNoteCount = useMemo(
     () =>
@@ -1715,6 +1854,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       <div
         ref={containerRef}
         data-bioluminescence={bioluminescence ? 'true' : 'false'}
+        data-graph-backdrop={backdrop?.scene ?? 'none'}
         className="graph-canvas flex-1 overflow-hidden relative bg-[var(--color-base)]"
         title="Drag to rotate • Scroll to zoom • Right-drag to pan"
         onPointerLeave={handlePointerLeave}
@@ -1724,12 +1864,14 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
           controlType="orbit"
           backgroundColor={canvasBackgroundColor}
           nodeThreeObject={nodeThreeObject} linkColor={linkColor}
+          linkOpacity={isDarkMode ? 0.2 : 0.45}
           linkWidth={linkWidth} linkDirectionalParticles={particleCount} linkDirectionalParticleSpeed={0.006}
           linkDirectionalParticleWidth={1.7} linkDirectionalParticleColor={particleColor}
           onNodeClick={handleNodeClick} onNodeHover={handleNodeHover}
           onNodeDrag={beginNodeDrag} onNodeDragEnd={endNodeDrag}
           onBackgroundClick={() => { clearFocusRef.current?.(); clearTraceRef.current?.(); }}
           onEngineStop={handleEngineStop}
+          onEngineTick={handleEngineTick}
           warmupTicks={prefersReducedMotion ? 160 : 0}
           cooldownTicks={prefersReducedMotion && !dragging ? 1 : Infinity}
           cooldownTime={prefersReducedMotion && !dragging ? 0 : 1200}

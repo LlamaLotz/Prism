@@ -1,5 +1,6 @@
 import { afterSaves, forgetUnsaved, readNote, writeNote } from '../services/noteIO';
 import { serialQueue } from '../services/serialQueue';
+import { fitsHistory, reportCheckpointFailure } from '../services/noteHistory';
 import { invoke } from '@tauri-apps/api/core';
 
 // Contract mirrors for the offline structure commands. The service owns the
@@ -1110,16 +1111,21 @@ export interface OpenedVault {
   vaultPath: string;
 }
 
-// One entry in a note's version timeline: the original snapshot (versionId
-// null) or a later delta, reconstructed to its full content so the frontend
-// never has to apply patches.
-// Shape returned by `get_all_reconstructed_versions`: Tauri serializes Rust
-// struct fields as-is (snake_case), so these match the wire format exactly.
-export interface ReconstructedVersion {
-  note_path: string;
+// One entry in a note's version timeline: the oldest original (version_id
+// null) or a later version. Text is fetched per version.
+// Tauri serializes Rust struct fields as they are (snake_case).
+export interface NoteVersionInfo {
   version_id: number | null;
-  content: string;
   created_at: string;
+  added: number;
+  removed: number;
+  size: number;
+}
+
+export interface NoteVersionText {
+  content: string;
+  /** Line patch (` `, `+`, `-`) from the compared text to this version. */
+  changes: string | null;
 }
 
 export interface AppSettings {
@@ -1416,13 +1422,24 @@ export const tauriAPI = {
   // Space-optimized delta version history: records a snapshot only when the
   // frontend explicitly asks (explicit save, note switch/unmount, formatter
   // run, 30s idle debounce) — never per autosave.
+  // A failure is logged here and shown once, so callers that only checkpoint
+  // may ignore it. Notes over the history limit are left out.
   recordNoteVersion: async (notePath: string, content: string): Promise<number | null> => {
-    return await invoke<number | null>('record_note_version', { notePath, content });
+    if (!fitsHistory(content)) return null;
+    try {
+      return await invoke<number | null>('record_note_version', { notePath, content });
+    } catch (error) {
+      reportCheckpointFailure(notePath, error);
+      throw error;
+    }
   },
-  // Full version timeline for a note (base snapshot + every delta, each
-  // reconstructed to its full content). Powers the Time Machine restore UI.
-  getNoteVersionHistory: async (notePath: string): Promise<ReconstructedVersion[]> => {
-    return await invoke<ReconstructedVersion[]>('get_all_reconstructed_versions', { notePath });
+  // The version timeline of a note, oldest first, without the texts.
+  getNoteVersions: async (notePath: string): Promise<NoteVersionInfo[]> => {
+    return await invoke<NoteVersionInfo[]>('get_note_history', { notePath });
+  },
+  // One version's text; with `current`, also what differs from it.
+  getNoteVersion: async (notePath: string, versionId: number | null, current: string | null): Promise<NoteVersionText> => {
+    return await invoke<NoteVersionText>('reconstruct_note_version', { notePath, targetDeltaId: versionId ?? 0, current });
   },
   renameFolder: async (data: { vaultPath: string; oldRelativePath: string; newRelativePath: string }): Promise<{ success: boolean; error?: string }> => {
     try {
@@ -1719,7 +1736,6 @@ export interface ResearchPhaseEvent {
 export interface NotebookResearchRequest {
   key: number;
   depth: ResearchDepth;
-  query?: string;
 }
 
 export interface ResearchCandidatesEvent {

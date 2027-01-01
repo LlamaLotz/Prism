@@ -370,7 +370,7 @@ test('3D Brain with Bioluminescence OFF keeps unsaturated cortical dust visible 
       /* ignore */
     }
   });
-  await page.goto(`${appUrl}?view=graph&theme=industrial&mode=dark&variant=pure-black&graph3d=brain&braindisplay=living`);
+  await page.goto(`${appUrl}?view=graph&theme=industrial&mode=dark&variant=pure-black&graph3d=brain&braindisplay=living&graphbackdrop=none`);
   await waitSettled(page);
   const brain = page.locator('[data-brain-graph]');
   const canvas = brain.locator('canvas');

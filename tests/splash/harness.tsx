@@ -28,12 +28,16 @@ const harness = {
   visible: initialVisible,
   setLoading: (_value: boolean) => {},
   setVisible: (_value: boolean) => {},
+  /** Settings arriving with another icon. */
+  setLogo: (_value: string) => {},
 };
 Object.assign(window, { splashHarness: harness });
 
 function SplashHarness() {
   const [visible, setVisible] = useState(initialVisible);
   const [loading, setLoadingState] = useState(initialLoading);
+  const [icon, setIcon] = useState(logo);
+  harness.setLogo = setIcon;
 
   const setLoading = (value: boolean) => {
     record('loading', value);
@@ -54,7 +58,7 @@ function SplashHarness() {
       {visible ? (
         <SplashScreen
           isLoading={loading}
-          logo={logo}
+          logo={icon}
           onFadeStart={() => record('fadeStart')}
           onFinish={() => {
             record('finish');

@@ -1,24 +1,33 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { X, RotateCcw, History as HistoryIcon } from './icons';
-import { ReconstructedVersion } from '../types';
+import { NoteVersionInfo, NoteVersionText } from '../types';
 import { ErrorDetails } from '../utils/errors';
 
 interface VersionHistoryRulerProps {
   noteTitle: string;
-  /** Versions oldest → newest; versions[0] is the original base snapshot. */
-  versions: ReconstructedVersion[];
+  /** Versions oldest → newest; versions[0] is the oldest original. */
+  versions: NoteVersionInfo[];
   loading: boolean;
   error: ErrorDetails | null;
+  restoreError: string | null;
   restoring: boolean;
-  onRestore: (version: ReconstructedVersion) => void;
+  /** The note is too large for new versions to be saved. */
+  tooLarge: boolean;
+  currentText: string;
+  /** A version's text; with `current`, also what differs from it. */
+  loadVersion: (versionId: number | null, current: string | null) => Promise<NoteVersionText>;
+  onRestore: (versionId: number | null) => void;
   onClose: () => void;
 }
 
 // Fixed width of each tick slot (px). With padding of `calc(50% - 20px)` on
 // the track, tick `i` is dead-center at scrollLeft = i * TICK_SLOT_WIDTH.
 const TICK_SLOT_WIDTH = 40;
-// Preview cap — a huge historical version shouldn't jank the scrub.
+// Preview caps — a huge version shouldn't jank the scrub.
 const PREVIEW_MAX_CHARS = 50000;
+const PREVIEW_MAX_ROWS = 1500;
+const CONTEXT_LINES = 3;
+const CACHED_VERSIONS = 20;
 
 // The scrubbed-content preview is the heaviest subtree in the modal (up to
 // 50k chars of laid-out text). Memoized so a re-render that doesn't change the
@@ -30,6 +39,57 @@ const VersionPreview = React.memo(function VersionPreview({ content }: { content
         ? content.slice(0, PREVIEW_MAX_CHARS) + '\n… (preview truncated)'
         : content}
     </pre>
+  );
+});
+
+type Row = { mark: '+' | '-' | ' ' | 'gap'; text: string };
+
+/** The changed lines of a patch, each with a few unchanged lines around it. */
+const changeRows = (patch: string): Row[] => {
+  const lines = patch.split('\n');
+  const near = new Uint8Array(lines.length);
+  lines.forEach((line, i) => {
+    if (line[0] === '+' || line[0] === '-') {
+      near.fill(1, Math.max(0, i - CONTEXT_LINES), i + CONTEXT_LINES + 1);
+    }
+  });
+  const rows: Row[] = [];
+  let hidden = 0;
+  const closeGap = () => {
+    if (hidden > 0) rows.push({ mark: 'gap', text: `${hidden} unchanged ${hidden === 1 ? 'line' : 'lines'}` });
+    hidden = 0;
+  };
+  for (let i = 0; i < lines.length && rows.length < PREVIEW_MAX_ROWS; i++) {
+    if (!near[i]) {
+      hidden++;
+      continue;
+    }
+    closeGap();
+    rows.push({ mark: lines[i][0] as Row['mark'], text: lines[i].slice(1, 2000) });
+  }
+  closeGap();
+  if (rows.length >= PREVIEW_MAX_ROWS) rows.push({ mark: 'gap', text: 'preview truncated' });
+  return rows;
+};
+
+const VersionChanges = React.memo(function VersionChanges({ patch }: { patch: string }) {
+  if (!patch) return <p className="text-xs text-slate-500">Same text as the current note.</p>;
+  return (
+    <div className="font-mono text-xs leading-relaxed text-slate-300">
+      {changeRows(patch).map((row, i) =>
+        row.mark === 'gap' ? (
+          <div key={i} className="text-slate-500 italic pl-5">{row.text}</div>
+        ) : (
+          <div key={i} className="version-history-line flex" data-change={row.mark === '+' ? 'added' : row.mark === '-' ? 'removed' : undefined}>
+            <span className="w-5 shrink-0 select-none font-bold">
+              {row.mark === '-' ? '−' : row.mark}
+              {row.mark !== ' ' && <span className="sr-only">{row.mark === '+' ? ' only in this version: ' : ' only in the current note: '}</span>}
+            </span>
+            <span className="whitespace-pre-wrap break-words min-w-0 version-history-line-text">{row.text || ' '}</span>
+          </div>
+        ),
+      )}
+    </div>
   );
 });
 
@@ -53,38 +113,26 @@ const fmtTime = (iso: string): string => {
     : 'Unknown time';
 };
 
-const sameDay = (a: string, b: string): boolean => {
-  const da = parseCreated(a);
-  const db = parseCreated(b);
-  return !!da && !!db && da.toDateString() === db.toDateString();
-};
-
-// Lightweight Set-based line diff for the "+N / -M" badge between the
-// selected version and the one before it.
-const diffStats = (older: string, newer: string): { added: number; removed: number } => {
-  const la = new Set(older.split('\n'));
-  const lb = new Set(newer.split('\n'));
-  let added = 0;
-  let removed = 0;
-  for (const l of lb) if (!la.has(l)) added++;
-  for (const l of la) if (!lb.has(l)) removed++;
-  return { added, removed };
-};
+const fmtSize = (bytes: number): string =>
+  bytes < 1024 ? `${bytes} B` : `${Math.round(bytes / 1024)} KB`;
 
 /**
  * iOS Timer-style horizontal version-history scrubber. A scrollable ruler of
  * tick marks sits under a fixed center pointer; scrolling (or arrow keys)
- * aligns a version under the marker, the preview below updates live, and
- * [ Restore Version ] commits the scrubbed state. The versions already carry
- * full reconstructed content (from get_all_reconstructed_versions), so
- * scrubbing previews instantly without per-scrub IPC.
+ * aligns a version under the marker, the preview below follows, and
+ * "Restore version" commits the scrubbed state. Texts are fetched per version
+ * and the last few are kept.
  */
 export const VersionHistoryRuler: React.FC<VersionHistoryRulerProps> = ({
   noteTitle,
   versions,
   loading,
   error,
+  restoreError,
   restoring,
+  tooLarge,
+  currentText,
+  loadVersion,
   onRestore,
   onClose,
 }) => {
@@ -94,12 +142,9 @@ export const VersionHistoryRuler: React.FC<VersionHistoryRulerProps> = ({
   // `setSelectedVersion` in the parent, which re-rendered the ENTIRE editor
   // tree (CodeMirror, LinkHub, preview) on every scrub step — that was the
   // scrollbar jank. The ruler is the only consumer, so it owns the state.
-  // The modal remounts per open, so this starts fresh (base version selected
-  // once versions load below).
-  const [selected, setSelected] = useState<ReconstructedVersion | null>(null);
-  // Latest selection mirrored for the rAF scrub callback (runs after render).
-  const selectedRef = useRef(selected);
-  selectedRef.current = selected;
+  // `undefined` is "nothing chosen yet": the newest version.
+  const [selected, setSelected] = useState<number | null | undefined>(undefined);
+  const [showChanges, setShowChanges] = useState(false);
   // Even-pixel card width: the ruler's `calc(50% - 20px)` padding and the
   // left-1/2 pointer both need an even container so 50% never lands on a
   // .5px fraction (which pushes the 1px stem/ticks onto a half-pixel grid and
@@ -128,21 +173,49 @@ export const VersionHistoryRuler: React.FC<VersionHistoryRulerProps> = ({
   // pointer-up doesn't re-center on a tick (standard drag-vs-click guard).
   const suppressClickRef = useRef(false);
 
-  const sel = selected ?? versions[0] ?? null;
-  // Once versions arrive, anchor the selection on the base snapshot (matches
-  // the old Editor-owned default of versions[0]).
-  const prevVersionLenRef = useRef(0);
-  if (selected === null && versions.length > 0 && prevVersionLenRef.current === 0) {
-    prevVersionLenRef.current = versions.length;
-    setSelected(versions[0]);
-  }
-
   const selIdx = useMemo(() => {
-    const selId = sel?.version_id ?? null;
-    if (selId === null) return versions.findIndex((v) => v.version_id === null);
-    return versions.findIndex((v) => v.version_id === selId);
-  }, [versions, sel]);
-  const boundedSelIdx = Math.max(0, selIdx);
+    const at = versions.findIndex((v) => v.version_id === selected);
+    return at >= 0 ? at : versions.length - 1;
+  }, [versions, selected]);
+  const sel = versions[selIdx] ?? null;
+
+  // The preview of the selected version. Answers for versions scrubbed past are
+  // dropped, and until the next one arrives the last stays on screen.
+  const cacheRef = useRef(new Map<string, { compared: string | null; result: NoteVersionText }>());
+  const [preview, setPreview] = useState<{ key: string; result?: NoteVersionText; failed?: boolean } | null>(null);
+  const compared = showChanges ? currentText : null;
+  const previewKey = sel ? `${sel.version_id ?? 'base'}${showChanges ? ':changes' : ''}` : '';
+  const loadRef = useRef(loadVersion);
+  loadRef.current = loadVersion;
+  useEffect(() => {
+    if (!sel) return;
+    const hit = cacheRef.current.get(previewKey);
+    if (hit && hit.compared === compared) {
+      setPreview({ key: previewKey, result: hit.result });
+      return;
+    }
+    let stale = false;
+    const timer = window.setTimeout(() => {
+      loadRef.current(sel.version_id, compared).then(
+        (result) => {
+          if (stale) return;
+          const cache = cacheRef.current;
+          cache.delete(previewKey);
+          cache.set(previewKey, { compared, result });
+          if (cache.size > CACHED_VERSIONS) cache.delete(cache.keys().next().value!);
+          setPreview({ key: previewKey, result });
+        },
+        () => {
+          if (!stale) setPreview({ key: previewKey, failed: true });
+        },
+      );
+    }, 60);
+    return () => {
+      stale = true;
+      window.clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [previewKey, compared]);
 
   // Snap the track so tick `index` sits dead-center under the pointer. With
   // the fixed slot width and `calc(50% - 20px)` edge padding, the exact
@@ -216,9 +289,8 @@ export const VersionHistoryRuler: React.FC<VersionHistoryRulerProps> = ({
       scrubPendingRef.current = null;
       if (idx === null) return;
       const v = versions[idx];
-      // Same-reference setState bails out in React; the ref keeps the guard
-      // correct even though the rAF fires after the render.
-      if (v && v !== selectedRef.current) setSelected(v);
+      // Setting the same id again bails out in React.
+      if (v) setSelected(v.version_id);
     });
   };
   // Cancel any pending scrub on unmount (modal close mid-scrub).
@@ -291,23 +363,15 @@ export const VersionHistoryRuler: React.FC<VersionHistoryRulerProps> = ({
     }
   };
 
-  // Major ticks: the current selection, the base + newest versions, every 5th
-  // version, and any version that starts a new day.
-  const isMajor = (i: number) =>
-    i === boundedSelIdx ||
-    i === 0 ||
-    i === versions.length - 1 ||
-    i % 5 === 0 ||
-    (i > 0 && !sameDay(versions[i - 1].created_at, versions[i].created_at));
+  // Major ticks: the current selection, the original + newest versions, every
+  // 5th version, and any version that starts a new day.
+  const dayStarts = useMemo(() => {
+    const days = versions.map((v) => parseCreated(v.created_at)?.toDateString());
+    return days.map((day, i) => i % 5 === 0 || i === days.length - 1 || day !== days[i - 1]);
+  }, [versions]);
 
   const isBase = !!sel && sel.version_id === null;
-  // The +N/-M badge splits two full version bodies into line sets — only
-  // recompute when the selection (or the version list) actually changes, not
-  // on every parent re-render.
-  const diff = useMemo(() => {
-    if (!sel) return { added: 0, removed: 0 };
-    return diffStats(versions[boundedSelIdx - 1]?.content ?? '', sel.content);
-  }, [sel, boundedSelIdx, versions]);
+  const shown = preview?.result;
 
   return (
     <div ref={overlayRef} className="absolute inset-0 z-30 flex items-center justify-center px-6 pointer-events-none version-history-scrim">
@@ -335,8 +399,9 @@ export const VersionHistoryRuler: React.FC<VersionHistoryRulerProps> = ({
         {loading ? (
           <div className="py-10 text-center text-xs text-slate-500">Loading versions…</div>
         ) : error ? (
-          <div className="py-10 text-center text-xs text-red-400">
-            <div>{error.human}</div>
+          <div className="py-10 text-center text-xs text-red-400" role="alert">
+            <div className="font-semibold">Could not load version history.</div>
+            <div className="mt-1">{error.human}</div>
             <details className="mt-2 text-left text-slate-500 max-w-lg mx-auto">
               <summary className="cursor-pointer text-center">Raw error</summary>
               <pre className="mt-1 max-h-28 overflow-auto whitespace-pre-wrap break-words font-mono">{error.raw}</pre>
@@ -344,11 +409,17 @@ export const VersionHistoryRuler: React.FC<VersionHistoryRulerProps> = ({
           </div>
         ) : versions.length === 0 ? (
           <div className="py-10 text-center text-xs text-slate-500 px-6">
-            No saved versions yet. Versions are snapshotted on explicit save (Ctrl/Cmd+S), when you switch notes,
-            and after quiet editing pauses — the original file is always kept as the base.
+            {tooLarge
+              ? 'This note is larger than 512 KB, so no versions of it are saved.'
+              : 'No saved versions yet. A version is saved when you press Ctrl/Cmd+S, switch to another note or pause while editing. The oldest text is always kept.'}
           </div>
         ) : (
           <>
+            {tooLarge && (
+              <p role="status" className="mb-2 text-xs text-amber-400">
+                This note is larger than 512 KB, so no new versions of it are saved and older ones cannot be restored.
+              </p>
+            )}
             {/* Ruler track + fixed center pointer */}
             <div className="relative">
               {/* 1px crisp pointer: centered with flexbox (inset-x-0 + justify)
@@ -394,8 +465,8 @@ export const VersionHistoryRuler: React.FC<VersionHistoryRulerProps> = ({
                 className="no-scrollbar overflow-x-auto cursor-grab active:cursor-grabbing touch-pan-y outline-none h-14 flex items-end timeline-track select-none"
               >
                 {versions.map((v, i) => {
-                  const selected = i === boundedSelIdx;
-                  const major = isMajor(i);
+                  const selected = i === selIdx;
+                  const major = dayStarts[i];
                   return (
                     <button
                       key={v.version_id ?? 'base'}
@@ -429,27 +500,28 @@ export const VersionHistoryRuler: React.FC<VersionHistoryRulerProps> = ({
             </div>
 
             {/* Restore + info row */}
-            <div className="flex items-center justify-between gap-3 mt-3">
+            <div className="flex flex-wrap items-center justify-between gap-3 mt-3">
               <button
-                onClick={() => sel && onRestore(sel)}
-                disabled={!sel || restoring}
-                title={
-                  isBase
-                    ? 'Restore the original snapshot (current content is snapshotted first)'
-                    : 'Restore this version (current content is snapshotted first)'
-                }
+                onClick={() => sel && onRestore(sel.version_id)}
+                disabled={!sel || restoring || tooLarge}
+                title="The current text is saved to version history first"
                 className="flex items-center gap-1.5 bg-brand-500 hover:bg-brand-600 text-white text-xs font-semibold px-4 py-2 rounded-xl transition-colors disabled:opacity-40 disabled:hover:bg-brand-500 shrink-0"
               >
                 <RotateCcw className="w-3.5 h-3.5" filled />
-                {restoring ? 'Restoring…' : 'Restore Version'}
+                {restoring ? 'Restoring…' : 'Restore version'}
               </button>
-              <div className="flex items-center gap-2 min-w-0 justify-end">
-                <span className="text-xs text-slate-500 shrink-0">
-                  {isBase ? 'Original snapshot' : `Version ${versions.length - selIdx} of ${versions.length}`}
+              <div className="flex flex-wrap items-center gap-2 min-w-0 justify-end">
+                <span className="text-xs text-slate-500 shrink-0" data-testid="version-position">
+                  {isBase ? 'Original' : `Version ${selIdx + 1} of ${versions.length}`}
+                  {sel ? ` · ${fmtSize(sel.size)}` : ''}
                 </span>
-                {!isBase && (
-                  <span className="text-xs font-bold px-1.5 py-0.5 rounded bg-slate-800/80 text-slate-300 tabular-nums shrink-0">
-                    <span className="text-emerald-400">+{diff.added}</span> / <span className="text-red-400">-{diff.removed}</span>
+                {sel && !isBase && (
+                  <span
+                    title="Lines added and removed since the version before"
+                    className="text-xs font-bold px-1.5 py-0.5 rounded bg-slate-800/80 text-slate-300 tabular-nums shrink-0"
+                    data-testid="version-counts"
+                  >
+                    <span className="text-emerald-400">+{sel.added}</span> / <span className="text-red-400">−{sel.removed}</span>
                   </span>
                 )}
                 <div className="text-lg font-bold text-[var(--color-text-hi)] font-mono truncate">
@@ -458,9 +530,46 @@ export const VersionHistoryRuler: React.FC<VersionHistoryRulerProps> = ({
               </div>
             </div>
 
+            {restoreError && (
+              <p role="alert" className="mt-2 text-xs text-red-400">{restoreError}</p>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2 mt-3" role="group" aria-label="Preview">
+              {([[false, 'Text'], [true, 'Compare with current']] as const).map(([changes, label]) => (
+                <button
+                  key={label}
+                  type="button"
+                  aria-pressed={showChanges === changes}
+                  onClick={() => setShowChanges(changes)}
+                  className={`text-xs px-2.5 py-1 rounded-lg border transition-colors ${
+                    showChanges === changes
+                      ? 'border-brand-500/60 bg-brand-500/15 text-[var(--color-text-hi)] font-semibold'
+                      : 'border-transparent text-slate-500 hover:text-slate-300'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+              {showChanges && (
+                <span className="text-xs text-slate-500">+ only in this version, − only in the current note</span>
+              )}
+            </div>
+
             {/* Live scrubbed-content preview */}
-            <div className="mt-3 max-h-44 overflow-y-auto rounded-lg version-history-preview px-3 py-2">
-              <VersionPreview content={sel ? sel.content : ''} />
+            <div
+              className="mt-2 h-44 overflow-y-auto rounded-lg version-history-preview px-3 py-2"
+              data-testid="version-preview"
+              aria-busy={preview?.key !== previewKey}
+            >
+              {preview?.failed && preview.key === previewKey ? (
+                <p className="text-xs text-red-400">Could not load this version.</p>
+              ) : !shown ? (
+                <p className="text-xs text-slate-500">Loading version…</p>
+              ) : shown.changes !== null ? (
+                <VersionChanges patch={shown.changes} />
+              ) : (
+                <VersionPreview content={shown.content} />
+              )}
             </div>
           </>
         )}

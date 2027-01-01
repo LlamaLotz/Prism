@@ -1,9 +1,124 @@
+/*!
+ReactDrops Component License 1.0
+
+Copyright (c) 2026 ReactDrops
+
+1. Scope and definitions
+
+This license applies to ReactDrops software and associated documentation that
+expressly carry this license or are distributed under a LICENSE file containing
+it (the "Software"). "Licensor" means the copyright holder granting rights in
+the Software, and only to the extent that holder has authority to grant them.
+"You" means the individual or entity exercising these rights.
+
+An "End Product" is a website, application, service, or other finished project
+whose primary purpose is something other than providing reusable components,
+source code, templates, or development assets to others.
+
+2. Permitted uses
+
+Subject to this license, Licensor grants You a worldwide, non-exclusive,
+royalty-free license to use, copy, modify, and incorporate the Software into
+unlimited personal, internal, and commercial End Products. You may charge for
+End Products, subscriptions, development services, and work for clients.
+
+You may distribute the Software as an integrated part of an End Product,
+including in browser-delivered JavaScript. You may provide End Product source
+code to a client, and share the Software with employees and contractors who
+need it to develop or maintain End Products. Those recipients may use the
+Software for those purposes subject to this license. This permission does not
+authorize them to redistribute the Software as a reusable development asset.
+
+3. Restricted redistribution
+
+Unless You obtain separate written permission from Licensor, You may not sell,
+sublicense, publish, share, or otherwise redistribute the Software, or a
+substantial portion of it, whether unchanged or modified:
+
+(a) as a standalone component, component library, UI kit, source-code bundle,
+    registry, or other collection of reusable development assets;
+(b) as part of a theme, template, starter project, or similar product offered
+    to multiple recipients for reuse in their own projects; or
+(c) through a builder or generation service that offers the Software as
+    reusable blocks or source-code exports for others' projects.
+
+These restrictions apply to paid and free redistribution. Renaming, restyling,
+repackaging, translating, or modifying the Software does not remove them.
+Building separate finished websites or applications for multiple clients is
+permitted; offering a reusable template or kit containing the Software is not.
+
+Public source-code hosting by Licensor is not permission to republish the
+Software under another license. This license does not override any separate
+rights granted directly by Licensor or applicable code-hosting terms.
+
+4. Notices and ownership
+
+Retain this license and applicable copyright and third-party notices in source
+copies of the Software and permitted source distributions. No visible credit
+or ReactDrops logo is required in an End Product's user interface.
+
+Licensor retains ownership of its Software. You retain rights in Your own
+contributions, subject to the license for any incorporated Software. No rights
+to trademarks, trade names, or logos are granted by this license.
+
+5. Third-party materials and separate grants
+
+Dependencies, fonts, images, videos, and other third-party materials remain
+subject to their respective licenses. Separately identified third-party code
+is licensed under its stated terms, and these restrictions do not limit rights
+granted by its copyright holders. Retain all required third-party notices.
+Demo media are not licensed by this document; obtain Your own permission or
+replace them with media You are entitled to use.
+
+This license does not revoke rights granted under other valid licenses. It does
+not assert ownership of third-party work or grant rights Licensor lacks.
+
+6. Termination
+
+The permissions granted here continue unless terminated for a material breach.
+If You fail to cure a material breach within 30 days after receiving written
+notice from Licensor, Your permissions terminate. On termination, cease uses
+and distributions requiring this license. Rights under independently granted
+licenses and rights that applicable law does not allow to be restricted remain
+unaffected. Sections 3 through 7 survive termination.
+
+7. Disclaimer
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE, TITLE, AND NON-INFRINGEMENT. TO THE MAXIMUM EXTENT
+PERMITTED BY APPLICABLE LAW, LICENSOR AND CONTRIBUTORS SHALL NOT BE LIABLE FOR
+ANY CLAIM, DAMAGES, OR OTHER LIABILITY, WHETHER IN CONTRACT, TORT, OR OTHERWISE,
+ARISING FROM, OUT OF, OR IN CONNECTION WITH THE SOFTWARE OR ITS USE.
+
+This license does not limit rights or exceptions that applicable law makes
+non-waivable. No other permissions are granted by implication.
+*/
+
 export const liquidGlassLogoVertex = `#version 300 es
 in vec2 aPosition;
 void main() {
   gl_Position = vec4(aPosition, 0.0, 1.0);
 }
 `;
+
+const bands = 32;
+const ease = (from: number, to: number, value: number) => {
+  const x = Math.min(1, Math.max(0, (value - from) / (to - from)));
+  return x * x * (3 - 2 * x);
+};
+/** Color of each wavelength band from 400 to 700 nm, as GLSL. */
+const spectrum = Array.from({ length: bands }, (_, i) => {
+  const wavelength = 400 + (300 * i) / (bands - 1);
+  let rgb = [1, 0, 0];
+  if (wavelength < 440) rgb = [(440 - wavelength) / 120, 0, 1];
+  else if (wavelength < 490) rgb = [0, (wavelength - 440) / 50, 1];
+  else if (wavelength < 510) rgb = [0, 1, (510 - wavelength) / 20];
+  else if (wavelength < 580) rgb = [(wavelength - 510) / 70, 1, 0];
+  else if (wavelength < 645) rgb = [1, (645 - wavelength) / 65, 0];
+  const level = (0.2 + 0.8 * ease(400, 430, wavelength)) * (1 - 0.35 * ease(650, 700, wavelength));
+  return `vec3(${rgb.map((c) => (c * level).toFixed(9)).join(', ')})`;
+}).join(',\n  ');
 
 // An optical surface, independent of the artwork beneath it. The first lens morphs
 // from a sphere to a superellipse; the second opens over the measured wordmark.
@@ -45,46 +160,34 @@ uniform vec4 uDrop;
 uniform vec4 uDropLens;
 // Second drop: ripple phase, share of ripples inside the core, dispersion, unused.
 uniform vec4 uDropWave;
-// Spectral integration band count and precomputed band weights, passed as
-// uniforms so the HLSL compiler does not unroll or inline a branchy spectral
-// function into every band of every loop at link time.
-uniform int uBandCount;
-uniform vec3 uSpectrum[32];
-// Precomputed spectral rim sum over rimSd/uUnit (-0.05..0.05) and thickness
-// (0.75..1.25), so the fragment shader does not compile another 32-band loop.
-uniform sampler2D uSpectralRim;
 out vec4 outColor;
 const float PI = 3.14159265359;
+const int BANDS = ${bands};
 
 float sq(float x) { return x * x; }
 float bell(float x, float width) { return exp(-sq(x / max(width, 0.001))); }
 float ease(float a, float b, float x) { return smoothstep(a, b, x); }
 
+// Smooth overlapping spectral sensitivities, normalized in the integration below.
+const vec3 SPECTRUM[BANDS] = vec3[BANDS](
+  ${spectrum}
+);
 float glassIor(float s, float spread) {
   float wavelength = 0.4 + 0.3 * s;
   return 1.38 + (0.04 / (wavelength * wavelength) - 0.12) * spread;
 }
 
-float imageLod(sampler2D image, vec2 box) {
+vec4 imageAt(sampler2D image, vec2 p, vec2 box) {
+  vec2 uv = 0.5 + p / box;
   // Transparent outside the image, including images that touch their texture edges.
-  // Explicit LOD is stable inside loops and back-face branches; implicit
-  // derivatives there are undefined and can make a sought frame change after
-  // another draw.
+  // Explicit LOD is stable inside the back-face branch; implicit derivatives are
+  // undefined there and can make the same sought frame change after another draw.
   vec2 footprint = vec2(textureSize(image, 0)) / max(box * uDpr, vec2(1.0));
   float lod = max(0.0, log2(max(footprint.x, footprint.y)));
   // The first sphere comes into focus as it flattens into a plate.
   lod += (1.0 - ease(0.20, 0.36, uTime)) * 2.2;
-  return lod;
-}
-
-vec4 imageAtLod(sampler2D image, vec2 p, vec2 box, float lod) {
-  vec2 uv = 0.5 + p / box;
   vec4 ink = textureLod(image, uv, lod);
   return ink * step(0.0, uv.x) * step(0.0, uv.y) * step(uv.x, 1.0) * step(uv.y, 1.0);
-}
-
-vec4 imageAt(sampler2D image, vec2 p, vec2 box) {
-  return imageAtLod(image, p, box, imageLod(image, box));
 }
 
 float superRadius(vec2 p, float n) {
@@ -106,6 +209,8 @@ float contourNoise(float u) {
   return mix(hash1(i), hash1(i + 1.0), f);
 }
 float specks(float u, float d, float size, float seed) {
+  // Farther than this from the edge, every glint underflows to zero.
+  if (abs(d) > size * 4.0) return 0.0;
   float spacing = size * 22.0;
   float cell = floor(u / spacing);
   float on = step(0.7, hash1(cell + seed));
@@ -119,6 +224,7 @@ float specks(float u, float d, float size, float seed) {
 // on its own period and barely sways along it, so nothing slides sideways.
 // Neighboring cells are included so a moving glint is not clipped at its cell.
 float driftingSpecks(float u, float d, float size, float seed, float t) {
+  if (abs(d) > size * 5.5) return 0.0;
   float spacing = size * 22.0;
   float cell = floor(u / spacing);
   float glints = 0.0;
@@ -194,50 +300,44 @@ vec4 refractedLogo(vec2 p, vec2 normalXY, float lensScale, float glass, float ch
   float minCoverage = 1.0;
   float maxCoverage = 0.0;
   refractedCoverage = vec3(0.0);
+  // Outside the aperture of every wavelength nothing of the image is left.
+  float apertureSpread = uUnit * lensScale * 0.018 * uDispersion * chromaticScale;
+  if (surfaceDistance - 0.5 * apertureSpread >= 0.8 / uDpr) return vec4(0.0);
   float spread = uDispersion * chromaticScale * mix(0.85, mix(2.2, 1.5, ease(0.28, 0.9, uTime)), ease(0.25, 0.33, uTime));
   vec3 neutralRay = refract(vec3(0.0, 0.0, -1.0), normal, 1.0 / glassIor(0.5, spread));
   vec2 neutralOffset = neutralRay.xy / max(-neutralRay.z, 0.25) * uUnit * uDepth * 0.80 * lensScale;
-  // Loop-invariant optics: the artwork box, focus, and LOD stay fixed while
-  // the bands sample different refracted source points.
-  vec2 logoBox = uLogoBox * uArtScale;
-  float logoLod = imageLod(uLogo, logoBox);
-  float sphereRadius = uUnit * lensScale * 0.5;
-  float sphereFocus = 1.0 - ease(0.225, 0.335, uTime);
-  float bubbleQ = min(length(p) / max(sphereRadius, 1.0), 1.0);
-  float openingFocus = 1.0 - ease(0.19, 0.265, uTime);
-  float focusProfile = mix(0.7 + 0.6 * sq(bubbleQ), 1.0 - 0.9 * sq(bubbleQ), openingFocus);
-  vec2 focusBase = p * focusProfile;
-  float bubbleLensFactor = mix(0.35, 0.12, openingFocus);
-  vec2 bubbleShift = vec2(0.025, 0.10) * uUnit * openingFocus;
-  float bubbleOffsetFactor = openingFocus * 1.6;
-  float apertureFade = mix(1.0, 1.0 - ease(0.72, 0.86, bubbleQ), openingFocus);
-  float edgeWidth = 0.8 / uDpr;
-  float bandsMinusOne = max(float(uBandCount - 1), 1.0);
-  for (int i = 0; i < uBandCount; i++) {
-    float s = float(i) / bandsMinusOne;
+  for (int i = 0; i < BANDS; i++) {
+    float s = float(i) / float(BANDS - 1);
     // Shorter wavelengths bend more. Dispersion is intentionally visible at the bevel.
     // The young sphere splits light only at its rim; the settled bevel splits it strongly.
     float ior = glassIor(s, spread);
     vec3 ray = refract(vec3(0.0, 0.0, -1.0), normal, 1.0 / ior);
     vec2 offset = ray.xy / max(-ray.z, 0.25) * uUnit * uDepth * 0.80 * lensScale;
+    // Measured artwork scale over time; see artworkScale in the renderer.
+    float artworkScale = uArtScale;
+    float magnification = 1.0;
     // The opening focus folds the edge of the image into a partial crescent.
     // It opens into barrel distortion before the sphere flattens into the plate.
-    // (All of this geometry is invariant across bands; only the ray offset moves.)
-    vec2 bubbleSample = focusBase + offset * bubbleLensFactor;
-    bubbleSample += bubbleShift;
-    bubbleSample += (offset - neutralOffset) * bubbleOffsetFactor;
+    float sphereRadius = uUnit * lensScale * 0.5;
+    float sphereFocus = 1.0 - ease(0.225, 0.335, uTime);
+    float bubbleQ = min(length(p) / max(sphereRadius, 1.0), 1.0);
+    float openingFocus = 1.0 - ease(0.19, 0.265, uTime);
+    float focusProfile = mix(0.7 + 0.6 * sq(bubbleQ), 1.0 - 0.9 * sq(bubbleQ), openingFocus);
+    vec2 bubbleSample = p * focusProfile + offset * mix(0.35, 0.12, openingFocus);
+    bubbleSample += vec2(0.025, 0.10) * uUnit * openingFocus;
+    bubbleSample += (offset - neutralOffset) * openingFocus * 1.6;
     vec2 sourcePoint = mix(p + offset, bubbleSample, sphereFocus);
-    vec4 ink = imageAtLod(uLogo, sourcePoint, logoBox, logoLod);
+    vec4 ink = imageAt(uLogo, sourcePoint, uLogoBox * artworkScale * magnification);
     // Focus is inside the young dome, leaving clear glass between the enlarged
     // fragment and the rim. The aperture opens as the rest of the logo appears.
-    ink *= apertureFade;
+    ink *= mix(1.0, 1.0 - ease(0.72, 0.86, bubbleQ), openingFocus);
     // The rim is an optical aperture too. Giving each wavelength its own boundary
     // creates a red/yellow outer edge and cyan/blue inner edge without tinting the ink.
-    float edgeShift = (s - 0.5) * uUnit * lensScale * 0.018 * uDispersion * chromaticScale;
-    ink *= 1.0 - smoothstep(-edgeWidth, edgeWidth, surfaceDistance - edgeShift);
+    float edgeShift = (s - 0.5) * apertureSpread;
+    ink *= 1.0 - smoothstep(-0.8 / uDpr, 0.8 / uDpr, surfaceDistance - edgeShift);
     minCoverage = min(minCoverage, ink.a);
     maxCoverage = max(maxCoverage, ink.a);
-    vec3 w = uSpectrum[i];
+    vec3 w = SPECTRUM[i];
     color += ink.rgb * w;
     alpha += ink.a * (w.r + w.g + w.b);
     refractedCoverage += ink.a * w;
@@ -381,11 +481,9 @@ vec4 iconLens(vec2 p) {
     vec3 backRay = refract(vec3(0.0, 0.0, -1.0), normalize(vec3(backNormal * backSlope, 1.0)), 1.0 / 1.38);
     vec2 landing = insetPoint + backRay.xy / max(-backRay.z, 0.25) * uUnit * uDepth * 0.80 * lensScale;
     float reach = 0.0;
-    vec2 searchBox = uLogoBox * uArtScale;
-    float searchLod = imageLod(uLogo, searchBox);
     for (int i = 0; i < 20; i++) {
       reach = float(i) * uUnit * lensScale * 0.03;
-      if (imageAtLod(uLogo, landing + inward * reach, searchBox, searchLod).a > 0.2) break;
+      if (imageAt(uLogo, landing + inward * reach, uLogoBox * uArtScale).a > 0.2) break;
     }
     vec4 backImage = refractedLogo(insetPoint + inward * reach, backNormal * backSlope, lensScale, glass, 1.6, sd);
     backFace = backImage.rgb * vec3(0.03, 0.65, 1.0) * echoMask * 0.48 * uRelief * (1.0 - 0.70 * ease(0.75, 1.12, t));
@@ -448,14 +546,19 @@ vec4 iconLens(vec2 p) {
   bubbles += specks(arc, insetSd, speckSize * 0.9, 191.0) * 0.5 * centerFade;
   rimLight += bubbles * (0.04 + key * 0.5 + lowerRight * 0.45);
   rimLight = rimLight * (1.0 - pores.x * 0.35) + pores.y * (key * 0.16 + lowerRight * 0.12);
-  vec3 spectralRim = textureLod(
-    uSpectralRim,
-    vec2(
-      clamp((rimSd / uUnit + 0.05) / 0.1, 0.0, 1.0),
-      clamp((thickness - 0.75) / 0.5, 0.0, 1.0)
-    ),
-    0.0
-  ).rgb;
+  vec3 spectralRim = vec3(0.0);
+  vec3 spectralWeights = vec3(0.0);
+  // Farther than this from its line, every band's light underflows to zero.
+  float bandWidth = max(uUnit * 0.002 * thickness, 0.001);
+  if (abs(rimSd + uUnit * 0.003) < uUnit * 0.0055 * uDispersion + 10.5 * bandWidth) {
+    for (int i = 0; i < BANDS; i++) {
+      float s = float(i) / float(BANDS - 1);
+      vec3 w = SPECTRUM[i];
+      spectralRim += w * bell(rimSd + (s - 0.5) * uUnit * 0.011 * uDispersion + uUnit * 0.003, bandWidth);
+      spectralWeights += w;
+    }
+    spectralRim /= spectralWeights;
+  }
   vec3 reflection = (vec3(0.6, 0.76, 0.9) * rimLight * 1.15 + spectralRim * (0.02 + ink.a * 0.32)) * uHighlights * glass * mix(rimVisibility, 1.2, key);
   float sphericalRim = (
     bell(sd + uUnit * lensScale * 0.008, uUnit * lensScale * 0.009) * 0.60 +
@@ -531,13 +634,11 @@ vec4 wordmarkLens(vec2 p) {
   vec3 weights = vec3(0.0);
   float alpha = 0.0;
   float opacity = ease(1.46, 1.49, t);
-  float wordmarkLod = imageLod(uText, uTextBox);
-  float wordmarkBandsMinusOne = max(float(uBandCount - 1), 1.0);
-  for (int i = 0; i < uBandCount; i++) {
-    float s = float(i) / wordmarkBandsMinusOne;
+  for (int i = 0; i < BANDS; i++) {
+    float s = float(i) / float(BANDS - 1);
     vec2 source = p + bend * (1.0 + spread * (s - 0.5));
-    vec4 ink = imageAtLod(uText, source, uTextBox, wordmarkLod);
-    vec3 w = uSpectrum[i];
+    vec4 ink = imageAt(uText, source, uTextBox);
+    vec3 w = SPECTRUM[i];
     color += ink.rgb * w;
     alpha += ink.a * (w.r + w.g + w.b);
     weights += w;
@@ -597,21 +698,6 @@ void main() {
   outColor = vec4(clamp(result.rgb + dither * result.a, vec3(0.0), vec3(result.a)), result.a);
 }
 `;
-
-// The logo-only variant drops the wordmark lens: the splash finishes on the
-// logo (uWordmarkEnabled is always 0), so compiling that dead branch only
-// lengthens the cold shader link. The rendered logo path is identical.
-const logoWordmarkStart = liquidGlassLogoRender.indexOf('// The second drop is a radial lens');
-const logoMainStart = liquidGlassLogoRender.indexOf('void main() {');
-export const liquidGlassLogoRenderLogo =
-  logoWordmarkStart > 0 && logoMainStart > logoWordmarkStart
-    ? `${liquidGlassLogoRender.slice(0, logoWordmarkStart)}${liquidGlassLogoRender
-        .slice(logoMainStart)
-        .replace(
-          'vec4 icon = iconLens(p);\n  vec4 wordmark = wordmarkLens(p);\n  vec4 result = wordmark + icon * (1.0 - wordmark.a);',
-          'vec4 result = iconLens(p);',
-        )}`
-    : liquidGlassLogoRender;
 
 // The photographic finish is independent of the logo and uses premultiplied coverage.
 export const liquidGlassLogoComposite = `#version 300 es

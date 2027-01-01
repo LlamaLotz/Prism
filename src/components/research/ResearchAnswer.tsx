@@ -125,10 +125,21 @@ export function ResearchAnswer({ answer, candidates, unchecked, writing = false,
       const target = event.target as Node;
       if (!cardRef.current?.contains(target) && !card.anchor.contains(target)) setCard(null);
     };
+    // Escape closes the card before anything around it, wherever the focus is.
+    const escape = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      const focused = document.activeElement;
+      if (cardRef.current?.contains(focused) || root.current?.contains(focused)) card.anchor.focus();
+      setCard(null);
+    };
     window.addEventListener('scroll', place, true);
     window.addEventListener('resize', place);
     document.addEventListener('pointerdown', outside);
+    document.addEventListener('keydown', escape, true);
     return () => {
+      document.removeEventListener('keydown', escape, true);
       window.removeEventListener('scroll', place, true);
       window.removeEventListener('resize', place);
       document.removeEventListener('pointerdown', outside);
@@ -153,12 +164,7 @@ export function ResearchAnswer({ answer, candidates, unchecked, writing = false,
   };
   const keyDown = (event: KeyboardEvent) => {
     if (!card) return;
-    if (event.key === 'Escape') {
-      event.preventDefault();
-      event.stopPropagation();
-      card.anchor.focus();
-      setCard(null);
-    } else if (event.key === 'Tab' && !event.shiftKey && event.target === card.anchor) {
+    if (event.key === 'Tab' && !event.shiftKey && event.target === card.anchor) {
       // The card sits at the end of the document; Tab still goes into it.
       const first = cardRef.current?.querySelector<HTMLElement>('a, button');
       if (first) { event.preventDefault(); first.focus(); }
@@ -167,11 +173,10 @@ export function ResearchAnswer({ answer, candidates, unchecked, writing = false,
   const cardKeyDown = (event: KeyboardEvent) => {
     const items = Array.from(cardRef.current?.querySelectorAll<HTMLElement>('a, button') ?? []);
     const leaving = event.key === 'Tab' && document.activeElement === items[event.shiftKey ? 0 : items.length - 1];
-    if (event.key !== 'Escape' && !leaving) return;
+    if (!leaving) return;
     event.preventDefault();
     event.stopPropagation();
     card?.anchor.focus();
-    if (event.key === 'Escape') setCard(null);
   };
   const blur = (event: FocusEvent) => {
     const next = event.relatedTarget as Node | null;
@@ -212,6 +217,6 @@ export function ResearchAnswer({ answer, candidates, unchecked, writing = false,
         {isWebUrl(source.url) && <a href={source.url} target="_blank" rel="noreferrer">Open page</a>}
         {onShowSource && <button type="button" className="research-link" onClick={() => { setCard(null); onShowSource(source.key); }}>Show in list</button>}
       </span>
-    </div>, document.body)}
+    </div>, root.current?.closest('dialog') ?? document.body)}
   </div>;
 }

@@ -3,12 +3,15 @@ import { noteGraph } from './services/folderGraph';
 import { MoveNoteDialog } from './components/FolderPicker';
 import { relocateNote } from './services/editorRelocation';
 import { StudyWorkspace } from './components/study/StudyWorkspace';
+import { hasUnsavedMaterials } from './components/study/materialSession';
 import { AssistantWorkspace } from './components/study/AssistantWorkspace';
 import { activeSharedChat, sharedStudy, study, type Collection } from './services/study';
 import { ModelServiceRecovery } from './components/ModelServiceRecovery';
 import { TraceProvider } from './components/trace/TraceProvider';
 import { traceRuntime } from './services/traceRuntime';
+import { resolveGraphBackdrop } from './components/backdrop/scenes';
 import { AgentHud } from './components/AgentHud';
+const ResearchDialog = React.lazy(() => import('./components/research/ResearchDialog'));
 import { appController } from './services/appController';
 import {
   DEFAULT_SETTINGS,
@@ -83,7 +86,6 @@ import { currentEditorDraft, discardEditorDraft } from './services/editorDraft';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { holdSaves, pendingPaths, readDisk, redirectSaves, settleAlso, settleSaves, unsavedText } from './services/noteIO';
 import { BUSY_RETRY_MS, BUSY_WARN_MS, type BusySave, copyConflictingText, isBusyError, isOutsideChange, newestText, SavedAsConflictCopy } from './services/saveFailures';
-import { clampBrainNodeSize } from './defaultSettings';
 import type { LinkContext } from './components/editor/NoteLink';
 import { localLlmStatus } from './services/localLlm';
 import { applyTypographySettings, listCustomFonts, loadCustomFontsIntoDocument } from './services/fonts';
@@ -92,9 +94,11 @@ import { linkerService } from './services/linkerService';
 import { knowledge } from './services/knowledge';
 import { backfillEmbeddings, generateAndStoreEmbedding, generateAndStoreBlockEmbeddings } from './services/semantic';
 import { appLogger } from './services/appLogger';
-import { syncNoteTitle, noteTitleMatches } from './utils/formatter';
+import { syncNoteTitle } from './utils/formatter';
+import { syncHeadings } from './services/headingSync';
 import { applyAccentColor } from './utils/accentColor';
 import { applyWindowIcon } from './services/appIcon';
+import { rememberSplashLogo } from './components/splashMedia';
 import { NoteGraphWorkspace } from './components/NoteGraphWorkspace';
 import { ResizeHandle } from './components/ResizeHandle';
 import { sidebarLayout, savedPanelWidth } from './utils/sidebarLayout';
@@ -413,30 +417,6 @@ export default function App() {
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
-  const brainNodeSizeSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const handleBrainNodeSizeChange = useCallback((value: number) => {
-    const nextSize = clampBrainNodeSize(value);
-    const nextSettings: AppSettings = {
-      ...settingsRef.current,
-      appearance: { ...settingsRef.current.appearance, brainNodeSize: nextSize },
-    };
-    settingsRef.current = nextSettings;
-    setSettings((prev) =>
-      prev.appearance.brainNodeSize === nextSize
-        ? prev
-        : { ...prev, appearance: { ...prev.appearance, brainNodeSize: nextSize } },
-    );
-    if (brainNodeSizeSaveTimerRef.current) clearTimeout(brainNodeSizeSaveTimerRef.current);
-    brainNodeSizeSaveTimerRef.current = setTimeout(() => {
-      brainNodeSizeSaveTimerRef.current = null;
-      tauriAPI.saveRuntimeConfig(settingsRef.current).catch((error) => {
-        console.error('Failed to persist brain node size:', error);
-      });
-    }, 150);
-  }, []);
-  useEffect(() => () => {
-    if (brainNodeSizeSaveTimerRef.current) clearTimeout(brainNodeSizeSaveTimerRef.current);
-  }, []);
   const handleRequestBrain3D = useCallback(() => {
     if (settingsRef.current.appearance.graph3dStyle === 'brain') return;
     const nextSettings: AppSettings = {
@@ -585,6 +565,11 @@ export default function App() {
   const [highlightedSources, setHighlightedSources] = useState<{ collectionId: string; paths: Set<string> } | null>(null);
   const [notebookResearchRequest, setNotebookResearchRequest] = useState<NotebookResearchRequest | null>(null);
   const [sourcesReveal, setSourcesReveal] = useState<number | null>(null);
+  // Research outside an open notebook happens in a popup. It is loaded on first
+  // use and then kept, closed, so that a run and its text survive.
+  const [notebookIsOpen, setNotebookIsOpen] = useState(false);
+  const [researchPopup, setResearchPopup] = useState<{ vault: string; open: boolean; depth: 'discover' | 'deep'; key: number } | null>(null);
+  const researchReturnRef = useRef<HTMLElement | null>(null);
   const notebooksRef = useRef(notebooks); notebooksRef.current = notebooks;
 
   const handleSourceChooserState = useCallback((next: NotebookSourceChooserState) => {
@@ -823,6 +808,7 @@ export default function App() {
   }, [notebookSourceChooser.notebookId]);
   useEffect(() => {
     setNotebookResearchRequest(null);
+    setResearchPopup(null);
     setHighlightedSources(null);
   }, [settings.vaultPath]);
 
@@ -1026,6 +1012,8 @@ export default function App() {
   // passed so light mode swaps white logos to their grey counterparts.
   useEffect(() => {
     applyWindowIcon(settings.appearance.appIcon, settings.appearance.themeMode);
+    // Only loaded settings: the defaults would overwrite the remembered icon.
+    if (settingsReadyRef.current) rememberSplashLogo(settings.appearance.appIcon);
   }, [settings.appearance.appIcon, settings.appearance.themeMode]);
 
   // Startup splash: the Liquid Glass logo entrance plays immediately while
@@ -1298,9 +1286,14 @@ export default function App() {
     setSourcesReveal(Date.now());
   }, []);
   const handleSidebarResearch = useCallback((depth: 'discover' | 'deep') => {
-    setNotebookResearchRequest({ key: Date.now(), depth });
-    if (layout !== 'notebook') setLayout('notebook');
-  }, [layout]);
+    if (layout === 'notebook' && notebookIsOpen) {
+      setNotebookResearchRequest({ key: Date.now(), depth });
+      return;
+    }
+    researchReturnRef.current = document.activeElement as HTMLElement | null;
+    setResearchPopup({ vault: settings.vaultPath, open: true, depth, key: Date.now() });
+  }, [layout, notebookIsOpen, settings.vaultPath]);
+  const closeResearchPopup = useCallback(() => setResearchPopup(popup => popup && { ...popup, open: false }), []);
   const clearNotebookResearchRequest = useCallback(() => setNotebookResearchRequest(null), []);
 
   const [layoutElement, setLayoutElement] = useState<HTMLDivElement | null>(null);
@@ -1643,21 +1636,7 @@ export default function App() {
       void (async () => {
         const targets = await collectAllNotes();
         if (isStale()) return;
-        for (const n of targets) {
-          if (isStale() || !n.title) continue;
-          const c = await tauriAPI.readFile(n.path).catch(() => '');
-          if (isStale()) return;
-          if (c && !noteTitleMatches(c, n.title)) {
-            const formatted = syncNoteTitle(c, n.title);
-            if (formatted !== c) {
-              try {
-                await tauriAPI.writeFile({ filePath: n.path, content: formatted });
-              } catch (e) {
-                console.error(`Failed to sync H1 for "${n.title}":`, e);
-              }
-            }
-          }
-        }
+        await syncHeadings(targets, isStale, handleContentSynced);
       })().catch((e) => console.error('Startup H1 sync failed:', e));
     }, 250);
     return () => {
@@ -5077,7 +5056,17 @@ export default function App() {
           const over = new AbortController();
           try {
             flush();
-            if (await Promise.race([settleSaves(), wait(10000).then(() => false)])) return;
+            if (await Promise.race([settleSaves(), wait(10000).then(() => false)])) {
+              if (!hasUnsavedMaterials()) return;
+              window.clearTimeout(saving);
+              toast.dismissKey('closing');
+              const anyway = await confirm(
+                'Edits to study materials are not saved. Closing Prism discards them.',
+                { title: 'Not saved', confirmLabel: 'Close anyway', cancelLabel: 'Keep Prism open', danger: true, urgent: true },
+              );
+              if (!anyway) event.preventDefault();
+              return;
+            }
             window.clearTimeout(saving);
             toast.dismissKey('closing');
             const landed = onDisk(over.signal).then(() => 'close');
@@ -6722,13 +6711,13 @@ export default function App() {
               labelQuality={settings.appearance.labelQuality}
               nodeColor={settings.appearance.graphNodeColor}
               accentColor={settings.appearance.accentColor}
+              graphBackdrop={resolveGraphBackdrop(settings.appearance)}
               themeStyle={settings.appearance.themeStyle}
               themeMode={settings.appearance.themeMode}
               darkVariant={settings.appearance.darkVariant ?? 'default'}
               graph3dStyle={settings.appearance.graph3dStyle}
               brainDisplay={settings.appearance.brainDisplay}
               brainNodeSize={settings.appearance.brainNodeSize ?? 1}
-              onBrainNodeSizeChange={handleBrainNodeSizeChange}
               onRequestBrain3D={handleRequestBrain3D}
               graphBioluminescence={settings.appearance.graphBioluminescence ?? true}
             />
@@ -6764,6 +6753,7 @@ export default function App() {
                   onRevealSourcesSidebar={revealSourcesSidebar}
                   researchRequest={notebookResearchRequest}
                   onResearchRequestHandled={clearNotebookResearchRequest}
+                  onNotebookOpenChange={setNotebookIsOpen}
                   onOpenNote={path => { void openNoteByRef(path); }} />
               </ErrorBoundary>
             </div>
@@ -6796,6 +6786,26 @@ export default function App() {
       )}
 
       </div>
+
+      {researchPopup && researchPopup.vault === settings.vaultPath && (
+        <ErrorBoundary fallbackTitle="Research encountered an error">
+          <React.Suspense fallback={null}>
+            <ResearchDialog
+              key={researchPopup.vault}
+              open={researchPopup.open}
+              vaultPath={researchPopup.vault}
+              request={researchPopup}
+              collections={notebooks}
+              returnFocus={researchReturnRef.current}
+              onClose={closeResearchPopup}
+              onOpenNote={path => { void openNoteByRef(path); }}
+              onOpenSettings={() => openSettings('ai')}
+              onVaultChanged={() => { void handleAgentVaultChanged(); }}
+              onAdded={persistNotebookUpdate}
+            />
+          </React.Suspense>
+        </ErrorBoundary>
+      )}
 
       {/* Full-screen Settings page */}
       <SettingsPage

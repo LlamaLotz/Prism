@@ -1453,6 +1453,12 @@ Example response:
 - `research_delete { vaultPath, sessionId }` -> `null`. Removes the session only; saved notes and sources stay. Refused while it runs.
 - `research_save_report { vaultPath, sessionId }` -> `{ path }`: one note under `Researched Sources/` with the question, answer and numbered sources.
 
+### research_add_url_note
+
+- `research_add_url_note { vaultPath, url }` -> `{ path, existing }`: reads one web page and saves it as a note under `Researched Sources/`, without a notebook. `path` is vault-relative.
+- A page that already has a note under `Researched Sources/` (same address, or the address it redirects to) returns that note with `existing: true`; nothing is written.
+- The same rules as `research_add_url`: public `http`/`https` addresses only (private and loopback addresses, cross-site redirects and embedded credentials are refused), the same consent question, HTML pages only, 2 MB.
+
 ### research_set_search_key / research_search_status
 
 - `research_set_search_key { provider: "exa", key }` -> `null`; an empty key removes it. Stored in the system credential store and never returned.

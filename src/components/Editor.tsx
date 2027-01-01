@@ -15,6 +15,7 @@ import { research, openPdf } from '../services/research';
 import './editor/editor.css';
 import { registerEditorRelocation } from '../services/editorRelocation';
 import { forgetUnsaved, LARGE_NOTE_BYTES, pendingSave, unsavedText } from '../services/noteIO';
+import { fitsHistory } from '../services/noteHistory';
 import { buildSparseLineIndex, getLineRange, type SparseLineIndex } from '../utils/largeText';
 import { AIEnhancements } from './AIEnhancements';
 import { useDocumentImports } from './DocumentImports';
@@ -23,7 +24,7 @@ import React, { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallba
 import { Eye, Edit2, Edit3, FileText, Calendar, Link2, ChevronUp, ChevronDown, X, Search, Anchor, Wand2, Info, Copy, Check, Scissors, History as HistoryIcon, RotateCcw, Sparkles, Paperclip, ClipboardPaste, Hash, ScanSearch } from './icons';
 import { useContextMenu, type ContextMenuEntry, type ContextMenuResolution } from '../services/contextMenuBus';
 import { copyText } from '../utils/clipboard';
-import { NoteFile, WikiLink, ReconstructedVersion, AppSettings, type ResolvedNoteRef, type IncomingMention } from '../types';
+import { NoteFile, WikiLink, NoteVersionInfo, AppSettings, type ResolvedNoteRef, type IncomingMention } from '../types';
 import { getNoteLookupIndex, resolveNote } from './editor/NoteLink';
 import { segmentContent, extractWikiLinks, findBlockLine, findLinkAtOffset, parseMarkdownLinkTarget, parseWikiLinkTarget } from '../utils/markdownParser';
 import { formatNote } from '../utils/formatter';
@@ -657,8 +658,7 @@ export const Editor: React.FC<EditorProps> = ({
     setLinkHubVisible(settings.appearance.linkHubVisibleByDefault);
   }, [settings.appearance.linkHubVisibleByDefault]);
   const [showNoteMeta, setShowNoteMeta] = useState(false);
-  // Time Machine: version timeline for the active note (base snapshot + every
-  // delta, each reconstructed server-side).
+  // Time Machine: version timeline for the active note.
   const [showHistory, setShowHistory] = useState(false);
   const linkHubVisibleRef = useRef(linkHubVisible);
   linkHubVisibleRef.current = linkHubVisible;
@@ -669,9 +669,11 @@ export const Editor: React.FC<EditorProps> = ({
   const aiReturnFocusRef = useRef<HTMLElement | null>(null);
   const toolsRef = useRef<HTMLDivElement | null>(null);
 
-  const [historyVersions, setHistoryVersions] = useState<ReconstructedVersion[]>([]);
+  const [historyVersions, setHistoryVersions] = useState<NoteVersionInfo[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState<ErrorDetails | null>(null);
+  const [restoreError, setRestoreError] = useState<string | null>(null);
+  const historyRequestRef = useRef(0);
   const [restoringVersion, setRestoringVersion] = useState(false);
   const [copiedPath, setCopiedPath] = useState(false);
   // Extraction metadata from the sidecar JSON the extractor writes into the
@@ -3157,26 +3159,29 @@ export const Editor: React.FC<EditorProps> = ({
     }
   };
 
-  // Time Machine: load the note's version timeline (base snapshot + every
-  // delta, each reconstructed to full content server-side) into the modal.
+  // Time Machine: load the note's version timeline (without the texts).
   const loadHistory = useCallback(async () => {
     if (!note) return;
+    const request = ++historyRequestRef.current;
+    setHistoryVersions([]);
     setHistoryLoading(true);
     setHistoryError(null);
+    setRestoreError(null);
     try {
-      const versions = await tauriAPI.getNoteVersionHistory(note.path);
-      setHistoryVersions(versions);
+      const versions = await tauriAPI.getNoteVersions(note.path);
+      if (historyRequestRef.current === request) setHistoryVersions(versions);
     } catch (e) {
       appLogger.error(`Failed to load version history for ${note.path}`, e);
-      setHistoryError(createErrorDetails(e, 'Could not load version history.'));
+      if (historyRequestRef.current === request) {
+        setHistoryError(createErrorDetails(e, 'Could not load version history.'));
+      }
     } finally {
-      setHistoryLoading(false);
+      if (historyRequestRef.current === request) setHistoryLoading(false);
     }
   }, [note]);
 
-  // History button toggles the version-history scrubber; loading the version
-  // list (and re-selecting the newest-kept default = base snapshot) happens
-  // only when opening.
+  // History button toggles the version-history scrubber; the version list is
+  // loaded only when opening.
   const openHistory = () => {
     setShowHistory((open) => {
       if (!open) loadHistory();
@@ -3184,31 +3189,46 @@ export const Editor: React.FC<EditorProps> = ({
     });
   };
 
-  // Restore an old version: write the reconstructed content over the file and
-  // swap it into the editor. The restore itself is also recorded as a new
-  // version so the pre-restore state stays recoverable.
-  const restoreVersion = async (version: ReconstructedVersion) => {
+  // Restore an old version. The text as it is now, typing not yet written
+  // included, goes into the history first; without that nothing is replaced.
+  const restoreVersion = async (versionId: number | null) => {
     if (!note) return;
     const ok = await confirm(
-      'Restore this version? The current note content will be replaced (a snapshot of it is kept in history).',
+      'Restore this version? The current text of the note is saved to version history first.',
       { title: 'Restore version', confirmLabel: 'Restore' }
     );
     if (!ok) return;
     setRestoringVersion(true);
+    setRestoreError(null);
+    const path = note.path;
+    let failure = 'Could not read this version, so nothing was restored.';
     try {
-      const path = note.path;
+      const { content: restored } = await tauriAPI.getNoteVersion(path, versionId, null);
+      failure = 'The current text could not be saved to version history, so nothing was restored.';
+      // What is typed while the text is being saved is saved as well.
+      let kept: string | null = null;
+      for (;;) {
+        if (noteRef.current?.path !== path) return;
+        const current = materializeLarge(path);
+        if (current === kept) break;
+        if (!fitsHistory(current)) throw new Error('The note is larger than 512 KB.');
+        await tauriAPI.recordNoteVersion(path, current);
+        kept = current;
+      }
       // The version goes into the editor before it is saved, so that text typed
       // during a slow save goes on top of it. No autosave of the old text follows.
       if (timerRef.current) clearTimeout(timerRef.current);
       timerRef.current = null;
-      updateContent(version.content);
-      await save(path, version.content);
-      await tauriAPI.recordNoteVersion(path, version.content);
+      failure = 'The version is in the editor but could not be saved to the note.';
+      updateContent(restored);
+      await save(path, restored);
+      // A failure here is reported by the checkpoint itself; the note is restored.
+      await tauriAPI.recordNoteVersion(path, restored).catch(() => {});
       setShowHistory(false);
       flashJumpStatus('Version restored');
     } catch (e) {
-      appLogger.error(`Failed to restore version for ${note.path}`, e);
-      setHistoryError(createErrorDetails(e, 'Could not restore this version.'));
+      appLogger.error(`Failed to restore version for ${path}`, e);
+      setRestoreError(failure);
     } finally {
       setRestoringVersion(false);
     }
@@ -3226,9 +3246,9 @@ export const Editor: React.FC<EditorProps> = ({
         timerRef.current = null;
       }
       save(path, doc).then(() => {
-        if (new Blob([doc]).size <= LARGE_NOTE_BYTES) void tauriAPI.recordNoteVersion(path, doc).catch(() => {});
+        void tauriAPI.recordNoteVersion(path, doc).catch(() => {});
       }).catch(() => {});
-    } else if (new Blob([doc]).size <= LARGE_NOTE_BYTES) {
+    } else {
       tauriAPI.recordNoteVersion(path, doc).catch(() => {});
     }
   }, [save]);
@@ -3449,6 +3469,7 @@ export const Editor: React.FC<EditorProps> = ({
   useEffect(() => {
     setShowNoteMeta(false);
     setCopiedPath(false);
+    setShowHistory(false);
   }, [note?.path]);
 
   useEffect(() => {
@@ -4925,10 +4946,15 @@ const sidecarPath = (notePath: string): string => {
         <VersionHistoryRuler
           noteTitle={note.title}
           versions={historyVersions}
+          key={note.path}
           loading={historyLoading}
           error={historyError}
+          restoreError={restoreError}
           restoring={restoringVersion}
-          onRestore={(v) => restoreVersion(v)}
+          tooLarge={!fitsHistory(contentRef.current)}
+          currentText={contentRef.current}
+          loadVersion={(versionId, current) => tauriAPI.getNoteVersion(note.path, versionId, current)}
+          onRestore={(versionId) => restoreVersion(versionId)}
           onClose={() => setShowHistory(false)}
         />
       )}

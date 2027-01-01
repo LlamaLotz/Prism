@@ -1,729 +1,387 @@
 import { test, expect, type Page } from '@playwright/test';
-import { fileURLToPath } from 'node:url';
-import { resolve } from 'node:path';
 
 /**
- * Splash cold-start / fallback audit.
- *
- * Covers the first painted frame (CSS glass, never black), the async
- * WebGL shader path and its CSS->WebGL cross-fade, WebGL disabled, a slow
- * shader (stubbed KHR_parallel_shader_compile), lost context, reduced motion,
- * long boot and GL resource cleanup. Screenshots are evidence in
+ * Startup splash: the recorded Liquid Glass Logo entrance, its resting frame and
+ * every way of doing without it. Screenshots are evidence in
  * test-results/audit, not committed goldens.
  */
 
-const OUT = resolve(fileURLToPath(new URL('../..', import.meta.url)), 'test-results', 'audit');
 const HARNESS = '/tests/splash/harness.html';
+const ICONS = ['blue-ac', 'grey-ac', 'white-ac', 'blue', 'grey', 'white', 'bw-ac'];
+const UPLOAD =
+  'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><circle cx="32" cy="32" r="30" fill="red"/></svg>';
 
-type SplashEvent = { type: string; t: number; value?: boolean };
-type PresentationMark = { value: string | null; t: number };
+const container = '.splash-screen-container';
 
-async function installProbe(page: Page) {
+/** Files of the recordings actually requested (not the dev server's URL modules). */
+function watchRecordings(page: Page) {
+  const requested: string[] = [];
+  page.on('request', (request) => {
+    const address = new URL(request.url());
+    if (address.pathname.endsWith('.webm') && address.search === '') {
+      requested.push(address.pathname.split('/').pop()!);
+    }
+  });
+  return requested;
+}
+
+/** Records the splash's states and every request for a WebGL context. */
+async function probe(page: Page) {
   await page.addInitScript(() => {
-    const state: {
-      containerAt: number | null;
-      glassAt: number | null;
-      glass: Record<string, unknown> | null;
-      presentationHistory: PresentationMark[];
-    } = {
-      containerAt: null,
-      glassAt: null,
-      glass: null,
-      presentationHistory: [],
+    const state = {
+      webgl: 0,
+      presentations: [] as string[],
+      firstFrame: null as null | Record<string, unknown>,
+      errors: [] as string[],
     };
-    (window as any).__firstFrame = state;
-    let lastPresentation: string | null = null;
-    const scan = () => {
-      const container = document.querySelector('.splash-screen-container');
-      if (!container) return;
-      if (state.containerAt === null) {
-        state.containerAt = performance.now();
-        const glass = container.querySelector('.splash-glass') as HTMLElement | null;
-        if (glass) {
-          state.glassAt = performance.now();
-          const rect = glass.getBoundingClientRect();
-          const style = getComputedStyle(glass);
-          const lens = glass.querySelector('.splash-glass-lens') as HTMLElement | null;
-          const img = glass.querySelector('img') as HTMLImageElement | null;
-          const lensRect = lens?.getBoundingClientRect();
-          state.glass = {
-            width: rect.width,
-            height: rect.height,
-            opacity: style.opacity,
-            display: style.display,
-            visibility: style.visibility,
-            phase: glass.getAttribute('data-phase'),
-            imgSrc: img?.getAttribute('src') ?? null,
-            lens: lensRect
-              ? {
-                  x: lensRect.x,
-                  y: lensRect.y,
-                  width: lensRect.width,
-                  height: lensRect.height,
-                  centerX: lensRect.x + lensRect.width / 2,
-                  centerY: lensRect.y + lensRect.height / 2,
-                }
-              : null,
-          };
-        }
-      }
-      const value = container.getAttribute('data-splash-presentation');
-      if (value !== lastPresentation) {
-        lastPresentation = value;
-        state.presentationHistory.push({ value, t: performance.now() });
-      }
-    };
-    const observe = () => {
-      new MutationObserver(scan).observe(document.documentElement || document, {
-        childList: true,
-        subtree: true,
-        attributes: true,
-        attributeFilter: ['data-splash-presentation'],
-      });
-      scan();
-    };
-    if (document.documentElement) observe();
-    else document.addEventListener('DOMContentLoaded', observe, { once: true });
+    Object.assign(window, { splashProbe: state });
+    window.addEventListener('error', (event) => state.errors.push(String(event.message)));
+    const original = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, type: string, ...rest: unknown[]) {
+      if (type.includes('webgl')) state.webgl++;
+      return (original as any).call(this, type, ...rest);
+    } as typeof original;
+    new MutationObserver(() => {
+      const splash = document.querySelector('.splash-screen-container');
+      if (!splash) return;
+      state.firstFrame ??= {
+        background: getComputedStyle(splash).backgroundColor,
+        video: Boolean(splash.querySelector('video')),
+        stillOpacity: getComputedStyle(splash.querySelector('.splash-still') ?? splash).opacity,
+      };
+      const now = splash.getAttribute('data-splash-presentation')!;
+      if (state.presentations.at(-1) !== now) state.presentations.push(now);
+    }).observe(document, { subtree: true, childList: true, attributes: true });
   });
 }
 
-async function splashEvents(page: Page): Promise<SplashEvent[]> {
-  return page.evaluate(() => (window as any).splashHarness.events);
-}
+const splashProbe = (page: Page) => page.evaluate(() => (window as any).splashProbe);
+const setLoading = (page: Page, value: boolean) =>
+  page.evaluate((v) => (window as any).splashHarness.setLoading(v), value);
+const events = (page: Page) =>
+  page.evaluate(() => (window as any).splashHarness.events as { type: string; t: number }[]);
 
-async function setLoading(page: Page, value: boolean) {
-  await page.evaluate((next) => (window as any).splashHarness.setLoading(next), value);
-}
-
-async function waitFinished(page: Page, timeout = 20000) {
-  await page.waitForFunction(
-    () => (window as any).splashHarness.visible === false,
-    null,
-    { timeout },
-  );
-}
-
-/** Decode a screenshot in the page and measure maximum/mean luminance in a clip. */
-async function luminance(
-  page: Page,
-  png: Buffer,
-  clip: { x: number; y: number; width: number; height: number },
-) {
-  const b64 = png.toString('base64');
+/** Mean absolute difference (0-255) between two screenshots of the same size. */
+function meanDifference(page: Page, first: Buffer, second: Buffer) {
   return page.evaluate(
-    async ({ data, region }) => {
-      const img = new Image();
-      img.src = `data:image/png;base64,${data}`;
-      await img.decode();
-      const canvas = document.createElement('canvas');
-      canvas.width = img.width;
-      canvas.height = img.height;
-      const ctx = canvas.getContext('2d')!;
-      ctx.drawImage(img, 0, 0);
-      const pixels = ctx.getImageData(region.x, region.y, region.width, region.height).data;
+    async ([a, b]) => {
+      const pixels = async (data: string) => {
+        const image = new Image();
+        image.src = `data:image/png;base64,${data}`;
+        await image.decode();
+        const canvas = document.createElement('canvas');
+        canvas.width = image.width;
+        canvas.height = image.height;
+        const context = canvas.getContext('2d')!;
+        context.drawImage(image, 0, 0);
+        return context.getImageData(0, 0, canvas.width, canvas.height).data;
+      };
+      const [x, y] = await Promise.all([pixels(a), pixels(b)]);
+      if (x.length !== y.length) return 255;
       let sum = 0;
-      let max = 0;
-      let count = 0;
-      for (let i = 0; i < pixels.length; i += 4 * 8) {
-        const lum = 0.2126 * pixels[i] + 0.7152 * pixels[i + 1] + 0.0722 * pixels[i + 2];
-        sum += lum;
-        if (lum > max) max = lum;
-        count++;
-      }
-      return { avg: sum / count, max };
+      for (let i = 0; i < x.length; i++) sum += Math.abs(x[i] - y[i]);
+      return sum / x.length;
     },
-    { data: b64, region: clip },
+    [first.toString('base64'), second.toString('base64')],
   );
 }
 
-const CENTER_REGION = { x: 560, y: 320, width: 320, height: 320 };
+test('plays the recording once, ends on the still logo and leaves when boot is done', async ({ page }) => {
+  await probe(page);
+  const requested = watchRecordings(page);
+  await page.goto(HARNESS);
 
-test.describe('startup splash', () => {
-  test('first paint is CSS glass, not black', async ({ page }) => {
-    await installProbe(page);
-    await page.goto(`${HARNESS}?loading=1&logo=blue-ac`);
-    await page.waitForFunction(() => (window as any).__firstFrame?.containerAt != null);
-    const frame = await page.evaluate(() => (window as any).__firstFrame);
-    const glass = frame.glass as any;
-    expect(glass, 'first commit must contain the CSS glass layer').not.toBeNull();
-    expect(Number(glass.opacity)).toBeGreaterThan(0);
-    expect(glass.visibility).not.toBe('hidden');
-    expect(glass.display).not.toBe('none');
-    expect(glass.width).toBeGreaterThan(0);
-    expect(glass.height).toBeGreaterThan(0);
-    expect(glass.imgSrc).toContain('blue-ac');
-    // Centered exactly where the WebGL canvas sits.
-    expect(Math.abs(glass.lens.centerX - 720)).toBeLessThanOrEqual(1.5);
-    expect(Math.abs(glass.lens.centerY - 480)).toBeLessThanOrEqual(1.5);
+  const video = page.locator('video.splash-video');
+  await expect(video).toHaveAttribute('src', /^blob:/);
+  expect(
+    await video.evaluate((v: HTMLVideoElement) => [v.muted, v.loop, v.playsInline]),
+  ).toEqual([true, false, true]);
+  await expect(page.locator(container)).toHaveAttribute('data-splash-presentation', 'playing');
+  await page.screenshot({ path: 'test-results/audit/splash-playing.png' });
+  await expect(page.locator(container)).toHaveAttribute('data-splash-intro-done', 'true', { timeout: 4000 });
+  expect(await video.evaluate((v: HTMLVideoElement) => [v.ended, v.videoWidth, v.videoHeight, v.duration.toFixed(2)])).toEqual([
+    true, 672, 672, '1.77',
+  ]);
+  await expect(page.locator('img.splash-still')).toHaveCSS('opacity', '1');
+  await expect(page.locator(container)).toHaveAttribute('data-splash-fallback', 'false');
+  await expect(page.locator('.splash-version')).toHaveText(/^v\d+\.\d+\.\d+$/);
 
-    const png = await page.screenshot({ path: resolve(OUT, 'splash-first-paint.png') });
-    const lum = await luminance(page, png, CENTER_REGION);
-    console.log('SPLASH first paint', JSON.stringify({ glass, lum }));
-    expect(lum.max, 'first frame must not be black').toBeGreaterThan(80);
-  });
+  // Boot is still running: the splash stays and the shine sweeps the logo.
+  await expect(page.locator('.splash-logo-shine')).toHaveAttribute('data-active', 'true');
+  await page.waitForTimeout(900);
+  await expect(page.locator(container)).toHaveAttribute('data-fading', 'false');
+  await page.screenshot({ path: 'test-results/audit/splash-rest-shine.png' });
 
-  test('WebGL entrance cross-fades from CSS glass, morphs and fades', async ({ page }) => {
-    test.setTimeout(45000);
-    await installProbe(page);
-    await page.goto(`${HARNESS}?loading=1`);
-    await page.waitForFunction(() => (window as any).__firstFrame?.containerAt != null);
-    const first = await page.evaluate(() => (window as any).__firstFrame);
-    expect(first.glass, 'CSS glass visible before WebGL is ready').not.toBeNull();
-
-    await page
-      .locator('.liquid-glass-logo[data-liquid-glass-ready]')
-      .waitFor({ timeout: 20000 });
-    await page.waitForFunction(
-      () =>
-        document.querySelector('.splash-screen-container')?.getAttribute('data-splash-presentation') ===
-        'webgl',
-      null,
-      { timeout: 5000 },
-    );
-    await page.waitForFunction(
-      () => {
-        const glass = document.querySelector('.splash-glass') as HTMLElement | null;
-        return glass !== null && getComputedStyle(glass).opacity === '0';
-      },
-      null,
-      { timeout: 2000 },
-    );
-    const container = page.locator('.splash-screen-container');
-    const cssState = await page.evaluate(() => {
-      const glass = document.querySelector('.splash-glass') as HTMLElement;
-      const canvas = document.querySelector('.liquid-glass-logo > canvas') as HTMLCanvasElement;
-      const lens = glass.querySelector('.splash-glass-lens') as HTMLElement;
-      const lensRect = lens.getBoundingClientRect();
-      const canvasRect = canvas.getBoundingClientRect();
-      return {
-        glassOpacity: Number(getComputedStyle(glass).opacity),
-        canvasOpacity: Number(getComputedStyle(canvas).opacity),
-        lensCenterX: lensRect.x + lensRect.width / 2,
-        lensCenterY: lensRect.y + lensRect.height / 2,
-        canvasCenterX: canvasRect.x + canvasRect.width / 2,
-        canvasCenterY: canvasRect.y + canvasRect.height / 2,
-        canvasWidth: canvasRect.width,
-        canvasHeight: canvasRect.height,
-      };
-    });
-    expect(cssState.glassOpacity).toBe(0);
-    expect(cssState.canvasOpacity).toBe(1);
-    expect(Math.abs(cssState.lensCenterX - cssState.canvasCenterX)).toBeLessThanOrEqual(1.5);
-    expect(Math.abs(cssState.lensCenterY - cssState.canvasCenterY)).toBeLessThanOrEqual(1.5);
-    expect(cssState.canvasWidth).toBeGreaterThan(0);
-    expect(cssState.canvasHeight).toBeGreaterThan(0);
-    await page.screenshot({ path: resolve(OUT, 'splash-webgl-intro.png') });
-
-    await setLoading(page, false);
-    await waitFinished(page);
-    const timeline = await splashEvents(page);
-    const fadeStart = timeline.find((event) => event.type === 'fadeStart');
-    const finish = timeline.find((event) => event.type === 'finish');
-    expect(fadeStart, 'fade starts').toBeTruthy();
-    expect(finish, 'splash finishes').toBeTruthy();
-    expect(finish!.t).toBeGreaterThan(fadeStart!.t);
-    expect(finish!.t - fadeStart!.t).toBeGreaterThanOrEqual(400);
-    expect(finish!.t - fadeStart!.t).toBeLessThan(900);
-    await expect(container).toHaveCount(0);
-
-    const history = await page.evaluate(() =>
-      (window as any).__firstFrame.presentationHistory.map((mark: any) => mark.value),
-    );
-    expect(history).toContain('waiting');
-    expect(history).toContain('crossfade');
-    expect(history).toContain('webgl');
-    // One entrance only: WebGL won the race, so the CSS morph never played.
-    expect(history).not.toContain('css-morph');
-  });
-
-  test('WebGL disabled plays the CSS glass entrance and never a plain logo', async ({ page }) => {
-    test.setTimeout(45000);
-    await page.addInitScript(() => {
-      const original = HTMLCanvasElement.prototype.getContext;
-      HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, type: string, ...args: unknown[]) {
-        if (String(type).toLowerCase().includes('webgl')) return null;
-        return (original as any).call(this, type, ...args);
-      } as typeof HTMLCanvasElement.prototype.getContext;
-    });
-    await installProbe(page);
-    await page.goto(`${HARNESS}?loading=1&logo=white-ac`);
-    await page.waitForFunction(() => (window as any).__firstFrame?.containerAt != null);
-    const first = await page.evaluate(() => (window as any).__firstFrame);
-    const glass = first.glass as any;
-    expect(glass).not.toBeNull();
-    expect(glass.imgSrc).toContain('white-ac');
-    await expect(page.locator('.liquid-glass-logo-fallback')).toHaveCount(0);
-
-    await page.waitForFunction(() => {
-      const value = document
-        .querySelector('.splash-screen-container')
-        ?.getAttribute('data-splash-presentation');
-      return value === 'css-morph' || value === 'css-rest';
-    });
-    await page.waitForTimeout(650);
-    await page.screenshot({ path: resolve(OUT, 'splash-css-fallback-morph.png') });
-    await page.waitForFunction(
-      () =>
-        document.querySelector('.splash-screen-container')?.getAttribute('data-splash-presentation') ===
-        'css-rest',
-      null,
-      { timeout: 8000 },
-    );
-    await page.waitForFunction(
-      () =>
-        document.querySelector('.splash-screen-container')?.getAttribute('data-splash-intro-done') ===
-        'true',
-      null,
-      { timeout: 3000 },
-    );
-    // Loading is still running: splash stays up and the shine is armed.
-    await page.waitForTimeout(500);
-    expect((await splashEvents(page)).some((event) => event.type === 'finish')).toBe(false);
-    await expect(page.locator('.splash-logo-shine[data-active="true"]')).toBeVisible();
-    await page.screenshot({ path: resolve(OUT, 'splash-css-fallback-shine.png') });
-
-    await setLoading(page, false);
-    await waitFinished(page, 8000);
-    const timeline = await splashEvents(page);
-    const fadeStart = timeline.find((event) => event.type === 'fadeStart');
-    const finish = timeline.find((event) => event.type === 'finish');
-    expect(fadeStart && finish).toBeTruthy();
-    expect(finish!.t).toBeGreaterThan(fadeStart!.t);
-    expect(finish!.t - fadeStart!.t).toBeGreaterThanOrEqual(400);
-
-    const history = await page.evaluate(() =>
-      (window as any).__firstFrame.presentationHistory.map((mark: any) => mark.value),
-    );
-    expect(history).not.toContain('webgl');
-    expect(history).not.toContain('crossfade');
-    expect(history.filter((value: string) => value === 'css-morph')).toHaveLength(1);
-    expect(history).toContain('css-rest');
-    await expect(page.locator('.splash-screen-container')).toHaveCount(0);
-  });
-
-  test('failed shader compile falls back to the CSS glass entrance', async ({ page }) => {
-    test.setTimeout(45000);
-    await page.addInitScript(() => {
-      const COMPILE = 0x8b81;
-      const COMPLETION = 0x91b1;
-      const proto = WebGL2RenderingContext.prototype as any;
-      const originalShaderParameter = proto.getShaderParameter;
-      proto.getShaderParameter = function (shader: WebGLShader, pname: number) {
-        if (pname === COMPLETION) return true;
-        if (pname === COMPILE) return false;
-        return originalShaderParameter.call(this, shader, pname);
-      };
-      const originalInfoLog = proto.getShaderInfoLog;
-      proto.getShaderInfoLog = function (shader: WebGLShader) {
-        return originalInfoLog.call(this, shader) || 'forced shader compile failure';
-      };
-    });
-    await installProbe(page);
-    await page.goto(`${HARNESS}?loading=1`);
-    await page.waitForFunction(
-      () =>
-        document.querySelector('.splash-screen-container')?.getAttribute('data-splash-fallback') ===
-        'true',
-      null,
-      { timeout: 5000 },
-    );
-    await page.waitForFunction(
-      () =>
-        document.querySelector('.splash-screen-container')?.getAttribute('data-splash-presentation') ===
-        'css-morph',
-      null,
-      { timeout: 3000 },
-    );
-    await expect(page.locator('.liquid-glass-logo-fallback')).toHaveCount(0);
-    await page.waitForFunction(
-      () =>
-        document.querySelector('.splash-screen-container')?.getAttribute('data-splash-intro-done') ===
-        'true',
-      null,
-      { timeout: 8000 },
-    );
-    await setLoading(page, false);
-    await waitFinished(page, 5000);
-    const history = await page.evaluate(() =>
-      (window as any).__firstFrame.presentationHistory.map((mark: any) => mark.value),
-    );
-    expect(history).toContain('css-morph');
-    expect(history).toContain('css-rest');
-    expect(history).not.toContain('webgl');
-  });
-
-  test('loading already finished plays the CSS glass morph and fades', async ({ page }) => {
-    test.setTimeout(45000);
-    await installSlowShader(page);
-    await installProbe(page);
-    await page.goto(`${HARNESS}?loading=0&logo=blue-ac`);
-    await page.waitForFunction(() => (window as any).__firstFrame?.containerAt != null);
-    const first = await page.evaluate(() => (window as any).__firstFrame);
-    expect(first.glass).not.toBeNull();
-    await waitFinished(page, 10000);
-    const history = await page.evaluate(() =>
-      (window as any).__firstFrame.presentationHistory.map((mark: any) => mark.value),
-    );
-    expect(history).toContain('css-morph');
-    expect(history).toContain('css-rest');
-    expect(history).not.toContain('crossfade');
-    expect(history).not.toContain('webgl');
-    const timeline = await splashEvents(page);
-    const fadeStart = timeline.find((event) => event.type === 'fadeStart');
-    const finish = timeline.find((event) => event.type === 'finish');
-    expect(fadeStart && finish).toBeTruthy();
-    expect(finish!.t - fadeStart!.t).toBeGreaterThanOrEqual(400);
-  });
-
-  function installSlowShader(page: Page) {
-    return page.addInitScript(() => {
-      const state = { polls: 0, earlyStatusReads: 0, release: false };
-      (window as any).__slowShader = state;
-      const COMPLETION = 0x91b1;
-      const COMPILE = 0x8b81;
-      const LINK = 0x8b82;
-      const proto = WebGL2RenderingContext.prototype as any;
-      const originalGetExtension = proto.getExtension;
-      proto.getExtension = function (name: string) {
-        if (name === 'KHR_parallel_shader_compile') return { COMPLETION_STATUS_KHR: COMPLETION };
-        return originalGetExtension.call(this, name);
-      };
-      const originalShaderParameter = proto.getShaderParameter;
-      proto.getShaderParameter = function (shader: WebGLShader, pname: number) {
-        if (pname === COMPLETION) {
-          state.polls++;
-          return state.release;
-        }
-        if (pname === COMPILE && !state.release) state.earlyStatusReads++;
-        return originalShaderParameter.call(this, shader, pname);
-      };
-      const originalProgramParameter = proto.getProgramParameter;
-      proto.getProgramParameter = function (program: WebGLProgram, pname: number) {
-        if (pname === COMPLETION) {
-          state.polls++;
-          return state.release;
-        }
-        if (pname === LINK && !state.release) state.earlyStatusReads++;
-        return originalProgramParameter.call(this, program, pname);
-      };
-    });
-  }
-
-  test('slow shader: boot finishing first plays CSS morph and never waits for the shader', async ({
-    page,
-  }) => {
-    test.setTimeout(45000);
-    await installSlowShader(page);
-    await installProbe(page);
-    await page.goto(`${HARNESS}?loading=1&logo=grey-ac`);
-    await page.waitForFunction(() => (window as any).__firstFrame?.containerAt != null);
-    const first = await page.evaluate(() => (window as any).__firstFrame);
-    expect(first.glass).not.toBeNull();
-    await page.waitForFunction(() => (window as any).__slowShader.polls > 0, null, {
-      timeout: 3000,
-    });
-
-    await setLoading(page, false);
-    const releasedAt = Date.now();
-    await waitFinished(page, 8000);
-    const waited = Date.now() - releasedAt;
-    console.log('SPLASH slow shader CSS finish ms', waited);
-    // The CSS entrance (~1.8s) + hold/fade (~0.7s) completes without the shader.
-    expect(waited).toBeLessThan(5000);
-    const shader = await page.evaluate(() => (window as any).__slowShader);
-    expect(shader.polls).toBeGreaterThan(0);
-    expect(shader.earlyStatusReads, 'COMPILE_STATUS/LINK_STATUS read before completion').toBe(0);
-
-    const timeline = await splashEvents(page);
-    const fadeStart = timeline.find((event) => event.type === 'fadeStart');
-    const finish = timeline.find((event) => event.type === 'finish');
-    expect(fadeStart && finish).toBeTruthy();
-    expect(finish!.t - fadeStart!.t).toBeGreaterThanOrEqual(400);
-    const history = await page.evaluate(() =>
-      (window as any).__firstFrame.presentationHistory.map((mark: any) => mark.value),
-    );
-    expect(history).toContain('css-morph');
-    expect(history).toContain('css-rest');
-    expect(history).not.toContain('webgl');
-    expect(history).not.toContain('crossfade');
-  });
-
-  test('slow shader: when it completes while still loading it cross-fades to WebGL', async ({
-    page,
-  }) => {
-    test.setTimeout(45000);
-    await installSlowShader(page);
-    await installProbe(page);
-    await page.goto(`${HARNESS}?loading=1`);
-    await page.waitForFunction(() => (window as any).__firstFrame?.containerAt != null);
-    await page.waitForFunction(() => (window as any).__slowShader.polls > 0, null, {
-      timeout: 3000,
-    });
-    // Still waiting on the shader: CSS glass visible, no black, no dismiss.
-    const waiting = await page.evaluate(() => {
-      const glass = document.querySelector('.splash-glass') as HTMLElement;
-      const container = document.querySelector('.splash-screen-container');
-      return {
-        opacity: Number(getComputedStyle(glass).opacity),
-        presentation: container?.getAttribute('data-splash-presentation'),
-      };
-    });
-    expect(waiting.opacity).toBeGreaterThan(0);
-    expect(waiting.presentation).toBe('waiting');
-    await page.screenshot({ path: resolve(OUT, 'splash-css-waiting.png') });
-
-    await page.evaluate(() => {
-      (window as any).__slowShader.release = true;
-    });
-    await page
-      .locator('.liquid-glass-logo[data-liquid-glass-ready]')
-      .waitFor({ timeout: 8000 });
-    await page.waitForFunction(
-      () =>
-        document.querySelector('.splash-screen-container')?.getAttribute('data-splash-presentation') ===
-        'webgl',
-      null,
-      { timeout: 5000 },
-    );
-    const shader = await page.evaluate(() => (window as any).__slowShader);
-    expect(shader.polls).toBeGreaterThan(0);
-    expect(shader.earlyStatusReads, 'COMPILE_STATUS/LINK_STATUS read before completion').toBe(0);
-    const history = await page.evaluate(() =>
-      (window as any).__firstFrame.presentationHistory.map((mark: any) => mark.value),
-    );
-    expect(history).toContain('waiting');
-    expect(history).toContain('crossfade');
-    expect(history).toContain('webgl');
-    expect(history).not.toContain('css-morph');
-
-    await setLoading(page, false);
-    await waitFinished(page, 12000);
-    await expect(page.locator('.splash-screen-container')).toHaveCount(0);
-  });
-
-  test('lost WebGL context falls back to CSS glass at the same phase', async ({ page }) => {
-    test.setTimeout(45000);
-    await installProbe(page);
-    await page.goto(`${HARNESS}?loading=1`);
-    await page.waitForFunction(
-      () =>
-        document.querySelector('.splash-screen-container')?.getAttribute('data-splash-presentation') ===
-        'webgl',
-      null,
-      { timeout: 15000 },
-    );
-    const lost = await page.evaluate(() => {
-      const canvas = document.querySelector('.liquid-glass-logo > canvas') as HTMLCanvasElement;
-      const gl = canvas.getContext('webgl2');
-      const extension = gl?.getExtension('WEBGL_lose_context');
-      if (!extension) return false;
-      extension.loseContext();
-      return true;
-    });
-    expect(lost).toBe(true);
-    await page.waitForFunction(() => {
-      const container = document.querySelector('.splash-screen-container');
-      const presentation = container?.getAttribute('data-splash-presentation');
-      return (
-        container?.getAttribute('data-splash-fallback') === 'true' &&
-        (presentation === 'css-morph' || presentation === 'css-rest')
-      );
-    }, null, { timeout: 4000 });
-    await page.waitForFunction(
-      () => Number(getComputedStyle(document.querySelector('.splash-glass') as HTMLElement).opacity) > 0.5,
-      null,
-      { timeout: 3000 },
-    );
-    await expect(page.locator('.liquid-glass-logo-fallback')).toHaveCount(0);
-    await page.screenshot({ path: resolve(OUT, 'splash-context-lost-css.png') });
-
-    await page.waitForFunction(
-      () =>
-        document.querySelector('.splash-screen-container')?.getAttribute('data-splash-intro-done') ===
-        'true',
-      null,
-      { timeout: 8000 },
-    );
-    await setLoading(page, false);
-    await waitFinished(page, 8000);
-    const history = await page.evaluate(() =>
-      (window as any).__firstFrame.presentationHistory.map((mark: any) => mark.value),
-    );
-    // Resumes in phase (or lands on rest if the slow software renderer was
-    // already past the entrance); never replays a second morph.
-    expect(history.filter((value: string) => value === 'css-morph').length).toBeLessThanOrEqual(1);
-    expect(history).toContain('css-rest');
-    await expect(page.locator('.splash-screen-container')).toHaveCount(0);
-  });
-
-  test('reduced motion keeps the still logo and fades quickly', async ({ page }) => {
-    await page.emulateMedia({ reducedMotion: 'reduce' });
-    await installProbe(page);
-    const errors: string[] = [];
-    page.on('pageerror', (error) => errors.push(error.message));
-    await page.goto(`${HARNESS}?loading=1&logo=blue-ac`);
-    await page.waitForFunction(() => (window as any).__firstFrame?.containerAt != null);
-    const first = await page.evaluate(() => (window as any).__firstFrame);
-    const glass = first.glass as any;
-    expect(glass).not.toBeNull();
-    expect(glass.phase).toBe('css-rest');
-    const state = await page.evaluate(() => {
-      const lens = document.querySelector('.splash-glass-lens') as HTMLElement;
-      const tile = document.querySelector('.splash-glass-tile') as HTMLElement;
-      const img = document.querySelector('.splash-glass-logo') as HTMLImageElement;
-      return {
-        lensAnimation: getComputedStyle(lens).animationName,
-        tileOpacity: Number(getComputedStyle(tile).opacity),
-        imgSrc: img.getAttribute('src'),
-        role: document.querySelector('.splash-glass')?.getAttribute('role'),
-        webglCount: document.querySelectorAll('.liquid-glass-logo').length,
-      };
-    });
-    expect(state.lensAnimation).toBe('none');
-    expect(state.tileOpacity).toBe(0);
-    expect(state.imgSrc).toContain('blue-ac');
-    expect(state.role).toBe('img');
-    expect(state.webglCount).toBe(0);
-    const png = await page.screenshot({ path: resolve(OUT, 'splash-reduced-motion.png') });
-    const lum = await luminance(page, png, { x: 620, y: 380, width: 200, height: 200 });
-    expect(lum.max).toBeGreaterThan(80);
-
-    // Still loading: stays up, never morphs.
-    await page.waitForTimeout(400);
-    await expect(page.locator('.splash-screen-container')).toHaveAttribute(
-      'data-splash-presentation',
-      'css-rest',
-    );
-    expect((await splashEvents(page)).some((event) => event.type === 'finish')).toBe(false);
-
-    await setLoading(page, false);
-    await waitFinished(page, 4000);
-    const timeline = await splashEvents(page);
-    const fadeStart = timeline.find((event) => event.type === 'fadeStart');
-    const finish = timeline.find((event) => event.type === 'finish');
-    expect(fadeStart && finish).toBeTruthy();
-    expect(finish!.t - fadeStart!.t).toBeGreaterThanOrEqual(120);
-    expect(finish!.t - fadeStart!.t).toBeLessThan(400);
-    expect(errors).toEqual([]);
-  });
-
-  test('long boot keeps the splash and shine until loading completes', async ({ page }) => {
-    test.setTimeout(45000);
-    await installProbe(page);
-    await page.goto(`${HARNESS}?loading=1`);
-    await page.waitForFunction(() => (window as any).__firstFrame?.containerAt != null);
-    const first = await page.evaluate(() => (window as any).__firstFrame);
-    expect(first.glass).not.toBeNull();
-    await page.waitForFunction(
-      () =>
-        document.querySelector('.splash-screen-container')?.getAttribute('data-splash-intro-done') ===
-        'true',
-      null,
-      { timeout: 20000 },
-    );
-    await page.locator('.splash-logo-shine[data-active="true"]').waitFor({ timeout: 4000 });
-    expect((await splashEvents(page)).some((event) => event.type === 'finish')).toBe(false);
-    await page.waitForTimeout(1200);
-    const stillUp = await splashEvents(page);
-    expect(stillUp.some((event) => event.type === 'fadeStart')).toBe(false);
-    expect(stillUp.some((event) => event.type === 'finish')).toBe(false);
-    await page.screenshot({ path: resolve(OUT, 'splash-long-boot-shine.png') });
-
-    const releasedAt = Date.now();
-    await setLoading(page, false);
-    await waitFinished(page, 5000);
-    const waited = Date.now() - releasedAt;
-    expect(waited).toBeLessThan(1500);
-    const timeline = await splashEvents(page);
-    const fadeStart = timeline.find((event) => event.type === 'fadeStart');
-    const finish = timeline.find((event) => event.type === 'finish');
-    expect(fadeStart && finish).toBeTruthy();
-    expect(finish!.t).toBeGreaterThan(fadeStart!.t);
-  });
-
-  test('StrictMode double-mount keeps the WebGL path and finishes', async ({ page }) => {
-    test.setTimeout(45000);
-    await installProbe(page);
-    const errors: string[] = [];
-    page.on('pageerror', (error) => errors.push(error.message));
-    await page.goto(`${HARNESS}?loading=1&strict=1`);
-    await page.waitForFunction(
-      () =>
-        document.querySelector('.splash-screen-container')?.getAttribute('data-splash-presentation') ===
-        'webgl',
-      null,
-      { timeout: 20000 },
-    );
-    await setLoading(page, false);
-    await waitFinished(page, 15000);
-    const history = await page.evaluate(() =>
-      (window as any).__firstFrame.presentationHistory.map((mark: any) => mark.value),
-    );
-    expect(history).toContain('crossfade');
-    expect(history).toContain('webgl');
-    expect(history).not.toContain('css-morph');
-    expect(errors).toEqual([]);
-  });
-
-  test('releases WebGL resources when the splash ends', async ({ page }) => {
-    test.setTimeout(45000);
-    await page.addInitScript(() => {
-      const calls: Record<string, number> = {};
-      (window as any).__glDeletes = calls;
-      const proto = WebGL2RenderingContext.prototype as any;
-      for (const name of [
-        'deleteTexture',
-        'deleteProgram',
-        'deleteBuffer',
-        'deleteFramebuffer',
-        'deleteVertexArray',
-        'deleteShader',
-      ]) {
-        const original = proto[name];
-        proto[name] = function (...args: unknown[]) {
-          calls[name] = (calls[name] ?? 0) + 1;
-          return original.apply(this, args);
-        };
-      }
-      const originalGetExtension = proto.getExtension;
-      proto.getExtension = function (name: string) {
-        const extension = originalGetExtension.call(this, name);
-        if (name === 'WEBGL_lose_context' && extension) {
-          return new Proxy(extension, {
-            get(target, property) {
-              if (property === 'loseContext') {
-                return (...args: unknown[]) => {
-                  calls.loseContext = (calls.loseContext ?? 0) + 1;
-                  return (target as any).loseContext(...args);
-                };
-              }
-              const value = (target as any)[property];
-              return typeof value === 'function' ? value.bind(target) : value;
-            },
-          });
-        }
-        return extension;
-      };
-    });
-    await page.goto(`${HARNESS}?loading=1`);
-    await page.waitForFunction(
-      () =>
-        document.querySelector('.splash-screen-container')?.getAttribute('data-splash-presentation') ===
-        'webgl',
-      null,
-      { timeout: 20000 },
-    );
-    await setLoading(page, false);
-    await waitFinished(page, 15000);
-    await page.waitForTimeout(100);
-    const calls = await page.evaluate(() => (window as any).__glDeletes);
-    console.log('SPLASH gl release', JSON.stringify(calls));
-    expect(calls.deleteTexture ?? 0).toBeGreaterThanOrEqual(3);
-    expect(calls.deleteProgram ?? 0).toBeGreaterThanOrEqual(2);
-    expect(calls.deleteShader ?? 0).toBeGreaterThanOrEqual(4);
-    expect(calls.deleteBuffer ?? 0).toBeGreaterThanOrEqual(1);
-    expect(calls.deleteFramebuffer ?? 0).toBeGreaterThanOrEqual(1);
-    expect(calls.deleteVertexArray ?? 0).toBeGreaterThanOrEqual(1);
-    expect(calls.loseContext ?? 0).toBeGreaterThanOrEqual(1);
-  });
+  await setLoading(page, false);
+  await expect(page.getByTestId('splash-finished')).toBeVisible({ timeout: 3000 });
+  const state = await splashProbe(page);
+  expect(state.presentations).toEqual(['loading', 'playing', 'rest']);
+  expect(state.firstFrame).toEqual({ background: 'rgb(0, 0, 0)', video: true, stillOpacity: '0' });
+  expect(state.webgl, 'WebGL contexts created at startup').toBe(0);
+  expect(requested).toEqual(['blue-ac.webm']);
+  const log = await events(page);
+  const at = (type: string) => log.find((event) => event.type === type)!.t;
+  expect(at('fadeStart') - at('loading')).toBeGreaterThanOrEqual(200);
+  expect(at('finish') - at('fadeStart')).toBeGreaterThanOrEqual(400);
+  expect(log.filter((event) => event.type === 'finish')).toHaveLength(1);
 });
+
+test('a boot that finishes first still sees the whole entrance', async ({ page }) => {
+  await probe(page);
+  await page.goto(`${HARNESS}?loading=0`);
+  await expect(page.getByTestId('splash-finished')).toBeVisible({ timeout: 6000 });
+  expect((await splashProbe(page)).presentations).toEqual(['loading', 'playing', 'rest']);
+  const log = await events(page);
+  const took = log.find((e) => e.type === 'finish')!.t - log.find((e) => e.type === 'mount')!.t;
+  // 1.77 s of recording, 250 ms hold and a 420 ms fade.
+  expect(took).toBeGreaterThan(2300);
+  expect(took).toBeLessThan(3600);
+  await expect(page.locator('.splash-logo-shine')).toHaveCount(0);
+});
+
+for (const icon of ICONS) {
+  test(`plays the ${icon} recording for the ${icon} icon and nothing else`, async ({ page }) => {
+    const requested = watchRecordings(page);
+    await page.addInitScript((id) => localStorage.setItem('prism_splash_logo', id), icon);
+    await page.goto(HARNESS);
+    await expect(page.locator(container)).toHaveAttribute('data-splash-intro-done', 'true', { timeout: 5000 });
+    await expect(page.locator(container)).toHaveAttribute('data-splash-fallback', 'false');
+    await expect(page.locator('video')).toHaveAttribute('data-splash-logo', icon);
+    await expect(page.locator('img.splash-still')).toHaveAttribute('src', new RegExp(`/${icon}\\.webp`));
+    expect(requested).toEqual([`${icon}.webm`]);
+    await page.locator('.splash-logo-host').screenshot({ path: `test-results/audit/splash-rest-${icon}.png` });
+  });
+
+  test(`the ${icon} recording ends on its still logo without a jump`, async ({ page }) => {
+    await page.goto(`${HARNESS}?logo=${icon}`);
+    await expect(page.locator(container)).toHaveAttribute('data-splash-intro-done', 'true', { timeout: 5000 });
+    await page.locator('.splash-logo-shine').evaluate((node) => ((node as HTMLElement).style.display = 'none'));
+    const host = page.locator('.splash-logo-host');
+    const still = await host.screenshot();
+    await page.locator('img.splash-still').evaluate((node) => ((node as HTMLElement).style.visibility = 'hidden'));
+    const lastFrame = await host.screenshot();
+    const difference = await meanDifference(page, still, lastFrame);
+    console.log(`SPLASH ${icon} last frame to still logo: ${difference.toFixed(3)}`);
+    expect(difference).toBeLessThan(0.5);
+    // Both must actually show the logo, or the comparison proves nothing.
+    await page.locator('video').evaluate((node) => ((node as HTMLElement).style.visibility = 'hidden'));
+    expect(await meanDifference(page, still, await host.screenshot())).toBeGreaterThan(1.5);
+  });
+}
+
+test('the recording is black where the page is black', async ({ page }) => {
+  await page.goto(HARNESS);
+  await expect(page.locator(container)).toHaveAttribute('data-splash-intro-done', 'true', { timeout: 5000 });
+  await expect(page.locator(container)).toHaveAttribute('data-splash-fallback', 'false');
+  await page.locator('img.splash-still').evaluate((node) => ((node as HTMLElement).style.visibility = 'hidden'));
+  const box = (await page.locator('video').boundingBox())!;
+  // Straddles the recording's left edge: a lifted black would show as a step.
+  const edge = await page.screenshot({ clip: { x: box.x - 20, y: box.y + 20, width: 40, height: 40 } });
+  await page.locator('video').evaluate((node) => ((node as HTMLElement).style.display = 'none'));
+  const without = await page.screenshot({ clip: { x: box.x - 20, y: box.y + 20, width: 40, height: 40 } });
+  expect(await meanDifference(page, edge, without)).toBe(0);
+});
+
+test('an unknown icon and the default both play the default recording', async ({ page }) => {
+  const requested = watchRecordings(page);
+  await page.goto(`${HARNESS}?logo=retired-icon`);
+  await expect(page.locator('video')).toHaveAttribute('data-splash-logo', 'blue-ac');
+  await expect.poll(() => requested).toEqual(['blue-ac.webm']);
+});
+
+test('settings arriving before the first frame switch the icon, later ones do not', async ({ page }) => {
+  await page.route('**/blue-ac.webm', async (route) => {
+    if (new URL(route.request().url()).search) return route.continue();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await route.continue();
+  });
+  await page.goto(HARNESS);
+  await expect(page.locator('video')).toHaveAttribute('data-splash-logo', 'blue-ac');
+  await page.evaluate(() => (window as any).splashHarness.setLogo('grey'));
+  await expect(page.locator(container)).toHaveAttribute('data-splash-presentation', 'playing');
+  await expect(page.locator('video')).toHaveAttribute('data-splash-logo', 'grey');
+  await page.evaluate(() => (window as any).splashHarness.setLogo('white'));
+  await expect(page.locator(container)).toHaveAttribute('data-splash-intro-done', 'true', { timeout: 5000 });
+  await expect(page.locator('img.splash-still')).toHaveAttribute('data-splash-logo', 'grey');
+  await expect(page.locator(container)).toHaveAttribute('data-splash-fallback', 'false');
+});
+
+/** The still logo faded in, and the splash left without waiting for any video. */
+async function expectStill(page: Page, reason: string) {
+  const splash = page.locator(container);
+  await expect(splash).toHaveAttribute('data-splash-fallback', reason);
+  await expect(splash).toHaveAttribute('data-splash-intro-done', 'true');
+  await expect(page.locator('img.splash-still')).toHaveCSS('opacity', '1');
+  await expect(page.locator('video')).toHaveCount(0);
+  await setLoading(page, false);
+  await expect(page.getByTestId('splash-finished')).toBeVisible({ timeout: 3000 });
+  expect((await splashProbe(page)).webgl).toBe(0);
+}
+
+test('reduced motion shows the still logo and fetches no recording', async ({ page }) => {
+  await probe(page);
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  const requested = watchRecordings(page);
+  await page.goto(HARNESS);
+  await page.screenshot({ path: 'test-results/audit/splash-reduced-motion.png' });
+  await expectStill(page, 'reduced-motion');
+  expect(requested).toEqual([]);
+});
+
+test('turning reduced motion on while it plays shows the still logo', async ({ page }) => {
+  await probe(page);
+  await page.goto(HARNESS);
+  await expect(page.locator(container)).toHaveAttribute('data-splash-presentation', 'playing');
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await expectStill(page, 'reduced-motion');
+});
+
+test('a web view without VP9 shows the still logo', async ({ page }) => {
+  await probe(page);
+  await page.addInitScript(() => {
+    HTMLMediaElement.prototype.canPlayType = () => '';
+  });
+  await page.goto(HARNESS);
+  await expectStill(page, 'unsupported');
+});
+
+test('a recording that cannot be loaded shows the still logo', async ({ page }) => {
+  await probe(page);
+  await page.route('**/*.webm', (route) =>
+    new URL(route.request().url()).search ? route.continue() : route.fulfill({ status: 404 }),
+  );
+  await page.goto(HARNESS);
+  await expectStill(page, 'error');
+});
+
+test('a damaged recording shows the still logo', async ({ page }) => {
+  await probe(page);
+  await page.route('**/*.webm', (route) =>
+    new URL(route.request().url()).search
+      ? route.continue()
+      : route.fulfill({ status: 200, contentType: 'video/webm', body: 'not a video' }),
+  );
+  await page.goto(HARNESS);
+  await expectStill(page, 'error');
+});
+
+test('refused autoplay shows the still logo', async ({ page }) => {
+  await probe(page);
+  await page.addInitScript(() => {
+    HTMLMediaElement.prototype.play = () => Promise.reject(new DOMException('refused', 'NotAllowedError'));
+  });
+  await page.goto(HARNESS);
+  await expectStill(page, 'autoplay');
+});
+
+test('no frame within 600 ms of the first paint shows the still logo', async ({ page }) => {
+  await probe(page);
+  // Never answered.
+  await page.route('**/*.webm', (route) =>
+    new URL(route.request().url()).search ? route.continue() : new Promise<void>(() => {}),
+  );
+  await page.goto(HARNESS);
+  await expect(page.locator(container)).toHaveAttribute('data-splash-fallback', 'timeout', { timeout: 3000 });
+  const waited = await page.evaluate(
+    () => performance.now() - (window as any).splashHarness.events.find((e: any) => e.type === 'mount').t,
+  );
+  expect(waited).toBeGreaterThanOrEqual(580);
+  expect(waited).toBeLessThan(1500);
+  await expectStill(page, 'timeout');
+});
+
+test('a late playing event does not discard a recording that is already running', async ({ page }) => {
+  await page.addInitScript(() => {
+    // The frames advance, but `playing` reaches the splash only after the deadline.
+    HTMLMediaElement.prototype.play = function (this: HTMLMediaElement) {
+      Object.defineProperty(this, 'currentTime', { get: () => 0.3 });
+      setTimeout(() => this.dispatchEvent(new Event('playing')), 900);
+      return Promise.resolve();
+    };
+  });
+  await page.goto(HARNESS);
+  await expect(page.locator(container)).toHaveAttribute('data-splash-presentation', 'playing', { timeout: 4000 });
+  await expect(page.locator(container)).toHaveAttribute('data-splash-fallback', 'false');
+});
+
+test('a recording that stalls half way cannot hold the splash', async ({ page }) => {
+  await probe(page);
+  await page.addInitScript(() => {
+    // Reports that it plays, then never advances.
+    HTMLMediaElement.prototype.play = function (this: HTMLMediaElement) {
+      setTimeout(() => this.dispatchEvent(new Event('playing')), 50);
+      return Promise.resolve();
+    };
+  });
+  await page.goto(`${HARNESS}?loading=0`);
+  await expect(page.getByTestId('splash-finished')).toBeVisible({ timeout: 5000 });
+});
+
+test('a hidden window shows the still logo', async ({ page }) => {
+  await probe(page);
+  await page.addInitScript(() => {
+    Object.defineProperty(document, 'visibilityState', { get: () => 'hidden' });
+  });
+  await page.goto(HARNESS);
+  await expectStill(page, 'hidden');
+});
+
+test('hiding the window while it plays shows the still logo', async ({ page }) => {
+  await probe(page);
+  await page.goto(HARNESS);
+  await expect(page.locator(container)).toHaveAttribute('data-splash-presentation', 'playing');
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'visibilityState', { get: () => 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await expectStill(page, 'hidden');
+});
+
+test('an uploaded icon is shown as it is, without a recording', async ({ page }) => {
+  await probe(page);
+  await page.goto(`${HARNESS}?logo=${encodeURIComponent(UPLOAD)}`);
+  await expect(page.locator('img.splash-upload')).toHaveAttribute('src', UPLOAD);
+  await expect(page.locator(container)).toHaveAttribute('data-splash-fallback', 'upload');
+  await setLoading(page, false);
+  await expect(page.getByTestId('splash-finished')).toBeVisible({ timeout: 1500 });
+});
+
+test('unmounting half way stops the recording and leaves nothing behind', async ({ page }) => {
+  await probe(page);
+  const pageErrors: string[] = [];
+  page.on('pageerror', (error) => pageErrors.push(error.message));
+  await page.goto(`${HARNESS}?strict=1&loading=0`);
+  await expect(page.locator(container)).toHaveAttribute('data-splash-presentation', 'playing');
+  const video = await page.locator('video').elementHandle();
+  await page.evaluate(() => (window as any).splashHarness.setVisible(false));
+  await expect(page.locator(container)).toHaveCount(0);
+  expect(await video!.evaluate((v: HTMLVideoElement) => [v.paused, v.getAttribute('src')])).toEqual([true, null]);
+  expect(await page.evaluate(() => document.documentElement.classList.contains('splash-mode'))).toBe(false);
+  await page.waitForTimeout(3000);
+  expect((await events(page)).map((event) => event.type)).not.toContain('finish');
+  expect(pageErrors).toEqual([]);
+});
+
+for (const scale of [1, 1.25, 1.5, 2]) {
+  test(`keeps the component's size and centre at ${scale * 100} % display scale`, async ({ browser, baseURL }) => {
+    const page = await browser.newPage({ baseURL, deviceScaleFactor: scale, viewport: { width: 1200, height: 800 } });
+    await page.goto(HARNESS);
+    await expect(page.locator(container)).toHaveAttribute('data-splash-intro-done', 'true', { timeout: 5000 });
+    for (const [width, height, side] of [
+      [1200, 800, 336],
+      // Narrow: 90vw of 486 needed. Short: the 16rem minimum of 384 needed.
+      [400, 800, (360 * 336) / 486],
+      [1200, 300, (256 * 336) / 384],
+    ]) {
+      await page.setViewportSize({ width, height });
+      const box = (await page.locator('video').boundingBox())!;
+      expect(box.width).toBeCloseTo(side, 0);
+      expect(box.height).toBeCloseTo(side, 0);
+      expect(box.x + box.width / 2).toBeCloseTo(width / 2, 0);
+      expect(box.y + box.height / 2).toBeCloseTo(height / 2, 0);
+    }
+    await page.setViewportSize({ width: 1200, height: 800 });
+    await page.screenshot({ path: `test-results/audit/splash-rest-${scale * 100}.png` });
+    await page.close();
+  });
+}

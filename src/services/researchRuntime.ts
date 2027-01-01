@@ -65,6 +65,9 @@ export const researchRuntime = {
     invoke<{ folder: string; paths: string[] }>('research_create_notes', { vaultPath, keys, folder }),
   addUrl: (vaultPath: string, collectionId: string, url: string) =>
     invoke<Collection>('research_add_url', { vaultPath, collectionId, url }),
+  /** Saves a web page as a note; `existing` when it was saved before. */
+  addUrlNote: (vaultPath: string, url: string) =>
+    invoke<{ path: string; existing: boolean }>('research_add_url_note', { vaultPath, url }),
   preview: (key: string) =>
     invoke<ResearchPreview>('research_preview', { key }),
   /** An empty key removes the stored one. The key is never read back. */
