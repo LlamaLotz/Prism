@@ -11,13 +11,19 @@ vi.mock('@tauri-apps/api/core', () => ({
 }));
 vi.stubGlobal('window', { setInterval: () => 0, dispatchEvent: () => true });
 
-const { sharedStudy, useSharedStudy, classifyRequestError } = await import('../study');
+const { sharedStudy, useSharedStudy, classifyRequestError, isErrorNotice, requestFailureLabel } = await import('../study');
 vi.mock('react', () => ({ useSyncExternalStore: (_: unknown, read: () => unknown) => read() }));
 
 const phase = (requestId: string, label: string) =>
   handlers.get('study-chat-phase')!({ payload: { vaultPath: '/v', sessionId: 's', requestId, phase: label } });
 
 describe('provider limits in the shared chat', () => {
+  it('does not raise a notice for a request the user cancelled', () => {
+    expect(isErrorNotice(requestFailureLabel('cancelled'))).toBe(false);
+    expect(isErrorNotice(requestFailureLabel('auth'))).toBe(true);
+    expect(isErrorNotice('')).toBe(false);
+  });
+
   it('shows a countdown as one step and the reason a limit ended the request', async () => {
     let labels: string[] = [];
     chat = async (requestId) => {

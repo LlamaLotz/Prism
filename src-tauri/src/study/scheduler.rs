@@ -287,8 +287,9 @@ impl WorkerLease {
         self.tier
     }
 
+    /// Workers active now, and this lease's maximum.
     pub fn counts(&self) -> (usize, usize) {
-        (self.active_workers, self.effective_max)
+        (self.inner.lock().active_total, self.effective_max)
     }
 }
 
@@ -367,6 +368,16 @@ mod tests {
         let counts = scheduler.counts();
         assert_eq!(counts.active_total, 0);
         assert_eq!(counts.queued_quick, 0);
+    }
+
+    #[test]
+    fn a_lease_reports_the_workers_that_are_active_now() {
+        let scheduler = StudyTaskScheduler::new();
+        let first = scheduler.acquire(TaskTier::Quick, 1, 4, || Ok(())).unwrap();
+        let second = scheduler.acquire(TaskTier::Quick, 1, 4, || Ok(())).unwrap();
+        assert_eq!((first.counts(), second.counts()), ((2, 4), (2, 4)));
+        drop(second);
+        assert_eq!(first.counts(), (1, 4));
     }
 
     #[test]

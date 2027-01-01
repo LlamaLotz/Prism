@@ -1210,19 +1210,19 @@ pub async fn study_generate(app:tauri::AppHandle,vault_path:String,collection_id
                     return Err(error);
                 }
             };
-            let (active_workers, effective_max) = lease.counts();
+            let (_, effective_max) = lease.counts();
             // The card returns to this after a wait for a provider's limit.
             let stage = std::cell::RefCell::new(String::from("Reading selected sources"));
             let waiting = |message: Option<&str>| {
                 let stage = stage.borrow();
-                emit("running", last_progress.get(), active_workers, effective_max, Some(message.unwrap_or(&stage)));
+                emit("running", last_progress.get(), lease.counts().0, effective_max, Some(message.unwrap_or(&stage)));
             };
-            emit("running", 0.05, active_workers, effective_max, Some("Preparing sources"));
+            emit("running", 0.05, lease.counts().0, effective_max, Some("Preparing sources"));
             let outcome = (|| -> Result<Value, String> {
                 check(&app,&s)?;job.check()?;
                 let snap=snapshot(&app,&s,&collection_id,&instructions)?;
                 job.progress(0.15)?;
-                emit("running", 0.15, active_workers, effective_max, Some("Reading selected sources"));
+                emit("running", 0.15, lease.counts().0, effective_max, Some("Reading selected sources"));
                 job.check()?;
                 let body=if kind=="podcast" {
                     // Retry goes on from the finished steps of the same run.
@@ -1262,7 +1262,7 @@ pub async fn study_generate(app:tauri::AppHandle,vault_path:String,collection_id
                             let progress=0.15+0.8*done;
                             job.progress(progress)?;
                             stage.replace(step.to_string());
-                            emit("running",progress,active_workers,effective_max,Some(step));
+                            emit("running",progress,lease.counts().0,effective_max,Some(step));
                             Ok(())
                         },
                     )?
@@ -1314,7 +1314,7 @@ pub async fn study_generate(app:tauri::AppHandle,vault_path:String,collection_id
                 let lock=operations::lock()?;check(&app,&s)?;let c=db(&s)?;collection(&c,&collection_id).map_err(|_|"Notebook was deleted; generation cancelled".to_string())?;let artifact=artifacts::insert(&c,&collection_id,&kind,body,&snap.id,parent_id.as_deref())?;drop(lock);job.progress(1.)?;Ok(json!(artifact))
             })();
             match &outcome {
-                Ok(_) => emit("done", 1.0, active_workers, effective_max, None),
+                Ok(_) => emit("done", 1.0, lease.counts().0, effective_max, None),
                 Err(error) => {
                     let state = if generation_cancelled(&app, &job.id, error) {
                         "cancelled"
@@ -1324,7 +1324,7 @@ pub async fn study_generate(app:tauri::AppHandle,vault_path:String,collection_id
                     emit(
                         state,
                         last_progress.get(),
-                        active_workers,
+                        lease.counts().0,
                         effective_max,
                         None,
                     );

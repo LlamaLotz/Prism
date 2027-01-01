@@ -7,7 +7,7 @@ import { useDialog } from '../DialogProvider';
 import { useEffect, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import { knowledge, type ChatLibrarySession } from '../../services/knowledge';
-import { sharedStudy, study, useSharedStudy, type Collection } from '../../services/study';
+import { isErrorNotice, sharedStudy, study, useSharedStudy, type Collection } from '../../services/study';
 import type { ModelPickerOption } from '../ui/ModelPicker';
 import { PromptBar } from '../ui/PromptBar';
 import { AiStatusLine } from '../ui/AiStatusLine';
@@ -52,7 +52,7 @@ export function SharedChat({vaultPath,collectionId=null,onOpenSettings,onConfigC
  useEffect(()=>{if(detail?.managed)return;const pending=detail?.messages.some(m=>m.role==='user')??false;if(!pending||!id)return;let active=true;const entry=sessions.find(row=>row.id===id);if(!entry)return;const timer=window.setTimeout(()=>{void study.adopt(vaultPath,entry).then(()=>study.request<boolean>(vaultPath,'isManaged',{id})).then(managed=>{if(active&&managed)void sharedStudy.open(vaultPath,id);}).catch(e=>reportError(e));},0);return()=>{active=false;clearTimeout(timer);};},[vaultPath,id,detail?.managed,detail?.messages.length,sessions]);
  const sharedError=id?shared.errors[id]:'';
  useEffect(()=>{toast.dismissKey('chat-error');},[id]);
-  useEffect(()=>{if(sharedError)toast.error(sharedError,{key:'chat-error',title:'Chat error',action:onOpenSettings?{label:'AI settings',onClick:onOpenSettings}:undefined});},[sharedError,id,onOpenSettings]);
+  useEffect(()=>{if(isErrorNotice(sharedError??''))toast.error(sharedError,{key:'chat-error',title:'Chat error',action:onOpenSettings?{label:'AI settings',onClick:onOpenSettings}:undefined});},[sharedError,id,onOpenSettings]);
  const [draftProvider,setDraftProvider]=useState<string|null>(null);
  const provider=detail?.providerId??draftProvider??modelPicker?.value??'';
  const unavailable=!!modelPicker&&!modelPicker.options.some(option=>option.value===provider);

@@ -143,6 +143,8 @@ export function requestFailureLabel(kind:RequestFailureKind,elapsed=0):string{
  if(kind==='auth')return 'The AI provider rejected the credentials. Check the API key in settings.';
  return 'The AI request failed.';
 }
+/** Whether a chat error is worth a notice: the user's own cancel is not. */
+export const isErrorNotice=(error:string)=>!!error&&classifyRequestError(error)!=='cancelled';
 /** Keep the provider's safe error message, dropping the transport prefix. */
 function providerDetail(raw:string):string{
  const match=raw.match(/(?:MODEL_OR_ENDPOINT_MISSING|RATE_LIMITED|PROVIDER_ERROR|AUTHENTICATION):\s*([\s\S]*)/i);
