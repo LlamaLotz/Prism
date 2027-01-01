@@ -323,9 +323,9 @@ function PodcastAudio({vaultPath,artifact:a,body,sources,onSource}:{vaultPath:st
   setVoiceBySpeaker(previous=>reconcileVoiceAssignments(transcriptRef.current.speakers,availableVoices(tts),previous));
  },[tts,speakerKey]);
 
- const applyAudioBytes=useCallback((bytes:number[]|null|undefined)=>{
-  if(!Array.isArray(bytes)||!bytes.length)return false;
-  const next=URL.createObjectURL(new Blob([new Uint8Array(bytes)],{type:'audio/mpeg'}));
+ const applyAudioBytes=useCallback((bytes:ArrayBuffer)=>{
+  if(!bytes.byteLength)return false;
+  const next=URL.createObjectURL(new Blob([bytes],{type:'audio/mpeg'}));
   if(audioUrlRef.current)URL.revokeObjectURL(audioUrlRef.current);
   audioUrlRef.current=next;setAudioUrl(next);return true;
  },[]);
@@ -336,7 +336,7 @@ function PodcastAudio({vaultPath,artifact:a,body,sources,onSource}:{vaultPath:st
   setAudioInfo(null);setHasGenerated(false);
   if(audioUrlRef.current){URL.revokeObjectURL(audioUrlRef.current);audioUrlRef.current='';}
   setAudioUrl('');
-  void study.request<number[]>(vaultPath,'audio',{id:a.id}).then(bytes=>{if(alive)applyAudioBytes(bytes);}).catch(()=>{});
+  void study.podcastAudio(vaultPath,a.id).then(bytes=>{if(alive)applyAudioBytes(bytes);}).catch(()=>{});
   return ()=>{alive=false;};
  },[vaultPath,a.id,a.version,applyAudioBytes]);
 
@@ -418,7 +418,7 @@ function PodcastAudio({vaultPath,artifact:a,body,sources,onSource}:{vaultPath:st
    setNotice(detail?`Podcast audio ready · ${detail}`:'Podcast audio ready.');
    if(tts?.state!=='ready')await refreshTtsStatus();
    try{
-    const bytes=await study.request<number[]>(vaultPath,'audio',{id:a.id});
+    const bytes=await study.podcastAudio(vaultPath,a.id);
     if(mountedRef.current)applyAudioBytes(bytes);
    }catch{/* metadata still confirms generated audio */}
   }catch(reason){

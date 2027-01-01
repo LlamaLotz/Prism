@@ -96,12 +96,15 @@ export function studyRequest<T>(vaultPath:string,action:string,payload:unknown={
 export function getPodcastTtsStatus():Promise<PodcastTtsStatus>{return invoke<PodcastTtsStatus>('get_podcast_tts_status');}
 /** Synthesize multi-speaker podcast audio (`study_generate_podcast_audio`). */
 export function generatePodcastAudio(request:StudyGeneratePodcastAudioRequest):Promise<PodcastAudioResult>{return invoke<PodcastAudioResult>('study_generate_podcast_audio',{request});}
+/** Saved podcast MP3 as raw bytes (`study_podcast_audio`). */
+export function podcastAudio(vaultPath:string,id:string):Promise<ArrayBuffer>{return invoke<ArrayBuffer>('study_podcast_audio',{vaultPath,id});}
 /** Synthesize a short WAV preview (`study_preview_voice`). */
 export function previewVoice(voiceId:string):Promise<number[]>{return invoke<number[]>('study_preview_voice',{request:{voiceId} satisfies StudyPreviewVoiceRequest});}
 export const study = {
  request:studyRequest,
  getPodcastTtsStatus,
  generatePodcastAudio,
+ podcastAudio,
  previewVoice,
  generate:(vaultPath:string,collectionId:string,kind:ToolKind,instructions:string,parentId:string|null=null,requestId?:string)=>invoke<Artifact>('study_generate',{vaultPath,collectionId,kind,instructions,parentId,requestId}),
  export:(vaultPath:string,id:string,format:string)=>invoke<boolean>('study_export',{vaultPath,id,format}),

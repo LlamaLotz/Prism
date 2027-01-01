@@ -101,7 +101,12 @@ pub struct ModelRequest {
     /// tool-call blocks so existing text-based agent loops stay compatible.
     #[serde(default)]
     pub tools: Option<serde_json::Value>,
+    /// Reply limit for providers that need one; [`DEFAULT_MAX_OUTPUT_TOKENS`]
+    /// when absent.
+    #[serde(default)]
+    pub max_output_tokens: Option<u32>,
 }
+const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 4096;
 #[derive(Serialize, Deserialize)]
 pub struct Message {
     pub role: String,
@@ -904,6 +909,10 @@ fn parse_gemini_body(body: &serde_json::Value) -> (String, Vec<ToolCall>) {
     if let Some(candidates) = body.get("candidates").and_then(|v| v.as_array()) {
         if let Some(parts) = candidates.first().and_then(|c| c.pointer("/content/parts")).and_then(|v| v.as_array()) {
             for part in parts {
+                // Reasoning is not part of the answer.
+                if part.get("thought").and_then(|v| v.as_bool()) == Some(true) {
+                    continue;
+                }
                 if let Some(chunk) = part.get("text").and_then(|v| v.as_str()) {
                     text.push_str(chunk);
                 }
@@ -1184,6 +1193,7 @@ fn google_native_payload(
     messages: &[Message],
     tools: &[NormalizedTool],
     temperature: f32,
+    max_output_tokens: u32,
 ) -> serde_json::Value {
     let system = messages
         .iter()
@@ -1215,7 +1225,7 @@ fn google_native_payload(
         "contents": contents,
         "generationConfig": {
             "temperature": temperature,
-            "maxOutputTokens": 4096,
+            "maxOutputTokens": max_output_tokens,
         }
     });
     if !system.trim().is_empty() {
@@ -1241,6 +1251,24 @@ fn append_google_key(url: String, key: &str) -> String {
     }
     let separator = if url.contains('?') { '&' } else { '?' };
     format!("{url}{separator}key={}", urlencoding::encode(key))
+}
+
+/// Plain text request to a Google model, for tests that need a real reply.
+#[cfg(test)]
+pub(crate) async fn google_text(
+    key: &str,
+    model: &str,
+    system: &str,
+    user: &str,
+    max_output_tokens: u32,
+) -> Result<String, String> {
+    let messages = [("system", system), ("user", user)].map(|(role, content)| Message {
+        role: role.into(),
+        content: content.into(),
+    });
+    let payload = google_native_payload(&messages, &[], 0.7, max_output_tokens);
+    let endpoints = google_native_endpoints("", model, false, false);
+    google_native_exchange(&reqwest::Client::new(), &endpoints, key, &payload, None).await
 }
 
 async fn google_native_exchange(
@@ -1648,6 +1676,7 @@ async fn execute_inner(app: &tauri::AppHandle, request: ModelRequest, callback: 
         .as_ref()
         .map(normalize_tools)
         .unwrap_or_default();
+    let max_output_tokens = request.max_output_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
     let mut messages = request.messages;
     if messages
         .iter()
@@ -1730,7 +1759,7 @@ async fn execute_inner(app: &tauri::AppHandle, request: ModelRequest, callback: 
                 .map(|m| m.content.as_str())
                 .collect::<Vec<_>>()
                 .join("\n\n");
-            serde_json::json!({"model":model_name,"system":system,"messages":messages.iter().filter(|m|m.role!="system").collect::<Vec<_>>(),"max_tokens":4096,"temperature":model.temperature})
+            serde_json::json!({"model":model_name,"system":system,"messages":messages.iter().filter(|m|m.role!="system").collect::<Vec<_>>(),"max_tokens":max_output_tokens,"temperature":model.temperature})
         } else {
             serde_json::json!({"model":model_name,"messages":&messages,"temperature":model.temperature})
         };
@@ -1750,7 +1779,7 @@ async fn execute_inner(app: &tauri::AppHandle, request: ModelRequest, callback: 
         payload
     };
     let google_payload = if google_native {
-        Some(google_native_payload(&messages, &tools, model.temperature))
+        Some(google_native_payload(&messages, &tools, model.temperature, max_output_tokens))
     } else {
         None
     };
@@ -1821,7 +1850,7 @@ async fn execute_inner(app: &tauri::AppHandle, request: ModelRequest, callback: 
                             || lower.contains("unsupported parameter")
                             || lower.contains("unknown field"));
                     if tools_rejected {
-                        let plain = google_native_payload(&messages, &[], model.temperature);
+                        let plain = google_native_payload(&messages, &[], model.temperature, max_output_tokens);
                         return google_native_exchange(client, &endpoints, &key, &plain, callback)
                             .await;
                     }
@@ -2317,12 +2346,19 @@ mod tests {
             description: "Search the web".into(),
             parameters: serde_json::json!({"type": "object", "properties": {"query": {"type": "string"}}, "additionalProperties": false}),
         }];
-        let payload = google_native_payload(&messages, &tools, 0.2);
+        let payload = google_native_payload(&messages, &tools, 0.2, 4096);
         assert_eq!(payload["systemInstruction"]["parts"][0]["text"], "Be concise.");
         assert_eq!(payload["contents"][0]["role"], "user");
         assert_eq!(payload["contents"][0]["parts"][0]["text"], "Find osmosis");
         assert_eq!(payload["tools"][0]["functionDeclarations"][0]["name"], "web_search");
         assert!(payload["tools"][0]["functionDeclarations"][0]["parameters"].get("additionalProperties").is_none());
+    }
+
+    #[test]
+    fn google_reasoning_is_left_out_of_the_answer() {
+        let body = serde_json::json!({"candidates":[{"content":{"parts":[
+            {"text":"Let me think","thought":true},{"text":"{\"a\":1}"}]}}]});
+        assert_eq!(parse_gemini_body(&body).0, "{\"a\":1}");
     }
 
     #[test]

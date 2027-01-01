@@ -114,6 +114,7 @@ pub(super) async fn evidence(
             vault_path,
             session_id: session_id.clone(),
             tools: None,
+            max_output_tokens: None,
         },
         |_| {},
     )

@@ -119,7 +119,6 @@ Object.defineProperty(window,'__TAURI_INTERNALS__',{value:{transformCallback:(ca
    case 'chat':{const c=chats.find(c=>c.id===p.id);const rows=(messages[p.id]??[]).filter(m=>!(query.has('holdChat')&&heldChat&&m.id==='user-hold'));return {session:c,collectionId:c.collectionId,managed:true,providerId:c.providerId,messages:structuredClone(rows)};}
    case 'isManaged':return true;
    case 'adoptChat':chats.find(c=>c.id===p.id).collectionId=p.collectionId;return true;
-   case 'audio':return podcastAudio[p.id]??[];
    case 'cancelChat':return true;
   }
  }
@@ -147,6 +146,7 @@ Object.defineProperty(window,'__TAURI_INTERNALS__',{value:{transformCallback:(ca
   const missing=query.has('ttsMissing');
   return {state:missing?'missing':'ready',model:'chatterbox-nano-110m-onnx',voices:missing?[]:[{id:'narrator-us',name:'Alex',role:'host',sampleAvailable:true},{id:'guest-uk',name:'Maya',role:'guest',sampleAvailable:true},{id:'guest-soft',name:'Sam',role:'guest',sampleAvailable:true}],message:missing?'Chatterbox-Nano model is not installed yet.':'Podcast TTS is ready.'};
  }
+ if(command==='study_podcast_audio'){const bytes=podcastAudio[args.id as string];if(!bytes)throw new Error('No saved audio');return new Uint8Array(bytes).buffer;}
  if(command==='study_preview_voice')return [82,73,70,70,36,0,0,0,87,65,86,69,102,109,116,32,16,0,0,0,1,0,1,0,64,31,0,0,128,62,0,0,2,0,16,0,100,97,116,97];
  if(command==='study_generate_podcast_audio'){
   const request=args.request as {vaultPath:string;artifactId:string;speakers:{speakerId:string;voiceId:string}[];requestId?:string};

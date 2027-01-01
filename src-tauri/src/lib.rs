@@ -4188,6 +4188,7 @@ pub fn run() {
             study::exports::study_save_as_note,
             study::podcast_tts::get_podcast_tts_status,
             study::podcast_tts::study_preview_voice,
+            study::study_podcast_audio,
             study::podcast_tts::study_generate_podcast_audio,
             knowledge::knowledge_snapshot,
             knowledge::get_knowledge_blocks,

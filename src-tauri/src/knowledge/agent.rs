@@ -4369,6 +4369,7 @@ pub async fn prepare_ai_enhancement(
             vault_path: None,
             session_id: None,
             tools: None,
+            max_output_tokens: None,
         },
     )
     .await?;

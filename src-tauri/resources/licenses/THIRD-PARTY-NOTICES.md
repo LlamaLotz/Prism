@@ -14,3 +14,11 @@
 - Project: `ggml-org/llama.cpp`
 - License: MIT. A copy is included at `LLAMA-CPP-LICENSE.txt`.
 - Prism does not bundle or require `llama-cli` or any GGUF model for note structure splitting or embeddings. An optional user-installed `llama-server` runtime may be used for the optional local Qwen model. No model weights or prompts leave the device.
+
+## Podcast voice clips (CSTR VCTK Corpus)
+
+- Files: `resources/voices/*.wav`, compiled into the app and used as the voices that podcasts are spoken with.
+- Source: CSTR VCTK Corpus 0.92, Christophe Veaux, Junichi Yamagishi and Kirsten MacDonald, The Centre for Speech Technology Research (CSTR), University of Edinburgh. https://doi.org/10.7488/ds/2645
+- License: Creative Commons Attribution 4.0 International, https://creativecommons.org/licenses/by/4.0/
+- Speakers: `narrator-us` p345, `cohost-warm` p299, `analyst-uk` p226, `educator-clear` p248, `researcher-calm` p334, `storyteller-lively` p305. The names shown in Prism are fictional and do not identify the speakers.
+- Modifications: one or two sentences per speaker, trimmed, joined, high-pass filtered, loudness-normalized and converted to 24 kHz mono.

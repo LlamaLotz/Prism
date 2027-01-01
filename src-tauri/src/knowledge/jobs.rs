@@ -607,6 +607,10 @@ fn slot_for(kind: &str, priority: i64) -> &'static str {
         // Ingestion owns its own slot so long YouTube/file imports never
         // starve vault indexing or embedding (and vice versa).
         "ingest"
+    } else if kind == "STUDY_PODCAST_AUDIO" {
+        // Voicing an episode takes many minutes; indexing, chat and model
+        // requests must not wait for it.
+        "audio"
     } else if priority >= 50 {
         "foreground"
     } else {
@@ -643,7 +647,7 @@ fn claim(c: &Connection, id: &str, priority: i64) -> Result<bool, String> {
         return Ok(n == 1);
     }
     let slot = slot_for(&kind, priority);
-    let slot_sql = "(CASE WHEN %s.kind IN ('EXTRACT','DOCUMENT_IMPORT') THEN 'ingest' WHEN %s.priority>=50 THEN 'foreground' ELSE 'background' END)";
+    let slot_sql = "(CASE WHEN %s.kind IN ('EXTRACT','DOCUMENT_IMPORT') THEN 'ingest' WHEN %s.kind='STUDY_PODCAST_AUDIO' THEN 'audio' WHEN %s.priority>=50 THEN 'foreground' ELSE 'background' END)";
     let running_sql = slot_sql.replace("%s", "running");
     let candidate_sql = slot_sql.replace("%s", "candidate");
     let sql = format!(
@@ -815,6 +819,19 @@ mod tests {
         assert!(claim(&c, "doc", 10).unwrap());
         assert_eq!(state(&c, "index").unwrap(), "running");
         assert_eq!(state(&c, "embed").unwrap(), "running");
+    }
+    #[test]
+    fn voicing_a_podcast_does_not_hold_up_other_work() {
+        let c = db();
+        c.execute("INSERT INTO knowledge_jobs(id,vault_id,kind,dedup,priority,state,payload,dependencies) VALUES ('podcast','v','STUDY_PODCAST_AUDIO','podcast',50,'queued','{}','[]'),('second','v','STUDY_PODCAST_AUDIO','second',50,'queued','{}','[]'),('chat','v','STUDY_CHAT','chat',80,'queued','{}','[]'),('embed','v','EMBED','embed',10,'queued','{}','[]')", []).unwrap();
+        assert!(claim(&c, "podcast", 50).unwrap());
+        assert!(claim(&c, "chat", 80).unwrap());
+        assert!(claim(&c, "embed", 10).unwrap());
+        // Only one episode is voiced at a time.
+        assert!(!claim(&c, "second", 50).unwrap());
+        c.execute("UPDATE knowledge_jobs SET state='succeeded' WHERE id='podcast'", [])
+            .unwrap();
+        assert!(claim(&c, "second", 50).unwrap());
     }
     #[test]
     fn job_check_cancels_immediately_via_in_memory_registry() {
