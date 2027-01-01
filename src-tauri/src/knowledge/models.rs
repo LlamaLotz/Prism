@@ -203,20 +203,6 @@ fn policy(mode: &PrivacyMode, local: bool, explicit_cloud: bool) -> PolicyDecisi
     }
 }
 
-/// Reason a clarification prompt was waiting, tracked so research fetch
-/// deadlines can exclude time the user spent deciding.
-static APPROVAL_WAIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-fn record_approval_wait(started: Instant) {
-    let elapsed = started.elapsed().as_millis() as u64;
-    APPROVAL_WAIT_MS.fetch_add(elapsed, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Total milliseconds spent inside user approval waits since process start.
-pub(crate) fn approval_wait_millis() -> u64 {
-    APPROVAL_WAIT_MS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 struct Grant {
     expires: Instant,
     run_id: Option<String>,
@@ -270,12 +256,13 @@ pub(crate) fn revoke_run_grants(run_id: &str) {
 pub(crate) async fn authorize_research_run(
     app: &tauri::AppHandle,
     scope: &super::Scope,
+    destination: &str,
     query: &str,
     run_id: &str,
 ) -> Result<(), String> {
     authorize_async_granted(
         app,
-        "Public web research and source pages",
+        destination,
         "RESEARCH_RUN",
         query,
         false,
@@ -424,11 +411,9 @@ async fn authorize_async_granted(
         .insert(id.clone(), approval);
     let c = crate::db::init_db(app)?;
     super::emit(app, &c, &scope.vault_id, "approval_required", &id)?;
-    let wait_started = Instant::now();
     loop {
         if let Err(error) = super::jobs::checkpoint() {
             runtime.approvals.lock().unwrap().remove(&id);
-            record_approval_wait(wait_started);
             return Err(error);
         }
         let mode = crate::config::load_runtime_config(app)
@@ -437,19 +422,16 @@ async fn authorize_async_granted(
             .privacy;
         if mode == PrivacyMode::StrictLocal || super::current(app)?.generation != scope.generation {
             runtime.approvals.lock().unwrap().remove(&id);
-            record_approval_wait(wait_started);
             return Err("Privacy policy or vault changed".into());
         }
         let (decision, notify) = {
             let mut guard = runtime.approvals.lock().unwrap();
             let Some(a) = guard.get(&id) else {
-                record_approval_wait(wait_started);
-                return Err("Approval expired".into());
+                    return Err("Approval expired".into());
             };
             if a.expires <= Instant::now() {
                 guard.remove(&id);
-                record_approval_wait(wait_started);
-                return Err("Cloud approval timed out".into());
+                    return Err("Cloud approval timed out".into());
             }
             let notify = a.notify.clone();
             if let Some(yes) = a.decision {
@@ -460,7 +442,6 @@ async fn authorize_async_granted(
             }
         };
         if let Some(yes) = decision {
-            record_approval_wait(wait_started);
             if yes {
                 if let Some(grant_scope) = grant_scope {
                     insert_grant(
@@ -578,16 +559,22 @@ pub(crate) async fn run_model_job(app: tauri::AppHandle, request: ModelRequest) 
     .await
     .map_err(|e| e.to_string())?
 }
-pub(crate) async fn execute(app: &tauri::AppHandle, request: ModelRequest) -> Result<String, String> {
-    execute_inner(app, request, None, None).await?.complete()
-}
-/// [`execute`] that says what it waits for, for callers with their own card.
+/// A whole answer, saying what it waits for, for callers with their own card.
 pub(crate) async fn execute_reporting(
     app: &tauri::AppHandle,
     request: ModelRequest,
     report: &Report<'_>,
 ) -> Result<String, String> {
     execute_inner(app, request, None, Some(report)).await?.complete()
+}
+/// [`execute_stream`] for callers with their own card.
+pub(crate) async fn execute_stream_reporting(
+    app: &tauri::AppHandle,
+    request: ModelRequest,
+    callback: &(dyn Fn(&str) + Send + Sync),
+    report: &Report<'_>,
+) -> Result<Completion, String> {
+    execute_inner(app, request, Some(callback), Some(report)).await
 }
 pub(crate) async fn execute_stream<F: Fn(&str) + Send + Sync>(app: &tauri::AppHandle, request: ModelRequest, callback: F) -> Result<Completion, String> {
     execute_inner(app, request, Some(&callback), None).await

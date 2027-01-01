@@ -1,58 +1,31 @@
-//! Keyless web search with optional `mrkrsl/web-search-mcp` first.
-//!
-//! General-web providers: DuckDuckGo Lite, DuckDuckGo HTML, Brave Search HTML
-//! and SearXNG JSON/HTML, using modern browser headers. When those yield
-//! nothing (bot walls, network restrictions), public keyless knowledge APIs
-//! (Wikipedia, Hacker News, Stack Exchange) keep search usable. Every run asks
+//! Web search for chat and the agent, with optional `mrkrsl/web-search-mcp`
+//! first. Uses the research services (`knowledge::research::providers`) and
+//! holds the parsers of the old search pages they fall back to. Every run asks
 //! for authorization once for the whole destination set.
+use crate::knowledge::research::{providers, rank};
 use crate::{knowledge, WebSearchResult};
 use scraper::{Html, Selector};
-use serde_json::Value;
 use std::collections::HashSet;
 use std::time::Duration;
 
 const MAX_RESULTS: usize = 10;
-const BROWSER_USER_AGENT: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-const SEARCH_DESTINATIONS: &str =
-    "Public web search providers (DuckDuckGo, Brave Search, SearXNG, Wikipedia, Hacker News, Stack Exchange)";
+const MAX_SNIPPET_CHARS: usize = 1_200;
+const NOTHING_FOUND: &str = "No search service returned results. Check your internet connection, or add an Exa key or your own SearXNG server address in Settings.";
 
-fn client() -> Result<reqwest::Client, String> {
-    let mut headers = reqwest::header::HeaderMap::new();
-    headers.insert(
-        reqwest::header::ACCEPT,
-        reqwest::header::HeaderValue::from_static(
-            "text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8,*/*;q=0.7",
-        ),
-    );
-    headers.insert(
-        reqwest::header::ACCEPT_LANGUAGE,
-        reqwest::header::HeaderValue::from_static("en-US,en;q=0.9"),
-    );
-    headers.insert(
-        reqwest::header::CACHE_CONTROL,
-        reqwest::header::HeaderValue::from_static("no-cache"),
-    );
-    reqwest::Client::builder()
-        .user_agent(BROWSER_USER_AGENT)
-        .default_headers(headers)
-        .timeout(Duration::from_secs(8))
-        .redirect(reqwest::redirect::Policy::limited(5))
-        .build()
-        .map_err(|e| e.to_string())
-}
-
-/// One authorization decision covers the whole search run (MCP and built-in
-/// providers alike), so the user never gets a popup per endpoint. When a
+/// One authorization decision covers the whole search run (MCP and search
+/// services alike), so the user never gets a popup per endpoint. When a
 /// session/turn scope is supplied, one approval is reused for that scope.
 async fn authorize(
     app: &tauri::AppHandle,
     query: &str,
     grant_scope: Option<&str>,
 ) -> Result<(), String> {
+    let searxng = crate::config::load_runtime_config(app)
+        .map(|config| config.research_searxng_url)
+        .unwrap_or_default();
     knowledge::models::authorize_async_scoped(
         app,
-        SEARCH_DESTINATIONS,
+        &format!("Web search: {}", providers::destinations(&searxng)),
         "WEB_SEARCH",
         query,
         false,
@@ -89,7 +62,7 @@ pub(crate) async fn run_with_grant(
 
     authorize(&app, &query, grant_scope.as_deref()).await?;
     // Prefer the user-enabled local MCP client; any failure falls through to
-    // the built-in Rust providers so web search always succeeds when enabled.
+    // the search services so web search always succeeds when enabled.
     if mcp_enabled(&app) {
         if let Ok(results) = crate::mcp_search::search_web(&app, &query).await {
             let results = bound(results);
@@ -98,54 +71,69 @@ pub(crate) async fn run_with_grant(
             }
         }
     }
-    if let Some(results) = general_search(&query).await {
-        let results = bound(results);
-        if !results.is_empty() {
-            return Ok(results);
-        }
-    }
-
-    // Wikipedia and Hacker News serve readable HTML; Stack Exchange pages sit
-    // behind a bot wall, so it comes last and simply drops out when unreadable.
-    let (wikipedia_rows, hacker_rows, stack_rows) = tokio::join!(
-        wikipedia(&query),
-        hacker_news(&query),
-        stackexchange(&query)
-    );
-    let mut results = wikipedia_rows;
-    results.extend(hacker_rows);
-    results.extend(stack_rows);
-    let results = bound(results);
-    if !results.is_empty() {
-        return Ok(results);
-    }
-    Err(
-        "No search provider returned results. This network blocks the web search endpoints and the fallback sources had no matches.".into(),
-    )
+    search_services(&knowledge::research::services(&app, MAX_RESULTS), &query).await
 }
 
-async fn general_search(query: &str) -> Option<Vec<WebSearchResult>> {
-    if let Ok(results) = duckduckgo_lite(query).await {
-        if !results.is_empty() {
-            return Some(results);
+/// The services research uses, with the same fallbacks.
+async fn search_services(
+    services: &providers::Services,
+    query: &str,
+) -> Result<Vec<WebSearchResult>, String> {
+    let literal = [providers::Query {
+        text: query.chars().take(400).collect(),
+        kind: providers::Kind::Web,
+    }];
+    let mut pool = rank::Pool::default();
+    let mut round = services.search(&literal, query);
+    while let Some(batch) = watched(round.next()).await? {
+        pool.add(batch.hits, 1.0);
+    }
+    if pool.entries.is_empty() {
+        let mut round = services.search_encyclopedias(query);
+        while let Some(batch) = watched(round.next()).await? {
+            pool.add(batch.hits, 1.0);
         }
     }
-    if let Ok(results) = duckduckgo(query).await {
-        if !results.is_empty() {
-            return Some(results);
+    if pool.entries.is_empty() {
+        pool.add(watched(services.search_pages(query)).await?, 1.0);
+    }
+    let year = 1970 + (crate::study::now() as f64 / 31_556_952.0) as i64;
+    let question = rank::Question {
+        text: query,
+        context: &[],
+        year,
+        meaning: None,
+    };
+    let order = rank::rank(&mut pool.entries, &question);
+    let terms = rank::term_list(query);
+    let results = bound(
+        order
+            .into_iter()
+            .map(|at| &pool.entries[at])
+            .filter(|entry| entry.duplicate_of.is_none())
+            .take(MAX_RESULTS)
+            .map(|entry| WebSearchResult {
+                title: entry.title.clone(),
+                url: entry.url.clone(),
+                snippet: entry.passages(&terms).join(" ... ").chars().take(MAX_SNIPPET_CHARS).collect(),
+            })
+            .collect(),
+    );
+    if results.is_empty() {
+        return Err(NOTHING_FOUND.into());
+    }
+    Ok(results)
+}
+
+/// Looks for a cancel of the job this search belongs to while it waits.
+async fn watched<T>(future: impl std::future::Future<Output = T>) -> Result<T, String> {
+    let mut future = std::pin::pin!(future);
+    loop {
+        tokio::select! {
+            value = &mut future => return Ok(value),
+            _ = tokio::time::sleep(Duration::from_millis(100)) => knowledge::jobs::checkpoint()?,
         }
     }
-    if let Ok(results) = brave_search(query).await {
-        if !results.is_empty() {
-            return Some(results);
-        }
-    }
-    if let Ok(results) = searxng(query).await {
-        if !results.is_empty() {
-            return Some(results);
-        }
-    }
-    None
 }
 
 /// De-duplicates by canonical URL, drops unusable rows and caps the list.
@@ -257,37 +245,11 @@ fn clean_result_url(href: &str) -> Option<String> {
     Some(absolute)
 }
 
-async fn fetch_html(url: &str) -> Result<String, String> {
-    let response = client()?
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("Network error: {e}"))?;
-    if !response.status().is_success() {
-        return Err(format!("Search source returned HTTP {}", response.status().as_u16()));
-    }
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed to read response: {e}"))?;
-    let limit = bytes.len().min(2 * 1024 * 1024);
-    Ok(String::from_utf8_lossy(&bytes[..limit]).into_owned())
-}
-
 // ---------------------------------------------------------------------------
 // DuckDuckGo Lite + HTML
 // ---------------------------------------------------------------------------
 
-async fn duckduckgo_lite(query: &str) -> Result<Vec<WebSearchResult>, String> {
-    let url = format!(
-        "https://lite.duckduckgo.com/lite/?q={}",
-        urlencoding::encode(query)
-    );
-    let body = fetch_html(&url).await?;
-    Ok(parse_duckduckgo_lite(&body))
-}
-
-fn parse_duckduckgo_lite(body: &str) -> Vec<WebSearchResult> {
+pub(crate) fn parse_duckduckgo_lite(body: &str) -> Vec<WebSearchResult> {
     let document = Html::parse_document(body);
     let Ok(link) = Selector::parse("a.result-link, a[rel=\"nofollow\"]") else {
         return Vec::new();
@@ -321,15 +283,6 @@ fn parse_duckduckgo_lite(body: &str) -> Vec<WebSearchResult> {
         }
     }
     results
-}
-
-async fn duckduckgo(query: &str) -> Result<Vec<WebSearchResult>, String> {
-    let url = format!(
-        "https://html.duckduckgo.com/html/?q={}",
-        urlencoding::encode(query)
-    );
-    let body = fetch_html(&url).await?;
-    Ok(parse_duckduckgo(&body))
 }
 
 pub(crate) fn parse_duckduckgo(body: &str) -> Vec<WebSearchResult> {
@@ -376,19 +329,10 @@ pub(crate) fn parse_duckduckgo(body: &str) -> Vec<WebSearchResult> {
 }
 
 // ---------------------------------------------------------------------------
-// Brave Search HTML + SearXNG JSON
+// Brave Search HTML
 // ---------------------------------------------------------------------------
 
-async fn brave_search(query: &str) -> Result<Vec<WebSearchResult>, String> {
-    let url = format!(
-        "https://search.brave.com/search?q={}",
-        urlencoding::encode(query)
-    );
-    let body = fetch_html(&url).await?;
-    Ok(parse_brave(&body))
-}
-
-fn parse_brave(body: &str) -> Vec<WebSearchResult> {
+pub(crate) fn parse_brave(body: &str) -> Vec<WebSearchResult> {
     let document = Html::parse_document(body);
     let primary = Selector::parse(
         "a[data-testid=\"result-title-a\"], .snippet-title, .snippet-title-row a, a.heading-serpresult",
@@ -465,234 +409,6 @@ fn parse_brave(body: &str) -> Vec<WebSearchResult> {
     results
 }
 
-async fn searxng(query: &str) -> Result<Vec<WebSearchResult>, String> {
-    let encoded = urlencoding::encode(query);
-    let json_url = format!("https://searx.be/search?q={encoded}&format=json");
-    if let Ok(value) = fetch_json(&json_url).await {
-        let results = parse_searxng_json(&value);
-        if !results.is_empty() {
-            return Ok(results);
-        }
-    }
-    let html_url = format!("https://searx.be/search?q={encoded}");
-    let body = fetch_html(&html_url).await?;
-    Ok(parse_searxng_html(&body))
-}
-
-fn parse_searxng_json(value: &Value) -> Vec<WebSearchResult> {
-    value
-        .get("results")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|item| {
-            let title = plain(item.get("title")?.as_str()?);
-            let url = item
-                .get("url")
-                .and_then(Value::as_str)?
-                .trim()
-                .to_string();
-            if title.is_empty() || !(url.starts_with("http://") || url.starts_with("https://")) {
-                return None;
-            }
-            let snippet = item
-                .get("content")
-                .or_else(|| item.get("snippet"))
-                .and_then(Value::as_str)
-                .map(plain)
-                .unwrap_or_default();
-            Some(WebSearchResult {
-                title,
-                url,
-                snippet,
-            })
-        })
-        .take(10)
-        .collect()
-}
-
-fn parse_searxng_html(body: &str) -> Vec<WebSearchResult> {
-    let document = Html::parse_document(body);
-    let Ok(container) = Selector::parse("article.result") else {
-        return Vec::new();
-    };
-    let Ok(link) = Selector::parse("h3 a, a.url_wrapper, a") else {
-        return Vec::new();
-    };
-    let Ok(snippet_selector) = Selector::parse(".content, p.content") else {
-        return Vec::new();
-    };
-    let mut results = Vec::new();
-    for item in document.select(&container) {
-        let Some(anchor) = item.select(&link).next() else {
-            continue;
-        };
-        let href = anchor.value().attr("href").unwrap_or("").trim();
-        if !(href.starts_with("http://") || href.starts_with("https://")) {
-            continue;
-        }
-        let title = plain(&anchor.text().collect::<String>());
-        if title.is_empty() {
-            continue;
-        }
-        let snippet = item
-            .select(&snippet_selector)
-            .next()
-            .map(|element| plain(&element.text().collect::<String>()))
-            .unwrap_or_default();
-        results.push(WebSearchResult {
-            title,
-            url: href.to_string(),
-            snippet,
-        });
-        if results.len() >= 10 {
-            break;
-        }
-    }
-    results
-}
-
-// ---------------------------------------------------------------------------
-// Keyless knowledge fallbacks
-// ---------------------------------------------------------------------------
-
-fn parse_wikipedia(value: &Value) -> Vec<WebSearchResult> {
-    value
-        .get("query")
-        .and_then(|query| query.get("search"))
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|item| {
-            let title = plain(item.get("title")?.as_str()?);
-            if title.is_empty() {
-                return None;
-            }
-            let url = format!(
-                "https://en.wikipedia.org/wiki/{}",
-                urlencoding::encode(&title.replace(' ', "_"))
-            );
-            Some(WebSearchResult {
-                title,
-                url,
-                snippet: plain(item.get("snippet").and_then(Value::as_str).unwrap_or("")),
-            })
-        })
-        .collect()
-}
-
-async fn wikipedia(query: &str) -> Vec<WebSearchResult> {
-    let url = format!(
-        "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={}&format=json&srlimit=5&utf8=1",
-        urlencoding::encode(query)
-    );
-    fetch_json(&url)
-        .await
-        .map(|value| parse_wikipedia(&value))
-        .unwrap_or_default()
-}
-
-fn parse_stackexchange(value: &Value) -> Vec<WebSearchResult> {
-    value
-        .get("items")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|item| {
-            let title = plain(item.get("title")?.as_str()?);
-            let url = item.get("link")?.as_str()?.to_string();
-            if title.is_empty() {
-                return None;
-            }
-            let tags = item
-                .get("tags")
-                .and_then(Value::as_array)
-                .map(|tags| {
-                    tags.iter()
-                        .filter_map(Value::as_str)
-                        .take(3)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                })
-                .unwrap_or_default();
-            Some(WebSearchResult {
-                title,
-                url,
-                snippet: if tags.is_empty() {
-                    "Stack Overflow".into()
-                } else {
-                    format!("Stack Overflow · {tags}")
-                },
-            })
-        })
-        .collect()
-}
-
-async fn stackexchange(query: &str) -> Vec<WebSearchResult> {
-    let url = format!(
-        "https://api.stackexchange.com/2.3/search/advanced?order=desc&sort=relevance&q={}&site=stackoverflow&pagesize=5",
-        urlencoding::encode(query)
-    );
-    fetch_json(&url)
-        .await
-        .map(|value| parse_stackexchange(&value))
-        .unwrap_or_default()
-}
-
-fn parse_hacker_news(value: &Value) -> Vec<WebSearchResult> {
-    value
-        .get("hits")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|hit| {
-            let title = hit.get("title").and_then(Value::as_str)?.trim().to_string();
-            if title.is_empty() {
-                return None;
-            }
-            let url = hit
-                .get("url")
-                .and_then(Value::as_str)
-                .filter(|url| !url.trim().is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| {
-                    let id = hit.get("objectID").and_then(Value::as_str).unwrap_or_default();
-                    format!("https://news.ycombinator.com/item?id={id}")
-                });
-            let snippet = hit
-                .get("story_text")
-                .and_then(Value::as_str)
-                .map(plain)
-                .filter(|text| !text.is_empty())
-                .unwrap_or_else(|| "Hacker News discussion".into());
-            Some(WebSearchResult {
-                title,
-                url,
-                snippet,
-            })
-        })
-        .collect()
-}
-
-async fn hacker_news(query: &str) -> Vec<WebSearchResult> {
-    let url = format!(
-        "https://hn.algolia.com/api/v1/search?query={}&tags=story&hitsPerPage=5",
-        urlencoding::encode(query)
-    );
-    fetch_json(&url)
-        .await
-        .map(|value| parse_hacker_news(&value))
-        .unwrap_or_default()
-}
-
-async fn fetch_json(url: &str) -> Result<Value, String> {
-    let response = client()?.get(url).send().await.map_err(|e| e.to_string())?;
-    if !response.status().is_success() {
-        return Err(format!("Search source returned HTTP {}", response.status().as_u16()));
-    }
-    response.json().await.map_err(|e| e.to_string())
-}
-
 /// Fetches a readable web page for the agent `web_fetch_page` tool. Uses the
 /// local MCP browser extraction when enabled, then falls back to the bounded
 /// Rust HTML fetcher.
@@ -759,7 +475,8 @@ pub(crate) async fn fetch_page_with_grant(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use crate::knowledge::fake_provider::{json, Fake};
+    use providers::tests::{dead_endpoints, parallel_reply};
 
     #[test]
     fn snippets_are_stripped_and_entity_decoded() {
@@ -768,42 +485,6 @@ mod tests {
             "Rust & tokio"
         );
         assert_eq!(plain("  "), "");
-    }
-
-    #[test]
-    fn wikipedia_rows_become_article_urls() {
-        let value = json!({"query":{"search":[
-            {"title":"Rust (programming language)","snippet":"<span class=\"searchmatch\">Rust</span> is a language."},
-            {"title":"","snippet":"skip"}
-        ]}});
-        let rows = parse_wikipedia(&value);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].title, "Rust (programming language)");
-        assert_eq!(rows[0].snippet, "Rust is a language.");
-        assert!(rows[0].url.starts_with("https://en.wikipedia.org/wiki/Rust_"));
-    }
-
-    #[test]
-    fn stackexchange_rows_keep_titles_and_links() {
-        let value = json!({"items":[
-            {"title":"How do Rust async runtimes handle channels?","link":"https://stackoverflow.com/q/1","tags":["rust","async"]}
-        ]});
-        let rows = parse_stackexchange(&value);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].url, "https://stackoverflow.com/q/1");
-        assert!(rows[0].snippet.contains("rust, async"));
-    }
-
-    #[test]
-    fn hacker_news_falls_back_to_the_discussion_url() {
-        let value = json!({"hits":[
-            {"title":"Ask HN: best async runtime?","url":null,"objectID":"42","story_text":"<p>Discuss</p>"},
-            {"title":"Tokio internals","url":"https://example.com/tokio","objectID":"43"}
-        ]});
-        let rows = parse_hacker_news(&value);
-        assert_eq!(rows[0].url, "https://news.ycombinator.com/item?id=42");
-        assert_eq!(rows[0].snippet, "Discuss");
-        assert_eq!(rows[1].url, "https://example.com/tokio");
     }
 
     #[test]
@@ -841,7 +522,7 @@ mod tests {
     }
 
     #[test]
-    fn brave_and_searxng_rows_are_parsed() {
+    fn brave_rows_are_parsed() {
         let brave = r#"<html><body><div id="results">
             <div class="snippet"><a data-testid="result-title-a" href="https://docs.rs/tokio">Tokio documentation</a>
             <div class="snippet-description">Async runtime for Rust.</div></div>
@@ -852,35 +533,6 @@ mod tests {
         assert_eq!(rows[0].title, "Tokio documentation");
         assert_eq!(rows[0].url, "https://docs.rs/tokio");
         assert_eq!(rows[0].snippet, "Async runtime for Rust.");
-
-        let json_value = json!({"results": [
-            {"title": "Rust Async Book", "url": "https://rust-lang.github.io/async-book/", "content": "Guide"}
-        ]});
-        let rows = parse_searxng_json(&json_value);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].snippet, "Guide");
-
-        let html = r#"<html><body><article class="result">
-            <h3><a href="https://example.org/rust">Rust article</a></h3>
-            <p class="content">Readable summary.</p>
-        </article></body></html>"#;
-        let rows = parse_searxng_html(html);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].url, "https://example.org/rust");
-        assert_eq!(rows[0].snippet, "Readable summary.");
-    }
-
-    #[test]
-    #[ignore = "requires network access"]
-    fn live_fallbacks_return_readable_results() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let rows = runtime.block_on(async {
-            let mut rows = wikipedia("rust async runtime").await;
-            rows.extend(hacker_news("rust async runtime").await);
-            rows
-        });
-        assert!(!rows.is_empty());
-        assert!(rows.iter().any(|row| row.url.starts_with("https://")));
     }
 
     #[test]
@@ -925,8 +577,23 @@ mod tests {
     }
 
     #[test]
-    fn fallback_queries_are_documented_by_error_text() {
-        assert!(SEARCH_DESTINATIONS.contains("Wikipedia"));
-        assert!(SEARCH_DESTINATIONS.contains("DuckDuckGo"));
+    fn chat_search_returns_passages_as_snippets() {
+        let parallel = Fake::new(vec![json(
+            200,
+            parallel_reply(&[("https://a.example/1", "Coral", &"coral reef restoration works. ".repeat(100))]),
+        )]);
+        let endpoints = providers::Endpoints { parallel: parallel.url.clone(), ..dead_endpoints() };
+        let services = providers::Services::new(endpoints, None, 10);
+        let rows = tauri::async_runtime::block_on(search_services(&services, "coral reef")).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].snippet.starts_with("coral reef restoration"));
+        assert!(rows[0].snippet.chars().count() > 280 && rows[0].snippet.chars().count() <= 1_200);
+    }
+
+    #[test]
+    fn chat_search_says_what_to_do_when_nothing_answers() {
+        let services = providers::Services::new(dead_endpoints(), None, 10);
+        let error = tauri::async_runtime::block_on(search_services(&services, "coral")).err().unwrap();
+        assert!(error.contains("internet connection") && error.contains("SearXNG"), "{error}");
     }
 }

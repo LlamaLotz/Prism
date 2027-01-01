@@ -124,7 +124,22 @@ pub(crate) fn unique_filename(base: &str, used: &mut HashSet<String>, dir: &Path
 }
 
 fn single_line(value: &str) -> String {
-    value.split_whitespace().collect::<Vec<_>>().join(" ")
+    super::providers::clean_line(value, 2_000)
+}
+
+/// A Markdown link to a web address, or its plain text when it is not one.
+/// Titles and addresses come from the web.
+fn markdown_link(label: &str, url: &str) -> String {
+    let label = single_line(label)
+        .replace('\\', "\\\\")
+        .replace('[', "\\[")
+        .replace(']', "\\]")
+        .replace('<', "&lt;");
+    let Some(url) = super::providers::clean_url(url) else {
+        return label;
+    };
+    let url = url.replace('(', "%28").replace(')', "%29").replace(' ', "%20");
+    format!("[{label}]({url})")
 }
 
 /// Display title for a note: source title, then domain, then URL, then "Source".
@@ -179,8 +194,7 @@ pub(crate) fn render_note(meta: &store::SourceMeta, text: &str) -> String {
     let source_line = if url.is_empty() {
         domain.clone()
     } else {
-        let label = if domain.is_empty() { url } else { &domain };
-        format!("[{label}]({url})")
+        markdown_link(if domain.is_empty() { url } else { &domain }, url)
     };
     let body = text.trim();
     let body = if body.is_empty() {
@@ -194,7 +208,7 @@ pub(crate) fn render_note(meta: &store::SourceMeta, text: &str) -> String {
         yaml_quote(url),
         yaml_quote(&domain),
         yaml_quote(&retrieved_date(meta.fetched_at)),
-        single_line(&title),
+        single_line(&title).replace('<', "&lt;").replace("![", "["),
         source_line,
         body
     )
@@ -334,6 +348,9 @@ pub async fn research_create_notes(
     keys: Vec<String>,
     folder: String,
 ) -> Result<ResearchNotes, String> {
+    let (checked, path) = (app.clone(), vault_path.clone());
+    let scope = crate::offload::read(move || crate::study::scope(&checked, &path)).await?;
+    super::materialise(&app, scope.root, &keys).await?;
     crate::offload::write(move || research_create_notes_blocking(app, vault_path, keys, folder)).await
 }
 
@@ -347,18 +364,27 @@ fn research_create_notes_blocking(
     let _lock = operations::lock()?;
     crate::study::check(&app, &scope)?;
     let prepared = prepare_notes(&scope.root, &keys, &folder)?;
-    // The new notes are masked from the watcher, so their rows are written here.
-    let indexed = crate::db::init_db(&app).and_then(|conn| {
-        for (path, content) in &prepared.writes {
-            crate::knowledge::sync_file(&app, path, content)?;
-            place_written_note(&conn, &scope, path, content)?;
+    index_written(&app, &scope, &prepared.writes)?;
+    Ok(prepared.result)
+}
+
+/// The new notes are masked from the watcher, so their rows are written here.
+fn index_written(
+    app: &tauri::AppHandle,
+    scope: &crate::knowledge::Scope,
+    writes: &[(PathBuf, String)],
+) -> Result<(), String> {
+    let indexed = crate::db::init_db(app).and_then(|conn| {
+        for (path, content) in writes {
+            crate::knowledge::sync_file(app, path, content)?;
+            place_written_note(&conn, scope, path, content)?;
         }
         Ok(())
     });
     let indexed = indexed.or_else(|error: String| {
-        for (path, _) in &prepared.writes {
+        for (path, _) in writes {
             let id = crate::path_util::path_id(path);
-            crate::knowledge::late_index::or_later(&app, &scope.root, &id, Err(error.clone()))?;
+            crate::knowledge::late_index::or_later(app, &scope.root, &id, Err(error.clone()))?;
         }
         Ok::<(), String>(())
     });
@@ -367,7 +393,96 @@ fn research_create_notes_blocking(
         crate::vault_tree::note_missed_changes(&scope.root);
         return Err(error);
     }
-    Ok(prepared.result)
+    Ok(())
+}
+
+/// One note with the question, the answer and the sources it cites.
+pub(crate) fn render_report(session: &super::ResearchSession) -> String {
+    let date = retrieved_date(session.created);
+    let question = single_line(&session.query).replace('<', "&lt;").replace("![", "[");
+    let valid = session.candidates.iter().filter_map(|c| c.n).collect();
+    // Tidied again: the session file may have been changed since.
+    let answer = super::answer::tidy(&session.answer, &valid);
+    let cited = super::answer::cited(&answer);
+    let mut listed: Vec<&super::Candidate> = session
+        .candidates
+        .iter()
+        .filter(|c| c.n.is_some_and(|n| cited.contains(&n)))
+        .collect();
+    if listed.is_empty() {
+        listed = session.candidates.iter().take(20).collect();
+    }
+    listed.sort_by_key(|c| c.n);
+    let mut note = format!(
+        "---\ntitle: {}\nretrieved: {}\ntype: research\n---\n\n# {question}\n\n",
+        yaml_quote(&question),
+        yaml_quote(&date),
+    );
+    if answer.is_empty() {
+        note.push_str("No answer was written for this question.\n");
+    } else {
+        note.push_str(answer.trim());
+        note.push('\n');
+    }
+    note.push_str("\n## Sources\n\n");
+    for candidate in listed {
+        let title = if candidate.title.trim().is_empty() {
+            &candidate.url
+        } else {
+            &candidate.title
+        };
+        let published = candidate
+            .published_at
+            .as_deref()
+            .and_then(super::providers::clean_date)
+            .map(|date| format!(", published {date}"))
+            .unwrap_or_default();
+        note.push_str(&format!(
+            "- {}{}{published}, retrieved {date}\n",
+            candidate.n.map(|n| format!("[{n}] ")).unwrap_or_default(),
+            markdown_link(title, &candidate.url),
+        ));
+    }
+    note
+}
+
+fn write_report(
+    root: &Path,
+    session: &super::ResearchSession,
+) -> Result<(String, PathBuf, String), String> {
+    let dir = root.join(NOTES_ROOT);
+    operations::validate(root, &dir)?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let stem = unique_filename(&sanitize_filename(&session.query), &mut HashSet::new(), &dir);
+    let path = dir.join(format!("{stem}.md"));
+    operations::validate(root, &path)?;
+    let content = render_report(session);
+    suppress_self_write(&path, SELF_WRITE_MASK_MS);
+    operations::atomic_write(&path, content.as_bytes(), true)?;
+    Ok((format!("{NOTES_ROOT}/{stem}.md"), path, content))
+}
+
+#[derive(Serialize)]
+pub struct SavedReport {
+    pub path: String,
+}
+
+#[tauri::command]
+pub async fn research_save_report(
+    app: tauri::AppHandle,
+    vault_path: String,
+    session_id: String,
+) -> Result<SavedReport, String> {
+    crate::offload::write(move || {
+        let scope = crate::study::scope(&app, &vault_path)?;
+        let _lock = operations::lock()?;
+        crate::study::check(&app, &scope)?;
+        let session = super::load_session(&scope.root, &session_id)?;
+        let (relative, path, content) = write_report(&scope.root, &session)?;
+        index_written(&app, &scope, &[(path, content)])?;
+        Ok(SavedReport { path: relative })
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -554,6 +669,46 @@ mod tests {
         assert_eq!(deduped.len(), 2);
         assert_eq!(deduped[0].meta.hash, "h1");
         assert_eq!(deduped[1].meta.hash, "h3");
+    }
+
+    #[test]
+    fn a_report_keeps_the_cited_sources_and_defuses_web_text() {
+        let candidate = |n, title: &str, url: &str| super::super::Candidate {
+            key: String::new(),
+            title: title.into(),
+            url: url.into(),
+            domain: String::new(),
+            snippet: String::new(),
+            extracted_chars: 0,
+            relevance: Default::default(),
+            duplicate_of: None,
+            why: String::new(),
+            n: Some(n),
+            published_at: Some("2026-02-01".into()),
+            passages: Vec::new(),
+            cited: false,
+            full_text: false,
+        };
+        let session = super::super::ResearchSession {
+            query: "How do reefs recover?\n![x](http://evil.example)".into(),
+            answer: "They recover slowly [2]. ![p](http://evil.example/?d=1)".into(),
+            created: 1_700_000_000,
+            candidates: vec![
+                candidate(1, "Unused", "https://example.com/1"),
+                candidate(2, "Bad ](javascript:x) <b>", "https://example.com/a_(b)"),
+            ],
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (relative, _, note) = write_report(dir.path(), &session).unwrap();
+        assert!(relative.starts_with("Researched Sources/How do reefs recover"));
+        assert!(note.contains("They recover slowly [2]. p"));
+        assert!(!note.contains("evil.example/?d"));
+        assert!(!note.contains("![x]"));
+        assert!(note.contains(
+            "- [2] [Bad \\](javascript:x) &lt;b>](https://example.com/a_%28b%29), published 2026-02-01, retrieved 2023-11-14"
+        ), "{note}");
+        assert!(!note.contains("Unused"));
     }
 
     #[test]
