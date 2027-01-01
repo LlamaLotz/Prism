@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import ReactMarkdown, { defaultUrlTransform, type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import type { ResearchCandidate } from '../../types';
+import { openExternal } from '../../services/externalLinks';
 import { plainPassage } from './plainPassage';
 import { answerBlocks, blockRanges, CITATION, formatDate, isWebUrl, siteOf, UNCHECKED_HINT } from './researchModel';
 
@@ -141,7 +142,7 @@ export function ResearchAnswer({ answer, candidates, unchecked, writing = false,
     if (!row) return;
     keep();
     if ((event.ctrlKey || event.metaKey) && isWebUrl(row.url)) {
-      window.open(row.url, '_blank', 'noreferrer');
+      void openExternal(row.url!);
       return;
     }
     // By touch, or in a narrow column, the first step is the card.

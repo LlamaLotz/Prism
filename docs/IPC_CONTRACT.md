@@ -3191,3 +3191,15 @@ interface IndexMaintenanceProgress {
   message: string | null;
 }
 ```
+
+## Links
+
+### open_external_url
+
+- Status: implemented
+- Rust: `async fn open_external_url(url: String) -> Result<(), String>`
+- Request: `invoke('open_external_url', { url })`.
+- Opens `url` in the default browser or mail program, without a shell.
+- Accepts only `http`, `https` and `mailto` (with an address), no control characters, no user name or password in the URL, at most 8192 bytes.
+- Errors: `This link cannot be opened.`, or `Could not open the system browser: …`.
+- The window itself loads only the app's own origin, the dev server, `prism-media`, `blob:` and `about:` pages.

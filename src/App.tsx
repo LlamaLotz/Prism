@@ -113,6 +113,7 @@ import { UpdateBanner } from './components/UpdateBanner';
 import { PanelLeftOpen } from './components/icons';
 import { ToastCenter } from './components/ui/ToastCenter';
 import { toast } from './services/toast';
+import { installExternalLinks, openExternal } from './services/externalLinks';
 import { relocationOutcome } from './services/relocationOutcome';
 
 const AppBackdrop = lazy(() => import('./components/backdrop/AppBackdrop'));
@@ -2001,6 +2002,8 @@ export default function App() {
     navigate: null as ((view: AppPage) => void) | null,
   });
 
+  useEffect(() => installExternalLinks(), []);
+
   // Native menu-bar events from Rust (File / Edit / View / Help menus).
   // Refs keep the listener callbacks current without re-subscribing.
   useEffect(() => {
@@ -2064,7 +2067,7 @@ export default function App() {
 
     unlisteners.push(
       listen<string>('menu://open-url', (event) => {
-        window.open(event.payload, '_blank');
+        void openExternal(event.payload);
       })
     );
 

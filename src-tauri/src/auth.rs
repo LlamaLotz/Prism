@@ -253,6 +253,43 @@ fn open_system_browser(url: &str) -> Result<(), String> {
     if !allowed_browser_url(url) {
         return Err("OAUTH_FAILED: Refusing to open an unsafe browser URL.".into());
     }
+    launch_browser(url)
+}
+
+const MAX_EXTERNAL_URL: usize = 8192;
+
+/// A link from a note, a chat or a source, as it may be handed to the system:
+/// a web page or an email address. Returns the normalised spelling.
+fn external_url(url: &str) -> Option<String> {
+    // Checked first: the parser drops tabs and line breaks without a word.
+    if url.len() > MAX_EXTERNAL_URL || url.chars().any(char::is_control) {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(url).ok()?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let addressed = match parsed.scheme() {
+        "http" | "https" => parsed.host_str().is_some_and(|host| !host.is_empty()),
+        "mailto" => parsed.path().split(',').all(|address| {
+            address
+                .split_once('@')
+                .is_some_and(|(name, domain)| !name.is_empty() && !domain.is_empty())
+        }),
+        _ => false,
+    };
+    let normalised = String::from(parsed);
+    (addressed && normalised.len() <= MAX_EXTERNAL_URL).then_some(normalised)
+}
+
+/// Opens a web page or an email link in the user's default program.
+pub(crate) fn open_external(url: &str) -> Result<(), String> {
+    let url = external_url(url).ok_or("This link cannot be opened.")?;
+    launch_browser(&url)
+}
+
+/// Hands `url` to the system without a shell. Callers check it first.
+fn launch_browser(url: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         std::process::Command::new("rundll32.exe")
@@ -2552,6 +2589,45 @@ mod tests {
             local_health_url("http://127.0.0.1:11434"),
             "http://127.0.0.1:11434/health"
         );
+    }
+
+    #[test]
+    fn external_links_are_web_pages_and_email_addresses_only() {
+        for url in [
+            "https://example.com/a?b=1&c=%20#d",
+            "http://localhost:3000/",
+            "HTTPS://Example.com",
+            "mailto:someone@example.com?subject=Hello%20there",
+        ] {
+            assert!(external_url(url).is_some(), "{url}");
+        }
+        assert_eq!(
+            external_url("https://example.com/a b").as_deref(),
+            Some("https://example.com/a%20b")
+        );
+        let long = format!("https://example.com/{}", "a".repeat(9000));
+        for url in [
+            "file:///C:/Windows/System32/calc.exe",
+            "javascript:alert(1)",
+            "data:text/html,x",
+            "ms-settings:network",
+            "search-ms:query=x",
+            "\\\\server\\share",
+            "C:\\Windows\\notepad.exe",
+            "notepad.exe",
+            "",
+            "https://",
+            "https://user:secret@example.com/",
+            "https://user@example.com/",
+            "https://exa\nmple.com/",
+            "https://example.com/\u{0}",
+            "mailto:",
+            "mailto:?subject=x",
+            "mailto:@example.com",
+            long.as_str(),
+        ] {
+            assert!(external_url(url).is_none(), "{url}");
+        }
     }
 
     #[test]

@@ -103,6 +103,42 @@ impl From<linker::differ::Delta> for Delta {
     }
 }
 
+#[tauri::command]
+async fn open_external_url(url: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || auth::open_external(&url))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Whether the window may load `url`: only the app's own pages. Anything else
+/// would replace Prism with a page that can call its commands.
+fn navigation_allowed(url: &tauri::Url, dev_url: Option<&tauri::Url>) -> bool {
+    match url.scheme() {
+        "tauri" | "prism-media" | "blob" | "about" => true,
+        // Windows serves the app and its media from these names.
+        "http" | "https"
+            if matches!(
+                url.host_str(),
+                Some("tauri.localhost" | "prism-media.localhost")
+            ) =>
+        {
+            true
+        }
+        _ => dev_url.is_some_and(|dev| dev.origin() == url.origin()),
+    }
+}
+
+fn navigation_guard() -> tauri::plugin::TauriPlugin<tauri::Wry> {
+    tauri::plugin::Builder::new("navigation-guard")
+        .on_navigation(|webview, url| {
+            let dev_url = tauri::is_dev()
+                .then(|| webview.config().build.dev_url.clone())
+                .flatten();
+            navigation_allowed(url, dev_url.as_ref())
+        })
+        .build()
+}
+
 #[derive(serde::Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct RenameTopicTagRequest {
@@ -4109,6 +4145,7 @@ pub fn run() {
         // Rust-backed fetch (reqwest) so the AI Co-Pilot's OpenAI SDK calls
         // don't depend on the webview's network stack (see Cargo.toml note).
         .plugin(tauri_plugin_http::init())
+        .plugin(navigation_guard())
         .setup(|app| {
             #[cfg(desktop)]
             app.handle()
@@ -4287,6 +4324,7 @@ pub fn run() {
             find_semantic_related_notes,
             engine::embeddings::get_embedding_model_status,
             backfill_embeddings,
+            open_external_url,
             setup_omniroute_environment,
             format_note_content,
             structure::get_structure_model_status,
@@ -4474,6 +4512,43 @@ mod scale_files_tests {
             )
             .unwrap();
         assert_eq!((note_rows, block_rows, old_rows), (1, 1, 0));
+    }
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::navigation_allowed;
+
+    #[test]
+    fn the_window_only_loads_the_app_itself() {
+        let url = |text: &str| tauri::Url::parse(text).unwrap();
+        let dev = url("http://localhost:5173");
+        for allowed in [
+            "tauri://localhost/index.html",
+            "http://tauri.localhost/",
+            "https://tauri.localhost/index.html",
+            "prism-media://localhost/abc",
+            "http://prism-media.localhost/abc",
+            "blob:http://tauri.localhost/1234",
+            "about:blank",
+        ] {
+            assert!(navigation_allowed(&url(allowed), None), "{allowed}");
+        }
+        assert!(navigation_allowed(
+            &url("http://localhost:5173/index.html"),
+            Some(&dev)
+        ));
+        for refused in [
+            "https://example.com/",
+            "http://localhost:5173/",
+            "http://localhost:3000/",
+            "http://tauri.localhost.example.com/",
+            "file:///C:/Users/x/notes.html",
+            "data:text/html,x",
+        ] {
+            assert!(!navigation_allowed(&url(refused), None), "{refused}");
+        }
+        assert!(!navigation_allowed(&url("http://localhost:3000/"), Some(&dev)));
     }
 }
 
