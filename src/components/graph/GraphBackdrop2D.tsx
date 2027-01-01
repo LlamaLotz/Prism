@@ -5,7 +5,7 @@
 import { useEffect, useRef } from 'react';
 import { registerAmbient } from '../../lib/ambient';
 import { createParticles, drawParticles, paintLight, type BackdropLook } from '../backdrop/scenes';
-import { BACKDROP_SEED } from './graphBackdrop3d';
+import { BACKDROP_SEED } from './backdropSeed';
 
 const REPAINT_DELAY_MS = 150;
 

@@ -4,6 +4,7 @@
 import type { ComponentProps } from 'react';
 import { lazyView } from './lazyView';
 import { preload3D } from './graph/lazy3D';
+import { withStableHandlers } from './stableHandlers';
 
 const pane = <div className="flex-1 min-w-0 min-h-0 h-full w-full" aria-busy="true" />;
 
@@ -23,7 +24,7 @@ export const TopicsView = lazyView(async () => (await import('./TopicsView')).To
 });
 
 export const StudyWorkspace = lazyView(
-  async () => (await import('./study/StudyWorkspace')).StudyWorkspace,
+  async () => withStableHandlers((await import('./study/StudyWorkspace')).StudyWorkspace),
   { title: 'Notebook encountered an error', fallback: pane },
 );
 
@@ -50,6 +51,11 @@ export const IngestModal = lazyView(async () => (await import('./IngestModal')).
 export const BatchImportReview = lazyView(
   async () => (await import('./BatchImportReview')).BatchImportReview,
   { title: 'The import review could not be displayed', wanted: (props) => !!props.batch, floating: true },
+);
+
+export const ResearchDialog = lazyView(
+  async () => (await import('./research/ResearchDialog')).default,
+  { title: 'Research encountered an error', floating: true },
 );
 
 /** Loads the views one per idle period, so none of them delays input. */

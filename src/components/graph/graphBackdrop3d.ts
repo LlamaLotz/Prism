@@ -14,8 +14,8 @@ import {
   type BackdropLook,
   type Particles,
 } from '../backdrop/scenes';
+import { BACKDROP_SEED } from './backdropSeed';
 
-export const BACKDROP_SEED = 7;
 const REPAINT_DELAY_MS = 150;
 /** Particles stay just under the lowest bloom threshold in dark mode. */
 const BLOOM_LIMIT = 0.22;

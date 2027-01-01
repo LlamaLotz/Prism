@@ -1,5 +1,5 @@
 import { useEffect, useState, useSyncExternalStore, type ComponentType, type ReactNode } from 'react';
-import { ErrorBoundary } from './ErrorBoundary';
+import { ErrorBoundary, ViewLoadError } from './ErrorBoundary';
 
 interface LazyViewOptions<P> {
   title: string;
@@ -13,7 +13,7 @@ interface LazyViewOptions<P> {
 
 /**
  * A view whose code is fetched on demand. Unlike React.lazy, a view that is
- * already loaded renders in the same commit, and a failed load can be retried.
+ * already loaded renders in the same commit, and a failed load offers a reload.
  */
 export function lazyView<P extends object>(
   load: () => Promise<ComponentType<P>>,
@@ -40,8 +40,8 @@ export function lazyView<P extends object>(
   );
 
   function Pending() {
-    const [error, setError] = useState<unknown>(null);
-    useEffect(() => { preload().catch(setError); }, []);
+    const [error, setError] = useState<Error | null>(null);
+    useEffect(() => { preload().catch((cause) => setError(new ViewLoadError(cause))); }, []);
     if (error) throw error;
     return <>{fallback}</>;
   }

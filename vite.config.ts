@@ -85,7 +85,9 @@ export default defineConfig({
     host: process.env.PRISM_DEV_HOST ?? "127.0.0.1",
     strictPort: true,
     watch: {
-      usePolling: true,
+      // Windows reports file changes itself, so nothing is polled there.
+      // PRISM_DEV_POLL=1 turns polling on (network drives, containers), 0 off.
+      usePolling: process.env.PRISM_DEV_POLL ? process.env.PRISM_DEV_POLL === "1" : process.platform !== "win32",
       interval: 100,
       // Ignore Rust build output and git objects
       ignored: ['**/target/**', '**/.git/**', '**/node_modules/**'],

@@ -3,7 +3,7 @@ import { PdfWorkspace } from './components/editor/PdfWorkspace';
 import { noteGraph } from './services/folderGraph';
 import { MoveNoteDialog } from './components/FolderPicker';
 import { relocateNote } from './services/editorRelocation';
-import { AssistantWorkspace, BatchImportReview, Editor, GraphViewContainer, IngestModal, SettingsPage, StudyWorkspace, TopicsView, preloadViewsWhenIdle } from './components/lazyViews';
+import { AssistantWorkspace, BatchImportReview, Editor, GraphViewContainer, IngestModal, ResearchDialog, SettingsPage, StudyWorkspace, TopicsView, preloadViewsWhenIdle } from './components/lazyViews';
 import { preload3D } from './components/graph/lazy3D';
 import { hasUnsavedMaterials } from './components/study/materialSession';
 import { activeSharedChat, sharedStudy, study, type Collection } from './services/study';
@@ -12,7 +12,6 @@ import { TraceProvider } from './components/trace/TraceProvider';
 import { traceRuntime } from './services/traceRuntime';
 import { resolveGraphBackdrop } from './components/backdrop/scenes';
 import { AgentHud } from './components/AgentHud';
-const ResearchDialog = React.lazy(() => import('./components/research/ResearchDialog'));
 import { appController } from './services/appController';
 import {
   DEFAULT_SETTINGS,
@@ -37,7 +36,8 @@ import type { ModelPickerOption } from './components/ui/ModelPicker';
 import type { SectionId } from './components/SettingsPage';
 import type { IngestRequest } from './components/IngestModal';
 import { IngestionLogPanel } from './components/IngestionLogPanel';
-import { useIngestion } from './services/ingestionStore';
+import { useIngestionSelector } from './services/ingestionStore';
+import { setBackgroundProgress } from './services/backgroundProgress';
 import { AppSettings, SettingsApplyError, NoteFile, GraphNode, GraphLink, GraphPayload, tauriAPI } from './types';
 import type {
   CustomFontEntry,
@@ -102,7 +102,8 @@ import { sidebarLayout, savedPanelWidth } from './utils/sidebarLayout';
 import './components/sidebar-panels.css';
 import { ContextMenu } from './components/ContextMenu';
 import { useDialog } from './components/DialogProvider';
-import { TitleBar } from './components/TitleBar';
+import { TitleBar as TitleBarView } from './components/TitleBar';
+import { withStableHandlers } from './components/stableHandlers';
 import { MaterialSurface } from './components/MaterialSurface';
 import { createErrorDetails, createRawErrorDetails, errorDialogMessage } from './utils/errors';
 
@@ -299,14 +300,6 @@ interface VaultIndexBatchPayload {
   total: number;
 }
 
-interface VaultIndexingState {
-  active: boolean;
-  phase: string;
-  processed: number;
-  total: number;
-  error: string | null;
-}
-
 interface DeletedNoteDraft {
   vaultPath: string;
   path: string;
@@ -409,6 +402,14 @@ function deepMergeSettings<T>(defaults: T, overrides: Partial<T>): T {
   return out;
 }
 
+// Backend reports go to a store that only the sidebar's status rows read.
+const setVaultIndexing = (next: Parameters<typeof setBackgroundProgress<'indexing'>>[1]) => setBackgroundProgress('indexing', next);
+const setEmbeddingProgress = (next: EmbeddingProgress | null) => setBackgroundProgress('embedding', next);
+const setIndexMaintenanceProgress = (next: IndexMaintenanceProgress | null) => setBackgroundProgress('maintenance', next);
+
+// Renders only when what it shows changes, not with every App render.
+const TitleBar = withStableHandlers(TitleBarView);
+
 /** The agent acts on a view as soon as it has opened it, so load its code first. */
 async function loadViewsFor(target: string): Promise<void> {
   const views =
@@ -507,8 +508,6 @@ export default function App() {
     addedFolders: [],
   });
   const sourceInvalidationTokenRef = useRef(0);
-  const [embeddingProgress, setEmbeddingProgress] = useState<EmbeddingProgress | null>(null);
-  const [indexMaintenanceProgress, setIndexMaintenanceProgress] = useState<IndexMaintenanceProgress | null>(null);
   // Every folder under the vault (incl. empty ones), POSIX-style relative
   // paths, from the indexer — drives the sidebar's folder tree.
   const [selectedFolder,setSelectedFolder]=useState('');
@@ -535,13 +534,6 @@ export default function App() {
     vaultDeltaFlushRef.current = null;
     vaultDeltaTimerRef.current = null;
   };
-  const [vaultIndexing, setVaultIndexing] = useState<VaultIndexingState>({
-    active: false,
-    phase: 'idle',
-    processed: 0,
-    total: 0,
-    error: null,
-  });
   const streamNotesRef = useRef<Map<string, NoteFile> | null>(null);
   const streamFlushTimerRef = useRef<number | null>(null);
   const [activeNote, setActiveNote] = useState<NoteFile | null>(null);
@@ -1287,7 +1279,8 @@ export default function App() {
   };
   const [notebookVisited, setNotebookVisited] = useState(false);
   const [studyUnsavedPaths,setStudyUnsavedPaths]=useState<string[]>([]);
-  useEffect(()=>{const changed=(event:Event)=>{const {path,dirty}=(event as CustomEvent<{path:string;dirty:boolean}>).detail;if(dirty)unsavedPathsRef.current.add(path);else unsavedPathsRef.current.delete(path);setStudyUnsavedPaths(paths=>dirty?[...new Set([...paths,path])]:paths.filter(p=>p!==path));};window.addEventListener('study-note-dirty',changed);return()=>window.removeEventListener('study-note-dirty',changed);},[]);
+  useEffect(()=>{const changed=(event:Event)=>{const {path,dirty}=(event as CustomEvent<{path:string;dirty:boolean}>).detail;if(dirty)unsavedPathsRef.current.add(path);else unsavedPathsRef.current.delete(path);// The same list while nothing changes: this is sent with every keystroke.
+    setStudyUnsavedPaths(paths=>paths.includes(path)===dirty?paths:dirty?[...paths,path]:paths.filter(p=>p!==path));};window.addEventListener('study-note-dirty',changed);return()=>window.removeEventListener('study-note-dirty',changed);},[]);
 
   useEffect(() => { if (layout === 'notebook') setNotebookVisited(true); }, [layout]);
   const [aiExpanded,setAiExpanded]=useState(false);
@@ -1442,7 +1435,11 @@ export default function App() {
   };
 
 
-  const { addLog, updateProgress, isHidden: isIngestionHidden, setHidden: setIngestionHidden, setMinimized: setIngestionMinimized } = useIngestion();
+  const addLog = useIngestionSelector((ingestion) => ingestion.addLog);
+  const updateProgress = useIngestionSelector((ingestion) => ingestion.updateProgress);
+  const isIngestionHidden = useIngestionSelector((ingestion) => ingestion.isHidden);
+  const setIngestionHidden = useIngestionSelector((ingestion) => ingestion.setHidden);
+  const setIngestionMinimized = useIngestionSelector((ingestion) => ingestion.setMinimized);
 
   // Prepare the isolated Python extractor once, at first launch (and after an
   // update changes the extractor/requirements), instead of making the first
@@ -4158,7 +4155,10 @@ export default function App() {
           setTotalVaultNotes(total);
         }
       }
-      if (Array.isArray(payload.folders) && !massiveVaultRef.current) setFolders(payload.folders);
+      if (Array.isArray(payload.folders) && !massiveVaultRef.current) {
+        const listed = payload.folders;
+        setFolders(previous => previous.length === listed.length && listed.every((folder, i) => folder === previous[i]) ? previous : listed);
+      }
       if (payload.phase === 'error') {
         setVaultIndexing({
           active: false,
@@ -6632,7 +6632,6 @@ export default function App() {
             onMoveNoteToFolder={handleMoveNoteToFolder}
             onMoveFolderToFolder={handleMoveFolderToFolder}
             vaultPath={settings.vaultPath}
-            indexing={vaultIndexing}
             onSelectVault={handleSelectVault}
             onRefresh={() => fetchNotes(undefined, { rescan: true })}
             onRunIngest={() => setIsIngestModalOpen(true)}
@@ -6678,8 +6677,6 @@ export default function App() {
             onToggleFolderSource={toggleFolderSource}
             onVisibleFoldersChange={handleVisibleFoldersChange}
             sourceInvalidation={sourceInvalidation}
-            embeddingProgress={embeddingProgress}
-            indexMaintenanceProgress={indexMaintenanceProgress}
           />
           </MaterialSurface>
         </div>
@@ -6883,23 +6880,19 @@ export default function App() {
       </div>
 
       {researchPopup && researchPopup.vault === settings.vaultPath && (
-        <ErrorBoundary fallbackTitle="Research encountered an error">
-          <React.Suspense fallback={null}>
-            <ResearchDialog
-              key={researchPopup.vault}
-              open={researchPopup.open}
-              vaultPath={researchPopup.vault}
-              request={researchPopup}
-              collections={notebooks}
-              returnFocus={researchReturnRef.current}
-              onClose={closeResearchPopup}
-              onOpenNote={path => { void openNoteByRef(path); }}
-              onOpenSettings={() => openSettings('ai')}
-              onVaultChanged={() => { void handleAgentVaultChanged(); }}
-              onAdded={persistNotebookUpdate}
-            />
-          </React.Suspense>
-        </ErrorBoundary>
+        <ResearchDialog
+          key={researchPopup.vault}
+          open={researchPopup.open}
+          vaultPath={researchPopup.vault}
+          request={researchPopup}
+          collections={notebooks}
+          returnFocus={researchReturnRef.current}
+          onClose={closeResearchPopup}
+          onOpenNote={path => { void openNoteByRef(path); }}
+          onOpenSettings={() => openSettings('ai')}
+          onVaultChanged={() => { void handleAgentVaultChanged(); }}
+          onAdded={persistNotebookUpdate}
+        />
       )}
 
       {/* Full-screen Settings page */}

@@ -1,4 +1,4 @@
-import { createContext, createElement, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { createContext, createElement, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { tauriAPI } from '../types';
 
@@ -29,6 +29,11 @@ interface IngestionContextValue {
 }
 
 const IngestionContext = createContext<IngestionContextValue | null>(null);
+/** The same values for readers of one part of them: this object never changes. */
+const IngestionStoreContext = createContext<{
+  get: () => IngestionContextValue;
+  subscribe: (listener: () => void) => () => void;
+} | null>(null);
 
 let logIdCounter = 0;
 const makeId = () => `log-${Date.now()}-${logIdCounter++}`;
@@ -239,8 +244,32 @@ export const IngestionProvider: React.FC<{ children: ReactNode }> = ({ children 
     [logs, progress, isMinimized, isHidden, addLog, clearLogs, updateProgress, setHidden]
   );
 
-  return createElement(IngestionContext.Provider, { value }, children);
+  const valueRef = useRef(value);
+  const listenersRef = useRef(new Set<() => void>());
+  const [store] = useState(() => ({
+    get: () => valueRef.current,
+    subscribe: (listener: () => void) => {
+      listenersRef.current.add(listener);
+      return () => { listenersRef.current.delete(listener); };
+    },
+  }));
+  useLayoutEffect(() => {
+    valueRef.current = value;
+    listenersRef.current.forEach((listener) => listener());
+  }, [value]);
+
+  return createElement(IngestionStoreContext.Provider, { value: store },
+    createElement(IngestionContext.Provider, { value }, children));
 };
+
+/** For a view that shows little of it: renders only when what `select` returns changes. */
+export function useIngestionSelector<T>(select: (ingestion: IngestionContextValue) => T): T {
+  const store = useContext(IngestionStoreContext);
+  if (!store) {
+    throw new Error('useIngestionSelector must be used within an IngestionProvider');
+  }
+  return useSyncExternalStore(store.subscribe, () => select(store.get()));
+}
 
 export function useIngestion(): IngestionContextValue {
   const ctx = useContext(IngestionContext);

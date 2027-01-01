@@ -30,6 +30,7 @@ import {
   type ToolbarEntry,
 } from 'glisse';
 import { useGlisseTheme } from './GlisseTheme';
+import { drawsTheSame, withStableHandlers } from '../stableHandlers';
 
 const controlRoot = (adapter: string) => ({
   'data-glisse-control': '',
@@ -71,7 +72,7 @@ export interface PrismButtonProps
   variant?: PrismButtonVariant;
 }
 
-export const PrismButton = ({
+const Button = ({
   variant = 'glass',
   icon,
   loading,
@@ -120,6 +121,10 @@ export const PrismButton = ({
     </button>
   );
 };
+
+// Glisse measures a button and rewrites its rim every time it renders, so this
+// one renders only when what it draws has changed.
+export const PrismButton = withStableHandlers<PrismButtonProps>(Button, drawsTheSame);
 
 /* ------------------------------------------------------------------------- */
 /* Switch                                                                     */

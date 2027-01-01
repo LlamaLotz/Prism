@@ -1066,16 +1066,21 @@ export const Editor: React.FC<EditorProps> = ({
   // Every target is resolved in 1000-target batches (never silently capped);
   // targets in the visible viewport go first, and results are cached per note.
   useEffect(() => {
+    // These effects run on every keystroke: an equal value must stay the same
+    // object, or the whole editor renders a second time.
+    const show = (next: ReadonlyMap<string, ResolvedNoteRef>) =>
+      setResolvedRefs((prev) =>
+        prev.size === next.size && [...next].every(([key, ref]) => prev.get(key) === ref) ? prev : new Map(next));
     if (!vaultPath || !note?.path) {
-      setResolvedRefs(new Map());
+      show(new Map());
       return;
     }
     if (!content.includes('[[') && !content.includes('](')) {
-      setResolvedRefs(new Map());
+      show(new Map());
       return;
     }
     const cached = cachedRefsForNote(noteRefCacheRef.current, vaultPath, note.path);
-    setResolvedRefs(new Map(cached));
+    show(cached);
 
     const occurrences: Array<{ target: string; offset: number; line: number }> = [];
     let currentLine = 0;
@@ -1967,7 +1972,7 @@ export const Editor: React.FC<EditorProps> = ({
   useEffect(() => {
     let cancelled = false;
     const query = isSearchOpen ? searchQuery : '';
-    if (!query) { setMatches([]); setSearchTruncated(false); setActiveMatchIndex(0); return; }
+    if (!query) { setMatches((prev) => (prev.length ? [] : prev)); setSearchTruncated(false); setActiveMatchIndex(0); return; }
     // Chunk work between event-loop turns for large documents so typing and
     // navigation remain responsive. The final result is bounded for rendering.
     const run = async () => {

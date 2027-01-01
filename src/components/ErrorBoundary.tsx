@@ -1,5 +1,16 @@
 import React, { Component, ErrorInfo, ReactNode } from 'react';
+import { reloadWhenSaved } from '../services/reloadApp';
 import { createErrorDetails } from '../utils/errors';
+
+/**
+ * A part of the app whose script did not arrive. The page remembers a failed
+ * import, so trying again means loading the page again.
+ */
+export class ViewLoadError extends Error {
+  constructor(cause: unknown) {
+    super('This part of Prism could not be loaded.', { cause });
+  }
+}
 
 interface ErrorBoundaryProps {
   children: ReactNode;
@@ -12,6 +23,8 @@ interface ErrorBoundaryProps {
 interface ErrorBoundaryState {
   hasError: boolean;
   error: Error | null;
+  /** Why "Reload Prism" did not reload. */
+  notReloaded?: string | null;
 }
 
 // Catches render/lifecycle errors in its subtree. Without one, a single
@@ -42,11 +55,16 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
             <summary className="cursor-pointer font-sans text-xs">Raw error</summary>
             <pre className="mt-2 whitespace-pre-wrap">{details.raw}</pre>
           </details>
+          {this.state.notReloaded && <p className="text-sm mt-3" role="status">{this.state.notReloaded}</p>}
           <button
-            onClick={() => this.setState({ hasError: false, error: null })}
+            onClick={() => {
+              if (this.state.error instanceof ViewLoadError) {
+                void reloadWhenSaved().then((notReloaded) => this.setState({ notReloaded }));
+              } else this.setState({ hasError: false, error: null });
+            }}
             className="mt-4 px-3 py-1.5 bg-red-800 hover:bg-red-700 text-white rounded text-xs font-semibold transition-colors"
           >
-            Reset Component
+            {this.state.error instanceof ViewLoadError ? 'Reload Prism' : 'Reset Component'}
           </button>
         </div>
       );
