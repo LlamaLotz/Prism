@@ -3214,3 +3214,4 @@ interface IndexMaintenanceProgress {
 ## Embedding model
 
 - The model is loaded at the first text to embed, not when a vault opens. `backfill_embeddings` with nothing pending, `find_semantic_related_notes` and `find_block_related_notes` on embedded notes do not load it.
+- `linking.embeddingThreads` is the ONNX thread count, held to 1..=min(8, physical cores). Saving a different value drops the loaded model; the next use loads it with the new count.

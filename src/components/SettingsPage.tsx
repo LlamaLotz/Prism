@@ -2821,7 +2821,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                         patchNested('linking', { ...draft.linking, embeddingThreads: v })
                       }
                       min={1}
-                      max={32}
+                      max={8}
                       suffix="threads"
                     />
                   </Field>
@@ -3016,11 +3016,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="settings-savebar shrink-0 px-8 py-4 border-t border-slate-900 bg-slate-950/60 flex items-center justify-between">
-          <div className="settings-savebar-hint text-xs text-slate-600 flex items-center gap-1.5">
-            <RotateCw className="w-3 h-3" />
-            Embedding threads apply on next launch.
-          </div>
+        <div className="settings-savebar shrink-0 px-8 py-4 border-t border-slate-900 bg-slate-950/60 flex items-center justify-end">
           <div className="settings-savebar-actions flex gap-2 items-center">
             <ActionButton
               onClick={requestClose}

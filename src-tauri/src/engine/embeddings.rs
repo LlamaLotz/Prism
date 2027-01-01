@@ -3502,7 +3502,13 @@ pub fn apply_embedding_runtime_config(
         Some(Ok(engine)) => engine.apply_runtime_config(config),
         Some(Err(error)) => Err(error),
         None => Ok(()),
-    }
+    }?;
+    // A changed thread count applies when the model is next loaded.
+    gemma::discard_unless_threads(gemma::threads_for(
+        config.linking.embedding_threads,
+        gemma::physical_cores(),
+    ));
+    Ok(())
 }
 
 /// Contains third-party model-loader panics before they poison shared locks.

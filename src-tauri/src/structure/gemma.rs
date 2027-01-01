@@ -35,7 +35,8 @@ pub const MODEL_SIGNATURE: &str = "embeddinggemma-300m:v3-chunk-avg";
 pub const DIMENSIONS: usize = 768;
 pub const CONTEXT_TOKENS: u32 = 2_048;
 pub const MEMORY_LIMIT_MB: u64 = 2_048;
-pub const THREADS: u16 = 2;
+/// ONNX threads unless the "Embedding threads" setting says otherwise.
+pub const THREADS: u16 = 1;
 
 const MODEL_DIR: &str = "embeddinggemma";
 const REVISION: &str = "5090578d9565bb06545b4552f76e6bc2c93e4a66";
@@ -84,6 +85,7 @@ const FILES: [FileSpec; 3] = [
 
 /// Loaded graph + tokenizer, cached for the lifetime of the process.
 pub struct GemmaEmbedder {
+    threads: usize,
     session: Session,
     tokenizer: Tokenizer,
     inference: Mutex<()>,
@@ -93,6 +95,43 @@ static CACHE: OnceLock<Mutex<Option<Arc<GemmaEmbedder>>>> = OnceLock::new();
 
 fn cache() -> &'static Mutex<Option<Arc<GemmaEmbedder>>> {
     CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// The thread count for a setting: at least one, at most eight and never more
+/// than the machine has cores.
+pub fn threads_for(setting: usize, cores: usize) -> usize {
+    setting.clamp(1, cores.clamp(1, 8))
+}
+
+#[cfg(windows)]
+pub fn physical_cores() -> usize {
+    use windows_sys::Win32::System::SystemInformation::{
+        GetLogicalProcessorInformation, RelationProcessorCore,
+        SYSTEM_LOGICAL_PROCESSOR_INFORMATION as Info,
+    };
+    let mut bytes = 0u32;
+    // SAFETY: a null buffer only asks for the size.
+    unsafe { GetLogicalProcessorInformation(std::ptr::null_mut(), &mut bytes) };
+    // SAFETY: the structure is plain data.
+    let mut entries: Vec<Info> =
+        vec![unsafe { std::mem::zeroed() }; bytes as usize / std::mem::size_of::<Info>()];
+    // SAFETY: `entries` holds `bytes` bytes.
+    let filled = unsafe { GetLogicalProcessorInformation(entries.as_mut_ptr(), &mut bytes) };
+    let cores = entries
+        .iter()
+        .filter(|entry| entry.Relationship == RelationProcessorCore)
+        .count();
+    if filled != 0 && cores > 0 {
+        cores
+    } else {
+        std::thread::available_parallelism().map_or(1, usize::from)
+    }
+}
+
+/// Logical processors: elsewhere there is no simple count of the physical ones.
+#[cfg(not(windows))]
+pub fn physical_cores() -> usize {
+    std::thread::available_parallelism().map_or(1, usize::from)
 }
 
 /// Returns the cached embedder, loading it on first use. Transient load
@@ -123,6 +162,16 @@ pub fn load(app: &tauri::AppHandle) -> Result<Arc<GemmaEmbedder>, String> {
 pub fn unload() {
     if let Ok(mut guard) = cache().lock() {
         if guard.as_ref().is_some_and(|model| Arc::strong_count(model) == 1) {
+            *guard = None;
+        }
+    }
+}
+
+/// Drops a model loaded with another thread count; the next use loads it anew.
+/// Whoever is using it now finishes with it.
+pub fn discard_unless_threads(threads: usize) {
+    if let Ok(mut guard) = cache().lock() {
+        if guard.as_ref().is_some_and(|model| model.threads != threads) {
             *guard = None;
         }
     }
@@ -556,10 +605,19 @@ impl GemmaEmbedder {
         // The bundled ONNX Runtime has to be loaded before ort dereferences it.
         #[cfg(target_os = "windows")]
         crate::engine::embeddings::initialize_windows_runtime()?;
-        Self::load_at(&model_dir(app)?)
+        let setting = crate::config::load_runtime_config(app)
+            .unwrap_or_default()
+            .linking
+            .embedding_threads;
+        Self::load_with(&model_dir(app)?, threads_for(setting, physical_cores()))
     }
 
+    #[cfg(test)]
     pub(crate) fn load_at(dir: &Path) -> Result<Self, String> {
+        Self::load_with(dir, THREADS as usize)
+    }
+
+    fn load_with(dir: &Path, threads: usize) -> Result<Self, String> {
         let dir = dir.to_path_buf();
         let graph = dir.join(GRAPH);
         if !graph.is_file() {
@@ -590,7 +648,7 @@ impl GemmaEmbedder {
             .map_err(|e| format!("MODEL_UNAVAILABLE: ONNX memory pattern: {e}"))?
             .with_optimization_level(GraphOptimizationLevel::Level3)
             .map_err(|e| format!("MODEL_UNAVAILABLE: ONNX optimization: {e}"))?
-            .with_intra_threads(THREADS as usize)
+            .with_intra_threads(threads)
             .map_err(|e| format!("MODEL_UNAVAILABLE: ONNX intra-op threads: {e}"))?
             .with_inter_threads(1)
             .map_err(|e| format!("MODEL_UNAVAILABLE: ONNX inter-op threads: {e}"))?
@@ -598,6 +656,7 @@ impl GemmaEmbedder {
             .map_err(|e| format!("MODEL_UNAVAILABLE: ONNX commit_from_file: {e}"))?;
 
         Ok(GemmaEmbedder {
+            threads,
             session,
             tokenizer,
             inference: Mutex::new(()),
@@ -978,6 +1037,17 @@ mod tests {
         assert!((vector[1] - 0.8).abs() < 1e-6);
     }
 
+    #[test]
+    fn embedding_threads_follow_the_setting_within_the_machine() {
+        assert_eq!(threads_for(0, 8), 1);
+        assert_eq!(threads_for(1, 8), 1);
+        assert_eq!(threads_for(4, 8), 4);
+        assert_eq!(threads_for(32, 16), 8);
+        assert_eq!(threads_for(6, 4), 4);
+        assert_eq!(threads_for(2, 0), 1);
+        assert!((1..=1024).contains(&physical_cores()));
+    }
+
     /// Memory held by the loaded model and time spent in the session:
     /// `PRISM_GEMMA_MODEL_DIR=… ORT_DYLIB_PATH=… cargo test --lib model_memory -- --ignored --nocapture`
     #[cfg(windows)]
@@ -1001,12 +1071,13 @@ mod tests {
             }
         }
         let dir = env_dir().expect("PRISM_GEMMA_MODEL_DIR");
+        let threads = std::env::var("PRISM_THREADS").map_or(1, |n| n.parse().unwrap());
         let report = |when: &str| {
             let (private, working) = megabytes();
             println!("{when}: private {private} MB, working set {working} MB");
         };
         report("before");
-        let model = GemmaEmbedder::load_at(&dir).unwrap();
+        let model = GemmaEmbedder::load_with(&dir, threads).unwrap();
         report("loaded");
         let sentence = "Osmosis moves water across a membrane towards the saltier side. ";
         let mut vectors = Vec::new();
