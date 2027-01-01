@@ -2403,6 +2403,7 @@ fn index_vault_with_conn_inner(
         crate::vault_tree::set_first_index_state(conn, &scope.vault_id, "done")?;
         drop(topics_paused);
         crate::topics::resume_counting(conn, &scope.vault_id, &scope.root);
+        crate::resolver::first_index_completed(app);
     }
     if let Some(app) = app {
         emit_index_progress(app, &vault_path_text, "linking", total, total, None);
@@ -3929,6 +3930,27 @@ mod tests {
         run(&|| false).unwrap();
         assert!(!pending());
         assert_eq!(note_count(&database), 3);
+    }
+
+    #[test]
+    fn the_link_map_is_started_once_a_first_index_completes() {
+        let (_dir, root, database, scope) = scoped_vault(3);
+        let started = || crate::resolver::FIRST_INDEXES_LINKED.with(std::cell::Cell::get);
+        let run = |stale: &dyn Fn() -> bool| {
+            index_vault_with_conn_inner(&root, &database.conn, &scope, None, None, None, stale)
+        };
+        // Cancelled after the scan.
+        let calls = std::cell::Cell::new(0);
+        assert!(run(&|| {
+            calls.set(calls.get() + 1);
+            calls.get() > 2
+        })
+        .is_err());
+        assert_eq!(started(), 0);
+        run(&|| false).unwrap();
+        assert_eq!(started(), 1);
+        run(&|| false).unwrap();
+        assert_eq!(started(), 1);
     }
 
     #[test]

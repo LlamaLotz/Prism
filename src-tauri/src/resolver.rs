@@ -3384,6 +3384,21 @@ fn due_after_open(conn: &Connection, vault_id: &str) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FIRST_INDEXES_LINKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A first index has just completed. Nobody may read the graph for a while, so
+/// its links are mapped from now.
+pub(crate) fn first_index_completed(app: Option<&tauri::AppHandle>) {
+    #[cfg(test)]
+    FIRST_INDEXES_LINKED.with(|count| count.set(count.get() + 1));
+    if let Some(app) = app {
+        resume_edge_maintenance(app);
+    }
+}
+
 /// Takes up what the last run left queued, without waiting for a reader.
 pub(crate) fn resume_edge_maintenance(app: &tauri::AppHandle) {
     let due = crate::knowledge::current(app)
