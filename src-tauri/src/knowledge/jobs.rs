@@ -116,6 +116,87 @@ pub fn checkpoint() -> Result<(), String> {
         Ok(())
     })
 }
+/// The kind of the job this thread works for.
+pub(crate) fn active_kind() -> Option<String> {
+    let job = ACTIVE.with(|a| a.borrow().clone())?;
+    let c = crate::db::init_db(&job.app).ok()?;
+    c.query_row("SELECT kind FROM knowledge_jobs WHERE id=?1", [&job.id], |r| r.get(0))
+        .ok()
+}
+/// A job's slot, given back for the length of a long wait.
+pub(crate) struct LeftSlot {
+    job: JobContext,
+    priority: i64,
+    retaken: bool,
+}
+/// Lets other work have this job's slot. `None` when it holds none.
+pub(crate) fn leave_slot() -> Result<Option<LeftSlot>, String> {
+    let Some(job) = ACTIVE.with(|a| a.borrow().clone()) else {
+        return Ok(None);
+    };
+    let c = crate::db::init_db(&job.app)?;
+    let Some(priority) = set_waiting(&c, &job.id)? else {
+        return Ok(None);
+    };
+    notify_job_released();
+    super::emit(&job.app, &c, &job.scope.vault_id, "job_changed", &job.id)?;
+    Ok(Some(LeftSlot { job, priority, retaken: false }))
+}
+impl LeftSlot {
+    pub async fn retake(mut self) -> Result<(), String> {
+        loop {
+            self.job.check()?;
+            let c = crate::db::init_db(&self.job.app)?;
+            if claim_waiting(&c, &self.job.id, self.priority)? {
+                self.retaken = true;
+                return super::emit(&self.job.app, &c, &self.job.scope.vault_id, "job_changed", &self.job.id);
+            }
+            drop(c);
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    }
+}
+impl Drop for LeftSlot {
+    /// The wait was abandoned: the row says again that its work goes on.
+    fn drop(&mut self) {
+        if !self.retaken {
+            if let Ok(c) = crate::db::init_db(&self.job.app) {
+                let _ = c.execute(
+                    "UPDATE knowledge_jobs SET state='running',priority=?2 WHERE id=?1 AND state='queued'",
+                    params![self.job.id, self.priority],
+                );
+            }
+        }
+    }
+}
+/// A waiting job is queued below every other, parked ones included. Returns
+/// the priority it had. Study generation holds no slot.
+fn set_waiting(c: &Connection, id: &str) -> Result<Option<i64>, String> {
+    let priority: Option<i64> = c
+        .query_row(
+            "SELECT priority FROM knowledge_jobs WHERE id=?1 AND state='running' AND kind<>'STUDY_GENERATE'",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if priority.is_some() {
+        c.execute(
+            "UPDATE knowledge_jobs SET state='queued',priority=-2 WHERE id=?1 AND state='running'",
+            [id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(priority)
+}
+fn claim_waiting(c: &Connection, id: &str, priority: i64) -> Result<bool, String> {
+    c.execute(
+        "UPDATE knowledge_jobs SET priority=?2 WHERE id=?1 AND state='queued' AND priority=-2",
+        params![id, priority],
+    )
+    .map_err(|e| e.to_string())?;
+    claim(c, id, priority)
+}
 pub fn approval_wait(waiting: bool) -> Result<(), String> {
     ACTIVE.with(|a| {
         if let Some(job) = a.borrow().as_ref() {
@@ -760,6 +841,22 @@ mod tests {
             .unwrap();
         assert!(claim_parked(&c, "one").unwrap());
         assert_eq!(state(&c, "one").unwrap(), "running");
+    }
+    #[test]
+    fn a_job_waiting_for_a_provider_leaves_its_slot_to_others() {
+        let c = db();
+        add(&c, "chat", 80, "[]");
+        add(&c, "index", 60, "[]");
+        assert!(claim(&c, "chat", 80).unwrap());
+        assert!(!claim(&c, "index", 60).unwrap());
+        assert_eq!(set_waiting(&c, "chat").unwrap(), Some(80));
+        assert!(claim(&c, "index", 60).unwrap());
+        // The slot is taken: the chat waits for it like any other job.
+        assert!(!claim_waiting(&c, "chat", 80).unwrap());
+        c.execute("UPDATE knowledge_jobs SET state='succeeded' WHERE id='index'", [])
+            .unwrap();
+        assert!(claim_waiting(&c, "chat", 80).unwrap());
+        assert_eq!(state(&c, "chat").unwrap(), "running");
     }
     fn db() -> Connection {
         let c = Connection::open_in_memory().unwrap();

@@ -2,6 +2,8 @@
 pub mod agent;
 pub mod blocks;
 pub mod documents;
+#[cfg(test)]
+pub(crate) mod fake_provider;
 pub mod gateway;
 pub mod jobs;
 pub(crate) mod late_index;
@@ -9,6 +11,7 @@ pub(crate) mod rename;
 pub mod models;
 pub mod note_io;
 pub mod operations;
+pub(crate) mod provider_limits;
 pub mod research;
 pub mod retrieval;
 pub mod schema;

@@ -7,7 +7,7 @@ import { useDialog } from '../DialogProvider';
 import { useEffect, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import { knowledge, type ChatLibrarySession } from '../../services/knowledge';
-import { sharedStudy, study, useSharedStudy, type Collection } from '../../services/study';
+import { isErrorNotice, sharedStudy, study, useSharedStudy, type Collection } from '../../services/study';
 import type { ModelPickerOption } from '../ui/ModelPicker';
 import { PromptBar } from '../ui/PromptBar';
 import { AiStatusLine } from '../ui/AiStatusLine';
@@ -25,10 +25,16 @@ import '../research/search-control.css';
 /** Shared model-chooser configuration for a prompt bar. */
 export interface ChatModelPicker { disabled?:boolean; value: string; options: ModelPickerOption[]; onChange: (value: string) => void | Promise<unknown> }
 
-const excerptNotice = (metadata?: string | null) => {
+/** Notes about a message, kept beside its text so that copying and saving
+ * leave them out. */
+const messageNotice = (role: string, metadata?: string | null) => {
   if (!metadata) return '';
   try {
-    return JSON.parse(metadata).excerpts ? 'Uses excerpts, not full sources.' : '';
+    const { excerpts, cutOff } = JSON.parse(metadata);
+    return [
+      excerpts ? 'Uses excerpts, not full sources.' : '',
+      cutOff && role === 'assistant' ? 'Cut off at the model’s output limit. Ask to continue.' : '',
+    ].filter(Boolean).join(' ');
   } catch {
     return '';
   }
@@ -46,7 +52,7 @@ export function SharedChat({vaultPath,collectionId=null,onOpenSettings,onConfigC
  useEffect(()=>{if(detail?.managed)return;const pending=detail?.messages.some(m=>m.role==='user')??false;if(!pending||!id)return;let active=true;const entry=sessions.find(row=>row.id===id);if(!entry)return;const timer=window.setTimeout(()=>{void study.adopt(vaultPath,entry).then(()=>study.request<boolean>(vaultPath,'isManaged',{id})).then(managed=>{if(active&&managed)void sharedStudy.open(vaultPath,id);}).catch(e=>reportError(e));},0);return()=>{active=false;clearTimeout(timer);};},[vaultPath,id,detail?.managed,detail?.messages.length,sessions]);
  const sharedError=id?shared.errors[id]:'';
  useEffect(()=>{toast.dismissKey('chat-error');},[id]);
-  useEffect(()=>{if(sharedError)toast.error(sharedError,{key:'chat-error',title:'Chat error',action:onOpenSettings?{label:'AI settings',onClick:onOpenSettings}:undefined});},[sharedError,id,onOpenSettings]);
+  useEffect(()=>{if(isErrorNotice(sharedError??''))toast.error(sharedError,{key:'chat-error',title:'Chat error',action:onOpenSettings?{label:'AI settings',onClick:onOpenSettings}:undefined});},[sharedError,id,onOpenSettings]);
  const [draftProvider,setDraftProvider]=useState<string|null>(null);
  const provider=detail?.providerId??draftProvider??modelPicker?.value??'';
  const unavailable=!!modelPicker&&!modelPicker.options.some(option=>option.value===provider);
@@ -208,7 +214,7 @@ export function SharedChat({vaultPath,collectionId=null,onOpenSettings,onConfigC
      <MessageScrollerContent streaming={running}>
       {emptyConversation&&!showOnboarding&&<ChatEmpty title="Ask your sources" description="Answers grounded in your notes." />}
       {detail?.messages.map(m=>{
-       const excerpt=excerptNotice(m.metadata);
+       const excerpt=messageNotice(m.role,m.metadata);
        if(m.role==='user'){
         return <MessageScrollerItem key={m.id} messageId={m.id} data-chat-message-id={m.id} scrollAnchor animated data-role="user">
          <Message align="end">

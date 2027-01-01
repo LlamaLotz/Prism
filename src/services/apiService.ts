@@ -10,6 +10,11 @@ export { stripReasoningTags };
 function truncateForPrompt(content: string): string {
   return content.length <= MAX_NOTE_CONTEXT_CHARS ? content : `${content.slice(0, MAX_NOTE_CONTEXT_CHARS)}\n...[note truncated]`;
 }
+/** The text of an answer that stopped at the model's output limit. */
+function cutOffText(value: unknown): string | null {
+  const record = value as { truncated?: unknown; content?: unknown } | null;
+  return record && typeof record === 'object' && record.truncated === true ? String(record.content ?? '') : null;
+}
 /** Correlates a model call with the conversation activity that can cancel it. */
 export type ModelProgress = { requestId: string; vaultPath: string; sessionId: string };
 
@@ -40,17 +45,21 @@ function modelResultText(value: unknown): string {
   return stripReasoningTags(String(value ?? ''));
 }
 
-async function executeModel(request: ExecuteModelRequest): Promise<string> {
+async function executeModel(request: ExecuteModelRequest, onCutOff?: () => void): Promise<string> {
   const { tools, ...base } = request;
   // Forward `tools` only when a caller actually supplies schemas.
   const payload = tools !== undefined ? { ...base, tools } : base;
+  const read = (result: unknown) => {
+    const cut = cutOffText(result);
+    if (cut === null) return modelResultText(result);
+    onCutOff?.();
+    return stripReasoningTags(cut);
+  };
   try {
-    const result = await invoke<unknown>('execute_model', { request: payload });
-    return modelResultText(result);
+    return read(await invoke<unknown>('execute_model', { request: payload }));
   } catch (error) {
     if (String(error).includes('SERVICE_UNAVAILABLE:') && await requestServiceRecovery(request.task)) {
-      const retried = await invoke<unknown>('execute_model', { request: payload });
-      return modelResultText(retried);
+      return read(await invoke<unknown>('execute_model', { request: payload }));
     }
     throw error;
   }
@@ -62,6 +71,7 @@ export async function sendChatMessage(
   providerId?:string,
   progress?: ModelProgress,
   tools?: unknown,
+  onCutOff?: () => void,
 ): Promise<string> {
   const result = await executeModel({
     task,
@@ -69,7 +79,7 @@ export async function sendChatMessage(
     providerId,
     ...progress,
     ...(tools !== undefined ? { tools } : {}),
-  });
+  }, onCutOff);
   return stripReasoningTags(result).trim();
 }
 
