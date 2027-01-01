@@ -180,3 +180,19 @@ test('Apply from the unsaved guard waits; committed warnings keep settings open'
   await expect(page.getByRole('heading', { name: 'Unsaved changes', exact: true })).toHaveCount(0);
   await expect(page.getByRole('heading', { name: 'Settings', exact: true })).toHaveCount(0);
 });
+
+test('an import engine this build does not contain cannot be chosen', async ({ page }) => {
+  await page.addInitScript(() => {
+    (window as any).__TAURI_INTERNALS__ = {
+      metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } },
+      transformCallback: () => 1,
+      invoke: async (command: string) => command === 'get_ingestion_engine_status'
+        ? { engine: 'python', rustAvailable: false }
+        : command.includes('list') ? [] : null,
+    };
+  });
+  await page.goto('/tests/settings/harness.html');
+  const rust = page.getByLabel('Ingestion engine').locator('option[value="rust"]');
+  await expect(rust).toBeDisabled();
+  await expect(rust).toHaveText('Rust (not included in this version)');
+});

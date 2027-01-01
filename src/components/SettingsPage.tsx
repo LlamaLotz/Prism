@@ -817,7 +817,7 @@ const TextField: React.FC<{
 const SelectField: React.FC<{
   value: string;
   onChange: (v: string) => void;
-  options: { value: string; label: string }[];
+  options: { value: string; label: string; disabled?: boolean }[];
   ariaLabel?: string;
   disabled?: boolean;
   className?: string;
@@ -847,7 +847,7 @@ const SelectField: React.FC<{
       }
     >
       {options.map((option) => (
-        <option key={option.value} value={option.value}>
+        <option key={option.value} value={option.value} disabled={option.disabled}>
           {option.label}
         </option>
       ))}
@@ -1596,7 +1596,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       onChange={(value) => patch('ingestionEngine', value as AppSettings['ingestionEngine'])}
                       options={[
                         { value: 'python', label: 'Python (stable)' },
-                        { value: 'rust', label: 'Rust (experimental)' },
+                        // A stored choice of Rust stays selectable.
+                        engineStatus && !engineStatus.rustAvailable && draft.ingestionEngine !== 'rust'
+                          ? { value: 'rust', label: 'Rust (not included in this version)', disabled: true }
+                          : { value: 'rust', label: 'Rust (experimental)' },
                       ]}
                       ariaLabel="Ingestion engine"
                       themeStyle={draft.appearance.themeStyle}
