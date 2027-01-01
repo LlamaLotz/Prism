@@ -4498,6 +4498,46 @@ mod command_scope_tests {
 }
 
 #[cfg(test)]
+mod bundle_tests {
+    #[test]
+    fn installers_carry_only_what_the_importer_runs() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for (config, installers) in [
+            ("tauri.conf.json", &["mac_Installer.sh", "linux_Installer.sh"][..]),
+            ("tauri.windows.conf.json", &["windows_Installer.bat", "windows_Uninstaller.bat"][..]),
+            (
+                "tauri.ingest.conf.json",
+                &["mac_Installer.sh", "linux_Installer.sh", "windows_Installer.bat"][..],
+            ),
+        ] {
+            let text = std::fs::read_to_string(root.join(config)).unwrap();
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let bundled: Vec<&str> = value["bundle"]["resources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|entry| entry.as_str())
+                .filter(|entry| entry.contains("Extractor Final"))
+                .collect();
+            for entry in &bundled {
+                let file = root.join(entry);
+                assert!(file.is_file(), "{config}: {entry} is not a file");
+                assert!(
+                    !["txt", "md"].iter().any(|e| file.extension().is_some_and(|x| x == *e))
+                        && !entry.contains("verify_fixes"),
+                    "{config}: {entry}"
+                );
+            }
+            let needed = ["master_extractor.py", "orchestrator.py", "crawl_extractor.py"];
+            for name in needed.iter().chain(installers) {
+                let entry = format!("../Extractor Final/{name}");
+                assert!(bundled.contains(&entry.as_str()), "{config} is missing {name}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod child_pipe_tests {
     use super::stream_child_lines;
 

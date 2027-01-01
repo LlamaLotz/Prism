@@ -1,7 +1,15 @@
 {
   "bundle": {
     "resources": [
-      "../Extractor Final",
+      "../Extractor Final/master_extractor.py",
+      "../Extractor Final/orchestrator.py",
+      "../Extractor Final/crawl_extractor.py",
+      "../Extractor Final/mac_Installer.sh",
+      "../Extractor Final/linux_Installer.sh",
+      "../Extractor Final/windows_Installer.bat",
+      "../Extractor Final/windows_Uninstaller.bat",
+      "../Extractor Final/ffmpeg_Uninstaller.bat",
+      "../Extractor Final/purge_ffmpeg.bat",
       "ingest-runtime/",
       "resources/models",
       "resources/bin",

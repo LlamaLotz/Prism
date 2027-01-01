@@ -32,7 +32,11 @@
     "createUpdaterArtifacts": true,
     "targets": ["app", "nsis", "msi", "dmg"],
     "resources": [
-      "../Extractor Final",
+      "../Extractor Final/master_extractor.py",
+      "../Extractor Final/orchestrator.py",
+      "../Extractor Final/crawl_extractor.py",
+      "../Extractor Final/mac_Installer.sh",
+      "../Extractor Final/linux_Installer.sh",
       "resources/models/embeddinggemma",
       "resources/models/embeddinggemma.json",
       "resources/models/manifest.json",
