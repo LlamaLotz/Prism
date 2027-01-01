@@ -8,7 +8,7 @@ import { exportCitations } from '../../services/citationLookup';
 import { useDialog } from '../DialogProvider';
 import { memo, useEffect, useRef, useState, type RefObject } from 'react';
 import { knowledge, type ChatLibraryMessage, type ChatLibrarySession } from '../../services/knowledge';
-import { isErrorNotice, sharedStudy, study, useSharedStudy, type Collection } from '../../services/study';
+import { getStudyDraft, isErrorNotice, sharedStudy, study, useSharedStudy, useStudyDraft, type Collection } from '../../services/study';
 import type { ModelPickerOption } from '../ui/ModelPicker';
 import { PromptBar } from '../ui/PromptBar';
 import { AiStatusLine } from '../ui/AiStatusLine';
@@ -70,6 +70,13 @@ const ChatTurn = memo(function ChatTurn({ message: m, vaultPath, last, actions }
   </Message>
  </MessageScrollerItem>;
 });
+
+// The answer being streamed subscribes to its own draft, so each piece
+// redraws this bubble only, never the rest of the chat.
+function StreamingAnswer({vaultPath,id}:{vaultPath:string;id:string}){
+ const draft=useStudyDraft(vaultPath,id);
+ return draft?<ChatMarkdown vaultPath={vaultPath} content={draft} streaming/>:<p className="study-thinking" role="status">Thinking…</p>;
+}
 
 export function SharedChat({vaultPath,collectionId=null,onOpenSettings,onConfigChange,config,modelPicker,onVaultChanged,onSources,onViewTraceInGraph}:{vaultPath:string;collectionId?:string|null;onOpenSettings?:()=>void;onConfigChange?:(patch:Partial<OmniRouteConfig>)=>void|Promise<unknown>;config:OmniRouteConfig;modelPicker?:ChatModelPicker;onVaultChanged?:()=>void;onSources?:()=>void;onViewTraceInGraph?:()=>void}){
  const dialogs=useDialog();const trace=useTrace();const [draftAgent,setDraftAgent]=useState(true);const sending=useRef(false);
@@ -203,7 +210,7 @@ export function SharedChat({vaultPath,collectionId=null,onOpenSettings,onConfigC
    const index=messages.findIndex(message=>message.id===messageId);
    const message=index>=0?messages[index]:undefined;
    const isStreaming=!message&&messageId===`stream-${id??''}`;
-   const content=message?.content??(isStreaming?shared.drafts[id??'']??'':'');
+   const content=message?.content??(isStreaming?getStudyDraft(vaultPath,id??'') :'');
    if(!message&&!isStreaming)return 'suppress';
    const role=message?.role==='user'?'user':'assistant';
    const items:ContextMenuEntry[]=[
@@ -264,7 +271,7 @@ export function SharedChat({vaultPath,collectionId=null,onOpenSettings,onConfigC
          <span className="message__author">Prism</span>
          <Bubble variant="ghost">
           <BubbleContent>
-           {shared.drafts[id!]?<ChatMarkdown vaultPath={vaultPath} content={shared.drafts[id!]} streaming/>:<p className="study-thinking" role="status">Thinking…</p>}
+           <StreamingAnswer vaultPath={vaultPath} id={id!}/>
           </BubbleContent>
          </Bubble>
          <div className="study-message-actions" aria-hidden="true"/>
