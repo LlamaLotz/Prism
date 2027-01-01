@@ -87,12 +87,12 @@ const gauss = (d: number) => Math.exp(-d * d);
 /* ------------------------------------------------------------------ beams -- */
 
 /** Where the prism light comes from, as fractions of the canvas. */
-const PRISM_SOURCE = { x: -0.06, y: -0.2 };
+const PRISM_SOURCE = { x: 0.13, y: -0.1 };
 /** Direction of each beam from its source as a fraction of the corner-to-corner angle. */
 const BEAMS = [
-  { at: 0.6, width: 0.03, strength: 0.5 },
-  { at: 0.93, width: 0.075, strength: 1 },
-  { at: 1.36, width: 0.04, strength: 0.6 },
+  { at: 0.66, width: 0.04, strength: 0.62 },
+  { at: 1.02, width: 0.085, strength: 1 },
+  { at: 1.5, width: 0.045, strength: 0.55 },
 ];
 
 /** Light of one beam at a point; `shift` bends it for the dispersion fringe. */
@@ -105,7 +105,7 @@ function beam(index: number, px: number, py: number, w: number, h: number, shift
   const off = angle - diagonal * b.at + shift;
   // A beam has a soft but definite edge: a flat-topped falloff across it.
   const across = Math.exp(-Math.pow(Math.abs(off) / b.width, 2.6));
-  const reach = Math.hypot(w, h) * 0.78;
+  const reach = Math.hypot(w, h) * 0.7;
   const distance = Math.hypot(dx, dy);
   return across * b.strength / (1 + Math.pow(distance / reach, 2.4));
 }
@@ -119,7 +119,7 @@ export function beamLight(px: number, py: number, w: number, h: number): number 
 
 type Field = (x: number, y: number, out: RGB) => void;
 
-const SUN = { x: 1.04, y: -0.09 };
+const SUN = { x: 0.73, y: -0.03 };
 
 function lightField(w: number, h: number, look: BackdropLook): Field {
   const { scene, dark, pureBlack } = look;
@@ -145,14 +145,14 @@ function lightField(w: number, h: number, look: BackdropLook): Field {
   };
 
   if (scene === 'prism') {
-    const tint = dark ? mix(accent, WARM_WHITE, 0.7) : mix(accent, [255, 253, 248], 0.86);
-    const shade = mix(accent, [120, 128, 142], 0.72);
+    const tint = dark ? mix(accent, WARM_WHITE, 0.62) : mix(accent, [255, 254, 250], 0.9);
     return (x, y, out) => {
-      if (dark) set(out, [17, 18, 22], [12, 12, 14], y / h);
-      else set(out, [226, 228, 233], [216, 218, 224], (x / w + y / h) / 2);
+      if (dark) set(out, [15, 16, 20], [11, 11, 13], y / h);
+      // Daylight: a shaded wall, so the beams have something to stand out from.
+      else set(out, mix([210, 214, 223], accent, 0.04), mix([202, 206, 215], accent, 0.04), (x / w + y / h) / 2);
       // Fine streaks along the beams, as light through air is never even.
       const angle = Math.atan2(y - PRISM_SOURCE.y * h, x - PRISM_SOURCE.x * w);
-      const streak = 0.78 + 0.44 * valueNoise(angle * 34, 0.5, 7);
+      const streak = 0.72 + 0.56 * valueNoise(angle * 38, 0.5, 7);
       const side = beam(0, x, y, w, h, 0) + beam(2, x, y, w, h, 0);
       const main = beam(1, x, y, w, h, 0);
       let r = (side + main) * streak, g = r, b = r;
@@ -163,17 +163,17 @@ function lightField(w: number, h: number, look: BackdropLook): Field {
         r += (beam(1, x, y, w, h, -0.014) - main) * fringe * streak * 1.1;
         b += (beam(1, x, y, w, h, 0.014) - main) * fringe * streak * 1.1;
       }
-      const nearSource = gauss(Math.hypot(x - PRISM_SOURCE.x * w, y - PRISM_SOURCE.y * h) / (span * 0.36));
+      const nearSource = gauss(Math.hypot(x - PRISM_SOURCE.x * w, y - PRISM_SOURCE.y * h) / (span * 0.22));
       if (dark) {
-        const gain = 0.14 * dim;
-        out[0] += tint[0] * (r * gain + nearSource * 0.06 * dim);
-        out[1] += tint[1] * (g * gain + nearSource * 0.06 * dim);
-        out[2] += tint[2] * (b * gain + nearSource * 0.06 * dim);
+        const gain = 0.23 * (pureBlack ? 0.6 : 1);
+        const halo = nearSource * 0.14 * (pureBlack ? 0.5 : 1);
+        out[0] += tint[0] * (r * gain + halo);
+        out[1] += tint[1] * (g * gain + halo);
+        out[2] += tint[2] * (b * gain + halo);
       } else {
-        toward(out, shade, ramp(0.2, 1.2, (x / w + y / h) / 2) * 0.05 * (1 - clamp01(r * 1.6)));
-        out[0] += (tint[0] - out[0]) * clamp01(r * 0.9 + nearSource * 0.5);
-        out[1] += (tint[1] - out[1]) * clamp01(g * 0.9 + nearSource * 0.5);
-        out[2] += (tint[2] - out[2]) * clamp01(b * 0.9 + nearSource * 0.5);
+        out[0] += (tint[0] - out[0]) * clamp01(r * 1.1 + nearSource * 0.8);
+        out[1] += (tint[1] - out[1]) * clamp01(g * 1.1 + nearSource * 0.8);
+        out[2] += (tint[2] - out[2]) * clamp01(b * 1.1 + nearSource * 0.8);
       }
     };
   }
@@ -182,17 +182,17 @@ function lightField(w: number, h: number, look: BackdropLook): Field {
     return (x, y, out) => {
       const r = Math.hypot(x - SUN.x * w, y - SUN.y * h) / span;
       // Inverse-square-like core with a long warm tail.
-      const core = 1 / (1 + Math.pow(r / 0.15, 2.6));
-      const tail = gauss(r / 0.62);
+      const core = 1 / (1 + Math.pow(r / 0.11, 2.8));
+      const tail = gauss(r / 0.5);
       if (dark) {
-        set(out, [14, 14, 18], [11, 11, 14], y / h);
-        add(out, [214, 142, 78], tail * 0.085 * dim);
-        add(out, [255, 206, 150], core * 0.22 * dim);
-        if (!pureBlack) add(out, [20, 34, 62], gauss(Math.hypot(x / w, 1 - y / h) / 0.75) * 0.2);
+        set(out, [13, 13, 18], [10, 11, 15], y / h);
+        add(out, [214, 134, 66], tail * 0.17 * dim);
+        add(out, [255, 204, 146], core * 0.42 * dim);
+        if (!pureBlack) add(out, [24, 40, 74], gauss(Math.hypot(x / w - 0.2, 1 - y / h) / 0.62) * 0.3);
       } else {
-        set(out, [227, 228, 233], [219, 222, 229], y / h);
-        toward(out, [251, 228, 196], tail * 0.52);
-        toward(out, [255, 250, 238], core * 0.9);
+        set(out, [210, 215, 226], [204, 209, 221], y / h);
+        toward(out, [246, 214, 174], clamp01(tail * 0.9));
+        toward(out, [255, 248, 232], clamp01(core * 1.25));
       }
     };
   }
@@ -201,21 +201,21 @@ function lightField(w: number, h: number, look: BackdropLook): Field {
     const cos = Math.cos(-0.42), sin = Math.sin(-0.42);
     return (x, y, out) => {
       // A faint band of unresolved stars and dust crossing the sky.
-      const u = ((x - w * 0.58) * cos - (y - h * 0.44) * sin) / span;
-      const v = ((x - w * 0.58) * sin + (y - h * 0.44) * cos) / span;
-      const band = gauss(v / 0.17) * gauss(u / 0.62);
+      const u = ((x - w * 0.5) * cos - (y - h * 0.46) * sin) / span;
+      const v = ((x - w * 0.5) * sin + (y - h * 0.46) * cos) / span;
+      const band = gauss(v / 0.16) * gauss(u / 0.58);
       const cloud = ramp(0.34, 0.8, fbm(u * 7 + 11, v * 12 + 3, 5));
       const lane = ramp(0.5, 0.72, fbm(u * 9 + 2, v * 22 + 9, 17, 4));
       const glow = band * cloud * (1 - lane * 0.7);
       if (dark) {
-        set(out, [11, 12, 17], [13, 13, 16], y / h);
-        const hue = mix([128, 148, 190], [188, 158, 132], ramp(0.35, 0.65, fbm(u * 3, v * 3, 23, 3)));
-        add(out, hue, glow * 0.15 * (pureBlack ? 0.5 : 1));
-        if (!pureBlack) add(out, [40, 52, 80], gauss(Math.hypot(x / w - 0.8, y / h) / 0.7) * 0.09);
+        set(out, [8, 10, 17], [12, 12, 17], y / h);
+        const hue = mix([112, 140, 200], [200, 160, 128], ramp(0.38, 0.62, fbm(u * 3, v * 3, 23, 3)));
+        add(out, hue, glow * 0.36 * (pureBlack ? 0.55 : 1));
+        if (!pureBlack) add(out, [40, 56, 96], gauss(Math.hypot(x / w - 0.8, y / h) / 0.7) * 0.14);
       } else {
-        set(out, [229, 232, 238], [223, 225, 231], y / h);
-        toward(out, [184, 193, 214], glow * 0.42);
-        toward(out, [249, 249, 250], gauss(Math.hypot(x / w - 0.15, y / h) / 0.6) * 0.6);
+        set(out, [220, 225, 236], [214, 217, 227], y / h);
+        toward(out, [166, 176, 206], clamp01(glow * 0.95));
+        toward(out, [246, 246, 248], gauss(Math.hypot(x / w - 0.15, y / h) / 0.55) * 0.75);
       }
     };
   }
@@ -231,13 +231,13 @@ function lightField(w: number, h: number, look: BackdropLook): Field {
     // The top of each bank catches the light, its underside stays in shade.
     const lit = clamp01((density - above) * 4.5 + 0.3);
     if (dark) {
-      set(out, [21, 24, 31], [12, 13, 16], v);
-      add(out, [118, 132, 158], body * (0.05 + lit * 0.13) * (1 - v * 0.55) * dim);
-      add(out, [120, 138, 170], gauss(Math.hypot((x / w - 0.62) * 1.2, v + 0.1) / 0.5) * 0.09 * dim);
+      set(out, [19, 24, 36], [11, 12, 16], v);
+      add(out, [128, 144, 178], body * (0.06 + lit * 0.3) * (1 - v * 0.5) * (pureBlack ? 0.85 : 1));
+      add(out, [128, 148, 190], gauss(Math.hypot((x / w - 0.55) * 1.2, v + 0.06) / 0.42) * 0.2 * (pureBlack ? 0.8 : 1));
     } else {
-      set(out, [207, 218, 233], [231, 231, 232], v);
-      toward(out, mix([198, 206, 220], [253, 252, 250], lit), body * 0.85);
-      toward(out, [255, 252, 246], gauss(Math.hypot(x / w - 0.62, v + 0.15) / 0.5) * 0.6);
+      set(out, [178, 199, 228], [222, 224, 229], v);
+      toward(out, mix([184, 194, 214], [255, 254, 251], lit), body * 0.95);
+      toward(out, [255, 250, 240], gauss(Math.hypot(x / w - 0.55, v + 0.12) / 0.45) * 0.7);
     }
   };
 }
@@ -303,11 +303,11 @@ function paintOrbits(ctx: CanvasRenderingContext2D, w: number, h: number, look: 
   const span = Math.hypot(w, h);
   const tilt = -0.33;
   const line = look.dark ? '214,196,174' : '112,98,86';
-  const strength = look.dark ? (look.pureBlack ? 0.17 : 0.2) : 0.26;
+  const strength = look.dark ? 0.36 : 0.44;
   const orbits = [
-    { rx: 0.34, ry: 0.22, body: null },
-    { rx: 0.57, ry: 0.38, body: { angle: 2.33, radius: 5 } },
-    { rx: 0.86, ry: 0.6, body: { angle: 1.93, radius: 2.6 } },
+    { rx: 0.22, ry: 0.145, body: null },
+    { rx: 0.4, ry: 0.275, body: { angle: 2.2, radius: 9 } },
+    { rx: 0.62, ry: 0.44, body: { angle: 1.22, radius: 5 } },
   ];
   ctx.save();
   ctx.lineWidth = 1;
@@ -376,7 +376,7 @@ export interface Particles {
   tone: Uint8Array;
 }
 
-const COUNTS: Record<BackdropScene, number> = { prism: 70, 'solar-system': 90, stars: 620, clouds: 11 };
+const COUNTS: Record<BackdropScene, number> = { prism: 190, 'solar-system': 150, stars: 760, clouds: 13 };
 
 export function createParticles(scene: BackdropScene, seed: number): Particles {
   const count = COUNTS[scene];
@@ -399,11 +399,11 @@ export function createParticles(scene: BackdropScene, seed: number): Particles {
     p.tone[i] = t < 0.16 ? 1 : t < 0.34 ? 2 : 0;
     if (scene === 'stars') {
       // Three layers, many dim and few bright.
-      const layer = i < 450 ? 0 : i < 585 ? 1 : 2;
+      const layer = i < 520 ? 0 : i < 700 ? 1 : 2;
       const bright = Math.pow(next(), 3);
       p.depth[i] = layer / 2;
-      p.size[i] = [0.9, 1.25, 1.8][layer] + bright * [0.5, 0.9, 1.5][layer];
-      p.alpha[i] = [0.2, 0.3, 0.45][layer] + bright * [0.4, 0.5, 0.55][layer];
+      p.size[i] = [1.1, 1.7, 2.4][layer] + bright * [0.6, 1.2, 2.6][layer];
+      p.alpha[i] = [0.3, 0.5, 0.7][layer] + bright * [0.45, 0.45, 0.3][layer];
       p.speed[i] = [0.35, 0.75, 1.5][layer];
     } else if (scene === 'clouds') {
       const depth = (i + 0.5) / count;
@@ -416,8 +416,8 @@ export function createParticles(scene: BackdropScene, seed: number): Particles {
     } else {
       const depth = [0, 0.5, 1][i % 3];
       p.depth[i] = depth;
-      p.size[i] = 0.9 + depth * 1.1 + Math.pow(next(), 3) * 1.4;
-      p.alpha[i] = 0.35 + next() * 0.65;
+      p.size[i] = 2.2 + depth * 2 + Math.pow(next(), 3) * 2.6;
+      p.alpha[i] = 0.65 + next() * 0.35;
       p.speed[i] = 1.4 + depth * 2.6 + next() * 1.5;
     }
   }
@@ -438,8 +438,8 @@ function dot(colour: RGB): HTMLCanvasElement {
   const half = SPRITE / 2;
   const fill = ctx.createRadialGradient(half, half, 0, half, half, half);
   fill.addColorStop(0, `rgba(${key},1)`);
-  fill.addColorStop(0.42, `rgba(${key},0.92)`);
-  fill.addColorStop(0.7, `rgba(${key},0.25)`);
+  fill.addColorStop(0.5, `rgba(${key},0.95)`);
+  fill.addColorStop(0.75, `rgba(${key},0.3)`);
   fill.addColorStop(1, `rgba(${key},0)`);
   ctx.fillStyle = fill;
   ctx.fillRect(0, 0, SPRITE, SPRITE);
@@ -475,7 +475,7 @@ function wisp(colour: RGB, variant: number): HTMLCanvasElement {
   return sprite;
 }
 
-interface Palette { key: string; dots: HTMLCanvasElement[]; wisps: HTMLCanvasElement[]; gain: number }
+interface Palette { dots: HTMLCanvasElement[]; fills: string[]; wisps: HTMLCanvasElement[]; gain: number }
 
 let palette: Palette | null = null;
 
@@ -487,7 +487,7 @@ function paletteFor(look: BackdropLook): Palette {
   const accent = hexToRgb(look.accent);
   let colours: RGB[];
   if (look.scene === 'prism') {
-    const main = look.dark ? mix(accent, [250, 247, 240], 0.75) : mix(accent, [92, 96, 108], 0.75);
+    const main = look.dark ? mix(accent, [250, 247, 240], 0.75) : mix(accent, [62, 68, 84], 0.75);
     colours = [main, main, main];
   } else if (look.scene === 'solar-system') {
     colours = look.dark ? [[230, 214, 196], [255, 204, 150], [186, 198, 220]] : [[128, 112, 98], [150, 108, 72], [96, 104, 124]];
@@ -496,10 +496,10 @@ function paletteFor(look: BackdropLook): Palette {
   }
   const clouds = look.scene === 'clouds';
   palette = {
-    key: look.scene,
     dots: clouds ? [] : colours.map(dot),
+    fills: colours.map(colour => `rgb(${colour.map(Math.round).join(',')})`),
     wisps: clouds ? [0, 1, 2].map(v => wisp(look.dark ? [128, 142, 170] : [255, 255, 255], v)) : [],
-    gain: look.dark ? 1 : 0.8,
+    gain: look.dark ? 1 : 0.75,
   };
   return palette;
 }
@@ -507,6 +507,9 @@ function paletteFor(look: BackdropLook): Palette {
 const paletteLook: BackdropLook = { scene: 'prism', dark: true, pureBlack: false, accent: '' };
 
 const wrap = (value: number, size: number) => ((value % size) + size) % size;
+
+/** How sharp the moving layer needs to be: haze is soft enough for far less. */
+export const particleResolution = (scene: BackdropScene) => (scene === 'clouds' ? 0.4 : 1);
 
 /**
  * Draw the moving layer over whatever is on the canvas (the caller clears it).
@@ -521,11 +524,11 @@ export function drawParticles(
   look: BackdropLook,
 ): void {
   const { count, scene, x, y, depth, size, alpha, speed, tone } = particles;
-  const { dots, wisps, gain } = paletteFor(look);
+  const { dots, fills, wisps, gain } = paletteFor(look);
   const before = ctx.globalAlpha;
 
   if (scene === 'clouds') {
-    const strength = look.dark ? (look.pureBlack ? 0.07 : 0.14) : 0.7;
+    const strength = look.dark ? (look.pureBlack ? 0.18 : 0.2) : 0.75;
     const scale = Math.max(0.6, w / 1440);
     for (let i = 0; i < count; i++) {
       const width = size[i] * scale, height = width * (0.28 + depth[i] * 0.1);
@@ -537,22 +540,36 @@ export function drawParticles(
     return;
   }
 
-  for (let i = 0; i < count; i++) {
-    let px: number, py: number, a = alpha[i] * gain;
-    if (scene === 'stars') {
-      px = wrap(x[i] * w + time * speed[i], w);
-      py = wrap(y[i] * h + time * speed[i] * 0.22, h);
-    } else {
-      px = wrap(x[i] * w + time * speed[i] + Math.sin(time * 0.21 + i * 2.4) * 5, w);
-      py = wrap(y[i] * h + time * speed[i] * 0.42 + Math.cos(time * 0.17 + i * 1.7) * 4, h);
-      // Dust shows where light falls on it and all but vanishes elsewhere.
-      const lit = scene === 'prism'
-        ? Math.min(1, beamLight(px, py, w, h) * 1.5)
-        : 1 / (1 + Math.pow(Math.hypot(px - SUN.x * w, py - SUN.y * h) / (Math.hypot(w, h) * 0.42), 2));
-      a *= 0.07 + 0.93 * lit;
-      // Near dust is out of focus: larger and fainter.
-      if (depth[i] === 1) a *= 0.72;
+  if (scene === 'stars') {
+    // Hundreds of faint stars a pixel or two wide are plain squares, which cost
+    // a fraction of a sprite; only the brighter ones get the soft dot.
+    for (let shade = 0; shade < 3; shade++) {
+      ctx.fillStyle = fills[shade];
+      for (let i = 0; i < count; i++) {
+        if (tone[i] !== shade) continue;
+        const px = wrap(x[i] * w + time * speed[i], w);
+        const py = wrap(y[i] * h + time * speed[i] * 0.22, h);
+        const a = alpha[i] * gain;
+        ctx.globalAlpha = a > 1 ? 1 : a;
+        const d = size[i];
+        if (d < 2.4) ctx.fillRect(px - d * 0.4, py - d * 0.4, d * 0.8, d * 0.8);
+        else ctx.drawImage(dots[shade], px - d / 2, py - d / 2, d, d);
+      }
     }
+    ctx.globalAlpha = before;
+    return;
+  }
+
+  for (let i = 0; i < count; i++) {
+    const px = wrap(x[i] * w + time * speed[i] + Math.sin(time * 0.21 + i * 2.4) * 5, w);
+    const py = wrap(y[i] * h + time * speed[i] * 0.42 + Math.cos(time * 0.17 + i * 1.7) * 4, h);
+    // Dust shows where light falls on it and all but vanishes elsewhere.
+    const lit = scene === 'prism'
+      ? Math.min(1, beamLight(px, py, w, h) * 1.5)
+      : 1 / (1 + Math.pow(Math.hypot(px - SUN.x * w, py - SUN.y * h) / (Math.hypot(w, h) * 0.42), 2));
+    let a = alpha[i] * gain * (0.08 + 0.92 * lit);
+    // Near dust is out of focus: larger and fainter.
+    if (depth[i] === 1) a *= 0.72;
     ctx.globalAlpha = a > 1 ? 1 : a;
     const d = size[i];
     ctx.drawImage(dots[tone[i]], px - d / 2, py - d / 2, d, d);
