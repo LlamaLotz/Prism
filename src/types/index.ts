@@ -1527,18 +1527,6 @@ export const tauriAPI = {
       return { success: false, output: err.toString(), error: err.toString() };
     }
   },
-  runBuiltinExtractor: async (data: { vaultPath: string; ingestType: 'url' | 'file'; value: string }): Promise<{ success: boolean; output: string; error?: string }> => {
-    try {
-      const output = await invoke<string>('run_builtin_extractor', {
-        vaultPath: data.vaultPath,
-        ingestType: data.ingestType,
-        value: data.value,
-      });
-      return { success: true, output };
-    } catch (err: any) {
-      return { success: false, output: err.toString() };
-    }
-  },
   runExtractorInstaller: async (): Promise<{ success: boolean; output: string }> => {
     try {
       const output = await invoke<string>('run_extractor_installer');
