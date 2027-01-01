@@ -6,6 +6,7 @@
 import { StrictMode, useEffect } from 'react';
 import { createRoot } from 'react-dom/client';
 import App from '../../src/App';
+import { SplashShell } from '../../src/components/SplashShell';
 import { ErrorBoundary } from '../../src/components/ErrorBoundary';
 import { DialogProvider } from '../../src/components/DialogProvider';
 import { IngestionProvider, useIngestion } from '../../src/services/ingestionStore';
@@ -2021,15 +2022,18 @@ function IngestionProbe() {
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <ErrorBoundary fallbackTitle="Application Error">
-      <IngestionProvider>
-        <IngestionProbe />
-        <ChatLibraryProvider>
-          <DialogProvider>
-            <App />
-          </DialogProvider>
-        </ChatLibraryProvider>
-      </IngestionProvider>
-    </ErrorBoundary>
+    {/* As main.tsx: the splash is beside the app, not inside it. */}
+    <SplashShell>
+      <ErrorBoundary fallbackTitle="Application Error">
+        <IngestionProvider>
+          <IngestionProbe />
+          <ChatLibraryProvider>
+            <DialogProvider>
+              <App />
+            </DialogProvider>
+          </ChatLibraryProvider>
+        </IngestionProvider>
+      </ErrorBoundary>
+    </SplashShell>
   </StrictMode>
 );

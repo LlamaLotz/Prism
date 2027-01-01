@@ -4,6 +4,9 @@ import { createErrorDetails } from '../utils/errors';
 interface ErrorBoundaryProps {
   children: ReactNode;
   fallbackTitle?: string;
+  /** Show the fallback in a corner, for dialogs that have no place in the layout. */
+  floating?: boolean;
+  onError?: () => void;
 }
 
 interface ErrorBoundaryState {
@@ -23,13 +26,14 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
 
   public componentDidCatch(error: Error, errorInfo: ErrorInfo) {
     console.error('Uncaught component error:', error, errorInfo);
+    this.props.onError?.();
   }
 
   public render() {
     if (this.state.hasError) {
       const details = createErrorDetails(this.state.error, 'The component could not be displayed.');
       return (
-        <div className="p-6 bg-red-950/40 text-red-200 border border-red-500/30 rounded-lg m-4 select-text">
+        <div className={`p-6 bg-red-950/40 text-red-200 border border-red-500/30 rounded-lg m-4 select-text${this.props.floating ? ' fixed bottom-0 right-0 z-[1000] max-w-md backdrop-blur-md' : ''}`}>
           <h2 className="text-lg font-bold mb-2">
             {this.props.fallbackTitle || 'Component Crashed'}
           </h2>
