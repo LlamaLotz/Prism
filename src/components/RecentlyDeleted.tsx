@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { deleteTrashItem, emptyTrash, listTrash, restoreTrashItem, type TrashItem } from '../services/trash';
 import { toast } from '../services/toast';
 import { createErrorDetails } from '../utils/errors';
@@ -44,6 +44,9 @@ export function RecentlyDeleted() {
   const [busy, setBusy] = useState(false);
   const heading = useRef<HTMLHeadingElement>(null);
   const list = useRef<HTMLUListElement>(null);
+  /** The one row whose buttons Tab reaches; the arrow keys move between rows. */
+  const [active, setActive] = useState(0);
+  const tabRow = Math.min(active, (items?.length ?? 1) - 1);
   /** The row that takes focus once the one acted on is gone. */
   const focusRow = useRef<number | null>(null);
 
@@ -114,6 +117,20 @@ export function RecentlyDeleted() {
     if (ok) await act(0, emptyTrash, 'Could not empty Recently deleted.');
   };
 
+  const moveFocus = (event: KeyboardEvent<HTMLUListElement>) => {
+    const rows = [...(list.current?.children ?? [])];
+    const row = rows.findIndex((entry) => entry.contains(event.target as Node));
+    if (row < 0 || event.altKey || event.ctrlKey || event.metaKey) return;
+    const buttons = (index: number) => [...rows[index].querySelectorAll('button')];
+    const column = buttons(row).indexOf(event.target as HTMLButtonElement);
+    const to = { ArrowUp: row - 1, ArrowDown: row + 1, Home: 0, End: rows.length - 1 }[event.key];
+    const side = { ArrowLeft: column - 1, ArrowRight: column + 1 }[event.key];
+    const next = to !== undefined ? rows[to] && buttons(to)[column] : side !== undefined ? buttons(row)[side] : undefined;
+    if (to === undefined && side === undefined) return;
+    event.preventDefault();
+    next?.focus();
+  };
+
   return (
     <section aria-labelledby="recently-deleted-title" className="mt-5 rounded-xl border border-slate-800 bg-slate-900/40 p-5">
       <div className="flex items-start justify-between gap-4 mb-3">
@@ -143,10 +160,11 @@ export function RecentlyDeleted() {
       ) : items.length === 0 ? (
         <p className="text-xs text-slate-500">Nothing here.</p>
       ) : (
-        <ul ref={list} aria-label="Recently deleted items" className="max-h-80 overflow-y-auto divide-y divide-slate-800">
+        <ul ref={list} aria-label="Recently deleted items" onKeyDown={moveFocus} className="max-h-80 overflow-y-auto divide-y divide-slate-800">
           {items.map((item, row) => (
             <li
               key={item.id}
+              onFocus={() => setActive(row)}
               className="flex flex-wrap items-center justify-between gap-2 py-2 pr-1"
               style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 52px' }}
             >
@@ -158,6 +176,7 @@ export function RecentlyDeleted() {
                 <button
                   type="button"
                   className={PLAIN}
+                  tabIndex={row === tabRow ? 0 : -1}
                   disabled={busy}
                   aria-label={`Restore ${item.title}`}
                   onClick={() => void restore(item, row)}
@@ -167,6 +186,7 @@ export function RecentlyDeleted() {
                 <button
                   type="button"
                   className={DANGER}
+                  tabIndex={row === tabRow ? 0 : -1}
                   disabled={busy}
                   aria-label={`Delete ${item.title} for good`}
                   onClick={() => void remove(item, row)}
