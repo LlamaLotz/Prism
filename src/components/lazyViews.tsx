@@ -52,6 +52,11 @@ export const BatchImportReview = lazyView(
   { title: 'The import review could not be displayed', wanted: (props) => !!props.batch, floating: true },
 );
 
+export const ResearchDialog = lazyView(
+  async () => (await import('./research/ResearchDialog')).default,
+  { title: 'Research encountered an error', floating: true },
+);
+
 /** Loads the views one per idle period, so none of them delays input. */
 export function preloadViewsWhenIdle(with3D: boolean): () => void {
   const queue = [Editor, AssistantWorkspace, SettingsPage, GraphViewContainer, StudyWorkspace, TopicsView, IngestModal, BatchImportReview]

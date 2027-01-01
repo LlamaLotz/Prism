@@ -3,7 +3,7 @@ import { PdfWorkspace } from './components/editor/PdfWorkspace';
 import { noteGraph } from './services/folderGraph';
 import { MoveNoteDialog } from './components/FolderPicker';
 import { relocateNote } from './services/editorRelocation';
-import { AssistantWorkspace, BatchImportReview, Editor, GraphViewContainer, IngestModal, SettingsPage, StudyWorkspace, TopicsView, preloadViewsWhenIdle } from './components/lazyViews';
+import { AssistantWorkspace, BatchImportReview, Editor, GraphViewContainer, IngestModal, ResearchDialog, SettingsPage, StudyWorkspace, TopicsView, preloadViewsWhenIdle } from './components/lazyViews';
 import { preload3D } from './components/graph/lazy3D';
 import { hasUnsavedMaterials } from './components/study/materialSession';
 import { activeSharedChat, sharedStudy, study, type Collection } from './services/study';
@@ -12,7 +12,6 @@ import { TraceProvider } from './components/trace/TraceProvider';
 import { traceRuntime } from './services/traceRuntime';
 import { resolveGraphBackdrop } from './components/backdrop/scenes';
 import { AgentHud } from './components/AgentHud';
-const ResearchDialog = React.lazy(() => import('./components/research/ResearchDialog'));
 import { appController } from './services/appController';
 import {
   DEFAULT_SETTINGS,
@@ -6883,23 +6882,19 @@ export default function App() {
       </div>
 
       {researchPopup && researchPopup.vault === settings.vaultPath && (
-        <ErrorBoundary fallbackTitle="Research encountered an error">
-          <React.Suspense fallback={null}>
-            <ResearchDialog
-              key={researchPopup.vault}
-              open={researchPopup.open}
-              vaultPath={researchPopup.vault}
-              request={researchPopup}
-              collections={notebooks}
-              returnFocus={researchReturnRef.current}
-              onClose={closeResearchPopup}
-              onOpenNote={path => { void openNoteByRef(path); }}
-              onOpenSettings={() => openSettings('ai')}
-              onVaultChanged={() => { void handleAgentVaultChanged(); }}
-              onAdded={persistNotebookUpdate}
-            />
-          </React.Suspense>
-        </ErrorBoundary>
+        <ResearchDialog
+          key={researchPopup.vault}
+          open={researchPopup.open}
+          vaultPath={researchPopup.vault}
+          request={researchPopup}
+          collections={notebooks}
+          returnFocus={researchReturnRef.current}
+          onClose={closeResearchPopup}
+          onOpenNote={path => { void openNoteByRef(path); }}
+          onOpenSettings={() => openSettings('ai')}
+          onVaultChanged={() => { void handleAgentVaultChanged(); }}
+          onAdded={persistNotebookUpdate}
+        />
       )}
 
       {/* Full-screen Settings page */}

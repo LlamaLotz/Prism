@@ -1,12 +1,18 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { PdfRequest } from "../../services/research";
 import { useDialog } from "../DialogProvider";
+import { lazyView } from "../lazyView";
 
 // Register the open listener with the app shell. Only the renderer (and PDF.js)
 // loads lazily, so requests made while its chunk is loading remain in state.
-const PdfReader = lazy(() =>
-  import("./PdfReader").then(module => ({ default: module.PdfReader })),
-);
+const PdfReader = lazyView(async () => (await import("./PdfReader")).PdfReader, {
+  title: "The PDF reader could not be displayed",
+  fallback: (
+    <section className="pdf-reader" data-region="pdf" aria-label="PDF reader">
+      <p role="status">Opening PDF…</p>
+    </section>
+  ),
+});
 
 export function PdfWorkspace({
   vaultPath,
@@ -60,25 +66,17 @@ export function PdfWorkspace({
   }, [vaultPath]);
   if (!request) return null;
   return (
-    <Suspense
-      fallback={
-        <section className="pdf-reader" data-region="pdf" aria-label="PDF reader">
-          <p role="status">Opening PDF…</p>
-        </section>
-      }
-    >
-      <PdfReader
-        blocked={confirming}
-        registerDiscard={registerDiscard}
-        vaultPath={vaultPath}
-        key={request.key}
-        request={request}
-        notePath={notePath}
-        dirtyChanged={dirtyChanged}
-        close={async () => {
-          if (await allowDiscard()) setRequest(null);
-        }}
-      />
-    </Suspense>
+    <PdfReader
+      blocked={confirming}
+      registerDiscard={registerDiscard}
+      vaultPath={vaultPath}
+      key={request.key}
+      request={request}
+      notePath={notePath}
+      dirtyChanged={dirtyChanged}
+      close={async () => {
+        if (await allowDiscard()) setRequest(null);
+      }}
+    />
   );
 }
