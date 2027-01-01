@@ -231,6 +231,7 @@ async fn model_queries(
             vault_path: Some(scope.root.to_string_lossy().to_string()),
             session_id: Some(session.session_id.clone()),
             tools: None,
+            max_output_tokens: None,
         },
     )
     .await;
@@ -720,6 +721,7 @@ async fn model_deep_queries(
             vault_path: Some(scope.root.to_string_lossy().to_string()),
             session_id: Some(session.session_id.clone()),
             tools: None,
+            max_output_tokens: None,
         },
     )
     .await

@@ -281,6 +281,7 @@ Frontend listens with `listen(...)` from `@tauri-apps/api/event`. Event payloads
 - Concurrency guarantee: multiple materials can generate simultaneously in the same notebook or in different notebooks. When `maxWorkers >= 2`, `heavy` tasks leave at least one fast-lane slot for `quick` tasks whenever a `quick` task is queued or active (heavy tasks do not occupy every worker slot while a quick task is waiting or running).
 - New fields (`state`, `tier`, `activeWorkers`, `maxWorkers`) are additive and optional for backward compatibility; older emitters may omit them and the frontend must tolerate their absence or `null`.
 - TypeScript: `{ vaultPath: string; requestId: string | null; jobId: string; progress: number; stage?: string; currentSegment?: number; totalSegments?: number; collectionId?: string | null; state?: "queued" | "running" | "done" | "failed" | "cancelled"; tier?: "quick" | "standard" | "heavy"; activeWorkers?: number; maxWorkers?: number }`.
+- `study_generate` with `podcast` writes a 15–40 minute script over several model calls and reports each step in `stage` (for example `"Writing chapter 3 of 8"`).
 - Generation jobs may also include an optional `collectionId: string | null`. Non-podcast jobs may omit `stage`, `currentSegment`, and `totalSegments`; the frontend must tolerate their absence or `null`.
 
 ### study-missing-sources
@@ -1568,7 +1569,8 @@ Applies to `get_podcast_tts_status`, `study_preview_voice`, and `study_generate_
   3. `<resource_dir>/models/chatterbox-nano`
   4. `<executable-dir>/resources/models/chatterbox-nano`
   5. `<app_cache>/tts/chatterbox-nano` (fallback, downloaded on demand in unbundled/dev builds)
-- Writable cache is always `<app_cache>/tts/chatterbox-nano`. Synthesized voice references (`voices/<voiceId>.wav`) and preview samples (`previews/<voiceId>.wav`) always read and write there, never inside the read-only bundled weights directory (installed app bundles may be read-only).
+- Writable cache is always `<app_cache>/tts/chatterbox-nano`. Preview samples (`previews-v2/<voiceId>.wav`) always read and write there, never inside the read-only bundled weights directory (installed app bundles may be read-only).
+- The recorded voice clips that Chatterbox-Nano clones (`src-tauri/resources/voices/<voiceId>.wav`) are compiled into the app. They must be real speech of 5–10 seconds.
 - When complete bundled weights are present, no network request is made. Otherwise missing model files are downloaded into `<app_cache>/tts/chatterbox-nano` while emitting `podcast-tts-progress` events.
 
 ### get_podcast_tts_status
@@ -1638,8 +1640,16 @@ Applies to `get_podcast_tts_status`, `study_preview_voice`, and `study_generate_
 - `durationSec`: duration of the generated audio in seconds.
 - `sizeBytes`: generated MP3 size in bytes.
 - Emits `study-task-progress` events with `progress` and optional `stage`, `currentSegment`, and `totalSegments` while synthesizing multi-speaker segments.
-- Uses bundled read-only weights when available; otherwise downloads on demand into the writable cache and emits `podcast-tts-progress` events. Voice reference WAVs are always read/written under `<app_cache>/tts/chatterbox-nano/voices/`.
+- Uses bundled read-only weights when available; otherwise downloads on demand into the writable cache and emits `podcast-tts-progress` events.
 - Errors: `TTS_NOT_READY: …`, `INVALID_INPUT: …`, `NOT_FOUND: …`, `VAULT_CHANGED: …`, `GENERATION_FAILED: …`, `"Operation cancelled"`.
+
+### study_podcast_audio
+
+- Status: draft
+- Rust: `async fn study_podcast_audio(app: AppHandle, vault_path: String, id: String) -> Result<tauri::ipc::Response, String>`
+- Request: `{ "vaultPath": "...", "id": "podcast-artifact-id" }`
+- Response: `ArrayBuffer` with the saved MP3 bytes. Replaces the `audio` action of `study_request`, which sent a JSON number array.
+- Errors: `Err(String)` when the artifact does not exist or has no saved audio.
 
 ### study_preview_voice
 
@@ -1660,7 +1670,7 @@ Applies to `get_podcast_tts_status`, `study_preview_voice`, and `study_generate_
 [82, 73, 70, 70, 36, 0, 0, 0, 87, 65, 86, 69]
 ```
 
-- Preview samples are cached at `<app_cache>/tts/chatterbox-nano/previews/<voiceId>.wav` (always writable cache, never the read-only bundled weights directory). Missing models are downloaded on demand in dev builds, emitting `podcast-tts-progress`.
+- Preview samples are cached at `<app_cache>/tts/chatterbox-nano/previews-v2/<voiceId>.wav` (always writable cache, never the read-only bundled weights directory). Missing models are downloaded on demand in dev builds, emitting `podcast-tts-progress`.
 - Errors: `TTS_NOT_READY: …`, `INVALID_INPUT: …` (unknown or unavailable voice), `TTS_FAILED: …`
 
 ### prepare_document_import

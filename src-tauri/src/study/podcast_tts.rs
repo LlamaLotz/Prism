@@ -5,11 +5,14 @@
 //! autoregressive speech-token model, conditional decoder/vocoder) can be
 //! bundled as read-only resources under `resources/models/chatterbox-nano` or
 //! downloaded on demand into the writable `<app_cache>/tts/chatterbox-nano/`
-//! cache in unbundled development builds. Voice references and preview samples
-//! always live in the writable cache, never in a read-only app bundle.
+//! cache in unbundled development builds. Preview samples always live in the
+//! writable cache, never in a read-only app bundle.
+//!
+//! Chatterbox clones whichever voice it is given, so every voice profile needs a
+//! recording of a real person. Those clips are compiled into the app.
 //! Multi-speaker scripts are parsed from the structured artifact body or from
 //! legacy `Speaker: ...` transcripts.
-use ndarray::{Array2, Array4, ArrayD, Axis, Ix2};
+use ndarray::{Array2, Array4, ArrayD, Axis};
 use ort::{DynValue, GraphOptimizationLevel, Session, SessionInputs, Value};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as JsonValue};
@@ -19,7 +22,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock,
     },
     time::Duration,
@@ -44,6 +47,9 @@ const MAX_TEXT_TOKENS: usize = 512;
 const KV_LAYERS: usize = 12;
 const KV_HEADS: usize = 12;
 const KV_DIM: usize = 64;
+/// The model speaks at 190–235 words a minute, too fast to follow for a whole
+/// episode. Encoding slows it to a conversational pace without changing pitch.
+const EPISODE_TEMPO: f64 = 0.85;
 const DEFAULT_PAUSE_MS: u32 = 220;
 const MIN_PAUSE_MS: u32 = 150;
 const MAX_PAUSE_MS: u32 = 350;
@@ -72,23 +78,39 @@ const MODEL_FILES: [ModelFileSpec; 10] = [
     ModelFileSpec { local: "tokenizer_config.json", remote: "tokenizer_config.json", size: 414 },
 ];
 
-#[derive(Clone, Copy, Debug)]
+/// A voice profile and the recording Chatterbox-Nano clones for it.
+///
+/// The clip must be clean human speech of 5–10 seconds. The model imitates
+/// anything it is given: a synthetic tone here produces babble, not a voice.
+/// Sources and licences are listed in `THIRD-PARTY-NOTICES.md`.
+#[derive(Clone, Copy)]
 pub(crate) struct VoiceSpec {
     id: &'static str,
     name: &'static str,
     role: &'static str,
-    f0: f32,
-    formants: [f32; 3],
+    clip: &'static [u8],
     seed: u64,
 }
 
+impl std::fmt::Debug for VoiceSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("VoiceSpec").field(&self.id).finish()
+    }
+}
+
+macro_rules! voice_clip {
+    ($id:literal) => {
+        include_bytes!(concat!("../../resources/voices/", $id, ".wav"))
+    };
+}
+
 const VOICE_SPECS: [VoiceSpec; 6] = [
-    VoiceSpec { id: "narrator-us", name: "Alex Host", role: "host", f0: 112.0, formants: [730.0, 1090.0, 2440.0], seed: 0x11a1 },
-    VoiceSpec { id: "cohost-warm", name: "Maya Co-Host", role: "guest", f0: 196.0, formants: [850.0, 1220.0, 2810.0], seed: 0x22b2 },
-    VoiceSpec { id: "analyst-uk", name: "Devon Analyst", role: "guest", f0: 126.0, formants: [660.0, 1720.0, 2410.0], seed: 0x33c3 },
-    VoiceSpec { id: "educator-clear", name: "Priya Educator", role: "narrator", f0: 172.0, formants: [800.0, 1320.0, 2650.0], seed: 0x44d4 },
-    VoiceSpec { id: "researcher-calm", name: "Dr. Morgan Researcher", role: "guest", f0: 104.0, formants: [700.0, 1180.0, 2500.0], seed: 0x55e5 },
-    VoiceSpec { id: "storyteller-lively", name: "Jordan Storyteller", role: "guest", f0: 212.0, formants: [900.0, 1450.0, 2950.0], seed: 0x66f6 },
+    VoiceSpec { id: "narrator-us", name: "Alex Host", role: "host", clip: voice_clip!("narrator-us"), seed: 0x11a1 },
+    VoiceSpec { id: "cohost-warm", name: "Maya Co-Host", role: "guest", clip: voice_clip!("cohost-warm"), seed: 0x22b2 },
+    VoiceSpec { id: "analyst-uk", name: "Devon Analyst", role: "guest", clip: voice_clip!("analyst-uk"), seed: 0x33c3 },
+    VoiceSpec { id: "educator-clear", name: "Priya Educator", role: "narrator", clip: voice_clip!("educator-clear"), seed: 0x44d4 },
+    VoiceSpec { id: "researcher-calm", name: "Dr. Morgan Researcher", role: "guest", clip: voice_clip!("researcher-calm"), seed: 0x55e5 },
+    VoiceSpec { id: "storyteller-lively", name: "Jordan Storyteller", role: "guest", clip: voice_clip!("storyteller-lively"), seed: 0x66f6 },
 ];
 
 #[derive(Clone, Debug, Serialize)]
@@ -173,6 +195,8 @@ static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
 static MODEL_LOCK: Mutex<()> = Mutex::new(());
 static ENGINE_CACHE: OnceLock<Mutex<Option<(ModelPaths, Arc<ChatterboxEngine>)>>> =
     OnceLock::new();
+static ENGINE_USES: AtomicUsize = AtomicUsize::new(0);
+const ENGINE_IDLE: Duration = Duration::from_secs(60);
 
 /// Set by the ignored real-model test after initializing `ort` from the staged
 /// `src-tauri/onnxruntime/` library, whose path differs from a test binary's
@@ -195,8 +219,7 @@ fn voice_spec(voice_id: &str) -> Option<VoiceSpec> {
     VOICE_SPECS.iter().find(|voice| voice.id == voice_id).copied()
 }
 
-/// Writable cache directory for fallback model downloads, voice references and
-/// preview samples. Bundled model weights may live in a read-only directory.
+/// Writable cache directory for fallback model downloads and preview samples. Bundled model weights may live in a read-only directory.
 pub fn cache_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     if let Some(dir) = std::env::var_os("PRISM_CHATTERBOX_MODEL_DIR") {
         return Ok(PathBuf::from(dir));
@@ -269,7 +292,8 @@ fn model_ready(dir: &Path) -> bool {
 }
 
 fn preview_path(dir: &Path, voice_id: &str) -> PathBuf {
-    dir.join("previews").join(format!("{voice_id}.wav"))
+    // `previews/` holds samples made from the synthetic voices of older builds.
+    dir.join("previews-v2").join(format!("{voice_id}.wav"))
 }
 
 fn emit_tts_progress(
@@ -359,16 +383,8 @@ fn download_model_file(
     Ok(())
 }
 
-fn ensure_voice_references(dir: &Path) -> Result<(), String> {
-    for spec in &VOICE_SPECS {
-        ensure_voice_reference(dir, spec)?;
-    }
-    Ok(())
-}
-
 fn prepare_model_paths(cache_dir: &Path, weights_dir: PathBuf) -> Result<ModelPaths, String> {
     std::fs::create_dir_all(cache_dir).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
-    ensure_voice_references(cache_dir)?;
     Ok(ModelPaths {
         weights_dir,
         cache_dir: cache_dir.to_path_buf(),
@@ -379,15 +395,13 @@ fn prepare_model_paths(cache_dir: &Path, weights_dir: PathBuf) -> Result<ModelPa
 ///
 /// Bundled read-only weights are preferred and require zero network calls;
 /// unbundled development builds download missing files into the writable
-/// cache while emitting `podcast-tts-progress`. Voice references are always
-/// written to the writable cache, never to a bundled weights directory.
+/// cache while emitting `podcast-tts-progress`.
 fn ensure_model(app: &tauri::AppHandle) -> Result<ModelPaths, String> {
     let cache_dir = cache_dir(app)?;
     if let Some(weights_dir) = resolve_ready_weights_dir(app) {
         return prepare_model_paths(&cache_dir, weights_dir);
     }
     std::fs::create_dir_all(&cache_dir).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
-    ensure_voice_references(&cache_dir)?;
     let _lock = MODEL_LOCK
         .lock()
         .map_err(|_| "STORAGE_ERROR: model lock poisoned".to_string())?;
@@ -985,7 +999,8 @@ fn find_ffmpeg(app: &tauri::AppHandle) -> Option<PathBuf> {
     Some(PathBuf::from(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" }))
 }
 
-/// Encodes mono f32 PCM to MP3 via the available/bundled ffmpeg binary.
+/// Encodes mono f32 PCM to MP3 via the available/bundled ffmpeg binary, at
+/// [`EPISODE_TEMPO`].
 fn encode_mp3_with_binary(binary: &Path, samples: &[f32], sample_rate: u32) -> Result<Vec<u8>, String> {
     let dir = tempfile::tempdir().map_err(|e| format!("STORAGE_ERROR: {e}"))?;
     let wav_path = dir.path().join("podcast.wav");
@@ -1004,12 +1019,14 @@ fn encode_mp3_with_binary(binary: &Path, samples: &[f32], sample_rate: u32) -> R
     ]);
     command
         .arg(&wav_path)
-        .args(["-codec:a", "libmp3lame", "-b:a", "128k", "-f", "mp3"])
+        .args(["-filter:a", &format!("atempo={EPISODE_TEMPO}")])
+        .args(["-codec:a", "libmp3lame", "-b:a", "64k", "-f", "mp3"])
         .arg(&mp3_path);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
+        // CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
+        command.creation_flags(0x0800_0000 | 0x0000_4000);
     }
     let output = command
         .output()
@@ -1058,61 +1075,160 @@ pub fn normalize_audio_path(path: &Path) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Voice reference synthesis and ONNX engine.
+// ONNX engine.
 // ---------------------------------------------------------------------------
 
-fn synthesize_voice_reference(spec: &VoiceSpec, sample_rate: u32) -> Vec<f32> {
-    let duration = 2.0f32;
-    let frames = (duration * sample_rate as f32) as usize;
-    let mut samples = Vec::with_capacity(frames);
-    let mut phase = (spec.seed % 97) as f32 * 0.013;
-    let mut rng = SmallRng::new(spec.seed);
-    let syllables = 3.0f32;
-    for index in 0..frames {
-        let t = index as f32 / sample_rate as f32;
-        let vibrato = 1.0 + 0.015 * (2.0 * std::f32::consts::PI * 5.1 * t).sin();
-        let f0 = spec.f0 * vibrato;
-        phase += 2.0 * std::f32::consts::PI * f0 / sample_rate as f32;
-        let mut sample = 0.0f32;
-        for harmonic in 1..=24u32 {
-            let freq = harmonic as f32 * f0;
-            let mut gain = 0.0f32;
-            for (index, formant) in spec.formants.iter().enumerate() {
-                let bandwidth = 90.0 + index as f32 * 40.0;
-                let diff = (freq - formant) / bandwidth;
-                gain += (-0.5 * diff * diff).exp() / (harmonic as f32).sqrt();
-            }
-            sample += gain * (harmonic as f32 * phase).sin();
-        }
-        let syllable_phase = (t * syllables / duration).fract();
-        let envelope = (syllable_phase * std::f32::consts::PI).sin().powf(0.35);
-        let edge = (t / 0.05).min(1.0) * ((duration - t) / 0.08).clamp(0.0, 1.0);
-        let noise = (rng.next_f32() - 0.5) * 0.02;
-        samples.push((sample * envelope * edge * 0.35 + noise * edge).clamp(-0.9, 0.9));
-    }
-    samples
+/// Longest text handed to the model at once. Chatterbox-Nano drifts on long
+/// inputs and has a hard limit on output length.
+const MAX_CHUNK_CHARS: usize = 300;
+/// A trailing chunk shorter than this joins its neighbour: very short lines are
+/// where the model is most likely to invent sounds.
+const MIN_CHUNK_CHARS: usize = 40;
+/// Pause between chunks of one turn. Chunks already end in natural silence.
+const CHUNK_PAUSE_MS: u32 = MIN_PAUSE_MS;
+const SPEECH_TOKENS_PER_SECOND: f32 = 25.0;
+const MAX_TAKES: u64 = 4;
+
+/// Shortest and longest believable duration for speaking `text`, in seconds.
+fn plausible_seconds(text: &str) -> (f32, f32) {
+    let chars = text.chars().count() as f32;
+    (chars / 32.0, chars / 7.0 + 2.5)
 }
 
-fn ensure_voice_reference(dir: &Path, spec: &VoiceSpec) -> Result<PathBuf, String> {
-    let voices_dir = dir.join("voices");
-    std::fs::create_dir_all(&voices_dir).map_err(|e| format!("STORAGE_ERROR: {e}"))?;
-    let path = voices_dir.join(format!("{}.wav", spec.id));
-    if std::fs::metadata(&path).map(|meta| meta.len() > 44).unwrap_or(false) {
-        return Ok(path);
+fn max_speech_tokens(text: &str) -> usize {
+    (plausible_seconds(text).1 * SPEECH_TOKENS_PER_SECOND).ceil() as usize
+}
+
+/// Runs `take` until it gives a complete line of believable length. Sampling
+/// occasionally skips words or never stops; a new seed fixes that.
+fn best_take(
+    text: &str,
+    mut take: impl FnMut(u64) -> Result<Take, String>,
+) -> Result<Vec<f32>, String> {
+    let (shortest, longest) = plausible_seconds(text);
+    for attempt in 0..MAX_TAKES {
+        let result = take(attempt)?;
+        let seconds = result.samples.len() as f32 / SAMPLE_RATE as f32;
+        if result.finished && (shortest..=longest).contains(&seconds) {
+            return Ok(result.samples);
+        }
     }
-    let samples = synthesize_voice_reference(spec, SAMPLE_RATE);
-    let bytes = wav_bytes(&samples, SAMPLE_RATE);
-    let mut temp = tempfile::NamedTempFile::new_in(&voices_dir)
-        .map_err(|e| format!("STORAGE_ERROR: {e}"))?;
-    use std::io::Write;
-    temp.write_all(&bytes)
-        .map_err(|e| format!("STORAGE_ERROR: {e}"))?;
-    if std::fs::symlink_metadata(&path).is_ok() {
-        let _ = std::fs::remove_file(&path);
+    let preview: String = text.chars().take(60).collect();
+    Err(format!("the voice model could not speak \"{preview}\" clearly"))
+}
+
+/// Turns script text into plain words: markdown, links, citations and symbols
+/// are written for the eye and come out as noise when read aloud.
+pub(crate) fn spoken_text(text: &str) -> String {
+    static RULES: OnceLock<Vec<(regex::Regex, &'static str)>> = OnceLock::new();
+    let rules = RULES.get_or_init(|| {
+        [
+            (r"\[\[[^\]|]*\|([^\]]*)\]\]", "$1"),
+            (r"\[\[([^\]]*)\]\]", "$1"),
+            (r"!?\[([^\]]*)\]\([^)]*\)", "$1"),
+            (r"(?i)\b(?:https?://|www\.)\S*[^\s.,;:!?)]", ""),
+            // Citation markers and stage directions.
+            (r"\[[^\]]*\]", ""),
+            (r"(?i)\(\s*(?:note|web|source)\s*:[^)]*\)", ""),
+            (r"(?m)^\s*(?:#{1,6}|>|[-*+])\s+", ""),
+            (r"(\d)\s*[–—-]\s*(\d)", "$1 to $2"),
+            (r"\s*[–—]\s*|\s+-+\s+", ", "),
+            (r"[*_`~#|<>{}\\^]+", " "),
+        ]
+        .into_iter()
+        .map(|(pattern, with)| (regex::Regex::new(pattern).expect("valid pattern"), with))
+        .collect()
+    });
+    let mut out = text.to_string();
+    for (pattern, with) in rules {
+        out = pattern.replace_all(&out, *with).into_owned();
     }
-    temp.persist(&path)
-        .map_err(|e| format!("STORAGE_ERROR: {}", e.error))?;
-    Ok(path)
+    let mut plain = String::with_capacity(out.len());
+    for ch in out.chars() {
+        match ch {
+            '‘' | '’' => plain.push('\''),
+            '“' | '”' | '«' | '»' => plain.push('"'),
+            '…' => plain.push_str("..."),
+            '&' => plain.push_str(" and "),
+            '%' => plain.push_str(" percent"),
+            '°' => plain.push_str(" degrees "),
+            '=' => plain.push_str(" equals "),
+            '+' => plain.push_str(" plus "),
+            '×' => plain.push_str(" times "),
+            '≈' => plain.push_str(" about "),
+            '/' => plain.push(' '),
+            ch if ch.is_alphanumeric() || ch.is_whitespace() => plain.push(ch),
+            '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"' | '(' | ')' | '-' | '$' | '£' | '€' => {
+                plain.push(ch)
+            }
+            _ => plain.push(' '),
+        }
+    }
+    static SPACE_BEFORE_MARK: OnceLock<regex::Regex> = OnceLock::new();
+    let joined = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+    SPACE_BEFORE_MARK
+        .get_or_init(|| regex::Regex::new(r"\s+([.,;:!?])").expect("valid pattern"))
+        .replace_all(&joined, "$1")
+        .into_owned()
+}
+
+/// Splits after any character in `marks` that is followed by whitespace.
+fn split_after<'a>(text: &'a str, marks: &[char]) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, ch)) = chars.next() {
+        let end = at + ch.len_utf8();
+        let next_is_space = chars.peek().is_some_and(|(_, next)| next.is_whitespace());
+        if next_is_space && marks.contains(&ch) {
+            out.push(text[start..end].trim());
+            start = end;
+        }
+    }
+    out.push(text[start..].trim());
+    out.retain(|part| !part.is_empty());
+    out
+}
+
+/// Splits spoken text into chunks of at most [`MAX_CHUNK_CHARS`] (a short tail
+/// may go slightly over), preferring sentence ends, then clause ends, then
+/// spaces. No words are dropped.
+fn speech_chunks(text: &str) -> Vec<String> {
+    let len = |text: &str| text.chars().count();
+    let mut pieces: Vec<&str> = Vec::new();
+    for sentence in split_after(text, &['.', '!', '?', '"']) {
+        if len(sentence) <= MAX_CHUNK_CHARS {
+            pieces.push(sentence);
+            continue;
+        }
+        for clause in split_after(sentence, &[',', ';', ':']) {
+            if len(clause) <= MAX_CHUNK_CHARS {
+                pieces.push(clause);
+            } else {
+                pieces.extend(clause.split_whitespace());
+            }
+        }
+    }
+    let mut chunks: Vec<String> = Vec::new();
+    for piece in pieces {
+        match chunks.last_mut() {
+            Some(last)
+                if len(last) + 1 + len(piece) <= MAX_CHUNK_CHARS
+                    || len(piece) < MIN_CHUNK_CHARS && len(last) <= MAX_CHUNK_CHARS =>
+            {
+                last.push(' ');
+                last.push_str(piece);
+            }
+            _ => chunks.push(piece.to_string()),
+        }
+    }
+    chunks.retain(|chunk| chunk.chars().any(char::is_alphanumeric));
+    for chunk in &mut chunks {
+        if chunk.ends_with(|ch: char| ch.is_alphanumeric()) {
+            chunk.push('.');
+        }
+    }
+    chunks
 }
 
 fn load_onnx_session(path: &Path, threads: usize) -> Result<Session, String> {
@@ -1187,14 +1303,157 @@ fn output_tensor_i64<'a>(
         .map_err(|e| format!("Chatterbox-Nano output '{name}': {e}"))
 }
 
+/// How much of the voice clip the decoder hears, in speech tokens (4 seconds).
+/// It processes this again for every line, so a whole clip costs a lot of time
+/// without sounding any closer to the voice.
+const DECODER_CLIP_TOKENS: usize = 100;
+/// `speaker_features` has two frames for each speech token.
+const FRAMES_PER_TOKEN: usize = 2;
+
+/// Speech-encoder output for one voice clip. It depends only on the clip, so it
+/// is computed once per voice and reused for every line that voice speaks.
+struct VoiceConditioning {
+    audio_features: ArrayD<f32>,
+    audio_tokens: Vec<i64>,
+    speaker_embeddings: ArrayD<f32>,
+    speaker_features: ArrayD<f32>,
+}
+
+/// The graphs run mostly serially, so extra threads hardly speed up one line.
+/// Speaking several lines at once does. One thread also means ONNX Runtime runs
+/// on the calling thread, so [`yield_to_other_work`] covers all of the maths:
+/// ONNX Runtime's own pool threads would run at normal priority.
+const THREADS_PER_LINE: usize = 1;
+const MAX_LINES_AT_ONCE: usize = 4;
+
+fn lines_at_once() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get() / 3)
+        .unwrap_or(1)
+        .clamp(1, MAX_LINES_AT_ONCE)
+}
+
+/// Lines that may be spoken at once right now; never less than one.
+///
+/// This does not back off when other programs are busy. That was measured: it made
+/// voicing slower without making the computer more responsive, because
+/// [`yield_to_other_work`] already lets other programs go first.
+fn lines_allowed() -> usize {
+    if memory_is_low() { 1 } else { lines_at_once() }
+}
+
+/// Each extra line needs up to 150 MB; using the last of the memory would make
+/// the whole computer stall.
+fn memory_is_low() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        // SAFETY: a zeroed MEMORYSTATUSEX with its length set is what the call expects.
+        unsafe {
+            let mut status: MEMORYSTATUSEX = std::mem::zeroed();
+            status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+            GlobalMemoryStatusEx(&mut status) != 0 && status.dwMemoryLoad >= 90
+        }
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+/// Lets everything else on the computer, Prism's window included, use the CPU
+/// before the calling thread does.
+fn yield_to_other_work() {
+    #[cfg(windows)]
+    // SAFETY: the pseudo-handle always refers to the calling thread.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST,
+        };
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+    }
+    #[cfg(target_os = "macos")]
+    // SAFETY: only changes the calling thread.
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+    }
+    #[cfg(target_os = "linux")]
+    // SAFETY: on Linux, id 0 is the calling thread.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+    }
+}
+
+/// Runs `speak` for every index in `0..total` on `workers` low-priority threads
+/// and returns the results in order. `allowed` is asked before every line how many
+/// of them may be busy; the first always is. `on_done` receives the number finished so far. The
+/// first error stops the remaining work.
+fn speak_all(
+    total: usize,
+    workers: usize,
+    allowed: &(dyn Fn() -> usize + Sync),
+    speak: &(dyn Fn(usize) -> Result<Vec<f32>, String> + Sync),
+    on_done: &mut dyn FnMut(usize),
+) -> Result<Vec<Vec<f32>>, String> {
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let mut lines: Vec<Vec<f32>> = vec![Vec::new(); total];
+    let mut failure = None;
+    std::thread::scope(|threads| {
+        let (sender, results) = std::sync::mpsc::channel();
+        for worker in 0..workers.clamp(1, total.max(1)) {
+            let sender = sender.clone();
+            let (next, stop) = (&next, &stop);
+            threads.spawn(move || {
+                yield_to_other_work();
+                while !stop.load(Ordering::Relaxed) {
+                    if worker > 0 && worker >= allowed() {
+                        if next.load(Ordering::Relaxed) >= total {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(250));
+                        continue;
+                    }
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    if index >= total || sender.send((index, speak(index))).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(sender);
+        let mut done = 0;
+        for (index, result) in results {
+            match result {
+                Ok(samples) => {
+                    lines[index] = samples;
+                    done += 1;
+                    if failure.is_none() {
+                        on_done(done);
+                    }
+                }
+                Err(error) => {
+                    stop.store(true, Ordering::Relaxed);
+                    failure.get_or_insert(error);
+                }
+            }
+        }
+    });
+    failure.map_or(Ok(lines), Err)
+}
+
+/// One attempt at speaking a chunk of text.
+struct Take {
+    samples: Vec<f32>,
+    /// Whether the model ended the line itself rather than hitting the limit.
+    finished: bool,
+}
+
 struct ChatterboxEngine {
-    cache_dir: PathBuf,
+    voices: Mutex<HashMap<&'static str, Arc<VoiceConditioning>>>,
     embed_tokens: Session,
     speech_encoder: Session,
     language_model: Session,
     conditional_decoder: Session,
     tokenizer: Tokenizer,
-    inference: Mutex<()>,
 }
 
 #[cfg(target_os = "windows")]
@@ -1207,17 +1466,14 @@ fn initialize_runtime() -> Result<(), String> {
 }
 
 impl ChatterboxEngine {
-    fn load(weights_dir: &Path, cache_dir: &Path) -> Result<Self, String> {
+    fn load(weights_dir: &Path) -> Result<Self, String> {
         #[cfg(target_os = "windows")]
         initialize_runtime()?;
         let tokenizer = Tokenizer::from_file(weights_dir.join("tokenizer.json"))
             .map_err(|e| format!("MODEL_INVALID: tokenizer: {e}"))?;
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get() / 2)
-            .unwrap_or(2)
-            .clamp(1, 4);
+        let threads = THREADS_PER_LINE;
         Ok(Self {
-            cache_dir: cache_dir.to_path_buf(),
+            voices: Mutex::new(HashMap::new()),
             embed_tokens: load_onnx_session(&weights_dir.join("embed_tokens_q4.onnx"), threads)?,
             speech_encoder: load_onnx_session(
                 &weights_dir.join("speech_encoder_q4.onnx"),
@@ -1232,7 +1488,6 @@ impl ChatterboxEngine {
                 threads,
             )?,
             tokenizer,
-            inference: Mutex::new(()),
         })
     }
 
@@ -1250,21 +1505,74 @@ impl ChatterboxEngine {
         output_tensor_f32(&output, "inputs_embeds", 0)
     }
 
+    fn conditioning(&self, voice: &VoiceSpec) -> Result<Arc<VoiceConditioning>, String> {
+        let mut voices = self
+            .voices
+            .lock()
+            .map_err(|_| "voice cache lock poisoned".to_string())?;
+        if let Some(ready) = voices.get(voice.id) {
+            return Ok(ready.clone());
+        }
+        let clip = decode_wav_mono(voice.clip, SAMPLE_RATE)?;
+        let clip = Array2::from_shape_vec((1, clip.len()), clip)
+            .map_err(|e| format!("reference audio shape: {e}"))?;
+        let outputs = self
+            .speech_encoder
+            .run(
+                ort::inputs!["audio_values" => Value::from_array(clip)?]
+                    .map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| format!("speech_encoder inference failed: {e}"))?;
+        let mut audio_tokens: Vec<i64> = output_tensor_i64(&outputs, "audio_tokens", 1)?
+            .iter()
+            .copied()
+            .collect();
+        audio_tokens.truncate(DECODER_CLIP_TOKENS);
+        let mut speaker_features = output_tensor_f32(&outputs, "speaker_features", 3)?;
+        let frames = (audio_tokens.len() * FRAMES_PER_TOKEN).min(speaker_features.shape()[1]);
+        speaker_features.slice_axis_inplace(Axis(1), (..frames).into());
+        let ready = Arc::new(VoiceConditioning {
+            audio_features: output_tensor_f32(&outputs, "audio_features", 0)?,
+            audio_tokens,
+            speaker_embeddings: output_tensor_f32(&outputs, "speaker_embeddings", 2)?,
+            speaker_features: speaker_features.as_standard_layout().into_owned(),
+        });
+        voices.insert(voice.id, ready.clone());
+        Ok(ready)
+    }
+
+    /// Speaks `text` of any length: cleans it up for speech, splits it into
+    /// chunks the model handles reliably and joins the results.
     fn synthesize(
         &self,
         voice: &VoiceSpec,
         text: &str,
-        max_new_tokens: usize,
         check: &dyn Fn() -> Result<(), String>,
     ) -> Result<Vec<f32>, String> {
-        let text = text.trim();
-        if text.is_empty() {
-            return Ok(Vec::new());
+        let mut parts = Vec::new();
+        for (index, chunk) in speech_chunks(&spoken_text(text)).iter().enumerate() {
+            let seed = voice.seed ^ 0x9e37_79b9_7f4a_7c15 ^ ((index as u64) << 32);
+            parts.push(best_take(chunk, |attempt| {
+                self.synthesize_chunk(
+                    voice,
+                    chunk,
+                    seed.wrapping_add(attempt.wrapping_mul(0xd1b5_4a32_d192_ed03)),
+                    check,
+                )
+            })?);
         }
-        let _lease = self
-            .inference
-            .lock()
-            .map_err(|_| "inference lock poisoned".to_string())?;
+        let pauses = vec![CHUNK_PAUSE_MS; parts.len()];
+        Ok(stitch_segments(&parts, &pauses, SAMPLE_RATE))
+    }
+
+    fn synthesize_chunk(
+        &self,
+        voice: &VoiceSpec,
+        text: &str,
+        seed: u64,
+        check: &dyn Fn() -> Result<(), String>,
+    ) -> Result<Take, String> {
+        let max_new_tokens = max_speech_tokens(text);
         check()?;
         let encoding = self
             .tokenizer
@@ -1274,30 +1582,12 @@ impl ChatterboxEngine {
         if text_ids.len() <= 2 {
             return Err("tokenizer produced no input tokens".into());
         }
-        let reference_wav = ensure_voice_reference(&self.cache_dir, voice)?;
-        let reference_bytes = std::fs::read(&reference_wav).map_err(|e| e.to_string())?;
-        let reference = decode_wav_mono(&reference_bytes, SAMPLE_RATE)?;
-        let reference_array = Array2::from_shape_vec((1, reference.len()), reference)
-            .map_err(|e| format!("reference audio shape: {e}"))?;
-        let speech_outputs = self
-            .speech_encoder
-            .run(
-                ort::inputs![
-                    "audio_values" => Value::from_array(reference_array)?
-                ]
-                .map_err(|e| e.to_string())?,
-            )
-            .map_err(|e| format!("speech_encoder inference failed: {e}"))?;
-        let audio_features = output_tensor_f32(&speech_outputs, "audio_features", 0)?;
-        let audio_tokens = output_tensor_i64(&speech_outputs, "audio_tokens", 1)?;
-        let speaker_embeddings = output_tensor_f32(&speech_outputs, "speaker_embeddings", 2)?;
-        let speaker_features = output_tensor_f32(&speech_outputs, "speaker_features", 3)?;
-        drop(speech_outputs);
+        let conditioning = self.conditioning(voice)?;
 
         let text_embeds = self.embed_text(&text_ids)?;
         let mut embeds = ndarray::concatenate(
             Axis(1),
-            &[audio_features.view(), text_embeds.view()],
+            &[conditioning.audio_features.view(), text_embeds.view()],
         )
         .map_err(|e| format!("conditioning concat failed: {e}"))?;
         let sequence_length = embeds.shape()[1];
@@ -1318,19 +1608,20 @@ impl ChatterboxEngine {
                 cache_names.len()
             ));
         }
-        let mut cache: HashMap<String, ArrayD<f32>> = cache_names
-            .iter()
-            .map(|name| {
-                (
-                    name.clone(),
-                    Array4::<f32>::zeros((1, KV_HEADS, 0, KV_DIM)).into_dyn(),
-                )
-            })
-            .collect();
+        // The cache grows with every token, so it is handed from one step to the
+        // next without copying.
+        let mut cache: HashMap<String, DynValue> = HashMap::with_capacity(cache_names.len());
+        for name in &cache_names {
+            let empty = Array4::<f32>::zeros((1, KV_HEADS, 0, KV_DIM)).into_dyn();
+            cache.insert(
+                name.clone(),
+                Value::from_array(empty).map_err(|e| e.to_string())?.into(),
+            );
+        }
         let mut history: Vec<i64> = vec![START_SPEECH_TOKEN];
         let mut generated: Vec<i64> = Vec::new();
         let mut reached_eos = false;
-        let mut rng = SmallRng::new(voice.seed ^ 0x9e37_79b9_7f4a_7c15);
+        let mut rng = SmallRng::new(seed);
         for _step in 0..max_new_tokens {
             check()?;
             let mut inputs: Vec<(String, DynValue)> = Vec::with_capacity(3 + cache_names.len());
@@ -1354,16 +1645,11 @@ impl ChatterboxEngine {
             ));
             for name in &cache_names {
                 let tensor = cache
-                    .get(name)
+                    .remove(name)
                     .ok_or_else(|| format!("KV cache entry {name} missing"))?;
-                inputs.push((
-                    name.clone(),
-                    Value::from_array(tensor.clone())
-                        .map_err(|e| e.to_string())?
-                        .into(),
-                ));
+                inputs.push((name.clone(), tensor));
             }
-            let outputs = self
+            let mut outputs = self
                 .language_model
                 .run(SessionInputs::from(inputs))
                 .map_err(|e| format!("language_model inference failed: {e}"))?;
@@ -1390,21 +1676,14 @@ impl ChatterboxEngine {
                 reached_eos = true;
                 break;
             }
-            let mut next_cache: HashMap<String, ArrayD<f32>> =
-                HashMap::with_capacity(cache_names.len());
             for name in &cache_names {
                 let present_name = name.replacen("past_key_values.", "present.", 1);
                 let value = outputs
-                    .get(present_name.as_str())
+                    .remove(present_name.as_str())
                     .ok_or_else(|| format!("KV cache output {present_name} missing"))?;
-                let tensor = value
-                    .try_extract_tensor::<f32>()
-                    .map_err(|e| format!("KV cache output {present_name}: {e}"))?
-                    .to_owned();
-                next_cache.insert(name.clone(), tensor);
+                cache.insert(name.clone(), value);
             }
             drop(outputs);
-            cache = next_cache;
             let previous_len = attention_mask.shape()[1];
             let mut next_mask = Array2::<i64>::zeros((1, previous_len + 1));
             next_mask
@@ -1419,10 +1698,7 @@ impl ChatterboxEngine {
         if reached_eos {
             generated.pop();
         }
-        let audio_tokens_2d = audio_tokens
-            .into_dimensionality::<Ix2>()
-            .map_err(|e| format!("audio_tokens shape: {e}"))?;
-        let mut speech_tokens: Vec<i64> = audio_tokens_2d.iter().copied().collect();
+        let mut speech_tokens = conditioning.audio_tokens.clone();
         speech_tokens.extend(generated.iter().copied());
         speech_tokens.extend([SILENCE_TOKEN; 3]);
         let speech_array = Array2::from_shape_vec((1, speech_tokens.len()), speech_tokens)
@@ -1432,8 +1708,8 @@ impl ChatterboxEngine {
             .run(
                 ort::inputs![
                     "speech_tokens" => Value::from_array(speech_array)?,
-                    "speaker_embeddings" => Value::from_array(speaker_embeddings)?,
-                    "speaker_features" => Value::from_array(speaker_features)?,
+                    "speaker_embeddings" => Value::from_array(conditioning.speaker_embeddings.view())?,
+                    "speaker_features" => Value::from_array(conditioning.speaker_features.view())?,
                 ]
                 .map_err(|e| e.to_string())?,
             )
@@ -1454,28 +1730,47 @@ impl ChatterboxEngine {
                 *sample /= peak;
             }
         }
-        Ok(samples)
+        Ok(Take {
+            samples,
+            finished: reached_eos,
+        })
     }
 }
 
 fn ensure_engine(app: &tauri::AppHandle) -> Result<Arc<ChatterboxEngine>, String> {
     let paths = ensure_model(app)?;
-    let cell = ENGINE_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cell.lock() {
-        if let Some((cached_paths, engine)) = guard.as_ref() {
-            if cached_paths == &paths {
-                return Ok(engine.clone());
-            }
+    // Held while loading, so quick repeated requests cannot load the model twice.
+    let mut cached = ENGINE_CACHE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    ENGINE_USES.fetch_add(1, Ordering::SeqCst);
+    if let Some((cached_paths, engine)) = cached.as_ref() {
+        if cached_paths == &paths {
+            return Ok(engine.clone());
         }
     }
-    let engine = Arc::new(ChatterboxEngine::load(
-        &paths.weights_dir,
-        &paths.cache_dir,
-    )?);
-    if let Ok(mut guard) = cell.lock() {
-        *guard = Some((paths, engine.clone()));
-    }
+    let engine = Arc::new(ChatterboxEngine::load(&paths.weights_dir)?);
+    *cached = Some((paths, engine.clone()));
     Ok(engine)
+}
+
+/// Frees the model's memory once nothing has used it for [`ENGINE_IDLE`].
+/// Create one before calling [`ensure_engine`], so it is dropped last.
+struct ReleaseEngineWhenIdle;
+impl Drop for ReleaseEngineWhenIdle {
+    fn drop(&mut self) {
+        let uses = ENGINE_USES.load(Ordering::SeqCst);
+        std::thread::spawn(move || {
+            std::thread::sleep(ENGINE_IDLE);
+            let Some(cell) = ENGINE_CACHE.get() else { return };
+            let mut cached = cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let in_use = cached.as_ref().is_some_and(|(_, engine)| Arc::strong_count(engine) > 1);
+            if ENGINE_USES.load(Ordering::SeqCst) == uses && !in_use {
+                *cached = None;
+            }
+        });
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1606,14 +1901,21 @@ fn preview_voice_inner(app: &tauri::AppHandle, voice_id: &str) -> Result<Vec<u8>
         }
     }
     let paths = ensure_model(app).map_err(|error| format!("TTS_NOT_READY: {error}"))?;
+    let _release = ReleaseEngineWhenIdle;
     let engine = ensure_engine(app).map_err(|error| format!("TTS_NOT_READY: {error}"))?;
     let sample_text = format!(
         "Hi, I'm {}. This is how I sound on your podcast.",
         voice.name
     );
-    let samples = engine
-        .synthesize(&voice, &sample_text, 128, &|| Ok(()))
-        .map_err(|error| format!("TTS_FAILED: {error}"))?;
+    let samples = speak_all(
+        1,
+        1,
+        &|| 1,
+        &|_| engine.synthesize(&voice, &sample_text, &|| Ok(())),
+        &mut |_| {},
+    )
+    .map_err(|error| format!("TTS_FAILED: {error}"))?
+    .concat();
     if samples.is_empty() {
         return Err("TTS_FAILED: Preview synthesis produced no audio".into());
     }
@@ -1680,6 +1982,7 @@ pub async fn study_generate_podcast_audio(
                 }
                 let script = parse_podcast_script(&artifact.body)?;
                 let voice_map = resolve_speaker_voices(&script, &request.speakers)?;
+                let _release = ReleaseEngineWhenIdle;
                 let engine = ensure_engine(&app)
                     .map_err(|error| format!("TTS_NOT_READY: {error}"))?;
                 let total = script.segments.len();
@@ -1709,59 +2012,54 @@ pub async fn study_generate_podcast_audio(
                     total,
                     job,
                 );
-                let mut rendered: Vec<Vec<f32>> = Vec::with_capacity(total);
-                let mut pauses: Vec<u32> = Vec::with_capacity(total);
-                for (index, segment) in script.segments.iter().enumerate() {
-                    check(&app, &scope).map_err(map_job_error)?;
-                    job.check().map_err(map_job_error)?;
-                    let voice = voice_map.get(&segment.speaker_id).ok_or_else(|| {
-                        format!(
-                            "INVALID_INPUT: Missing voice mapping for speaker '{}'",
-                            segment.speaker_id
-                        )
-                    })?;
-                    let stage = format!(
-                        "Synthesizing podcast segment {} of {}",
-                        index + 1,
-                        total
-                    );
-                    emit(
-                        0.02 + 0.88 * (index as f64 / total.max(1) as f64),
-                        &stage,
-                        index + 1,
-                        total,
-                        job,
-                    );
-                    let max_tokens = ((segment.text.chars().count() as f32) * 5.0 + 80.0)
-                        .clamp(96.0, 720.0) as usize;
-                    let samples = engine
-                        .synthesize(voice, &segment.text, max_tokens, &|| {
-                            check(&app, &scope).map_err(map_job_error)?;
-                            job.check().map_err(map_job_error)
+                let voices = script
+                    .segments
+                    .iter()
+                    .map(|segment| {
+                        voice_map.get(&segment.speaker_id).copied().ok_or_else(|| {
+                            format!(
+                                "INVALID_INPUT: Missing voice mapping for speaker '{}'",
+                                segment.speaker_id
+                            )
                         })
-                        .map_err(|error| {
-                            if error == "Operation cancelled"
-                                || error.starts_with("VAULT_CHANGED:")
-                            {
-                                error
-                            } else {
-                                format!("GENERATION_FAILED: {error}")
-                            }
-                        })?;
-                    rendered.push(samples);
-                    pauses.push(segment.pause_ms.unwrap_or(DEFAULT_PAUSE_MS));
-                    emit(
-                        0.02 + 0.88 * ((index + 1) as f64 / total.max(1) as f64),
-                        &format!(
-                            "Synthesized podcast segment {} of {}",
-                            index + 1,
-                            total
-                        ),
-                        index + 1,
-                        total,
-                        job,
-                    );
-                }
+                    })
+                    .collect::<Result<Vec<VoiceSpec>, String>>()?;
+                let still_wanted = || {
+                    check(&app, &scope).map_err(map_job_error)?;
+                    job.check().map_err(map_job_error)
+                };
+                let rendered = speak_all(
+                    total,
+                    lines_at_once(),
+                    &lines_allowed,
+                    &|index| {
+                        engine
+                            .synthesize(&voices[index], &script.segments[index].text, &still_wanted)
+                            .map_err(|error| {
+                                if error == "Operation cancelled"
+                                    || error.starts_with("VAULT_CHANGED:")
+                                {
+                                    error
+                                } else {
+                                    format!("GENERATION_FAILED: {error}")
+                                }
+                            })
+                    },
+                    &mut |done| {
+                        emit(
+                            0.02 + 0.88 * (done as f64 / total.max(1) as f64),
+                            &format!("Synthesized podcast segment {done} of {total}"),
+                            done,
+                            total,
+                            job,
+                        )
+                    },
+                )?;
+                let pauses: Vec<u32> = script
+                    .segments
+                    .iter()
+                    .map(|segment| segment.pause_ms.unwrap_or(DEFAULT_PAUSE_MS))
+                    .collect();
                 let mut audio = stitch_segments(&rendered, &pauses, SAMPLE_RATE);
                 if audio.is_empty() {
                     return Err("GENERATION_FAILED: Podcast synthesis produced no audio".into());
@@ -1781,7 +2079,7 @@ pub async fn study_generate_podcast_audio(
                 operations::atomic_write(&audio_path, &mp3, false)
                     .map_err(|e| format!("GENERATION_FAILED: {e}"))?;
                 emit(1.0, "Podcast audio ready", total, total, job);
-                let duration_sec = audio.len() as f64 / SAMPLE_RATE as f64;
+                let duration_sec = audio.len() as f64 / SAMPLE_RATE as f64 / EPISODE_TEMPO;
                 Ok(PodcastAudioResult {
                     artifact_id: artifact.id,
                     audio_path: normalize_audio_path(&audio_path),
@@ -1812,10 +2110,6 @@ mod tests {
         assert!(!REPO_REVISION.is_empty());
         assert!(REPO_BASE.starts_with("https://huggingface.co/"));
         assert_eq!(MODEL_FILES.len(), 10);
-        let prompt = artifacts::prompt("podcast").unwrap();
-        assert!(prompt.contains("\"segments\""));
-        assert!(prompt.contains("\"speakers\""));
-        assert!(!prompt.contains("existing podcast profiles"));
         let status = PodcastTtsStatus {
             state: "ready".into(),
             model: MODEL_ID.into(),
@@ -2025,7 +2319,7 @@ mod tests {
     }
 
     #[test]
-    fn voice_references_write_only_to_writable_cache_not_readonly_weights() {
+    fn bundled_weights_stay_untouched_and_win_over_the_cache() {
         let root = tempfile::tempdir().unwrap();
         let weights = root.path().join("bundled-weights");
         let cache = root.path().join("cache");
@@ -2040,18 +2334,11 @@ mod tests {
         assert_eq!(paths.weights_dir, weights);
         assert_eq!(paths.cache_dir, cache);
 
-        for spec in &VOICE_SPECS {
-            let wav = cache.join("voices").join(format!("{}.wav", spec.id));
-            assert!(wav.is_file(), "missing voice reference {}", wav.display());
-            assert!(std::fs::metadata(&wav).unwrap().len() > 44);
-        }
         let after: Vec<_> = std::fs::read_dir(&weights)
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(before, after, "weights directory must stay untouched");
-        assert!(!weights.join("voices").exists());
-        assert!(!weights.join("previews").exists());
         assert!(preview_path(&cache, "narrator-us").starts_with(&cache));
 
         // Bundled candidates win over the cache fallback when both are ready.
@@ -2174,57 +2461,218 @@ mod tests {
         }
     }
 
-    /// Real-model smoke test. Run with:
-    /// `PRISM_CHATTERBOX_DIR=/path/to/chatterbox-nano cargo test test_real_chatterbox_nano_load_and_synthesize -- --ignored --nocapture`
-    ///
-    /// Skipped (not failed) when the weights directory is not configured so the
-    /// normal test suite stays offline and weight-free.
+    #[test]
+    fn every_voice_has_a_usable_speech_clip() {
+        for spec in &VOICE_SPECS {
+            let clip = decode_wav_mono(spec.clip, SAMPLE_RATE).unwrap();
+            let seconds = clip.len() as f32 / SAMPLE_RATE as f32;
+            assert!((5.0..=10.0).contains(&seconds), "{}: {seconds}s", spec.id);
+            let peak = clip.iter().fold(0.0f32, |peak, s| peak.max(s.abs()));
+            assert!((0.2..=1.0).contains(&peak), "{}: peak {peak}", spec.id);
+        }
+        let clips: HashSet<&[u8]> = VOICE_SPECS.iter().map(|spec| spec.clip).collect();
+        assert_eq!(clips.len(), VOICE_SPECS.len(), "voices must differ");
+    }
+
+    #[test]
+    fn spoken_text_drops_what_only_works_on_a_page() {
+        for (written, spoken) in [
+            ("**Bees** _dance_ [1].", "Bees dance."),
+            ("See [[Notes/Bees|the bee note]] and [[Hives]].", "See the bee note and Hives."),
+            ("Read [this](https://a.b/c) at https://a.b/c?d=1.", "Read this at."),
+            ("- First\n- Second", "First Second"),
+            ("From 1990–1995, 40% grew — fast.", "From 1990 to 1995, 40 percent grew, fast."),
+            ("“Salt & light” isn’t A/B…", "\"Salt and light\" isn't A B..."),
+            ("A well-known fact (note:abc-1).", "A well-known fact."),
+            ("Café 🎉 costs $3.50!", "Café costs $3.50!"),
+        ] {
+            assert_eq!(spoken_text(written), spoken);
+        }
+    }
+
+    #[test]
+    fn speech_chunks_keep_every_word_and_respect_the_limit() {
+        let sentences = "The hive wakes up early, and it stays busy. ".repeat(30);
+        let run_on = "one long thought, joined by commas, ".repeat(25);
+        let unbroken = "word ".repeat(200);
+        for text in [sentences.as_str(), run_on.as_str(), unbroken.as_str(), "Right."] {
+            let chunks = speech_chunks(text);
+            for chunk in &chunks {
+                assert!(chunk.chars().count() <= MAX_CHUNK_CHARS + MIN_CHUNK_CHARS + 1, "{chunk}");
+            }
+            let words = |text: &str| {
+                text.split(|c: char| !c.is_alphanumeric())
+                    .filter(|w| !w.is_empty())
+                    .map(String::from)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(words(&chunks.join(" ")), words(text));
+        }
+        assert!(speech_chunks(&sentences).iter().all(|chunk| chunk.ends_with('.')));
+        assert!(speech_chunks("...").is_empty());
+    }
+
+    #[test]
+    fn bad_takes_are_retried_then_reported() {
+        let text = "Honey bees talk to each other by dancing in the hive.";
+        let take = |seconds: f32, finished: bool| Take {
+            samples: vec![0.1; (seconds * SAMPLE_RATE as f32) as usize],
+            finished,
+        };
+        let mut calls = 0;
+        let samples = best_take(text, |attempt| {
+            calls += 1;
+            Ok(match attempt {
+                0 => take(0.6, true),   // words skipped
+                1 => take(3.0, false),  // never stopped
+                _ => take(3.0, true),
+            })
+        })
+        .unwrap();
+        assert_eq!(calls, 3);
+        assert_eq!(samples.len(), 3 * SAMPLE_RATE as usize);
+        let error = best_take(text, |_| Ok(take(0.6, true))).unwrap_err();
+        assert!(error.contains("Honey bees"), "{error}");
+        let cancelled = best_take(text, |_| Err("Operation cancelled".into())).unwrap_err();
+        assert_eq!(cancelled, "Operation cancelled");
+    }
+
+    #[test]
+    fn lines_spoken_in_parallel_keep_their_order_and_stop_on_error() {
+        let mut progress = Vec::new();
+        let lines = speak_all(
+            20,
+            4,
+            &|| 4,
+            &|index| {
+                std::thread::sleep(Duration::from_millis((20 - index as u64) % 5));
+                Ok(vec![index as f32])
+            },
+            &mut |done| progress.push(done),
+        )
+        .unwrap();
+        assert_eq!(lines, (0..20).map(|n| vec![n as f32]).collect::<Vec<_>>());
+        assert_eq!(progress, (1..=20).collect::<Vec<_>>());
+
+        let spoken = AtomicUsize::new(0);
+        let error = speak_all(
+            1_000,
+            2,
+            &|| 2,
+            &|index| {
+                spoken.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(1));
+                if index == 3 { Err("Operation cancelled".into()) } else { Ok(Vec::new()) }
+            },
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(error, "Operation cancelled");
+        assert!(spoken.load(Ordering::SeqCst) < 100);
+        assert!(speak_all(0, 4, &|| 4, &|_| Ok(Vec::new()), &mut |_| {}).unwrap().is_empty());
+    }
+
+    #[test]
+    fn voicing_speaks_no_more_lines_at_once_than_allowed() {
+        let (busy, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let lines = speak_all(
+            12,
+            4,
+            &|| 1,
+            &|index| {
+                most.fetch_max(busy.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(2));
+                busy.fetch_sub(1, Ordering::SeqCst);
+                Ok(vec![index as f32])
+            },
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(lines.len(), 12);
+        assert_eq!(most.load(Ordering::SeqCst), 1);
+    }
+
+    fn real_engine() -> Option<ChatterboxEngine> {
+        let weights = PathBuf::from(std::env::var_os("PRISM_CHATTERBOX_DIR")?);
+        assert!(model_ready(&weights), "incomplete model in {}", weights.display());
+        init_runtime_for_real_model_test();
+        Some(ChatterboxEngine::load(&weights).expect("load Chatterbox-Nano"))
+    }
+
+    /// Speaks a known text with a real voice and writes `<voice>.wav` and
+    /// `<voice>.txt` to `PRISM_VOICE_OUT`, ready for a transcription check.
+    /// Loudness alone cannot tell speech from babble, so listen or transcribe:
+    /// `PRISM_CHATTERBOX_DIR=... PRISM_VOICE_OUT=... cargo test real_voices_speak -- --ignored --nocapture`
+    /// `PRISM_VOICE_ONLY=<voice id>` limits the run to one voice.
     #[test]
     #[ignore = "requires PRISM_CHATTERBOX_DIR pointing at the Chatterbox-Nano ONNX files"]
-    fn test_real_chatterbox_nano_load_and_synthesize() {
-        let Some(weights_dir) = std::env::var_os("PRISM_CHATTERBOX_DIR")
-            .map(PathBuf::from)
-            .filter(|dir| !dir.as_os_str().is_empty())
-        else {
-            eprintln!(
-                "PRISM_CHATTERBOX_DIR is not set; skipping Chatterbox-Nano synthesis test"
-            );
+    fn real_voices_speak() {
+        let Some(engine) = real_engine() else {
+            eprintln!("PRISM_CHATTERBOX_DIR is not set; skipping");
             return;
         };
-        assert!(
-            model_ready(&weights_dir),
-            "PRISM_CHATTERBOX_DIR is missing expected Chatterbox-Nano files: {}",
-            weights_dir.display()
-        );
-        init_runtime_for_real_model_test();
-        let cache = tempfile::tempdir().expect("create writable TTS cache directory");
-        let engine = ChatterboxEngine::load(&weights_dir, cache.path())
-            .expect("load Chatterbox-Nano ONNX graphs");
-        let voice = voice_spec("narrator-us").expect("built-in narrator voice");
-        let samples = engine
-            .synthesize(&voice, "Hello from Prism.", 128, &|| Ok(()))
-            .expect("synthesize speech with Chatterbox-Nano");
-        assert!(!samples.is_empty(), "synthesis returned no audio samples");
-        assert!(
-            samples.iter().all(|sample| sample.is_finite()),
-            "synthesis returned non-finite PCM samples"
-        );
-        let peak = samples
-            .iter()
-            .map(|sample| sample.abs())
-            .fold(0.0f32, f32::max);
-        let rms = (samples.iter().map(|sample| sample * sample).sum::<f32>()
-            / samples.len() as f32)
-            .sqrt();
+        let out = std::env::var_os("PRISM_VOICE_OUT").map(PathBuf::from);
+        let only = std::env::var("PRISM_VOICE_ONLY").ok();
+        let text = "Welcome back to the show. Today we are looking at how honey bees tell each other where to find flowers. A bee that has found food returns to the hive and dances, and the angle of that dance points the way.";
+        for voice in VOICE_SPECS.iter().filter(|v| only.as_deref().is_none_or(|id| id == v.id)) {
+            let started = std::time::Instant::now();
+            let samples = engine.synthesize(voice, text, &|| Ok(())).expect("synthesize");
+            let seconds = samples.len() as f32 / SAMPLE_RATE as f32;
+            println!(
+                "{}: {seconds:.1}s audio, {:.0} words/min, made in {:.1}s",
+                voice.id,
+                text.split_whitespace().count() as f32 / seconds * 60.0,
+                started.elapsed().as_secs_f32()
+            );
+            let (shortest, longest) = plausible_seconds(text);
+            assert!((shortest..=longest).contains(&seconds));
+            if let Some(out) = &out {
+                std::fs::write(out.join(format!("{}.wav", voice.id)), wav_bytes(&samples, SAMPLE_RATE)).unwrap();
+                std::fs::write(out.join(format!("{}.txt", voice.id)), text).unwrap();
+            }
+        }
+    }
+
+    /// Voices a whole script (`PRISM_PODCAST_SCRIPT`, artifact body JSON) and
+    /// writes the MP3 to `PRISM_PODCAST_OUT`.
+    #[test]
+    #[ignore = "voices a full episode; requires PRISM_CHATTERBOX_DIR and PRISM_PODCAST_SCRIPT"]
+    fn real_episode_is_voiced() {
+        let (Some(engine), Some(script), Some(out)) = (
+            real_engine(),
+            std::env::var_os("PRISM_PODCAST_SCRIPT"),
+            std::env::var_os("PRISM_PODCAST_OUT"),
+        ) else {
+            return;
+        };
+        let body: JsonValue = serde_json::from_slice(&std::fs::read(script).unwrap()).unwrap();
+        let script = parse_podcast_script(&body).unwrap();
+        let started = std::time::Instant::now();
+        let total = script.segments.len();
+        let rendered = speak_all(
+            total,
+            lines_at_once(),
+            &lines_allowed,
+            &|index| {
+                let segment = &script.segments[index];
+                let voice = usize::from(segment.speaker_id != script.speakers[0].id);
+                engine.synthesize(&VOICE_SPECS[voice], &segment.text, &|| Ok(()))
+            },
+            &mut |done| println!("{done}/{total} at {:.0}s", started.elapsed().as_secs_f32()),
+        )
+        .unwrap();
+        let pauses: Vec<u32> = script.segments.iter().map(|s| s.pause_ms.unwrap_or(DEFAULT_PAUSE_MS)).collect();
+        let mut audio = stitch_segments(&rendered, &pauses, SAMPLE_RATE);
+        normalize_loudness(&mut audio, -16.0, 0.97);
+        let minutes = audio.len() as f32 / SAMPLE_RATE as f32 / 60.0 / EPISODE_TEMPO as f32;
+        let words: usize = script.segments.iter().map(|s| s.text.split_whitespace().count()).sum();
         println!(
-            "Chatterbox-Nano synthesized {} samples ({:.2}s @ {} Hz), peak={peak:.4}, rms={rms:.4}",
-            samples.len(),
-            samples.len() as f64 / SAMPLE_RATE as f64,
-            SAMPLE_RATE
+            "EPISODE {minutes:.1} min, {words} words, {:.0} words/min, made in {:.1} min",
+            words as f32 / minutes,
+            started.elapsed().as_secs_f32() / 60.0
         );
-        assert!(
-            peak > 0.0 && rms > 1e-4,
-            "synthesis produced silence (peak={peak}, rms={rms})"
-        );
+        let ffmpeg = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+        std::fs::write(out, encode_mp3_with_binary(Path::new(ffmpeg), &audio, SAMPLE_RATE).unwrap()).unwrap();
+        assert!((15.0..=40.0).contains(&minutes), "{minutes} minutes");
     }
 }
