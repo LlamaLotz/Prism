@@ -16,13 +16,6 @@
     "core:window:allow-destroy",
     "core:window:allow-set-icon",
     "core:window:allow-start-dragging",
-    "updater:default",
-    {
-      "identifier": "http:default",
-      "allow": [
-        { "url": "https://**/**" },
-        { "url": "http://**/**" }
-      ]
-    }
+    "updater:default"
   ]
 }

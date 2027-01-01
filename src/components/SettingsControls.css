@@ -104,10 +104,6 @@
   border-radius: 0 !important;
 }
 
-.settings-savebar {
-  gap: 16px;
-}
-
 .settings-savebar-actions {
   flex: none;
 }
@@ -115,15 +111,6 @@
 .settings-savebar-actions > button {
   flex: none;
   white-space: nowrap;
-}
-
-@media (max-width: 1100px) {
-  .settings-savebar {
-    justify-content: flex-end;
-  }
-  .settings-savebar-hint {
-    display: none;
-  }
 }
 
 /* Settings cards and rows must survive both modes. The historical slate
@@ -248,7 +235,6 @@
   .settings-page-overlay .settings-savebar {
     flex-wrap: wrap;
     padding: 12px 20px;
-    justify-content: flex-end;
   }
 
   .settings-savebar-actions {
@@ -608,10 +594,6 @@ html .settings-page-overlay label:has(> input[type='checkbox'], > input[type='ra
 /* Settings helper copy resolves to the theme's readable secondary ink in
    every mode; raw slate-500/600 utilities fall under 4.5:1 on dark cards. */
 .settings-page-overlay :is(.text-slate-500, .text-slate-600),
-.settings-page-overlay .settings-savebar-hint {
-  color: var(--color-text-muted) !important;
-}
-
 /* Six choices (graph backdrop) share the row: the tabs shrink with the window
    and their labels take two lines before anything is pushed off screen. */
 .theme-gloss .settings-page-overlay .settings-segmented--6 {

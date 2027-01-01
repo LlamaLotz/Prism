@@ -335,8 +335,8 @@ const normalizeTopicNoteItem = (raw: any): TopicNoteItem => ({
 const switchWatcher = serialQueue();
 
 export const linkerService = {
-  async initLinker(patterns: string[]): Promise<void> {
-    await invoke('init_linker', { patterns });
+  async initLinker(): Promise<void> {
+    await invoke('init_linker');
   },
 
   async startWatchingVault(vaultPath: string): Promise<void> {
