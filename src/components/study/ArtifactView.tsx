@@ -250,6 +250,7 @@ function PodcastAudio({vaultPath,artifact:a,body,sources,onSource}:{vaultPath:st
  const audioUrlRef=useRef('');
  const [audioInfo,setAudioInfo]=useState<PodcastAudioResult|null>(null);
  const [hasGenerated,setHasGenerated]=useState(false);
+ const [transcriptOpen,setTranscriptOpen]=useState(false);
  const [generating,setGenerating]=useState(false);
  const [progress,setProgress]=useState<PodcastProgressState|null>(null);
  const [error,setError]=useState('');
@@ -518,12 +519,15 @@ function PodcastAudio({vaultPath,artifact:a,body,sources,onSource}:{vaultPath:st
   {error&&<p role="alert">{error}</p>}
   {notice&&<p role="status" className="study-podcast-notice">{notice}</p>}
   {playableUrl?<div className="study-podcast-player"><audio controls src={playableUrl} aria-label="Generated podcast audio"/>{audioInfo&&<p className="study-muted">Generated audio · {formatPodcastDuration(audioInfo.durationSec)} · {formatPodcastSize(audioInfo.sizeBytes)}</p>}</div>:<p className="study-muted">No saved audio for this episode yet. Generate podcast audio to listen and export MP3.</p>}
-  {transcript.segments.length>0?<div className="study-podcast-turns" aria-label="Podcast transcript turns">
-   {transcript.segments.map((segment,index)=><div className="study-podcast-turn" key={`${segment.speakerId}:${index}`} style={{['--speaker-accent' as string]:SPEAKER_COLORS[Math.max(0,transcript.speakers.indexOf(segment.speakerId))%SPEAKER_COLORS.length]}}>
-    <strong className="study-podcast-speaker">{segment.speakerId}</strong>
-    <p>{segment.text}</p>
-   </div>)}
-  </div>:<p className="study-muted">This episode has no transcript text yet.</p>}
-  <details className="study-podcast-transcript"><summary>Transcript</summary><p className="study-muted">Speaker-colored turns are shown above. Edit this material to revise the script, then regenerate audio.</p></details>
+  {transcript.segments.length>0?<details className="study-podcast-transcript" open={transcriptOpen} onToggle={event=>setTranscriptOpen(event.currentTarget.open)}>
+   <summary><span>Transcript</span><span className="study-podcast-transcript-count">{transcript.segments.length} {transcript.segments.length===1?'turn':'turns'}</span></summary>
+   {transcriptOpen&&<div className="study-podcast-turns" role="region" tabIndex={0} aria-label="Podcast transcript turns">
+    {transcript.segments.map((segment,index)=><div className="study-podcast-turn" key={`${segment.speakerId}:${index}`} style={{['--speaker-accent' as string]:SPEAKER_COLORS[Math.max(0,transcript.speakers.indexOf(segment.speakerId))%SPEAKER_COLORS.length]}}>
+     <strong className="study-podcast-speaker">{segment.speakerId}</strong>
+     <p>{segment.text}</p>
+    </div>)}
+   </div>}
+   <p className="study-muted">Edit this material to revise the script, then generate the audio again.</p>
+  </details>:<p className="study-muted">This episode has no transcript text yet.</p>}
  </div>;
 }
