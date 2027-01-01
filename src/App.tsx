@@ -109,6 +109,7 @@ import { createErrorDetails, createRawErrorDetails, errorDialogMessage } from '.
 import { documents, type BatchPrepareResult } from './services/documents';
 import { DocumentImports } from './components/DocumentImports';
 import { RuntimeActivity, JobsButton } from './components/RuntimeActivity';
+import { ResearchMenuButton } from './components/ResearchMenuButton';
 import { splashStore, useSplash } from './components/splashStore';
 import { UpdateBanner } from './components/UpdateBanner';
 import { PanelLeftOpen } from './components/icons';
@@ -6621,6 +6622,12 @@ export default function App() {
           >
             <PanelLeftOpen className="w-5 h-5" />
           </button>
+          {settings.vaultPath && (
+            <ResearchMenuButton
+              onResearch={handleSidebarResearch}
+              className="p-2 rounded-md text-slate-400 hover:text-brand-400 hover:bg-slate-900 transition-colors"
+            />
+          )}
           <JobsButton />
         </div>
       </div>

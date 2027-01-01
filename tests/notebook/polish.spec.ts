@@ -58,3 +58,15 @@ for (const mode of ['light', 'dark']) {
     await expect(dot).toHaveCSS('background-color', fill);
   });
 }
+
+test('the collapsed sidebar offers Research with the same two choices', async ({ page }) => {
+  await open(page, 'view=editor');
+  await page.getByTitle('Collapse sidebar').click();
+  const rail = page.locator('.sidebar-collapsed-rail');
+  const research = rail.getByRole('button', { name: 'Research', exact: true });
+  await research.click();
+  await expect(page.getByRole('menuitem', { name: 'Deep research' })).toBeVisible();
+  await page.screenshot({ path: 'test-results/rail-research.png' });
+  await page.getByRole('menuitem', { name: 'Quick research' }).click();
+  await expect(page.getByRole('dialog', { name: /research/i })).toBeVisible({ timeout: 30000 });
+});

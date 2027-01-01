@@ -1,11 +1,12 @@
 import { JobsButton } from './RuntimeActivity';
+import { ResearchMenuButton } from './ResearchMenuButton';
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Folder, FolderOpen, FolderPlus, FolderMinus, Plus, Search, FileText, Trash2, Edit3,
   RefreshCw, Settings, ChevronRight, Play, PanelLeftClose,
   TerminalSquare, Pencil, MoreHorizontal, Network, Columns2, BookOpen, Copy, Link2, FilePlus,
-  Globe, Telescope, X,
+  Globe, X,
 } from './icons';
 import { parseTagSearch } from '../utils/tagSearch';
 import { copyText } from '../utils/clipboard';
@@ -384,41 +385,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
   }, [createMenuOpen]);
 
   // Research action menu (top toolbar): Discover Sources / Deep Research.
-  const [researchMenuOpen, setResearchMenuOpen] = useState(false);
-  const researchMenuRef = useRef<HTMLDivElement | null>(null);
-  const researchMenuBodyRef = useRef<HTMLDivElement | null>(null);
-  const [researchMenuPos, setResearchMenuPos] = useState({ left: 0, top: 0 });
-  useLayoutEffect(() => {
-    if (!researchMenuOpen) return;
-    const rect = researchMenuRef.current?.getBoundingClientRect();
-    if (!rect) return;
-    const width = researchMenuBodyRef.current?.offsetWidth ?? 184;
-    const height = researchMenuBodyRef.current?.offsetHeight ?? 0;
-    const margin = 8;
-    const left = Math.max(margin, Math.min(rect.right - width, window.innerWidth - width - margin));
-    let top = rect.bottom + 4;
-    if (top + height > window.innerHeight - margin) top = Math.max(margin, rect.top - height - 4);
-    setResearchMenuPos({ left, top });
-  }, [researchMenuOpen]);
-  useEffect(() => {
-    if (!researchMenuOpen) return;
-    const close = (e: MouseEvent) => {
-      const target = e.target as Node;
-      if (!researchMenuRef.current?.contains(target) && !researchMenuBodyRef.current?.contains(target)) {
-        setResearchMenuOpen(false);
-      }
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setResearchMenuOpen(false);
-    };
-    window.addEventListener('mousedown', close);
-    window.addEventListener('keydown', onKey);
-    return () => {
-      window.removeEventListener('mousedown', close);
-      window.removeEventListener('keydown', onKey);
-    };
-  }, [researchMenuOpen]);
-
   // Notebook Sources bar focus request (e.g. SharedChat "N sources" chip).
   useEffect(() => {
     if (!sourcesReveal) return;
@@ -1591,57 +1557,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
               aria-label={isIngesting ? "Importing content" : "Import content"}
               icon={isIngesting ? <PrismSpinner size="sm" /> : <Play className="w-4 h-4 fill-current text-text-body" filled />}
             />
-            <div className="relative flex-1 flex" ref={researchMenuRef}>
-              <PrismButton
-                onClick={() => setResearchMenuOpen((open) => !open)}
-                size="sm"
-                className="sidebar-toolbar-button flex-1 bg-[var(--nb-card)] hover:bg-[var(--nb-card)] text-[var(--nb-secondary)] hover:text-[var(--nb-focus)] border border-[var(--nb-border)] rounded p-1.5 flex items-center justify-center transition-colors"
-                style={{ flex: 1, width: '100%' }}
-                title="Research (quick or deep)"
-                aria-label="Research"
-                aria-haspopup="menu"
-                aria-expanded={researchMenuOpen}
-                icon={<Telescope className="w-4 h-4" />}
-              />
-              {researchMenuOpen && createPortal(
-                <div
-                  ref={researchMenuBodyRef}
-                  className="gloss-dropdown-surface"
-                  role="menu"
-                  aria-label="Research options"
-                  style={{ position: 'fixed', left: researchMenuPos.left, top: researchMenuPos.top, zIndex: 400 }}
-                >
-                  <PrismButton
-                    role="menuitem"
-                    onClick={() => {
-                      setResearchMenuOpen(false);
-                      // The popup returns the focus to the button.
-                      researchMenuRef.current?.querySelector('button')?.focus();
-                      onResearch?.('discover');
-                    }}
-                    className="w-full min-h-[32px] flex items-center gap-2 px-2.5 py-1.5 text-left text-xs font-medium text-[var(--nb-secondary)] transition-colors"
-                    style={{ width: '100%', justifyContent: 'flex-start' }}
-                    icon={<Search className="w-3.5 h-3.5 text-[var(--nb-secondary)]" aria-hidden="true" />}
-                  >
-                    Quick research
-                  </PrismButton>
-                  <PrismButton
-                    role="menuitem"
-                    onClick={() => {
-                      setResearchMenuOpen(false);
-                      researchMenuRef.current?.querySelector('button')?.focus();
-                      onResearch?.('deep');
-                    }}
-                    className="w-full min-h-[32px] flex items-center gap-2 px-2.5 py-1.5 text-left text-xs font-medium text-[var(--nb-secondary)] transition-colors"
-                    style={{ width: '100%', justifyContent: 'flex-start' }}
-                    icon={<Telescope className="w-3.5 h-3.5 text-[var(--nb-secondary)]" aria-hidden="true" />}
-                  >
-                    Deep research
-                  </PrismButton>
-                </div>,
-                document.body,
-              )}
-            </div>
+            <ResearchMenuButton
+              onResearch={onResearch}
+              wrapperClassName="relative flex-1 flex"
+              className="sidebar-toolbar-button flex-1 bg-[var(--nb-card)] hover:bg-[var(--nb-card)] text-[var(--nb-secondary)] hover:text-[var(--nb-focus)] border border-[var(--nb-border)] rounded p-1.5 flex items-center justify-center transition-colors"
+              style={{ flex: 1, width: '100%' }}
+            />
           </div>
         )}
       </div>
