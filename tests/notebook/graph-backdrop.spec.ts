@@ -103,3 +103,58 @@ test('the 2D backdrop stays put while the graph zooms', async ({ page }) => {
   await page.waitForTimeout(500);
   expect(await layers()).toEqual(before);
 });
+
+/**
+ * WCAG contrast of the node pixels against the same spot with no graph. Nodes
+ * are the coloured pixels the graph adds; links are grey and labels white.
+ */
+const nodeContrast = (page: Page, withGraph: Buffer, empty: Buffer) => page.evaluate(
+  async ([a, b]) => {
+    const pixels = async (data: string) => {
+      const image = new Image();
+      image.src = `data:image/png;base64,${data}`;
+      await image.decode();
+      const copy = document.createElement('canvas');
+      copy.width = image.width;
+      copy.height = image.height;
+      const context = copy.getContext('2d')!;
+      context.drawImage(image, 0, 0);
+      return context.getImageData(0, 0, image.width, image.height).data;
+    };
+    const [graph, ground] = [await pixels(a), await pixels(b)];
+    const luminance = (data: Uint8ClampedArray, i: number) => [0.2126, 0.7152, 0.0722].reduce((sum, weight, c) => {
+      const value = data[i + c] / 255;
+      return sum + weight * (value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4);
+    }, 0);
+    const found: number[] = [];
+    for (let i = 0; i < graph.length; i += 4) {
+      const coloured = Math.max(graph[i], graph[i + 1], graph[i + 2]) - Math.min(graph[i], graph[i + 1], graph[i + 2]);
+      const added = Math.max(...[0, 1, 2].map((c) => Math.abs(graph[i + c] - ground[i + c])));
+      if (coloured < 60 || added < 30) continue;
+      const [high, low] = [luminance(graph, i), luminance(ground, i)].sort((x, y) => y - x);
+      found.push((high + 0.05) / (low + 0.05));
+    }
+    found.sort((x, y) => x - y);
+    return { count: found.length, median: found[Math.floor(found.length / 2)] ?? 1 };
+  },
+  [withGraph.toString('base64'), empty.toString('base64')] as const,
+);
+
+for (const view of ['3d', 'brain']) {
+  test(`${view}: nodes stand out against every scene in the light theme`, async ({ page }) => {
+    test.setTimeout(420000);
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    for (const scene of ['none', ...SCENES]) {
+      const shots: Buffer[] = [];
+      for (const nodes of [60, 0]) {
+        await open(page, view, `&mode=light&scene=${scene}&nodes=${nodes}`);
+        await atRest(page);
+        shots.push(await canvas(page).screenshot());
+      }
+      const { count, median } = await nodeContrast(page, shots[0], shots[1]);
+      console.log(`${view} ${scene}: ${count} node pixels, median contrast ${median.toFixed(2)}`);
+      expect(count, `${scene}: coloured node pixels`).toBeGreaterThan(60);
+      expect(median, `${scene}: node contrast`).toBeGreaterThanOrEqual(3);
+    }
+  });
+}

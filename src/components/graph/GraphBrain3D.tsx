@@ -45,6 +45,9 @@ import { GraphBackdrop3D } from './graphBackdrop3d';
 
 export type BrainDisplay = 'living' | 'nodes';
 
+/** Living neurons are drawn a little darker on a light canvas. */
+const LIGHT_NODE_ENERGY = 0.34;
+
 export interface GraphBrain3DProps {
   graphData: { nodes: GraphNode[]; links: GraphLink[] };
   activeNote: NoteFile | null;
@@ -1016,7 +1019,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     const hdrBoost = instanceBaseHdrRef.current?.[index] ?? 1.4;
     const exposureNow = exposureRef.current;
     _color.multiplyScalar(
-      hdrBoost * (darkModeRef.current ? 1 : 0.45) * exposureNow.energyScale,
+      hdrBoost * (darkModeRef.current ? 1 : 0.32) * exposureNow.energyScale,
     );
     _color.r = Math.min(_color.r, exposureNow.hdrPeak);
     _color.g = Math.min(_color.g, exposureNow.hdrPeak);
@@ -1131,7 +1134,8 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       console.warn('[brain] HDR bloom unavailable; rendering directly.', error);
     }
 
-    const sky = new GraphBackdrop3D(invalidate);
+    // The brain sits in the middle of the view, so the light is softened there.
+    const sky = new GraphBackdrop3D(invalidate, true);
     backdropRef.current = sky;
     scene.add(sky.group);
 
@@ -1895,7 +1899,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
           // mode keeps its softer 0.45 HDR scale while glow is active.
           uHdrScale: { value: dark || !bioluminescenceRef.current ? 1 : 0.45 },
           uWhiteHot: { value: glowBlend ? currentExposure.whiteHot : 0 },
-          uEnergyScale: { value: currentExposure.energyScale },
+          uEnergyScale: { value: currentExposure.energyScale * (dark ? 1 : LIGHT_NODE_ENERGY) },
           uHdrPeak: { value: currentExposure.hdrPeak },
         },
         vertexShader: LIVING_VERTEX,
@@ -2501,7 +2505,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       livingMat.uniforms.uOpacity.value = dark ? 1 : 0.95;
       livingMat.uniforms.uHdrScale.value = dark || !bioluminescence ? 1 : 0.45;
       livingMat.uniforms.uWhiteHot.value = glowOn ? exposure.whiteHot : 0;
-      livingMat.uniforms.uEnergyScale.value = exposure.energyScale;
+      livingMat.uniforms.uEnergyScale.value = exposure.energyScale * (dark ? 1 : LIGHT_NODE_ENERGY);
       livingMat.uniforms.uHdrPeak.value = exposure.hdrPeak;
       applyBlend(livingMat);
     }

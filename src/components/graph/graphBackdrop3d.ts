@@ -65,6 +65,17 @@ vec4 overLight(vec3 under, vec3 top, float alpha) {
 }
 `;
 
+// In daylight the beams are softened where they would cross the middle.
+const UNDER = /* glsl */ `
+uniform float uCalm;
+uniform vec3 uGround;
+vec3 lightAt(vec2 uv) {
+  vec2 from = (uv - 0.5) * vec2(uCss.x / uCss.y, 1.0);
+  float middle = 1.0 - smoothstep(0.2, 0.55, length(from));
+  return mix(texture2D(uLight, uv).rgb, uGround, uCalm * middle);
+}
+`;
+
 const LIGHT_VERTEX = /* glsl */ `
 varying vec2 vUv;
 void main() {
@@ -75,10 +86,12 @@ void main() {
 
 const LIGHT_FRAGMENT = /* glsl */ `
 uniform sampler2D uLight;
+uniform vec2 uCss;
 varying vec2 vUv;
 ${FINISH}
+${UNDER}
 void main() {
-  gl_FragColor = vec4(finish(texture2D(uLight, vUv).rgb, 100.0), 1.0);
+  gl_FragColor = vec4(finish(lightAt(vUv), 100.0), 1.0);
   #include <colorspace_fragment>
 }
 `;
@@ -115,6 +128,7 @@ varying float vSize;
 varying float vSquare;
 ${FINISH}
 ${OVER_LIGHT}
+${UNDER}
 void main() {
   vec2 offset = gl_PointCoord - 0.5;
   float r = length(offset) * 2.0;
@@ -125,7 +139,7 @@ void main() {
   float alpha = vColour.a * mix(profile, 1.0, vSquare);
   if (alpha < 0.004) discard;
   vec2 under = vCentre + offset * vec2(1.0, -1.0) * vSize / uCss;
-  gl_FragColor = overLight(texture2D(uLight, under).rgb, vColour.rgb, alpha);
+  gl_FragColor = overLight(lightAt(under), vColour.rgb, alpha);
 }
 `;
 
@@ -150,13 +164,15 @@ uniform sampler2D uHaze;
 varying vec2 vUv;
 varying vec2 vScreen;
 varying float vAlpha;
+uniform vec2 uCss;
 ${FINISH}
 ${OVER_LIGHT}
+${UNDER}
 void main() {
   vec4 haze = texture2D(uHaze, vUv);
   float alpha = haze.a * vAlpha;
   if (alpha < 0.002) discard;
-  gl_FragColor = overLight(texture2D(uLight, vScreen).rgb, haze.rgb, alpha);
+  gl_FragColor = overLight(lightAt(vScreen), haze.rgb, alpha);
 }
 `;
 
@@ -198,10 +214,12 @@ export class GraphBackdrop3D {
     uInverse: { value: 0 },
     uExposure: { value: 1 },
     uLimit: { value: 100 },
+    uCalm: { value: 0 },
+    uGround: { value: new THREE.Vector3() },
   };
 
   /** `onChange`: a delayed repaint is ready and wants a frame. */
-  constructor(private readonly onChange: () => void) {
+  constructor(private readonly onChange: () => void, private readonly calmMiddle = false) {
     this.group.name = 'graph-backdrop';
   }
 
@@ -231,6 +249,9 @@ export class GraphBackdrop3D {
     }
     this.colours.clear();
     this.hazeRows.clear();
+    this.uniforms.uCalm.value = this.calmMiddle && !look.dark && look.scene === 'prism' ? 0.7 : 0;
+    // The shaded wall the beams fall on.
+    this.uniforms.uGround.value.set(206 / 255, 211 / 255, 220 / 255);
     this.paint();
   }
 
@@ -256,7 +277,7 @@ export class GraphBackdrop3D {
     canvas.height = height;
     const context = canvas.getContext('2d');
     if (!context) return;
-    paintLight(context, width, height, look);
+    paintLight(context, width, height, look, { bodies: false });
     this.light?.dispose();
     this.light = canvasTexture(canvas);
     this.uniforms.uLight.value = this.light;

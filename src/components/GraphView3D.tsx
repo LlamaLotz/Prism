@@ -385,8 +385,18 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
           ? (isDarkMode ? '#060608' : '#E2E5EB')
           : (isDarkMode ? '#0D0E12' : '#EDEDF0');
   const configuredNodeColor = /^#[0-9a-f]{6}$/i.test(nodeColor) ? nodeColor : COLOR_ACTIVE;
-  const configuredExistsColor = mixHex(configuredNodeColor, '#ffffff', 0.22);
-  const configuredHoverColor = mixHex(configuredNodeColor, '#ffffff', 0.35);
+  // On a light canvas pale nodes vanish, so they take a darker tone there.
+  const lightInk = (hex: string, amount: number) => (isDarkMode ? hex : mixHex(hex, '#000000', amount));
+  const configuredActiveColor = lightInk(configuredNodeColor, 0.2);
+  const configuredExistsColor = isDarkMode
+    ? mixHex(configuredNodeColor, '#ffffff', 0.22)
+    : mixHex(configuredNodeColor, '#000000', 0.4);
+  const configuredHoverColor = isDarkMode
+    ? mixHex(configuredNodeColor, '#ffffff', 0.35)
+    : mixHex(configuredNodeColor, '#000000', 0.15);
+  const topicColor = lightInk(TOPIC_COLOR, 0.4);
+  const topicHoverColor = lightInk(TOPIC_HOVER_COLOR, 0.3);
+  const folderColor = lightInk('#a78bfa', 0.3);
   const themeCacheKey = `|${themeStyle}|${themeMode}`;
 
   // ── ~100 ms visual tween state (hover glow, focus dim, trace fade) ────────
@@ -399,16 +409,16 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   const visualLastRef = useRef(0);
   const tracePulseBoostRef = useRef(0);
   const hoveredIdRef = useRef<string | null>(null);
-  const configuredColorsRef = useRef({
-    active: configuredNodeColor,
+  const nodeColors = {
+    active: configuredActiveColor,
     exists: configuredExistsColor,
     hover: configuredHoverColor,
-  });
-  configuredColorsRef.current = {
-    active: configuredNodeColor,
-    exists: configuredExistsColor,
-    hover: configuredHoverColor,
+    topic: topicColor,
+    topicHover: topicHoverColor,
+    folder: folderColor,
   };
+  const configuredColorsRef = useRef(nodeColors);
+  configuredColorsRef.current = nodeColors;
   const isGlassRef = useRef(isGlassTheme);
   isGlassRef.current = isGlassTheme;
   const applyNodeVisualsRef = useRef<() => void>(() => {});
@@ -434,15 +444,15 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
 
       const normalHex =
         kind === 'topic'
-          ? TOPIC_COLOR
+          ? colors.topic
           : isActive
             ? colors.active
             : kind === 'folder'
-              ? '#a78bfa'
+              ? colors.folder
               : mesh.userData.exists
                 ? colors.exists
                 : COLOR_MISSING;
-      const hoverHex = kind === 'topic' ? TOPIC_HOVER_COLOR : colors.hover;
+      const hoverHex = kind === 'topic' ? colors.topicHover : colors.hover;
       _baseColorTmp.set(normalHex);
       _hoverColorTmp.set(hoverHex);
       _blendColorTmp.copy(_baseColorTmp).lerp(_hoverColorTmp, hover);
@@ -514,7 +524,8 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
           traceIntensity += pulseBoost;
         }
       }
-      const baseIntensity = baseEmissive * (1 + 0.45 * hover);
+      // Emissive light washes the darker tone out again on a light canvas.
+      const baseIntensity = baseEmissive * (1 + 0.45 * hover) * (themeModeRef.current === 'dark' ? 1 : 0.3);
       const emissiveIntensity = baseIntensity + (traceIntensity - baseIntensity) * traceFade;
 
       const material = mesh.material as any;
@@ -763,9 +774,9 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   };
 
   const colorForNode = (node: any) => {
-    if (node.kind === 'topic') return TOPIC_COLOR;
-    if (activeTitleRef.current && node.title?.toLowerCase() === activeTitleRef.current) return configuredNodeColor;
-    return node.kind==='folder' ? '#a78bfa' : node.exists ? configuredExistsColor : COLOR_MISSING;
+    if (node.kind === 'topic') return topicColor;
+    if (activeTitleRef.current && node.title?.toLowerCase() === activeTitleRef.current) return configuredActiveColor;
+    return node.kind==='folder' ? folderColor : node.exists ? configuredExistsColor : COLOR_MISSING;
   };
 
   // ── Canvas-texture label sprites ─────────────────────────────────────
@@ -1194,8 +1205,8 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       return link?.kind === 'topic'
         ? TOPIC_LINK_COLOR
         : isGlassTheme
-          ? (isDarkMode ? 'rgba(255, 255, 255, 0.25)' : 'rgba(0, 0, 0, 0.20)')
-          : (isDarkMode ? LINK_COLOR_DARK : 'rgba(30, 41, 59, 0.15)');
+          ? (isDarkMode ? 'rgba(255, 255, 255, 0.25)' : '#475569')
+          : (isDarkMode ? LINK_COLOR_DARK : '#475569');
     },
     [configuredNodeColor, isDarkMode, isGlassTheme, traceLink, traceGlow]
   );
@@ -1853,6 +1864,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
           controlType="orbit"
           backgroundColor={canvasBackgroundColor}
           nodeThreeObject={nodeThreeObject} linkColor={linkColor}
+          linkOpacity={isDarkMode ? 0.2 : 0.45}
           linkWidth={linkWidth} linkDirectionalParticles={particleCount} linkDirectionalParticleSpeed={0.006}
           linkDirectionalParticleWidth={1.7} linkDirectionalParticleColor={particleColor}
           onNodeClick={handleNodeClick} onNodeHover={handleNodeHover}

@@ -51,7 +51,7 @@ interface Settings {
 
 function Fixture() {
   const [settings, setSettings] = useState<Settings>({
-    count: Number(query.get('nodes')) || 60,
+    count: Number(query.get('nodes') ?? 60),
     themeMode: query.get('mode') === 'light' ? 'light' : 'dark',
     size: 1,
     nodeColor: '#38BDF8',

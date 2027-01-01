@@ -44,7 +44,7 @@ export function GraphBackdrop2D({ look }: { look: BackdropLook }) {
       const ratio = Math.min(window.devicePixelRatio || 1, 1.5);
       light.width = width;
       light.height = height;
-      paintLight(lightContext, width, height, current);
+      paintLight(lightContext, width, height, current, { bodies: false });
       dust.width = Math.round(width * ratio);
       dust.height = Math.round(height * ratio);
       dustContext.setTransform(ratio, 0, 0, ratio, 0, 0);
