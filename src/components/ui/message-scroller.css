@@ -248,6 +248,21 @@ html .message-scroller__viewport:focus-visible {
   text-decoration: underline;
   text-underline-offset: 2px;
 }
+.bubble__content .study-citation-link {
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.bubble__content .study-citation-link:hover {
+  text-decoration-thickness: 2px;
+}
+.bubble__content .study-citation-link:focus-visible {
+  outline: 2px solid var(--color-text-hi);
+  outline-offset: 1px;
+  border-radius: 2px;
+}
+.bubble__content .study-citation-unavailable {
+  color: var(--nb-secondary);
+}
 .bubble__content code {
   padding: 1px 4px;
   font-family: var(--font-mono);
