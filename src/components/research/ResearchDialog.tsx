@@ -28,6 +28,7 @@ export default function ResearchDialog({
   open, vaultPath, request, collections, returnFocus, onClose, onOpenNote, onOpenSettings, onVaultChanged, onAdded,
 }: ResearchDialogProps) {
   const ref = useRef<HTMLDialogElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
   const [closing, setClosing] = useState(false);
   const timer = useRef(0);
   // Leaving for a note or the settings: focus belongs there, not on the button.
@@ -45,6 +46,39 @@ export default function ResearchDialog({
   };
 
   useEffect(() => () => window.clearTimeout(timer.current), []);
+
+  // The panel is only as tall as what it holds, up to the usual full height.
+  // Results then grow it smoothly; the first height lands without motion so
+  // opening the popup shows the header where it stays.
+  useEffect(() => {
+    const panel = panelRef.current;
+    const content = panel?.querySelector<HTMLElement>(':scope > .research-panel');
+    if (!panel || !content) return;
+    panel.classList.remove('research-dialog__panel--settled');
+    let settled = false;
+    let frame = 0;
+    const measure = () => {
+      frame = 0;
+      if (content.getClientRects().length === 0) return;
+      panel.style.setProperty('--research-content-height', `${Math.ceil(content.scrollHeight)}px`);
+      if (!settled) {
+        settled = true;
+        frame = requestAnimationFrame(() => {
+          frame = 0;
+          if (panel.isConnected) panel.classList.add('research-dialog__panel--settled');
+        });
+      }
+    };
+    const schedule = () => { if (!frame) frame = requestAnimationFrame(measure); };
+    const observer = new ResizeObserver(schedule);
+    observer.observe(content);
+    measure();
+    return () => {
+      observer.disconnect();
+      if (frame) cancelAnimationFrame(frame);
+      panel.classList.remove('research-dialog__panel--settled');
+    };
+  }, [open]);
 
   useEffect(() => {
     const dialog = ref.current;
@@ -108,7 +142,7 @@ export default function ResearchDialog({
         if (event.button === 0 && event.target === event.currentTarget) requestClose();
       }}
     >
-      <div className="dialog-panel research-dialog__panel">
+      <div ref={panelRef} className="dialog-panel research-dialog__panel">
         <ResearchPanel
           vault
           visible={open}
