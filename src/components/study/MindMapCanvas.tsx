@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { StudySource } from '../../services/study';
 import { CitationChips } from './CitationChips';
 
@@ -243,6 +243,50 @@ export function computeMindMapLayout(nodes: MindMapNodeData[], collapsed: Readon
   };
 }
 
+const MapNode = memo(function MapNode({ node, x, y, root, hasChildren, collapsed: isCollapsed, hiddenCount, editing, sources, onLabelChange, onSource, onToggle }:
+  Omit<LayoutNode, 'cardHeight'> & Pick<MindMapCanvasProps, 'sources' | 'onLabelChange' | 'onSource'> & { editing: boolean; onToggle: (id: string) => void }) {
+  return (
+                <div
+                  className="mindmap-node"
+                  data-node-id={node.id}
+                  data-root={root ? 'true' : undefined}
+                  data-collapsed={isCollapsed ? 'true' : undefined}
+                  style={{ left: round(x), top: round(y), width: CARD_WIDTH }}
+                >
+                  <div className="mindmap-node__card">
+                    <div className="mindmap-node__head">
+                      {editing ? (
+                        <input
+                          className="mindmap-node__input"
+                          aria-label={`Node ${node.id}`}
+                          value={node.label}
+                          onChange={(event) => onLabelChange?.(node.id, event.target.value)}
+                        />
+                      ) : (
+                        <strong className="mindmap-node__label">{node.label}</strong>
+                      )}
+                      {hasChildren && (
+                        <button
+                          type="button"
+                          className="mindmap-node__toggle"
+                          aria-expanded={!isCollapsed}
+                          aria-label={`${isCollapsed ? 'Expand' : 'Collapse'} ${node.label}`}
+                          title={isCollapsed ? `Show ${hiddenCount} hidden` : 'Collapse branch'}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            onToggle(node.id);
+                          }}
+                        >
+                          {isCollapsed ? `+${hiddenCount}` : '−'}
+                        </button>
+                      )}
+                    </div>
+                    <CitationChips sourceIds={node.sourceIds} sources={sources} onSource={onSource} />
+                  </div>
+                </div>
+  );
+});
+
 /**
  * Interactive curved-connector mind map for saved materials.
  * Cards are laid out with pre-estimated wrapped heights so sibling branches
@@ -290,9 +334,9 @@ export function MindMapCanvas({
     return () => pan.removeEventListener('wheel', onWheel);
   }, [clampZoom]);
 
-  const toggleNode = (id: string) => {
+  const toggleNode = useCallback((id: string) => {
     setCollapsed((rows) => (rows.includes(id) ? rows.filter((entry) => entry !== id) : [...rows, id]));
-  };
+  }, []);
 
   return (
     <>
@@ -367,50 +411,10 @@ export function MindMapCanvas({
                 />
               ))}
             </svg>
-            {layout.nodes.map((entry) => {
-              const { node, x, y, root, hasChildren, collapsed: isCollapsed, hiddenCount } = entry;
-              return (
-                <div
-                  key={node.id}
-                  className="mindmap-node"
-                  data-node-id={node.id}
-                  data-root={root ? 'true' : undefined}
-                  data-collapsed={isCollapsed ? 'true' : undefined}
-                  style={{ left: round(x), top: round(y), width: CARD_WIDTH }}
-                >
-                  <div className="mindmap-node__card">
-                    <div className="mindmap-node__head">
-                      {editing ? (
-                        <input
-                          className="mindmap-node__input"
-                          aria-label={`Node ${node.id}`}
-                          value={node.label}
-                          onChange={(event) => onLabelChange?.(node.id, event.target.value)}
-                        />
-                      ) : (
-                        <strong className="mindmap-node__label">{node.label}</strong>
-                      )}
-                      {hasChildren && (
-                        <button
-                          type="button"
-                          className="mindmap-node__toggle"
-                          aria-expanded={!isCollapsed}
-                          aria-label={`${isCollapsed ? 'Expand' : 'Collapse'} ${node.label}`}
-                          title={isCollapsed ? `Show ${hiddenCount} hidden` : 'Collapse branch'}
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            toggleNode(node.id);
-                          }}
-                        >
-                          {isCollapsed ? `+${hiddenCount}` : '−'}
-                        </button>
-                      )}
-                    </div>
-                    <CitationChips sourceIds={node.sourceIds} sources={sources} onSource={onSource} />
-                  </div>
-                </div>
-              );
-            })}
+            {layout.nodes.map((entry) => (
+              <MapNode key={entry.node.id} node={entry.node} x={entry.x} y={entry.y} root={entry.root} hasChildren={entry.hasChildren} collapsed={entry.collapsed} hiddenCount={entry.hiddenCount}
+                editing={editing} sources={sources} onLabelChange={onLabelChange} onSource={onSource} onToggle={toggleNode} />
+            ))}
           </div>
         </div>
       </div>

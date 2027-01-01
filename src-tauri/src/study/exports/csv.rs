@@ -88,6 +88,21 @@ pub(super) fn render(a: &Artifact) -> Result<Vec<u8>, String> {
                 );
             }
         }
+        "quiz" => {
+            let questions = super::quiz_rows(&a.body)?;
+            let width = questions.iter().map(|q| q.options.len()).max().unwrap_or(0);
+            let mut header = vec!["Question".to_string()];
+            header.extend((0..width).map(|i| format!("Option {}", super::option_letter(i))));
+            header.extend(["Correct answer".into(), "Explanation".into()]);
+            write_row(&mut out, &header);
+            for q in questions {
+                let mut row = vec![q.question];
+                row.extend(q.options.into_iter());
+                row.resize(width + 1, String::new());
+                row.extend([super::option_letter(q.answer).to_string(), q.explanation]);
+                write_row(&mut out, &row);
+            }
+        }
         other => return Err(format!("Unsupported CSV export for {other}")),
     }
     Ok(out.into_bytes())

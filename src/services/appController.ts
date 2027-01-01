@@ -546,6 +546,7 @@ class AppController {
   private editor: EditorBridgeHandlers = {};
   private notebook: NotebookBridgeHandlers = {};
   private panels = new Map<UiPanelId, PanelHandler>();
+  private panelStacks = new Map<UiPanelId, PanelHandler[]>();
   private reported: Partial<UiAppState> = {};
   private listeners = new Set<() => void>();
   private stopListeners = new Set<() => void>();
@@ -594,9 +595,19 @@ class AppController {
   };
 
   registerPanel = (panel: UiPanelId, handler: PanelHandler): (() => void) => {
+    // Several views can offer the same panel. The newest one answers, and the
+    // one before it takes over again when it goes away.
+    const stack = this.panelStacks.get(panel) ?? [];
+    stack.push(handler);
+    this.panelStacks.set(panel, stack);
     this.panels.set(panel, handler);
     return () => {
-      if (this.panels.get(panel) === handler) this.panels.delete(panel);
+      const at = stack.lastIndexOf(handler);
+      if (at < 0) return;
+      stack.splice(at, 1);
+      const next = stack.at(-1);
+      if (next) this.panels.set(panel, next);
+      else this.panels.delete(panel);
     };
   };
 
