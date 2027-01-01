@@ -22,6 +22,7 @@ import {
   rankLabelNodes,
   textureBytes,
 } from './graph/labelPool';
+import { registerAmbient, type AmbientHandle } from '../lib/ambient';
 
 interface GraphView3DProps {
   graphData: { nodes: GraphNode[]; links: GraphLink[] };
@@ -53,6 +54,8 @@ interface GraphView3DProps {
   focusOverlay?: React.ReactNode;
   /** Trace glow applied natively to the real graph nodes and links. */
   traceGlow?: TraceGlow | null;
+  /** An AI trace is still arriving: it keeps the picture moving until it ends. */
+  traceRunning?: boolean;
   buildNodeContextMenu?: (node: GraphNode | null) => ContextMenuEntry[];
   buildEmptyContextMenu?: (options: { onReset: () => void; autoRotate?: boolean; onToggleAutoRotate?: () => void }) => ContextMenuEntry[];
   /** High-scale banner action: switch to full-vault Brain 3D. */
@@ -167,6 +170,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   onClearTrace,
   focusOverlay,
   traceGlow,
+  traceRunning = false,
   buildNodeContextMenu,
   buildEmptyContextMenu,
   onSwitchToBrain3D,
@@ -191,7 +195,19 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   );
   const graphRef = useRef<any>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const pausedRef = useRef(false);
+  // The library's own loop stays paused: every frame of it is drawn from the
+  // shared scheduler, so a settled graph draws nothing.
+  const ambientRef = useRef<AmbientHandle | null>(null);
+  const awakeUntilRef = useRef(0);
+  const engineRunningRef = useRef(false);
+  const pointerHeldRef = useRef(false);
+  /** Something changed: draw, and keep drawing for `ms` while it takes effect. */
+  const wake = useCallback((ms = 250) => {
+    awakeUntilRef.current = Math.max(awakeUntilRef.current, performance.now() + ms);
+    ambientRef.current?.invalidate();
+  }, []);
+  const traceRunningRef = useRef(traceRunning);
+  traceRunningRef.current = traceRunning;
   const graphVisible = useCallback(() => {
     const el = containerRef.current;
     return !!el && !document.hidden && el.clientWidth > 0 && el.clientHeight > 0;
@@ -244,6 +260,8 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   // a single tick, so an active drag suspends that budget (see beginNodeDrag).
   const [dragging, setDragging] = useState(false);
   const [autoRotate, setAutoRotate] = useState(autoRotateOnLoad && !prefersReducedMotion);
+  const autoRotateRef = useRef(autoRotate);
+  autoRotateRef.current = autoRotate;
   // Keep the runtime control synchronized when the saved preference changes
   // while this graph instance is already mounted. Reduce Motion suppresses
   // the automatic orbit; a manual toggle remains available.
@@ -251,7 +269,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     setAutoRotate(autoRotateOnLoad && !prefersReducedMotion);
   }, [autoRotateOnLoad, prefersReducedMotion]);
   const [tooltip, setTooltip] = useState<TooltipState | null>(null);
-  const tooltipTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const hoveredNodeRef = useRef<any>(null);
   const activeTitle = activeNote?.title?.toLowerCase();
   const lastTooltipRef = useRef('');
   const activeTitleRef = useRef(activeTitle);
@@ -546,6 +564,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
         halo.visible = haloOpacity > 0.01;
       }
     }
+    wake();
   };
   applyNodeVisualsRef.current = applyNodeVisuals;
 
@@ -897,6 +916,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       () => performance.now() - started < 8,
     );
     syncLabels();
+    wake();
     if (labelPoolRef.current!.pending) labelRafRef.current = requestAnimationFrame(() => pumpLabelsRef.current());
   };
 
@@ -1110,13 +1130,6 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       setTooltip(next);
     } catch {}
   };
-  const startTooltipPoll = (node: any) => {
-    if (tooltipTimerRef.current) clearInterval(tooltipTimerRef.current);
-    tooltipTimerRef.current = setInterval(() => updateTooltip(node), 120);
-  };
-  const stopTooltipPoll = () => {
-    if (tooltipTimerRef.current) { clearInterval(tooltipTimerRef.current); tooltipTimerRef.current = null; }
-  };
 
   const handleNodeHover = useCallback((node: any | null) => {
     const nextId = node?.id ?? null;
@@ -1139,13 +1152,13 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       hoverFocusRef.current?.(null);
     }
 
-    if (!node) { stopTooltipPoll(); setTooltip(null); return; }
+    hoveredNodeRef.current = node;
+    if (!node) { setTooltip(null); return; }
     updateTooltip(node);
-    startTooltipPoll(node);
   }, [activeTitle, configuredNodeColor, configuredExistsColor, configuredHoverColor, kickVisualLoop]);
 
   const handlePointerLeave = useCallback(() => {
-    stopTooltipPoll();
+    hoveredNodeRef.current = null;
     setTooltip(null);
     lastHoveredIdRef.current = null;
     hoveredIdRef.current = null;
@@ -1241,6 +1254,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   }, []);
 
   const handleEngineStop = useCallback(() => {
+    engineRunningRef.current = false;
     if (!pendingFrameRef.current) return;
     pendingFrameRef.current = false;
     updateBackground();
@@ -1269,6 +1283,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     const dir = new THREE.Vector3(0.55, 0.8, 0.95).normalize();
     const pos = new THREE.Vector3(cx, cy, cz).addScaledVector(dir, dist);
     updateBackground();
+    wake(duration + 200);
     g.cameraPosition?.({ x: pos.x, y: pos.y, z: pos.z }, { x: cx, y: cy, z: cz }, duration);
   };
 
@@ -1369,7 +1384,6 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   useEffect(() => {
     const g = graphRef.current, controls = g?.controls?.();
     if (!controls) return;
-    controls.autoRotate = autoRotate;
     controls.autoRotateSpeed = autoRotate ? autoRotateSpeed : 0;
   }, [autoRotate, autoRotateSpeed]);
 
@@ -1507,7 +1521,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   useEffect(() => {
     return () => {
       detachBloomPass();
-      stopTooltipPoll();
+      hoveredNodeRef.current = null;
       if (graphRef.current) { const controls = graphRef.current.controls?.(); if (controls) controls.dispose?.(); }
       if (focusRafRef.current !== null) cancelAnimationFrame(focusRafRef.current);
       if (tracePulseRef.current !== null) cancelAnimationFrame(tracePulseRef.current);
@@ -1537,6 +1551,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
   const handleResetCamera = () => {
     const g = graphRef.current; if (!g) return;
     const duration = reduceMotionRef.current ? 0 : 600;
+    wake(duration + 200);
     try { g.zoomToFit?.(duration, 40); } catch { frameCamera(duration); }
   };
 
@@ -1611,27 +1626,67 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
       } catch { /* renderer unavailable during teardown */ }
     };
 
+    let hidden = false;
     const applyVisibility = () => {
-      const g = graphRef.current;
-      if (!g) return;
-      const visible = graphVisible();
-      if (!visible) {
-        if (!pausedRef.current) {
-          pausedRef.current = true;
-          if (tooltipTimerRef.current) {
-            clearInterval(tooltipTimerRef.current);
-            tooltipTimerRef.current = null;
-          }
-          try { g.pauseAnimation?.(); } catch { /* already paused */ }
-        }
-      } else if (pausedRef.current) {
-        pausedRef.current = false;
-        try { g.resumeAnimation?.(); } catch { /* retry on next frame */ }
+      if (!graphRef.current) return;
+      if (!graphVisible()) {
+        hidden = true;
+      } else if (hidden) {
+        hidden = false;
         applyNodeVisualsRef.current();
         kickVisualLoop();
         if (traceGlowRef.current) startTracePulse();
       }
+      wake();
     };
+
+    let lastStep = 0;
+    let controls: any = null;
+    const onCameraChange = () => wake();
+    /** Draws one frame of the force graph; true while it is still moving. */
+    const drawFrame = (now: number) => {
+      const g = graphRef.current;
+      if (!g) return false;
+      const focused = document.hasFocus();
+      if (!controls) {
+        controls = g.controls?.();
+        controls?.addEventListener?.('change', onCameraChange);
+      }
+      const orbit = autoRotateRef.current && focused;
+      // The first frame after a pause would turn by the whole pause at once.
+      if (controls) controls.autoRotate = orbit && now - lastStep < 100;
+      lastStep = now;
+      // Resuming runs one tick of the library at once; pausing drops the next.
+      g.resumeAnimation?.();
+      g.pauseAnimation?.();
+      if (hoveredNodeRef.current) updateTooltip(hoveredNodeRef.current);
+      return (
+        orbit ||
+        engineRunningRef.current ||
+        !!dragTuningRef.current ||
+        pointerHeldRef.current ||
+        now < awakeUntilRef.current ||
+        (traceRunningRef.current && focused && !reduceMotionRef.current) ||
+        [visualRafRef, focusRafRef, tracePulseRef, labelRafRef].some((ref) => ref.current !== null)
+      );
+    };
+
+    const onPointerDown = () => { pointerHeldRef.current = true; wake(); };
+    const onPointerUp = () => {
+      if (!pointerHeldRef.current) return;
+      pointerHeldRef.current = false;
+      wake();
+    };
+    const onActivity = () => wake();
+    el.addEventListener('pointerdown', onPointerDown, true);
+    el.addEventListener('pointermove', onActivity, true);
+    el.addEventListener('pointerleave', onActivity);
+    el.addEventListener('wheel', onActivity, { capture: true, passive: true });
+    el.addEventListener('webglcontextrestored', onActivity, true);
+    window.addEventListener('pointerup', onPointerUp, true);
+    window.addEventListener('pointercancel', onPointerUp, true);
+    // Auto-rotate stops with the window's focus and starts again with it.
+    window.addEventListener('focus', onActivity);
 
     capPixelRatio();
     const observer = new ResizeObserver((entries) => {
@@ -1644,22 +1699,44 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
     observer.observe(el);
     document.addEventListener('visibilitychange', applyVisibility);
     // Wait one frame so the ForceGraph3D animation loop is initialized before
-    // pausing/resuming it and before capping the renderer pixel ratio.
+    // stopping it and before capping the renderer pixel ratio.
     raf = requestAnimationFrame(() => {
       raf = 0;
       if (disposed) return;
       capPixelRatio();
-      applyVisibility();
+      graphRef.current?.pauseAnimation?.();
+      ambientRef.current = registerAmbient({
+        frame: drawFrame,
+        isVisible: graphVisible,
+        // Trace particles are the only thing that moves by itself.
+        drifts: () => !reduceMotionRef.current && !!traceGlowRef.current?.links.size,
+      });
+      wake(1000);
     });
 
     return () => {
       disposed = true;
       if (raf) cancelAnimationFrame(raf);
+      ambientRef.current?.dispose();
+      ambientRef.current = null;
+      controls?.removeEventListener?.('change', onCameraChange);
+      el.removeEventListener('pointerdown', onPointerDown, true);
+      el.removeEventListener('pointermove', onActivity, true);
+      el.removeEventListener('pointerleave', onActivity);
+      el.removeEventListener('wheel', onActivity, true);
+      el.removeEventListener('webglcontextrestored', onActivity, true);
+      window.removeEventListener('pointerup', onPointerUp, true);
+      window.removeEventListener('pointercancel', onPointerUp, true);
+      window.removeEventListener('focus', onActivity);
       observer.disconnect();
       document.removeEventListener('visibilitychange', applyVisibility);
-      pausedRef.current = false;
     };
-  }, [graphVisible, kickVisualLoop]);
+  }, [graphVisible, kickVisualLoop, wake]);
+
+  // Data, theme, colours, focus, trace, labels and size all arrive as a commit.
+  useEffect(() => {
+    wake();
+  });
 
   const renderedNoteCount = useMemo(
     () =>
@@ -1730,6 +1807,7 @@ export const GraphView3D: React.FC<GraphView3DProps> = ({
           onNodeDrag={beginNodeDrag} onNodeDragEnd={endNodeDrag}
           onBackgroundClick={() => { clearFocusRef.current?.(); clearTraceRef.current?.(); }}
           onEngineStop={handleEngineStop}
+          onEngineTick={() => { engineRunningRef.current = true; }}
           warmupTicks={prefersReducedMotion ? 160 : 0}
           cooldownTicks={prefersReducedMotion && !dragging ? 1 : Infinity}
           cooldownTime={prefersReducedMotion && !dragging ? 0 : 1200}

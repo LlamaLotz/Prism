@@ -39,6 +39,7 @@ import { GraphStatus } from './GraphStatus';
 import { BRAIN_BUFFER_SLICE_NODES, runSlicedUpload, type SlicedUpload } from './slicedUpload';
 import { BRAIN_BINARY_NOTE_THRESHOLD, BRAIN_WORKER_THRESHOLD } from '../../utils/graphScale';
 import { clampBrainNodeSize } from '../../defaultSettings';
+import { registerAmbient, type AmbientHandle } from '../../lib/ambient';
 
 export type BrainDisplay = 'living' | 'nodes';
 
@@ -74,6 +75,8 @@ export interface GraphBrain3DProps {
   focusOverlay?: React.ReactNode;
   /** Trace glow applied natively to the real graph notes and fibers. */
   traceGlow?: TraceGlow | null;
+  /** An AI trace is still arriving: it keeps the picture moving until it ends. */
+  traceRunning?: boolean;
   /** Brain render mode: living particle neurons or explicit note-node spheres. */
   brainDisplay?: BrainDisplay;
   /** Node/link size multiplier (0.35..2.5, default 1). Scales nodes, ribbons, pulses. */
@@ -659,6 +662,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
   onClearTrace,
   focusOverlay,
   traceGlow,
+  traceRunning = false,
   brainDisplay = 'living',
   brainNodeSize = 1,
   buildNodeContextMenu,
@@ -762,6 +766,11 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
   useEffect(() => () => pendingMenuRef.current?.(), []);
   const lastTooltipKeyRef = useRef('');
   const shaderTimeRef = useRef(0);
+  const ambientRef = useRef<AmbientHandle | null>(null);
+  /** Anything that changes the picture outside a frame asks for one here. */
+  const invalidate = useCallback(() => ambientRef.current?.invalidate(), []);
+  const traceRunningRef = useRef(traceRunning);
+  traceRunningRef.current = traceRunning;
 
   const prefersReducedMotion = usePrefersReducedMotion();
   const reduceMotionRef = useRef(prefersReducedMotion);
@@ -769,6 +778,8 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
 
   const [webglFailed, setWebglFailed] = useState(false);
   const [autoRotate, setAutoRotate] = useState(autoRotateOnLoad && !prefersReducedMotion);
+  const autoRotateRef = useRef(autoRotate);
+  autoRotateRef.current = autoRotate && !prefersReducedMotion;
   const [tooltip, setTooltip] = useState<TooltipState | null>(null);
 
   const onSelectNoteByTitleRef = useRef(onSelectNoteByTitle);
@@ -1146,15 +1157,13 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       initialRect.width || container.clientWidth || 800,
       initialRect.height || container.clientHeight || 600,
     );
-    let ensureLoop = () => {};
-    let pauseLoop = () => {};
     const resizeObserver = new ResizeObserver((entries) => {
       const entry = entries[0];
       if (!entry) return;
       const { width, height } = entry.contentRect;
       if (width > 0 && height > 0) {
         applySize(width, height);
-        ensureLoop();
+        invalidate();
       }
     });
     resizeObserver.observe(container);
@@ -1223,6 +1232,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     // Binary graphs know only indices: fetch a node's record when it is needed,
     // one hover lookup at a time.
     let hoverLookup = false;
+    let tooltipDue = false;
     const lookupNode = async (index: number, urgent = false): Promise<GraphNode | undefined> => {
       const brain = binaryRef.current;
       if (!brain) return undefined;
@@ -1230,6 +1240,8 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       const node = await brain.resolveNode(index, urgent).catch(() => null);
       if (!node || target !== nodesByIndexRef.current) return undefined;
       target[index] = node;
+      tooltipDue = true;
+      invalidate();
       return node;
     };
     lookupNodeRef.current = (index) => lookupNode(index, true);
@@ -1263,6 +1275,8 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       const prev = hoveredIndexRef.current;
       if (prev === index) return;
       hoveredIndexRef.current = index;
+      tooltipDue = true;
+      invalidate();
       // Hover boost/halo/scale ease over ~100ms in the RAF loop instead of
       // snapping in one frame.
       if (prev >= 0) hoverAnimIndicesRef.current.add(prev);
@@ -1303,6 +1317,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       pointerX = event.clientX;
       pointerY = event.clientY;
       pointerDirty = true;
+      invalidate();
     };
     const onPointerLeave = () => {
       pointerInside = false;
@@ -1349,21 +1364,16 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
     canvas.addEventListener('pointercancel', onPointerCancel);
     canvas.addEventListener('contextmenu', onContextMenu);
 
-    let raf = 0;
-    let lastFrame = performance.now();
     let lastTooltipAt = 0;
-    const canRender = () => !document.hidden && container.clientWidth > 0 && container.clientHeight > 0;
-    const tick = (now: number) => {
-      raf = 0;
-      // Pause physics, shader-time updates and WebGL rendering entirely while
-      // the window is hidden or the graph container has no layout size.
-      if (!canRender()) {
-        lastFrame = now;
-        return;
-      }
-      const dt = Math.min(0.05, Math.max(0, (now - lastFrame) / 1000));
-      lastFrame = now;
-      if (!reduceMotionRef.current) shaderTimeRef.current += dt;
+    /** How much a running trace keeps the shaders moving, eased out when it ends. */
+    let traceDrive = 0;
+    const canRender = () => container.clientWidth > 0 && container.clientHeight > 0;
+    /** Draws one frame; true while something is still on its way. */
+    const drawFrame = (now: number, dt: number, energy: number): boolean => {
+      const focused = document.hasFocus();
+      const traceRunning = traceRunningRef.current && focused && !reduceMotionRef.current;
+      traceDrive = traceRunning ? 1 : Math.max(0, traceDrive - dt);
+      if (!reduceMotionRef.current) shaderTimeRef.current += dt * Math.max(energy, traceDrive);
       const time = shaderTimeRef.current;
       const cortexMat = cortexMaterialRef.current;
       if (cortexMat) cortexMat.uniforms.uTime.value = time;
@@ -1570,7 +1580,10 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
         controls.target.lerpVectors(resetAnim.fromTarget, HOME_TARGET, eased);
         if (progress >= 1) resetAnimRef.current = null;
       }
-      controls.update();
+      // Auto-rotate only turns while someone can be looking at it.
+      controls.autoRotate = autoRotateRef.current && focused;
+      const cameraMoved = controls.update();
+      if (cameraMoved) tooltipDue = true;
       camera.updateMatrixWorld();
       camera.matrixWorldInverse.copy(camera.matrixWorld).invert();
 
@@ -1582,6 +1595,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
         const hovered = hoveredIndexRef.current;
         if (hovered >= 0 && now - lastTooltipAt > 70) {
           lastTooltipAt = now;
+          tooltipDue = false;
           const node = nodesByIndexRef.current[hovered];
           const screen = projectPlacementIndex(hovered);
           if (node && screen) {
@@ -1621,30 +1635,37 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
         // render directly with crisp non-bloom alpha blending.
         renderer.render(scene, camera);
       }
-      raf = requestAnimationFrame(tick);
+      return (
+        cameraMoved ||
+        controls.autoRotate ||
+        traceDrive > 0 ||
+        hoverAnim.size > 0 ||
+        stateAnimatingRef.current ||
+        resetAnimRef.current !== null ||
+        Math.abs(traceFadeRef.current - (traceGlowRef.current ? 1 : 0)) > 0.0005 ||
+        (Object.keys(ht) as Array<keyof typeof ht>).some((key) => hs[key] !== ht[key]) ||
+        (tooltipDue && pointerInside && hoveredIndexRef.current >= 0)
+      );
     };
-    const startLoop = () => {
-      if (!canRender() || raf !== 0) return;
-      lastFrame = performance.now();
-      raf = requestAnimationFrame(tick);
-    };
-    ensureLoop = startLoop;
-    pauseLoop = () => {
-      if (raf !== 0) {
-        cancelAnimationFrame(raf);
-        raf = 0;
-      }
-    };
-    const onVisibilityChange = () => {
-      if (document.hidden) pauseLoop();
-      else startLoop();
-    };
-    document.addEventListener('visibilitychange', onVisibilityChange);
-    startLoop();
+    ambientRef.current = registerAmbient({
+      frame: drawFrame,
+      isVisible: canRender,
+      drifts: () => !reduceMotionRef.current,
+    });
+    // The wheel and a drag move the camera between frames.
+    controls.addEventListener('change', invalidate);
+    canvas.addEventListener('pointerup', invalidate);
+    canvas.addEventListener('webglcontextrestored', invalidate);
+    // Auto-rotate stops with the window's focus and starts again with it.
+    window.addEventListener('focus', invalidate);
 
     return () => {
-      document.removeEventListener('visibilitychange', onVisibilityChange);
-      pauseLoop();
+      ambientRef.current?.dispose();
+      ambientRef.current = null;
+      window.removeEventListener('focus', invalidate);
+      controls.removeEventListener('change', invalidate);
+      canvas.removeEventListener('pointerup', invalidate);
+      canvas.removeEventListener('webglcontextrestored', invalidate);
       resizeObserver.disconnect();
       canvas.removeEventListener('pointermove', onPointerMove);
       canvas.removeEventListener('pointerleave', onPointerLeave);
@@ -1684,7 +1705,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       hoveredIndexRef.current = -1;
       renderer.dispose();
     };
-  }, [applyInstanceAt, projectPlacementIndex]);
+  }, [applyInstanceAt, projectPlacementIndex, invalidate]);
 
   // ── Content build: dormant cortex + living neurons / instanced note spheres ─
   useEffect(() => {
@@ -1834,7 +1855,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       noteHoverAttrRef.current = across(hoverWeights, hoverAttrs);
       noteStateAttrRef.current = across(stateArray, stateAttrs);
       if (isBinary) {
-        upload = runSlicedUpload({ total: count, sliceSize: BRAIN_BUFFER_SLICE_NODES, onSlice: addSlice });
+        upload = runSlicedUpload({ total: count, sliceSize: BRAIN_BUFFER_SLICE_NODES, onSlice: (start, end) => { addSlice(start, end); invalidate(); } });
       } else {
         addSlice(0, count);
       }
@@ -2088,6 +2109,7 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
         group.add(pulses);
         pulseMaterialRef.current = pulseMat;
       }
+      invalidate();
     };
 
     if (isBinary) {
@@ -2511,9 +2533,8 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
   useEffect(() => {
     const controls = controlsRef.current;
     if (!controls) return;
-    controls.autoRotate = autoRotate && !prefersReducedMotion;
     controls.autoRotateSpeed = autoRotateSpeed;
-  }, [autoRotate, autoRotateSpeed, prefersReducedMotion, webglFailed]);
+  }, [autoRotateSpeed, webglFailed]);
 
   const handleResetCamera = useCallback(() => {
     const camera = cameraRef.current;
@@ -2524,15 +2545,24 @@ export const GraphBrain3D: React.FC<GraphBrain3DProps> = ({
       camera.position.copy(HOME_POSITION);
       controls.target.copy(HOME_TARGET);
       controls.update();
+      invalidate();
       return;
     }
+    invalidate();
     resetAnimRef.current = {
       start: performance.now(),
       duration: 600,
       fromPos: camera.position.clone(),
       fromTarget: controls.target.clone(),
     };
-  }, []);
+  }, [invalidate]);
+
+  // Every commit may have changed something the frame reads (data, placement,
+  // theme, colours, sizes, focus, trace, settings), so each one redraws once.
+  // Declared after the effects above, which prepare what that frame draws.
+  useEffect(() => {
+    invalidate();
+  });
 
   const withPaneClose = (items: ContextMenuEntry[]): ContextMenuEntry[] => {
     if (!onClose) return items;

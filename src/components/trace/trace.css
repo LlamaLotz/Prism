@@ -792,3 +792,18 @@
     transition: none;
   }
 }
+
+/* A finished trace rests with the rest of the app: its marks move only while
+   someone is there (data-graph-moving), then hold still. */
+.graph-canvas[data-trace-running="false"]:not([data-graph-moving]) :is(
+  .trace-node-halo,
+  .links line.trace-selected-path,
+  .trace-flow,
+  .trace-edge-pulse,
+  .trace-neuron__bloom,
+  .trace-neuron__halo,
+  .trace-neuron__ring,
+  .trace-beacon__pulse
+) {
+  animation-play-state: paused;
+}
