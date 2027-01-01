@@ -2851,7 +2851,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   </Field>
                   <Field
                     label="Version history retention"
-                    hint="Delete history older than this many days (0 = keep all)."
+                    hint="Delete history older than this many days (0 = no age limit). Older versions are thinned out to save space."
                   >
                     <NumberField
                       label="Version history retention"
