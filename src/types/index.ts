@@ -1503,12 +1503,10 @@ export const tauriAPI = {
       return { success: false, error: err.toString() };
     }
   },
-  runIngestionScript: async (data: { scriptCommand: string; vaultPath: string }): Promise<{ success: boolean; output: string }> => {
+  // Runs the command stored in the saved settings, never one passed from here.
+  runIngestionScript: async (data: { vaultPath: string }): Promise<{ success: boolean; output: string }> => {
     try {
-      const output = await invoke<string>('run_ingestion_script', { 
-        scriptCommand: data.scriptCommand, 
-        vaultPath: data.vaultPath 
-      });
+      const output = await invoke<string>('run_ingestion_script', { vaultPath: data.vaultPath });
       return { success: true, output };
     } catch (err: any) {
       return { success: false, output: err.toString() };

@@ -1042,7 +1042,7 @@ export const Editor: React.FC<EditorProps> = ({
     }
     let cancelled = false;
     linkerService
-      .initLinker(['**/*.md'])
+      .initLinker()
       .then(() => {
         if (!cancelled) setIsLinkerReady(true);
       })

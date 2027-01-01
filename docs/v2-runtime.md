@@ -16,18 +16,15 @@ Legacy embedding rows are preserved but are not reused without matching input an
 
 All new command arguments and results use camelCase.
 
-- `knowledge_snapshot()` returns active scope, generation, revision and latest event sequence.
-- `get_knowledge_blocks(noteId, offset, limit)` accepts a stable note ID or legacy path and returns at most 100 live blocks with provenance and source ranges.
 - `search_knowledge({ text, mode, folder?, tag?, offset?, limit? })` supports lexical, semantic and hybrid retrieval. Responses contain note/block IDs, snippets, component scores, degraded status and a next offset. Folder filters are absolute directory paths. The candidate window is bounded to 1,000 notes; pages contain at most 100 results.
 - Lexical retrieval uses FTS5/BM25 and the best block per note. Hybrid retrieval uses reciprocal rank fusion with `k=60`. Searches do not download models. An unloaded semantic model produces an explicit lexical fallback.
-- `get_relations({ noteId?, kinds?, offset?, limit? })` exposes explicit wiki/block edges, tags and folders. Incoming edges are derived from outgoing edges. Semantic relations are computed on demand for an explicitly selected note and require the loaded local model. Ambiguous note titles remain unresolved; block anchors resolve only to a unique live block.
 - `plan_retrieval({ query, activeNoteId?, budgetChars?, offset?, limit? })` and `get_context` (alias) implement the Phase 2a Retrieval Planner + Context Builder. Every AI request can go through the Knowledge Runtime: active note → explicit wiki/block edges → backlinks → tags → semantic neighbors → graph-aware reranking → budget packing. Ranking is `RRF(k=60) + 0.30 explicit + 0.20 graph proximity (1-hop) + 0.15 tag overlap + 0.10 folder sibling` (deterministic tie-break by `noteId`). Results are block-level with `citation` (`path#^anchor` or `path#blockId`), heading path, snippet and `scores{lexical, semantic, rrf, explicit, graphProximity, tagOverlap, folderSibling, finalScore}`. Context text is budget-packed (default 12k chars, active note first when its header fits, body capped at 4k Unicode scalar characters). Degraded lexical-only status is returned when embeddings are not loaded. No model download, no network. Vault-scoped like `search_knowledge`.
 - Legacy graph and backlink commands project the canonical index into their existing response shapes. Mention suggestions remain separate from explicit links.
 - `list_knowledge_jobs()` returns the latest 100 jobs for the active vault. `cancel_knowledge_job(id)` requests cooperative cancellation.
 - `execute_model({ task, messages })` routes current text-generation tasks to the selected compatible provider. Unsupported capabilities return an error rather than selecting another model.
 - `list_approvals()` and `resolve_approval(id, approved)` handle request-bound cloud consent. Approvals expire after ten minutes and are invalidated by vault changes.
 
-`knowledge-event` contains a sequence, vault ID, event kind and entity ID. Consumers can recover by requesting a fresh snapshot. The UI periodically refreshes approvals and jobs as well as listening to events.
+`knowledge-event` contains a sequence, vault ID, event kind and entity ID. The UI periodically refreshes approvals and jobs as well as listening to events.
 
 ## Execution and privacy
 

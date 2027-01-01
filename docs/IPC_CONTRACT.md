@@ -3203,3 +3203,10 @@ interface IndexMaintenanceProgress {
 - Accepts only `http`, `https` and `mailto` (with an address), no control characters, no user name or password in the URL, at most 8192 bytes.
 - Errors: `This link cannot be opened.`, or `Could not open the system browser: …`.
 - The window itself loads only the app's own origin, the dev server, `prism-media`, `blob:` and `about:` pages.
+
+## File access of commands
+
+- `apply_approved_links`, `duplicate_note`, `add_denied_link`, `get_denied_links` and `remove_denied_link` refuse a path outside the active vault (`Path is outside the active vault`, or `Path contains '..'`). `apply_approved_links` also refuses anything but a Markdown note.
+- `run_ingestion_script`: `invoke('run_ingestion_script', { vaultPath })`. It runs `ingestionScript` from the saved settings, after the usual approval. A command line passed by the window is ignored.
+- `init_linker` takes no arguments.
+- Removed, nothing called them: `linker_scan`, `linker_diff`, `linker_apply`, `read_file`, `get_relations`, `get_knowledge_blocks`, `knowledge_snapshot`.

@@ -88,21 +88,6 @@ pub struct AppState {
     pub dictionary_revision: AtomicU64,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone)]
-pub struct Delta {
-    pub added: Vec<String>,
-    pub removed: Vec<String>,
-}
-
-impl From<linker::differ::Delta> for Delta {
-    fn from(d: linker::differ::Delta) -> Self {
-        Delta {
-            added: d.added,
-            removed: d.removed,
-        }
-    }
-}
-
 #[tauri::command]
 async fn open_external_url(url: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || auth::open_external(&url))
@@ -385,6 +370,8 @@ fn duplicate_note_impl(
     if path_util::relative_to(&scope.root, &logical).is_none() {
         return Err("INVALID_INPUT: sourcePath is outside the vault".into());
     }
+    // `relative_to` compares spellings; this resolves ".." and links.
+    knowledge::validate_path(app, &logical)?;
     if !path_util::is_markdown_path(&logical) {
         return Err("INVALID_INPUT: sourcePath must be a Markdown note".into());
     }
@@ -557,11 +544,11 @@ async fn scan_unlinked_mentions(
 }
 
 #[tauri::command]
-async fn init_linker(app_handle: tauri::AppHandle, patterns: Vec<String>) -> Result<(), String> {
-    offload::write(move || init_linker_blocking(app_handle, patterns)).await
+async fn init_linker(app_handle: tauri::AppHandle) -> Result<(), String> {
+    offload::write(move || init_linker_blocking(app_handle)).await
 }
 
-fn init_linker_blocking(app_handle: tauri::AppHandle, patterns: Vec<String>) -> Result<(), String> {
+fn init_linker_blocking(app_handle: tauri::AppHandle) -> Result<(), String> {
     let state = app_handle.state::<AppState>();
     // Ensure the canonical app-data database exists, then point the engine at it
     let conn = db::init_db(&app_handle)?;
@@ -570,7 +557,7 @@ fn init_linker_blocking(app_handle: tauri::AppHandle, patterns: Vec<String>) -> 
     let path = db::db_path(&app_handle)?;
     let path_str = path.to_string_lossy().to_string();
 
-    let engine = LinkerEngine::new(&path_str, patterns)?;
+    let engine = LinkerEngine::new(&path_str)?;
     let mut linker = state.linker.lock().unwrap();
     *linker = Some(engine);
     let mut path_guard = state.db_path.lock().unwrap();
@@ -1059,67 +1046,6 @@ fn stop_watching_vault_blocking(app_handle: tauri::AppHandle) -> Result<(), Stri
     Ok(())
 }
 
-#[tauri::command]
-async fn linker_scan(
-    app_handle: tauri::AppHandle,
-    file_path: String,
-) -> Result<Vec<String>, String> {
-    offload::read(move || linker_scan_blocking(app_handle, file_path)).await
-}
-
-fn linker_scan_blocking(
-    app_handle: tauri::AppHandle,
-    file_path: String,
-) -> Result<Vec<String>, String> {
-    let state = app_handle.state::<AppState>();
-    let linker = state.linker.lock().unwrap();
-    let engine = linker.as_ref().ok_or("Linker engine not initialized")?;
-    engine.scan_file(&file_path).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn linker_diff(
-    app_handle: tauri::AppHandle,
-    file_path: String,
-) -> Result<Option<Delta>, String> {
-    offload::read(move || linker_diff_blocking(app_handle, file_path)).await
-}
-
-fn linker_diff_blocking(
-    app_handle: tauri::AppHandle,
-    file_path: String,
-) -> Result<Option<Delta>, String> {
-    let state = app_handle.state::<AppState>();
-    let linker = state.linker.lock().unwrap();
-    let engine = linker.as_ref().ok_or("Linker engine not initialized")?;
-    let diff = engine.diff_file(&file_path).map_err(|e| e.to_string())?;
-    Ok(diff.map(Delta::from))
-}
-
-#[tauri::command]
-async fn linker_apply(
-    app_handle: tauri::AppHandle,
-    file_path: String,
-) -> Result<bool, String> {
-    offload::write(move || linker_apply_blocking(app_handle, file_path)).await
-}
-
-fn linker_apply_blocking(
-    app_handle: tauri::AppHandle,
-    file_path: String,
-) -> Result<bool, String> {
-    let state = app_handle.state::<AppState>();
-    let _mutation = knowledge::operations::lock()?;
-    let mut linker = state.linker.lock().unwrap();
-    let engine = linker.as_mut().ok_or("Linker engine not initialized")?;
-    let applied = engine.apply_file(&file_path).map_err(|e| e.to_string());
-    match applied {
-        // The only database write comes after the file's.
-        Err(error) => written_note_later(&app_handle, &file_path, error).map(|()| true),
-        done => done,
-    }
-}
-
 /// `late_index::or_later` for a command that wrote `file_path` itself.
 fn written_note_later(app: &tauri::AppHandle, file_path: &str, error: String) -> Result<(), String> {
     let scope = knowledge::current(app)?;
@@ -1147,6 +1073,10 @@ fn apply_approved_links_blocking(
     let engine = linker.as_mut().ok_or("Linker engine not initialized")?;
 
     let path = Path::new(&file_path);
+    knowledge::validate_path(&app_handle, path)?;
+    if !path_util::is_markdown_path(path) {
+        return Err("Unsupported note file type".into());
+    }
     let mut content = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
 
     // Rewrite the body first: replace each approved mention with a real
@@ -1206,6 +1136,7 @@ async fn add_denied_link(
 ) -> Result<(), String> {
     let _writing = crate::offload::writing();
     tauri::async_runtime::spawn_blocking(move || {
+        knowledge::validate_path(&app_handle, Path::new(&note_path))?;
         let conn = db::init_db(&app_handle)?;
         db::add_denied_link(&conn, &note_path, &kind, &target, matched_text.as_deref())
     })
@@ -1219,6 +1150,7 @@ async fn get_denied_links(
     note_path: String,
 ) -> Result<Vec<db::DeniedLink>, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        knowledge::validate_path(&app_handle, Path::new(&note_path))?;
         let conn = db::init_db(&app_handle)?;
         // Drop ghost entries (formatted/unlinked text, deleted blocks) before
         // returning, so the Denied/Hidden tabs only show live links.
@@ -1240,6 +1172,7 @@ async fn remove_denied_link(
 ) -> Result<(), String> {
     let _writing = crate::offload::writing();
     tauri::async_runtime::spawn_blocking(move || {
+        knowledge::validate_path(&app_handle, Path::new(&note_path))?;
         let conn = db::init_db(&app_handle)?;
         db::remove_denied_link(
             &conn,
@@ -1558,24 +1491,6 @@ async fn write_file(
         atomic_write_note_file(&physical, &content)?;
 
         knowledge::late_index::saved(&app_handle, &scope, &file_id, &physical, &content)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-async fn read_file(app_handle: tauri::AppHandle, file_path: String) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let target = if let Ok(scope) = knowledge::current(&app_handle) {
-            let router = relocation::router_from_app(&app_handle);
-            let logical =
-                relocation::logical_path_for_input(&router, &scope.root, Path::new(&file_path));
-            router.resolve_physical_for_read(&scope.root, &logical)
-        } else {
-            PathBuf::from(&file_path)
-        };
-        knowledge::note_io::revision(&target)?;
-        fs::read_to_string(&target).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -2258,10 +2173,13 @@ fn rename_file_blocking(
 #[tauri::command]
 async fn run_ingestion_script(
     app: tauri::AppHandle,
-    script_command: String,
     vault_path: String,
 ) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        // Never a command line handed in by the window.
+        let script_command = config::load_runtime_config(&app)
+            .unwrap_or_default()
+            .ingestion_script;
         let key = knowledge::blocks::hash(&script_command);
         knowledge::jobs::run(
             &app,
@@ -4226,10 +4144,7 @@ pub fn run() {
             study::podcast_tts::study_preview_voice,
             study::study_podcast_audio,
             study::podcast_tts::study_generate_podcast_audio,
-            knowledge::knowledge_snapshot,
-            knowledge::get_knowledge_blocks,
             knowledge::search::search_knowledge,
-            knowledge::search::get_relations,
             knowledge::retrieval::plan_retrieval,
             knowledge::retrieval::get_context,
             knowledge::documents::prepare_document_import,
@@ -4272,9 +4187,6 @@ pub fn run() {
             get_incoming_backlinks,
             start_watching_vault,
             stop_watching_vault,
-            linker_scan,
-            linker_diff,
-            linker_apply,
             apply_approved_links,
             add_denied_link,
             get_denied_links,
@@ -4304,7 +4216,6 @@ pub fn run() {
             select_ingest_folder,
             select_folder,
             write_file,
-            read_file,
             create_file,
             create_folder,
             delete_folder,
@@ -4549,6 +4460,40 @@ mod navigation_tests {
             assert!(!navigation_allowed(&url(refused), None), "{refused}");
         }
         assert!(!navigation_allowed(&url("http://localhost:3000/"), Some(&dev)));
+    }
+}
+
+#[cfg(test)]
+mod command_scope_tests {
+    /// The function's own text, up to the next command.
+    fn body(name: &str) -> &'static str {
+        let source = include_str!("lib.rs");
+        let start = source
+            .find(&format!("fn {name}("))
+            .unwrap_or_else(|| panic!("no function {name}"));
+        let rest = &source[start..];
+        &rest[..rest.find("\n#[tauri::command]").unwrap_or(rest.len())]
+    }
+
+    #[test]
+    fn commands_that_take_a_note_path_check_it_lies_in_the_vault() {
+        for name in [
+            "apply_approved_links_blocking",
+            "duplicate_note_impl",
+            "add_denied_link",
+            "get_denied_links",
+            "remove_denied_link",
+        ] {
+            assert!(body(name).contains("knowledge::validate_path("), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_ingestion_command_line_comes_from_the_saved_settings() {
+        let body = body("run_ingestion_script");
+        assert!(!body.contains("script_command: String"));
+        assert!(body.contains(".ingestion_script"));
+        assert!(body.contains("knowledge::models::authorize("));
     }
 }
 
