@@ -883,7 +883,7 @@ fn reconcile_vault(app: &AppHandle, root: &Path, reason: &str) {
     }
 }
 
-fn reconcile_folders(app: &AppHandle, root: &Path, folders: &[PathBuf], reason: &str) {
+pub(crate) fn reconcile_folders(app: &AppHandle, root: &Path, folders: &[PathBuf], reason: &str) {
     let tries = std::cell::Cell::new(0);
     let index = || crate::engine::indexer::index_vault_subtrees(root, app.clone(), None, folders);
     match crate::vault_tree::index_in_background(&|| watched(app, root), &tries, index) {

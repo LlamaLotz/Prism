@@ -34,6 +34,7 @@ pub mod linker;
 pub mod menu;
 mod path_util;
 mod purge;
+mod trash;
 mod structure;
 mod topics;
 mod vault_tree;
@@ -1759,7 +1760,7 @@ async fn delete_folder(
     vault_path: String,
     relative_path: String,
     only_if_empty: Option<bool>,
-) -> Result<(), String> {
+) -> Result<Option<trash::Item>, String> {
     crate::offload::write(move || delete_folder_blocking(app_handle, vault_path, relative_path, only_if_empty)).await
 }
 
@@ -1768,7 +1769,7 @@ fn delete_folder_blocking(
     vault_path: String,
     relative_path: String,
     only_if_empty: Option<bool>,
-) -> Result<(), String> {
+) -> Result<Option<trash::Item>, String> {
     let mutation = knowledge::operations::lock()?;
     let root = path_util::resolve_vault_root(Path::new(&vault_path))?;
     let validated_relative_path = validate_vault_relative_path(&relative_path, false)?;
@@ -1833,7 +1834,7 @@ fn delete_folder_blocking(
             .map(|mut it| it.next().is_none())
             .unwrap_or(false);
         if !is_empty {
-            return Ok(());
+            return Ok(None);
         }
     }
 
@@ -1842,28 +1843,31 @@ fn delete_folder_blocking(
         .unwrap_or_else(|| validated_relative_path.to_string_lossy().replace('\\', "/"));
     let folder_id = path_util::path_id(&logical);
     let vault_id = active.as_ref().map(|s| s.vault_id.clone()).unwrap_or_default();
-    let conn = db::init_db(&app_handle).ok();
+    let conn = db::init_db(&app_handle)?;
     // Recorded first: a run cut short is finished when the vault is next opened.
-    if let Some(conn) = &conn {
-        purge::request(conn, &vault_id, &folder_id)?;
-    }
-    // The files can take long to remove; other notes are saved meanwhile, and
-    // nothing is written into this folder.
+    purge::request(&conn, &vault_id, &folder_id)?;
+    // A large folder's rows take long to remove; other notes are saved
+    // meanwhile, and nothing is written into this folder.
     let deleting = purge::Deleting::new(&logical);
     drop(mutation);
     suppress_self_write(&dir, SELF_WRITE_MASK_MS);
     // Removing many files takes longer than a short mask: their events would
     // reach the watcher and be handled one by one.
     let _mask = engine::indexer::hold_mask(std::slice::from_ref(&dir));
-    if let Err(e) = fs::remove_dir_all(&dir) {
-        // Some files may be gone without the watcher having seen it.
-        vault_tree::note_missed_changes(&tree_root);
-        if let Some(conn) = &conn {
-            let _ = purge::cancel(conn, &vault_id, &folder_id);
+    let removed = if only_if_empty.unwrap_or(false) {
+        // Never with anything in it, so there is nothing to keep.
+        fs::remove_dir(&dir).map(|()| None).map_err(|e| format!("Failed to delete folder: {e}"))
+    } else {
+        trash::move_to_trash(&conn, &tree_root, &logical, &dir, trash::Kind::Folder).map(Some)
+    };
+    let item = match removed {
+        Ok(item) => item,
+        Err(e) => {
+            let _ = purge::cancel(&conn, &vault_id, &folder_id);
+            return Err(e);
         }
-        return Err(format!("Failed to delete folder: {e}"));
-    }
-    if let Some(conn) = conn {
+    };
+    {
         let root_key = vault_tree::vault_root_key(&tree_root);
         // Out of view now; the rest of the rows go behind the command.
         let hidden = purge::hide(
@@ -1898,7 +1902,7 @@ fn delete_folder_blocking(
             None => purge::drain(&conn, &vault_id)?,
         }
     }
-    Ok(())
+    Ok(item)
 }
 
 #[tauri::command]
@@ -2052,14 +2056,14 @@ fn rename_folder_blocking(
 async fn delete_file(
     app_handle: tauri::AppHandle,
     file_path: String,
-) -> Result<(), String> {
+) -> Result<Option<trash::Item>, String> {
     crate::offload::write(move || delete_file_blocking(app_handle, file_path)).await
 }
 
 fn delete_file_blocking(
     app_handle: tauri::AppHandle,
     file_path: String,
-) -> Result<(), String> {
+) -> Result<Option<trash::Item>, String> {
     let _mutation = knowledge::operations::lock()?;
     let scope = knowledge::current(&app_handle)?;
     let router = relocation::router_from_app(&app_handle);
@@ -2067,10 +2071,12 @@ fn delete_file_blocking(
     let physical = router.resolve_physical_for_read(&scope.root, &logical);
     let file_id = path_util::path_id(&logical);
     knowledge::validate_path(&app_handle, &logical)?;
+    let mut item = None;
     if physical.exists() {
+        let conn = db::init_db(&app_handle)?;
         suppress_self_write(&physical, SELF_WRITE_MASK_MS);
         suppress_self_write(&logical, SELF_WRITE_MASK_MS);
-        fs::remove_file(&physical).map_err(|e| e.to_string())?;
+        item = Some(trash::move_to_trash(&conn, &scope.root, &logical, &physical, trash::Kind::Note)?);
     }
     // The masked Remove event never reaches the watcher, so purge the note's
     // graph rows and folder summary count here.
@@ -2099,7 +2105,7 @@ fn delete_file_blocking(
             draft,
         );
     }
-    Ok(())
+    Ok(item)
 }
 
 fn table_has_note_id_column(conn: &rusqlite::Connection, table: &str) -> bool {
@@ -4280,6 +4286,10 @@ pub fn run() {
             record_note_version,
             reconstruct_note_version,
             get_note_history,
+            trash::list_trash,
+            trash::restore_trash_item,
+            trash::delete_trash_item,
+            trash::empty_trash,
             get_runtime_config,
             save_runtime_config,
             get_ingestion_engine_status,

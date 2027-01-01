@@ -2,6 +2,7 @@ import { AIRoutingSettings } from './AIRoutingSettings';
 import { ProviderOnboarding } from './ProviderOnboarding';
 import { WebSearchMcpSettings } from './WebSearchMcpSettings';
 import { ResearchSettings } from './ResearchSettings';
+import { RecentlyDeleted } from './RecentlyDeleted';
 import { appController } from '../services/appController';
 import { toast } from '../services/toast';
 import { DEFAULT_SETTINGS, MIN_LIQUID_GLASS_OPACITY, clampBrainNodeSize } from '../defaultSettings';
@@ -1565,6 +1566,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     </ActionButton>
                   </div>
                 </div>
+
+                {settings.vaultPath && <RecentlyDeleted key={settings.vaultPath} />}
 
                 <div className="mt-5 rounded-xl border border-slate-800 bg-slate-900/40 p-5">
                   <div className="flex items-center justify-between mb-3">

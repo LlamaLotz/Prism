@@ -2,6 +2,7 @@ import { afterSaves, forgetUnsaved, readNote, writeNote } from '../services/note
 import { serialQueue } from '../services/serialQueue';
 import { fitsHistory, reportCheckpointFailure } from '../services/noteHistory';
 import { invoke } from '@tauri-apps/api/core';
+import type { TrashItem } from '../services/trash';
 
 // Contract mirrors for the offline structure commands. The service owns the
 // implementation and request/response docs; these re-exports keep the shared
@@ -1475,11 +1476,11 @@ export const tauriAPI = {
       return { success: false, error: err.toString() };
     }
   },
-  deleteFile: async (filePath: string): Promise<{ success: boolean; error?: string }> => {
+  deleteFile: async (filePath: string): Promise<{ success: boolean; item?: TrashItem | null; error?: string }> => {
     try {
-      await afterSaves(filePath, () => invoke('delete_file', { filePath }));
+      const item = await afterSaves(filePath, () => invoke<TrashItem | null>('delete_file', { filePath }));
       forgetUnsaved(filePath);
-      return { success: true };
+      return { success: true, item };
     } catch (err: any) {
       return { success: false, error: err.toString() };
     }
@@ -1495,17 +1496,17 @@ export const tauriAPI = {
       return { success: false, error: err.toString() };
     }
   },
-  deleteFolder: async (data: { vaultPath: string; relativePath: string; onlyIfEmpty?: boolean }): Promise<{ success: boolean; error?: string }> => {
+  deleteFolder: async (data: { vaultPath: string; relativePath: string; onlyIfEmpty?: boolean }): Promise<{ success: boolean; item?: TrashItem | null; error?: string }> => {
     try {
-      await afterSaves(`${data.vaultPath}/${data.relativePath}`, () =>
-        invoke('delete_folder', {
+      const item = await afterSaves(`${data.vaultPath}/${data.relativePath}`, () =>
+        invoke<TrashItem | null>('delete_folder', {
           vaultPath: data.vaultPath,
           relativePath: data.relativePath,
           onlyIfEmpty: data.onlyIfEmpty ?? false,
         }),
       );
       forgetUnsaved(`${data.vaultPath}/${data.relativePath}`);
-      return { success: true };
+      return { success: true, item };
     } catch (err: any) {
       return { success: false, error: err.toString() };
     }

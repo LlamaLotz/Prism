@@ -180,6 +180,9 @@ pub fn validate(root: &Path, path: &Path) -> Result<(), String> {
     if relative.as_os_str().is_empty() {
         return Err(conflict("Path is outside the vault or is its root"));
     }
+    if crate::trash::in_trash(&relative) {
+        return Err(conflict("Recently deleted files are changed only in Settings"));
+    }
     let mut current = root.to_path_buf();
     for part in relative.components() {
         current.push(part);
