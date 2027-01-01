@@ -3851,7 +3851,7 @@ const sidecarPath = (notePath: string): string => {
   // rest of the render, but no hook is allowed after a conditional return.
   if (!note) {
     return (
-      <div className="flex-1 bg-slate-900/30 flex flex-col items-center justify-center p-8 select-none">
+      <div className="backdrop-open flex-1 bg-slate-900/30 flex flex-col items-center justify-center p-8 select-none">
         <div className="text-center space-y-3 max-w-sm">
           <div className="w-16 h-16 rounded-2xl bg-slate-900 border border-slate-800 flex items-center justify-center mx-auto text-brand-400/80 shadow-inner">
             <FileText className="w-8 h-8" />

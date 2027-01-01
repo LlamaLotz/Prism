@@ -1186,8 +1186,10 @@ export interface AppSettings {
      * decorative backdrop blur across Glisse surfaces.
      */
     glossEffects: 'full' | 'balanced' | 'off';
-    /** Background environment rendered behind the app canvas (viewport-level). */
-    backgroundEnvironment: 'none' | 'solar-system' | 'stars' | 'clouds';
+    /** Backdrop drawn behind the app panels. */
+    backgroundEnvironment: 'none' | 'solar-system' | 'stars' | 'clouds' | 'prism';
+    /** Backdrop behind the graphs; 'match' follows the app backdrop. */
+    graphBackdrop: 'none' | 'match' | 'prism' | 'solar-system' | 'stars' | 'clouds';
     /** 3D knowledge-graph visual style: regular force constellation or living brain. */
     graph3dStyle: 'regular' | 'brain';
     /** 3D Brain display mode: living particle brain or explicit note nodes. */

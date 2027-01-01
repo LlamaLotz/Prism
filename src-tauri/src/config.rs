@@ -78,8 +78,11 @@ pub struct AppearanceConfig {
     pub liquid_glass_opacity: f64,
     /// Liquid Gloss optical budget: full, balanced, or off.
     pub gloss_effects: String,
-    /// Viewport-level background environment.
+    /// Backdrop behind the app panels: none, prism, solar-system, stars, clouds.
     pub background_environment: String,
+    /// Backdrop behind the graphs: none, match, or a scene name.
+    #[serde(default = "default_graph_backdrop")]
+    pub graph_backdrop: String,
     /// 3D knowledge-graph visual style: regular, neural, or classic.
     #[serde(default = "default_graph_3d_style")]
     pub graph_3d_style: String,
@@ -348,6 +351,7 @@ impl Default for AppearanceConfig {
             liquid_glass_opacity: 0.93,
             gloss_effects: "balanced".to_string(),
             background_environment: "none".to_string(),
+            graph_backdrop: default_graph_backdrop(),
             graph_3d_style: default_graph_3d_style(),
             brain_display: default_brain_display(),
             dark_variant: default_dark_variant(),
@@ -364,7 +368,21 @@ impl AppearanceConfig {
     /// Normalizes server-clamped fields in place.
     pub fn normalize(&mut self) {
         self.brain_node_size = clamp_brain_node_size(self.brain_node_size);
+        if self.background_environment != "none" && !BACKDROP_SCENES.contains(&self.background_environment.as_str()) {
+            self.background_environment = "none".to_string();
+        }
+        if !matches!(self.graph_backdrop.as_str(), "none" | "match")
+            && !BACKDROP_SCENES.contains(&self.graph_backdrop.as_str())
+        {
+            self.graph_backdrop = default_graph_backdrop();
+        }
     }
+}
+
+const BACKDROP_SCENES: [&str; 4] = ["prism", "solar-system", "stars", "clouds"];
+
+fn default_graph_backdrop() -> String {
+    "prism".to_string()
 }
 
 impl RuntimeConfig {
@@ -776,6 +794,7 @@ mod tests {
         assert!(!json.contains("\"glassEngine\""), "retired glassEngine must not be serialized");
         assert!(json.contains("\"glossEffects\""));
         assert!(json.contains("\"backgroundEnvironment\""));
+        assert!(json.contains("\"graphBackdrop\""));
         assert!(json.contains("\"graph3dStyle\""));
         assert!(json.contains("\"brainDisplay\""));
         assert!(json.contains("\"webSearchMcpEnabled\""));
@@ -793,6 +812,33 @@ mod tests {
         assert_eq!(back.system.version_retention_days, 0);
         assert_eq!(back.omni_route.auth_mode, "api_key");
         assert!(!back.web_search_mcp_enabled);
+    }
+
+    #[test]
+    fn backdrop_settings_default_round_trip_and_normalise() {
+        let mut old = serde_json::to_value(RuntimeConfig::default()).unwrap();
+        old["appearance"].as_object_mut().unwrap().remove("graphBackdrop");
+        old["appearance"]["backgroundEnvironment"] = "stars".into();
+        let mut loaded: RuntimeConfig = serde_json::from_value(old).unwrap();
+        loaded.normalize();
+        assert_eq!(loaded.appearance.graph_backdrop, "prism");
+        assert_eq!(loaded.appearance.background_environment, "stars");
+
+        for (graph, app) in [("none", "prism"), ("match", "clouds"), ("solar-system", "none")] {
+            loaded.appearance.graph_backdrop = graph.into();
+            loaded.appearance.background_environment = app.into();
+            let mut back: RuntimeConfig =
+                serde_json::from_str(&serde_json::to_string(&loaded).unwrap()).unwrap();
+            back.normalize();
+            assert_eq!(back.appearance.graph_backdrop, graph);
+            assert_eq!(back.appearance.background_environment, app);
+        }
+
+        loaded.appearance.graph_backdrop = "aurora".into();
+        loaded.appearance.background_environment = "match".into();
+        loaded.normalize();
+        assert_eq!(loaded.appearance.graph_backdrop, "prism");
+        assert_eq!(loaded.appearance.background_environment, "none");
     }
 
     #[test]
