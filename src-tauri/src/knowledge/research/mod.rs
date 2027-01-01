@@ -1159,6 +1159,27 @@ mod tests {
     }
 
     #[test]
+    fn a_follow_up_gets_every_sign_and_figure_of_the_stored_passages() {
+        let (_dir, root) = root();
+        let raw = "## Cold\n- -5 \u{b0}C overnight, +3% growth\n> 50 mg a day is the #1 pick at 2 ** 8 | 10 h";
+        let mut previous = session();
+        previous.candidates = vec![serde_json::from_value(json!({
+            "key": "web:abc", "title": "Cold", "url": "https://a.example/", "domain": "a.example",
+            "snippet": "", "extractedChars": 0, "relevance": Relevance::default(),
+            "duplicateOf": null, "why": "", "n": 1, "fullText": false,
+            "passages": [rank::plain_text(raw)],
+        }))
+        .unwrap()];
+        save_session(&root, &previous).unwrap();
+        let stored = load_session(&root, &previous.session_id).unwrap();
+        let taken = earlier(&root, &stored, false);
+        assert_eq!(
+            taken.sources[0].excerpts,
+            ["Cold -5 \u{b0}C overnight, +3% growth > 50 mg a day is the #1 pick at 2 ** 8 | 10 h"]
+        );
+    }
+
+    #[test]
     fn a_run_that_panics_ends_as_failed_and_is_no_longer_running() {
         let (_dir, root) = root();
         let mut session = session();

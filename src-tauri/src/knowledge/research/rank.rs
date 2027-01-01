@@ -153,36 +153,115 @@ pub(crate) fn same_passage(a: &str, b: &str) -> bool {
     short.intersection(&long).count() * 10 >= short.union(&long).count() * 9
 }
 
-/// A passage as a person reads it: no table pipes and rules, heading marks,
-/// bullets, emphasis or link syntax. The model gets the original.
+/// A passage as a person reads it. Only what is clearly Markdown goes: a sign,
+/// a comparison or a pipe in a sentence changes a fact if it is taken for one.
+/// A follow-up gives these passages to the model and the number check.
 pub(crate) fn plain_text(text: &str) -> String {
-    static LINK: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let link = LINK.get_or_init(|| {
-        regex::Regex::new(r"!?\[([^\[\]]*)\]\((?:[^()]|\([^()]*\))*\)").expect("valid pattern")
-    });
-    let linked = link.replace_all(text, "$1");
+    fn pattern(cell: &'static std::sync::OnceLock<regex::Regex>, source: &str) -> &'static regex::Regex {
+        cell.get_or_init(|| regex::Regex::new(source).expect("valid pattern"))
+    }
+    macro_rules! re {
+        ($source:expr) => {{
+            static CELL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+            pattern(&CELL, $source)
+        }};
+    }
+    // Only a target that looks like an address: "items[0](value)" is code.
+    let link = re!(r#"!?\[((?:[^\[\]]|\[[^\[\]]*\])*)\]\((?:https?:|mailto:|www\.|[/#.])(?:[^()\s]|\([^()\s]*\))*(?:[ \t]+"[^"]*")?\)"#);
+    // A link whose address was cut off with the end of the passage.
+    let cut_link = re!(r"!?\[([^\[\]]*)\]\((?:https?://)?[^()\s]*$");
+    // Paired emphasis. "__init__" and "2 ** 8" are not.
+    let stars = re!(r"(^|[^\w*])\*\*([^*\s](?:[^*\n]*[^*\s])?)\*\*($|[^\w*])");
+    let underscores = re!(r"(^|[^\w])__([^_\s][^_\n]*\s[^_\n]*[^_\s])__($|[^\w])");
+    let rule = re!(r"\|(?:[ \t]*(?::-+:?|-+:|-{3,})[ \t]*\|)+(?:[ \t]*(?::-+:?|-+:|-{3,}))?|(?:[ \t]*(?::-+:?|-+:|-{3,})[ \t]*\|)+(?:[ \t]*(?::-+:?|-+:|-{3,}))?");
+    let rule_line = re!(r"^[ \t]*\|?(?:[ \t]*(?::-+:?|-+:|-{3,})[ \t]*\|)+(?:[ \t]*(?::-+:?|-+:|-{3,}))?[ \t]*$");
+    let divider = re!(r"^(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$");
+    let bullet = re!(r"^([-*+\x{2022}\x{2192}])\s+(?:\[[ xX]\]\s+)?");
+    let heading = re!(r"^#{1,6}\s+");
+    // Passages run together on one line keep their later heading marks.
+    let later_heading = re!(r"(\s)#{2,6}\s+");
+    let quote = re!(r"^>\s+([^\d\s])");
+
+    let mut text = link.replace_all(text, "$1").into_owned();
+    text = cut_link.replace(&text, "$1").into_owned();
+    for emphasis in [stars, underscores] {
+        // Twice: neighbours share the character between them.
+        for _ in 0..2 {
+            text = emphasis.replace_all(&text, "${1}${2}${3}").into_owned();
+        }
+    }
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let mut table = vec![false; lines.len()];
+    for at in 0..lines.len() {
+        if !rule_line.is_match(lines[at]) {
+            continue;
+        }
+        table[at] = true;
+        if at > 0 && lines[at - 1].contains('|') {
+            table[at - 1] = true;
+        }
+        for (below, line) in lines.iter().enumerate().skip(at + 1) {
+            if !line.contains('|') {
+                break;
+            }
+            table[below] = true;
+        }
+    }
+    let listed = |at: usize| {
+        let beside = |line: Option<&&str>| line.is_some_and(|line| bullet.is_match(line));
+        beside(at.checked_sub(1).and_then(|before| lines.get(before))) || beside(lines.get(at + 1))
+    };
     let mut out: Vec<String> = Vec::new();
-    for line in linked.lines() {
-        let line = line
-            .trim()
-            .trim_start_matches(|c: char| "#>-*+\u{2022}\u{2192} \t".contains(c));
-        let cells: Vec<&str> = line
-            .split('|')
-            .map(str::trim)
-            .filter(|cell| !cell.chars().all(|c| "-: ".contains(c)))
-            .collect();
-        let line = cells.join(" \u{b7} ");
-        let line = line
-            .replace("**", "")
-            .replace("__", "")
-            .replace("[...]", " ")
-            .replace(['`', '\\'], "");
-        let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    for (at, line) in lines.iter().enumerate() {
+        let mut line = line.to_string();
+        if table[at] || line.starts_with("| ") || line.ends_with(" |") || rule.is_match(&line) {
+            line = rule
+                .replace_all(&line, "|")
+                .split('|')
+                .map(str::trim)
+                .filter(|cell| !cell.is_empty())
+                .collect::<Vec<_>>()
+                .join(" \u{b7} ");
+        }
+        if divider.is_match(&line) {
+            continue;
+        }
+        line = quote.replace(&line, "$1").into_owned();
+        while let Some(found) = bullet.captures(&line) {
+            let rest = &line[found[0].len()..];
+            // "- 5" alone may be minus five.
+            let signed = matches!(&found[1], "-" | "+") && rest.starts_with(|c: char| c.is_ascii_digit());
+            if signed && !listed(at) {
+                break;
+            }
+            line = rest.to_string();
+        }
+        line = heading.replace(&line, "").into_owned();
+        line = later_heading.replace_all(&line, "$1").into_owned();
+        let words: Vec<String> = line.replace("[...]", " ").replace('`', "").split_whitespace().map(unescaped).collect();
+        let line = words.join(" ");
         if !line.is_empty() && line != "..." {
             out.push(line);
         }
     }
     out.join(" ")
+}
+
+/// Drops the backslash before Markdown punctuation, except in a Windows path.
+fn unescaped(word: &str) -> String {
+    if word.contains(":\\") || word.starts_with("\\\\") {
+        return word.to_string();
+    }
+    let mut out = String::with_capacity(word.len());
+    let mut chars = word.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' && chars.peek().is_some_and(|next| "\\*_[](){}#+-.!|>`~".contains(*next)) {
+            out.extend(chars.next());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// The `count` pieces that mention the most terms and figures, in text order.
@@ -660,6 +739,47 @@ mod tests {
             "2. Powerwall Pick \u{b7} Battery Best \u{b7} Powerwall 3 13.5 kWh usable x"
         );
         assert_eq!(plain_text("| Pick | Battery | --- |"), "Pick \u{b7} Battery");
+    }
+
+    #[test]
+    fn signs_comparisons_code_and_paths_are_not_taken_for_markdown() {
+        for text in [
+            "-5 \u{b0}C overnight",
+            "+3% growth",
+            "> 50 mg a day",
+            ">50 mg",
+            "#1 pick",
+            "- 5 \u{b0}C",
+            "C# and F# are .NET languages.",
+            "The shell pipes a | b into the next command.",
+            "-5 \u{b0}C overnight, then 3 - 4 degrees.",
+            "Issue # 12 is still open.",
+            "|x| is the absolute value of x.",
+            "Call items[0](value) to run it.",
+            "2 ** 8 is 256 and a ** b too.",
+            "Citations [1][2] stay.",
+            "Define __init__ in the class.",
+            r"Saved to C:\Users\me\.cache\_x by default, not \n.",
+        ] {
+            assert_eq!(plain_text(text), text);
+        }
+        assert_eq!(plain_text("| Pick | Battery |\n| --- | :---: |\n| A1 | 10 h |"), "Pick \u{b7} Battery A1 \u{b7} 10 h");
+        assert_eq!(
+            plain_text("Pick | Battery\n--- | ---\nA1 | 10 h\nB2 | -4 h"),
+            "Pick \u{b7} Battery A1 \u{b7} 10 h B2 \u{b7} -4 h"
+        );
+        assert_eq!(plain_text("## 2. Best budget pick"), "2. Best budget pick");
+        assert_eq!(plain_text("Intro text. ## 2. Best pick"), "Intro text. 2. Best pick");
+        assert_eq!(plain_text("- one\n* two\n---\n+ three"), "one two three");
+        assert_eq!(plain_text("- 5 kWh\n- 10 kWh"), "5 kWh 10 kWh");
+        assert_eq!(plain_text("> As the maker says"), "As the maker says");
+        assert_eq!(
+            plain_text("See [the guide](https://example.com/a_(b)) and ![a chart](/c.png)."),
+            "See the guide and a chart."
+        );
+        assert_eq!(plain_text("Read [more](https://example.com/very-long"), "Read more");
+        assert_eq!(plain_text("The **best** one, __by a margin__."), "The best one, by a margin.");
+        assert_eq!(plain_text(r"1\. Use a\*b \[sic\]"), "1. Use a*b [sic]");
     }
 
     /// `cargo test --lib ranking_120 -- --ignored --nocapture`
