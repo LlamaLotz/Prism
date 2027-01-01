@@ -188,7 +188,50 @@ test('selected sources are saved as notes once, and the saved note opens', async
   await expect(page.locator('[data-workspace-pane="editor"]')).toContainText('Saved from research.');
 });
 
+const shortfall = (page: Page, value: unknown) => page.evaluate((value) => { (window as any).fixtureShortfall = value; }, value);
+
+test('a save says which pages hold only the excerpt or could not be read', async ({ page }) => {
+  await boot(page);
+  await openSaved(page, { candidates: [source(1), source(2), source(3), source(4)] });
+  const panel = popup(page);
+  await shortfall(page, { excerpts: 1, unreadKeys: ['web:4'] });
+  await panel.getByRole('button', { name: /^Show all/ }).click();
+  for (const n of [1, 2, 3, 4]) await panel.getByRole('checkbox', { name: `Select Reef study ${n}` }).check();
+  await panel.getByRole('button', { name: 'Save as notes' }).click();
+  await expect(panel.getByRole('status').filter({ hasText: 'Saved 3 notes' }))
+    .toContainText(/Saved 3 notes to Researched Sources\/[^.]+\. 1 holds only the search excerpt\. 1 page could not be read\./);
+  // The unread page can be tried again.
+  await expect(panel.getByRole('button', { name: 'Save as notes' })).toBeEnabled();
+});
+
+test('a save with nothing readable claims no success', async ({ page }) => {
+  await boot(page);
+  await openSaved(page);
+  const panel = popup(page);
+  await shortfall(page, { excerpts: 0, unreadKeys: ['web:1'] });
+  await panel.getByRole('button', { name: /^Show all/ }).click();
+  await panel.getByRole('checkbox', { name: 'Select Reef study 1' }).check();
+  await panel.getByRole('button', { name: 'Save as notes' }).click();
+  await expect(panel.getByRole('alert')).toHaveText('1 page could not be read. No note was saved.');
+  await expect(panel.getByText(/Saved \d/)).toHaveCount(0);
+  await expect(panel.getByRole('button', { name: 'Open note' })).toHaveCount(0);
+  await expect(panel.getByRole('button', { name: 'Save as notes' })).toBeEnabled();
+});
+
+test('a page that cannot be read is not added by its address', async ({ page }) => {
+  await boot(page, '?view=editor&empty');
+  await press(page);
+  const panel = popup(page);
+  await panel.getByLabel('More', { exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Add a URL' }).click();
+  await panel.getByLabel('Source URL').fill('https://example.org/walled');
+  await panel.getByRole('button', { name: 'Add URL', exact: true }).click();
+  await expect(panel.getByRole('alert')).toHaveText('Could not add URL. The site did not let Prism read this page.');
+  await expect(panel.getByText(/Saved the page/)).toHaveCount(0);
+});
+
 test('the answer is saved as a note once', async ({ page }) => {
+
   await boot(page);
   await openSaved(page);
   const panel = popup(page);

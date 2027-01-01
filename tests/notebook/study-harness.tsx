@@ -84,13 +84,14 @@ Object.defineProperty(window,'__TAURI_INTERNALS__',{value:{transformCallback:(ca
  if(command==='research_add_sources'){
   const collection=collections.find(c=>c.id===args.collectionId);if(!collection)throw new Error('Notebook not found');
   const norm=(id:string)=>/^(note|web|doc):/.test(id)?id:`note:${id}`;
-  collection.sourceIds=[...new Set([...collection.sourceIds,...args.keys.map(norm)])];
+  collection.sourceIds=[...new Set([...collection.sourceIds,...args.keys.filter((key:string)=>!(window as any).fixtureShortfall?.unreadKeys?.includes(key)).map(norm)])];
   for(const key of args.keys)if(!sources.some(s=>s.id===key))sources.push({id:key,title:`Researched ${key.replace(/^web:/,'')}`,path:`web:${key.replace(/^web:/,'')}`,hash:`hash-${key}`,text:`Extracted web text for ${key}.`,missing:false,kind:'web',url:`https://example.com/${key.replace(/^web:/,'')}`});
-  return structuredClone(collection);
+  return {...structuredClone(collection),...(window as any).fixtureShortfall};
  }
  if(command==='research_create_notes'){
   const folder=`Researched Sources/${args.folder}`;
-  return {folder,paths:args.keys.map((key:string)=>`${folder}/${String(key).replace(/[^a-z0-9]+/gi,'-')}.md`)};
+  const short=(window as any).fixtureShortfall;
+  return {folder,paths:args.keys.filter((key:string)=>!short?.unreadKeys?.includes(key)).map((key:string)=>`${folder}/${String(key).replace(/[^a-z0-9]+/gi,'-')}.md`),...short};
  }
  if(command==='research_add_url'){const collection=collections.find(c=>c.id===args.collectionId);if(!collection)throw new Error('Notebook not found');const id=`web:${collection.sourceIds.length+1}`;collection.sourceIds.push(id);sources.push({id,title:args.url,path:args.url,hash:id,text:'Imported web page.',missing:false,kind:'web',url:args.url});return structuredClone(collection);}
  if(command==='research_preview')return {title:`Preview ${args.key}`,text:`Extracted text for ${args.key}.`,url:'https://example.com/preview',chars:32};

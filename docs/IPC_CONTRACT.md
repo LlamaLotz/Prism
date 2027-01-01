@@ -1476,6 +1476,7 @@ All act on the open vault.
 
 - `research_add_url_note { vaultPath, url }` -> `{ path, existing }`: reads one web page and saves it as a note under `Researched Sources/`, without a notebook. `path` is vault-relative.
 - A page that already has a note under `Researched Sources/` (same address, or the address it redirects to) returns that note with `existing: true`; nothing is written.
+- A private or loopback address written as such, `localhost`, a `.local` or `.internal` name and a scheme other than `http`/`https` are refused before the consent question ("Prism can't open private network addresses."), for `research_add_url` too.
 - The same rules as `research_add_url`: public `http`/`https` addresses only (private and loopback addresses, cross-site redirects and embedded credentials are refused), the same consent question, HTML pages only, 2 MB.
 
 ### research_set_search_key / research_search_status
@@ -1485,7 +1486,11 @@ All act on the open vault.
 
 ### research_add_sources / research_create_notes / research_preview
 
-- A source known only by its passages is read in full when it is added or saved (one consent question for all). If that fails, the passages are saved and the note says so. `research_preview` shows the stored passages until then.
+- A source known only by its passages is read in full when it is added or saved (one consent question for all). If that fails, the passages are saved and the note says it is an excerpt. A source with no text at all is not saved or added; the others still are. `research_preview` shows the stored passages until then.
+- `research_create_notes` -> `{ folder, paths, excerpts, unreadKeys }`: `excerpts` counts the saved sources that hold only the search excerpt, `unreadKeys` lists those with no text. With nothing to write, `folder` is empty and no folder is made.
+- `research_add_sources` -> the notebook, plus `excerpts` and `unreadKeys` with the same meaning.
+- Pages that keep their content back (bot check, demand for JavaScript or consent, access refusal, empty page) are errors, "The site did not let Prism read this page.", and are never cached. Cached or saved copies of such pages from earlier versions are treated as absent. Prism does not try to get past the block.
+- Provider titles and passages lose HTML tags and reference markers, and entities are decoded; sessions saved earlier are cleaned when they are read.
 
 ### get_embedding_model_status
 

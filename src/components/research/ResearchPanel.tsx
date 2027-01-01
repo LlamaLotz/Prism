@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
 import type { Collection } from '../../services/study';
 import { claimInlineApproval, knowledge, releaseInlineApproval, type CloudApproval } from '../../services/knowledge';
-import { askForResearchSettings, researchRuntime, type ResearchPreview } from '../../services/researchRuntime';
+import { askForResearchSettings, researchRuntime, type ResearchPreview, type ResearchSaveShortfall } from '../../services/researchRuntime';
 import { appController } from '../../services/appController';
 import { copyText } from '../../utils/clipboard';
 import type { ResearchDepth, ResearchSummary } from '../../types';
@@ -63,6 +63,13 @@ function provisional(query: string, depth: ResearchDepth, includeWeb: boolean, u
     sessionId: '', jobId: '', query, depth, includeWeb, useSources, collectionId,
     status: 'running', phase: '', progress: 0, candidates: [], addedKeys: [], error: null, created: Date.now(),
   });
+}
+
+function shortfall({ excerpts = 0, unreadKeys = [] }: ResearchSaveShortfall): string {
+  return [
+    excerpts ? `${excerpts} ${excerpts === 1 ? 'holds' : 'hold'} only the search excerpt.` : '',
+    unreadKeys.length ? `${plural(unreadKeys.length, 'page')} could not be read.` : '',
+  ].filter(Boolean).join(' ');
 }
 
 export function ResearchPanel({
@@ -441,8 +448,13 @@ export function ResearchPanel({
     try {
       const collection = await researchRuntime.addSources(vaultPath, target, keys);
       if (!alive.current) return;
-      setNotebookSaved((current) => ({ ...current, [target]: new Set([...(current[target] ?? []), ...keys]) }));
-      setNotice(`Added ${plural(keys.length, 'source')} to “${collection.title}”.`);
+      const added = keys.filter((key) => !collection.unreadKeys?.includes(key));
+      if (!added.length) {
+        setError(`${shortfall(collection)} Nothing was added.`);
+        return;
+      }
+      setNotebookSaved((current) => ({ ...current, [target]: new Set([...(current[target] ?? []), ...added]) }));
+      setNotice([`Added ${plural(added.length, 'source')} to “${collection.title}”.`, shortfall(collection)].filter(Boolean).join(' '));
       await onAdded?.(collection);
     } catch (e) {
       if (alive.current) setError(`Could not save sources. ${errorDetail(e)}`.trim());
@@ -460,8 +472,13 @@ export function ResearchPanel({
     try {
       const result = await researchRuntime.createNotes(vaultPath, keys, localTimestamp());
       if (!alive.current) return;
-      setNotesSaved((current) => new Set([...current, ...keys.map(savedKey)]));
-      setNotice(`Saved ${plural(result.paths.length, 'note')} to ${result.folder}.`, result.paths[0]);
+      if (!result.paths.length) {
+        setError(`${shortfall(result)} No note was saved.`);
+        return;
+      }
+      const written = keys.filter((key) => !result.unreadKeys?.includes(key));
+      setNotesSaved((current) => new Set([...current, ...written.map(savedKey)]));
+      setNotice([`Saved ${plural(result.paths.length, 'note')} to ${result.folder}.`, shortfall(result)].filter(Boolean).join(' '), result.paths[0]);
       onVaultChanged?.();
     } catch (e) {
       if (alive.current) setError(`Could not save notes. ${errorDetail(e)}`.trim());

@@ -1793,18 +1793,22 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
           const known = urlNotes[args.url];
           if (known) return { path: known, existing: true };
           if (/127\.0\.0\.1|localhost/.test(args.url)) throw new Error('Blocked non-public address 127.0.0.1');
+          if (args.url.includes('walled')) throw new Error('The site did not let Prism read this page.');
           urlNotes[args.url] = addResearchNote(`Researched Sources/Saved page ${Object.keys(urlNotes).length + 1}.md`);
           return { path: urlNotes[args.url], existing: false };
         }
         case 'research_add_sources': {
           const collection = collections.find((c) => c.id === args.collectionId);
           if (!collection) throw new Error('Notebook not found');
-          collection.sourceIds = [...new Set([...collection.sourceIds, ...args.keys])];
-          return structuredClone(collection);
+          const short = (window as any).fixtureShortfall;
+          collection.sourceIds = [...new Set([...collection.sourceIds, ...args.keys.filter((key: string) => !short?.unreadKeys?.includes(key))])];
+          return { ...structuredClone(collection), ...short };
         }
         case 'research_create_notes': {
           const folder = `Researched Sources/${args.folder}`;
-          return { folder, paths: (args.keys as string[]).map((key) => addResearchNote(`${folder}/${String(key).replace(/[^a-z0-9]+/gi, '-')}.md`)) };
+          const short = (window as any).fixtureShortfall;
+          const written = (args.keys as string[]).filter((key) => !short?.unreadKeys?.includes(key));
+          return { folder, paths: written.map((key) => addResearchNote(`${folder}/${String(key).replace(/[^a-z0-9]+/gi, '-')}.md`)), ...short };
         }
         case 'research_preview': return { title: `Preview ${args.key}`, text: `Extracted text for ${args.key}.`, url: 'https://example.com/preview', chars: 32 };
         case 'research_add_url': {
