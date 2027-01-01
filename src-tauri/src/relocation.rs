@@ -1607,7 +1607,7 @@ pub fn run_relocation_job(
                 });
             }
             for slice in updates.chunks(RELOCATION_SLICE) {
-                let _mutation = crate::knowledge::operations::lock_batch()?;
+                let _mutation = crate::knowledge::operations::lock_writable(conn)?;
                 // Takes the write lock at once: a transaction that reads first
                 // fails instead of waiting when someone else writes meanwhile.
                 let tx = db::begin_immediate(conn)?;
@@ -1662,7 +1662,7 @@ pub fn run_relocation_job(
                     })
                     .collect();
                 for slice in updates.chunks(RELOCATION_SLICE) {
-                    let _mutation = crate::knowledge::operations::lock_batch()?;
+                    let _mutation = crate::knowledge::operations::lock_writable(conn)?;
                     let tx = db::begin_immediate(conn)?;
                     tx.execute_batch("PRAGMA defer_foreign_keys=ON")
                         .map_err(|e| e.to_string())?;
@@ -1844,7 +1844,7 @@ fn repair_rows(
                 })
                 .collect();
             for slice in updates.chunks(RELOCATION_SLICE) {
-                let _mutation = crate::knowledge::operations::lock_batch()?;
+                let _mutation = crate::knowledge::operations::lock_writable(conn)?;
                 let tx = db::begin_immediate(conn)?;
                 tx.execute_batch("PRAGMA defer_foreign_keys=ON")
                     .map_err(|e| e.to_string())?;
@@ -1981,6 +1981,8 @@ pub(crate) fn register_relocation(
     let new_rel = new_rel.to_string();
     let old_abs = join_root(&scope.root, &old_rel);
     let new_abs = join_root(&scope.root, &new_rel);
+    crate::purge::check_not_deleting(&old_abs)?;
+    crate::purge::check_not_deleting(&new_abs)?;
     let old_key = crate::path_util::path_id(&old_abs);
     let root_key = vault_tree::vault_root_key(&scope.root);
     let sep = if old_key.contains('\\') { '\\' } else { '/' };
@@ -3224,7 +3226,7 @@ pub(crate) mod cost_tests {
         count.load(Ordering::Relaxed)
     }
 
-    pub(super) struct Vault {
+    pub(crate) struct Vault {
         _dir: tempfile::TempDir,
         pub db: db::Database,
         pub db_path: PathBuf,

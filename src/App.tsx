@@ -1457,7 +1457,10 @@ export default function App() {
   const [graphActiveNote, setGraphActiveNote] = useState<NoteFile | null>(null);
   const graphDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const graphNotePathRef = useRef<string | null>(null);
-  const backfillRanRef = useRef(false);
+  const backfilledVaultRef = useRef<string | null>(null);
+  // The vault whose folder tree is in: the backend has it open, and knows
+  // whether its first index is still to run.
+  const [listedVaultPath, setListedVaultPath] = useState<string | null>(null);
   const h1SyncRanRef = useRef<string | null>(null);
   const watcherStartedRef = useRef<string | null>(null);
   // Content-free graph snapshot served from SQLite (zero-IPC force graph).
@@ -1465,7 +1468,7 @@ export default function App() {
     nodes: [],
     links: [],
   });
-  // Incremented when the once-per-session semantic backfill completes, so the
+  // Incremented when a vault's semantic backfill completes, so the
   // Related Notes panel knows embeddings now exist and refreshes itself.
   const [semanticTick, setSemanticTick] = useState(0);
 
@@ -1520,8 +1523,11 @@ export default function App() {
   // never waiting on a large vault's embedding pass.
   useEffect(() => {
     if (!splashGone || !vaultReady) return;
-    if (!settings.vaultPath || !settings.linking.backfillOnVaultOpen || backfillRanRef.current) return;
-    backfillRanRef.current = true;
+    const vaultPath = settings.vaultPath;
+    // Once for each vault opened: not before the backend has it open.
+    if (!vaultPath || listedVaultPath === null || !vaultPathsEqual(listedVaultPath, vaultPath)) return;
+    if (!settings.linking.backfillOnVaultOpen || backfilledVaultRef.current === vaultPath) return;
+    backfilledVaultRef.current = vaultPath;
     backfillEmbeddings()
       .then((count) => {
         console.log(`Semantic backfill complete: ${count} notes embedded.`);
@@ -1534,7 +1540,7 @@ export default function App() {
           title: 'Semantic search unavailable',
         });
       });
-  }, [splashGone, vaultReady, settings.vaultPath, settings.linking.backfillOnVaultOpen]);
+  }, [splashGone, vaultReady, listedVaultPath, settings.vaultPath, settings.linking.backfillOnVaultOpen]);
 
   // Startup H1 sync is deferred until the splash has faded; large vaults skip
   // the sequential read/write pass entirely. Small vaults still cover every
@@ -4280,6 +4286,7 @@ export default function App() {
         sizePendingRef.current = false;
         // Drop the previous vault's graph until this one is activated.
         confirmGraphVault(null);
+        setListedVaultPath(null);
         loadedGraphVersionRef.current = null;
         setGraphData((prev) => (prev.nodes.length || prev.links.length ? { nodes: [], links: [] } : prev));
       }
@@ -4481,6 +4488,7 @@ export default function App() {
       // watcher setup / indexing / embedding continue in the background.
       vaultReadyRef.current = true;
       setVaultReady(true);
+      setListedVaultPath(path);
       markBootReady();
 
       // Keep the index in sync reactively as files change on disk (gated by

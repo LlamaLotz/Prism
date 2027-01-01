@@ -457,10 +457,17 @@ pub fn move_folder_tree_rows(
     old_rel: &str,
     new_rel: &str,
 ) -> Result<Vec<String>, String> {
+    // One transaction: a move that fails changes no row.
+    let tx = db::begin_immediate(conn)?;
+    tx.execute_batch("PRAGMA defer_foreign_keys=ON")
+        .map_err(|e| e.to_string())?;
     // The parents are rewritten while the rows still carry their old paths.
-    rewrite_notes_parent_rel(conn, vault_root, old_prefix, new_prefix)?;
-    db::rename_folder_paths(conn, old_prefix, new_prefix)?;
-    move_folder_rows(conn, vault_root, old_rel, new_rel)
+    rewrite_notes_parent_rel(&tx, vault_root, old_prefix, new_prefix)?;
+    db::rename_folder_paths_in_tx(&tx, old_prefix, new_prefix)?;
+    let folders = move_folder_rows(&tx, vault_root, old_rel, new_rel)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    db::note_graph_changed();
+    Ok(folders)
 }
 
 /// Writes the row of a note the app itself wrote, in its folder, with that
@@ -731,7 +738,7 @@ pub(crate) fn recount_folders(conn: &Connection, vault_root: &str) -> Result<boo
         .peekable();
     let mut changed = false;
     while wrong.peek().is_some() {
-        let _guard = operations::lock_batch()?;
+        let _guard = operations::lock_writable(conn)?;
         let started = Instant::now();
         let tx = db::begin_immediate(conn)?;
         for rel in wrong.by_ref() {
@@ -800,7 +807,7 @@ fn write_folder_rows(
 
     let mut changes = stale.into_iter().peekable();
     while changes.peek().is_some() {
-        let _guard = operations::lock_batch()?;
+        let _guard = operations::lock_writable(conn)?;
         let started = Instant::now();
         let tx = db::begin_immediate(conn)?;
         let someone_acted = since.is_some() || operations::lock_calls() != calls;

@@ -1901,7 +1901,7 @@ pub async fn prepare_document_import(
     let app_locked = app.clone();
     let runtime_locked = runtime.clone();
     let import_summary = tauri::async_runtime::spawn_blocking(move || -> Result<ImportSummary, String> {
-        let _guard = operations::lock()?;
+        let _guard = operations::lock_writable(&c)?;
         if super::current(&app_locked)?.generation != s_locked.generation {
             return Err(conflict("Vault changed"));
         }
@@ -2991,7 +2991,7 @@ fn prepare_document_batch_inner(
             continue;
         };
         // One hold per source: a batch must not block saves until its end.
-        let _guard = operations::lock_batch()?;
+        let _guard = operations::lock_writable(&c)?;
         if super::current(app)?.generation != s.generation {
             return Err(conflict("Vault changed during extraction"));
         }
@@ -3277,7 +3277,15 @@ fn upkeep(c: &Connection, s: &Scope) -> Result<(), String> {
 fn list_imports(c: &Connection, s: &Scope) -> Result<Vec<ImportSummary>, String> {
     if upkeep_due(c, s)? {
         if let Some(_guard) = operations::try_lock()? {
-            match upkeep(c, s) {
+            // A poll: a busy database is left for a later one, soon.
+            let patience: i64 = c
+                .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+                .map_err(err)?;
+            c.busy_timeout(operations::BACKGROUND_WAIT).map_err(err)?;
+            let done = upkeep(c, s);
+            c.busy_timeout(std::time::Duration::from_millis(patience.max(0) as u64))
+                .map_err(err)?;
+            match done {
                 Err(e) if crate::db::is_busy(&e) => {}
                 other => other?,
             }
@@ -3695,7 +3703,23 @@ fn commit_document_import_inner(
                 );
             },
         );
-        if let Err(e) = result {
+        // The files are written: the import succeeded, its rows come later.
+        let pending = matches!(&result, Err(e) if all_written(&c, &batch, e));
+        if pending {
+            super::late_index::batch_later(&app, &s.root, &batch_id, &id);
+        } else if let Err(e) = result {
+            if e.starts_with(operations::UNINDEXED) {
+                // A part of the batch: index the notes that were written.
+                for child in &batch.children {
+                    if matches!(
+                        operation_state(&c, child).as_deref(),
+                        Some("prepared" | "published")
+                    ) {
+                        let root = &s.root;
+                        super::late_index::operation_later(&app, root, child, "agent_applied", child);
+                    }
+                }
+            }
             emit_document_import_progress(
                 &app,
                 &id,
@@ -3716,7 +3740,10 @@ fn commit_document_import_inner(
                 "RECOVERY_REQUIRED: Import {batch_id}: {e}. Recovery versions retained."
             ));
         }
-        super::emit(&app, &c, &s.vault_id, "document_imported", &id)?;
+        if !pending {
+            let told = super::emit(&app, &c, &s.vault_id, "document_imported", &id);
+            super::late_index::unless_busy(told)?;
+        }
         emit_document_import_progress(
             &app,
             &id,
@@ -3797,6 +3824,49 @@ fn apply_batch(
     finish_import(c, s, b)?;
     record_folders(c, s, id, b)?;
     set_batch(c, id, "applied", None)
+}
+fn operation_state(c: &Connection, id: &str) -> Option<String> {
+    c.query_row(
+        "SELECT state FROM knowledge_operations WHERE id=?1",
+        [id],
+        |r| r.get(0),
+    )
+    .ok()
+}
+/// Whether `apply_batch` stopped for a busy database with every note written.
+fn all_written(c: &Connection, b: &Batch, error: &str) -> bool {
+    let Some(last) = b.children.last().and_then(|id| operation_state(c, id)) else {
+        return false;
+    };
+    error.starts_with(operations::UNINDEXED) || (crate::db::is_busy(error) && last == "applied")
+}
+/// Indexes and closes a batch for which `all_written` held.
+pub(crate) fn settle_batch(c: &Connection, s: &Scope, id: &str) -> Result<(), String> {
+    let (state, json): (String, String) = c
+        .query_row(
+            "SELECT state,payload FROM document_import_batches WHERE vault_id=?1 AND id=?2",
+            params![s.vault_id, id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(err)?;
+    if state != "publishing" {
+        return Ok(());
+    }
+    let b: Batch = serde_json::from_str(&json).map_err(err)?;
+    for child in &b.children {
+        operations::settle(c, s, child)?;
+    }
+    match finish_import(c, s, &b) {
+        Ok(()) => {
+            record_folders(c, s, id, &b)?;
+            set_batch(c, id, "applied", None)
+        }
+        Err(e) if crate::db::is_busy(&e) => Err(e),
+        Err(e) => {
+            set_batch(c, id, "recovery_required", Some(&e))?;
+            save_plan(c, &b.plan, "recovery_required")
+        }
+    }
 }
 fn folder_snapshot(s: &Scope, path: &str) -> Result<operations::Snapshot, String> {
     operations::validate(&s.root, Path::new(path))?;
@@ -4162,6 +4232,41 @@ mod tests {
         c.execute("INSERT INTO knowledge_jobs(id,vault_id,kind,dedup,priority,state,payload) VALUES(?1,?2,'DOCUMENT_IMPORT',?1,10,'waiting_for_approval','{}')",params![id,s.vault_id]).unwrap();
         p
     }
+    #[test]
+    fn a_batch_published_on_a_busy_database_is_finished_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical = std::fs::canonicalize(dir.path()).unwrap();
+        let root = std::path::PathBuf::from(crate::path_util::path_id(&canonical));
+        let path = dir.path().join("prism.db");
+        let db = crate::db::Database::open(&path).unwrap();
+        let c = &db.conn;
+        let vault_id = super::super::vault(c, &root).unwrap();
+        let s = Scope {
+            root,
+            vault_id,
+            generation: "session".into(),
+        };
+        let p = plan(c, &s, &document(&s, "Intro"));
+        let (id, b) = begin_batch(c, &s, &p).unwrap();
+        c.busy_timeout(std::time::Duration::from_millis(50)).unwrap();
+        let other = crate::db::Database::open(&path).unwrap().conn;
+        let lock = crate::knowledge::late_index::tests::lock_when(
+            other,
+            c,
+            "UPDATE knowledge_operations SET payload",
+        );
+        let error = apply_batch(c, &s, &id, &b, || Ok(()), |_, _, _| {}).unwrap_err();
+        assert!(all_written(c, &b, &error), "{error}");
+        // Off, so that settling does not take the lock again.
+        unsafe {
+            rusqlite::ffi::sqlite3_trace_v2(c.handle(), 0, None, std::ptr::null_mut());
+        }
+        lock.other.execute_batch("COMMIT").unwrap();
+        settle_batch(c, &s, &id).unwrap();
+        let view = &operation_views(c, &s).unwrap()[0];
+        assert_eq!(view.state, "applied");
+        assert!(view.undo_available);
+    }
     fn publish(c: &Connection, s: &Scope, p: &Plan) -> String {
         let (id, b) = begin_batch(c, s, p).unwrap();
         apply_batch(c, s, &id, &b, || Ok(()), |_, _, _| {}).unwrap();
@@ -4210,8 +4315,9 @@ mod tests {
         writer.execute_batch("BEGIN IMMEDIATE").unwrap();
         assert!(list_imports(&reader, &s).unwrap().is_empty());
         writer.execute_batch("ROLLBACK").unwrap();
-        // Another test may hold the process-wide lock for a moment.
-        for _ in 0..500 {
+        // Other tests hold the process-wide lock, a while on a busy PC.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while std::time::Instant::now() < until {
             assert!(list_imports(&reader, &s).unwrap().is_empty());
             if state() == "cancelled" {
                 break;

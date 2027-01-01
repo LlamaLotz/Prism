@@ -178,8 +178,80 @@ fn state(c: &Connection, id: &str) -> Result<String, String> {
     .map_err(|e| e.to_string())
 }
 pub fn recover(c: &Connection) -> Result<(), String> {
-    c.execute("UPDATE knowledge_jobs SET state='interrupted',error=CASE WHEN kind IN ('INDEX','EMBED','EMBED_BACKFILL') THEN 'Will refresh on the next vault index or embedding pass.' ELSE 'Prism closed before completion. Retry this operation.' END,updated_at=unixepoch() WHERE state IN ('running','queued','waiting_for_approval') AND NOT (kind='DOCUMENT_IMPORT' AND state='waiting_for_approval')",[]).map_err(|e|e.to_string())?;
+    recover_before(c, i64::MAX)
+}
+/// [`recover`] of the jobs last written before `started`.
+fn recover_before(c: &Connection, started: i64) -> Result<(), String> {
+    c.execute("UPDATE knowledge_jobs SET state='interrupted',error=CASE WHEN kind IN ('INDEX','EMBED','EMBED_BACKFILL') THEN 'Will refresh on the next vault index or embedding pass.' ELSE 'Prism closed before completion. Retry this operation.' END,updated_at=unixepoch() WHERE state IN ('running','queued','waiting_for_approval') AND NOT (kind='DOCUMENT_IMPORT' AND state='waiting_for_approval') AND updated_at<?1",[started]).map_err(|e|e.to_string())?;
     Ok(())
+}
+/// Recovery of the jobs left by a run that ended before `started`, waiting
+/// for as long as the database is busy.
+fn recover_retrying(
+    mut open: impl FnMut() -> Result<Connection, String>,
+    started: i64,
+) -> Result<(), String> {
+    crate::db::retry_busy(&|| true, || recover_before(&open()?, started))
+}
+
+/// [`recover`] at the start of the app. A database held by another program
+/// (a second Prism, a virus scanner) delays it instead of stopping the app.
+pub fn recover_at_start(app: &tauri::AppHandle) {
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(i64::MAX, |d| d.as_secs() as i64);
+    let Err(error) = crate::db::init_db(app).and_then(|c| recover(&c)) else {
+        return;
+    };
+    log::warn!("interrupted jobs are not yet marked: {error}");
+    let app = app.clone();
+    std::thread::spawn(move || {
+        // Only what was there at the start: this run's jobs are under way.
+        if let Err(error) = recover_retrying(|| crate::db::init_db(&app), started) {
+            log::warn!("interrupted jobs could not be marked: {error}");
+        }
+    });
+}
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    #[test]
+    fn a_busy_database_delays_recovery_and_newer_jobs_are_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prism.db");
+        let db = crate::db::Database::open(&path).unwrap();
+        db.conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        for (id, updated) in [("old", 100), ("new", 5_000_000_000_i64)] {
+            db.conn
+                .execute(
+                    "INSERT INTO knowledge_jobs(id,vault_id,kind,dedup,priority,state,payload,updated_at)
+                     VALUES(?1,'v','INDEX',?1,0,'running','{}',?2)",
+                    params![id, updated],
+                )
+                .unwrap();
+        }
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(other);
+        });
+        let open = || {
+            let conn = crate::db::Database::open(&path).map_err(|e| e.to_string())?.conn;
+            conn.busy_timeout(std::time::Duration::from_millis(20))
+                .map_err(|e| e.to_string())?;
+            Ok(conn)
+        };
+        recover_retrying(open, 1_000).unwrap();
+        release.join().unwrap();
+        let state = |id: &str| -> String {
+            db.conn
+                .query_row("SELECT state FROM knowledge_jobs WHERE id=?1", [id], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(state("old"), "interrupted");
+        assert_eq!(state("new"), "running");
+    }
 }
 pub fn run<T>(
     app: &tauri::AppHandle,
@@ -245,7 +317,7 @@ pub fn run_with_id<T>(
         // Slot classes are claimed atomically by `claim`; wait on a Condvar
         // (150 ms bounded) instead of polling SQLite every 40 ms.
         let observed = release_generation();
-        if claim(&c, id, priority)? {
+        if crate::db::retry_busy(&|| priority <= 0, || claim(&c, id, priority))? {
             break;
         }
         wait_for_job_release(observed);
@@ -264,14 +336,18 @@ pub fn run_with_id<T>(
         context.check()?;
         Ok(value)
     });
-    let status = if state(&c, id)? == "cancelled" {
-        "cancelled"
-    } else if result.is_ok() {
-        "succeeded"
-    } else {
-        "failed"
-    };
-    c.execute("UPDATE knowledge_jobs SET state=?2,progress=CASE WHEN ?2='succeeded' THEN 1 ELSE progress END,error=?3,updated_at=unixepoch() WHERE id=?1",params![id,status,result.as_ref().err()]).map_err(|e|e.to_string())?;
+    // A background job (priority 0) waits to record how it ended: a row left
+    // 'running' would hold its slot until the next start.
+    crate::db::retry_busy(&|| priority <= 0, || {
+        let status = if state(&c, id)? == "cancelled" {
+            "cancelled"
+        } else if result.is_ok() {
+            "succeeded"
+        } else {
+            "failed"
+        };
+        c.execute("UPDATE knowledge_jobs SET state=?2,progress=CASE WHEN ?2='succeeded' THEN 1 ELSE progress END,error=?3,updated_at=unixepoch() WHERE id=?1",params![id,status,result.as_ref().err()]).map_err(|e|e.to_string())
+    })?;
     super::emit(app, &c, &scope.vault_id, "job_changed", id)?;
     result
 }
@@ -352,6 +428,28 @@ impl JobContext {
             wait_for_job_release(observed);
         }
         Ok(())
+    }
+    /// Gives the slot up for `pause`, and takes it again behind every job of
+    /// it that waits: a paused background job stands in nobody's way.
+    pub fn park(&self, pause: std::time::Duration) -> Result<(), String> {
+        self.check()?;
+        let c = crate::db::init_db(&self.app)?;
+        let parked = set_parked(&c, &self.id)?;
+        if parked {
+            notify_job_released();
+        }
+        std::thread::sleep(pause);
+        if !parked {
+            return self.check();
+        }
+        loop {
+            self.check()?;
+            let observed = release_generation();
+            if claim_parked(&c, &self.id)? {
+                return Ok(());
+            }
+            wait_for_job_release(observed);
+        }
     }
     pub fn progress(&self, value: f64) -> Result<(), String> {
         self.check()?;
@@ -580,6 +678,24 @@ fn claim(c: &Connection, id: &str, priority: i64) -> Result<bool, String> {
         .map_err(|e| e.to_string())?;
     Ok(n == 1)
 }
+/// A parked job is queued below every priority in use.
+fn set_parked(c: &Connection, id: &str) -> Result<bool, String> {
+    c.execute(
+        // -1 already: a row reused after it was interrupted while parked.
+        "UPDATE knowledge_jobs SET state='queued',priority=-1 WHERE id=?1 AND state='running' AND priority<=0",
+        [id],
+    )
+    .map(|n| n == 1)
+    .map_err(|e| e.to_string())
+}
+fn claim_parked(c: &Connection, id: &str) -> Result<bool, String> {
+    c.execute(
+        "UPDATE knowledge_jobs SET priority=0 WHERE id=?1 AND state='queued' AND priority=-1",
+        [id],
+    )
+    .map_err(|e| e.to_string())?;
+    claim(c, id, 0)
+}
 pub fn resume_embeddings(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         let Ok(scope) = super::current(&app) else {
@@ -621,6 +737,30 @@ pub fn resume_embeddings(app: tauri::AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_parked_backfill_leaves_its_slot_to_others() {
+        let c = db();
+        c.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        let job = |id: &str, state: &str| {
+            c.execute(
+                "INSERT INTO knowledge_jobs(id,vault_id,kind,dedup,priority,state,payload,created_at)
+                 VALUES(?1,'v','EMBED_BACKFILL',?1,0,?2,'{}',?3)",
+                params![id, state, id.len()],
+            )
+            .unwrap();
+        };
+        job("one", "running");
+        job("other", "queued");
+        assert!(!claim(&c, "other", 0).unwrap());
+        assert!(set_parked(&c, "one").unwrap());
+        // Though the parked one is older, the other gets the slot.
+        assert!(claim(&c, "other", 0).unwrap());
+        assert!(!claim_parked(&c, "one").unwrap());
+        c.execute("UPDATE knowledge_jobs SET state='succeeded' WHERE id='other'", [])
+            .unwrap();
+        assert!(claim_parked(&c, "one").unwrap());
+        assert_eq!(state(&c, "one").unwrap(), "running");
+    }
     fn db() -> Connection {
         let c = Connection::open_in_memory().unwrap();
         super::super::schema::migrate(&c).unwrap();

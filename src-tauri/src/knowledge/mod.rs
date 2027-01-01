@@ -4,6 +4,8 @@ pub mod blocks;
 pub mod documents;
 pub mod gateway;
 pub mod jobs;
+pub(crate) mod late_index;
+pub(crate) mod rename;
 pub mod models;
 pub mod note_io;
 pub mod operations;
@@ -33,7 +35,6 @@ pub struct KnowledgeRuntime {
     pub embeddings: std::sync::Arc<
         Mutex<Option<Result<std::sync::Arc<crate::engine::embeddings::EmbeddingEngine>, String>>>,
     >,
-    pub embed_lock: std::sync::Arc<Mutex<()>>,
     pub http: std::sync::OnceLock<reqwest::Client>,
     pub approvals: Mutex<HashMap<String, models::Approval>>,
     /// In-memory logical path overlay for in-flight virtual relocations.
@@ -146,6 +147,7 @@ pub(crate) fn activate_if(
     *state.active.lock().map_err(|_| "Runtime unavailable")? = Some(scope.clone());
     crate::db::pool::shared().clear();
     crate::relocation::recover_pending(app, &conn, &scope)?;
+    crate::purge::finish_behind(app, &conn, &scope)?;
     jobs::vault_generation_changed(&scope);
     *state.embeddings.lock().unwrap() = None;
     state.approvals.lock().unwrap().clear();
@@ -1192,9 +1194,16 @@ pub(crate) fn delete_edges_targeting(conn: &Connection, path: &str) -> Result<()
 }
 
 pub fn move_path(conn: &Connection, old: &str, new: &str) -> Result<(), String> {
+    let tx = crate::db::begin_immediate(conn)?;
+    move_path_in_tx(&tx, old, new)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    crate::db::note_graph_changed();
+    Ok(())
+}
+/// `move_path` inside the caller's write transaction.
+pub(crate) fn move_path_in_tx(tx: &Connection, old: &str, new: &str) -> Result<(), String> {
     let old = crate::path_util::path_id(Path::new(old));
     let new = crate::path_util::path_id(Path::new(new));
-    let tx = crate::db::begin_immediate(conn)?;
     record_path_change(&tx, &old, "note_moved")?;
     crate::topics::mark(&tx, &old);
     crate::topics::mark(&tx, &new);
@@ -1225,10 +1234,7 @@ pub fn move_path(conn: &Connection, old: &str, new: &str) -> Result<(), String> 
         "UPDATE resolved_graph_edges SET target=?1 WHERE target=?2",
         params![new, old],
     );
-    tx.commit().map_err(|e| e.to_string())?;
-    refresh_meta_fts(conn, &new)?;
-    crate::db::note_graph_changed();
-    Ok(())
+    refresh_meta_fts(tx, &new)
 }
 pub fn remove(conn: &Connection, path: &str) -> Result<(), String> {
     let tx = crate::db::begin_immediate(conn)?;
@@ -1287,7 +1293,7 @@ fn in_write_slices<T>(
 ) -> Result<(), String> {
     let mut items = items.iter().peekable();
     while items.peek().is_some() {
-        let _guard = operations::lock_batch()?;
+        let _guard = operations::lock_writable(conn)?;
         let started = std::time::Instant::now();
         let tx = crate::db::begin_immediate(conn)?;
         tx.execute_batch("PRAGMA defer_foreign_keys=ON")
@@ -2146,7 +2152,7 @@ pub fn validate_path(app: &tauri::AppHandle, path: &Path) -> Result<(), String> 
     if crate::path_util::relative_to(&scope.root, &resolved).is_none() {
         return Err("Path is outside the active vault".into());
     }
-    Ok(())
+    crate::purge::check_not_deleting(path)
 }
 
 #[derive(Serialize)]

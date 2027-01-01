@@ -55,16 +55,62 @@ pub(crate) fn lock_batch() -> Result<MutexGuard<'static, ()>, String> {
     }
     acquire()
 }
+/// How long work that is not a command waits for the database with the
+/// mutation lock held.
+pub(crate) const BACKGROUND_WAIT: Duration =
+    Duration::from_millis(if cfg!(test) { 30 } else { 150 });
+/// The mutation lock for work that is not a command, taken once the database
+/// takes a write. A busy database is waited for without the lock, as long as
+/// `conn` would have waited for it, and then is the error it would have been.
+pub(crate) fn lock_writable(conn: &Connection) -> Result<MutexGuard<'static, ()>, String> {
+    if !conn.is_autocommit() {
+        return lock_batch();
+    }
+    let sql = |e: rusqlite::Error| e.to_string();
+    let patience: i64 = conn
+        .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+        .map_err(sql)?;
+    let patience = Duration::from_millis(patience.max(0) as u64);
+    conn.busy_timeout(patience.min(BACKGROUND_WAIT))
+        .map_err(sql)?;
+    let started = Instant::now();
+    let mut pause = Duration::from_millis(20);
+    let taken = loop {
+        let guard = lock_batch()?;
+        let probe =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+                .map(drop);
+        let error = match probe {
+            Ok(()) => break Ok(guard),
+            Err(error) => error,
+        };
+        drop(guard);
+        let limit = if crate::db::index_building() {
+            crate::db::INDEX_BUILD_WAIT
+        } else {
+            patience
+        };
+        let busy = error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy);
+        if !busy || started.elapsed() >= limit {
+            break Err(error.to_string());
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(500));
+    };
+    conn.busy_timeout(patience).map_err(sql)?;
+    taken
+}
 /// Applies `apply` to every item under the mutation lock, releasing it between
 /// slices of about [`BATCH_SLICE`]. `apply` must check again whatever may have
 /// changed since the items were collected.
 pub(crate) fn in_slices<T>(
+    conn: &Connection,
     items: impl IntoIterator<Item = T>,
     mut apply: impl FnMut(T) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut items = items.into_iter().peekable();
     while items.peek().is_some() {
-        let _guard = lock_batch()?;
+        let _guard = lock_writable(conn)?;
         let started = Instant::now();
         for item in items.by_ref() {
             apply(item)?;
@@ -125,6 +171,7 @@ pub struct OperationView {
 }
 
 pub fn validate(root: &Path, path: &Path) -> Result<(), String> {
+    crate::purge::check_not_deleting(path)?;
     // Resolve against the canonical root, accepting legacy alias spellings
     // (mapped drive, symlinked root) while keeping the lexical tail components
     // so symlinks *inside* the vault are still rejected.
@@ -385,6 +432,7 @@ pub(crate) fn verify(
     Ok(())
 }
 pub fn atomic_write(path: &Path, bytes: &[u8], create: bool) -> Result<(), String> {
+    crate::purge::check_not_deleting(path)?;
     let mut temp =
         tempfile::NamedTempFile::new_in(path.parent().ok_or("PERSISTENCE: missing parent")?)
             .map_err(persistence)?;
@@ -803,6 +851,10 @@ fn verify_observed(m: &Mutation, observed: &PublishedState) -> Result<(), String
     }
     Ok(())
 }
+/// Starts the error of an operation whose files are written and whose index
+/// work met a busy database. `settle` or `recover` finishes it.
+pub(crate) const UNINDEXED: &str = "PUBLISHED_UNINDEXED";
+
 fn complete(
     c: &Connection,
     scope: &Scope,
@@ -810,6 +862,7 @@ fn complete(
     mut m: Mutation,
     undo: bool,
 ) -> Result<(), String> {
+    let mut published = false;
     let result = (|| {
         publish(scope, &m, undo)?;
         // Freeze the published filesystem state before indexing. Never absorb
@@ -817,6 +870,11 @@ fn complete(
         let observed = observe(&m)?;
         verify(scope, &m, !undo, false)?;
         verify_observed(&m, &observed)?;
+        published = true;
+        if !undo {
+            // The file is written: what is left can be done later.
+            let _ = c.busy_timeout(super::late_index::WRITTEN_WAIT);
+        }
         if !undo {
             m.after = if m.destination.is_some() {
                 observed.1.clone()
@@ -845,6 +903,9 @@ fn complete(
         set_state(c, id, if undo { "undone" } else { "applied" }, None)
     })();
     if let Err(error) = result {
+        if published && !undo && crate::db::is_busy(&error) {
+            return Err(format!("{UNINDEXED}: {error}"));
+        }
         set_state(
             c,
             id,
@@ -858,6 +919,36 @@ fn complete(
         return Err(format!("RECOVERY_REQUIRED: Operation {id}: {error}"));
     }
     Ok(())
+}
+/// Does the index work of operation `id`, published while the database was
+/// busy. A file saved again since was indexed by that save.
+pub(crate) fn settle(c: &Connection, scope: &Scope, id: &str) -> Result<(), String> {
+    let (state, json): (String, String) = c
+        .query_row(
+            "SELECT state,payload FROM knowledge_operations WHERE id=?1 AND vault_id=?2",
+            params![id, scope.vault_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(persistence)?;
+    if !matches!(state.as_str(), "prepared" | "published") {
+        return Ok(());
+    }
+    let mut m: Mutation = serde_json::from_str(&json).map_err(persistence)?;
+    if verify(scope, &m, true, false).is_ok() {
+        reconcile(c, scope, &m, false)?;
+        let observed = observe(&m)?;
+        m.after = if m.destination.is_some() {
+            observed.1
+        } else {
+            observed.0
+        };
+        m.post_identities = identities(c, scope, &m)?;
+        persist_payload(c, id, &m)?;
+    } else if verify(scope, &m, false, true).is_ok() {
+        // Nothing was published after all.
+        return set_state(c, id, "aborted", None);
+    }
+    set_state(c, id, "applied", None)
 }
 pub(crate) fn check_undo(c: &Connection, scope: &Scope, id: &str) -> Result<Mutation, String> {
     let (state, json): (String, String) = c

@@ -1012,7 +1012,6 @@ fn search_vault_blocks(
             "nextOffset": null
         }));
     };
-    let _lock = crate::embed_guard(&state);
     let hits = engine.search_blocks(conn, &q.text, 200)?;
     let folder = super::search::folder_prefix(conn, &scope.vault_id, q.folder.as_deref())
         .map_err(|e| e.to_string())?;
@@ -1181,7 +1180,6 @@ fn search_vault_blocking(
             .and_then(|r| r.as_ref().ok())
             .cloned();
         if let Some(engine) = engine {
-            let _lock = crate::embed_guard(&state);
             match engine.search_text(&q.text, 1000) {
                 Ok(matches) => {
                     for m in matches {
@@ -2500,13 +2498,21 @@ fn apply_pending_in_scope(
         .mutation
         .clone()
         .ok_or("CONFLICT: Generate a fresh preview")?;
-    let id = super::operations::apply(conn, scope, &mutation)?;
+    let id = uuid::Uuid::new_v4().to_string();
     let target = mutation.destination.as_deref().unwrap_or(&mutation.source);
-    verify_indexed(conn, scope, &mutation, target)?;
+    let indexed = match super::operations::apply_named(conn, scope, &mutation, &id) {
+        // The edit is written; a busy database only delays its index work.
+        Err(e) if e.starts_with(super::operations::UNINDEXED) => false,
+        applied => {
+            applied?;
+            verify_indexed(conn, scope, &mutation, target)?;
+            true
+        }
+    };
     let result = serde_json::json!({
         "operationId": id,
         "undoAvailable": true,
-        "indexed": true,
+        "indexed": indexed,
         "notePath": target,
         "newPath": mutation.destination,
         "relativePath": vault_relative(scope, target),
@@ -2523,7 +2529,12 @@ fn apply_pending(
     let scope = super::current(app)?;
     let conn = crate::db::init_db(app)?;
     let (id, result) = apply_pending_in_scope(&conn, &scope, &pending)?;
-    super::emit(app, &conn, &scope.vault_id, "agent_applied", &id).map_err(|e| {
+    if result["indexed"] == false {
+        super::late_index::operation_later(app, &scope.root, &id, "agent_applied", &id);
+        return Ok(result);
+    }
+    let told = super::emit(app, &conn, &scope.vault_id, "agent_applied", &id);
+    super::late_index::unless_busy(told).map_err(|e| {
         format!("PERSISTENCE: Operation {id} applied but its event could not be saved: {e}")
     })?;
     Ok(result)
