@@ -88,7 +88,7 @@ test('settings segmented track is flat and notebook search has one ring', async 
   await overlay.getByRole('button', { name: 'Appearance', exact: true }).click();
   await overlay.getByRole('button', { name: /Liquid Gloss/ }).click();
   await page.waitForTimeout(400);
-  const track = overlay.locator('[aria-label="Background environment"] .lg-tab-bar-glass');
+  const track = overlay.locator('[aria-label="App backdrop"] .lg-tab-bar-glass');
   await expect(track).toBeVisible();
   expect(await track.evaluate((element) => getComputedStyle(element).backgroundImage)).toBe('none');
 
