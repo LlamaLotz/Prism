@@ -62,9 +62,12 @@ test('settings default similarity is 0.48 with one-way legacy 0.7 migration and 
 
 test('cloud approval is explicit, scoped, and does not auto-focus Deny',async({page})=>{
  await page.goto('/tests/notebook/runtime-harness.html');
- const dialog=page.getByRole('dialog',{name:'Allow external processing?'});
+ const dialog=page.getByRole('dialog',{name:'Allow this request?'});
  await expect(dialog).toBeVisible();
  await expect(dialog).toContainText('https://fixture.example');
+ await expect(dialog).toContainText('Your notebook sends a request to an AI service.');
+ await expect(dialog).toContainText('can include text from your notes and sources (2 messages, 120 bytes)');
+ await expect(dialog).toContainText('until you close Prism');
  await expect(page.getByRole('button',{name:'Deny',exact:true})).not.toBeFocused();
  await expect(page.getByRole('button',{name:'Allow for this session',exact:true})).toBeVisible();
  await page.getByRole('button',{name:'Deny',exact:true}).click();
@@ -73,9 +76,19 @@ test('cloud approval is explicit, scoped, and does not auto-focus Deny',async({p
  expect(calls).toContainEqual({command:'resolve_approval',args:{id:'approval-1',approved:false}});
 });
 
+test('the permission to save sources says what is opened and what is sent',async({page})=>{
+ await page.goto('/tests/notebook/runtime-harness.html?saving');
+ const dialog=page.getByRole('dialog',{name:'Allow this request?'});
+ await expect(dialog).toContainText('opens the pages of the sources you are saving');
+ await expect(dialog).toContainText('The web pages of the sources you are saving');
+ await expect(dialog).toContainText('Only the page addresses (101 bytes). None of your notes are sent.');
+ await expect(dialog).not.toContainText('request content');
+ for(const name of ['Deny','Allow this request','Allow for this session']) await expect(dialog.getByRole('button',{name,exact:true})).toBeVisible();
+});
+
 test('Allow for this session approves matching subsequent requests without prompting',async({page})=>{
  await page.goto('/tests/notebook/runtime-harness.html?multiple&collapsed');
- await expect(page.getByRole('dialog',{name:'Allow external processing?'})).toBeVisible();
+ await expect(page.getByRole('dialog',{name:'Allow this request?'})).toBeVisible();
  await page.getByRole('button',{name:'Allow for this session',exact:true}).click();
  await expect.poll(()=>page.evaluate(()=>(window as any).fixtureCalls.filter((c:any)=>c.command==='resolve_approval'&&c.args.approved).map((c:any)=>c.args.id)),{timeout:6000}).toEqual(['approval-1','approval-2']);
  await expect(page.getByRole('dialog')).toHaveCount(0);
@@ -145,7 +158,7 @@ test('empty jobs stays accessible and cancellation failures are visible',async({
 test('modal approvals trap focus and Escape denies only the current request',async({page})=>{
  await page.goto('/tests/notebook/runtime-harness.html?multiple&collapsed');
  const deny=page.getByRole('button',{name:'Deny',exact:true});
- const dialog=page.getByRole('dialog',{name:'Allow external processing?'});
+ const dialog=page.getByRole('dialog',{name:'Allow this request?'});
  await expect(dialog).toBeFocused();
  await expect(deny).not.toBeFocused();
  await page.keyboard.press('Tab');

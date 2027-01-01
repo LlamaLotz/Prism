@@ -31,6 +31,38 @@ export function JobsButton() {
 const taskLabel = (value: string) => ({ EMBED: 'Embeddings', INDEX: 'Indexing', CHAT: 'Chat', EXTRACT: 'Extraction', NOTEBOOK: 'Notebook' }[value.toUpperCase()] ?? value.replaceAll('_', ' ').toLowerCase());
 const approvalKey = (approval: CloudApproval) => `${approval.destination}\u0000${approval.task}`;
 
+/** What an approval means in everyday words. Each claim follows what the backend
+    does for that task; where one code covers two things, the text says both. */
+function describeApproval({ destination, task, scope }: CloudApproval): [happens: string, sent: string] {
+  const size = scope.replace(/ of request content$/, '');
+  switch (task) {
+    case 'WEB_SEARCH':
+      return ['Prism searches the web.', `The search words (${size}).`];
+    case 'WEB_FETCH':
+      // Saving sources is a plain download of each page: no request body, no cookies.
+      return destination === 'The web pages of the sources you are saving'
+        ? ['Prism opens the pages of the sources you are saving and keeps their text.', `Only the page addresses (${size}). None of your notes are sent.`]
+        : ['Prism opens a web page and reads its text.', `The page address (${size}).`];
+    case 'RESEARCH':
+      return ['Prism reads a web page for research, or asks your AI model about it.', `The page address, or your question and the text found for it (${size}).`];
+    case 'RESEARCH_RUN':
+      return [
+        'Prism searches the web, opens pages it finds and has your AI model read them. One answer covers the whole research run.',
+        `Your research question (${size}). Your AI model also gets what is found${destination.includes('notebook sources') ? ' and the text of your selected notebook sources' : ''}.`,
+      ];
+    case 'EXTRACT':
+      return ['Prism runs a separate program to read your source and turn it into a note.', 'That program can read the selected source and your vault. Prism cannot check each thing it sends over the internet.'];
+    case 'NOTEBOOK':
+      return ['Your notebook sends a request to an AI service.', `The whole request, which can include text from your notes and sources (${size}).`];
+    case 'EMBED':
+      return ['Prism has an AI service index text so you can search it by meaning.', `Text from your notes, or your search (${size}).`];
+    case 'CHAT':
+      return ['Prism asks an AI service for an answer.', `Your message, with any earlier conversation and note text it needs (${size}).`];
+    default:
+      return [`Prism sends a request for ${taskLabel(task).toLowerCase()} to an AI service.`, `The request, which may include text from your notes (${size}).`];
+  }
+}
+
 /** The controller stays mounted even when navigation collapses. */
 export function RuntimeActivity({ children }: { children?: ReactNode }) {
   const imports = useDocumentImports();
@@ -189,7 +221,7 @@ export function RuntimeActivity({ children }: { children?: ReactNode }) {
         {active.includes(job) && <PrismButton className="runtime-button" onClick={async () => { try { await knowledge.cancel(job.id); setJobs(await knowledge.jobs()); } catch(e) { toast.error(String(e), { key: 'jobs-action-error', title: 'Job action failed' }); } }}>Cancel</PrismButton>}
       </article>)}
     </aside>}
-    {approval && <dialog ref={dialog} tabIndex={-1} aria-modal="true" aria-labelledby="cloud-title" aria-describedby="cloud-scope" className="runtime-dialog runtime-surface" onKeyDown={e => {
+    {approval && <dialog ref={dialog} tabIndex={-1} aria-modal="true" aria-labelledby="cloud-title" aria-describedby="cloud-happens cloud-sent" className="runtime-dialog runtime-surface" onKeyDown={e => {
       if (e.key !== 'Tab') return;
       const buttons = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'));
       if (!buttons.length) return;
@@ -198,9 +230,9 @@ export function RuntimeActivity({ children }: { children?: ReactNode }) {
       else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first?.focus(); }
       else if (!e.shiftKey && document.activeElement === dialog.current) { e.preventDefault(); first?.focus(); }
     }} onCancel={e => { e.preventDefault(); void resolve(false); }}>
-      <h2 id="cloud-title">Allow external processing?</h2>
-      <dl className="runtime-details"><dt>Destination</dt><dd>{approval.destination}</dd><dt>Task</dt><dd>{taskLabel(approval.task)}</dd><dt>Content scope</dt><dd id="cloud-scope">{approval.scope}</dd></dl>
-      <p>Applies to this request only; content may be processed off-device.</p>
+      <h2 id="cloud-title">Allow this request?</h2>
+      <dl className="runtime-details"><dt>What will happen</dt><dd id="cloud-happens">{describeApproval(approval)[0]}</dd><dt>Where</dt><dd>{approval.destination}</dd><dt>What is sent</dt><dd id="cloud-sent">{describeApproval(approval)[1]}</dd></dl>
+      <p className="runtime-note">What is sent may be handled outside this computer. “Allow this request” covers this one only. “Allow for this session” also allows later requests of the same kind to the same place, without asking, until you close Prism.</p>
       <div className="runtime-actions">
         <PrismButton className="runtime-button" disabled={busy} onClick={() => void resolve(false)}>Deny</PrismButton>
         <PrismButton className="runtime-button runtime-primary" disabled={busy} onClick={() => void resolve(true)}>Allow this request</PrismButton>
