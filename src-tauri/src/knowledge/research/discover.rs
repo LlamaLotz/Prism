@@ -51,8 +51,11 @@ pub(crate) trait Env {
 /// What a follow-up takes over from the session before it.
 pub(crate) struct Earlier {
     pub question: String,
-    /// Empty when the earlier answer may hold notebook text.
     pub answer: String,
+    /// Notebook sources took part somewhere before this follow-up, so the
+    /// answer and the reused sources may hold private text. Only the answer
+    /// step sees them, never a step that shapes a search.
+    pub private: bool,
     pub sources: Vec<Entry>,
     pub next_n: u32,
 }
@@ -190,11 +193,12 @@ fn message(role: &str, content: String) -> Message {
 fn plan_messages(question: &str, today: &str, earlier: Option<&Earlier>) -> Vec<Message> {
     let mut user = format!("Today is {today}.\n");
     if let Some(earlier) = earlier {
-        user.push_str(&format!(
-            "This follows up on: {}\nEarlier answer, shortened: {}\nMake every query understandable on its own.\n",
-            earlier.question,
-            earlier.answer.chars().take(800).collect::<String>()
-        ));
+        user.push_str(&format!("This follows up on: {}\n", earlier.question));
+        if !earlier.private {
+            let short: String = earlier.answer.chars().take(800).collect();
+            user.push_str(&format!("Earlier answer, shortened: {short}\n"));
+        }
+        user.push_str("Make every query understandable on its own.\n");
     }
     user.push_str(&format!("Research question: {question}"));
     vec![
@@ -569,12 +573,13 @@ impl<E: Env> Run<'_, E> {
 
     fn best_found(&mut self) -> (String, Vec<String>) {
         let order = self.order();
+        let private = self.inputs.earlier.as_ref().is_some_and(|earlier| earlier.private);
         let mut found = String::new();
         let mut titles = Vec::new();
         for at in order {
             let entry = &self.pool.entries[at];
             // Notebook text must not shape a search query.
-            if entry.notebook || entry.duplicate_of.is_some() {
+            if entry.notebook || (private && entry.reused) || entry.duplicate_of.is_some() {
                 continue;
             }
             let passage = entry.passages(&self.terms).into_iter().next().unwrap_or_default();

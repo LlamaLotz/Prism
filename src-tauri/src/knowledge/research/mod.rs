@@ -321,6 +321,25 @@ fn notebook_entry(source: &crate::study::Source) -> rank::Entry {
     }
 }
 
+/// Whether notebook sources took part in this session or any it followed up.
+/// A session of the chain that cannot be read counts as if they did.
+fn private_chain(root: &Path, previous: &ResearchSession) -> bool {
+    let mut session = previous.clone();
+    for _ in 0..64 {
+        if session.use_sources {
+            return true;
+        }
+        let Some(id) = session.follow_up_of.as_deref() else {
+            return false;
+        };
+        let Ok(before) = load_session(root, id) else {
+            return true;
+        };
+        session = before;
+    }
+    true
+}
+
 /// The sources a follow-up takes over: those the earlier answer cited.
 fn earlier(root: &Path, previous: &ResearchSession, use_sources: bool) -> discover::Earlier {
     let cited = previous.candidates.iter().any(|candidate| candidate.cited);
@@ -352,8 +371,8 @@ fn earlier(root: &Path, previous: &ResearchSession, use_sources: bool) -> discov
         .collect();
     discover::Earlier {
         question: previous.query.clone(),
-        // An answer from notebook sources must not reach the search planner.
-        answer: if previous.use_sources { String::new() } else { previous.answer.clone() },
+        answer: previous.answer.clone(),
+        private: private_chain(root, previous),
         sources,
         next_n: previous.candidates.iter().filter_map(|c| c.n).max().unwrap_or(0) + 1,
     }
@@ -1217,6 +1236,27 @@ mod tests {
         assert_eq!(taken.next_n, 2);
         assert_eq!(taken.sources[0].n, Some(1));
         assert!(taken.sources[0].reused);
+    }
+
+    #[test]
+    fn notebook_use_anywhere_before_a_follow_up_makes_it_private() {
+        let (_dir, root) = root();
+        let mut first = session();
+        first.use_sources = true;
+        save_session(&root, &first).unwrap();
+        let mut second = session();
+        second.follow_up_of = Some(first.session_id.clone());
+        second.answer = "From the notes.".into();
+        save_session(&root, &second).unwrap();
+        let taken = earlier(&root, &second, false);
+        assert!(taken.private);
+        assert_eq!(taken.answer, "From the notes.");
+
+        first.use_sources = false;
+        save_session(&root, &first).unwrap();
+        assert!(!earlier(&root, &second, false).private);
+        delete_session(&root, &first.session_id).unwrap();
+        assert!(earlier(&root, &second, false).private, "an unreadable link is not trusted");
     }
 
     #[test]

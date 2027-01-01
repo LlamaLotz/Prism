@@ -372,6 +372,16 @@ pub(crate) async fn fetch_page_preauthorized(
     read_url(raw_url).await
 }
 
+/// Parsing is processor work, and a parsed page is many times its size: off the
+/// async runtime, one at a time.
+pub(crate) async fn parse(body: Vec<u8>) -> Result<Extracted, String> {
+    static PARSING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let _turn = PARSING.acquire().await.map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || extract(&String::from_utf8_lossy(&body)))
+        .await
+        .map_err(|e| e.to_string())
+}
+
 async fn fetch_validated(url: Url) -> Result<FetchedPage, String> {
     let mut response = client()?
         .get(url.clone())
@@ -418,13 +428,7 @@ async fn fetch_validated(url: Url) -> Result<FetchedPage, String> {
             break;
         }
     }
-    // Parsing is processor work, and a parsed page is many times its size:
-    // off the async runtime, two at a time.
-    static PARSING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-    let _turn = PARSING.acquire().await.map_err(|e| e.to_string())?;
-    let extracted = tauri::async_runtime::spawn_blocking(move || extract(&String::from_utf8_lossy(&body)))
-        .await
-        .map_err(|e| e.to_string())?;
+    let extracted = parse(body).await?;
     if extracted.text.is_empty() {
         return Err(format!(
             "SKIPPED: {url} did not contain readable article text."

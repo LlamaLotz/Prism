@@ -23,6 +23,8 @@ struct Fixture {
     asked: Mutex<Vec<Vec<Message>>>,
     saves: std::sync::atomic::AtomicUsize,
     page: String,
+    /// Pages arrive as HTML and go through the real parser.
+    html: bool,
 }
 
 impl Fixture {
@@ -33,6 +35,7 @@ impl Fixture {
             events: Default::default(),
             asked: Default::default(),
             saves: Default::default(),
+            html: false,
             page: "Coral reef restoration by larval seeding raised settlement by 40 percent. ".repeat(20),
         }
     }
@@ -66,10 +69,16 @@ impl Env for Fixture {
         self.saves.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
     fn fetcher(&self) -> Fetcher {
-        let page = self.page.clone();
+        let (page, html) = (self.page.clone(), self.html);
         Arc::new(move |_| {
             let page = page.clone();
-            Box::pin(async move { Ok(("A page".to_string(), page)) })
+            Box::pin(async move {
+                if html {
+                    let read = crate::knowledge::research::fetch::parse(page.into_bytes()).await?;
+                    return Ok((read.title, read.text));
+                }
+                Ok(("A page".to_string(), page))
+            })
         })
     }
     async fn meaning(&self, _question: &str, _texts: Vec<String>) -> Option<Vec<f32>> {
@@ -398,6 +407,7 @@ fn a_follow_up_keeps_old_numbers_and_goes_on_after_them() {
     follow.earlier = Some(Earlier {
         question: "What restores coral reefs?".into(),
         answer: "Gardening [7].".into(),
+        private: false,
         sources: vec![Entry {
             key: rank::url_key("https://old.example/a"),
             title: "Old source".into(),
@@ -417,6 +427,42 @@ fn a_follow_up_keeps_old_numbers_and_goes_on_after_them() {
     numbers.sort_unstable();
     assert_eq!(numbers, vec![7, 13, 14, 15]);
     assert!(session.candidates.iter().any(|c| c.n == Some(7) && c.cited));
+}
+
+#[test]
+fn a_private_earlier_answer_is_kept_from_planning_and_gap_searches() {
+    for private in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Fixture::new(Script { plan: Some(PLAN.into()), answer: REPLY.into(), ..Script::default() });
+        let mut session = session("deep");
+        let mut follow = inputs(dir.path());
+        follow.earlier = Some(Earlier {
+            question: "What restores coral reefs?".into(),
+            answer: "My notes say zebrafish [1].".into(),
+            private,
+            sources: vec![Entry {
+                key: rank::url_key("https://old.example/a"),
+                title: "Saved axolotl page".into(),
+                url: "https://old.example/a".into(),
+                domain: "old.example".into(),
+                excerpts: vec!["coral reef restoration axolotl".into()],
+                n: Some(1),
+                reused: true,
+                ..Entry::default()
+            }],
+            next_n: 2,
+        });
+        let (outcome, _) = run_with(&env, &mut session, follow, vec![reply(200, rows("a", 3))]);
+        outcome.unwrap();
+        let asked = env.asked.lock().unwrap();
+        assert_eq!(asked.len(), 3, "plan, gaps, answer");
+        let holds = |call: &[Message], word: &str| call.iter().any(|m| m.content.contains(word));
+        assert!(holds(&asked[0], "What restores coral reefs?"));
+        assert_eq!(holds(&asked[0], "zebrafish"), !private);
+        assert!(!holds(&asked[1], "zebrafish"));
+        assert_eq!(holds(&asked[1], "axolotl"), !private);
+        assert!(holds(&asked[2], "zebrafish"), "the answer may use it");
+    }
 }
 
 #[test]
@@ -453,16 +499,31 @@ fn deep_run_memory_stays_under_60_mb() {
     }
     let dir = tempfile::tempdir().unwrap();
     let mut env = Fixture::new(Script { plan: Some(PLAN.into()), answer: REPLY.into(), ..Script::default() });
-    env.page = "Coral reef restoration sentence with figures 123. ".repeat(4_000);
+    // Sixteen pages of close to the 2 MB that is read of each.
+    env.page = format!(
+        "<html><title>Big</title><body><article>{}</article></body></html>",
+        "<p>Coral reef restoration sentence with <b>figures</b> 123.</p>".repeat(30_000)
+    );
+    env.html = true;
     let mut session = session("deep");
-    let thin: Vec<(String, String)> = (0..20).map(|i| (format!("https://t{i}.example/"), format!("Coral thin {i}"))).collect();
-    let thin: Vec<(&str, &str, &str)> = thin.iter().map(|(u, t)| (u.as_str(), t.as_str(), "Short.")).collect();
-    let pages = vec![reply(200, rows("a", 50)), reply(200, rows("b", 50)), reply(200, rows("c", 50)), reply(200, parallel_reply(&thin))];
+    let filler = "Soil, sunlight and water for the garden. ".repeat(40);
+    let search = |name: &str| {
+        let mut rows: Vec<(String, String, String)> = (0..40)
+            .map(|i| (format!("https://{name}{i}.example/"), format!("Gardening {i}"), filler.clone()))
+            .collect();
+        rows.extend((0..10).map(|i| {
+            (format!("https://{name}{i}.gov/"), format!("What restores coral reefs in 2026 {name} {i}"), "Short.".into())
+        }));
+        let rows: Vec<(&str, &str, &str)> = rows.iter().map(|(u, t, x)| (u.as_str(), t.as_str(), x.as_str())).collect();
+        reply(200, parallel_reply(&rows))
+    };
+    let pages = vec![search("a"), search("b"), search("c")];
     let before = memory().0;
     let (outcome, _) = run_with(&env, &mut session, inputs(dir.path()), pages);
     outcome.unwrap();
     let peak = memory().1;
     let extra = peak.saturating_sub(before) / 1_048_576;
     println!("found {}, read {}, extra peak memory {extra} MB", session.stats.found, session.stats.read);
+    assert_eq!(session.stats.read, 16);
     assert!(extra < 60, "{extra} MB");
 }
