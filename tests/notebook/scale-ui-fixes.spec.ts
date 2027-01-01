@@ -329,7 +329,7 @@ test('startup H1 sync covers all notes of a small vault, including unloaded fold
   { timeout: 10000 }).toContain('# Field notes');
   expect(await page.evaluate(() =>
     (window as any).fixtureCalls.some(
-      (call: any) => call.command === 'write_file' && call.args.filePath === '/vault/Research/Field notes.md',
+      (call: any) => call.command === 'begin_note_save' && call.args.path === '/vault/Research/Field notes.md',
     ),
   )).toBe(true);
   expect(errors).toEqual([]);

@@ -92,7 +92,8 @@ import { linkerService } from './services/linkerService';
 import { knowledge } from './services/knowledge';
 import { backfillEmbeddings, generateAndStoreEmbedding, generateAndStoreBlockEmbeddings } from './services/semantic';
 import { appLogger } from './services/appLogger';
-import { syncNoteTitle, noteTitleMatches } from './utils/formatter';
+import { syncNoteTitle } from './utils/formatter';
+import { syncHeadings } from './services/headingSync';
 import { applyAccentColor } from './utils/accentColor';
 import { applyWindowIcon } from './services/appIcon';
 import { NoteGraphWorkspace } from './components/NoteGraphWorkspace';
@@ -1642,21 +1643,7 @@ export default function App() {
       void (async () => {
         const targets = await collectAllNotes();
         if (isStale()) return;
-        for (const n of targets) {
-          if (isStale() || !n.title) continue;
-          const c = await tauriAPI.readFile(n.path).catch(() => '');
-          if (isStale()) return;
-          if (c && !noteTitleMatches(c, n.title)) {
-            const formatted = syncNoteTitle(c, n.title);
-            if (formatted !== c) {
-              try {
-                await tauriAPI.writeFile({ filePath: n.path, content: formatted });
-              } catch (e) {
-                console.error(`Failed to sync H1 for "${n.title}":`, e);
-              }
-            }
-          }
-        }
+        await syncHeadings(targets, isStale, handleContentSynced);
       })().catch((e) => console.error('Startup H1 sync failed:', e));
     }, 250);
     return () => {

@@ -748,6 +748,29 @@ const writeFixtureNote = (path: string, content: string) => {
 };
 Object.assign(window, { fixtureHeldWrites: heldWrites });
 // A spec changes a note's revision to make it "changed outside the app".
+type FixtureVersion = { note_path: string; version_id: number | null; content: string; created_at: string };
+const fixtureVersions = (): FixtureVersion[] => ((window as any).fixtureVersions ??= []);
+/** The line patch the backend makes, for the small texts of the fixtures. */
+const fixturePatch = (from: string, to: string): string => {
+  if (from === to) return '';
+  const a = from.split('\n');
+  const b = to.split('\n');
+  const common = a.map(() => 0).concat(0).map(() => new Array<number>(b.length + 1).fill(0));
+  for (let i = a.length - 1; i >= 0; i--) {
+    for (let j = b.length - 1; j >= 0; j--) {
+      common[i][j] = a[i] === b[j] ? common[i + 1][j + 1] + 1 : Math.max(common[i + 1][j], common[i][j + 1]);
+    }
+  }
+  const out: string[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < a.length || j < b.length) {
+    if (i < a.length && j < b.length && a[i] === b[j]) { out.push(` ${a[i]}`); i++; j++; }
+    else if (i < a.length && (j >= b.length || common[i + 1][j] >= common[i][j + 1])) out.push(`-${a[i++]}`);
+    else out.push(`+${b[j++]}`);
+  }
+  return out.join('\n');
+};
 const revisionOf = (path: string): string => (window as any).fixtureRevisions?.[path] ?? 'fixture-1';
 const emitEvent = (event: string, payload: unknown) => {
   for (const id of eventHandlers[event] ?? []) eventCallbacks[id]?.({ event, id, payload });
@@ -1134,7 +1157,39 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
           noteContents[created] = args.content ?? '';
           return created;
         }
-        case 'get_all_reconstructed_versions': return structuredClone((window as any).fixtureVersions ?? []);
+        case 'record_note_version': {
+          if ((window as any).fixtureRecordFails) throw new Error('database is locked');
+          const all = fixtureVersions();
+          const own = all.filter((v) => v.note_path === args.notePath);
+          if (own.at(-1)?.content === args.content) return null;
+          const version_id = own.length ? Math.max(0, ...all.map((v) => v.version_id ?? 0)) + 1 : null;
+          all.push({ note_path: args.notePath, version_id, content: args.content, created_at: new Date().toISOString() });
+          return version_id;
+        }
+        case 'get_note_history': {
+          if ((window as any).fixtureHistoryFails) throw new Error('database is locked');
+          const own = fixtureVersions().filter((v) => v.note_path === args.notePath);
+          return own.map((v, i) => {
+            const before = i ? own[i - 1].content.split('\n') : v.content.split('\n');
+            const now = v.content.split('\n');
+            return {
+              version_id: v.version_id,
+              created_at: v.created_at,
+              added: now.filter((line) => !before.includes(line)).length,
+              removed: before.filter((line) => !now.includes(line)).length,
+              size: new Blob([v.content]).size,
+            };
+          });
+        }
+        case 'reconstruct_note_version': {
+          const found = fixtureVersions().find(
+            (v) => v.note_path === args.notePath && (v.version_id ?? 0) === args.targetDeltaId,
+          );
+          if (!found) throw new Error('This version is no longer in the history.');
+          const delay = Number((window as any).fixtureVersionDelays?.[args.targetDeltaId] ?? 0);
+          if (delay) await new Promise<void>((resolve) => setTimeout(resolve, delay));
+          return { content: found.content, changes: args.current == null ? null : fixturePatch(args.current, found.content) };
+        }
         case 'read_note_chunk': {
           if ((window as any).fixtureMissing?.includes(args.path)) throw new Error('The system cannot find the file specified. (os error 2)');
           // Text that takes a while to arrive from disk.
