@@ -228,6 +228,7 @@ test('podcast transcript dropdown opens and closes by mouse and keyboard', async
   await expect(dropdown).toHaveAttribute('open', '');
   await expect(turns).toHaveCount(3);
   await expect(page.getByRole('region', { name: 'Podcast transcript turns' })).toBeVisible();
+  expect(await turns.first().locator('p').evaluate(el => getComputedStyle(el).marginTop)).toBe('0px');
   await summary.click();
   await expect(dropdown).not.toHaveAttribute('open', '');
   await expect(turns).toHaveCount(0);
@@ -297,4 +298,20 @@ test('a podcast without transcript text shows the message and no dropdown', asyn
   await openPodcast(page, 'podcastStudio&podcastEmpty');
   await expect(page.getByText('This episode has no transcript text yet.', { exact: true })).toBeVisible();
   await expect(transcriptDropdown(page)).toHaveCount(0);
+});
+
+test('an opened podcast transcript stays open when switching tabs and coming back to the material', async ({ page }) => {
+  await openPodcast(page, 'podcastStudio');
+  await openTranscript(page);
+  await page.setViewportSize({ width: 420, height: 850 });
+  await page.getByRole('button', { name: 'Chat', exact: true }).click();
+  await page.getByRole('button', { name: 'Tools', exact: true }).first().click();
+  await expect(transcriptDropdown(page)).toHaveAttribute('open', '');
+  await expect(page.locator('.study-podcast-turn')).toHaveCount(3);
+
+  // Leaving the material for the studio list and reopening it keeps the dropdown open too.
+  await page.locator('.study-viewer-back').getByRole('button', { name: 'Tools', exact: true }).click();
+  await page.getByRole('button', { name: 'A conversation about learning', exact: false }).click();
+  await expect(transcriptDropdown(page)).toHaveAttribute('open', '');
+  await expect(page.locator('.study-podcast-turn')).toHaveCount(3);
 });

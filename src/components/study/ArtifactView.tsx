@@ -233,6 +233,9 @@ interface PodcastProgressState {
  totalSegments?: number | null;
 }
 
+// Transcript dropdowns opened in this session, kept across remounts of the material view.
+const openPodcastTranscripts=new Set<string>();
+
 function PodcastAudio({vaultPath,artifact:a,body,sources,onSource}:{vaultPath:string;artifact:Artifact;body:Record<string,any>;sources:StudySource[];onSource:(id:string)=>void}){
  const transcript=useMemo(()=>buildPodcastTranscript(body),[body]);
  const speakerKey=transcript.speakers.join('\u0000');
@@ -250,7 +253,7 @@ function PodcastAudio({vaultPath,artifact:a,body,sources,onSource}:{vaultPath:st
  const audioUrlRef=useRef('');
  const [audioInfo,setAudioInfo]=useState<PodcastAudioResult|null>(null);
  const [hasGenerated,setHasGenerated]=useState(false);
- const [transcriptOpen,setTranscriptOpen]=useState(false);
+ const [transcriptOpen,setTranscriptOpen]=useState(()=>openPodcastTranscripts.has(a.id));
  const [generating,setGenerating]=useState(false);
  const [progress,setProgress]=useState<PodcastProgressState|null>(null);
  const [error,setError]=useState('');
@@ -519,7 +522,7 @@ function PodcastAudio({vaultPath,artifact:a,body,sources,onSource}:{vaultPath:st
   {error&&<p role="alert">{error}</p>}
   {notice&&<p role="status" className="study-podcast-notice">{notice}</p>}
   {playableUrl?<div className="study-podcast-player"><audio controls src={playableUrl} aria-label="Generated podcast audio"/>{audioInfo&&<p className="study-muted">Generated audio · {formatPodcastDuration(audioInfo.durationSec)} · {formatPodcastSize(audioInfo.sizeBytes)}</p>}</div>:<p className="study-muted">No saved audio for this episode yet. Generate podcast audio to listen and export MP3.</p>}
-  {transcript.segments.length>0?<details className="study-podcast-transcript" open={transcriptOpen} onToggle={event=>setTranscriptOpen(event.currentTarget.open)}>
+  {transcript.segments.length>0?<details className="study-podcast-transcript" open={transcriptOpen} onToggle={event=>{const open=event.currentTarget.open;setTranscriptOpen(open);if(open)openPodcastTranscripts.add(a.id);else openPodcastTranscripts.delete(a.id);}}>
    <summary><span>Transcript</span><span className="study-podcast-transcript-count">{transcript.segments.length} {transcript.segments.length===1?'turn':'turns'}</span></summary>
    {transcriptOpen&&<div className="study-podcast-turns" role="region" tabIndex={0} aria-label="Podcast transcript turns">
     {transcript.segments.map((segment,index)=><div className="study-podcast-turn" key={`${segment.speakerId}:${index}`} style={{['--speaker-accent' as string]:SPEAKER_COLORS[Math.max(0,transcript.speakers.indexOf(segment.speakerId))%SPEAKER_COLORS.length]}}>
