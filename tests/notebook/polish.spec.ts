@@ -90,6 +90,35 @@ for (const theme of ['industrial', 'gloss']) {
   });
 }
 
+// Everything running on the page, once the startup reveal has had time to settle.
+const runningAnimations = (page: Page) =>
+  page.evaluate(() =>
+    document.getAnimations()
+      .filter((animation) => animation.playState === 'running')
+      .map((animation) => ({
+        name: (animation as any).animationName || (animation as any).transitionProperty || 'animation',
+        iterations: animation.effect?.getTiming().iterations ?? 1,
+      })),
+  );
+
+test('nothing keeps animating while the app rests in its main views', async ({ page }) => {
+  test.setTimeout(120000);
+  const views = [
+    ['editor', 'view=editor&theme=gloss&mode=light'],
+    ['graph', 'view=graph&theme=gloss&mode=dark'],
+    ['topics', 'view=topics&theme=industrial&mode=light'],
+    ['notebook', 'view=notebook&theme=gloss&mode=dark'],
+  ];
+  for (const [name, query] of views) {
+    await open(page, query);
+    await expect.poll(async () => (await runningAnimations(page)).length, { message: `${name} at rest`, timeout: 15000 }).toBe(0);
+  }
+  await page.goto('/tests/notebook/study-harness.html?theme=gloss&mode=light');
+  await page.getByRole('button', { name: 'Open notebook', exact: true }).click();
+  await expect(page.getByRole('combobox', { name: 'Conversation' })).toBeVisible({ timeout: 30000 });
+  await expect.poll(async () => (await runningAnimations(page)).length, { message: 'notebook workspace at rest', timeout: 15000 }).toBe(0);
+});
+
 test('the collapsed sidebar offers Research with the same two choices', async ({ page }) => {
   await open(page, 'view=editor');
   await page.getByTitle('Collapse sidebar').click();
