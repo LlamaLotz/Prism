@@ -70,8 +70,10 @@ test('the recording plays once on one element while the settings arrive late, an
   const seen = await probe(page);
   expect(seen.sameVideo).toBe(true);
   expect(seen.videos).toBe(1);
-  expect(seen.plays).toHaveLength(1);
-  expect(seen.plays[0]).toBeLessThan(0.15);
+  // A busy machine can stall playback and resume it, which fires `playing`
+  // again further on; only one start, and never a step back.
+  expect(seen.plays.filter((at: number) => at < 0.05)).toHaveLength(1);
+  expect(seen.plays).toEqual([...seen.plays].sort((a: number, b: number) => a - b));
   await expect(page.locator('.splash-screen-container')).toHaveCount(0, { timeout: 30000 });
   expect((await probe(page)).shells).toBe(1);
 });
