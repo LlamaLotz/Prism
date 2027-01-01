@@ -1464,11 +1464,15 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
           }
           const tag = String(search.tag ?? '').replace(/^[@#]+/, '').toLowerCase();
           const text = String(search.text ?? '').toLowerCase();
+          const folder = String(search.folder ?? '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
           const special = !tag && (
             text.includes('heading') || text.includes('alias') || text.includes('block') || text.includes('content')
           );
           const baseFiles = vaultFiles.filter(
-            (file) => !tag || file.title.toLowerCase().includes(tag) || tag === 'research' || tag === 'loose',
+            (file) => {
+              if (folder && file.relativePath !== folder && !file.relativePath.startsWith(`${folder}/`)) return false;
+              return !tag || file.title.toLowerCase().includes(tag) || tag === 'research' || tag === 'loose';
+            },
           );
           let candidates = special ? baseFiles.slice(0, 1) : baseFiles;
           if (text && !special) {

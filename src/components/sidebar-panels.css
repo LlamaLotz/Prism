@@ -147,6 +147,26 @@ html .sidebar .sidebar-note-search > input:focus-visible {
   outline-offset: -2px;
   border-radius: var(--nb-radius-sm) !important;
 }
+/* Folder scope for note search: one quiet chip under the field. */
+.sidebar-search-scope { display: flex; min-width: 0; margin-top: 8px; }
+.sidebar-search-scope__chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 24px;
+  padding: 2px 7px 2px 8px;
+  border: 1px solid var(--nb-border);
+  border-radius: 999px;
+  background: var(--nb-card);
+  color: var(--nb-secondary);
+  font-size: 11px;
+  line-height: 16px;
+  cursor: pointer;
+}
+.sidebar-search-scope__label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sidebar-search-scope__icon { flex: none; }
 .sidebar-note-row { min-width: 0; transition-property: color, background-color; }
 .sidebar-tree > *, .sidebar-note-content { min-width: 0; max-width: 100%; }
 html .sidebar :is(button, input):not([data-glisse-control] *):not(.sidebar-tree *), html .sidebar-collapsed-rail button:not([data-glisse-control] *) {

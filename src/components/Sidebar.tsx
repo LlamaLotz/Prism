@@ -306,13 +306,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
 }) => {
   const gloss = useGlisseTheme().active;
   const [search, setSearch] = useState('');
+  const [searchFolder, setSearchFolder] = useState<string | null>(null);
   const parsedSearch = useMemo(() => parseTagSearch(search), [search]);
   const hasSearch = parsedSearch.text.length > 0 || !!parsedSearch.tag;
   const activeTag = parsedSearch.tag;
-  const searchKey = `${parsedSearch.text}\u0000${parsedSearch.tag ?? ''}`;
+  const searchKey = `${parsedSearch.text}\u0000${parsedSearch.tag ?? ''}\u0000${searchFolder ?? ''}`;
+  useEffect(() => {
+    setSearchFolder(null);
+  }, [vaultPath]);
   useEffect(() => {
     if (!searchRequest?.ts) return;
     setSearch(searchRequest.query);
+    setSearchFolder(null);
   }, [searchRequest?.ts]);
   useEffect(() => {
     appController.updateState({ search });
@@ -431,11 +436,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
       setSearchResponse(null);
       return;
     }
-    const key = `${parsed.text}\u0000${parsed.tag ?? ''}`;
+    const key = `${parsed.text}\u0000${parsed.tag ?? ''}\u0000${searchFolder ?? ''}`;
     const timer = window.setTimeout(() => {
       searchModeRef.current = 'lexical';
       searchTraceId.current = null;
-      void knowledge.search(parsed.text, 0, null, { tag: parsed.tag, mode: 'lexical', requestGroup: 'sidebar' })
+      void knowledge.search(parsed.text, 0, null, { tag: parsed.tag, folder: searchFolder, mode: 'lexical', requestGroup: 'sidebar' })
         .then(result => {
           if (!cancelled && revision === searchRevision.current) setSearchResponse({ key, page: result });
         })
@@ -445,18 +450,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
         });
     }, 60);
     return () => { cancelled = true; clearTimeout(timer); };
-    // Search only re-runs when the query changes, never when note pages update.
-  }, [search]);
+    // Search only re-runs when the query or folder changes, never when note pages update.
+  }, [search, searchFolder]);
   const runTraceSearch = (): Promise<SearchPage | null> => {
     const parsed = parseTagSearch(search.trim());
     if (!parsed.text && !parsed.tag) return Promise.resolve(null);
-    const key = `${parsed.text}\u0000${parsed.tag ?? ''}`;
+    const key = `${parsed.text}\u0000${parsed.tag ?? ''}\u0000${searchFolder ?? ''}`;
     const revision = ++searchRevision.current;
     setSearchError(null);
     searchModeRef.current = 'hybrid';
     const traceId = traceRuntime.begin('search');
     searchTraceId.current = traceId;
-    return knowledge.search(parsed.text, 0, traceId, { tag: parsed.tag, mode: 'hybrid', requestGroup: 'sidebar' })
+    return knowledge.search(parsed.text, 0, traceId, { tag: parsed.tag, folder: searchFolder, mode: 'hybrid', requestGroup: 'sidebar' })
       .then(result => {
         if (revision === searchRevision.current) setSearchResponse({ key, page: result });
         return result;
@@ -1384,10 +1389,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
     );
     return items;
   };
+  const focusNoteSearch = () => {
+    requestAnimationFrame(() => {
+      document.querySelector<HTMLInputElement>('.sidebar-note-search input')?.focus();
+    });
+  };
   const buildFolderMenu = (folderPath: string): ContextMenuEntry[] => [
     { kind: 'item', id: 'new-note-here', label: 'New Note Here', icon: FilePlus, onSelect: () => onNewNote(folderPath) },
     { kind: 'item', id: 'new-folder-here', label: 'New Folder Here', icon: FolderPlus, onSelect: () => onNewFolder(folderPath) },
     { kind: 'separator', id: 'sep-create' },
+    { kind: 'item', id: 'search-in-folder', label: 'Search in this folder', icon: Search, onSelect: () => { setSearchFolder(folderPath); focusNoteSearch(); } },
+    { kind: 'separator', id: 'sep-folder-actions' },
     { kind: 'item', id: 'rename-folder', label: 'Rename Folder', icon: Pencil, onSelect: () => onRenameFolder?.(folderPath) },
     { kind: 'separator', id: 'sep-danger' },
     { kind: 'item', id: 'delete-folder', label: 'Delete Folder…', icon: FolderMinus, danger: true, onSelect: () => onDeleteFolder(folderPath) },
@@ -1568,7 +1580,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
       </div>
 
       {/* Note Search & Creation */}
-      <div className={`p-3 flex gap-2 ${showGraphAction ? '' : 'border-b'} border-[var(--nb-border)]`}>
+      <div className={`p-3 ${showGraphAction ? '' : 'border-b'} border-[var(--nb-border)]`}>
+        <div className="flex gap-2">
         <div
           className="sidebar-note-search relative flex-1 min-w-0"
           onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); void runTraceSearch(); } }}
@@ -1633,6 +1646,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
             document.body,
           )}
         </div>
+        </div>
+        {searchFolder && (
+          <div className="sidebar-search-scope">
+            <button
+              type="button"
+              className="sidebar-search-scope__chip"
+              aria-label={`Remove folder filter: ${searchFolder}`}
+              title="Remove folder filter"
+              onClick={() => setSearchFolder(null)}
+            >
+              <FolderOpen className="sidebar-search-scope__icon" width={12} height={12} aria-hidden="true" />
+              <span className="sidebar-search-scope__label">{searchFolder}</span>
+              <X className="sidebar-search-scope__icon" width={12} height={12} aria-hidden="true" />
+            </button>
+          </div>
+        )}
       </div>
 
       {showGraphAction && (
@@ -1840,9 +1869,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
             {activeSearchResult?.nextOffset != null && <button disabled={loadingMore} className="w-full p-2 text-xs underline" onClick={() => {
               const parsed = parsedSearchRef.current;
               const revision = searchRevision.current;
-              const key = `${parsed.text}\u0000${parsed.tag ?? ''}`;
+              const key = `${parsed.text}\u0000${parsed.tag ?? ''}\u0000${searchFolder ?? ''}`;
               setLoadingMore(true);
-              void knowledge.search(parsed.text, activeSearchResult.nextOffset!, searchTraceId.current, { tag: parsed.tag, mode: searchModeRef.current, requestGroup: 'sidebar' }).then(page => {
+              void knowledge.search(parsed.text, activeSearchResult.nextOffset!, searchTraceId.current, { tag: parsed.tag, folder: searchFolder, mode: searchModeRef.current, requestGroup: 'sidebar' }).then(page => {
                 if (revision === searchRevision.current) setSearchResponse(previous => previous && previous.key === key ? { key, page: { ...page, items: [...previous.page.items, ...page.items] } } : { key, page });
               }).catch(e => {if (revision === searchRevision.current && !isCancelledSearch(e)) setSearchError({ key, message: String((e as Error)?.message ?? e) });}).finally(() => {if (revision === searchRevision.current) setLoadingMore(false);});
             }}>Load more results</button>}

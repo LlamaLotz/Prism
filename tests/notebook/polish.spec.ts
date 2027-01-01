@@ -7,6 +7,12 @@ async function open(page: Page, query: string) {
   await waitForAppRevealed(page);
 }
 
+const lastSearchQuery = (page: Page) =>
+  page.evaluate(() => {
+    const calls = (window as any).fixtureCalls.filter((call: any) => call.command === 'search_knowledge');
+    return calls.at(-1)?.args?.query ?? null;
+  });
+
 for (const theme of ['industrial', 'gloss']) {
   test(`${theme}: a sidebar name has the whole row until the row is pointed at`, async ({ page }) => {
     await open(page, `view=editor&theme=${theme}`);
@@ -56,6 +62,31 @@ for (const mode of ['light', 'dark']) {
     const fill = await note.evaluate((el) => getComputedStyle(el).fill);
     const dot = page.locator('[data-graph-legend]').getByText('Existing Notes').locator('xpath=preceding-sibling::div');
     await expect(dot).toHaveCSS('background-color', fill);
+  });
+}
+
+for (const theme of ['industrial', 'gloss']) {
+  test(`${theme}: a folder menu scopes note search to that folder`, async ({ page }) => {
+    await open(page, `view=editor&theme=${theme}`);
+    await page.locator('[data-folder-path="Research"]').click({ button: 'right' });
+    await page.getByRole('menuitem', { name: 'Search in this folder', exact: true }).click();
+    const chip = page.getByRole('button', { name: 'Remove folder filter: Research', exact: true });
+    await expect(chip).toBeVisible();
+    const input = page.getByLabel('Search notes');
+    await expect(input).toBeFocused();
+    await input.fill('field notes');
+    await expect(page.locator('[data-search-result]')).toHaveCount(1);
+    await expect(page.locator('[data-search-result]')).toHaveAttribute('data-note-path', '/vault/Research/Field notes.md');
+    await expect.poll(async () => (await lastSearchQuery(page))?.folder).toBe('Research');
+    expect(await lastSearchQuery(page)).toMatchObject({ text: 'field notes', folder: 'Research', mode: 'lexical' });
+    await input.press('Enter');
+    await expect.poll(async () => (await lastSearchQuery(page))?.mode).toBe('hybrid');
+    expect(await lastSearchQuery(page)).toMatchObject({ folder: 'Research' });
+    await chip.click();
+    await expect(chip).toHaveCount(0);
+    await expect(page.locator('[data-search-result]')).toHaveCount(2);
+    await expect.poll(async () => (await lastSearchQuery(page))?.folder).toBeNull();
+    expect(await lastSearchQuery(page)).toMatchObject({ text: 'field notes', folder: null });
   });
 }
 
