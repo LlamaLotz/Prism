@@ -36,7 +36,7 @@ html.theme-gloss [data-workspace-pane="editor"] > .workspace-pane-content > [dat
   align-items: center;
   justify-content: space-between;
   gap: 8px 12px;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   padding: 10px 16px;
   border-bottom: 1px solid var(--color-border);
   flex-shrink: 0;
@@ -46,8 +46,9 @@ html.theme-gloss [data-workspace-pane="editor"] > .workspace-pane-content > [dat
   display: flex;
   align-items: center;
   gap: 8px;
-  min-width: 0;
-  flex: 1 1 auto;
+  /* Shrinks before the controls wrap to a second row. */
+  min-width: 24px;
+  flex: 1 1 0;
   overflow: hidden;
 }
 .graph-header-title h2 {
@@ -62,9 +63,11 @@ html.theme-gloss [data-workspace-pane="editor"] > .workspace-pane-content > [dat
   display: flex;
   align-items: center;
   gap: 8px;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   justify-content: flex-end;
   min-width: 0;
+  max-width: 100%;
+  margin-left: auto;
   flex: 0 0 auto;
 }
 .graph-switcher {
@@ -282,7 +285,7 @@ html .graph-mode-group.seg-control .seg-button[aria-pressed="true"] {
 }
 /* The inline hint is the first thing to go in a narrow pane; the same text
    remains available as the canvas title attribute. */
-@container graph (max-width: 720px) {
+@container graph (max-width: 820px) {
   .graph-hint {
     display: none;
   }

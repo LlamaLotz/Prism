@@ -968,7 +968,7 @@ export const LinkHub: React.FC<LinkHubProps> = ({
               className="seg-button"
             >
               Active
-              <span className="linkhub-count">{total}</span>
+              {total > 0 && <span className="linkhub-count">{total}</span>}
             </button>
             <button
               type="button"
@@ -982,7 +982,7 @@ export const LinkHub: React.FC<LinkHubProps> = ({
               className="seg-button"
             >
               Denied
-              <span className="linkhub-count">{deniedSuggestions.length}</span>
+              {deniedSuggestions.length > 0 && <span className="linkhub-count">{deniedSuggestions.length}</span>}
             </button>
             <button
               type="button"
@@ -996,7 +996,7 @@ export const LinkHub: React.FC<LinkHubProps> = ({
               className="seg-button"
             >
               Hidden
-              <span className="linkhub-count">{hiddenLinks.length}</span>
+              {hiddenLinks.length > 0 && <span className="linkhub-count">{hiddenLinks.length}</span>}
             </button>
           </div>
         </div>

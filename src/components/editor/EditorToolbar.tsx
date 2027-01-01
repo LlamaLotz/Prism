@@ -19,6 +19,8 @@ export interface EditorToolAction {
   separatorBefore?: boolean;
   /** Actions in a nested flyout instead of running directly. */
   children?: EditorToolAction[];
+  /** Listed only when the pane is too narrow for the toolbar button. */
+  narrowOnly?: boolean;
 }
 
 interface EditorToolbarProps {
@@ -216,7 +218,7 @@ export function EditorToolbar({
       const expanded = hasChildren && openSubmenu === key;
       const inlineExpanded = expanded && (depth > 0 || submenuSide === "inline");
       return (
-        <div className="editor-menu-group" key={key}>
+        <div className={`editor-menu-group${tool.narrowOnly ? " editor-menu-narrow" : ""}`} key={key}>
           {tool.separatorBefore && index > 0 && (
             <div className="editor-menu-sep" role="separator" />
           )}
@@ -276,7 +278,7 @@ export function EditorToolbar({
         aria-expanded={toolsOpen}
         className="editor-btn editor-tools-trigger"
       >
-        <Wand2 className="w-3.5 h-3.5" filled={toolsOpen} /> Tools
+        <Wand2 className="w-3.5 h-3.5" filled={toolsOpen} /> <span className="editor-tools-label">Tools</span>
       </button>
       {toolsOpen && (
         <div
@@ -292,7 +294,11 @@ export function EditorToolbar({
               if (submenuSide !== "inline") setOpenSubmenu(null);
             }}
           >
-            {renderToolRows(tools)}
+            {renderToolRows([
+              ...tools,
+              { label: "Undo", icon: <Undo2 className="w-3.5 h-3.5" />, onSelect: undo, disabled: !canUndo, narrowOnly: true, separatorBefore: true },
+              { label: "Redo", icon: <Redo2 className="w-3.5 h-3.5" />, onSelect: redo, disabled: !canRedo, narrowOnly: true },
+            ])}
           </div>
           {activeTop?.children?.length && openSubmenu && submenuSide !== "inline" && (
             <div
@@ -334,6 +340,7 @@ export function EditorToolbar({
                 <PrismButton
                   key="undo"
                   size="sm"
+                  className="editor-history-button"
                   icon={<Undo2 size={14} />}
                   onClick={undo}
                   disabled={!canUndo}
@@ -343,6 +350,7 @@ export function EditorToolbar({
                 <PrismButton
                   key="redo"
                   size="sm"
+                  className="editor-history-button"
                   icon={<Redo2 size={14} />}
                   onClick={redo}
                   disabled={!canRedo}
