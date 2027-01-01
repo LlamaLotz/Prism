@@ -1070,6 +1070,9 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
     unregisterCallback: (id: number) => { delete eventCallbacks[id]; },
     invoke: async (command: string, args: any = {}) => {
       calls.push({ command, args });
+      // A spec names the commands that fail.
+      const failing = (window as any).fixtureFail?.[command];
+      if (failing) throw new Error(failing);
       if (command === 'plugin:event|listen') {
         const { event, handler } = args as { event: string; handler: number };
         (eventHandlers[event] ??= new Set()).add(handler);
@@ -1461,11 +1464,15 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
           }
           const tag = String(search.tag ?? '').replace(/^[@#]+/, '').toLowerCase();
           const text = String(search.text ?? '').toLowerCase();
+          const folder = String(search.folder ?? '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
           const special = !tag && (
             text.includes('heading') || text.includes('alias') || text.includes('block') || text.includes('content')
           );
           const baseFiles = vaultFiles.filter(
-            (file) => !tag || file.title.toLowerCase().includes(tag) || tag === 'research' || tag === 'loose',
+            (file) => {
+              if (folder && file.relativePath !== folder && !file.relativePath.startsWith(`${folder}/`)) return false;
+              return !tag || file.title.toLowerCase().includes(tag) || tag === 'research' || tag === 'loose';
+            },
           );
           let candidates = special ? baseFiles.slice(0, 1) : baseFiles;
           if (text && !special) {

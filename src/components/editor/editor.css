@@ -332,6 +332,10 @@
   display: inline-flex;
   align-items: center;
   flex-shrink: 0;
+}
+/* Raised only while its menu is open: otherwise the button would stay bright
+   above whatever dims the editor, such as version history. */
+.editor-tools:has(.editor-tools-trigger[aria-expanded='true']) {
   z-index: 70;
 }
 
@@ -546,6 +550,56 @@
     font-size: 12px;
   }
 }
+/* The narrowest panes: every control stays whole. Tools becomes an icon, then
+   undo and redo move into its menu. */
+.editor-menu-narrow {
+  display: none;
+}
+@container editor (max-width: 420px) {
+  .editor-actions {
+    gap: 4px;
+  }
+  .editor-toolbar .prism-toolbar {
+    gap: 4px;
+  }
+  .editor-toolbar .prism-toolbar > * {
+    flex: 0 0 auto;
+  }
+  /* Gloss renders the actions through the Glisse toolbar: its slots must
+     keep their content width so a narrow strip scrolls instead of piling the
+     buttons on top of each other. */
+  .editor-actions .lg-toolbar {
+    flex: 0 0 auto;
+    gap: 4px;
+  }
+  .editor-actions .lg-toolbar > .lg-toolbar-slot {
+    flex: 0 0 auto;
+  }
+  .editor-tools-label {
+    display: none;
+  }
+  .editor-actions .editor-tools-trigger {
+    width: var(--nb-control-min-height, 32px);
+    padding: 0;
+  }
+  .editor-actions .editor-mode-segmented {
+    --lg-tab-width: 46px;
+  }
+  .editor-actions .editor-mode-group .seg-button {
+    padding: 4px 7px;
+  }
+}
+@container editor (max-width: 340px) {
+  .editor-actions .editor-icon-group,
+  .editor-actions .editor-history-button,
+  .editor-actions .prism-toolbar > :has(.editor-history-button),
+  .editor-actions .lg-toolbar-slot:has(.editor-history-button) {
+    display: none;
+  }
+  .editor-menu-narrow {
+    display: block;
+  }
+}
 .note-properties {
   margin: 8px 12px 0;
   padding: 8px 12px;
@@ -568,6 +622,16 @@
   padding: 4px 2px;
   border-radius: 8px;
   color: var(--nb-text);
+}
+.note-properties[data-empty]:not([open]) {
+  margin-top: 4px;
+  padding-block: 0;
+  background: transparent;
+  border-color: transparent;
+}
+.note-properties[data-empty]:not([open]) summary {
+  min-height: 24px;
+  color: var(--nb-secondary);
 }
 .note-properties-fields {
   display: grid;
@@ -681,7 +745,7 @@ html .theme-gloss .note-properties :is(input, textarea, button, summary) {
 .linkhub-tabs .seg-button {
   flex: 1 0 auto;
   min-width: 0;
-  padding: 4px 10px;
+  padding: 4px 8px;
   font-size: 12px;
   white-space: nowrap;
 }
@@ -743,6 +807,7 @@ html .theme-gloss .note-properties :is(input, textarea, button, summary) {
   }
   .linkhub-tabs .seg-button {
     flex: 1 0 auto;
+    padding: 4px 6px;
   }
 }
 @container editor (max-width: 420px) {

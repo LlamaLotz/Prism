@@ -22,9 +22,12 @@ export function NoteProperties({
     () => mergeNoteTags(parsed.values.tags, extractInlineTags(content)),
     [parsed.values.tags, content],
   );
+  // With nothing to show it is one quiet line.
+  const empty = !parsed.error && tags.length === 0 &&
+    propertyKeys.every((key) => key === "tags" || !parsed.values[key]?.length);
   return (
-    <details className="note-properties">
-      <summary>Properties</summary>
+    <details className="note-properties" data-empty={empty || undefined}>
+      <summary>{empty ? "Add property" : "Properties"}</summary>
       {parsed.error ? (
         <p role="alert">
           {parsed.error} <button onClick={source}>Edit in Source</button>

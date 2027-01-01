@@ -837,3 +837,19 @@ test('a save of a note that is gone says so in plain words', async ({ page }) =>
   await expect(page.getByRole('alertdialog')).toContainText('no longer exists at that place');
   await expect(page.getByRole('alertdialog')).toContainText('Your text is kept');
 });
+
+test('a retried save whose conflict copy cannot be written says so and keeps the text', async ({ page }) => {
+  await openLoose(page);
+  await typeIntoSave(page, ' mine');
+  await fail(page);
+  await expect(busy(page)).toBeVisible();
+  await expect.poll(() => held(page), { timeout: 5000 }).toHaveLength(1);
+  await page.evaluate(() => {
+    (window as any).fixtureCreateFails = true;
+    (window as any).fixtureHeldWrites.shift().fail('CONFLICT: Note changed on disk');
+  });
+  await expect(page.getByRole('alert').filter({ hasText: 'Your text is kept in Prism, not saved' })).toContainText('Loose');
+  await expect(status(page)).toHaveText('Unsaved changes');
+  expect(await text(page)).toContain(' mine');
+  expect((await disk(page)) ?? '').not.toContain(' mine');
+});

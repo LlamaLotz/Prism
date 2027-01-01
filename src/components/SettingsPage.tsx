@@ -3034,9 +3034,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               disabled={isSaving}
               themeStyle={draft.appearance.themeStyle}
               className="gloss-text-button whitespace-nowrap px-3 py-2 text-xs font-medium text-slate-300 hover:text-[var(--color-text-hi)] hover:bg-slate-800 border border-slate-800 rounded-lg transition-colors"
-              title="Apply changes and close settings"
+              title="Save the changes and close settings"
             >
-              Apply & Close
+              Save and close
             </ActionButton>
             <ActionButton
               onClick={handleSave}
@@ -3055,7 +3055,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 </>
               ) : (
                 <>
-                  <Save className="w-4 h-4" filled /> Save Changes
+                  <Save className="w-4 h-4" filled /> Save
                 </>
               )}
             </ActionButton>
@@ -3126,7 +3126,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 onClick={handleApplyAndClose}
                 className="settings-unsaved-apply w-full text-xs font-semibold px-3 py-2 rounded-lg transition-colors cursor-pointer"
               >
-                Apply changes & close
+                Save and close
               </button>
               <button
                 type="button"

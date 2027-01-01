@@ -17,7 +17,7 @@ test('Brain node size is set in Settings only and still reaches the Brain', asyn
   const slider = settings.getByRole('slider', { name: /node & link size/i });
   await slider.focus();
   await slider.press('End');
-  await settings.getByRole('button', { name: 'Save Changes' }).click();
+  await settings.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(brain).toHaveAttribute('data-brain-node-size', '2.5');
   await expect.poll(() => page.evaluate(() => (window as any).fixtureCalls
     .some((call: any) => JSON.stringify(call.args ?? {}).includes('"brainNodeSize":2.5')))).toBe(true);

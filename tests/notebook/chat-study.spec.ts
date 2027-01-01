@@ -1,4 +1,4 @@
-import { test, expect, type Page } from '@playwright/test';
+import { test, expect, type Locator, type Page } from '@playwright/test';
 
 const HARNESS = '/tests/notebook/study-harness.html';
 
@@ -150,6 +150,46 @@ test('cards and table rows and columns can be added, deleted and moved', async (
   await expect.poll(async () => { const b = await savedBody(page); return b?.columns && [b.columns, b.rows.map((r: any) => r.cells)]; })
     .toEqual([['Topic', 'Extra', 'Description'], [[null, null, null], ['Testing', null, 'Behavior']]]);
 });
+
+for (const [theme, mode] of [['gloss', 'light'], ['industrial', 'dark']]) {
+  test(`editing a quiz and a table spaces and aligns its controls, ${theme} ${mode}`, async ({ page }) => {
+    const box = async (locator: Locator) => (await locator.boundingBox())!;
+    const center = (rect: { y: number; height: number }) => rect.y + rect.height / 2;
+    await openNotebook(page, `theme=${theme}&mode=${mode}`);
+
+    await openMaterial(page, 'Learning check');
+    await editMaterial(page);
+    const quiz = artifact(page);
+    const first = quiz.locator('fieldset').first();
+    const fieldset = await box(first);
+    const explain = await box(first.getByLabel('Explanation 1', { exact: true }));
+    const addOption = await box(first.getByRole('button', { name: 'Add option' }));
+    expect(explain.y - (addOption.y + addOption.height)).toBeGreaterThanOrEqual(8);
+    expect(explain.width).toBeGreaterThanOrEqual(fieldset.width - 32);
+    const optionField = await box(first.getByLabel('Question 1 option 1', { exact: true }));
+    for (const name of ['Move option 1 down', 'Delete option 1']) {
+      expect(Math.abs(center(await box(first.getByRole('button', { name }))) - center(optionField))).toBeLessThanOrEqual(1.5);
+    }
+    const chip2 = first.locator('.study-citation-chip[data-citation-number="2"]');
+    await expect(chip2).toHaveAttribute('title', 'Testing fundamentals and a deliberately long source title');
+    await expect(chip2).toHaveAttribute('aria-label', 'Source 2: Testing fundamentals and a deliberately long source title');
+
+    await page.getByRole('button', { name: 'Tools', exact: true }).click();
+    await openMaterial(page, 'Learning comparison');
+    await editMaterial(page);
+    const table = artifact(page);
+    const save = await box(table.getByRole('button', { name: 'Save changes' }));
+    const grid = await box(table.locator('.study-table'));
+    expect(grid.y - (save.y + save.height)).toBeGreaterThanOrEqual(8);
+    const headField = await box(table.getByLabel('Column 1', { exact: true }));
+    const rowField = await box(table.getByLabel('Row 1 column 1', { exact: true }));
+    expect(headField.x).toBeCloseTo(rowField.x, 1);
+    const firstColumnButton = await box(table.locator('.study-column-actions button').first());
+    expect(firstColumnButton.x).toBeCloseTo(headField.x, 1);
+    expect(Math.abs(center(await box(table.getByRole('button', { name: 'Move row 1 down' }))) - center(rowField))).toBeLessThanOrEqual(1.5);
+    await expect(table.locator('.study-citation-chip[data-citation-number="2"]')).toHaveAttribute('title', 'Testing fundamentals and a deliberately long source title');
+  });
+}
 
 test('ratings show their next time, take keys 1 to 4, and an again card returns', async ({ page }) => {
   await page.clock.install();

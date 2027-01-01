@@ -160,7 +160,7 @@ test('toasts stack bottom-right without pushing layout, dedupe, actions and over
   const saveBar = await overlay.locator('.settings-savebar').boundingBox();
   expect(toastBox && saveBar).toBeTruthy();
   expect(toastBox!.y + toastBox!.height).toBeLessThanOrEqual(saveBar!.y + 1);
-  await overlay.getByRole('button', { name: 'Save Changes', exact: true }).click();
+  await overlay.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(overlay.getByRole('button', { name: 'Saved', exact: true })).toBeVisible();
   expect(errors).toEqual([]);
 });

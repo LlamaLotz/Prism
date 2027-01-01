@@ -68,6 +68,9 @@ const fixtureFinishPodcast=()=>{
 Object.assign(window,{fixtureEmit:emitEvent,fixtureEventCount:(event:string)=>eventHandlers[event]?.size??0,fixtureResearch:()=>researchSession,fixtureSeedResearch,fixtureResearchPatch,fixtureApprovals,fixturePodcastProgress,fixtureFinishPodcast,fixtureFinishChat});
 Object.defineProperty(window,'__TAURI_INTERNALS__',{value:{transformCallback:(callback:(event:any)=>void)=>{const id=++callbackId;eventCallbacks[id]=callback;return id;},unregisterCallback:(id:number)=>{delete eventCallbacks[id];},invoke:async(command:string,args:any={})=>{
  calls.push({command,args});
+ // A spec names the commands, or `study_request` actions, that fail.
+ const failing=(window as any).fixtureFail?.[command==='study_request'?args.action:command];
+ if(failing)throw new Error(failing);
  if(command==='plugin:event|listen'){const {event,handler}=args;(eventHandlers[event]??=new Set()).add(handler);return handler;}
  if(command==='plugin:event|unlisten'){const {event,eventId}=args;eventHandlers[event]?.delete(eventId);return;}
  if(command.startsWith('plugin:'))return 1;

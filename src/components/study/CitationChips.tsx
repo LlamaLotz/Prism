@@ -91,23 +91,26 @@ export function CitationChips({ sourceIds, sources, onSource }: CitationChipsPro
   }
   return (
     <div className="study-citations" data-citation-count={resolved.length}>
-      {resolved.map(({ source, number }) => (
-        <button
-          key={source.id}
-          type="button"
-          className="study-citation-chip"
-          data-citation-number={number}
-          data-missing={source.missing ? 'true' : undefined}
-          aria-label={`Source ${number}: ${source.title}`}
-          title={source.missing ? `${source.title} (unavailable)` : source.title}
-          onClick={(event) => {
-            event.stopPropagation();
-            onSource(source.id);
-          }}
-        >
-          {number}
-        </button>
-      ))}
+      {resolved.map(({ source, number }) => {
+        const name = String(source.title ?? '').trim() || `Source ${number}`;
+        return (
+          <button
+            key={source.id}
+            type="button"
+            className="study-citation-chip"
+            data-citation-number={number}
+            data-missing={source.missing ? 'true' : undefined}
+            aria-label={name === `Source ${number}` ? name : `Source ${number}: ${name}`}
+            title={source.missing ? `${name} (unavailable)` : name}
+            onClick={(event) => {
+              event.stopPropagation();
+              onSource(source.id);
+            }}
+          >
+            {number}
+          </button>
+        );
+      })}
       {unresolved.map((rawId) => (
         <span
           key={`ref-${rawId}`}

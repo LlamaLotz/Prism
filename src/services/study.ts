@@ -169,13 +169,22 @@ function friendlyError(error:unknown,elapsed=0):string{
  return label;
 }
 function settledStatus(vault:string,id:string,kind:RequestFailureKind){change(vault,s=>{const a=s.activity[id];if(!a)return s;const status=kind==='timeout'?'timeout':kind==='cancelled'?'cancelled':a.status==='timeout'||a.status==='cancelled'?a.status:'running';return status===a.status?s:{...s,activity:{...s.activity,[id]:{...a,status}}};});}
-interface SharedState {autoApprove:Record<string,boolean>;paused:Record<string,boolean>;inputs:Record<string,string>;activity:Record<string,RequestActivity>;active:string|null;details:Record<string,ChatDetail>;running:Record<string,boolean>;drafts:Record<string,string>;errors:Record<string,string>;agentModes:Record<string,boolean>;phases:Record<string,AiPhase>}
-const empty=():SharedState=>({autoApprove:{},paused:{},inputs:{},activity:{},active:null,details:{},running:{},drafts:{},errors:{},agentModes:{},phases:{}});
+interface SharedState {autoApprove:Record<string,boolean>;paused:Record<string,boolean>;inputs:Record<string,string>;activity:Record<string,RequestActivity>;active:string|null;details:Record<string,ChatDetail>;running:Record<string,boolean>;errors:Record<string,string>;agentModes:Record<string,boolean>;phases:Record<string,AiPhase>}
+const empty=():SharedState=>({autoApprove:{},paused:{},inputs:{},activity:{},active:null,details:{},running:{},errors:{},agentModes:{},phases:{}});
+// A streamed answer is kept apart from the rest of the shared state: one piece
+// redraws the answer being written, not the workspace around it.
+const drafts=new Map<string,string>();const draftWatchers=new Map<string,Set<()=>void>>();
+const draftKey=(vault:string,id:string)=>`${resolveVaultKey(vault)}\0${id}`;
+function draftOf(vault:string,id:string){return drafts.get(draftKey(vault,id))??'';}
+function setDraft(vault:string,id:string,text:string){const key=draftKey(vault,id);const previous=drafts.get(key)??'';if(previous===text)return;if(text)drafts.set(key,text);else drafts.delete(key);draftWatchers.get(key)?.forEach(fn=>fn());}
+/** Text streamed so far for a conversation ('' when nothing is streaming). */
+export function getStudyDraft(vault:string,id:string){return draftOf(vault,id);}
+export function useStudyDraft(vault:string,id:string|null){return useSyncExternalStore(fn=>{if(!id)return()=>{};const key=draftKey(vault,id);let set=draftWatchers.get(key);if(!set)draftWatchers.set(key,set=new Set());set.add(fn);ensureListener();return()=>{set!.delete(fn);if(!set!.size)draftWatchers.delete(key);};},()=>id?draftOf(vault,id):'');}
 const stores=new Map<string,SharedState>();const vaultAliases=new Map<string,string>();const watchers=new Set<()=>void>();let listener:Promise<()=>void>|undefined;
 function state(vault:string){if(!stores.has(vault)){stores.set(vault,empty());vaultAliases.set(normalizeVaultPath(vault),vault);}return stores.get(vault)!;}
 function resolveVaultKey(vault:string){if(stores.has(vault))return vault;const normalized=normalizeVaultPath(vault);if(vaultAliases.has(normalized))return vaultAliases.get(normalized)!;for(const key of stores.keys())if(normalizeVaultPath(key)===normalized){vaultAliases.set(normalized,key);return key;}return vault;}
 function change(vault:string,fn:(s:SharedState)=>SharedState){stores.set(vault,fn(state(vault)));watchers.forEach(fn=>fn());}
-function ensureListener(){listener??=listen<StudyChatDeltaEvent>('study-chat-delta',({payload:p})=>{if(!p||typeof p!=='object')return;const vault=resolveVaultKey(p.vaultPath);const id=p.conversationId;if(!id)return;const current=state(vault);if(!current.running[id])return;const delta=typeof p.delta==='string'?p.delta:'';if(delta){change(vault,s=>({...s,drafts:{...s.drafts,[id]:(s.drafts[id]??'')+delta}}));}}).catch(()=>()=>{});return listener;}
+function ensureListener(){listener??=listen<StudyChatDeltaEvent>('study-chat-delta',({payload:p})=>{if(!p||typeof p!=='object')return;const vault=resolveVaultKey(p.vaultPath);const id=p.conversationId;if(!id)return;const current=state(vault);if(!current.running[id])return;const delta=typeof p.delta==='string'?p.delta:'';if(delta)setDraft(vault,id,draftOf(vault,id)+delta);}).catch(()=>()=>{});return listener;}
 export function useSharedStudy(vault:string){return useSyncExternalStore(fn=>{watchers.add(fn);ensureListener();return()=>{watchers.delete(fn);};},()=>state(vault));}
 /** Current shared-conversation id for a vault (null when no chat is open). */
 export function activeSharedChat(vault:string):string|null{return state(vault).active;}
@@ -318,14 +327,15 @@ export const sharedStudy={
   if(state(vault).running[id])return;
   const started=Date.now();
   const webEnabled=options.webEnabled===true;
-  change(vault,s=>({...s,running:{...s.running,[id]:true},errors:{...s.errors,[id]:''},drafts:{...s.drafts,[id]:''},phases:{...s.phases,[id]:'Waiting for model…'}}));
+  setDraft(vault,id,'');
+  change(vault,s=>({...s,running:{...s.running,[id]:true},errors:{...s.errors,[id]:''},phases:{...s.phases,[id]:'Waiting for model…'}}));
   const requestId=begin(vault,id);await ensureListener();await ensurePhases();event(vault,id,'Requesting response');
   // Only poll while this conversation is actually generating a response and
   // the window is visible; hidden windows and idle chats perform zero IPC.
   const timer=window.setInterval(()=>{if(!state(vault).running[id]||document.hidden)return;void studyRequest<ChatDetail>(vault,'chat',{id}).then(page=>{if(!state(vault).running[id])return;if(page.messages.length)change(vault,s=>({...s,details:{...s.details,[id]:{...page,messages:[...(s.details[id]?.messages??[]).filter(m=>!page.messages.some(next=>next.id===m.id)),...page.messages]}}}));}).catch(()=>{});},1500);
   try{providerId=providerId??state(vault).details[id]?.providerId??undefined;event(vault,id,'Waiting for model…');await invoke('study_chat',{vaultPath:vault,sessionId:id,message,requestId,providerId:providerId??null,webEnabled});event(vault,id,'Model responded');this.phase(vault,id,'Finalizing…');}
   catch(e){const kind=classifyRequestError(String(e));event(vault,id,kind==='timeout'?'Request timed out':kind==='cancelled'?'Request cancelled':'Request failed');change(vault,s=>({...s,errors:{...s.errors,[id]:friendlyError(e,Math.floor((Date.now()-started)/1000))}}));settledStatus(vault,id,kind);}
-  finally{finish(vault,id);clearInterval(timer);change(vault,s=>({...s,running:{...s.running,[id]:false},drafts:{...s.drafts,[id]:''},phases:{...s.phases,[id]:''}}));const active=state(vault).active;try{        await this.open(vault,id);if(active!==id)this.select(vault,active);}catch(e){change(vault,s=>({...s,errors:{...s.errors,[id]:String(e)}}));}}
+  finally{finish(vault,id);clearInterval(timer);setDraft(vault,id,'');change(vault,s=>({...s,running:{...s.running,[id]:false},phases:{...s.phases,[id]:''}}));const active=state(vault).active;try{        await this.open(vault,id);if(active!==id)this.select(vault,active);}catch(e){change(vault,s=>({...s,errors:{...s.errors,[id]:String(e)}}));}}
   return state(vault).details[id]?.messages.some(row=>row.role==='user'&&row.content===message)??false;
  },
  cancel:async(vault:string,id:string)=>{

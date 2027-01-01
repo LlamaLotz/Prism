@@ -59,15 +59,20 @@ function answerMarks({ known, ranges }: { known: Set<number>; ranges: number[][]
   return walk;
 }
 
+/** Only pages and mail, as in chat: anything else stays plain text. */
+const safeHref = (href: string) => /^(https?:\/\/|mailto:)/i.test(href);
+
 const components: Components = {
   a: ({ node: _node, href = '', children, ...props }) => href.startsWith(PREFIX)
     ? <button type="button" className="research-cite" data-cite={href.slice(PREFIX.length)} aria-label={`Source ${href.slice(PREFIX.length)}`}>{href.slice(PREFIX.length)}</button>
-    : <a href={href} {...props} target="_blank" rel="noreferrer">{children}</a>,
+    : safeHref(href)
+      ? <a href={href} {...props} target="_blank" rel="noreferrer">{children}</a>
+      : <>{children}</>,
   // Nothing is fetched from another server to show an answer.
   img: ({ alt }) => <>{alt}</>,
   table: ({ node: _node, ...props }) => <div className="research-table" tabIndex={0}><table {...props} /></div>,
 };
-const transformUrl = (url: string) => (url.startsWith(PREFIX) ? url : defaultUrlTransform(url));
+const transformUrl = (url: string) => (url.startsWith(PREFIX) || safeHref(url) ? url : defaultUrlTransform(url));
 
 const Block = memo(function Block({ text, ranges, known }: { text: string; ranges: string; known: string }) {
   const plugins = useMemo(() => [

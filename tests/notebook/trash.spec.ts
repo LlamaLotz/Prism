@@ -162,3 +162,31 @@ for (const theme of ['industrial', 'gloss']) {
     });
   }
 }
+
+test('the deleted list is one Tab stop, with arrow keys between its rows', async ({ page }) => {
+  await open(page, '&trash=3');
+  await openSettings(page);
+  const restore = section(page).getByRole('button', { name: /^Restore / });
+  const remove = section(page).getByRole('button', { name: /^Delete .* for good$/ });
+  await expect(restore).toHaveCount(3);
+  const tabbable = () => section(page).locator('li button[tabindex="0"]').count();
+  expect(await tabbable()).toBe(2);
+
+  await restore.nth(0).focus();
+  await page.keyboard.press('ArrowDown');
+  await expect(restore.nth(1)).toBeFocused();
+  await page.keyboard.press('ArrowRight');
+  await expect(remove.nth(1)).toBeFocused();
+  await page.keyboard.press('End');
+  await expect(remove.nth(2)).toBeFocused();
+  await page.keyboard.press('ArrowLeft');
+  await expect(restore.nth(2)).toBeFocused();
+  expect(await tabbable()).toBe(2);
+  // Tab reaches the other button of this row and then leaves the list.
+  await page.keyboard.press('Tab');
+  await expect(remove.nth(2)).toBeFocused();
+  await page.keyboard.press('Tab');
+  expect(await section(page).locator(':focus').count()).toBe(0);
+  await page.keyboard.press('Shift+Tab');
+  await expect(remove.nth(2)).toBeFocused();
+});

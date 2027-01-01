@@ -125,6 +125,13 @@ export const GlisseTheme = ({
     [shownActive, shownMode, shownEffects],
   );
 
+  // Glisse's remaining tokens follow `data-theme`, and without one the system
+  // colour scheme: portaled surfaces need Prism's mode on the root too.
+  useEffect(() => {
+    document.documentElement.dataset.theme = state.mode;
+    return () => { delete document.documentElement.dataset.theme; };
+  }, [state.mode]);
+
   useEffect(() => {
     const workspace = document.querySelector<HTMLElement>('.liquid-gloss-app');
     if (!workspace) return undefined;

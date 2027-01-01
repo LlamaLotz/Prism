@@ -189,6 +189,16 @@
   opacity: 1;
 }
 
+/* A name gets the whole row: unseen buttons take no room in it. */
+@media (hover: hover) {
+  .vb-row:not(:hover, :focus-within) .vb-actions {
+    position: absolute;
+    right: 6px;
+    top: 50%;
+    transform: translateY(-50%);
+  }
+}
+
 .vb-action {
   display: inline-flex;
   align-items: center;

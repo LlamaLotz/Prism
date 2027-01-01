@@ -58,6 +58,25 @@ export default function AppBackdrop({ scene, dark, pureBlack, accent }: Backdrop
       handle?.invalidate();
     };
 
+    // Industrial has no see-through chrome: only an empty screen shows the scene.
+    const app = root.parentElement!;
+    const gap = () => document.documentElement.classList.contains('theme-gloss') ||
+      [...app.querySelectorAll('.backdrop-open')].some((el) => el.checkVisibility({ visibilityProperty: true }));
+    let shown = gap();
+    let pending = 0;
+    const lookAgain = () => {
+      pending = 0;
+      const now = gap();
+      if (now === shown) return;
+      shown = now;
+      handle?.invalidate();
+    };
+    // One deferred look per burst of changes, not one per frame.
+    const changes = new MutationObserver(() => { pending ||= window.setTimeout(lookAgain, 100); });
+    const watched: MutationObserverInit = { subtree: true, childList: true, attributes: true, attributeFilter: ['class', 'hidden'] };
+    changes.observe(app, watched);
+    changes.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
+
     measure();
     paint();
     handle = registerAmbient({
@@ -67,7 +86,7 @@ export default function AppBackdrop({ scene, dark, pureBlack, accent }: Backdrop
         context.clearRect(0, 0, width, height);
         drawParticles(context, width, height, particles, time, look.current);
       },
-      isVisible: () => width > 0 && height > 0,
+      isVisible: () => shown && width > 0 && height > 0,
     });
 
     const observer = new ResizeObserver(() => {
@@ -82,6 +101,8 @@ export default function AppBackdrop({ scene, dark, pureBlack, accent }: Backdrop
 
     return () => {
       observer.disconnect();
+      changes.disconnect();
+      window.clearTimeout(pending);
       window.clearTimeout(timer);
       handle?.dispose();
       redraw.current = () => {};

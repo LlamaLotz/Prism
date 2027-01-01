@@ -229,7 +229,7 @@ test('research settings keep the Exa key out of the field and save the SearXNG a
   expect(await calls(page, 'research_set_search_key')).toEqual([{ command: 'research_set_search_key', args: { provider: 'exa', key: 'exa-test-key' } }]);
 
   await settings.getByLabel('SearXNG address (optional)').fill('https://search.example.org');
-  await page.locator('.settings-page-overlay').getByRole('button', { name: 'Save Changes' }).click();
+  await page.locator('.settings-page-overlay').getByRole('button', { name: 'Save', exact: true }).click();
   await expect.poll(() => page.evaluate(() => (window as any).fixtureCalls
     .some((call: any) => JSON.stringify(call.args ?? {}).includes('"researchSearxngUrl":"https://search.example.org"')))).toBe(true);
 });
@@ -257,6 +257,24 @@ test('blocks of an answer are spaced, and excerpts show without Markdown', async
   await page.keyboard.press('Escape');
   await panel.getByRole('button', { name: 'Show all 1 source' }).click();
   await expect(panel.locator('.research-source__line')).toHaveText(clean);
+});
+
+test('an answer links only to pages and mail; other links stay plain text', async ({ page }) => {
+  const answer = 'Read [the paper](https://example.org/paper), [write to the team](mailto:team@example.org), '
+    + 'not [the script](javascript:alert(1)), [a data page](data:text/html,hi) or [a local file](file:///C:/secret).';
+  const panel = await openPanel(page, [saved('links', { answer, followUps: [] })]);
+  await panel.getByRole('button', { name: /^How are coral reefs restored/ }).first().click();
+
+  const links = panel.locator('.research-answer a');
+  await expect(links).toHaveCount(2);
+  await expect(links.nth(0)).toHaveAttribute('href', 'https://example.org/paper');
+  await expect(links.nth(0)).toHaveAttribute('rel', 'noreferrer');
+  await expect(links.nth(1)).toHaveAttribute('href', 'mailto:team@example.org');
+  await expect(panel.locator('.research-answer')).toContainText('not the script, a data page or a local file.');
+  for (const label of ['the script', 'a data page', 'a local file']) {
+    await expect(panel.locator('.research-answer').getByRole('link', { name: label })).toHaveCount(0);
+  }
+  expect(await panel.locator('.research-answer').evaluate((root) => root.querySelectorAll('a[href^="javascript"], a[href^="data:"], a[href^="file:"]').length)).toBe(0);
 });
 
 for (const width of [320, 1100]) {

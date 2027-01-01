@@ -423,7 +423,7 @@ for (const t of ALL_THEMES) {
     const overlayZ = await overlay.evaluate((el) => Number(getComputedStyle(el).zIndex));
     expect(overlayZ).toBeGreaterThanOrEqual(50);
 
-    for (const name of ['Save Changes', 'Apply & Close']) {
+    for (const name of ['Save', 'Save and close']) {
       const button = overlay.getByRole('button', { name, exact: true });
       await expect(button).toBeVisible();
       const hit = await button.evaluate((el) => {
@@ -438,7 +438,7 @@ for (const t of ALL_THEMES) {
       expect(hit.contained, `${label(t)} ${name} is covered by ${hit.target}`).toBe(true);
     }
 
-    await overlay.getByRole('button', { name: 'Save Changes', exact: true }).click();
+    await overlay.getByRole('button', { name: 'Save', exact: true }).click();
     await expect(overlay.getByRole('button', { name: 'Saved', exact: true })).toBeVisible({ timeout: 10000 });
 
     // Closing settings cleans up the overlay; the explicit log badge can return.

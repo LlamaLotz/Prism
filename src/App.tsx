@@ -19,7 +19,7 @@ import {
   MIN_LIQUID_GLASS_PANEL_OPACITY,
 } from './defaultSettings';
 import { migrateEditorMode, migrateGlossEffects, migrateLegacyGoogleModel, migrateSimilarityThreshold } from './services/settingsMigration';
-import React, { useState, useEffect, useMemo, useRef, useCallback, Suspense, lazy } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback, Suspense, lazy, type ReactNode } from 'react';
 import {
   closeContextMenu,
   openContextMenu,
@@ -110,16 +110,21 @@ import { createErrorDetails, createRawErrorDetails, errorDialogMessage } from '.
 import { documents, type BatchPrepareResult } from './services/documents';
 import { DocumentImports } from './components/DocumentImports';
 import { RuntimeActivity, JobsButton } from './components/RuntimeActivity';
+import { ResearchMenuButton } from './components/ResearchMenuButton';
 import { splashStore, useSplash } from './components/splashStore';
 import { UpdateBanner } from './components/UpdateBanner';
 import { PanelLeftOpen } from './components/icons';
 import { ToastCenter } from './components/ui/ToastCenter';
 import { toast } from './services/toast';
+import { coverAmbient } from './lib/ambient';
+import type { BackdropLook } from './components/backdrop/scenes';
 import { restoreTrashItem, saveBeforeDelete, type TrashItem } from './services/trash';
 import { installExternalLinks, openExternal } from './services/externalLinks';
 import { relocationOutcome } from './services/relocationOutcome';
 
-const AppBackdrop = lazy(() => import('./components/backdrop/AppBackdrop'));
+// Decoration only: the app goes on without it when its code cannot be loaded.
+const AppBackdrop = lazy<(look: BackdropLook) => ReactNode>(() => import('./components/backdrop/AppBackdrop')
+  .catch(() => ({ default: () => null })));
 
 const LOCAL_STORAGE_KEY = 'prism_app_settings';
 
@@ -2011,6 +2016,8 @@ export default function App() {
     settingsOpen: false,
   });
   shortcutHandlersRef.current.settingsOpen = isSettingsOpen;
+  // Settings is opaque: nothing behind it needs drawing.
+  useEffect(() => (isSettingsOpen ? coverAmbient() : undefined), [isSettingsOpen]);
   const menuHandlersRef = useRef({
     handleNewNote: null as (() => void) | null,
     handleNewFolder: null as (() => void) | null,
@@ -5227,7 +5234,11 @@ export default function App() {
       scheduleRetry(path, attempt + 1, result.error ?? '');
     } else {
       forgetRetry(key);
-      if (isOutsideChange(result.error ?? '')) await keepAsConflictCopy(path, text).catch(() => {});
+      if (isOutsideChange(result.error ?? '')) await keepAsConflictCopy(path, text).catch((copyError) => {
+        appLogger.error(`Failed to write a conflict copy of: ${path}`, copyError);
+        const name = path.split(/[\\/]/).pop()?.replace(/\.(md|markdown)$/i, '');
+        toast.error(`“${name}” was changed outside Prism, and a copy of your text could not be written. Your text is kept in Prism, not saved: open the note to see it.`, { title: 'Not saved', key: `unsaved-${key}` });
+      });
     }
   };
   const retrySaveRef = useRef(retrySave);
@@ -6611,6 +6622,12 @@ export default function App() {
           >
             <PanelLeftOpen className="w-5 h-5" />
           </button>
+          {settings.vaultPath && (
+            <ResearchMenuButton
+              onResearch={handleSidebarResearch}
+              className="p-2 rounded-md text-slate-400 hover:text-brand-400 hover:bg-slate-900 transition-colors"
+            />
+          )}
           <JobsButton />
         </div>
       </div>

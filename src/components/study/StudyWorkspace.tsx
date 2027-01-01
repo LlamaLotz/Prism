@@ -127,7 +127,7 @@ export function StudyWorkspace({vaultPath,onImport,onOpenNote,onOpenSettings,uns
   syncCollectionsView();
   // eslint-disable-next-line react-hooks/exhaustive-deps
  },[vaultPath]);
- useEffect(()=>{void study.request<Artifact[]>(vaultPath,'artifacts').then(setAllMaterials).catch(()=>{});void loadCollections().catch(e=>notifyError(e));},[loadCollections]);
+ useEffect(()=>{void study.request<Artifact[]>(vaultPath,'artifacts').then(setAllMaterials).catch(()=>{if(alive.current)toast.error('Could not load your stored materials.',{key:'study-materials'});});void loadCollections().catch(e=>notifyError(e));},[loadCollections]);
  // App-level notebook toggles (context-menu Add to Notebook / New notebook)
  // announce their saves so the open notebook refreshes its sources.
  useEffect(()=>{

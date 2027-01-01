@@ -28,6 +28,7 @@
 .runtime-details { margin: 20px 0; font-size: 13px; }
 .runtime-details dt { color: var(--color-text-body); font-size: 12px; margin-top: 12px; }
 .runtime-details dd { overflow-wrap: anywhere; margin-top: 3px; }
+.runtime-note { font-size: 13px; color: var(--color-text-body); }
 .runtime-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 20px; }
 .runtime-settings { padding: 20px; margin-bottom: 24px; }
 .runtime-settings label { display: grid; gap: 8px; margin: 16px 0; font-size: 13px; }

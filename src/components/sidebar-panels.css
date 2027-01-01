@@ -147,6 +147,26 @@ html .sidebar .sidebar-note-search > input:focus-visible {
   outline-offset: -2px;
   border-radius: var(--nb-radius-sm) !important;
 }
+/* Folder scope for note search: one quiet chip under the field. */
+.sidebar-search-scope { display: flex; min-width: 0; margin-top: 8px; }
+.sidebar-search-scope__chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 24px;
+  padding: 2px 7px 2px 8px;
+  border: 1px solid var(--nb-border);
+  border-radius: 999px;
+  background: var(--nb-card);
+  color: var(--nb-secondary);
+  font-size: 11px;
+  line-height: 16px;
+  cursor: pointer;
+}
+.sidebar-search-scope__label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sidebar-search-scope__icon { flex: none; }
 .sidebar-note-row { min-width: 0; transition-property: color, background-color; }
 .sidebar-tree > *, .sidebar-note-content { min-width: 0; max-width: 100%; }
 html .sidebar :is(button, input):not([data-glisse-control] *):not(.sidebar-tree *), html .sidebar-collapsed-rail button:not([data-glisse-control] *) {
@@ -198,6 +218,13 @@ html .sidebar { background-color: var(--nb-panel); background-image: var(--nb-sh
 html .sidebar .sidebar-toolbar-button { color: var(--nb-text) !important; background: var(--nb-card) !important; border-color: var(--nb-border) !important; }
 html .sidebar .sidebar-toolbar-button:hover { color: var(--nb-text) !important; background: var(--nb-selection) !important; }
 .sidebar-compact-actions { display: none; }
+/* A name gets the whole row. Its buttons lie where they will appear, unseen,
+   and take their room only while the row is pointed at or focused. */
+@media (hover: hover) {
+  .sidebar-note-row, .sidebar-tree [data-folder-path] { position: relative; }
+  .sidebar-row-actions { position: absolute; right: 12px; top: 50%; transform: translateY(-50%); opacity: 0; }
+  :is(.sidebar-note-row, [data-folder-path]):is(:hover, :focus-within) > .sidebar-row-actions { position: static; transform: none; opacity: 1; }
+}
 @container vault (max-width: 239px) {
   .sidebar-note-row [data-secondary-action] { display: none; }
   .sidebar-compact-actions { display: inline-flex; }
@@ -699,6 +726,7 @@ html .sidebar .sidebar-pill-button {
   align-items: center;
   justify-content: center;
   gap: 4px;
+  padding-inline: 6px;
 }
 
 /* Floating ingestion log badge: readable in light mode too. */

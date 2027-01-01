@@ -20,6 +20,7 @@ let approvals = [{id:'approval-1', destination:'https://fixture.example',task:'N
 let jobs = [{id:'job-1',kind:'EMBED',state:'running',priority:10,progress:0.25,error:null}];
 if(query.has('empty')) jobs=[];
 if(query.has('noapproval')) approvals=[];
+if(query.has('saving')) approvals=[{...approvals[0],destination:'The web pages of the sources you are saving',task:'WEB_FETCH',scope:'101 bytes of request content'}];
 if(query.has('multiple')) approvals.push({...approvals[0],id:'approval-2'});
 if(query.has('states')) jobs.push(...['queued','waiting_for_approval','failed','cancelled'].map((state,i)=>({id:`job-${i+2}`,kind:'INDEX',state,priority:10,progress:0,error:state==='failed'?'Unable to process '+ 'long-path/'.repeat(35):null})));
 let pending=[{id:'edit-1',tool:'edit_note',vaultId:'vault-1',notePath:'/vault/'+ 'long-folder/'.repeat(12)+'note.md',preview:'- Original paragraph\n+ Revised paragraph with source citation',createdAt:0,input:{noteId:'note-1',operations:[{op:'append',text:'Revised'}]}}];

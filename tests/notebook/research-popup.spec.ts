@@ -343,6 +343,37 @@ test('no results, a failed run and a missing model read sensibly', async ({ page
   await expect(page.locator('.settings-page-overlay')).toBeVisible();
 });
 
+test('the popup is only as tall as its content until results arrive, then grows to full height', async ({ page }) => {
+  await boot(page);
+  await press(page);
+  const dialog = popup(page);
+  const panel = dialog.locator('.research-dialog__panel');
+  const height = async () => Math.round((await panel.boundingBox())!.height);
+  const headerTop = () => dialog.locator('.research-head').evaluate((head) => {
+    const box = head.getBoundingClientRect();
+    const frame = head.closest('.research-dialog__panel')!.getBoundingClientRect();
+    return Math.round(box.top - frame.top);
+  });
+  const full = Math.round(Math.min(960 * 0.86, 900));
+
+  const idle = await height();
+  expect(idle).toBeGreaterThanOrEqual(300);
+  expect(idle).toBeLessThan(full - 200);
+  expect(await headerTop()).toBeLessThanOrEqual(2);
+
+  await startRun(page, dialog);
+  await emit(page, 'research-answer', { text: 'Outplanting nursery corals works best [1].\n\n'.repeat(8), done: false });
+  await expect.poll(height).toBeGreaterThan(idle + 40);
+  const grown = await height();
+  expect(grown).toBeLessThan(full - 20);
+  expect(await headerTop()).toBeLessThanOrEqual(2);
+
+  await emit(page, 'research-answer', { text: 'Outplanting nursery corals works best [1].\n\n'.repeat(40), done: true });
+  await expect.poll(height).toBe(full);
+  expect(await headerTop()).toBeLessThanOrEqual(2);
+  expect(await panel.evaluate((node) => getComputedStyle(node).transitionProperty)).toContain('height');
+});
+
 test('a narrow window with a long title has no sideways scroll and does not jump', async ({ page }) => {
   await boot(page);
   const long = `${'A very long research title without any mercy '.repeat(5)}${'x'.repeat(120)}`;
@@ -351,10 +382,22 @@ test('a narrow window with a long title has no sideways scroll and does not jump
   await page.setViewportSize({ width: 640, height: 700 });
   const panel = popup(page);
   const box = () => panel.locator('.research-dialog__panel').boundingBox();
-  const before = await box();
+  const headTop = () => panel.locator('.research-head').evaluate((head) => {
+    const rect = head.getBoundingClientRect();
+    return Math.round(rect.top - head.closest('.research-dialog__panel')!.getBoundingClientRect().top);
+  });
+  const before = (await box())!;
+  const topBefore = await headTop();
   await panel.getByRole('button', { name: /^Show (all|the) / }).click();
-  expect(await box()).toEqual(before);
-  expect(before!.x).toBeGreaterThanOrEqual(0);
-  expect(before!.x + before!.width).toBeLessThanOrEqual(640);
+  const after = (await box())!;
+  // More sources make the panel taller; its width, its place across the
+  // window and the header pinned to its top stay where they were.
+  expect(after.x).toBeCloseTo(before.x, 1);
+  expect(after.width).toBeCloseTo(before.width, 1);
+  expect(after.y).toBeGreaterThanOrEqual(0);
+  expect(after.y + after.height).toBeLessThanOrEqual(700);
+  expect(await headTop()).toBe(topBefore);
+  expect(after.x).toBeGreaterThanOrEqual(0);
+  expect(after.x + after.width).toBeLessThanOrEqual(640);
   expect(await panel.locator('.research-dialog__panel').evaluate((node) => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(0);
 });
