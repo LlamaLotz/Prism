@@ -422,6 +422,25 @@ Example response:
 - Request: `{ "noteId": "string", "limit": 20 }`
 - Response: `{ "items": [...] } `
 
+### delete_file / delete_folder
+
+Deletion moves the note or folder to `<vault>/.prism/trash/<id>/` (`record.json` beside `item/<name>`) by rename, so nothing is erased. `.prism/trash` is never indexed, watched, searched or changed by other commands or AI tools.
+
+- `delete_file({ filePath })` returns `TrashItem | null` (`null` when there was no file).
+- `delete_folder({ vaultPath, relativePath, onlyIfEmpty? })` returns `TrashItem | null`. With `onlyIfEmpty` an empty folder is removed and nothing is kept.
+- When the rename is not possible (the file is open elsewhere, or a link leads to another drive) the command fails and nothing is deleted.
+- `TrashItem`: `{ id, originalPath, title, deletedAt, kind: "note" | "folder", noteCount, size }`. `originalPath` is relative to the vault with forward slashes, `deletedAt` is in seconds, `size` in bytes.
+
+### list_trash / restore_trash_item / delete_trash_item / empty_trash
+
+All act on the open vault.
+
+- `list_trash()` returns `TrashItem[]`, newest first.
+- `restore_trash_item({ id })` returns `{ path, relativePath, title, kind }`. The original folder is made again if needed. Nothing is overwritten: a taken name becomes `Name (restored)`. A restored folder is indexed after the command returns (`vault-tree-delta`).
+- `delete_trash_item({ id })` removes one item and its version history for good.
+- `empty_trash()` removes every item.
+- Items older than 30 days are removed in the background when the vault is opened.
+
 ### get_structure_model_status
 
 - Status: draft

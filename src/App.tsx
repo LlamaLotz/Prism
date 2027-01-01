@@ -117,6 +117,7 @@ import { UpdateBanner } from './components/UpdateBanner';
 import { PanelLeftOpen } from './components/icons';
 import { ToastCenter } from './components/ui/ToastCenter';
 import { toast } from './services/toast';
+import { restoreTrashItem, saveBeforeDelete, type TrashItem } from './services/trash';
 import { relocationOutcome } from './services/relocationOutcome';
 
 const AppBackdrop = lazy(() => import('./components/backdrop/AppBackdrop'));
@@ -5425,13 +5426,18 @@ export default function App() {
       if (total > noteCount) noteCount = total;
     }
     const ok = await confirm(
-      `Delete the folder \"${rel}\"?\n\n` +
-        `This will permanently delete the folder and ALL its contents ` +
-        `(${noteCount} note${noteCount === 1 ? '' : 's'} and any other files).\n` +
-        `This cannot be undone.`,
+      `Delete the folder \"${rel}\" and everything in it ` +
+        `(${noteCount} note${noteCount === 1 ? '' : 's'} and any other files)?\n\n` +
+        `You can restore it from Recently deleted for 30 days.`,
       { title: 'Delete folder', confirmLabel: 'Delete', danger: true }
     );
     if (!ok) return;
+    if (!(await saveBeforeDelete(absoluteVaultPath(rel)))) {
+      await alert('Some text in this folder could not be saved yet. Nothing was deleted.', {
+        title: 'Could not delete folder',
+      });
+      return;
+    }
     const res = await tauriAPI.deleteFolder({ vaultPath: settings.vaultPath, relativePath: rel });
     if (!res.success) {
       await alert(errorDialogMessage(createRawErrorDetails(res.error ?? 'unknown error', 'Could not delete the folder.')), {
@@ -5439,6 +5445,7 @@ export default function App() {
       });
     } else {
       removeLocalFolderEntry(rel);
+      if (res.item) offerUndo(res.item, false);
     }
   };
 
@@ -5523,13 +5530,50 @@ export default function App() {
     }
   };
 
+  const undoDelete = async (item: TrashItem, reopen: boolean) => {
+    try {
+      const back = await restoreTrashItem(item.id);
+      if (back.kind === 'folder') {
+        addLocalFolderEntry(back.relativePath);
+      } else {
+        const note = addLocalNoteEntry({
+          path: back.path,
+          relativePath: back.relativePath,
+          name: baseNameOf(back.relativePath),
+          title: back.title,
+          updatedAt: Math.floor(Date.now() / 1000),
+        });
+        if (reopen && !activeNoteRef.current) handleSelectNote(note);
+      }
+      if (back.title !== item.title) toast.success(`Restored as “${back.title}”.`, { key: 'trash-restored' });
+    } catch (error) {
+      toast.error(createErrorDetails(error, 'Could not restore it.').human, { title: 'Could not restore' });
+      appLogger.error(`Failed to restore: ${item.originalPath}`, error);
+    }
+  };
+
+  const offerUndo = (item: TrashItem, reopen: boolean) => {
+    toast.info(`Deleted “${item.title}”.`, {
+      key: `deleted-${item.id}`,
+      durationMs: 10_000,
+      action: { label: 'Undo', onClick: () => undoDelete(item, reopen) },
+    });
+  };
+
   // 8. Delete note file
   const handleDeleteNote = async (note: NoteFile) => {
     const confirmDelete = await confirm(
-      `Are you sure you want to delete "${note.title}"? This cannot be undone.`,
+      `Delete "${note.title}"?\n\nYou can restore it from Recently deleted for 30 days.`,
       { title: 'Delete note', confirmLabel: 'Delete', danger: true }
     );
     if (!confirmDelete) return;
+    if (!(await saveBeforeDelete(note.path))) {
+      await alert('This note has text that could not be saved yet. Nothing was deleted.', {
+        title: 'Could not delete note',
+      });
+      return;
+    }
+    const wasOpen = !!activeNoteRef.current && pathToNoteKey(activeNoteRef.current.path) === pathToNoteKey(note.path);
 
     const result = await tauriAPI.deleteFile(note.path);
     if (result.success) {
@@ -5540,6 +5584,7 @@ export default function App() {
         activeNoteRef.current = null;
         setActiveNote(null);
       }
+      if (result.item) offerUndo(result.item, wasOpen);
       appLogger.info(`Note deleted: ${removed?.title ?? note.title} (${note.path})`);
     } else {
       await alert(errorDialogMessage(createRawErrorDetails(result.error ?? 'unknown error', 'Could not delete the note.')), { title: 'Could not delete note' });

@@ -150,6 +150,7 @@ pub(crate) fn activate_if(
     *state.active.lock().map_err(|_| "Runtime unavailable")? = Some(scope.clone());
     crate::db::pool::shared().clear();
     crate::relocation::recover_pending(app, &conn, &scope)?;
+    crate::trash::on_open(app, &conn, &scope.root);
     crate::purge::finish_behind(app, &conn, &scope)?;
     jobs::vault_generation_changed(&scope);
     *state.embeddings.lock().unwrap() = None;
@@ -2154,6 +2155,11 @@ pub fn validate_path(app: &tauri::AppHandle, path: &Path) -> Result<(), String> 
         .map_err(|_| "Path is outside the active vault".to_string())?;
     if crate::path_util::relative_to(&scope.root, &resolved).is_none() {
         return Err("Path is outside the active vault".into());
+    }
+    if crate::path_util::relative_to(&scope.root, &resolved)
+        .is_some_and(|relative| crate::trash::in_trash(&relative))
+    {
+        return Err("Recently deleted files are changed only in Settings".into());
     }
     crate::purge::check_not_deleting(path)
 }
