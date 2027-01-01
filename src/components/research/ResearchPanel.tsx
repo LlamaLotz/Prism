@@ -6,7 +6,7 @@ import { appController } from '../../services/appController';
 import { copyText } from '../../utils/clipboard';
 import type { ResearchDepth, ResearchSummary } from '../../types';
 import { PrismButton } from '../glisse';
-import { ChevronDown, MoreHorizontal, Plus, X } from '../icons';
+import { ChevronDown, MoreHorizontal, Plus } from '../icons';
 import { useDialog } from '../DialogProvider';
 import { StudyMenu } from '../study/StudyMenu';
 import { ResearchAnswer } from './ResearchAnswer';
@@ -674,14 +674,14 @@ export function ResearchPanel({
   return <section ref={panelRef} className="research-panel" aria-label="Research">
     <header className="research-head">
       <h3>Research</h3>
-      {session && <PrismButton type="button" onClick={newResearch} icon={<Plus size={15} aria-hidden="true" />}>New research</PrismButton>}
+      {session && <PrismButton type="button" onClick={newResearch} aria-label="New research" title="New research" icon={<Plus size={15} aria-hidden="true" />}>New</PrismButton>}
       <StudyMenu label="More" icon={<MoreHorizontal size={18} aria-hidden="true" />}>
         <ResearchMenuItems>
           <PrismButton type="button" role="menuitem" onClick={() => setUrlOpen(true)}>Add a URL</PrismButton>
           {onOpenSettings && <PrismButton type="button" role="menuitem" onClick={onOpenSettings}>Research settings</PrismButton>}
         </ResearchMenuItems>
       </StudyMenu>
-      {onClose && <PrismButton type="button" onClick={onClose} aria-label="Close research" title="Close research" icon={<X size={16} aria-hidden="true" />} />}
+      {onClose && <PrismButton type="button" onClick={onClose} aria-label="Close research">Close</PrismButton>}
     </header>
 
     {urlOpen && <form className="research-url" onSubmit={(event) => { event.preventDefault(); void addUrl(); }} onKeyDown={(event) => { if (event.key === 'Escape') { event.stopPropagation(); setUrlOpen(false); } }}>

@@ -228,7 +228,7 @@ test.describe('Wave 2 notebook UX', () => {
     await expect(page.locator('.study-workspace')).toBeVisible({ timeout: 15000 });
     const panel = page.getByRole('region', { name: 'Research' });
     await expect(panel).toBeVisible();
-    await expect(panel.getByRole('heading', { name: /Research · Deep/ })).toBeVisible();
+    await expect(panel.getByRole('radio', { name: 'Deep', exact: true })).toBeChecked();
     await expect(page.locator('[data-notebook-sources]')).toContainText('Learning across disciplines');
     await expect(page.locator('[data-panel="chat"]')).toBeVisible();
     await expect(page.locator('[data-panel="tools"]')).toBeVisible();

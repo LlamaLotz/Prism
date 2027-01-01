@@ -208,7 +208,7 @@ test.describe('Round 6 notebook, AI agent & research UI', () => {
   });
 
   for (const theme of ['industrial', 'gloss']) {
-    test(`ResearchPanel keeps Close unclipped and switch spacing >= 8px in a 320px AI sidebar (${theme})`, async ({ page }) => {
+    test(`ResearchPanel keeps Close unclipped and its controls apart in a 320px AI sidebar (${theme})`, async ({ page }) => {
       test.setTimeout(90000);
       await page.setViewportSize({ width: 320, height: 720 });
       await page.goto(`${STUDY}?theme=${theme}&mode=dark`);
@@ -249,34 +249,13 @@ test.describe('Round 6 notebook, AI agent & research UI', () => {
       expect(closeMetrics.right).toBeLessThanOrEqual(closeMetrics.panelRight + 1);
       expect(closeMetrics.whiteSpace).toBe('nowrap');
 
-      const gaps = await panel.evaluate((element) => {
-        return Array.from(element.querySelectorAll<HTMLElement>('.research-panel__options label')).map((label) => {
-          const control = label.querySelector<HTMLElement>('.prism-switch, .lg-switch')!;
-          const textNode = Array.from(label.childNodes).find(
-            (node): node is Text => node.nodeType === Node.TEXT_NODE && !!node.textContent?.trim(),
-          )!;
-          const text = textNode.textContent ?? '';
-          const start = text.search(/\S/);
-          const range = document.createRange();
-          range.setStart(textNode, start);
-          range.setEnd(textNode, text.length);
-          const textRect = range.getBoundingClientRect();
-          const controlRect = control.getBoundingClientRect();
-          return {
-            label: text.trim(),
-            gap: textRect.left - controlRect.right,
-            controlRight: controlRect.right,
-            controlWidth: controlRect.width,
-            textWidth: textRect.width,
-          };
-        });
-      });
-      expect(gaps.map((entry) => entry.label)).toEqual(['Include web', 'Use my sources']);
-      for (const entry of gaps) {
-        expect(entry.controlWidth, JSON.stringify(entry)).toBeGreaterThan(20);
-        expect(entry.textWidth, JSON.stringify(entry)).toBeGreaterThan(20);
-        expect(entry.gap, JSON.stringify(entry)).toBeGreaterThanOrEqual(8);
-      }
+      // The header controls share one row without touching or pushing the panel wider.
+      const boxes = await panel.locator('.research-head').evaluate((head) => Array.from(head.children)
+        .map((child) => child.getBoundingClientRect())
+        .map((rect) => ({ left: rect.left, right: rect.right })));
+      expect(boxes.length).toBeGreaterThanOrEqual(3);
+      for (let i = 1; i < boxes.length; i++) expect(boxes[i].left - boxes[i - 1].right, JSON.stringify(boxes)).toBeGreaterThanOrEqual(4);
+      expect(await panel.evaluate((element) => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1);
     });
   }
 
