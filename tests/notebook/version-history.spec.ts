@@ -191,3 +191,16 @@ for (const [name, setup] of [
     await expect(page.getByText(NOTICE)).toHaveCount(0);
   });
 }
+
+test('the Tools button is dimmed with the rest of the editor behind version history', async ({ page }) => {
+  await openNote(page, '# Loose\n\nnow\n');
+  await openHistory(page);
+  // The scrim lets clicks through, so it is made hittable to ask what is on top.
+  const covered = await page.locator('.editor-tools-trigger').evaluate((button) => {
+    const scrim = document.querySelector<HTMLElement>('.version-history-scrim')!;
+    scrim.style.pointerEvents = 'auto';
+    const box = button.getBoundingClientRect();
+    return document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2) === scrim;
+  });
+  expect(covered).toBe(true);
+});

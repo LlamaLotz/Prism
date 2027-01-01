@@ -332,6 +332,10 @@
   display: inline-flex;
   align-items: center;
   flex-shrink: 0;
+}
+/* Raised only while its menu is open: otherwise the button would stay bright
+   above whatever dims the editor, such as version history. */
+.editor-tools:has(.editor-tools-trigger[aria-expanded='true']) {
   z-index: 70;
 }
 
