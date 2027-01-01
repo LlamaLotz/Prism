@@ -94,6 +94,9 @@ fn running() -> &'static Mutex<HashMap<String, EmbeddingProgress>> {
 pub trait Host {
     /// Fails once the job is cancelled or the vault changes.
     fn check(&self) -> Result<(), String>;
+    /// Loads the model. Called only when there is a note to embed, so that one
+    /// that cannot load is one error and not a failure for every note.
+    fn ready(&self) -> Result<(), String>;
     /// `pausable`: whether the user also comes first between two model runs.
     fn embed(&self, path: &str, content: &str, pausable: bool) -> Result<(), String>;
     /// Why large backlogs should wait right now.
@@ -335,6 +338,7 @@ impl<H: Host> Run<'_, H> {
     /// deleted, or about to be) is not a failure. Without the vault's folder
     /// the run stops.
     fn embed(&mut self, path: &str, hash: String, pausable: bool) -> Result<(), String> {
+        self.host.ready()?;
         let outcome = std::fs::read_to_string(path)
             .map_err(|e| e.to_string())
             .and_then(|content| self.host.embed(path, &content, pausable));
@@ -700,6 +704,13 @@ impl Host for AppHost<'_> {
         self.job.yield_background()
     }
 
+    fn ready(&self) -> Result<(), String> {
+        let state = self.app.state::<crate::AppState>();
+        crate::get_embedding_engine(&state, self.app)?
+            .load_model()
+            .map(drop)
+    }
+
     fn embed(&self, path: &str, content: &str, pausable: bool) -> Result<(), String> {
         // Fetched per note so a long pause lets the idle model be unloaded.
         let state = self.app.state::<crate::AppState>();
@@ -760,7 +771,7 @@ pub fn run_job(
 ) -> Result<usize, String> {
     let host = AppHost { app, job };
     let conn = crate::db::retry_busy(&|| still_wanted(&host), || crate::db::init_db(app))?;
-    // A model that cannot load is one error, not one failure per note.
+    // Opens the vector index for search; the model itself waits for work.
     crate::get_embedding_engine(&app.state::<crate::AppState>(), app)?;
     run_patiently(&conn, &job.scope.vault_id, &host)
 }

@@ -190,6 +190,34 @@ if (query.has('paged-sources')) {
   // while sourceIdsForPaths can still resolve the rest for visible rows.
   collections = [{ id: 'c1', title: 'Learning across disciplines', sourceIds: ['s1', 's4'], revision: 1 }];
 }
+// Recently deleted, as the backend answers it. `?trash=N` starts with N
+// entries; `?trash-error` fails the first read.
+const trash: Array<{ item: any; files: typeof vaultFiles; folders: string[] }> = [];
+let trashSeq = 0;
+let trashFailures = query.has('trash-error') ? 1 : 0;
+const moveToTrash = (kind: 'note' | 'folder', relativePath: string) => {
+  const inside = (path: string) => kind === 'note' ? path === relativePath : path.startsWith(`${relativePath}/`);
+  const files = vaultFiles.filter((file) => inside(file.relativePath));
+  const folders = kind === 'folder' ? vaultFolders.filter((folder) => folder === relativePath || inside(folder)) : [];
+  vaultFiles = vaultFiles.filter((file) => !files.includes(file));
+  vaultFolders = vaultFolders.filter((folder) => !folders.includes(folder));
+  const name = relativePath.split('/').pop()!;
+  const item = {
+    id: `t${++trashSeq}`, originalPath: relativePath, title: kind === 'note' ? name.replace(/\.md$/, '') : name,
+    deletedAt: Math.floor(Date.now() / 1000), kind, noteCount: files.length, size: 1200,
+  };
+  trash.unshift({ item, files, folders });
+  return structuredClone(item);
+};
+for (let index = 0; index < Number(query.get('trash') ?? 0); index += 1) {
+  trash.push({
+    item: {
+      id: `old${index}`, originalPath: `Archive/Old note ${index + 1}.md`, title: `Old note ${index + 1}`,
+      deletedAt: 1_750_000_000 - index, kind: 'note', noteCount: 1, size: 2048 + index,
+    },
+    files: [], folders: [],
+  });
+}
 const vaultTwoFiles = [
   { path: '/vault2/Research/Two.md', relativePath: 'Research/Two.md', name: 'Two.md', title: 'Two', updatedAt: 1 },
 ];
@@ -267,6 +295,7 @@ const settings = {
     liquidGlassOpacity: 0.93,
     glossEffects: query.get('effects') || 'balanced',
     backgroundEnvironment: query.get('bg') || 'none',
+    graphBackdrop: query.get('graphbackdrop') || undefined,
     // 'notebook' composes the library; any other page composes the AI sidebar
     // (App hides the sidebar on the Notebook page, which owns its own chat).
     startupView: query.get('view') || 'notebook',
@@ -1070,6 +1099,24 @@ Object.defineProperty(window, '__TAURI_INTERNALS__', {
           return structuredClone(annotationFile);
         }
         case 'write_file': return await writeFixtureNote(args.filePath, args.content);
+        case 'delete_file': {
+          const file = vaultFiles.find((entry) => entry.path === args.filePath);
+          return file ? moveToTrash('note', file.relativePath) : null;
+        }
+        case 'delete_folder': return moveToTrash('folder', args.relativePath);
+        case 'list_trash':
+          if (trashFailures-- > 0) throw new Error('Recently deleted could not be read: access is denied');
+          return trash.map((entry) => structuredClone(entry.item));
+        case 'restore_trash_item': {
+          const at = trash.findIndex((entry) => entry.item.id === args.id);
+          if (at < 0) throw new Error('That item is not in Recently deleted');
+          const [{ item, files, folders }] = trash.splice(at, 1);
+          vaultFiles = [...vaultFiles, ...files];
+          vaultFolders = [...vaultFolders, ...folders];
+          return { path: `/vault/${item.originalPath}`, relativePath: item.originalPath, title: item.title, kind: item.kind };
+        }
+        case 'delete_trash_item': trash.splice(trash.findIndex((entry) => entry.item.id === args.id), 1); return null;
+        case 'empty_trash': trash.length = 0; return null;
         case 'begin_note_save': {
           if (args.expectedRevision !== revisionOf(args.path)) {
             throw new Error('CONFLICT: Note changed externally. Reload before saving.');

@@ -34,6 +34,7 @@ pub mod linker;
 pub mod menu;
 mod path_util;
 mod purge;
+mod trash;
 mod structure;
 mod topics;
 mod vault_tree;
@@ -88,19 +89,40 @@ pub struct AppState {
     pub dictionary_revision: AtomicU64,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone)]
-pub struct Delta {
-    pub added: Vec<String>,
-    pub removed: Vec<String>,
+#[tauri::command]
+async fn open_external_url(url: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || auth::open_external(&url))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
-impl From<linker::differ::Delta> for Delta {
-    fn from(d: linker::differ::Delta) -> Self {
-        Delta {
-            added: d.added,
-            removed: d.removed,
+/// Whether the window may load `url`: only the app's own pages. Anything else
+/// would replace Prism with a page that can call its commands.
+fn navigation_allowed(url: &tauri::Url, dev_url: Option<&tauri::Url>) -> bool {
+    match url.scheme() {
+        "tauri" | "prism-media" | "blob" | "about" => true,
+        // Windows serves the app and its media from these names.
+        "http" | "https"
+            if matches!(
+                url.host_str(),
+                Some("tauri.localhost" | "prism-media.localhost")
+            ) =>
+        {
+            true
         }
+        _ => dev_url.is_some_and(|dev| dev.origin() == url.origin()),
     }
+}
+
+fn navigation_guard() -> tauri::plugin::TauriPlugin<tauri::Wry> {
+    tauri::plugin::Builder::new("navigation-guard")
+        .on_navigation(|webview, url| {
+            let dev_url = tauri::is_dev()
+                .then(|| webview.config().build.dev_url.clone())
+                .flatten();
+            navigation_allowed(url, dev_url.as_ref())
+        })
+        .build()
 }
 
 #[derive(serde::Deserialize, Debug)]
@@ -349,6 +371,8 @@ fn duplicate_note_impl(
     if path_util::relative_to(&scope.root, &logical).is_none() {
         return Err("INVALID_INPUT: sourcePath is outside the vault".into());
     }
+    // `relative_to` compares spellings; this resolves ".." and links.
+    knowledge::validate_path(app, &logical)?;
     if !path_util::is_markdown_path(&logical) {
         return Err("INVALID_INPUT: sourcePath must be a Markdown note".into());
     }
@@ -521,11 +545,11 @@ async fn scan_unlinked_mentions(
 }
 
 #[tauri::command]
-async fn init_linker(app_handle: tauri::AppHandle, patterns: Vec<String>) -> Result<(), String> {
-    offload::write(move || init_linker_blocking(app_handle, patterns)).await
+async fn init_linker(app_handle: tauri::AppHandle) -> Result<(), String> {
+    offload::write(move || init_linker_blocking(app_handle)).await
 }
 
-fn init_linker_blocking(app_handle: tauri::AppHandle, patterns: Vec<String>) -> Result<(), String> {
+fn init_linker_blocking(app_handle: tauri::AppHandle) -> Result<(), String> {
     let state = app_handle.state::<AppState>();
     // Ensure the canonical app-data database exists, then point the engine at it
     let conn = db::init_db(&app_handle)?;
@@ -534,10 +558,10 @@ fn init_linker_blocking(app_handle: tauri::AppHandle, patterns: Vec<String>) -> 
     let path = db::db_path(&app_handle)?;
     let path_str = path.to_string_lossy().to_string();
 
-    let engine = LinkerEngine::new(&path_str, patterns)?;
-    let mut linker = state.linker.lock().unwrap();
+    let engine = LinkerEngine::new(&path_str)?;
+    let mut linker = state.linker.lock().unwrap_or_else(|p| p.into_inner());
     *linker = Some(engine);
-    let mut path_guard = state.db_path.lock().unwrap();
+    let mut path_guard = state.db_path.lock().unwrap_or_else(|p| p.into_inner());
     *path_guard = Some(path_str);
     Ok(())
 }
@@ -732,13 +756,16 @@ pub(crate) fn get_embedding_engine(
     // ort can panic when a bundled library is missing or unloadable. Catch it
     // inside the mutex lifetime so a model failure cannot poison app state.
     // The embedder is the process-wide shared EmbeddingGemma instance (also
-    // used by the structure layer), so the ONNX session is loaded once.
+    // used by the structure layer), so the ONNX session is loaded once, at the
+    // first text to embed.
     let result = engine::embeddings::initialize_safely(|| {
-        #[cfg(target_os = "windows")]
-        engine::embeddings::initialize_windows_runtime()?;
-        let embedder =
-            crate::structure::gemma::load(app_handle).map_err(sanitize_embedding_error)?;
-        EmbeddingEngine::new(&conn, embedder, &runtime_config)
+        let app = app_handle.clone();
+        let model: engine::embeddings::ModelSource = Box::new(move || {
+            engine::embeddings::initialize_safely(|| {
+                crate::structure::gemma::load(&app).map_err(sanitize_embedding_error)
+            })
+        });
+        EmbeddingEngine::on_demand(&conn, model, &runtime_config)
             .map(Arc::new)
             .map_err(sanitize_embedding_error)
     });
@@ -776,7 +803,7 @@ pub(crate) fn get_embedding_engine(
 /// automaton when the dictionary is unchanged (building it is the expensive
 /// part, and `scan_unlinked_mentions`/`write_file` run it on every save).
 pub fn cached_linker(state: &AppState, dictionary: Vec<(String, String)>) -> Arc<NoteLinker> {
-    let mut cache = state.linker_cache.lock().unwrap();
+    let mut cache = state.linker_cache.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(cached) = cache.as_ref() {
         if cached.dictionary == dictionary {
             return cached.linker.clone();
@@ -988,7 +1015,7 @@ fn start_watching_vault_blocking(
     let resolved = path_util::resolve_vault_root(Path::new(&vault_path))?;
     let vault_path = resolved.to_string_lossy().to_string();
     {
-        let guard = state.watcher_path.lock().unwrap();
+        let guard = state.watcher_path.lock().unwrap_or_else(|p| p.into_inner());
         if guard.as_deref() == Some(vault_path.as_str()) {
             return Ok(());
         }
@@ -997,14 +1024,14 @@ fn start_watching_vault_blocking(
     // A notify watcher owns an OS handle and must be cancelled before a new
     // vault watcher replaces it. This also makes the Watch Vault toggle take
     // effect without restarting the app.
-    if let Some(stop_tx) = state.watcher_stop.lock().unwrap().take() {
+    if let Some(stop_tx) = state.watcher_stop.lock().unwrap_or_else(|p| p.into_inner()).take() {
         let _ = stop_tx.send(());
     }
 
     let (stop_tx, stop_rx) = oneshot::channel();
     watcher::start_vault_watcher(vault_path.clone(), app_handle.clone(), stop_rx)?;
-    *state.watcher_path.lock().unwrap() = Some(vault_path);
-    *state.watcher_stop.lock().unwrap() = Some(stop_tx);
+    *state.watcher_path.lock().unwrap_or_else(|p| p.into_inner()) = Some(vault_path);
+    *state.watcher_stop.lock().unwrap_or_else(|p| p.into_inner()) = Some(stop_tx);
     Ok(())
 }
 
@@ -1016,72 +1043,11 @@ async fn stop_watching_vault(app_handle: tauri::AppHandle) -> Result<(), String>
 fn stop_watching_vault_blocking(app_handle: tauri::AppHandle) -> Result<(), String> {
     let _switch = WATCHER_SWITCH.lock().unwrap_or_else(|p| p.into_inner());
     let state = app_handle.state::<AppState>();
-    if let Some(stop_tx) = state.watcher_stop.lock().unwrap().take() {
+    if let Some(stop_tx) = state.watcher_stop.lock().unwrap_or_else(|p| p.into_inner()).take() {
         let _ = stop_tx.send(());
     }
-    *state.watcher_path.lock().unwrap() = None;
+    *state.watcher_path.lock().unwrap_or_else(|p| p.into_inner()) = None;
     Ok(())
-}
-
-#[tauri::command]
-async fn linker_scan(
-    app_handle: tauri::AppHandle,
-    file_path: String,
-) -> Result<Vec<String>, String> {
-    offload::read(move || linker_scan_blocking(app_handle, file_path)).await
-}
-
-fn linker_scan_blocking(
-    app_handle: tauri::AppHandle,
-    file_path: String,
-) -> Result<Vec<String>, String> {
-    let state = app_handle.state::<AppState>();
-    let linker = state.linker.lock().unwrap();
-    let engine = linker.as_ref().ok_or("Linker engine not initialized")?;
-    engine.scan_file(&file_path).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn linker_diff(
-    app_handle: tauri::AppHandle,
-    file_path: String,
-) -> Result<Option<Delta>, String> {
-    offload::read(move || linker_diff_blocking(app_handle, file_path)).await
-}
-
-fn linker_diff_blocking(
-    app_handle: tauri::AppHandle,
-    file_path: String,
-) -> Result<Option<Delta>, String> {
-    let state = app_handle.state::<AppState>();
-    let linker = state.linker.lock().unwrap();
-    let engine = linker.as_ref().ok_or("Linker engine not initialized")?;
-    let diff = engine.diff_file(&file_path).map_err(|e| e.to_string())?;
-    Ok(diff.map(Delta::from))
-}
-
-#[tauri::command]
-async fn linker_apply(
-    app_handle: tauri::AppHandle,
-    file_path: String,
-) -> Result<bool, String> {
-    offload::write(move || linker_apply_blocking(app_handle, file_path)).await
-}
-
-fn linker_apply_blocking(
-    app_handle: tauri::AppHandle,
-    file_path: String,
-) -> Result<bool, String> {
-    let state = app_handle.state::<AppState>();
-    let _mutation = knowledge::operations::lock()?;
-    let mut linker = state.linker.lock().unwrap();
-    let engine = linker.as_mut().ok_or("Linker engine not initialized")?;
-    let applied = engine.apply_file(&file_path).map_err(|e| e.to_string());
-    match applied {
-        // The only database write comes after the file's.
-        Err(error) => written_note_later(&app_handle, &file_path, error).map(|()| true),
-        done => done,
-    }
 }
 
 /// `late_index::or_later` for a command that wrote `file_path` itself.
@@ -1107,10 +1073,14 @@ fn apply_approved_links_blocking(
 ) -> Result<(), String> {
     let state = app_handle.state::<AppState>();
     let _mutation = knowledge::operations::lock()?;
-    let mut linker = state.linker.lock().unwrap();
+    let mut linker = state.linker.lock().unwrap_or_else(|p| p.into_inner());
     let engine = linker.as_mut().ok_or("Linker engine not initialized")?;
 
     let path = Path::new(&file_path);
+    knowledge::validate_path(&app_handle, path)?;
+    if !path_util::is_markdown_path(path) {
+        return Err("Unsupported note file type".into());
+    }
     let mut content = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
 
     // Rewrite the body first: replace each approved mention with a real
@@ -1170,6 +1140,7 @@ async fn add_denied_link(
 ) -> Result<(), String> {
     let _writing = crate::offload::writing();
     tauri::async_runtime::spawn_blocking(move || {
+        knowledge::validate_path(&app_handle, Path::new(&note_path))?;
         let conn = db::init_db(&app_handle)?;
         db::add_denied_link(&conn, &note_path, &kind, &target, matched_text.as_deref())
     })
@@ -1183,6 +1154,7 @@ async fn get_denied_links(
     note_path: String,
 ) -> Result<Vec<db::DeniedLink>, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        knowledge::validate_path(&app_handle, Path::new(&note_path))?;
         let conn = db::init_db(&app_handle)?;
         // Drop ghost entries (formatted/unlinked text, deleted blocks) before
         // returning, so the Denied/Hidden tabs only show live links.
@@ -1204,6 +1176,7 @@ async fn remove_denied_link(
 ) -> Result<(), String> {
     let _writing = crate::offload::writing();
     tauri::async_runtime::spawn_blocking(move || {
+        knowledge::validate_path(&app_handle, Path::new(&note_path))?;
         let conn = db::init_db(&app_handle)?;
         db::remove_denied_link(
             &conn,
@@ -1527,24 +1500,6 @@ async fn write_file(
     .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
-async fn read_file(app_handle: tauri::AppHandle, file_path: String) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let target = if let Ok(scope) = knowledge::current(&app_handle) {
-            let router = relocation::router_from_app(&app_handle);
-            let logical =
-                relocation::logical_path_for_input(&router, &scope.root, Path::new(&file_path));
-            router.resolve_physical_for_read(&scope.root, &logical)
-        } else {
-            PathBuf::from(&file_path)
-        };
-        knowledge::note_io::revision(&target)?;
-        fs::read_to_string(&target).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
 pub(crate) const MAX_VAULT_FOLDER_DEPTH: usize = 32;
 
 /// Validates a path supplied by the frontend before joining it to the vault.
@@ -1759,7 +1714,7 @@ async fn delete_folder(
     vault_path: String,
     relative_path: String,
     only_if_empty: Option<bool>,
-) -> Result<(), String> {
+) -> Result<Option<trash::Item>, String> {
     crate::offload::write(move || delete_folder_blocking(app_handle, vault_path, relative_path, only_if_empty)).await
 }
 
@@ -1768,7 +1723,7 @@ fn delete_folder_blocking(
     vault_path: String,
     relative_path: String,
     only_if_empty: Option<bool>,
-) -> Result<(), String> {
+) -> Result<Option<trash::Item>, String> {
     let mutation = knowledge::operations::lock()?;
     let root = path_util::resolve_vault_root(Path::new(&vault_path))?;
     let validated_relative_path = validate_vault_relative_path(&relative_path, false)?;
@@ -1833,7 +1788,7 @@ fn delete_folder_blocking(
             .map(|mut it| it.next().is_none())
             .unwrap_or(false);
         if !is_empty {
-            return Ok(());
+            return Ok(None);
         }
     }
 
@@ -1842,28 +1797,31 @@ fn delete_folder_blocking(
         .unwrap_or_else(|| validated_relative_path.to_string_lossy().replace('\\', "/"));
     let folder_id = path_util::path_id(&logical);
     let vault_id = active.as_ref().map(|s| s.vault_id.clone()).unwrap_or_default();
-    let conn = db::init_db(&app_handle).ok();
+    let conn = db::init_db(&app_handle)?;
     // Recorded first: a run cut short is finished when the vault is next opened.
-    if let Some(conn) = &conn {
-        purge::request(conn, &vault_id, &folder_id)?;
-    }
-    // The files can take long to remove; other notes are saved meanwhile, and
-    // nothing is written into this folder.
+    purge::request(&conn, &vault_id, &folder_id)?;
+    // A large folder's rows take long to remove; other notes are saved
+    // meanwhile, and nothing is written into this folder.
     let deleting = purge::Deleting::new(&logical);
     drop(mutation);
     suppress_self_write(&dir, SELF_WRITE_MASK_MS);
     // Removing many files takes longer than a short mask: their events would
     // reach the watcher and be handled one by one.
     let _mask = engine::indexer::hold_mask(std::slice::from_ref(&dir));
-    if let Err(e) = fs::remove_dir_all(&dir) {
-        // Some files may be gone without the watcher having seen it.
-        vault_tree::note_missed_changes(&tree_root);
-        if let Some(conn) = &conn {
-            let _ = purge::cancel(conn, &vault_id, &folder_id);
+    let removed = if only_if_empty.unwrap_or(false) {
+        // Never with anything in it, so there is nothing to keep.
+        fs::remove_dir(&dir).map(|()| None).map_err(|e| format!("Failed to delete folder: {e}"))
+    } else {
+        trash::move_to_trash(&conn, &tree_root, &logical, &dir, trash::Kind::Folder).map(Some)
+    };
+    let item = match removed {
+        Ok(item) => item,
+        Err(e) => {
+            let _ = purge::cancel(&conn, &vault_id, &folder_id);
+            return Err(e);
         }
-        return Err(format!("Failed to delete folder: {e}"));
-    }
-    if let Some(conn) = conn {
+    };
+    {
         let root_key = vault_tree::vault_root_key(&tree_root);
         // Out of view now; the rest of the rows go behind the command.
         let hidden = purge::hide(
@@ -1898,7 +1856,7 @@ fn delete_folder_blocking(
             None => purge::drain(&conn, &vault_id)?,
         }
     }
-    Ok(())
+    Ok(item)
 }
 
 #[tauri::command]
@@ -2052,14 +2010,14 @@ fn rename_folder_blocking(
 async fn delete_file(
     app_handle: tauri::AppHandle,
     file_path: String,
-) -> Result<(), String> {
+) -> Result<Option<trash::Item>, String> {
     crate::offload::write(move || delete_file_blocking(app_handle, file_path)).await
 }
 
 fn delete_file_blocking(
     app_handle: tauri::AppHandle,
     file_path: String,
-) -> Result<(), String> {
+) -> Result<Option<trash::Item>, String> {
     let _mutation = knowledge::operations::lock()?;
     let scope = knowledge::current(&app_handle)?;
     let router = relocation::router_from_app(&app_handle);
@@ -2067,10 +2025,12 @@ fn delete_file_blocking(
     let physical = router.resolve_physical_for_read(&scope.root, &logical);
     let file_id = path_util::path_id(&logical);
     knowledge::validate_path(&app_handle, &logical)?;
+    let mut item = None;
     if physical.exists() {
+        let conn = db::init_db(&app_handle)?;
         suppress_self_write(&physical, SELF_WRITE_MASK_MS);
         suppress_self_write(&logical, SELF_WRITE_MASK_MS);
-        fs::remove_file(&physical).map_err(|e| e.to_string())?;
+        item = Some(trash::move_to_trash(&conn, &scope.root, &logical, &physical, trash::Kind::Note)?);
     }
     // The masked Remove event never reaches the watcher, so purge the note's
     // graph rows and folder summary count here.
@@ -2099,7 +2059,7 @@ fn delete_file_blocking(
             draft,
         );
     }
-    Ok(())
+    Ok(item)
 }
 
 fn table_has_note_id_column(conn: &rusqlite::Connection, table: &str) -> bool {
@@ -2222,10 +2182,13 @@ fn rename_file_blocking(
 #[tauri::command]
 async fn run_ingestion_script(
     app: tauri::AppHandle,
-    script_command: String,
     vault_path: String,
 ) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        // Never a command line handed in by the window.
+        let script_command = config::load_runtime_config(&app)
+            .unwrap_or_default()
+            .ingestion_script;
         let key = knowledge::blocks::hash(&script_command);
         knowledge::jobs::run(
             &app,
@@ -4089,9 +4052,7 @@ pub fn run() {
                 responder.respond(research::response(&app, request));
             });
         })
-        // Rust-backed fetch (reqwest) so the AI Co-Pilot's OpenAI SDK calls
-        // don't depend on the webview's network stack (see Cargo.toml note).
-        .plugin(tauri_plugin_http::init())
+        .plugin(navigation_guard())
         .setup(|app| {
             #[cfg(desktop)]
             app.handle()
@@ -4172,10 +4133,7 @@ pub fn run() {
             study::podcast_tts::study_preview_voice,
             study::study_podcast_audio,
             study::podcast_tts::study_generate_podcast_audio,
-            knowledge::knowledge_snapshot,
-            knowledge::get_knowledge_blocks,
             knowledge::search::search_knowledge,
-            knowledge::search::get_relations,
             knowledge::retrieval::plan_retrieval,
             knowledge::retrieval::get_context,
             knowledge::documents::prepare_document_import,
@@ -4218,9 +4176,6 @@ pub fn run() {
             get_incoming_backlinks,
             start_watching_vault,
             stop_watching_vault,
-            linker_scan,
-            linker_diff,
-            linker_apply,
             apply_approved_links,
             add_denied_link,
             get_denied_links,
@@ -4250,7 +4205,6 @@ pub fn run() {
             select_ingest_folder,
             select_folder,
             write_file,
-            read_file,
             create_file,
             create_folder,
             delete_folder,
@@ -4270,6 +4224,7 @@ pub fn run() {
             find_semantic_related_notes,
             engine::embeddings::get_embedding_model_status,
             backfill_embeddings,
+            open_external_url,
             setup_omniroute_environment,
             format_note_content,
             structure::get_structure_model_status,
@@ -4280,6 +4235,10 @@ pub fn run() {
             record_note_version,
             reconstruct_note_version,
             get_note_history,
+            trash::list_trash,
+            trash::restore_trash_item,
+            trash::delete_trash_item,
+            trash::empty_trash,
             get_runtime_config,
             save_runtime_config,
             get_ingestion_engine_status,
@@ -4461,6 +4420,117 @@ mod scale_files_tests {
 }
 
 #[cfg(test)]
+mod navigation_tests {
+    use super::navigation_allowed;
+
+    #[test]
+    fn the_window_only_loads_the_app_itself() {
+        let url = |text: &str| tauri::Url::parse(text).unwrap();
+        let dev = url("http://localhost:5173");
+        for allowed in [
+            "tauri://localhost/index.html",
+            "http://tauri.localhost/",
+            "https://tauri.localhost/index.html",
+            "prism-media://localhost/abc",
+            "http://prism-media.localhost/abc",
+            "blob:http://tauri.localhost/1234",
+            "about:blank",
+        ] {
+            assert!(navigation_allowed(&url(allowed), None), "{allowed}");
+        }
+        assert!(navigation_allowed(
+            &url("http://localhost:5173/index.html"),
+            Some(&dev)
+        ));
+        for refused in [
+            "https://example.com/",
+            "http://localhost:5173/",
+            "http://localhost:3000/",
+            "http://tauri.localhost.example.com/",
+            "file:///C:/Users/x/notes.html",
+            "data:text/html,x",
+        ] {
+            assert!(!navigation_allowed(&url(refused), None), "{refused}");
+        }
+        assert!(!navigation_allowed(&url("http://localhost:3000/"), Some(&dev)));
+    }
+}
+
+#[cfg(test)]
+mod command_scope_tests {
+    /// The function's own text, up to the next command.
+    fn body(name: &str) -> &'static str {
+        let source = include_str!("lib.rs");
+        let start = source
+            .find(&format!("fn {name}("))
+            .unwrap_or_else(|| panic!("no function {name}"));
+        let rest = &source[start..];
+        &rest[..rest.find("\n#[tauri::command]").unwrap_or(rest.len())]
+    }
+
+    #[test]
+    fn commands_that_take_a_note_path_check_it_lies_in_the_vault() {
+        for name in [
+            "apply_approved_links_blocking",
+            "duplicate_note_impl",
+            "add_denied_link",
+            "get_denied_links",
+            "remove_denied_link",
+        ] {
+            assert!(body(name).contains("knowledge::validate_path("), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_ingestion_command_line_comes_from_the_saved_settings() {
+        let body = body("run_ingestion_script");
+        assert!(!body.contains("script_command: String"));
+        assert!(body.contains(".ingestion_script"));
+        assert!(body.contains("knowledge::models::authorize("));
+    }
+}
+
+#[cfg(test)]
+mod bundle_tests {
+    #[test]
+    fn installers_carry_only_what_the_importer_runs() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for (config, installers) in [
+            ("tauri.conf.json", &["mac_Installer.sh", "linux_Installer.sh"][..]),
+            ("tauri.windows.conf.json", &["windows_Installer.bat", "windows_Uninstaller.bat"][..]),
+            (
+                "tauri.ingest.conf.json",
+                &["mac_Installer.sh", "linux_Installer.sh", "windows_Installer.bat"][..],
+            ),
+        ] {
+            let text = std::fs::read_to_string(root.join(config)).unwrap();
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let bundled: Vec<&str> = value["bundle"]["resources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|entry| entry.as_str())
+                .filter(|entry| entry.contains("Extractor Final"))
+                .collect();
+            for entry in &bundled {
+                let file = root.join(entry);
+                assert!(file.is_file(), "{config}: {entry} is not a file");
+                assert!(
+                    !["txt", "md"].iter().any(|e| file.extension().is_some_and(|x| x == *e))
+                        && !entry.contains("verify_fixes"),
+                    "{config}: {entry}"
+                );
+            }
+            let needed = ["master_extractor.py", "orchestrator.py", "crawl_extractor.py"];
+            for name in needed.iter().chain(installers) {
+                let entry = format!("../Extractor Final/{name}");
+                assert!(bundled.contains(&entry.as_str()), "{config} is missing {name}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod child_pipe_tests {
     use super::stream_child_lines;
 
@@ -4491,6 +4561,24 @@ mod backend_concurrency_tests {
             linker_cache: Mutex::new(None),
             dictionary_revision: AtomicU64::new(0),
         }
+    }
+
+    #[test]
+    fn a_panic_while_holding_shared_state_does_not_break_later_commands() {
+        let state = Arc::new(test_app_state());
+        let poisoner = Arc::clone(&state);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.linker_cache.lock().unwrap();
+            panic!("a command failed while it held the cache");
+        })
+        .join();
+        assert!(state.linker_cache.is_poisoned());
+        cached_linker(&state, vec![("Title".into(), "id".into())]);
+
+        // The other shared slots are taken the same way.
+        let source = include_str!("lib.rs");
+        let end = source.find("mod backend_concurrency_tests").unwrap();
+        assert!(!source[..end].contains(".lock().unwrap()"));
     }
 
     #[test]

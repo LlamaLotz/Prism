@@ -298,7 +298,7 @@ function renderField(target: HTMLCanvasElement, field: Field, width: number, hei
   context.putImageData(image, 0, 0);
 }
 
-function paintOrbits(ctx: CanvasRenderingContext2D, w: number, h: number, look: BackdropLook) {
+function paintOrbits(ctx: CanvasRenderingContext2D, w: number, h: number, look: BackdropLook, bodies: boolean) {
   const cx = SUN.x * w, cy = SUN.y * h;
   const span = Math.hypot(w, h);
   const tilt = -0.33;
@@ -320,7 +320,7 @@ function paintOrbits(ctx: CanvasRenderingContext2D, w: number, h: number, look: 
     ctx.beginPath();
     ctx.ellipse(cx, cy, rx, ry, tilt, 0, Math.PI * 2);
     ctx.stroke();
-    if (!orbit.body) continue;
+    if (!orbit.body || !bodies) continue;
     const { angle, radius } = orbit.body;
     const ex = rx * Math.cos(angle), ey = ry * Math.sin(angle);
     const x = cx + ex * Math.cos(tilt) - ey * Math.sin(tilt);
@@ -343,8 +343,13 @@ function paintOrbits(ctx: CanvasRenderingContext2D, w: number, h: number, look: 
   ctx.restore();
 }
 
-/** Paint the static lighting of a scene over the whole w x h area. */
-export function paintLight(ctx: CanvasRenderingContext2D, w: number, h: number, look: BackdropLook): void {
+/**
+ * Paint the static lighting of a scene over the whole w x h area. `bodies: false`
+ * leaves out the planets, which behind a graph could pass for notes.
+ */
+export function paintLight(
+  ctx: CanvasRenderingContext2D, w: number, h: number, look: BackdropLook, { bodies = true } = {},
+): void {
   if (w < 1 || h < 1) return;
   // Very large windows render slightly smaller; the light has no fine detail.
   const scale = Math.min(1, Math.sqrt(2_600_000 / (w * h)));
@@ -354,7 +359,7 @@ export function paintLight(ctx: CanvasRenderingContext2D, w: number, h: number, 
   buffer.height = height;
   renderField(buffer, lightField(width, height, look), width, height);
   ctx.drawImage(buffer, 0, 0, w, h);
-  if (look.scene === 'solar-system') paintOrbits(ctx, w, h, look);
+  if (look.scene === 'solar-system') paintOrbits(ctx, w, h, look, bodies);
 }
 
 /* -------------------------------------------------------------- particles -- */

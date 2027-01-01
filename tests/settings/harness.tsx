@@ -4,6 +4,7 @@ import { SettingsPage } from '../../src/components/SettingsPage';
 import { DEFAULT_SETTINGS } from '../../src/defaultSettings';
 import { AppSettings, SettingsApplyError } from '../../src/types';
 import { applyAccentColor } from '../../src/utils/accentColor';
+import { DialogProvider } from '../../src/components/DialogProvider';
 import { ToastCenter } from '../../src/components/ui/ToastCenter';
 import '../../src/index.css';
 
@@ -36,4 +37,4 @@ function Harness() {
   </>;
 }
 Object.assign(window, { SettingsApplyError });
-createRoot(document.getElementById('root')!).render(<Harness />);
+createRoot(document.getElementById('root')!).render(<DialogProvider><Harness /></DialogProvider>);

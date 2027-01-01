@@ -17,6 +17,7 @@ struct Fake<'a> {
     on: Option<Box<dyn Fn(&str) + 'a>>,
     cancel_when: Option<std::rc::Rc<Cell<bool>>>,
     pausable: RefCell<Vec<bool>>,
+    readied: Cell<usize>,
 }
 
 impl<'a> Fake<'a> {
@@ -32,6 +33,7 @@ impl<'a> Fake<'a> {
             on: None,
             cancel_when: None,
             pausable: RefCell::new(Vec::new()),
+            readied: Cell::new(0),
         }
     }
 
@@ -51,6 +53,11 @@ impl Host for Fake<'_> {
             self.busy_checks.set(self.busy_checks.get() - 1);
             return Err("STORAGE_ERROR: database is locked".into());
         }
+        Ok(())
+    }
+
+    fn ready(&self) -> Result<(), String> {
+        self.readied.set(self.readied.get() + 1);
         Ok(())
     }
 
@@ -160,6 +167,20 @@ fn a_busy_database_or_a_renamed_note_is_not_a_failed_note() {
     assert_eq!(host.names(), ["once"]);
     let last = host.events.borrow().last().cloned().unwrap();
     assert_eq!(last.failed_notes, 0);
+}
+
+#[test]
+fn the_model_is_only_asked_for_when_a_note_needs_embedding() {
+    let setup = Setup::new();
+    let conn = &setup.db.conn;
+    setup.note("a", 10, Some("text"));
+    let host = Fake::new(conn);
+    assert_eq!(run(conn, &setup.vault, &host).unwrap(), 1);
+    assert_eq!(host.readied.get(), 1);
+
+    let host = Fake::new(conn);
+    assert_eq!(run(conn, &setup.vault, &host).unwrap(), 0);
+    assert_eq!(host.readied.get(), 0, "nothing pending, no model");
 }
 
 /// The open-note slot is process wide, so these run as one test.

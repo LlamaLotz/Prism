@@ -24,7 +24,9 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: prism-media: http://prism-media.localhost https: http:; media-src 'self' data: blob: prism-media: http://prism-media.localhost https: http:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost data: blob: prism-media: http://prism-media.localhost; worker-src 'self' blob:; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'self'",
+      "devCsp": "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: prism-media: http://prism-media.localhost https: http:; media-src 'self' data: blob: prism-media: http://prism-media.localhost https: http:; font-src 'self' data:; connect-src 'self' http://localhost:* http://127.0.0.1:* ws://localhost:* ws://127.0.0.1:* ipc: http://ipc.localhost data: blob: prism-media: http://prism-media.localhost; worker-src 'self' blob:; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'self'",
+      "dangerousDisableAssetCspModification": ["style-src"]
     }
   },
   "bundle": {
@@ -32,7 +34,11 @@
     "createUpdaterArtifacts": true,
     "targets": ["app", "nsis", "msi", "dmg"],
     "resources": [
-      "../Extractor Final",
+      "../Extractor Final/master_extractor.py",
+      "../Extractor Final/orchestrator.py",
+      "../Extractor Final/crawl_extractor.py",
+      "../Extractor Final/mac_Installer.sh",
+      "../Extractor Final/linux_Installer.sh",
       "resources/models/embeddinggemma",
       "resources/models/embeddinggemma.json",
       "resources/models/manifest.json",

@@ -1,3 +1,4 @@
+import { registerAmbient } from '../../lib/ambient';
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { useTrace } from './TraceProvider';
 import type { TraceEdgeState, TraceNodeState } from '../../services/retrievalTrace';
@@ -128,38 +129,46 @@ export function RetrievalTraceOverlay({
       setParents({});
       return;
     }
-    let frame = 0;
-    let last = 0;
-    const tick = (now: number) => {
-      if (now - last > 32) {
-        last = now;
-        const next: Record<string, Point> = {};
-        for (const id of parentIds) {
-          const point = projectTraceNode(id);
-          if (point) {
-            const local = toViewBox(point);
-            next[id] = { x: Math.round(local.x), y: Math.round(local.y) };
-          }
+    const svg = svgRef.current;
+    // The graph moves its nodes and its view by their transforms; the marks
+    // follow those changes instead of looking every frame.
+    const project = () => {
+      const next: Record<string, Point> = {};
+      for (const id of parentIds) {
+        const point = projectTraceNode(id);
+        if (point) {
+          const local = toViewBox(point);
+          next[id] = { x: Math.round(local.x), y: Math.round(local.y) };
         }
-        setParents((previous) => {
-          const keys = Object.keys(next);
-          if (keys.length === Object.keys(previous).length) {
-            let same = true;
-            for (const key of keys) {
-              if (!previous[key] || previous[key].x !== next[key].x || previous[key].y !== next[key].y) {
-                same = false;
-                break;
-              }
-            }
-            if (same) return previous;
-          }
-          return next;
-        });
       }
-      frame = requestAnimationFrame(tick);
+      setParents((previous) => {
+        const keys = Object.keys(next);
+        if (keys.length === Object.keys(previous).length) {
+          let same = true;
+          for (const key of keys) {
+            if (!previous[key] || previous[key].x !== next[key].x || previous[key].y !== next[key].y) {
+              same = false;
+              break;
+            }
+          }
+          if (same) return previous;
+        }
+        return next;
+      });
     };
-    frame = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(frame);
+    const ambient = registerAmbient({ frame: project, drifts: () => false });
+    const region = svg?.closest('[data-region="graph"]') ?? svg?.parentElement;
+    const moved = new MutationObserver(() => ambient.invalidate());
+    const resized = new ResizeObserver(() => ambient.invalidate());
+    if (region) {
+      moved.observe(region, { subtree: true, attributes: true, attributeFilter: ['transform'] });
+      resized.observe(region);
+    }
+    return () => {
+      moved.disconnect();
+      resized.disconnect();
+      ambient.dispose();
+    };
   }, [projectTraceNode, parentKey, parentIds, toViewBox]);
 
   const layout = useMemo(() => {

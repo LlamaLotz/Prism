@@ -422,6 +422,25 @@ Example response:
 - Request: `{ "noteId": "string", "limit": 20 }`
 - Response: `{ "items": [...] } `
 
+### delete_file / delete_folder
+
+Deletion moves the note or folder to `<vault>/.prism/trash/<id>/` (`record.json` beside `item/<name>`) by rename, so nothing is erased. `.prism/trash` is never indexed, watched, searched or changed by other commands or AI tools.
+
+- `delete_file({ filePath })` returns `TrashItem | null` (`null` when there was no file).
+- `delete_folder({ vaultPath, relativePath, onlyIfEmpty? })` returns `TrashItem | null`. With `onlyIfEmpty` an empty folder is removed and nothing is kept.
+- When the rename is not possible (the file is open elsewhere, or a link leads to another drive) the command fails and nothing is deleted.
+- `TrashItem`: `{ id, originalPath, title, deletedAt, kind: "note" | "folder", noteCount, size }`. `originalPath` is relative to the vault with forward slashes, `deletedAt` is in seconds, `size` in bytes.
+
+### list_trash / restore_trash_item / delete_trash_item / empty_trash
+
+All act on the open vault.
+
+- `list_trash()` returns `TrashItem[]`, newest first.
+- `restore_trash_item({ id })` returns `{ path, relativePath, title, kind }`. The original folder is made again if needed. Nothing is overwritten: a taken name becomes `Name (restored)`. A restored folder is indexed after the command returns (`vault-tree-delta`).
+- `delete_trash_item({ id })` removes one item and its version history for good.
+- `empty_trash()` removes every item.
+- Items older than 30 days are removed in the background when the vault is opened.
+
 ### get_structure_model_status
 
 - Status: draft
@@ -3197,3 +3216,27 @@ interface IndexMaintenanceProgress {
   message: string | null;
 }
 ```
+
+## Links
+
+### open_external_url
+
+- Status: implemented
+- Rust: `async fn open_external_url(url: String) -> Result<(), String>`
+- Request: `invoke('open_external_url', { url })`.
+- Opens `url` in the default browser or mail program, without a shell.
+- Accepts only `http`, `https` and `mailto` (with an address), no control characters, no user name or password in the URL, at most 8192 bytes.
+- Errors: `This link cannot be opened.`, or `Could not open the system browser: …`.
+- The window itself loads only the app's own origin, the dev server, `prism-media`, `blob:` and `about:` pages.
+
+## File access of commands
+
+- `apply_approved_links`, `duplicate_note`, `add_denied_link`, `get_denied_links` and `remove_denied_link` refuse a path outside the active vault (`Path is outside the active vault`, or `Path contains '..'`). `apply_approved_links` also refuses anything but a Markdown note.
+- `run_ingestion_script`: `invoke('run_ingestion_script', { vaultPath })`. It runs `ingestionScript` from the saved settings, after the usual approval. A command line passed by the window is ignored.
+- `init_linker` takes no arguments.
+- Removed, nothing called them: `linker_scan`, `linker_diff`, `linker_apply`, `read_file`, `get_relations`, `get_knowledge_blocks`, `knowledge_snapshot`.
+
+## Embedding model
+
+- The model is loaded at the first text to embed, not when a vault opens. `backfill_embeddings` with nothing pending, `find_semantic_related_notes` and `find_block_related_notes` on embedded notes do not load it.
+- `linking.embeddingThreads` is the ONNX thread count, held to 1..=min(8, physical cores). Saving a different value drops the loaded model; the next use loads it with the new count.

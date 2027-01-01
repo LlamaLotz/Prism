@@ -408,22 +408,6 @@ impl Database {
         Ok(Database { conn })
     }
 
-    pub fn get_links_for_note(&self, source: &str) -> Result<Vec<String>, String> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT target FROM links WHERE source = ?")
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([source], |row| row.get(0))
-            .map_err(|e| e.to_string())?;
-
-        let mut links = Vec::new();
-        for link in rows {
-            links.push(link.map_err(|e| e.to_string())?);
-        }
-        Ok(links)
-    }
-
     pub fn get_note_title(&self, id: &str) -> Result<Option<String>, String> {
         let mut stmt = self
             .conn

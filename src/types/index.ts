@@ -2,6 +2,7 @@ import { afterSaves, forgetUnsaved, readNote, writeNote } from '../services/note
 import { serialQueue } from '../services/serialQueue';
 import { fitsHistory, reportCheckpointFailure } from '../services/noteHistory';
 import { invoke } from '@tauri-apps/api/core';
+import type { TrashItem } from '../services/trash';
 
 // Contract mirrors for the offline structure commands. The service owns the
 // implementation and request/response docs; these re-exports keep the shared
@@ -1475,11 +1476,11 @@ export const tauriAPI = {
       return { success: false, error: err.toString() };
     }
   },
-  deleteFile: async (filePath: string): Promise<{ success: boolean; error?: string }> => {
+  deleteFile: async (filePath: string): Promise<{ success: boolean; item?: TrashItem | null; error?: string }> => {
     try {
-      await afterSaves(filePath, () => invoke('delete_file', { filePath }));
+      const item = await afterSaves(filePath, () => invoke<TrashItem | null>('delete_file', { filePath }));
       forgetUnsaved(filePath);
-      return { success: true };
+      return { success: true, item };
     } catch (err: any) {
       return { success: false, error: err.toString() };
     }
@@ -1495,17 +1496,17 @@ export const tauriAPI = {
       return { success: false, error: err.toString() };
     }
   },
-  deleteFolder: async (data: { vaultPath: string; relativePath: string; onlyIfEmpty?: boolean }): Promise<{ success: boolean; error?: string }> => {
+  deleteFolder: async (data: { vaultPath: string; relativePath: string; onlyIfEmpty?: boolean }): Promise<{ success: boolean; item?: TrashItem | null; error?: string }> => {
     try {
-      await afterSaves(`${data.vaultPath}/${data.relativePath}`, () =>
-        invoke('delete_folder', {
+      const item = await afterSaves(`${data.vaultPath}/${data.relativePath}`, () =>
+        invoke<TrashItem | null>('delete_folder', {
           vaultPath: data.vaultPath,
           relativePath: data.relativePath,
           onlyIfEmpty: data.onlyIfEmpty ?? false,
         }),
       );
       forgetUnsaved(`${data.vaultPath}/${data.relativePath}`);
-      return { success: true };
+      return { success: true, item };
     } catch (err: any) {
       return { success: false, error: err.toString() };
     }
@@ -1520,12 +1521,10 @@ export const tauriAPI = {
       return { success: false, error: err.toString() };
     }
   },
-  runIngestionScript: async (data: { scriptCommand: string; vaultPath: string }): Promise<{ success: boolean; output: string }> => {
+  // Runs the command stored in the saved settings, never one passed from here.
+  runIngestionScript: async (data: { vaultPath: string }): Promise<{ success: boolean; output: string }> => {
     try {
-      const output = await invoke<string>('run_ingestion_script', { 
-        scriptCommand: data.scriptCommand, 
-        vaultPath: data.vaultPath 
-      });
+      const output = await invoke<string>('run_ingestion_script', { vaultPath: data.vaultPath });
       return { success: true, output };
     } catch (err: any) {
       return { success: false, output: err.toString() };
@@ -1542,18 +1541,6 @@ export const tauriAPI = {
       return { success: true, output };
     } catch (err: any) {
       return { success: false, output: err.toString(), error: err.toString() };
-    }
-  },
-  runBuiltinExtractor: async (data: { vaultPath: string; ingestType: 'url' | 'file'; value: string }): Promise<{ success: boolean; output: string; error?: string }> => {
-    try {
-      const output = await invoke<string>('run_builtin_extractor', {
-        vaultPath: data.vaultPath,
-        ingestType: data.ingestType,
-        value: data.value,
-      });
-      return { success: true, output };
-    } catch (err: any) {
-      return { success: false, output: err.toString() };
     }
   },
   runExtractorInstaller: async (): Promise<{ success: boolean; output: string }> => {
