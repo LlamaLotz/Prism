@@ -88,6 +88,12 @@ const nodeBaseRadius = (node: any): number =>
 const collisionRadius = (node: any): number =>
   Math.min(46, Math.max(22, (node.linksCount || 1) * 1.5 + 16));
 
+/** On a light canvas pale notes sink into the background, so they are darker there. */
+const nodeInk = (fill: string, light: boolean): string => (light ? mixHex(fill, '#000000', 0.42) : fill);
+
+/** A layout whose notes all move less than this on screen, per tick, looks still. */
+const STILL_PIXELS = 0.25;
+
 /** Re-derives the node palette from a user-picked base color. */
 export function setGraphPalette(nodeColor: string): void {
   const base = /^#[0-9a-f]{6}$/i.test(nodeColor) ? nodeColor.toLowerCase() : '#38BDF8';
@@ -189,6 +195,8 @@ export const GraphView: React.FC<GraphViewProps> = ({
     [fullGraphData, highScaleSubset],
   );
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const themeModeRef = useRef(themeMode);
+  themeModeRef.current = themeMode;
   const containerRef = useRef<HTMLDivElement | null>(null);
   const zoomBehaviorRef = useRef<d3.ZoomBehavior<SVGSVGElement, unknown> | null>(null);
   const simulationRef = useRef<d3.Simulation<any, any> | null>(null);
@@ -666,10 +674,9 @@ export const GraphView: React.FC<GraphViewProps> = ({
       .attr('filter', plain ? null : 'url(#node-drop-shadow)') // Anchors node onto background plane
       .attr('r', (d: any) => Math.max(7, Math.min(20, (d.linksCount || 1) * 1.8 + 6)))
       .attr('fill', (d: any) => {
-        if (d.kind === 'topic') return TOPIC_COLOR;
         const isCurrent = activeNote && d.title && activeNote.title.toLowerCase() === d.title.toLowerCase();
-        if (isCurrent) return COLOR_ACTIVE;
-        return d.kind==='folder' ? '#a78bfa' : d.exists !== false ? COLOR_EXISTS : COLOR_MISSING;
+        return nodeInk(d.kind === 'topic' ? TOPIC_COLOR : isCurrent ? COLOR_ACTIVE
+          : d.kind === 'folder' ? '#a78bfa' : d.exists !== false ? COLOR_EXISTS : COLOR_MISSING, isLight);
       })
       .attr('stroke', (d: any) => {
         const isCurrent = activeNote && d.title && activeNote.title.toLowerCase() === d.title.toLowerCase();
@@ -795,7 +802,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
         .transition()
         .duration(motionDuration(100))
         .attr('r', Math.max(10, Math.min(24, (d.linksCount || 1) * 1.8 + 10)))
-        .attr('fill', (d: any) => (d.kind === 'topic' ? TOPIC_HOVER : COLOR_HOVER));
+        .attr('fill', (d: any) => nodeInk(d.kind === 'topic' ? TOPIC_HOVER : COLOR_HOVER, themeModeRef.current === 'light'));
 
       d3.select(this).select('text')
         .transition()
@@ -827,7 +834,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
         .transition()
         .duration(motionDuration(100))
         .attr('r', Math.max(7, Math.min(20, (d.linksCount || 1) * 1.8 + 6)))
-        .attr('fill', d.kind==='topic' ? TOPIC_COLOR : d.kind==='folder' ? '#a78bfa' : isCurrent ? COLOR_ACTIVE : (d.exists !== false ? COLOR_EXISTS : COLOR_MISSING));
+        .attr('fill', nodeInk(d.kind==='topic' ? TOPIC_COLOR : d.kind==='folder' ? '#a78bfa' : isCurrent ? COLOR_ACTIVE : (d.exists !== false ? COLOR_EXISTS : COLOR_MISSING), themeModeRef.current === 'light'));
 
       d3.select(this).select('text')
         .transition()
@@ -926,6 +933,20 @@ export const GraphView: React.FC<GraphViewProps> = ({
 
     // Save positions when simulation ends
     simulation.on('end', () => {
+      savePositions(d3Nodes);
+    });
+
+    // The tail of the cooling moves nothing anyone can see, yet every tick of it
+    // redraws the whole graph. A drag keeps its target above zero and runs on.
+    let stillTicks = 0;
+    simulation.on('tick.still', () => {
+      const scale = svgRef.current ? d3.zoomTransform(svgRef.current).k : 1;
+      const still = simulation.alphaTarget() === 0
+        && d3Nodes.every((d: any) => Math.hypot(d.vx ?? 0, d.vy ?? 0) * scale < STILL_PIXELS);
+      stillTicks = still ? stillTicks + 1 : 0;
+      if (stillTicks < 5) return;
+      stillTicks = 0;
+      simulation.stop();
       savePositions(d3Nodes);
     });
 
@@ -1113,7 +1134,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
 
       // Update circle fill/stroke
       node.select('circle.node-circle')
-        .attr('fill', d.kind==='topic' ? TOPIC_COLOR : d.kind==='folder' ? '#a78bfa' : isCurrent ? COLOR_ACTIVE : (d.exists !== false ? COLOR_EXISTS : COLOR_MISSING))
+        .attr('fill', nodeInk(d.kind==='topic' ? TOPIC_COLOR : d.kind==='folder' ? '#a78bfa' : isCurrent ? COLOR_ACTIVE : (d.exists !== false ? COLOR_EXISTS : COLOR_MISSING), isLight))
         .attr('stroke', isCurrent ? STROKE_COLOR : STROKE_EXISTS);
 
       // Update text color
